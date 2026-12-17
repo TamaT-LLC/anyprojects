@@ -22,6 +22,11 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
 const MAX_STDERR_CHARS = 64 * 1024;
 const MAX_TOOL_METADATA_ENTRIES = 512;
+const MAX_AVAILABLE_COMMANDS = 256;
+const COMMAND_CONTROL_CHAR_RE = /\p{C}/u;
+const COMMAND_CONTROL_CHARS_G_RE = /\p{C}+/gu;
+const COMMAND_WS_RE = /\s/;
+const COMMAND_COLLAPSE_WS_RE = /\s+/g;
 const EMPTY_RECORD: Readonly<Record<string, unknown>> = Object.freeze({});
 const MODEL_OR_EFFORT_CONFIG_IDS = new Set([
   "model",
@@ -105,6 +110,13 @@ export interface AcpUsageCost {
   readonly currency: string;
 }
 
+export interface AcpAvailableCommand {
+  readonly name: string;
+  readonly description: string;
+  readonly inputHint?: string;
+  readonly isSkill?: boolean;
+}
+
 export type AcpSessionEvent =
   | {
       readonly type: "TextDelta";
@@ -175,6 +187,11 @@ export type AcpSessionEvent =
       readonly used: number;
       readonly size: number;
       readonly cost?: AcpUsageCost;
+    }
+  | {
+      readonly type: "AvailableCommandsUpdated";
+      readonly sessionId: string;
+      readonly commands: readonly AcpAvailableCommand[];
     }
   | {
       readonly type: "ExtNotification";
@@ -584,6 +601,38 @@ function asRecord(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : (EMPTY_RECORD as Record<string, unknown>);
 }
 
+function hasSkillMeta(value: unknown, depth = 0): boolean {
+  if (depth > 5 || !isRecord(value)) {
+    return false;
+  }
+  if (value["kind"] === "skill") {
+    return true;
+  }
+  if (typeof value["skillPath"] === "string" && value["skillPath"].trim().length > 0) {
+    return true;
+  }
+  for (const nested of Object.values(value)) {
+    if (isRecord(nested) && hasSkillMeta(nested, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function clampUtf16Safe(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  let end = maxUnits;
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
 function normalizeMcpServers(servers: readonly McpServerStdioConfig[] | undefined): Array<{
   readonly name: string;
   readonly command: string;
@@ -760,6 +809,7 @@ export class AcpSessionClient {
   private sessionId: string | undefined;
   private sessionModels: unknown;
   private sessionConfigOptions: readonly Record<string, unknown>[] = [];
+  private sessionAvailableCommands: readonly AcpAvailableCommand[] = [];
   private cachedModelConfigOption: Record<string, unknown> | undefined;
   private cachedEffortConfigOption: Record<string, unknown> | undefined;
   private stderrChunks: string[] = [];
@@ -997,6 +1047,12 @@ export class AcpSessionClient {
       payload["_meta"] = mergedMeta;
     }
 
+    this.toolMetadata.clear();
+    this.sessionConfigOptions = [];
+    this.sessionAvailableCommands = [];
+    this.cachedModelConfigOption = undefined;
+    this.cachedEffortConfigOption = undefined;
+
     const raw = await this.sendRequest("session/new", payload, {
       timeoutMs: params.timeoutMs ?? this.defaultRequestTimeoutMs,
     });
@@ -1010,12 +1066,9 @@ export class AcpSessionClient {
       });
     }
     this.sessionId = sessionId;
-    this.toolMetadata.clear();
     this.sessionModels = rawResult["models"];
-    this.sessionConfigOptions = [];
-    this.cachedModelConfigOption = undefined;
-    this.cachedEffortConfigOption = undefined;
     this.captureConfigOptions(rawResult["configOptions"]);
+    this.captureAvailableCommands(rawResult["availableCommands"]);
 
     return {
       sessionId,
@@ -1046,6 +1099,7 @@ export class AcpSessionClient {
     this.suppressingReplay = suppressReplay;
     this.suppressedReplayCount = 0;
     this.toolMetadata.clear();
+    this.sessionAvailableCommands = [];
 
     try {
       const raw = await this.sendRequest("session/load", payload, {
@@ -1069,6 +1123,7 @@ export class AcpSessionClient {
       this.cachedModelConfigOption = undefined;
       this.cachedEffortConfigOption = undefined;
       this.captureConfigOptions(rawResult["configOptions"]);
+      this.captureAvailableCommands(rawResult["availableCommands"]);
       return {
         sessionId: effectiveSessionId,
         returnedSessionId,
@@ -1890,6 +1945,11 @@ export class AcpSessionClient {
 
   private handleSessionUpdate(rawParams: unknown): void {
     if (this.suppressingReplay) {
+      const replayParams = asRecord(rawParams);
+      const replayUpdate = asRecord(replayParams["update"]);
+      if (replayUpdate["sessionUpdate"] === "available_commands_update") {
+        this.captureAvailableCommands(replayUpdate["availableCommands"]);
+      }
       this.suppressedReplayCount += 1;
       return;
     }
@@ -2038,6 +2098,14 @@ export class AcpSessionClient {
         return;
       }
 
+      case "available_commands_update": {
+        const commands = this.captureAvailableCommands(update["availableCommands"]);
+        if (commands !== null) {
+          this.emitEvent({ type: "AvailableCommandsUpdated", sessionId, commands });
+        }
+        return;
+      }
+
       default:
         return;
     }
@@ -2089,6 +2157,70 @@ export class AcpSessionClient {
       models: model?.["options"] ?? sessionModels?.["availableModels"],
       efforts: this.cachedEffortConfigOption?.["options"],
     };
+  }
+
+  public getAvailableCommands(): readonly AcpAvailableCommand[] {
+    return this.sessionAvailableCommands;
+  }
+
+  private captureAvailableCommands(raw: unknown): readonly AcpAvailableCommand[] | null {
+    if (!Array.isArray(raw)) {
+      return null;
+    }
+    const seen = new Set<string>();
+    const parsed: AcpAvailableCommand[] = [];
+    for (const item of raw) {
+      if (parsed.length >= MAX_AVAILABLE_COMMANDS) {
+        break;
+      }
+      if (!isRecord(item)) {
+        continue;
+      }
+      const rawName = typeof item["name"] === "string" ? item["name"].trim() : "";
+      if (
+        rawName.length === 0 ||
+        rawName.length > 128 ||
+        COMMAND_WS_RE.test(rawName) ||
+        COMMAND_CONTROL_CHAR_RE.test(rawName)
+      ) {
+        continue;
+      }
+      const dedupeKey = rawName.toLowerCase();
+      if (seen.has(dedupeKey)) {
+        continue;
+      }
+      seen.add(dedupeKey);
+
+      const rawDesc = typeof item["description"] === "string" ? item["description"] : "";
+      const description = clampUtf16Safe(
+        rawDesc
+          .replace(COMMAND_CONTROL_CHARS_G_RE, " ")
+          .replace(COMMAND_COLLAPSE_WS_RE, " ")
+          .trim(),
+        240,
+      );
+
+      const inputObj = isRecord(item["input"]) ? item["input"] : undefined;
+      const rawHint = inputObj && typeof inputObj["hint"] === "string" ? inputObj["hint"] : "";
+      const inputHint = clampUtf16Safe(
+        rawHint
+          .replace(COMMAND_CONTROL_CHARS_G_RE, " ")
+          .replace(COMMAND_COLLAPSE_WS_RE, " ")
+          .trim(),
+        120,
+      );
+
+      const isSkill = rawName.startsWith("$") || hasSkillMeta(item["_meta"]);
+
+      parsed.push({
+        name: rawName,
+        description,
+        ...(inputHint.length > 0 ? { inputHint } : {}),
+        ...(isSkill ? { isSkill: true } : {}),
+      });
+    }
+    this.sessionAvailableCommands = parsed;
+    return parsed;
   }
 
   private syncCachedConfigOptions(): void {

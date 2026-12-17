@@ -18,6 +18,7 @@ import {
   CHAT_SCOPE,
   type ClientCommandPayload,
   type ClientFrame,
+  type CommandCatalog,
   type CompanionTransportStatus,
   classifyMediaMimeType,
   type DaemonStatusSnapshot,
@@ -846,6 +847,11 @@ export type SnapshotExtrasProvider = () => SnapshotExtras;
 
 export interface WsGatewayOptions {
   readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
+  readonly getCommandCatalog?: (
+    engine: EngineId,
+    projectId: string,
+    threadId?: string,
+  ) => Promise<CommandCatalog>;
   readonly epoch: string;
   readonly mainDb: MainDb;
   readonly commandQueue: CommandQueue;
@@ -953,7 +959,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
       value.path.length <= 4096
     );
   }
-  if (obj.t === "requestModelCatalog") {
+  if (obj.t === "requestModelCatalog" || obj.t === "requestCommandCatalog") {
     const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
     return (
       VALID_ENGINE_IDS.has(engine) &&
@@ -1098,6 +1104,7 @@ export class WsGateway {
   private closed = false;
 
   private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
+  private readonly getCommandCatalog: WsGatewayOptions["getCommandCatalog"];
   private readonly localProjectsPath: string | undefined;
   private readonly localChatsPath: string | undefined;
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
@@ -1119,6 +1126,7 @@ export class WsGateway {
 
   constructor(options: WsGatewayOptions) {
     this.getModelCatalog = options.getModelCatalog;
+    this.getCommandCatalog = options.getCommandCatalog;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
     if (options.mainDb.dbPath && options.mainDb.dbPath !== ":memory:") {
@@ -2467,6 +2475,9 @@ export class WsGateway {
       case "requestModelCatalog":
         void this.handleModelCatalog(client, parsed);
         break;
+      case "requestCommandCatalog":
+        void this.handleCommandCatalog(client, parsed);
+        break;
       case "subscribe":
         this.handleSubscribe(client, parsed);
         break;
@@ -2522,6 +2533,26 @@ export class WsGateway {
     const catalog = (await this.getModelCatalog?.(frame.engine, threadId).catch(() => ({}))) ?? {};
     if (this.clients.has(client.ws) && inScope()) {
       this.sendFrame(client.ws, { t: "modelCatalog", requestId: frame.requestId, catalog });
+    }
+  }
+
+  private async handleCommandCatalog(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "requestCommandCatalog" }>,
+  ) {
+    if (!client.subscribed) return;
+    const project = client.projectId;
+    const threadId = frame.threadId;
+    const inScope = () =>
+      client.projectId === project &&
+      (!threadId ||
+        (this.commandQueue.getState().threads[threadId]?.projectId === project &&
+          !this.hiddenThread(threadId)));
+    if (!inScope()) return;
+    const catalog =
+      (await this.getCommandCatalog?.(frame.engine, project, threadId).catch(() => ({}))) ?? {};
+    if (this.clients.has(client.ws) && inScope()) {
+      this.sendFrame(client.ws, { t: "commandCatalog", requestId: frame.requestId, catalog });
     }
   }
 

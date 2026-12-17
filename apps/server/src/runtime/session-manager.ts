@@ -94,11 +94,18 @@ import {
   composeTurnPrompt,
   composeVerificationRepairPreamble,
   DEFAULT_CONTRACT_REINJECT_INTERVAL,
+  INTERRUPTED_TURN_PREAMBLE,
+  INTERRUPTED_WORKSPACE_PREAMBLE,
+  isEngineHandledSlashCommand,
+  isEngineLocalOnlySlashCommand,
+  isOverridableClaudeLocalCommand,
   type RehydrationReason,
+  type SlashCommandClassificationOptions,
 } from "../prompt/composer.js";
 import { type ApprovedVerificationSnapshot, VerificationRunner } from "../verification/runner.js";
 import { resolveRealpathOrAncestor } from "../verification/sandbox.js";
 import type { WsGateway } from "../ws/gateway.js";
+import { scanEngineCommands } from "./command-catalog.js";
 import {
   type CommandQueue,
   type ExecutedCommandResult,
@@ -138,6 +145,7 @@ interface SessionHandle {
   turnsSinceContractInjection: number;
   needsRehydration: boolean;
   rehydrationReason: RehydrationReason | null;
+  needsParentHistory: boolean;
   previousEngine: EngineId | null;
   unsubscribeEvents: (() => void) | null;
   unsubscribeExit: (() => void) | null;
@@ -1261,6 +1269,15 @@ export class SessionManager {
       engine: session.engine,
       ...options,
       currentModel: session.model ?? options.currentModel,
+    };
+  }
+
+  getSessionAvailableCommands(threadId: string) {
+    const session = this.sessions.get(threadId);
+    if (!session || session.client.isClosed()) return;
+    return {
+      engine: session.engine,
+      commands: session.client.getAvailableCommands(),
     };
   }
 
@@ -3718,6 +3735,26 @@ export class SessionManager {
     const { projectId, threadId, turnId, outboxId } = turnCtx;
     let dispatchedEngine: EngineId | null = null;
 
+    const requeueDeferredInbox = async (): Promise<boolean> => {
+      if (this.commandQueue.getDeliveredInboxItemsForTurn(threadId, turnId).length === 0) {
+        return false;
+      }
+      try {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RequeueInboxBatch",
+            projectId,
+            threadId,
+            deliveredTurnId: turnId,
+          },
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     try {
       // Wait for any in-flight worktree creation before computing cwd & checkpoint
       const pendingWorktree = this.pendingWorktrees.get(threadId);
@@ -3980,6 +4017,15 @@ export class SessionManager {
         worktree,
       );
 
+      // Requeue delivered inbox items BEFORE DispatchTurn / prompt() whenever preamble is deferred
+      // so pending Coordinator notifications cannot be lost if the daemon crashes mid-command.
+      if (composed.preambleDeferred) {
+        const requeued = await requeueDeferredInbox();
+        if (requeued && !this.shuttingDown && !this.commandQueue.getActiveTurnForThread(threadId)) {
+          this.inboxScheduler?.resumePendingInboxes();
+        }
+      }
+
       let preambleBlobSha256: string | null = null;
       if (composed.preamble !== null && composed.preamble.length > 0) {
         preambleBlobSha256 = this.mainDb.putBlob(
@@ -4064,7 +4110,7 @@ export class SessionManager {
       let promptRes: Awaited<ReturnType<AcpSessionClient["prompt"]>>;
       try {
         promptRes = await session.client.prompt({
-          prompt: composed.body,
+          prompt: composed.promptBlocks ?? composed.body,
           timeoutMs: this.promptTimeoutMs,
         });
       } finally {
@@ -4101,7 +4147,7 @@ export class SessionManager {
         const cancelSemantics = promptRes.cancelSemantics ?? session.client.getCancelSemantics();
         // Respect Grok `cancelSemantics === "rewind"`: do NOT advance `synced_through_seq`
         // or contract/context injection markers because the engine rewound its history.
-        if (!promptRes.rewound && cancelSemantics !== "rewind") {
+        if (!composed.preambleDeferred && !promptRes.rewound && cancelSemantics !== "rewind") {
           const latestSeq = this.mainDb.readLatestSeq(projectId);
           session.syncedThroughSeq = latestSeq;
           session.contractVersionInjected = composed.injectedContractVersion;
@@ -4256,20 +4302,30 @@ export class SessionManager {
       });
 
       // Advance engine_sessions sync cursor & injected versions on clean completion
+      // (preserve injection/rehydration state when an engine-local slash command deferred the preamble)
       session.syncedThroughSeq = completeRes.seq;
-      session.contractVersionInjected = composed.injectedContractVersion;
-      session.contextVersionInjected = composed.injectedContextVersion;
-      session.turnsSinceContractInjection = composed.roleContractInjected
-        ? 1
-        : session.turnsSinceContractInjection + 1;
-      session.needsRehydration = false;
-      session.rehydrationReason = null;
+      if (!composed.preambleDeferred) {
+        session.contractVersionInjected = composed.injectedContractVersion;
+        session.contextVersionInjected = composed.injectedContextVersion;
+        session.turnsSinceContractInjection = composed.roleContractInjected
+          ? 1
+          : session.turnsSinceContractInjection + 1;
+        session.needsRehydration = false;
+        session.rehydrationReason = null;
+        session.needsParentHistory = false;
 
-      this.mainDb.updateEngineSessionSync(session.engineSessionId, {
-        syncedThroughSeq: completeRes.seq,
-        contractVersionInjected: composed.injectedContractVersion,
-        contextVersionInjected: composed.injectedContextVersion,
-      });
+        this.mainDb.updateEngineSessionSync(session.engineSessionId, {
+          syncedThroughSeq: completeRes.seq,
+          contractVersionInjected: composed.injectedContractVersion,
+          contextVersionInjected: composed.injectedContextVersion,
+        });
+      } else {
+        this.mainDb.updateEngineSessionSync(session.engineSessionId, {
+          syncedThroughSeq: completeRes.seq,
+          contractVersionInjected: session.contractVersionInjected,
+          contextVersionInjected: session.contextVersionInjected,
+        });
+      }
 
       // Run automatic cross-worktree conflict detection only for writable branch-backed workers
       if (
@@ -4294,6 +4350,7 @@ export class SessionManager {
       if (
         thread.role === "worker" &&
         thread.readOnly !== true &&
+        !composed.skipFinishNudge &&
         this.udsMcpServer !== undefined &&
         this.enableWorkerFinishNudge &&
         promptRes.stopReason === "end_turn" &&
@@ -4617,6 +4674,37 @@ export class SessionManager {
     }
   }
 
+  private async resolveSlashClassificationOptions(
+    engine: EngineId,
+    sessionClient: AcpSessionClient | null,
+    cwd: string,
+    text: string | null | undefined,
+  ): Promise<SlashCommandClassificationOptions | undefined> {
+    if (engine !== "claude" || !isOverridableClaudeLocalCommand(text)) {
+      return undefined;
+    }
+    const availableCommandNames = new Set<string>();
+    for (const cmd of sessionClient?.getAvailableCommands() ?? []) {
+      const bare =
+        cmd.name.startsWith("/") || cmd.name.startsWith("$") ? cmd.name.slice(1) : cmd.name;
+      availableCommandNames.add(bare.toLowerCase());
+    }
+    const userDefinedCommandNames = new Set<string>();
+    try {
+      const diskCommands = await scanEngineCommands("claude", { repoRoots: [cwd] });
+      for (const cmd of diskCommands) {
+        if (cmd.source === "project" || cmd.source === "user") {
+          const bare =
+            cmd.name.startsWith("/") || cmd.name.startsWith("$") ? cmd.name.slice(1) : cmd.name;
+          userDefinedCommandNames.add(bare.toLowerCase());
+        }
+      }
+    } catch {
+      // Best effort: fall back to live advertised commands if disk scan fails
+    }
+    return { availableCommandNames, userDefinedCommandNames };
+  }
+
   private async composePromptForTurn(
     thread: Thread,
     session: SessionHandle,
@@ -4642,6 +4730,33 @@ export class SessionManager {
       modelSwitch: session.client.getModelSwitchMode(),
     };
 
+    const currentSlashOptions = await this.resolveSlashClassificationOptions(
+      session.engine,
+      session.client,
+      cwd,
+      userText,
+    );
+    if (isEngineHandledSlashCommand(session.engine, userText, currentSlashOptions)) {
+      const commandText = (userText ?? "").trimStart();
+      const skipFinishNudge = isEngineLocalOnlySlashCommand(
+        session.engine,
+        userText,
+        currentSlashOptions,
+      );
+      return {
+        preamble: null,
+        body: commandText,
+        promptBlocks: [{ type: "text", text: commandText }] as const,
+        preambleDeferred: true,
+        ...(skipFinishNudge ? { skipFinishNudge: true } : {}),
+        roleContractInjected: false,
+        contextInjectedMode: "none" as const,
+        injectedContractVersion: session.contractVersionInjected,
+        injectedContextVersion: session.contextVersionInjected,
+        systemPromptAppend: null,
+      };
+    }
+
     const targets = this.commandQueue.getState();
     const workspace = !this.commandQueue.getRepositoryForThread(thread, targets);
     const repositories =
@@ -4653,7 +4768,11 @@ export class SessionManager {
     const priorTurns = this.mainDb
       .listTurnsForThread(thread.id, contextStart)
       .filter((t) => t.id !== turnId);
-    if (thread.arenaGroupId && priorTurns.length === 0) {
+    if (
+      thread.arenaGroupId &&
+      session.contractVersionInjected === null &&
+      session.generation === 1
+    ) {
       const arena = this.commandQueue.getState().arenas[thread.arenaGroupId];
       if (arena?.contextSnapshotSha256) {
         const snapshotBlob = this.mainDb.getBlob(arena.contextSnapshotSha256);
@@ -4673,8 +4792,50 @@ export class SessionManager {
       }
     }
     const previousTurn = priorTurns[priorTurns.length - 1];
-    const previousTurnInterrupted = previousTurn?.status === "interrupted";
-    const previousInterruptReason = previousTurn?.errorDetail ?? null;
+    let effectivePreviousTurn = previousTurn;
+    if (
+      previousTurn?.status === "completed" &&
+      priorTurns.some((t) => t.status === "interrupted")
+    ) {
+      let engineBySessionId: Map<string, EngineId> | null = null;
+      for (let i = priorTurns.length - 1; i >= 0; i -= 1) {
+        const candidate = priorTurns[i];
+        if (!candidate) continue;
+        if (candidate.status === "completed") {
+          const candidateUserText = this.mainDb.getFirstUserMessageTextForTurn(
+            thread.id,
+            candidate.id,
+          );
+          if (candidateUserText !== null) {
+            if (!engineBySessionId) {
+              engineBySessionId = new Map<string, EngineId>();
+              for (const sess of this.mainDb.listEngineSessions(thread.id)) {
+                engineBySessionId.set(sess.id, sess.engine);
+              }
+            }
+            const candidateEngine =
+              (candidate.engineSessionId
+                ? engineBySessionId.get(candidate.engineSessionId)
+                : undefined) ?? thread.preferredEngine;
+            const candidateSlashOptions = await this.resolveSlashClassificationOptions(
+              candidateEngine,
+              candidateEngine === session.engine ? session.client : null,
+              cwd,
+              candidateUserText,
+            );
+            if (
+              isEngineHandledSlashCommand(candidateEngine, candidateUserText, candidateSlashOptions)
+            ) {
+              continue;
+            }
+          }
+        }
+        effectivePreviousTurn = candidate;
+        break;
+      }
+    }
+    const previousTurnInterrupted = effectivePreviousTurn?.status === "interrupted";
+    const previousInterruptReason = effectivePreviousTurn?.errorDetail ?? null;
     const rawInboxLines = this.inboxScheduler
       ? this.inboxScheduler.getInboxLinesForTurn(thread.id, turnId)
       : this.mainDb.listPendingInboxLines(thread.id);
@@ -4683,8 +4844,12 @@ export class SessionManager {
       ? [`[Priority] ${priorityDirective}`, ...rawInboxLines]
       : rawInboxLines;
 
-    // Phase 4: `/btw` direct launch uses the 7-section Brief Packet on its initial turn
-    if (thread.origin === "btw" && priorTurns.length === 0 && !session.needsRehydration) {
+    // Phase 4: `/btw` direct launch uses the 7-section Brief Packet on its initial preamble turn
+    if (
+      thread.origin === "btw" &&
+      session.contractVersionInjected === null &&
+      !session.needsRehydration
+    ) {
       const state = this.commandQueue.getState();
       const btwMeta = this.btwLaunchMetaByThread.get(thread.id);
       const coordThreadId =
@@ -4809,9 +4974,16 @@ export class SessionManager {
             : buildRoleContract("worker", this.contractVersion, workspace)
           : null;
 
+      const trimmedReason = previousInterruptReason?.trim() ?? "";
+      const reasonSuffix = trimmedReason.length > 0 ? ` (reason: ${trimmedReason})` : "";
+      const interruptionNotice = previousTurnInterrupted
+        ? `[Interruption Notice] ${workspace ? INTERRUPTED_WORKSPACE_PREAMBLE : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`
+        : null;
+      const packet = interruptionNotice ? `${interruptionNotice}\n\n${brief.packet}` : brief.packet;
+
       return {
-        preamble: brief.packet,
-        body: brief.packet,
+        preamble: packet,
+        body: packet,
         roleContractInjected: true,
         contextInjectedMode: "full" as const,
         injectedContractVersion: this.contractVersion,
@@ -4829,24 +5001,40 @@ export class SessionManager {
         .listToolCallsForThread(thread.id)
         .filter((tc) => tc.turnId !== turnId && (tc.ordinal ?? 0) >= contextStart);
 
-      // For `/fork` deterministic Rehydration, seed history from the source thread when the fork has no own prior history yet
-      if (
-        session.rehydrationReason === "fork" &&
-        priorMessages.length === 0 &&
-        thread.parentThreadId
-      ) {
+      // For `/fork` deterministic Rehydration, always prepend source-thread history until a non-deferred turn completes
+      if (session.needsParentHistory && thread.parentThreadId) {
         const maxSeq = thread.forkFromSeq;
+        let parentMessages: typeof priorMessages;
+        let parentTools: typeof priorTools;
         if (maxSeq !== null) {
           const history = this.mainDb.reconstructThreadHistoryUpToSeq(
             thread.projectId,
             thread.parentThreadId,
             maxSeq,
           );
-          priorMessages = history.messages;
-          priorTools = history.toolCalls;
+          parentMessages = history.messages;
+          parentTools = history.toolCalls;
         } else {
-          priorMessages = this.mainDb.listMessagesForThread(thread.parentThreadId);
-          priorTools = this.mainDb.listToolCallsForThread(thread.parentThreadId);
+          parentMessages = this.mainDb.listMessagesForThread(thread.parentThreadId);
+          parentTools = this.mainDb.listToolCallsForThread(thread.parentThreadId);
+        }
+        if (priorMessages.length === 0) {
+          priorMessages = parentMessages;
+        } else {
+          const msgOffset = parentMessages.reduce((acc, m) => Math.max(acc, m.ordinal ?? 0), 0) + 1;
+          priorMessages = [
+            ...parentMessages,
+            ...priorMessages.map((m) => ({ ...m, ordinal: (m.ordinal ?? 0) + msgOffset })),
+          ];
+        }
+        if (priorTools.length === 0) {
+          priorTools = parentTools;
+        } else {
+          const toolOffset = parentTools.reduce((acc, tc) => Math.max(acc, tc.ordinal ?? 0), 0) + 1;
+          priorTools = [
+            ...parentTools,
+            ...priorTools.map((tc) => ({ ...tc, ordinal: (tc.ordinal ?? 0) + toolOffset })),
+          ];
         }
       }
 
@@ -5011,6 +5199,7 @@ export class SessionManager {
           : {}),
       userText,
       readOnly: thread.readOnly === true,
+      ...(currentSlashOptions !== undefined ? { slashClassification: currentSlashOptions } : {}),
     });
   }
 
@@ -5239,6 +5428,22 @@ export class SessionManager {
           }
 
           assertCurrentTurn();
+          const isUninjectedFork =
+            thread.origin === "fork" &&
+            thread.parentThreadId !== null &&
+            !this.mainDb
+              .listEngineSessions(threadId)
+              .some((s) => s.contractVersionInjected !== null);
+          const hasPriorHistoryForUninjected =
+            isUninjectedFork ||
+            (persistedDbRow.contractVersionInjected === null &&
+              (persistedDbRow.generation > 1 ||
+                this.mainDb
+                  .listMessagesForThread(threadId)
+                  .some(
+                    (m) =>
+                      m.turnId !== turnId && (m.ordinal ?? 0) >= (thread.chatContextStart ?? 0),
+                  )));
           return this.registerSessionHandle({
             threadId,
             engine,
@@ -5249,8 +5454,13 @@ export class SessionManager {
             caps,
             shimmed: shimmedRef,
             dbRow: persistedDbRow,
-            needsRehydration: false,
-            rehydrationReason: null,
+            needsRehydration: hasPriorHistoryForUninjected,
+            rehydrationReason: hasPriorHistoryForUninjected
+              ? isUninjectedFork
+                ? "fork"
+                : "crash_recovery"
+              : null,
+            needsParentHistory: isUninjectedFork,
             previousEngine: null,
             capabilityToken,
           });
@@ -5273,6 +5483,7 @@ export class SessionManager {
           (this.commandQueue.getRepositoryForThread(parent, state)?.id ?? null) === thread.repoId &&
           parentSession !== null &&
           parentSession.status === "active" &&
+          parentSession.contractVersionInjected !== null &&
           parentSession.engine === engine &&
           parentSession.acpSessionId !== null &&
           (thread.forkFromSeq === null ||
@@ -5361,6 +5572,7 @@ export class SessionManager {
               dbRow,
               needsRehydration: false,
               rehydrationReason: null,
+              needsParentHistory: false,
               previousEngine: parentSession.engine,
               capabilityToken,
             });
@@ -5411,23 +5623,30 @@ export class SessionManager {
       }
 
       assertCurrentTurn();
+      const isUninjectedFork =
+        thread.origin === "fork" &&
+        thread.parentThreadId !== null &&
+        !this.mainDb.listEngineSessions(threadId).some((s) => s.contractVersionInjected !== null);
       const hasPriorSessionOrHistory =
         latestDbSession !== null ||
         explicitRehydrationReason === "fork" ||
+        isUninjectedFork ||
         this.mainDb.hasMultipleMessagesForThread(threadId);
       const rehydrationReason: RehydrationReason | null =
         explicitRehydrationReason ??
-        (latestDbSession !== null
-          ? latestDbSession.engine !== engine
-            ? "engine_switch"
-            : latestDbSession.status === "crashed"
+        (isUninjectedFork
+          ? "fork"
+          : latestDbSession !== null
+            ? latestDbSession.engine !== engine
+              ? "engine_switch"
+              : latestDbSession.status === "crashed"
+                ? "crash_recovery"
+                : latestDbSession.status === "expired"
+                  ? "session_expired"
+                  : "model_respawn"
+            : hasPriorSessionOrHistory
               ? "crash_recovery"
-              : latestDbSession.status === "expired"
-                ? "session_expired"
-                : "model_respawn"
-          : hasPriorSessionOrHistory
-            ? "crash_recovery"
-            : null);
+              : null);
 
       const previousEngine = explicitPreviousEngine ?? latestDbSession?.engine ?? null;
 
@@ -5462,6 +5681,7 @@ export class SessionManager {
         dbRow,
         needsRehydration: hasPriorSessionOrHistory,
         rehydrationReason,
+        needsParentHistory: isUninjectedFork || explicitRehydrationReason === "fork",
         previousEngine,
         capabilityToken,
       });
@@ -5560,6 +5780,7 @@ export class SessionManager {
     readonly dbRow: EngineSessionRow;
     readonly needsRehydration: boolean;
     readonly rehydrationReason: RehydrationReason | null;
+    readonly needsParentHistory: boolean;
     readonly previousEngine: EngineId | null;
     readonly capabilityToken: string | null;
   }): SessionHandle {
@@ -5575,6 +5796,7 @@ export class SessionManager {
       dbRow,
       needsRehydration,
       rehydrationReason,
+      needsParentHistory,
       previousEngine,
       capabilityToken,
     } = params;
@@ -5601,6 +5823,7 @@ export class SessionManager {
       turnsSinceContractInjection: priorTurnsOnSession,
       needsRehydration,
       rehydrationReason,
+      needsParentHistory,
       previousEngine,
       unsubscribeEvents: null,
       unsubscribeExit: null,

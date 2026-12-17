@@ -14,12 +14,173 @@ export const DEFAULT_BTW_MAX_CONTEXT_CHARS = 24_000;
 
 export const INTERRUPTED_TURN_PREAMBLE =
   "Previous turn was interrupted; verify git status before continuing.";
-const INTERRUPTED_WORKSPACE_PREAMBLE =
+export const INTERRUPTED_WORKSPACE_PREAMBLE =
   "Previous turn was interrupted; check workspace files before continuing.";
 const REHYDRATION_WORKSPACE_SECTION4 =
   "## 4. Filesystem State\nPrivate workspace. No Git history or checkpoints.";
 
 const WHITESPACE_RE = /\s+/g;
+const LEADING_SLASH_TOKEN_RE = /^\/[^\s/\p{C}]+$/u;
+
+const CODEX_LOCAL_ONLY_SLASH_COMMANDS = new Set([
+  "/plan",
+  "/status",
+  "/rename",
+  "/logout",
+  "/skills",
+  "/mcp",
+]);
+
+const CODEX_TURN_SLASH_COMMANDS = new Set([
+  "/compact",
+  "/review",
+  "/review-branch",
+  "/review-commit",
+  "/goal",
+]);
+
+// Keep in sync with @agentclientprotocol/claude-agent-acp (`dist/message-filters.js`
+// LOCAL_ONLY_COMMANDS / REPLAY_HIDDEN_COMMANDS and `dist/adapter-command.js`).
+const CLAUDE_LOCAL_SLASH_COMMANDS = new Set([
+  "/compact",
+  "/clear",
+  "/reset",
+  "/new",
+  "/context",
+  "/cost",
+  "/usage",
+  "/status",
+  "/model",
+  "/heapdump",
+  "/extra-usage",
+  "/mcp",
+  "/plugin",
+  "/plugins",
+  "/marketplace",
+  "/remote-control",
+  "/remote_control",
+  "/exit",
+  "/logout",
+]);
+
+// Claude Code treats `/clear`, `/reset`, and `/new` as local resets ONLY when not shadowed
+// by a user/project command of the same name (`adapter-command.js:40`).
+const CLAUDE_OVERRIDABLE_CLEAR_COMMANDS = new Set(["/clear", "/reset", "/new"]);
+// Adapter commands (`adapter-command.js:60`) that are ALWAYS advertised by the adapter
+// themselves, so only a user/project disk command overrides local execution.
+const CLAUDE_OVERRIDABLE_ADAPTER_COMMANDS = new Set([
+  "/plugin",
+  "/plugins",
+  "/marketplace",
+  "/remote-control",
+  "/remote_control",
+]);
+
+export interface SlashCommandClassificationOptions {
+  /** Lowercased bare command/skill names advertised live by the active ACP session. */
+  readonly availableCommandNames?: ReadonlySet<string>;
+  /** Lowercased bare command/skill names defined on disk (`source: "project" | "user"`). */
+  readonly userDefinedCommandNames?: ReadonlySet<string>;
+}
+
+function extractLeadingSlashParts(
+  text: string | null | undefined,
+): { readonly token: string; readonly rest: string } | null {
+  if (!text) {
+    return null;
+  }
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("/")) {
+    return null;
+  }
+  const wsIdx = trimmed.search(/\s/);
+  const token = wsIdx === -1 ? trimmed : trimmed.slice(0, wsIdx);
+  if (token.length < 2 || token.slice(1).includes("/") || !LEADING_SLASH_TOKEN_RE.test(token)) {
+    return null;
+  }
+  const rest = wsIdx === -1 ? "" : trimmed.slice(wsIdx).trim();
+  return { token, rest };
+}
+
+export function isLeadingSlashCommandPrompt(text: string | null | undefined): boolean {
+  return extractLeadingSlashParts(text) !== null;
+}
+
+export function isOverridableClaudeLocalCommand(text: string | null | undefined): boolean {
+  const parts = extractLeadingSlashParts(text);
+  if (!parts) {
+    return false;
+  }
+  const lower = parts.token.toLowerCase();
+  return (
+    CLAUDE_OVERRIDABLE_CLEAR_COMMANDS.has(lower) || CLAUDE_OVERRIDABLE_ADAPTER_COMMANDS.has(lower)
+  );
+}
+
+/**
+ * Returns true when the prompt invokes an engine/adapter-local command that does NOT
+ * execute an agentic model turn (so Worker `finish` auto-nudge must be skipped).
+ */
+export function isEngineLocalOnlySlashCommand(
+  engine: EngineId,
+  text: string | null | undefined,
+  options?: SlashCommandClassificationOptions,
+): boolean {
+  const parts = extractLeadingSlashParts(text);
+  if (!parts) {
+    return false;
+  }
+  const lower = parts.token.toLowerCase();
+  if (engine === "claude") {
+    const bare = lower.slice(1);
+    if (
+      CLAUDE_OVERRIDABLE_CLEAR_COMMANDS.has(lower) &&
+      (options?.availableCommandNames?.has(bare) || options?.userDefinedCommandNames?.has(bare))
+    ) {
+      return false;
+    }
+    if (
+      CLAUDE_OVERRIDABLE_ADAPTER_COMMANDS.has(lower) &&
+      options?.userDefinedCommandNames?.has(bare)
+    ) {
+      return false;
+    }
+    return CLAUDE_LOCAL_SLASH_COMMANDS.has(lower);
+  }
+  if (engine === "codex") {
+    // `/compact` compacts history via thread/compact/start without giving the agent a turn to call `finish`.
+    if (lower === "/compact" || CODEX_LOCAL_ONLY_SLASH_COMMANDS.has(lower)) {
+      return true;
+    }
+    if (lower === "/review-branch" || lower === "/review-commit") {
+      return parts.rest.length === 0;
+    }
+    if (lower === "/goal") {
+      const arg = parts.rest.toLowerCase();
+      return arg.length === 0 || arg === "pause" || arg === "clear" || parts.rest.length > 4_000;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when the prompt invokes an engine/adapter-handled slash command
+ * that executes outside a normal model prompt turn (discarding attached preamble blocks).
+ */
+export function isEngineHandledSlashCommand(
+  engine: EngineId,
+  text: string | null | undefined,
+  options?: SlashCommandClassificationOptions,
+): boolean {
+  if (isEngineLocalOnlySlashCommand(engine, text, options)) {
+    return true;
+  }
+  const parts = extractLeadingSlashParts(text);
+  if (!parts) {
+    return false;
+  }
+  return engine === "codex" && CODEX_TURN_SLASH_COMMANDS.has(parts.token.toLowerCase());
+}
 
 const ROLE_CONTRACT_COORDINATOR_BODY =
   "You are the Project Coordinator. Never edit repository files directly; delegate implementation via spawn_worker / fork_arena and coordinate via Shared Context. Role discipline is enforced primarily via MCP tool descriptions and reinforced via preamble.";
@@ -91,11 +252,16 @@ export interface PromptComposeInput {
   readonly verificationRepairPreamble?: string | null;
   /** Optional Phase 7 decision/conflict resolution preamble injected after `ResolveDecision`. */
   readonly decisionResolutionPreamble?: string | null;
+  /** Optional engine/disk command overrides for classifying local vs model slash commands. */
+  readonly slashClassification?: SlashCommandClassificationOptions;
 }
 
 export interface ComposedTurnPrompt {
   readonly preamble: string | null;
   readonly body: string;
+  readonly promptBlocks?: readonly { readonly type: "text"; readonly text: string }[];
+  readonly preambleDeferred?: boolean;
+  readonly skipFinishNudge?: boolean;
   readonly roleContractInjected: boolean;
   readonly contextInjectedMode: "none" | "full" | "delta";
   readonly injectedContractVersion: number | null;
@@ -113,6 +279,27 @@ export interface ComposedTurnPrompt {
  * - Optional Rehydration Handoff Packet on new engine session generation.
  */
 export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt {
+  if (isEngineHandledSlashCommand(input.caps.engine, input.userText, input.slashClassification)) {
+    const commandText = (input.userText ?? "").trimStart();
+    const skipFinishNudge = isEngineLocalOnlySlashCommand(
+      input.caps.engine,
+      input.userText,
+      input.slashClassification,
+    );
+    return {
+      preamble: null,
+      body: commandText,
+      promptBlocks: [{ type: "text", text: commandText }],
+      preambleDeferred: true,
+      ...(skipFinishNudge ? { skipFinishNudge: true } : {}),
+      roleContractInjected: false,
+      contextInjectedMode: "none",
+      injectedContractVersion: input.injected?.contract ?? null,
+      injectedContextVersion: input.injected?.context ?? null,
+      systemPromptAppend: null,
+    };
+  }
+
   const preambleSections: string[] = [];
   const interval = input.contractReinjectInterval ?? DEFAULT_CONTRACT_REINJECT_INTERVAL;
   const turnsSince = input.turnsSinceContractInjection ?? 0;
@@ -214,10 +401,23 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   const preamble = preambleSections.length > 0 ? preambleSections.join("\n\n") : null;
   const userPart = input.userText ?? "Process the pending inbox notifications above.";
   const body = preamble ? `${preamble}\n\n---\n\n${userPart}` : userPart;
+  const promptBlocks =
+    preamble !== null && isLeadingSlashCommandPrompt(input.userText)
+      ? input.caps.engine === "claude"
+        ? ([
+            { type: "text", text: `${preamble}\n\n---` },
+            { type: "text", text: userPart.trimStart() },
+          ] as const)
+        : ([
+            { type: "text", text: userPart.trimStart() },
+            { type: "text", text: `---\n\n${preamble}` },
+          ] as const)
+      : undefined;
 
   return {
     preamble,
     body,
+    ...(promptBlocks !== undefined ? { promptBlocks } : {}),
     roleContractInjected,
     contextInjectedMode,
     injectedContractVersion,

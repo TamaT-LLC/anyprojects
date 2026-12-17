@@ -21,6 +21,25 @@ export interface EngineModels {
 
 export type ModelCatalog = Readonly<Partial<Record<EngineId, EngineModels>>>;
 
+export type SlashCommandKind = "command" | "skill";
+export type SlashCommandSource = "session" | "project" | "user" | "builtin";
+
+/** 候補の表示名と実際にプロンプトへ挿入するトリガー。ファイルパスや設定の原文は含めない。 */
+export interface EngineCommandOption {
+  readonly name: string;
+  readonly trigger?: string;
+  readonly kind: SlashCommandKind;
+  readonly source: SlashCommandSource;
+  readonly description: string;
+  readonly argumentHint?: string;
+}
+
+export interface EngineCommands {
+  readonly commands: readonly EngineCommandOption[];
+}
+
+export type CommandCatalog = Readonly<Partial<Record<EngineId, EngineCommands>>>;
+
 export type SystemPromptMode = "append" | "override" | "none";
 export type CancelSemantics = "keep" | "rewind";
 export type ModelSwitchMode = "runtime" | "spawn-arg";

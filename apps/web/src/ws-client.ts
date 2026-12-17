@@ -3,6 +3,7 @@ import {
   type ClientCommandPayload,
   type ClientFrame,
   type CloudflaredMode,
+  type CommandCatalog,
   type EngineId,
   type ExtraAllowedCommandRule,
   isClientFrameAllowedForAuthContext,
@@ -38,6 +39,7 @@ import {
   isPreviewResult,
   type ObservePreviews,
 } from "./arena-preview.js";
+import { isCommandCatalog } from "./command-options.js";
 import { isModelCatalog } from "./model-options.js";
 import {
   appendLocalWsTokenToWsUrl,
@@ -192,6 +194,12 @@ function isServerFrame(value: unknown): value is ServerFrame {
   if (t === "modelCatalog") {
     return (
       typeof obj.requestId === "string" && isModelCatalog((value as { catalog?: unknown }).catalog)
+    );
+  }
+  if (t === "commandCatalog") {
+    return (
+      typeof obj.requestId === "string" &&
+      isCommandCatalog((value as { catalog?: unknown }).catalog)
     );
   }
   if (t === "arenaPreview") {
@@ -579,6 +587,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const { engine } = request;
     request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
   }
+  const commandCatalogRequests = new Map<
+    string,
+    {
+      engine: EngineId;
+      resolve: (catalog: CommandCatalog) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  function finishCommands(id: string, catalog: CommandCatalog = {}) {
+    const request = commandCatalogRequests.get(id);
+    if (!request) return;
+    clearTimeout(request.timer);
+    commandCatalogRequests.delete(id);
+    const { engine } = request;
+    request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
+  }
   const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
   type MediaResponseFrame = Extract<
     ServerFrame,
@@ -709,6 +733,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function clearPendingQueries() {
     for (const finish of directoryRequests.values()) finish(null);
     for (const id of catalogRequests.keys()) finishModels(id);
+    for (const id of commandCatalogRequests.keys()) finishCommands(id);
     rejectPendingMediaRequests("WebSocket connection closed.");
   }
 
@@ -725,6 +750,26 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return new Promise((resolve) => {
       catalogRequests.set(id, { engine, resolve, timer: setTimeout(() => finishModels(id), 8000) });
       if (!sendFrame(frame)) finishModels(id);
+    });
+  }
+
+  function loadCommands(engine: EngineId, threadId?: string): Promise<CommandCatalog> {
+    const id = ulid();
+    const frame: ClientFrame = {
+      t: "requestCommandCatalog",
+      engine,
+      requestId: id,
+      ...(threadId ? { threadId } : {}),
+    };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext))
+      return Promise.resolve({});
+    return new Promise((resolve) => {
+      commandCatalogRequests.set(id, {
+        engine,
+        resolve,
+        timer: setTimeout(() => finishCommands(id), 8000),
+      });
+      if (!sendFrame(frame)) finishCommands(id);
     });
   }
 
@@ -972,6 +1017,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "modelCatalog") {
         finishModels(parsed.requestId, parsed.catalog);
+        return;
+      }
+      if (parsed.t === "commandCatalog") {
+        finishCommands(parsed.requestId, parsed.catalog);
         return;
       }
       if (
@@ -2357,6 +2406,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     requestMediaHistory,
     listDirectory,
     loadModels,
+    loadCommands,
     requestDiff,
     canPreview,
     observePreviews,

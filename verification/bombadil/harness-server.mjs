@@ -5363,6 +5363,54 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        if (frame.t === "requestCommandCatalog") {
+          if (
+            !subscribedClients.has(ws) ||
+            (authContext.mode !== "local" && authContext.scope !== "full")
+          )
+            return;
+          if (
+            frame.threadId &&
+            (isHidden(state.threads[frame.threadId]) ||
+              state.threads[frame.threadId]?.projectId !== subscriptionsBySocket.get(ws))
+          )
+            return;
+          if (!VALID_ENGINES.has(frame.engine)) return;
+          const isCodex = frame.engine === "codex";
+          const commandCatalog = options.commandCatalog ?? {
+            [frame.engine]: {
+              commands: [
+                {
+                  name: isCodex ? "$create-pr" : "create-pr",
+                  trigger: isCodex ? "$create-pr" : "/create-pr",
+                  kind: "skill",
+                  source: "user",
+                  description: "Create a pull request from the current branch",
+                },
+                {
+                  name: "compact",
+                  trigger: "/compact",
+                  kind: "command",
+                  source: "builtin",
+                  description: "Summarize conversation history to free context window",
+                },
+                {
+                  name: "review",
+                  trigger: "/review",
+                  kind: "command",
+                  source: "builtin",
+                  description: "Review pending changes",
+                },
+              ],
+            },
+          };
+          safeSend(ws, {
+            t: "commandCatalog",
+            requestId: frame.requestId,
+            catalog: { [frame.engine]: commandCatalog[frame.engine] },
+          });
+          return;
+        }
         if (frame.t === "releaseArenaPreview") {
           if (previews.get(ws)?.requestId === frame.requestId) clearPreview(ws);
           return;

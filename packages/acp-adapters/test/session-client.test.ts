@@ -1790,4 +1790,225 @@ describe("AcpSessionClient", () => {
       vi.useRealTimers();
     }
   });
+
+  it("captures availableCommands on newSession/loadSession, handles available_commands_update, and resets across sessions", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout,
+      stderr,
+      pid: 77777,
+      killed: false,
+      kill: () => {
+        fakeChild.killed = true;
+        fakeChild.emit("exit", 0, null);
+        fakeChild.emit("close", 0, null);
+        return true;
+      },
+    });
+
+    stdin.setEncoding("utf8");
+    let buf = "";
+    stdin.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line) as {
+            id?: number;
+            method?: string;
+            params?: { sessionId?: string };
+          };
+          if (msg.method === "initialize") {
+            stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+          } else if (msg.method === "session/new") {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  sessionId: "s-cmd-1",
+                  availableCommands: [
+                    {
+                      name: "compact",
+                      description: "Compact\ncontext",
+                      input: { hint: "[focus]" },
+                    },
+                    { name: "$cross-review", description: "Run cross review", input: null },
+                    { name: "invalid name", description: "ignored" },
+                  ],
+                },
+              })}\n`,
+            );
+          } else if (msg.method === "session/load") {
+            // Replayed available_commands_update emitted before session/load response
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "s-cmd-2",
+                  update: {
+                    sessionUpdate: "available_commands_update",
+                    availableCommands: [
+                      {
+                        name: "create-pr",
+                        description: "Create pull request",
+                        _meta: {
+                          jetbrains: { air: { kind: "skill", skillPath: "/tmp/SKILL.md" } },
+                        },
+                      },
+                    ],
+                  },
+                },
+              })}\n`,
+            );
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { sessionId: "s-cmd-2" },
+              })}\n`,
+            );
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+
+    const events: import("../src/index.js").AcpSessionEvent[] = [];
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "claude",
+        cwd: process.cwd(),
+        onEvent: (ev) => events.push(ev),
+        spawner: () =>
+          fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+      }),
+    );
+
+    await client.initialize();
+    await client.newSession({ cwd: process.cwd() });
+    expect(client.getAvailableCommands()).toEqual([
+      { name: "compact", description: "Compact context", inputHint: "[focus]" },
+      { name: "$cross-review", description: "Run cross review", isSkill: true },
+    ]);
+
+    // Live available_commands_update notification
+    stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "s-cmd-1",
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [
+              {
+                name: "review",
+                description: "Review changes",
+                _meta: { kind: "skill" },
+              },
+              {
+                name: "REVIEW",
+                description: "Duplicate ignored",
+              },
+            ],
+          },
+        },
+      })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(client.getAvailableCommands()).toEqual([
+      { name: "review", description: "Review changes", isSkill: true },
+    ]);
+    expect(events.some((e) => e.type === "AvailableCommandsUpdated")).toBe(true);
+
+    // loadSession resets old commands and captures replayed available_commands_update even with suppressReplay=true
+    const loadRes = await client.loadSession({ sessionId: "s-cmd-2", suppressReplay: true });
+    expect(loadRes.replayedUpdateCount).toBe(1);
+    expect(client.getAvailableCommands()).toEqual([
+      { name: "create-pr", description: "Create pull request", isSkill: true },
+    ]);
+  });
+
+  it("retains available_commands_update arriving in the same stdout chunk as session/new response", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout,
+      stderr,
+      pid: 77778,
+      killed: false,
+      kill: () => {
+        fakeChild.killed = true;
+        fakeChild.emit("exit", 0, null);
+        fakeChild.emit("close", 0, null);
+        return true;
+      },
+    });
+
+    stdin.setEncoding("utf8");
+    let buf = "";
+    stdin.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line) as { id?: number; method?: string };
+          if (msg.method === "initialize") {
+            stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+          } else if (msg.method === "session/new") {
+            const responseLine = JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { sessionId: "s-cmd-same-chunk" },
+            });
+            const updateLine = JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "s-cmd-same-chunk",
+                update: {
+                  sessionUpdate: "available_commands_update",
+                  availableCommands: [{ name: "plugin:deploy", description: "Deploy via plugin" }],
+                },
+              },
+            });
+            stdout.write(`${responseLine}\n${updateLine}\n`);
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "claude",
+        cwd: process.cwd(),
+        spawner: () =>
+          fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+      }),
+    );
+
+    await client.initialize();
+    await client.newSession({ cwd: process.cwd() });
+    expect(client.getAvailableCommands()).toEqual([
+      { name: "plugin:deploy", description: "Deploy via plugin" },
+    ]);
+  });
 });

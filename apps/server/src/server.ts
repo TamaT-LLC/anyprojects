@@ -64,6 +64,7 @@ import { DevicePairingService } from "./remote/pairing.js";
 import { type PushFetchFn, PushNotificationDispatcher } from "./remote/push-dispatcher.js";
 import { TailscaleService } from "./remote/tailscale.js";
 import { CaffeinateService } from "./runtime/caffeinate.js";
+import { createCommandCatalog, withSessionCommands } from "./runtime/command-catalog.js";
 import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
@@ -564,12 +565,45 @@ export async function startAnyProjectsServer(
       startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
         const catalog = createModelCatalog();
+        const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
         const wsGateway = new WsGateway({
           getModelCatalog: async (engine, threadId) => {
             const base = await catalog(engine);
             const live = threadId ? sessionManager.getSessionModelOptions(threadId) : undefined;
             return live?.engine === engine ? withSessionModels(base, live) : base;
+          },
+          getCommandCatalog: async (engine, projectId, threadId) => {
+            const repoRoots: string[] = [];
+            const seenRoots = new Set<string>();
+            const pushRoot = (path: string | undefined) => {
+              if (!path || seenRoots.has(path)) return;
+              seenRoots.add(path);
+              repoRoots.push(path);
+            };
+            if (projectId !== CHAT_SCOPE) {
+              const state = commandQueue.getState();
+              if (threadId) {
+                const worktree = mainDb.getThreadWorktree(threadId);
+                const thread = state.threads[threadId];
+                const threadRepoRoot = thread
+                  ? commandQueue.getRepositoryForThread(thread, state)?.rootPath
+                  : undefined;
+                pushRoot(worktree?.worktreePath ?? threadRepoRoot);
+              } else {
+                const projectRepos = Object.values(state.repositories)
+                  .filter((repo) => repo.projectId === projectId)
+                  .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
+                for (const repo of projectRepos) {
+                  pushRoot(repo.rootPath);
+                }
+              }
+            }
+            const base = await commandCatalog(engine, repoRoots);
+            const live = threadId
+              ? sessionManager.getSessionAvailableCommands(threadId)
+              : undefined;
+            return live?.engine === engine ? withSessionCommands(base, live) : base;
           },
           epoch,
           mainDb,

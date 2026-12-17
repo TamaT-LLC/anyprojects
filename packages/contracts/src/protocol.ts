@@ -26,7 +26,7 @@ import type {
   ToolCallItem,
   Turn,
 } from "./domain.js";
-import type { EngineId, ModelCatalog } from "./engines.js";
+import type { CommandCatalog, EngineId, ModelCatalog } from "./engines.js";
 import type { SystemEvent } from "./events.js";
 import type {
   Decision,
@@ -268,6 +268,7 @@ export type ServerFrame =
       readonly directory: RepositoryDirectory | null;
     }
   | { readonly t: "modelCatalog"; readonly requestId: string; readonly catalog: ModelCatalog }
+  | { readonly t: "commandCatalog"; readonly requestId: string; readonly catalog: CommandCatalog }
   | {
       readonly t: "arenaPreview";
       readonly requestId: string;
@@ -390,6 +391,12 @@ export type ClientFrame =
   | { readonly t: "requestRepositoryDirectory"; readonly requestId: string; readonly path: string }
   | {
       readonly t: "requestModelCatalog";
+      readonly engine: EngineId;
+      readonly requestId: string;
+      readonly threadId?: string;
+    }
+  | {
+      readonly t: "requestCommandCatalog";
       readonly engine: EngineId;
       readonly requestId: string;
       readonly threadId?: string;

@@ -6,6 +6,9 @@ import {
   composeTurnPrompt,
   DEFAULT_CONTRACT_REINJECT_INTERVAL,
   INTERRUPTED_TURN_PREAMBLE,
+  isEngineHandledSlashCommand,
+  isEngineLocalOnlySlashCommand,
+  isLeadingSlashCommandPrompt,
 } from "../src/index.js";
 
 describe("PromptComposer", () => {
@@ -623,5 +626,194 @@ describe("composeBriefPacket", () => {
     expect(rehydrated.packet).toContain("Read-Only");
     expect(rehydrated.packet).toContain("Read-Only No-Edit Rule");
     expect(rehydrated.packet).not.toContain("isolated Worker running in a dedicated Git worktree");
+  });
+
+  it("orders promptBlocks per engine for slash commands and defers preamble on engine-local commands", () => {
+    expect(isLeadingSlashCommandPrompt("/compact")).toBe(true);
+    expect(isLeadingSlashCommandPrompt("  /create-pr fix bug")).toBe(true);
+    expect(isLeadingSlashCommandPrompt("/$skill")).toBe(true);
+    expect(isLeadingSlashCommandPrompt("/etc/hosts check")).toBe(false);
+    expect(isLeadingSlashCommandPrompt("hello /compact")).toBe(false);
+    expect(isLeadingSlashCommandPrompt(null)).toBe(false);
+
+    expect(isEngineHandledSlashCommand("codex", "/status")).toBe(true);
+    expect(isEngineHandledSlashCommand("codex", "/plan")).toBe(true);
+    expect(isEngineHandledSlashCommand("codex", "/compact")).toBe(true);
+    expect(isEngineHandledSlashCommand("codex", "/prompts:create-pr")).toBe(false);
+    expect(isEngineHandledSlashCommand("codex", "$cross-review")).toBe(false);
+    expect(isEngineHandledSlashCommand("claude", "/compact")).toBe(true);
+    expect(isEngineHandledSlashCommand("claude", "/mcp")).toBe(true);
+    expect(isEngineHandledSlashCommand("claude", "/create-pr")).toBe(false);
+
+    // Claude requires the slash command in the LAST block
+    const claudeCaps = deriveEngineCaps("claude", { protocolVersion: 1 });
+    const claudeSkillResult = composeTurnPrompt({
+      role: "chat",
+      caps: claudeCaps,
+      contractVersion: 1,
+      contextVersion: 0,
+      injected: null,
+      contextSnapshotText: null,
+      inboxSummaryLines: [],
+      userText: "  /create-pr Ship feature",
+    });
+    expect(claudeSkillResult.preambleDeferred).toBeUndefined();
+    expect(claudeSkillResult.promptBlocks).toHaveLength(2);
+    expect(claudeSkillResult.promptBlocks?.[0]?.text).toContain("[Role Contract v1]");
+    expect(claudeSkillResult.promptBlocks?.[1]).toEqual({
+      type: "text",
+      text: "/create-pr Ship feature",
+    });
+
+    // Codex custom prompts (/prompts:...) keep command in the FIRST block
+    const codexCaps = deriveEngineCaps("codex", { protocolVersion: 1 });
+    const codexCustomResult = composeTurnPrompt({
+      role: "chat",
+      caps: codexCaps,
+      contractVersion: 1,
+      contextVersion: 0,
+      injected: null,
+      contextSnapshotText: null,
+      inboxSummaryLines: [],
+      userText: "/prompts:create-pr Ship feature",
+    });
+    expect(codexCustomResult.preambleDeferred).toBeUndefined();
+    expect(codexCustomResult.promptBlocks).toHaveLength(2);
+    expect(codexCustomResult.promptBlocks?.[0]).toEqual({
+      type: "text",
+      text: "/prompts:create-pr Ship feature",
+    });
+    expect(codexCustomResult.promptBlocks?.[1]?.text).toContain("[Role Contract v1]");
+
+    // Codex local command (/status) defers preamble and does NOT advance injection state
+    const codexLocalResult = composeTurnPrompt({
+      role: "coordinator",
+      caps: codexCaps,
+      contractVersion: 2,
+      contextVersion: 3,
+      injected: { contract: 1, context: 2 },
+      contextSnapshotText: "Goal",
+      inboxSummaryLines: ["- [done] worker-1"],
+      userText: "  /status",
+    });
+    expect(codexLocalResult.preambleDeferred).toBe(true);
+    expect(codexLocalResult.skipFinishNudge).toBe(true);
+    expect(codexLocalResult.preamble).toBeNull();
+    expect(codexLocalResult.roleContractInjected).toBe(false);
+    expect(codexLocalResult.contextInjectedMode).toBe("none");
+    expect(codexLocalResult.injectedContractVersion).toBe(1);
+    expect(codexLocalResult.injectedContextVersion).toBe(2);
+    expect(codexLocalResult.promptBlocks).toEqual([{ type: "text", text: "/status" }]);
+
+    // Codex `/compact` is a local history-compaction RPC and must skip Worker `finish` auto-nudge
+    expect(isEngineLocalOnlySlashCommand("codex", "/compact")).toBe(true);
+    const codexCompactResult = composeTurnPrompt({
+      role: "worker",
+      caps: codexCaps,
+      contractVersion: 1,
+      contextVersion: 1,
+      injected: null,
+      contextSnapshotText: null,
+      inboxSummaryLines: [],
+      userText: "/compact",
+    });
+    expect(codexCompactResult.preambleDeferred).toBe(true);
+    expect(codexCompactResult.skipFinishNudge).toBe(true);
+
+    // Codex model-turn slash command (/review, /goal <obj>) defers preamble WITHOUT skipping finish nudge
+    expect(isEngineLocalOnlySlashCommand("codex", "/review")).toBe(false);
+    expect(isEngineLocalOnlySlashCommand("codex", "/review-branch")).toBe(true);
+    expect(isEngineLocalOnlySlashCommand("codex", "/review-branch main")).toBe(false);
+    expect(isEngineLocalOnlySlashCommand("codex", "/goal pause")).toBe(true);
+    expect(isEngineLocalOnlySlashCommand("codex", "/goal Implement fix")).toBe(false);
+    const codexReviewResult = composeTurnPrompt({
+      role: "worker",
+      caps: codexCaps,
+      contractVersion: 1,
+      contextVersion: 1,
+      injected: null,
+      contextSnapshotText: null,
+      inboxSummaryLines: [],
+      userText: "/review",
+    });
+    expect(codexReviewResult.preambleDeferred).toBe(true);
+    expect(codexReviewResult.skipFinishNudge).toBeUndefined();
+
+    // Non-ASCII and `@` command tokens are recognized as leading slash commands (while file paths are not)
+    expect(isLeadingSlashCommandPrompt("/レビュー チェック")).toBe(true);
+    expect(isLeadingSlashCommandPrompt("/plugin@v2 deploy")).toBe(true);
+    const claudeUnicodeResult = composeTurnPrompt({
+      role: "chat",
+      caps: claudeCaps,
+      contractVersion: 1,
+      contextVersion: 0,
+      injected: null,
+      contextSnapshotText: null,
+      inboxSummaryLines: [],
+      userText: "/レビュー チェック",
+    });
+    expect(claudeUnicodeResult.promptBlocks).toHaveLength(2);
+    expect(claudeUnicodeResult.promptBlocks?.[1]).toEqual({
+      type: "text",
+      text: "/レビュー チェック",
+    });
+
+    const claudeAtResult = composeTurnPrompt({
+      role: "chat",
+      caps: claudeCaps,
+      contractVersion: 1,
+      contextVersion: 0,
+      injected: null,
+      contextSnapshotText: null,
+      inboxSummaryLines: [],
+      userText: "/plugin@v2 deploy",
+    });
+    expect(claudeAtResult.promptBlocks).toHaveLength(2);
+    expect(claudeAtResult.promptBlocks?.[1]).toEqual({
+      type: "text",
+      text: "/plugin@v2 deploy",
+    });
+
+    // Plain file path passes through untouched
+    const plainResult = composeTurnPrompt({
+      role: "chat",
+      caps: claudeCaps,
+      contractVersion: 1,
+      contextVersion: 0,
+      injected: null,
+      contextSnapshotText: null,
+      inboxSummaryLines: [],
+      userText: "/etc/hosts check",
+    });
+    expect(plainResult.promptBlocks).toBeUndefined();
+
+    // Claude local-only commands include adapter REPLAY_HIDDEN_COMMANDS & LOCAL_ONLY_COMMANDS
+    for (const cmd of ["/usage", "/status", "/model", "/heapdump", "/extra-usage"]) {
+      expect(isEngineLocalOnlySlashCommand("claude", cmd)).toBe(true);
+      expect(isEngineHandledSlashCommand("claude", cmd)).toBe(true);
+    }
+
+    // Overridable Claude commands (/new, /reset, /clear, /plugin) defer to user/project definitions
+    expect(isEngineLocalOnlySlashCommand("claude", "/new Button")).toBe(true);
+    expect(
+      isEngineLocalOnlySlashCommand("claude", "/new Button", {
+        availableCommandNames: new Set(["new"]),
+      }),
+    ).toBe(false);
+    expect(
+      isEngineHandledSlashCommand("claude", "/reset", {
+        userDefinedCommandNames: new Set(["reset"]),
+      }),
+    ).toBe(false);
+    expect(
+      isEngineLocalOnlySlashCommand("claude", "/plugin install foo", {
+        availableCommandNames: new Set(["plugin"]),
+      }),
+    ).toBe(true);
+    expect(
+      isEngineLocalOnlySlashCommand("claude", "/plugin install foo", {
+        userDefinedCommandNames: new Set(["plugin"]),
+      }),
+    ).toBe(false);
   });
 });

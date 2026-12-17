@@ -16,6 +16,7 @@ import {
 import { batch, createEffect, createMemo, createSignal, lazy, on, onCleanup, Show } from "solid-js";
 import { ulid } from "ulid";
 import { type ArenaAdoptionStrategy, matchesArenaDraft } from "./arena-review.js";
+import type { CommandCatalogSource } from "./command-options.js";
 import {
   type AppliedEngineConfig,
   type ArenaSlashSubmitInput,
@@ -331,6 +332,12 @@ export function App() {
       return recentModels();
     },
     load: (engine, id) => wsClient?.loadModels(engine, id) ?? Promise.resolve({}),
+  };
+  const commandCatalog: CommandCatalogSource = {
+    get connected() {
+      return wsClient?.status() === "connected";
+    },
+    load: (engine, id) => wsClient?.loadCommands(engine, id) ?? Promise.resolve({}),
   };
 
   const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>(
@@ -2757,6 +2764,7 @@ export function App() {
               fallback={
                 <ChatTimeline
                   modelHistory={modelHistory}
+                  commandCatalog={commandCatalog}
                   switchingModel={isSwitchingModel()}
                   activity={activity()}
                   onOpenPanel={openPanel}
