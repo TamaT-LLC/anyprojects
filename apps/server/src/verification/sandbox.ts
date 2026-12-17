@@ -13,15 +13,28 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
+  DEFAULT_VERIFICATION_ARTIFACT_GLOBS,
   DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
   DEFAULT_VERIFICATION_NETWORK_MODE,
+  MAX_ARTIFACTS_PER_SOURCE,
+  MAX_SOURCE_TOTAL_ARTIFACT_BYTES,
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
+  type MediaArtifact,
+  type MediaSourceRef,
   sha256Hex,
+  type TrustLevel,
   type VerificationCommandSpec,
   type VerificationNetworkMode,
 } from "@anyprojects/contracts";
 import { spawnWithShim } from "@anyprojects/mcp-bridge";
+import { ulid } from "ulid";
 import { createIsolatedGitEnv } from "../git/checkpoint.js";
+import type { MediaCasStore } from "../media/cas-store.js";
+import {
+  hashVerifiedFileForManifest,
+  traverseDirectoryNoSymlinks,
+} from "../media/verified-open.js";
+import { normalizePosixRepoPath } from "./test-delta.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -150,6 +163,24 @@ export function isSecretEnvKey(key: string): boolean {
   return SECRET_ENV_PATTERN.test(key);
 }
 
+function resolvePlaywrightBrowsersPath(hostEnv: NodeJS.ProcessEnv): string | null {
+  const explicit = hostEnv["PLAYWRIGHT_BROWSERS_PATH"]?.trim();
+  if (explicit && explicit.length > 0) {
+    return explicit;
+  }
+  const hostHome = hostEnv["HOME"]?.trim() || homedir();
+  const candidates = [
+    join(hostHome, "Library", "Caches", "ms-playwright"),
+    join(hostHome, ".cache", "ms-playwright"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export function buildSanitizedSandboxEnv(options: {
   readonly homeDir: string;
   readonly tmpDir: string;
@@ -174,6 +205,11 @@ export function buildSanitizedSandboxEnv(options: {
     if (typeof val === "string") {
       env[key] = val;
     }
+  }
+
+  const playwrightBrowsersPath = resolvePlaywrightBrowsersPath(hostEnv);
+  if (playwrightBrowsersPath !== null) {
+    env.PLAYWRIGHT_BROWSERS_PATH = playwrightBrowsersPath;
   }
 
   env.HOME = options.homeDir;
@@ -469,6 +505,17 @@ async function resolveHostPnpmStoreDir(hostEnv?: NodeJS.ProcessEnv): Promise<str
   }
 }
 
+export interface VerificationMediaHarvestConfig {
+  readonly casStore: MediaCasStore;
+  readonly projectId: string | null;
+  readonly repoId: string | null;
+  readonly source: MediaSourceRef;
+  readonly trustLevel: TrustLevel;
+  readonly artifactGlobs?: readonly string[];
+  readonly now?: () => number;
+  readonly nextId?: () => string;
+}
+
 export interface RunCommandInSandboxOptions {
   readonly runId: string;
   readonly threadId: string;
@@ -486,6 +533,7 @@ export interface RunCommandInSandboxOptions {
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly shimPath?: string;
   readonly signal?: AbortSignal;
+  readonly harvestMedia?: VerificationMediaHarvestConfig | false;
 }
 
 export interface RunCommandsInSandboxResult {
@@ -498,6 +546,9 @@ export interface RunCommandsInSandboxResult {
   readonly logBuffer: Buffer;
   readonly logDigest: string;
   readonly envFingerprint: string;
+  readonly harvestedMedia?: readonly MediaArtifact[];
+  readonly harvestWarnings?: readonly string[];
+  readonly releaseMediaLeases?: () => void;
 }
 
 const MAX_LOG_HEAD_BYTES = Math.floor(MAX_CAPTURE_LOG_BYTES / 2);
@@ -764,6 +815,22 @@ export async function runCommandsInVerificationSandbox(
     // Re-validate after dependency linking as well.
     validateSandboxWorkspaceSymlinks(realWorkspaceDir, realSandboxDir);
 
+    const harvestConfig = options.harvestMedia ? options.harvestMedia : null;
+    const artifactMatchers = harvestConfig
+      ? (harvestConfig.artifactGlobs ?? DEFAULT_VERIFICATION_ARTIFACT_GLOBS).map(
+          compileArtifactGlobMatcher,
+        )
+      : [];
+    const preCommandManifest = harvestConfig
+      ? await buildPreCommandArtifactManifest(realWorkspaceDir, artifactMatchers)
+      : new Map<string, { readonly sha256: string | null; readonly size: number }>();
+
+    type CoreSandboxOutcome = Omit<
+      RunCommandsInSandboxResult,
+      "harvestedMedia" | "harvestWarnings" | "releaseMediaLeases"
+    >;
+    let commandOutcome: CoreSandboxOutcome | null = null;
+
     for (const cmd of options.commands) {
       if (options.signal?.aborted) {
         throw options.signal.reason instanceof Error
@@ -887,7 +954,7 @@ export async function runCommandsInVerificationSandbox(
       const fullLogBuffer = fullLog.toBuffer();
 
       if (timedOut) {
-        return {
+        commandOutcome = {
           status: "failed",
           failureKind: "timeout",
           errorKind: null,
@@ -903,6 +970,7 @@ export async function runCommandsInVerificationSandbox(
           }),
           envFingerprint,
         };
+        break;
       }
 
       if (
@@ -913,7 +981,7 @@ export async function runCommandsInVerificationSandbox(
           output: cmdOutputText,
         })
       ) {
-        return {
+        commandOutcome = {
           status: "error",
           failureKind: null,
           errorKind: "sandbox_policy_violation",
@@ -929,10 +997,11 @@ export async function runCommandsInVerificationSandbox(
           }),
           envFingerprint,
         };
+        break;
       }
 
       if (exitRes.signal !== null) {
-        return {
+        commandOutcome = {
           status: "failed",
           failureKind: "signal",
           errorKind: null,
@@ -948,10 +1017,11 @@ export async function runCommandsInVerificationSandbox(
           }),
           envFingerprint,
         };
+        break;
       }
 
       if (exitRes.code !== 0) {
-        return {
+        commandOutcome = {
           status: "failed",
           failureKind: "command_exit",
           errorKind: null,
@@ -967,26 +1037,56 @@ export async function runCommandsInVerificationSandbox(
           }),
           envFingerprint,
         };
+        break;
       }
     }
 
-    const fullLogBuffer = fullLog.toBuffer();
-    return {
-      status: "passed",
-      failureKind: null,
-      errorKind: null,
-      exitCode: 0,
-      failedCommandId: null,
-      executedCommandIds,
-      logBuffer: fullLogBuffer,
-      logDigest: normalizeVerificationLogDigest({
+    if (commandOutcome === null) {
+      const fullLogBuffer = fullLog.toBuffer();
+      commandOutcome = {
+        status: "passed",
+        failureKind: null,
+        errorKind: null,
         exitCode: 0,
         failedCommandId: null,
+        executedCommandIds,
         logBuffer: fullLogBuffer,
-        sandboxPaths: [realSandboxDir, sandboxDir],
-      }),
-      envFingerprint,
-    };
+        logDigest: normalizeVerificationLogDigest({
+          exitCode: 0,
+          failedCommandId: null,
+          logBuffer: fullLogBuffer,
+          sandboxPaths: [realSandboxDir, sandboxDir],
+        }),
+        envFingerprint,
+      };
+    }
+
+    // Single pre-cleanup media harvest right before `rm(sandboxDir)` on passed/failed/timeout (skipped on abort).
+    if (
+      harvestConfig &&
+      !options.signal?.aborted &&
+      (commandOutcome.status === "passed" || commandOutcome.status === "failed")
+    ) {
+      const harvested = await harvestVerificationMedia({
+        realWorkspaceDir,
+        matchers: artifactMatchers,
+        preCommandManifest,
+        threadId: options.threadId,
+        config: harvestConfig,
+      });
+      if (options.signal?.aborted) {
+        harvested.releaseMediaLeases();
+      } else {
+        return {
+          ...commandOutcome,
+          harvestedMedia: harvested.harvestedMedia,
+          harvestWarnings: harvested.harvestWarnings,
+          releaseMediaLeases: harvested.releaseMediaLeases,
+        };
+      }
+    }
+
+    return commandOutcome;
   } catch (err) {
     if (err instanceof SandboxConfigurationError) {
       fullLog.append(Buffer.from(`${err.message}\n`, "utf8"));
@@ -1012,4 +1112,200 @@ export async function runCommandsInVerificationSandbox(
   } finally {
     await rm(sandboxDir, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+function escapeGlobLiteralChar(ch: string): string {
+  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+/**
+ * Compiles a verification artifact glob pattern (supporting `** /`, `**`, `*`, `?`, and `{a,b,c}` brace expansion)
+ * into a RegExp matching POSIX workspace-relative paths.
+ */
+export function compileArtifactGlobMatcher(glob: string): RegExp {
+  const normalized = normalizePosixRepoPath(glob.trim());
+  let regexSrc = "^";
+  let i = 0;
+
+  while (i < normalized.length) {
+    if (normalized[i] === "*" && normalized[i + 1] === "*") {
+      if (normalized[i + 2] === "/") {
+        regexSrc += "(?:.*/)?";
+        i += 3;
+        continue;
+      }
+      regexSrc += ".*";
+      i += 2;
+      continue;
+    }
+    const ch = normalized[i] as string;
+    if (ch === "*") {
+      regexSrc += "[^/]*";
+      i += 1;
+      continue;
+    }
+    if (ch === "?") {
+      regexSrc += "[^/]";
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      const closeIdx = normalized.indexOf("}", i + 1);
+      if (closeIdx > i) {
+        const inner = normalized.slice(i + 1, closeIdx);
+        const alternatives = inner.split(",").map((alt) =>
+          alt
+            .split("")
+            .map((c) => (c === "*" ? "[^/]*" : c === "?" ? "[^/]" : escapeGlobLiteralChar(c)))
+            .join(""),
+        );
+        regexSrc += `(?:${alternatives.join("|")})`;
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    regexSrc += escapeGlobLiteralChar(ch);
+    i += 1;
+  }
+
+  regexSrc += "$";
+  return new RegExp(regexSrc);
+}
+
+interface PreCommandManifestEntry {
+  readonly sha256: string | null;
+  readonly size: number;
+}
+
+async function buildPreCommandArtifactManifest(
+  realWorkspaceDir: string,
+  matchers: readonly RegExp[],
+): Promise<Map<string, PreCommandManifestEntry>> {
+  const manifest = new Map<string, PreCommandManifestEntry>();
+  if (matchers.length === 0) {
+    return manifest;
+  }
+  const traversed = await traverseDirectoryNoSymlinks(realWorkspaceDir);
+  for (const file of traversed.files) {
+    const relPosix = normalizePosixRepoPath(file.relativePath);
+    if (!matchers.some((m) => m.test(relPosix))) {
+      continue;
+    }
+    const hashed = await hashVerifiedFileForManifest({
+      rootDir: realWorkspaceDir,
+      relativePath: file.relativePath,
+    });
+    manifest.set(file.relativePath, {
+      sha256: hashed?.sha256 ?? null,
+      size: hashed?.size ?? file.size,
+    });
+  }
+  return manifest;
+}
+
+async function harvestVerificationMedia(params: {
+  readonly realWorkspaceDir: string;
+  readonly matchers: readonly RegExp[];
+  readonly preCommandManifest: ReadonlyMap<string, PreCommandManifestEntry>;
+  readonly threadId: string;
+  readonly config: VerificationMediaHarvestConfig;
+}): Promise<{
+  readonly harvestedMedia: readonly MediaArtifact[];
+  readonly harvestWarnings: readonly string[];
+  readonly releaseMediaLeases: () => void;
+}> {
+  const { realWorkspaceDir, matchers, preCommandManifest, threadId, config } = params;
+  const harvestedMedia: MediaArtifact[] = [];
+  const harvestWarnings: string[] = [];
+  const leaseReleases: Array<() => void> = [];
+  const releaseMediaLeases = () => {
+    while (leaseReleases.length > 0) {
+      const release = leaseReleases.pop();
+      try {
+        release?.();
+      } catch {
+        // best-effort lease release
+      }
+    }
+  };
+
+  if (matchers.length === 0) {
+    return { harvestedMedia, harvestWarnings, releaseMediaLeases };
+  }
+
+  try {
+    const traversed = await traverseDirectoryNoSymlinks(realWorkspaceDir);
+    for (const w of traversed.warnings) {
+      harvestWarnings.push(w);
+    }
+
+    const candidates = traversed.files
+      .filter((f) => matchers.some((m) => m.test(normalizePosixRepoPath(f.relativePath))))
+      .sort((a, b) =>
+        a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0,
+      );
+
+    let totalBytes = 0;
+    const now = config.now ?? (() => Date.now());
+    const nextId = config.nextId ?? (() => ulid());
+
+    for (const candidate of candidates) {
+      if (harvestedMedia.length >= MAX_ARTIFACTS_PER_SOURCE) {
+        harvestWarnings.push(
+          `Harvested max ${MAX_ARTIFACTS_PER_SOURCE} media artifacts; skipping remaining matches`,
+        );
+        break;
+      }
+
+      const preEntry = preCommandManifest.get(candidate.relativePath);
+      const ingested = await config.casStore.ingestFromWorkspace({
+        rootDir: realWorkspaceDir,
+        relativePath: candidate.relativePath,
+        ...(preEntry?.sha256 ? { skipIfSha256Equals: preEntry.sha256 } : {}),
+        onSizeKnown: (statSize) => {
+          if (totalBytes + statSize > MAX_SOURCE_TOTAL_ARTIFACT_BYTES) {
+            return `Skipped ${candidate.relativePath}: total harvested media exceeds ${MAX_SOURCE_TOTAL_ARTIFACT_BYTES} bytes`;
+          }
+          return null;
+        },
+      });
+
+      if (!ingested.ok) {
+        if (ingested.unchanged) {
+          // INV-MED-002: pre-existing unchanged file silently excluded.
+          continue;
+        }
+        harvestWarnings.push(`Skipped ${candidate.relativePath}: ${ingested.message}`);
+        continue;
+      }
+
+      leaseReleases.push(ingested.releaseLease);
+      totalBytes += ingested.byteLength;
+      harvestedMedia.push({
+        id: nextId(),
+        projectId: config.projectId,
+        repoId: config.repoId,
+        threadId,
+        source: config.source,
+        commandId: null,
+        kind: ingested.kind,
+        relativePath: ingested.relativePath,
+        mimeType: ingested.mimeType,
+        byteLength: ingested.byteLength,
+        sha256: ingested.sha256,
+        width: ingested.width,
+        height: ingested.height,
+        durationMs: null,
+        trustLevel: config.trustLevel,
+        availability: "available",
+        createdAt: now(),
+      });
+    }
+  } catch (err) {
+    harvestWarnings.push(
+      `Verification media harvest warning: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  return { harvestedMedia, harvestWarnings, releaseMediaLeases };
 }
