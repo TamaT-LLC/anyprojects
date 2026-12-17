@@ -1,0 +1,523 @@
+import {
+  ALL_ROUTING_SLOTS,
+  BUILTIN_EXECUTION_PROFILES,
+  CHAT_SCOPE,
+  type Decision,
+  type EngineId,
+  type ExecutionProfile,
+  type ModelFamily,
+  type RoutingOutcome,
+  type RoutingPolicy,
+  type RoutingRecommendation,
+  type RoutingSlot,
+} from "@anyprojects/contracts";
+import {
+  buildBlockingScope,
+  type EvidenceDecisionContext,
+  type EvidenceStateView,
+} from "./evidence.js";
+
+export const DEFAULT_MIN_SLOT_SAMPLES = 6;
+export const DEFAULT_MIN_PROFILE_SAMPLES = 3;
+export const DEFAULT_MIN_ADVANTAGE = 0.12;
+export const DEFAULT_MIN_PAIRED_ARENA_ADVANTAGE = 0.1;
+
+export const EMPIRICAL_BAYES_PRIOR_WEIGHT = 2.5;
+export const PAIRED_ARENA_WEIGHT = 2.0;
+export const SOLO_STRATUM_WEIGHT = 1.0;
+export const WORKSPACE_STRATUM_KEY = "__workspace__";
+export const ROUTING_RECOMMENDATION_DECISION_REASON = "routing_recommendation";
+
+export interface ComputeSlotRoutingRecommendationsInput {
+  readonly projectId: string;
+  readonly repoId?: string | null;
+  readonly currentPolicy: RoutingPolicy;
+  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
+  readonly outcomes: readonly RoutingOutcome[];
+  readonly existingDecisions?: readonly Decision[];
+  readonly minSlotSamples?: number;
+  readonly minProfileSamples?: number;
+  readonly minAdvantage?: number;
+  readonly minPairedArenaAdvantage?: number;
+  readonly dismissCooldownMs?: number;
+  readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
+  readonly now?: number;
+}
+
+export interface RoutingRecommendationDecisionMetadata {
+  readonly slot: RoutingSlot;
+  readonly recommendedProfileId: string;
+  readonly currentProfileId?: string;
+  readonly advantageScore?: number;
+  readonly sampleSize?: number;
+}
+
+interface MutableProfileStats {
+  residualSum: number;
+  weightSum: number;
+  matchedCount: number;
+  pairedArenaOutcomeCount: number;
+  readonly pairedArenaGroupIds: Set<string>;
+  verifiedCount: number;
+  verdictCount: number;
+  matchingFamilyCount: number;
+}
+
+function getOwnProfile(
+  profiles: Readonly<Record<string, ExecutionProfile>>,
+  profileId: string,
+): ExecutionProfile | undefined {
+  return Object.hasOwn(profiles, profileId) ? profiles[profileId] : undefined;
+}
+
+function isRoutingSlot(value: unknown): value is RoutingSlot {
+  return typeof value === "string" && (ALL_ROUTING_SLOTS as readonly string[]).includes(value);
+}
+
+function isSlotCompatibleProfile(
+  slot: RoutingSlot,
+  profileId: string,
+  policy: RoutingPolicy,
+): boolean {
+  if (policy.slots[slot].includes(profileId)) {
+    return true;
+  }
+  if (!Object.hasOwn(BUILTIN_EXECUTION_PROFILES, profileId)) {
+    return true;
+  }
+  switch (slot) {
+    case "implement":
+    case "implement_hard":
+      return profileId.startsWith("impl-");
+    case "visual":
+      return profileId.startsWith("visual-");
+    case "review":
+      return profileId.startsWith("review-");
+    case "explore":
+      return profileId.startsWith("explore-");
+  }
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * Computes the bounded utility score `[0, 1]` for a single `RoutingOutcome`.
+ * Failed terminal verifications (`finalVerified === false`) always score `0`.
+ */
+export function computeRoutingOutcomeUtility(outcome: RoutingOutcome): number {
+  if (outcome.finalVerified === false) {
+    return 0;
+  }
+  const firstPassBonus = outcome.firstPassVerified === true ? 0.5 : 0;
+  const finalVerifiedBonus = outcome.finalVerified === true ? 0.35 : 0;
+  const adoptedBonus = outcome.adopted ? 0.25 : 0;
+  const safeRepairs =
+    typeof outcome.repairAttempts === "number" && Number.isFinite(outcome.repairAttempts)
+      ? Math.max(0, outcome.repairAttempts)
+      : 0;
+  const repairPenalty = Math.min(safeRepairs, 3) * 0.1;
+  const raw = firstPassBonus + finalVerifiedBonus + adoptedBonus - repairPenalty;
+  return Math.max(0, Math.min(1, raw));
+}
+
+function getOrCreateStats(
+  statsByProfile: Map<string, MutableProfileStats>,
+  profileId: string,
+): MutableProfileStats {
+  let stats = statsByProfile.get(profileId);
+  if (!stats) {
+    stats = {
+      residualSum: 0,
+      weightSum: 0,
+      matchedCount: 0,
+      pairedArenaOutcomeCount: 0,
+      pairedArenaGroupIds: new Set<string>(),
+      verifiedCount: 0,
+      verdictCount: 0,
+      matchingFamilyCount: 0,
+    };
+    statsByProfile.set(profileId, stats);
+  }
+  return stats;
+}
+
+function addCenteredResiduals(
+  groupOutcomes: readonly RoutingOutcome[],
+  weight: number,
+  arenaGroupId: string | null,
+  statsByProfile: Map<string, MutableProfileStats>,
+): void {
+  const distinctProfiles = new Set<string>();
+  let totalUtility = 0;
+  for (const outcome of groupOutcomes) {
+    distinctProfiles.add(outcome.profileId);
+    totalUtility += computeRoutingOutcomeUtility(outcome);
+  }
+  if (distinctProfiles.size < 2) {
+    return;
+  }
+  const groupMean = totalUtility / groupOutcomes.length;
+  for (const outcome of groupOutcomes) {
+    const utility = computeRoutingOutcomeUtility(outcome);
+    const residual = utility - groupMean;
+    const stats = getOrCreateStats(statsByProfile, outcome.profileId);
+    stats.residualSum += weight * residual;
+    stats.weightSum += weight;
+    stats.matchedCount += 1;
+    if (arenaGroupId !== null) {
+      stats.pairedArenaOutcomeCount += 1;
+      stats.pairedArenaGroupIds.add(arenaGroupId);
+    }
+  }
+}
+
+function isRecommendationSuppressedByDecisions(input: {
+  readonly existingDecisions: readonly Decision[];
+  readonly projectId: string;
+  readonly slot: RoutingSlot;
+  readonly recommendedProfileId: string;
+  readonly recommendationId: string;
+  readonly dismissCooldownMs: number | undefined;
+  readonly now: number;
+}): boolean {
+  for (const decision of input.existingDecisions) {
+    if (
+      decision.projectId !== input.projectId ||
+      decision.reason !== ROUTING_RECOMMENDATION_DECISION_REASON
+    ) {
+      continue;
+    }
+    const meta = parseRoutingRecommendationMetadata(decision);
+    const matchesTarget =
+      decision.sourceRefId === input.recommendationId ||
+      (meta !== null &&
+        meta.slot === input.slot &&
+        meta.recommendedProfileId === input.recommendedProfileId);
+    if (!matchesTarget) {
+      continue;
+    }
+    if (decision.status === "pending") {
+      return true;
+    }
+    if (
+      input.dismissCooldownMs !== undefined &&
+      input.dismissCooldownMs > 0 &&
+      decision.status === "resolved" &&
+      decision.chosenOptionId === "dismiss" &&
+      decision.resolvedAt !== null &&
+      input.now - decision.resolvedAt < input.dismissCooldownMs
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes confounder-separated, Empirical-Bayes-shrunk per-slot routing recommendations
+ * from `routing_outcomes` (docs/05 `AC-803`).
+ */
+export function computeSlotRoutingRecommendations(
+  input: ComputeSlotRoutingRecommendationsInput,
+): RoutingRecommendation[] {
+  const minSlotSamples = input.minSlotSamples ?? DEFAULT_MIN_SLOT_SAMPLES;
+  const minProfileSamples = input.minProfileSamples ?? DEFAULT_MIN_PROFILE_SAMPLES;
+  const minAdvantage = input.minAdvantage ?? DEFAULT_MIN_ADVANTAGE;
+  const minPairedArenaAdvantage =
+    input.minPairedArenaAdvantage ?? DEFAULT_MIN_PAIRED_ARENA_ADVANTAGE;
+  const existingDecisions = input.existingDecisions ?? [];
+  const installedEngines = input.installedEngines ?? {};
+  const now = input.now ?? Date.now();
+  const filterRepoId = input.repoId ?? null;
+
+  const projectOutcomes = input.outcomes.filter((outcome) => {
+    if (outcome.projectId !== input.projectId) {
+      return false;
+    }
+    if (filterRepoId !== null && outcome.repoId !== filterRepoId) {
+      return false;
+    }
+    return true;
+  });
+
+  const recommendations: RoutingRecommendation[] = [];
+
+  for (const slot of ALL_ROUTING_SLOTS) {
+    const slotOutcomes = projectOutcomes.filter((outcome) => outcome.slot === slot);
+    if (slotOutcomes.length < minSlotSamples) {
+      continue;
+    }
+
+    const overrideProfileId = input.slotProfileOverrides?.[slot];
+    const currentProfileId =
+      overrideProfileId && getOwnProfile(input.currentPolicy.profiles, overrideProfileId)
+        ? overrideProfileId
+        : input.currentPolicy.slots[slot]?.[0];
+    if (!currentProfileId || !getOwnProfile(input.currentPolicy.profiles, currentProfileId)) {
+      continue;
+    }
+
+    const arenaGroups = new Map<string, RoutingOutcome[]>();
+    const soloStrata = new Map<string, RoutingOutcome[]>();
+    const statsByProfile = new Map<string, MutableProfileStats>();
+
+    for (const outcome of slotOutcomes) {
+      const stats = getOrCreateStats(statsByProfile, outcome.profileId);
+      if (outcome.finalVerified !== null) {
+        stats.verdictCount += 1;
+        if (outcome.finalVerified === true) {
+          stats.verifiedCount += 1;
+        }
+      }
+      const declaredProfile = getOwnProfile(input.currentPolicy.profiles, outcome.profileId);
+      if (declaredProfile && declaredProfile.family === outcome.family) {
+        stats.matchingFamilyCount += 1;
+      }
+
+      if (outcome.arenaGroupId !== null && outcome.arenaGroupId.length > 0) {
+        const list = arenaGroups.get(outcome.arenaGroupId);
+        if (list) {
+          list.push(outcome);
+        } else {
+          arenaGroups.set(outcome.arenaGroupId, [outcome]);
+        }
+      } else {
+        const stratumKey = outcome.repoId ?? WORKSPACE_STRATUM_KEY;
+        const list = soloStrata.get(stratumKey);
+        if (list) {
+          list.push(outcome);
+        } else {
+          soloStrata.set(stratumKey, [outcome]);
+        }
+      }
+    }
+
+    for (const [arenaGroupId, groupOutcomes] of arenaGroups) {
+      addCenteredResiduals(groupOutcomes, PAIRED_ARENA_WEIGHT, arenaGroupId, statsByProfile);
+    }
+    for (const [, stratumOutcomes] of soloStrata) {
+      addCenteredResiduals(stratumOutcomes, SOLO_STRATUM_WEIGHT, null, statsByProfile);
+    }
+
+    const currentStats = statsByProfile.get(currentProfileId);
+    if (!currentStats || currentStats.matchedCount === 0) {
+      continue;
+    }
+    const currentShrunkScore =
+      currentStats.residualSum / (currentStats.weightSum + EMPIRICAL_BAYES_PRIOR_WEIGHT);
+
+    let bestCandidate: {
+      readonly profileId: string;
+      readonly profile: ExecutionProfile;
+      readonly stats: MutableProfileStats;
+      readonly shrunkScore: number;
+      readonly advantageScore: number;
+    } | null = null;
+
+    const sortedProfileIds = [...statsByProfile.keys()].sort(compareCodeUnits);
+    for (const candidateId of sortedProfileIds) {
+      if (candidateId === currentProfileId) {
+        continue;
+      }
+      const profile = getOwnProfile(input.currentPolicy.profiles, candidateId);
+      if (!profile) {
+        continue;
+      }
+      if (installedEngines[profile.engine] === false) {
+        continue;
+      }
+      if (!isSlotCompatibleProfile(slot, candidateId, input.currentPolicy)) {
+        continue;
+      }
+      const stats = statsByProfile.get(candidateId);
+      if (!stats || stats.matchedCount < minProfileSamples || stats.matchingFamilyCount === 0) {
+        continue;
+      }
+
+      const candidateShrunkScore =
+        stats.residualSum / (stats.weightSum + EMPIRICAL_BAYES_PRIOR_WEIGHT);
+      const advantageScore = candidateShrunkScore - currentShrunkScore;
+      const requiredAdvantage =
+        stats.pairedArenaGroupIds.size >= minProfileSamples
+          ? minPairedArenaAdvantage
+          : minAdvantage;
+      if (advantageScore < requiredAdvantage) {
+        continue;
+      }
+
+      if (
+        !bestCandidate ||
+        advantageScore > bestCandidate.advantageScore ||
+        (advantageScore === bestCandidate.advantageScore &&
+          compareCodeUnits(candidateId, bestCandidate.profileId) < 0)
+      ) {
+        bestCandidate = {
+          profileId: candidateId,
+          profile,
+          stats,
+          shrunkScore: candidateShrunkScore,
+          advantageScore,
+        };
+      }
+    }
+
+    if (!bestCandidate) {
+      continue;
+    }
+
+    const recommendationId = `routing:${input.projectId}:${slot}:${bestCandidate.profileId}`;
+    if (
+      isRecommendationSuppressedByDecisions({
+        existingDecisions,
+        projectId: input.projectId,
+        slot,
+        recommendedProfileId: bestCandidate.profileId,
+        recommendationId,
+        dismissCooldownMs: input.dismissCooldownMs,
+        now,
+      })
+    ) {
+      continue;
+    }
+
+    const rawPassRate =
+      bestCandidate.stats.verdictCount > 0
+        ? bestCandidate.stats.verifiedCount / bestCandidate.stats.verdictCount
+        : 0;
+    const pairedArenaCount = bestCandidate.stats.pairedArenaGroupIds.size;
+    const sampleSize = bestCandidate.stats.matchedCount;
+    const pctDelta = (bestCandidate.advantageScore * 100).toFixed(1);
+
+    recommendations.push({
+      id: recommendationId,
+      projectId: input.projectId,
+      repoId: filterRepoId,
+      slot,
+      currentProfileId,
+      recommendedProfileId: bestCandidate.profileId,
+      recommendedEngine: bestCandidate.profile.engine,
+      recommendedFamily: bestCandidate.profile.family,
+      sampleSize,
+      slotSampleSize: slotOutcomes.length,
+      pairedArenaCount,
+      rawPassRate,
+      currentAdjustedScore: currentShrunkScore,
+      recommendedAdjustedScore: bestCandidate.shrunkScore,
+      advantageScore: bestCandidate.advantageScore,
+      summary: `${bestCandidate.profileId} (${bestCandidate.profile.engine}) outperformed ${currentProfileId} on ${slot} (+${pctDelta}% confounder-adjusted across ${sampleSize} matched samples, ${pairedArenaCount} paired arenas).`,
+      computedAt: now,
+    });
+  }
+
+  return recommendations;
+}
+
+/**
+ * Builds a human-gated `Decision` for a `RoutingRecommendation` (`AC-803`).
+ * Requires `full` or `local` scope to resolve (blocked for `supervisor` by `authorizeDecisionResolution`).
+ */
+export function buildRoutingRecommendationDecision(
+  state: Pick<EvidenceStateView, "threads">,
+  ctx: EvidenceDecisionContext,
+  recommendation: RoutingRecommendation,
+): Decision {
+  const projectId = recommendation.projectId === CHAT_SCOPE ? null : recommendation.projectId;
+  const pctDelta = (recommendation.advantageScore * 100).toFixed(1);
+  return {
+    id: ctx.nextId(),
+    projectId,
+    threadId: null,
+    kind: "question",
+    status: "pending",
+    trustLevel: "trusted",
+    sourceRefId: recommendation.id,
+    riskLevel: "low",
+    reason: ROUTING_RECOMMENDATION_DECISION_REASON,
+    question: `Switch "${recommendation.slot}" slot to ${recommendation.recommendedProfileId} (+${pctDelta}%)?`,
+    options: [
+      {
+        id: "apply",
+        label: "Apply slot recommendation",
+        consequenceSummary: `Override slot "${recommendation.slot}" from ${recommendation.currentProfileId} to ${recommendation.recommendedProfileId} (${recommendation.recommendedEngine})`,
+        riskLevel: "low",
+        action: "apply",
+      },
+      {
+        id: "dismiss",
+        label: "Keep current profile",
+        consequenceSummary: `Keep ${recommendation.currentProfileId} for slot "${recommendation.slot}"`,
+        riskLevel: "low",
+        action: "dismiss",
+      },
+    ],
+    recommendedOptionId: "apply",
+    evidence: {
+      summary: JSON.stringify({
+        slot: recommendation.slot,
+        recommendedProfileId: recommendation.recommendedProfileId,
+        currentProfileId: recommendation.currentProfileId,
+        advantageScore: recommendation.advantageScore,
+        sampleSize: recommendation.sampleSize,
+        slotSampleSize: recommendation.slotSampleSize,
+        pairedArenaCount: recommendation.pairedArenaCount,
+        rawPassRate: recommendation.rawPassRate,
+        recommendedEngine: recommendation.recommendedEngine,
+        recommendedFamily: recommendation.recommendedFamily as ModelFamily,
+      }),
+    },
+    blockingScope: buildBlockingScope(state, projectId, [], [], "No worker threads blocked"),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: ctx.now,
+    resolvedAt: null,
+  };
+}
+
+/**
+ * Extracts structured routing recommendation metadata from a `Decision` without brittle string parsing.
+ */
+export function parseRoutingRecommendationMetadata(
+  decision: Pick<Decision, "kind" | "reason" | "evidence">,
+): RoutingRecommendationDecisionMetadata | null {
+  if (
+    decision.kind !== "question" ||
+    decision.reason !== ROUTING_RECOMMENDATION_DECISION_REASON ||
+    !decision.evidence?.summary
+  ) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decision.evidence.summary);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  const slot = record["slot"];
+  const recommendedProfileId = record["recommendedProfileId"];
+  if (!isRoutingSlot(slot) || typeof recommendedProfileId !== "string" || !recommendedProfileId) {
+    return null;
+  }
+  const currentProfileId = record["currentProfileId"];
+  const advantageScore = record["advantageScore"];
+  const sampleSize = record["sampleSize"];
+  return {
+    slot,
+    recommendedProfileId,
+    ...(typeof currentProfileId === "string" && currentProfileId.length > 0
+      ? { currentProfileId }
+      : {}),
+    ...(typeof advantageScore === "number" && Number.isFinite(advantageScore)
+      ? { advantageScore }
+      : {}),
+    ...(typeof sampleSize === "number" && Number.isFinite(sampleSize) ? { sampleSize } : {}),
+  };
+}
