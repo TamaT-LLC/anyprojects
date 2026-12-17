@@ -574,9 +574,13 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     // 1 active + single-flight duplicate for sha -> spawns once
     const pA1 = transcoder.transcodeWebmToMp4({ sha256: sha });
     const pA2 = transcoder.transcodeWebmToMp4({ sha256: sha });
-    // Queue slot 1 and 2
+    // Queue slot 1 and 2 (let pA1/pB/pC settle into active + waitQueue before pD)
     const pB = transcoder.transcodeWebmToMp4({ sha256: shaB });
     const pC = transcoder.transcodeWebmToMp4({ sha256: shaC });
+    for (let i = 0; i < 50 && gates.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    await new Promise((r) => setTimeout(r, 10));
     // Queue full (4th distinct sha) -> transfer_busy immediately!
     const pD = await transcoder.transcodeWebmToMp4({ sha256: shaD });
     expect(pD).toMatchObject({ ok: false, reason: "transfer_busy" });
@@ -1857,5 +1861,138 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     expect(rC).toMatchObject({ ok: false, errorCode: "TOO_LARGE" });
     releaseB();
     await raceReg.close();
+  });
+
+  it("rolls back uncommitted CAS blob immediately on attach_artifact enqueue failure without touching referenced blobs", async () => {
+    const dir = makeTempDir("p9-cas-rollback-");
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db, new EventUpcasterRegistry());
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink });
+
+    let refCountOverride: number | null = null;
+    const cas = new MediaCasStore({
+      dataDir: dir,
+      mainDb: db,
+      countAvailableRefsBySha256: (sha) => refCountOverride ?? db.countAvailableRefsBySha256(sha),
+    });
+
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateProject",
+        projectId: "proj-rb",
+        repoId: "repo-rb",
+        primaryThreadId: "coord-rb",
+        name: "Rollback",
+        rootPath: dir,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateThread",
+        projectId: "proj-rb",
+        repoId: null,
+        threadId: "worker-rb",
+        role: "worker",
+        origin: "spawned",
+        title: "Worker RB",
+        preferredEngine: "codex",
+      },
+    });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "proj-rb",
+        threadId: "worker-rb",
+        turnId: "turn-rb",
+        userMessageId: "um-rb",
+        text: "Prompt",
+        trustLevel: "trusted",
+      },
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "DispatchTurn",
+        projectId: "proj-rb",
+        threadId: "worker-rb",
+        turnId: "turn-rb",
+        engineSessionId: null,
+      },
+    });
+
+    const workerDir = join(dir, "projects", "proj-rb", "workers", "worker-rb");
+    mkdirSync(join(workerDir, "out"), { recursive: true });
+    const pngNew = makePngBytes(23, 23);
+    const pngExisting = makePngBytes(24, 24);
+    writeFileSync(join(workerDir, "out", "new.png"), pngNew);
+    writeFileSync(join(workerDir, "out", "existing.png"), pngExisting);
+
+    // Direct helper check: unreferenced blob is unlinked; DB-referenced blob is preserved
+    const unrefIngest = await cas.ingestFromWorkspace({
+      rootDir: workerDir,
+      relativePath: "out/new.png",
+    });
+    expect(unrefIngest.ok).toBe(true);
+    if (!unrefIngest.ok) throw new Error("Expected unrefIngest");
+    expect(existsSync(unrefIngest.casPath)).toBe(true);
+    await cas.releaseAndRollbackUncommitted(unrefIngest.sha256, unrefIngest.releaseLease);
+    expect(existsSync(unrefIngest.casPath)).toBe(false);
+
+    const refIngest = await cas.ingestFromWorkspace({
+      rootDir: workerDir,
+      relativePath: "out/existing.png",
+    });
+    expect(refIngest.ok).toBe(true);
+    if (!refIngest.ok) throw new Error("Expected refIngest");
+    refCountOverride = 1;
+    await cas.releaseAndRollbackUncommitted(refIngest.sha256, refIngest.releaseLease);
+    expect(existsSync(refIngest.casPath)).toBe(true);
+    refCountOverride = null;
+
+    // Full UdsMcpServer attach_artifact enqueue failure must roll back unreferenced CAS blob immediately
+    const origEnqueue = queue.enqueue.bind(queue);
+    queue.enqueue = (async (input: Parameters<CommandQueue["enqueue"]>[0]) => {
+      if (input.command.type === "RecordMediaArtifacts") {
+        throw new Error("thread archived concurrently");
+      }
+      return origEnqueue(input);
+    }) as CommandQueue["enqueue"];
+
+    const mcp = new UdsMcpServer({
+      sockPath: join(dir, "mcp.sock"),
+      mainDb: db,
+      commandQueue: queue,
+      gitWorktree: new GitWorktreeService(),
+      mediaCasStore: cas,
+      dataDir: dir,
+    });
+    try {
+      const implToken = mcp.issueCapabilityToken({
+        projectId: "proj-rb",
+        threadId: "worker-rb",
+        role: "worker",
+        turnId: "turn-rb",
+        trustLevel: "trusted",
+      });
+      const failRes = await mcp.handleRequest({
+        id: 1,
+        token: implToken.token,
+        method: "tools/call",
+        params: { name: "attach_artifact", arguments: { path: "out/new.png" } },
+      });
+      expect(
+        (failRes.result as Record<string, unknown> | undefined)?.["structuredContent"],
+      ).toMatchObject({ ok: false, errorCode: "INTERNAL" });
+      expect(existsSync(unrefIngest.casPath)).toBe(false);
+    } finally {
+      await mcp.close().catch(() => undefined);
+      db.close();
+    }
   });
 });

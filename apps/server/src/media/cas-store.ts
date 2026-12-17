@@ -560,6 +560,24 @@ export class MediaCasStore {
   }
 
   /**
+   * Releases an ingestion lease and, if the artifact was never persisted in DB
+   * (`countAvailableRefsBySha256 === 0`) and no other leases or streams remain,
+   * unlinks the orphaned CAS blob under `publishChain` so failed enqueues do not leak quota.
+   */
+  async releaseAndRollbackUncommitted(sha256: string, releaseLease: () => void): Promise<void> {
+    await this.withPublishLock(async () => {
+      releaseLease();
+      if (
+        this.getLeaseCount(sha256) === 0 &&
+        this.getActiveStreamCount(sha256) === 0 &&
+        this.countRefs(sha256) === 0
+      ) {
+        await unlink(this.getCasPath(sha256)).catch(() => undefined);
+      }
+    });
+  }
+
+  /**
    * Startup recovery Step 3 media sweep (`docs/02 §1.3`):
    * - Removes leftover `<dataDir>/media/staging/*` temporary files.
    * - Unlinks unreferenced CAS blobs under `<dataDir>/media/<ab>/<sha256>` that are neither

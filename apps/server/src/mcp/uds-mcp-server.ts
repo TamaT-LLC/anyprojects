@@ -2590,6 +2590,10 @@ export class UdsMcpServer {
             : {}),
         };
       } catch (err) {
+        await this.mediaCasStore.releaseAndRollbackUncommitted(
+          ingested.sha256,
+          ingested.releaseLease,
+        );
         return {
           ok: false,
           errorCode: "INTERNAL",

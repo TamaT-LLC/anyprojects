@@ -804,7 +804,7 @@ describe("Phase 9 end-to-end Media Artifact integration", () => {
             if (frame.t === type) {
               return frame as Extract<ServerFrame, { readonly t: TType }>;
             }
-            if (frame.t === "delta" || frame.t === "stream") {
+            if (frame.t === "delta" || frame.t === "stream" || frame.t === "threadSummaries") {
               continue;
             }
             throw new Error(`Expected ${type}, got ${JSON.stringify(frame)}`);
