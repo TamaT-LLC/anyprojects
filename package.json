@@ -23,7 +23,7 @@
     "lint": "biome check .",
     "lint:oxlint": "oxlint --config apps/web/.oxlintrc.json apps/web/src apps/mobile/src",
     "format": "biome format --write .",
-    "graph:scan": "pnpm dlx @tamat-llc/depgraph@latest scan",
+    "graph:scan": "node tools/run-depgraph-scan.mjs",
     "verify:tla": "node verification/tla/verify-tla.mjs --check",
     "verify:tla:write": "node verification/tla/verify-tla.mjs --write",
     "verify:lean": "node verification/lean/verify-lean.mjs --check",

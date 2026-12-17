@@ -25,6 +25,7 @@ import type { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import type { SessionManager } from "./runtime/session-manager.js";
 import type { SubscriptionRunner } from "./subscriptions/runner.js";
 import type { SystemCommandOutcome, WsGateway } from "./ws/gateway.js";
+import type { MediaGatewayBackend } from "./ws/media-ticket.js";
 import type { RemoteAuthenticator } from "./ws/remote-auth.js";
 
 const TURN_INITIATING_COMMANDS: ReadonlySet<ClientCommandPayload["type"]> = new Set([
@@ -82,6 +83,7 @@ export interface Phase5GatewayWiring {
   readonly companionManager?: CompanionTransportManager;
   readonly pushRelayUrl?: string;
   readonly allowedPushRelayUrls?: readonly string[];
+  readonly mediaBackend?: MediaGatewayBackend;
   readonly now?: () => number;
 }
 
@@ -118,6 +120,10 @@ export function wirePhase5GatewayAndLifecycle(deps: Phase5GatewayWiring): () => 
   deps.wsGateway.setRemoteAuthenticator(
     createRemoteAuthenticator(deps.mainDb, deps.devicePairing, now),
   );
+
+  if (deps.mediaBackend) {
+    deps.wsGateway.setMediaBackend(deps.mediaBackend);
+  }
 
   deps.wsGateway.setCommandAdmissionGuard((payload) => {
     if (!deps.daemonLifecycle.canAcceptNewTurns() && isTurnInitiatingClientCommand(payload.type)) {

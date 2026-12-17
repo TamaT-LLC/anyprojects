@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { registerHooks } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
-import { ArenaPreviewSession } from "../../apps/server/src/ws/arena-preview.ts";
 import { CHAT_SCOPE, chatTitle, newConversation } from "../../packages/contracts/src/domain.ts";
 import {
   computeVerificationSpecHash,
@@ -18,6 +18,7 @@ import {
   isTrashExpired,
   LIBRARY_NAME_MAX_LENGTH,
 } from "../../packages/contracts/src/library.ts";
+import { MEDIA_TICKET_TTL_MS } from "../../packages/contracts/src/media.ts";
 import {
   authorizeDecisionResolution,
   LOCAL_WS_TOKEN_HEADER,
@@ -26,6 +27,31 @@ import {
   REMOTE_COMMAND_ACCESS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
 } from "../../packages/contracts/src/remote.ts";
+
+const REPO_ROOT_URL = new URL("../../", import.meta.url).href;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      context.parentURL?.startsWith(REPO_ROOT_URL) &&
+      !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") &&
+      (specifier.endsWith(".js") || specifier.endsWith(".jsx"))
+    ) {
+      const candidateJs = fileURLToPath(new URL(specifier, context.parentURL));
+      if (!fs.existsSync(candidateJs)) {
+        const tsExt = specifier.endsWith(".jsx") ? ".tsx" : ".ts";
+        const tsSpecifier = `${specifier.slice(0, specifier.lastIndexOf("."))}${tsExt}`;
+        const candidateTs = fileURLToPath(new URL(tsSpecifier, context.parentURL));
+        if (fs.existsSync(candidateTs)) {
+          return nextResolve(pathToFileURL(candidateTs).href, context);
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { ArenaPreviewSession } = await import("../../apps/server/src/ws/arena-preview.ts");
 
 // Only the two checked-in sample pages are reachable. No path comes from a WS frame.
 const SAMPLE_DIR = fileURLToPath(new URL("./fixtures/arena/", import.meta.url));
@@ -87,7 +113,16 @@ export const DEFAULT_FIXTURE = {
   seedDecisionAdoptPartialId: "decision-adopt-partial",
   seedExecutionPlanId: "plan-seed-01",
   seedWorkspaceRunId: "ws-run-nongit-01",
+  seedTrustedMediaArtifactId: "media-verif-01",
+  seedUntrustedMediaArtifactId: "media-untrusted-01",
 };
+
+// Minimal valid 1x1 transparent PNG (68 bytes) for deterministic media streaming tests.
+const TINY_PNG_BYTES = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+  "base64",
+);
+const TINY_PNG_SHA256 = crypto.createHash("sha256").update(TINY_PNG_BYTES).digest("hex");
 
 const DEVICE_TOKEN_PREFIX_LENGTH = 12;
 const DEFAULT_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1522,6 +1557,48 @@ function createInitialState(origin) {
         endedAt: now - 23_500,
       },
     },
+    mediaArtifacts: {
+      [DEFAULT_FIXTURE.seedTrustedMediaArtifactId]: {
+        id: DEFAULT_FIXTURE.seedTrustedMediaArtifactId,
+        projectId: DEFAULT_FIXTURE.projectId,
+        repoId: DEFAULT_FIXTURE.repoId,
+        threadId: DEFAULT_FIXTURE.workerThreadId,
+        source: { kind: "repository_verification", runId: "vrun-worker-01" },
+        commandId: "test",
+        kind: "image",
+        relativePath: "test-results/token-validator-pass.png",
+        label: "Token validator snapshot",
+        mimeType: "image/png",
+        byteLength: TINY_PNG_BYTES.length,
+        sha256: TINY_PNG_SHA256,
+        width: 1,
+        height: 1,
+        durationMs: null,
+        trustLevel: "trusted",
+        availability: "available",
+        createdAt: now - 28_000,
+      },
+      [DEFAULT_FIXTURE.seedUntrustedMediaArtifactId]: {
+        id: DEFAULT_FIXTURE.seedUntrustedMediaArtifactId,
+        projectId: DEFAULT_FIXTURE.projectId,
+        repoId: DEFAULT_FIXTURE.repoId,
+        threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+        source: { kind: "turn", turnId: seedTurn.id },
+        commandId: null,
+        kind: "image",
+        relativePath: "artifacts/untrusted-preview.png",
+        label: "Untrusted turn preview",
+        mimeType: "image/png",
+        byteLength: TINY_PNG_BYTES.length,
+        sha256: TINY_PNG_SHA256,
+        width: 1,
+        height: 1,
+        durationMs: null,
+        trustLevel: "untrusted",
+        availability: "available",
+        createdAt: now - 40_500,
+      },
+    },
   };
 }
 
@@ -1645,6 +1722,9 @@ export async function startHarnessServer(options = {}) {
     verifications_run: 0,
     workspace_verifications_run: 0,
     decisions_resolved: 0,
+    media_tickets_issued: 0,
+    media_http_served: 0,
+    media_http_rejected: 0,
   };
 
   const localWsToken =
@@ -1652,6 +1732,32 @@ export async function startHarnessServer(options = {}) {
     options.localWsToken.startsWith(LOCAL_WS_TOKEN_PREFIX)
       ? options.localWsToken
       : `${LOCAL_WS_TOKEN_PREFIX}${crypto.randomBytes(24).toString("base64url")}`;
+  const mediaTicketSecret = crypto.randomBytes(32);
+
+  function signMediaTicket(payload) {
+    const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const sig = crypto.createHmac("sha256", mediaTicketSecret).update(encoded).digest("base64url");
+    return `${encoded}.${sig}`;
+  }
+
+  function verifyMediaTicket(token) {
+    if (typeof token !== "string") return null;
+    const dot = token.indexOf(".");
+    if (dot <= 0 || dot === token.length - 1) return null;
+    const encoded = token.slice(0, dot);
+    const sig = token.slice(dot + 1);
+    const expectedSig = crypto
+      .createHmac("sha256", mediaTicketSecret)
+      .update(encoded)
+      .digest("base64url");
+    if (!timingSafeStringMatch(sig, expectedSig)) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
 
   let idCounter = 100;
   function nextId(prefix) {
@@ -1954,6 +2060,8 @@ export async function startHarnessServer(options = {}) {
           state.workspaceVerificationRuns,
           (run) => run.projectId === targetProjectId,
         ),
+        mediaArtifacts: scoped(state.mediaArtifacts, (artifact) => inThread(artifact)),
+        mediaDeliveryMode: "direct_http",
         ...(authContext.mode === "local" ? { pairedDevices: state.pairedDevices } : {}),
         tailscaleStatus: state.tailscaleStatus,
         ...(authContext.mode === "local" ? { companionStatus: state.companionStatus } : {}),
@@ -2114,6 +2222,9 @@ export async function startHarnessServer(options = {}) {
         return op.train.projectId;
       case "workspaceVerificationRun.upserted":
         return op.run.projectId;
+      case "mediaArtifact.recorded":
+      case "mediaArtifact.evicted":
+        return op.projectId ?? CHAT_SCOPE;
       default:
         throw new Error(`Unscoped operation: ${op.op}`);
     }
@@ -5308,6 +5419,90 @@ export async function startHarnessServer(options = {}) {
         if (frame.t === "clientPresence") {
           return;
         }
+        if (frame.t === "media.issueTicket") {
+          const requestId = String(frame.requestId ?? nextId("media-req"));
+          const target = frame.target;
+          if (!target || typeof target !== "object" || target.kind !== "artifact") {
+            safeSend(ws, {
+              t: "mediaError",
+              requestId,
+              code: "INVALID_REQUEST",
+              message: "Unsupported media ticket target",
+            });
+            return;
+          }
+          const artifact = state.mediaArtifacts[target.artifactId];
+          if (!artifact) {
+            safeSend(ws, {
+              t: "mediaError",
+              requestId,
+              code: "NOT_FOUND",
+              message: "Media artifact not found",
+            });
+            return;
+          }
+          if (artifact.availability === "evicted") {
+            safeSend(ws, {
+              t: "mediaError",
+              requestId,
+              code: "EVICTED",
+              message: "Media artifact evicted",
+            });
+            return;
+          }
+          const artProject = artifact.projectId ? state.projects[artifact.projectId] : null;
+          const artThread = state.threads[artifact.threadId];
+          if (isHidden(artProject) || isHidden(artThread)) {
+            safeSend(ws, {
+              t: "mediaError",
+              requestId,
+              code: "HIDDEN",
+              message: "Media artifact belongs to a hidden project or thread",
+            });
+            return;
+          }
+          const expiresAt = Date.now() + MEDIA_TICKET_TTL_MS;
+          const ticket = signMediaTicket({
+            kind: authContext.mode === "remote" ? "remote" : "local",
+            ...(authContext.mode === "remote" ? { deviceId: authContext.deviceId } : {}),
+            bootEpoch: state.epoch,
+            targetKind: "artifact",
+            targetId: artifact.id,
+            exp: expiresAt,
+          });
+          const reqHostHeader = req?.headers?.host;
+          const baseHttpOrigin =
+            typeof reqHostHeader === "string" && reqHostHeader.length > 0
+              ? `http://${reqHostHeader}`
+              : origin;
+          const url = `${baseHttpOrigin}/media/${encodeURIComponent(artifact.id)}?ticket=${encodeURIComponent(ticket)}`;
+          counters.media_tickets_issued += 1;
+          safeSend(ws, {
+            t: "mediaTicket",
+            requestId,
+            url,
+            expiresAt,
+          });
+          return;
+        }
+        if (frame.t === "media.listHistory") {
+          const requestId = String(frame.requestId ?? nextId("media-hist"));
+          const threadId = typeof frame.threadId === "string" ? frame.threadId : "";
+          const beforeCreatedAt =
+            typeof frame.beforeCreatedAt === "number" ? frame.beforeCreatedAt : Infinity;
+          const limit =
+            typeof frame.limit === "number" && frame.limit > 0 ? Math.min(frame.limit, 100) : 50;
+          const items = Object.values(state.mediaArtifacts)
+            .filter((a) => a.threadId === threadId && a.createdAt < beforeCreatedAt)
+            .sort((a, b) => b.createdAt - a.createdAt);
+          safeSend(ws, {
+            t: "mediaHistory",
+            requestId,
+            artifacts: items.slice(0, limit),
+            hasMore: items.length > limit,
+          });
+          return;
+        }
         if (frame.t === "command") {
           handleCommand(ws, String(frame.commandId ?? nextId("cmd")), frame.payload);
           return;
@@ -5364,6 +5559,156 @@ export async function startHarnessServer(options = {}) {
 
       if (method !== "GET" && method !== "HEAD") {
         sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+        return;
+      }
+
+      if (pathname.startsWith("/media/")) {
+        const targetId = pathname.slice("/media/".length);
+        if (!targetId || targetId.includes("/")) {
+          counters.media_http_rejected += 1;
+          sendJson(res, 404, { ok: false, error: "Media target not found" });
+          return;
+        }
+        const ticketToken = url.searchParams.get("ticket");
+        const ticket = verifyMediaTicket(ticketToken);
+        if (!ticket) {
+          counters.media_http_rejected += 1;
+          sendJson(res, 401, { ok: false, error: "Invalid or missing media ticket" });
+          return;
+        }
+        if (
+          typeof ticket.exp !== "number" ||
+          Date.now() > ticket.exp ||
+          ticket.bootEpoch !== state.epoch ||
+          ticket.targetId !== targetId
+        ) {
+          counters.media_http_rejected += 1;
+          sendJson(res, 403, { ok: false, error: "Expired or mismatched media ticket" });
+          return;
+        }
+        const mediaHostHeader = parseHostHeaderHostname(req.headers.host);
+        if (ticket.kind === "local") {
+          const isDirectLocalHttp =
+            !hasRemoteProxyHeaders(req.headers) &&
+            url.searchParams.get("client") !== "mobile" &&
+            (mediaHostHeader === null || LOOPBACK_HOSTNAMES.has(mediaHostHeader));
+          if (!isDirectLocalHttp) {
+            counters.media_http_rejected += 1;
+            sendJson(res, 403, {
+              ok: false,
+              error: "Local media ticket rejected for proxied request",
+            });
+            return;
+          }
+        } else if (ticket.kind === "remote") {
+          const device = ticket.deviceId ? state.pairedDevices[ticket.deviceId] : undefined;
+          if (!device || !isPairedDeviceActive(device, Date.now())) {
+            counters.media_http_rejected += 1;
+            sendJson(res, 401, { ok: false, error: "Revoked or expired remote device" });
+            return;
+          }
+        } else {
+          counters.media_http_rejected += 1;
+          sendJson(res, 403, { ok: false, error: "Invalid media ticket principal" });
+          return;
+        }
+
+        const artifact = state.mediaArtifacts[targetId];
+        if (!artifact) {
+          counters.media_http_rejected += 1;
+          sendJson(res, 404, { ok: false, error: "Media artifact not found" });
+          return;
+        }
+        if (artifact.availability === "evicted") {
+          counters.media_http_rejected += 1;
+          sendJson(res, 410, { ok: false, error: "Media artifact evicted" });
+          return;
+        }
+        const artProject = artifact.projectId ? state.projects[artifact.projectId] : null;
+        const artThread = state.threads[artifact.threadId];
+        if (isHidden(artProject) || isHidden(artThread)) {
+          counters.media_http_rejected += 1;
+          sendJson(res, 403, { ok: false, error: "Media artifact is hidden" });
+          return;
+        }
+
+        const body = TINY_PNG_BYTES;
+        const total = body.length;
+        const commonHeaders = {
+          "accept-ranges": "bytes",
+          "cache-control": "private, no-store",
+          "content-security-policy":
+            "default-src 'none'; img-src 'self'; media-src 'self'; sandbox",
+          "content-type": artifact.mimeType,
+          "referrer-policy": "no-referrer",
+          "x-content-type-options": "nosniff",
+        };
+
+        const rangeHeader = req.headers.range;
+        if (typeof rangeHeader === "string" && rangeHeader.trim().length > 0) {
+          const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+          if (!match || (match[1] === "" && match[2] === "")) {
+            res.writeHead(416, {
+              ...commonHeaders,
+              "content-range": `bytes */${total}`,
+            });
+            res.end();
+            return;
+          }
+          let start;
+          let end;
+          if (match[1] === "") {
+            const suffixLen = Number.parseInt(match[2], 10);
+            if (!Number.isFinite(suffixLen) || suffixLen <= 0 || total === 0) {
+              res.writeHead(416, { ...commonHeaders, "content-range": `bytes */${total}` });
+              res.end();
+              return;
+            }
+            start = Math.max(0, total - suffixLen);
+            end = total - 1;
+          } else {
+            start = Number.parseInt(match[1], 10);
+            end = match[2] === "" ? total - 1 : Math.min(Number.parseInt(match[2], 10), total - 1);
+          }
+          if (
+            !Number.isFinite(start) ||
+            !Number.isFinite(end) ||
+            start < 0 ||
+            start > end ||
+            start >= total
+          ) {
+            res.writeHead(416, {
+              ...commonHeaders,
+              "content-range": `bytes */${total}`,
+            });
+            res.end();
+            return;
+          }
+          const slice = body.subarray(start, end + 1);
+          counters.media_http_served += 1;
+          res.writeHead(206, {
+            ...commonHeaders,
+            "content-length": slice.length,
+            "content-range": `bytes ${start}-${end}/${total}`,
+          });
+          if (method === "HEAD") {
+            res.end();
+            return;
+          }
+          res.end(slice);
+          return;
+        }
+
+        counters.media_http_served += 1;
+        res.writeHead(200, {
+          ...commonHeaders,
+          "content-length": total,
+        });
+        if (method === "HEAD") {
+          res.end();
+          return;
+        }
+        res.end(body);
         return;
       }
 

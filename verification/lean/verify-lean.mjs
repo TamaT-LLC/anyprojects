@@ -65,6 +65,12 @@ const PRIMARY_TARGETS = [
     theorem: "VerifiedFanIn.verifiedFanInAndRouting_invariants",
     view: "VerifiedFanInAndRouting.view.mjs",
   },
+  {
+    id: "media-delivery",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.mediaDeliveryAndProvenance_invariants",
+    view: "MediaDeliveryAndProvenance.view.mjs",
+  },
 ];
 
 const AUXILIARY_AUDIT_TARGETS = [
@@ -152,6 +158,36 @@ const AUXILIARY_AUDIT_TARGETS = [
     id: "aux-non-git-manifest",
     file: "VerifiedFanInAndRouting.lean",
     theorem: "VerifiedFanIn.non_git_manifest_never_enables_git_adopt",
+  },
+  {
+    id: "aux-media-e2ee-ticket",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.e2ee_never_issues_plaintext_ticket",
+  },
+  {
+    id: "aux-media-proxied-local",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.local_ticket_rejected_when_proxied",
+  },
+  {
+    id: "aux-media-proxied-remote",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.proxied_connection_classified_remote",
+  },
+  {
+    id: "aux-media-harvest-diff",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.harvest_excludes_preexisting_unchanged",
+  },
+  {
+    id: "aux-media-untrusted-zero",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.untrusted_media_zero_network_before_reveal",
+  },
+  {
+    id: "aux-media-cas-unlink",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.cas_unlink_preserves_live_references_and_streams",
   },
 ];
 
@@ -855,6 +891,22 @@ function syncOrCheckOutputs(primaryResults, mode) {
   }
 }
 
+async function runWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
+
 async function main() {
   let mode;
   try {
@@ -881,16 +933,23 @@ async function main() {
   // Resolve Lean toolchain once (guaranteed installed after first statechart run)
   const leanToolchain = await resolveLeanBinary(env);
 
-  // Run remaining statechart targets and Lean compiler environment audits in parallel
-  const [restResults, envAudits] = await Promise.all([
-    Promise.all(restTargets.map((target) => runStatechartTarget(target, env))),
-    Promise.all(
-      uniqueFiles.map(async (file) => ({
-        file,
-        audit: await runLeanEnvironmentAudit(file, leanToolchain),
-      })),
-    ),
-  ]);
+  // Bound concurrent Lean 4 compiler invocations so CI runners with modest RAM (e.g. 16 GiB)
+  // do not OOM when auditing 6 primary + 23 auxiliary targets.
+  const cpuCount =
+    typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  const envConcurrency = Number.parseInt(process.env.VERIFY_LEAN_CONCURRENCY ?? "", 10);
+  const leanConcurrency =
+    Number.isInteger(envConcurrency) && envConcurrency > 0
+      ? envConcurrency
+      : Math.max(1, Math.min(2, cpuCount));
+
+  const restResults = await runWithConcurrency(restTargets, leanConcurrency, (target) =>
+    runStatechartTarget(target, env),
+  );
+  const envAudits = await runWithConcurrency(uniqueFiles, leanConcurrency, async (file) => ({
+    file,
+    audit: await runLeanEnvironmentAudit(file, leanToolchain),
+  }));
 
   const allResults = [firstResult, ...restResults];
   const primaryIds = new Set(PRIMARY_TARGETS.map((t) => t.id));

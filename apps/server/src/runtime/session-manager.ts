@@ -23,6 +23,7 @@ import type {
   ExecutionPlan,
   ExtraAllowedCommandRule,
   IntegrationTrain,
+  MediaArtifact,
   OutboxEffect,
   ProjectRepository,
   RepositoryVerificationSpec,
@@ -71,6 +72,7 @@ import {
   WorktreeBranchDeleteError,
 } from "../git/worktree.js";
 import type { PendingWorkerLaunchRequest, UdsMcpServer } from "../mcp/uds-mcp-server.js";
+import { DiffBlobRegistry, MediaCasStore, MediaTranscoder } from "../media/index.js";
 import { resolveThreadTrustLevel } from "../orchestrator/evidence.js";
 import { computeSlotRoutingRecommendations } from "../orchestrator/routing-recommendations.js";
 import {
@@ -276,6 +278,9 @@ export interface SessionManagerOptions {
   readonly getDaemonPorts?: () => readonly number[];
   readonly getBlockedSocketPaths?: () => readonly string[];
   readonly osSandboxAvailableOverride?: boolean;
+  readonly mediaCasStore?: MediaCasStore;
+  readonly diffBlobRegistry?: DiffBlobRegistry;
+  readonly mediaTranscoder?: MediaTranscoder;
   readonly now?: () => number;
   readonly nextId?: () => string;
 }
@@ -657,6 +662,9 @@ export class SessionManager {
   private readonly getDaemonPorts: (() => readonly number[]) | undefined;
   private readonly getBlockedSocketPaths: (() => readonly string[]) | undefined;
   private readonly osSandboxAvailableOverride: boolean | undefined;
+  private readonly mediaCasStore: MediaCasStore;
+  private readonly diffBlobRegistry: DiffBlobRegistry;
+  private readonly mediaTranscoder: MediaTranscoder;
   private readonly now: () => number;
   private readonly nextId: () => string;
 
@@ -770,14 +778,84 @@ export class SessionManager {
     this.osSandboxAvailableOverride = options.osSandboxAvailableOverride;
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
+    this.mediaCasStore =
+      options.mediaCasStore ??
+      new MediaCasStore({
+        dataDir: this.dataDir,
+        mainDb: this.mainDb,
+        now: this.now,
+        onEvictArtifacts: async (artifactIds, reason, artifacts) => {
+          const idsByProject = new Map<string, string[]>();
+          for (const art of artifacts) {
+            const pid = art.projectId ?? CHAT_SCOPE;
+            const list = idsByProject.get(pid) ?? [];
+            list.push(art.id);
+            idsByProject.set(pid, list);
+          }
+          if (idsByProject.size === 0 && artifactIds.length > 0) {
+            return;
+          }
+          const evictedAt = this.now();
+          for (const [projectId, ids] of idsByProject) {
+            await this.commandQueue
+              .enqueue({
+                source: "runtime",
+                command: {
+                  type: "EvictMediaArtifacts",
+                  projectId,
+                  artifactIds: ids,
+                  evictedAt,
+                  reason,
+                },
+              })
+              .catch(() => undefined);
+          }
+        },
+      });
+    this.diffBlobRegistry =
+      options.diffBlobRegistry ??
+      new DiffBlobRegistry({
+        dataDir: this.dataDir,
+        now: this.now,
+      });
+    this.mediaTranscoder =
+      options.mediaTranscoder ??
+      new MediaTranscoder({
+        dataDir: this.dataDir,
+        casStore: this.mediaCasStore,
+        ...(this.shimPath ? { shimPath: this.shimPath } : {}),
+        ...(this.extraEnv ? { hostEnv: this.extraEnv } : {}),
+        ...(this.osSandboxAvailableOverride !== undefined
+          ? { osSandboxAvailableOverride: this.osSandboxAvailableOverride }
+          : {}),
+      });
+
+    if (this.udsMcpServer) {
+      this.udsMcpServer.setMediaCasStore(this.mediaCasStore);
+      this.udsMcpServer.setWorkspaceDirResolver((tid) => this.sessions.get(tid)?.cwd);
+    }
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
     });
   }
 
+  getMediaCasStore(): MediaCasStore {
+    return this.mediaCasStore;
+  }
+
+  getDiffBlobRegistry(): DiffBlobRegistry {
+    return this.diffBlobRegistry;
+  }
+
+  getMediaTranscoder(): MediaTranscoder {
+    return this.mediaTranscoder;
+  }
+
   setUdsMcpServer(server: UdsMcpServer): void {
     this.udsMcpServer = server;
+    server.setMediaCasStore(this.mediaCasStore);
+    server.setWorkspaceDirResolver((tid) => this.sessions.get(tid)?.cwd);
   }
 
   setInboxScheduler(scheduler: InboxScheduler): void {
@@ -1204,6 +1282,7 @@ export class SessionManager {
         headRef: "HEAD",
         files: [],
         truncated: false,
+        trustLevel: resolveThreadTrustLevel(state, threadId),
       };
     }
 
@@ -1217,6 +1296,7 @@ export class SessionManager {
         headRef: thread.latestCheckpointRef ?? "HEAD",
         files: [],
         truncated: false,
+        trustLevel: resolveThreadTrustLevel(state, threadId),
       };
     }
 
@@ -1236,6 +1316,7 @@ export class SessionManager {
         headRef: "HEAD",
         files: [],
         truncated: false,
+        trustLevel: resolveThreadTrustLevel(state, threadId),
       };
     }
 
@@ -1254,7 +1335,13 @@ export class SessionManager {
       baseCommit,
       headRef: targetHeadRef,
     });
-    return { ...diff, repoId: repo.id };
+    this.diffBlobRegistry.registerFromDiff({
+      threadId,
+      repoId: repo.id,
+      repoPath: repo.rootPath,
+      files: diff.files,
+    });
+    return { ...diff, repoId: repo.id, trustLevel: resolveThreadTrustLevel(state, threadId) };
   }
 
   /**
@@ -2194,6 +2281,8 @@ export class SessionManager {
       ]);
     }
     await this.commandQueue.drain().catch(() => undefined);
+    await this.mediaTranscoder.close().catch(() => undefined);
+    await this.diffBlobRegistry.close().catch(() => undefined);
     this.unsubscribeQueue();
   }
 
@@ -2236,6 +2325,8 @@ export class SessionManager {
     }
     this.sessions.clear();
     await Promise.all(stopPromises);
+    await this.mediaTranscoder.close().catch(() => undefined);
+    await this.diffBlobRegistry.close().catch(() => undefined);
     const inFlightWorktrees = [...this.pendingWorktrees.values()];
     if (inFlightWorktrees.length > 0) {
       await Promise.race([
@@ -6323,6 +6414,9 @@ export class SessionManager {
 
     const controller = new AbortController();
     this.activeVerificationControllers.set(runId, controller);
+    let harvestedMedia: readonly MediaArtifact[] = [];
+    let harvestWarnings: readonly string[] = [];
+    let releaseMediaLeases: (() => void) | undefined;
 
     try {
       const finalRun = await this.verificationRunner.run({
@@ -6364,6 +6458,12 @@ export class SessionManager {
         ...(this.extraEnv ? { hostEnv: this.extraEnv } : {}),
         ...(this.shimPath ? { shimPath: this.shimPath } : {}),
         signal: controller.signal,
+        casStore: this.mediaCasStore,
+        onMediaHarvested: (artifacts, warnings, release) => {
+          harvestedMedia = artifacts;
+          harvestWarnings = warnings;
+          releaseMediaLeases = release;
+        },
         onVerificationStarted: async (info) => {
           await this.commandQueue.enqueue({
             source: "runtime",
@@ -6457,6 +6557,8 @@ export class SessionManager {
           ...(finalRun.redGreenProof !== undefined
             ? { redGreenProof: finalRun.redGreenProof }
             : {}),
+          ...(harvestedMedia.length > 0 ? { mediaArtifacts: harvestedMedia } : {}),
+          ...(harvestWarnings.length > 0 ? { harvestWarnings } : {}),
           endedAt: finalRun.endedAt ?? this.now(),
           ...(currentLocalBaseSha ? { currentLocalBaseSha } : {}),
         },
@@ -6485,6 +6587,7 @@ export class SessionManager {
         .catch(() => undefined);
       this.safeUpdateOutboxStatus(effect.id, "failed", message);
     } finally {
+      releaseMediaLeases?.();
       this.activeVerificationControllers.delete(runId);
     }
   }
@@ -6726,6 +6829,8 @@ export class SessionManager {
       effect.payload.baseTarget ??
       existingTrain.baseTarget ??
       (existingTrain.baseRef?.startsWith("refs/remotes/") ? "remote" : "local");
+    let trainHarvestedMedia: readonly MediaArtifact[] = [];
+    let releaseTrainLeases: (() => void) | undefined;
 
     try {
       const verifyRes = await this.integrationTrainService.verifyIntegrationTrain({
@@ -6755,6 +6860,11 @@ export class SessionManager {
         ...(this.extraEnv ? { hostEnv: this.extraEnv } : {}),
         ...(this.shimPath ? { shimPath: this.shimPath } : {}),
         signal: controller.signal,
+        casStore: this.mediaCasStore,
+        onMediaHarvested: (artifacts, _warnings, release) => {
+          trainHarvestedMedia = artifacts;
+          releaseTrainLeases = release;
+        },
         onApprovalRequired: async (info) => {
           await this.commandQueue.enqueue({
             source: "runtime",
@@ -6822,6 +6932,7 @@ export class SessionManager {
           projectId,
           train: recordedTrain,
           ...(verifyRes.verificationRun ? { verificationRun: verifyRes.verificationRun } : {}),
+          ...(trainHarvestedMedia.length > 0 ? { mediaArtifacts: trainHarvestedMedia } : {}),
         },
       });
       this.safeUpdateOutboxStatus(effect.id, "done", null);
@@ -6848,6 +6959,7 @@ export class SessionManager {
         .catch(() => undefined);
       this.safeUpdateOutboxStatus(effect.id, "failed", message);
     } finally {
+      releaseTrainLeases?.();
       this.activeVerificationControllers.delete(`train:${trainId}`);
     }
   }
@@ -6907,6 +7019,9 @@ export class SessionManager {
     const worktree = this.mainDb.getThreadWorktree(threadId);
     const controller = new AbortController();
     this.activeVerificationControllers.set(`workspace:${runId}`, controller);
+    let wsHarvestedMedia: readonly MediaArtifact[] = [];
+    let wsHarvestWarnings: readonly string[] = [];
+    let releaseWsMediaLeases: (() => void) | undefined;
 
     try {
       const workspaceDir =
@@ -6956,6 +7071,12 @@ export class SessionManager {
         ...(this.shimPath ? { shimPath: this.shimPath } : {}),
         signal: controller.signal,
         now: this.now,
+        casStore: this.mediaCasStore,
+        onMediaHarvested: (artifacts, warnings, release) => {
+          wsHarvestedMedia = artifacts;
+          wsHarvestWarnings = warnings;
+          releaseWsMediaLeases = release;
+        },
         onApprovalRequired: async (info) => {
           this.updateLiveManifestSha256(threadId, info.manifestSha256);
           await this.commandQueue.enqueue({
@@ -7002,6 +7123,8 @@ export class SessionManager {
           type: "RecordWorkspaceVerificationResult",
           projectId,
           run: finalRun,
+          ...(wsHarvestedMedia.length > 0 ? { mediaArtifacts: wsHarvestedMedia } : {}),
+          ...(wsHarvestWarnings.length > 0 ? { harvestWarnings: wsHarvestWarnings } : {}),
         },
       });
       this.safeUpdateOutboxStatus(effect.id, "done", null);
@@ -7027,6 +7150,7 @@ export class SessionManager {
         .catch(() => undefined);
       this.safeUpdateOutboxStatus(effect.id, "failed", message);
     } finally {
+      releaseWsMediaLeases?.();
       this.activeVerificationControllers.delete(`workspace:${runId}`);
     }
   }

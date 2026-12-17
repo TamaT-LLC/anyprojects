@@ -8,6 +8,7 @@ import {
   DEFAULT_VERIFICATION_COMMAND_STAGES,
   DEFAULT_VERIFICATION_NETWORK_MODE,
   EMPTY_TEST_DELTA_SUMMARY,
+  type MediaArtifact,
   type PlanNodeStage,
   type ProofMode,
   type RedGreenProof,
@@ -31,6 +32,7 @@ import {
 } from "../git/checkpoint.js";
 import { GitHubPrService } from "../git/pr.js";
 import { normalizeBranchName } from "../git/worktree.js";
+import { MediaCasStore } from "../media/cas-store.js";
 import { isOsSandboxAvailable, runCommandsInVerificationSandbox } from "./sandbox.js";
 import { computeTestDeltaSummary } from "./test-delta.js";
 
@@ -237,6 +239,7 @@ export interface VerificationRunnerOptions {
   readonly semaphores?: RepoSemaphorePool;
   readonly checkpoints?: GitCheckpointService;
   readonly prs?: GitHubPrService;
+  readonly casStore?: MediaCasStore;
   readonly now?: () => number;
 }
 
@@ -283,6 +286,13 @@ export interface RunVerificationOptions {
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly shimPath?: string;
   readonly signal?: AbortSignal;
+  readonly casStore?: MediaCasStore;
+  readonly harvestMedia?: boolean;
+  readonly onMediaHarvested?: (
+    mediaArtifacts: readonly MediaArtifact[],
+    harvestWarnings: readonly string[],
+    releaseLeases: () => void,
+  ) => void;
   readonly onManualCheckpointCaptured?: (info: {
     readonly checkpointRef: string;
     readonly commitSha: string;
@@ -312,12 +322,14 @@ export class VerificationRunner {
   readonly semaphores: RepoSemaphorePool;
   readonly checkpoints: GitCheckpointService;
   readonly prs: GitHubPrService;
+  private readonly casStore: MediaCasStore | undefined;
   private readonly now: () => number;
 
   constructor(options: VerificationRunnerOptions = {}) {
     this.semaphores = options.semaphores ?? defaultRepoSemaphorePool;
     this.checkpoints = options.checkpoints ?? new GitCheckpointService(this.semaphores);
     this.prs = options.prs ?? new GitHubPrService({ semaphores: this.semaphores });
+    this.casStore = options.casStore;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -941,6 +953,7 @@ export class VerificationRunner {
         ...(options.hostEnv ? { hostEnv: options.hostEnv } : {}),
         ...(options.shimPath ? { shimPath: options.shimPath } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        harvestMedia: false,
       });
       redLogBuffer = redExecRes.logBuffer;
 
@@ -1104,6 +1117,11 @@ export class VerificationRunner {
     }
 
     // Step 6: Materialize mergedTreeHash outside <dataDir> and execute commands inside sandbox + process-shim
+    const effectiveCasStore =
+      options.harvestMedia === false
+        ? null
+        : (options.casStore ?? this.casStore ?? new MediaCasStore({ dataDir: options.dataDir }));
+
     const execRes = await runCommandsInVerificationSandbox({
       runId: options.runId,
       threadId: options.threadId,
@@ -1122,7 +1140,29 @@ export class VerificationRunner {
       ...(options.hostEnv ? { hostEnv: options.hostEnv } : {}),
       ...(options.shimPath ? { shimPath: options.shimPath } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
+      harvestMedia: effectiveCasStore
+        ? {
+            casStore: effectiveCasStore,
+            projectId: options.projectId,
+            repoId: options.repoId,
+            source: { kind: "repository_verification", runId: options.runId },
+            trustLevel,
+            ...(options.spec.artifactGlobs !== undefined
+              ? { artifactGlobs: options.spec.artifactGlobs }
+              : {}),
+            now: this.now,
+          }
+        : false,
     });
+
+    const harvestedMedia = execRes.harvestedMedia ?? [];
+    const harvestWarnings = execRes.harvestWarnings ?? [];
+    const releaseLeases = execRes.releaseMediaLeases ?? (() => {});
+    if (options.onMediaHarvested) {
+      options.onMediaHarvested(harvestedMedia, harvestWarnings, releaseLeases);
+    } else {
+      releaseLeases();
+    }
 
     const combinedLogBuffer =
       redLogBuffer !== null
@@ -1204,6 +1244,7 @@ export class VerificationRunner {
       sandboxMode,
       envFingerprint: execRes.envFingerprint,
       ...(redGreenProof !== undefined ? { redGreenProof } : {}),
+      ...(harvestWarnings.length > 0 ? { harvestWarnings } : {}),
       startedAt,
       endedAt: this.now(),
     };

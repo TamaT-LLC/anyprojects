@@ -530,6 +530,73 @@ export function parseNameStatusZ(raw: string): ParsedNameStatusEntry[] {
   return entries;
 }
 
+export interface ParsedRawDiffEntry {
+  readonly path: string;
+  readonly oldPath?: string;
+  readonly oldBlobOid: string | null;
+  readonly newBlobOid: string | null;
+}
+
+function normalizeBlobOid(mode: string, oid: string): string | null {
+  if (!mode || mode === "000000" || mode === "160000" || mode === "120000") {
+    return null;
+  }
+  const trimmed = oid.trim().toLowerCase();
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(trimmed) || /^0+$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function parseRawDiffZ(raw: string): ParsedRawDiffEntry[] {
+  if (raw.length === 0) {
+    return [];
+  }
+  const tokens = raw.split("\0");
+  const entries: ParsedRawDiffEntry[] = [];
+  let i = 0;
+
+  while (i < tokens.length) {
+    const header = tokens[i];
+    if (!header) {
+      i += 1;
+      continue;
+    }
+    const cleanHeader = header.startsWith(":") ? header.slice(1) : header;
+    const parts = cleanHeader.trim().split(/\s+/);
+    if (parts.length < 5) {
+      i += 1;
+      continue;
+    }
+    const oldMode = parts[0] ?? "";
+    const newMode = parts[1] ?? "";
+    const oldOidRaw = parts[2] ?? "";
+    const newOidRaw = parts[3] ?? "";
+    const status = parts[4] ?? "";
+    const kind = status[0];
+    const oldBlobOid = normalizeBlobOid(oldMode, oldOidRaw);
+    const newBlobOid = normalizeBlobOid(newMode, newOidRaw);
+
+    if (kind === "R" || kind === "C") {
+      const oldPath = tokens[i + 1];
+      const newPath = tokens[i + 2];
+      i += 3;
+      if (oldPath !== undefined && newPath !== undefined) {
+        entries.push({ path: newPath, oldPath, oldBlobOid, newBlobOid });
+      }
+      continue;
+    }
+
+    const filePath = tokens[i + 1];
+    i += 2;
+    if (filePath !== undefined) {
+      entries.push({ path: filePath, oldBlobOid, newBlobOid });
+    }
+  }
+
+  return entries;
+}
+
 export function parseNumstatZ(raw: string): ParsedNumstatEntry[] {
   if (raw.length === 0) {
     return [];
@@ -3810,7 +3877,7 @@ export class GitWorktreeService {
     // Run metadata + capped unified diff in parallel to eliminate one full git diff round-trip.
     // Use Promise.allSettled so no git diff child process outlives the caller or semaphore on error.
     const hardCapBytes = maxPatchBytes + 64 * 1024;
-    const [nameStatusSettled, numstatSettled, patchSettled] = await Promise.allSettled([
+    const [nameStatusSettled, numstatSettled, rawSettled, patchSettled] = await Promise.allSettled([
       this.runGit(
         repoPath,
         ["diff", "--name-status", "-M", "-z", baseCommit, diffTargetRef],
@@ -3820,6 +3887,12 @@ export class GitWorktreeService {
       this.runGit(
         repoPath,
         ["diff", "--numstat", "-M", "-z", baseCommit, diffTargetRef],
+        false,
+        false,
+      ),
+      this.runGit(
+        repoPath,
+        ["diff", "--raw", "--no-abbrev", "-M", "-z", baseCommit, diffTargetRef],
         false,
         false,
       ),
@@ -3844,15 +3917,20 @@ export class GitWorktreeService {
     if (numstatSettled.status === "rejected") {
       throw numstatSettled.reason;
     }
+    if (rawSettled.status === "rejected") {
+      throw rawSettled.reason;
+    }
     if (patchSettled.status === "rejected") {
       throw patchSettled.reason;
     }
     const nameStatusRes = nameStatusSettled.value;
     const numstatRes = numstatSettled.value;
+    const rawRes = rawSettled.value;
     const patchRes = patchSettled.value;
 
     const nameStatusEntries = parseNameStatusZ(nameStatusRes.stdout);
     const numstatEntries = parseNumstatZ(numstatRes.stdout);
+    const rawEntries = parseRawDiffZ(rawRes.stdout);
 
     if (nameStatusEntries.length === 0 && numstatEntries.length === 0) {
       return {
@@ -3867,6 +3945,10 @@ export class GitWorktreeService {
     const numstatByPath = new Map<string, ParsedNumstatEntry>();
     for (const entry of numstatEntries) {
       numstatByPath.set(entry.path, entry);
+    }
+    const rawByPath = new Map<string, ParsedRawDiffEntry>();
+    for (const entry of rawEntries) {
+      rawByPath.set(entry.path, entry);
     }
 
     const sections = splitUnifiedDiffSections(patchRes.stdout);
@@ -3915,6 +3997,14 @@ export class GitWorktreeService {
         }
       }
 
+      const rawMeta = rawByPath.get(meta.path) ?? rawEntries[idx];
+      const binaryFields = binary
+        ? {
+            oldBlobOid: rawMeta?.oldBlobOid ?? null,
+            newBlobOid: rawMeta?.newBlobOid ?? null,
+          }
+        : {};
+
       const entry: DiffFileEntry =
         meta.oldPath !== undefined
           ? {
@@ -3924,6 +4014,7 @@ export class GitWorktreeService {
               additions,
               deletions,
               binary,
+              ...binaryFields,
               patch,
             }
           : {
@@ -3932,6 +4023,7 @@ export class GitWorktreeService {
               additions,
               deletions,
               binary,
+              ...binaryFields,
               patch,
             };
       files.push(entry);

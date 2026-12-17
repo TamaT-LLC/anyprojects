@@ -55,6 +55,12 @@ const MODELS = [
     config: "ExecutionPlanBarrier.cfg",
     view: "ExecutionPlanBarrier.view.mjs",
   },
+  {
+    name: "media-cas-lifecycle",
+    spec: "MediaCasLifecycle.tla",
+    config: "MediaCasLifecycle.cfg",
+    view: "MediaCasLifecycle.view.mjs",
+  },
 ];
 
 function parseCliMode(argv) {

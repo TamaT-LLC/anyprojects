@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { ArenaPreviewResult } from "@anyprojects/contracts";
+import { openVerifiedFile } from "../media/verified-open.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 
 // Only web artifacts, never a general-purpose file server or project runner.
@@ -121,50 +121,36 @@ function allowedPath(path: string): boolean {
 }
 
 async function openVerifiedArtifact(root: string, path: string) {
-  if (!allowedPath(path)) return null;
-  const absolute = join(root, path);
-  // The root is already canonical. Check the path on both sides of open, including
-  // directory symlinks, and compare the inode to reject replacements during open.
-  if ((await realpath(absolute)) !== absolute) return null;
-  const handle = await open(
-    absolute,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
-  let keepOpen = false;
-  try {
-    const stat = await handle.stat();
-    const max = path.endsWith(".html") ? MAX_HTML_BYTES : MAX_BYTES;
-    if (!stat.isFile() || stat.size < 1 || stat.size > max || stat.nlink !== 1) return null;
-    const current = await lstat(absolute);
-    if (
-      current.dev !== stat.dev ||
-      current.ino !== stat.ino ||
-      (await realpath(absolute)) !== absolute
-    ) {
-      return null;
-    }
-    keepOpen = true;
-    return { handle, stat };
-  } finally {
-    if (!keepOpen) {
-      await handle.close();
-    }
+  if (!allowedPath(path)) return { ok: false as const, missing: false };
+  const max = path.endsWith(".html") ? MAX_HTML_BYTES : MAX_BYTES;
+  const res = await openVerifiedFile({
+    rootDir: root,
+    relativePath: path,
+    maxBytes: max,
+    minBytes: 1,
+    requireCanonicalRoot: true,
+  });
+  if (!res.ok) {
+    return { ok: false as const, missing: res.reason === "not_found" };
   }
+  return { ok: true as const, handle: res.handle, stat: res.stat };
 }
 
 async function readArtifact(root: string, path: string) {
   const opened = await openVerifiedArtifact(root, path);
-  if (!opened) return null;
+  if (!opened.ok) {
+    return { ok: false as const, missing: opened.missing };
+  }
   const { handle, stat } = opened;
   try {
     const body = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < body.length) {
       const { bytesRead } = await handle.read(body, offset, body.length - offset, offset);
-      if (bytesRead === 0) return null;
+      if (bytesRead === 0) return { ok: false as const, missing: false };
       offset += bytesRead;
     }
-    return { body, modifiedAt: stat.mtimeMs };
+    return { ok: true as const, body, modifiedAt: stat.mtimeMs };
   } finally {
     await handle.close();
   }
@@ -172,7 +158,7 @@ async function readArtifact(root: string, path: string) {
 
 async function statArtifact(root: string, path: string) {
   const opened = await openVerifiedArtifact(root, path);
-  if (!opened) return null;
+  if (!opened.ok) return null;
   const { handle, stat } = opened;
   await handle.close();
   return { modifiedAt: stat.mtimeMs };
@@ -199,8 +185,10 @@ async function discover({ threadId, worktreePath }: Candidate): Promise<Site | U
       try {
         const kind = entry.endsWith(".html") ? "site" : "image";
         const artifact = await readArtifact(root, entry);
-        if (!artifact) {
-          reason = "unreadable";
+        if (!artifact.ok) {
+          if (!artifact.missing) {
+            reason = "unreadable";
+          }
           continue;
         }
         if (kind === "site" && UNBUILT_SOURCE_SCRIPT_RE.test(artifact.body.toString("utf8"))) {
@@ -277,11 +265,13 @@ async function respond(req: IncomingMessage, res: ServerResponse, site: Site, ho
   const path = resolveAsset(site, req.url ?? "");
   if (!path) return fail(res);
   const isHead = req.method === "HEAD";
-  const body = isHead
-    ? (await statArtifact(site.root, path))
-      ? null
-      : undefined
-    : (await readArtifact(site.root, path))?.body;
+  let body: Buffer | null | undefined;
+  if (isHead) {
+    body = (await statArtifact(site.root, path)) ? null : undefined;
+  } else {
+    const readRes = await readArtifact(site.root, path);
+    body = readRes.ok ? readRes.body : undefined;
+  }
   if (body === undefined) return fail(res);
   const origin = `http://${host}`;
   const type = CONTENT_TYPES.get(extname(path).toLowerCase()) ?? "application/octet-stream";

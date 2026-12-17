@@ -8,6 +8,19 @@ ignored_paths = [
     "apps/mobile/ios",
     "apps/mobile/android",
     "apps/mobile/dist",
+    "apps/web/dist",
+    "apps/server/dist",
+    "apps/desktop/dist",
+    "apps/mcp-bridge/dist",
+    "packages/contracts/dist",
+    "packages/acp-adapters/dist",
+    "services/push-relay/dist",
+    "apps/mcp-bridge/test",
+    "apps/mobile/test",
+    "apps/server/test",
+    "apps/web/test",
+    "packages/acp-adapters/test",
+    "services/push-relay/test",
 ]
 
 [build]
@@ -17,6 +30,19 @@ ignored_paths = [
     "apps/mobile/ios",
     "apps/mobile/android",
     "apps/mobile/dist",
+    "apps/web/dist",
+    "apps/server/dist",
+    "apps/desktop/dist",
+    "apps/mcp-bridge/dist",
+    "packages/contracts/dist",
+    "packages/acp-adapters/dist",
+    "services/push-relay/dist",
+    "apps/mcp-bridge/test",
+    "apps/mobile/test",
+    "apps/server/test",
+    "apps/web/test",
+    "packages/acp-adapters/test",
+    "services/push-relay/test",
 ]
 
 [strict]
@@ -140,7 +166,7 @@ target = { kind = "package", field = "display_name", match = "prefix", value = "
 ] }
 
 [[policy.rules]]
-id = "state-machine-no-io-internal"
+id = "state-machine-allowed-boundaries"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -149,33 +175,10 @@ precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
 source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/**", cardinality = "many", exclude = [
+target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
     { field = "path", match = "glob", value = "apps/server/src/orchestrator/**" },
+    { field = "path", match = "glob", value = "packages/contracts/**" },
 ] }
-
-[[policy.rules]]
-id = "state-machine-no-mcp-bridge"
-kind = "layer_boundary"
-severity = "error"
-profiles = {}
-condition = { op = "eq", key = "phase", value = "source" }
-precisions = ["exact", "overapprox", "heuristic", "observed"]
-resolution_statuses = ["resolved", "candidates"]
-evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/mcp-bridge/**", cardinality = "many" }
-
-[[policy.rules]]
-id = "state-machine-no-acp"
-kind = "layer_boundary"
-severity = "error"
-profiles = {}
-condition = { op = "eq", key = "phase", value = "source" }
-precisions = ["exact", "overapprox", "heuristic", "observed"]
-resolution_statuses = ["resolved", "candidates"]
-evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
 
 [[policy.rules]]
 id = "no-workspace-package-cycles"

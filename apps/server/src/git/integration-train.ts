@@ -9,12 +9,14 @@ import {
   EMPTY_TEST_DELTA_SUMMARY,
   type IntegrationTrain,
   type IntegrationTrainMember,
+  type MediaArtifact,
   type RepositoryVerificationSpec,
   type TestDeltaSummary,
   type TrustLevel,
   type VerificationRun,
   type VerificationSandboxMode,
 } from "@anyprojects/contracts";
+import { MediaCasStore } from "../media/cas-store.js";
 import type { ApprovedVerificationSnapshot } from "../verification/runner.js";
 import { isOsSandboxAvailable, runCommandsInVerificationSandbox } from "../verification/sandbox.js";
 import { computeTestDeltaSummary } from "../verification/test-delta.js";
@@ -223,6 +225,13 @@ export interface VerifyIntegrationTrainInput {
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly shimPath?: string;
   readonly signal?: AbortSignal;
+  readonly casStore?: MediaCasStore;
+  readonly harvestMedia?: boolean;
+  readonly onMediaHarvested?: (
+    mediaArtifacts: readonly MediaArtifact[],
+    harvestWarnings: readonly string[],
+    releaseLeases: () => void,
+  ) => void;
   readonly onApprovalRequired?: (info: {
     readonly baseRef: string | null;
     readonly baseSha: string;
@@ -248,6 +257,8 @@ export interface VerifyIntegrationTrainResult {
   readonly conflictingFiles: readonly string[];
   readonly errorKind: string | null;
   readonly detail?: string;
+  readonly harvestedMedia?: readonly MediaArtifact[];
+  readonly harvestWarnings?: readonly string[];
 }
 
 export interface AdoptIntegrationTrainMergeInput {
@@ -980,6 +991,11 @@ export class IntegrationTrainService {
       };
     }
 
+    const effectiveCasStore =
+      input.harvestMedia === false
+        ? null
+        : (input.casStore ?? new MediaCasStore({ dataDir: input.dataDir }));
+
     const execRes = await runCommandsInVerificationSandbox({
       runId,
       threadId: primaryThreadId,
@@ -998,7 +1014,29 @@ export class IntegrationTrainService {
       ...(input.hostEnv ? { hostEnv: input.hostEnv } : {}),
       ...(input.shimPath ? { shimPath: input.shimPath } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
+      harvestMedia: effectiveCasStore
+        ? {
+            casStore: effectiveCasStore,
+            projectId: input.projectId,
+            repoId: input.repoId,
+            source: { kind: "repository_verification", runId },
+            trustLevel,
+            ...(input.spec.artifactGlobs !== undefined
+              ? { artifactGlobs: input.spec.artifactGlobs }
+              : {}),
+            now: this.now,
+          }
+        : false,
     });
+
+    const harvestedMedia = execRes.harvestedMedia ?? [];
+    const harvestWarnings = execRes.harvestWarnings ?? [];
+    const releaseLeases = execRes.releaseMediaLeases ?? (() => {});
+    if (input.onMediaHarvested) {
+      input.onMediaHarvested(harvestedMedia, harvestWarnings, releaseLeases);
+    } else {
+      releaseLeases();
+    }
 
     const logBlobSha256 = input.onLogOutput ? await input.onLogOutput(execRes.logBuffer) : null;
     const allSpecCommandsExecuted =
@@ -1023,6 +1061,7 @@ export class IntegrationTrainService {
       testDelta,
       sandboxMode,
       envFingerprint: execRes.envFingerprint,
+      ...(harvestWarnings.length > 0 ? { harvestWarnings } : {}),
     });
 
     return {
@@ -1037,6 +1076,8 @@ export class IntegrationTrainService {
       conflictingThreadId: null,
       conflictingFiles: [],
       errorKind: execRes.errorKind,
+      ...(harvestedMedia.length > 0 ? { harvestedMedia } : {}),
+      ...(harvestWarnings.length > 0 ? { harvestWarnings } : {}),
     };
   }
 

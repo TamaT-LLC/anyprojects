@@ -6,6 +6,8 @@ import type { EventSink } from "../db/event-sink.js";
 import type { JournalDb } from "../db/journal-db.js";
 import type { MainDb, OutboxRow, ProcessRow } from "../db/main-db.js";
 import { GitCheckpointService } from "../git/checkpoint.js";
+import type { MediaCasStore, MediaCasSweepResult } from "../media/cas-store.js";
+import type { DiffBlobRegistry } from "../media/diff-blobs.js";
 import { decide, type OrchestratorState } from "./state-machine.js";
 
 export const DEFAULT_CRASH_LOOP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
@@ -152,6 +154,10 @@ export interface StartupRecoveryDependencies {
   ) => Promise<ReaperResult> | ReaperResult;
   /** Step 3: Clean up residual verification sandboxes outside dataDir */
   readonly cleanupVerificationSandboxes?: () => Promise<readonly string[]> | readonly string[];
+  /** Step 3: Media CAS store used to sweep staging temp files, orphan blobs, and expired media-cache. */
+  readonly mediaCasStore?: Pick<MediaCasStore, "sweepStartupOrphans">;
+  /** Step 3: Diff blob registry used to sweep leftover media-diff-cache files from crashed runs. */
+  readonly diffBlobRegistry?: Pick<DiffBlobRegistry, "sweepStartupCache">;
   /** Step 7: Start control.sock (0600) and 127.0.0.1:<port> listeners */
   readonly startListeners?: (context: {
     readonly safeMode: SafeModeState;
@@ -180,6 +186,8 @@ export interface StartupRecoveryReport {
   readonly prunedRepoIds: readonly string[];
   readonly removedStaleLockPaths: readonly string[];
   readonly removedVerificationSandboxPaths: readonly string[];
+  readonly mediaCasSweep?: MediaCasSweepResult;
+  readonly removedDiffCacheFiles?: number;
   readonly interruptedTurnIds: readonly string[];
   readonly interruptedVerificationRunIds: readonly string[];
   readonly interruptedIntegrationTrainIds: readonly string[];
@@ -294,6 +302,15 @@ export async function runStartupRecovery(
   if (deps.cleanupVerificationSandboxes) {
     const cleaned = await deps.cleanupVerificationSandboxes();
     removedVerificationSandboxPaths.push(...cleaned);
+  }
+  let mediaCasSweep: MediaCasSweepResult | undefined;
+  if (deps.mediaCasStore) {
+    const referencedSha256s = new Set(deps.mainDb.listAllAvailableMediaSha256s());
+    mediaCasSweep = await deps.mediaCasStore.sweepStartupOrphans(referencedSha256s);
+  }
+  let removedDiffCacheFiles: number | undefined;
+  if (deps.diffBlobRegistry) {
+    removedDiffCacheFiles = await deps.diffBlobRegistry.sweepStartupCache();
   }
 
   // Step 4: Interrupt dispatched/streaming turns & inflight verification runs/trains (NEVER re-send)
@@ -531,6 +548,8 @@ export async function runStartupRecovery(
     prunedRepoIds,
     removedStaleLockPaths,
     removedVerificationSandboxPaths,
+    ...(mediaCasSweep !== undefined ? { mediaCasSweep } : {}),
+    ...(removedDiffCacheFiles !== undefined ? { removedDiffCacheFiles } : {}),
     interruptedTurnIds,
     interruptedVerificationRunIds,
     interruptedIntegrationTrainIds,

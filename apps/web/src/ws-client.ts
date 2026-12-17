@@ -6,7 +6,10 @@ import {
   type EngineId,
   type ExtraAllowedCommandRule,
   isClientFrameAllowedForAuthContext,
+  MAX_E2EE_MEDIA_CHUNK_BYTES,
   type MaxRepairAttempts,
+  type MediaErrorCode,
+  type MediaTicketTarget,
   type ModelCatalog,
   type PermissionDecision,
   type PushPlatform,
@@ -50,6 +53,16 @@ import {
   type WsTokenTrustOptions,
 } from "./remote-auth.js";
 import { isPendingChatCommand, type WorkspaceStore } from "./store.js";
+
+export class MediaWsRequestError extends Error {
+  readonly code: MediaErrorCode | "CONNECTION_CLOSED" | "NOT_CONNECTED";
+
+  constructor(code: MediaErrorCode | "CONNECTION_CLOSED" | "NOT_CONNECTED", message: string) {
+    super(message);
+    this.name = "MediaWsRequestError";
+    this.code = code;
+  }
+}
 
 export type ConnectionStatus = "disconnected" | "connecting" | "connected" | "reconnecting";
 
@@ -209,6 +222,61 @@ function isServerFrame(value: unknown): value is ServerFrame {
     }
     frame.qrPayload = normalizedQr;
     return true;
+  }
+  if (t === "mediaTicket") {
+    const frame = value as { url?: unknown; expiresAt?: unknown };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.url === "string" &&
+      typeof frame.expiresAt === "number"
+    );
+  }
+  if (t === "mediaOpened") {
+    const frame = value as {
+      transferId?: unknown;
+      mimeType?: unknown;
+      totalBytes?: unknown;
+      sha256?: unknown;
+    };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.transferId === "string" &&
+      typeof frame.mimeType === "string" &&
+      typeof frame.totalBytes === "number" &&
+      typeof frame.sha256 === "string"
+    );
+  }
+  if (t === "mediaChunk") {
+    const frame = value as {
+      transferId?: unknown;
+      offset?: unknown;
+      dataBase64Url?: unknown;
+      eof?: unknown;
+    };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.transferId === "string" &&
+      typeof frame.offset === "number" &&
+      typeof frame.dataBase64Url === "string" &&
+      typeof frame.eof === "boolean"
+    );
+  }
+  if (t === "mediaHistory") {
+    const frame = value as { threadId?: unknown; artifacts?: unknown; hasMore?: unknown };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.threadId === "string" &&
+      Array.isArray(frame.artifacts) &&
+      typeof frame.hasMore === "boolean"
+    );
+  }
+  if (t === "mediaError") {
+    const frame = value as { code?: unknown; message?: unknown };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.code === "string" &&
+      typeof frame.message === "string"
+    );
   }
   return (
     t === "snapshot" ||
@@ -512,6 +580,119 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
   }
   const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
+  type MediaResponseFrame = Extract<
+    ServerFrame,
+    { t: "mediaTicket" | "mediaOpened" | "mediaChunk" | "mediaHistory" }
+  >;
+  const pendingMediaRequests = new Map<
+    string,
+    {
+      readonly expectedType: MediaResponseFrame["t"];
+      readonly resolve: (frame: MediaResponseFrame) => void;
+      readonly reject: (err: MediaWsRequestError) => void;
+    }
+  >();
+  function rejectPendingMediaRequests(reason: string): void {
+    if (pendingMediaRequests.size === 0) {
+      return;
+    }
+    const entries = Array.from(pendingMediaRequests.values());
+    pendingMediaRequests.clear();
+    for (const entry of entries) {
+      entry.reject(new MediaWsRequestError("CONNECTION_CLOSED", reason));
+    }
+  }
+  function sendMediaRequest<K extends MediaResponseFrame["t"]>(
+    frame: ClientFrame & { readonly requestId: string },
+    expectedType: K,
+  ): Promise<Extract<MediaResponseFrame, { t: K }>> {
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return Promise.reject(
+        new MediaWsRequestError("FORBIDDEN", `${frame.t} is not allowed for this auth context.`),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      pendingMediaRequests.set(frame.requestId, {
+        expectedType,
+        resolve: (response) => resolve(response as Extract<MediaResponseFrame, { t: K }>),
+        reject,
+      });
+      if (!sendFrame(frame)) {
+        pendingMediaRequests.delete(frame.requestId);
+        reject(new MediaWsRequestError("NOT_CONNECTED", "Daemon WebSocket is not connected."));
+      }
+    });
+  }
+  function requestMediaTicket(
+    target: MediaTicketTarget,
+  ): Promise<Extract<ServerFrame, { t: "mediaTicket" }>> {
+    return sendMediaRequest(
+      {
+        t: "media.issueTicket",
+        requestId: ulid(),
+        target,
+      },
+      "mediaTicket",
+    );
+  }
+  function openMediaTransfer(
+    artifactId: string,
+    openOptions?: { readonly preferMp4?: boolean; readonly target?: MediaTicketTarget },
+  ): Promise<Extract<ServerFrame, { t: "mediaOpened" }>> {
+    return sendMediaRequest(
+      {
+        t: "media.open",
+        requestId: ulid(),
+        ...(openOptions?.target ? { target: openOptions.target } : { artifactId }),
+        ...(openOptions?.preferMp4 !== undefined ? { preferMp4: openOptions.preferMp4 } : {}),
+      },
+      "mediaOpened",
+    );
+  }
+  function readMediaChunk(
+    transferId: string,
+    offset: number,
+    length: number = MAX_E2EE_MEDIA_CHUNK_BYTES,
+  ): Promise<Extract<ServerFrame, { t: "mediaChunk" }>> {
+    return sendMediaRequest(
+      {
+        t: "media.readChunk",
+        requestId: ulid(),
+        transferId,
+        offset,
+        length,
+      },
+      "mediaChunk",
+    );
+  }
+  function closeMediaTransfer(transferId: string): boolean {
+    const frame: ClientFrame = {
+      t: "media.close",
+      transferId,
+      requestId: ulid(),
+    };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return false;
+    }
+    return sendFrame(frame);
+  }
+  function requestMediaHistory(
+    threadId: string,
+    historyOptions?: { readonly beforeCreatedAt?: number; readonly limit?: number },
+  ): Promise<Extract<ServerFrame, { t: "mediaHistory" }>> {
+    return sendMediaRequest(
+      {
+        t: "media.listHistory",
+        requestId: ulid(),
+        threadId,
+        ...(historyOptions?.beforeCreatedAt !== undefined
+          ? { beforeCreatedAt: historyOptions.beforeCreatedAt }
+          : {}),
+        ...(historyOptions?.limit !== undefined ? { limit: historyOptions.limit } : {}),
+      },
+      "mediaHistory",
+    );
+  }
   function listDirectory(path: string): Promise<RepositoryDirectory | null> {
     const requestId = ulid();
     return new Promise((resolve) => {
@@ -528,6 +709,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function clearPendingQueries() {
     for (const finish of directoryRequests.values()) finish(null);
     for (const id of catalogRequests.keys()) finishModels(id);
+    rejectPendingMediaRequests("WebSocket connection closed.");
   }
 
   function loadModels(engine: EngineId, threadId?: string): Promise<ModelCatalog> {
@@ -790,6 +972,34 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "modelCatalog") {
         finishModels(parsed.requestId, parsed.catalog);
+        return;
+      }
+      if (
+        parsed.t === "mediaTicket" ||
+        parsed.t === "mediaOpened" ||
+        parsed.t === "mediaChunk" ||
+        parsed.t === "mediaHistory" ||
+        parsed.t === "mediaError"
+      ) {
+        const pending = pendingMediaRequests.get(parsed.requestId);
+        if (parsed.t === "mediaHistory" && parsed.artifacts.length > 0) {
+          store.mergeMediaArtifacts(parsed.artifacts);
+        }
+        if (pending) {
+          pendingMediaRequests.delete(parsed.requestId);
+          if (parsed.t === "mediaError") {
+            pending.reject(new MediaWsRequestError(parsed.code, parsed.message));
+          } else if (parsed.t !== pending.expectedType) {
+            pending.reject(
+              new MediaWsRequestError(
+                "INTERNAL",
+                `Unexpected response frame '${parsed.t}' for '${pending.expectedType}'.`,
+              ),
+            );
+          } else {
+            pending.resolve(parsed);
+          }
+        }
         return;
       }
       if (parsed.t === "arenaPreview") {
@@ -2140,6 +2350,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    requestMediaTicket,
+    openMediaTransfer,
+    readMediaChunk,
+    closeMediaTransfer,
+    requestMediaHistory,
     listDirectory,
     loadModels,
     requestDiff,

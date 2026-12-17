@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
+import { dirname, join, resolve } from "node:path";
 import {
   ALL_ROUTING_SLOTS,
   CHAT_SCOPE,
@@ -13,8 +14,11 @@ import {
   type InboxNotificationPointer,
   inferModelFamily,
   isAvailabilityErrorKind,
+  MAX_ARTIFACTS_PER_SOURCE,
+  MAX_SOURCE_TOTAL_ARTIFACT_BYTES,
   type McpUdsRequest,
   type McpUdsResponse,
+  type MediaArtifact,
   type ModelFamily,
   type PlanNodeStage,
   type ProofMode,
@@ -45,6 +49,8 @@ import {
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
 import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
+import { MediaCasStore } from "../media/cas-store.js";
+import { normalizeVerifiedRelativePath } from "../media/verified-open.js";
 import {
   buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
@@ -126,6 +132,9 @@ export interface UdsMcpServerOptions {
   readonly installedEngines?:
     | Partial<Record<EngineId, boolean>>
     | (() => Partial<Record<EngineId, boolean>>);
+  readonly mediaCasStore?: MediaCasStore;
+  readonly dataDir?: string;
+  readonly resolveWorkspaceDir?: (threadId: string) => string | undefined;
   readonly nextId?: () => string;
   readonly now?: () => number;
 }
@@ -455,6 +464,10 @@ export class UdsMcpServer {
     | undefined;
   private onWorkerPendingLaunch: ((request: PendingWorkerLaunchRequest) => void) | undefined;
   private readonly installedEnginesProvider: (() => Partial<Record<EngineId, boolean>>) | undefined;
+  private mediaCasStore: MediaCasStore | undefined;
+  private readonly dataDir: string | undefined;
+  private resolveWorkspaceDir: ((threadId: string) => string | undefined) | undefined;
+  private readonly inFlightTurnMedia = new Map<string, { count: number; bytes: number }>();
   private readonly nextId: () => string;
   private readonly now: () => number;
 
@@ -481,8 +494,25 @@ export class UdsMcpServer {
         : optInstalled !== undefined
           ? () => optInstalled
           : undefined;
+    this.dataDir =
+      options.dataDir ??
+      (options.mainDb.dbPath !== ":memory:" ? dirname(options.mainDb.dbPath) : undefined);
+    this.mediaCasStore =
+      options.mediaCasStore ??
+      (this.dataDir
+        ? new MediaCasStore({ dataDir: this.dataDir, mainDb: this.mainDb })
+        : undefined);
+    this.resolveWorkspaceDir = options.resolveWorkspaceDir;
     this.nextId = options.nextId ?? (() => ulid());
     this.now = options.now ?? (() => Date.now());
+  }
+
+  setMediaCasStore(store: MediaCasStore): void {
+    this.mediaCasStore = store;
+  }
+
+  setWorkspaceDirResolver(resolver: (threadId: string) => string | undefined): void {
+    this.resolveWorkspaceDir = resolver;
   }
 
   setWorkerFinishCallback(
@@ -975,6 +1005,8 @@ export class UdsMcpServer {
         return this.handleProposeContextUpdate(grant, args);
       case "submit_review":
         return this.handleSubmitReview(grant, args);
+      case "attach_artifact":
+        return this.handleAttachArtifact(grant, args);
       default:
         throw new OrchestratorError("FORBIDDEN", `Unknown MCP tool "${toolName}"`);
     }
@@ -1789,6 +1821,24 @@ export class UdsMcpServer {
       }
     }
 
+    const mediaArtifacts = this.mainDb
+      .listMediaArtifactsByThread(workerThreadId, undefined, 50)
+      .map((artifact) => ({
+        id: artifact.id,
+        kind: artifact.kind,
+        relativePath: artifact.relativePath,
+        label: artifact.label ?? null,
+        mimeType: artifact.mimeType,
+        byteLength: artifact.byteLength,
+        width: artifact.width ?? null,
+        height: artifact.height ?? null,
+        durationMs: artifact.durationMs ?? null,
+        trustLevel: artifact.trustLevel,
+        availability: artifact.availability,
+        source: artifact.source,
+        createdAt: artifact.createdAt,
+      }));
+
     return {
       workerThreadId: worker.id,
       repoId: worker.repoId ?? null,
@@ -1802,6 +1852,7 @@ export class UdsMcpServer {
       latestCheckpointRef: worker.latestCheckpointRef,
       conflictThreadIds: worker.conflictThreadIds,
       recentMessages,
+      mediaArtifacts,
       ...(diffStat !== undefined ? { diffStat } : {}),
     };
   }
@@ -2322,6 +2373,242 @@ export class UdsMcpServer {
       independence,
       reviewerFamily,
     };
+  }
+
+  private resolveDefaultWorkerWorkspaceRootSync(
+    threadId: string,
+    role: ThreadRole,
+    projectId: string,
+  ): string | null {
+    const baseDataDir = this.mediaCasStore?.dataDir ?? this.dataDir;
+    if (!baseDataDir) {
+      return null;
+    }
+    const root = resolve(baseDataDir);
+    if (role === "chat" || projectId === CHAT_SCOPE) {
+      return join(root, "chats", threadId, "workspace");
+    }
+    return join(
+      root,
+      "projects",
+      projectId,
+      ...(role === "coordinator" ? ["workspace"] : ["workers", threadId]),
+    );
+  }
+
+  private async handleAttachArtifact(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (grant.role !== "worker" || this.resolveGrantWorkerIntentRole(grant) === "review") {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        'Tool "attach_artifact" is not allowed for review workers',
+      );
+    }
+
+    const rawPath = args["path"];
+    if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+      return {
+        ok: false,
+        errorCode: "INVALID_REQUEST",
+        message: 'Invalid argument "path": expected non-empty workspace-relative path',
+      };
+    }
+    const normalizedRelPath = normalizeVerifiedRelativePath(rawPath);
+    if (!normalizedRelPath) {
+      return {
+        ok: false,
+        errorCode: "INVALID_REQUEST",
+        message: `Invalid workspace-relative path: ${JSON.stringify(rawPath)}`,
+      };
+    }
+    const label = optionalString(args, "label") ?? null;
+
+    // Synchronously snapshot turnId, projectId, repoId, trustLevel, and workspaceRoot BEFORE first await.
+    const state = this.commandQueue.getState();
+    const thread = state.threads[grant.threadId];
+    if (!thread || thread.projectId !== grant.projectId) {
+      return {
+        ok: false,
+        errorCode: "NOT_FOUND",
+        message: `Worker thread ${grant.threadId} not found in project ${grant.projectId}`,
+      };
+    }
+
+    const activeTurn = this.commandQueue.getActiveTurnForThread(grant.threadId);
+    const turnId = grant.turnId ?? activeTurn?.id ?? null;
+    if (!turnId) {
+      return {
+        ok: false,
+        errorCode: "INVALID_REQUEST",
+        message: "Cannot attach artifact without an active turn",
+      };
+    }
+
+    const turn = state.turns[turnId];
+    const trustLevel: TrustLevel = turn?.trustLevel ?? grant.trustLevel ?? "trusted";
+    const commandProjectId = grant.projectId;
+    const artifactProjectId = commandProjectId === CHAT_SCOPE ? null : commandProjectId;
+    const repoId = thread.repoId ?? null;
+
+    const worktree =
+      state.worktrees[grant.threadId] ??
+      this.mainDb.getThreadWorktree(grant.threadId, repoId ?? undefined);
+    const workspaceRoot =
+      worktree?.worktreePath ??
+      this.resolveWorkspaceDir?.(grant.threadId) ??
+      this.resolveDefaultWorkerWorkspaceRootSync(grant.threadId, thread.role, commandProjectId);
+
+    if (!workspaceRoot) {
+      return {
+        ok: false,
+        errorCode: "INTERNAL",
+        message: `Unable to resolve workspace directory for thread ${grant.threadId}`,
+      };
+    }
+    if (!this.mediaCasStore) {
+      return {
+        ok: false,
+        errorCode: "INTERNAL",
+        message: "MediaCasStore is not configured on UdsMcpServer",
+      };
+    }
+
+    const existingTurnArtifacts = new Map<string, MediaArtifact>();
+    for (const art of this.mainDb.listMediaArtifactsByThread(grant.threadId, undefined, 200)) {
+      if (art.source.kind === "turn" && art.source.turnId === turnId) {
+        existingTurnArtifacts.set(art.id, art);
+      }
+    }
+    for (const art of Object.values(state.mediaArtifacts)) {
+      if (
+        art.threadId === grant.threadId &&
+        art.source.kind === "turn" &&
+        art.source.turnId === turnId
+      ) {
+        existingTurnArtifacts.set(art.id, art);
+      }
+    }
+
+    const existingCount = existingTurnArtifacts.size;
+    let existingBytes = 0;
+    for (const art of existingTurnArtifacts.values()) {
+      existingBytes += art.byteLength;
+    }
+
+    let inFlight = this.inFlightTurnMedia.get(turnId);
+    if (!inFlight) {
+      inFlight = { count: 0, bytes: 0 };
+      this.inFlightTurnMedia.set(turnId, inFlight);
+    }
+
+    if (existingCount + inFlight.count >= MAX_ARTIFACTS_PER_SOURCE) {
+      return {
+        ok: false,
+        errorCode: "TOO_LARGE",
+        message: `Turn ${turnId} already reached MAX_ARTIFACTS_PER_SOURCE (${MAX_ARTIFACTS_PER_SOURCE})`,
+      };
+    }
+    if (existingBytes + inFlight.bytes >= MAX_SOURCE_TOTAL_ARTIFACT_BYTES) {
+      return {
+        ok: false,
+        errorCode: "TOO_LARGE",
+        message: `Turn ${turnId} already reached MAX_SOURCE_TOTAL_ARTIFACT_BYTES (${MAX_SOURCE_TOTAL_ARTIFACT_BYTES} bytes)`,
+      };
+    }
+
+    inFlight.count += 1;
+    let reservedBytes = 0;
+
+    try {
+      const ingested = await this.mediaCasStore.ingestFromWorkspace({
+        rootDir: workspaceRoot,
+        relativePath: normalizedRelPath,
+        onSizeKnown: (statSize) => {
+          const totalBytes = existingBytes + (inFlight?.bytes ?? 0) + statSize;
+          if (totalBytes > MAX_SOURCE_TOTAL_ARTIFACT_BYTES) {
+            return `Turn ${turnId} total media bytes (${totalBytes}) exceeds MAX_SOURCE_TOTAL_ARTIFACT_BYTES (${MAX_SOURCE_TOTAL_ARTIFACT_BYTES})`;
+          }
+          if (inFlight) {
+            inFlight.bytes += statSize;
+            reservedBytes = statSize;
+          }
+          return null;
+        },
+      });
+
+      if (!ingested.ok) {
+        return {
+          ok: false,
+          errorCode: ingested.errorCode,
+          message: ingested.message,
+        };
+      }
+
+      try {
+        const artifact: MediaArtifact = {
+          id: this.nextId(),
+          projectId: artifactProjectId,
+          repoId,
+          threadId: grant.threadId,
+          source: { kind: "turn", turnId },
+          kind: ingested.kind,
+          relativePath: ingested.relativePath,
+          ...(label !== null ? { label } : {}),
+          mimeType: ingested.mimeType,
+          byteLength: ingested.byteLength,
+          sha256: ingested.sha256,
+          width: ingested.width,
+          height: ingested.height,
+          durationMs: null,
+          trustLevel,
+          availability: "available",
+          createdAt: this.now(),
+        };
+
+        await this.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "RecordMediaArtifacts",
+            projectId: commandProjectId,
+            threadId: grant.threadId,
+            artifacts: [artifact],
+          },
+        });
+
+        return {
+          ok: true,
+          artifactId: artifact.id,
+          kind: artifact.kind,
+          mimeType: artifact.mimeType,
+          byteLength: artifact.byteLength,
+          sha256: artifact.sha256,
+          trustLevel: artifact.trustLevel,
+          ...(artifact.width !== null && artifact.height !== null
+            ? { width: artifact.width, height: artifact.height }
+            : {}),
+        };
+      } catch (err) {
+        await this.mediaCasStore.releaseAndRollbackUncommitted(
+          ingested.sha256,
+          ingested.releaseLease,
+        );
+        return {
+          ok: false,
+          errorCode: "INTERNAL",
+          message: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        ingested.releaseLease();
+      }
+    } finally {
+      inFlight.count = Math.max(0, inFlight.count - 1);
+      inFlight.bytes = Math.max(0, inFlight.bytes - reservedBytes);
+      if (inFlight.count === 0 && inFlight.bytes === 0) {
+        this.inFlightTurnMedia.delete(turnId);
+      }
+    }
   }
 
   private requireCoordinatorCaller(grant: CapabilityTokenGrant, toolName: string): void {

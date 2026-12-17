@@ -6,12 +6,14 @@ import {
   computeVerificationSpecHash,
   computeWorkspaceManifestHash,
   DEFAULT_VERIFICATION_NETWORK_MODE,
+  type MediaArtifact,
   type TrustLevel,
   type VerificationCommandSpec,
   type VerificationSandboxMode,
   type WorkspaceManifestEntry,
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
+import { MediaCasStore } from "../media/cas-store.js";
 import {
   assertVerificationRootOutsideDataDir,
   isOsSandboxAvailable,
@@ -170,6 +172,14 @@ export interface RunWorkspaceManifestVerificationOptions {
   readonly shimPath?: string;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
+  readonly casStore?: MediaCasStore;
+  readonly artifactGlobs?: readonly string[];
+  readonly harvestMedia?: boolean;
+  readonly onMediaHarvested?: (
+    mediaArtifacts: readonly MediaArtifact[],
+    harvestWarnings: readonly string[],
+    releaseLeases: () => void,
+  ) => void;
   readonly onApprovalRequired?: (info: {
     readonly manifestSha256: string;
     readonly fileCount: number;
@@ -304,6 +314,11 @@ export async function runWorkspaceManifestVerification(
   });
 
   try {
+    const effectiveCasStore =
+      options.harvestMedia === false
+        ? null
+        : (options.casStore ?? new MediaCasStore({ dataDir: options.dataDir }));
+
     const execRes = await runCommandsInVerificationSandbox({
       runId: options.runId,
       threadId: options.threadId,
@@ -330,7 +345,29 @@ export async function runWorkspaceManifestVerification(
       ...(options.hostEnv ? { hostEnv: options.hostEnv } : {}),
       ...(options.shimPath ? { shimPath: options.shimPath } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
+      harvestMedia: effectiveCasStore
+        ? {
+            casStore: effectiveCasStore,
+            projectId: options.projectId,
+            repoId: null,
+            source: { kind: "workspace_verification", runId: options.runId },
+            trustLevel,
+            ...(options.artifactGlobs !== undefined
+              ? { artifactGlobs: options.artifactGlobs }
+              : {}),
+            now,
+          }
+        : false,
     });
+
+    const harvestedMedia = execRes.harvestedMedia ?? [];
+    const harvestWarnings = execRes.harvestWarnings ?? [];
+    const releaseLeases = execRes.releaseMediaLeases ?? (() => {});
+    if (options.onMediaHarvested) {
+      options.onMediaHarvested(harvestedMedia, harvestWarnings, releaseLeases);
+    } else {
+      releaseLeases();
+    }
 
     const logBlobSha256 = options.onLogOutput ? await options.onLogOutput(execRes.logBuffer) : null;
 
@@ -350,6 +387,7 @@ export async function runWorkspaceManifestVerification(
       logBlobSha256,
       logDigest: execRes.logDigest,
       sandboxMode,
+      ...(harvestWarnings.length > 0 ? { harvestWarnings } : {}),
       startedAt,
       endedAt: now(),
     };

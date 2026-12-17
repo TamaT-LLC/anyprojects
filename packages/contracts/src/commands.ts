@@ -47,6 +47,7 @@ import type {
   WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
+import type { MediaArtifact } from "./media.js";
 import type { RemoteScope } from "./remote.js";
 import type {
   ModelFamily,
@@ -741,6 +742,7 @@ export interface UpdateRepositoryVerificationSpecCommand {
   readonly commands: readonly VerificationCommandSpec[];
   readonly surfaceGlobs?: readonly string[];
   readonly testGlobs?: readonly string[];
+  readonly artifactGlobs?: readonly string[];
 }
 
 export interface RunVerificationCommand {
@@ -836,6 +838,8 @@ export interface RecordVerificationResultCommand {
   readonly redGreenProof?: RedGreenProof | null;
   readonly endedAt?: number;
   readonly currentLocalBaseSha?: string | null;
+  readonly mediaArtifacts?: readonly MediaArtifact[];
+  readonly harvestWarnings?: readonly string[];
 }
 
 export interface InterruptInflightVerificationsCommand {
@@ -949,6 +953,7 @@ export interface RecordIntegrationTrainCommand {
   readonly projectId: string;
   readonly train: IntegrationTrain;
   readonly verificationRun?: VerificationRun | null;
+  readonly mediaArtifacts?: readonly MediaArtifact[];
 }
 
 export interface RequestIntegrationTrainApprovalCommand {
@@ -1025,6 +1030,25 @@ export interface RecordWorkspaceVerificationResultCommand {
   readonly type: "RecordWorkspaceVerificationResult";
   readonly projectId: string;
   readonly run: WorkspaceVerificationRun;
+  readonly mediaArtifacts?: readonly MediaArtifact[];
+  readonly harvestWarnings?: readonly string[];
+}
+
+export interface RecordMediaArtifactsCommand {
+  readonly type: "RecordMediaArtifacts";
+  /** Project ID, or `CHAT_SCOPE` (`"@chats"`) for unfiled chats. */
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly artifacts: readonly MediaArtifact[];
+}
+
+export interface EvictMediaArtifactsCommand {
+  readonly type: "EvictMediaArtifacts";
+  /** Project ID, or `CHAT_SCOPE` (`"@chats"`) for unfiled chats. */
+  readonly projectId: string;
+  readonly artifactIds: readonly string[];
+  readonly evictedAt: number;
+  readonly reason: "quota" | "retention";
 }
 
 export interface RequestWorkspaceVerificationApprovalCommand {
@@ -1129,7 +1153,9 @@ export type Command =
   | RunWorkspaceVerificationCommand
   | RecordWorkspaceVerificationResultCommand
   | RequestWorkspaceVerificationApprovalCommand
-  | RecordRoutingRecommendationDecisionCommand;
+  | RecordRoutingRecommendationDecisionCommand
+  | RecordMediaArtifactsCommand
+  | EvictMediaArtifactsCommand;
 
 export type ClientCommandPayload =
   | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {
@@ -1432,6 +1458,7 @@ export type ClientCommandPayload =
       readonly commands: readonly VerificationCommandSpec[];
       readonly surfaceGlobs?: readonly string[];
       readonly testGlobs?: readonly string[];
+      readonly artifactGlobs?: readonly string[];
     }
   | {
       readonly type: "RunVerification";

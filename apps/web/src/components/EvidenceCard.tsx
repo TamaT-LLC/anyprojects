@@ -1,6 +1,8 @@
-import type { ReviewVerdictKind } from "@anyprojects/contracts";
-import { For, Show } from "solid-js";
+import type { MediaArtifact, MediaDeliveryMode, ReviewVerdictKind } from "@anyprojects/contracts";
+import { createMemo, For, Show } from "solid-js";
 import { type EvidenceStatus, shortEvidenceHash, type ThreadEvidenceState } from "../evidence.js";
+import type { MediaSessionManager } from "../media-session.js";
+import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 
 function statusBadgeClasses(status: EvidenceStatus): string {
   switch (status) {
@@ -53,11 +55,50 @@ export interface EvidenceCardProps {
   readonly canRunVerification?: boolean | undefined;
   readonly isTurnActive?: boolean | undefined;
   readonly onRunVerification?: ((baseTarget?: "local" | "remote") => void) | undefined;
+  readonly mediaArtifacts?:
+    | readonly MediaArtifact[]
+    | Readonly<Record<string, MediaArtifact>>
+    | undefined;
+  readonly mediaSession?: MediaSessionManager | undefined;
+  readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
 }
 
 export function EvidenceCard(props: EvidenceCardProps) {
+  const mediaCtx = useMediaContext();
+  const effectiveMediaSession = () => props.mediaSession ?? mediaCtx?.mediaSession;
+  const effectiveDeliveryMode = () => props.mediaDeliveryMode ?? mediaCtx?.mediaDeliveryMode();
   const run = () => props.evidence.latestRun;
   const workspaceRun = () => props.evidence.latestWorkspaceRun;
+  const capturedMedia = createMemo<readonly MediaArtifact[]>(() => {
+    const source = props.mediaArtifacts ?? mediaCtx?.mediaArtifacts();
+    if (!source) {
+      return [];
+    }
+    const repoRunId = run()?.id;
+    const wsRunId = workspaceRun()?.id;
+    if (!repoRunId && !wsRunId) {
+      return [];
+    }
+    const list = Array.isArray(source)
+      ? (source as readonly MediaArtifact[])
+      : Object.values(source as Readonly<Record<string, MediaArtifact>>);
+    return list
+      .filter(
+        (artifact) =>
+          (repoRunId !== undefined &&
+            artifact.source.kind === "repository_verification" &&
+            artifact.source.runId === repoRunId) ||
+          (wsRunId !== undefined &&
+            artifact.source.kind === "workspace_verification" &&
+            artifact.source.runId === wsRunId),
+      )
+      .sort((a, b) => a.createdAt - b.createdAt);
+  });
+  const harvestWarnings = createMemo<readonly string[]>(() => {
+    const repoWarnings = run()?.harvestWarnings ?? [];
+    const wsWarnings = workspaceRun()?.harvestWarnings ?? [];
+    return repoWarnings.length > 0 ? repoWarnings : wsWarnings;
+  });
   const redGreenProof = () => props.evidence.redGreenProof;
   const verdict = () => props.evidence.latestVerdict;
   const delta = () => run()?.testDelta;
@@ -343,6 +384,31 @@ export function EvidenceCard(props: EvidenceCardProps) {
         <p class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
           {props.evidence.staleReasons[0]}
         </p>
+      </Show>
+
+      <Show when={capturedMedia().length > 0 || harvestWarnings().length > 0}>
+        <section
+          aria-label="Captured Media"
+          data-evidence-captured-media={run()?.id ?? workspaceRun()?.id ?? ""}
+          class="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5"
+        >
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            Captured Media
+          </div>
+          <Show when={capturedMedia().length > 0}>
+            <MediaGallery
+              artifacts={capturedMedia()}
+              mediaSession={effectiveMediaSession()}
+              mediaDeliveryMode={effectiveDeliveryMode()}
+              label="Captured verification media"
+            />
+          </Show>
+          <Show when={harvestWarnings().length > 0}>
+            <ul class="space-y-0.5 text-[10.5px] text-amber-300">
+              <For each={harvestWarnings()}>{(warning) => <li>{warning}</li>}</For>
+            </ul>
+          </Show>
+        </section>
       </Show>
 
       <Show when={props.evidence.status === "failed" && (run() || workspaceRun())}>

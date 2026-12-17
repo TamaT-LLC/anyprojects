@@ -2,6 +2,8 @@ import type {
   BtwChipItem,
   EngineCircuitStatus,
   EngineId,
+  MediaArtifact,
+  MediaDeliveryMode,
   MessageItem,
   ProjectRepository,
   SafeModeState,
@@ -39,6 +41,8 @@ import {
   Show,
   Switch,
 } from "solid-js";
+import { resolveTurnMediaArtifact } from "../markdown.js";
+import type { MediaSessionManager } from "../media-session.js";
 import type { ModelHistory } from "../model-options.js";
 import { nextProjectAction } from "../project-activity.js";
 import {
@@ -56,6 +60,7 @@ import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 import { LazyPanelBoundary } from "./LazyBoundary.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
@@ -214,9 +219,19 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly canControlThread?: boolean | undefined;
   /** Phase 5: non-null disables prompt submission and explains why (supervisor / drain). */
   readonly composerBlockedReason?: string | null | undefined;
+  /** Phase 9: Media artifacts and session for Turn Media Strip & Markdown inline media. */
+  readonly mediaArtifacts?: Readonly<Record<string, MediaArtifact>> | undefined;
+  readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
+  readonly mediaSession?: MediaSessionManager | undefined;
 }
 
-function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
+function MessageCard(props: {
+  item: MessageItem;
+  isPendingAck: boolean;
+  resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
+  mediaSession?: MediaSessionManager | undefined;
+  mediaDeliveryMode?: MediaDeliveryMode | undefined;
+}) {
   const isUser = () => props.item.role === "user";
   const isThought = () => props.item.role === "thought";
 
@@ -274,7 +289,14 @@ function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
         </div>
 
         {/* Single text field rendered identically during streaming & after completion */}
-        <MarkdownRenderer text={props.item.text} streaming={props.item.status === "streaming"} />
+        <MarkdownRenderer
+          text={props.item.text}
+          streaming={props.item.status === "streaming"}
+          turnId={props.item.turnId}
+          resolveMediaArtifact={props.resolveMediaArtifact}
+          mediaSession={props.mediaSession}
+          mediaDeliveryMode={props.mediaDeliveryMode}
+        />
       </div>
     </Show>
   );
@@ -426,6 +448,12 @@ export function resolveDraftRepository(
 }
 
 export function ChatTimeline(props: ChatTimelineProps) {
+  const mediaCtx = useMediaContext();
+  const allMediaArtifacts = createMemo(
+    () => props.mediaArtifacts ?? mediaCtx?.mediaArtifacts() ?? {},
+  );
+  const effectiveMediaSession = () => props.mediaSession ?? mediaCtx?.mediaSession;
+  const effectiveDeliveryMode = () => props.mediaDeliveryMode ?? mediaCtx?.mediaDeliveryMode();
   const [comparing, setComparing] = createSignal(false);
   createEffect(
     on(
@@ -436,6 +464,54 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const timeline = createMemo(() => groupCompletedSteps(props.itemIds, props.items));
   const visibleIds = createMemo(() => timeline().visible, undefined, {
     equals: areStringListsEqual,
+  });
+  const turnMediaByTurnId = createMemo(() => {
+    const tid = props.thread?.id;
+    const map = new Map<string, MediaArtifact[]>();
+    if (!tid) {
+      return map;
+    }
+    for (const artifact of Object.values(allMediaArtifacts())) {
+      if (artifact.threadId !== tid || artifact.source.kind !== "turn") {
+        continue;
+      }
+      const list = map.get(artifact.source.turnId);
+      if (list) {
+        list.push(artifact);
+      } else {
+        map.set(artifact.source.turnId, [artifact]);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.createdAt - b.createdAt);
+    }
+    return map;
+  });
+  const lastVisibleItemIdByTurn = createMemo(() => {
+    const map = new Map<string, string>();
+    for (const id of visibleIds()) {
+      const item = props.items[id];
+      if (!item) {
+        continue;
+      }
+      if (item.kind === "message" || item.kind === "toolCall") {
+        if (item.kind === "message" && item.role === "thought" && map.has(item.turnId)) {
+          continue;
+        }
+        map.set(item.turnId, id);
+      }
+    }
+    return map;
+  });
+  const orphanTurnMediaEntries = createMemo(() => {
+    const attached = lastVisibleItemIdByTurn();
+    const entries: Array<readonly [string, readonly MediaArtifact[]]> = [];
+    for (const [turnId, artifacts] of turnMediaByTurnId().entries()) {
+      if (!attached.has(turnId) && artifacts.length > 0) {
+        entries.push([turnId, artifacts] as const);
+      }
+    }
+    return entries;
   });
   const isChat = () => props.thread?.role === "chat";
   const contextBoundary = createMemo(() => {
@@ -1041,6 +1117,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                   <MessageCard
                                     item={msg() as MessageItem}
                                     isPendingAck={isPendingMessage(itemId)}
+                                    resolveMediaArtifact={(src) =>
+                                      resolveTurnMediaArtifact(
+                                        turnMediaByTurnId().get((msg() as MessageItem).turnId),
+                                        (msg() as MessageItem).turnId,
+                                        src,
+                                      )
+                                    }
+                                    mediaSession={effectiveMediaSession()}
+                                    mediaDeliveryMode={effectiveDeliveryMode()}
                                   />
                                 )}
                               </Match>
@@ -1071,6 +1156,34 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             </Switch>
                           )}
                         </Show>
+                        <Show
+                          when={(() => {
+                            const r = item();
+                            if (!r || (r.kind !== "message" && r.kind !== "toolCall")) {
+                              return undefined;
+                            }
+                            if (lastVisibleItemIdByTurn().get(r.turnId) !== itemId) {
+                              return undefined;
+                            }
+                            const list = turnMediaByTurnId().get(r.turnId);
+                            return list && list.length > 0 ? { turnId: r.turnId, list } : undefined;
+                          })()}
+                        >
+                          {(strip) => (
+                            <section
+                              aria-label="Turn Media Strip"
+                              data-turn-media-strip={strip().turnId}
+                              class="mt-1"
+                            >
+                              <MediaGallery
+                                artifacts={strip().list}
+                                mediaSession={effectiveMediaSession()}
+                                mediaDeliveryMode={effectiveDeliveryMode()}
+                                label="Turn media attachments"
+                              />
+                            </section>
+                          )}
+                        </Show>
                         <Show when={isContextBoundary(itemId)}>
                           <p
                             role="note"
@@ -1083,6 +1196,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       </>
                     );
                   }}
+                </For>
+              </div>
+            </Show>
+            <Show when={orphanTurnMediaEntries().length > 0}>
+              <div class="ap-messages mt-3">
+                <For each={orphanTurnMediaEntries()}>
+                  {([turnId, artifacts]) => (
+                    <section aria-label="Turn Media Strip" data-turn-media-strip={turnId}>
+                      <MediaGallery
+                        artifacts={artifacts}
+                        mediaSession={effectiveMediaSession()}
+                        mediaDeliveryMode={effectiveDeliveryMode()}
+                        label="Turn media attachments"
+                      />
+                    </section>
+                  )}
                 </For>
               </div>
             </Show>

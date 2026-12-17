@@ -91,13 +91,14 @@ export interface RepositoryVerificationSpec {
   readonly commands: readonly VerificationCommandSpec[];
   readonly surfaceGlobs: readonly string[];
   readonly testGlobs: readonly string[];
+  readonly artifactGlobs?: readonly string[];
   readonly specHash: string;
   readonly updatedAt: number;
 }
 
 export type VerificationSpecHashInput = Pick<
   RepositoryVerificationSpec,
-  "commands" | "surfaceGlobs" | "testGlobs"
+  "commands" | "surfaceGlobs" | "testGlobs" | "artifactGlobs"
 >;
 
 export type VerificationRequestedScope = "contract_partial" | "full_adoptable";
@@ -188,6 +189,7 @@ export interface VerificationRun {
   readonly sandboxMode: VerificationSandboxMode | null;
   readonly envFingerprint: string | null;
   readonly redGreenProof?: RedGreenProof | null;
+  readonly harvestWarnings?: readonly string[];
   readonly startedAt: number;
   readonly endedAt: number | null;
 }
@@ -448,6 +450,7 @@ export interface WorkspaceVerificationRun {
   readonly logBlobSha256: string | null;
   readonly logDigest: string | null;
   readonly sandboxMode: VerificationSandboxMode | null;
+  readonly harvestWarnings?: readonly string[];
   readonly startedAt: number;
   readonly endedAt: number | null;
 }
@@ -673,6 +676,7 @@ export function computeVerificationSpecHash(spec: VerificationSpecHashInput): st
     })),
     surfaceGlobs: spec.surfaceGlobs,
     testGlobs: spec.testGlobs,
+    ...(spec.artifactGlobs !== undefined ? { artifactGlobs: spec.artifactGlobs } : {}),
   };
   return sha256Hex(canonicalJsonStringify(normalized));
 }

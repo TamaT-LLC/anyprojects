@@ -40,6 +40,12 @@ import type {
 } from "./evidence.js";
 import type { LibraryItem } from "./library.js";
 import type {
+  MediaArtifact,
+  MediaDeliveryMode,
+  MediaErrorCode,
+  MediaTicketTarget,
+} from "./media.js";
+import type {
   IssuedDeviceToken,
   PairedDeviceRecord,
   RemoteAuthContext,
@@ -130,6 +136,19 @@ export type ProjectionOp =
   | {
       readonly op: "workspaceVerificationRun.upserted";
       readonly run: WorkspaceVerificationRun;
+    }
+  | {
+      readonly op: "mediaArtifact.recorded";
+      readonly projectId: string | null;
+      readonly threadId: string;
+      readonly artifacts: readonly MediaArtifact[];
+    }
+  | {
+      readonly op: "mediaArtifact.evicted";
+      readonly projectId: string | null;
+      readonly artifactIds: readonly string[];
+      readonly evictedAt: number;
+      readonly reason: "quota" | "retention";
     };
 
 export type McpUdsMethod = "initialize" | "tools/list" | "tools/call";
@@ -207,6 +226,10 @@ export interface WorkspaceProjectionSnapshot {
   readonly workspaceVerificationRuns?: Readonly<Record<string, WorkspaceVerificationRun>>;
   /** Phase 8: Current live SHA-256 workspace manifest per Non-Git thread ID. */
   readonly liveManifestSha256ByThread?: Readonly<Record<string, string>>;
+  /** Phase 9: Media artifacts bounded per thread/run scope, keyed by `artifact.id`. */
+  readonly mediaArtifacts?: Readonly<Record<string, MediaArtifact>>;
+  /** Phase 9: Server-determined media delivery mode for this connection. */
+  readonly mediaDeliveryMode?: MediaDeliveryMode;
   /** Phase 5 (daemon-wide): paired remote devices keyed by device id. Never includes tokens. */
   readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
   readonly tailscaleStatus?: TailscaleStatus | null;
@@ -321,6 +344,46 @@ export type ServerFrame =
       readonly t: "mobile.pairingTicketIssued";
       readonly commandId: string;
       readonly qrPayload: MobilePairingTicketQrPayload;
+    }
+  | {
+      readonly t: "mediaTicket";
+      readonly requestId: string;
+      readonly url: string;
+      readonly expiresAt: number;
+      readonly mimeType?: string;
+      readonly byteLength?: number;
+      readonly sha256?: string;
+      readonly transcodeStatus?: "native" | "transcoded" | "transcode_unavailable";
+    }
+  | {
+      readonly t: "mediaOpened";
+      readonly requestId: string;
+      readonly transferId: string;
+      readonly mimeType: string;
+      readonly totalBytes: number;
+      readonly sha256: string;
+      readonly transcodeStatus?: "native" | "transcoded" | "transcode_unavailable";
+    }
+  | {
+      readonly t: "mediaChunk";
+      readonly requestId: string;
+      readonly transferId: string;
+      readonly offset: number;
+      readonly dataBase64Url: string;
+      readonly eof: boolean;
+    }
+  | {
+      readonly t: "mediaHistory";
+      readonly requestId: string;
+      readonly threadId: string;
+      readonly artifacts: readonly MediaArtifact[];
+      readonly hasMore: boolean;
+    }
+  | {
+      readonly t: "mediaError";
+      readonly requestId: string;
+      readonly code: MediaErrorCode;
+      readonly message: string;
     };
 
 export type ClientFrame =
@@ -359,6 +422,37 @@ export type ClientFrame =
   | {
       readonly t: "clientPresence";
       readonly foreground: boolean;
+    }
+  | {
+      readonly t: "media.issueTicket";
+      readonly requestId: string;
+      readonly target: MediaTicketTarget;
+    }
+  | {
+      readonly t: "media.open";
+      readonly requestId: string;
+      readonly artifactId?: string;
+      readonly target?: MediaTicketTarget;
+      readonly preferMp4?: boolean;
+    }
+  | {
+      readonly t: "media.readChunk";
+      readonly requestId: string;
+      readonly transferId: string;
+      readonly offset: number;
+      readonly length: number;
+    }
+  | {
+      readonly t: "media.close";
+      readonly transferId: string;
+      readonly requestId?: string;
+    }
+  | {
+      readonly t: "media.listHistory";
+      readonly requestId: string;
+      readonly threadId: string;
+      readonly beforeCreatedAt?: number;
+      readonly limit?: number;
     }
   | {
       readonly t: "command";

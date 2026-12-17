@@ -426,14 +426,14 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     });
     const workerBridge = McpStdioClient.spawn(sockPath, workerGrant.token);
 
-    // Worker tools/list -> MUST expose ONLY the 4 Worker tools
+    // Worker tools/list -> MUST expose ONLY the 5 Worker tools
     const workerInit = await workerBridge.request("initialize");
     expect(String(workerInit.result?.["instructions"] ?? "")).toContain("WORKER");
 
     const workerList = await workerBridge.request("tools/list");
     const workerTools = (workerList.result?.["tools"] as Array<{ name: string }>) ?? [];
     expect(workerTools.map((t) => t.name)).toEqual([...WORKER_TOOL_NAMES]);
-    expect(workerTools).toHaveLength(4);
+    expect(workerTools).toHaveLength(5);
 
     // Worker attempting a Coordinator tool (`spawn_worker`) -> forbidden (-32004)!
     const workerSpawnAttempt = await workerBridge.callTool("spawn_worker", {

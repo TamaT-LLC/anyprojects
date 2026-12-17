@@ -98,10 +98,13 @@ export function migratePhase7Schema(db: Database.Database): void {
       ["plan_node_id", "TEXT"],
     ]);
     ensureColumnsIdempotent(db, "turns", [["ordinal", "INTEGER"]]);
+    ensureColumnsIdempotent(db, "repository_verification_specs", [["artifact_globs_json", "TEXT"]]);
     ensureColumnsIdempotent(db, "verification_runs", [
       ["base_target", "TEXT CHECK (base_target IS NULL OR base_target IN ('local', 'remote'))"],
       ["red_green_proof_json", "TEXT"],
+      ["harvest_warnings_json", "TEXT"],
     ]);
+    ensureColumnsIdempotent(db, "workspace_verification_runs", [["harvest_warnings_json", "TEXT"]]);
     ensureColumnsIdempotent(db, "decisions", [
       [
         "risk_level",

@@ -155,7 +155,8 @@ export type AggregateKind =
   | "subscription"
   | "verification"
   | "decision"
-  | "plan";
+  | "plan"
+  | "media";
 
 export type MaxRepairAttempts = 1 | 2 | 3;
 
@@ -364,6 +365,8 @@ export interface DiffFileEntry {
   readonly additions: number;
   readonly deletions: number;
   readonly binary: boolean;
+  readonly oldBlobOid?: string | null;
+  readonly newBlobOid?: string | null;
   readonly patch: string;
 }
 
@@ -374,6 +377,7 @@ export interface ThreadDiffPayload {
   readonly headRef: string;
   readonly files: readonly DiffFileEntry[];
   readonly truncated: boolean;
+  readonly trustLevel?: TrustLevel;
 }
 
 export interface PullRequestInfo {

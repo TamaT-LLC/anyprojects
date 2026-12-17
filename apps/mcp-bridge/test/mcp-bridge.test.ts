@@ -14,6 +14,7 @@ import { PersistentUdsTransport, runBridgeCli, type TimeoutScheduler } from "../
 import {
   ANYPROJECTS_MCP_PROTOCOL_VERSION,
   ANYPROJECTS_MCP_SERVER_NAME,
+  ATTACH_ARTIFACT_TOOL,
   CAPABILITY_TOKEN_ENV,
   CONTROL_SOCKET_ENV,
   COORDINATOR_TOOL_NAMES,
@@ -289,7 +290,7 @@ afterEach(async () => {
 });
 
 describe("MCP tool catalog", () => {
-  it("defines 15 Coordinator tools and 4 Worker tools with strictly flat schemas", () => {
+  it("defines 15 Coordinator tools and 5 Worker tools with strictly flat schemas", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
@@ -312,12 +313,13 @@ describe("MCP tool catalog", () => {
       "run_integration_train",
     ]);
 
-    expect(workerTools).toHaveLength(4);
+    expect(workerTools).toHaveLength(5);
     expect(WORKER_TOOL_NAMES).toEqual([
       "finish",
       "checkpoint",
       "read_shared_context",
       "propose_context_update",
+      "attach_artifact",
     ]);
 
     for (const tool of [...coordTools, ...workerTools]) {
@@ -350,11 +352,23 @@ describe("MCP tool catalog", () => {
     expect(isToolAllowedForRole("chat", "spawn_worker")).toBe(false);
     expect(isToolAllowedForRole("chat", "finish")).toBe(false);
 
-    // Review workers receive submit_review in addition to base worker tools; other roles do not.
+    // Review workers receive submit_review without attach_artifact; other worker roles receive attach_artifact.
     const reviewTools = getToolsForRole("review");
+    const expectedReviewToolNames = [
+      ...WORKER_TOOL_NAMES.filter((name) => name !== "attach_artifact"),
+      "submit_review",
+    ];
     expect(reviewTools).toHaveLength(5);
-    expect(reviewTools.map((t) => t.name)).toEqual([...WORKER_TOOL_NAMES, "submit_review"]);
-    expect(REVIEW_WORKER_TOOL_NAMES).toEqual([...WORKER_TOOL_NAMES, "submit_review"]);
+    expect(reviewTools.map((t) => t.name)).toEqual(expectedReviewToolNames);
+    expect(REVIEW_WORKER_TOOL_NAMES).toEqual(expectedReviewToolNames);
+    expect(isToolAllowedForRole("worker", "attach_artifact")).toBe(true);
+    expect(isToolAllowedForRole("worker", "attach_artifact", "implement")).toBe(true);
+    expect(isToolAllowedForRole("review", "attach_artifact")).toBe(false);
+    expect(isToolAllowedForRole("worker", "attach_artifact", "review")).toBe(false);
+    expect(ATTACH_ARTIFACT_TOOL.inputSchema.additionalProperties).toBe(false);
+    expect(ATTACH_ARTIFACT_TOOL.inputSchema.required).toEqual(["path"]);
+    expect(getServerInstructionsForRole("worker")).toContain("attach_artifact");
+    expect(getServerInstructionsForRole("review")).not.toContain("attach_artifact");
     expect(getToolsForRole("worker", "review")).toEqual(reviewTools);
     expect(getToolsForRole("worker", "implement")).toEqual(workerTools);
     expect(getToolsForRole("worker", "explore")).toEqual(workerTools);
@@ -517,7 +531,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     });
     const workerListReply = await workerClient.nextReply();
     const workerTools = workerListReply.result?.["tools"] as Array<{ name: string }>;
-    expect(workerTools).toHaveLength(4);
+    expect(workerTools).toHaveLength(5);
     expect(workerTools.map((t) => t.name)).toEqual(WORKER_TOOL_NAMES);
 
     workerClient.sendRaw({
