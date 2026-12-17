@@ -26,7 +26,7 @@ import {
   parseUnifiedPatch,
 } from "../diff-parser.js";
 import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidence.js";
-import type { MediaSessionManager } from "../media-session.js";
+import { clearMediaElementSrc, type MediaSessionManager } from "../media-session.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import {
   buildPullRequestDraftKey,
@@ -196,16 +196,9 @@ function DiffBlobPane(props: {
   let lastIdentityKey = "";
 
   const clearElementSrc = () => {
-    for (const el of [imgEl, videoEl, audioEl]) {
-      if (!el) {
-        continue;
-      }
-      if (typeof el.removeAttribute === "function") {
-        el.removeAttribute("src");
-      } else {
-        el.src = "";
-      }
-    }
+    clearMediaElementSrc(imgEl);
+    clearMediaElementSrc(videoEl);
+    clearMediaElementSrc(audioEl);
   };
 
   createEffect(() => {

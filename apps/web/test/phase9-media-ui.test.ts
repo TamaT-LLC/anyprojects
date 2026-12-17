@@ -21,7 +21,11 @@ import solidPlugin from "vite-plugin-solid";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvidenceState } from "../src/evidence.js";
 import { parseInlineMarkdown, resolveTurnMediaArtifact } from "../src/markdown.js";
-import { createMediaSessionManager, type VideoElementLike } from "../src/media-session.js";
+import {
+  clearMediaElementSrc,
+  createMediaSessionManager,
+  type VideoElementLike,
+} from "../src/media-session.js";
 import { createWorkspaceStore } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
 
@@ -2728,5 +2732,33 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     expect(await pStaleRefresh).toBeNull();
     expect(requestedIds).toEqual(["hold-1", "hold-2"]);
     expect(staleEl.src).toBe("https://127.0.0.1:4321/media/original");
+
+    // 3. clearMediaElementSrc calls removeAttribute("src") BEFORE load() without setting src = ""
+    const callOrder: string[] = [];
+    let assignedEmptySrc = false;
+    const htmlMediaDouble: VideoElementLike = {
+      get src() {
+        return "https://127.0.0.1:4321/media/active";
+      },
+      set src(val: string) {
+        if (val === "") {
+          assignedEmptySrc = true;
+        }
+      },
+      currentTime: 5,
+      paused: false,
+      play: () => undefined,
+      removeAttribute: (attr: string) => {
+        callOrder.push(`removeAttribute:${attr}`);
+      },
+      load: () => {
+        callOrder.push("load");
+      },
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    };
+    clearMediaElementSrc(htmlMediaDouble);
+    expect(assignedEmptySrc).toBe(false);
+    expect(callOrder).toEqual(["removeAttribute:src", "load"]);
   });
 });

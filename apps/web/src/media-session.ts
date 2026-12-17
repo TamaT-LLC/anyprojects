@@ -59,12 +59,38 @@ export type MediaLoadOutcome =
   | { readonly status: "interrupted"; readonly receivedOffset: number }
   | { readonly status: "error"; readonly code?: string; readonly message: string };
 
+export interface MediaElementClearable {
+  src: string;
+  removeAttribute?: (qualifiedName: string) => void;
+  load?: () => void;
+}
+
+/**
+ * Clears `<img|video|audio>` `src` per HTMLMediaElement spec (`removeAttribute("src")`
+ * followed by `load()` when available) so fetched streams/buffers release immediately
+ * without firing `MEDIA_ERR_SRC_NOT_SUPPORTED`.
+ */
+export function clearMediaElementSrc(el: MediaElementClearable | null | undefined): void {
+  if (!el) {
+    return;
+  }
+  if (typeof el.removeAttribute === "function") {
+    el.removeAttribute("src");
+  } else {
+    el.src = "";
+  }
+  if (typeof el.load === "function") {
+    el.load();
+  }
+}
+
 export interface VideoElementLike {
   src: string;
   currentTime: number;
   readonly paused: boolean;
   play(): Promise<void> | void;
   removeAttribute?: (qualifiedName: string) => void;
+  load?: () => void;
   addEventListener(
     type: string,
     listener: (ev: Event) => void,
@@ -1137,13 +1163,6 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         ? videoEl.currentTime
         : 0;
     const shouldResume = refreshOptions.wasPlaying ?? !videoEl.paused;
-    const clearVideoSrc = () => {
-      if (typeof videoEl.removeAttribute === "function") {
-        videoEl.removeAttribute("src");
-      } else {
-        videoEl.src = "";
-      }
-    };
     const startGen = disposeGeneration;
     const isCurrent = refreshOptions.isCurrent;
     const isStillCurrent = () => startGen === disposeGeneration && (isCurrent ? isCurrent() : true);
@@ -1161,7 +1180,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
       ticket = await options.requestMediaTicket(target);
     } catch (err: unknown) {
       if (directSignal.aborted || startGen !== disposeGeneration) {
-        clearVideoSrc();
+        clearMediaElementSrc(videoEl);
         return null;
       }
       throw err;
@@ -1169,7 +1188,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
       releasePreferMp4?.();
     }
     if (startGen !== disposeGeneration) {
-      clearVideoSrc();
+      clearMediaElementSrc(videoEl);
       return null;
     }
     if (isCurrent && !isCurrent()) {

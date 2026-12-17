@@ -20,6 +20,7 @@ import {
   useContext,
 } from "solid-js";
 import {
+  clearMediaElementSrc,
   isIosWkWebView,
   type MediaLoadProgress,
   type MediaSessionManager,
@@ -113,16 +114,9 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   let unmounted = false;
 
   const clearDomMediaSrc = () => {
-    for (const el of [imgEl, videoEl, audioEl]) {
-      if (!el) {
-        continue;
-      }
-      if (typeof el.removeAttribute === "function") {
-        el.removeAttribute("src");
-      } else {
-        el.src = "";
-      }
-    }
+    clearMediaElementSrc(imgEl);
+    clearMediaElementSrc(videoEl);
+    clearMediaElementSrc(audioEl);
   };
 
   createEffect(() => {
