@@ -202,6 +202,8 @@ export class MediaTranscoder {
   private readonly inFlightBySha256 = new Map<string, Promise<TranscodeResult>>();
   private activeCount = 0;
   private readonly waitQueue: Array<() => void> = [];
+  private closed = false;
+  private readonly shutdownController = new AbortController();
 
   constructor(options: MediaTranscoderOptions) {
     this.dataDir = resolve(options.dataDir);
@@ -242,6 +244,13 @@ export class MediaTranscoder {
     readonly inputPath?: string;
     readonly signal?: AbortSignal;
   }): Promise<TranscodeResult> {
+    if (this.closed) {
+      return {
+        ok: false,
+        reason: "failed",
+        message: "MediaTranscoder is closed",
+      };
+    }
     const cachePath = join(this.mediaCacheDir, `${options.sha256}.h264.mp4`);
     const cachedSize = await this.tryReadValidCache(cachePath);
     if (cachedSize !== null) {
@@ -286,12 +295,16 @@ export class MediaTranscoder {
       };
     }
 
+    const combinedSignal = options.signal
+      ? AbortSignal.any([this.shutdownController.signal, options.signal])
+      : this.shutdownController.signal;
+
     const job = this.runSingleFlightTranscode(
       options.sha256,
       options.inputPath ?? this.casStore?.getCasPath(options.sha256) ?? "",
       cachePath,
       ffmpegPath,
-      options.signal,
+      combinedSignal,
     );
     this.inFlightBySha256.set(options.sha256, job);
     try {
@@ -321,6 +334,21 @@ export class MediaTranscoder {
     const next = this.waitQueue.shift();
     if (next) {
       next();
+    }
+  }
+
+  /** Aborts active and queued transcodes and waits for in-flight processes to settle on shutdown. */
+  async close(): Promise<void> {
+    this.closed = true;
+    this.shutdownController.abort();
+    while (this.waitQueue.length > 0) {
+      const next = this.waitQueue.shift();
+      if (next) {
+        next();
+      }
+    }
+    if (this.inFlightBySha256.size > 0) {
+      await Promise.allSettled([...this.inFlightBySha256.values()]);
     }
   }
 

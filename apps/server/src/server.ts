@@ -13,6 +13,7 @@ import {
 } from "@anyprojects/acp-adapters";
 import {
   ALL_ENGINE_IDS,
+  CHAT_SCOPE,
   CONTROL_SOCKET_FILE_NAME,
   type EngineId,
   isHidden,
@@ -38,6 +39,12 @@ import {
   UdsMcpServer,
   validateUdsSocketPathLength,
 } from "./mcp/uds-mcp-server.js";
+import {
+  createMediaGatewayBackend,
+  DiffBlobRegistry,
+  MediaCasStore,
+  MediaTranscoder,
+} from "./media/index.js";
 import {
   CrashLoopDetector,
   FileCrashHistoryStore,
@@ -257,6 +264,10 @@ export interface StartServerOptions {
   readonly verifyRoot?: string;
   /** Phase 7 test hook: override OS sandbox availability detection. */
   readonly osSandboxAvailableOverride?: boolean;
+  /** Phase 9 test hook: override Media CAS quota ceiling in bytes. */
+  readonly mediaQuotaBytes?: number;
+  /** Phase 9 test hook: override minimum free disk floor in bytes. */
+  readonly mediaMinFreeDiskBytes?: number;
 }
 
 export interface AnyProjectsServerHandle {
@@ -278,6 +289,9 @@ export interface AnyProjectsServerHandle {
   readonly gitWorktree: GitWorktreeService;
   readonly gitHubPr: GitHubPrService;
   readonly verificationRunner: VerificationRunner;
+  readonly mediaCasStore: MediaCasStore;
+  readonly diffBlobRegistry: DiffBlobRegistry;
+  readonly mediaTranscoder: MediaTranscoder;
   readonly commandQueue: CommandQueue;
   readonly inboxScheduler: InboxScheduler;
   readonly reminderScheduler: ReminderScheduler;
@@ -387,11 +401,6 @@ export async function startAnyProjectsServer(
     semaphores: gitCheckpoint.semaphores,
     ...(options.prRunner !== undefined ? { runner: options.prRunner } : {}),
   });
-  const verificationRunner = new VerificationRunner({
-    semaphores: gitCheckpoint.semaphores,
-    checkpoints: gitCheckpoint,
-    prs: gitHubPr,
-  });
   const spawnStagger = options.spawnStagger ?? new EngineSpawnStagger();
   const crashLoopDetector = new CrashLoopDetector(new FileCrashHistoryStore(crashHistoryPath), {
     ...(options.crashLoopWindowMs !== undefined ? { windowMs: options.crashLoopWindowMs } : {}),
@@ -406,6 +415,8 @@ export async function startAnyProjectsServer(
     reminderScheduler: ReminderScheduler | null;
     wsGateway: WsGateway | null;
     sessionManager: SessionManager | null;
+    diffBlobRegistry: DiffBlobRegistry | null;
+    mediaTranscoder: MediaTranscoder | null;
     devicePairing: DevicePairingService | null;
     tailscale: TailscaleService | null;
     hostIdentity: HostIdentity | null;
@@ -428,6 +439,8 @@ export async function startAnyProjectsServer(
     reminderScheduler: null,
     wsGateway: null,
     sessionManager: null,
+    diffBlobRegistry: null,
+    mediaTranscoder: null,
     devicePairing: null,
     tailscale: null,
     hostIdentity: null,
@@ -447,6 +460,52 @@ export async function startAnyProjectsServer(
   let pendingShutdownRequested = false;
   const startedAt = Date.now();
   let cachedTailscaleStatus: TailscaleStatus | null = null;
+
+  const mediaCasStore = new MediaCasStore({
+    dataDir,
+    mainDb,
+    ...(options.mediaQuotaBytes !== undefined ? { quotaBytes: options.mediaQuotaBytes } : {}),
+    ...(options.mediaMinFreeDiskBytes !== undefined
+      ? { minFreeDiskBytes: options.mediaMinFreeDiskBytes }
+      : {}),
+    onEvictArtifacts: async (artifactIds, reason, artifacts) => {
+      const queue = runtimeRefs.commandQueue;
+      if (!queue) {
+        return;
+      }
+      const idsByProject = new Map<string, string[]>();
+      for (const art of artifacts) {
+        const pid = art.projectId ?? CHAT_SCOPE;
+        const list = idsByProject.get(pid) ?? [];
+        list.push(art.id);
+        idsByProject.set(pid, list);
+      }
+      if (idsByProject.size === 0 && artifactIds.length > 0) {
+        return;
+      }
+      const evictedAt = Date.now();
+      for (const [projectId, ids] of idsByProject) {
+        await queue
+          .enqueue({
+            source: "runtime",
+            command: {
+              type: "EvictMediaArtifacts",
+              projectId,
+              artifactIds: ids,
+              evictedAt,
+              reason,
+            },
+          })
+          .catch(() => undefined);
+      }
+    },
+  });
+  const verificationRunnerWithCas = new VerificationRunner({
+    semaphores: gitCheckpoint.semaphores,
+    checkpoints: gitCheckpoint,
+    prs: gitHubPr,
+    casStore: mediaCasStore,
+  });
 
   // Keep the Node event loop ref'd across the entire startup recovery and error teardown
   // sequence (which awaits unref'd flock/reaper handles) so startup never drains with exit 0.
@@ -498,6 +557,7 @@ export async function startAnyProjectsServer(
         return { reapedPids };
       },
       cleanupVerificationSandboxes: () => cleanupStaleVerificationSandboxes(verifyScopeRoot),
+      mediaCasStore,
       startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
         const catalog = createModelCatalog();
@@ -696,6 +756,24 @@ export async function startAnyProjectsServer(
 
         inboxScheduler.setCanDispatchAutonomousTurn(() => daemonLifecycle.canAcceptNewTurns());
 
+        const diffBlobRegistry = new DiffBlobRegistry({ dataDir });
+        const mediaTranscoder = new MediaTranscoder({
+          dataDir,
+          casStore: mediaCasStore,
+          ...(options.shimPath !== undefined ? { shimPath: options.shimPath } : {}),
+          ...(options.env !== undefined ? { hostEnv: options.env } : {}),
+          ...(options.osSandboxAvailableOverride !== undefined
+            ? { osSandboxAvailableOverride: options.osSandboxAvailableOverride }
+            : {}),
+        });
+        const mediaBackend = createMediaGatewayBackend({
+          mainDb,
+          casStore: mediaCasStore,
+          transcoder: mediaTranscoder,
+          diffBlobRegistry,
+          getState: () => commandQueue.getState(),
+        });
+
         let udsMcpServer: UdsMcpServer | null = null;
         if (mcpSockPath !== null) {
           udsMcpServer = new UdsMcpServer({
@@ -703,6 +781,7 @@ export async function startAnyProjectsServer(
             mainDb,
             commandQueue,
             gitWorktree,
+            mediaCasStore,
             canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
             installedEngines:
               options.installedEngines ?? createCachedInstalledEnginesDetector(options),
@@ -757,9 +836,12 @@ export async function startAnyProjectsServer(
           ...(options.enableWorkerFinishNudge !== undefined
             ? { enableWorkerFinishNudge: options.enableWorkerFinishNudge }
             : {}),
-          verificationRunner,
+          verificationRunner: verificationRunnerWithCas,
           verifyRoot: realVerifyRoot,
           processScope,
+          mediaCasStore,
+          diffBlobRegistry,
+          mediaTranscoder,
           getDaemonPorts: () =>
             [
               wsGateway.port,
@@ -871,6 +953,7 @@ export async function startAnyProjectsServer(
           },
           hostIdentity,
           companionManager,
+          mediaBackend,
           ...(effectivePushRelayUrl !== undefined ? { pushRelayUrl: effectivePushRelayUrl } : {}),
           ...(options.allowedPushRelayUrls !== undefined
             ? { allowedPushRelayUrls: options.allowedPushRelayUrls }
@@ -883,6 +966,8 @@ export async function startAnyProjectsServer(
         runtimeRefs.udsMcpServer = udsMcpServer;
         runtimeRefs.wsGateway = wsGateway;
         runtimeRefs.sessionManager = sessionManager;
+        runtimeRefs.diffBlobRegistry = diffBlobRegistry;
+        runtimeRefs.mediaTranscoder = mediaTranscoder;
         runtimeRefs.devicePairing = devicePairing;
         runtimeRefs.tailscale = tailscale;
         runtimeRefs.hostIdentity = hostIdentity;
@@ -946,6 +1031,8 @@ export async function startAnyProjectsServer(
     const finalReminderScheduler = runtimeRefs.reminderScheduler;
     const finalWs = runtimeRefs.wsGateway;
     const finalSessionManager = runtimeRefs.sessionManager;
+    const finalDiffBlobRegistry = runtimeRefs.diffBlobRegistry;
+    const finalMediaTranscoder = runtimeRefs.mediaTranscoder;
     const finalDevicePairing = runtimeRefs.devicePairing;
     const finalTailscale = runtimeRefs.tailscale;
     const finalHostIdentity = runtimeRefs.hostIdentity;
@@ -965,6 +1052,8 @@ export async function startAnyProjectsServer(
       !finalReminderScheduler ||
       !finalWs ||
       !finalSessionManager ||
+      !finalDiffBlobRegistry ||
+      !finalMediaTranscoder ||
       !finalDevicePairing ||
       !finalTailscale ||
       !finalHostIdentity ||
@@ -1070,7 +1159,10 @@ export async function startAnyProjectsServer(
       gitCheckpoint,
       gitWorktree,
       gitHubPr,
-      verificationRunner,
+      verificationRunner: verificationRunnerWithCas,
+      mediaCasStore,
+      diffBlobRegistry: finalDiffBlobRegistry,
+      mediaTranscoder: finalMediaTranscoder,
       commandQueue: finalQueue,
       inboxScheduler: finalInboxScheduler,
       reminderScheduler: finalReminderScheduler,
@@ -1112,6 +1204,8 @@ export async function startAnyProjectsServer(
     if (runtimeRefs.wsGateway) {
       await runtimeRefs.wsGateway.close().catch(() => undefined);
     }
+    await runtimeRefs.mediaTranscoder?.close().catch(() => undefined);
+    await runtimeRefs.diffBlobRegistry?.close().catch(() => undefined);
     try {
       journalDb.close();
     } catch {

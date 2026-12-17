@@ -2278,6 +2278,8 @@ export class SessionManager {
       ]);
     }
     await this.commandQueue.drain().catch(() => undefined);
+    await this.mediaTranscoder.close().catch(() => undefined);
+    await this.diffBlobRegistry.close().catch(() => undefined);
     this.unsubscribeQueue();
   }
 
@@ -2320,6 +2322,7 @@ export class SessionManager {
     }
     this.sessions.clear();
     await Promise.all(stopPromises);
+    await this.mediaTranscoder.close().catch(() => undefined);
     await this.diffBlobRegistry.close().catch(() => undefined);
     const inFlightWorktrees = [...this.pendingWorktrees.values()];
     if (inFlightWorktrees.length > 0) {
