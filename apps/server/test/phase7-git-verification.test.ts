@@ -1489,6 +1489,23 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
       semaphores,
     });
     expect(retryPrep.ok).toBe(true);
+    expect(retryPrep.hasConflicts).toBe(true);
+
+    // 2c. Re-running prepareWorktreeBaseMerge while MERGE_HEAD is active with conflict markers
+    //     keeps the active merge intact and returns hasConflicts=true instead of throwing
+    const retryWhileActive = await prepareWorktreeBaseMerge({
+      repoId: "repo-cr",
+      repoPath,
+      worktreePath: wtAbort.worktreePath,
+      threadId: "th-abort",
+      newBaseSha: conflictSha,
+      latestCheckpointRef: cpAbort.refName,
+      semaphores,
+    });
+    expect(retryWhileActive.ok).toBe(true);
+    expect(retryWhileActive.hasConflicts).toBe(true);
+    expect(retryWhileActive.baseSha).toBe(conflictSha);
+    expect(retryWhileActive.conflictedPaths).toEqual(["app.ts"]);
     runGitSync(wtAbort.worktreePath, ["merge", "--abort"]);
 
     // 3. Stale MERGE_PARENT_MARKER already merged into HEAD is cleaned up (single-parent checkpoint)

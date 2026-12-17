@@ -733,6 +733,100 @@ describe("Phase 7 local WS token auth, proxy non-escalation, ResolveDecision sco
     ).toMatchObject({ t: "command.ack", ok: true });
     expect(createPrSpy.mock.calls.length).toBe(prCallsBeforeReplay);
 
+    // 3c. Idempotent replay of Arena PR ResolveDecision restores strategy: "pr" for receipt matching
+    const arenaId = "arena-replay-1";
+    const origGetState = commandQueue.getState.bind(commandQueue);
+    vi.spyOn(commandQueue, "getState").mockImplementation(() => ({
+      ...origGetState(),
+      arenas: {
+        ...origGetState().arenas,
+        [arenaId]: {
+          id: arenaId,
+          projectId,
+          title: "Arena PR Replay",
+          prompt: "Compare",
+          baseCommit: "aaa",
+          contextVersion: 1,
+          sourceThreadId: "coord-1",
+          sourceSeq: 1,
+          engines: ["codex"],
+          workerThreadIds: ["worker-1"],
+          status: "adopted",
+          winnerThreadId: "worker-1",
+          createdAt: 10,
+          updatedAt: 20,
+        },
+      },
+    }));
+    decisions.set("dec-arena-pr", {
+      ...baseDecision,
+      id: "dec-arena-pr",
+      kind: "adopt",
+      status: "resolved",
+      sourceRefId: arenaId,
+      threadId: "worker-1",
+      chosenOptionId: "create_pr",
+      options: [{ id: "create_pr", label: "Create PR", riskLevel: "low", action: "create_pr" }],
+    });
+    vi.spyOn(mainDb, "getCommandReceipt").mockImplementation((cmdId: string) =>
+      cmdId === "arena-pr-replay"
+        ? {
+            commandId: "arena-pr-replay",
+            commandType: "FinalizeArenaAdoption",
+            resultSeq: 105,
+            targetKey: `${projectId}:${arenaId}:worker-1:pr`,
+            createdAt: 100,
+          }
+        : null,
+    );
+    const enqueueReplaySpy = vi.spyOn(commandQueue, "enqueue");
+    // Ensure CommandQueue's internal state also sees the adopted arena during doesReceiptMatchReservedCommand
+    (
+      origGetState().arenas as Record<
+        string,
+        ReturnType<typeof commandQueue.getState>["arenas"][string]
+      >
+    )[arenaId] = {
+      id: arenaId,
+      projectId,
+      title: "Arena PR Replay",
+      prompt: "Compare",
+      baseCommit: "aaa",
+      contextVersion: 1,
+      sourceThreadId: "coord-1",
+      sourceSeq: 1,
+      engines: ["codex"],
+      workerThreadIds: ["worker-1"],
+      status: "adopted",
+      winnerThreadId: "worker-1",
+      createdAt: 10,
+      updatedAt: 20,
+    };
+    localWs.send({
+      t: "command",
+      commandId: "arena-pr-replay",
+      payload: {
+        type: "ResolveDecision",
+        projectId,
+        decisionId: "dec-arena-pr",
+        optionId: "create_pr",
+      },
+    });
+    expect(
+      await localWs.waitFor((f) => f.t === "command.ack" && f.commandId === "arena-pr-replay"),
+    ).toMatchObject({ t: "command.ack", ok: true });
+    expect(enqueueReplaySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        commandId: "arena-pr-replay",
+        command: expect.objectContaining({
+          type: "FinalizeArenaAdoption",
+          arenaGroupId: arenaId,
+          winnerThreadId: "worker-1",
+          strategy: "pr",
+        }),
+      }),
+    );
+
     // 4. Full/Local can invoke RunVerification and UpdateRepositoryVerificationSpec
     fullWs.send({
       t: "command",

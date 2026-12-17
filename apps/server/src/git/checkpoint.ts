@@ -1942,6 +1942,46 @@ async function readActiveMergeParent(
   };
 }
 
+async function findUnresolvedMergeConflictPaths(
+  worktreePath: string,
+  baseEnv: NodeJS.ProcessEnv,
+  mergeState: Pick<
+    Awaited<ReturnType<typeof readActiveMergeParent>>,
+    "recordedConflicts" | "recordedConflictEntries"
+  >,
+): Promise<{
+  readonly realUnmergedPaths: string[];
+  readonly unresolved: string[];
+}> {
+  const unmergedRes = await runGit(
+    worktreePath,
+    ["ls-files", "--unmerged", "-z"],
+    baseEnv,
+    true,
+    false,
+  );
+  const realUnmergedPaths =
+    unmergedRes.exitCode === 0 ? parseUnmergedIndexPaths(unmergedRes.stdout) : [];
+  const realUnmergedSet = new Set(realUnmergedPaths);
+  const scanTargets = [...realUnmergedPaths, ...mergeState.recordedConflicts];
+  const markerPaths = await scanPathsForConflictMarkers(worktreePath, scanTargets);
+
+  const untouchedMarkerless: string[] = [];
+  for (const entry of mergeState.recordedConflictEntries) {
+    if (!entry.hasTextMarkers && realUnmergedSet.has(entry.path)) {
+      const current = await inspectConflictEntry(worktreePath, entry.path);
+      if (current.digest === entry.digest) {
+        untouchedMarkerless.push(entry.path);
+      }
+    }
+  }
+
+  return {
+    realUnmergedPaths,
+    unresolved: [...new Set([...markerPaths, ...untouchedMarkerless])].sort(),
+  };
+}
+
 export class GitCheckpointService {
   readonly semaphores: RepoSemaphorePool;
   private readonly commitIdentityCache = new Map<
@@ -2167,6 +2207,36 @@ export class GitCheckpointService {
             rm(join(wtPaths.gitDir, MERGE_PARENT_MARKER), { force: true }),
             rm(join(wtPaths.gitDir, MERGE_CONFLICTS_MARKER), { force: true }),
           ]);
+        } else if (priorMergeState.secondParentSha !== null) {
+          // An active merge is still in progress: if unresolved conflicts remain, keep the
+          // merge state intact and return it so sync_and_repair can resume the repair turn
+          // instead of failing inside pre-merge checkpoint creation.
+          const { unresolved } = await findUnresolvedMergeConflictPaths(
+            worktreePath,
+            baseEnv,
+            priorMergeState,
+          );
+          if (unresolved.length > 0) {
+            const headRes = await runGit(
+              worktreePath,
+              ["rev-parse", "--verify", "HEAD^{commit}"],
+              baseEnv,
+              false,
+              true,
+              options.signal,
+              options.timeoutMs,
+            );
+            return {
+              ok: true,
+              baseSha: priorMergeState.secondParentSha,
+              checkpointRef: options.latestCheckpointRef?.trim() || null,
+              checkpointCommitSha: headRes.stdout.trim(),
+              capturedNewCheckpoint: false,
+              alreadyUpToDate: false,
+              hasConflicts: true,
+              conflictedPaths: unresolved,
+            };
+          }
         }
 
         // Step 1: Capture new checkpoint if live worktree tree differs from latestCheckpointRef
@@ -2468,34 +2538,14 @@ export class GitCheckpointService {
     // If an active base-merge is in progress, scan ONLY unmerged and recorded-conflict paths
     // (never unrelated modified files such as Markdown headings with `=======`) for conflict markers
     // or untouched markerless conflicts (modify/delete, binary) BEFORE creating any commit.
-    let realUnmergedPaths: string[] = [];
     if (mergeState.secondParentSha !== null) {
-      const unmergedRes = await runGit(
+      const conflictScan = await findUnresolvedMergeConflictPaths(
         worktreePath,
-        ["ls-files", "--unmerged", "-z"],
         baseEnv,
-        true,
-        false,
+        mergeState,
       );
-      realUnmergedPaths =
-        unmergedRes.exitCode === 0 ? parseUnmergedIndexPaths(unmergedRes.stdout) : [];
-      const realUnmergedSet = new Set(realUnmergedPaths);
-      const scanTargets = [...realUnmergedPaths, ...mergeState.recordedConflicts];
-      const markerPaths = await scanPathsForConflictMarkers(worktreePath, scanTargets);
-
-      const untouchedMarkerless: string[] = [];
-      for (const entry of mergeState.recordedConflictEntries) {
-        if (!entry.hasTextMarkers && realUnmergedSet.has(entry.path)) {
-          const current = await inspectConflictEntry(worktreePath, entry.path);
-          if (current.digest === entry.digest) {
-            untouchedMarkerless.push(entry.path);
-          }
-        }
-      }
-
-      const unresolved = [...new Set([...markerPaths, ...untouchedMarkerless])].sort();
-      if (unresolved.length > 0) {
-        throw new MergeConflictUnresolvedError(unresolved);
+      if (conflictScan.unresolved.length > 0) {
+        throw new MergeConflictUnresolvedError(conflictScan.unresolved);
       }
     }
 

@@ -449,16 +449,21 @@ export function buildRepairExhaustedDecision(
     reason === "locked_tests_touched";
   const riskLevel: DecisionRiskLevel = highRisk ? "high" : "medium";
   const options: DecisionOption[] =
-    reason === "merge_conflict" ||
-    reason === "base_advanced_failure" ||
     reason === "merge_conflict_unresolved"
       ? [
           {
             id: "sync_and_repair",
             label: "Sync base & instruct worker",
-            consequenceSummary: "Merge latest baseSha into worker worktree and resume repair",
+            consequenceSummary: "Keep or restart base merge in worktree and resume conflict repair",
             riskLevel: "medium",
             action: "sync_and_repair",
+          },
+          {
+            id: "rerun",
+            label: "Re-run verification",
+            consequenceSummary: "Finalize resolved merge checkpoint and queue fresh verification",
+            riskLevel: "low",
+            action: "rerun",
           },
           {
             id: "steer",
@@ -475,17 +480,14 @@ export function buildRepairExhaustedDecision(
             action: "dismiss",
           },
         ]
-      : reason === "verification_rejected" ||
-          reason === "infrastructure_error" ||
-          reason === "checkpoint_unavailable" ||
-          reason === "daemon_restarted"
+      : reason === "merge_conflict" || reason === "base_advanced_failure"
         ? [
             {
-              id: "rerun",
-              label: "Re-run verification",
-              consequenceSummary: "Queue fresh verification on current checkpoint",
-              riskLevel: "low",
-              action: "rerun",
+              id: "sync_and_repair",
+              label: "Sync base & instruct worker",
+              consequenceSummary: "Merge latest baseSha into worker worktree and resume repair",
+              riskLevel: "medium",
+              action: "sync_and_repair",
             },
             {
               id: "steer",
@@ -502,29 +504,57 @@ export function buildRepairExhaustedDecision(
               action: "dismiss",
             },
           ]
-        : [
-            {
-              id: "steer",
-              label: "Steer worker",
-              consequenceSummary: "Reset repair attempts and resume with guidance",
-              riskLevel: "low",
-              action: "steer",
-            },
-            {
-              id: "escalate",
-              label: "Escalate to Coordinator",
-              consequenceSummary: "Hand issue back to Coordinator",
-              riskLevel: "low",
-              action: "escalate",
-            },
-            {
-              id: "dismiss",
-              label: "Dismiss",
-              consequenceSummary: "Leave worker halted",
-              riskLevel: "low",
-              action: "dismiss",
-            },
-          ];
+        : reason === "verification_rejected" ||
+            reason === "infrastructure_error" ||
+            reason === "checkpoint_unavailable" ||
+            reason === "daemon_restarted" ||
+            reason === "verification_spec_changed"
+          ? [
+              {
+                id: "rerun",
+                label: "Re-run verification",
+                consequenceSummary: "Queue fresh verification on current checkpoint",
+                riskLevel: "low",
+                action: "rerun",
+              },
+              {
+                id: "steer",
+                label: "Steer worker",
+                consequenceSummary: "Reset repair attempts and send manual instructions",
+                riskLevel: "low",
+                action: "steer",
+              },
+              {
+                id: "dismiss",
+                label: "Dismiss",
+                consequenceSummary: "Leave worker halted",
+                riskLevel: "low",
+                action: "dismiss",
+              },
+            ]
+          : [
+              {
+                id: "steer",
+                label: "Steer worker",
+                consequenceSummary: "Reset repair attempts and resume with guidance",
+                riskLevel: "low",
+                action: "steer",
+              },
+              {
+                id: "escalate",
+                label: "Escalate to Coordinator",
+                consequenceSummary: "Hand issue back to Coordinator",
+                riskLevel: "low",
+                action: "escalate",
+              },
+              {
+                id: "dismiss",
+                label: "Dismiss",
+                consequenceSummary: "Leave worker halted",
+                riskLevel: "low",
+                action: "dismiss",
+              },
+            ];
 
   return {
     id: ctx.nextId(),

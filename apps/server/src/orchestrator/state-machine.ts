@@ -3679,6 +3679,154 @@ function maybeEmitPendingFailoverHandover(
   return true;
 }
 
+function hasNewerVerificationRunForThread(
+  state: OrchestratorState,
+  target: VerificationRun,
+): boolean {
+  const runIds = Object.keys(state.verificationRuns);
+  const targetOrder = runIds.indexOf(target.id);
+  return runIds.some((id, idx) => {
+    const other = state.verificationRuns[id];
+    if (!other || other.threadId !== target.threadId || other.id === target.id) {
+      return false;
+    }
+    if (other.startedAt !== target.startedAt) {
+      return other.startedAt > target.startedAt;
+    }
+    return targetOrder >= 0 && idx > targetOrder;
+  });
+}
+
+function requeueOrSettleSpecChangedVerification(
+  workingState: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  thread: Thread,
+  run: VerificationRun,
+  currentRepoSpec: RepositoryVerificationSpec | undefined,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+  blockedPlans: Set<string>,
+  excludeRunId?: string,
+): "requeued" | "settled" {
+  const planNode = findPlanNode(workingState, thread.planId, thread.planNodeId);
+  const alreadyAdopted = isThreadAdopted(workingState, projectId, thread, run);
+  const effectiveSpec =
+    currentRepoSpec && currentRepoSpec.commands.length > 0 ? currentRepoSpec : undefined;
+  if (
+    effectiveSpec &&
+    thread.status !== "archived" &&
+    thread.latestCheckpointRef &&
+    !alreadyAdopted &&
+    !hasInflightVerificationForThread(workingState, thread.id)
+  ) {
+    const requeueRunId = ctx.nextId();
+    const requestedScope: VerificationRequestedScope =
+      planNode?.stage === "contract" ? "contract_partial" : run.requestedScope;
+    const requeuedRun = buildQueuedVerificationRun({
+      id: requeueRunId,
+      projectId,
+      repoId: effectiveSpec.repoId,
+      threadId: thread.id,
+      turnId: run.turnId,
+      checkpointRef: thread.latestCheckpointRef,
+      specHash: effectiveSpec.specHash,
+      requestedScope,
+      baseRef: run.baseRef,
+      baseTarget: run.baseTarget ?? "local",
+      startedAt: ctx.now,
+    });
+    events.push({
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: effectiveSpec.repoId,
+      aggregateKind: "verification",
+      aggregateId: requeueRunId,
+      eventType: "VerificationQueued",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: { run: requeuedRun },
+    });
+    outboxEffects.push({
+      id: ctx.nextId(),
+      projectId,
+      effectType: "RUN_VERIFICATION",
+      idempotencyClass: "at-most-once",
+      payload: {
+        runId: requeueRunId,
+        repoId: effectiveSpec.repoId,
+        threadId: thread.id,
+        turnId: run.turnId,
+        checkpointRef: thread.latestCheckpointRef,
+        specHash: effectiveSpec.specHash,
+        requestedScope,
+        baseTarget: run.baseTarget ?? "local",
+        ...(run.baseRef ? { baseRef: run.baseRef } : {}),
+        captureManualCheckpoint: false,
+      },
+    });
+    return "requeued";
+  }
+
+  if (!effectiveSpec || (run.status === "interrupted" && !alreadyAdopted)) {
+    const reason = effectiveSpec ? "verification_spec_changed" : "verification_spec_removed";
+    if (
+      thread.planId &&
+      planNode &&
+      (planNode.status === "running" || planNode.status === "verifying")
+    ) {
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: planNode.repoId,
+        aggregateKind: "plan",
+        aggregateId: thread.planId,
+        eventType: "ExecutionPlanNodeUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          planId: thread.planId,
+          node: { ...planNode, status: "blocked" },
+          ...(blockedPlans.has(thread.planId) ? {} : { planStatus: "blocked" as const }),
+        },
+      });
+      blockedPlans.add(thread.planId);
+    }
+    if (
+      thread.status !== "archived" &&
+      !alreadyAdopted &&
+      findPendingDecisionsByThreadAndKind(workingState, thread.id, "repair_exhausted").length === 0
+    ) {
+      emitUpsertDecisionEvent(
+        ctx,
+        buildRepairExhaustedDecision(
+          workingState,
+          ctx,
+          thread,
+          run,
+          reason,
+          resolveThreadTrustLevel(workingState, thread.id, run.turnId),
+        ),
+        events,
+      );
+    }
+    maybeEnqueueDeferredWorkerFinished(workingState, ctx, projectId, thread, run, events);
+  }
+  maybeEmitArenaReadyEvent(
+    workingState,
+    ctx,
+    projectId,
+    thread.id,
+    thread.status,
+    events,
+    undefined,
+    excludeRunId,
+  );
+  return "settled";
+}
+
 function maybeReopenReadyArenaForThread(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -3933,20 +4081,58 @@ function maybeEnqueueDeferredWorkerFinished(
   const inboxKind: InboxItemKind =
     run.status === "passed" ? (isBtw ? "btw_finished" : "worker_finished") : "worker_failed";
   // Avoid duplicating an already-delivered/pending verification inbox item for this run,
-  // and avoid re-waking the Coordinator when auto-reverification passes again on the same checkpoint.
+  // and avoid re-waking the Coordinator when auto-reverification passes again on the same
+  // (checkpointRef, specHash) with no intervening failure notification.
   const refRev = thread.revision;
   const runTag = `[run:${run.id}]`;
   const cpTag = `[cp:${run.checkpointRef}]`;
+  const specTag = `[spec:${run.specHash}]`;
+  let latestVerificationItem: CoordinatorInboxItem | null = null;
   for (const id in state.inboxItems) {
     const item = state.inboxItems[id];
-    if (item && item.threadId === coord.id && item.refId === thread.id && item.kind === inboxKind) {
-      if (item.summary?.includes(runTag)) {
-        return;
-      }
-      if (run.status === "passed" && item.summary?.includes(cpTag)) {
-        return;
+    if (!item || item.threadId !== coord.id || item.refId !== thread.id) {
+      continue;
+    }
+    if (item.kind === inboxKind && item.summary?.includes(runTag)) {
+      return;
+    }
+    if (
+      item.kind === "worker_finished" ||
+      item.kind === "btw_finished" ||
+      item.kind === "worker_failed"
+    ) {
+      if (!latestVerificationItem || item.createdSeq >= latestVerificationItem.createdSeq) {
+        latestVerificationItem = item;
       }
     }
+  }
+  for (const ev of events) {
+    if (ev.eventType !== "InboxItemEnqueued") {
+      continue;
+    }
+    const item = ev.payload.item;
+    if (item.threadId !== coord.id || item.refId !== thread.id) {
+      continue;
+    }
+    if (item.kind === inboxKind && item.summary?.includes(runTag)) {
+      return;
+    }
+    if (
+      item.kind === "worker_finished" ||
+      item.kind === "btw_finished" ||
+      item.kind === "worker_failed"
+    ) {
+      latestVerificationItem = item;
+    }
+  }
+  if (
+    run.status === "passed" &&
+    latestVerificationItem &&
+    latestVerificationItem.kind === inboxKind &&
+    latestVerificationItem.summary?.includes(cpTag) &&
+    latestVerificationItem.summary?.includes(specTag)
+  ) {
+    return;
   }
   const supersededItemIds = findCoalescableInboxIds(state, coord.id, inboxKind, thread.id);
   const supersededSet = new Set(supersededItemIds);
@@ -3968,7 +4154,7 @@ function maybeEnqueueDeferredWorkerFinished(
     status: "pending",
     deliveredTurnId: null,
     createdSeq: 0,
-    summary: `[${run.status}] ${thread.title} (${scopeLabel}) ${runTag} ${cpTag}: ${summaryDetail}`,
+    summary: `[${run.status}] ${thread.title} (${scopeLabel}) ${runTag} ${cpTag} ${specTag}: ${summaryDetail}`,
   };
   events.push({
     eventId: ctx.nextId(),
@@ -9683,6 +9869,7 @@ export function decide(
         payload: { spec },
       });
       const interruptedRunIds = new Set<string>();
+      const interruptedRuns: VerificationRun[] = [];
       for (const decId in state.decisions) {
         const dec = state.decisions[decId];
         if (dec?.status !== "pending" || !dec.threadId) {
@@ -9699,6 +9886,7 @@ export function decide(
           emitInvalidateDecision(ctx, dec, "superseded", "verification_spec_changed", events);
           if (!interruptedRunIds.has(run.id)) {
             interruptedRunIds.add(run.id);
+            interruptedRuns.push(run);
             emitVerificationInterrupted(ctx, run, "verification_spec_changed", events);
           }
         }
@@ -9713,8 +9901,65 @@ export function decide(
           !interruptedRunIds.has(run.id)
         ) {
           interruptedRunIds.add(run.id);
+          interruptedRuns.push(run);
           emitVerificationInterrupted(ctx, run, "verification_spec_changed", events);
         }
+      }
+      if (interruptedRuns.length > 0) {
+        // Order newest runs first so the latest run wins if multiple awaiting_approval runs existed.
+        interruptedRuns.sort((a, b) => b.startedAt - a.startedAt);
+        let postState = applyEventsToState(state, events);
+        const nextRepoSpec = getRepoVerificationSpec(postState, repo.id);
+        const blockedPlans = new Set<string>();
+        const handledThreads = new Set<string>();
+        for (const origRun of interruptedRuns) {
+          if (handledThreads.has(origRun.threadId)) {
+            continue;
+          }
+          handledThreads.add(origRun.threadId);
+          const targetThread = postState.threads[origRun.threadId];
+          const updatedRun = postState.verificationRuns[origRun.id] ?? {
+            ...origRun,
+            status: "interrupted" as const,
+            errorKind: "verification_spec_changed",
+            endedAt: ctx.now,
+          };
+          if (!targetThread) {
+            continue;
+          }
+          const followUpEvents: DomainEvent[] = [];
+          const isCurrent =
+            updatedRun.checkpointRef === targetThread.latestCheckpointRef &&
+            !findActiveTurnForThread(postState, targetThread.id) &&
+            !hasNewerVerificationRunForThread(postState, updatedRun);
+          if (isCurrent) {
+            requeueOrSettleSpecChangedVerification(
+              postState,
+              ctx,
+              command.projectId,
+              targetThread,
+              updatedRun,
+              nextRepoSpec,
+              followUpEvents,
+              outboxEffects,
+              blockedPlans,
+            );
+          } else {
+            maybeEmitArenaReadyEvent(
+              postState,
+              ctx,
+              command.projectId,
+              targetThread.id,
+              targetThread.status,
+              followUpEvents,
+            );
+          }
+          if (followUpEvents.length > 0) {
+            events.push(...followUpEvents);
+            postState = applyEventsToState(postState, followUpEvents);
+          }
+        }
+        return { events, outboxEffects, nextState: postState };
       }
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -11258,102 +11503,24 @@ export function decide(
         return finalizeDecision(state, events, outboxEffects);
       }
       if (specChangedDuringRun) {
-        const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
-        const alreadyAdopted = isThreadAdopted(state, command.projectId, thread, recordedRun);
-        if (
-          currentRepoSpec &&
-          thread.status !== "archived" &&
-          thread.latestCheckpointRef &&
-          !alreadyAdopted
-        ) {
-          const postResultState = applyEventsToState(state, events);
-          if (!hasInflightVerificationForThread(postResultState, thread.id)) {
-            const requeueRunId = ctx.nextId();
-            const requestedScope: VerificationRequestedScope =
-              planNode?.stage === "contract" ? "contract_partial" : existing.requestedScope;
-            const requeuedRun = buildQueuedVerificationRun({
-              id: requeueRunId,
-              projectId: command.projectId,
-              repoId: currentRepoSpec.repoId,
-              threadId: thread.id,
-              turnId: recordedRun.turnId,
-              checkpointRef: thread.latestCheckpointRef,
-              specHash: currentRepoSpec.specHash,
-              requestedScope,
-              baseRef: existing.baseRef,
-              baseTarget: existing.baseTarget ?? "local",
-              startedAt: ctx.now,
-            });
-            events.push({
-              eventId: ctx.nextId(),
-              projectId: command.projectId,
-              repoId: currentRepoSpec.repoId,
-              aggregateKind: "verification",
-              aggregateId: requeueRunId,
-              eventType: "VerificationQueued",
-              eventVersion: 1,
-              commandId: ctx.commandId,
-              createdAt: ctx.now,
-              payload: { run: requeuedRun },
-            });
-            outboxEffects.push({
-              id: ctx.nextId(),
-              projectId: command.projectId,
-              effectType: "RUN_VERIFICATION",
-              idempotencyClass: "at-most-once",
-              payload: {
-                runId: requeueRunId,
-                repoId: currentRepoSpec.repoId,
-                threadId: thread.id,
-                turnId: recordedRun.turnId,
-                checkpointRef: thread.latestCheckpointRef,
-                specHash: currentRepoSpec.specHash,
-                requestedScope,
-                baseTarget: existing.baseTarget ?? "local",
-                ...(existing.baseRef ? { baseRef: existing.baseRef } : {}),
-                captureManualCheckpoint: false,
-              },
-            });
-            return finalizeDecision(state, events, outboxEffects);
-          }
-        } else if (!currentRepoSpec) {
-          if (thread.planId && planNode && planNode.status === "verifying") {
-            events.push({
-              eventId: ctx.nextId(),
-              projectId: command.projectId,
-              repoId: planNode.repoId,
-              aggregateKind: "plan",
-              aggregateId: thread.planId,
-              eventType: "ExecutionPlanNodeUpdated",
-              eventVersion: 1,
-              commandId: ctx.commandId,
-              createdAt: ctx.now,
-              payload: {
-                planId: thread.planId,
-                node: { ...planNode, status: "blocked" },
-                planStatus: "blocked",
-              },
-            });
-          }
-          maybeEnqueueDeferredWorkerFinished(
-            state,
-            ctx,
-            command.projectId,
-            thread,
-            recordedRun,
-            events,
-          );
-        }
-        maybeEmitArenaReadyEvent(
-          state,
+        const postResultState = applyEventsToState(state, events);
+        const updatedThread = postResultState.threads[thread.id] ?? thread;
+        const followUpEvents: DomainEvent[] = [];
+        requeueOrSettleSpecChangedVerification(
+          postResultState,
           ctx,
           command.projectId,
-          thread.id,
-          thread.status,
-          events,
-          undefined,
+          updatedThread,
+          recordedRun,
+          currentRepoSpec,
+          followUpEvents,
+          outboxEffects,
+          new Set<string>(),
           recordedRun.id,
         );
+        if (followUpEvents.length > 0) {
+          events.push(...followUpEvents);
+        }
         return finalizeDecision(state, events, outboxEffects);
       }
 

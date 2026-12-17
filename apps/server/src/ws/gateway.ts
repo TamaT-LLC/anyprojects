@@ -2364,6 +2364,11 @@ export class WsGateway {
               ? decision.threadId
               : null;
           if (winnerThreadId) {
+            const strategy = payload.optionId.startsWith("adopt:")
+              ? "merge"
+              : chosenAction === "create_pr" || chosenAction === "pr"
+                ? "pr"
+                : "merge";
             return this.commandQueue.enqueue({
               commandId,
               source: "runtime",
@@ -2372,6 +2377,7 @@ export class WsGateway {
                 projectId: payload.projectId,
                 arenaGroupId: arena.id,
                 winnerThreadId,
+                strategy,
               },
             });
           }

@@ -2523,6 +2523,7 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
         "trusted",
       );
       expect(mcuDec.options.some((o) => (o.action ?? o.id) === "sync_and_repair")).toBe(true);
+      expect(mcuDec.options.some((o) => (o.action ?? o.id) === "rerun")).toBe(true);
 
       // 10. repair_exhausted steer reopens a ready Arena to running and supersedes its adopt decision
       const arenaState: OrchestratorState = {
@@ -2577,6 +2578,200 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
       );
       expect(steeredArena.nextState.arenas["arena-r2"]?.status).toBe("running");
       expect(steeredArena.nextState.decisions["dec-arena-r2-adopt"]?.status).toBe("superseded");
+
+      // 11. Pass -> Fail -> Pass on the SAME checkpointRef & specHash MUST re-notify worker_finished
+      const runRecoverFail = commitDecide(
+        db,
+        sink,
+        state,
+        { type: "RunVerification", projectId: "proj-1", repoId: "repo-1", threadId: "w-1" },
+        "cmd-run-rec-fail",
+        2_320,
+        nextId,
+      );
+      state = runRecoverFail.nextState;
+      const runRecFailEv = runRecoverFail.events.find((e) => e.eventType === "VerificationQueued");
+      if (runRecFailEv?.eventType !== "VerificationQueued") throw new Error("missing runRecFail");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runRecFailEv.payload.run.id,
+          threadId: "w-1",
+          status: "error",
+          errorKind: "infrastructure_error",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-rec-fail",
+        2_330,
+        nextId,
+      ).nextState;
+      const wfBeforeRecover = Object.values(state.inboxItems).filter(
+        (i) => i.refId === "w-1" && i.kind === "worker_finished",
+      ).length;
+      const runRecoverPass = commitDecide(
+        db,
+        sink,
+        state,
+        { type: "RunVerification", projectId: "proj-1", repoId: "repo-1", threadId: "w-1" },
+        "cmd-run-rec-pass",
+        2_340,
+        nextId,
+      );
+      state = runRecoverPass.nextState;
+      const runRecPassEv = runRecoverPass.events.find((e) => e.eventType === "VerificationQueued");
+      if (runRecPassEv?.eventType !== "VerificationQueued") throw new Error("missing runRecPass");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runRecPassEv.payload.run.id,
+          threadId: "w-1",
+          status: "passed",
+          baseSha: "base-2",
+          headTreeHash: "head-3",
+          mergedTreeHash: "merged-3c",
+          executedCommandIds: ["test-v3"],
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-rec-pass",
+        2_350,
+        nextId,
+      ).nextState;
+      const wfAfterRecover = Object.values(state.inboxItems).filter(
+        (i) => i.refId === "w-1" && i.kind === "worker_finished",
+      ).length;
+      expect(wfAfterRecover).toBe(wfBeforeRecover + 1);
+
+      // 12. UpdateRepositoryVerificationSpec while awaiting_approval interrupts old run and auto-requeues under new specHash
+      const runApprSpec = commitDecide(
+        db,
+        sink,
+        state,
+        { type: "RunVerification", projectId: "proj-1", repoId: "repo-1", threadId: "w-1" },
+        "cmd-run-appr-spec",
+        2_360,
+        nextId,
+      );
+      state = runApprSpec.nextState;
+      const runApprSpecEv = runApprSpec.events.find((e) => e.eventType === "VerificationQueued");
+      if (runApprSpecEv?.eventType !== "VerificationQueued") throw new Error("missing runApprSpec");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RequestVerificationApproval",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runApprSpecEv.payload.run.id,
+          threadId: "w-1",
+          baseRef: "refs/heads/main",
+          baseSha: "base-2",
+          headTreeHash: "head-3",
+          mergedTreeHash: "merged-appr-spec",
+          verifiedCommitSha: "commit-appr-spec",
+          reason: "full_network_requested",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-req-appr-spec",
+        2_370,
+        nextId,
+      ).nextState;
+      const specV4 = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          commands: [
+            {
+              id: "test-v4",
+              label: "test v4",
+              executable: "pnpm",
+              args: ["test"],
+              networkMode: "none",
+              stages: ["implement"],
+              timeoutMs: 60_000,
+            },
+          ],
+          surfaceGlobs: [...DEFAULT_VERIFICATION_SURFACE_GLOBS],
+          testGlobs: [...DEFAULT_TEST_FILE_GLOBS],
+        },
+        "cmd-spec-v4",
+        2_380,
+        nextId,
+      );
+      state = specV4.nextState;
+      expect(state.verificationRuns[runApprSpecEv.payload.run.id]?.status).toBe("interrupted");
+      const requeuedV4 = specV4.events.find((e) => e.eventType === "VerificationQueued");
+      expect(requeuedV4?.eventType).toBe("VerificationQueued");
+      if (requeuedV4?.eventType !== "VerificationQueued") throw new Error("expected requeued v4");
+      expect(requeuedV4.payload.run.specHash).toBe(state.verificationSpecs["repo-1"]?.specHash);
+
+      // 13. Clearing verification spec (commands: []) while awaiting_approval interrupts run and emits repair_exhausted
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RequestVerificationApproval",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: requeuedV4.payload.run.id,
+          threadId: "w-1",
+          baseRef: "refs/heads/main",
+          baseSha: "base-2",
+          headTreeHash: "head-3",
+          mergedTreeHash: "merged-appr-v4",
+          verifiedCommitSha: "commit-appr-v4",
+          reason: "full_network_requested",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-req-appr-v4",
+        2_390,
+        nextId,
+      ).nextState;
+      const specCleared = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          commands: [],
+          surfaceGlobs: [...DEFAULT_VERIFICATION_SURFACE_GLOBS],
+          testGlobs: [...DEFAULT_TEST_FILE_GLOBS],
+        },
+        "cmd-spec-clear",
+        2_400,
+        nextId,
+      );
+      state = specCleared.nextState;
+      expect(state.verificationRuns[requeuedV4.payload.run.id]?.status).toBe("interrupted");
+      expect(
+        specCleared.events.some(
+          (e) =>
+            e.eventType === "DecisionUpserted" &&
+            e.payload.decision.kind === "repair_exhausted" &&
+            e.payload.decision.reason === "verification_spec_removed",
+        ),
+      ).toBe(true);
     } finally {
       db.close();
     }
