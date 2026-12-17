@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, open, rename, rm, stat, unlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { MAX_MOBILE_VIDEO_BYTES } from "@anyprojects/contracts";
 import { type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
@@ -198,19 +198,17 @@ export function buildTranscoderSbplProfile(options: {
   if (options.ffmpegPath) {
     const resolvedBin = resolveRealpathOrAncestor(options.ffmpegPath);
     if (isInsideDirectory(resolvedBin, realHomeDir)) {
+      homeFfmpegAllows.push(`(allow file-read* (literal "${escapeSbplString(resolvedBin)}"))`);
       const binDir = dirname(resolvedBin);
       const toolPrefix = dirname(binDir);
-      const allowTarget =
-        toolPrefix !== realHomeDir && isInsideDirectory(toolPrefix, realHomeDir)
-          ? toolPrefix
-          : binDir !== realHomeDir && isInsideDirectory(binDir, realHomeDir)
-            ? binDir
-            : resolvedBin;
-      homeFfmpegAllows.push(
-        allowTarget === resolvedBin
-          ? `(allow file-read* (literal "${escapeSbplString(resolvedBin)}"))`
-          : `(allow file-read* (subpath "${escapeSbplString(allowTarget)}"))`,
-      );
+      if (
+        basename(binDir) === "bin" &&
+        toolPrefix !== realHomeDir &&
+        isInsideDirectory(toolPrefix, realHomeDir)
+      ) {
+        const libDir = join(toolPrefix, "lib");
+        homeFfmpegAllows.push(`(allow file-read* (subpath "${escapeSbplString(libDir)}"))`);
+      }
       if (options.ffmpegPath !== resolvedBin) {
         homeFfmpegAllows.push(
           `(allow file-read* (literal "${escapeSbplString(resolve(options.ffmpegPath))}"))`,
@@ -224,13 +222,11 @@ export function buildTranscoderSbplProfile(options: {
     "(allow default)",
     "(deny network*)",
     "(deny file-write*)",
-    "(deny file-read* file-write*",
-    `  (subpath "${escapeSbplString(realDataDir)}")`,
-    `  (subpath "${escapeSbplString(realHomeDir)}")`,
-    ")",
+    `(deny file-read* file-write* (subpath "${escapeSbplString(realHomeDir)}"))`,
+    ...homeFfmpegAllows,
+    `(deny file-read* file-write* (subpath "${escapeSbplString(realDataDir)}"))`,
     `(allow file-read* (literal "${escapeSbplString(realInputCasPath)}"))`,
     `(allow file-read* (subpath "${escapeSbplString(realTranscodeTmpDir)}"))`,
-    ...homeFfmpegAllows,
     "(allow file-write*",
     `  (subpath "${escapeSbplString(realTranscodeTmpDir)}")`,
     '  (literal "/dev/null"))',
@@ -350,16 +346,6 @@ export class MediaTranscoder {
         message: "MediaTranscoder is closed",
       };
     }
-    const cachePath = join(this.mediaCacheDir, `${options.sha256}.h264.mp4`);
-    const cachedSize = await this.tryReadValidCache(cachePath);
-    if (cachedSize !== null) {
-      return {
-        ok: true,
-        cachePath,
-        byteLength: cachedSize,
-        cached: true,
-      };
-    }
 
     const existing = this.inFlightBySha256.get(options.sha256);
     if (existing) {
@@ -374,18 +360,6 @@ export class MediaTranscoder {
       };
     }
 
-    const ffmpegPath =
-      this.ffmpegPathOverride !== undefined
-        ? this.ffmpegPathOverride
-        : await resolveFfmpegExecutableAsync(this.hostEnv);
-    if (!ffmpegPath) {
-      return {
-        ok: false,
-        reason: "transcode_unavailable",
-        message: "ffmpeg executable was not found in login-shell PATH",
-      };
-    }
-
     if (this.activeCount >= 1 && this.waitQueue.length >= this.maxQueue) {
       return {
         ok: false,
@@ -394,17 +368,50 @@ export class MediaTranscoder {
       };
     }
 
+    const cachePath = join(this.mediaCacheDir, `${options.sha256}.h264.mp4`);
     const combinedSignal = options.signal
       ? AbortSignal.any([this.shutdownController.signal, options.signal])
       : this.shutdownController.signal;
 
-    const job = this.runSingleFlightTranscode(
-      options.sha256,
-      options.inputPath ?? this.casStore?.getCasPath(options.sha256) ?? "",
-      cachePath,
-      ffmpegPath,
-      combinedSignal,
-    );
+    const job = (async (): Promise<TranscodeResult> => {
+      const cachedSize = await this.tryReadValidCache(cachePath);
+      if (cachedSize !== null) {
+        return {
+          ok: true,
+          cachePath,
+          byteLength: cachedSize,
+          cached: true,
+        };
+      }
+
+      const ffmpegPath =
+        this.ffmpegPathOverride !== undefined
+          ? this.ffmpegPathOverride
+          : await resolveFfmpegExecutableAsync(this.hostEnv);
+      if (!ffmpegPath) {
+        return {
+          ok: false,
+          reason: "transcode_unavailable",
+          message: "ffmpeg executable was not found in login-shell PATH",
+        };
+      }
+
+      if (this.activeCount >= 1 && this.waitQueue.length >= this.maxQueue) {
+        return {
+          ok: false,
+          reason: "transfer_busy",
+          message: "Media transcoder queue is full",
+        };
+      }
+
+      return this.runSingleFlightTranscode(
+        options.sha256,
+        options.inputPath ?? this.casStore?.getCasPath(options.sha256) ?? "",
+        cachePath,
+        ffmpegPath,
+        combinedSignal,
+      );
+    })();
     this.inFlightBySha256.set(options.sha256, job);
     try {
       return await job;

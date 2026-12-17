@@ -1505,8 +1505,37 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
       ffmpegPath: "/Users/test/.local/bin/ffmpeg",
     });
     expect(sbpl).toContain('(subpath "/Users/test")');
-    expect(sbpl).toContain('(allow file-read* (subpath "/Users/test/.local"))');
+    expect(sbpl).toContain('(allow file-read* (literal "/Users/test/.local/bin/ffmpeg"))');
+    expect(sbpl).not.toContain('(allow file-read* (subpath "/Users/test/.local"))');
     expect(sbpl).not.toContain('(allow file-read* (subpath "/Users/test"))');
+    // Restricts user-local $HOME ffmpeg allow rules strictly to the binary (+ adjacent lib dir)
+    // and applies dataDir deny AFTER $HOME ffmpeg allows so dataDir under ~/.local is never exposed.
+    const sbplNested = buildTranscoderSbplProfile({
+      realDataDir: "/Users/test/.local/share/anyprojects",
+      realInputCasPath: "/Users/test/.local/share/anyprojects/cas/in.webm",
+      realTranscodeTmpDir: "/tmp/t-out",
+      realHomeDir: "/Users/test",
+      ffmpegPath: "/Users/test/.local/bin/ffmpeg",
+    });
+    expect(sbplNested).toContain('(subpath "/Users/test")');
+    expect(sbplNested).toContain('(allow file-read* (literal "/Users/test/.local/bin/ffmpeg"))');
+    expect(sbplNested).not.toContain('(allow file-read* (subpath "/Users/test/.local"))');
+    expect(
+      sbplNested.indexOf('(allow file-read* (literal "/Users/test/.local/bin/ffmpeg"))'),
+    ).toBeLessThan(
+      sbplNested.indexOf(
+        '(deny file-read* file-write* (subpath "/Users/test/.local/share/anyprojects"))',
+      ),
+    );
+    expect(
+      sbplNested.indexOf(
+        '(deny file-read* file-write* (subpath "/Users/test/.local/share/anyprojects"))',
+      ),
+    ).toBeLessThan(
+      sbplNested.indexOf(
+        '(allow file-read* (literal "/Users/test/.local/share/anyprojects/cas/in.webm"))',
+      ),
+    );
 
     resetFfmpegLookupCacheForTest();
     const missEnv: NodeJS.ProcessEnv = {
@@ -1519,5 +1548,164 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     ]);
     expect(a).toBeNull();
     expect(b).toBeNull();
+  });
+
+  it("Round 2: rejects multi-segment symlink ancestor prefixes, deduplicates concurrent transcodeWebmToMp4, and keeps DiffBlobRegistry byte accounting consistent", async () => {
+    // 1. Multi-segment glob prefix under a symlinked ancestor must be skipped cleanly (#3)
+    const dataDir = makeTempDir("p9-r2-data-");
+    const verifyRoot = makeTempDir("p9-r2-verif-");
+    const cas = new MediaCasStore({ dataDir });
+    const outsideDir = makeTempDir("p9-r2-outside-");
+    mkdirSync(join(outsideDir, "sub"), { recursive: true });
+    writeFileSync(join(outsideDir, "sub", "secret.png"), makePngBytes(12, 12));
+
+    const symRepo = makeTempDir("p9-r2-symrepo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: symRepo });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: symRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: symRepo });
+    writeFileSync(
+      join(symRepo, "noop.mjs"),
+      `import { symlinkSync } from "node:fs";\nsymlinkSync(${JSON.stringify(outsideDir)}, "reports");\n`,
+    );
+    execFileSync("git", ["add", "."], { cwd: symRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: symRepo });
+    const symTree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], {
+      cwd: symRepo,
+      encoding: "utf8",
+    }).trim();
+
+    const symRes = await runCommandsInVerificationSandbox({
+      runId: "run-sym-ancestor",
+      threadId: "t-sym-ancestor",
+      repoPath: symRepo,
+      mergedTreeHash: symTree,
+      commands: [
+        {
+          id: "cmd-sym",
+          label: "Noop",
+          executable: process.execPath,
+          args: ["noop.mjs"],
+          networkMode: "none",
+        },
+      ],
+      dataDir,
+      verifyRoot,
+      processScope: "test-scope",
+      osSandboxAvailable: false,
+      sandboxMode: "human_approved_unsandboxed",
+      harvestMedia: {
+        casStore: cas,
+        projectId: "p-sym",
+        repoId: "r-sym",
+        artifactGlobs: ["reports/sub/**/*.png"],
+        source: { kind: "repository_verification", runId: "run-sym-ancestor" },
+        trustLevel: "trusted",
+      },
+    });
+    symRes.releaseMediaLeases?.();
+    expect(symRes.harvestedMedia ?? []).toHaveLength(0);
+    expect((symRes.harvestWarnings ?? []).some((w) => w.includes("symbolic link"))).toBe(true);
+
+    // 2. Concurrent transcodeWebmToMp4 calls share one single-flight async execution (#4)
+    const trDir = makeTempDir("p9-r2-transcode-");
+    const trCas = new MediaCasStore({ dataDir: trDir });
+    const sampleWebm = makeWebmHeaderBytes("webm");
+    const webmSha = execFileSync(
+      process.execPath,
+      [
+        "-e",
+        `const {createHash}=require("node:crypto");console.log(createHash("sha256").update(Buffer.from("${sampleWebm.toString("hex")}","hex")).digest("hex"))`,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+    mkdirSync(join(trCas.mediaRoot, webmSha.slice(0, 2)), { recursive: true });
+    writeFileSync(trCas.getCasPath(webmSha), sampleWebm);
+
+    let spawnCalls = 0;
+    const spawnGates: Array<() => void> = [];
+    const tr = new MediaTranscoder({
+      dataDir: trDir,
+      casStore: trCas,
+      osSandboxAvailableOverride: true,
+      ffmpegPathOverride: "/opt/homebrew/bin/ffmpeg",
+      spawnOverride: (opts) => {
+        spawnCalls += 1;
+        const outFile = opts.args[opts.args.length - 1] ?? "";
+        const child = new EventEmitter() as unknown as ShimmedProcess["child"];
+        (child as unknown as { stdin: PassThrough }).stdin = new PassThrough();
+        (child as unknown as { stdout: PassThrough }).stdout = new PassThrough();
+        (child as unknown as { stderr: PassThrough }).stderr = new PassThrough();
+        const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+          (resolveExit) => {
+            spawnGates.push(() => {
+              writeFileSync(outFile, makeMp4Bytes());
+              resolveExit({ code: 0, signal: null });
+            });
+          },
+        );
+        return {
+          child,
+          pid: 2000 + spawnCalls,
+          pgid: 2000 + spawnCalls,
+          threadId: opts.threadId,
+          startTime: "1970-01-01T00:00:00Z",
+          lifeline: new PassThrough(),
+          exited,
+          getStartTime: async () => "1970-01-01T00:00:00Z",
+          closeLifeline: () => undefined,
+          stop: async () => ({ code: null, signal: "SIGTERM" as const }),
+        };
+      },
+    });
+    const [req1, req2] = [
+      tr.transcodeWebmToMp4({ sha256: webmSha }),
+      tr.transcodeWebmToMp4({ sha256: webmSha }),
+    ];
+    for (let i = 0; i < 10 && spawnGates.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(spawnCalls).toBe(1);
+    spawnGates[0]?.();
+    const [res1, res2] = await Promise.all([req1, req2]);
+    expect(res1.ok).toBe(true);
+    expect(res2.ok).toBe(true);
+    expect(spawnCalls).toBe(1);
+
+    // 3. DiffBlobRegistry reclaims stale byte accounting on deleted cache files & enforces cap (#5)
+    const blobRepo = makeTempDir("p9-r2-blobrepo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: blobRepo });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: blobRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: blobRepo });
+    const pngA = makePngBytes(15, 15);
+    const pngB = makePngBytes(16, 16);
+    writeFileSync(join(blobRepo, "a.png"), pngA);
+    writeFileSync(join(blobRepo, "b.png"), pngB);
+    execFileSync("git", ["add", "."], { cwd: blobRepo });
+    execFileSync("git", ["commit", "-m", "blobs"], { cwd: blobRepo });
+    const oidA = execFileSync("git", ["rev-parse", "HEAD:a.png"], {
+      cwd: blobRepo,
+      encoding: "utf8",
+    }).trim();
+    const oidB = execFileSync("git", ["rev-parse", "HEAD:b.png"], {
+      cwd: blobRepo,
+      encoding: "utf8",
+    }).trim();
+
+    const cacheCap = pngA.byteLength + pngB.byteLength + 10;
+    const reg = new DiffBlobRegistry({
+      dataDir: makeTempDir("p9-r2-reg-"),
+      maxCacheBytes: cacheCap,
+    });
+    const m1 = await reg.materializeBlob(blobRepo, oidA, "a.png");
+    expect(m1.ok).toBe(true);
+    if (!m1.ok) throw new Error("Expected m1 to succeed");
+    // Unlink cached file outside registry, then re-materialize a + materialize b:
+    // if stale bytes weren't subtracted, a + a + b would exceed cacheCap!
+    rmSync(m1.value.filePath, { force: true });
+    const m1Reload = await reg.materializeBlob(blobRepo, oidA, "a.png");
+    expect(m1Reload.ok).toBe(true);
+    const m2 = await reg.materializeBlob(blobRepo, oidB, "b.png");
+    expect(m2.ok).toBe(true);
+    await reg.close();
   });
 });

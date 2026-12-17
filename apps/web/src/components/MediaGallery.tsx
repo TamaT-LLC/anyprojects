@@ -95,6 +95,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   const [statusMessage, setStatusMessage] = createSignal<string | null>(null);
   const [userRevealed, setUserRevealed] = createSignal(false);
   const [userTapped, setUserTapped] = createSignal(false);
+  const [disposed, setDisposed] = createSignal(false);
   const [loadNonce, setLoadNonce] = createSignal(0);
 
   let imgEl: HTMLImageElement | undefined;
@@ -103,6 +104,8 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   let wasVideoPlaying = false;
   let wasAudioPlaying = false;
   let lastRefreshedTicketUrl: string | null = null;
+  let lastFailedUrl: string | null = null;
+  let lastIdentityKey = "";
   let refreshInFlight = false;
 
   const clearDomMediaSrc = () => {
@@ -126,33 +129,40 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       return;
     }
     const unregister = activeSession.registerMountedView(() => {
-      clearDomMediaSrc();
-      setMediaUrl(null);
-      setProgress(null);
-      setUserRevealed(false);
-      setUserTapped(false);
-      lastRefreshedTicketUrl = null;
-      refreshInFlight = false;
-      if (props.artifact.availability === "evicted") {
-        setStatusMessage("Evicted (storage limit)");
-        setVisualState("evicted");
-      } else if (!canAutoLoadMediaArtifact(props.artifact)) {
-        setStatusMessage(null);
-        setVisualState("gated");
-      } else {
-        setStatusMessage(null);
-        setVisualState("idle");
-      }
+      batch(() => {
+        clearDomMediaSrc();
+        setMediaUrl(null);
+        setProgress(null);
+        setUserRevealed(false);
+        setUserTapped(false);
+        setDisposed(true);
+        lastRefreshedTicketUrl = null;
+        lastFailedUrl = null;
+        refreshInFlight = false;
+        if (props.artifact.availability === "evicted") {
+          setStatusMessage("Evicted (storage limit)");
+          setVisualState("evicted");
+        } else if (!canAutoLoadMediaArtifact(props.artifact)) {
+          setStatusMessage(null);
+          setVisualState("gated");
+        } else {
+          setStatusMessage(null);
+          setVisualState("idle");
+        }
+      });
     });
     const onVisibilityChange = () => {
       if (
         typeof document !== "undefined" &&
         !document.hidden &&
-        visualState() === "idle" &&
+        (disposed() || visualState() === "idle") &&
         props.artifact.availability === "available" &&
         canAutoLoadMediaArtifact(props.artifact)
       ) {
-        setLoadNonce((n) => n + 1);
+        batch(() => {
+          setDisposed(false);
+          setLoadNonce((n) => n + 1);
+        });
       }
     };
     if (typeof document !== "undefined") {
@@ -168,13 +178,28 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
 
   createEffect(() => {
     const artifact = props.artifact;
+    const identityKey = `${artifact.id}:${artifact.trustLevel}:${artifact.availability}`;
+    if (lastIdentityKey !== identityKey) {
+      lastIdentityKey = identityKey;
+      lastRefreshedTicketUrl = null;
+      lastFailedUrl = null;
+      refreshInFlight = false;
+      batch(() => {
+        setDisposed(false);
+        setUserRevealed(false);
+        setUserTapped(false);
+      });
+    }
     const activeSession = session();
     const mode = deliveryMode();
     const tapped = userTapped();
     const revealed = userRevealed() || (activeSession?.isRevealed(artifact.id) ?? false);
+    const isDisposed = disposed();
     void loadNonce();
 
-    lastRefreshedTicketUrl = null;
+    if (isDisposed) {
+      return;
+    }
 
     if (artifact.availability === "evicted") {
       clearDomMediaSrc();
@@ -290,6 +315,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     const activeSession = session();
     activeSession?.reveal(props.artifact.id);
     batch(() => {
+      setDisposed(false);
       setUserRevealed(true);
       setUserTapped(true);
       setLoadNonce((n) => n + 1);
@@ -298,6 +324,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
 
   const handleTapToLoad = () => {
     batch(() => {
+      setDisposed(false);
       setUserTapped(true);
       setLoadNonce((n) => n + 1);
     });
@@ -310,10 +337,16 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     if (!activeSession || !element || deliveryMode() !== "direct_http" || refreshInFlight) {
       return;
     }
-    if (currentUrl && lastRefreshedTicketUrl === currentUrl) {
+    if (currentUrl && (lastRefreshedTicketUrl === currentUrl || lastFailedUrl === currentUrl)) {
+      batch(() => {
+        clearDomMediaSrc();
+        setMediaUrl(null);
+        setStatusMessage("Unable to play media.");
+        setVisualState("error");
+      });
       return;
     }
-    lastRefreshedTicketUrl = currentUrl;
+    lastFailedUrl = currentUrl;
     refreshInFlight = true;
     const preferMp4 =
       kind === "video" &&
@@ -331,7 +364,15 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       )
       .then((ticket) => {
         if (ticket) {
+          lastRefreshedTicketUrl = ticket.url;
           setMediaUrl(ticket.url);
+        } else {
+          batch(() => {
+            clearDomMediaSrc();
+            setMediaUrl(null);
+            setStatusMessage("Unable to play media.");
+            setVisualState("error");
+          });
         }
       })
       .catch((err: unknown) => {
@@ -339,12 +380,19 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
           typeof err === "object" && err !== null && "code" in err
             ? String((err as { code?: unknown }).code)
             : "";
-        if (code === "TRANSCODE_UNAVAILABLE") {
-          setVisualState("transcode_unavailable");
-          setStatusMessage(
-            err instanceof Error ? err.message : "H.264 transcoding unavailable on host.",
-          );
-        }
+        batch(() => {
+          clearDomMediaSrc();
+          setMediaUrl(null);
+          if (code === "TRANSCODE_UNAVAILABLE") {
+            setVisualState("transcode_unavailable");
+            setStatusMessage(
+              err instanceof Error ? err.message : "H.264 transcoding unavailable on host.",
+            );
+          } else {
+            setVisualState("error");
+            setStatusMessage(err instanceof Error ? err.message : "Unable to play media.");
+          }
+        });
       })
       .finally(() => {
         refreshInFlight = false;
@@ -548,6 +596,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                     }}
                     onLoadedMetadata={() => {
                       lastRefreshedTicketUrl = null;
+                      lastFailedUrl = null;
                     }}
                     onError={() => handlePlaybackError("video")}
                     class="max-h-64 w-full rounded bg-black"
@@ -573,6 +622,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                     }}
                     onLoadedMetadata={() => {
                       lastRefreshedTicketUrl = null;
+                      lastFailedUrl = null;
                     }}
                     onError={() => handlePlaybackError("audio")}
                     class="w-full"

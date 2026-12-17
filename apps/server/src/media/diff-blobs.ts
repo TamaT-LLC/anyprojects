@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -54,6 +55,7 @@ export type InspectDiffBlobResult =
 export interface MaterializedDiffBlob {
   readonly filePath: string;
   readonly byteLength: number;
+  readonly sha256: string;
   readonly mimeType: string;
   readonly kind: MediaKind;
   readonly retain: () => () => void;
@@ -87,6 +89,7 @@ export class DiffBlobRegistry {
     {
       readonly filePath: string;
       readonly byteLength: number;
+      readonly sha256: string;
       readonly mimeType: string;
       readonly kind: MediaKind;
       refCount: number;
@@ -107,6 +110,7 @@ export class DiffBlobRegistry {
   private readonly maxCacheBytes: number;
   private readonly now: () => number;
   private totalCacheBytes = 0;
+  private pendingCacheBytes = 0;
   private closed = false;
 
   constructor(options: DiffBlobRegistryOptions = {}) {
@@ -438,6 +442,7 @@ export class DiffBlobRegistry {
           value: {
             filePath: cached.filePath,
             byteLength: cached.byteLength,
+            sha256: cached.sha256,
             mimeType: cached.mimeType,
             kind: cached.kind,
             retain: () => this.retainMaterialized(key),
@@ -445,6 +450,7 @@ export class DiffBlobRegistry {
         };
       }
       this.materialized.delete(key);
+      this.totalCacheBytes = Math.max(0, this.totalCacheBytes - cached.byteLength);
     }
 
     const inFlight = this.materializeInFlight.get(key);
@@ -505,8 +511,8 @@ export class DiffBlobRegistry {
         message: `Git diff blob ${oid} (${inspected.byteLength} bytes) exceeds media-diff-cache limit (${this.maxCacheBytes} bytes)`,
       };
     }
-    this.evictMaterializedOverflow(inspected.byteLength);
-    if (this.totalCacheBytes + inspected.byteLength > this.maxCacheBytes) {
+    this.evictMaterializedOverflow(this.pendingCacheBytes + inspected.byteLength);
+    if (this.totalCacheBytes + this.pendingCacheBytes + inspected.byteLength > this.maxCacheBytes) {
       return {
         ok: false,
         errorCode: "TOO_LARGE",
@@ -514,124 +520,135 @@ export class DiffBlobRegistry {
       };
     }
 
-    await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
-    const tmpTarget = join(this.cacheDir, `.tmp-${ulid()}`);
-    const finalTarget = join(this.cacheDir, `${oid}-${ulid().slice(-6)}.blob`);
-
-    const fh = await open(
-      tmpTarget,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-      0o600,
-    );
-    let written = 0;
+    this.pendingCacheBytes += inspected.byteLength;
     try {
-      await new Promise<void>((resolvePromise, rejectPromise) => {
-        const child = spawn("git", ["cat-file", "blob", oid], {
-          cwd: repoPath,
-          env: createIsolatedGitEnv(),
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        const stderrChunks: Buffer[] = [];
-        let writeChain = Promise.resolve();
-        let failed = false;
+      await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
+      const tmpTarget = join(this.cacheDir, `.tmp-${ulid()}`);
+      const finalTarget = join(this.cacheDir, `${oid}-${ulid().slice(-6)}.blob`);
 
-        const fail = (err: Error) => {
-          if (!failed) {
-            failed = true;
-            child.kill("SIGTERM");
-            rejectPromise(err);
-          }
-        };
-
-        child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
-        child.stdout.on("data", (chunk: Buffer) => {
-          written += chunk.length;
-          if (written > inspected.byteLength) {
-            fail(new Error(`Git blob ${oid} exceeded expected byteLength ${inspected.byteLength}`));
-            return;
-          }
-          writeChain = writeChain.then(async () => {
-            let off = 0;
-            while (off < chunk.length) {
-              const res = await fh.write(chunk, off, chunk.length - off);
-              if (res.bytesWritten <= 0) {
-                throw new Error("Short write materializing git blob");
-              }
-              off += res.bytesWritten;
-            }
+      const fh = await open(
+        tmpTarget,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+        0o600,
+      );
+      const hasher = createHash("sha256");
+      let written = 0;
+      try {
+        await new Promise<void>((resolvePromise, rejectPromise) => {
+          const child = spawn("git", ["cat-file", "blob", oid], {
+            cwd: repoPath,
+            env: createIsolatedGitEnv(),
+            stdio: ["ignore", "pipe", "pipe"],
           });
-          writeChain.catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
-        });
-        child.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
-        child.on("close", (code) => {
-          if (failed) {
-            return;
-          }
-          writeChain
-            .then(() => {
-              if (code !== 0) {
-                const detail = Buffer.concat(stderrChunks).toString("utf8").trim();
-                rejectPromise(new Error(`git cat-file blob ${oid} exited ${code}: ${detail}`));
-              } else if (written !== inspected.byteLength) {
-                rejectPromise(
-                  new Error(
-                    `Git blob ${oid} size mismatch (${written} !== ${inspected.byteLength})`,
-                  ),
-                );
-              } else {
-                resolvePromise();
+          const stderrChunks: Buffer[] = [];
+          let writeChain = Promise.resolve();
+          let failed = false;
+
+          const fail = (err: Error) => {
+            if (!failed) {
+              failed = true;
+              child.kill("SIGTERM");
+              rejectPromise(err);
+            }
+          };
+
+          child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+          child.stdout.on("data", (chunk: Buffer) => {
+            written += chunk.length;
+            if (written > inspected.byteLength) {
+              fail(
+                new Error(`Git blob ${oid} exceeded expected byteLength ${inspected.byteLength}`),
+              );
+              return;
+            }
+            hasher.update(chunk);
+            writeChain = writeChain.then(async () => {
+              let off = 0;
+              while (off < chunk.length) {
+                const res = await fh.write(chunk, off, chunk.length - off);
+                if (res.bytesWritten <= 0) {
+                  throw new Error("Short write materializing git blob");
+                }
+                off += res.bytesWritten;
               }
-            })
-            .catch(rejectPromise);
+            });
+            writeChain.catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
+          });
+          child.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+          child.on("close", (code) => {
+            if (failed) {
+              return;
+            }
+            writeChain
+              .then(() => {
+                if (code !== 0) {
+                  const detail = Buffer.concat(stderrChunks).toString("utf8").trim();
+                  rejectPromise(new Error(`git cat-file blob ${oid} exited ${code}: ${detail}`));
+                } else if (written !== inspected.byteLength) {
+                  rejectPromise(
+                    new Error(
+                      `Git blob ${oid} size mismatch (${written} !== ${inspected.byteLength})`,
+                    ),
+                  );
+                } else {
+                  resolvePromise();
+                }
+              })
+              .catch(rejectPromise);
+          });
         });
-      });
 
-      await fh.sync();
-      await fh.close();
-      await rename(tmpTarget, finalTarget);
-      await chmod(finalTarget, 0o600);
-    } catch (err) {
-      await fh.close().catch(() => undefined);
-      await rm(tmpTarget, { force: true }).catch(() => undefined);
-      await rm(finalTarget, { force: true }).catch(() => undefined);
-      return {
-        ok: false,
-        errorCode: "INTERNAL",
-        message: err instanceof Error ? err.message : String(err),
+        await fh.sync();
+        await fh.close();
+        await rename(tmpTarget, finalTarget);
+        await chmod(finalTarget, 0o600);
+      } catch (err) {
+        await fh.close().catch(() => undefined);
+        await rm(tmpTarget, { force: true }).catch(() => undefined);
+        await rm(finalTarget, { force: true }).catch(() => undefined);
+        return {
+          ok: false,
+          errorCode: "INTERNAL",
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      const entry = {
+        filePath: finalTarget,
+        byteLength: inspected.byteLength,
+        sha256: hasher.digest("hex"),
+        mimeType: inspected.mimeType,
+        kind: inspected.kind,
+        refCount: 0,
       };
+      this.materialized.set(key, entry);
+      this.totalCacheBytes += entry.byteLength;
+      this.evictMaterializedOverflow(0, key);
+
+      return {
+        ok: true,
+        value: {
+          filePath: entry.filePath,
+          byteLength: entry.byteLength,
+          sha256: entry.sha256,
+          mimeType: entry.mimeType,
+          kind: entry.kind,
+          retain: () => this.retainMaterialized(key),
+        },
+      };
+    } finally {
+      this.pendingCacheBytes = Math.max(0, this.pendingCacheBytes - inspected.byteLength);
     }
-
-    const entry = {
-      filePath: finalTarget,
-      byteLength: inspected.byteLength,
-      mimeType: inspected.mimeType,
-      kind: inspected.kind,
-      refCount: 0,
-    };
-    this.materialized.set(key, entry);
-    this.totalCacheBytes += entry.byteLength;
-    this.evictMaterializedOverflow();
-
-    return {
-      ok: true,
-      value: {
-        filePath: entry.filePath,
-        byteLength: entry.byteLength,
-        mimeType: entry.mimeType,
-        kind: entry.kind,
-        retain: () => this.retainMaterialized(key),
-      },
-    };
   }
 
-  private evictMaterializedOverflow(reserveIncomingBytes = 0): void {
+  private evictMaterializedOverflow(reserveIncomingBytes = 0, exemptKey?: string): void {
     for (const [key, entry] of this.materialized) {
       const withinCount = this.materialized.size <= this.maxMaterialized;
       const withinBytes = this.totalCacheBytes + reserveIncomingBytes <= this.maxCacheBytes;
       if (withinCount && withinBytes) {
         break;
       }
-      if (entry.refCount > 0) {
+      if (key === exemptKey || entry.refCount > 0) {
         continue;
       }
       this.materialized.delete(key);

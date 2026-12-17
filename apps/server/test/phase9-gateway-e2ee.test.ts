@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -21,6 +22,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { type ClientOptions, WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
+import {
+  createMediaGatewayBackend,
+  DiffBlobRegistry,
+  MediaCasStore,
+  MediaTranscoder,
+} from "../src/media/index.js";
 import { wirePhase5GatewayAndLifecycle } from "../src/phase5-wiring.js";
 import {
   deriveSessionKeys,
@@ -1634,5 +1641,157 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       sha256: diffBlobSha,
     });
     detachDiff();
+
+    // Round 2 (#2): real createMediaGatewayBackend + DiffBlobRegistry MUST return content SHA-256
+    // (64-char hex), NEVER Git's 40-char SHA-1 blobOid, over E2EE media.open + media.readChunk.
+    const realRepoDir = makeTempDir("p9-real-diff-repo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: realRepoDir });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: realRepoDir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: realRepoDir });
+    const pngBytes = Buffer.from(
+      "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+      "hex",
+    );
+    writeFileSync(join(realRepoDir, "pixel.png"), pngBytes);
+    execFileSync("git", ["add", "."], { cwd: realRepoDir });
+    execFileSync("git", ["commit", "-m", "add png"], { cwd: realRepoDir });
+    const gitBlobOid = execFileSync("git", ["rev-parse", "HEAD:pixel.png"], {
+      cwd: realRepoDir,
+      encoding: "utf8",
+    }).trim();
+    const expectedContentSha256 = sha256Hex(pngBytes);
+    expect(gitBlobOid).toHaveLength(40);
+    expect(expectedContentSha256).toHaveLength(64);
+    expect(gitBlobOid).not.toBe(expectedContentSha256);
+
+    const realDataDir = makeTempDir("p9-real-diff-data-");
+    const realDb = new MainDb(join(realDataDir, "main.sqlite"));
+    const realSink = new EventSink(realDb);
+    const realQueue = new CommandQueue({
+      mainDb: realDb,
+      eventSink: realSink,
+      now: () => Date.now(),
+    });
+    await realQueue.enqueueClientCommand("cmd-diff-real-proj", {
+      type: "CreateProject",
+      projectId: "proj-diff-real",
+      name: "DiffReal",
+      primaryThreadId: "th-diff-real",
+    });
+
+    const realCas = new MediaCasStore({ dataDir: realDataDir });
+    const realTranscoder = new MediaTranscoder({
+      dataDir: realDataDir,
+      casStore: realCas,
+    });
+    const realDiffBlobs = new DiffBlobRegistry({ dataDir: realDataDir });
+    realDiffBlobs.registerFromDiff({
+      threadId: "th-diff-real",
+      repoId: "repo-diff-real",
+      repoPath: realRepoDir,
+      files: [
+        {
+          path: "pixel.png",
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: null,
+          newBlobOid: gitBlobOid,
+          patch: "",
+        },
+      ],
+    });
+    const realBackend = createMediaGatewayBackend({
+      mainDb: realDb,
+      casStore: realCas,
+      transcoder: realTranscoder,
+      diffBlobRegistry: realDiffBlobs,
+      getState: () => realQueue.getState(),
+    });
+    const realHarness = await createFullHarness({ mediaBackend: realBackend });
+    const realDevice = realHarness.pairing.issueToken({
+      deviceName: "E2EE Real Diff",
+      scope: "supervisor",
+    });
+    const realSent: ServerFrame[] = [];
+    const realListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const realWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      on(event: string, fn: (...args: unknown[]) => void) {
+        const list = realListeners.get(event) ?? [];
+        list.push(fn);
+        realListeners.set(event, list);
+      },
+      send(data: string) {
+        realSent.push(JSON.parse(data) as ServerFrame);
+      },
+      close() {},
+      terminate() {},
+    };
+    const detachReal = realHarness.gateway.attachExternalAuthenticatedClient(
+      realWs as unknown as WebSocket,
+      {
+        mode: "remote",
+        scope: "supervisor",
+        deviceId: realDevice.device.id,
+        deviceName: realDevice.device.deviceName,
+      },
+      { deliveryTransport: "e2ee" },
+    );
+    const deliverClientFrame = (frame: ClientFrame) => {
+      for (const fn of realListeners.get("message") ?? []) {
+        fn(Buffer.from(JSON.stringify(frame), "utf8"));
+      }
+    };
+    deliverClientFrame({
+      t: "media.open",
+      requestId: "real-diff-open",
+      target: {
+        kind: "diff_blob",
+        threadId: "th-diff-real",
+        repoId: "repo-diff-real",
+        blobOid: gitBlobOid,
+        path: "pixel.png",
+      },
+    });
+    for (let i = 0; i < 40 && !realSent.some((f) => f.t === "mediaOpened"); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const realOpened = realSent.find((f) => f.t === "mediaOpened");
+    expect(realOpened).toMatchObject({
+      t: "mediaOpened",
+      requestId: "real-diff-open",
+      mimeType: "image/png",
+      totalBytes: pngBytes.length,
+      sha256: expectedContentSha256,
+    });
+    if (realOpened?.t === "mediaOpened") {
+      deliverClientFrame({
+        t: "media.readChunk",
+        requestId: "real-diff-chunk",
+        transferId: realOpened.transferId,
+        offset: 0,
+        length: 1024,
+      });
+      for (let i = 0; i < 40 && !realSent.some((f) => f.t === "mediaChunk"); i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const chunkFrame = realSent.find((f) => f.t === "mediaChunk");
+      expect(chunkFrame?.t).toBe("mediaChunk");
+      if (chunkFrame?.t === "mediaChunk") {
+        const decoded = Buffer.from(chunkFrame.dataBase64Url, "base64url");
+        expect(sha256Hex(decoded)).toBe(realOpened.sha256);
+      }
+      deliverClientFrame({
+        t: "media.close",
+        requestId: "real-diff-close",
+        transferId: realOpened.transferId,
+      });
+    }
+    detachReal();
+    await realDiffBlobs.close();
+    realDb.close();
   });
 });

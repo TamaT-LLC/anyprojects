@@ -1627,7 +1627,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     );
     const sixOutcomes = await Promise.all(sixArts.map((art) => e2eeSession.loadArtifact(art)));
     expect(sixOutcomes.every((o) => o.status === "ready")).toBe(true);
-    expect(maxObservedOpen).toBe(1);
+    expect(maxObservedOpen).toBeLessThanOrEqual(4);
     expect(maxObservedInFlightReads).toBe(1);
     expect(activeTransferIds.size).toBe(0);
 
@@ -1729,5 +1729,228 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       collectNodes(gallery.root, (n) => n.props["data-media-tap-to-load"] === "true"),
     ).toHaveLength(2);
     gallery.dispose();
+  });
+
+  it("Round 2 (#6 & #7): terminates broken video error refresh after 1 attempt, honors disposed state cleanly, and multiplexes <= 4 open E2EE transfers with 1-in-flight readMediaChunk", async () => {
+    // 1. Playback error loop termination (#6)
+    const harness = await buildPhase9UiHarness();
+    let refreshRequests = 0;
+    const brokenSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket: async (target) => {
+        refreshRequests += 1;
+        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        return {
+          url: `https://127.0.0.1:4321/media/${id}?attempt=${refreshRequests}`,
+          expiresAt: Date.now() + 60_000,
+          mimeType: "video/mp4",
+        };
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const brokenVideo = makeArtifact({
+      id: "art-broken-video",
+      kind: "video",
+      mimeType: "video/mp4",
+      relativePath: "broken.mp4",
+    });
+    const trustedSmallImg = makeArtifact({
+      id: "art-trusted-img",
+      kind: "image",
+      mimeType: "image/png",
+      relativePath: "ok.png",
+    });
+    const gallery = harness.mountMediaGallery({
+      artifacts: [brokenVideo, trustedSmallImg],
+      mediaSession: brokenSession,
+      mediaDeliveryMode: "direct_http",
+    });
+    await flushMicrotasks(6);
+    expect(refreshRequests).toBe(2); // initial 1 video + 1 image
+
+    const vNode = collectNodes(gallery.root, (n) => n.tag === "video")[0];
+    if (!vNode) throw new Error("Expected video element");
+    // 1st onError triggers 1 ticket refresh (?attempt=3)
+    invokePropOrEvent(vNode, "onError");
+    await flushMicrotasks(6);
+    expect(refreshRequests).toBe(3);
+
+    // 2nd onError on the refreshed URL (without loadedmetadata) MUST stop & show error instead of looping!
+    invokePropOrEvent(vNode, "onError");
+    await flushMicrotasks(6);
+    expect(refreshRequests).toBe(3);
+    expect(collectNodes(gallery.root, (n) => n.tag === "video")).toHaveLength(0);
+
+    // disposeAll must NOT immediately re-trigger ticket fetch for trusted image
+    brokenSession.disposeAll();
+    await flushMicrotasks(6);
+    expect(refreshRequests).toBe(3);
+    gallery.dispose();
+
+    // 2. E2EE concurrency <= 4 open transfers, <= 1 readMediaChunk at a time, small image interleaves,
+    //    TRANSFER_BUSY retries cleanly, and disposeAll unblocks 5th queued transfer (#7).
+    const payload = new Uint8Array(MAX_E2EE_MEDIA_CHUNK_BYTES * 2 + 128).fill(7);
+    const smallPayload = new Uint8Array(64).fill(9);
+    const shaBig = createHash("sha256").update(payload).digest("hex");
+    const shaSmall = createHash("sha256").update(smallPayload).digest("hex");
+
+    let openCount = 0;
+    let maxOpenCount = 0;
+    let readInFlight = 0;
+    let maxReadInFlight = 0;
+    let busyOnce = true;
+    const transferMap = new Map<string, { artifactId: string; data: Uint8Array; sha: string }>();
+    const completionOrder: string[] = [];
+    const fifthOpenBlocked: Array<() => void> = [];
+    let openSeq = 0;
+
+    const e2eeConc = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      requestMediaTicket: async () => {
+        throw new Error("unused");
+      },
+      openMediaTransfer: async (artifactId) => {
+        if (artifactId === "art-busy" && busyOnce) {
+          busyOnce = false;
+          const err = new Error("busy") as Error & { code: string };
+          err.code = "TRANSFER_BUSY";
+          throw err;
+        }
+        openSeq += 1;
+        const tid = `tr-${artifactId}-${openSeq}`;
+        openCount += 1;
+        maxOpenCount = Math.max(maxOpenCount, openCount);
+        const isSmall = artifactId === "art-small" || artifactId === "art-busy";
+        const data = isSmall ? smallPayload : payload;
+        const sha = isSmall ? shaSmall : shaBig;
+        transferMap.set(tid, { artifactId, data, sha });
+        return {
+          transferId: tid,
+          mimeType: isSmall ? "image/png" : "video/mp4",
+          totalBytes: data.byteLength,
+          sha256: sha,
+          transcodeStatus: "native",
+        };
+      },
+      readMediaChunk: async (transferId, offset, maxBytes = MAX_E2EE_MEDIA_CHUNK_BYTES) => {
+        readInFlight += 1;
+        maxReadInFlight = Math.max(maxReadInFlight, readInFlight);
+        try {
+          // Hold chunk reads on slot-holder items briefly so small image interleaves ahead of queued work
+          if (transferId.includes("art-hold")) {
+            await new Promise<void>((resolve) => {
+              fifthOpenBlocked.push(resolve);
+            });
+          } else {
+            await Promise.resolve();
+          }
+          const rec = transferMap.get(transferId);
+          if (!rec) throw new Error(`Missing transfer ${transferId}`);
+          const slice = rec.data.subarray(offset, offset + maxBytes);
+          const eof = offset + slice.byteLength >= rec.data.byteLength;
+          return {
+            transferId,
+            offset,
+            dataBase64Url: Buffer.from(slice).toString("base64url"),
+            eof,
+          };
+        } finally {
+          readInFlight -= 1;
+        }
+      },
+      closeMediaTransfer: (transferId) => {
+        if (transferMap.delete(transferId)) {
+          openCount = Math.max(0, openCount - 1);
+        }
+      },
+    });
+
+    // Interleaving + TRANSFER_BUSY retry check:
+    // Start 1 multi-chunk video ("art-big") + 1 small image ("art-small") + 1 TRANSFER_BUSY image ("art-busy")
+    const bigArt = makeArtifact({
+      id: "art-big",
+      kind: "video",
+      mimeType: "video/mp4",
+      sha256: shaBig,
+      byteLength: payload.byteLength,
+      relativePath: "big.mp4",
+    });
+    const smallArt = makeArtifact({
+      id: "art-small",
+      kind: "image",
+      mimeType: "image/png",
+      sha256: shaSmall,
+      byteLength: smallPayload.byteLength,
+      relativePath: "small.png",
+    });
+    const busyArt = makeArtifact({
+      id: "art-busy",
+      kind: "image",
+      mimeType: "image/png",
+      sha256: shaSmall,
+      byteLength: smallPayload.byteLength,
+      relativePath: "busy.png",
+    });
+    const pBig = e2eeConc.loadArtifact(bigArt, { userInitiated: true }).then((r) => {
+      completionOrder.push("big");
+      return r;
+    });
+    const pSmall = e2eeConc.loadArtifact(smallArt, { userInitiated: true }).then((r) => {
+      completionOrder.push("small");
+      return r;
+    });
+    const pBusy = e2eeConc.loadArtifact(busyArt, { userInitiated: true }).then((r) => {
+      completionOrder.push("busy");
+      return r;
+    });
+
+    const [resSmall, resBig, resBusy] = await Promise.all([pSmall, pBig, pBusy]);
+    expect(resSmall.status).toBe("ready");
+    expect(resBig.status).toBe("ready");
+    expect(resBusy.status).toBe("ready");
+    expect(maxOpenCount).toBeLessThanOrEqual(4);
+    expect(maxReadInFlight).toBe(1);
+    // Small 1-chunk image finishes before multi-chunk video completes!
+    expect(completionOrder.indexOf("small")).toBeLessThan(completionOrder.indexOf("big"));
+
+    // Semaphore cap (<= 4) + disposeAll unblocking queued waiter (#7)
+    const holdArts = [1, 2, 3, 4].map((i) =>
+      makeArtifact({
+        id: `art-hold-${i}`,
+        kind: "video",
+        mimeType: "video/mp4",
+        sha256: shaBig,
+        byteLength: payload.byteLength,
+        relativePath: `hold-${i}.mp4`,
+      }),
+    );
+    const queuedArt = makeArtifact({
+      id: "art-queued-5",
+      kind: "video",
+      mimeType: "video/mp4",
+      sha256: shaBig,
+      byteLength: payload.byteLength,
+      relativePath: "q5.mp4",
+    });
+    const holdPromises = holdArts.map((a) => e2eeConc.loadArtifact(a, { userInitiated: true }));
+    await flushMicrotasks(8);
+    expect(openCount).toBeLessThanOrEqual(4);
+    const q5Promise = e2eeConc.loadArtifact(queuedArt, { userInitiated: true });
+    await flushMicrotasks(4);
+    // Calling disposeAll must reject/settle queued waiter + held transfers immediately without deadlock!
+    e2eeConc.disposeAll();
+    while (fifthOpenBlocked.length > 0) {
+      fifthOpenBlocked.shift()?.();
+    }
+    const settled = await Promise.all([...holdPromises, q5Promise]);
+    expect(settled.every((o) => o.status === "error")).toBe(true);
+    expect(maxOpenCount).toBeLessThanOrEqual(4);
+    expect(maxReadInFlight).toBe(1);
   });
 });

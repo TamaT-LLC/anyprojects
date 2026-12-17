@@ -8,9 +8,9 @@ import {
   readlinkSync,
   realpathSync,
 } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   DEFAULT_VERIFICATION_ARTIFACT_GLOBS,
@@ -1250,23 +1250,46 @@ async function traverseArtifactPrefixes(
   let truncated = false;
 
   for (const prefix of prefixes) {
-    const absPrefix = join(realWorkspaceDir, prefix);
-    let prefixStat: Awaited<ReturnType<typeof lstat>>;
-    try {
-      prefixStat = await lstat(absPrefix);
-    } catch {
-      // Directory does not exist yet (e.g. test-results/ before tests run): 0 pre-existing files.
+    let cursor = realWorkspaceDir;
+    let skipPrefix = false;
+    for (const segment of prefix.split("/")) {
+      if (!segment) {
+        continue;
+      }
+      cursor = join(cursor, segment);
+      let st: Awaited<ReturnType<typeof lstat>>;
+      try {
+        st = await lstat(cursor);
+      } catch {
+        // Directory does not exist yet (e.g. test-results/ before tests run): 0 pre-existing files.
+        skipPrefix = true;
+        break;
+      }
+      if (st.isSymbolicLink()) {
+        warnings.push(`Skipped symbolic link artifact root ${prefix}`);
+        truncated = true;
+        skipPrefix = true;
+        break;
+      }
+      if (!st.isDirectory()) {
+        skipPrefix = true;
+        break;
+      }
+    }
+    if (skipPrefix) {
       continue;
     }
-    if (prefixStat.isSymbolicLink()) {
-      warnings.push(`Skipped symbolic link artifact root ${prefix}`);
+    const resolvedPrefix = await realpath(cursor).catch(() => null);
+    if (
+      !resolvedPrefix ||
+      (resolvedPrefix !== realWorkspaceDir &&
+        !resolvedPrefix.startsWith(`${realWorkspaceDir}${sep}`))
+    ) {
+      warnings.push(`Skipped out-of-workspace artifact root ${prefix}`);
       truncated = true;
       continue;
     }
-    if (!prefixStat.isDirectory()) {
-      continue;
-    }
-    const traversed = await traverseDirectoryNoSymlinks(absPrefix);
+    const traversed = await traverseDirectoryNoSymlinks(resolvedPrefix);
     for (const w of traversed.warnings) {
       warnings.push(w);
     }

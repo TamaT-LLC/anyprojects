@@ -246,7 +246,7 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
         filePath: mat.value.filePath,
         mimeType: mat.value.mimeType,
         byteLength: mat.value.byteLength,
-        sha256: cap.blobOid,
+        sha256: mat.value.sha256,
         projectId: threadProjectId,
         threadId: cap.threadId,
         transcoded: false,

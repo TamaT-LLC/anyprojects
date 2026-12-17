@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { registerHooks } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
-import { ArenaPreviewSession } from "../../apps/server/src/ws/arena-preview.ts";
 import { CHAT_SCOPE, chatTitle, newConversation } from "../../packages/contracts/src/domain.ts";
 import {
   computeVerificationSpecHash,
@@ -27,6 +27,31 @@ import {
   REMOTE_COMMAND_ACCESS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
 } from "../../packages/contracts/src/remote.ts";
+
+const REPO_ROOT_URL = new URL("../../", import.meta.url).href;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      context.parentURL?.startsWith(REPO_ROOT_URL) &&
+      !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") &&
+      (specifier.endsWith(".js") || specifier.endsWith(".jsx"))
+    ) {
+      const candidateJs = fileURLToPath(new URL(specifier, context.parentURL));
+      if (!fs.existsSync(candidateJs)) {
+        const tsExt = specifier.endsWith(".jsx") ? ".tsx" : ".ts";
+        const tsSpecifier = `${specifier.slice(0, specifier.lastIndexOf("."))}${tsExt}`;
+        const candidateTs = fileURLToPath(new URL(tsSpecifier, context.parentURL));
+        if (fs.existsSync(candidateTs)) {
+          return nextResolve(pathToFileURL(candidateTs).href, context);
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { ArenaPreviewSession } = await import("../../apps/server/src/ws/arena-preview.ts");
 
 // Only the two checked-in sample pages are reachable. No path comes from a WS frame.
 const SAMPLE_DIR = fileURLToPath(new URL("./fixtures/arena/", import.meta.url));
