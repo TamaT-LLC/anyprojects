@@ -39,7 +39,9 @@ import {
 import {
   buildVerifyScopeRoot,
   cleanupStaleVerificationSandboxes,
+  isOsSandboxAvailable,
   normalizeVerificationLogDigest,
+  type RunVerificationOptions,
   runCommandsInVerificationSandbox,
   SandboxConfigurationError,
   VerificationRunner,
@@ -60,6 +62,50 @@ function runGitSync(cwd: string, args: readonly string[]): string {
     encoding: "utf8",
     env: createIsolatedGitEnv(),
   }).trim();
+}
+
+/**
+ * On hosts without macOS `sandbox-exec`, `VerificationRunner` intentionally fails closed with
+ * `awaiting_approval` (`os_sandbox_unavailable`). Re-run with an exact snapshot-bound approval
+ * only when `os_sandbox_unavailable` is the sole approval reason so non-sandbox-isolation tests
+ * keep exercising adopt/PR/delta gates on Linux CI without weakening production behavior.
+ */
+async function runWithLinuxSandboxApproval(
+  runner: VerificationRunner,
+  options: RunVerificationOptions,
+  sandboxAvailable = isOsSandboxAvailable(options.osSandboxAvailableOverride),
+) {
+  let observedApprovalReason: string | null = null;
+  const first = await runner.run({
+    ...options,
+    onApprovalRequired: async (info) => {
+      observedApprovalReason = info.reason;
+      await options.onApprovalRequired?.(info);
+    },
+  });
+  if (
+    !sandboxAvailable &&
+    first.status === "awaiting_approval" &&
+    first.sandboxMode === "human_approved_unsandboxed" &&
+    first.mergedTreeHash &&
+    observedApprovalReason === "os_sandbox_unavailable"
+  ) {
+    return runner.run({
+      ...options,
+      checkpointRef: first.checkpointRef,
+      captureManualCheckpointIfChanged: false,
+      humanApproved: true,
+      approvedSnapshot: {
+        mergedTreeHash: first.mergedTreeHash,
+        baseSha: first.baseSha,
+        specHash: options.spec.specHash,
+        sandboxMode: "human_approved_unsandboxed",
+        requestedScope: first.requestedScope,
+        reasons: "os_sandbox_unavailable",
+      },
+    });
+  }
+  return first;
 }
 
 function createRepoWithBareRemote(initialFiles: Record<string, string> = {}): {
@@ -334,7 +380,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     ]);
 
     const runner = new VerificationRunner({ semaphores, checkpoints });
-    const partialRun = await runner.run({
+    const partialRun = await runWithLinuxSandboxApproval(runner, {
       runId: "run-partial",
       projectId: "proj-1",
       repoId: "repo-1",
@@ -366,7 +412,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
       }),
     ).rejects.toMatchObject({ code: "NOT_ADOPTABLE" });
 
-    const fullRun = await runner.run({
+    const fullRun = await runWithLinuxSandboxApproval(runner, {
       runId: "run-full",
       projectId: "proj-1",
       repoId: "repo-1",
@@ -538,7 +584,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
       { id: "ok", label: "ok", executable: process.execPath, args: ["-e", "process.exit(0)"] },
     ]);
     const runner = new VerificationRunner({ semaphores, checkpoints });
-    const run1 = await runner.run({
+    const run1 = await runWithLinuxSandboxApproval(runner, {
       runId: "run-pr-1",
       projectId: "proj-1",
       repoId: "repo-1",
@@ -616,7 +662,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
       threadId: "th-pr",
       turnId: "turn-2",
     });
-    const run2 = await runner.run({
+    const run2 = await runWithLinuxSandboxApproval(runner, {
       runId: "run-pr-2",
       projectId: "proj-1",
       repoId: "repo-1",
@@ -685,7 +731,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     });
     expect(fetched.baseSha).toBe(remoteNewSha);
 
-    const runRemote = await runner.run({
+    const runRemote = await runWithLinuxSandboxApproval(runner, {
       runId: "run-pr-remote",
       projectId: "proj-1",
       repoId: "repo-1",
@@ -795,7 +841,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     ]);
     const runner = new VerificationRunner({ semaphores, checkpoints });
 
-    const runClean = await runner.run({
+    const runClean = await runWithLinuxSandboxApproval(runner, {
       runId: "run-3way-clean",
       projectId: "proj-1",
       repoId: "repo-1",
@@ -949,135 +995,171 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
       processScope: "test-scope",
     });
     expect(runFullNet.status).toBe("awaiting_approval");
+
+    // Verify exact-reason snapshot-bound approval succeeds only for os_sandbox_unavailable alone
+    const approvedNoSandbox = await runWithLinuxSandboxApproval(runner, {
+      runId: "run-nosandbox-approved",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      threadId: "th-impl",
+      checkpointRef: cpImplClean.refName,
+      baseBranch: "main",
+      spec,
+      osSandboxAvailableOverride: false,
+      dataDir,
+      verifyRoot,
+      processScope: "test-scope",
+    });
+    expect(approvedNoSandbox.status).toBe("passed");
+    expect(approvedNoSandbox.sandboxMode).toBe("human_approved_unsandboxed");
+
+    const stillAwaitingFullNet = await runWithLinuxSandboxApproval(runner, {
+      runId: "run-nosandbox-fullnet",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      threadId: "th-impl",
+      checkpointRef: cpImplClean.refName,
+      baseBranch: "main",
+      spec: fullNetSpec,
+      osSandboxAvailableOverride: false,
+      dataDir,
+      verifyRoot,
+      processScope: "test-scope",
+    });
+    expect(stillAwaitingFullNet.status).toBe("awaiting_approval");
   });
 
-  it("enforces macOS sandbox-exec isolation (dataDir/token deny, write isolation, daemonPorts block, env stripping), timeout, normalized logDigest, and symlink escape check", async () => {
-    const { repoPath } = createRepoWithBareRemote();
-    const worktreesRoot = makeTempDir("anyprojects-p7-wts-");
-    const dataDir = makeTempDir("anyprojects-p7-data-");
-    const verifyRoot = makeTempDir("anyprojects-p7-verify-");
-    const outsideDir = makeTempDir("anyprojects-p7-outside-");
-    writeFileSync(join(dataDir, "local-ws.token"), "apl_super_secret_token");
+  it.skipIf(!isOsSandboxAvailable())(
+    "enforces macOS sandbox-exec isolation (dataDir/token deny, write isolation, daemonPorts block, env stripping), timeout, normalized logDigest, and symlink escape check",
+    async () => {
+      const { repoPath } = createRepoWithBareRemote();
+      const worktreesRoot = makeTempDir("anyprojects-p7-wts-");
+      const dataDir = makeTempDir("anyprojects-p7-data-");
+      const verifyRoot = makeTempDir("anyprojects-p7-verify-");
+      const outsideDir = makeTempDir("anyprojects-p7-outside-");
+      writeFileSync(join(dataDir, "local-ws.token"), "apl_super_secret_token");
 
-    const semaphores = new RepoSemaphorePool();
-    const checkpoints = new GitCheckpointService(semaphores);
-    const worktrees = new GitWorktreeService({ semaphores });
-    const wt = await worktrees.createWorktree({
-      repoPath,
-      repoId: "repo-1",
-      worktreesRoot,
-      projectId: "proj-1",
-      threadId: "th-sbx",
-      slug: "sbx",
-      baseBranch: "main",
-    });
-    const cp = await checkpoints.createCheckpoint({
-      repoId: "repo-1",
-      worktreePath: wt.worktreePath,
-      threadId: "th-sbx",
-      turnId: "turn-1",
-    });
+      const semaphores = new RepoSemaphorePool();
+      const checkpoints = new GitCheckpointService(semaphores);
+      const worktrees = new GitWorktreeService({ semaphores });
+      const wt = await worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-1",
+        worktreesRoot,
+        projectId: "proj-1",
+        threadId: "th-sbx",
+        slug: "sbx",
+        baseBranch: "main",
+      });
+      const cp = await checkpoints.createCheckpoint({
+        repoId: "repo-1",
+        worktreePath: wt.worktreePath,
+        threadId: "th-sbx",
+        turnId: "turn-1",
+      });
 
-    const runner = new VerificationRunner({ semaphores, checkpoints });
-    const tokenPath = join(dataDir, "local-ws.token");
+      const runner = new VerificationRunner({ semaphores, checkpoints });
+      const tokenPath = join(dataDir, "local-ws.token");
 
-    // 1. Reading <dataDir>/local-ws.token is blocked by sandbox-exec and classified as sandbox_policy_violation
-    const readDataRun = await runner.run({
-      runId: "run-sbx-data",
-      projectId: "proj-1",
-      repoId: "repo-1",
-      repoPath,
-      threadId: "th-sbx",
-      checkpointRef: cp.refName,
-      baseBranch: "main",
-      spec: makeSpec("repo-1", [
-        {
-          id: "read-token",
-          label: "read token",
-          executable: process.execPath,
-          args: ["-e", `require('fs').readFileSync(${JSON.stringify(tokenPath)})`],
-        },
-      ]),
-      dataDir,
-      verifyRoot,
-      processScope: "sbx-scope",
-    });
-    expect(readDataRun.status).toBe("error");
-    expect(readDataRun.errorKind).toBe("sandbox_policy_violation");
-
-    // 2. Writing outside <sandboxDir> is blocked by sandbox-exec
-    const outsideFile = join(outsideDir, "escaped.txt");
-    const writeOutsideRun = await runner.run({
-      runId: "run-sbx-write",
-      projectId: "proj-1",
-      repoId: "repo-1",
-      repoPath,
-      threadId: "th-sbx",
-      checkpointRef: cp.refName,
-      baseBranch: "main",
-      spec: makeSpec("repo-1", [
-        {
-          id: "write-out",
-          label: "write out",
-          executable: process.execPath,
-          args: ["-e", `require('fs').writeFileSync(${JSON.stringify(outsideFile)}, 'nope')`],
-        },
-      ]),
-      dataDir,
-      verifyRoot,
-      processScope: "sbx-scope",
-    });
-    expect(writeOutsideRun.status).toBe("error");
-    expect(writeOutsideRun.errorKind).toBe("sandbox_policy_violation");
-    expect(existsSync(outsideFile)).toBe(false);
-
-    // 3. Loopback mode denies daemonPorts while allowing ephemeral localhost server, and strips secrets
-    const daemonSrv = createServer((sock) => {
-      sock.on("error", () => undefined);
-      sock.end("daemon");
-    });
-    const testSrv = createServer((sock) => {
-      sock.on("error", () => undefined);
-      sock.end("test-ok");
-    });
-    await new Promise<void>((res) => daemonSrv.listen(0, "127.0.0.1", () => res()));
-    await new Promise<void>((res) => testSrv.listen(0, "127.0.0.1", () => res()));
-    const daemonPort = (daemonSrv.address() as { port: number }).port;
-    const testPort = (testSrv.address() as { port: number }).port;
-
-    try {
-      let capturedLog = "";
-      const envAndLoopbackRun = await runner.run({
-        runId: "run-sbx-loopback",
+      // 1. Reading <dataDir>/local-ws.token is blocked by sandbox-exec and classified as sandbox_policy_violation
+      const readDataRun = await runner.run({
+        runId: "run-sbx-data",
         projectId: "proj-1",
         repoId: "repo-1",
         repoPath,
         threadId: "th-sbx",
         checkpointRef: cp.refName,
         baseBranch: "main",
-        daemonPorts: [daemonPort],
-        onLogOutput: (buf) => {
-          capturedLog = buf.toString("utf8");
-          return null;
-        },
-        hostEnv: {
-          ...process.env,
-          ANYPROJECTS_CONTROL_SECRET: "secret-ctrl",
-          ANTHROPIC_API_KEY: "sk-ant-secret",
-          OPENAI_API_KEY: "sk-openai-secret",
-          GH_TOKEN: "ghp_secret",
-          SAFE_CUSTOM_VAR: "allowed-val",
-        },
         spec: makeSpec("repo-1", [
           {
-            id: "check-env-net",
-            label: "check env & loopback",
-            networkMode: "loopback",
-            envAllowlist: ["SAFE_CUSTOM_VAR", "GH_TOKEN", "OPENAI_API_KEY"],
+            id: "read-token",
+            label: "read token",
             executable: process.execPath,
-            args: [
-              "-e",
-              `
+            args: ["-e", `require('fs').readFileSync(${JSON.stringify(tokenPath)})`],
+          },
+        ]),
+        dataDir,
+        verifyRoot,
+        processScope: "sbx-scope",
+      });
+      expect(readDataRun.status).toBe("error");
+      expect(readDataRun.errorKind).toBe("sandbox_policy_violation");
+
+      // 2. Writing outside <sandboxDir> is blocked by sandbox-exec
+      const outsideFile = join(outsideDir, "escaped.txt");
+      const writeOutsideRun = await runner.run({
+        runId: "run-sbx-write",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        repoPath,
+        threadId: "th-sbx",
+        checkpointRef: cp.refName,
+        baseBranch: "main",
+        spec: makeSpec("repo-1", [
+          {
+            id: "write-out",
+            label: "write out",
+            executable: process.execPath,
+            args: ["-e", `require('fs').writeFileSync(${JSON.stringify(outsideFile)}, 'nope')`],
+          },
+        ]),
+        dataDir,
+        verifyRoot,
+        processScope: "sbx-scope",
+      });
+      expect(writeOutsideRun.status).toBe("error");
+      expect(writeOutsideRun.errorKind).toBe("sandbox_policy_violation");
+      expect(existsSync(outsideFile)).toBe(false);
+
+      // 3. Loopback mode denies daemonPorts while allowing ephemeral localhost server, and strips secrets
+      const daemonSrv = createServer((sock) => {
+        sock.on("error", () => undefined);
+        sock.end("daemon");
+      });
+      const testSrv = createServer((sock) => {
+        sock.on("error", () => undefined);
+        sock.end("test-ok");
+      });
+      await new Promise<void>((res) => daemonSrv.listen(0, "127.0.0.1", () => res()));
+      await new Promise<void>((res) => testSrv.listen(0, "127.0.0.1", () => res()));
+      const daemonPort = (daemonSrv.address() as { port: number }).port;
+      const testPort = (testSrv.address() as { port: number }).port;
+
+      try {
+        let capturedLog = "";
+        const envAndLoopbackRun = await runner.run({
+          runId: "run-sbx-loopback",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          repoPath,
+          threadId: "th-sbx",
+          checkpointRef: cp.refName,
+          baseBranch: "main",
+          daemonPorts: [daemonPort],
+          onLogOutput: (buf) => {
+            capturedLog = buf.toString("utf8");
+            return null;
+          },
+          hostEnv: {
+            ...process.env,
+            ANYPROJECTS_CONTROL_SECRET: "secret-ctrl",
+            ANTHROPIC_API_KEY: "sk-ant-secret",
+            OPENAI_API_KEY: "sk-openai-secret",
+            GH_TOKEN: "ghp_secret",
+            SAFE_CUSTOM_VAR: "allowed-val",
+          },
+          spec: makeSpec("repo-1", [
+            {
+              id: "check-env-net",
+              label: "check env & loopback",
+              networkMode: "loopback",
+              envAllowlist: ["SAFE_CUSTOM_VAR", "GH_TOKEN", "OPENAI_API_KEY"],
+              executable: process.execPath,
+              args: [
+                "-e",
+                `
               const assert = require('assert');
               const net = require('net');
               assert.strictEqual(process.env.ANYPROJECTS_CONTROL_SECRET, undefined);
@@ -1098,24 +1180,61 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
                 c2.on('error', (e) => { console.error(e); process.exit(3); });
               });
               `,
-            ],
-          },
-        ]),
-        dataDir,
-        verifyRoot,
-        processScope: "sbx-scope",
-      });
-      if (envAndLoopbackRun.status !== "passed") {
-        throw new Error(
-          `Unexpected status=${envAndLoopbackRun.status} exitCode=${envAndLoopbackRun.exitCode} errorKind=${envAndLoopbackRun.errorKind} log=${capturedLog}`,
-        );
-      }
-      expect(envAndLoopbackRun.status).toBe("passed");
-      expect(envAndLoopbackRun.adoptable).toBe(true);
+              ],
+            },
+          ]),
+          dataDir,
+          verifyRoot,
+          processScope: "sbx-scope",
+        });
+        if (envAndLoopbackRun.status !== "passed") {
+          throw new Error(
+            `Unexpected status=${envAndLoopbackRun.status} exitCode=${envAndLoopbackRun.exitCode} errorKind=${envAndLoopbackRun.errorKind} log=${capturedLog}`,
+          );
+        }
+        expect(envAndLoopbackRun.status).toBe("passed");
+        expect(envAndLoopbackRun.adoptable).toBe(true);
 
-      // networkMode: "none" blocks loopback connection to testSrv too
-      const noneNetRun = await runner.run({
-        runId: "run-sbx-none",
+        // networkMode: "none" blocks loopback connection to testSrv too
+        const noneNetRun = await runner.run({
+          runId: "run-sbx-none",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          repoPath,
+          threadId: "th-sbx",
+          checkpointRef: cp.refName,
+          baseBranch: "main",
+          spec: makeSpec("repo-1", [
+            {
+              id: "check-none-net",
+              label: "check none net",
+              networkMode: "none",
+              executable: process.execPath,
+              args: [
+                "-e",
+                `
+              const net = require('net');
+              const c = net.connect(${testPort}, '127.0.0.1');
+              c.on('connect', () => process.exit(0));
+              c.on('error', (e) => { console.error(e.message); process.exit(1); });
+              `,
+              ],
+            },
+          ]),
+          dataDir,
+          verifyRoot,
+          processScope: "sbx-scope",
+        });
+        expect(noneNetRun.status).toBe("error");
+        expect(noneNetRun.errorKind).toBe("sandbox_policy_violation");
+      } finally {
+        daemonSrv.close();
+        testSrv.close();
+      }
+
+      // 4. Timeout handling via process-shim
+      const timeoutRun = await runner.run({
+        runId: "run-sbx-timeout",
         projectId: "proj-1",
         repoId: "repo-1",
         repoPath,
@@ -1124,96 +1243,60 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
         baseBranch: "main",
         spec: makeSpec("repo-1", [
           {
-            id: "check-none-net",
-            label: "check none net",
-            networkMode: "none",
+            id: "slow",
+            label: "slow",
             executable: process.execPath,
-            args: [
-              "-e",
-              `
-              const net = require('net');
-              const c = net.connect(${testPort}, '127.0.0.1');
-              c.on('connect', () => process.exit(0));
-              c.on('error', (e) => { console.error(e.message); process.exit(1); });
-              `,
-            ],
+            args: ["-e", "setInterval(() => {}, 1000)"],
+            timeoutMs: 250,
           },
         ]),
         dataDir,
         verifyRoot,
         processScope: "sbx-scope",
       });
-      expect(noneNetRun.status).toBe("error");
-      expect(noneNetRun.errorKind).toBe("sandbox_policy_violation");
-    } finally {
-      daemonSrv.close();
-      testSrv.close();
-    }
+      expect(timeoutRun.status).toBe("failed");
+      expect(timeoutRun.failureKind).toBe("timeout");
+      expect(timeoutRun.failedCommandId).toBe("slow");
 
-    // 4. Timeout handling via process-shim
-    const timeoutRun = await runner.run({
-      runId: "run-sbx-timeout",
-      projectId: "proj-1",
-      repoId: "repo-1",
-      repoPath,
-      threadId: "th-sbx",
-      checkpointRef: cp.refName,
-      baseBranch: "main",
-      spec: makeSpec("repo-1", [
-        {
-          id: "slow",
-          label: "slow",
-          executable: process.execPath,
-          args: ["-e", "setInterval(() => {}, 1000)"],
-          timeoutMs: 250,
-        },
-      ]),
-      dataDir,
-      verifyRoot,
-      processScope: "sbx-scope",
-    });
-    expect(timeoutRun.status).toBe("failed");
-    expect(timeoutRun.failureKind).toBe("timeout");
-    expect(timeoutRun.failedCommandId).toBe("slow");
+      // 5. Sandbox directory was cleaned up in finally
+      const scopeRoot = buildVerifyScopeRoot(verifyRoot, "sbx-scope");
+      expect(existsSync(join(scopeRoot, "run-sbx-timeout"))).toBe(false);
 
-    // 5. Sandbox directory was cleaned up in finally
-    const scopeRoot = buildVerifyScopeRoot(verifyRoot, "sbx-scope");
-    expect(existsSync(join(scopeRoot, "run-sbx-timeout"))).toBe(false);
+      // 6. Normalized logDigest masks timestamps, elapsed times, PIDs, and sandbox paths
+      const d1 = normalizeVerificationLogDigest({
+        exitCode: 1,
+        failedCommandId: "test",
+        sandboxPaths: ["/private/tmp/sbx-1"],
+        logBuffer: Buffer.from(
+          "2026-12-16T10:00:01.123Z pid=1111 failed in /private/tmp/sbx-1/a.ts after 123ms\n",
+        ),
+      });
+      const d2 = normalizeVerificationLogDigest({
+        exitCode: 1,
+        failedCommandId: "test",
+        sandboxPaths: ["/private/tmp/sbx-2"],
+        logBuffer: Buffer.from(
+          "2026-12-17T22:59:59Z pid=9999 failed in /private/tmp/sbx-2/a.ts after 987ms\n",
+        ),
+      });
+      expect(d1).toBe(d2);
 
-    // 6. Normalized logDigest masks timestamps, elapsed times, PIDs, and sandbox paths
-    const d1 = normalizeVerificationLogDigest({
-      exitCode: 1,
-      failedCommandId: "test",
-      sandboxPaths: ["/private/tmp/sbx-1"],
-      logBuffer: Buffer.from(
-        "2026-12-16T10:00:01.123Z pid=1111 failed in /private/tmp/sbx-1/a.ts after 123ms\n",
-      ),
-    });
-    const d2 = normalizeVerificationLogDigest({
-      exitCode: 1,
-      failedCommandId: "test",
-      sandboxPaths: ["/private/tmp/sbx-2"],
-      logBuffer: Buffer.from(
-        "2026-12-17T22:59:59Z pid=9999 failed in /private/tmp/sbx-2/a.ts after 987ms\n",
-      ),
-    });
-    expect(d1).toBe(d2);
+      // 7. Workspace symlink escape validation & stale sandbox cleanup
+      const fakeSandbox = makeTempDir("anyprojects-p7-fakesbx-");
+      const fakeWorkspace = join(fakeSandbox, "workspace");
+      mkdirSync(join(fakeWorkspace, "node_modules"), { recursive: true });
+      symlinkSync(outsideDir, join(fakeWorkspace, "node_modules", "escaped-pkg"));
+      expect(() => validateSandboxWorkspaceSymlinks(fakeWorkspace, fakeSandbox)).toThrow(
+        /escapes sandbox/,
+      );
 
-    // 7. Workspace symlink escape validation & stale sandbox cleanup
-    const fakeSandbox = makeTempDir("anyprojects-p7-fakesbx-");
-    const fakeWorkspace = join(fakeSandbox, "workspace");
-    mkdirSync(join(fakeWorkspace, "node_modules"), { recursive: true });
-    symlinkSync(outsideDir, join(fakeWorkspace, "node_modules", "escaped-pkg"));
-    expect(() => validateSandboxWorkspaceSymlinks(fakeWorkspace, fakeSandbox)).toThrow(
-      /escapes sandbox/,
-    );
-
-    const staleDir = join(scopeRoot, "stale-leftover-run");
-    mkdirSync(staleDir, { recursive: true });
-    const cleaned = await cleanupStaleVerificationSandboxes(scopeRoot);
-    expect(cleaned).toContain(staleDir);
-    expect(existsSync(staleDir)).toBe(false);
-  });
+      const staleDir = join(scopeRoot, "stale-leftover-run");
+      mkdirSync(staleDir, { recursive: true });
+      const cleaned = await cleanupStaleVerificationSandboxes(scopeRoot);
+      expect(cleaned).toContain(staleDir);
+      expect(existsSync(staleDir)).toBe(false);
+    },
+  );
 
   it("handles merge-tree conflict (unmergeable), clean 2-parent base_advanced_failure sync, dirty base worktree rejection, and unconfigured adopt", async () => {
     const { repoPath } = createRepoWithBareRemote({
@@ -1335,7 +1418,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     const spec = makeSpec("repo-1", [
       { id: "ok", label: "ok", executable: process.execPath, args: ["-e", "process.exit(0)"] },
     ]);
-    const verifiedRun = await runner.run({
+    const verifiedRun = await runWithLinuxSandboxApproval(runner, {
       runId: "run-dirty-base",
       projectId: "proj-1",
       repoId: "repo-1",
@@ -1708,7 +1791,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     ).rejects.toThrow(SandboxConfigurationError);
 
     // 8. macOS sandbox-exec blocks connecting to blockedSocketPaths (UDS) even under loopback mode
-    if (process.platform === "darwin") {
+    if (isOsSandboxAvailable()) {
       const sockDir = realpathSync(mkdtempSync("/tmp/ap7-uds-"));
       tempDirs.push(sockDir);
       const sockPath = join(sockDir, "control.sock");

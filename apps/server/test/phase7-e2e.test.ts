@@ -19,7 +19,7 @@ import {
   defaultExecFileRunner,
 } from "../src/git/pr.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
-import { buildVerifyScopeRoot } from "../src/verification/sandbox.js";
+import { buildVerifyScopeRoot, isOsSandboxAvailable } from "../src/verification/sandbox.js";
 
 const tempDirs: string[] = [];
 const activeServers: AnyProjectsServerHandle[] = [];
@@ -353,6 +353,71 @@ async function waitFor<T>(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+/**
+ * On hosts without macOS `sandbox-exec`, verification intentionally blocks on an explicit
+ * `permission` decision (`reason === "os_sandbox_unavailable"`). Approve only that exact reason
+ * over the local operator WS so E2E tests exercise the full flow on Linux CI without relaxing
+ * `verification_surface_touched`, `untrusted_thread`, or `full_network_requested` gates.
+ */
+function attachUnsandboxedAutoApprover(
+  server: AnyProjectsServerHandle,
+  client: WsClient,
+  projectId: string,
+  enabled = !isOsSandboxAvailable(),
+): () => void {
+  if (!enabled) {
+    return () => undefined;
+  }
+  let stopped = false;
+  let seq = 0;
+  const seenDecisionIds = new Set<string>();
+
+  const approvePending = (): void => {
+    if (stopped || client.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const pending = server.mainDb.listDecisions({
+      projectId,
+      kind: "permission",
+      status: "pending",
+    });
+    for (const decision of pending) {
+      if (decision.reason !== "os_sandbox_unavailable" || seenDecisionIds.has(decision.id)) {
+        continue;
+      }
+      seenDecisionIds.add(decision.id);
+      const commandId = `cmd-auto-approve-unsandboxed-${++seq}`;
+      queueMicrotask(() => {
+        if (stopped || client.ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        client.send({
+          t: "command",
+          commandId,
+          payload: {
+            type: "ResolveDecision",
+            projectId,
+            decisionId: decision.id,
+            optionId: "approve",
+          },
+        });
+      });
+    }
+  };
+
+  const unsubscribe = server.commandQueue.onCommitted((committed) => {
+    if (committed.command.type === "RequestVerificationApproval") {
+      approvePending();
+    }
+  });
+  approvePending();
+
+  return () => {
+    stopped = true;
+    unsubscribe();
+  };
+}
+
 async function expectWsRejected(url: string, headers?: Record<string, string>): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const ws = new WebSocket(url, headers ? { headers } : undefined);
@@ -482,6 +547,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
     activeServers.push(server);
 
     const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-701");
     try {
       const ackProj = await client.sendCommand("cmd-proj", {
         type: "CreateProject",
@@ -710,6 +776,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         expect(server.mainDb.listReviewVerdicts("proj-701")).toHaveLength(1);
       }
     } finally {
+      stopAutoApprove();
       await client.close();
     }
   }, 45_000);
@@ -760,6 +827,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
     activeServers.push(server);
 
     const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-702");
     try {
       await client.sendCommand("cmd-proj", {
         type: "CreateProject",
@@ -911,7 +979,16 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       const newMainSha = runGit(repoPath, ["rev-parse", "refs/heads/main"]);
       expect(newMainSha).not.toBe(runA2.baseSha);
 
-      // Sibling Worker B automatically re-verifies against newMainSha!
+      // Sibling Worker B automatically re-verifies against newMainSha when os_sandbox is available!
+      if (!isOsSandboxAvailable()) {
+        // ObserveRepositoryBase intentionally restricts automatic re-verification to os_sandbox runs.
+        const reverifyAck = await client.sendCommand("cmd-reverify-b-unsandboxed", {
+          type: "RunVerification",
+          projectId: "proj-702",
+          threadId: "wb-702",
+        });
+        expect(reverifyAck.t).toBe("command.ack");
+      }
       const runB2 = await waitFor(
         () =>
           server.mainDb
@@ -976,64 +1053,67 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       expect(runGit(repoPath, ["show", `${prHead2}:app.js`])).toBe("export const value = 3;");
       expect(runGit(repoPath, ["show", `${prHead2}:sibling.js`])).toBe("export const sib = 3;");
     } finally {
+      stopAutoApprove();
       await client.close();
     }
   }, 45_000);
 
-  it("AC-703: enforces sandbox-exec isolation (blocks local-ws.token & daemon WS port), monorepo surface guard, error non-repair, superseded silence, steer_worker non-reset, and human reset", async () => {
-    const dataDir = makeShortTempDir("ap7-703-");
-    const verifyRoot = makeShortTempDir("ap7-v703-");
-    const { repoPath } = createRepoWithBareRemote({
-      "apps/foo/package.json": JSON.stringify({ name: "foo", version: "1.0.0" }),
-    });
-    const acpScript = writePhase7MockAcpScript(dataDir);
-
-    const server = await startAnyProjectsServer({
-      dataDir,
-      verifyRoot,
-      port: 0,
-      e2eeLanPort: 0,
-      e2eeTunnelPort: 0,
-      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
-    });
-    activeServers.push(server);
-
-    const client = await WsClient.connect(server.wsUrl);
-    try {
-      await client.sendCommand("cmd-proj", {
-        type: "CreateProject",
-        projectId: "proj-703",
-        repoId: "repo-703",
-        primaryThreadId: "coord-703",
-        name: "AC-703 Project",
-        rootPath: repoPath,
-        defaultBaseBranch: "main",
-        defaultCoordinatorEngine: "claude",
-        defaultWorkerEngine: "codex",
+  it.skipIf(!isOsSandboxAvailable())(
+    "AC-703: enforces sandbox-exec isolation (blocks local-ws.token & daemon WS port), monorepo surface guard, error non-repair, superseded silence, steer_worker non-reset, and human reset",
+    async () => {
+      const dataDir = makeShortTempDir("ap7-703-");
+      const verifyRoot = makeShortTempDir("ap7-v703-");
+      const { repoPath } = createRepoWithBareRemote({
+        "apps/foo/package.json": JSON.stringify({ name: "foo", version: "1.0.0" }),
       });
-      await client.sendCommand("cmd-settings", {
-        type: "UpdateProjectSettings",
-        projectId: "proj-703",
-        autoRepairEnabled: true,
-        maxRepairAttempts: 2,
+      const acpScript = writePhase7MockAcpScript(dataDir);
+
+      const server = await startAnyProjectsServer({
+        dataDir,
+        verifyRoot,
+        port: 0,
+        e2eeLanPort: 0,
+        e2eeTunnelPort: 0,
+        engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
       });
+      activeServers.push(server);
 
-      const tokenPath = join(dataDir, "local-ws.token");
-      const daemonPort = server.port;
+      const client = await WsClient.connect(server.wsUrl);
+      try {
+        await client.sendCommand("cmd-proj", {
+          type: "CreateProject",
+          projectId: "proj-703",
+          repoId: "repo-703",
+          primaryThreadId: "coord-703",
+          name: "AC-703 Project",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        });
+        await client.sendCommand("cmd-settings", {
+          type: "UpdateProjectSettings",
+          projectId: "proj-703",
+          autoRepairEnabled: true,
+          maxRepairAttempts: 2,
+        });
 
-      // Spec tests BOTH: (a) cannot read local-ws.token, (b) cannot connect to daemon WS port, (c) checks app.js === 42
-      await client.sendCommand("cmd-spec", {
-        type: "UpdateRepositoryVerificationSpec",
-        projectId: "proj-703",
-        repoId: "repo-703",
-        commands: [
-          {
-            id: "sandbox-and-app",
-            label: "Verify sandbox & app.js",
-            executable: process.execPath,
-            args: [
-              "-e",
-              `
+        const tokenPath = join(dataDir, "local-ws.token");
+        const daemonPort = server.port;
+
+        // Spec tests BOTH: (a) cannot read local-ws.token, (b) cannot connect to daemon WS port, (c) checks app.js === 42
+        await client.sendCommand("cmd-spec", {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-703",
+          repoId: "repo-703",
+          commands: [
+            {
+              id: "sandbox-and-app",
+              label: "Verify sandbox & app.js",
+              executable: process.execPath,
+              args: [
+                "-e",
+                `
               const fs = require('fs');
               const net = require('net');
               let readDenied = false;
@@ -1048,106 +1128,109 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
               });
               sock.on('timeout', () => { sock.destroy(); process.exit(97); });
               `,
-            ],
-            networkMode: "loopback",
-          },
-        ],
-      });
-
-      await client.sendCommand("cmd-w1", {
-        type: "CreateThread",
-        projectId: "proj-703",
-        threadId: "w-703",
-        repoId: "repo-703",
-        role: "worker",
-        origin: "spawned",
-        title: "Worker 703",
-        preferredEngine: "codex",
-        createWorktree: true,
-      });
-
-      // 1. Initial turn fails with exit 1 -> auto-repair turn (`verification_repair`) fixes app.js=42 -> passes!
-      //    And inside sandbox-exec, reading <dataDir>/local-ws.token and connecting to daemon WS port were both denied!
-      await client.sendCommand("cmd-p1", {
-        type: "SendPrompt",
-        projectId: "proj-703",
-        threadId: "w-703",
-        userMessageId: "m-703-1",
-        text: "EDIT_FILE:app.js=export const value = 7;",
-      });
-
-      const passedAfterRepair = await waitFor(
-        () => server.mainDb.listVerificationRuns({ threadId: "w-703", status: "passed" })[0],
-        15_000,
-        "self-repair verification pass",
-      );
-      expect(passedAfterRepair.adoptable).toBe(true);
-      const w1Turns = server.mainDb.listTurnsForThread("w-703");
-      expect(w1Turns.some((t) => t.triggerKind === "verification_repair")).toBe(true);
-      expect(server.commandQueue.getState().threads["w-703"]?.repairAttemptsSinceUser).toBe(1);
-
-      // 2. steer_worker MCP preserves repairAttemptsSinceUser (1) with triggerKind = "coordinator_steer"
-      if (server.mcpSockPath && server.udsMcpServer) {
-        const coordGrant = server.udsMcpServer.issueCapabilityToken({
-          projectId: "proj-703",
-          threadId: "coord-703",
-          role: "coordinator",
+              ],
+              networkMode: "loopback",
+            },
+          ],
         });
-        const steerRes = await callUdsMcpTool(
-          server.mcpSockPath,
-          coordGrant.token,
-          "steer_worker",
-          {
-            workerThreadId: "w-703",
-            feedbackPrompt: "EDIT_FILE:app.js=export const value = 42;",
-          },
+
+        await client.sendCommand("cmd-w1", {
+          type: "CreateThread",
+          projectId: "proj-703",
+          threadId: "w-703",
+          repoId: "repo-703",
+          role: "worker",
+          origin: "spawned",
+          title: "Worker 703",
+          preferredEngine: "codex",
+          createWorktree: true,
+        });
+
+        // 1. Initial turn fails with exit 1 -> auto-repair turn (`verification_repair`) fixes app.js=42 -> passes!
+        //    And inside sandbox-exec, reading <dataDir>/local-ws.token and connecting to daemon WS port were both denied!
+        await client.sendCommand("cmd-p1", {
+          type: "SendPrompt",
+          projectId: "proj-703",
+          threadId: "w-703",
+          userMessageId: "m-703-1",
+          text: "EDIT_FILE:app.js=export const value = 7;",
+        });
+
+        const passedAfterRepair = await waitFor(
+          () => server.mainDb.listVerificationRuns({ threadId: "w-703", status: "passed" })[0],
+          15_000,
+          "self-repair verification pass",
         );
-        expect(steerRes.isError).toBe(false);
+        expect(passedAfterRepair.adoptable).toBe(true);
+        const w1Turns = server.mainDb.listTurnsForThread("w-703");
+        expect(w1Turns.some((t) => t.triggerKind === "verification_repair")).toBe(true);
+        expect(server.commandQueue.getState().threads["w-703"]?.repairAttemptsSinceUser).toBe(1);
+
+        // 2. steer_worker MCP preserves repairAttemptsSinceUser (1) with triggerKind = "coordinator_steer"
+        if (server.mcpSockPath && server.udsMcpServer) {
+          const coordGrant = server.udsMcpServer.issueCapabilityToken({
+            projectId: "proj-703",
+            threadId: "coord-703",
+            role: "coordinator",
+          });
+          const steerRes = await callUdsMcpTool(
+            server.mcpSockPath,
+            coordGrant.token,
+            "steer_worker",
+            {
+              workerThreadId: "w-703",
+              feedbackPrompt: "EDIT_FILE:app.js=export const value = 42;",
+            },
+          );
+          expect(steerRes.isError).toBe(false);
+          await waitFor(
+            () =>
+              server.mainDb
+                .listTurnsForThread("w-703")
+                .find((t) => t.triggerKind === "coordinator_steer" && t.status === "completed"),
+            10_000,
+            "coordinator_steer turn completion",
+          );
+          expect(server.commandQueue.getState().threads["w-703"]?.repairAttemptsSinceUser).toBe(1);
+        }
+
+        // 3. Human SendPrompt resets repairAttemptsSinceUser back to 0
+        await client.sendCommand("cmd-human-reset", {
+          type: "SendPrompt",
+          projectId: "proj-703",
+          threadId: "w-703",
+          userMessageId: "m-703-reset",
+          text: "EDIT_FILE:app.js=export const value = 42;",
+        });
         await waitFor(
           () =>
             server.mainDb
               .listTurnsForThread("w-703")
-              .find((t) => t.triggerKind === "coordinator_steer" && t.status === "completed"),
+              .find(
+                (t) =>
+                  t.status === "completed" &&
+                  t.triggerKind === "user" &&
+                  t.ordinal &&
+                  t.ordinal > 1,
+              ),
           10_000,
-          "coordinator_steer turn completion",
+          "human reset turn",
         );
-        expect(server.commandQueue.getState().threads["w-703"]?.repairAttemptsSinceUser).toBe(1);
-      }
+        expect(server.commandQueue.getState().threads["w-703"]?.repairAttemptsSinceUser).toBe(0);
 
-      // 3. Human SendPrompt resets repairAttemptsSinceUser back to 0
-      await client.sendCommand("cmd-human-reset", {
-        type: "SendPrompt",
-        projectId: "proj-703",
-        threadId: "w-703",
-        userMessageId: "m-703-reset",
-        text: "EDIT_FILE:app.js=export const value = 42;",
-      });
-      await waitFor(
-        () =>
-          server.mainDb
-            .listTurnsForThread("w-703")
-            .find(
-              (t) =>
-                t.status === "completed" && t.triggerKind === "user" && t.ordinal && t.ordinal > 1,
-            ),
-        10_000,
-        "human reset turn",
-      );
-      expect(server.commandQueue.getState().threads["w-703"]?.repairAttemptsSinceUser).toBe(0);
-
-      // 4. networkMode: "none" blocks loopback connect inside sandbox
-      await client.sendCommand("cmd-spec-none", {
-        type: "UpdateRepositoryVerificationSpec",
-        projectId: "proj-703",
-        repoId: "repo-703",
-        commands: [
-          {
-            id: "deny-loopback",
-            label: "Ensure network none blocks loopback",
-            executable: process.execPath,
-            args: [
-              "-e",
-              `
+        // 4. networkMode: "none" blocks loopback connect inside sandbox
+        await client.sendCommand("cmd-spec-none", {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-703",
+          repoId: "repo-703",
+          commands: [
+            {
+              id: "deny-loopback",
+              label: "Ensure network none blocks loopback",
+              executable: process.execPath,
+              args: [
+                "-e",
+                `
               const net = require('net');
               const srv = net.createServer().listen(0, '127.0.0.1', () => {
                 const port = srv.address().port;
@@ -1157,280 +1240,282 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
               });
               srv.on('error', () => process.exit(0));
               `,
-            ],
-            networkMode: "none",
-          },
-        ],
-      });
-      await client.sendCommand("cmd-p-none", {
-        type: "SendPrompt",
-        projectId: "proj-703",
-        threadId: "w-703",
-        userMessageId: "m-703-none",
-        text: "EDIT_FILE:README.md=none-mode",
-      });
-      const nonePass = await waitFor(
-        () =>
+              ],
+              networkMode: "none",
+            },
+          ],
+        });
+        await client.sendCommand("cmd-p-none", {
+          type: "SendPrompt",
+          projectId: "proj-703",
+          threadId: "w-703",
+          userMessageId: "m-703-none",
+          text: "EDIT_FILE:README.md=none-mode",
+        });
+        const nonePass = await waitFor(
+          () =>
+            server.mainDb
+              .listVerificationRuns({ threadId: "w-703", status: "passed" })
+              .find((r) => r.executedCommandIds.includes("deny-loopback")),
+          10_000,
+          "networkMode=none verification",
+        );
+        expect(nonePass.status).toBe("passed");
+
+        // 5. Monorepo apps/foo/package.json edit sets verificationSurfaceTouched = true and requests human approval (no auto-repair)
+        await client.sendCommand("cmd-w-surf", {
+          type: "CreateThread",
+          projectId: "proj-703",
+          threadId: "w-surf",
+          repoId: "repo-703",
+          role: "worker",
+          origin: "spawned",
+          title: "Surface Worker",
+          preferredEngine: "codex",
+          createWorktree: true,
+        });
+        await client.sendCommand("cmd-p-surf", {
+          type: "SendPrompt",
+          projectId: "proj-703",
+          threadId: "w-surf",
+          userMessageId: "m-surf-1",
+          text: 'EDIT_FILE:apps/foo/package.json={"name":"foo","version":"2.0.0"}',
+        });
+
+        const surfRun = await waitFor(
+          () =>
+            server.mainDb.listVerificationRuns({
+              threadId: "w-surf",
+              status: "awaiting_approval",
+            })[0],
+          10_000,
+          "surface touched awaiting_approval",
+        );
+        expect(surfRun.testDelta.verificationSurfaceTouched).toBe(true);
+        expect(surfRun.testDelta.touchedSurfacePaths).toContain("apps/foo/package.json");
+        expect(
           server.mainDb
-            .listVerificationRuns({ threadId: "w-703", status: "passed" })
-            .find((r) => r.executedCommandIds.includes("deny-loopback")),
-        10_000,
-        "networkMode=none verification",
-      );
-      expect(nonePass.status).toBe("passed");
+            .listTurnsForThread("w-surf")
+            .some((t) => t.triggerKind === "verification_repair"),
+        ).toBe(false);
 
-      // 5. Monorepo apps/foo/package.json edit sets verificationSurfaceTouched = true and requests human approval (no auto-repair)
-      await client.sendCommand("cmd-w-surf", {
-        type: "CreateThread",
-        projectId: "proj-703",
-        threadId: "w-surf",
-        repoId: "repo-703",
-        role: "worker",
-        origin: "spawned",
-        title: "Surface Worker",
-        preferredEngine: "codex",
-        createWorktree: true,
-      });
-      await client.sendCommand("cmd-p-surf", {
-        type: "SendPrompt",
-        projectId: "proj-703",
-        threadId: "w-surf",
-        userMessageId: "m-surf-1",
-        text: 'EDIT_FILE:apps/foo/package.json={"name":"foo","version":"2.0.0"}',
-      });
+        // 6. git merge-tree error (exit > 1 via corrupt checkpoint ref) yields status = 'error' without auto-repair
+        await client.sendCommand("cmd-w-err", {
+          type: "CreateThread",
+          projectId: "proj-703",
+          threadId: "w-err",
+          repoId: "repo-703",
+          role: "worker",
+          origin: "spawned",
+          title: "Error Worker",
+          preferredEngine: "codex",
+          createWorktree: true,
+        });
+        await waitFor(
+          () => server.mainDb.getThreadWorktree("w-err"),
+          5_000,
+          "w-err worktree created",
+        );
+        const spec703 = server.mainDb.getRepositoryVerificationSpec("repo-703");
+        if (!spec703) throw new Error("missing repo-703 verification spec");
 
-      const surfRun = await waitFor(
-        () =>
-          server.mainDb.listVerificationRuns({
-            threadId: "w-surf",
-            status: "awaiting_approval",
-          })[0],
-        10_000,
-        "surface touched awaiting_approval",
-      );
-      expect(surfRun.testDelta.verificationSurfaceTouched).toBe(true);
-      expect(surfRun.testDelta.touchedSurfacePaths).toContain("apps/foo/package.json");
-      expect(
-        server.mainDb
-          .listTurnsForThread("w-surf")
-          .some((t) => t.triggerKind === "verification_repair"),
-      ).toBe(false);
+        // Run verification directly with a missing/invalid checkpoint ref via runner & RecordVerificationResult
+        const errRun = await server.verificationRunner.run({
+          runId: "run-err-703",
+          projectId: "proj-703",
+          repoId: "repo-703",
+          repoPath,
+          threadId: "w-err",
+          checkpointRef: "refs/anyprojects/checkpoints/w-err/does-not-exist",
+          captureManualCheckpointIfChanged: false,
+          baseBranch: "main",
+          spec: spec703,
+          dataDir,
+          verifyRoot,
+          processScope: "test-scope",
+        });
+        expect(errRun.status).toBe("error");
+        expect(errRun.errorKind).toBe("checkpoint_unavailable");
 
-      // 6. git merge-tree error (exit > 1 via corrupt checkpoint ref) yields status = 'error' without auto-repair
-      await client.sendCommand("cmd-w-err", {
-        type: "CreateThread",
-        projectId: "proj-703",
-        threadId: "w-err",
-        repoId: "repo-703",
-        role: "worker",
-        origin: "spawned",
-        title: "Error Worker",
-        preferredEngine: "codex",
-        createWorktree: true,
-      });
-      await waitFor(
-        () => server.mainDb.getThreadWorktree("w-err"),
-        5_000,
-        "w-err worktree created",
-      );
-      const spec703 = server.mainDb.getRepositoryVerificationSpec("repo-703");
-      if (!spec703) throw new Error("missing repo-703 verification spec");
+        // Also verify git merge-tree exit > 1 directly (non-commit tree object vs invalid base)
+        const emptyTreeOid = runGit(repoPath, ["hash-object", "-t", "tree", "/dev/null"]);
+        const badCpRef = "refs/anyprojects/checkpoints/w-err/bad-tree";
+        runGit(repoPath, ["update-ref", badCpRef, emptyTreeOid]);
+        const mergeTreeErrRun = await server.verificationRunner.run({
+          runId: "run-mt-err",
+          projectId: "proj-703",
+          repoId: "repo-703",
+          repoPath,
+          threadId: "w-err",
+          checkpointRef: badCpRef,
+          captureManualCheckpointIfChanged: false,
+          baseBranch: "main",
+          spec: spec703,
+          dataDir,
+          verifyRoot,
+          processScope: "test-scope",
+        });
+        expect(mergeTreeErrRun.status).toBe("error");
 
-      // Run verification directly with a missing/invalid checkpoint ref via runner & RecordVerificationResult
-      const errRun = await server.verificationRunner.run({
-        runId: "run-err-703",
-        projectId: "proj-703",
-        repoId: "repo-703",
-        repoPath,
-        threadId: "w-err",
-        checkpointRef: "refs/anyprojects/checkpoints/w-err/does-not-exist",
-        captureManualCheckpointIfChanged: false,
-        baseBranch: "main",
-        spec: spec703,
-        dataDir,
-        verifyRoot,
-        processScope: "test-scope",
-      });
-      expect(errRun.status).toBe("error");
-      expect(errRun.errorKind).toBe("checkpoint_unavailable");
-
-      // Also verify git merge-tree exit > 1 directly (non-commit tree object vs invalid base)
-      const emptyTreeOid = runGit(repoPath, ["hash-object", "-t", "tree", "/dev/null"]);
-      const badCpRef = "refs/anyprojects/checkpoints/w-err/bad-tree";
-      runGit(repoPath, ["update-ref", badCpRef, emptyTreeOid]);
-      const mergeTreeErrRun = await server.verificationRunner.run({
-        runId: "run-mt-err",
-        projectId: "proj-703",
-        repoId: "repo-703",
-        repoPath,
-        threadId: "w-err",
-        checkpointRef: badCpRef,
-        captureManualCheckpointIfChanged: false,
-        baseBranch: "main",
-        spec: spec703,
-        dataDir,
-        verifyRoot,
-        processScope: "test-scope",
-      });
-      expect(mergeTreeErrRun.status).toBe("error");
-
-      // 7. Superseded verification result stops silently without repair
-      await server.commandQueue.enqueue({
-        source: "runtime",
-        command: {
+        // 7. Superseded verification result stops silently without repair
+        await server.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-703",
+            threadId: "w-err",
+            turnId: "t-sup-1",
+            userMessageId: "m-sup-1",
+            text: "EDIT_FILE:app.js=export const value = 42;",
+          },
+        });
+        const supPass = await waitFor(
+          () => server.mainDb.listVerificationRuns({ threadId: "w-err", status: "passed" })[0],
+          10_000,
+          "w-err initial pass",
+        );
+        const staleRunId = "run-superseded-703";
+        // Queue stale run pointing to older checkpoint ref while thread already moved or queue newer run
+        await server.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RunVerification",
+            projectId: "proj-703",
+            repoId: "repo-703",
+            threadId: "w-err",
+            runId: staleRunId,
+          },
+        });
+        // Immediately advance thread with another prompt so latestCheckpointRef moves & supersedes staleRunId
+        await client.sendCommand("cmd-sup-next", {
           type: "SendPrompt",
           projectId: "proj-703",
           threadId: "w-err",
-          turnId: "t-sup-1",
-          userMessageId: "m-sup-1",
+          userMessageId: "m-sup-2",
           text: "EDIT_FILE:app.js=export const value = 42;",
-        },
-      });
-      const supPass = await waitFor(
-        () => server.mainDb.listVerificationRuns({ threadId: "w-err", status: "passed" })[0],
-        10_000,
-        "w-err initial pass",
-      );
-      const staleRunId = "run-superseded-703";
-      // Queue stale run pointing to older checkpoint ref while thread already moved or queue newer run
-      await server.commandQueue.enqueue({
-        source: "runtime",
-        command: {
-          type: "RunVerification",
-          projectId: "proj-703",
-          repoId: "repo-703",
-          threadId: "w-err",
-          runId: staleRunId,
-        },
-      });
-      // Immediately advance thread with another prompt so latestCheckpointRef moves & supersedes staleRunId
-      await client.sendCommand("cmd-sup-next", {
-        type: "SendPrompt",
-        projectId: "proj-703",
-        threadId: "w-err",
-        userMessageId: "m-sup-2",
-        text: "EDIT_FILE:app.js=export const value = 42;",
-      });
-      await waitFor(
-        () =>
-          server.mainDb
-            .listVerificationRuns({ threadId: "w-err", status: "passed" })
-            .find((r) => r.id !== supPass.id),
-        10_000,
-        "newer pass on w-err",
-      );
-      expect(
-        server.mainDb.listDecisions({
-          projectId: "proj-703",
-          threadId: "w-err",
-          kind: "repair_exhausted",
-        }),
-      ).toHaveLength(0);
-
-      // 8. 2-parent merge conflict workflow: merge_conflict -> sync_and_repair (markers remain) -> merge_conflict_unresolved -> resolved clean 2-parent commit & base_commit sync
-      await client.sendCommand("cmd-w-merge", {
-        type: "CreateThread",
-        projectId: "proj-703",
-        threadId: "w-merge",
-        repoId: "repo-703",
-        role: "worker",
-        origin: "spawned",
-        title: "Merge Worker",
-        preferredEngine: "codex",
-        createWorktree: true,
-      });
-      await client.sendCommand("cmd-wm-1", {
-        type: "SendPrompt",
-        projectId: "proj-703",
-        threadId: "w-merge",
-        userMessageId: "mm-1",
-        text: "EDIT_FILE:app.js=export const value = 42; // worker",
-      });
-      await waitFor(
-        () => server.mainDb.listVerificationRuns({ threadId: "w-merge", status: "passed" })[0],
-        10_000,
-        "w-merge initial pass",
-      );
-      const wtMergeBefore = server.mainDb.getThreadWorktree("w-merge");
-      expect(wtMergeBefore).not.toBeNull();
-
-      // Advance main with conflicting edit & trigger ObserveRepositoryBase -> unmergeable (merge_conflict)
-      writeFileSync(join(repoPath, "app.js"), "export const value = 200; // base\n", "utf8");
-      runGit(repoPath, ["add", "app.js"]);
-      runGit(repoPath, ["commit", "-m", "conflicting base"]);
-      const newBaseSha = runGit(repoPath, ["rev-parse", "HEAD"]);
-      await server.commandQueue.enqueue({
-        source: "runtime",
-        command: {
-          type: "ObserveRepositoryBase",
-          projectId: "proj-703",
-          repoId: "repo-703",
-          baseBranch: "main",
-          baseRef: "refs/heads/main",
-          currentBaseSha: newBaseSha,
-        },
-      });
-      const conflictDec = await waitFor(
-        () =>
+        });
+        await waitFor(
+          () =>
+            server.mainDb
+              .listVerificationRuns({ threadId: "w-err", status: "passed" })
+              .find((r) => r.id !== supPass.id),
+          10_000,
+          "newer pass on w-err",
+        );
+        expect(
           server.mainDb.listDecisions({
             projectId: "proj-703",
-            threadId: "w-merge",
+            threadId: "w-err",
             kind: "repair_exhausted",
-            status: "pending",
-          })[0],
-        10_000,
-        "merge_conflict decision",
-      );
-      expect(conflictDec.reason).toBe("merge_conflict");
+          }),
+        ).toHaveLength(0);
 
-      // First sync_and_repair leaves conflict markers untouched -> merge_conflict_unresolved
-      const syncAck1 = await client.sendCommand("cmd-sync-1", {
-        type: "ResolveDecision",
-        projectId: "proj-703",
-        decisionId: conflictDec.id,
-        optionId: "sync_and_repair",
-      });
-      expect(syncAck1.t).toBe("command.ack");
-      const unresolvedDec = await waitFor(
-        () =>
-          server.mainDb
-            .listDecisions({
+        // 8. 2-parent merge conflict workflow: merge_conflict -> sync_and_repair (markers remain) -> merge_conflict_unresolved -> resolved clean 2-parent commit & base_commit sync
+        await client.sendCommand("cmd-w-merge", {
+          type: "CreateThread",
+          projectId: "proj-703",
+          threadId: "w-merge",
+          repoId: "repo-703",
+          role: "worker",
+          origin: "spawned",
+          title: "Merge Worker",
+          preferredEngine: "codex",
+          createWorktree: true,
+        });
+        await client.sendCommand("cmd-wm-1", {
+          type: "SendPrompt",
+          projectId: "proj-703",
+          threadId: "w-merge",
+          userMessageId: "mm-1",
+          text: "EDIT_FILE:app.js=export const value = 42; // worker",
+        });
+        await waitFor(
+          () => server.mainDb.listVerificationRuns({ threadId: "w-merge", status: "passed" })[0],
+          10_000,
+          "w-merge initial pass",
+        );
+        const wtMergeBefore = server.mainDb.getThreadWorktree("w-merge");
+        expect(wtMergeBefore).not.toBeNull();
+
+        // Advance main with conflicting edit & trigger ObserveRepositoryBase -> unmergeable (merge_conflict)
+        writeFileSync(join(repoPath, "app.js"), "export const value = 200; // base\n", "utf8");
+        runGit(repoPath, ["add", "app.js"]);
+        runGit(repoPath, ["commit", "-m", "conflicting base"]);
+        const newBaseSha = runGit(repoPath, ["rev-parse", "HEAD"]);
+        await server.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ObserveRepositoryBase",
+            projectId: "proj-703",
+            repoId: "repo-703",
+            baseBranch: "main",
+            baseRef: "refs/heads/main",
+            currentBaseSha: newBaseSha,
+          },
+        });
+        const conflictDec = await waitFor(
+          () =>
+            server.mainDb.listDecisions({
               projectId: "proj-703",
               threadId: "w-merge",
               kind: "repair_exhausted",
               status: "pending",
-            })
-            .find((d) => d.id !== conflictDec.id),
-        10_000,
-        "merge_conflict_unresolved decision",
-      );
-      expect(unresolvedDec.reason).toBe("merge_conflict_unresolved");
+            })[0],
+          10_000,
+          "merge_conflict decision",
+        );
+        expect(conflictDec.reason).toBe("merge_conflict");
 
-      // Resolve unresolved conflict markers via steer -> clean 2-parent merge commit + base_commit updated + passes!
-      const syncAck2 = await client.sendCommand("cmd-sync-2", {
-        type: "ResolveDecision",
-        projectId: "proj-703",
-        decisionId: unresolvedDec.id,
-        optionId: "steer",
-        responseNote: "EDIT_FILE:app.js=export const value = 42;",
-      });
-      expect(syncAck2.t).toBe("command.ack");
-      const mergePass = await waitFor(
-        () =>
-          server.mainDb
-            .listVerificationRuns({ threadId: "w-merge", status: "passed" })
-            .find((r) => r.baseSha === newBaseSha),
-        10_000,
-        "w-merge pass after clean 2-parent merge",
-      );
-      expect(mergePass.adoptable).toBe(true);
-      const wtMergeAfter = server.mainDb.getThreadWorktree("w-merge");
-      expect(wtMergeAfter?.baseCommit).toBeTruthy();
-      expect(wtMergeAfter?.baseCommit).not.toBe(wtMergeBefore?.baseCommit);
-    } finally {
-      await client.close();
-    }
-  }, 45_000);
+        // First sync_and_repair leaves conflict markers untouched -> merge_conflict_unresolved
+        const syncAck1 = await client.sendCommand("cmd-sync-1", {
+          type: "ResolveDecision",
+          projectId: "proj-703",
+          decisionId: conflictDec.id,
+          optionId: "sync_and_repair",
+        });
+        expect(syncAck1.t).toBe("command.ack");
+        const unresolvedDec = await waitFor(
+          () =>
+            server.mainDb
+              .listDecisions({
+                projectId: "proj-703",
+                threadId: "w-merge",
+                kind: "repair_exhausted",
+                status: "pending",
+              })
+              .find((d) => d.id !== conflictDec.id),
+          10_000,
+          "merge_conflict_unresolved decision",
+        );
+        expect(unresolvedDec.reason).toBe("merge_conflict_unresolved");
+
+        // Resolve unresolved conflict markers via steer -> clean 2-parent merge commit + base_commit updated + passes!
+        const syncAck2 = await client.sendCommand("cmd-sync-2", {
+          type: "ResolveDecision",
+          projectId: "proj-703",
+          decisionId: unresolvedDec.id,
+          optionId: "steer",
+          responseNote: "EDIT_FILE:app.js=export const value = 42;",
+        });
+        expect(syncAck2.t).toBe("command.ack");
+        const mergePass = await waitFor(
+          () =>
+            server.mainDb
+              .listVerificationRuns({ threadId: "w-merge", status: "passed" })
+              .find((r) => r.baseSha === newBaseSha),
+          10_000,
+          "w-merge pass after clean 2-parent merge",
+        );
+        expect(mergePass.adoptable).toBe(true);
+        const wtMergeAfter = server.mainDb.getThreadWorktree("w-merge");
+        expect(wtMergeAfter?.baseCommit).toBeTruthy();
+        expect(wtMergeAfter?.baseCommit).not.toBe(wtMergeBefore?.baseCommit);
+      } finally {
+        await client.close();
+      }
+    },
+    45_000,
+  );
 
   it("AC-704: handles @chats Decisions & restart expiration, supervisor REMOTE_SCOPE_FORBIDDEN, X-Forwarded-For localToken non-escalation, and NotificationHub + Step 3 sandbox cleanup", async () => {
     const dataDir = makeShortTempDir("ap7-704-");
