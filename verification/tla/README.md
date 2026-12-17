@@ -14,6 +14,7 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 | **WsZeroFlickerSync**  | [`ws-zero-flicker-sync/WsZeroFlickerSync.tla`](./ws-zero-flicker-sync/WsZeroFlickerSync.tla)   | 95 状態 / 198 ステップ | [`out/chart.mmd`](./ws-zero-flicker-sync/out/chart.mmd) (10 状態・22 矢印) | WebSocket サーバー不変条件 I1–I5、`prevSeq` ギャップ検知→再購読、`off > have` ストリームギャップ検知→再購読、UTF-16 オフセット冪等追記 (`computeStreamAppend`)、完了前末尾フラッシュ・完了後ストリーム遮断、切断→`stream.reset` / `snapshot` 復旧、長不一致時の `requestBody` / `body` 修復 |
 | **CoordinatorInboxScheduler** | [`coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla`](./coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla) | 110 状態 / 312 ステップ | [`out/chart.mmd`](./coordinator-inbox-scheduler/out/chart.mmd) (9 状態・23 矢印) | Phase 3 Coordinator Durable Inbox (`none \| pending_wake \| pending_nowake \| delivered`) と Turn Scheduler (`idle \| running_user \| running_system`)、`running_system` 中のユーザー割込 (`session/cancel` + 配送中 inbox の `pending_wake` 再キュー + 統合ユーザーターン即起動)、`running_user` 中の後続ユーザー発話キュー、連続自律ターン上限 `MaxAutonomousTurns` による `autonomousPaused` 暴走防止と人間再開リセット、Worker `finish` 自動催促（最大 1 回 → `needs_input` エスカレーション） |
 | **VerificationAdoptGate** | [`verification-adopt-gate/VerificationAdoptGate.tla`](./verification-adopt-gate/VerificationAdoptGate.tla) | 421 状態 / 647 ステップ | [`out/chart.mmd`](./verification-adopt-gate/out/chart.mmd) (18 状態・36 矢印) | Phase 7 Evidence Plane ゲート (`finish(done)` 申告→`CompleteTurn` 境界での `RUN_VERIFICATION` 発行、`contract_partial` vs `full_adoptable` + `adoptable` 分離、検証後 live worktree 未コミット編集・Base 進行による即時 Stale 失効と再検証、PR 作成/更新における先行 Base 進行の保持、有界自己修復ループと `surface_touched` / `same_digest` / `base_advanced` / 上限停止、ユーザー新ターン割込と superseded 遅延結果の無害記録、`turnSeq \in 1..3` による遅延結果後の修復到達性検証、デーモン異常終了時の Step 4/5 リカバリ失効) |
+| **ExecutionPlanBarrier** | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 33 状態 / 81 ステップ | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (21 状態・56 矢印) | Phase 7.5 静的 Execution Plan (`contract` → 並列 `impl1` / `impl2` → `audit`) と Verified Fan-In Barrier、一部ブランチ判断待ち中の兄弟ブランチ継続実行、`running`/`verifying` 中のクラッシュ・検証承認拒否による `blocked` 遷移と復帰/キャンセル、`audit` 実行中および完了後（未決 `adopt` 失効）の Base 追従再監査と遅延 `superseded_by_reverification` 中断の無害回収 |
 
 いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
 
@@ -61,6 +62,15 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 - **`NoGhostPermissionDecisionAfterRecovery`** (`INVARIANT`): デーモン異常終了後の起動時リカバリ Step 4/5 完了時に、`pending` の検証承認 Decision が一切残存しないこと（`expired` へ失効）。
 - **`NoDeadlock`** (TLC 標準): すべての非終端状態から必ず有効な遷移が存在すること。
 - **モデル化上の抽象化（500 状態上限維持のため）**: 検証実行中の `specHash` 変更（`specFresh`）および検証実行中の Base 進行（mid-run `AdvanceBase`）は TLA+ の 500 状態予算内に収めるためモデル外へ抽象化しており、実装上の `RecordVerificationResult` / `adoptWorktreeBranch` と Lean 4（`EvidenceAndDecisionSafety.lean` の `isStale` / `canAdopt`）およびサーバー単体・E2E テストで保証する。
+
+### 2.5 `ExecutionPlanBarrier`
+
+- **`TypeOK`** (`INVARIANT`): `planStatus`・各ノード状態 (`contract`, `impl1`, `impl2`, `audit`)・`auditVerdictPending`・`adoptDecisionStatus`・`decisionPending`・`supersededCancelInflight` が有限ドメイン内に収まること。
+- **`DownstreamNeverStartsBeforeUpstreamStageVerified`** (`INVARIANT`): `contract` が `verified` に達する前に `impl1`/`impl2` が起動せず、`impl1` と `impl2` の双方が `verified` に達する前に `audit` が起動しないこと。
+- **`NonBlockedBranchesContinueDuringDecision`** (`INVARIANT`): `impl1` が判断待ち (`decisionPending`) の間もプラン全体や兄弟ブランチ `impl2` を停止させず、`impl2` が独立して `running` → `verifying` → `verified` へ進行できること。
+- **`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`** (`INVARIANT`) & **`CrashOrRejectTransitionValid`** (`PROPERTY`): `running` または `verifying` 中のノード障害・検証承認拒否時のみ当該ノードと親プランが `blocked` へ遷移すること（`superseded_by_reverification` キャンセルの遅延 `TurnInterrupted` は `blocked` にしない）。
+- **`BlockedNodeRecoversOrCancelsViaDecision`** (`INVARIANT`) & **`BlockedExitsOnlyViaRecoveryOrCancel`** (`PROPERTY`): `blocked` なプランは Decision 経由で対象ノードを `running`/`verifying` へ復帰させて `planStatus = "running"` に戻るか、全ノード `cancelled` で終端すること。
+- **`NoDeadlock`** (`CHECK_DEADLOCK TRUE`): 終端状態 (`completed` かつ `adoptDecisionStatus = "resolved"`、または `cancelled`) のみに `TerminalStutter` を許可し、非終端状態にデッドロックが存在しないこと。
 
 ---
 

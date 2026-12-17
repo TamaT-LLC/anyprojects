@@ -620,3 +620,71 @@ test("Phase 7 localToken 必須認証・プロキシ非昇格・Adopt/PR ゲー�
   });
   assert.equal(supPredefined.t, "command.ack");
 });
+
+test("ExecutionPlan 初期スナップショットと Non-Git WorkspaceVerificationRun 境界を検証する", {
+  timeout: 5000,
+}, async (t) => {
+  const server = await startHarnessServer();
+  t.after(() => server.close());
+  const local = await openClient(server.wsUrl);
+  const snap = await local.snapshot();
+
+  const plan = snap.executionPlans[DEFAULT_FIXTURE.seedExecutionPlanId];
+  const nodes = snap.executionPlanNodes[DEFAULT_FIXTURE.seedExecutionPlanId];
+  assert.equal(plan?.status, "running");
+  assert.equal(plan?.goal, "Verify token validator and audit security");
+  assert.equal(nodes?.length, 3);
+  assert.deepEqual(
+    nodes?.map((n) => [n.stage, n.status]),
+    [
+      ["contract", "verified"],
+      ["implement", "running"],
+      ["audit", "pending"],
+    ],
+  );
+
+  const seedWsRun = snap.workspaceVerificationRuns[DEFAULT_FIXTURE.seedWorkspaceRunId];
+  assert.equal(seedWsRun?.threadId, DEFAULT_FIXTURE.seedNonGitThreadId);
+  assert.equal(seedWsRun?.status, "passed");
+  assert.match(seedWsRun?.manifestSha256 ?? "", /^[0-9a-f]{64}$/);
+
+  const sup = await openClient(`${server.baseWsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`);
+  const supWsRes = await sup.command({
+    type: "RunWorkspaceVerification",
+    threadId: DEFAULT_FIXTURE.seedNonGitThreadId,
+    commands: [{ id: "notes-lint", label: "Check notes", executable: "echo", args: ["ok"] }],
+  });
+  assert.equal(supWsRes.code, "REMOTE_SCOPE_FORBIDDEN");
+
+  await local.exchange(
+    {
+      t: "command",
+      commandId: "ws-run-cmd-02",
+      payload: {
+        projectId: DEFAULT_FIXTURE.projectId,
+        type: "RunWorkspaceVerification",
+        threadId: DEFAULT_FIXTURE.seedNonGitThreadId,
+        runId: "ws-run-test-02",
+        commands: [{ id: "notes-lint", label: "Check notes", executable: "echo", args: ["ok"] }],
+      },
+    },
+    (f) =>
+      f.t === "delta" &&
+      f.ops.some(
+        (o) =>
+          o.op === "workspaceVerificationRun.upserted" &&
+          o.run.id === "ws-run-test-02" &&
+          o.run.status === "passed",
+      ),
+  );
+  const afterSnap = await local.snapshot();
+  assert.equal(afterSnap.workspaceVerificationRuns?.["ws-run-test-02"]?.status, "passed");
+
+  const blockedNonGitPr = await local.command({
+    type: "CreatePullRequest",
+    threadId: DEFAULT_FIXTURE.seedNonGitThreadId,
+    title: "Non-Git PR must remain blocked after workspace verification",
+    body: "",
+  });
+  assert.equal(blockedNonGitPr.t, "command.error");
+});

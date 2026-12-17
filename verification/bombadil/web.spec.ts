@@ -110,6 +110,9 @@ type PageSnapshot = {
   readonly decisionQueueCount: number;
   readonly hasAutoRepairToggle: boolean;
   readonly hasVerificationCommandsEditor: boolean;
+  readonly hasExecutionPlanCard: boolean;
+  readonly executionPlanFourPointConsistent: boolean;
+  readonly hasExpandedExecutionPlanGraph: boolean;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -579,6 +582,34 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const hasVerificationCommandsEditor = Boolean(
     rightAside?.querySelector('section[aria-label="Verification Commands"]'),
   );
+  const planCards = Array.from(doc.querySelectorAll("[data-execution-plan-card]"));
+  const hasExecutionPlanCard = planCards.length > 0;
+  const executionPlanFourPointConsistent = planCards.every((card) => {
+    const goalText = (card.querySelector("[data-plan-goal]")?.textContent ?? "").trim();
+    const progressText = (card.querySelector("[data-plan-progress]")?.textContent ?? "").trim();
+    const blockersText = (card.querySelector("[data-plan-blockers]")?.textContent ?? "").trim();
+    const nextDecisionText = (
+      card.querySelector("[data-plan-next-decision]")?.textContent ?? ""
+    ).trim();
+    const inspectBtn = Array.from(
+      card.querySelectorAll<HTMLButtonElement>("button[aria-expanded]"),
+    ).find((btn) => (btn.textContent ?? "").trim().toLowerCase().includes("inspect"));
+    const expanded = inspectBtn?.getAttribute("aria-expanded");
+    return (
+      goalText.length > 0 &&
+      progressText.length > 0 &&
+      blockersText.length > 0 &&
+      nextDecisionText.length > 0 &&
+      (expanded === "true" || expanded === "false")
+    );
+  });
+  const hasExpandedExecutionPlanGraph = planCards.some((card) =>
+    Array.from(card.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")).some(
+      (btn) =>
+        (btn.textContent ?? "").trim().toLowerCase().includes("inspect") &&
+        btn.getAttribute("aria-expanded") === "true",
+    ),
+  );
 
   return {
     hasMountedRoot,
@@ -675,6 +706,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     decisionQueueCount,
     hasAutoRepairToggle,
     hasVerificationCommandsEditor,
+    hasExecutionPlanCard,
+    executionPlanFourPointConsistent,
+    hasExpandedExecutionPlanGraph,
   };
 });
 
@@ -1542,6 +1576,19 @@ const decisionQueueActions = actions(() => [resolveFirstDecision()]).when(
   () => pageSnapshot.current.isConnected && pageSnapshot.current.decisionQueueCount > 0,
 );
 
+const toggleInspectPlan = registerCustomAction("toggleInspectPlan", async (doc) => {
+  const card = doc.querySelector("#ap-right:not([hidden]) [data-execution-plan-card]");
+  if (!card) return;
+  const btn = Array.from(card.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")).find(
+    (b) => (b.textContent ?? "").trim().toLowerCase().includes("inspect") && !b.disabled,
+  );
+  btn?.click();
+});
+
+const inspectPlanActions = actions(() => [toggleInspectPlan()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.hasExecutionPlanCard,
+);
+
 const closePanelActions = actions(() => [closeWorkspacePanel()]).when(
   () => pageSnapshot.current.canCloseDetails || pageSnapshot.current.hasProjectDialog,
 );
@@ -1562,6 +1609,7 @@ const explorationActions = weighted([
   [36, btwSlashActions],
   [38, permissionActions],
   [38, decisionQueueActions],
+  [26, inspectPlanActions],
   [38, failoverActions],
   [34, arenaOpenActions],
   [42, arenaViewActions],
@@ -1830,6 +1878,18 @@ export const nonAdoptableEvidenceDisablesAdoptAndPr = always(
   () => pageSnapshot.current.nonAdoptableGatePreserved,
 );
 
+export const executionPlanFourPointSummaryConsistent = always(() =>
+  pageSnapshot.current.hasExecutionPlanCard
+    ? pageSnapshot.current.executionPlanFourPointConsistent
+    : true,
+);
+
 export const exercisesDecisionQueueAndEvidenceCard = eventually(
   () => pageSnapshot.current.hasEvidenceCard,
+);
+
+export const exercisesExecutionPlanFourPointSummary = eventually(
+  () =>
+    pageSnapshot.current.hasExecutionPlanCard &&
+    pageSnapshot.current.executionPlanFourPointConsistent,
 );

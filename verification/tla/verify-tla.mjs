@@ -49,6 +49,12 @@ const MODELS = [
     config: "VerificationAdoptGate.cfg",
     view: "VerificationAdoptGate.view.mjs",
   },
+  {
+    name: "execution-plan-barrier",
+    spec: "ExecutionPlanBarrier.tla",
+    config: "ExecutionPlanBarrier.cfg",
+    view: "ExecutionPlanBarrier.view.mjs",
+  },
 ];
 
 function parseCliMode(argv) {

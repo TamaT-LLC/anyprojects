@@ -88,6 +88,18 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 | `EvidenceDecision.static_plan_acyclic_single_parent_and_bounded` | Primary 配下                 | `validateExecutionPlan` 通過プランは `1 ≤ nodes.length ≤ 8`・単一先行親 (`dependsOn.length ≤ 1`)・単一リポジトリ一致・深さ `≤ 3`・非巡回 (`¬ DependsPlus nodes x x`) を満たす |
 | `EvidenceDecision.contractPartial_never_adoptable`           | Auxiliary 監査                   | `computeAdoptable` は `contractPartial` スコープに対して常に `false` を返す                                                                |
 
+### 5. `VerifiedFanInAndRouting.lean` (`out/fanin-routing/`)
+
+対象: `docs/05-evidence-and-decision-plane-spec.md` (§5, §7, `AC-801`–`AC-804`)、`packages/contracts/src/{evidence,routing}.ts`。
+
+| 定理名 | 区分 | 証明内容 |
+| :--- | :--- | :--- |
+| `VerifiedFanIn.verifiedFanInAndRouting_invariants` | Primary (`out/fanin-routing/`) | 下記 4 つの Phase 8 Verified Fan-In・Integration Train・Red->Green・Non-Git マニフェスト不変条件を統合したマスター定理 |
+| `VerifiedFanIn.v2_plan_acyclic_bounded_and_fanin_gated` | Primary 配下 + Auxiliary 監査 | `validatePlanV2` 通過プランは `1 ≤ nodes.length ≤ 8`・深さ `≤ 3`・非巡回 (`¬ DependsPlus nodes x x`) であり、複数親 (`dependsOn.length > 1`) は同一リポジトリの `implement` 親のみを参照する `audit` ノードに限定される |
+| `VerifiedFanIn.integration_train_adopt_requires_combined_verification_and_live_trees` | Primary 配下 + Auxiliary 監査 | `canAdoptIntegrationTrain` 通過は全メンバーの `full_adoptable` 合格・`liveWorktreeTreeHash` 一致・現在 `baseSha`/`specHash` 一致、かつ合成ツリーの `full_adoptable` 合格を必須要求する |
+| `VerifiedFanIn.red_green_requires_base_fail_and_merged_pass` | Primary 配下 + Auxiliary 監査 | `isRedGreenProofSatisfied` は `baseSha` 上での非 0 `redExitCode` と `mergedTreeHash` 上での `greenExitCode = 0` を必須とし、`redExitCode = some 0` では決して成立しない |
+| `VerifiedFanIn.non_git_manifest_never_enables_git_adopt` | Primary 配下 + Auxiliary 監査 | Non-Git マニフェスト検証では `canAdoptGitForWorkspaceRun` が常に `false` となり、`isManifestStale` は `liveManifest ≠ recordedManifest` と同値である |
+
 ---
 
 ## 監査アーキテクチャ (`verify-lean.mjs`)
