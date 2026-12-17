@@ -361,6 +361,138 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "submit_plan",
+    description:
+      "Submit a bounded static ExecutionPlan (max 8 nodes, max depth 3) with a PermissionEnvelope for single-approval human sign-off and verified barrier execution.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "Short imperative title for the execution plan.",
+        },
+        goal: {
+          type: "string",
+          description: "Concise 1-line goal summarizing what the plan achieves.",
+        },
+        template: {
+          type: "string",
+          enum: ["custom", "parallel_implement", "contract_separated"],
+          description: "Optional static execution plan template (defaults to 'custom').",
+        },
+        nodesJson: {
+          type: "string",
+          description:
+            "JSON-encoded array of plan node definitions ({ nodeId, stage, title, prompt, repoId?, dependsOn?, scopeHints?, lockUpstreamTests?, requestedSlot?, proofMode?, reproCommandIds? }).",
+        },
+        allowedRepoIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional list of connected repository IDs covered by the plan PermissionEnvelope.",
+        },
+      },
+      required: ["title", "goal", "nodesJson"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "propose_plan_patch",
+    description:
+      "Propose a revision-checked patch to an active ExecutionPlan (adding bounded nodes or cancelling pending nodes) for human approval.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        planId: {
+          type: "string",
+          description: "Target ExecutionPlan ID.",
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+          description: "Expected current revision of the ExecutionPlan for optimistic concurrency.",
+        },
+        reason: {
+          type: "string",
+          description: "Concise rationale for patching the execution plan.",
+        },
+        addNodesJson: {
+          type: "string",
+          description:
+            "Optional JSON-encoded array of new plan node definitions to append to the plan.",
+        },
+        cancelNodeIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of pending or ready node IDs to cancel.",
+        },
+      },
+      required: ["planId", "expectedRevision", "reason"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "escalate_decision",
+    description:
+      "Compress duplicate Worker questions or specification forks into a single structured Decision(kind='question') card for human resolution.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        question: {
+          type: "string",
+          description: "Single clear question for the user (recommended <= 80 characters).",
+        },
+        optionsJson: {
+          type: "string",
+          description:
+            "JSON-encoded array of structured DecisionOption items ({ id, label, description?, consequenceSummary?, riskLevel, action? }).",
+        },
+        recommendedOptionId: {
+          type: "string",
+          description: "Optional option ID recommended by the Coordinator.",
+        },
+        blockedThreadIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Worker thread IDs blocked waiting for this decision.",
+        },
+      },
+      required: ["question", "optionsJson", "blockedThreadIds"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_integration_train",
+    description:
+      "Merge and verify multiple individually verified Worker checkpoints together on a single repository via an ephemeral Integration Train.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoId: {
+          type: "string",
+          description: "Connected repository ID. Defaults to the primary repository.",
+        },
+        threadIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Ordered list of verified Worker thread IDs whose checkpoints should be merged and verified together.",
+        },
+        planId: {
+          type: "string",
+          description: "Optional ExecutionPlan ID linked to this integration train.",
+        },
+        targetNodeId: {
+          type: "string",
+          description:
+            "Optional downstream ExecutionPlan node ID (such as a fan-in audit node) unlocked upon train verification.",
+        },
+      },
+      required: ["threadIds"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export const WORKER_TOOLS: readonly McpToolDefinition[] = [

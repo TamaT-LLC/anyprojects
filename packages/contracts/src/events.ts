@@ -32,14 +32,18 @@ import type {
   ExecutionPlan,
   ExecutionPlanNode,
   ExecutionPlanStatus,
+  IntegrationTrain,
   PermissionEnvelope,
+  ProofMode,
   RepositoryVerificationSpec,
   ReviewVerdict,
   RoutingOutcome,
   TestDeltaSummary,
+  VerificationCommandSpec,
   VerificationRequestedScope,
   VerificationRun,
   VerificationSandboxMode,
+  WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { LibraryAction, LibraryState, LibraryTarget } from "./library.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
@@ -743,6 +747,20 @@ export type RoutingOutcomeRecordedEvent = DomainEventBase<
   }
 >;
 
+export type IntegrationTrainUpdatedEvent = DomainEventBase<
+  "IntegrationTrainUpdated",
+  {
+    readonly train: IntegrationTrain;
+  }
+>;
+
+export type WorkspaceVerificationRecordedEvent = DomainEventBase<
+  "WorkspaceVerificationRecorded",
+  {
+    readonly run: WorkspaceVerificationRun;
+  }
+>;
+
 export type EvidenceDomainEvent =
   | RepositoryVerificationSpecUpdatedEvent
   | RepositoryBaseAdvancedEvent
@@ -762,11 +780,13 @@ export type EvidenceDomainEvent =
   | ExecutionPlanApprovedEvent
   | ExecutionPlanNodeUpdatedEvent
   | ExecutionPlanPatchedEvent
-  | RoutingOutcomeRecordedEvent;
+  | RoutingOutcomeRecordedEvent
+  | IntegrationTrainUpdatedEvent
+  | WorkspaceVerificationRecordedEvent;
 
 export type EvidenceDomainEventType = EvidenceDomainEvent["eventType"];
 
-/** Current schema version (`1`) for all Phase 7/7.5 Evidence & Decision Plane domain events. */
+/** Current schema version (`1`) for all Phase 7/7.5/8 Evidence & Decision Plane domain events. */
 export const EVIDENCE_EVENT_VERSIONS: Readonly<Record<EvidenceDomainEventType, 1>> = Object.freeze({
   RepositoryVerificationSpecUpdated: 1,
   RepositoryBaseAdvanced: 1,
@@ -787,6 +807,8 @@ export const EVIDENCE_EVENT_VERSIONS: Readonly<Record<EvidenceDomainEventType, 1
   ExecutionPlanNodeUpdated: 1,
   ExecutionPlanPatched: 1,
   RoutingOutcomeRecorded: 1,
+  IntegrationTrainUpdated: 1,
+  WorkspaceVerificationRecorded: 1,
 });
 
 export interface EventVersionRegistryEntry {
@@ -983,5 +1005,38 @@ export type OutboxEffect =
         readonly approvedSandboxMode?: VerificationSandboxMode | null;
         readonly approvedRequestedScope?: VerificationRequestedScope | null;
         readonly approvedReasons?: string | null;
+        readonly proofMode?: ProofMode;
+        readonly reproCommandIds?: readonly string[];
+        readonly lockUpstreamTests?: boolean;
+        readonly lockedTestPaths?: readonly string[];
+        readonly contractCheckpointRef?: string | null;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly projectId: string;
+      readonly effectType: "RUN_INTEGRATION_TRAIN";
+      readonly idempotencyClass: "at-most-once";
+      readonly payload: {
+        readonly trainId: string;
+        readonly repoId: string;
+        readonly threadIds: readonly string[];
+        readonly planId?: string | null;
+        readonly targetNodeId?: string | null;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly projectId: string;
+      readonly effectType: "RUN_WORKSPACE_VERIFICATION";
+      readonly idempotencyClass: "at-most-once";
+      readonly payload: {
+        readonly runId: string;
+        readonly threadId: string;
+        readonly turnId: string | null;
+        readonly commands: readonly VerificationCommandSpec[];
+        readonly approvedSandboxMode?: VerificationSandboxMode | null;
+        readonly approvedManifestSha256?: string | null;
+        readonly approvedReason?: string | null;
       };
     };

@@ -182,6 +182,8 @@ export interface StartupRecoveryReport {
   readonly removedVerificationSandboxPaths: readonly string[];
   readonly interruptedTurnIds: readonly string[];
   readonly interruptedVerificationRunIds: readonly string[];
+  readonly interruptedIntegrationTrainIds: readonly string[];
+  readonly interruptedWorkspaceVerificationRunIds: readonly string[];
   readonly promotedMessageIds: readonly string[];
   readonly abandonedAtMostOnceOutboxCount: number;
   readonly expiredPermissionIds: readonly string[];
@@ -230,6 +232,8 @@ export async function runStartupRecovery(
       removedVerificationSandboxPaths: [],
       interruptedTurnIds: [],
       interruptedVerificationRunIds: [],
+      interruptedIntegrationTrainIds: [],
+      interruptedWorkspaceVerificationRunIds: [],
       promotedMessageIds: [],
       abandonedAtMostOnceOutboxCount: 0,
       expiredPermissionIds: [],
@@ -290,16 +294,25 @@ export async function runStartupRecovery(
     removedVerificationSandboxPaths.push(...cleaned);
   }
 
-  // Step 4: Interrupt dispatched/streaming turns & inflight verification runs (NEVER re-send)
+  // Step 4: Interrupt dispatched/streaming turns & inflight verification runs/trains (NEVER re-send)
   stepsExecuted.push("4_interrupt_inflight_turns");
   const inflightTurns = deps.mainDb.listInflightTurns();
   const inflightRuns = deps.mainDb.listInflightVerificationRuns();
+  const inflightTrains = deps.mainDb.listInflightIntegrationTrains();
+  const inflightWorkspaceRuns = deps.mainDb.listInflightWorkspaceVerificationRuns();
   const interruptedTurnIds: string[] = [];
   const interruptedVerificationRunIds: string[] = [];
+  const interruptedIntegrationTrainIds: string[] = [];
+  const interruptedWorkspaceVerificationRunIds: string[] = [];
   const promotedMessageIds: string[] = [];
   let orchState: OrchestratorState | null = null;
 
-  if (inflightTurns.length > 0 || inflightRuns.length > 0) {
+  if (
+    inflightTurns.length > 0 ||
+    inflightRuns.length > 0 ||
+    inflightTrains.length > 0 ||
+    inflightWorkspaceRuns.length > 0
+  ) {
     orchState = deps.mainDb.readOrchestratorState();
   }
 
@@ -347,21 +360,41 @@ export async function runStartupRecovery(
     }
   }
 
-  if (inflightRuns.length > 0 && orchState !== null) {
-    const runsByProject = new Map<string, string[]>();
+  if (
+    (inflightRuns.length > 0 || inflightTrains.length > 0 || inflightWorkspaceRuns.length > 0) &&
+    orchState !== null
+  ) {
+    const bucketByProject = new Map<
+      string,
+      { runIds: string[]; trainIds: string[]; workspaceRunIds: string[] }
+    >();
+    const ensureBucket = (projectId: string) => {
+      let bucket = bucketByProject.get(projectId);
+      if (!bucket) {
+        bucket = { runIds: [], trainIds: [], workspaceRunIds: [] };
+        bucketByProject.set(projectId, bucket);
+      }
+      return bucket;
+    };
     for (const run of inflightRuns) {
-      const list = runsByProject.get(run.projectId) ?? [];
-      list.push(run.id);
-      runsByProject.set(run.projectId, list);
+      ensureBucket(run.projectId).runIds.push(run.id);
     }
-    for (const [projectId, runIds] of runsByProject.entries()) {
+    for (const train of inflightTrains) {
+      ensureBucket(train.projectId).trainIds.push(train.id);
+    }
+    for (const wRun of inflightWorkspaceRuns) {
+      ensureBucket(wRun.projectId).workspaceRunIds.push(wRun.id);
+    }
+    for (const [projectId, bucket] of bucketByProject.entries()) {
       const commandId = `recovery:interrupt-verifications:${projectId}:${nextId()}`;
       const decision = decide(
         orchState,
         {
           type: "InterruptInflightVerifications",
           projectId,
-          runIds,
+          runIds: bucket.runIds,
+          trainIds: bucket.trainIds,
+          workspaceRunIds: bucket.workspaceRunIds,
           reason: "daemon_restarted",
           endedAt: now(),
         },
@@ -379,6 +412,10 @@ export async function runStartupRecovery(
       for (const ev of decision.events) {
         if (ev.eventType === "VerificationInterrupted") {
           interruptedVerificationRunIds.push(ev.payload.runId);
+        } else if (ev.eventType === "IntegrationTrainUpdated") {
+          interruptedIntegrationTrainIds.push(ev.payload.train.id);
+        } else if (ev.eventType === "WorkspaceVerificationRecorded") {
+          interruptedWorkspaceVerificationRunIds.push(ev.payload.run.id);
         }
       }
     }
@@ -483,6 +520,8 @@ export async function runStartupRecovery(
     removedVerificationSandboxPaths,
     interruptedTurnIds,
     interruptedVerificationRunIds,
+    interruptedIntegrationTrainIds,
+    interruptedWorkspaceVerificationRunIds,
     promotedMessageIds,
     abandonedAtMostOnceOutboxCount,
     expiredPermissionIds,

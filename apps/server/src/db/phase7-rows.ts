@@ -14,9 +14,14 @@ import {
   type ExecutionPlanNodeStatus,
   type ExecutionPlanStatus,
   type ExecutionPlanTemplate,
+  type IntegrationTrain,
+  type IntegrationTrainMember,
+  type IntegrationTrainStatus,
   type ModelFamily,
   type PermissionEnvelope,
   type PlanNodeStage,
+  type ProofMode,
+  type RedGreenProof,
   type RepositoryVerificationSpec,
   type ReviewFinding,
   type ReviewIndependence,
@@ -32,6 +37,8 @@ import {
   type VerificationRun,
   type VerificationRunStatus,
   type VerificationSandboxMode,
+  type WorkspaceVerificationRun,
+  type WorkspaceVerificationStatus,
 } from "@anyprojects/contracts";
 
 export interface RawRepositoryVerificationSpecRow {
@@ -75,6 +82,7 @@ export interface RawVerificationRunRow {
   conflicting_files_json: string;
   sandbox_mode: string | null;
   env_fingerprint: string | null;
+  red_green_proof_json?: string | null;
   started_at: number;
   ended_at: number | null;
 }
@@ -126,6 +134,8 @@ export interface RawExecutionPlanRow {
   status: string;
   permission_envelope_json: string;
   revision: number;
+  plan_version?: number | null;
+  linked_pr_urls_json?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -145,6 +155,51 @@ export interface RawExecutionPlanNodeRow {
   assigned_thread_id: string | null;
   status: string;
   verified_run_id: string | null;
+  proof_mode?: string | null;
+  repro_command_ids_json?: string | null;
+}
+
+export interface RawIntegrationTrainRow {
+  id: string;
+  project_id: string;
+  repo_id: string;
+  plan_id: string | null;
+  target_node_id: string | null;
+  members_json: string;
+  base_ref: string | null;
+  base_sha: string | null;
+  combined_tree_hash: string | null;
+  verified_commit_sha: string | null;
+  verification_run_id: string | null;
+  spec_hash: string;
+  adoptable: number;
+  conflicting_thread_id: string | null;
+  conflicting_files_json: string;
+  pr_url: string | null;
+  adopted_commit: string | null;
+  status: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RawWorkspaceVerificationRunRow {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  turn_id: string | null;
+  manifest_sha256: string;
+  file_count: number;
+  total_bytes: number;
+  commands_json: string;
+  executed_command_ids_json: string;
+  status: string;
+  exit_code: number | null;
+  failed_command_id: string | null;
+  log_blob_sha256: string | null;
+  log_digest: string | null;
+  sandbox_mode: string | null;
+  started_at: number;
+  ended_at: number | null;
 }
 
 export interface RawRoutingOutcomeRow {
@@ -206,12 +261,16 @@ export function mapVerificationSpecRow(
 export function mapVerificationRunRow(row: RawVerificationRunRow): VerificationRun {
   const parsedDelta = parseJsonSafe<Partial<TestDeltaSummary>>(row.test_delta_json, {});
   const touchedSurfacePaths = parseStringArraySafe(row.touched_surface_paths_json);
+  const touchedTestPaths = Array.isArray(parsedDelta.touchedTestPaths)
+    ? parsedDelta.touchedTestPaths.filter((v): v is string => typeof v === "string")
+    : undefined;
   const testDelta: TestDeltaSummary = {
     verificationSurfaceTouched: row.surface_touched !== 0,
     touchedSurfacePaths:
       touchedSurfacePaths.length > 0
         ? touchedSurfacePaths
         : (parsedDelta.touchedSurfacePaths ?? EMPTY_TEST_DELTA_SUMMARY.touchedSurfacePaths),
+    ...(touchedTestPaths !== undefined ? { touchedTestPaths } : {}),
     upstreamLockedTestsTouched: row.upstream_locked_tests_touched !== 0,
     testFilesAdded: Number(parsedDelta.testFilesAdded ?? 0),
     testFilesModified: Number(parsedDelta.testFilesModified ?? 0),
@@ -219,6 +278,10 @@ export function mapVerificationRunRow(row: RawVerificationRunRow): VerificationR
     skipMarkersAdded: Number(parsedDelta.skipMarkersAdded ?? 0),
     skipMarkersRemoved: Number(parsedDelta.skipMarkersRemoved ?? 0),
   };
+
+  const redGreenProof = row.red_green_proof_json
+    ? parseJsonSafe<RedGreenProof | null>(row.red_green_proof_json, null)
+    : undefined;
 
   return {
     id: row.id,
@@ -250,6 +313,7 @@ export function mapVerificationRunRow(row: RawVerificationRunRow): VerificationR
     conflictingFiles: parseStringArraySafe(row.conflicting_files_json),
     sandboxMode: (row.sandbox_mode as VerificationSandboxMode | null) ?? null,
     envFingerprint: row.env_fingerprint,
+    ...(redGreenProof !== undefined ? { redGreenProof } : {}),
     startedAt: Number(row.started_at),
     endedAt: row.ended_at !== null && row.ended_at !== undefined ? Number(row.ended_at) : null,
   };
@@ -318,6 +382,21 @@ export function mapExecutionPlanRow(row: RawExecutionPlanRow): ExecutionPlan {
     allowedVerificationSpecHashes: {},
     extraAllowedCommands: [],
   });
+  const linkedPrUrlsParsed = row.linked_pr_urls_json
+    ? parseJsonSafe<Record<string, unknown> | null>(row.linked_pr_urls_json, null)
+    : null;
+  let linkedPrUrlsByRepoId: Record<string, string> | undefined;
+  if (linkedPrUrlsParsed && typeof linkedPrUrlsParsed === "object") {
+    const valid: Record<string, string> = {};
+    for (const [k, v] of Object.entries(linkedPrUrlsParsed)) {
+      if (typeof v === "string") {
+        valid[k] = v;
+      }
+    }
+    linkedPrUrlsByRepoId = valid;
+  }
+  const planVersion: 1 | 2 | undefined =
+    row.plan_version === 2 ? 2 : row.plan_version === 1 ? 1 : undefined;
   return {
     id: row.id,
     projectId: row.project_id,
@@ -328,12 +407,20 @@ export function mapExecutionPlanRow(row: RawExecutionPlanRow): ExecutionPlan {
     status: row.status as ExecutionPlanStatus,
     permissionEnvelope,
     revision: Number(row.revision),
+    ...(planVersion !== undefined ? { planVersion } : {}),
+    ...(linkedPrUrlsByRepoId !== undefined ? { linkedPrUrlsByRepoId } : {}),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
 }
 
 export function mapExecutionPlanNodeRow(row: RawExecutionPlanNodeRow): ExecutionPlanNode {
+  const proofMode: ProofMode | undefined =
+    row.proof_mode === "red_green" || row.proof_mode === "standard" ? row.proof_mode : undefined;
+  const reproCommandIds =
+    row.repro_command_ids_json !== undefined && row.repro_command_ids_json !== null
+      ? parseStringArraySafe(row.repro_command_ids_json)
+      : undefined;
   return {
     planId: row.plan_id,
     nodeId: row.node_id,
@@ -349,6 +436,61 @@ export function mapExecutionPlanNodeRow(row: RawExecutionPlanNodeRow): Execution
     assignedThreadId: row.assigned_thread_id ?? null,
     status: row.status as ExecutionPlanNodeStatus,
     verifiedRunId: row.verified_run_id ?? null,
+    ...(proofMode !== undefined ? { proofMode } : {}),
+    ...(reproCommandIds !== undefined ? { reproCommandIds } : {}),
+  };
+}
+
+export function mapIntegrationTrainRow(row: RawIntegrationTrainRow): IntegrationTrain {
+  const membersRaw = parseJsonSafe<unknown>(row.members_json, []);
+  const members = Array.isArray(membersRaw) ? (membersRaw as IntegrationTrainMember[]) : [];
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    repoId: row.repo_id,
+    planId: row.plan_id ?? null,
+    targetNodeId: row.target_node_id ?? null,
+    members,
+    baseRef: row.base_ref ?? null,
+    baseSha: row.base_sha ?? null,
+    combinedTreeHash: row.combined_tree_hash ?? null,
+    verifiedCommitSha: row.verified_commit_sha ?? null,
+    verificationRunId: row.verification_run_id ?? null,
+    specHash: row.spec_hash,
+    adoptable: row.adoptable !== 0,
+    conflictingThreadId: row.conflicting_thread_id ?? null,
+    conflictingFiles: parseStringArraySafe(row.conflicting_files_json),
+    prUrl: row.pr_url ?? null,
+    adoptedCommit: row.adopted_commit ?? null,
+    status: row.status as IntegrationTrainStatus,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function mapWorkspaceVerificationRunRow(
+  row: RawWorkspaceVerificationRunRow,
+): WorkspaceVerificationRun {
+  const commandsRaw = parseJsonSafe<unknown>(row.commands_json, []);
+  const commands = Array.isArray(commandsRaw) ? (commandsRaw as VerificationCommandSpec[]) : [];
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id ?? null,
+    manifestSha256: row.manifest_sha256,
+    fileCount: Number(row.file_count),
+    totalBytes: Number(row.total_bytes),
+    commands,
+    executedCommandIds: parseStringArraySafe(row.executed_command_ids_json),
+    status: row.status as WorkspaceVerificationStatus,
+    exitCode: row.exit_code !== null && row.exit_code !== undefined ? Number(row.exit_code) : null,
+    failedCommandId: row.failed_command_id ?? null,
+    logBlobSha256: row.log_blob_sha256 ?? null,
+    logDigest: row.log_digest ?? null,
+    sandboxMode: (row.sandbox_mode as VerificationSandboxMode | null) ?? null,
+    startedAt: Number(row.started_at),
+    endedAt: row.ended_at !== null && row.ended_at !== undefined ? Number(row.ended_at) : null,
   };
 }
 

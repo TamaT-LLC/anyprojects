@@ -1442,6 +1442,10 @@ export class WsGateway {
           return op.decision.projectId ?? CHAT_SCOPE;
         case "plan.upserted":
           return op.plan.projectId;
+        case "integrationTrain.upserted":
+          return op.train.projectId;
+        case "workspaceVerificationRun.upserted":
+          return op.run.projectId;
         default:
           return defaultProjectId;
       }
@@ -2468,6 +2472,7 @@ export class WsGateway {
         const authDecision = authorizeDecisionResolution({
           scope,
           kind: decision.kind,
+          decisionReason: decision.reason ?? null,
           serverDerivedSandboxMode,
           hasCustomNote,
           recordToDecisionsDoc,

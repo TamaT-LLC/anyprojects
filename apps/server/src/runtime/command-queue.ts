@@ -620,6 +620,9 @@ export function normalizeClientCommand(
         ...(payload.requireIndependentReview !== undefined
           ? { requireIndependentReview: payload.requireIndependentReview }
           : {}),
+        ...(payload.slotProfileOverrides !== undefined
+          ? { slotProfileOverrides: payload.slotProfileOverrides }
+          : {}),
         ...(payload.autoRepairEnabled !== undefined
           ? { autoRepairEnabled: payload.autoRepairEnabled }
           : {}),
@@ -647,6 +650,32 @@ export function normalizeClientCommand(
         ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
         threadId: payload.threadId,
         ...(payload.baseTarget !== undefined ? { baseTarget: payload.baseTarget } : {}),
+        ...(payload.proofMode !== undefined ? { proofMode: payload.proofMode } : {}),
+        ...(payload.reproCommandIds !== undefined
+          ? { reproCommandIds: payload.reproCommandIds }
+          : {}),
+      };
+    }
+
+    case "RunIntegrationTrain": {
+      return {
+        type: "RunIntegrationTrain",
+        projectId: payload.projectId,
+        ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
+        threadIds: payload.threadIds,
+        ...(payload.planId !== undefined ? { planId: payload.planId } : {}),
+        ...(payload.targetNodeId !== undefined ? { targetNodeId: payload.targetNodeId } : {}),
+        trainId: nextId(),
+      };
+    }
+
+    case "RunWorkspaceVerification": {
+      return {
+        type: "RunWorkspaceVerification",
+        projectId: payload.projectId,
+        threadId: payload.threadId,
+        commands: payload.commands,
+        runId: nextId(),
       };
     }
 
@@ -1531,6 +1560,8 @@ export class CommandQueue {
         case "ExecutionPlanNodeUpdated":
         case "ExecutionPlanPatched":
         case "RoutingOutcomeRecorded":
+        case "IntegrationTrainUpdated":
+        case "WorkspaceVerificationRecorded":
           break;
         default: {
           const exhaustive: never = event;

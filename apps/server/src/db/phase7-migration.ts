@@ -84,6 +84,7 @@ export function migratePhase7Schema(db: Database.Database): void {
 
   db.transaction(() => {
     ensureColumnsIdempotent(db, "projects", [
+      ["slot_profile_overrides_json", "TEXT"],
       ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
       [
         "max_repair_attempts",
@@ -99,6 +100,7 @@ export function migratePhase7Schema(db: Database.Database): void {
     ensureColumnsIdempotent(db, "turns", [["ordinal", "INTEGER"]]);
     ensureColumnsIdempotent(db, "verification_runs", [
       ["base_target", "TEXT CHECK (base_target IS NULL OR base_target IN ('local', 'remote'))"],
+      ["red_green_proof_json", "TEXT"],
     ]);
     ensureColumnsIdempotent(db, "decisions", [
       [
@@ -106,6 +108,14 @@ export function migratePhase7Schema(db: Database.Database): void {
         "TEXT CHECK (risk_level IS NULL OR risk_level IN ('low', 'medium', 'high', 'critical'))",
       ],
       ["reason", "TEXT"],
+    ]);
+    ensureColumnsIdempotent(db, "execution_plans", [
+      ["plan_version", "INTEGER NOT NULL DEFAULT 1 CHECK (plan_version IN (1, 2))"],
+      ["linked_pr_urls_json", "TEXT"],
+    ]);
+    ensureColumnsIdempotent(db, "execution_plan_nodes", [
+      ["proof_mode", "TEXT CHECK (proof_mode IS NULL OR proof_mode IN ('standard', 'red_green'))"],
+      ["repro_command_ids_json", "TEXT"],
     ]);
 
     db.exec(PHASE7_TABLES_SQL);

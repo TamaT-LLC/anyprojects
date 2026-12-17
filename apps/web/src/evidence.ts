@@ -454,6 +454,7 @@ export function authorizeDecisionForClient(input: {
   return authorizeDecisionResolution({
     scope,
     kind: input.decision.kind,
+    decisionReason: input.decision.reason ?? null,
     serverDerivedSandboxMode,
     hasCustomNote: input.hasCustomNote ?? false,
     recordToDecisionsDoc: input.recordToDecisionsDoc ?? false,

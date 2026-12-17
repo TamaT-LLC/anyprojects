@@ -32,9 +32,11 @@ import type {
   Decision,
   ExecutionPlan,
   ExecutionPlanNode,
+  IntegrationTrain,
   RepositoryVerificationSpec,
   ReviewVerdict,
   VerificationRun,
+  WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { LibraryItem } from "./library.js";
 import type {
@@ -123,6 +125,11 @@ export type ProjectionOp =
       readonly op: "plan.upserted";
       readonly plan: ExecutionPlan;
       readonly nodes: readonly ExecutionPlanNode[];
+    }
+  | { readonly op: "integrationTrain.upserted"; readonly train: IntegrationTrain }
+  | {
+      readonly op: "workspaceVerificationRun.upserted";
+      readonly run: WorkspaceVerificationRun;
     };
 
 export type McpUdsMethod = "initialize" | "tools/list" | "tools/call";
@@ -194,6 +201,10 @@ export interface WorkspaceProjectionSnapshot {
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>>;
   /** Phase 7.5: execution plan nodes grouped by `planId`. */
   readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>>;
+  /** Phase 8: ephemeral integration trains keyed by `train.id`. */
+  readonly integrationTrains?: Readonly<Record<string, IntegrationTrain>>;
+  /** Phase 8: Non-Git workspace verification runs keyed by `run.id`. */
+  readonly workspaceVerificationRuns?: Readonly<Record<string, WorkspaceVerificationRun>>;
   /** Phase 5 (daemon-wide): paired remote devices keyed by device id. Never includes tokens. */
   readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
   readonly tailscaleStatus?: TailscaleStatus | null;
