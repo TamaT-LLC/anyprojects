@@ -23,6 +23,7 @@ import {
   type ParsedDiffLine,
   parseUnifiedPatch,
 } from "../diff-parser.js";
+import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidence.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import {
   buildPullRequestDraftKey,
@@ -31,6 +32,7 @@ import {
   statusBadgeStyle,
 } from "./diff-draft.js";
 import { ConflictBadge, collectConflictFiles } from "./EngineBadge.js";
+import { EvidenceCard } from "./EvidenceCard.js";
 
 export {
   buildPullRequestDraftKey,
@@ -71,6 +73,10 @@ export interface DiffViewerProps {
   readonly onRequestDiff: () => void;
   readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
   readonly highlightClient?: ShikiHighlightClient;
+  readonly evidence?: ThreadEvidenceState | undefined;
+  readonly canRunVerification?: boolean | undefined;
+  readonly isTurnActive?: boolean | undefined;
+  readonly onRunVerification?: ((baseTarget?: "local" | "remote") => void) | undefined;
 }
 
 function sanitizeSafeHttpUrl(url: string): string | null {
@@ -577,6 +583,9 @@ export function DiffViewer(props: DiffViewerProps) {
     () => props.conflicts.length > 0 || conflictThreadIds().length > 0,
   );
 
+  const adoptAllowedByEvidence = () =>
+    props.evidence ? isAdoptionAllowedForThread(props.evidence) : true;
+
   const handleSubmitPr = (ev: SubmitEvent) => {
     ev.preventDefault();
     const title = prTitle().trim();
@@ -587,7 +596,8 @@ export function DiffViewer(props: DiffViewerProps) {
       !props.isConnected ||
       props.canCreatePr === false ||
       props.writableCheckout === false ||
-      props.isCreatingPr
+      props.isCreatingPr ||
+      !adoptAllowedByEvidence()
     ) {
       return;
     }
@@ -612,6 +622,19 @@ export function DiffViewer(props: DiffViewerProps) {
       aria-label="Diff and Pull Request"
       class="space-y-3.5"
     >
+      <Show when={props.evidence}>
+        {(ev) => (
+          <EvidenceCard
+            threadId={props.thread?.id}
+            evidence={ev()}
+            isConnected={props.isConnected}
+            canRunVerification={props.canRunVerification}
+            isTurnActive={props.isTurnActive}
+            onRunVerification={props.onRunVerification}
+          />
+        )}
+      </Show>
+
       {/* Conflict Warning Banner */}
       <Show when={hasConflicts()}>
         <div
@@ -876,13 +899,26 @@ export function DiffViewer(props: DiffViewerProps) {
                 This pushes the branch and opens a pull request on GitHub against{" "}
                 <strong>{prBaseBranch() || resolvedDefaultBase()}</strong>.
               </p>
+              <Show when={!adoptAllowedByEvidence() && props.evidence?.adoptDisabledReason}>
+                {(reason) => (
+                  <p
+                    role="status"
+                    data-pr-evidence-blocked="true"
+                    class="rounded border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-200"
+                  >
+                    {reason()}
+                  </p>
+                )}
+              </Show>
               <button
                 type="submit"
+                data-create-pr-button="true"
                 disabled={
                   !props.isConnected ||
                   !props.thread ||
                   props.isCreatingPr ||
-                  prTitle().trim() === ""
+                  prTitle().trim() === "" ||
+                  !adoptAllowedByEvidence()
                 }
                 class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
               >

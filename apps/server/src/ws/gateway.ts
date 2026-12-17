@@ -5,17 +5,21 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
   ALL_ENGINE_IDS,
+  authorizeDecisionResolution,
   CHAT_SCOPE,
   type ClientCommandPayload,
   type ClientFrame,
   type CompanionTransportStatus,
   type DaemonStatusSnapshot,
+  type Decision,
   type EngineId,
+  type ExecutionPlan,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
   isHidden,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
+  LOCAL_WS_TOKEN_QUERY_PARAM,
   MAX_INITIAL_REPOSITORIES,
   type MobilePairingTicketQrPayload,
   type ModelCatalog,
@@ -30,6 +34,8 @@ import {
   type SystemEvent,
   type TailscaleStatus,
   type ThreadDiffPayload,
+  type VerificationRun,
+  type VerificationSandboxMode,
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { WebSocket, WebSocketServer } from "ws";
@@ -43,6 +49,7 @@ import {
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
 import { ArenaPreviewSession, previewCandidates } from "./arena-preview.js";
+import { generateEphemeralLocalWsToken, isValidLocalWsToken } from "./local-token.js";
 import {
   authenticateConnection,
   classifyConnection,
@@ -218,6 +225,12 @@ export type ThreadDiffHandler = (threadId: string) => Promise<ThreadDiffPayload>
 export type CreatePullRequestHandler = (
   commandId: string,
   payload: Extract<ClientCommandPayload, { type: "CreatePullRequest" }>,
+  decisionResolution?: {
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly responseNote?: string | null;
+    readonly recordToDecisionsDoc?: boolean;
+  },
 ) => Promise<ExecutedCommandResult>;
 
 export type CoordinatorPromptHandler = (
@@ -239,6 +252,45 @@ export type DiscardArenaHandler = (
   commandId: string,
   payload: Extract<ClientCommandPayload, { type: "DiscardArena" }>,
 ) => Promise<ExecutedCommandResult>;
+
+export type UpdateRepositoryVerificationSpecHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "UpdateRepositoryVerificationSpec" }>,
+) => Promise<ExecutedCommandResult>;
+
+export type RunVerificationHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "RunVerification" }>,
+) => Promise<ExecutedCommandResult>;
+
+export type AdoptWorktreeDecisionHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+  decision: Decision,
+) => Promise<ExecutedCommandResult>;
+
+export type SyncAndRepairDecisionHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+  decision: Decision,
+) => Promise<ExecutedCommandResult>;
+
+interface MainDbPhase7Reader {
+  getDecision?(decisionId: string): Decision | null | undefined;
+  listDecisions?(projectId?: string | null): readonly Decision[];
+  getVerificationRun?(runId: string): VerificationRun | null | undefined;
+  listVerificationRuns?(
+    filter?: string | { readonly projectId?: string },
+  ): readonly VerificationRun[];
+  getExecutionPlan?(planId: string): ExecutionPlan | null | undefined;
+  listExecutionPlans?(projectId?: string): readonly ExecutionPlan[];
+}
+
+interface OrchestratorPhase7State {
+  readonly decisions?: Readonly<Record<string, Decision>>;
+  readonly verificationRuns?: Readonly<Record<string, VerificationRun>>;
+  readonly executionPlans?: Readonly<Record<string, ExecutionPlan>>;
+}
 
 /** Outcome of a daemon-wide (system) command handled outside the orchestrator. */
 export interface SystemCommandOutcome {
@@ -300,6 +352,16 @@ export interface WsGatewayOptions {
   readonly discardArena?: DiscardArenaHandler;
   /** Phase 5: validates remote device tokens. `null`/omitted = every remote connection is rejected. */
   readonly remoteAuthenticator?: RemoteAuthenticator | null;
+  /** Phase 7: local loopback WS token (`apl_...`). Defaults to an ephemeral token so auth is always active. */
+  readonly localWsToken?: string;
+  /** Optional handler routing `UpdateRepositoryVerificationSpec` commands. */
+  readonly updateRepositoryVerificationSpec?: UpdateRepositoryVerificationSpecHandler;
+  /** Optional handler routing `RunVerification` commands (e.g. capturing manual checkpoints first). */
+  readonly runVerification?: RunVerificationHandler;
+  /** Optional handler routing `adopt` Decision `merge_local` resolutions through worktree adoption. */
+  readonly adoptWorktree?: AdoptWorktreeDecisionHandler;
+  /** Optional handler running `prepareWorktreeBaseMerge` before `sync_and_repair` resolution. */
+  readonly syncAndRepairDecision?: SyncAndRepairDecisionHandler;
   /** Interval in ms between periodic device-token expiry sweeps (default: 15_000ms). */
   readonly authSweepIntervalMs?: number;
   /** Interval in ms for remote WebSocket ping/pong heartbeat probes (default: 30_000ms; 0 disables). */
@@ -387,6 +449,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
  */
 export class WsGateway {
   readonly epoch: string;
+  readonly localWsToken: string;
   private readonly mainDb: MainDb;
   private readonly commandQueue: CommandQueue;
   private readonly host: string;
@@ -404,6 +467,14 @@ export class WsGateway {
   private startArenaHandler: StartArenaHandler | undefined;
   private adoptArenaWinnerHandler: AdoptArenaWinnerHandler | undefined;
   private discardArenaHandler: DiscardArenaHandler | undefined;
+  private updateRepositoryVerificationSpecHandler:
+    | UpdateRepositoryVerificationSpecHandler
+    | undefined;
+  private runVerificationHandler: RunVerificationHandler | undefined;
+  private adoptWorktreeHandler: AdoptWorktreeDecisionHandler | undefined;
+  private syncAndRepairDecisionHandler: SyncAndRepairDecisionHandler | undefined;
+  private rerunDecisionHandler: SyncAndRepairDecisionHandler | undefined;
+  private readonly activeDecisionOps = new Set<string>();
   private remoteAuthenticator: RemoteAuthenticator | null;
   private systemCommandHandler: SystemCommandHandler | undefined;
   private subscriptionPollHandler: SubscriptionPollHandler | undefined;
@@ -456,6 +527,14 @@ export class WsGateway {
     this.startArenaHandler = options.startArena;
     this.adoptArenaWinnerHandler = options.adoptArenaWinner;
     this.discardArenaHandler = options.discardArena;
+    this.updateRepositoryVerificationSpecHandler = options.updateRepositoryVerificationSpec;
+    this.runVerificationHandler = options.runVerification;
+    this.adoptWorktreeHandler = options.adoptWorktree;
+    this.syncAndRepairDecisionHandler = options.syncAndRepairDecision;
+    if (options.localWsToken !== undefined && !isValidLocalWsToken(options.localWsToken)) {
+      throw new Error("Invalid localWsToken: expected apl_ prefix token");
+    }
+    this.localWsToken = options.localWsToken ?? generateEphemeralLocalWsToken();
     this.remoteAuthenticator = options.remoteAuthenticator ?? null;
     this.authSweepIntervalMs = options.authSweepIntervalMs ?? DEFAULT_AUTH_SWEEP_INTERVAL_MS;
     this.remoteHeartbeatIntervalMs =
@@ -470,12 +549,27 @@ export class WsGateway {
     return this.listeningPort ?? this.requestedPort;
   }
 
-  get wsUrl(): string {
+  get baseWsUrl(): string {
     return `ws://${this.host}:${this.port}/ws`;
+  }
+
+  get wsUrl(): string {
+    return `${this.baseWsUrl}?${LOCAL_WS_TOKEN_QUERY_PARAM}=${encodeURIComponent(this.localWsToken)}`;
   }
 
   get clientCount(): number {
     return this.clients.size;
+  }
+
+  getActivePreviewPorts(): number[] {
+    const ports: number[] = [];
+    for (const client of this.previewClients) {
+      const port = client.preview?.port;
+      if (typeof port === "number" && port > 0) {
+        ports.push(port);
+      }
+    }
+    return ports;
   }
 
   setSafeMode(next: SafeModeState): void {
@@ -504,6 +598,28 @@ export class WsGateway {
 
   setDiscardArenaHandler(handler: DiscardArenaHandler): void {
     this.discardArenaHandler = handler;
+  }
+
+  setUpdateRepositoryVerificationSpecHandler(
+    handler: UpdateRepositoryVerificationSpecHandler,
+  ): void {
+    this.updateRepositoryVerificationSpecHandler = handler;
+  }
+
+  setRunVerificationHandler(handler: RunVerificationHandler): void {
+    this.runVerificationHandler = handler;
+  }
+
+  setAdoptWorktreeHandler(handler: AdoptWorktreeDecisionHandler): void {
+    this.adoptWorktreeHandler = handler;
+  }
+
+  setSyncAndRepairDecisionHandler(handler: SyncAndRepairDecisionHandler): void {
+    this.syncAndRepairDecisionHandler = handler;
+  }
+
+  setRerunDecisionHandler(handler: SyncAndRepairDecisionHandler): void {
+    this.rerunDecisionHandler = handler;
   }
 
   setRemoteAuthenticator(authenticator: RemoteAuthenticator | null): void {
@@ -715,9 +831,14 @@ export class WsGateway {
     }
   }
 
-  async start(): Promise<{ readonly host: string; readonly port: number; readonly wsUrl: string }> {
+  async start(): Promise<{
+    readonly host: string;
+    readonly port: number;
+    readonly wsUrl: string;
+    readonly baseWsUrl: string;
+  }> {
     if (this.httpServer) {
-      return { host: this.host, port: this.port, wsUrl: this.wsUrl };
+      return { host: this.host, port: this.port, wsUrl: this.wsUrl, baseWsUrl: this.baseWsUrl };
     }
 
     const httpServer = createServer((req, res) => {
@@ -793,7 +914,7 @@ export class WsGateway {
     this.ensureAuthSweepTimer();
     this.ensureRemoteHeartbeatTimer();
 
-    return { host: this.host, port: this.port, wsUrl: this.wsUrl };
+    return { host: this.host, port: this.port, wsUrl: this.wsUrl, baseWsUrl: this.baseWsUrl };
   }
 
   private ensureRemoteHeartbeatTimer(): void {
@@ -1219,7 +1340,7 @@ export class WsGateway {
       return;
     }
     const ops = result.ops;
-    if (ops.length === 0) {
+    if (ops.length === 0 && result.prevSeq >= result.seq) {
       return;
     }
 
@@ -1311,6 +1432,16 @@ export class WsGateway {
           return op.proposal.projectId;
         case "coordinator.violationRecorded":
           return op.violation.projectId;
+        case "verificationSpec.upserted":
+          return op.spec.projectId;
+        case "verificationRun.upserted":
+          return op.run.projectId;
+        case "reviewVerdict.recorded":
+          return op.verdict.projectId;
+        case "decision.upserted":
+          return op.decision.projectId ?? CHAT_SCOPE;
+        case "plan.upserted":
+          return op.plan.projectId;
         default:
           return defaultProjectId;
       }
@@ -1344,6 +1475,10 @@ export class WsGateway {
         const list = opsByProject.get(projId) ?? [];
         opsByProject.set(projId, [...globalCircuitOps, ...list]);
       }
+    }
+
+    if (opsByProject.size === 0 && result.prevSeq < result.seq) {
+      opsByProject.set(defaultProjectId, []);
     }
 
     const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
@@ -2049,6 +2184,16 @@ export class WsGateway {
         result = await this.executeAdoptArenaWinner(commandId, payload);
       } else if (payload.type === "DiscardArena") {
         result = await this.executeDiscardArena(commandId, payload);
+      } else if (payload.type === "UpdateRepositoryVerificationSpec") {
+        result = this.updateRepositoryVerificationSpecHandler
+          ? await this.updateRepositoryVerificationSpecHandler(commandId, payload)
+          : await this.commandQueue.enqueueClientCommand(commandId, payload);
+      } else if (payload.type === "RunVerification") {
+        result = this.runVerificationHandler
+          ? await this.runVerificationHandler(commandId, payload)
+          : await this.commandQueue.enqueueClientCommand(commandId, payload);
+      } else if (payload.type === "ResolveDecision") {
+        result = await this.executeResolveDecision(client, commandId, payload);
       } else if (
         payload.type === "SendPrompt" &&
         this.coordinatorPromptHandler &&
@@ -2124,8 +2269,345 @@ export class WsGateway {
     if (classification.kind === "local" && !isAllowedLocalOrigin(req.headers.origin)) {
       return { ok: false };
     }
-    const outcome = authenticateConnection(classification, this.remoteAuthenticator);
+    const outcome = authenticateConnection(
+      classification,
+      this.remoteAuthenticator,
+      this.localWsToken,
+    );
     return outcome.ok ? { ok: true, context: outcome.context } : { ok: false };
+  }
+
+  private lookupDecision(decisionId: string): Decision | null {
+    const dbReader = this.mainDb as unknown as MainDbPhase7Reader;
+    const fromDb = dbReader.getDecision?.(decisionId);
+    if (fromDb) {
+      return fromDb;
+    }
+    const state = this.commandQueue.getState() as unknown as OrchestratorPhase7State;
+    const fromState = state.decisions?.[decisionId];
+    if (fromState) {
+      return fromState;
+    }
+    const listed = dbReader.listDecisions?.();
+    if (Array.isArray(listed)) {
+      return listed.find((d) => d.id === decisionId) ?? null;
+    }
+    return null;
+  }
+
+  private lookupVerificationRun(runId: string, projectId: string | null): VerificationRun | null {
+    const dbReader = this.mainDb as unknown as MainDbPhase7Reader;
+    const fromDb = dbReader.getVerificationRun?.(runId);
+    if (fromDb) {
+      return fromDb;
+    }
+    const state = this.commandQueue.getState() as unknown as OrchestratorPhase7State;
+    const fromState = state.verificationRuns?.[runId];
+    if (fromState) {
+      return fromState;
+    }
+    const listed =
+      dbReader.listVerificationRuns?.(projectId ?? undefined) ?? dbReader.listVerificationRuns?.();
+    if (Array.isArray(listed)) {
+      return listed.find((r) => r.id === runId) ?? null;
+    }
+    return null;
+  }
+
+  private lookupExecutionPlan(planId: string, projectId: string | null): ExecutionPlan | null {
+    const dbReader = this.mainDb as unknown as MainDbPhase7Reader;
+    const fromDb = dbReader.getExecutionPlan?.(planId);
+    if (fromDb) {
+      return fromDb;
+    }
+    const state = this.commandQueue.getState() as unknown as OrchestratorPhase7State;
+    const fromState = state.executionPlans?.[planId];
+    if (fromState) {
+      return fromState;
+    }
+    const listed = dbReader.listExecutionPlans?.(projectId ?? undefined);
+    if (Array.isArray(listed)) {
+      return listed.find((p) => p.id === planId) ?? null;
+    }
+    return null;
+  }
+
+  private async executeResolveDecision(
+    client: ClientSubscriptionState,
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+  ): Promise<ExecutedCommandResult> {
+    // Idempotent replay of an already-committed command matches the translated command type
+    // stored in command_receipts (e.g. FinalizeArenaAdoption / DiscardArena / RecordPullRequestCreated).
+    const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+    if (existingReceipt) {
+      if (existingReceipt.commandType === "ResolveDecision") {
+        return this.commandQueue.enqueueClientCommand(commandId, payload);
+      }
+      const decision = this.lookupDecision(payload.decisionId);
+      const decisionProjectId = decision ? (decision.projectId ?? CHAT_SCOPE) : null;
+      if (decision && decisionProjectId === payload.projectId && decision.kind === "adopt") {
+        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
+        const chosenAction = chosenOption?.action ?? payload.optionId;
+        const state = this.commandQueue.getState();
+        const thread = decision.threadId ? state.threads[decision.threadId] : undefined;
+        const arena =
+          state.arenas[decision.sourceRefId] ??
+          (thread?.arenaGroupId ? state.arenas[thread.arenaGroupId] : undefined);
+        if (existingReceipt.commandType === "FinalizeArenaAdoption" && arena) {
+          const winnerThreadId = payload.optionId.startsWith("adopt:")
+            ? payload.optionId.slice("adopt:".length)
+            : chosenAction === "merge_local" ||
+                chosenAction === "merge" ||
+                chosenAction === "create_pr" ||
+                chosenAction === "pr"
+              ? decision.threadId
+              : null;
+          if (winnerThreadId) {
+            const strategy = payload.optionId.startsWith("adopt:")
+              ? "merge"
+              : chosenAction === "create_pr" || chosenAction === "pr"
+                ? "pr"
+                : "merge";
+            return this.commandQueue.enqueue({
+              commandId,
+              source: "runtime",
+              command: {
+                type: "FinalizeArenaAdoption",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId,
+                strategy,
+              },
+            });
+          }
+        }
+        if (existingReceipt.commandType === "DiscardArena" && arena && chosenAction === "discard") {
+          return this.commandQueue.enqueue({
+            commandId,
+            source: "runtime",
+            command: {
+              type: "DiscardArena",
+              projectId: payload.projectId,
+              arenaGroupId: arena.id,
+            },
+          });
+        }
+        if (
+          existingReceipt.commandType === "RecordPullRequestCreated" &&
+          (chosenAction === "create_pr" || chosenAction === "pr") &&
+          decision.threadId &&
+          decision.status === "resolved" &&
+          decision.chosenOptionId === payload.optionId
+        ) {
+          const latestPr = state.prs[decision.threadId]?.at(-1);
+          return this.commandQueue.enqueue({
+            commandId,
+            source: "external",
+            command: {
+              type: "RecordPullRequestCreated",
+              projectId: payload.projectId,
+              pr: latestPr ?? {
+                threadId: decision.threadId,
+                repoId: thread?.repoId ?? "",
+                prUrl: "",
+                branchName: "",
+                title: "",
+                createdAt: 0,
+              },
+            },
+          });
+        }
+      }
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Command ID ${commandId} was already used by ${existingReceipt.commandType}`,
+      );
+    }
+
+    if (this.activeDecisionOps.has(payload.decisionId)) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        `Decision ${payload.decisionId} already has a resolution in progress`,
+      );
+    }
+    this.activeDecisionOps.add(payload.decisionId);
+    try {
+      const decision = this.lookupDecision(payload.decisionId);
+      if (decision) {
+        const decisionProjectId = decision.projectId ?? CHAT_SCOPE;
+        if (decisionProjectId !== payload.projectId) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Decision ${payload.decisionId} not found in project ${payload.projectId}`,
+          );
+        }
+
+        const scope = client.authContext.mode === "local" ? "local" : client.authContext.scope;
+        const hasCustomNote =
+          typeof payload.responseNote === "string" && payload.responseNote.trim().length > 0;
+        const recordToDecisionsDoc = payload.recordToDecisionsDoc === true;
+        let hasExtraCommands =
+          Array.isArray(payload.extraAllowedCommands) && payload.extraAllowedCommands.length > 0;
+        if (!hasExtraCommands && decision.kind === "plan_approval") {
+          const plan = this.lookupExecutionPlan(decision.sourceRefId, decision.projectId);
+          if (plan && plan.permissionEnvelope.extraAllowedCommands.length > 0) {
+            hasExtraCommands = true;
+          }
+        }
+
+        let serverDerivedSandboxMode: VerificationSandboxMode | null = null;
+        if (decision.kind === "permission") {
+          const linkedRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
+          if (linkedRunId) {
+            const run = this.lookupVerificationRun(linkedRunId, decision.projectId);
+            serverDerivedSandboxMode = run?.sandboxMode ?? null;
+          }
+        }
+
+        const authDecision = authorizeDecisionResolution({
+          scope,
+          kind: decision.kind,
+          serverDerivedSandboxMode,
+          hasCustomNote,
+          recordToDecisionsDoc,
+          hasExtraCommands,
+        });
+        if (!authDecision.allowed) {
+          throw new CommandQueueError(authDecision.code, authDecision.reason);
+        }
+
+        // Reject stale/invalid status and unknown optionId BEFORE executing any side-effecting Git handler.
+        if (decision.status !== "pending") {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Decision ${decision.id} is already ${decision.status}`,
+          );
+        }
+        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
+        if (!chosenOption) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Invalid optionId "${payload.optionId}" for decision ${decision.id}`,
+          );
+        }
+        const chosenAction = chosenOption.action ?? chosenOption.id;
+
+        if (decision.kind === "adopt") {
+          const state = this.commandQueue.getState();
+          const thread = decision.threadId ? state.threads[decision.threadId] : undefined;
+          const arena =
+            state.arenas[decision.sourceRefId] ??
+            (thread?.arenaGroupId ? state.arenas[thread.arenaGroupId] : undefined);
+          if (arena && arena.status !== "adopted" && arena.status !== "discarded") {
+            if (payload.optionId.startsWith("adopt:")) {
+              return await this.executeAdoptArenaWinner(commandId, {
+                type: "AdoptArenaWinner",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId: payload.optionId.slice("adopt:".length),
+                strategy: "merge",
+              });
+            }
+            if (chosenAction === "discard") {
+              return await this.executeDiscardArena(commandId, {
+                type: "DiscardArena",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+              });
+            }
+            if ((chosenAction === "merge_local" || chosenAction === "merge") && decision.threadId) {
+              return await this.executeAdoptArenaWinner(commandId, {
+                type: "AdoptArenaWinner",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId: decision.threadId,
+                strategy: "merge",
+              });
+            }
+            if ((chosenAction === "create_pr" || chosenAction === "pr") && decision.threadId) {
+              return await this.executeAdoptArenaWinner(commandId, {
+                type: "AdoptArenaWinner",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId: decision.threadId,
+                strategy: "pr",
+              });
+            }
+          }
+
+          if (chosenAction === "merge_local" || chosenAction === "merge") {
+            if (!this.adoptWorktreeHandler) {
+              throw new CommandQueueError(
+                "UNSUPPORTED",
+                "AdoptWorktree handler is not configured on this server",
+              );
+            }
+            return await this.adoptWorktreeHandler(commandId, payload, decision);
+          }
+          if (chosenAction === "create_pr" || chosenAction === "pr") {
+            if (!this.createPullRequestHandler || !decision.threadId) {
+              throw new CommandQueueError(
+                "UNSUPPORTED",
+                "CreatePullRequest handler is not configured on this server",
+              );
+            }
+            const { release } = await this.commandQueue.reserveDecisionOperation(
+              payload.projectId,
+              decision.id,
+              payload.optionId,
+              decision.threadId,
+            );
+            try {
+              const title =
+                hasCustomNote && payload.responseNote
+                  ? payload.responseNote.trim()
+                  : thread?.title?.trim() || "Adopt verified changes";
+              const body = decision.evidence?.summary ?? "";
+              return await this.createPullRequestHandler(
+                commandId,
+                {
+                  type: "CreatePullRequest",
+                  projectId: payload.projectId,
+                  threadId: decision.threadId,
+                  title,
+                  body,
+                },
+                {
+                  decisionId: decision.id,
+                  optionId: payload.optionId,
+                  ...(payload.responseNote !== undefined
+                    ? { responseNote: payload.responseNote }
+                    : {}),
+                  ...(payload.recordToDecisionsDoc !== undefined
+                    ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+                    : {}),
+                },
+              );
+            } finally {
+              release();
+            }
+          }
+        } else if (decision.kind === "repair_exhausted") {
+          if (
+            chosenAction === "sync_and_repair" &&
+            (decision.reason === "merge_conflict" ||
+              decision.reason === "base_advanced_failure" ||
+              decision.reason === "merge_conflict_unresolved") &&
+            this.syncAndRepairDecisionHandler
+          ) {
+            return await this.syncAndRepairDecisionHandler(commandId, payload, decision);
+          }
+          if (chosenAction === "rerun" && this.rerunDecisionHandler) {
+            return await this.rerunDecisionHandler(commandId, payload, decision);
+          }
+        }
+      }
+
+      return await this.commandQueue.enqueueClientCommand(commandId, payload);
+    } finally {
+      this.activeDecisionOps.delete(payload.decisionId);
+    }
   }
 
   /** Remote devices are re-validated on every frame so expiry/revocation is enforced live. */

@@ -24,5 +24,7 @@ export * from "./server.js";
 export * from "./subscriptions/cron.js";
 export * from "./subscriptions/runner.js";
 export * from "./subscriptions/slack.js";
+export * from "./verification/index.js";
 export * from "./ws/gateway.js";
+export * from "./ws/local-token.js";
 export * from "./ws/remote-auth.js";

@@ -104,6 +104,12 @@ type PageSnapshot = {
   readonly seedUntrustedPending: boolean;
   readonly drainBannerVisible: boolean;
   readonly connectionMode: string;
+  readonly hasEvidenceCard: boolean;
+  readonly evidenceStatus: string;
+  readonly nonAdoptableGatePreserved: boolean;
+  readonly decisionQueueCount: number;
+  readonly hasAutoRepairToggle: boolean;
+  readonly hasVerificationCommandsEditor: boolean;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -519,6 +525,61 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const connectionMode =
     leftAside?.querySelector("[data-connection-mode]")?.getAttribute("data-connection-mode") ?? "";
 
+  const NON_ADOPTABLE_STATUSES = new Set([
+    "contract_partial",
+    "stale",
+    "failed",
+    "unmergeable",
+    "awaiting_approval",
+    "running",
+    "unverifiable",
+  ]);
+  const evidenceCards = Array.from(doc.querySelectorAll("[data-evidence-card]"));
+  const rightEvidenceCard = rightAside?.querySelector("[data-evidence-card]") ?? null;
+  const hasEvidenceCard = Boolean(rightEvidenceCard);
+  const evidenceStatus = rightEvidenceCard?.getAttribute("data-evidence-status") ?? "";
+  let nonAdoptableGatePreserved = true;
+  for (const card of evidenceCards) {
+    const status = card.getAttribute("data-evidence-status") ?? "";
+    if (!NON_ADOPTABLE_STATUSES.has(status)) {
+      continue;
+    }
+    const diffParent = card.closest('section[aria-label="Diff and Pull Request"]');
+    if (diffParent) {
+      const prBtn = diffParent.querySelector<HTMLButtonElement>("button[data-create-pr-button]");
+      if (prBtn && !prBtn.disabled) {
+        nonAdoptableGatePreserved = false;
+      }
+    }
+    const arenaArticle = card.closest("article[data-arena-worker-id]");
+    if (arenaArticle) {
+      const adoptBtn = arenaArticle.querySelector<HTMLButtonElement>("button[data-arena-adopt]");
+      if (adoptBtn && !adoptBtn.disabled) {
+        nonAdoptableGatePreserved = false;
+      }
+    }
+    const openDialog = card.closest("dialog[open]");
+    if (openDialog) {
+      const confirmBtn = openDialog.querySelector<HTMLButtonElement>(
+        'button[data-confirm-arena="adopt"]',
+      );
+      if (confirmBtn && !confirmBtn.disabled) {
+        nonAdoptableGatePreserved = false;
+      }
+    }
+  }
+  const decisionQueueCount = rightAside
+    ? rightAside.querySelectorAll("[data-decision-card]").length
+    : 0;
+  const hasAutoRepairToggle = Boolean(
+    rightAside?.querySelector(
+      'section[aria-label="Bounded Self-Healing"] input[aria-label="Enable Bounded Auto-Repair"]',
+    ),
+  );
+  const hasVerificationCommandsEditor = Boolean(
+    rightAside?.querySelector('section[aria-label="Verification Commands"]'),
+  );
+
   return {
     hasMountedRoot,
     hasThreePanes,
@@ -608,6 +669,12 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     seedUntrustedPending,
     drainBannerVisible,
     connectionMode,
+    hasEvidenceCard,
+    evidenceStatus,
+    nonAdoptableGatePreserved,
+    decisionQueueCount,
+    hasAutoRepairToggle,
+    hasVerificationCommandsEditor,
   };
 });
 
@@ -1326,7 +1393,7 @@ const createThreadActions = actions(() => [
   () =>
     pageSnapshot.current.isConnected &&
     pageSnapshot.current.hasActiveProject &&
-    pageSnapshot.current.threadCount < 6,
+    pageSnapshot.current.threadCount < 11,
 );
 
 const cancelTurnActions = actions(() => [cancelActiveTurn()]).when(
@@ -1464,6 +1531,17 @@ const diffAndPrActions = actions(() => [
     pageSnapshot.current.prLinkCount < 2,
 );
 
+const resolveFirstDecision = registerCustomAction("resolveFirstDecision", async (doc) => {
+  const btn = doc.querySelector<HTMLButtonElement>(
+    "#ap-right:not([hidden]) [data-decision-card] button[data-decision-option]:enabled",
+  );
+  btn?.click();
+});
+
+const decisionQueueActions = actions(() => [resolveFirstDecision()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.decisionQueueCount > 0,
+);
+
 const closePanelActions = actions(() => [closeWorkspacePanel()]).when(
   () => pageSnapshot.current.canCloseDetails || pageSnapshot.current.hasProjectDialog,
 );
@@ -1483,6 +1561,7 @@ const explorationActions = weighted([
   [44, promptActions],
   [36, btwSlashActions],
   [38, permissionActions],
+  [38, decisionQueueActions],
   [38, failoverActions],
   [34, arenaOpenActions],
   [42, arenaViewActions],
@@ -1746,3 +1825,11 @@ export const exercisesUntrustedPermissionGate = eventually(() => {
     ),
   );
 });
+
+export const nonAdoptableEvidenceDisablesAdoptAndPr = always(
+  () => pageSnapshot.current.nonAdoptableGatePreserved,
+);
+
+export const exercisesDecisionQueueAndEvidenceCard = eventually(
+  () => pageSnapshot.current.hasEvidenceCard,
+);

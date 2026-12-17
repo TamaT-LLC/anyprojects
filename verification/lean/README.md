@@ -75,6 +75,19 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 | `CircuitArena.adoptWinner_preserves_validArena`          | Auxiliary 監査                 | `adoptWinner` は Worker 状態のみを更新し、`ValidArena`（固定スナップショット不変条件）を保持する                                |
 | `CircuitArena.adoptWinner_twice_fails`                   | Auxiliary 監査                 | 1 回目の `adoptWinner` 成功後、2 回目の `adoptWinner` 呼び出しは任意の候補 ID に対して常に `none` を返す                        |
 
+### 4. `EvidenceAndDecisionSafety.lean` (`out/evidence-decision/`)
+
+対象: `docs/05-evidence-and-decision-plane-spec.md` (§1.2, §2.2–§2.4, §3, §4.1, §5, §7 `AC-705`)。
+
+| 定理名                                                       | 区分                             | 証明内容                                                                                                                                    |
+| :----------------------------------------------------------- | :------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------ |
+| `EvidenceDecision.evidenceAndDecisionSafety_invariants`      | Primary (`out/evidence-decision/`) | 下記 4 つの Phase 7 / 7.5 中核不変条件を統合したマスター定理                                                                                 |
+| `EvidenceDecision.adopt_requires_full_scope_and_live_tree_match` | Primary 配下                 | `canAdopt run ctx = true` から `status = passed`・`requestedScope = fullAdoptable`・`adoptable = true`・`liveWorktreeTreeHash` / `baseSha` / `specHash` / `mergedTreeHash` 一致・`isStale = false` を導出 |
+| `EvidenceDecision.repair_fuel_strictly_decreasing_and_race_free` | Primary 配下                 | `stepRepair` は最新 `latestCheckpointRef` 一致かつ `hasActiveTurn = false` 時のみ遷移し `repairFuel` を狭義単調減少させ、古い checkpoint・アクティブターン・`verificationSurfaceTouched`・`upstreamLockedTestsTouched`・`untrusted`・`lastTurnInterrupted`・`circuitOpenOrUnavailable`・`failedAfterBaseAdvance`・`commandExit` 以外の失敗・同一 `logDigest`・上限到達で即 `none` 停止 |
+| `EvidenceDecision.supervisor_cannot_escalate_via_decision`   | Primary 配下                     | `authorizeDecisionResolution .supervisor ctx` は `humanApprovedUnsandboxed`・自由記述 `hasCustomNote`・`recordsToSharedContext`・`hasExtraCommands`・`adopt`・`repairExhausted`・`failover`・`contextProposal` をすべて `false` で拒否 |
+| `EvidenceDecision.static_plan_acyclic_single_parent_and_bounded` | Primary 配下                 | `validateExecutionPlan` 通過プランは `1 ≤ nodes.length ≤ 8`・単一先行親 (`dependsOn.length ≤ 1`)・単一リポジトリ一致・深さ `≤ 3`・非巡回 (`¬ DependsPlus nodes x x`) を満たす |
+| `EvidenceDecision.contractPartial_never_adoptable`           | Auxiliary 監査                   | `computeAdoptable` は `contractPartial` スコープに対して常に `false` を返す                                                                |
+
 ---
 
 ## 監査アーキテクチャ (`verify-lean.mjs`)

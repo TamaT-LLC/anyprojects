@@ -9,6 +9,7 @@ import type {
   CircuitBreakerState,
   CoordinatorViolationKind,
   InboxItemKind,
+  MaxRepairAttempts,
   PermissionDecision,
   PermissionOrigin,
   PullRequestInfo,
@@ -27,9 +28,24 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type {
+  ExtraAllowedCommandRule,
+  ReviewFinding,
+  ReviewVerdictKind,
+  TestDeltaSummary,
+  VerificationCommandSpec,
+  VerificationFailureKind,
+  VerificationRunStatus,
+  VerificationSandboxMode,
+} from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
 import type { RemoteScope } from "./remote.js";
-import type { RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
+import type {
+  ModelFamily,
+  ReviewIndependence,
+  RoutingPreset,
+  WorkerRoutingMetadata,
+} from "./routing.js";
 import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscriptions.js";
 
 /** 最初のメッセージとチャットを同じトランザクションで確定する。 */
@@ -245,6 +261,7 @@ export interface CompleteTurnCommand {
   readonly turnId: string;
   readonly repoId?: string | null;
   readonly endCheckpointRef?: string | null;
+  readonly unresolvedMergeConflicts?: readonly string[];
 }
 
 export interface FailTurnCommand {
@@ -275,6 +292,8 @@ export interface ExpirePendingPermissionsCommand {
   readonly type: "ExpirePendingPermissions";
   readonly projectId: string;
   readonly permissionIds: readonly string[];
+  readonly decisionIds?: readonly string[];
+  readonly reason?: string;
 }
 
 export interface RecordWorktreeCreatedCommand {
@@ -301,6 +320,13 @@ export interface RecordPullRequestCreatedCommand {
   readonly type: "RecordPullRequestCreated";
   readonly projectId: string;
   readonly pr: PullRequestInfo;
+  /** Optional runtime-only decision metadata when triggered via `ResolveDecision` (`create_pr`/`pr`). */
+  readonly decisionResolution?: {
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly responseNote?: string | null;
+    readonly recordToDecisionsDoc?: boolean;
+  };
 }
 
 export interface UpdateGoalDocumentCommand {
@@ -637,6 +663,8 @@ export interface UpdateProjectSettingsCommand {
   readonly maxAutonomousTurns?: number;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  readonly autoRepairEnabled?: boolean;
+  readonly maxRepairAttempts?: MaxRepairAttempts;
 }
 
 export interface BatchResolvePermissionsCommand {
@@ -693,6 +721,141 @@ export interface RecordSubscriptionPollStateCommand {
   readonly lastError: string | null;
   /** Config snapshot when polling started; ignores stale poll state after updates. */
   readonly expectedConfig?: SubscriptionConfig;
+}
+
+export interface UpdateRepositoryVerificationSpecCommand {
+  readonly type: "UpdateRepositoryVerificationSpec";
+  readonly projectId: string;
+  readonly repoId?: string;
+  readonly commands: readonly VerificationCommandSpec[];
+  readonly surfaceGlobs?: readonly string[];
+  readonly testGlobs?: readonly string[];
+}
+
+export interface RunVerificationCommand {
+  readonly type: "RunVerification";
+  readonly projectId: string;
+  readonly repoId?: string | null;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly baseTarget?: "local" | "remote";
+}
+
+export interface ResolveDecisionCommand {
+  readonly type: "ResolveDecision";
+  readonly projectId: string;
+  readonly decisionId: string;
+  readonly optionId: string;
+  readonly responseNote?: string | null;
+  readonly recordToDecisionsDoc?: boolean;
+  readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
+  /** Internal runtime-only flag set after side-effecting Git adopt/PR/merge succeeded. */
+  readonly gitActionCompleted?: boolean;
+}
+
+export interface ObserveRepositoryBaseCommand {
+  readonly type: "ObserveRepositoryBase";
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly baseBranch: string;
+  readonly baseRef: string;
+  readonly currentBaseSha: string;
+  readonly observedAt?: number;
+}
+
+export interface RecordVerificationStartedCommand {
+  readonly type: "RecordVerificationStarted";
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly baseRef: string | null;
+  readonly baseSha: string;
+  readonly headTreeHash: string;
+  readonly checkpointRef?: string;
+  readonly manualCheckpointCaptured?: boolean;
+  readonly startedAt?: number;
+}
+
+export interface RequestVerificationApprovalCommand {
+  readonly type: "RequestVerificationApproval";
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly baseRef: string | null;
+  readonly baseSha: string;
+  readonly headTreeHash: string;
+  readonly mergedTreeHash: string | null;
+  readonly verifiedCommitSha: string | null;
+  readonly testDelta: TestDeltaSummary;
+  readonly sandboxMode: VerificationSandboxMode;
+  readonly reason: string;
+  readonly decisionId?: string;
+}
+
+export interface RecordVerificationResultCommand {
+  readonly type: "RecordVerificationResult";
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly status: Extract<
+    VerificationRunStatus,
+    "passed" | "failed" | "rejected" | "unmergeable" | "error"
+  >;
+  readonly baseRef?: string | null;
+  readonly baseSha?: string | null;
+  readonly headTreeHash?: string | null;
+  readonly mergedTreeHash?: string | null;
+  readonly verifiedCommitSha?: string | null;
+  readonly executedCommandIds?: readonly string[];
+  readonly failureKind?: VerificationFailureKind | null;
+  readonly exitCode?: number | null;
+  readonly failedCommandId?: string | null;
+  readonly errorKind?: string | null;
+  readonly logBlobSha256?: string | null;
+  readonly logDigest?: string | null;
+  readonly testDelta?: TestDeltaSummary;
+  readonly conflictingFiles?: readonly string[];
+  readonly sandboxMode?: VerificationSandboxMode | null;
+  readonly envFingerprint?: string | null;
+  readonly endedAt?: number;
+  readonly currentLocalBaseSha?: string | null;
+}
+
+export interface InterruptInflightVerificationsCommand {
+  readonly type: "InterruptInflightVerifications";
+  readonly projectId: string;
+  readonly runIds: readonly string[];
+  readonly reason: string;
+  readonly endedAt?: number;
+}
+
+export interface RecordReviewVerdictCommand {
+  readonly type: "RecordReviewVerdict";
+  readonly projectId: string;
+  readonly repoId?: string | null;
+  readonly verdictId: string;
+  readonly reviewerThreadId: string;
+  readonly targetThreadId: string;
+  readonly targetTreeHash: string;
+  readonly verdict: ReviewVerdictKind;
+  readonly independence: ReviewIndependence;
+  readonly reviewerFamily: ModelFamily;
+  readonly summary: string;
+  readonly findings: readonly ReviewFinding[];
+  readonly createdAt?: number;
+}
+
+export interface SteerWorkerCommand {
+  readonly type: "SteerWorker";
+  readonly projectId: string;
+  readonly workerThreadId: string;
+  readonly turnId: string;
+  readonly userMessageId: string;
+  readonly feedbackPrompt: string;
+  readonly coordinatorThreadId?: string;
 }
 
 export type Command =
@@ -758,7 +921,17 @@ export type Command =
   | UpdateSubscriptionCommand
   | DeleteSubscriptionCommand
   | RecordSubscriptionTriggerCommand
-  | RecordSubscriptionPollStateCommand;
+  | RecordSubscriptionPollStateCommand
+  | UpdateRepositoryVerificationSpecCommand
+  | RunVerificationCommand
+  | ResolveDecisionCommand
+  | ObserveRepositoryBaseCommand
+  | RecordVerificationStartedCommand
+  | RequestVerificationApprovalCommand
+  | RecordVerificationResultCommand
+  | InterruptInflightVerificationsCommand
+  | RecordReviewVerdictCommand
+  | SteerWorkerCommand;
 
 export type ClientCommandPayload =
   | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {
@@ -959,6 +1132,8 @@ export type ClientCommandPayload =
       readonly maxAutonomousTurns?: number;
       readonly routingPreset?: RoutingPreset;
       readonly requireIndependentReview?: boolean;
+      readonly autoRepairEnabled?: boolean;
+      readonly maxRepairAttempts?: MaxRepairAttempts;
     }
   | {
       readonly type: "BatchResolvePermissions";
@@ -1050,6 +1225,30 @@ export type ClientCommandPayload =
   | {
       /** System (daemon-wide): return from `draining` to `running`. */
       readonly type: "CancelDaemonDrain";
+    }
+  | {
+      readonly type: "UpdateRepositoryVerificationSpec";
+      readonly projectId: string;
+      readonly repoId?: string;
+      readonly commands: readonly VerificationCommandSpec[];
+      readonly surfaceGlobs?: readonly string[];
+      readonly testGlobs?: readonly string[];
+    }
+  | {
+      readonly type: "RunVerification";
+      readonly projectId: string;
+      readonly repoId?: string;
+      readonly threadId: string;
+      readonly baseTarget?: "local" | "remote";
+    }
+  | {
+      readonly type: "ResolveDecision";
+      readonly projectId: string;
+      readonly decisionId: string;
+      readonly optionId: string;
+      readonly responseNote?: string;
+      readonly recordToDecisionsDoc?: boolean;
+      readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
     }
   | {
       /** System (daemon-wide): cancel every in-flight turn, then continue draining. */

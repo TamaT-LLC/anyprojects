@@ -1,0 +1,83 @@
+---
+title: "Evidence Gate / 採用契約 / 有界自己修復 / 割込遮断 / リカバリ失効"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: ターン実行中
+    lg1: 検証と承認
+    lg2: 修復停止と障害回復
+    lg3: 採用資格と収束
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 orange
+  class lg3 teal
+  s0: Worker ターン実行中
+  s1: デーモン異常終了
+  s2: finish(done) 申告済 (未検証)
+  s3: 独立検証実行中
+  s4: 起動リカバリ Step4 (中断確定)
+  s5: 検証実行 承認待ち
+  s6: リカバリ中断確定 (承認失効)
+  s7: Contract 部分合格 (採用不可)
+  s8: Full 検証合格 (採用可能)
+  s9: 検証失敗 (修復判定)
+  s10: 自己修復停止 (要人間判断)
+  s11: 修復ターン実行中
+  s12: ローカルマージ採用確定
+  s13: Base 進行 (Stale/再検証待ち)
+  s14: PR 作成/更新済
+  s15: 検証後 Worktree 編集 (Stale)
+  s16: PR 後 (要再検証)
+  s17: 検証待機中
+  [*] --> s0
+  s0 --> s1: デーモン異常終了
+  s0 --> s2: finish(done) 申告
+  s0 --> s3: CompleteTurn (検証キュー)
+  s1 --> s4: Step4: Turn/Run 中断
+  s2 --> s3: CompleteTurn (検証キュー)
+  s2 --> s1: デーモン異常終了
+  s3 --> s1: デーモン異常終了
+  s3 --> s5: 検証承認要求
+  s4 --> s6: Step5: Pending 承認失効
+  s5 --> s1: デーモン異常終了
+  s5 --> s3: 検証実行を承認
+  s5 --> s10: 検証実行を拒否
+  s3 --> s7: 検証合格
+  s3 --> s9: 検証失敗
+  s3 --> s8: 検証合格
+  s3 --> s0: ユーザー新ターン割込/継続
+  s8 --> s12: ローカルマージ採用
+  s8 --> s13: Base ブランチ進行
+  s8 --> s14: PR 作成/更新
+  s8 --> s15: 検証後未コミット編集
+  s9 --> s10: 自己修復停止
+  s9 --> s11: 自己修復ターン起動
+  s11 --> s1: デーモン異常終了
+  s11 --> s2: finish(done) 申告
+  s11 --> s3: CompleteTurn (検証キュー)
+  s13 --> s3: Base 追従自動再検証
+  s14 --> s12: ローカルマージ採用
+  s14 --> s0: ユーザー新ターン割込/継続
+  s14 --> s16: Base ブランチ進行
+  s3 --> s17: 検証失敗 or 検証合格
+  s15 --> s3: 手動チェックポイント再検証
+  s16 --> s3: Base 追従自動再検証
+  s17 --> s3: 最新チェックポイント検証
+  s3 --> s14: 検証合格
+  s9 --> s0: ユーザー新ターン割込/継続
+  s10 --> s0: ユーザー新ターン割込/継続
+  class s0 blue
+  class s1 orange
+  class s2 blue
+  class s4 orange
+  class s7 teal
+  class s8 teal
+  class s10 orange
+  class s11 blue
+  class s12 teal
+  class s13 teal
+  class s14 teal
+  class s15 teal
+  class s16 teal
+  class s17 purple

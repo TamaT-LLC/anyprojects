@@ -4,6 +4,7 @@ export * from "./daemon.js";
 export * from "./domain.js";
 export * from "./engines.js";
 export * from "./events.js";
+export * from "./evidence.js";
 export * from "./library.js";
 export * from "./protocol.js";
 export * from "./remote.js";

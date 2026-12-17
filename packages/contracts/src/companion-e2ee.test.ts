@@ -63,6 +63,8 @@ describe("companion-e2ee constants and defaults", () => {
       quotaFailover: true,
       reminderTriggered: true,
       conflictDetected: true,
+      decisionRequested: true,
+      verificationReady: true,
     });
   });
 });

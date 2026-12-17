@@ -3,8 +3,10 @@ import {
   type EngineCircuitStatus,
   type EngineId,
   isUntrustedPermission,
+  type MaxRepairAttempts,
   type Permission,
   type RoutingPreset,
+  type VerificationCommandSpec,
 } from "@anyprojects/contracts";
 
 export interface PendingPermissionsByTrust {
@@ -215,5 +217,14 @@ export interface ProjectSettingsUpdateInput {
   readonly worktreeSetupScript?: string | null;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  readonly autoRepairEnabled?: boolean;
+  readonly maxRepairAttempts?: MaxRepairAttempts;
   readonly targetProjectId?: string | undefined;
+}
+
+export interface UpdateVerificationSpecInput {
+  readonly repoId: string;
+  readonly commands: readonly VerificationCommandSpec[];
+  readonly surfaceGlobs: readonly string[];
+  readonly testGlobs: readonly string[];
 }

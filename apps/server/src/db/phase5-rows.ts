@@ -2,6 +2,7 @@ import {
   type CloudflaredMode,
   DEFAULT_PUSH_SUBSCRIPTION_FILTER,
   isSubscriptionSource,
+  normalizePushSubscriptionFilter,
   type PairedDeviceRecord,
   type Permission,
   type PermissionOrigin,
@@ -231,37 +232,8 @@ export function parsePushSubscriptionFilter(raw: string): PushSubscriptionFilter
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return DEFAULT_PUSH_SUBSCRIPTION_FILTER;
     }
-    const obj = parsed as Readonly<Record<string, unknown>>;
-    return {
-      untrustedApproval:
-        typeof obj["untrustedApproval"] === "boolean"
-          ? obj["untrustedApproval"]
-          : DEFAULT_PUSH_SUBSCRIPTION_FILTER.untrustedApproval,
-      permissionRequested:
-        typeof obj["permissionRequested"] === "boolean"
-          ? obj["permissionRequested"]
-          : DEFAULT_PUSH_SUBSCRIPTION_FILTER.permissionRequested,
-      workerFinished:
-        typeof obj["workerFinished"] === "boolean"
-          ? obj["workerFinished"]
-          : DEFAULT_PUSH_SUBSCRIPTION_FILTER.workerFinished,
-      workerFailed:
-        typeof obj["workerFailed"] === "boolean"
-          ? obj["workerFailed"]
-          : DEFAULT_PUSH_SUBSCRIPTION_FILTER.workerFailed,
-      quotaFailover:
-        typeof obj["quotaFailover"] === "boolean"
-          ? obj["quotaFailover"]
-          : DEFAULT_PUSH_SUBSCRIPTION_FILTER.quotaFailover,
-      reminderTriggered:
-        typeof obj["reminderTriggered"] === "boolean"
-          ? obj["reminderTriggered"]
-          : DEFAULT_PUSH_SUBSCRIPTION_FILTER.reminderTriggered,
-      conflictDetected:
-        typeof obj["conflictDetected"] === "boolean"
-          ? obj["conflictDetected"]
-          : DEFAULT_PUSH_SUBSCRIPTION_FILTER.conflictDetected,
-    };
+    const obj = parsed as Partial<PushSubscriptionFilter>;
+    return normalizePushSubscriptionFilter(obj);
   } catch {
     return DEFAULT_PUSH_SUBSCRIPTION_FILTER;
   }

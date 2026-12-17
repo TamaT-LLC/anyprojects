@@ -13,6 +13,8 @@ import {
   type ModelFamily,
   type ResolvedDaemonSocketPath,
   type RetryLineageInfo,
+  type ReviewFinding,
+  type ReviewVerdictKind,
   resolveWorkerRoute,
   type SharedContextDocName,
   type SharedContextEntryDocName,
@@ -66,12 +68,20 @@ const VALID_PROPOSAL_DOCS = new Set<SharedContextProposalTargetDoc>([
   "discoveries",
 ]);
 const VALID_FINISH_STATUSES = new Set<WorkerFinishStatus>(["done", "blocked", "needs_input"]);
+const VALID_REVIEW_VERDICTS = new Set<ReviewVerdictKind>(["approve", "request_changes", "comment"]);
+const VALID_FINDING_SEVERITIES = new Set<ReviewFinding["severity"]>([
+  "info",
+  "warning",
+  "error",
+  "critical",
+]);
 
 export interface CapabilityTokenGrant {
   readonly token: string;
   readonly projectId: string;
   readonly threadId: string;
   readonly role: ThreadRole;
+  readonly workerIntentRole?: WorkerIntentRole;
   trustLevel: TrustLevel;
   turnId: string | null;
   readonly createdAt: number;
@@ -268,15 +278,23 @@ export class UdsMcpServer {
     readonly projectId: string;
     readonly threadId: string;
     readonly role: ThreadRole;
+    readonly workerIntentRole?: WorkerIntentRole;
     readonly trustLevel?: TrustLevel;
     readonly turnId?: string | null;
   }): CapabilityTokenGrant {
     const token = randomBytes(32).toString("hex");
+    const inferredIntentRole =
+      params.workerIntentRole ??
+      (params.role === "worker" &&
+      this.commandQueue.getState().threads[params.threadId]?.routing?.slot === "review"
+        ? "review"
+        : undefined);
     const grant: CapabilityTokenGrant = {
       token,
       projectId: params.projectId,
       threadId: params.threadId,
       role: params.role,
+      ...(inferredIntentRole !== undefined ? { workerIntentRole: inferredIntentRole } : {}),
       trustLevel: params.trustLevel ?? "trusted",
       turnId: params.turnId ?? null,
       createdAt: this.now(),
@@ -429,6 +447,8 @@ export class UdsMcpServer {
       };
     }
 
+    const effectiveIntentRole = this.resolveGrantWorkerIntentRole(grant);
+
     try {
       switch (req.method) {
         case "initialize": {
@@ -443,7 +463,7 @@ export class UdsMcpServer {
                 name: ANYPROJECTS_MCP_SERVER_NAME,
                 version: ANYPROJECTS_MCP_SERVER_VERSION,
               },
-              instructions: getServerInstructionsForRole(grant.role),
+              instructions: getServerInstructionsForRole(grant.role, effectiveIntentRole),
             },
           };
         }
@@ -452,7 +472,7 @@ export class UdsMcpServer {
           return {
             id: req.id,
             result: {
-              tools: getToolsForRole(grant.role),
+              tools: getToolsForRole(grant.role, effectiveIntentRole),
             },
           };
         }
@@ -470,12 +490,12 @@ export class UdsMcpServer {
               },
             };
           }
-          if (!isToolAllowedForRole(grant.role, toolName)) {
+          if (!isToolAllowedForRole(grant.role, toolName, effectiveIntentRole)) {
             return {
               id: req.id,
               error: {
                 code: JSONRPC_FORBIDDEN,
-                message: `Tool "${toolName}" is not allowed for role "${grant.role}"`,
+                message: `Tool "${toolName}" is not allowed for role "${effectiveIntentRole ?? grant.role}"`,
               },
             };
           }
@@ -716,9 +736,34 @@ export class UdsMcpServer {
         return this.handleWorkerCheckpoint(grant, args);
       case "propose_context_update":
         return this.handleProposeContextUpdate(grant, args);
+      case "submit_review":
+        return this.handleSubmitReview(grant, args);
       default:
         throw new OrchestratorError("FORBIDDEN", `Unknown MCP tool "${toolName}"`);
     }
+  }
+
+  private resolveGrantWorkerIntentRole(grant: CapabilityTokenGrant): WorkerIntentRole | undefined {
+    if (grant.workerIntentRole !== undefined) {
+      return grant.workerIntentRole;
+    }
+    if (grant.role !== "worker") {
+      return undefined;
+    }
+    const state = this.commandQueue.getState();
+    const thread = state.threads[grant.threadId];
+    if (thread?.routing?.slot === "review") {
+      return "review";
+    }
+    if (thread?.planId && thread.planNodeId) {
+      const node = state.executionPlanNodes[thread.planId]?.find(
+        (n) => n.nodeId === thread.planNodeId,
+      );
+      if (node?.stage === "audit") {
+        return "review";
+      }
+    }
+    return undefined;
   }
 
   private resolveCoordinatorTurnId(grant: CapabilityTokenGrant): string {
@@ -1540,22 +1585,46 @@ export class UdsMcpServer {
       );
     }
 
+    const pendingRepairDecision = Object.values(state.decisions).find(
+      (dec) =>
+        dec.status === "pending" &&
+        dec.kind === "repair_exhausted" &&
+        dec.threadId === workerThreadId,
+    );
+    if (pendingRepairDecision) {
+      throw new OrchestratorError(
+        "REPAIR_DECISION_PENDING",
+        `Cannot steer worker ${workerThreadId} while pending repair_exhausted decision ${pendingRepairDecision.id} requires human resolution`,
+        { decisionId: pendingRepairDecision.id },
+      );
+    }
+
     const turnId = this.nextId();
     const userMessageId = this.nextId();
 
-    await this.commandQueue.enqueue({
-      source: "external",
-      command: {
-        type: "SendPrompt",
-        projectId: grant.projectId,
-        threadId: workerThreadId,
-        turnId,
-        userMessageId,
-        text: feedbackPrompt,
-        triggerKind: "user",
-        trustLevel: grant.trustLevel,
-      },
-    });
+    try {
+      await this.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "SteerWorker",
+          projectId: grant.projectId,
+          workerThreadId,
+          turnId,
+          userMessageId,
+          feedbackPrompt,
+          coordinatorThreadId: grant.threadId,
+        },
+      });
+    } catch (err) {
+      if (
+        err instanceof OrchestratorError &&
+        err.code === "FORBIDDEN" &&
+        err.details?.["reason"] === "REPAIR_DECISION_PENDING"
+      ) {
+        throw new OrchestratorError("REPAIR_DECISION_PENDING", err.message, err.details);
+      }
+      throw err;
+    }
 
     const candidateTask = this.commandQueue.getAssignedTaskForThread(workerThreadId);
     const assignedTask =
@@ -1901,6 +1970,120 @@ export class UdsMcpServer {
       proposalId,
       targetDoc,
       status: "pending",
+    };
+  }
+
+  private async handleSubmitReview(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (this.resolveGrantWorkerIntentRole(grant) !== "review") {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        'Tool "submit_review" is only allowed for review workers',
+      );
+    }
+    const targetThreadId = requireNonEmptyString(args, "targetThreadId");
+    const targetTreeHash = requireNonEmptyString(args, "targetTreeHash");
+    const rawVerdict = requireNonEmptyString(args, "verdict") as ReviewVerdictKind;
+    if (!VALID_REVIEW_VERDICTS.has(rawVerdict)) {
+      throw new Error(
+        `Invalid verdict "${rawVerdict}": expected "approve", "request_changes", or "comment"`,
+      );
+    }
+    const summary = requireNonEmptyString(args, "summary");
+    const rawFindingsJson = optionalString(args, "findingsJson");
+    let findings: ReviewFinding[] = [];
+    if (rawFindingsJson !== undefined && rawFindingsJson.trim().length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawFindingsJson);
+      } catch {
+        throw new Error('Invalid argument "findingsJson": must be valid JSON array');
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error('Invalid argument "findingsJson": expected a JSON array');
+      }
+      findings = parsed.map((item, idx) => {
+        if (!isPlainRecord(item)) {
+          throw new Error(`Invalid finding at index ${idx}: expected object`);
+        }
+        const severity = item["severity"];
+        if (
+          typeof severity !== "string" ||
+          !VALID_FINDING_SEVERITIES.has(severity as ReviewFinding["severity"])
+        ) {
+          throw new Error(`Invalid finding severity at index ${idx}: ${String(severity)}`);
+        }
+        const message = item["message"];
+        if (typeof message !== "string" || message.trim().length === 0) {
+          throw new Error(`Invalid finding message at index ${idx}: expected non-empty string`);
+        }
+        const file = typeof item["file"] === "string" ? item["file"] : undefined;
+        const line =
+          typeof item["line"] === "number" && Number.isInteger(item["line"])
+            ? item["line"]
+            : undefined;
+        const suggestion = typeof item["suggestion"] === "string" ? item["suggestion"] : undefined;
+        return {
+          severity: severity as ReviewFinding["severity"],
+          message,
+          ...(file !== undefined ? { file } : {}),
+          ...(line !== undefined ? { line } : {}),
+          ...(suggestion !== undefined ? { suggestion } : {}),
+        };
+      });
+    }
+
+    const state = this.commandQueue.getState();
+    const reviewerThread = state.threads[grant.threadId];
+    const targetThread = state.threads[targetThreadId];
+    if (!reviewerThread || reviewerThread.projectId !== grant.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Reviewer thread ${grant.threadId} not found in project ${grant.projectId}`,
+      );
+    }
+    if (!targetThread || targetThread.projectId !== grant.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Target thread ${targetThreadId} not found in project ${grant.projectId}`,
+      );
+    }
+
+    const reviewerFamily =
+      reviewerThread.routing?.family ??
+      inferModelFamily(reviewerThread.preferredEngine, reviewerThread.preferredModel);
+    const authorFamilies = this.collectAuthorFamilies(grant.projectId, targetThreadId);
+    const independence = authorFamilies.includes(reviewerFamily) ? "degraded" : "independent";
+    const verdictId = this.nextId();
+
+    await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "RecordReviewVerdict",
+        projectId: grant.projectId,
+        repoId: targetThread.repoId ?? null,
+        verdictId,
+        reviewerThreadId: grant.threadId,
+        targetThreadId,
+        targetTreeHash,
+        verdict: rawVerdict,
+        independence,
+        reviewerFamily,
+        summary,
+        findings,
+      },
+    });
+
+    return {
+      ok: true,
+      verdictId,
+      targetThreadId,
+      targetTreeHash,
+      verdict: rawVerdict,
+      independence,
+      reviewerFamily,
     };
   }
 }

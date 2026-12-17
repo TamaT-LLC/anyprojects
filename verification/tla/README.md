@@ -13,6 +13,7 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 | **ProjectRepositories** | [`project-repositories/ProjectRepositories.tla`](./project-repositories/ProjectRepositories.tla) | 62 状態 / 222 ステップ | [`out/chart.mmd`](./project-repositories/out/chart.mmd) (9 状態・20 矢印) | 接続、切断、既定変更、Main chat と Worker の実行先の不変条件 |
 | **WsZeroFlickerSync**  | [`ws-zero-flicker-sync/WsZeroFlickerSync.tla`](./ws-zero-flicker-sync/WsZeroFlickerSync.tla)   | 95 状態 / 198 ステップ | [`out/chart.mmd`](./ws-zero-flicker-sync/out/chart.mmd) (10 状態・22 矢印) | WebSocket サーバー不変条件 I1–I5、`prevSeq` ギャップ検知→再購読、`off > have` ストリームギャップ検知→再購読、UTF-16 オフセット冪等追記 (`computeStreamAppend`)、完了前末尾フラッシュ・完了後ストリーム遮断、切断→`stream.reset` / `snapshot` 復旧、長不一致時の `requestBody` / `body` 修復 |
 | **CoordinatorInboxScheduler** | [`coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla`](./coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla) | 110 状態 / 312 ステップ | [`out/chart.mmd`](./coordinator-inbox-scheduler/out/chart.mmd) (9 状態・23 矢印) | Phase 3 Coordinator Durable Inbox (`none \| pending_wake \| pending_nowake \| delivered`) と Turn Scheduler (`idle \| running_user \| running_system`)、`running_system` 中のユーザー割込 (`session/cancel` + 配送中 inbox の `pending_wake` 再キュー + 統合ユーザーターン即起動)、`running_user` 中の後続ユーザー発話キュー、連続自律ターン上限 `MaxAutonomousTurns` による `autonomousPaused` 暴走防止と人間再開リセット、Worker `finish` 自動催促（最大 1 回 → `needs_input` エスカレーション） |
+| **VerificationAdoptGate** | [`verification-adopt-gate/VerificationAdoptGate.tla`](./verification-adopt-gate/VerificationAdoptGate.tla) | 421 状態 / 647 ステップ | [`out/chart.mmd`](./verification-adopt-gate/out/chart.mmd) (18 状態・36 矢印) | Phase 7 Evidence Plane ゲート (`finish(done)` 申告→`CompleteTurn` 境界での `RUN_VERIFICATION` 発行、`contract_partial` vs `full_adoptable` + `adoptable` 分離、検証後 live worktree 未コミット編集・Base 進行による即時 Stale 失効と再検証、PR 作成/更新における先行 Base 進行の保持、有界自己修復ループと `surface_touched` / `same_digest` / `base_advanced` / 上限停止、ユーザー新ターン割込と superseded 遅延結果の無害記録、`turnSeq \in 1..3` による遅延結果後の修復到達性検証、デーモン異常終了時の Step 4/5 リカバリ失効) |
 
 いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
 
@@ -50,13 +51,24 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 - **`NoDeadlock`** (TLC 標準): `autonomousPaused`・割込再キュー待ち・稼働中ターン・未完了 Worker を `Done` に一切含めず、すべての非終端状態から必ず有効な遷移が存在すること。
 - **`PausedRequiresHumanToResume`** (`PROPERTY`, `[][...]_vars`): `autonomousPaused` 中は自律システムターンへ直接遷移できず、一時停止解除には人間による再開またはユーザーターン起動による連続カウンタ `0` リセットが必須であること。併せて、システムターン割込キャンセル時の `pending_wake` 再キューおよび Worker 催促回数の単調非減少を保証する。
 
+### 2.4 `VerificationAdoptGate`
+
+- **`TypeOK`** (`INVARIANT`): 全状態変数（ターン・チェックポイント・検証ラン・承認・証拠・自己修復・PR/採用・リカバリ）が有限ドメイン内に収まること。
+- **`NoVerificationBeforeTurnComplete`** (`INVARIANT`): Worker が `finish(done)` を申告しても `streaming` / `finish_claimed` 中のターンに対して `RUN_VERIFICATION` が起動・完了しないこと（`CompleteTurn` 確定後のみ発行）。
+- **`NoAdoptWithoutFullFreshMatchingEvidence`** (`INVARIANT`): ローカルマージ採用および PR 作成/更新は `status = "passed"`・`adoptable = TRUE`（`requestedScope = "full_adoptable"`）・最新チェックポイント一致・`~liveTreeDirty`・`evBase = baseSeq` の全条件を満たす場合のみ到達可能であり、PR 作成後の追加ターン・再検証でも先行 Base 進行が消失しないこと。
+- **`SupersededVerificationNeverTriggersRepair`** (`INVARIANT`), **`SupersededResultNeverStartsRepair`** (`PROPERTY`), & **`RepairStartsOnlyFromLatestFailure`** (`PROPERTY`): 古いチェックポイントに対する遅延失敗結果やアクティブターン中の検証結果が自己修復ターンや修復カウンタ増加を発火させないこと（`turnSeq \in 1..3` で遅延 superseded 結果到達後に修復ガードがなければ発火可能な状態まで探索）。`base_advanced`（Base 進行後の再検証失敗）も即停止させる。
+- **`PrUpdateRequiresFreshEvidence`** (`PROPERTY`, `[][...]_vars`): 幽霊フラグ `prEvidenceValid` を排し、PR の新規作成・`prBase` / `prCp` 更新のたびに `FreshFullMatchingEvidence /\ ~adopted /\ prBase' = evBase /\ prCp' = evCp` が成立することを遷移性質として直接検査する。
+- **`NoGhostPermissionDecisionAfterRecovery`** (`INVARIANT`): デーモン異常終了後の起動時リカバリ Step 4/5 完了時に、`pending` の検証承認 Decision が一切残存しないこと（`expired` へ失効）。
+- **`NoDeadlock`** (TLC 標準): すべての非終端状態から必ず有効な遷移が存在すること。
+- **モデル化上の抽象化（500 状態上限維持のため）**: 検証実行中の `specHash` 変更（`specFresh`）および検証実行中の Base 進行（mid-run `AdvanceBase`）は TLA+ の 500 状態予算内に収めるためモデル外へ抽象化しており、実装上の `RecordVerificationResult` / `adoptWorktreeBranch` と Lean 4（`EvidenceAndDecisionSafety.lean` の `isStale` / `canAdopt`）およびサーバー単体・E2E テストで保証する。
+
 ---
 
-### 2.4 `ProjectRepositories`
+### 2.5 `ProjectRepositories`
 
 接続候補2件と Worker 1件の有限モデルで、接続があれば既定がその中の1件になること、Main chat の実行中は対象が変わらないこと、Worker が作成時の対象を維持することを検査する。切断後の Worker は同じ対象の再接続まで実行できない。Git なしの Worker は既定変更の影響を受けない。
 
-### 2.5 `ChatMembership`
+### 2.6 `ChatMembership`
 
 会話1件、Project 2件、Worker 1件の有限モデルを検査する。`FirstMessageCreatesChat` で下書きと初回送信を区別し、`NoForeignSession` と `NoForeignContext` でセッションと再開時の情報の所属を検査する。`MoveIsAtomic` は待機時かつ元の Project の Worker が停止中の移動に限定し、履歴の維持、セッション破棄、離脱時の文脈のリセットを検査する。
 

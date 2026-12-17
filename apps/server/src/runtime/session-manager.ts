@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,18 +17,22 @@ import {
 } from "@anyprojects/acp-adapters";
 import type {
   ClientCommandPayload,
+  Decision,
   EngineCaps,
   EngineId,
   OutboxEffect,
   ProjectRepository,
+  RepositoryVerificationSpec,
   Thread,
   ThreadConflictInfo,
   ThreadDiffPayload,
   ThreadRole,
   ThreadWorktreeInfo,
   TrustLevel,
+  TurnTriggerKind,
+  VerificationRun,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden, resolveProjectRepairSettings } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
   resolveMcpBridgeLaunchSpec,
@@ -46,6 +51,7 @@ import {
   WorktreeBranchDeleteError,
 } from "../git/worktree.js";
 import type { PendingWorkerLaunchRequest, UdsMcpServer } from "../mcp/uds-mcp-server.js";
+import { resolveThreadTrustLevel } from "../orchestrator/evidence.js";
 import {
   canDispatchEngine,
   countRunningWorkers,
@@ -60,11 +66,15 @@ import {
   buildReadOnlyBtwRoleContract,
   buildRoleContract,
   composeBriefPacket,
+  composeDecisionResolutionPreamble,
   composeRehydrationPacket,
   composeTurnPrompt,
+  composeVerificationRepairPreamble,
   DEFAULT_CONTRACT_REINJECT_INTERVAL,
   type RehydrationReason,
 } from "../prompt/composer.js";
+import { type ApprovedVerificationSnapshot, VerificationRunner } from "../verification/runner.js";
+import { resolveRealpathOrAncestor } from "../verification/sandbox.js";
 import type { WsGateway } from "../ws/gateway.js";
 import {
   type CommandQueue,
@@ -237,6 +247,13 @@ export interface SessionManagerOptions {
   readonly enableWorkerFinishNudge?: boolean;
   /** Optional turn-admission guard (pauses queued worker promotions while daemon is draining). */
   readonly canAcceptNewTurns?: () => boolean;
+  /** Phase 7: sandboxed VerificationRunner instance and scope configuration. */
+  readonly verificationRunner?: VerificationRunner;
+  readonly verifyRoot?: string;
+  readonly processScope?: string;
+  readonly getDaemonPorts?: () => readonly number[];
+  readonly getBlockedSocketPaths?: () => readonly string[];
+  readonly osSandboxAvailableOverride?: boolean;
   readonly now?: () => number;
   readonly nextId?: () => string;
 }
@@ -542,6 +559,12 @@ export class SessionManager {
   private udsMcpServer: UdsMcpServer | undefined;
   private inboxScheduler: InboxScheduler | undefined;
   private canAcceptNewTurns: (() => boolean) | undefined;
+  private readonly verificationRunner: VerificationRunner;
+  private readonly verifyRoot: string;
+  private readonly processScope: string;
+  private readonly getDaemonPorts: (() => readonly number[]) | undefined;
+  private readonly getBlockedSocketPaths: (() => readonly string[]) | undefined;
+  private readonly osSandboxAvailableOverride: boolean | undefined;
   private readonly now: () => number;
   private readonly nextId: () => string;
 
@@ -552,6 +575,9 @@ export class SessionManager {
   private readonly pendingPermissions = new Map<string, PendingPermissionRoute>();
   private readonly pendingWorktrees = new Map<string, Promise<ThreadWorktreeInfo | null>>();
   private readonly pendingWorktreeRemovals = new Map<string, Promise<void>>();
+  private readonly verificationQueueByRepo = new Map<string, Promise<void>>();
+  private readonly activeVerificationControllers = new Map<string, AbortController>();
+  private readonly activeVerificationPromises = new Set<Promise<void>>();
   private readonly activeArenaOps = new Set<string>();
   private readonly inFlightArenaCommandTargets = new Map<
     string,
@@ -575,7 +601,7 @@ export class SessionManager {
       readonly projectId: string;
       readonly threadId: string;
       readonly turnId: string;
-      readonly triggerKind: "user" | "inbox" | "handover" | "subscription";
+      readonly triggerKind: TurnTriggerKind;
       readonly trustLevel: "trusted" | "untrusted";
     }
   >();
@@ -626,6 +652,21 @@ export class SessionManager {
     this.udsMcpServer = options.udsMcpServer;
     this.inboxScheduler = options.inboxScheduler;
     this.canAcceptNewTurns = options.canAcceptNewTurns;
+    this.verificationRunner =
+      options.verificationRunner ??
+      new VerificationRunner({
+        semaphores: options.gitCheckpoint.semaphores,
+        checkpoints: this.gitCheckpoint,
+        prs: this.gitHubPr,
+        ...(options.now ? { now: options.now } : {}),
+      });
+    this.verifyRoot = options.verifyRoot ?? join(tmpdir(), "anyprojects-verify");
+    this.processScope =
+      options.processScope ??
+      createHash("sha256").update(resolveRealpathOrAncestor(this.dataDir)).digest("hex");
+    this.getDaemonPorts = options.getDaemonPorts;
+    this.getBlockedSocketPaths = options.getBlockedSocketPaths;
+    this.osSandboxAvailableOverride = options.osSandboxAvailableOverride;
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
 
@@ -1059,6 +1100,12 @@ export class SessionManager {
   async createPullRequest(
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "CreatePullRequest" }>,
+    decisionResolution?: {
+      readonly decisionId: string;
+      readonly optionId: string;
+      readonly responseNote?: string | null;
+      readonly recordToDecisionsDoc?: boolean;
+    },
   ): Promise<ExecutedCommandResult> {
     const state = this.commandQueue.getState();
     const thread = state.threads[payload.threadId];
@@ -1097,16 +1144,23 @@ export class SessionManager {
     }
     const worktreePath = worktree?.worktreePath ?? repo.rootPath;
     const baseBranch = payload.baseBranch ?? worktree?.baseBranch ?? repo.defaultBaseBranch;
+    const { verificationSpec, verificationRun } = this.resolveVerificationGateContext(
+      payload.threadId,
+      repo.id,
+    );
 
     const prResult = await this.gitHubPr.createPullRequest({
       threadId: payload.threadId,
       repoId: repo.id,
       worktreePath,
       baseBranch,
+      ...(worktree?.baseRemoteRef ? { baseRemoteRef: worktree.baseRemoteRef } : {}),
       title: payload.title,
       body: payload.body,
       ...(worktree?.branchName ? { branchName: worktree.branchName } : {}),
       ...(payload.draft !== undefined ? { draft: payload.draft } : {}),
+      verificationSpec,
+      verificationRun,
     });
 
     return this.commandQueue.enqueue({
@@ -1123,6 +1177,7 @@ export class SessionManager {
           title: prResult.title,
           createdAt: prResult.createdAt,
         },
+        ...(decisionResolution ? { decisionResolution } : {}),
       },
     });
   }
@@ -1477,6 +1532,11 @@ export class SessionManager {
           payload.winnerThreadId,
         );
         try {
+          const { verificationSpec, verificationRun } = this.resolveVerificationGateContext(
+            payload.winnerThreadId,
+            repo.id,
+          );
+          const isVerifiedRepo = verificationSpec !== null && verificationSpec.commands.length > 0;
           const strategy = payload.strategy ?? "merge";
           let adoptedCommit: string | null = null;
           let mergedIntoBranch: string | null = null;
@@ -1495,7 +1555,7 @@ export class SessionManager {
               signal: prSignal,
             });
             let reusedMergedPrUrl: string | null = null;
-            if (existingPr?.state === "merged") {
+            if (!isVerifiedRepo && existingPr?.state === "merged") {
               const covered = await this.gitHubPr.isWorktreeCoveredByMergedPr({
                 repoId: repo.id,
                 worktreePath: winnerWorktree.worktreePath,
@@ -1510,7 +1570,7 @@ export class SessionManager {
                 reusedMergedPrUrl = existingPr.prUrl;
               }
             }
-            if (existingPr?.state === "open") {
+            if (!isVerifiedRepo && existingPr?.state === "open") {
               await this.gitHubPr.syncAndPushBranch({
                 repoId: repo.id,
                 worktreePath: winnerWorktree.worktreePath,
@@ -1566,6 +1626,11 @@ export class SessionManager {
                 body:
                   payload.prBody ??
                   `Adopted Arena winner (${winnerThread?.preferredEngine ?? "worker"}) for "${arena.title}".`,
+                verificationSpec,
+                verificationRun,
+                ...(existingPr?.state === "open"
+                  ? { hasExistingOpenPr: true, existingPrUrl: existingPr.prUrl }
+                  : {}),
                 signal: prSignal,
               });
               prUrl = prResult.prUrl;
@@ -1603,6 +1668,8 @@ export class SessionManager {
                 : {}),
               worktreePath: winnerWorktree.worktreePath,
               commitMessage: `Adopt arena winner: ${arena.title} [${winnerThread?.preferredEngine ?? "worker"}]`,
+              verificationSpec,
+              verificationRun,
               signal: this.shutdownAbortController.signal,
             });
             adoptedCommit = adoptRes.adoptedCommit;
@@ -1610,7 +1677,7 @@ export class SessionManager {
           }
 
           // Enqueue via `source: "runtime"` so an already-merged Git adoption persists even if shutdown started mid-merge
-          return await this.commandQueue.enqueue({
+          const finalizeResult = await this.commandQueue.enqueue({
             commandId,
             source: "runtime",
             command: {
@@ -1624,6 +1691,15 @@ export class SessionManager {
               prUrl,
             },
           });
+          if (strategy === "merge" && adoptedCommit && mergedIntoBranch) {
+            await this.observeRepositoryLocalBase(
+              payload.projectId,
+              repo.id,
+              mergedIntoBranch,
+              adoptedCommit,
+            );
+          }
+          return finalizeResult;
         } finally {
           releaseWinner();
           if (
@@ -1804,6 +1880,10 @@ export class SessionManager {
     this.queuedPromotionRetryTimers.clear();
     this.queuedPromotionRetryAttempts.clear();
     this.deferredWorkerNudges.clear();
+    for (const controller of this.activeVerificationControllers.values()) {
+      controller.abort();
+    }
+    this.activeVerificationControllers.clear();
 
     // Step 1: Reject new external commands
     this.commandQueue.setRejectingExternalCommands(true);
@@ -1912,6 +1992,10 @@ export class SessionManager {
     }
     this.activeTurns.clear();
     this.pendingPermissions.clear();
+    for (const controller of this.activeVerificationControllers.values()) {
+      controller.abort();
+    }
+    this.activeVerificationControllers.clear();
 
     // Step 4: Stop all process groups & close lifeline pipes, then drain in-flight
     // git worktree operations and turn teardowns before DBs & locks are released.
@@ -1919,9 +2003,11 @@ export class SessionManager {
 
     const inFlightWorktrees = [...this.pendingWorktrees.values()];
     const inFlightRemovals = [...this.pendingWorktreeRemovals.values()];
+    const inFlightVerifications = [...this.activeVerificationPromises];
     const settleTargets: Promise<unknown>[] = [
       ...inFlightWorktrees,
       ...inFlightRemovals,
+      ...inFlightVerifications,
       ...inFlightTurnPromises,
       ...this.pendingSessionDisposals,
     ];
@@ -1960,6 +2046,10 @@ export class SessionManager {
     }
     this.activeTurns.clear();
     this.pendingPermissions.clear();
+    for (const controller of this.activeVerificationControllers.values()) {
+      controller.abort();
+    }
+    this.activeVerificationControllers.clear();
 
     const stopPromises: Promise<void>[] = [];
     for (const handle of this.sessions.values()) {
@@ -2214,7 +2304,7 @@ export class SessionManager {
       }
     }
 
-    // Dispatch outbox effects (CREATE_WORKTREE / REMOVE_WORKTREE are idempotent; START_TURN is strictly at-most-once)
+    // Dispatch outbox effects (CREATE_WORKTREE / REMOVE_WORKTREE are idempotent; START_TURN / RUN_VERIFICATION are strictly at-most-once)
     for (const effect of result.outboxEffects) {
       if (effect.effectType === "CREATE_WORKTREE") {
         this.startWorktreeCreation(effect);
@@ -2222,6 +2312,8 @@ export class SessionManager {
         this.startWorktreeRemoval(effect);
       } else if (effect.effectType === "START_TURN") {
         this.startTurnExecution(effect);
+      } else if (effect.effectType === "RUN_VERIFICATION") {
+        this.enqueueVerificationExecution(effect);
       }
     }
 
@@ -3166,6 +3258,13 @@ export class SessionManager {
             branchName: targetBranchName,
             force: force ?? true,
           });
+          await this.gitCheckpoint
+            .cleanupThreadVerificationRefs({
+              repoPath: repo.rootPath,
+              repoId: repo.id,
+              threadId,
+            })
+            .catch(() => undefined);
           if (worktree) {
             await this.commandQueue.enqueue({
               source: "runtime",
@@ -3836,16 +3935,37 @@ export class SessionManager {
 
       // Post-turn invisible Git checkpoint -> refs/anyprojects/checkpoints/<threadId>/<turnId>
       let endCheckpointRef: string | null = null;
+      let unresolvedMergeConflicts: readonly string[] | undefined;
       if (repo && existsSync(cwd)) {
         try {
-          const cp = await this.gitCheckpoint.createCheckpoint({
+          const cpRes = await this.gitCheckpoint.createCheckpointChecked({
             repoId: repo.id,
             worktreePath: cwd,
             threadId,
             turnId,
             message: `anyprojects turn end thread=${threadId} turn=${turnId}`,
           });
-          endCheckpointRef = cp.refName;
+          if (cpRes.ok) {
+            endCheckpointRef = cpRes.refName;
+            if (cpRes.secondParentSha && worktree) {
+              await this.commandQueue
+                .enqueue({
+                  source: "runtime",
+                  command: {
+                    type: "RecordWorktreeCreated",
+                    projectId,
+                    worktree: {
+                      ...worktree,
+                      baseCommit: cpRes.commitSha,
+                    },
+                  },
+                })
+                .catch(() => undefined);
+            }
+          } else {
+            endCheckpointRef = null;
+            unresolvedMergeConflicts = cpRes.conflictedPaths;
+          }
         } catch {
           endCheckpointRef = null;
         }
@@ -3860,6 +3980,7 @@ export class SessionManager {
           turnId,
           ...(repo ? { repoId: repo.id } : {}),
           endCheckpointRef,
+          ...(unresolvedMergeConflicts !== undefined ? { unresolvedMergeConflicts } : {}),
         },
       });
 
@@ -4054,7 +4175,7 @@ export class SessionManager {
     projectId: string,
     threadId: string,
     turnId: string,
-    triggerKind: "user" | "inbox" | "handover" | "subscription" | "finish_nudge",
+    triggerKind: TurnTriggerKind,
     trustLevel: "trusted" | "untrusted",
   ): Promise<void> {
     const latestThread = this.commandQueue.getState().threads[threadId];
@@ -4561,6 +4682,35 @@ export class SessionManager {
         ? this.mainDb.readSharedContextDelta(thread.projectId, injected.context)
         : null;
 
+    const currentTurn = targets.turns[turnId];
+    let verificationRepairPreamble: string | null = null;
+    if (currentTurn?.triggerKind === "verification_repair") {
+      const failedRun = this.mainDb
+        .listVerificationRuns({ threadId: thread.id, status: "failed" })
+        .at(-1);
+      if (failedRun) {
+        const repairSettings = resolveProjectRepairSettings(targets.projects[thread.projectId]);
+        const logBlob = failedRun.logBlobSha256
+          ? this.mainDb.getBlob(failedRun.logBlobSha256)
+          : null;
+        const planNode =
+          thread.planId && thread.planNodeId
+            ? targets.executionPlanNodes[thread.planId]?.find((n) => n.nodeId === thread.planNodeId)
+            : undefined;
+        verificationRepairPreamble = composeVerificationRepairPreamble({
+          verificationRunId: failedRun.id,
+          attempt: Math.max(1, (thread.repairAttemptsSinceUser ?? 0) + 1),
+          maxAttempts: repairSettings.maxRepairAttempts,
+          failedCommandId: failedRun.failedCommandId,
+          exitCode: failedRun.exitCode,
+          logExcerpt: logBlob ? logBlob.content.toString("utf8") : null,
+          baseSha: failedRun.baseSha,
+          checkpointRef: failedRun.checkpointRef,
+          ...(planNode?.lockedTestPaths ? { lockedTestPaths: planNode.lockedTestPaths } : {}),
+        });
+      }
+    }
+
     return composeTurnPrompt({
       role: thread.role,
       caps,
@@ -4575,6 +4725,7 @@ export class SessionManager {
       previousTurnInterrupted,
       previousInterruptReason,
       rehydrationPacket,
+      verificationRepairPreamble,
       workspace,
       ...(thread.role === "chat" && thread.projectId !== CHAT_SCOPE
         ? {
@@ -4711,10 +4862,23 @@ export class SessionManager {
     let capabilityToken: string | null = null;
     if (this.udsMcpServer && thread.projectId !== CHAT_SCOPE) {
       assertCurrentTurn();
+      const stateForRole = this.commandQueue.getState();
+      const planNodeForRole =
+        thread.planId && thread.planNodeId
+          ? stateForRole.executionPlanNodes[thread.planId]?.find(
+              (n) => n.nodeId === thread.planNodeId,
+            )
+          : undefined;
+      const workerIntentRole =
+        thread.role === "worker" &&
+        (thread.routing?.slot === "review" || planNodeForRole?.stage === "audit")
+          ? ("review" as const)
+          : undefined;
       const grant = this.udsMcpServer.issueCapabilityToken({
         projectId: thread.projectId,
         threadId,
         role: thread.role,
+        ...(workerIntentRole !== undefined ? { workerIntentRole } : {}),
         trustLevel: "trusted",
         turnId: null,
       });
@@ -5422,6 +5586,677 @@ export class SessionManager {
       case "UsageUpdated":
       case "ExtNotification":
         break;
+    }
+  }
+
+  private resolveVerificationGateContext(
+    threadId: string,
+    repoId: string,
+    preferredRunId?: string | null,
+  ): {
+    readonly verificationSpec: RepositoryVerificationSpec | null;
+    readonly verificationRun: VerificationRun | null;
+  } {
+    const state = this.commandQueue.getState();
+    const verificationSpec =
+      this.mainDb.getRepositoryVerificationSpec(repoId) ?? state.verificationSpecs[repoId] ?? null;
+    const threadRuns = this.mainDb.listVerificationRuns({ threadId, repoId });
+    const latestRun = threadRuns.at(-1) ?? null;
+    const preferredRun = preferredRunId
+      ? (this.mainDb.getVerificationRun(preferredRunId) ??
+        state.verificationRuns[preferredRunId] ??
+        null)
+      : null;
+    const verificationRun =
+      latestRun && (!preferredRun || latestRun.startedAt >= preferredRun.startedAt)
+        ? latestRun
+        : (preferredRun ?? latestRun);
+    return { verificationSpec, verificationRun };
+  }
+
+  private async observeRepositoryLocalBase(
+    projectId: string,
+    repoId: string,
+    baseBranch: string,
+    baseSha: string,
+  ): Promise<void> {
+    if (!baseSha.trim()) {
+      return;
+    }
+    const cleanBaseBranch = normalizeBranchName(baseBranch);
+    await this.commandQueue
+      .enqueue({
+        source: "runtime",
+        command: {
+          type: "ObserveRepositoryBase",
+          projectId,
+          repoId,
+          baseBranch: cleanBaseBranch,
+          baseRef: `refs/heads/${cleanBaseBranch}`,
+          currentBaseSha: baseSha,
+        },
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * Handles manual `RunVerification` commands, capturing `manual-<runId>` checkpoint when
+   * no turn is active and the live worktree tree differs from `latestCheckpointRef`.
+   */
+  async runManualVerification(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "RunVerification" }>,
+  ): Promise<ExecutedCommandResult> {
+    const state = this.commandQueue.getState();
+    const thread = state.threads[payload.threadId];
+    if (!thread || thread.projectId !== payload.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Thread ${payload.threadId} not found in project ${payload.projectId}`,
+      );
+    }
+    if (this.commandQueue.getActiveTurnForThread(thread.id)) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        `Cannot run verification while a turn is active on thread ${thread.id}`,
+      );
+    }
+    const pendingWorktree = this.pendingWorktrees.get(thread.id);
+    if (pendingWorktree) {
+      await pendingWorktree;
+    }
+    const effectiveRepoId = payload.repoId !== undefined ? payload.repoId : thread.repoId;
+    const repo = effectiveRepoId
+      ? this.commandQueue.selectRepository(payload.projectId, effectiveRepoId)
+      : undefined;
+    const worktree = this.mainDb.getThreadWorktree(thread.id, repo?.id);
+    const runId = this.nextId();
+    let capturedCheckpoint: {
+      readonly checkpointRef: string;
+      readonly headTreeHash: string;
+    } | null = null;
+    if (repo && worktree && existsSync(worktree.worktreePath)) {
+      const manualRes = await this.gitCheckpoint.captureManualCheckpoint({
+        repoId: repo.id,
+        worktreePath: worktree.worktreePath,
+        threadId: thread.id,
+        runId,
+        latestCheckpointRef: thread.latestCheckpointRef,
+      });
+      if (manualRes.ok && manualRes.captured) {
+        capturedCheckpoint = {
+          checkpointRef: manualRes.checkpointRef,
+          headTreeHash: manualRes.treeSha,
+        };
+      }
+    }
+
+    const command = {
+      type: "RunVerification" as const,
+      projectId: payload.projectId,
+      ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
+      threadId: payload.threadId,
+      runId,
+      ...(payload.baseTarget !== undefined ? { baseTarget: payload.baseTarget } : {}),
+      ...(capturedCheckpoint ?? {}),
+    };
+    return this.commandQueue.enqueue({
+      commandId,
+      source: "external",
+      command,
+    });
+  }
+
+  /**
+   * Executes §2.4 `adoptWorktreeBranch` for a non-Arena `adopt` Decision resolution (`merge_local` / `merge`),
+   * commits `ResolveDecision`, and triggers `ObserveRepositoryBase` for sibling auto-reverification.
+   */
+  async adoptWorktreeFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+  ): Promise<ExecutedCommandResult> {
+    if (!decision.threadId) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Decision ${decision.id} is missing target threadId for adoption`,
+      );
+    }
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      decision.threadId,
+    );
+    try {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[decision.threadId];
+      if (!thread || thread.projectId !== payload.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${decision.threadId} not found in project ${payload.projectId}`,
+        );
+      }
+      const pendingWorktree = this.pendingWorktrees.get(thread.id);
+      if (pendingWorktree) {
+        await pendingWorktree;
+      }
+      const worktree = this.mainDb.getThreadWorktree(thread.id);
+      const repo = this.commandQueue.getRepositoryForThread(thread, this.commandQueue.getState());
+      if (!repo || !worktree?.branchName || !existsSync(repo.rootPath)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot adopt thread ${thread.id}: repository or writable branch worktree is unavailable`,
+        );
+      }
+      const preferredRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
+      const { verificationSpec, verificationRun } = this.resolveVerificationGateContext(
+        thread.id,
+        repo.id,
+        preferredRunId,
+      );
+      const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
+        adoptionId: commandId,
+        repoPath: repo.rootPath,
+        repoId: repo.id,
+        baseBranch: worktree.baseBranch,
+        ...(worktree.baseRemoteRef ? { baseRemoteRef: worktree.baseRemoteRef } : {}),
+        winnerBranch: worktree.branchName,
+        ...(thread.latestCheckpointRef ? { winnerCheckpointRef: thread.latestCheckpointRef } : {}),
+        worktreePath: worktree.worktreePath,
+        commitMessage: payload.responseNote?.trim() || `Adopt verified changes: ${thread.title}`,
+        verificationSpec,
+        verificationRun,
+        signal: this.shutdownAbortController.signal,
+      });
+
+      // Commit with source: "runtime" so an in-flight daemon shutdown never drops the DB update
+      // after the Git base branch was already updated.
+      const result = await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "ResolveDecision",
+          projectId: payload.projectId,
+          decisionId: payload.decisionId,
+          optionId: payload.optionId,
+          ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+          ...(payload.recordToDecisionsDoc !== undefined
+            ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+            : {}),
+          gitActionCompleted: true,
+        },
+      });
+      await this.observeRepositoryLocalBase(
+        payload.projectId,
+        repo.id,
+        adoptRes.mergedIntoBranch,
+        adoptRes.adoptedCommit,
+      );
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Executes `prepareWorktreeBaseMerge` under `Semaphore(1)` before dispatching the repair turn
+   * for `ResolveDecision(kind="repair_exhausted", action="sync_and_repair")`.
+   */
+  async syncAndRepairFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+  ): Promise<ExecutedCommandResult> {
+    if (!decision.threadId) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Decision ${decision.id} is missing target threadId for sync_and_repair`,
+      );
+    }
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      decision.threadId,
+    );
+    try {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[decision.threadId];
+      const worktree = thread ? this.mainDb.getThreadWorktree(thread.id) : null;
+      const repo = thread ? this.commandQueue.getRepositoryForThread(thread, state) : undefined;
+      if (!thread || !worktree || !repo || !existsSync(worktree.worktreePath)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot sync_and_repair thread ${decision.threadId}: repository or worktree is unavailable`,
+        );
+      }
+
+      const cleanBaseBranch = normalizeBranchName(worktree.baseBranch);
+      const localBaseSha = await runReadOnlyGit(repo.rootPath, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        `refs/heads/${cleanBaseBranch}^{commit}`,
+      ]);
+      const remoteBaseSha =
+        !localBaseSha && worktree.baseRemoteRef
+          ? await runReadOnlyGit(repo.rootPath, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              `${worktree.baseRemoteRef}^{commit}`,
+            ])
+          : null;
+      const newBaseSha =
+        localBaseSha ?? remoteBaseSha ?? state.repoBaseShaByRepoId[repo.id] ?? worktree.baseCommit;
+
+      const prep = await this.gitCheckpoint.prepareWorktreeBaseMerge({
+        repoId: repo.id,
+        repoPath: repo.rootPath,
+        worktreePath: worktree.worktreePath,
+        threadId: thread.id,
+        newBaseSha,
+        latestCheckpointRef: thread.latestCheckpointRef,
+        signal: this.shutdownAbortController.signal,
+      });
+
+      const preamble = composeDecisionResolutionPreamble({
+        decision,
+        chosenOptionId: payload.optionId,
+        responseNote: payload.responseNote ?? null,
+        conflictingFiles: prep.conflictedPaths,
+        targetBaseSha: prep.baseSha,
+      });
+      return await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "ResolveDecision",
+          projectId: payload.projectId,
+          decisionId: payload.decisionId,
+          optionId: payload.optionId,
+          responseNote: preamble,
+          ...(payload.recordToDecisionsDoc !== undefined
+            ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+            : {}),
+          gitActionCompleted: true,
+        },
+      });
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Captures a manual checkpoint if needed (e.g. after `checkpoint_unavailable` or user edits)
+   * and atomically resolves `repair_exhausted` (`rerun`) inside a reserved decision operation.
+   */
+  async rerunVerificationFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+  ): Promise<ExecutedCommandResult> {
+    if (!decision.threadId) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Decision ${decision.id} is missing target threadId for rerun`,
+      );
+    }
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      decision.threadId,
+    );
+    try {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[decision.threadId];
+      const worktree = thread ? this.mainDb.getThreadWorktree(thread.id) : null;
+      const repo = thread ? this.commandQueue.getRepositoryForThread(thread, state) : undefined;
+      let capturedCheckpoint: {
+        readonly checkpointRef: string;
+        readonly headTreeHash: string;
+      } | null = null;
+      if (thread && repo && worktree && existsSync(worktree.worktreePath)) {
+        const manualRes = await this.gitCheckpoint.captureManualCheckpoint({
+          repoId: repo.id,
+          worktreePath: worktree.worktreePath,
+          threadId: thread.id,
+          runId: this.nextId(),
+          latestCheckpointRef: thread.latestCheckpointRef,
+        });
+        if (!manualRes.ok) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Unresolved merge conflicts remain in: ${manualRes.conflictedPaths.join(", ")}`,
+          );
+        }
+        if (manualRes.captured || !thread.latestCheckpointRef) {
+          capturedCheckpoint = {
+            checkpointRef: manualRes.checkpointRef,
+            headTreeHash: manualRes.treeSha,
+          };
+        }
+      }
+      return await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "ResolveDecision",
+          projectId: payload.projectId,
+          decisionId: payload.decisionId,
+          optionId: payload.optionId,
+          ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+          ...(payload.recordToDecisionsDoc !== undefined
+            ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+            : {}),
+          ...(capturedCheckpoint ?? {}),
+          gitActionCompleted: true,
+        },
+      });
+    } finally {
+      release();
+    }
+  }
+
+  private enqueueVerificationExecution(
+    effect: Extract<OutboxEffect, { effectType: "RUN_VERIFICATION" }>,
+  ): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    const repoKey = effect.payload.repoId;
+    const previous = this.verificationQueueByRepo.get(repoKey) ?? Promise.resolve();
+    const runPromise = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await this.executeVerificationRun(effect);
+      });
+    const tracked = runPromise.finally(() => {
+      this.activeVerificationPromises.delete(tracked);
+      if (this.verificationQueueByRepo.get(repoKey) === tracked) {
+        this.verificationQueueByRepo.delete(repoKey);
+      }
+    });
+    this.activeVerificationPromises.add(tracked);
+    this.verificationQueueByRepo.set(repoKey, tracked);
+  }
+
+  private async executeVerificationRun(
+    effect: Extract<OutboxEffect, { effectType: "RUN_VERIFICATION" }>,
+  ): Promise<void> {
+    const { runId, repoId, threadId, turnId, checkpointRef, requestedScope, baseTarget, baseRef } =
+      effect.payload;
+    const projectId = effect.projectId;
+
+    if (this.shuttingDown) {
+      this.safeUpdateOutboxStatus(effect.id, "abandoned", "shutting_down");
+      return;
+    }
+
+    const existingRun =
+      this.mainDb.getVerificationRun(runId) ?? this.commandQueue.getState().verificationRuns[runId];
+    if (!existingRun || (existingRun.status !== "queued" && existingRun.status !== "running")) {
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+      return;
+    }
+
+    this.safeUpdateOutboxStatus(effect.id, "processing", null);
+
+    const pendingWorktree = this.pendingWorktrees.get(threadId);
+    if (pendingWorktree) {
+      await pendingWorktree.catch(() => undefined);
+    }
+
+    const state = this.commandQueue.getState();
+    const thread = state.threads[threadId];
+    const repo = state.repositories[repoId];
+    const spec =
+      this.mainDb.getRepositoryVerificationSpec(repoId) ?? state.verificationSpecs[repoId] ?? null;
+
+    if (
+      !thread ||
+      !repo ||
+      !existsSync(repo.rootPath) ||
+      !spec ||
+      spec.specHash !== effect.payload.specHash
+    ) {
+      const errorKind = !spec
+        ? "spec_unavailable"
+        : spec.specHash !== effect.payload.specHash
+          ? "spec_hash_mismatch"
+          : "repo_unavailable";
+      await this.commandQueue
+        .enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordVerificationResult",
+            projectId,
+            repoId,
+            runId,
+            threadId,
+            status: "error",
+            errorKind,
+          },
+        })
+        .catch(() => undefined);
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+      return;
+    }
+
+    const worktree = this.mainDb.getThreadWorktree(threadId, repoId);
+    const planNode =
+      thread.planId && thread.planNodeId
+        ? state.executionPlanNodes[thread.planId]?.find((n) => n.nodeId === thread.planNodeId)
+        : undefined;
+    let contractCheckpointRef: string | null = null;
+    if (planNode?.lockUpstreamTests && thread.planId && planNode.dependsOn.length > 0) {
+      const parentNode = state.executionPlanNodes[thread.planId]?.find(
+        (n) => n.nodeId === planNode.dependsOn[0],
+      );
+      if (parentNode?.verifiedRunId) {
+        contractCheckpointRef =
+          this.mainDb.getVerificationRun(parentNode.verifiedRunId)?.checkpointRef ?? null;
+      }
+      if (!contractCheckpointRef && parentNode?.assignedThreadId) {
+        contractCheckpointRef =
+          state.threads[parentNode.assignedThreadId]?.latestCheckpointRef ?? null;
+      }
+    }
+
+    const trustLevel = resolveThreadTrustLevel(state, threadId, turnId);
+    const approvedSnapshot: ApprovedVerificationSnapshot | null =
+      effect.payload.approvedMergedTreeHash &&
+      effect.payload.approvedSpecHash &&
+      effect.payload.approvedSandboxMode &&
+      effect.payload.approvedRequestedScope
+        ? {
+            mergedTreeHash: effect.payload.approvedMergedTreeHash,
+            baseSha: effect.payload.approvedBaseSha ?? null,
+            specHash: effect.payload.approvedSpecHash,
+            sandboxMode: effect.payload.approvedSandboxMode,
+            requestedScope: effect.payload.approvedRequestedScope,
+            reasons: effect.payload.approvedReasons ?? null,
+          }
+        : null;
+    const captureManualCheckpointIfChanged =
+      effect.payload.captureManualCheckpoint === true && approvedSnapshot === null;
+
+    const daemonPorts = Array.from(
+      new Set(
+        [
+          this.wsGateway.port,
+          ...this.wsGateway.getActivePreviewPorts(),
+          ...(this.getDaemonPorts?.() ?? []),
+        ].filter((p) => Number.isInteger(p) && p > 0),
+      ),
+    );
+    const blockedSocketPaths = this.getBlockedSocketPaths?.() ?? [];
+
+    const baseBranch =
+      (baseRef?.startsWith("refs/heads/") ? baseRef.slice("refs/heads/".length) : null) ??
+      worktree?.baseBranch ??
+      repo.defaultBaseBranch;
+
+    const controller = new AbortController();
+    this.activeVerificationControllers.set(runId, controller);
+
+    try {
+      const finalRun = await this.verificationRunner.run({
+        runId,
+        projectId,
+        repoId,
+        repoPath: repo.rootPath,
+        threadId,
+        turnId,
+        worktreePath: worktree?.worktreePath ?? null,
+        checkpointRef,
+        captureManualCheckpointIfChanged,
+        baseBranch,
+        baseRemoteRef: worktree?.baseRemoteRef ?? null,
+        baseTarget: baseTarget ?? "local",
+        spec,
+        requestedScope,
+        planStage: planNode?.stage ?? null,
+        trustLevel,
+        ...(planNode?.lockUpstreamTests !== undefined
+          ? { lockUpstreamTests: planNode.lockUpstreamTests }
+          : {}),
+        ...(planNode?.lockedTestPaths ? { lockedTestPaths: planNode.lockedTestPaths } : {}),
+        contractCheckpointRef,
+        humanApproved: approvedSnapshot !== null,
+        approvedSnapshot,
+        dataDir: this.dataDir,
+        verifyRoot: this.verifyRoot,
+        processScope: this.processScope,
+        daemonPorts,
+        blockedSocketPaths,
+        ...(this.osSandboxAvailableOverride !== undefined
+          ? { osSandboxAvailableOverride: this.osSandboxAvailableOverride }
+          : {}),
+        ...(this.extraEnv ? { hostEnv: this.extraEnv } : {}),
+        ...(this.shimPath ? { shimPath: this.shimPath } : {}),
+        signal: controller.signal,
+        onVerificationStarted: async (info) => {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordVerificationStarted",
+              projectId,
+              repoId,
+              runId,
+              threadId,
+              baseRef: info.baseRef,
+              baseSha: info.baseSha,
+              headTreeHash: info.headTreeHash,
+              checkpointRef: info.checkpointRef,
+              manualCheckpointCaptured: info.manualCheckpointCaptured,
+            },
+          });
+        },
+        onApprovalRequired: async (info) => {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RequestVerificationApproval",
+              projectId,
+              repoId,
+              runId,
+              threadId,
+              baseRef: info.baseRef,
+              baseSha: info.baseSha,
+              headTreeHash: info.headTreeHash,
+              mergedTreeHash: info.mergedTreeHash,
+              verifiedCommitSha: info.verifiedCommitSha,
+              testDelta: info.testDelta,
+              sandboxMode: info.sandboxMode,
+              reason: info.reason,
+            },
+          });
+        },
+        onLogOutput: (logBuffer) => {
+          if (logBuffer.byteLength === 0) {
+            return null;
+          }
+          return this.mainDb.putBlob(logBuffer.toString("utf8"), "text/plain", this.now()).sha256;
+        },
+      });
+
+      if (
+        finalRun.status === "awaiting_approval" ||
+        finalRun.status === "interrupted" ||
+        finalRun.status === "queued" ||
+        finalRun.status === "running"
+      ) {
+        this.safeUpdateOutboxStatus(effect.id, "done", null);
+        return;
+      }
+
+      const currentLocalBaseSha =
+        finalRun.baseTarget !== "remote"
+          ? await runReadOnlyGit(repo.rootPath, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              `refs/heads/${normalizeBranchName(baseBranch)}^{commit}`,
+            ])
+          : null;
+
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordVerificationResult",
+          projectId,
+          repoId,
+          runId,
+          threadId,
+          status: finalRun.status,
+          baseRef: finalRun.baseRef,
+          baseSha: finalRun.baseSha,
+          headTreeHash: finalRun.headTreeHash,
+          mergedTreeHash: finalRun.mergedTreeHash,
+          verifiedCommitSha: finalRun.verifiedCommitSha,
+          executedCommandIds: finalRun.executedCommandIds,
+          failureKind: finalRun.failureKind,
+          exitCode: finalRun.exitCode,
+          failedCommandId: finalRun.failedCommandId,
+          errorKind: finalRun.errorKind,
+          logBlobSha256: finalRun.logBlobSha256,
+          logDigest: finalRun.logDigest,
+          testDelta: finalRun.testDelta,
+          conflictingFiles: finalRun.conflictingFiles,
+          sandboxMode: finalRun.sandboxMode,
+          envFingerprint: finalRun.envFingerprint,
+          endedAt: finalRun.endedAt ?? this.now(),
+          ...(currentLocalBaseSha ? { currentLocalBaseSha } : {}),
+        },
+      });
+
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+    } catch (err) {
+      if (controller.signal.aborted || this.shuttingDown) {
+        this.safeUpdateOutboxStatus(effect.id, "abandoned", "aborted_on_shutdown");
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      await this.commandQueue
+        .enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordVerificationResult",
+            projectId,
+            repoId,
+            runId,
+            threadId,
+            status: "error",
+            errorKind: "verification_runner_error",
+          },
+        })
+        .catch(() => undefined);
+      this.safeUpdateOutboxStatus(effect.id, "failed", message);
+    } finally {
+      this.activeVerificationControllers.delete(runId);
     }
   }
 }

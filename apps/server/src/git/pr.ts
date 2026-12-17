@@ -3,17 +3,26 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { PullRequestInfo } from "@anyprojects/contracts";
+import type {
+  PullRequestInfo,
+  RepositoryVerificationSpec,
+  VerificationRun,
+} from "@anyprojects/contracts";
 import {
+  buildPrHeadRefName,
   chunkPathsByByteBudget,
   copyIndexPreservingRacyCheck,
   createIsolatedGitEnv,
+  defaultRepoSemaphorePool,
   filterUnchangedStagedSetupArtifactPaths,
   findDivergentStagedWorktreePaths,
+  parseGitUserIdentityConfig,
   parseStagedIndexEntries,
-  RepoSemaphorePool,
+  type RepoSemaphorePool,
   readWorktreeSetupArtifactRecordsFromGitDir,
   resolvePhysicalRepoLockKey,
+  stageCleanWorktreeTreeUnlocked,
+  VerificationAdoptGateError,
 } from "./checkpoint.js";
 
 const execFileAsync = promisify(execFile);
@@ -78,6 +87,9 @@ export interface SyncAndPushBranchOptions {
   readonly requireClean?: boolean;
   readonly baseRemoteRef?: string | null;
   readonly allowSameBranchName?: boolean;
+  readonly threadId?: string;
+  readonly verificationSpec?: RepositoryVerificationSpec | null;
+  readonly verificationRun?: VerificationRun | null;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }
@@ -86,6 +98,7 @@ export interface SyncAndPushBranchResult {
   readonly branchName: string;
   readonly baseBranch: string;
   readonly committed: boolean;
+  readonly verifiedPrCommit?: string;
 }
 
 export interface CreatePullRequestOptions extends SyncAndPushBranchOptions {
@@ -94,11 +107,36 @@ export interface CreatePullRequestOptions extends SyncAndPushBranchOptions {
   readonly body: string;
   readonly draft?: boolean;
   readonly baseRemoteRef?: string | null;
+  readonly verificationSpec?: RepositoryVerificationSpec | null;
+  readonly verificationRun?: VerificationRun | null;
+  readonly hasExistingOpenPr?: boolean;
+  readonly existingPrUrl?: string | null;
 }
 
 export interface CreatePullRequestResult extends PullRequestInfo {
   readonly baseBranch: string;
   readonly committed: boolean;
+  readonly updated?: boolean;
+  readonly verifiedPrCommit?: string;
+}
+
+export interface FetchRemoteBaseBranchOptions {
+  readonly repoId: string;
+  readonly repoPath: string;
+  readonly baseBranch: string;
+  readonly remote?: string;
+  readonly baseRemoteRef?: string | null;
+  readonly runner?: CommandRunner;
+  readonly semaphores?: RepoSemaphorePool;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+export interface FetchRemoteBaseBranchResult {
+  readonly remote: string;
+  readonly baseBranch: string;
+  readonly remoteRef: string;
+  readonly baseSha: string;
 }
 
 function assertNonEmptyFlagSafe(label: string, value: string): string {
@@ -272,8 +310,182 @@ export class GitHubPrService {
 
   constructor(options: GitHubPrServiceOptions = {}) {
     this.runner = options.runner ?? defaultExecFileRunner;
-    this.semaphores = options.semaphores ?? new RepoSemaphorePool();
+    this.semaphores = options.semaphores ?? defaultRepoSemaphorePool;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  private async buildCommitIdentityEnv(
+    worktreePath: string,
+    cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<NodeJS.ProcessEnv> {
+    const env: NodeJS.ProcessEnv = createIsolatedGitEnv();
+    const needsName = !env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME;
+    const needsEmail = !env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL;
+    if (!needsName && !needsEmail) {
+      return env;
+    }
+    const cfgRes = await this.runRunner(
+      "git",
+      ["config", "--null", "--get-regexp", "^user\\.(name|email)$"],
+      worktreePath,
+      { ...cmdOpts, env },
+    );
+    const { hasName, hasEmail } =
+      cfgRes.exitCode === 0
+        ? parseGitUserIdentityConfig(cfgRes.stdout)
+        : { hasName: false, hasEmail: false };
+    if (needsName && !hasName) {
+      env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
+      env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
+    }
+    if (needsEmail && !hasEmail) {
+      env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "pr@anyprojects.local";
+      env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "pr@anyprojects.local";
+    }
+    return env;
+  }
+
+  private async resolveRemoteNameForBase(
+    cwd: string,
+    baseBranch: string,
+    fallbackRemote: string,
+    cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    baseRemoteRef?: string | null,
+  ): Promise<{ readonly remote: string; readonly remoteRef: string }> {
+    const explicitBaseRemoteRef = baseRemoteRef?.trim() || null;
+    if (explicitBaseRemoteRef) {
+      const strippedRef = explicitBaseRemoteRef.startsWith("refs/remotes/")
+        ? explicitBaseRemoteRef.slice("refs/remotes/".length)
+        : explicitBaseRemoteRef;
+      const remotesRes = await this.runRunner("git", ["remote"], cwd, cmdOpts);
+      let resolvedRemote = "";
+      if (remotesRes.exitCode === 0) {
+        const remotes = remotesRes.stdout
+          .split(/\r?\n/)
+          .map((r) => r.trim())
+          .filter(Boolean)
+          .sort((a, b) => b.length - a.length);
+        const matched = remotes.find((r) => strippedRef.startsWith(`${r}/`));
+        if (matched) {
+          resolvedRemote = matched;
+        }
+      }
+      if (!resolvedRemote && strippedRef.includes("/")) {
+        resolvedRemote = strippedRef.slice(0, strippedRef.indexOf("/"));
+      }
+      if (!resolvedRemote || resolvedRemote.startsWith("-")) {
+        throw new Error(
+          `Cannot resolve remote from explicit baseRemoteRef ${JSON.stringify(explicitBaseRemoteRef)}`,
+        );
+      }
+      const fullRef = explicitBaseRemoteRef.startsWith("refs/remotes/")
+        ? explicitBaseRemoteRef
+        : `refs/remotes/${strippedRef}`;
+      return { remote: resolvedRemote, remoteRef: fullRef };
+    }
+
+    const branchRemoteRes = await this.runRunner(
+      "git",
+      ["config", "--get", `branch.${baseBranch}.remote`],
+      cwd,
+      cmdOpts,
+    );
+    const branchRemote = branchRemoteRes.exitCode === 0 ? branchRemoteRes.stdout.trim() : "";
+    const resolvedRemote =
+      branchRemote.length > 0 && branchRemote !== "." && !branchRemote.startsWith("-")
+        ? branchRemote
+        : fallbackRemote;
+    if (resolvedRemote === ".") {
+      throw new Error(
+        `Cannot fetch remote base branch "${baseBranch}" from local tracking remote "."`,
+      );
+    }
+    return {
+      remote: resolvedRemote,
+      remoteRef: `refs/remotes/${resolvedRemote}/${baseBranch}`,
+    };
+  }
+
+  /**
+   * Fetches `<remote>/<baseBranch>` under per-repo `Semaphore(1)` and returns the updated
+   * tracking ref and commit SHA for `RunVerification(baseTarget: "remote")`.
+   */
+  async fetchRemoteBaseBranch(
+    options: Omit<FetchRemoteBaseBranchOptions, "runner" | "semaphores">,
+  ): Promise<FetchRemoteBaseBranchResult> {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new Error("fetchRemoteBaseBranch aborted");
+    }
+    const repoPath = resolve(options.repoPath);
+    const baseBranch = assertNonEmptyFlagSafe("baseBranch", options.baseBranch).replace(
+      /^refs\/heads\//,
+      "",
+    );
+    const fallbackRemote = assertNonEmptyFlagSafe("remote", options.remote ?? "origin");
+    const cmdOpts = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    };
+    const lockKey = await resolvePhysicalRepoLockKey(repoPath, options.repoId, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      timeoutMs: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    });
+
+    return this.semaphores.runExclusive(
+      lockKey,
+      () =>
+        this.fetchRemoteBaseBranchUnlocked({
+          repoPath,
+          baseBranch,
+          fallbackRemote,
+          ...(options.baseRemoteRef !== undefined ? { baseRemoteRef: options.baseRemoteRef } : {}),
+          cmdOpts,
+        }),
+      options.signal,
+    );
+  }
+
+  async fetchRemoteBaseBranchUnlocked(params: {
+    readonly repoPath: string;
+    readonly baseBranch: string;
+    readonly fallbackRemote?: string;
+    readonly baseRemoteRef?: string | null;
+    readonly cmdOpts?: {
+      readonly signal?: AbortSignal | undefined;
+      readonly timeoutMs?: number | undefined;
+    };
+  }): Promise<FetchRemoteBaseBranchResult> {
+    const cmdOpts = {
+      ...(params.cmdOpts?.signal !== undefined ? { signal: params.cmdOpts.signal } : {}),
+      ...(params.cmdOpts?.timeoutMs !== undefined ? { timeoutMs: params.cmdOpts.timeoutMs } : {}),
+    };
+    const { remote, remoteRef } = await this.resolveRemoteNameForBase(
+      params.repoPath,
+      params.baseBranch,
+      params.fallbackRemote ?? "origin",
+      cmdOpts,
+      params.baseRemoteRef,
+    );
+    await this.runChecked(
+      "git",
+      ["fetch", "--no-tags", "--quiet", remote, `+refs/heads/${params.baseBranch}:${remoteRef}`],
+      params.repoPath,
+      cmdOpts,
+    );
+    const revRes = await this.runChecked(
+      "git",
+      ["rev-parse", "--verify", `${remoteRef}^{commit}`],
+      params.repoPath,
+      cmdOpts,
+    );
+    return {
+      remote,
+      baseBranch: params.baseBranch,
+      remoteRef,
+      baseSha: revRes.stdout.trim(),
+    };
   }
 
   private runRunner(
@@ -469,7 +681,7 @@ export class GitHubPrService {
       throw new Error(`git config --get branch.${baseBranch}.remote failed: ${detail}`);
     }
     const branchRemote = branchRemoteRes.exitCode === 0 ? branchRemoteRes.stdout.trim() : "";
-    if (branchRemote.length > 0 && !branchRemote.startsWith("-")) {
+    if (branchRemote.length > 0 && branchRemote !== "." && !branchRemote.startsWith("-")) {
       const urlRes = await this.runRunner("git", ["remote", "get-url", branchRemote], cwd, cmdOpts);
       if (urlRes.executionError) {
         const detail =
@@ -893,25 +1105,320 @@ export class GitHubPrService {
         ? options.signal.reason
         : new Error("syncAndPushBranch aborted");
     }
-    const lockKey = await resolvePhysicalRepoLockKey(
-      resolve(options.worktreePath),
-      options.repoId,
-      {
-        ...(options.signal ? { signal: options.signal } : {}),
-        timeoutMs: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
-      },
-    );
+    const worktreePath = resolve(options.worktreePath);
+    const lockKey = await resolvePhysicalRepoLockKey(worktreePath, options.repoId, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      timeoutMs: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    });
     return this.semaphores.runExclusive(
       lockKey,
-      () => this.syncAndPushBranchLocked(options),
+      async () => {
+        if (options.verificationSpec && options.verificationSpec.commands.length > 0) {
+          const threadId = options.threadId ?? options.verificationRun?.threadId;
+          if (!threadId) {
+            throw new VerificationAdoptGateError(
+              "UNVERIFIED_RUN",
+              "syncAndPushBranch with verificationSpec requires threadId or verificationRun.threadId",
+            );
+          }
+          const verified = await this.pushVerifiedPrCommitLocked({
+            threadId,
+            repoId: options.repoId,
+            worktreePath,
+            baseBranch: options.baseBranch,
+            ...(options.branchName ? { branchName: options.branchName } : {}),
+            ...(options.remote ? { remote: options.remote } : {}),
+            ...(options.pushTargetUrl ? { pushTargetUrl: options.pushTargetUrl } : {}),
+            ...(options.baseRemoteRef !== undefined
+              ? { baseRemoteRef: options.baseRemoteRef }
+              : {}),
+            ...(options.allowSameBranchName !== undefined
+              ? { allowSameBranchName: options.allowSameBranchName }
+              : {}),
+            commitMessage:
+              options.autoCommitMessage?.trim() ||
+              `Verified update for ${options.branchName ?? threadId}`,
+            verificationSpec: options.verificationSpec,
+            verificationRun: options.verificationRun,
+            cmdOpts: {
+              ...(options.signal ? { signal: options.signal } : {}),
+              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            },
+          });
+          return {
+            branchName: verified.branchName,
+            baseBranch: verified.baseBranch,
+            committed: false,
+            verifiedPrCommit: verified.verifiedPrCommit,
+          };
+        }
+        return this.syncAndPushBranchLocked(options);
+      },
       options.signal,
     );
+  }
+
+  private async pushVerifiedPrCommitLocked(options: {
+    readonly threadId: string;
+    readonly repoId: string;
+    readonly worktreePath: string;
+    readonly baseBranch: string;
+    readonly branchName?: string;
+    readonly remote?: string;
+    readonly pushTargetUrl?: string;
+    readonly baseRemoteRef?: string | null;
+    readonly allowSameBranchName?: boolean;
+    readonly commitMessage: string;
+    readonly verificationSpec: RepositoryVerificationSpec;
+    readonly verificationRun: VerificationRun | null | undefined;
+    readonly cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number };
+  }): Promise<{
+    readonly branchName: string;
+    readonly baseBranch: string;
+    readonly verifiedPrCommit: string;
+  }> {
+    const { worktreePath, cmdOpts, verificationSpec, verificationRun } = options;
+    const baseBranch = assertNonEmptyFlagSafe("baseBranch", options.baseBranch).replace(
+      /^refs\/heads\//,
+      "",
+    );
+    const remote = assertNonEmptyFlagSafe("remote", options.remote ?? "origin");
+
+    const insideRes = await this.runChecked(
+      "git",
+      ["rev-parse", "--is-inside-work-tree"],
+      worktreePath,
+      cmdOpts,
+    );
+    if (insideRes.stdout.trim() !== "true") {
+      throw new Error(`Not a valid git worktree: ${worktreePath}`);
+    }
+
+    const headBranchRes = await this.runChecked(
+      "git",
+      ["rev-parse", "--abbrev-ref", "HEAD"],
+      worktreePath,
+      cmdOpts,
+    );
+    const checkedOutBranch = headBranchRes.stdout.trim();
+    if (checkedOutBranch === "HEAD" || checkedOutBranch.length === 0) {
+      throw new Error(`Cannot create PR from detached HEAD in ${worktreePath}`);
+    }
+
+    const branchName = options.branchName
+      ? assertNonEmptyFlagSafe("branchName", options.branchName)
+      : assertNonEmptyFlagSafe("branchName", checkedOutBranch);
+    if (branchName !== checkedOutBranch) {
+      throw new Error(
+        `Worktree ${worktreePath} is on branch ${JSON.stringify(checkedOutBranch)}, expected ${JSON.stringify(branchName)}`,
+      );
+    }
+    if (!options.allowSameBranchName && branchName === baseBranch) {
+      throw new Error(
+        `Head branch (${JSON.stringify(branchName)}) must differ from base branch (${JSON.stringify(baseBranch)})`,
+      );
+    }
+
+    // §2.4 Gate Condition 1 & 5: passing adoptable VerificationRun without locked test tampering
+    if (verificationRun?.status !== "passed") {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot push PR for ${branchName}: passing VerificationRun is required (got ${verificationRun?.status ?? "none"})`,
+      );
+    }
+    if (!verificationRun.adoptable || verificationRun.requestedScope !== "full_adoptable") {
+      throw new VerificationAdoptGateError(
+        "NOT_ADOPTABLE",
+        `Cannot push PR for ${branchName}: VerificationRun ${verificationRun.id} is not adoptable`,
+      );
+    }
+    if (verificationRun.testDelta.upstreamLockedTestsTouched) {
+      throw new VerificationAdoptGateError(
+        "LOCKED_TESTS_TOUCHED",
+        `Cannot push PR for ${branchName}: VerificationRun ${verificationRun.id} modified upstream locked tests`,
+      );
+    }
+    if (
+      !verificationRun.baseSha ||
+      !verificationRun.headTreeHash ||
+      !verificationRun.mergedTreeHash
+    ) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot push PR for ${branchName}: VerificationRun ${verificationRun.id} is missing baseSha/headTreeHash/mergedTreeHash`,
+      );
+    }
+
+    // §2.4 Gate Condition 4: specHash matches current VerificationSpec
+    if (verificationRun.specHash !== verificationSpec.specHash) {
+      throw new VerificationAdoptGateError(
+        "STALE_SPEC",
+        `Cannot push PR for ${branchName}: VerificationRun specHash (${verificationRun.specHash}) does not match current specHash (${verificationSpec.specHash})`,
+      );
+    }
+
+    // §2.4 Gate Condition 2: live worktree tree hash matches run.headTreeHash (NO `git add -A && git commit`)
+    const liveSnapshot = await stageCleanWorktreeTreeUnlocked({
+      worktreePath,
+      ...(cmdOpts.signal ? { signal: cmdOpts.signal } : {}),
+      ...(cmdOpts.timeoutMs !== undefined ? { timeoutMs: cmdOpts.timeoutMs } : {}),
+    });
+    if (liveSnapshot.treeSha !== verificationRun.headTreeHash) {
+      throw new VerificationAdoptGateError(
+        "STALE_HEAD_TREE",
+        `Live worktree tree (${liveSnapshot.treeSha}) differs from verified headTreeHash (${verificationRun.headTreeHash})`,
+      );
+    }
+
+    // §2.4 Gate Condition 3: remote `<baseBranch>` head SHA matches run.baseSha
+    const { remote: baseRemote } = await this.resolveRemoteNameForBase(
+      worktreePath,
+      baseBranch,
+      remote,
+      cmdOpts,
+      options.baseRemoteRef,
+    );
+    const lsRemoteRes = await this.runChecked(
+      "git",
+      ["ls-remote", "--heads", baseRemote, `refs/heads/${baseBranch}`],
+      worktreePath,
+      cmdOpts,
+    );
+    const expectedRefSuffix = `\trefs/heads/${baseBranch}`;
+    let currentRemoteBaseSha = "";
+    for (const line of lsRemoteRes.stdout.split(/\r?\n/)) {
+      const trimmedLine = line.trim();
+      if (!trimmedLine) {
+        continue;
+      }
+      if (trimmedLine.endsWith(expectedRefSuffix)) {
+        currentRemoteBaseSha = trimmedLine
+          .slice(0, trimmedLine.length - expectedRefSuffix.length)
+          .trim();
+        break;
+      }
+    }
+    if (!currentRemoteBaseSha) {
+      throw new VerificationAdoptGateError(
+        "STALE_REMOTE_BASE",
+        `Remote ${baseRemote} has no branch refs/heads/${baseBranch}`,
+      );
+    }
+    if (currentRemoteBaseSha !== verificationRun.baseSha) {
+      throw new VerificationAdoptGateError(
+        "STALE_REMOTE_BASE",
+        `Remote ${baseRemote} refs/heads/${baseBranch} (${currentRemoteBaseSha}) does not match verified baseSha (${verificationRun.baseSha})`,
+      );
+    }
+
+    const cpRes = await this.runRunner(
+      "git",
+      ["rev-parse", "--verify", "--quiet", `${verificationRun.checkpointRef}^{commit}`],
+      worktreePath,
+      cmdOpts,
+    );
+    if (cpRes.exitCode !== 0 || cpRes.stdout.trim().length === 0) {
+      throw new VerificationAdoptGateError(
+        "MISSING_CHECKPOINT",
+        `Failed to resolve checkpointRef ${JSON.stringify(verificationRun.checkpointRef)}`,
+      );
+    }
+    const checkpointCommit = cpRes.stdout.trim();
+
+    const prHeadRef = buildPrHeadRefName(options.threadId);
+    const prevPrHeadRes = await this.runRunner(
+      "git",
+      ["rev-parse", "--verify", "--quiet", `${prHeadRef}^{commit}`],
+      worktreePath,
+      cmdOpts,
+    );
+    const prevPrHeadSha =
+      prevPrHeadRes.exitCode === 0 && prevPrHeadRes.stdout.trim().length > 0
+        ? prevPrHeadRes.stdout.trim()
+        : null;
+
+    const commitParents = ["-p", verificationRun.baseSha, "-p", checkpointCommit];
+    if (
+      prevPrHeadSha &&
+      prevPrHeadSha !== verificationRun.baseSha &&
+      prevPrHeadSha !== checkpointCommit
+    ) {
+      const [ancBase, ancCp] = await Promise.all([
+        this.runRunner(
+          "git",
+          ["merge-base", "--is-ancestor", prevPrHeadSha, verificationRun.baseSha],
+          worktreePath,
+          cmdOpts,
+        ),
+        this.runRunner(
+          "git",
+          ["merge-base", "--is-ancestor", prevPrHeadSha, checkpointCommit],
+          worktreePath,
+          cmdOpts,
+        ),
+      ]);
+      if (ancBase.exitCode !== 0 && ancCp.exitCode !== 0) {
+        commitParents.push("-p", prevPrHeadSha);
+      }
+    }
+
+    const identityEnv = await this.buildCommitIdentityEnv(worktreePath, cmdOpts);
+    const commitTreeRes = await this.runChecked(
+      "git",
+      [
+        "commit-tree",
+        verificationRun.mergedTreeHash,
+        ...commitParents,
+        "-m",
+        options.commitMessage,
+      ],
+      worktreePath,
+      { ...cmdOpts, env: identityEnv },
+    );
+    const verifiedPrCommit = commitTreeRes.stdout.trim();
+
+    const verifyTreeRes = await this.runChecked(
+      "git",
+      ["rev-parse", "--verify", `${verifiedPrCommit}^{tree}`],
+      worktreePath,
+      cmdOpts,
+    );
+    if (verifyTreeRes.stdout.trim() !== verificationRun.mergedTreeHash) {
+      throw new Error(
+        `PR commit ${verifiedPrCommit} tree (${verifyTreeRes.stdout.trim()}) does not match verified mergedTreeHash (${verificationRun.mergedTreeHash})`,
+      );
+    }
+
+    // Update invisible refs/anyprojects/pr-heads/<threadId> ONLY — NEVER move local refs/heads/<workerBranch>
+    await this.runChecked(
+      "git",
+      ["update-ref", prHeadRef, verifiedPrCommit],
+      worktreePath,
+      cmdOpts,
+    );
+
+    const pushDestination = options.pushTargetUrl
+      ? assertNonEmptyFlagSafe("pushTargetUrl", options.pushTargetUrl)
+      : remote;
+    await this.runChecked(
+      "git",
+      ["push", pushDestination, `${verifiedPrCommit}:refs/heads/${branchName}`],
+      worktreePath,
+      cmdOpts,
+    );
+
+    return { branchName, baseBranch, verifiedPrCommit };
   }
 
   /**
    * Validates the worker worktree and branch, optionally commits uncommitted changes,
    * pushes the branch via `git push -u <remote> <branchName>`, and opens a GitHub PR
    * via `gh pr create` using strictly `execFile` (zero shell interpolation).
+   *
+   * When `verificationSpec` has `commands.length > 0`, enforces §2.4 tree-bound gates,
+   * forbids uncommitted staging / local worker branch movement, pushes `verifiedPrCommit`
+   * tracked via `refs/anyprojects/pr-heads/<threadId>`, and skips `gh pr create` when an
+   * open PR already exists.
    */
   async createPullRequest(options: CreatePullRequestOptions): Promise<CreatePullRequestResult> {
     if (options.signal?.aborted) {
@@ -933,9 +1440,14 @@ export class GitHubPrService {
       timeoutMs: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
     });
 
+    const isVerifiedRepo =
+      options.verificationSpec !== null &&
+      options.verificationSpec !== undefined &&
+      options.verificationSpec.commands.length > 0;
+
     // Hold per-repo Semaphore(1) ONLY for local Git mutations (staging/committing/pushing),
     // then release it before invoking remote GitHub CLI network APIs (`gh pr create` / `gh api`).
-    const { baseTarget, headTarget, branchName, baseBranch, committed } =
+    const { baseTarget, headTarget, branchName, baseBranch, committed, verifiedPrCommit } =
       await this.semaphores.runExclusive(
         lockKey,
         async () => {
@@ -971,6 +1483,35 @@ export class GitHubPrService {
               resolvedHeadTarget &&
               resolvedHeadTarget.repoSpecifier !== resolvedBaseTarget.repoSpecifier,
           );
+
+          if (isVerifiedRepo && options.verificationSpec) {
+            const verifiedRes = await this.pushVerifiedPrCommitLocked({
+              threadId: options.threadId,
+              repoId: options.repoId,
+              worktreePath,
+              baseBranch: requestedBaseBranch,
+              ...(options.branchName ? { branchName: options.branchName } : {}),
+              remote,
+              ...(options.pushTargetUrl ? { pushTargetUrl: options.pushTargetUrl } : {}),
+              ...(options.baseRemoteRef !== undefined
+                ? { baseRemoteRef: options.baseRemoteRef }
+                : {}),
+              allowSameBranchName: options.allowSameBranchName ?? isCrossRepo,
+              commitMessage: title,
+              verificationSpec: options.verificationSpec,
+              verificationRun: options.verificationRun,
+              cmdOpts,
+            });
+            return {
+              baseTarget: resolvedBaseTarget,
+              headTarget: resolvedHeadTarget,
+              branchName: verifiedRes.branchName,
+              baseBranch: verifiedRes.baseBranch,
+              committed: false,
+              verifiedPrCommit: verifiedRes.verifiedPrCommit,
+            };
+          }
+
           const syncRes = await this.syncAndPushBranchLocked({
             ...options,
             fallbackCommitMessage: title,
@@ -980,10 +1521,102 @@ export class GitHubPrService {
             baseTarget: resolvedBaseTarget,
             headTarget: resolvedHeadTarget,
             ...syncRes,
+            verifiedPrCommit: undefined,
           };
         },
         options.signal,
       );
+
+    if (isVerifiedRepo) {
+      if (options.hasExistingOpenPr && options.existingPrUrl) {
+        return {
+          threadId: options.threadId,
+          repoId: options.repoId,
+          prUrl: options.existingPrUrl,
+          branchName,
+          baseBranch,
+          title,
+          committed: false,
+          createdAt: this.now(),
+          updated: true,
+          ...(verifiedPrCommit ? { verifiedPrCommit } : {}),
+        };
+      }
+      const lookupTarget = headTarget ?? baseTarget;
+      if (lookupTarget !== null) {
+        const openMatch = await this.findPullRequestByState({
+          state: "open",
+          worktreePath,
+          baseBranch,
+          branchName,
+          baseTarget,
+          expectedTarget: lookupTarget,
+          cmdOpts,
+        });
+        if (openMatch) {
+          return {
+            threadId: options.threadId,
+            repoId: options.repoId,
+            prUrl: openMatch.prUrl,
+            branchName,
+            baseBranch,
+            title,
+            committed: false,
+            createdAt: this.now(),
+            updated: true,
+            ...(verifiedPrCommit ? { verifiedPrCommit } : {}),
+          };
+        }
+      } else {
+        const listRes = await this.runRunner(
+          "gh",
+          [
+            "pr",
+            "list",
+            "--base",
+            baseBranch,
+            "--head",
+            branchName,
+            "--state",
+            "open",
+            "--json",
+            "url",
+            "--limit",
+            "1",
+          ],
+          worktreePath,
+          cmdOpts,
+        );
+        if (listRes.exitCode === 0 && !listRes.executionError && listRes.stdout.trim()) {
+          let parsedList: unknown = null;
+          try {
+            parsedList = JSON.parse(listRes.stdout);
+          } catch {
+            parsedList = null;
+          }
+          if (
+            Array.isArray(parsedList) &&
+            parsedList[0] &&
+            typeof parsedList[0] === "object" &&
+            typeof (parsedList[0] as { url?: unknown }).url === "string" &&
+            (parsedList[0] as { url: string }).url.trim().length > 0
+          ) {
+            return {
+              threadId: options.threadId,
+              repoId: options.repoId,
+              prUrl: (parsedList[0] as { url: string }).url.trim(),
+              branchName,
+              baseBranch,
+              title,
+              committed: false,
+              createdAt: this.now(),
+              updated: true,
+              ...(verifiedPrCommit ? { verifiedPrCommit } : {}),
+            };
+          }
+        }
+      }
+    }
 
     const [headOwner = "", headRepoName = ""] = headTarget ? headTarget.ownerRepo.split("/") : [];
 
@@ -1066,6 +1699,8 @@ export class GitHubPrService {
       title,
       committed,
       createdAt: this.now(),
+      ...(isVerifiedRepo ? { updated: false } : {}),
+      ...(verifiedPrCommit ? { verifiedPrCommit } : {}),
     };
   }
 
@@ -1549,4 +2184,14 @@ export class GitHubPrService {
     const match = await this.findExistingPullRequest(options);
     return match?.prUrl ?? null;
   }
+}
+
+export async function fetchRemoteBaseBranch(
+  options: FetchRemoteBaseBranchOptions,
+): Promise<FetchRemoteBaseBranchResult> {
+  const service = new GitHubPrService({
+    ...(options.runner ? { runner: options.runner } : {}),
+    semaphores: options.semaphores ?? defaultRepoSemaphorePool,
+  });
+  return service.fetchRemoteBaseBranch(options);
 }

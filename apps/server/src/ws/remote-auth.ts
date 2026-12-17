@@ -1,6 +1,12 @@
 import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
-import type { PairedDeviceRecord, RemoteAuthContext } from "@anyprojects/contracts";
-import { LOCAL_AUTH_CONTEXT } from "@anyprojects/contracts";
+import {
+  LOCAL_AUTH_CONTEXT,
+  LOCAL_WS_TOKEN_HEADER,
+  LOCAL_WS_TOKEN_QUERY_PARAM,
+  type PairedDeviceRecord,
+  type RemoteAuthContext,
+} from "@anyprojects/contracts";
+import { constantTimeTokenEqual, isValidLocalWsToken } from "./local-token.js";
 
 /** WS close code: remote connection without a valid device token. */
 export const WS_CLOSE_REMOTE_AUTH_REQUIRED = 4401;
@@ -21,16 +27,8 @@ const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["127.0.0.1", "localhost
  * `127.0.0.1:<port>`, so their presence MUST force remote authentication even though the TCP
  * peer is loopback.
  */
-const PROXY_HEADERS: readonly string[] = [
-  "tailscale-user-login",
-  "tailscale-user-name",
-  "tailscale-user-profile-pic",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
-  "forwarded",
-  "x-real-ip",
-];
+const PROXY_HEADER_PREFIXES: readonly string[] = ["tailscale-user-", "x-forwarded-"];
+const PROXY_EXACT_HEADERS: ReadonlySet<string> = new Set(["forwarded", "x-real-ip"]);
 
 export function isLoopbackAddress(address: string | undefined | null): boolean {
   return typeof address === "string" && LOOPBACK_ADDRESSES.has(address);
@@ -94,10 +92,20 @@ function headerValue(headers: IncomingHttpHeaders, name: string): string | undef
 }
 
 function hasProxyHeaders(headers: IncomingHttpHeaders): boolean {
-  return PROXY_HEADERS.some((name) => {
+  for (const name of Object.keys(headers)) {
+    const lower = name.toLowerCase();
+    const isProxyName =
+      PROXY_EXACT_HEADERS.has(lower) ||
+      PROXY_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+    if (!isProxyName) {
+      continue;
+    }
     const value = headerValue(headers, name);
-    return typeof value === "string" && value.length > 0;
-  });
+    if (typeof value === "string" && value.length > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const BEARER_TOKEN_RE = /^Bearer\s+(\S+)\s*$/i;
@@ -127,6 +135,29 @@ export function extractRequestToken(req: Pick<IncomingMessage, "headers" | "url"
   return null;
 }
 
+/** Local loopback WS capability token from `X-AnyProjects-Local-Token` or `?localToken=`. */
+export function extractLocalWsToken(req: Pick<IncomingMessage, "headers" | "url">): string | null {
+  const headerToken = headerValue(req.headers, LOCAL_WS_TOKEN_HEADER);
+  if (typeof headerToken === "string") {
+    const trimmed = headerToken.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const rawUrl = req.url;
+  if (!rawUrl?.includes("?")) {
+    return null;
+  }
+  try {
+    const url = new URL(rawUrl, "http://localhost");
+    const token = url.searchParams.get(LOCAL_WS_TOKEN_QUERY_PARAM);
+    if (token && token.length > 0) {
+      return token;
+    }
+  } catch {
+    // malformed URL: no local token
+  }
+  return null;
+}
+
 function extractClientQueryParam(req: Pick<IncomingMessage, "url">): string | null {
   const rawUrl = req.url;
   if (!rawUrl?.includes("?")) {
@@ -141,13 +172,18 @@ function extractClientQueryParam(req: Pick<IncomingMessage, "url">): string | nu
 }
 
 export type ConnectionClassification =
-  | { readonly kind: "local" }
+  | { readonly kind: "local"; readonly localToken: string | null }
   | { readonly kind: "remote"; readonly token: string | null; readonly reason: string };
 
 /**
- * Local ONLY when the TCP peer is loopback AND no proxy/Tailscale headers are present AND the
- * `Host` header (when present) names a loopback host AND the client did not opt into token/mobile
- * auth. Everything else (Tailscale serve, LAN, `*.ts.net` Host, `?client=mobile`) is remote.
+ * Step 1 (Proxy / Remote FIRST — never bypassable by `localToken`):
+ * `?client=mobile`, non-loopback peer, proxy/Tailscale headers, non-loopback `Host`, or
+ * `x-anyprojects-remote: 1` MUST always classify as `remote`.
+ *
+ * Step 2 (Direct loopback):
+ * If a device token (`Authorization: Bearer` / `?token=`, e.g. `apd_...`) is supplied, classify
+ * as `remote`. Otherwise classify as `local` carrying `localToken` for mandatory constant-time
+ * verification in `authenticateConnection`.
  */
 export function classifyConnection(
   req: Pick<IncomingMessage, "headers" | "url"> & {
@@ -174,7 +210,7 @@ export function classifyConnection(
   if (token !== null) {
     return { kind: "remote", token, reason: "device token supplied" };
   }
-  return { kind: "local" };
+  return { kind: "local", localToken: extractLocalWsToken(req) };
 }
 
 export interface RemoteAuthenticator {
@@ -191,8 +227,16 @@ export type AuthenticationOutcome =
 export function authenticateConnection(
   classification: ConnectionClassification,
   authenticator: RemoteAuthenticator | null,
+  expectedLocalToken?: string | null,
 ): AuthenticationOutcome {
   if (classification.kind === "local") {
+    if (
+      !isValidLocalWsToken(expectedLocalToken) ||
+      !isValidLocalWsToken(classification.localToken) ||
+      !constantTimeTokenEqual(classification.localToken, expectedLocalToken)
+    ) {
+      return { ok: false, reason: WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON };
+    }
     return { ok: true, context: LOCAL_AUTH_CONTEXT };
   }
   if (classification.token === null || authenticator === null) {

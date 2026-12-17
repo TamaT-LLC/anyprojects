@@ -10,6 +10,7 @@ export const DESKTOP_BRIDGE_GLOBAL = "anyprojectsDesktop";
 
 export const DESKTOP_IPC_CHANNELS = {
   getStatus: "anyprojects:desktop:get-status",
+  getLocalWsToken: "anyprojects:desktop:get-local-ws-token",
   drainAndInstallUpdate: "anyprojects:desktop:drain-and-install-update",
   cancelDrain: "anyprojects:desktop:cancel-drain",
   forceInterruptAndDrain: "anyprojects:desktop:force-interrupt-and-drain",
@@ -44,6 +45,7 @@ export interface DesktopActionResult {
 /** API exposed to the renderer as `window.anyprojectsDesktop`. */
 export interface AnyProjectsDesktopBridge {
   getStatus(): Promise<DesktopStatusPayload>;
+  getLocalWsToken(): Promise<string | null>;
   drainAndInstallUpdate(): Promise<DesktopActionResult>;
   cancelDrain(): Promise<DesktopActionResult>;
   forceInterruptAndDrain(reason?: string): Promise<DesktopActionResult>;
@@ -78,6 +80,8 @@ function subscribe<T>(
 export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBridge {
   return {
     getStatus: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getStatus) as Promise<DesktopStatusPayload>,
+    getLocalWsToken: () =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken) as Promise<string | null>,
     drainAndInstallUpdate: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate) as Promise<DesktopActionResult>,
     cancelDrain: () => ipc.invoke(DESKTOP_IPC_CHANNELS.cancelDrain) as Promise<DesktopActionResult>,

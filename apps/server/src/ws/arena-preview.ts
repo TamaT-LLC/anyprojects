@@ -331,6 +331,11 @@ export class ArenaPreviewSession {
     this.candidates = candidates;
   }
 
+  get port(): number | null {
+    const addr = this.server?.address();
+    return addr && typeof addr !== "string" ? addr.port : null;
+  }
+
   isCurrent(state: OrchestratorState, projectId: string): boolean {
     const next = previewCandidates(state, projectId, this.arenaId);
     return (

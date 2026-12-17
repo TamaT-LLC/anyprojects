@@ -39,11 +39,199 @@ export const THREAD_COLUMNS_SQL = `
   latest_checkpoint_summary TEXT,
   latest_checkpoint_ref TEXT,
   conflict_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+  repair_attempts_since_user INTEGER NOT NULL DEFAULT 0,
+  pending_verification_turn_id TEXT,
+  plan_id TEXT,
+  plan_node_id TEXT,
   revision INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   ${LIBRARY_COLUMNS_SQL},
   CHECK (role = 'chat' OR project_id IS NOT NULL)`;
+
+export const TURNS_COLUMNS_SQL = `
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine_session_id TEXT REFERENCES engine_sessions(id),
+  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN (
+    'user', 'inbox', 'handover', 'subscription', 'finish_nudge',
+    'verification_repair', 'coordinator_steer'
+  )),
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
+  ordinal INTEGER,
+  preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
+  start_checkpoint_ref TEXT,
+  end_checkpoint_ref TEXT,
+  error_kind TEXT,
+  error_detail TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER`;
+
+export const PHASE7_TABLES_SQL = `
+-- 9. Phase 7: Repository Verification Specs & Immutable Evidence Ledger
+CREATE TABLE IF NOT EXISTS repository_verification_specs (
+  repo_id TEXT PRIMARY KEY REFERENCES project_repositories(id),
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  commands_json TEXT NOT NULL DEFAULT '[]',
+  surface_globs_json TEXT NOT NULL,
+  test_globs_json TEXT NOT NULL,
+  spec_hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS verification_runs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT REFERENCES turns(id),
+  checkpoint_ref TEXT NOT NULL,
+  base_ref TEXT,
+  base_target TEXT CHECK (base_target IS NULL OR base_target IN ('local', 'remote')),
+  base_sha TEXT,
+  head_tree_hash TEXT,
+  merged_tree_hash TEXT,
+  verified_commit_sha TEXT,
+  spec_hash TEXT NOT NULL,
+  requested_scope TEXT NOT NULL CHECK (requested_scope IN ('contract_partial', 'full_adoptable')),
+  adoptable INTEGER NOT NULL DEFAULT 0 CHECK (adoptable IN (0, 1)),
+  executed_command_ids_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL CHECK (status IN (
+    'queued', 'awaiting_approval', 'running', 'passed', 'failed', 'rejected', 'unmergeable', 'error', 'interrupted'
+  )),
+  failure_kind TEXT CHECK (failure_kind IN ('command_exit', 'timeout', 'signal', 'locked_tests_touched')),
+  exit_code INTEGER,
+  failed_command_id TEXT,
+  error_kind TEXT,
+  log_blob_sha256 TEXT REFERENCES blobs(sha256),
+  log_digest TEXT,
+  surface_touched INTEGER NOT NULL DEFAULT 0,
+  upstream_locked_tests_touched INTEGER NOT NULL DEFAULT 0,
+  touched_surface_paths_json TEXT NOT NULL DEFAULT '[]',
+  test_delta_json TEXT NOT NULL DEFAULT '{}',
+  conflicting_files_json TEXT NOT NULL DEFAULT '[]',
+  sandbox_mode TEXT CHECK (sandbox_mode IN ('os_sandbox', 'human_approved_unsandboxed')),
+  env_fingerprint TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  CHECK (
+    status NOT IN ('passed', 'failed', 'unmergeable')
+    OR (base_sha IS NOT NULL AND head_tree_hash IS NOT NULL)
+  ),
+  CHECK (
+    adoptable = 0
+    OR (status = 'passed' AND requested_scope = 'full_adoptable' AND merged_tree_hash IS NOT NULL AND upstream_locked_tests_touched = 0)
+  )
+);
+
+CREATE TABLE IF NOT EXISTS review_verdicts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT REFERENCES project_repositories(id),
+  reviewer_thread_id TEXT NOT NULL REFERENCES threads(id),
+  target_thread_id TEXT NOT NULL REFERENCES threads(id),
+  target_tree_hash TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('approve', 'request_changes', 'comment')),
+  independence TEXT NOT NULL CHECK (independence IN ('independent', 'degraded')),
+  reviewer_family TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  findings_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+
+-- 10. Phase 7 / 7.5: Unified Decision Queue (@chats NULL project_id supported) & Static Execution Plans
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id),
+  thread_id TEXT REFERENCES threads(id),
+  kind TEXT NOT NULL CHECK (kind IN (
+    'plan_approval', 'permission', 'question', 'adopt',
+    'repair_exhausted', 'failover', 'context_proposal'
+  )),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'resolved', 'superseded', 'expired')),
+  trust_level TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_level IN ('trusted', 'untrusted')),
+  source_ref_id TEXT NOT NULL,
+  risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN ('low', 'medium', 'high', 'critical')),
+  reason TEXT,
+  question TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  recommended_option_id TEXT,
+  evidence_json TEXT,
+  blocking_scope_json TEXT NOT NULL,
+  default_on_idle TEXT NOT NULL DEFAULT 'hold_blocked_continue_others',
+  chosen_option_id TEXT,
+  response_note TEXT,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  CHECK (project_id IS NOT NULL OR (kind = 'permission' AND thread_id IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS execution_plans (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  coordinator_thread_id TEXT NOT NULL REFERENCES threads(id),
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  template TEXT NOT NULL CHECK (template IN ('custom', 'parallel_implement', 'contract_separated')),
+  status TEXT NOT NULL CHECK (status IN (
+    'awaiting_approval', 'running', 'blocked', 'completed', 'cancelled'
+  )),
+  permission_envelope_json TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS execution_plan_nodes (
+  plan_id TEXT NOT NULL REFERENCES execution_plans(id),
+  node_id TEXT NOT NULL,
+  stage TEXT NOT NULL CHECK (stage IN ('contract', 'implement', 'audit')),
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  scope_hints_json TEXT NOT NULL DEFAULT '[]',
+  lock_upstream_tests INTEGER NOT NULL DEFAULT 0,
+  locked_test_paths_json TEXT NOT NULL DEFAULT '[]',
+  requested_slot TEXT,
+  assigned_thread_id TEXT REFERENCES threads(id),
+  status TEXT NOT NULL CHECK (status IN (
+    'pending', 'ready', 'running', 'verifying', 'verified', 'blocked', 'failed', 'cancelled'
+  )),
+  verified_run_id TEXT REFERENCES verification_runs(id),
+  PRIMARY KEY (plan_id, node_id)
+);
+
+-- Phase 7 record-only table (source for Phase 8 routing recommendations)
+CREATE TABLE IF NOT EXISTS routing_outcomes (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  slot TEXT NOT NULL,
+  profile_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  family TEXT NOT NULL,
+  first_pass_verified INTEGER,
+  repair_attempts INTEGER NOT NULL DEFAULT 0,
+  final_verified INTEGER,
+  adopted INTEGER NOT NULL DEFAULT 0,
+  arena_group_id TEXT,
+  recorded_at INTEGER NOT NULL
+);`;
+
+export const PHASE7_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_verification_runs_thread
+  ON verification_runs(thread_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_verification_runs_tree
+  ON verification_runs(repo_id, merged_tree_hash, spec_hash, adoptable);
+CREATE INDEX IF NOT EXISTS idx_review_verdicts_target
+  ON review_verdicts(target_thread_id, target_tree_hash);
+CREATE INDEX IF NOT EXISTS idx_decisions_project_pending
+  ON decisions(project_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_decisions_thread_pending
+  ON decisions(thread_id, status, created_at);`;
 
 export const MAIN_DB_SCHEMA_SQL = `
 -- 1. Event Sourcing & Outbox Core
@@ -103,6 +291,8 @@ CREATE TABLE IF NOT EXISTS projects (
   worktree_setup_script TEXT,
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
+  auto_repair_enabled INTEGER NOT NULL DEFAULT 0,
+  max_repair_attempts INTEGER NOT NULL DEFAULT 2 CHECK (max_repair_attempts BETWEEN 1 AND 3),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   ${LIBRARY_COLUMNS_SQL}
@@ -149,21 +339,7 @@ CREATE TABLE IF NOT EXISTS engine_sessions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
 
-CREATE TABLE IF NOT EXISTS turns (
-  id TEXT PRIMARY KEY,
-  thread_id TEXT NOT NULL REFERENCES threads(id),
-  engine_session_id TEXT REFERENCES engine_sessions(id),
-  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('user', 'inbox', 'handover', 'subscription', 'finish_nudge')),
-  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
-  status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
-  ordinal INTEGER,
-  preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
-  start_checkpoint_ref TEXT,
-  end_checkpoint_ref TEXT,
-  error_kind TEXT,
-  error_detail TEXT,
-  started_at INTEGER NOT NULL,
-  ended_at INTEGER
+CREATE TABLE IF NOT EXISTS turns (${TURNS_COLUMNS_SQL}
 );
 
 -- 4. Timeline Items & Permissions
@@ -437,6 +613,8 @@ CREATE TABLE IF NOT EXISTS pending_worker_launches (
   btw_meta_json TEXT,
   created_at INTEGER NOT NULL
 );
+
+${PHASE7_TABLES_SQL}
 `;
 
 /**
@@ -508,6 +686,7 @@ CREATE INDEX IF NOT EXISTS idx_push_subs_device_updated
   ON device_push_subscriptions(device_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_push_subs_token
   ON device_push_subscriptions(push_token);
+${PHASE7_INDEXES_SQL}
 `;
 
 export const JOURNAL_DB_SCHEMA_SQL = `

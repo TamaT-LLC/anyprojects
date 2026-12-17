@@ -28,6 +28,14 @@ import type {
 } from "./domain.js";
 import type { EngineId, ModelCatalog } from "./engines.js";
 import type { SystemEvent } from "./events.js";
+import type {
+  Decision,
+  ExecutionPlan,
+  ExecutionPlanNode,
+  RepositoryVerificationSpec,
+  ReviewVerdict,
+  VerificationRun,
+} from "./evidence.js";
 import type { LibraryItem } from "./library.js";
 import type {
   IssuedDeviceToken,
@@ -106,7 +114,16 @@ export type ProjectionOp =
   | { readonly op: "circuit.updated"; readonly circuit: EngineCircuitStatus }
   | { readonly op: "failover.upserted"; readonly suggestion: FailoverSuggestion }
   | { readonly op: "subscription.upserted"; readonly subscription: SubscriptionRecord }
-  | { readonly op: "subscription.removed"; readonly subscriptionId: string };
+  | { readonly op: "subscription.removed"; readonly subscriptionId: string }
+  | { readonly op: "verificationSpec.upserted"; readonly spec: RepositoryVerificationSpec }
+  | { readonly op: "verificationRun.upserted"; readonly run: VerificationRun }
+  | { readonly op: "reviewVerdict.recorded"; readonly verdict: ReviewVerdict }
+  | { readonly op: "decision.upserted"; readonly decision: Decision }
+  | {
+      readonly op: "plan.upserted";
+      readonly plan: ExecutionPlan;
+      readonly nodes: readonly ExecutionPlanNode[];
+    };
 
 export type McpUdsMethod = "initialize" | "tools/list" | "tools/call";
 
@@ -165,6 +182,18 @@ export interface WorkspaceProjectionSnapshot {
   readonly failoverSuggestions?: Readonly<Record<string, FailoverSuggestion>>;
   /** Phase 5: subscriptions of `projectId`, keyed by subscription id. */
   readonly subscriptions?: Readonly<Record<string, SubscriptionRecord>>;
+  /** Phase 7: repository verification specs keyed by `repoId`. */
+  readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>>;
+  /** Phase 7: verification runs keyed by `run.id`. */
+  readonly verificationRuns?: Readonly<Record<string, VerificationRun>>;
+  /** Phase 7: structured review verdicts keyed by `verdict.id`. */
+  readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>>;
+  /** Phase 7 / 7.5: unified human decisions keyed by `decision.id`. */
+  readonly decisions?: Readonly<Record<string, Decision>>;
+  /** Phase 7.5: static execution plans keyed by `plan.id`. */
+  readonly executionPlans?: Readonly<Record<string, ExecutionPlan>>;
+  /** Phase 7.5: execution plan nodes grouped by `planId`. */
+  readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>>;
   /** Phase 5 (daemon-wide): paired remote devices keyed by device id. Never includes tokens. */
   readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
   readonly tailscaleStatus?: TailscaleStatus | null;

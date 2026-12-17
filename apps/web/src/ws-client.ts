@@ -4,7 +4,9 @@ import {
   type ClientFrame,
   type CloudflaredMode,
   type EngineId,
+  type ExtraAllowedCommandRule,
   isClientFrameAllowedForAuthContext,
+  type MaxRepairAttempts,
   type ModelCatalog,
   type PermissionDecision,
   type PushPlatform,
@@ -23,6 +25,7 @@ import {
   type TaskStatus,
   type ThreadOrigin,
   type ThreadRole,
+  type VerificationCommandSpec,
 } from "@anyprojects/contracts";
 import { batch, createSignal } from "solid-js";
 import { ulid } from "ulid";
@@ -33,9 +36,12 @@ import {
 } from "./arena-preview.js";
 import { isModelCatalog } from "./model-options.js";
 import {
+  appendLocalWsTokenToWsUrl,
   appendPairingTokenToWsUrl,
+  consumeLocalWsTokenFromWindow,
   consumePairingTokenFromWindow,
   isLoopbackHostname,
+  isPlausibleLocalWsToken,
   isTrustedPairingTokenWsUrl,
   type RemoteAuthState,
   resolveRemoteAuthStateForCloseCode,
@@ -63,6 +69,33 @@ const PRE_PARSED_FRAME_SYMBOL = Symbol.for("anyprojects.ws.preParsedFrame");
 const MAX_RECONNECT_MS = 5_000;
 const DEFAULT_DIFF_REQUEST_TIMEOUT_MS = 10_000;
 
+function isLoopbackWsUrl(wsUrl: string): boolean {
+  try {
+    const parsed = new URL(wsUrl);
+    if (
+      (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false;
+    }
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function getDesktopLocalWsTokenFetcher(): (() => Promise<string | null>) | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const bridge = (
+    window as { anyprojectsDesktop?: { getLocalWsToken?: () => Promise<string | null> } }
+  ).anyprojectsDesktop;
+  const fn = bridge?.getLocalWsToken;
+  return typeof fn === "function" ? () => fn.call(bridge) : null;
+}
+
 export interface WorkspaceWsClientOptions {
   readonly store: WorkspaceStore;
   readonly url?: string;
@@ -75,6 +108,11 @@ export interface WorkspaceWsClientOptions {
    * boot; `null` = no token. Kept in memory only (never written to Web Storage).
    */
   readonly pairingToken?: string | null;
+  /**
+   * Local loopback WS token (`apl_...`). `undefined` = consume `?localToken=` or dev global once
+   * on boot; `null` = no local token. Kept in memory only (never written to Web Storage).
+   */
+  readonly localToken?: string | null;
   /** Additional explicitly trusted `ws:` / `wss:` origins allowed to receive the pairing token. */
   readonly trustedWsOrigins?: readonly string[];
   /** Explicitly allows `wss://*.ts.net` targets to receive the pairing token when configured. */
@@ -224,6 +262,7 @@ function resolveConfiguredWsTrustOptions(options: WorkspaceWsClientOptions): WsT
 export interface SwitchEndpointOptions {
   readonly url: string;
   readonly pairingToken?: string | null;
+  readonly localToken?: string | null;
   readonly createSocket?: (url: string) => WebSocketLike;
   readonly trustedWsOrigins?: readonly string[];
   readonly allowTailscaleWss?: boolean;
@@ -251,6 +290,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       ? consumedToken
       : null;
   const [hasPairingToken, setHasPairingToken] = createSignal(pairingToken !== null);
+  const consumedLocalToken =
+    options.localToken !== undefined ? options.localToken : consumeLocalWsTokenFromWindow();
+  let localToken: string | null =
+    consumedLocalToken !== null && isPlausibleLocalWsToken(consumedLocalToken)
+      ? consumedLocalToken.trim()
+      : null;
+  let allowDesktopLocalToken = options.localToken === undefined;
+  let desktopTokenRefreshedForAttempt = false;
+  let connectGeneration = 0;
 
   let socket: WebSocketLike | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -572,10 +620,28 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
   }
 
+  function applyAuthFailure(nextAuthState: Exclude<RemoteAuthState, "ok">): void {
+    // Auth failures are terminal until the user supplies a (new) pairing token:
+    // never spin the reconnect loop against a 4401/4403.
+    if (nextAuthState === "remoteRevoked") {
+      pairingToken = null;
+    }
+    batch(() => {
+      store.clearDiffLoading();
+      if (nextAuthState === "remoteRevoked") {
+        setHasPairingToken(false);
+      }
+      setAuthState(nextAuthState);
+      setReconnectAttempt(0);
+      setStatus("disconnected");
+    });
+  }
+
   function connect(): void {
     if (disposed) {
       return;
     }
+    const gen = ++connectGeneration;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -604,8 +670,53 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       store.clearDiffLoading();
     });
 
+    if (
+      allowDesktopLocalToken &&
+      localToken === null &&
+      pairingToken === null &&
+      isLoopbackWsUrl(activeWsUrl) &&
+      !desktopTokenRefreshedForAttempt
+    ) {
+      const fetchToken = getDesktopLocalWsTokenFetcher();
+      if (fetchToken) {
+        desktopTokenRefreshedForAttempt = true;
+        void Promise.resolve()
+          .then(fetchToken)
+          .then((fetched) => {
+            if (disposed || gen !== connectGeneration) {
+              return;
+            }
+            if (typeof fetched === "string" && isPlausibleLocalWsToken(fetched)) {
+              localToken = fetched.trim();
+            }
+            openSocket();
+          })
+          .catch(() => {
+            if (disposed || gen !== connectGeneration) {
+              return;
+            }
+            openSocket();
+          });
+        return;
+      }
+    }
+
+    openSocket();
+  }
+
+  function openSocket(): void {
+    if (disposed) {
+      return;
+    }
+    const urlWithPairing = appendPairingTokenToWsUrl(
+      activeWsUrl,
+      pairingToken,
+      activeWsTrustOptions,
+    );
     const ws = activeCreateSocket(
-      appendPairingTokenToWsUrl(activeWsUrl, pairingToken, activeWsTrustOptions),
+      appendLocalWsTokenToWsUrl(urlWithPairing, localToken, {
+        hasPairingToken: pairingToken !== null,
+      }),
     );
     socket = ws;
 
@@ -613,6 +724,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws || disposed) {
         return;
       }
+      desktopTokenRefreshedForAttempt = false;
       if (hasDisconnectedOnce) {
         hasDisconnectedOnce = false;
         store.dismissPairingTicket();
@@ -736,20 +848,47 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       const nextAuthState = resolveRemoteAuthStateForCloseCode(ev?.code);
       if (nextAuthState !== "ok") {
-        // Auth failures are terminal until the user supplies a (new) pairing token:
-        // never spin the reconnect loop against a 4401/4403.
-        if (nextAuthState === "remoteRevoked") {
-          pairingToken = null;
-        }
-        batch(() => {
-          store.clearDiffLoading();
-          if (nextAuthState === "remoteRevoked") {
-            setHasPairingToken(false);
+        if (
+          nextAuthState === "remoteAuthRequired" &&
+          allowDesktopLocalToken &&
+          pairingToken === null &&
+          isLoopbackWsUrl(activeWsUrl) &&
+          !desktopTokenRefreshedForAttempt
+        ) {
+          const fetchToken = getDesktopLocalWsTokenFetcher();
+          if (fetchToken) {
+            desktopTokenRefreshedForAttempt = true;
+            const retryGen = ++connectGeneration;
+            batch(() => {
+              store.clearDiffLoading();
+              setStatus("reconnecting");
+            });
+            void Promise.resolve()
+              .then(fetchToken)
+              .then((fetched) => {
+                if (disposed || retryGen !== connectGeneration) {
+                  return;
+                }
+                const trimmed =
+                  typeof fetched === "string" && isPlausibleLocalWsToken(fetched)
+                    ? fetched.trim()
+                    : null;
+                if (trimmed !== null && trimmed !== localToken) {
+                  localToken = trimmed;
+                  connect();
+                  return;
+                }
+                applyAuthFailure("remoteAuthRequired");
+              })
+              .catch(() => {
+                if (!disposed && retryGen === connectGeneration) {
+                  applyAuthFailure("remoteAuthRequired");
+                }
+              });
+            return;
           }
-          setAuthState(nextAuthState);
-          setReconnectAttempt(0);
-          setStatus("disconnected");
-        });
+        }
+        applyAuthFailure(nextAuthState);
         return;
       }
       batch(() => {
@@ -843,6 +982,25 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       pairingToken = null;
     }
 
+    if (next.localToken !== undefined) {
+      allowDesktopLocalToken = false;
+      localToken =
+        next.localToken !== null && isPlausibleLocalWsToken(next.localToken)
+          ? next.localToken.trim()
+          : null;
+    } else if (
+      next.resetSubscription &&
+      next.pairingToken !== undefined &&
+      next.pairingToken !== null
+    ) {
+      allowDesktopLocalToken = false;
+      localToken = null;
+    } else if (next.resetSubscription && pairingToken === null) {
+      allowDesktopLocalToken = true;
+    }
+    desktopTokenRefreshedForAttempt = false;
+    connectGeneration += 1;
+
     batch(() => {
       if (next.resetSubscription === true) {
         activeProjectId = next.initialProjectId ?? CHAT_SCOPE;
@@ -873,6 +1031,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    desktopTokenRefreshedForAttempt = false;
     connect();
   }
 
@@ -886,6 +1045,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function disconnect(): void {
+    connectGeneration += 1;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -1565,6 +1725,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly maxAutonomousTurns?: number;
     readonly routingPreset?: RoutingPreset;
     readonly requireIndependentReview?: boolean;
+    readonly autoRepairEnabled?: boolean;
+    readonly maxRepairAttempts?: MaxRepairAttempts;
   }) {
     const commandId = ulid();
     store.trackPendingCommand({
@@ -1590,6 +1752,106 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         ...(input.routingPreset !== undefined ? { routingPreset: input.routingPreset } : {}),
         ...(input.requireIndependentReview !== undefined
           ? { requireIndependentReview: input.requireIndependentReview }
+          : {}),
+        ...(input.autoRepairEnabled !== undefined
+          ? { autoRepairEnabled: input.autoRepairEnabled }
+          : {}),
+        ...(input.maxRepairAttempts !== undefined
+          ? { maxRepairAttempts: input.maxRepairAttempts }
+          : {}),
+      },
+      commandId,
+    );
+  }
+
+  function updateRepositoryVerificationSpec(input: {
+    readonly projectId: string;
+    readonly repoId?: string;
+    readonly commands: readonly VerificationCommandSpec[];
+    readonly surfaceGlobs?: readonly string[];
+    readonly testGlobs?: readonly string[];
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "UpdateRepositoryVerificationSpec",
+    });
+    return sendCommand(
+      {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: input.projectId,
+        ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
+        commands: input.commands.map((cmd) => ({
+          ...cmd,
+          args: [...cmd.args],
+          ...(cmd.stages !== undefined ? { stages: [...cmd.stages] } : {}),
+          ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
+        })),
+        ...(input.surfaceGlobs !== undefined ? { surfaceGlobs: [...input.surfaceGlobs] } : {}),
+        ...(input.testGlobs !== undefined ? { testGlobs: [...input.testGlobs] } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function runVerification(input: {
+    readonly projectId: string;
+    readonly repoId?: string | null;
+    readonly threadId: string;
+    readonly baseTarget?: "local" | "remote";
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "RunVerification",
+      threadId: input.threadId,
+    });
+    return sendCommand(
+      {
+        type: "RunVerification",
+        projectId: input.projectId,
+        ...(typeof input.repoId === "string" && input.repoId.length > 0
+          ? { repoId: input.repoId }
+          : {}),
+        threadId: input.threadId,
+        ...(input.baseTarget !== undefined ? { baseTarget: input.baseTarget } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function resolveDecision(input: {
+    readonly projectId: string;
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly responseNote?: string | null;
+    readonly recordToDecisionsDoc?: boolean;
+    readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "ResolveDecision",
+    });
+    return sendCommand(
+      {
+        type: "ResolveDecision",
+        projectId: input.projectId,
+        decisionId: input.decisionId,
+        optionId: input.optionId,
+        ...(typeof input.responseNote === "string" && input.responseNote.length > 0
+          ? { responseNote: input.responseNote }
+          : {}),
+        ...(input.recordToDecisionsDoc !== undefined
+          ? { recordToDecisionsDoc: input.recordToDecisionsDoc }
+          : {}),
+        ...(input.extraAllowedCommands !== undefined
+          ? {
+              extraAllowedCommands: input.extraAllowedCommands.map((rule) => ({
+                executable: rule.executable,
+                argsPrefix: [...rule.argsPrefix],
+              })),
+            }
           : {}),
       },
       commandId,
@@ -1904,6 +2166,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     acceptFailover,
     dismissFailover,
     updateProjectSettings,
+    updateRepositoryVerificationSpec,
+    runVerification,
+    resolveDecision,
     createSubscription,
     updateSubscription,
     deleteSubscription,

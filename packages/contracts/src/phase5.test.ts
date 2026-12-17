@@ -128,6 +128,7 @@ describe("remote scope gating", () => {
     "ResumeAutonomousLoop",
     "RegisterPushSubscription",
     "UnregisterPushSubscription",
+    "ResolveDecision",
   ];
 
   it("supervisor allows only permission resolution, autonomous-continue approval, and push registration", () => {

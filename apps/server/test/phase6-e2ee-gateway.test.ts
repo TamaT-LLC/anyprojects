@@ -460,7 +460,7 @@ describe("Phase 6 E2EE Gateway security, separation, and remote-auth ?client=mob
       });
 
       const closeP = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)));
-      const localRevokeWs = new WebSocket(`ws://127.0.0.1:${wsGateway.port}/ws`, {
+      const localRevokeWs = new WebSocket(wsGateway.wsUrl, {
         headers: { origin: `http://127.0.0.1:${wsGateway.port}` },
       });
       await new Promise<void>((resolve) => localRevokeWs.once("open", () => resolve()));

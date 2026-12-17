@@ -13,7 +13,11 @@ import {
   type PushNotificationSchemaLike,
   type PushNotificationsPluginLike,
 } from "../src/native-plugins.js";
-import { isLockScreenApprovalBlocked, PushClient } from "../src/push-client.js";
+import {
+  isLockScreenApprovalBlocked,
+  PushClient,
+  pushSettingsToSubscriptionFilter,
+} from "../src/push-client.js";
 import { RouteManager } from "../src/route-manager.js";
 import { sealRouteHintWithWebCrypto } from "./server-crypto-helper.js";
 
@@ -170,14 +174,61 @@ describe("push-client", () => {
       },
     });
 
-    // Lock-screen untrusted_approval action MUST be blocked from auto-approving and instead open in-app
+    // Lock-screen untrusted_approval / high-risk / critical / requiresInteractiveReview MUST be blocked
     expect(isLockScreenApprovalBlocked({ kind: "untrusted_approval" })).toBe(true);
     expect(
       isLockScreenApprovalBlocked({ kind: "permission_requested", trustLevel: "untrusted" }),
     ).toBe(true);
     expect(
-      isLockScreenApprovalBlocked({ kind: "permission_requested", trustLevel: "trusted" }),
+      isLockScreenApprovalBlocked({
+        kind: "decision_requested",
+        trustLevel: "trusted",
+        riskLevel: "high",
+      }),
+    ).toBe(true);
+    expect(
+      isLockScreenApprovalBlocked({
+        kind: "decision_requested",
+        trustLevel: "trusted",
+        riskLevel: "critical",
+      }),
+    ).toBe(true);
+    expect(
+      isLockScreenApprovalBlocked({
+        kind: "decision_requested",
+        trustLevel: "trusted",
+        riskLevel: "low",
+        requiresInteractiveReview: true,
+      }),
+    ).toBe(true);
+    expect(
+      isLockScreenApprovalBlocked({
+        kind: "decision_requested",
+        trustLevel: "trusted",
+        riskLevel: "low",
+        allowLockScreenApproval: false,
+      }),
+    ).toBe(true);
+    expect(
+      isLockScreenApprovalBlocked({
+        kind: "permission_requested",
+        trustLevel: "trusted",
+        riskLevel: "low",
+      }),
     ).toBe(false);
+
+    // Filter mapping includes Phase 7 flags (both explicit and legacy fallback)
+    expect(
+      pushSettingsToSubscriptionFilter({
+        enabled: true,
+        permissions: true,
+        taskCompleted: false,
+        errors: true,
+      }),
+    ).toMatchObject({
+      decisionRequested: true,
+      verificationReady: false,
+    });
 
     const hint = await sealRouteHintWithWebCrypto(routeHintKeyHex, "host-push-1", [
       { kind: "cloudflared", wsUrl: "wss://updated.trycloudflare.com/ws", label: "Cloudflare" },
@@ -205,6 +256,31 @@ describe("push-client", () => {
     expect(
       sentFrames.some((f) => f.t === "command" && f.payload.type === "ResolvePermission"),
     ).toBe(false);
+
+    // High-risk decision_requested action must also block lock-screen quick approval and propagate decisionId
+    const highRiskOutcome = await client.handlePushActionPerformed({
+      actionId: "APPROVE_FROM_LOCK_SCREEN",
+      notification: {
+        id: "notif-dec-1",
+        title: "Approve unsandboxed verification?",
+        data: {
+          kind: "decision_requested",
+          trustLevel: "trusted",
+          riskLevel: "critical",
+          requiresInteractiveReview: true,
+          hostId: "host-push-1",
+          projectId: "proj-1",
+          threadId: "thread-1",
+          decisionId: "dec-99",
+        },
+      },
+    });
+    expect(highRiskOutcome.blockedLockScreenApproval).toBe(true);
+    expect(highRiskOutcome.deepLink?.url).toContain("decisionId=dec-99");
+    expect(highRiskOutcome.deepLink?.url).toContain("requiresInAppApproval=1");
+    expect(sentFrames.some((f) => f.t === "command" && f.payload.type === "ResolveDecision")).toBe(
+      false,
+    );
     expect(routeManager.selectBestRouteForActiveTarget()?.wsUrl).toBe(
       "wss://updated.trycloudflare.com/ws",
     );

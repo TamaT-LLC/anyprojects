@@ -1,4 +1,4 @@
-import type { ThreadRole } from "@anyprojects/contracts";
+import type { ThreadRole, WorkerIntentRole } from "@anyprojects/contracts";
 
 export const ANYPROJECTS_MCP_SERVER_NAME = "anyprojects" as const;
 export const ANYPROJECTS_MCP_PROTOCOL_VERSION = "2024-11-05" as const;
@@ -437,11 +437,55 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
   },
 ] as const;
 
+export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
+  name: "submit_review",
+  description:
+    "Record an independent structured review verdict bound to a target Worker thread and tree hash. Required for review workers before calling finish.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      targetThreadId: {
+        type: "string",
+        description: "Target Worker thread ID whose changes are being reviewed.",
+      },
+      targetTreeHash: {
+        type: "string",
+        description: "Target Git tree hash (mergedTreeHash or headTreeHash) being reviewed.",
+      },
+      verdict: {
+        type: "string",
+        enum: ["approve", "request_changes", "comment"],
+        description: "Structured review verdict.",
+      },
+      summary: {
+        type: "string",
+        description: "Concise summary of the review findings and decision rationale.",
+      },
+      findingsJson: {
+        type: "string",
+        description:
+          "Optional JSON-encoded array of structured findings ({ severity: 'info' | 'warning' | 'error' | 'critical', file?, line?, message, suggestion? }).",
+      },
+    },
+    required: ["targetThreadId", "targetTreeHash", "verdict", "summary"],
+    additionalProperties: false,
+  },
+};
+
+export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
+  ...WORKER_TOOLS,
+  SUBMIT_REVIEW_TOOL,
+] as const;
+
 export const COORDINATOR_TOOL_NAMES: readonly string[] = COORDINATOR_TOOLS.map((tool) => tool.name);
 export const WORKER_TOOL_NAMES: readonly string[] = WORKER_TOOLS.map((tool) => tool.name);
+export const REVIEW_WORKER_TOOL_NAMES: readonly string[] = REVIEW_WORKER_TOOLS.map(
+  (tool) => tool.name,
+);
 
 const COORDINATOR_TOOL_NAME_SET: ReadonlySet<string> = new Set(COORDINATOR_TOOL_NAMES);
 const WORKER_TOOL_NAME_SET: ReadonlySet<string> = new Set(WORKER_TOOL_NAMES);
+const REVIEW_WORKER_TOOL_NAME_SET: ReadonlySet<string> = new Set(REVIEW_WORKER_TOOL_NAMES);
 
 const COORDINATOR_INSTRUCTIONS = [
   "ROLE CONTRACT (COORDINATOR - READ-ONLY ORCHESTRATOR):",
@@ -462,25 +506,51 @@ const WORKER_INSTRUCTIONS = [
   "4. Use read_shared_context to consult goal, architecture, decisions, and discoveries, and use propose_context_update to submit new architectural findings or decisions for review.",
 ].join("\n");
 
+const REVIEW_WORKER_INSTRUCTIONS = [
+  WORKER_INSTRUCTIONS,
+  "5. REVIEW CONTRACT: You are a read-only reviewer. Call submit_review({ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }) before calling finish.",
+].join("\n");
+
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。
 const CHAT_TOOLS = COORDINATOR_TOOLS.filter((tool) =>
   ["list_workers", "git_summary", "read_shared_context"].includes(tool.name),
 );
 const CHAT_TOOL_NAME_SET: ReadonlySet<string> = new Set(CHAT_TOOLS.map((tool) => tool.name));
 
-export function getToolsForRole(role: ThreadRole): readonly McpToolDefinition[] {
-  if (role === "chat") return CHAT_TOOLS;
-  return role === "coordinator" ? COORDINATOR_TOOLS : WORKER_TOOLS;
+export type McpCatalogRole = ThreadRole | WorkerIntentRole;
+
+function isReviewRole(role: McpCatalogRole, workerIntentRole?: WorkerIntentRole): boolean {
+  return role === "review" || (role === "worker" && workerIntentRole === "review");
 }
 
-export function getServerInstructionsForRole(role: ThreadRole): string {
+export function getToolsForRole(
+  role: McpCatalogRole,
+  workerIntentRole?: WorkerIntentRole,
+): readonly McpToolDefinition[] {
+  if (role === "chat") return CHAT_TOOLS;
+  if (role === "coordinator") return COORDINATOR_TOOLS;
+  return isReviewRole(role, workerIntentRole) ? REVIEW_WORKER_TOOLS : WORKER_TOOLS;
+}
+
+export function getServerInstructionsForRole(
+  role: McpCatalogRole,
+  workerIntentRole?: WorkerIntentRole,
+): string {
   if (role === "chat")
     return "Chat workspace. Read the current project's shared context, repositories and worker status. Only the project coordinator manages workers.";
-  return role === "coordinator" ? COORDINATOR_INSTRUCTIONS : WORKER_INSTRUCTIONS;
+  if (role === "coordinator") return COORDINATOR_INSTRUCTIONS;
+  return isReviewRole(role, workerIntentRole) ? REVIEW_WORKER_INSTRUCTIONS : WORKER_INSTRUCTIONS;
 }
 
-export function isToolAllowedForRole(role: ThreadRole, toolName: string): boolean {
+export function isToolAllowedForRole(
+  role: McpCatalogRole,
+  toolName: string,
+  workerIntentRole?: WorkerIntentRole,
+): boolean {
   if (role === "chat") return CHAT_TOOL_NAME_SET.has(toolName);
-  const names = role === "coordinator" ? COORDINATOR_TOOL_NAME_SET : WORKER_TOOL_NAME_SET;
+  if (role === "coordinator") return COORDINATOR_TOOL_NAME_SET.has(toolName);
+  const names = isReviewRole(role, workerIntentRole)
+    ? REVIEW_WORKER_TOOL_NAME_SET
+    : WORKER_TOOL_NAME_SET;
   return names.has(toolName);
 }

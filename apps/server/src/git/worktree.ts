@@ -4,7 +4,6 @@ import {
   access,
   lstat,
   mkdir,
-  mkdtemp,
   readFile,
   realpath,
   rename,
@@ -12,26 +11,33 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
   DiffFileEntry,
   DiffFileStatus,
+  RepositoryVerificationSpec,
   ThreadConflictInfo,
   ThreadDiffPayload,
+  VerificationRun,
 } from "@anyprojects/contracts";
 import {
   BASE_COMMIT_MARKER,
-  chunkPathsByByteBudget,
+  type CleanupThreadVerificationRefsOptions,
+  type CleanupThreadVerificationRefsResult,
+  cleanupThreadVerificationRefs,
   computeFileFingerprint,
-  copyIndexPreservingRacyCheck,
+  computeLiveWorktreeTreeHash,
   createIsolatedGitEnv,
-  filterUnchangedStagedSetupArtifactPaths,
-  findDivergentStagedWorktreePaths,
+  GitCheckpointService,
   type GitExecResult,
   inspectWorktreeArtifactEntries,
+  MergeConflictUnresolvedError,
+  type PrepareWorktreeBaseMergeOptions,
+  type PrepareWorktreeBaseMergeResult,
   parseGitUserIdentityConfig,
+  prepareWorktreeBaseMerge,
   RepoSemaphorePool,
   readWorktreeSetupArtifactRecordsFromGitDir,
   resolveGitPathsFast,
@@ -40,7 +46,29 @@ import {
   SETUP_ARTIFACTS_MARKER,
   SETUP_STATUS_MARKER,
   type SetupArtifactRecord,
+  type StageCleanWorktreeTreeOptions,
+  type StageCleanWorktreeTreeResult,
+  stageCleanWorktreeTree,
+  stageCleanWorktreeTreeUnlocked,
+  VerificationAdoptGateError,
+  type VerificationAdoptGateErrorCode,
 } from "./checkpoint.js";
+
+export {
+  type CleanupThreadVerificationRefsOptions,
+  type CleanupThreadVerificationRefsResult,
+  cleanupThreadVerificationRefs,
+  computeLiveWorktreeTreeHash,
+  MergeConflictUnresolvedError,
+  type PrepareWorktreeBaseMergeOptions,
+  type PrepareWorktreeBaseMergeResult,
+  prepareWorktreeBaseMerge,
+  type StageCleanWorktreeTreeOptions,
+  type StageCleanWorktreeTreeResult,
+  stageCleanWorktreeTree,
+  VerificationAdoptGateError,
+  type VerificationAdoptGateErrorCode,
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -153,6 +181,8 @@ export interface AdoptWorktreeBranchOptions {
   readonly worktreePath?: string | null;
   readonly commitMessage?: string;
   readonly adoptionId?: string;
+  readonly verificationSpec?: RepositoryVerificationSpec | null;
+  readonly verificationRun?: VerificationRun | null;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }
@@ -1517,222 +1547,36 @@ export class GitWorktreeService {
     await this.atomicWriteFile(join(gitDir, SETUP_STATUS_MARKER), JSON.stringify(status));
   }
 
-  private async stageCleanWorktreeTree(
-    worktreePath: string,
-    parentCommit: string | undefined,
-    gitExecOpts?: GitExecOptions,
-    options?: { readonly rejectDivergentStagedChanges?: boolean },
-  ): Promise<{ readonly treeSha: string; readonly hasUncommittedChanges: boolean }> {
-    const statusRes = await this.runGit(
-      worktreePath,
-      ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-      true,
-      false,
-      undefined,
-      gitExecOpts,
-    );
-    if (statusRes.exitCode !== 0) {
-      throw new Error(
-        `Failed to inspect worktree ${worktreePath}: ${statusRes.stderr || statusRes.stdout}`,
-      );
-    }
-    if (statusRes.stdout.replace(/\0/g, "").trim().length === 0) {
-      const baseTreeRef = parentCommit ? `${parentCommit}^{tree}` : "HEAD^{tree}";
-      const treeRes = await this.runGit(
-        worktreePath,
-        ["rev-parse", "--verify", baseTreeRef],
-        true,
-        true,
-        undefined,
-        gitExecOpts,
-      );
-      if (treeRes.exitCode !== 0 || treeRes.stdout.trim().length === 0) {
-        throw new Error(`Failed to resolve clean worktree tree in ${worktreePath}`);
-      }
-      return { treeSha: treeRes.stdout.trim(), hasUncommittedChanges: false };
-    }
-    if (options?.rejectDivergentStagedChanges) {
-      const gitDir = await this.resolveWorktreeGitDir(worktreePath);
-      const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(gitDir, {
-        strict: true,
-      });
-      let unchangedSetup: ReadonlySet<string> | undefined;
-      if (setupRecords.length > 0) {
-        let resolvedParent = parentCommit;
-        if (!resolvedParent) {
-          const headRes = await this.runGit(
-            worktreePath,
-            ["rev-parse", "--verify", "HEAD^{commit}"],
-            true,
-            true,
-            undefined,
-            gitExecOpts,
-          );
-          resolvedParent = headRes.exitCode === 0 ? headRes.stdout.trim() : undefined;
-        }
-        unchangedSetup = new Set(
-          await filterUnchangedStagedSetupArtifactPaths(
-            worktreePath,
-            setupRecords,
-            (args) => this.runGit(worktreePath, args, true, false, undefined, gitExecOpts),
-            undefined,
-            resolvedParent ?? null,
-          ),
-        );
-      }
-      const divergent = findDivergentStagedWorktreePaths(statusRes.stdout, unchangedSetup);
-      if (divergent.length > 0) {
-        throw new Error(
-          `Cannot adopt worktree ${worktreePath}: staged index changes differ from the working tree (${divergent.join(", ")}); commit or unstage them before adopting`,
-        );
-      }
-    }
-    const [identityEnv, fastPaths] = await Promise.all([
-      this.buildCommitIdentityEnv(worktreePath, gitExecOpts),
-      resolveGitPathsFast(worktreePath),
-    ]);
-    let realIndexPath = fastPaths?.indexPath ?? null;
-    if (realIndexPath === null) {
-      const indexPathRes = await this.runGit(
-        worktreePath,
-        ["rev-parse", "--git-path", "index"],
-        false,
-        true,
-        undefined,
-        gitExecOpts,
-      );
-      realIndexPath = isAbsolute(indexPathRes.stdout)
-        ? indexPathRes.stdout
-        : resolve(worktreePath, indexPathRes.stdout);
-    }
-    const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-wt-tree-"));
-    const tmpIndexPath = join(tmpDir, "index");
-    try {
-      await copyIndexPreservingRacyCheck(realIndexPath, tmpIndexPath);
-      const tempEnv: NodeJS.ProcessEnv = {
-        ...identityEnv,
-        GIT_INDEX_FILE: tmpIndexPath,
-      };
-      await this.runGit(worktreePath, ["add", "-A"], false, true, tempEnv, gitExecOpts);
-      await this.unstageSetupArtifacts(worktreePath, tempEnv, parentCommit, gitExecOpts);
-      const stagedTreeRes = await this.runGit(
-        worktreePath,
-        ["write-tree"],
-        false,
-        true,
-        tempEnv,
-        gitExecOpts,
-      );
-      return { treeSha: stagedTreeRes.stdout.trim(), hasUncommittedChanges: true };
-    } finally {
-      await rm(tmpDir, { recursive: true, force: true });
-    }
+  async stageCleanWorktreeTree(
+    options: Omit<StageCleanWorktreeTreeOptions, "semaphores">,
+  ): Promise<StageCleanWorktreeTreeResult> {
+    return stageCleanWorktreeTree({
+      ...options,
+      semaphores: this.semaphores,
+    });
   }
 
-  private async unstageSetupArtifacts(
-    worktreePath: string,
-    gitEnv?: NodeJS.ProcessEnv,
-    parentCommit?: string,
-    execOpts?: GitExecOptions,
-  ): Promise<void> {
-    const gitDir = await this.resolveWorktreeGitDir(worktreePath);
-    const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(gitDir, {
-      strict: true,
+  async computeLiveWorktreeTreeHash(
+    options: Omit<StageCleanWorktreeTreeOptions, "semaphores">,
+  ): Promise<string> {
+    return computeLiveWorktreeTreeHash({
+      ...options,
+      semaphores: this.semaphores,
     });
-    if (setupRecords.length === 0) {
-      return;
-    }
-    let resetTarget = parentCommit;
-    if (!resetTarget) {
-      const headRes = await this.runGit(
-        worktreePath,
-        ["rev-parse", "--verify", "HEAD^{commit}"],
-        true,
-        true,
-        undefined,
-        execOpts,
-      );
-      resetTarget = headRes.exitCode === 0 ? headRes.stdout.trim() : undefined;
-    }
-    const setupArtifacts = await filterUnchangedStagedSetupArtifactPaths(
-      worktreePath,
-      setupRecords,
-      (args) => this.runGit(worktreePath, args, true, false, gitEnv, execOpts),
-      gitEnv,
-      resetTarget ?? null,
-    );
-    if (setupArtifacts.length === 0) {
-      return;
-    }
-    for (const chunk of chunkPathsByByteBudget(setupArtifacts)) {
-      const recordedPaths = new Set(chunk);
-      const cachedRes = await this.runGit(
-        worktreePath,
-        ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", ...chunk],
-        false,
-        false,
-        gitEnv,
-        execOpts,
-      );
-      const pathSet = new Set(
-        cachedRes.stdout.split("\0").filter((entry) => recordedPaths.has(entry)),
-      );
-      if (resetTarget) {
-        const parentTreeRes = await this.runGit(
-          worktreePath,
-          [
-            "--literal-pathspecs",
-            "ls-tree",
-            "--name-only",
-            "-r",
-            "-z",
-            resetTarget,
-            "--",
-            ...chunk,
-          ],
-          false,
-          false,
-          gitEnv,
-          execOpts,
-        );
-        for (const entry of parentTreeRes.stdout.split("\0")) {
-          if (recordedPaths.has(entry)) {
-            pathSet.add(entry);
-          }
-        }
-      }
-      const pathsToRestore = [...pathSet];
-      if (pathsToRestore.length === 0) {
-        continue;
-      }
-      if (resetTarget) {
-        await this.runGit(
-          worktreePath,
-          ["--literal-pathspecs", "reset", "-q", resetTarget, "--", ...pathsToRestore],
-          false,
-          true,
-          gitEnv,
-          execOpts,
-        );
-      } else {
-        await this.runGit(
-          worktreePath,
-          [
-            "--literal-pathspecs",
-            "rm",
-            "--cached",
-            "--ignore-unmatch",
-            "-q",
-            "--",
-            ...pathsToRestore,
-          ],
-          false,
-          true,
-          gitEnv,
-          execOpts,
-        );
-      }
-    }
+  }
+
+  async prepareWorktreeBaseMerge(
+    options: Omit<PrepareWorktreeBaseMergeOptions, "semaphores">,
+  ): Promise<PrepareWorktreeBaseMergeResult> {
+    const checkpoints = new GitCheckpointService(this.semaphores);
+    return checkpoints.prepareWorktreeBaseMerge(options);
+  }
+
+  async cleanupThreadVerificationRefs(
+    options: Omit<CleanupThreadVerificationRefsOptions, "semaphores">,
+  ): Promise<CleanupThreadVerificationRefsResult> {
+    const checkpoints = new GitCheckpointService(this.semaphores);
+    return checkpoints.cleanupThreadVerificationRefs(options);
   }
 
   async resolveCommit(repoPath: string, ref: string): Promise<string | null> {
@@ -1746,11 +1590,11 @@ export class GitWorktreeService {
     return res.exitCode === 0 && sha.length > 0 ? sha : null;
   }
 
-  private async findCheckedOutWorktreeForBranch(
+  private async findAllCheckedOutWorktreesForBranch(
     repoPath: string,
     branchName: string,
     execOpts?: GitExecOptions,
-  ): Promise<string | null> {
+  ): Promise<string[]> {
     const listRes = await this.runGit(
       repoPath,
       ["worktree", "list", "--porcelain", "-z"],
@@ -1760,9 +1604,10 @@ export class GitWorktreeService {
       execOpts,
     );
     if (listRes.exitCode !== 0 || listRes.stdout.length === 0) {
-      return null;
+      return [];
     }
     const targetRef = `refs/heads/${branchName}`;
+    const matches: string[] = [];
     let currentPath: string | null = null;
     for (const token of listRes.stdout.split("\0")) {
       if (token.startsWith("worktree ")) {
@@ -1770,13 +1615,22 @@ export class GitWorktreeService {
       } else if (token.startsWith("branch ")) {
         const ref = token.slice("branch ".length);
         if (ref === targetRef && currentPath) {
-          return currentPath;
+          matches.push(currentPath);
         }
       } else if (token.length === 0) {
         currentPath = null;
       }
     }
-    return null;
+    return matches;
+  }
+
+  private async findCheckedOutWorktreeForBranch(
+    repoPath: string,
+    branchName: string,
+    execOpts?: GitExecOptions,
+  ): Promise<string | null> {
+    const matches = await this.findAllCheckedOutWorktreesForBranch(repoPath, branchName, execOpts);
+    return matches[0] ?? null;
   }
 
   private async runGitCappedStdout(
@@ -2431,6 +2285,24 @@ export class GitWorktreeService {
           return res;
         };
 
+        // Phase 7 §2.4: When repository has a configured VerificationSpec (`commands.length > 0`),
+        // enforce all 5 tree-bound verification gate conditions and commit `run.mergedTreeHash`.
+        if (options.verificationSpec && options.verificationSpec.commands.length > 0) {
+          return this.adoptVerifiedWorktreeBranchLocked({
+            options,
+            repoPath,
+            baseBranch,
+            winnerBranch,
+            commitMessage,
+            baseBranchExistsLocally,
+            localBaseCommit,
+            adoptionId,
+            adoptionReceiptPath,
+            finishWithReceipt,
+            gitExecOpts,
+          });
+        }
+
         let baseCommitRes = localBaseRes;
         if (explicitRemoteRef) {
           const explicitRemoteRes = await this.runGit(
@@ -2579,12 +2451,13 @@ export class GitWorktreeService {
             );
           }
 
-          const liveSnapshot = await this.stageCleanWorktreeTree(
-            resolvedWinnerWorktree,
-            winnerBranchCommit,
-            gitExecOpts,
-            { rejectDivergentStagedChanges: true },
-          );
+          const liveSnapshot = await stageCleanWorktreeTreeUnlocked({
+            worktreePath: resolvedWinnerWorktree,
+            parentCommit: winnerBranchCommit,
+            rejectDivergentStagedChanges: true,
+            ...(gitExecOpts.signal ? { signal: gitExecOpts.signal } : {}),
+            ...(gitExecOpts.timeoutMs !== undefined ? { timeoutMs: gitExecOpts.timeoutMs } : {}),
+          });
           if (liveSnapshot.hasUncommittedChanges) {
             const winnerTreeRes = await this.runGit(
               repoPath,
@@ -2971,6 +2844,246 @@ export class GitWorktreeService {
     );
   }
 
+  private async adoptVerifiedWorktreeBranchLocked(params: {
+    readonly options: AdoptWorktreeBranchOptions;
+    readonly repoPath: string;
+    readonly baseBranch: string;
+    readonly winnerBranch: string;
+    readonly commitMessage: string;
+    readonly baseBranchExistsLocally: boolean;
+    readonly localBaseCommit: string | null;
+    readonly adoptionId: string | null;
+    readonly adoptionReceiptPath: string | null;
+    readonly finishWithReceipt: (
+      res: AdoptWorktreeBranchResult,
+    ) => Promise<AdoptWorktreeBranchResult>;
+    readonly gitExecOpts: GitExecOptions;
+  }): Promise<AdoptWorktreeBranchResult> {
+    const {
+      options,
+      repoPath,
+      baseBranch,
+      winnerBranch,
+      commitMessage,
+      baseBranchExistsLocally,
+      localBaseCommit,
+      adoptionId,
+      adoptionReceiptPath,
+      finishWithReceipt,
+      gitExecOpts,
+    } = params;
+
+    const spec = options.verificationSpec;
+    if (!spec || spec.commands.length === 0) {
+      throw new Error("adoptVerifiedWorktreeBranchLocked requires a non-empty verificationSpec");
+    }
+
+    const run = options.verificationRun;
+    if (run?.status !== "passed") {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: passing VerificationRun is required (got ${run?.status ?? "none"})`,
+      );
+    }
+    if (!run.adoptable || run.requestedScope !== "full_adoptable") {
+      throw new VerificationAdoptGateError(
+        "NOT_ADOPTABLE",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} is not adoptable (scope=${run.requestedScope}, adoptable=${String(run.adoptable)})`,
+      );
+    }
+    if (run.testDelta.upstreamLockedTestsTouched) {
+      throw new VerificationAdoptGateError(
+        "LOCKED_TESTS_TOUCHED",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} modified upstream locked tests`,
+      );
+    }
+    if (!run.baseSha || !run.headTreeHash || !run.mergedTreeHash) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} is missing baseSha/headTreeHash/mergedTreeHash`,
+      );
+    }
+    if (run.specHash !== spec.specHash) {
+      throw new VerificationAdoptGateError(
+        "STALE_SPEC",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun specHash (${run.specHash}) does not match current specHash (${spec.specHash})`,
+      );
+    }
+    if (!baseBranchExistsLocally || !localBaseCommit) {
+      throw new VerificationAdoptGateError(
+        "BASE_BRANCH_NOT_LOCAL",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: local branch refs/heads/${baseBranch} does not exist`,
+      );
+    }
+    if (localBaseCommit !== run.baseSha) {
+      throw new VerificationAdoptGateError(
+        "STALE_BASE",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: local refs/heads/${baseBranch} (${localBaseCommit}) does not match verified baseSha (${run.baseSha})`,
+      );
+    }
+
+    const checkpointRef = (options.winnerCheckpointRef?.trim() || run.checkpointRef).trim();
+    assertSafeGitRefArg("winnerCheckpointRef", checkpointRef);
+    const cpCommitRes = await this.runGit(
+      repoPath,
+      ["rev-parse", "--verify", `${checkpointRef}^{commit}`],
+      true,
+      true,
+      undefined,
+      gitExecOpts,
+    );
+    if (cpCommitRes.exitCode !== 0 || cpCommitRes.stdout.trim().length === 0) {
+      throw new VerificationAdoptGateError(
+        "MISSING_CHECKPOINT",
+        `Failed to resolve checkpointRef ${JSON.stringify(checkpointRef)} in ${repoPath}: ${cpCommitRes.stderr}`,
+      );
+    }
+    const checkpointCommit = cpCommitRes.stdout.trim();
+
+    const resolvedWorktree = options.worktreePath ? resolve(options.worktreePath) : null;
+    if (resolvedWorktree) {
+      if (!(await pathExists(resolvedWorktree))) {
+        throw new VerificationAdoptGateError(
+          "STALE_HEAD_TREE",
+          `Winner worktree ${resolvedWorktree} does not exist`,
+        );
+      }
+      const [repoCommonDir, winnerCommonDir] = await Promise.all([
+        this.resolveGitCommonDirRealpath(repoPath),
+        this.resolveGitCommonDirRealpath(resolvedWorktree),
+      ]);
+      if (winnerCommonDir !== repoCommonDir) {
+        throw new Error(
+          `Winner worktree ${resolvedWorktree} does not belong to repository ${repoPath}`,
+        );
+      }
+      const liveSnapshot = await stageCleanWorktreeTreeUnlocked({
+        worktreePath: resolvedWorktree,
+        ...(gitExecOpts.signal ? { signal: gitExecOpts.signal } : {}),
+        ...(gitExecOpts.timeoutMs !== undefined ? { timeoutMs: gitExecOpts.timeoutMs } : {}),
+      });
+      if (liveSnapshot.treeSha !== run.headTreeHash) {
+        throw new VerificationAdoptGateError(
+          "STALE_HEAD_TREE",
+          `Live worktree tree (${liveSnapshot.treeSha}) differs from verified headTreeHash (${run.headTreeHash})`,
+        );
+      }
+    } else {
+      const cpTreeRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", `${checkpointCommit}^{tree}`],
+        true,
+        true,
+        undefined,
+        gitExecOpts,
+      );
+      if (cpTreeRes.exitCode !== 0 || cpTreeRes.stdout.trim() !== run.headTreeHash) {
+        throw new VerificationAdoptGateError(
+          "STALE_HEAD_TREE",
+          `Checkpoint tree (${cpTreeRes.stdout.trim()}) differs from verified headTreeHash (${run.headTreeHash})`,
+        );
+      }
+    }
+
+    // Check ALL worktrees checking out `baseBranch` are clean before creating/pushing the adoption commit
+    const checkedOutBaseWorktrees = await this.findAllCheckedOutWorktreesForBranch(
+      repoPath,
+      baseBranch,
+      gitExecOpts,
+    );
+    for (const baseWt of checkedOutBaseWorktrees) {
+      const baseStatusRes = await this.runGit(
+        baseWt,
+        ["status", "--porcelain", "--untracked-files=normal"],
+        true,
+        false,
+        undefined,
+        gitExecOpts,
+      );
+      if (baseStatusRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect target base worktree ${baseWt}: ${baseStatusRes.stderr || baseStatusRes.stdout}`,
+        );
+      }
+      if (baseStatusRes.stdout.trim().length > 0) {
+        throw new Error(
+          `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${baseWt} has uncommitted changes`,
+        );
+      }
+    }
+
+    const identityEnv = await this.buildCommitIdentityEnv(repoPath, gitExecOpts);
+    const commitRes = await this.runGit(
+      repoPath,
+      [
+        "commit-tree",
+        run.mergedTreeHash,
+        "-p",
+        run.baseSha,
+        "-p",
+        checkpointCommit,
+        "-m",
+        commitMessage,
+      ],
+      false,
+      true,
+      identityEnv,
+      gitExecOpts,
+    );
+    const newCommit = commitRes.stdout.trim();
+    const committedTreeRes = await this.runGit(
+      repoPath,
+      ["rev-parse", "--verify", `${newCommit}^{tree}`],
+      false,
+      true,
+      undefined,
+      gitExecOpts,
+    );
+    if (committedTreeRes.stdout.trim() !== run.mergedTreeHash) {
+      throw new Error(
+        `Adopted commit ${newCommit} tree (${committedTreeRes.stdout.trim()}) does not match verified mergedTreeHash (${run.mergedTreeHash})`,
+      );
+    }
+
+    if (adoptionId && adoptionReceiptPath) {
+      await this.persistAdoptionReceipt(adoptionReceiptPath, {
+        adoptionId,
+        baseBranch,
+        winnerBranch,
+        status: "pending",
+        previousBaseCommit: run.baseSha,
+        adoptedCommit: newCommit,
+        mergedIntoBranch: baseBranch,
+        fastForward: false,
+        committedWorktreeChanges: false,
+      });
+    }
+
+    const pushTarget = checkedOutBaseWorktrees[0] ?? repoPath;
+    await this.runGit(
+      repoPath,
+      [
+        "push",
+        "--quiet",
+        "--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack",
+        `--force-with-lease=refs/heads/${baseBranch}:${run.baseSha}`,
+        pushTarget,
+        `${newCommit}:refs/heads/${baseBranch}`,
+      ],
+      false,
+      true,
+      undefined,
+      gitExecOpts,
+    );
+
+    return await finishWithReceipt({
+      adoptedCommit: newCommit,
+      mergedIntoBranch: baseBranch,
+      fastForward: false,
+      committedWorktreeChanges: false,
+    });
+  }
+
   private async resolveAdoptionReceiptPath(
     repoPath: string,
     adoptionId: string,
@@ -3345,7 +3458,10 @@ export class GitWorktreeService {
           wtHeadRes.exitCode === 0 && wtHeadRes.stdout.trim().length > 0
             ? wtHeadRes.stdout.trim()
             : undefined;
-        const liveSnapshot = await this.stageCleanWorktreeTree(resolvedWorktreePath, wtHeadCommit);
+        const liveSnapshot = await stageCleanWorktreeTreeUnlocked({
+          worktreePath: resolvedWorktreePath,
+          ...(wtHeadCommit ? { parentCommit: wtHeadCommit } : {}),
+        });
         const headTreeSha = headTreeRes.exitCode === 0 ? headTreeRes.stdout.trim() : "";
         const matchesCheckpoint = headTreeSha.length > 0 && headTreeSha === liveSnapshot.treeSha;
         return {

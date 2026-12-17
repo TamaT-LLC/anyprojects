@@ -6,7 +6,9 @@ import {
   outcome,
   reviewCautions,
 } from "../arena-review.js";
+import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidence.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
+import { EvidenceCard } from "./EvidenceCard.js";
 
 export function ArenaDecision(props: {
   entry: ArenaWorkerEntry | undefined;
@@ -18,11 +20,17 @@ export function ArenaDecision(props: {
   attached: boolean;
   preview: ArenaPreviewResult | undefined;
   checks: readonly ToolCallItem[];
+  evidence?: ThreadEvidenceState | undefined;
+  isConnected?: boolean | undefined;
+  canRunVerification?: boolean | undefined;
+  onRunVerification?: ((baseTarget?: "local" | "remote") => void) | undefined;
   valid: boolean;
   onClose: () => void;
   onConfirm: (strategy: ArenaAdoptionStrategy) => void;
 }) {
   const [strategy, setStrategy] = createSignal<ArenaAdoptionStrategy>("merge");
+  const adoptAllowedByEvidence = () =>
+    props.discard || !props.evidence || isAdoptionAllowedForThread(props.evidence);
   const predatesRun = () => {
     const site = props.preview;
     return (
@@ -59,6 +67,18 @@ export function ArenaDecision(props: {
             <For each={reviewCautions(entry(), props.checks)}>
               {(item) => <p class="ap-caution">{item.detail}</p>}
             </For>
+            <Show when={props.evidence}>
+              {(ev) => (
+                <EvidenceCard
+                  threadId={entry().threadId}
+                  evidence={ev()}
+                  isConnected={props.isConnected ?? true}
+                  canRunVerification={props.canRunVerification}
+                  isTurnActive={entry().hasActiveTurn}
+                  onRunVerification={props.onRunVerification}
+                />
+              )}
+            </Show>
             <Show when={props.attached}>
               <p class="ap-caution">
                 You attached your own preview. Check that it matches this version’s branch.
@@ -100,7 +120,7 @@ export function ArenaDecision(props: {
           type="button"
           class={props.discard ? "ap-danger" : "ap-choose"}
           data-confirm-arena={props.discard ? "discard" : "adopt"}
-          disabled={!props.valid}
+          disabled={!props.valid || !adoptAllowedByEvidence()}
           onClick={() => props.onConfirm(strategy())}
         >
           {props.discard

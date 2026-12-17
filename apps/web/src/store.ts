@@ -5,8 +5,11 @@ import {
   type CompanionTransportStatus,
   type CoordinatorViolation,
   type DaemonStatusSnapshot,
+  type Decision,
   type EngineCircuitStatus,
   type EngineId,
+  type ExecutionPlan,
+  type ExecutionPlanNode,
   type FailoverSuggestion,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
@@ -23,6 +26,8 @@ import {
   type ProjectThreadSummary,
   type PullRequestInfo,
   type RemoteAuthContext,
+  type RepositoryVerificationSpec,
+  type ReviewVerdict,
   type SafeModeState,
   type ServerFrame,
   type SharedContextDoc,
@@ -42,6 +47,7 @@ import {
   type TimelineItem,
   TRASH_RETENTION_MS,
   type Turn,
+  type VerificationRun,
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { batch, createSignal } from "solid-js";
@@ -134,6 +140,18 @@ export interface WorkspaceStoreState {
   subscriptions: Record<string, SubscriptionRecord>;
   /** Phase 5 (daemon-wide): paired remote devices keyed by id (never includes raw tokens). */
   pairedDevices: Record<string, PairedDeviceRecord>;
+  /** Phase 7: repository verification specs keyed by `repoId`. */
+  verificationSpecs: Record<string, RepositoryVerificationSpec>;
+  /** Phase 7: verification runs keyed by `run.id`. */
+  verificationRuns: Record<string, VerificationRun>;
+  /** Phase 7: structured review verdicts keyed by `verdict.id`. */
+  reviewVerdicts: Record<string, ReviewVerdict>;
+  /** Phase 7 / 7.5: unified human decisions keyed by `decision.id`. */
+  decisions: Record<string, Decision>;
+  /** Phase 7.5: static execution plans keyed by `plan.id`. */
+  executionPlans: Record<string, ExecutionPlan>;
+  /** Phase 7.5: execution plan nodes grouped by `planId`. */
+  executionPlanNodes: Record<string, ExecutionPlanNode[]>;
   tailscaleStatus: TailscaleStatus | null;
   companionStatus: CompanionTransportStatus | null;
   daemonStatus: DaemonStatusSnapshot | null;
@@ -429,6 +447,142 @@ function cloneAuthContext(context: RemoteAuthContext | undefined): RemoteAuthCon
   return context ? { ...context } : { ...LOCAL_AUTH_CONTEXT };
 }
 
+function cloneVerificationSpec(spec: RepositoryVerificationSpec): RepositoryVerificationSpec {
+  return {
+    ...spec,
+    commands: spec.commands.map((cmd) => ({
+      ...cmd,
+      args: [...cmd.args],
+      ...(cmd.stages !== undefined ? { stages: [...cmd.stages] } : {}),
+      ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
+    })),
+    surfaceGlobs: [...spec.surfaceGlobs],
+    testGlobs: [...spec.testGlobs],
+  };
+}
+
+function cloneVerificationSpecsRecord(
+  record: Readonly<Record<string, RepositoryVerificationSpec>> | undefined,
+): Record<string, RepositoryVerificationSpec> {
+  const out: Record<string, RepositoryVerificationSpec> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneVerificationSpec(v);
+  }
+  return out;
+}
+
+function cloneVerificationRun(run: VerificationRun): VerificationRun {
+  return {
+    ...run,
+    executedCommandIds: [...run.executedCommandIds],
+    testDelta: {
+      ...run.testDelta,
+      touchedSurfacePaths: [...run.testDelta.touchedSurfacePaths],
+    },
+    conflictingFiles: [...run.conflictingFiles],
+  };
+}
+
+function cloneVerificationRunsRecord(
+  record: Readonly<Record<string, VerificationRun>> | undefined,
+): Record<string, VerificationRun> {
+  const out: Record<string, VerificationRun> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneVerificationRun(v);
+  }
+  return out;
+}
+
+function cloneReviewVerdict(verdict: ReviewVerdict): ReviewVerdict {
+  return {
+    ...verdict,
+    findings: verdict.findings.map((finding) => ({ ...finding })),
+  };
+}
+
+function cloneReviewVerdictsRecord(
+  record: Readonly<Record<string, ReviewVerdict>> | undefined,
+): Record<string, ReviewVerdict> {
+  const out: Record<string, ReviewVerdict> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneReviewVerdict(v);
+  }
+  return out;
+}
+
+function cloneDecision(decision: Decision): Decision {
+  return {
+    ...decision,
+    options: decision.options.map((option) => ({ ...option })),
+    ...(decision.evidence ? { evidence: { ...decision.evidence } } : {}),
+    blockingScope: {
+      ...decision.blockingScope,
+      blockedThreadIds: [...decision.blockingScope.blockedThreadIds],
+      blockedNodeIds: [...decision.blockingScope.blockedNodeIds],
+    },
+  };
+}
+
+function cloneDecisionsRecord(
+  record: Readonly<Record<string, Decision>> | undefined,
+): Record<string, Decision> {
+  const out: Record<string, Decision> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneDecision(v);
+  }
+  return out;
+}
+
+function cloneExecutionPlan(plan: ExecutionPlan): ExecutionPlan {
+  return {
+    ...plan,
+    permissionEnvelope: {
+      ...plan.permissionEnvelope,
+      allowedRepoIds: [...plan.permissionEnvelope.allowedRepoIds],
+      allowedVerificationSpecHashes: { ...plan.permissionEnvelope.allowedVerificationSpecHashes },
+      extraAllowedCommands: plan.permissionEnvelope.extraAllowedCommands.map((rule) => ({
+        executable: rule.executable,
+        argsPrefix: [...rule.argsPrefix],
+      })),
+    },
+  };
+}
+
+function cloneExecutionPlansRecord(
+  record: Readonly<Record<string, ExecutionPlan>> | undefined,
+): Record<string, ExecutionPlan> {
+  const out: Record<string, ExecutionPlan> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneExecutionPlan(v);
+  }
+  return out;
+}
+
+function cloneExecutionPlanNode(node: ExecutionPlanNode): ExecutionPlanNode {
+  return {
+    ...node,
+    dependsOn: [...node.dependsOn],
+    scopeHints: [...node.scopeHints],
+    lockedTestPaths: [...node.lockedTestPaths],
+  };
+}
+
+function cloneExecutionPlanNodesRecord(
+  record: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined,
+): Record<string, ExecutionPlanNode[]> {
+  const out: Record<string, ExecutionPlanNode[]> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = v.map(cloneExecutionPlanNode);
+  }
+  return out;
+}
+
 const MAX_RETAINED_VIOLATIONS = 20;
 
 function setOwnRecordEntry<T>(target: Record<string, T>, key: string, value: T): void {
@@ -534,6 +688,12 @@ function createInitialState(): WorkspaceStoreState {
     lastError: null,
     subscriptions: {},
     pairedDevices: {},
+    verificationSpecs: {},
+    verificationRuns: {},
+    reviewVerdicts: {},
+    decisions: {},
+    executionPlans: {},
+    executionPlanNodes: {},
     tailscaleStatus: null,
     companionStatus: null,
     daemonStatus: null,
@@ -1219,6 +1379,32 @@ export function createWorkspaceStore(
         );
         break;
       }
+
+      case "verificationSpec.upserted": {
+        setState("verificationSpecs", op.spec.repoId, cloneVerificationSpec(op.spec));
+        break;
+      }
+
+      case "verificationRun.upserted": {
+        setState("verificationRuns", op.run.id, cloneVerificationRun(op.run));
+        break;
+      }
+
+      case "reviewVerdict.recorded": {
+        setState("reviewVerdicts", op.verdict.id, cloneReviewVerdict(op.verdict));
+        break;
+      }
+
+      case "decision.upserted": {
+        setState("decisions", op.decision.id, cloneDecision(op.decision));
+        break;
+      }
+
+      case "plan.upserted": {
+        setState("executionPlans", op.plan.id, cloneExecutionPlan(op.plan));
+        setState("executionPlanNodes", op.plan.id, op.nodes.map(cloneExecutionPlanNode));
+        break;
+      }
     }
   }
 
@@ -1371,6 +1557,12 @@ export function createWorkspaceStore(
     }
     const nextSubscriptions = cloneSubscriptionsRecord(snap.subscriptions);
     const nextPairedDevices = snap.pairedDevices ? cloneRecordValues(snap.pairedDevices) : {};
+    const nextVerificationSpecs = cloneVerificationSpecsRecord(snap.verificationSpecs);
+    const nextVerificationRuns = cloneVerificationRunsRecord(snap.verificationRuns);
+    const nextReviewVerdicts = cloneReviewVerdictsRecord(snap.reviewVerdicts);
+    const nextDecisions = cloneDecisionsRecord(snap.decisions);
+    const nextExecutionPlans = cloneExecutionPlansRecord(snap.executionPlans);
+    const nextExecutionPlanNodes = cloneExecutionPlanNodesRecord(snap.executionPlanNodes);
     const nextTailscaleStatus = snap.tailscaleStatus ? { ...snap.tailscaleStatus } : null;
     const nextCompanionStatus = snap.companionStatus
       ? cloneCompanionStatus(snap.companionStatus)
@@ -1487,7 +1679,13 @@ export function createWorkspaceStore(
         | "engineCircuits"
         | "failoverSuggestions"
         | "subscriptions"
-        | "pairedDevices";
+        | "pairedDevices"
+        | "verificationSpecs"
+        | "verificationRuns"
+        | "reviewVerdicts"
+        | "decisions"
+        | "executionPlans"
+        | "executionPlanNodes";
       const setRecord = setState as unknown as <K extends SnapshotRecordKey>(
         key: K,
         value: WorkspaceStoreState[K] | ReturnType<typeof reconcile>,
@@ -1539,6 +1737,12 @@ export function createWorkspaceStore(
       setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
       applyRecord("subscriptions", nextSubscriptions);
       applyRecord("pairedDevices", nextPairedDevices);
+      applyRecord("verificationSpecs", nextVerificationSpecs);
+      applyRecord("verificationRuns", nextVerificationRuns);
+      applyRecord("reviewVerdicts", nextReviewVerdicts);
+      applyRecord("decisions", nextDecisions);
+      applyRecord("executionPlans", nextExecutionPlans);
+      applyRecord("executionPlanNodes", nextExecutionPlanNodes);
       if (nextTailscaleStatus) {
         setState("tailscaleStatus", reconcile(nextTailscaleStatus, { merge: false }));
       } else {

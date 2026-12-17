@@ -1,4 +1,11 @@
-import type { DaemonStatusSnapshot, DesktopNotificationEvent } from "@anyprojects/contracts";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import {
+  type DaemonStatusSnapshot,
+  type DesktopNotificationEvent,
+  LOCAL_WS_TOKEN_PREFIX,
+  LOCAL_WS_TOKEN_QUERY_PARAM,
+} from "@anyprojects/contracts";
 import { DEFAULT_DAEMON_WS_PORT } from "./constants.js";
 import { ControlClient, type ControlClientError, type DaemonControl } from "./control-client.js";
 import {
@@ -35,6 +42,24 @@ import {
  */
 
 export const DEFAULT_RECONNECT_DELAY_MS = 2_000;
+export const LOCAL_WS_TOKEN_FILE_NAME = "local-ws.token";
+
+/** Reads `<dataDir>/local-ws.token` when present and validly prefixed with `apl_`. */
+export function readLocalWsToken(dataDir: string): string | null {
+  try {
+    const raw = readFileSync(path.join(dataDir, LOCAL_WS_TOKEN_FILE_NAME), "utf8").trim();
+    if (
+      raw.startsWith(LOCAL_WS_TOKEN_PREFIX) &&
+      raw.length > LOCAL_WS_TOKEN_PREFIX.length &&
+      !/\s/.test(raw)
+    ) {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export interface PreventableEvent {
   preventDefault(): void;
@@ -120,6 +145,7 @@ export interface AnyProjectsDesktopShellOptions {
   readonly updater: DrainSafeUpdateCoordinator;
   readonly preloadPath: string;
   readonly resolveRendererUrl: (status: DaemonStatusSnapshot | null) => string;
+  readonly getLocalWsToken?: () => string | null;
   readonly startHidden?: boolean;
   readonly reconnectDelayMs?: number;
   readonly logger?: DesktopLogger;
@@ -129,10 +155,19 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Appends `?port=<wsPort>` so `apps/web` `resolveWsUrl` targets the local daemon. */
-export function buildRendererUrl(baseUrl: string, wsPort: number): string {
+/** Appends `?port=<wsPort>` (and `&localToken=<token>` when available) for the local daemon. */
+export function buildRendererUrl(
+  baseUrl: string,
+  wsPort: number,
+  localWsToken?: string | null,
+): string {
   const url = new URL(baseUrl);
   url.searchParams.set("port", String(wsPort));
+  if (typeof localWsToken === "string" && localWsToken.length > 0) {
+    url.searchParams.set(LOCAL_WS_TOKEN_QUERY_PARAM, localWsToken);
+  } else {
+    url.searchParams.delete(LOCAL_WS_TOKEN_QUERY_PARAM);
+  }
   return url.toString();
 }
 
@@ -432,6 +467,7 @@ export class AnyProjectsDesktopShell {
     await this.connectLoop?.catch(() => undefined);
     for (const channel of [
       DESKTOP_IPC_CHANNELS.getStatus,
+      DESKTOP_IPC_CHANNELS.getLocalWsToken,
       DESKTOP_IPC_CHANNELS.drainAndInstallUpdate,
       DESKTOP_IPC_CHANNELS.cancelDrain,
       DESKTOP_IPC_CHANNELS.forceInterruptAndDrain,
@@ -478,6 +514,9 @@ export class AnyProjectsDesktopShell {
   private registerIpc(): void {
     const { ipcMain } = this.options.host;
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () =>
+      this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
+    );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, (): DesktopActionResult => {
       if (!this.availableVersion) {
         return { ok: false, message: "no update available" };
@@ -587,6 +626,7 @@ export interface CreateDesktopShellOptions {
   readonly extraDaemonEnv?: Readonly<Record<string, string>>;
   readonly startHidden?: boolean;
   readonly logger?: DesktopLogger;
+  readonly readLocalWsToken?: () => string | null;
 }
 
 export interface DesktopShellComponents {
@@ -603,6 +643,7 @@ export function createAnyProjectsDesktopShell(
 ): DesktopShellComponents {
   const dataDir = options.dataDir ?? defaultAppDataDir(options.homeDir);
   const wsPort = options.wsPort ?? DEFAULT_DAEMON_WS_PORT;
+  const getLocalWsToken = options.readLocalWsToken ?? (() => readLocalWsToken(dataDir));
   const paths = defaultLaunchAgentPaths(options.homeDir, dataDir, {
     uid: options.uid,
     platform: process.platform,
@@ -639,7 +680,8 @@ export function createAnyProjectsDesktopShell(
     updater,
     preloadPath: options.preloadPath,
     resolveRendererUrl: (status) =>
-      buildRendererUrl(options.rendererBaseUrl, status?.wsPort ?? wsPort),
+      buildRendererUrl(options.rendererBaseUrl, status?.wsPort ?? wsPort, getLocalWsToken()),
+    getLocalWsToken,
     ...(options.startHidden !== undefined ? { startHidden: options.startHidden } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });

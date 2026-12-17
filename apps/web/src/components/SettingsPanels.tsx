@@ -2,15 +2,26 @@ import {
   ALL_ENGINE_IDS,
   ALL_ROUTING_PRESETS,
   type CircuitBreakerState,
+  DEFAULT_TEST_FILE_GLOBS,
+  DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
+  DEFAULT_VERIFICATION_NETWORK_MODE,
+  DEFAULT_VERIFICATION_SURFACE_GLOBS,
   type EngineCircuitStatus,
   type EngineId,
+  MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
+  type MaxRepairAttempts,
   type Project,
   type ProjectRepository,
   previewProjectRoutingSlots,
+  type RepositoryVerificationSpec,
+  resolveProjectRepairSettings,
   type ThreadWorktreeInfo,
   type Turn,
+  type VerificationCommandSpec,
+  type VerificationCommandStage,
+  type VerificationNetworkMode,
 } from "@anyprojects/contracts";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
 import {
@@ -20,24 +31,507 @@ import {
   handleRoutingPresetSelectChange,
   type ProjectSettingsUpdateInput,
   resolveEffectiveCircuitState,
+  type UpdateVerificationSpecInput,
 } from "./inspector-helpers.js";
-import type { ChangeRepository } from "./RepositoryControls.js";
+import { type ChangeRepository, repositoryName } from "./RepositoryControls.js";
 import { RepositorySettings } from "./RepositorySettings.js";
 
 export { RepositorySettings };
 
+export interface EditableVerificationCommand {
+  readonly id: string;
+  readonly label: string;
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly networkMode: VerificationNetworkMode;
+  readonly stages: readonly VerificationCommandStage[];
+  readonly timeoutMs: number;
+  readonly envAllowlist?: readonly string[];
+}
+
+export function toEditableCommand(cmd: VerificationCommandSpec): EditableVerificationCommand {
+  return {
+    id: cmd.id,
+    label: cmd.label,
+    executable: cmd.executable,
+    args: [...cmd.args],
+    networkMode: cmd.networkMode ?? DEFAULT_VERIFICATION_NETWORK_MODE,
+    stages: cmd.stages && cmd.stages.length > 0 ? [...cmd.stages] : ["implement"],
+    timeoutMs: cmd.timeoutMs ?? DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
+    ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
+  };
+}
+
+export function nextVerificationCommandId(
+  existing: readonly Pick<EditableVerificationCommand, "id">[],
+): string {
+  const used = new Set(existing.map((item) => item.id));
+  let seq = existing.length + 1;
+  while (used.has(`cmd-${seq}`)) {
+    seq += 1;
+  }
+  return `cmd-${seq}`;
+}
+
+export function toVerificationCommandSpec(
+  cmd: EditableVerificationCommand,
+  index: number,
+  usedIds?: Set<string>,
+): VerificationCommandSpec | null {
+  const executable = cmd.executable.trim();
+  if (!executable) {
+    return null;
+  }
+  const label = cmd.label.trim() || executable;
+  const idBase = label
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const candidateBase = cmd.id.trim() || `${idBase || "verify"}-${index + 1}`;
+  let id = candidateBase;
+  if (usedIds) {
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${candidateBase}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
+  }
+  const args = [...cmd.args];
+  const stages: readonly VerificationCommandStage[] =
+    cmd.stages.length > 0 ? cmd.stages : ["implement"];
+  const timeoutMs =
+    Number.isFinite(cmd.timeoutMs) && cmd.timeoutMs > 0
+      ? Math.min(Math.round(cmd.timeoutMs), MAX_VERIFICATION_COMMAND_TIMEOUT_MS)
+      : DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS;
+  return {
+    id,
+    label,
+    executable,
+    args,
+    networkMode: cmd.networkMode,
+    stages,
+    timeoutMs,
+    ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
+  };
+}
+
+function parseGlobLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function RepositoryVerificationCommandsEditor(props: {
+  readonly repositories: readonly ProjectRepository[];
+  readonly verificationSpecs: Readonly<Record<string, RepositoryVerificationSpec>>;
+  readonly editable: boolean;
+  readonly onUpdateVerificationSpec: (input: UpdateVerificationSpecInput) => void;
+}) {
+  const [selectedRepoId, setSelectedRepoId] = createSignal<string>("");
+  const activeRepo = createMemo(() => {
+    const chosen = selectedRepoId();
+    return (
+      props.repositories.find((r) => r.id === chosen) ??
+      props.repositories.find((r) => r.isPrimary) ??
+      props.repositories[0]
+    );
+  });
+  const activeSpec = createMemo(() => {
+    const repo = activeRepo();
+    return repo ? props.verificationSpecs[repo.id] : undefined;
+  });
+
+  const [commands, setCommands] = createSignal<readonly EditableVerificationCommand[]>([]);
+  const [surfaceGlobsText, setSurfaceGlobsText] = createSignal<string>(
+    DEFAULT_VERIFICATION_SURFACE_GLOBS.join("\n"),
+  );
+  const [testGlobsText, setTestGlobsText] = createSignal<string>(
+    DEFAULT_TEST_FILE_GLOBS.join("\n"),
+  );
+  const [dirty, setDirty] = createSignal(false);
+
+  createEffect(
+    on(
+      () => [activeRepo()?.id, activeSpec()?.specHash, activeSpec()?.updatedAt] as const,
+      ([repoId]) => {
+        if (!repoId) {
+          setCommands([]);
+          setDirty(false);
+          return;
+        }
+        const spec = props.verificationSpecs[repoId];
+        setCommands((spec?.commands ?? []).map(toEditableCommand));
+        setSurfaceGlobsText((spec?.surfaceGlobs ?? DEFAULT_VERIFICATION_SURFACE_GLOBS).join("\n"));
+        setTestGlobsText((spec?.testGlobs ?? DEFAULT_TEST_FILE_GLOBS).join("\n"));
+        setDirty(false);
+      },
+    ),
+  );
+
+  const updateCommandAt = (index: number, patch: Partial<EditableVerificationCommand>): void => {
+    setDirty(true);
+    setCommands((prev) => prev.map((item, idx) => (idx === index ? { ...item, ...patch } : item)));
+  };
+
+  const toggleStageAt = (index: number, stage: VerificationCommandStage): void => {
+    const current = commands()[index];
+    if (!current) return;
+    const hasStage = current.stages.includes(stage);
+    const nextStages = hasStage
+      ? current.stages.filter((s) => s !== stage)
+      : [...current.stages, stage];
+    if (nextStages.length === 0) return;
+    updateCommandAt(index, { stages: nextStages });
+  };
+
+  const updateCommandArgAt = (index: number, argIndex: number, value: string): void => {
+    setDirty(true);
+    setCommands((prev) =>
+      prev.map((item, idx) =>
+        idx === index
+          ? { ...item, args: item.args.map((a, i) => (i === argIndex ? value : a)) }
+          : item,
+      ),
+    );
+  };
+
+  const addCommandArgAt = (index: number): void => {
+    setDirty(true);
+    setCommands((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, args: [...item.args, ""] } : item)),
+    );
+  };
+
+  const removeCommandArgAt = (index: number, argIndex: number): void => {
+    setDirty(true);
+    setCommands((prev) =>
+      prev.map((item, idx) =>
+        idx === index ? { ...item, args: item.args.filter((_, i) => i !== argIndex) } : item,
+      ),
+    );
+  };
+
+  const addCommand = (): void => {
+    setDirty(true);
+    setCommands((prev) => [
+      ...prev,
+      {
+        id: nextVerificationCommandId(prev),
+        label: "",
+        executable: "",
+        args: [],
+        networkMode: DEFAULT_VERIFICATION_NETWORK_MODE,
+        stages: ["implement"],
+        timeoutMs: DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
+      },
+    ]);
+  };
+
+  const removeCommandAt = (index: number): void => {
+    setDirty(true);
+    setCommands((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleSave = (ev: SubmitEvent): void => {
+    ev.preventDefault();
+    const repo = activeRepo();
+    if (!repo || !props.editable) {
+      return;
+    }
+    const specs: VerificationCommandSpec[] = [];
+    const usedIds = new Set<string>();
+    const list = commands();
+    for (let i = 0; i < list.length; i += 1) {
+      const cmd = list[i];
+      if (!cmd) continue;
+      const normalized = toVerificationCommandSpec(cmd, i, usedIds);
+      if (normalized) {
+        specs.push(normalized);
+      }
+    }
+    const surfaceGlobs = parseGlobLines(surfaceGlobsText());
+    const testGlobs = parseGlobLines(testGlobsText());
+    props.onUpdateVerificationSpec({
+      repoId: repo.id,
+      commands: specs,
+      surfaceGlobs:
+        surfaceGlobs.length > 0 ? surfaceGlobs : [...DEFAULT_VERIFICATION_SURFACE_GLOBS],
+      testGlobs: testGlobs.length > 0 ? testGlobs : [...DEFAULT_TEST_FILE_GLOBS],
+    });
+    setDirty(false);
+  };
+
+  return (
+    <section
+      aria-label="Verification Commands"
+      data-verification-spec-editor={activeRepo()?.id ?? ""}
+      class="space-y-2 border-t border-zinc-800/80 pt-2.5"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <div>
+          <h4 class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+            Verification Commands
+          </h4>
+          <p class="text-[10px] text-zinc-400">
+            Independent checks run in an OS sandbox before merging or opening PRs.
+          </p>
+        </div>
+        <Show when={dirty()}>
+          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+            Unsaved
+          </span>
+        </Show>
+      </div>
+
+      <Show
+        when={props.repositories.length > 0}
+        fallback={
+          <p class="text-[10.5px] text-zinc-400">
+            Connect a Git repository to configure verification commands.
+          </p>
+        }
+      >
+        <Show when={props.repositories.length > 1}>
+          <select
+            aria-label="Verification Repository"
+            value={activeRepo()?.id ?? ""}
+            onChange={(ev) => setSelectedRepoId(ev.currentTarget.value)}
+            class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500"
+          >
+            <For each={props.repositories}>
+              {(repo) => (
+                <option value={repo.id}>{repositoryName(repo, props.repositories)}</option>
+              )}
+            </For>
+          </select>
+        </Show>
+
+        <form onSubmit={handleSave} class="space-y-2">
+          <Index each={commands()}>
+            {(cmd, index) => (
+              <div
+                data-verification-command-row={index}
+                class="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2"
+              >
+                <div class="flex items-center justify-between gap-1.5">
+                  <input
+                    type="text"
+                    aria-label="Command Label"
+                    placeholder="Label (e.g. Typecheck)"
+                    value={cmd().label}
+                    disabled={!props.editable}
+                    onInput={(ev) => updateCommandAt(index, { label: ev.currentTarget.value })}
+                    class="min-w-0 flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Remove Verification Command"
+                    disabled={!props.editable}
+                    onClick={() => removeCommandAt(index)}
+                    class="shrink-0 rounded border border-zinc-700/70 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                  >
+                    Remove
+                  </button>
+                </div>
+                <div class="space-y-1.5">
+                  <input
+                    type="text"
+                    aria-label="Command Executable"
+                    placeholder="Executable (e.g. pnpm)"
+                    value={cmd().executable}
+                    disabled={!props.editable}
+                    onInput={(ev) => updateCommandAt(index, { executable: ev.currentTarget.value })}
+                    class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                  />
+                  <fieldset aria-label="Command Args" class="m-0 space-y-1 border-0 p-0">
+                    <div class="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Arguments</span>
+                      <button
+                        type="button"
+                        aria-label="Add Command Arg"
+                        disabled={!props.editable}
+                        onClick={() => addCommandArgAt(index)}
+                        class="rounded border border-zinc-700/70 px-1.5 py-0.5 text-[9.5px] text-zinc-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-50"
+                      >
+                        + Arg
+                      </button>
+                    </div>
+                    <Index each={cmd().args}>
+                      {(arg, argIndex) => (
+                        <div class="flex items-start gap-1">
+                          <textarea
+                            rows={1}
+                            aria-label={`Command Arg ${argIndex + 1}`}
+                            placeholder={`Arg ${argIndex + 1}`}
+                            value={arg()}
+                            disabled={!props.editable}
+                            onInput={(ev) =>
+                              updateCommandArgAt(index, argIndex, ev.currentTarget.value)
+                            }
+                            class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Remove Command Arg ${argIndex + 1}`}
+                            disabled={!props.editable}
+                            onClick={() => removeCommandArgAt(index, argIndex)}
+                            class="shrink-0 rounded border border-zinc-700/70 px-1.5 py-1 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      )}
+                    </Index>
+                  </fieldset>
+                </div>
+                <div class="grid grid-cols-2 gap-1.5">
+                  <label class="space-y-0.5 text-[10px] text-zinc-400">
+                    <span>Network mode</span>
+                    <select
+                      aria-label="Network Mode"
+                      value={cmd().networkMode}
+                      disabled={!props.editable}
+                      onChange={(ev) =>
+                        updateCommandAt(index, {
+                          networkMode: ev.currentTarget.value as VerificationNetworkMode,
+                        })
+                      }
+                      class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                    >
+                      <option value="loopback">loopback (default)</option>
+                      <option value="none">none (offline)</option>
+                      <option value="full">full (requires approval)</option>
+                    </select>
+                  </label>
+                  <label class="space-y-0.5 text-[10px] text-zinc-400">
+                    <span>Timeout (ms)</span>
+                    <input
+                      type="number"
+                      min={1000}
+                      max={MAX_VERIFICATION_COMMAND_TIMEOUT_MS}
+                      step={1000}
+                      aria-label="Timeout (ms)"
+                      value={cmd().timeoutMs}
+                      disabled={!props.editable}
+                      onInput={(ev) => {
+                        const parsed = Number.parseInt(ev.currentTarget.value, 10);
+                        if (Number.isFinite(parsed)) {
+                          updateCommandAt(index, { timeoutMs: parsed });
+                        }
+                      }}
+                      class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                    />
+                  </label>
+                </div>
+                <div class="flex items-center gap-3 text-[10.5px] text-zinc-300">
+                  <span class="text-zinc-500">Stages:</span>
+                  <label class="inline-flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      aria-label="Stage contract"
+                      checked={cmd().stages.includes("contract")}
+                      disabled={!props.editable}
+                      onChange={() => toggleStageAt(index, "contract")}
+                      class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                    />
+                    <span>contract</span>
+                  </label>
+                  <label class="inline-flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      aria-label="Stage implement"
+                      checked={cmd().stages.includes("implement")}
+                      disabled={!props.editable}
+                      onChange={() => toggleStageAt(index, "implement")}
+                      class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                    />
+                    <span>implement</span>
+                  </label>
+                </div>
+              </div>
+            )}
+          </Index>
+
+          <details class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2">
+            <summary class="cursor-pointer select-none text-[10.5px] font-medium text-zinc-300">
+              Surface &amp; Test Globs
+            </summary>
+            <div class="mt-2 space-y-2">
+              <label class="block space-y-0.5 text-[10px] text-zinc-400">
+                <span>Verification Surface Globs (one per line)</span>
+                <textarea
+                  rows={3}
+                  aria-label="Verification Surface Globs"
+                  value={surfaceGlobsText()}
+                  disabled={!props.editable}
+                  onInput={(ev) => {
+                    setDirty(true);
+                    setSurfaceGlobsText(ev.currentTarget.value);
+                  }}
+                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                />
+              </label>
+              <label class="block space-y-0.5 text-[10px] text-zinc-400">
+                <span>Test File Globs (one per line)</span>
+                <textarea
+                  rows={3}
+                  aria-label="Test File Globs"
+                  value={testGlobsText()}
+                  disabled={!props.editable}
+                  onInput={(ev) => {
+                    setDirty(true);
+                    setTestGlobsText(ev.currentTarget.value);
+                  }}
+                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                />
+              </label>
+            </div>
+          </details>
+
+          <div class="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              data-add-verification-command="true"
+              disabled={!props.editable}
+              onClick={addCommand}
+              class="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+            >
+              + Add command
+            </button>
+            <button
+              type="submit"
+              data-save-verification-spec="true"
+              disabled={!props.editable}
+              class="rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              Save Verification
+            </button>
+          </div>
+        </form>
+      </Show>
+    </section>
+  );
+}
+
 export function ProjectSettingsExtraFields(props: {
   readonly project: Project;
+  readonly repositories?: readonly ProjectRepository[] | undefined;
+  readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly circuitNowMs?: number | undefined;
   readonly canEditProjectSettings: boolean;
+  readonly canEditVerificationSpec?: boolean | undefined;
   readonly effectiveSetupScriptDraft: string;
   readonly serverSetupScript: string;
   readonly hasUnsavedSetupScript: boolean;
   readonly onUpdateProjectSettings: (input: ProjectSettingsUpdateInput) => void;
+  readonly onUpdateVerificationSpec?: ((input: UpdateVerificationSpecInput) => void) | undefined;
   readonly onSetupScriptInput: (value: string) => void;
   readonly onSaveProjectSettings: (ev: SubmitEvent) => void;
 }) {
+  const repairSettings = () => resolveProjectRepairSettings(props.project);
   const [routingPreviewOpen, setRoutingPreviewOpen] = createSignal(false);
   const routingSlotsPreview = createMemo(() => {
     if (!routingPreviewOpen()) return [];
@@ -206,6 +700,69 @@ export function ProjectSettingsExtraFields(props: {
           </div>
         </form>
       </details>
+
+      <Show when={props.onUpdateVerificationSpec}>
+        {(onUpdateSpec) => (
+          <RepositoryVerificationCommandsEditor
+            repositories={props.repositories ?? []}
+            verificationSpecs={props.verificationSpecs ?? {}}
+            editable={props.canEditVerificationSpec ?? props.canEditProjectSettings}
+            onUpdateVerificationSpec={onUpdateSpec()}
+          />
+        )}
+      </Show>
+
+      {/* Bounded Self-Healing (Auto-Repair) directly underneath Verification Commands */}
+      <section
+        aria-label="Bounded Self-Healing"
+        data-auto-repair-settings="true"
+        class="space-y-2 border-t border-zinc-800/80 pt-2.5"
+      >
+        <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+          <span>Bounded Self-Healing (Auto-Repair)</span>
+          <input
+            type="checkbox"
+            aria-label="Enable Bounded Auto-Repair"
+            checked={repairSettings().autoRepairEnabled}
+            disabled={!props.canEditProjectSettings}
+            onChange={(ev) => {
+              const nextValue = ev.currentTarget.checked;
+              ev.currentTarget.checked = repairSettings().autoRepairEnabled;
+              props.onUpdateProjectSettings({
+                autoRepairEnabled: nextValue,
+              });
+            }}
+            class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+          />
+        </label>
+        <p class="text-[10px] leading-snug text-zinc-400">
+          Opt-in: automatically schedules bounded repair turns on command failures unless
+          verification surface files or locked tests were modified.
+        </p>
+        <div class="flex items-center justify-between gap-2">
+          <label for="project-max-repair-attempts" class="text-[10.5px] text-zinc-300">
+            Max repair attempts
+          </label>
+          <select
+            id="project-max-repair-attempts"
+            aria-label="Max Repair Attempts"
+            value={String(repairSettings().maxRepairAttempts)}
+            disabled={!props.canEditProjectSettings}
+            onChange={(ev) => {
+              const parsed = Number.parseInt(ev.currentTarget.value, 10);
+              const nextMax: MaxRepairAttempts =
+                parsed === 1 || parsed === 2 || parsed === 3 ? parsed : 2;
+              ev.currentTarget.value = String(repairSettings().maxRepairAttempts);
+              props.onUpdateProjectSettings({ maxRepairAttempts: nextMax });
+            }}
+            class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+          >
+            <option value="1">1</option>
+            <option value="2">2 (default)</option>
+            <option value="3">3</option>
+          </select>
+        </div>
+      </section>
     </>
   );
 }

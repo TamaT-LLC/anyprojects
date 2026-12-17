@@ -1,5 +1,6 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
@@ -128,10 +129,67 @@ function directLucideImports(): Plugin {
   };
 }
 
+const LOCAL_WS_TOKEN_RE = /^apl_\S+$/;
+
+function readDevLocalWsTokenFromDisk(): string | null {
+  const candidates: string[] = [];
+  const envDataDir = process.env["ANYPROJECTS_DATA_DIR"]?.trim();
+  if (envDataDir) {
+    candidates.push(resolve(envDataDir, "local-ws.token"));
+  }
+  const home = homedir();
+  candidates.push(
+    resolve(home, ".anyprojects", "local-ws.token"),
+    resolve(home, "Library", "Application Support", "anyprojects", "local-ws.token"),
+  );
+  for (const tokenPath of candidates) {
+    try {
+      if (!existsSync(tokenPath)) {
+        continue;
+      }
+      const token = readFileSync(tokenPath, "utf8").trim();
+      if (LOCAL_WS_TOKEN_RE.test(token)) {
+        return token;
+      }
+    } catch {
+      // Ignore unreadable candidate paths during dev server startup.
+    }
+  }
+  return null;
+}
+
+/**
+ * Dev-only (`apply: "serve"`) plugin that reads `<dataDir>/local-ws.token` when present on disk
+ * and injects `window.__ANYPROJECTS_DEV_LOCAL_TOKEN__` so local Vite dev connects seamlessly
+ * without touching production bundles.
+ */
+function devLocalWsTokenPlugin(): Plugin {
+  return {
+    name: "anyprojects-dev-local-ws-token",
+    apply: "serve",
+    transformIndexHtml(html) {
+      const token = readDevLocalWsTokenFromDisk();
+      if (!token) {
+        return html;
+      }
+      return {
+        html,
+        tags: [
+          {
+            tag: "script",
+            injectTo: "head-prepend",
+            children: `window.__ANYPROJECTS_DEV_LOCAL_TOKEN__ = ${JSON.stringify(token)};`,
+          },
+        ],
+      };
+    },
+  };
+}
+
 export default defineConfig({
   // Electron opens the same bundle from file:///…/web/index.html.
   base: "./",
-  plugins: [tailwindcss(), solidPlugin(), directLucideImports()],
+  plugins: [tailwindcss(), solidPlugin(), directLucideImports(), devLocalWsTokenPlugin()],
   server: {
     host: "127.0.0.1",
     port: 5173,

@@ -503,7 +503,7 @@ test("Companion 3-route 構成・QR チケット発行・Push 登録とリモー
   assert.equal(issuedFrame.qrPayload.routes.length, 2);
 
   const remoteSupervisor = await openClient(
-    `${server.wsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`,
+    `${server.baseWsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`,
   );
   remoteSupervisor.send({ t: "clientPresence", foreground: true });
   assert.equal(
@@ -526,4 +526,97 @@ test("Companion 3-route 構成・QR チケット発行・Push 登録とリモー
     ).code,
     "REMOTE_SCOPE_FORBIDDEN",
   );
+});
+
+test("Phase 7 localToken 必須認証・プロキシ非昇格・Adopt/PR ゲートと ResolveDecision 境界を検証する", {
+  timeout: 5000,
+}, async (t) => {
+  const server = await startHarnessServer();
+  t.after(() => server.close());
+
+  // 1. Direct loopback without localToken closes with 4401
+  const unauthWs = new WebSocket(server.baseWsUrl);
+  const [unauthCode] = await once(unauthWs, "close");
+  assert.equal(unauthCode, 4401);
+
+  // 2. Proxy headers + valid localToken MUST NOT escalate to local (closes 4401 without apd_ token)
+  const proxiedLocalTokenWs = new WebSocket(server.wsUrl, {
+    headers: { "x-forwarded-for": "100.101.102.103" },
+  });
+  const [proxiedCode] = await once(proxiedLocalTokenWs, "close");
+  assert.equal(proxiedCode, 4401);
+
+  // 3. Direct loopback with localToken succeeds as local
+  const local = await openClient(server.wsUrl);
+  const snap = await local.snapshot();
+  assert.equal(snap.authContext.mode, "local");
+
+  // 4. CreatePullRequest blocked for contract_partial, failed, unmergeable, stale, and unverifiable
+  for (const tid of [
+    DEFAULT_FIXTURE.seedPartialThreadId,
+    DEFAULT_FIXTURE.seedFailedThreadId,
+    DEFAULT_FIXTURE.seedUnmergeableThreadId,
+    DEFAULT_FIXTURE.seedStaleThreadId,
+  ]) {
+    const res = await local.command({
+      type: "CreatePullRequest",
+      threadId: tid,
+      title: `Blocked PR for ${tid}`,
+      body: "",
+    });
+    assert.equal(res.t, "command.error");
+    assert.equal(res.code, "EVIDENCE_GATE_BLOCKED");
+  }
+  const nonGitRes = await local.command({
+    type: "CreatePullRequest",
+    threadId: DEFAULT_FIXTURE.seedNonGitThreadId,
+    title: "Blocked Non-Git PR",
+    body: "",
+  });
+  assert.equal(nonGitRes.t, "command.error");
+
+  // 5. RunVerification upgrades stale thread to passed + adoptable
+  assert.equal(
+    (
+      await local.command({
+        type: "RunVerification",
+        threadId: DEFAULT_FIXTURE.seedStaleThreadId,
+      })
+    ).t,
+    "command.ack",
+  );
+  const afterVerify = await local.exchange(
+    { t: "subscribe", projectId: DEFAULT_FIXTURE.projectId },
+    (f) =>
+      f.t === "snapshot" &&
+      Object.values(f.state.verificationRuns).some(
+        (r) =>
+          r.threadId === DEFAULT_FIXTURE.seedStaleThreadId && r.status === "passed" && r.adoptable,
+      ),
+  );
+  assert.ok(afterVerify);
+
+  // 6. Supervisor ResolveDecision boundaries
+  const sup = await openClient(`${server.baseWsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`);
+  const supAdopt = await sup.command({
+    type: "ResolveDecision",
+    decisionId: DEFAULT_FIXTURE.seedDecisionAdoptPartialId,
+    optionId: "discard",
+  });
+  assert.equal(supAdopt.code, "REMOTE_SCOPE_FORBIDDEN");
+
+  const supCustomNote = await sup.command({
+    type: "ResolveDecision",
+    decisionId: DEFAULT_FIXTURE.seedDecisionQuestionId,
+    optionId: "opt-no",
+    responseNote: "Custom note forbidden for supervisor",
+  });
+  assert.equal(supCustomNote.code, "REMOTE_SCOPE_FORBIDDEN");
+
+  const supPredefined = await sup.command({
+    type: "ResolveDecision",
+    decisionId: DEFAULT_FIXTURE.seedDecisionQuestionId,
+    optionId: "opt-no",
+  });
+  assert.equal(supPredefined.t, "command.ack");
 });

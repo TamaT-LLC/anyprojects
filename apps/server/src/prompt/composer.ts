@@ -1,4 +1,10 @@
-import type { EngineCaps, EngineId, ThreadOrigin, ThreadRole } from "@anyprojects/contracts";
+import type {
+  Decision,
+  EngineCaps,
+  EngineId,
+  ThreadOrigin,
+  ThreadRole,
+} from "@anyprojects/contracts";
 
 export const DEFAULT_CONTRACT_REINJECT_INTERVAL = 8;
 export const DEFAULT_VERBATIM_ASSISTANT_TURNS = 3;
@@ -81,6 +87,10 @@ export interface PromptComposeInput {
   /** True for read-only `/btw --read-only` or `/ask` workers so role contract forbids file edits. */
   readonly workspace?: boolean;
   readonly readOnly?: boolean;
+  /** Optional Phase 7 verification repair preamble injected on `verification_repair` turns. */
+  readonly verificationRepairPreamble?: string | null;
+  /** Optional Phase 7 decision/conflict resolution preamble injected after `ResolveDecision`. */
+  readonly decisionResolutionPreamble?: string | null;
 }
 
 export interface ComposedTurnPrompt {
@@ -186,6 +196,16 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   }
 
   if (input.repositoryContext) preambleSections.push(input.repositoryContext);
+
+  const trimmedRepairPreamble = input.verificationRepairPreamble?.trim() ?? "";
+  if (trimmedRepairPreamble.length > 0) {
+    preambleSections.push(trimmedRepairPreamble);
+  }
+
+  const trimmedDecisionPreamble = input.decisionResolutionPreamble?.trim() ?? "";
+  if (trimmedDecisionPreamble.length > 0) {
+    preambleSections.push(trimmedDecisionPreamble);
+  }
 
   if (input.inboxSummaryLines.length > 0) {
     preambleSections.push(`[Pending Inbox Notifications]\n${input.inboxSummaryLines.join("\n")}`);
@@ -1075,4 +1095,104 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
     contextToSeq: excerpt.contextToSeq,
     truncatedCoordinatorContext: excerpt.truncated,
   };
+}
+
+export const MAX_REPAIR_PREAMBLE_LOG_CHARS = 8_000;
+
+export interface VerificationRepairPreambleInput {
+  readonly verificationRunId: string;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly failedCommandId: string | null;
+  readonly exitCode: number | null;
+  readonly logExcerpt?: string | null;
+  readonly baseSha?: string | null;
+  readonly checkpointRef?: string | null;
+  readonly lockedTestPaths?: readonly string[];
+}
+
+/**
+ * Pure preamble builder for `verification_repair` turns (docs/05 §3).
+ * Instructs the Worker on the exact failing verification command, bounded log excerpt,
+ * and any locked upstream tests that must remain untouched.
+ */
+export function composeVerificationRepairPreamble(input: VerificationRepairPreambleInput): string {
+  const lines: string[] = [
+    `[Verification Repair — Attempt ${input.attempt}/${input.maxAttempts}]`,
+    `- Verification Run: ${input.verificationRunId}`,
+    `- Failed Command: ${input.failedCommandId ?? "(unknown)"} (exitCode=${input.exitCode ?? "n/a"})`,
+  ];
+  if (input.baseSha) {
+    lines.push(`- Target Base SHA: ${input.baseSha}`);
+  }
+  if (input.checkpointRef) {
+    lines.push(`- Evaluated Checkpoint: ${input.checkpointRef}`);
+  }
+  if (input.lockedTestPaths && input.lockedTestPaths.length > 0) {
+    lines.push(
+      `- Locked Upstream Tests (DO NOT MODIFY OR DELETE): ${input.lockedTestPaths.join(", ")}`,
+    );
+  }
+  const trimmedLog = input.logExcerpt?.trim() ?? "";
+  if (trimmedLog.length > 0) {
+    const clipped =
+      trimmedLog.length > MAX_REPAIR_PREAMBLE_LOG_CHARS
+        ? `…[truncated]\n${trimmedLog.slice(trimmedLog.length - MAX_REPAIR_PREAMBLE_LOG_CHARS)}`
+        : trimmedLog;
+    lines.push("", "### Verification Failure Output", "```", clipped, "```");
+  }
+  lines.push(
+    "",
+    'Fix the failure in your worktree without weakening verification surfaces or skipping tests, then call finish({ status: "done", summary, nextSteps? }).',
+  );
+  return lines.join("\n");
+}
+
+export interface DecisionResolutionPreambleInput {
+  readonly decision: Pick<Decision, "id" | "kind" | "question" | "options" | "reason">;
+  readonly chosenOptionId: string;
+  readonly responseNote?: string | null;
+  readonly conflictingFiles?: readonly string[];
+  readonly targetBaseSha?: string | null;
+}
+
+/**
+ * Pure preamble builder injecting human `ResolveDecision` outcomes (spec questions
+ * and merge/base-advance conflict resolutions) into resumed Worker turns.
+ */
+export function composeDecisionResolutionPreamble(input: DecisionResolutionPreambleInput): string {
+  const option = input.decision.options.find((o) => o.id === input.chosenOptionId);
+  const optionLabel = option?.label ?? input.chosenOptionId;
+  const lines: string[] = [
+    `[Decision Resolution — ${input.decision.kind} (${input.decision.id})]`,
+    `- Question: ${input.decision.question}`,
+    `- Selected Option: ${optionLabel} (${input.chosenOptionId})`,
+  ];
+  if (input.decision.reason) {
+    lines.push(`- Reason: ${input.decision.reason}`);
+  }
+  if (option?.consequenceSummary) {
+    lines.push(`- Expected Action: ${option.consequenceSummary}`);
+  }
+  const trimmedNote = input.responseNote?.trim() ?? "";
+  if (trimmedNote.length > 0) {
+    lines.push(`- Human Guidance: ${trimmedNote}`);
+  }
+  const isConflictSync =
+    input.decision.reason === "merge_conflict" ||
+    input.decision.reason === "merge_conflict_unresolved" ||
+    input.decision.reason === "base_advanced_failure" ||
+    option?.action === "sync_and_repair";
+  if (isConflictSync) {
+    if (input.targetBaseSha) {
+      lines.push(`- Synced Base SHA: ${input.targetBaseSha}`);
+    }
+    if (input.conflictingFiles && input.conflictingFiles.length > 0) {
+      lines.push(`- Conflicting Files: ${input.conflictingFiles.join(", ")}`);
+    }
+    lines.push(
+      '- Conflict Resolution Rule: Inspect and resolve all <<<<<<< / ======= / >>>>>>> conflict markers cleanly, verify tests pass, and call finish({ status: "done", summary }).',
+    );
+  }
+  return lines.join("\n");
 }
