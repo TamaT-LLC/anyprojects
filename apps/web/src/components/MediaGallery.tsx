@@ -1,6 +1,7 @@
 import {
   canAutoLoadMediaArtifact,
   MAX_MOBILE_VIDEO_BYTES,
+  MEDIA_TICKET_TTL_MS,
   type MediaArtifact,
   type MediaDeliveryMode,
 } from "@anyprojects/contracts";
@@ -104,24 +105,23 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   let wasVideoPlaying = false;
   let wasAudioPlaying = false;
   let lastRefreshedTicketUrl: string | null = null;
-  let lastRefreshedExpiresAt: number | null = null;
+  let ticketReceivedAtMs: number | null = null;
   let lastFailedUrl: string | null = null;
   let lastIdentityKey = "";
   let refreshInFlight = false;
   let refreshGeneration = 0;
+  let unmounted = false;
 
   const clearDomMediaSrc = () => {
-    if (imgEl) {
-      imgEl.src = "";
-      imgEl.removeAttribute?.("src");
-    }
-    if (videoEl) {
-      videoEl.src = "";
-      videoEl.removeAttribute?.("src");
-    }
-    if (audioEl) {
-      audioEl.src = "";
-      audioEl.removeAttribute?.("src");
+    for (const el of [imgEl, videoEl, audioEl]) {
+      if (!el) {
+        continue;
+      }
+      if (typeof el.removeAttribute === "function") {
+        el.removeAttribute("src");
+      } else {
+        el.src = "";
+      }
     }
   };
 
@@ -140,7 +140,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         setUserTapped(false);
         setDisposed(true);
         lastRefreshedTicketUrl = null;
-        lastRefreshedExpiresAt = null;
+        ticketReceivedAtMs = null;
         lastFailedUrl = null;
         refreshInFlight = false;
         if (props.artifact.availability === "evicted") {
@@ -181,6 +181,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   });
 
   onCleanup(() => {
+    unmounted = true;
     refreshGeneration += 1;
     refreshInFlight = false;
     clearDomMediaSrc();
@@ -193,7 +194,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       lastIdentityKey = identityKey;
       refreshGeneration += 1;
       lastRefreshedTicketUrl = null;
-      lastRefreshedExpiresAt = null;
+      ticketReceivedAtMs = null;
       lastFailedUrl = null;
       refreshInFlight = false;
       batch(() => {
@@ -279,7 +280,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         }
         switch (outcome.status) {
           case "ready":
-            lastRefreshedExpiresAt = outcome.expiresAt ?? null;
+            ticketReceivedAtMs = Date.now();
             setMediaUrl(outcome.url);
             setProgress(null);
             setStatusMessage(null);
@@ -347,7 +348,16 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     const activeSession = session();
     const element = kind === "video" ? videoEl : audioEl;
     const currentUrl = mediaUrl();
-    if (!activeSession || !element || deliveryMode() !== "direct_http" || refreshInFlight) {
+    if (
+      unmounted ||
+      disposed() ||
+      !activeSession ||
+      !element ||
+      !currentUrl ||
+      visualState() !== "ready" ||
+      deliveryMode() !== "direct_http" ||
+      refreshInFlight
+    ) {
       return;
     }
     const mediaErrorCode = (
@@ -366,10 +376,11 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       });
       return;
     }
-    const ticketExpired = lastRefreshedExpiresAt !== null && Date.now() >= lastRefreshedExpiresAt;
+    const ticketLikelyExpired =
+      ticketReceivedAtMs !== null &&
+      Date.now() - ticketReceivedAtMs >= MEDIA_TICKET_TTL_MS - 30_000;
     if (
-      currentUrl &&
-      !ticketExpired &&
+      !ticketLikelyExpired &&
       (lastRefreshedTicketUrl === currentUrl || lastFailedUrl === currentUrl)
     ) {
       batch(() => {
@@ -406,7 +417,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         }
         if (ticket) {
           lastRefreshedTicketUrl = ticket.url;
-          lastRefreshedExpiresAt = ticket.expiresAt;
+          ticketReceivedAtMs = Date.now();
           setMediaUrl(ticket.url);
         } else {
           batch(() => {

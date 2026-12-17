@@ -7,6 +7,7 @@ import {
   EMPTY_TEST_DELTA_SUMMARY,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   MAX_MOBILE_VIDEO_BYTES,
+  MEDIA_TICKET_TTL_MS,
   type MediaArtifact,
   type MediaDeliveryMode,
   type ServerFrame,
@@ -1709,11 +1710,11 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       if (!videoNode || !audioNode) throw new Error("Expected video and audio elements");
 
       // Advance past 1st TTL, refresh while paused, advance past 2nd TTL (still paused) -> 2nd refresh fires!
-      fakeNow += 61_000;
+      fakeNow += MEDIA_TICKET_TTL_MS;
       invokePropOrEvent(videoNode, "onError");
       await flushMicrotasks(4);
       expect(ticketCounter).toBe(3);
-      fakeNow += 61_000;
+      fakeNow += MEDIA_TICKET_TTL_MS;
       invokePropOrEvent(videoNode, "onError");
       await flushMicrotasks(4);
       expect(ticketCounter).toBe(4);
@@ -1721,7 +1722,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       invokePropOrEvent(audioNode, "onError");
       await flushMicrotasks(4);
       expect(ticketCounter).toBe(5);
-      fakeNow += 61_000;
+      fakeNow += MEDIA_TICKET_TTL_MS;
       invokePropOrEvent(audioNode, "onError");
       await flushMicrotasks(4);
       expect(ticketCounter).toBe(6);
@@ -2551,6 +2552,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       (n) => n.props["data-diff-media-reload"] === "true",
     )[0];
     expect(retryDiffBtn).toBeDefined();
+    // Loading text MUST be hidden while tap_to_load retry button is shown
+    expect(collectText(diffView.root)).not.toContain("Loading");
     if (!retryDiffBtn) throw new Error("Expected diff retry button");
     invokePropOrEvent(retryDiffBtn, "onClick");
     for (
@@ -2562,5 +2565,168 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     }
     expect(collectNodes(diffView.root, (n) => n.tag === "img")).toHaveLength(1);
     diffView.dispose();
+  });
+
+  it("Round 5 (#1, #2): resists remote clock skew on ticket TTL, skips pre-RPC ticket fetch when stale after preferMp4 wait, and ignores post-dispose/unmount error events", async () => {
+    const harness = await buildPhase9UiHarness();
+
+    // 1. Remote clock skew on ticket.expiresAt (server clock 10m behind OR 1h ahead of client Date.now)
+    let fakeNow = 1_700_100_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    try {
+      let skewCalls = 0;
+      const skewSession = createMediaSessionManager({
+        getDeliveryMode: () => "direct_http",
+        requestMediaTicket: async () => {
+          skewCalls += 1;
+          return {
+            url: `https://127.0.0.1:4321/media/skew?${skewCalls}`,
+            // Even with server clock skewed -10m on initial/1st ticket (looks expired immediately),
+            // client elapsed time prevents looping within TTL; with +1h skew, elapsed TTL still allows 2nd refresh!
+            expiresAt: skewCalls <= 2 ? fakeNow - 600_000 : fakeNow + 3_600_000,
+            mimeType: "video/mp4",
+          };
+        },
+        openMediaTransfer: async () => {
+          throw new Error("unused");
+        },
+        readMediaChunk: async () => {
+          throw new Error("unused");
+        },
+        closeMediaTransfer: () => undefined,
+      });
+
+      // Skewed behind (-10m expiresAt): 2nd immediate onError on refreshed URL MUST stop in error without looping!
+      const skewGallery1 = harness.mountMediaGallery({
+        artifacts: [
+          makeArtifact({
+            id: "art-skew-1",
+            kind: "video",
+            mimeType: "video/mp4",
+            relativePath: "s1.mp4",
+          }),
+        ],
+        mediaSession: skewSession,
+        mediaDeliveryMode: "direct_http",
+      });
+      await flushMicrotasks(6);
+      expect(skewCalls).toBe(1);
+      const sv1 = collectNodes(skewGallery1.root, (n) => n.tag === "video")[0];
+      if (!sv1) throw new Error("Expected skew video 1");
+      invokePropOrEvent(sv1, "onError");
+      await flushMicrotasks(4);
+      expect(skewCalls).toBe(2);
+      // Immediate 2nd error on url2 (expiresAt was -10m!) still stops without looping
+      invokePropOrEvent(sv1, "onError");
+      await flushMicrotasks(4);
+      expect(skewCalls).toBe(2);
+      // Post-error / post-dispose error event cannot re-fetch
+      invokePropOrEvent(sv1, "onError");
+      await flushMicrotasks(4);
+      expect(skewCalls).toBe(2);
+      skewGallery1.dispose();
+
+      // Skewed ahead (+1h expiresAt): once client elapsed >= MEDIA_TICKET_TTL_MS - 30s, 2nd refresh STILL works!
+      const skewGallery2 = harness.mountMediaGallery({
+        artifacts: [
+          makeArtifact({
+            id: "art-skew-2",
+            kind: "video",
+            mimeType: "video/mp4",
+            relativePath: "s2.mp4",
+          }),
+        ],
+        mediaSession: skewSession,
+        mediaDeliveryMode: "direct_http",
+      });
+      await flushMicrotasks(6);
+      expect(skewCalls).toBe(3);
+      const sv2 = collectNodes(skewGallery2.root, (n) => n.tag === "video")[0];
+      if (!sv2) throw new Error("Expected skew video 2");
+      fakeNow += MEDIA_TICKET_TTL_MS;
+      invokePropOrEvent(sv2, "onError");
+      await flushMicrotasks(4);
+      expect(skewCalls).toBe(4);
+      fakeNow += MEDIA_TICKET_TTL_MS;
+      invokePropOrEvent(sv2, "onError");
+      await flushMicrotasks(4);
+      expect(skewCalls).toBe(5);
+
+      // disposeAll + unmount must drop any subsequent playback error events (INV-MED-003)
+      skewSession.disposeAll();
+      await flushMicrotasks(4);
+      invokePropOrEvent(sv2, "onError");
+      await flushMicrotasks(4);
+      expect(skewCalls).toBe(5);
+      skewGallery2.dispose();
+      invokePropOrEvent(sv2, "onError");
+      await flushMicrotasks(4);
+      expect(skewCalls).toBe(5);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // 2. Pre-RPC isCurrent() guard in refreshVideoTicketOnExpiry after preferMp4OpenSemaphore wait (#1)
+    const ticketResolvers: Array<(t: { url: string; expiresAt: number }) => void> = [];
+    const requestedIds: string[] = [];
+    const semSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      preferMp4: true,
+      requestMediaTicket: async (target) => {
+        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        requestedIds.push(id);
+        if (id === "hold-1" || id === "hold-2") {
+          return new Promise((resolve) => {
+            ticketResolvers.push(resolve);
+          });
+        }
+        return { url: `https://127.0.0.1:4321/media/${id}`, expiresAt: Date.now() + 60_000 };
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    // Saturate the 2-slot preferMp4OpenSemaphore
+    const pHold1 = semSession.loadArtifact(
+      makeArtifact({ id: "hold-1", kind: "video", mimeType: "video/webm" }),
+      { userInitiated: true },
+    );
+    const pHold2 = semSession.loadArtifact(
+      makeArtifact({ id: "hold-2", kind: "video", mimeType: "video/webm" }),
+      { userInitiated: true },
+    );
+    await flushMicrotasks(4);
+    expect(requestedIds).toEqual(["hold-1", "hold-2"]);
+
+    let staleCandidateCurrent = true;
+    const staleEl: VideoElementLike = {
+      src: "https://127.0.0.1:4321/media/original",
+      currentTime: 0,
+      paused: true,
+      play: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    };
+    const pStaleRefresh = semSession.refreshVideoTicketOnExpiry(
+      staleEl,
+      { kind: "artifact", artifactId: "stale-queued", preferMp4: true },
+      { isCurrent: () => staleCandidateCurrent },
+    );
+    // Mark stale BEFORE preferMp4OpenSemaphore slot opens -> requestMediaTicket MUST NOT be called!
+    staleCandidateCurrent = false;
+    while (ticketResolvers.length > 0) {
+      ticketResolvers.shift()?.({
+        url: "https://127.0.0.1:4321/media/h",
+        expiresAt: Date.now() + 60_000,
+      });
+    }
+    await Promise.all([pHold1, pHold2]);
+    expect(await pStaleRefresh).toBeNull();
+    expect(requestedIds).toEqual(["hold-1", "hold-2"]);
+    expect(staleEl.src).toBe("https://127.0.0.1:4321/media/original");
   });
 });

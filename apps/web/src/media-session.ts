@@ -64,6 +64,7 @@ export interface VideoElementLike {
   currentTime: number;
   readonly paused: boolean;
   play(): Promise<void> | void;
+  removeAttribute?: (qualifiedName: string) => void;
   addEventListener(
     type: string,
     listener: (ev: Event) => void,
@@ -1136,6 +1137,13 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         ? videoEl.currentTime
         : 0;
     const shouldResume = refreshOptions.wasPlaying ?? !videoEl.paused;
+    const clearVideoSrc = () => {
+      if (typeof videoEl.removeAttribute === "function") {
+        videoEl.removeAttribute("src");
+      } else {
+        videoEl.src = "";
+      }
+    };
     const startGen = disposeGeneration;
     const isCurrent = refreshOptions.isCurrent;
     const isStillCurrent = () => startGen === disposeGeneration && (isCurrent ? isCurrent() : true);
@@ -1147,10 +1155,13 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         "preferMp4" in target && target.preferMp4
           ? await preferMp4OpenSemaphore.acquire(directSignal)
           : null;
+      if (!isStillCurrent()) {
+        return null;
+      }
       ticket = await options.requestMediaTicket(target);
     } catch (err: unknown) {
       if (directSignal.aborted || startGen !== disposeGeneration) {
-        videoEl.src = "";
+        clearVideoSrc();
         return null;
       }
       throw err;
@@ -1158,7 +1169,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
       releasePreferMp4?.();
     }
     if (startGen !== disposeGeneration) {
-      videoEl.src = "";
+      clearVideoSrc();
       return null;
     }
     if (isCurrent && !isCurrent()) {

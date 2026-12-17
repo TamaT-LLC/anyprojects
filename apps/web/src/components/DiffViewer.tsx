@@ -196,17 +196,15 @@ function DiffBlobPane(props: {
   let lastIdentityKey = "";
 
   const clearElementSrc = () => {
-    if (imgEl) {
-      imgEl.src = "";
-      imgEl.removeAttribute?.("src");
-    }
-    if (videoEl) {
-      videoEl.src = "";
-      videoEl.removeAttribute?.("src");
-    }
-    if (audioEl) {
-      audioEl.src = "";
-      audioEl.removeAttribute?.("src");
+    for (const el of [imgEl, videoEl, audioEl]) {
+      if (!el) {
+        continue;
+      }
+      if (typeof el.removeAttribute === "function") {
+        el.removeAttribute("src");
+      } else {
+        el.src = "";
+      }
     }
   };
 
@@ -388,7 +386,9 @@ function DiffBlobPane(props: {
       <Show when={!isGated() && !disposed() && !lfsNotice() && errorMsg()}>
         {(err) => <div class="text-[11px] text-zinc-400">{err()}</div>}
       </Show>
-      <Show when={!isGated() && !disposed() && !lfsNotice() && !errorMsg() && !url()}>
+      <Show
+        when={!isGated() && !disposed() && !tapToLoad() && !lfsNotice() && !errorMsg() && !url()}
+      >
         <div class="text-[11px] text-zinc-500">Loading {props.label.toLowerCase()} preview…</div>
       </Show>
       <Show when={url()}>
