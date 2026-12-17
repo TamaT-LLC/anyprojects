@@ -234,6 +234,10 @@ function DiffBlobPane(props: {
     });
   });
 
+  onCleanup(() => {
+    clearElementSrc();
+  });
+
   createEffect(() => {
     const blobOid = props.blobOid;
     const threadId = props.threadId;

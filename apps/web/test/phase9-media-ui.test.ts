@@ -2567,8 +2567,10 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     ) {
       await new Promise((r) => setTimeout(r, 5));
     }
-    expect(collectNodes(diffView.root, (n) => n.tag === "img")).toHaveLength(1);
+    const diffImg = collectNodes(diffView.root, (n) => n.tag === "img")[0];
+    expect(diffImg?.props.src).toBe("blob:diff-recovered");
     diffView.dispose();
+    expect(diffImg?.props.src).toBeUndefined();
   });
 
   it("Round 5 (#1, #2): resists remote clock skew on ticket TTL, skips pre-RPC ticket fetch when stale after preferMp4 wait, and ignores post-dispose/unmount error events", async () => {
