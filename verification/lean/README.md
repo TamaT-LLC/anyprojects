@@ -100,6 +100,20 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 | `VerifiedFanIn.red_green_requires_base_fail_and_merged_pass` | Primary 配下 + Auxiliary 監査 | `isRedGreenProofSatisfied` は `baseSha` 上での非 0 `redExitCode` と `mergedTreeHash` 上での `greenExitCode = 0` を必須とし、`redExitCode = some 0` では決して成立しない |
 | `VerifiedFanIn.non_git_manifest_never_enables_git_adopt` | Primary 配下 + Auxiliary 監査 | Non-Git マニフェスト検証では `canAdoptGitForWorkspaceRun` が常に `false` となり、`isManifestStale` は `liveManifest ≠ recordedManifest` と同値である |
 
+### 6. `MediaDeliveryAndProvenance.lean` (`out/media-delivery/`)
+
+対象: `docs/02-backend-and-data-spec.md` (§7)、`docs/04-frontend-sync-and-roadmap.md` (§1.2, §2.1)、`docs/05-evidence-and-decision-plane-spec.md` (`INV-MED-001`–`003`, `AC-901`–`904`)、`packages/contracts/src/media.ts`。
+
+| 定理名 | 区分 | 証明内容 |
+| :--- | :--- | :--- |
+| `MediaDelivery.mediaDeliveryAndProvenance_invariants` | Primary (`out/media-delivery/`) | 下記 5 つの Phase 9 Media Delivery・Provenance・CAS Unlink 不変条件を統合したマスター定理 |
+| `MediaDelivery.e2ee_never_issues_plaintext_ticket` | Primary 配下 + Auxiliary 監査 | `INV-MED-001`: `deliveryTransport = .e2ee` 接続に対して `issueMediaTicket` は常に `.errorForbidden` を返し、平文 HTTP チケットを一切発行しない |
+| `MediaDelivery.local_ticket_rejected_when_proxied` | Primary 配下 + Auxiliary 監査 | `classifyConnection reqMeta ≠ .local`（プロキシヘッダ・非ループバック `Host` 等）の HTTP 要求では `.local` チケットが常に拒否される |
+| `MediaDelivery.proxied_connection_classified_remote` | Primary 配下 + Auxiliary 監査 | `hasProxyHeaders = true` の接続は常に `.remote` に分類される |
+| `MediaDelivery.harvest_excludes_preexisting_unchanged` | Primary 配下 + Auxiliary 監査 | `INV-MED-002`: `harvestDelta pre post` は新規作成または事前マニフェストから `sha256` が変化したファイルのみを返し、既存未変更ファイルを除外する |
+| `MediaDelivery.untrusted_media_zero_network_before_reveal` | Primary 配下 + Auxiliary 監査 | `INV-MED-003`: `trustLevel = .untrusted` かつ未開示 (`id ∉ revealedIds`) のメディアは `canAutoLoadMediaArtifact = false` かつ初期ネットワーク取得 `.none` となる |
+| `MediaDelivery.cas_unlink_preserves_live_references_and_streams` | Primary 配下 + Auxiliary 監査 | `unlinkCasBlob` は Lease (`leaseCount > 0`)・アクティブ配信 (`activeStreams > 0`)・DB 参照 (`availableDbRefCount > 0`)・`MediaArtifactsEvicted` 未記録の Blob を決して削除しない |
+
 ---
 
 ## 監査アーキテクチャ (`verify-lean.mjs`)

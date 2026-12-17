@@ -15,6 +15,7 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 | **CoordinatorInboxScheduler** | [`coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla`](./coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla) | 110 状態 / 312 ステップ | [`out/chart.mmd`](./coordinator-inbox-scheduler/out/chart.mmd) (9 状態・23 矢印) | Phase 3 Coordinator Durable Inbox (`none \| pending_wake \| pending_nowake \| delivered`) と Turn Scheduler (`idle \| running_user \| running_system`)、`running_system` 中のユーザー割込 (`session/cancel` + 配送中 inbox の `pending_wake` 再キュー + 統合ユーザーターン即起動)、`running_user` 中の後続ユーザー発話キュー、連続自律ターン上限 `MaxAutonomousTurns` による `autonomousPaused` 暴走防止と人間再開リセット、Worker `finish` 自動催促（最大 1 回 → `needs_input` エスカレーション） |
 | **VerificationAdoptGate** | [`verification-adopt-gate/VerificationAdoptGate.tla`](./verification-adopt-gate/VerificationAdoptGate.tla) | 421 状態 / 647 ステップ | [`out/chart.mmd`](./verification-adopt-gate/out/chart.mmd) (18 状態・36 矢印) | Phase 7 Evidence Plane ゲート (`finish(done)` 申告→`CompleteTurn` 境界での `RUN_VERIFICATION` 発行、`contract_partial` vs `full_adoptable` + `adoptable` 分離、検証後 live worktree 未コミット編集・Base 進行による即時 Stale 失効と再検証、PR 作成/更新における先行 Base 進行の保持、有界自己修復ループと `surface_touched` / `same_digest` / `base_advanced` / 上限停止、ユーザー新ターン割込と superseded 遅延結果の無害記録、`turnSeq \in 1..3` による遅延結果後の修復到達性検証、デーモン異常終了時の Step 4/5 リカバリ失効) |
 | **ExecutionPlanBarrier** | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 33 状態 / 81 ステップ | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (21 状態・56 矢印) | Phase 7.5 静的 Execution Plan (`contract` → 並列 `impl1` / `impl2` → `audit`) と Verified Fan-In Barrier、一部ブランチ判断待ち中の兄弟ブランチ継続実行、`running`/`verifying` 中のクラッシュ・検証承認拒否による `blocked` 遷移と復帰/キャンセル、`audit` 実行中および完了後（未決 `adopt` 失効）の Base 追従再監査と遅延 `superseded_by_reverification` 中断の無害回収 |
+| **MediaCasLifecycle** | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 状態 / 94 ステップ | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 状態・21 矢印) | Phase 9 Media Artifact CAS ライフサイクル (`absent` → `staging` → `published` → `evicted`)、メモリ上 Lease (`leaseCount`)・アクティブ配信ストリーム (`activeStreams`)・永続 DB 参照数 (`dbRefCount`, `availability = "available"`)・`MediaArtifactsEvicted` イベント記録 (`evictionEventRecorded`) の順序制約、重複 SHA-256 取り込み時の退避キャンセル、および起動時孤立ファイル回収・クラッシュ耐性 |
 
 いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
 
@@ -71,6 +72,15 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 - **`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`** (`INVARIANT`) & **`CrashOrRejectTransitionValid`** (`PROPERTY`): `running` または `verifying` 中のノード障害・検証承認拒否時のみ当該ノードと親プランが `blocked` へ遷移すること（`superseded_by_reverification` キャンセルの遅延 `TurnInterrupted` は `blocked` にしない）。
 - **`BlockedNodeRecoversOrCancelsViaDecision`** (`INVARIANT`) & **`BlockedExitsOnlyViaRecoveryOrCancel`** (`PROPERTY`): `blocked` なプランは Decision 経由で対象ノードを `running`/`verifying` へ復帰させて `planStatus = "running"` に戻るか、全ノード `cancelled` で終端すること。
 - **`NoDeadlock`** (`CHECK_DEADLOCK TRUE`): 終端状態 (`completed` かつ `adoptDecisionStatus = "resolved"`、または `cancelled`) のみに `TerminalStutter` を許可し、非終端状態にデッドロックが存在しないこと。
+
+### 2.6 `MediaCasLifecycle`
+
+- **`TypeOK`** (`INVARIANT`): `casState` (`"absent" | "staging" | "published" | "evicted"`)・`leaseCount`・`activeStreams`・`dbRefCount` (`0..MaxRefs`, `MaxRefs = 2`)・`evictionEventRecorded` が有限ドメイン内に収まること。
+- **`ReferencedBlobNeverMissingOnDisk`** (`INVARIANT`): 永続 DB 上で `availability = "available"` の参照が 1 件以上残存 (`dbRefCount > 0`) している Blob は、常にディスク上で `"published"` 状態であること。
+- **`LeasedOrStreamingBlobNeverUnlinked`** (`INVARIANT`): メモリ上 Lease (`leaseCount > 0`) または配信ストリーム (`activeStreams > 0`) を保持中の Blob は決して `"absent"` や `"evicted"` へ遷移せず、特に配信中は常に `"published"` であること。
+- **`EvictionRequiresZeroActiveStreamsAndDurableEvent`** (`INVARIANT`): `evictionEventRecorded = TRUE` の成立および `"evicted"` への `unlink` 完了には、`activeStreams = 0`・`leaseCount = 0`・`dbRefCount = 0`・`MediaArtifactsEvicted` 永続化済みが必須であること。
+- **`NoDeadlock`** (TLC 標準): クラッシュ後の孤立 `staging` / 未参照 `published` を含む全非終端状態から最終的に `"evicted"` へ収束でき、デッドロックが存在しないこと。
+- **`EvictedBlobNeverResurrected`** (`PROPERTY`, `[][...]_vars`): 一度 `unlink` されて `"evicted"` へ到達した Blob 状態は不変であること。
 
 ---
 

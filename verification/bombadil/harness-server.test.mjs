@@ -688,3 +688,77 @@ test("ExecutionPlan 初期スナップショットと Non-Git WorkspaceVerificat
   });
   assert.equal(blockedNonGitPr.t, "command.error");
 });
+
+test("Phase 9 mediaArtifacts スナップショット・media.issueTicket・GET/HEAD /media/:id (200/206/401/403) を検証する", {
+  timeout: 5000,
+}, async (t) => {
+  const server = await startHarnessServer();
+  t.after(() => server.close());
+  const local = await openClient(server.wsUrl);
+  const snap = await local.snapshot();
+
+  assert.equal(snap.mediaDeliveryMode, "direct_http");
+  const trustedArt = snap.mediaArtifacts?.[DEFAULT_FIXTURE.seedTrustedMediaArtifactId];
+  const untrustedArt = snap.mediaArtifacts?.[DEFAULT_FIXTURE.seedUntrustedMediaArtifactId];
+  assert.equal(trustedArt?.trustLevel, "trusted");
+  assert.equal(trustedArt?.source?.kind, "repository_verification");
+  assert.equal(trustedArt?.source?.runId, "vrun-worker-01");
+  assert.equal(trustedArt?.mimeType, "image/png");
+  assert.equal(untrustedArt?.trustLevel, "untrusted");
+  assert.equal(untrustedArt?.source?.kind, "turn");
+
+  const ticketFrame = await local.exchange(
+    {
+      t: "media.issueTicket",
+      requestId: "media-ticket-1",
+      target: { kind: "artifact", artifactId: DEFAULT_FIXTURE.seedTrustedMediaArtifactId },
+    },
+    (f) => f.t === "mediaTicket" && f.requestId === "media-ticket-1",
+  );
+  assert.ok(typeof ticketFrame.url === "string" && ticketFrame.url.includes("/media/"));
+  assert.ok(typeof ticketFrame.expiresAt === "number" && ticketFrame.expiresAt > Date.now());
+
+  // 200 OK full PNG response
+  const fullRes = await fetch(ticketFrame.url);
+  assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers.get("content-type"), "image/png");
+  assert.equal(fullRes.headers.get("accept-ranges"), "bytes");
+  assert.equal(fullRes.headers.get("x-content-type-options"), "nosniff");
+  const fullBytes = new Uint8Array(await fullRes.arrayBuffer());
+  assert.equal(fullBytes.length, trustedArt.byteLength);
+  assert.deepEqual([...fullBytes.slice(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  // HEAD 200 OK with empty body and exact Content-Length
+  const headRes = await fetch(ticketFrame.url, { method: "HEAD" });
+  assert.equal(headRes.status, 200);
+  assert.equal(Number(headRes.headers.get("content-length")), trustedArt.byteLength);
+  assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+  // 206 Partial Content single Range request
+  const rangeRes = await fetch(ticketFrame.url, { headers: { Range: "bytes=0-7" } });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get("content-range"), `bytes 0-7/${trustedArt.byteLength}`);
+  const rangeBytes = new Uint8Array(await rangeRes.arrayBuffer());
+  assert.deepEqual([...rangeBytes], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  // 416 Range Not Satisfiable for out-of-bounds range
+  const oobRes = await fetch(ticketFrame.url, { headers: { Range: "bytes=9999-10000" } });
+  assert.equal(oobRes.status, 416);
+
+  // Missing or tampered ticket -> 401
+  const missingTicketRes = await fetch(
+    `${server.origin}/media/${DEFAULT_FIXTURE.seedTrustedMediaArtifactId}`,
+  );
+  assert.equal(missingTicketRes.status, 401);
+
+  const badTicketUrl = new URL(ticketFrame.url);
+  badTicketUrl.searchParams.set("ticket", "tampered.signature");
+  const tamperedRes = await fetch(badTicketUrl);
+  assert.equal(tamperedRes.status, 401);
+
+  // Local ticket sent over proxied headers -> 403
+  const proxiedRes = await fetch(ticketFrame.url, {
+    headers: { "x-forwarded-for": "100.101.102.103" },
+  });
+  assert.equal(proxiedRes.status, 403);
+});

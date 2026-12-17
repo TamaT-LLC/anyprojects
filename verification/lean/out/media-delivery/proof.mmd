@@ -1,0 +1,29 @@
+---
+title: "Phase 9 Media Artifact 統合安全契約 証明ツリー（mediaDeliveryAndProvenance_invariants）"
+---
+flowchart TD
+  b0("5#12388;#12398; Phase 9 Media Artifact #20013;#26680;#19981;#22793;#26465;#20214;#12408;#20998;#35299;<br/>────────<br/>INV-MED-001 E2EE #38750;#30330;#34892;#12539;#12503;#12525;#12461;#12471; local #25298;#21542;#12539;INV-MED-002 #12510;#12491;#12501;#12455;#12473;#12488;#24046;#20998;#12539;INV-MED-003 #12476;#12525;#12503;#12522;#12501;#12455;#12483;#12481;#12539;CAS Unlink #20445;#35703;")
+  b1("E2EE #12481;#12465;#12483;#12488;#38750;#30330;#34892;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>e2ee_never_issues_plaintext_ticket")
+  b2("#12503;#12525;#12461;#12471;#25509;#32154;#12391;#12398; local #12481;#12465;#12483;#12488;#25298;#21542;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>local_ticket_rejected_when_proxied")
+  b3("#20107;#21069;#12510;#12491;#12501;#12455;#12473;#12488;#24046;#20998;#12395;#12424;#12427;#26082;#23384;#12501;#12449;#12452;#12523;#38500;#22806;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>harvest_excludes_preexisting_unchanged")
+  b4("untrusted #12476;#12525;#12503;#12522;#12501;#12455;#12483;#12481;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>untrusted_media_zero_network_before_reveal")
+  b5("CAS unlink #12521;#12452;#12502;#21442;#29031;#12539;#12473;#12488;#12522;#12540;#12512;#20445;#35703;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>cas_unlink_preserves_live_references_and_streams")
+  b0 -->|"INV-MED-001 E2EE #22659;#30028;"| b1
+  b0 -->|"#12503;#12525;#12461;#12471; local #25298;#21542;"| b2
+  b0 -->|"INV-MED-002 #22238;#21454;#24046;#20998;"| b3
+  b0 -->|"INV-MED-003 #12476;#12525;#36890;#20449;"| b4
+  b0 -->|"CAS Unlink #20445;#35703;"| b5
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Proven"]
+  end
+  classDef goalRoot fill:#e8f2ff,stroke:#1680f3,stroke-width:2px,color:#0d4ea6
+  classDef closed fill:#e9f7ef,stroke:#229954,stroke-width:1.5px,color:#145a32
+  class b0 goalRoot
+  class b1 closed
+  class b2 closed
+  class b3 closed
+  class b4 closed
+  class b5 closed
+  class lg0 goalRoot
+  class lg1 closed

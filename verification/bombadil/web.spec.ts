@@ -113,6 +113,10 @@ type PageSnapshot = {
   readonly hasExecutionPlanCard: boolean;
   readonly executionPlanFourPointConsistent: boolean;
   readonly hasExpandedExecutionPlanGraph: boolean;
+  readonly hasUntrustedMediaGate: boolean;
+  readonly untrustedMediaGatesValid: boolean;
+  readonly capturedMediaCount: number;
+  readonly capturedMediaValid: boolean;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -613,6 +617,37 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     ),
   );
 
+  const untrustedMediaGates = Array.from(
+    doc.querySelectorAll('[data-untrusted-media-gate="true"]'),
+  );
+  const hasUntrustedMediaGate = untrustedMediaGates.length > 0;
+  const untrustedMediaGatesValid = untrustedMediaGates.every((gate) => {
+    const container =
+      gate.closest("[data-media-artifact-id]") ??
+      gate.closest("[data-media-item]") ??
+      gate.parentElement ??
+      gate;
+    const mediaEls = Array.from(container.querySelectorAll("img, video, audio"));
+    return mediaEls.every((el) => {
+      const src = el.getAttribute("src");
+      const poster = el.getAttribute("poster");
+      return (src === null || src === "") && (poster === null || poster === "");
+    });
+  });
+
+  const capturedMediaSections = Array.from(
+    doc.querySelectorAll('section[aria-label="Captured Media"]'),
+  );
+  const capturedMediaCount = capturedMediaSections.length;
+  const capturedMediaValid = capturedMediaSections.every((section) => {
+    const imgs = Array.from(section.querySelectorAll<HTMLImageElement>("img[src]"));
+    const videos = Array.from(section.querySelectorAll<HTMLVideoElement>("video[src]"));
+    const imgsClean = imgs.every((img) => !img.complete || img.naturalWidth > 0);
+    const videosClean = videos.every((video) => video.error === null);
+    const noErrorAlert = !section.querySelector('[role="alert"]');
+    return imgsClean && videosClean && noErrorAlert;
+  });
+
   return {
     hasMountedRoot,
     hasThreePanes,
@@ -711,6 +746,10 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasExecutionPlanCard,
     executionPlanFourPointConsistent,
     hasExpandedExecutionPlanGraph,
+    hasUntrustedMediaGate,
+    untrustedMediaGatesValid,
+    capturedMediaCount,
+    capturedMediaValid,
   };
 });
 
@@ -1895,3 +1934,9 @@ export const exercisesExecutionPlanFourPointSummary = eventually(
     pageSnapshot.current.hasExecutionPlanCard &&
     pageSnapshot.current.executionPlanFourPointConsistent,
 );
+
+export const untrustedMediaNeverLoadsBeforeReveal = always(
+  () => pageSnapshot.current.untrustedMediaGatesValid,
+);
+
+export const capturedMediaRendersCleanly = always(() => pageSnapshot.current.capturedMediaValid);

@@ -1,0 +1,58 @@
+---
+title: "Media Artifact CAS ライフサイクルﬂ°°12539¶ßLeaseﬂ°°12539¶ß配信ストリーム保護ﬂ°°12539¶ßEviction 順序"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 取込とステージング
+    lg1: 公開と配信中
+    lg2: 退避確定
+    lg3: 削除完了
+  }
+  class lg0 blue
+  class lg1 teal
+  class lg2 orange
+  class lg3 purple
+  s0: 未配置 (absent)
+  s1: ステージング中 (Lease保持)
+  s2: 公開直後 (DB記録前#12539;Lease保持)
+  s3: 孤立ステージング (回収待ち)
+  s4: 未参照公開 (GC候補)
+  s5: 公開#12539;参照中 (Lease保持)
+  s6: Evicted イベント確定済 (unlink待ち)
+  s7: 公開#12539;参照中 (待機)
+  s8: 公開中 (Lease + 配信中)
+  s9: 物理削除完了 (evicted)
+  s10: 公開中 (配信ストリーム保持)
+  [*] --> s0
+  s0 --> s1: Lease取得#65291;Staging書込
+  s1 --> s2: fsync#65291;原子的rename公開
+  s1 --> s3: デーモン異常終了 or Lease解放
+  s2 --> s4: デーモン異常終了 or Lease解放
+  s2 --> s5: MediaArtifactsRecorded確定
+  s3 --> s0: 孤立Staging削除
+  s3 --> s1: Lease取得#65291;Staging書込
+  s4 --> s2: 重複Sha256 Lease取得
+  s4 --> s6: 孤立公開Blob退避確定
+  s5 --> s7: デーモン異常終了 or Lease解放
+  s5 --> s8: 配信ストリーム開始
+  s6 --> s2: 重複Sha256 Lease取得
+  s6 --> s9: 再検証後unlink
+  s7 --> s5: 重複Sha256 Lease取得
+  s7 --> s6: MediaArtifactsEvicted確定
+  s7 --> s10: 配信ストリーム開始
+  s8 --> s5: 配信ストリーム終了
+  s8 --> s7: デーモン異常終了
+  s8 --> s10: Lease解放
+  s10 --> s7: 配信ストリーム終了 or デーモン異常終了
+  s10 --> s8: 重複Sha256 Lease取得
+  class s0 blue
+  class s1 blue
+  class s2 teal
+  class s3 blue
+  class s4 teal
+  class s5 teal
+  class s6 orange
+  class s7 teal
+  class s8 teal
+  class s9 purple
+  class s10 teal
