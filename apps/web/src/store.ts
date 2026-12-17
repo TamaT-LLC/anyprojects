@@ -26,6 +26,7 @@ import {
   type ProjectRepository,
   type ProjectThreadSummary,
   type PullRequestInfo,
+  type RedGreenProof,
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
@@ -478,6 +479,14 @@ function cloneVerificationSpecsRecord(
   return out;
 }
 
+function cloneRedGreenProof(proof: RedGreenProof): RedGreenProof {
+  return {
+    ...proof,
+    reproCommandIds: [...proof.reproCommandIds],
+    reproTestPaths: [...proof.reproTestPaths],
+  };
+}
+
 function cloneVerificationRun(run: VerificationRun): VerificationRun {
   return {
     ...run,
@@ -485,8 +494,16 @@ function cloneVerificationRun(run: VerificationRun): VerificationRun {
     testDelta: {
       ...run.testDelta,
       touchedSurfacePaths: [...run.testDelta.touchedSurfacePaths],
+      ...(run.testDelta.touchedTestPaths !== undefined
+        ? { touchedTestPaths: [...run.testDelta.touchedTestPaths] }
+        : {}),
     },
     conflictingFiles: [...run.conflictingFiles],
+    ...(run.redGreenProof !== undefined
+      ? {
+          redGreenProof: run.redGreenProof === null ? null : cloneRedGreenProof(run.redGreenProof),
+        }
+      : {}),
   };
 }
 
@@ -543,9 +560,30 @@ function cloneDecisionsRecord(
   return out;
 }
 
+function cloneProject(project: Project): Project {
+  const { slotProfileOverrides, ...rest } = project;
+  return {
+    ...rest,
+    ...(slotProfileOverrides !== undefined
+      ? { slotProfileOverrides: { ...slotProfileOverrides } }
+      : {}),
+  };
+}
+
+function cloneProjectsRecord(record: Readonly<Record<string, Project>>): Record<string, Project> {
+  const out: Record<string, Project> = {};
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneProject(v);
+  }
+  return out;
+}
+
 function cloneExecutionPlan(plan: ExecutionPlan): ExecutionPlan {
   return {
     ...plan,
+    ...(plan.linkedPrUrlsByRepoId !== undefined
+      ? { linkedPrUrlsByRepoId: { ...plan.linkedPrUrlsByRepoId } }
+      : {}),
     permissionEnvelope: {
       ...plan.permissionEnvelope,
       allowedRepoIds: [...plan.permissionEnvelope.allowedRepoIds],
@@ -575,6 +613,7 @@ function cloneExecutionPlanNode(node: ExecutionPlanNode): ExecutionPlanNode {
     dependsOn: [...node.dependsOn],
     scopeHints: [...node.scopeHints],
     lockedTestPaths: [...node.lockedTestPaths],
+    ...(node.reproCommandIds !== undefined ? { reproCommandIds: [...node.reproCommandIds] } : {}),
   };
 }
 
@@ -1215,7 +1254,7 @@ export function createWorkspaceStore(
         break;
       }
       case "project.upserted": {
-        setState("projects", op.project.id, { ...op.project });
+        setState("projects", op.project.id, reconcile(cloneProject(op.project), { merge: false }));
         if (op.repository) {
           setState("repositories", op.repository.id, { ...op.repository });
         }
@@ -1564,7 +1603,7 @@ export function createWorkspaceStore(
     const sameEpoch = state.epoch !== null && state.epoch === frame.epoch;
     const isEpochReset = state.epoch !== null && state.epoch !== frame.epoch;
 
-    const nextProjects = cloneRecordValues(snap.projects);
+    const nextProjects = cloneProjectsRecord(snap.projects);
     const nextRepositories = cloneRecordValues(snap.repositories);
     const nextThreads = cloneThreads(snap.threads);
     const nextTurns = cloneRecordValues(snap.turns);

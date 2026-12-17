@@ -1,9 +1,18 @@
 import {
   type ClientFrame,
   type CompanionRouteEndpoint,
+  type Decision,
+  type ExecutionPlan,
+  type ExecutionPlanFourPointSummary,
+  type ExecutionPlanNode,
+  type IntegrationTrain,
   type MobilePairingTicketQrPayload,
   parseMobilePairingDeepLink,
   parseMobilePairingQrPayload,
+  type ReviewVerdict,
+  type VerificationRun,
+  type WorkspaceProjectionSnapshot,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { App as WebApp } from "@anyprojects/web/App.js";
 import type {
@@ -21,6 +30,13 @@ import {
   E2eeTransportError,
   type WebSocketLike,
 } from "./e2ee-transport.js";
+import {
+  deriveMobileExecutionPlanSummaries,
+  type MobileDecisionSummaryCard,
+  type MobileEvidenceSummary,
+  mapMobileDecisionSummaryCard,
+  mapMobileEvidenceSummary,
+} from "./evidence-summary.js";
 import {
   BiometricAuthError,
   type DeviceKeyStore,
@@ -49,15 +65,109 @@ export interface MobileShellRuntimeOptions {
   readonly biometricGraceMs?: number;
 }
 
+export interface MobileWorkspaceSummary {
+  readonly plans: readonly ExecutionPlanFourPointSummary[];
+  readonly nonGitEvidence: readonly {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly evidence: MobileEvidenceSummary;
+  }[];
+  readonly integrationTrains: readonly IntegrationTrain[];
+  readonly decisions: readonly MobileDecisionSummaryCard[];
+}
+
 export interface MobileShellRuntime {
   readonly plugins: NativePluginRegistry;
   readonly vault: HostVault;
   readonly routeManager: RouteManager;
   readonly pushClient: PushClient;
   readonly bridge: MobilePlatformBridge;
+  readonly getLatestWorkspaceSummary: () => MobileWorkspaceSummary | null;
   readonly prepareLaunch: () => Promise<void>;
   readonly start: () => Promise<void>;
   readonly stop: () => Promise<void>;
+}
+
+export function extractMobileWorkspaceSummaryFromSnapshot(
+  snapshotFrame: Readonly<Record<string, unknown>>,
+  liveManifestSha256ByThread?: Readonly<Record<string, string>>,
+): MobileWorkspaceSummary {
+  const rawState = snapshotFrame["state"];
+  if (!isPlainRecord(rawState)) {
+    return {
+      plans: [],
+      nonGitEvidence: [],
+      integrationTrains: [],
+      decisions: [],
+    };
+  }
+  const state = rawState as Partial<WorkspaceProjectionSnapshot>;
+  const executionPlans = (state.executionPlans ?? {}) as Readonly<Record<string, ExecutionPlan>>;
+  const executionPlanNodes = (state.executionPlanNodes ?? {}) as Readonly<
+    Record<string, readonly ExecutionPlanNode[]>
+  >;
+  const decisionsMap = (state.decisions ?? {}) as Readonly<Record<string, Decision>>;
+  const verificationRuns = (state.verificationRuns ?? {}) as Readonly<
+    Record<string, VerificationRun>
+  >;
+  const reviewVerdicts = (state.reviewVerdicts ?? {}) as Readonly<Record<string, ReviewVerdict>>;
+  const workspaceRuns = (state.workspaceVerificationRuns ?? {}) as Readonly<
+    Record<string, WorkspaceVerificationRun>
+  >;
+  const integrationTrainsMap = (state.integrationTrains ?? {}) as Readonly<
+    Record<string, IntegrationTrain>
+  >;
+
+  const plans = deriveMobileExecutionPlanSummaries(
+    executionPlans,
+    executionPlanNodes,
+    decisionsMap,
+  );
+
+  const nonGitEvidence = Object.values(workspaceRuns)
+    .sort((a, b) => b.startedAt - a.startedAt)
+    .map((wsRun) => ({
+      threadId: wsRun.threadId,
+      runId: wsRun.id,
+      evidence: mapMobileEvidenceSummary({
+        workspaceRun: wsRun,
+        context: {
+          isGitRepo: false,
+          workspaceRun: wsRun,
+          liveManifestSha256: liveManifestSha256ByThread?.[wsRun.threadId],
+        },
+      }),
+    }));
+
+  const integrationTrains = Object.values(integrationTrainsMap).sort(
+    (a, b) => b.updatedAt - a.updatedAt,
+  );
+
+  const verdictsList = Object.values(reviewVerdicts);
+  const decisions = Object.values(decisionsMap)
+    .filter((d) => d.status === "pending")
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .map((decision) => {
+      const runId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
+      const run = verificationRuns[runId] ?? null;
+      const verdict = run?.mergedTreeHash
+        ? verdictsList.find(
+            (v) => v.targetThreadId === run.threadId && v.targetTreeHash === run.mergedTreeHash,
+          )
+        : undefined;
+      return mapMobileDecisionSummaryCard({
+        decision,
+        run,
+        reviewVerdict: verdict,
+      });
+    });
+
+  return {
+    plans,
+    nonGitEvidence,
+    integrationTrains,
+    decisions,
+  };
 }
 
 function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -320,6 +430,7 @@ export async function createMobileShellRuntime(
   let deferredHostStateSnapshot = false;
   let pairingAttemptSeq = 0;
   let sessionAttemptSeq = 0;
+  let latestWorkspaceSummary: MobileWorkspaceSummary | null = null;
   const attentionCountByHostId = new Map<string, number>();
   const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
   const reconnectListeners = new Set<(sourceSnapshotSeq?: number) => void>();
@@ -623,6 +734,7 @@ export async function createMobileShellRuntime(
         }
       } else if (parsed["t"] === "snapshot") {
         attentionCountByHostId.set(target.hostId, countPendingPermissionsFromSnapshot(parsed));
+        latestWorkspaceSummary = extractMobileWorkspaceSummaryFromSnapshot(parsed);
         emitHostStateSnapshot();
       }
       return parsed;
@@ -981,6 +1093,7 @@ export async function createMobileShellRuntime(
     routeManager,
     pushClient,
     bridge,
+    getLatestWorkspaceSummary: () => latestWorkspaceSummary,
     async prepareLaunch() {
       const outcomes = await Promise.allSettled([
         routeManager.syncInitialState(),
