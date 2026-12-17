@@ -175,7 +175,7 @@ function addCenteredResiduals(
   }
 }
 
-function isRecommendationSuppressedByDecisions(input: {
+export function isRecommendationSuppressedByDecisions(input: {
   readonly existingDecisions: readonly Decision[];
   readonly projectId: string;
   readonly slot: RoutingSlot;

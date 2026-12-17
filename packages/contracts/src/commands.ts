@@ -41,6 +41,7 @@ import type {
   TestDeltaSummary,
   VerificationCommandSpec,
   VerificationFailureKind,
+  VerificationRun,
   VerificationRunStatus,
   VerificationSandboxMode,
   WorkspaceVerificationRun,
@@ -51,6 +52,7 @@ import type {
   ModelFamily,
   ReviewIndependence,
   RoutingPreset,
+  RoutingRecommendation,
   RoutingSlot,
   WorkerRoutingMetadata,
 } from "./routing.js";
@@ -945,6 +947,32 @@ export interface RecordIntegrationTrainCommand {
   readonly type: "RecordIntegrationTrain";
   readonly projectId: string;
   readonly train: IntegrationTrain;
+  readonly verificationRun?: VerificationRun | null;
+}
+
+export interface RequestIntegrationTrainApprovalCommand {
+  readonly type: "RequestIntegrationTrainApproval";
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly trainId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly baseRef: string | null;
+  readonly baseSha: string;
+  readonly combinedTreeHash: string;
+  readonly verifiedCommitSha: string;
+  readonly testDelta: TestDeltaSummary;
+  readonly sandboxMode: VerificationSandboxMode;
+  readonly reason: string;
+  readonly decisionId?: string;
+}
+
+export interface RecordRoutingRecommendationDecisionCommand {
+  readonly type: "RecordRoutingRecommendationDecision";
+  readonly projectId: string;
+  readonly recommendation: RoutingRecommendation;
+  readonly decisionId?: string;
+  readonly dismissCooldownMs?: number;
 }
 
 export interface FinalizeIntegrationTrainAdoptionCommand {
@@ -1078,12 +1106,14 @@ export type Command =
   | ProposePlanPatchCommand
   | EscalateDecisionCommand
   | RunIntegrationTrainCommand
+  | RequestIntegrationTrainApprovalCommand
   | RecordIntegrationTrainCommand
   | FinalizeIntegrationTrainAdoptionCommand
   | RecordCrossRepoLinkedPrsCommand
   | RunWorkspaceVerificationCommand
   | RecordWorkspaceVerificationResultCommand
-  | RequestWorkspaceVerificationApprovalCommand;
+  | RequestWorkspaceVerificationApprovalCommand
+  | RecordRoutingRecommendationDecisionCommand;
 
 export type ClientCommandPayload =
   | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {

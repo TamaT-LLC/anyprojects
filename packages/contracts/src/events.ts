@@ -1023,6 +1023,11 @@ export type OutboxEffect =
         readonly threadIds: readonly string[];
         readonly planId?: string | null;
         readonly targetNodeId?: string | null;
+        readonly approvedCombinedTreeHash?: string | null;
+        readonly approvedBaseSha?: string | null;
+        readonly approvedSpecHash?: string | null;
+        readonly approvedSandboxMode?: VerificationSandboxMode | null;
+        readonly approvedReasons?: string | null;
       };
     }
   | {

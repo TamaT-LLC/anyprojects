@@ -318,7 +318,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const coordList = await coordBridge.request("tools/list");
     const coordTools = (coordList.result?.["tools"] as Array<{ name: string }>) ?? [];
     expect(coordTools.map((t) => t.name)).toEqual([...COORDINATOR_TOOL_NAMES]);
-    expect(coordTools).toHaveLength(11);
+    expect(coordTools).toHaveLength(COORDINATOR_TOOL_NAMES.length);
 
     // Coordinator Tool 1: git_summary
     const gitSum = await coordBridge.callTool("git_summary", { maxCommits: 5 });

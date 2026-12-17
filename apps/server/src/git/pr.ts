@@ -319,7 +319,7 @@ export async function defaultExecFileRunner(
 }
 
 export class GitHubPrService {
-  private readonly runner: CommandRunner;
+  readonly runner: CommandRunner;
   private readonly semaphores: RepoSemaphorePool;
   private readonly now: () => number;
 

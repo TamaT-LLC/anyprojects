@@ -1,0 +1,1533 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { join } from "node:path";
+import {
+  DEFAULT_TEST_FILE_GLOBS,
+  DEFAULT_VERIFICATION_SURFACE_GLOBS,
+  REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+  type ServerFrame,
+} from "@anyprojects/contracts";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { createIsolatedGitEnv } from "../src/git/index.js";
+import {
+  type CommandRunner,
+  type CommandRunnerOptions,
+  type CommandRunnerResult,
+  defaultExecFileRunner,
+} from "../src/git/pr.js";
+import { ensureWorkspace } from "../src/runtime/session-manager.js";
+import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
+import { isOsSandboxAvailable } from "../src/verification/sandbox.js";
+
+const tempDirs: string[] = [];
+const activeServers: AnyProjectsServerHandle[] = [];
+
+function makeShortTempDir(prefix: string): string {
+  // Keep dataDir short so macOS sun_path (< 104 bytes) accommodates control.sock & mcp.sock
+  const dir = mkdtempSync(join("/tmp", prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function runGit(cwd: string, args: readonly string[], env = createIsolatedGitEnv()): string {
+  return execFileSync("git", [...args], {
+    cwd,
+    env,
+    encoding: "utf8",
+  }).trim();
+}
+
+function createRepoWithBareRemote(
+  prefix = "ap78-git-",
+  initialFiles: Record<string, string> = {},
+): {
+  readonly baseDir: string;
+  readonly repoPath: string;
+  readonly remotePath: string;
+  readonly baseSha: string;
+} {
+  const baseDir = makeShortTempDir(prefix);
+  const remotePath = join(baseDir, "remote.git");
+  const repoPath = join(baseDir, "repo");
+  const env = createIsolatedGitEnv();
+  const emptyExcludes = join(baseDir, "empty-excludes");
+  writeFileSync(emptyExcludes, "", "utf8");
+
+  execFileSync("git", ["init", "--bare", "-b", "main", remotePath], { env });
+  execFileSync("git", ["init", "-b", "main", repoPath], { env });
+  execFileSync("git", ["-C", repoPath, "config", "core.excludesFile", emptyExcludes], { env });
+  execFileSync("git", ["-C", repoPath, "config", "user.name", "Phase78 E2E"], { env });
+  execFileSync("git", ["-C", repoPath, "config", "user.email", "p78@anyprojects.local"], { env });
+
+  const files: Record<string, string> = {
+    "README.md": "phase75/phase8 e2e\n",
+    "app.js": "export const value = 1;\n",
+    ...initialFiles,
+  };
+  for (const [relPath, content] of Object.entries(files)) {
+    const abs = join(repoPath, relPath);
+    mkdirSync(join(abs, ".."), { recursive: true });
+    writeFileSync(abs, content, "utf8");
+  }
+  execFileSync("git", ["-C", repoPath, "add", "."], { env });
+  execFileSync("git", ["-C", repoPath, "commit", "-m", "initial commit"], { env });
+  execFileSync("git", ["-C", repoPath, "remote", "add", "origin", remotePath], { env });
+  execFileSync("git", ["-C", repoPath, "push", "-u", "origin", "main"], { env });
+
+  const baseSha = runGit(repoPath, ["rev-parse", "HEAD"], env);
+  return { baseDir, repoPath, remotePath, baseSha };
+}
+
+function writePhase78MockAcpScript(dir: string): string {
+  const scriptPath = join(dir, "mock-p78-acp.mjs");
+  const script = `
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionCwd = process.cwd();
+let mcpSock = null;
+let mcpToken = null;
+let rpcCounter = 1;
+
+function callMcpTool(name, args) {
+  if (!mcpSock || !mcpToken) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const sock = createConnection(mcpSock);
+    let buf = "";
+    const id = rpcCounter++;
+    sock.setEncoding("utf8");
+    sock.on("connect", () => {
+      sock.write(JSON.stringify({
+        id,
+        token: mcpToken,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }) + "\\n");
+    });
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\\n");
+      if (nl >= 0) {
+        const line = buf.slice(0, nl);
+        sock.end();
+        try {
+          resolve(JSON.parse(line));
+        } catch {
+          resolve(null);
+        }
+      }
+    });
+    sock.on("error", () => resolve(null));
+  });
+}
+
+async function waitForFile(filePath, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+async function requestPermission(sessionId, toolName, kind, rawInput) {
+  return new Promise((resolve) => {
+    const permId = 9000 + rpcCounter++;
+    const onLine = (raw) => {
+      const resp = JSON.parse(raw);
+      if (resp.id === permId) {
+        rl.off("line", onLine);
+        resolve(resp.result);
+      }
+    };
+    rl.on("line", onLine);
+    send({
+      jsonrpc: "2.0",
+      id: permId,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall: { toolCallId: "tc-" + permId, title: toolName, kind, rawInput },
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject once" },
+        ],
+      },
+    });
+  });
+}
+
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-p78", version: "1.0.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessionCwd = msg.params?.cwd || sessionCwd;
+    const mcp = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers[0] : null;
+    if (mcp && Array.isArray(mcp.env)) {
+      for (const entry of mcp.env) {
+        if (entry?.name === "ANYPROJECTS_CONTROL_SOCK") mcpSock = entry.value;
+        if (entry?.name === "ANYPROJECTS_CAP_TOKEN") mcpToken = entry.value;
+      }
+    } else if (mcp && mcp.env) {
+      mcpSock = mcp.env.ANYPROJECTS_CONTROL_SOCK || null;
+      mcpToken = mcp.env.ANYPROJECTS_CAP_TOKEN || null;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "p78-sess-" + process.pid } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const promptText = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("");
+
+    // Record prompt history for assertions
+    const logMatch = promptText.match(/LOG_PROMPT:([^\\s]+)/);
+    if (logMatch) {
+      writeFileSync(logMatch[1], promptText, "utf8");
+    }
+    if (promptText.includes("Cross-Repo Contract Barrier")) {
+      writeFileSync(join(sessionCwd, "cross-repo-preamble.txt"), promptText, "utf8");
+    }
+    if (promptText.includes("[Decision Answer]")) {
+      writeFileSync(join(sessionCwd, "decision-answer.txt"), promptText, "utf8");
+    }
+
+    // Wait for hold file before editing/finishing if requested
+    const waitMatch = promptText.match(/WAIT_FILE:([^\\s]+)/);
+    if (waitMatch) {
+      await waitForFile(waitMatch[1]);
+    }
+
+    // Only apply EDIT_FILE directives on the initial task turn (not Decision Answer turns unless explicit)
+    if (!promptText.includes("[Decision Answer]")) {
+      for (const match of promptText.matchAll(/EDIT_FILE:([^=\\s]+)=([^\\n]+)/g)) {
+        const relPath = match[1];
+        const content = match[2].replace(/\\\\n/g, "\\n");
+        const absPath = join(sessionCwd, relPath);
+        mkdirSync(dirname(absPath), { recursive: true });
+        writeFileSync(absPath, content, "utf8");
+      }
+    }
+
+    // Directive: EXEC_RAW_CMD:<json>
+    for (const match of promptText.matchAll(/EXEC_RAW_CMD:([^\\n]+)/g)) {
+      const rawInput = JSON.parse(match[1]);
+      await requestPermission(msg.params.sessionId, "bash", "execute", rawInput);
+    }
+
+    // Auto-approve audit review when prompt instructs or when detached review thread runs on a plan
+    const reviewMatch = promptText.match(/AUTO_REVIEW_THREAD:([^:]+):([^\\s]+)/);
+    if (reviewMatch) {
+      await callMcpTool("submit_review", {
+        targetThreadId: reviewMatch[1],
+        targetTreeHash: reviewMatch[2],
+        verdict: "approve",
+        summary: "Plan audit approved",
+      });
+    } else if (promptText.includes("[Audit Verification]") && promptText.includes("AUTO_SUBMIT_AUDIT")) {
+      const treeMatch = promptText.match(/tree=([0-9a-f]{40})/i);
+      const targetMatch = promptText.match(/targetThread=([^\\s,)]+)/i);
+      const resolvedTarget = targetMatch ? targetMatch[1] : null;
+      const resolvedTree = treeMatch ? treeMatch[1] : null;
+      if (resolvedTarget && resolvedTree) {
+        await callMcpTool("submit_review", {
+          targetThreadId: resolvedTarget,
+          targetTreeHash: resolvedTree,
+          verdict: "approve",
+          summary: "Audit verified",
+        });
+      }
+    }
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Completed Phase 7.5/8 mock turn." },
+        },
+      },
+    });
+
+    if (promptText.includes("FINISH_NEEDS_INPUT") && !promptText.includes("[Decision Answer]")) {
+      await callMcpTool("finish", {
+        status: "needs_input",
+        summary: "Need architectural choice",
+        nextSteps: "Await human decision",
+      });
+    } else if (!promptText.includes("SKIP_FINISH")) {
+      await callMcpTool("finish", { status: "done", summary: "Task done" });
+    }
+
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (msg.id !== undefined && typeof msg.method === "string") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  return scriptPath;
+}
+
+class WsClient {
+  readonly frames: ServerFrame[] = [];
+  private readonly waiters: Array<() => void> = [];
+
+  private constructor(readonly ws: WebSocket) {
+    ws.on("message", (raw) => {
+      this.frames.push(JSON.parse(raw.toString("utf8")) as ServerFrame);
+      for (const wake of this.waiters.splice(0)) {
+        wake();
+      }
+    });
+  }
+
+  static async connect(url: string, headers?: Record<string, string>): Promise<WsClient> {
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    const client = new WsClient(ws);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    return client;
+  }
+
+  send(frame: unknown): void {
+    this.ws.send(JSON.stringify(frame));
+  }
+
+  async waitForFrame<T extends ServerFrame = ServerFrame>(
+    predicate: (frame: ServerFrame) => frame is T,
+    timeoutMs?: number,
+  ): Promise<T>;
+  async waitForFrame(
+    predicate: (frame: ServerFrame) => boolean,
+    timeoutMs?: number,
+  ): Promise<ServerFrame>;
+  async waitForFrame(
+    predicate: (frame: ServerFrame) => boolean,
+    timeoutMs = 15_000,
+  ): Promise<ServerFrame> {
+    const existing = this.frames.find(predicate);
+    if (existing) {
+      return existing;
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(50, Math.max(1, deadline - Date.now())));
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      const hit = this.frames.find(predicate);
+      if (hit) {
+        return hit;
+      }
+    }
+    throw new Error("Timed out waiting for WS frame");
+  }
+
+  async sendCommand(commandId: string, payload: unknown): Promise<ServerFrame> {
+    this.send({ t: "command", commandId, payload });
+    return this.waitForFrame(
+      (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+    );
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.ws.once("close", () => resolve());
+      this.ws.close();
+    });
+  }
+}
+
+async function waitFor<T>(
+  check: () => T | null | undefined | false,
+  timeoutMs = 15_000,
+  label = "condition",
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = check();
+    if (val) {
+      return val;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+function attachUnsandboxedAutoApprover(
+  server: AnyProjectsServerHandle,
+  client: WsClient,
+  projectId: string,
+  enabled = !isOsSandboxAvailable(),
+): () => void {
+  if (!enabled) {
+    return () => undefined;
+  }
+  let stopped = false;
+  let seq = 0;
+  const seenDecisionIds = new Set<string>();
+
+  const approvePending = (): void => {
+    if (stopped || client.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const pending = server.mainDb.listDecisions({
+      projectId,
+      kind: "permission",
+      status: "pending",
+    });
+    for (const decision of pending) {
+      if (decision.reason !== "os_sandbox_unavailable" || seenDecisionIds.has(decision.id)) {
+        continue;
+      }
+      seenDecisionIds.add(decision.id);
+      const commandId = `cmd-auto-approve-unsandboxed-${projectId}-${++seq}`;
+      queueMicrotask(() => {
+        if (stopped || client.ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        client.send({
+          t: "command",
+          commandId,
+          payload: {
+            type: "ResolveDecision",
+            projectId,
+            decisionId: decision.id,
+            optionId: "approve",
+          },
+        });
+      });
+    }
+  };
+
+  const unsubscribe = server.commandQueue.onCommitted((committed) => {
+    if (
+      committed.command.type === "RequestVerificationApproval" ||
+      committed.command.type === "RequestIntegrationTrainApproval" ||
+      committed.command.type === "RequestWorkspaceVerificationApproval"
+    ) {
+      approvePending();
+    }
+  });
+  approvePending();
+
+  return () => {
+    stopped = true;
+    unsubscribe();
+  };
+}
+
+function callUdsMcpTool(
+  sockPath: string,
+  token: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ readonly isError: boolean; readonly payload: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const sock = createConnection(sockPath);
+    let buf = "";
+    sock.setEncoding("utf8");
+    sock.on("connect", () => {
+      sock.write(
+        `${JSON.stringify({
+          id: 1,
+          token,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })}\n`,
+      );
+    });
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        const parsed = JSON.parse(buf.slice(0, nl)) as {
+          readonly result?: {
+            readonly isError?: boolean;
+            readonly structuredContent?: Record<string, unknown>;
+          };
+          readonly error?: { readonly code: number; readonly message: string };
+        };
+        sock.end();
+        if (parsed.error) {
+          resolve({
+            isError: true,
+            payload: { error: String(parsed.error.code), message: parsed.error.message },
+          });
+          return;
+        }
+        resolve({
+          isError: parsed.result?.isError === true,
+          payload: parsed.result?.structuredContent ?? {},
+        });
+      }
+    });
+    sock.on("error", reject);
+  });
+}
+
+function requireMcp(server: AnyProjectsServerHandle): {
+  readonly mcpSockPath: string;
+  readonly udsMcpServer: NonNullable<AnyProjectsServerHandle["udsMcpServer"]>;
+} {
+  if (!server.mcpSockPath || !server.udsMcpServer) {
+    throw new Error("Expected server.mcpSockPath and server.udsMcpServer to be initialized");
+  }
+  return { mcpSockPath: server.mcpSockPath, udsMcpServer: server.udsMcpServer };
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv) {
+      await srv.shutdown().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => {
+  it("AC-751: holds batched worker_question wakeup while sibling runs, compresses via escalate_decision, and atomically resumes all blocked workers + SharedContext.decisions", async () => {
+    const dataDir = makeShortTempDir("ap78-751-");
+    const verifyRoot = makeShortTempDir("ap78-v751-");
+    const { repoPath } = createRepoWithBareRemote("ap78-g751-");
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    await client.sendCommand("cmd-proj-751", {
+      type: "CreateProject",
+      projectId: "proj-751",
+      repoId: "repo-751",
+      primaryThreadId: "coord-751",
+      name: "AC-751 Project",
+      rootPath: repoPath,
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    });
+
+    const { mcpSockPath, udsMcpServer } = requireMcp(server);
+    const coordToken = udsMcpServer.issueCapabilityToken({
+      threadId: "coord-751",
+      projectId: "proj-751",
+      role: "coordinator",
+    }).token;
+    const gateFile = join(dataDir, "release-w2.txt");
+
+    // Spawn worker-1 (finishes needs_input immediately) and worker-2 (held until gateFile exists)
+    const w1Res = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+      taskTitle: "Worker 1",
+      prompt: "FINISH_NEEDS_INPUT EDIT_FILE:w1.txt=v1",
+      role: "implement",
+    });
+    expect(w1Res.isError).toBe(false);
+    const w1Id = w1Res.payload.workerThreadId as string;
+
+    const w2Res = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+      taskTitle: "Worker 2",
+      prompt: `WAIT_FILE:${gateFile} FINISH_NEEDS_INPUT EDIT_FILE:w2.txt=v2`,
+      role: "implement",
+    });
+    expect(w2Res.isError).toBe(false);
+    const w2Id = w2Res.payload.workerThreadId as string;
+
+    // Wait for w1 to reach needs_input (and settle its turn) while w2 is still running
+    await waitFor(
+      () =>
+        server.commandQueue.getState().threads[w1Id]?.status === "needs_input" &&
+        !server.commandQueue.getActiveTurnForThread(w1Id),
+      10_000,
+      "w1 needs_input settled",
+    );
+    // InboxScheduler must hold the batched worker_question wakeup while sibling w2 is still running
+    expect(
+      Object.values(server.commandQueue.getState().turns).filter((t) => t.threadId === "coord-751"),
+    ).toHaveLength(0);
+
+    // Release w2 so both workers enter needs_input and settle
+    writeFileSync(gateFile, "go", "utf8");
+    await waitFor(
+      () =>
+        server.commandQueue.getState().threads[w2Id]?.status === "needs_input" &&
+        !server.commandQueue.getActiveTurnForThread(w2Id),
+      10_000,
+      "w2 needs_input settled",
+    );
+
+    // Coordinator escalates a single compressed decision covering both blocked workers
+    const escRes = await callUdsMcpTool(mcpSockPath, coordToken, "escalate_decision", {
+      question: "Choose auth token storage for both workers?",
+      optionsJson: JSON.stringify([
+        {
+          id: "opt-cookie",
+          label: "HttpOnly Cookie",
+          consequenceSummary: "XSS safe",
+          riskLevel: "low",
+        },
+        {
+          id: "opt-bearer",
+          label: "Bearer Header",
+          consequenceSummary: "Stateless",
+          riskLevel: "low",
+        },
+      ]),
+      recommendedOptionId: "opt-cookie",
+      blockedThreadIds: [w1Id, w2Id],
+      impactSummary: "2 workers blocked, 0 continuing",
+    });
+    expect(escRes.isError).toBe(false);
+    const compressedDecisionId = escRes.payload.decisionId as string;
+    const compressed = server.mainDb.getDecision(compressedDecisionId);
+    expect(compressed).toBeTruthy();
+    expect(compressed?.blockingScope.blockedThreadIds).toEqual([w1Id, w2Id]);
+
+    // Per-worker question decisions for w1/w2 must be superseded
+    const workerPendingQuestions = server.mainDb
+      .listDecisions({ projectId: "proj-751", kind: "question", status: "pending" })
+      .filter((d) => d.id !== compressedDecisionId && (d.threadId === w1Id || d.threadId === w2Id));
+    expect(workerPendingQuestions).toHaveLength(0);
+
+    // Resolve compressed decision -> atomically resumes BOTH workers and writes SharedContext.decisions
+    const resAck = await client.sendCommand("cmd-resolve-751", {
+      type: "ResolveDecision",
+      projectId: "proj-751",
+      decisionId: compressedDecisionId,
+      optionId: "opt-cookie",
+      responseNote: "Use HttpOnly cookies with SameSite=Lax",
+      recordToDecisionsDoc: true,
+    });
+    expect(resAck.t).toBe("command.ack");
+
+    await waitFor(
+      () => {
+        const wt1 = server.mainDb.getThreadWorktree(w1Id);
+        const wt2 = server.mainDb.getThreadWorktree(w2Id);
+        return (
+          wt1 &&
+          wt2 &&
+          existsSync(join(wt1.worktreePath, "decision-answer.txt")) &&
+          existsSync(join(wt2.worktreePath, "decision-answer.txt"))
+        );
+      },
+      10_000,
+      "both workers resumed with [Decision Answer]",
+    );
+
+    const wt1 = server.mainDb.getThreadWorktree(w1Id);
+    const wt2 = server.mainDb.getThreadWorktree(w2Id);
+    if (!wt1 || !wt2) {
+      throw new Error("Expected worker worktrees to exist");
+    }
+    expect(readFileSync(join(wt1.worktreePath, "decision-answer.txt"), "utf8")).toContain(
+      "Use HttpOnly cookies with SameSite=Lax",
+    );
+    expect(readFileSync(join(wt2.worktreePath, "decision-answer.txt"), "utf8")).toContain(
+      "Use HttpOnly cookies with SameSite=Lax",
+    );
+    const sharedEntries =
+      server.commandQueue.getState().sharedContextByProject["proj-751"]?.entries ?? [];
+    expect(
+      sharedEntries.some(
+        (e) => e.docName === "decisions" && e.title.includes("Choose auth token storage"),
+      ),
+    ).toBe(true);
+
+    await client.close();
+  }, 30_000);
+
+  it("AC-752 & AC-753: validates plan spec, auto-allows PermissionEnvelope rawInput, locks contract tests, and finishes single-repo contract -> implement -> audit flow", async () => {
+    const dataDir = makeShortTempDir("ap78-752-");
+    const verifyRoot = makeShortTempDir("ap78-v752-");
+    const { repoPath } = createRepoWithBareRemote("ap78-g752-", {
+      "tests/app.test.js": "import assert from 'node:assert'; assert.strictEqual(1, 1);\n",
+    });
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-752");
+    try {
+      await client.sendCommand("cmd-proj-752", {
+        type: "CreateProject",
+        projectId: "proj-752",
+        repoId: "repo-752",
+        primaryThreadId: "coord-752",
+        name: "AC-752 Project",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+
+      const { mcpSockPath, udsMcpServer } = requireMcp(server);
+      const coordToken = udsMcpServer.issueCapabilityToken({
+        threadId: "coord-752",
+        projectId: "proj-752",
+        role: "coordinator",
+      }).token;
+
+      // Missing verification spec -> PLAN_REQUIRES_VERIFIABLE_REPO
+      const invalidPlan = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Missing spec plan",
+        goal: "Should fail",
+        nodesJson: JSON.stringify([
+          { nodeId: "n1", stage: "implement", repoId: "repo-752", title: "Impl", prompt: "x" },
+        ]),
+      });
+      expect(invalidPlan.isError).toBe(true);
+      expect(JSON.stringify(invalidPlan.payload)).toContain("PLAN_REQUIRES_VERIFIABLE_REPO");
+
+      // Configure contract + implement VerificationSpec
+      await client.sendCommand("cmd-spec-752", {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-752",
+        repoId: "repo-752",
+        commands: [
+          {
+            id: "test-contract",
+            label: "Contract test check",
+            executable: process.execPath,
+            args: ["tests/app.test.js"],
+            stages: ["contract", "implement"],
+            networkMode: "none",
+          },
+          {
+            id: "check-app",
+            label: "Full app check",
+            executable: process.execPath,
+            args: ["-e", "import('./app.js').then(m => process.exit(m.value === 42 ? 0 : 1))"],
+            stages: ["implement"],
+            networkMode: "none",
+          },
+        ],
+        surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+        testGlobs: DEFAULT_TEST_FILE_GLOBS,
+      });
+
+      // Submit valid contract -> implement plan; human approves extraAllowedCommands in ResolveDecision
+      const rawAllowed = JSON.stringify({ argv: ["echo", "allowed-check"] });
+      const rawDisallowed = JSON.stringify({ argv: ["echo", "blocked-check;rm"] });
+      const submitRes = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Contract-separated feature",
+        goal: "Lock contract tests then implement",
+        template: "contract_separated",
+        nodesJson: JSON.stringify([
+          {
+            nodeId: "contract-1",
+            stage: "contract",
+            repoId: "repo-752",
+            title: "Write contract test",
+            prompt:
+              "EDIT_FILE:tests/app.test.js=import assert from 'node:assert'; assert.strictEqual(1, 1);\\n// contract",
+          },
+          {
+            nodeId: "impl-1",
+            stage: "implement",
+            repoId: "repo-752",
+            dependsOn: ["contract-1"],
+            lockUpstreamTests: true,
+            title: "Implement feature",
+            prompt: `EDIT_FILE:app.js=export const value = 42;\nEXEC_RAW_CMD:${rawAllowed}\nEXEC_RAW_CMD:${rawDisallowed}`,
+          },
+        ]),
+      });
+      expect(submitRes.isError).toBe(false);
+      const planId = submitRes.payload.planId as string;
+      const approvalDecisionId = submitRes.payload.decisionId as string;
+
+      // Approve plan with PermissionEnvelope extraAllowedCommands -> root contract node launches automatically
+      const approveRes = await client.sendCommand("cmd-approve-plan-752", {
+        type: "ResolveDecision",
+        projectId: "proj-752",
+        decisionId: approvalDecisionId,
+        optionId: "approve",
+        extraAllowedCommands: [{ executable: "echo", argsPrefix: ["allowed-check"] }],
+      });
+      expect(approveRes.t).toBe("command.ack");
+
+      // Contract verifies, freezes lockedTestPaths, and spawns impl-1.
+      // impl-1 auto-allows ["echo","allowed-check"] via PermissionEnvelope, and escalates ["echo","blocked-check;rm"]!
+      const escalatedPerm = await waitFor(
+        () => {
+          const pending = server.mainDb.listDecisions({
+            projectId: "proj-752",
+            kind: "permission",
+            status: "pending",
+          });
+          return pending.find((d) => d.reason !== "os_sandbox_unavailable") ?? null;
+        },
+        15_000,
+        "escalated disallowed command permission",
+      );
+
+      const escalatedPermRecord =
+        server.commandQueue.getState().permissions[escalatedPerm.sourceRefId];
+      expect(escalatedPermRecord?.inputSummary).toContain("blocked-check;rm");
+
+      // Only 1 permission was escalated (the allowed rawInput command was auto-allowed without creating a permission decision!)
+      const allAcpPerms = Object.values(server.commandQueue.getState().permissions).filter(
+        (p) => p.origin === "acp",
+      );
+      expect(allAcpPerms).toHaveLength(1);
+
+      // Approve escalated permission so impl-1 completes and verifies
+      const permAck = await client.sendCommand("cmd-perm-allow-752", {
+        type: "ResolveDecision",
+        projectId: "proj-752",
+        decisionId: escalatedPerm.id,
+        optionId: "approve",
+      });
+      expect(permAck.t).toBe("command.ack");
+
+      const adoptDec = await waitFor(
+        () =>
+          server.mainDb.listDecisions({
+            projectId: "proj-752",
+            kind: "adopt",
+            status: "pending",
+          })[0] ?? null,
+        15_000,
+        "adopt decision after impl-1 verified",
+      );
+
+      // Adopt and verify main branch has both contract test and implementation
+      const adoptAck = await client.sendCommand("cmd-adopt-752", {
+        type: "ResolveDecision",
+        projectId: "proj-752",
+        decisionId: adoptDec.id,
+        optionId: "merge",
+      });
+      expect(adoptAck.t).toBe("command.ack");
+      expect(readFileSync(join(repoPath, "app.js"), "utf8")).toContain("42");
+      expect(readFileSync(join(repoPath, "tests/app.test.js"), "utf8")).toContain("contract");
+
+      const plan = server.mainDb.getExecutionPlan(planId);
+      expect(plan?.status).toBe("completed");
+    } finally {
+      stopAutoApprove();
+      await client.close();
+    }
+  }, 30_000);
+
+  it("AC-801: runs IntegrationTrain fan-in over parallel implement workers, audits combined tree, and merges atomically into base branch", async () => {
+    const dataDir = makeShortTempDir("ap78-801-");
+    const verifyRoot = makeShortTempDir("ap78-v801-");
+    const { repoPath } = createRepoWithBareRemote("ap78-g801-");
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-801");
+    try {
+      await client.sendCommand("cmd-proj-801", {
+        type: "CreateProject",
+        projectId: "proj-801",
+        repoId: "repo-801",
+        primaryThreadId: "coord-801",
+        name: "AC-801 Project",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+
+      await client.sendCommand("cmd-spec-801", {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-801",
+        repoId: "repo-801",
+        commands: [
+          {
+            id: "check-combined",
+            label: "Verify repo",
+            executable: process.execPath,
+            args: ["-e", "process.exit(0)"],
+            stages: ["implement"],
+            networkMode: "none",
+          },
+        ],
+        surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+        testGlobs: DEFAULT_TEST_FILE_GLOBS,
+      });
+
+      const { mcpSockPath, udsMcpServer } = requireMcp(server);
+      const coordToken = udsMcpServer.issueCapabilityToken({
+        threadId: "coord-801",
+        projectId: "proj-801",
+        role: "coordinator",
+      }).token;
+
+      const submitRes = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Parallel fan-in train",
+        goal: "Combine impl-a and impl-b cleanly",
+        planVersion: 2,
+        nodesJson: JSON.stringify([
+          {
+            nodeId: "impl-a",
+            stage: "implement",
+            repoId: "repo-801",
+            title: "Feature A",
+            prompt: "EDIT_FILE:feature-a.txt=alpha",
+          },
+          {
+            nodeId: "impl-b",
+            stage: "implement",
+            repoId: "repo-801",
+            title: "Feature B",
+            prompt: "EDIT_FILE:feature-b.txt=beta",
+          },
+          {
+            nodeId: "audit-ab",
+            stage: "audit",
+            repoId: "repo-801",
+            dependsOn: ["impl-a", "impl-b"],
+            title: "Audit combined tree",
+            prompt: "AUTO_SUBMIT_AUDIT",
+          },
+        ]),
+      });
+      expect(submitRes.isError).toBe(false);
+      const planId = submitRes.payload.planId as string;
+
+      await client.sendCommand("cmd-approve-801", {
+        type: "ResolveDecision",
+        projectId: "proj-801",
+        decisionId: submitRes.payload.decisionId as string,
+        optionId: "approve",
+      });
+
+      // Wait for IntegrationTrain to pass and spawn audit-ab
+      const passedTrain = await waitFor(
+        () => {
+          const trains = server.mainDb.listIntegrationTrains("proj-801");
+          return trains.find((t) => t.planId === planId && t.status === "passed") ?? null;
+        },
+        20_000,
+        "IntegrationTrain passed",
+      );
+      expect(passedTrain.adoptable).toBe(true);
+      expect(passedTrain.members).toHaveLength(2);
+      expect(passedTrain.verifiedCommitSha).toBeTruthy();
+
+      // Audit node may run mock ACP without AUTO_SUBMIT_AUDIT metadata if prompt uses default preamble;
+      // wait for audit thread to settle and submit review if not auto-submitted
+      const auditNode = await waitFor(
+        () => {
+          const nodes = server.commandQueue.getState().executionPlanNodes[planId] ?? [];
+          const n = nodes.find((node) => node.nodeId === "audit-ab");
+          return n?.assignedThreadId ? n : null;
+        },
+        10_000,
+        "audit-ab thread assigned",
+      );
+
+      const auditThreadId = auditNode.assignedThreadId;
+      if (!auditThreadId) {
+        throw new Error("Expected auditNode.assignedThreadId");
+      }
+
+      await waitFor(
+        () => {
+          const th = server.commandQueue.getState().threads[auditThreadId];
+          return th && th.status !== "running" && th.status !== "queued";
+        },
+        10_000,
+        "audit-ab turn settled",
+      );
+
+      const existingAuditAdopt = server.mainDb.listDecisions({
+        projectId: "proj-801",
+        kind: "adopt",
+        status: "pending",
+      })[0];
+      if (!existingAuditAdopt) {
+        const auditToken = udsMcpServer.issueCapabilityToken({
+          threadId: auditThreadId,
+          projectId: "proj-801",
+          role: "worker",
+        }).token;
+        const firstMemberId = passedTrain.members[0]?.threadId;
+        const combinedHash = passedTrain.combinedTreeHash;
+        if (!firstMemberId || !combinedHash) {
+          throw new Error("Expected passedTrain member and combinedTreeHash");
+        }
+        const revRes = await callUdsMcpTool(mcpSockPath, auditToken, "submit_review", {
+          targetThreadId: firstMemberId,
+          targetTreeHash: combinedHash,
+          verdict: "approve",
+          summary: "Combined train verified",
+        });
+        expect(revRes.isError).toBe(false);
+      }
+
+      const trainAdoptDecision = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-801", kind: "adopt", status: "pending" })
+            .find((d) => d.sourceRefId === passedTrain.id) ?? null,
+        10_000,
+        "IntegrationTrain adopt decision",
+      );
+
+      // Resolve IntegrationTrain adopt decision with merge
+      const mergeAck = await client.sendCommand("cmd-merge-train-801", {
+        type: "ResolveDecision",
+        projectId: "proj-801",
+        decisionId: trainAdoptDecision.id,
+        optionId: "merge",
+      });
+      expect(mergeAck.t).toBe("command.ack");
+
+      expect(readFileSync(join(repoPath, "feature-a.txt"), "utf8")).toBe("alpha");
+      expect(readFileSync(join(repoPath, "feature-b.txt"), "utf8")).toBe("beta");
+      const updatedTrain = server.mainDb.getIntegrationTrain(passedTrain.id);
+      expect(updatedTrain?.status).toBe("adopted");
+      const outcomes = server.mainDb.listRoutingOutcomes("proj-801");
+      expect(outcomes.some((o) => o.adopted === true)).toBe(true);
+    } finally {
+      stopAutoApprove();
+      await client.close();
+    }
+  }, 30_000);
+
+  it("AC-802: enforces cross-repo contract -> implement barrier and creates linked PRs across repositories", async () => {
+    const dataDir = makeShortTempDir("ap78-802-");
+    const verifyRoot = makeShortTempDir("ap78-v802-");
+    const apiRepo = createRepoWithBareRemote("ap78-api-");
+    const webRepo = createRepoWithBareRemote("ap78-web-");
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const prCalls: Array<{ readonly cwd: string; readonly args: readonly string[] }> = [];
+    let prCounter = 100;
+    const prRunner: CommandRunner = async (
+      file,
+      args,
+      options: CommandRunnerOptions,
+    ): Promise<CommandRunnerResult> => {
+      if (file === "gh") {
+        prCalls.push({ cwd: options.cwd, args: [...args] });
+        if (args[0] === "pr" && args[1] === "list") {
+          return { stdout: "[]", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          const slug = options.cwd.includes("api") ? "org/api" : "org/web";
+          return {
+            stdout: `https://github.com/${slug}/pull/${++prCounter}\n`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      return defaultExecFileRunner(file, args, options);
+    };
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      prRunner,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-802");
+    try {
+      await client.sendCommand("cmd-proj-802", {
+        type: "CreateProject",
+        projectId: "proj-802",
+        repoId: "repo-api",
+        primaryThreadId: "coord-802",
+        name: "AC-802 Cross-Repo",
+        rootPath: apiRepo.repoPath,
+        additionalRootPaths: [webRepo.repoPath],
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+
+      const webRepoRecord = Object.values(server.commandQueue.getState().repositories).find(
+        (r) => r.projectId === "proj-802" && r.id !== "repo-api",
+      );
+      expect(webRepoRecord).toBeTruthy();
+      const webRepoId = webRepoRecord?.id;
+      if (!webRepoId) {
+        throw new Error("Expected webRepoRecord to exist");
+      }
+
+      for (const rid of ["repo-api", webRepoId]) {
+        await client.sendCommand(`cmd-spec-${rid}`, {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-802",
+          repoId: rid,
+          commands: [
+            {
+              id: "verify-repo",
+              label: "Verify repo",
+              executable: process.execPath,
+              args: ["-e", "process.exit(0)"],
+              stages: ["contract", "implement"],
+              networkMode: "none",
+            },
+          ],
+          surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+          testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        });
+      }
+
+      const { mcpSockPath, udsMcpServer } = requireMcp(server);
+      const coordToken = udsMcpServer.issueCapabilityToken({
+        threadId: "coord-802",
+        projectId: "proj-802",
+        role: "coordinator",
+      }).token;
+
+      const submitRes = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Cross-repo API + Web",
+        goal: "Ship API contract and matching Web client",
+        planVersion: 2,
+        nodesJson: JSON.stringify([
+          {
+            nodeId: "api-contract",
+            stage: "contract",
+            repoId: "repo-api",
+            title: "API Schema",
+            prompt: 'EDIT_FILE:schema.json={"v":1}',
+          },
+          {
+            nodeId: "api-impl",
+            stage: "implement",
+            repoId: "repo-api",
+            dependsOn: ["api-contract"],
+            title: "API Handler",
+            prompt: "EDIT_FILE:handler.js=export const ok = true;",
+          },
+          {
+            nodeId: "web-impl",
+            stage: "implement",
+            repoId: webRepoId,
+            dependsOn: ["api-contract"],
+            title: "Web Consumer",
+            prompt: "EDIT_FILE:client.js=export const api = 1;",
+          },
+        ]),
+      });
+      expect(submitRes.isError).toBe(false);
+      const planId = submitRes.payload.planId as string;
+
+      await client.sendCommand("cmd-approve-802", {
+        type: "ResolveDecision",
+        projectId: "proj-802",
+        decisionId: submitRes.payload.decisionId as string,
+        optionId: "approve",
+      });
+
+      const crossRepoAdopt = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-802", kind: "adopt", status: "pending" })
+            .find((d) => d.reason === "cross_repo_plan_verified" && d.sourceRefId === planId) ??
+          null,
+        20_000,
+        "cross_repo_plan_verified adopt decision",
+      );
+
+      // Verify web-impl received the Cross-Repo Contract Barrier preamble
+      const webImplNode = server.commandQueue
+        .getState()
+        .executionPlanNodes[planId]?.find((n) => n.nodeId === "web-impl");
+      const webWt = webImplNode?.assignedThreadId
+        ? server.mainDb.getThreadWorktree(webImplNode.assignedThreadId, webRepoId)
+        : null;
+      expect(webWt && existsSync(join(webWt.worktreePath, "cross-repo-preamble.txt"))).toBe(true);
+
+      // Resolve with create_linked_prs
+      const linkedAck = await client.sendCommand("cmd-linked-pr-802", {
+        type: "ResolveDecision",
+        projectId: "proj-802",
+        decisionId: crossRepoAdopt.id,
+        optionId: "create_linked_prs",
+      });
+      expect(linkedAck.t).toBe("command.ack");
+
+      const updatedPlan = server.mainDb.getExecutionPlan(planId);
+      expect(Object.keys(updatedPlan?.linkedPrUrlsByRepoId ?? {})).toHaveLength(2);
+      expect(updatedPlan?.linkedPrUrlsByRepoId?.["repo-api"]).toContain("https://github.com/");
+      expect(updatedPlan?.linkedPrUrlsByRepoId?.[webRepoId]).toContain("https://github.com/");
+      expect(prCalls.some((c) => c.args[0] === "pr" && c.args[1] === "edit")).toBe(true);
+    } finally {
+      stopAutoApprove();
+      await client.close();
+    }
+  }, 30_000);
+
+  it("AC-803: emits human-gated routing_recommendation from RoutingOutcomes, blocks supervisor, and applies slotProfileOverrides on local approval", async () => {
+    const dataDir = makeShortTempDir("ap78-803-");
+    const verifyRoot = makeShortTempDir("ap78-v803-");
+    const { repoPath } = createRepoWithBareRemote("ap78-g803-");
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-803");
+    try {
+      await client.sendCommand("cmd-proj-803", {
+        type: "CreateProject",
+        projectId: "proj-803",
+        repoId: "repo-803",
+        primaryThreadId: "coord-803",
+        name: "AC-803 Routing",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+        routingPreset: "balanced",
+        maxRepairAttempts: 0,
+      });
+
+      await client.sendCommand("cmd-spec-803", {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-803",
+        repoId: "repo-803",
+        commands: [
+          {
+            id: "check-42",
+            label: "Require value === 42",
+            executable: process.execPath,
+            args: ["-e", "import('./app.js').then(m => process.exit(m.value === 42 ? 0 : 1))"],
+            networkMode: "none",
+          },
+        ],
+      });
+
+      const { mcpSockPath, udsMcpServer } = requireMcp(server);
+      const coordToken = udsMcpServer.issueCapabilityToken({
+        threadId: "coord-803",
+        projectId: "proj-803",
+        role: "coordinator",
+      }).token;
+
+      // Run 6 real routed worker threads in the same repo stratum: 3 impl-codex-high (fail) vs 3 impl-claude-high (pass)
+      for (let i = 1; i <= 3; i += 1) {
+        const codexRes = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+          taskTitle: `Codex worker ${i}`,
+          prompt: "EDIT_FILE:app.js=export const value = 99;",
+          role: "implement",
+          profile: "impl-codex-high",
+        });
+        expect(codexRes.isError).toBe(false);
+
+        const claudeRes = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+          taskTitle: `Claude worker ${i}`,
+          prompt: "EDIT_FILE:app.js=export const value = 42;",
+          role: "implement",
+          profile: "impl-claude-high",
+        });
+        expect(claudeRes.isError).toBe(false);
+      }
+
+      // SessionManager automatically evaluates RoutingOutcomes and emits routing_recommendation Decision!
+      const recDecision = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-803", kind: "question", status: "pending" })
+            .find((d) => d.reason === "routing_recommendation") ?? null,
+        15_000,
+        "routing_recommendation decision",
+      );
+      expect(recDecision.reason).toBe("routing_recommendation");
+
+      // Supervisor remote scope MUST be forbidden from applying routing_recommendation
+      client.send({
+        t: "command",
+        commandId: "cmd-issue-sup-803",
+        payload: {
+          type: "IssueDeviceToken",
+          deviceName: "Supervisor",
+          scope: "supervisor",
+        },
+      });
+      const tokenFrame = await client.waitForFrame((f) => f.t === "device.tokenIssued");
+      if (tokenFrame.t !== "device.tokenIssued") {
+        throw new Error("Expected device.tokenIssued frame");
+      }
+      const supClient = await WsClient.connect(
+        `${server.baseWsUrl}?token=${encodeURIComponent(tokenFrame.issued.token)}`,
+      );
+      try {
+        const supErr = await supClient.sendCommand("cmd-sup-803", {
+          type: "ResolveDecision",
+          projectId: "proj-803",
+          decisionId: recDecision.id,
+          optionId: "apply",
+        });
+        expect(supErr.t).toBe("command.error");
+        if (supErr.t === "command.error") {
+          expect(supErr.code).toBe(REMOTE_SCOPE_FORBIDDEN_ERROR_CODE);
+        }
+      } finally {
+        await supClient.close();
+      }
+
+      // Local operator applies recommendation -> project.slotProfileOverrides.implement = "impl-claude-high"
+      const applyAck = await client.sendCommand("cmd-apply-803", {
+        type: "ResolveDecision",
+        projectId: "proj-803",
+        decisionId: recDecision.id,
+        optionId: "apply",
+      });
+      expect(applyAck.t).toBe("command.ack");
+      expect(
+        server.commandQueue.getState().projects["proj-803"]?.slotProfileOverrides?.implement,
+      ).toBe("impl-claude-high");
+    } finally {
+      stopAutoApprove();
+      await client.close();
+    }
+  }, 30_000);
+
+  it("AC-804: enforces Red->Green proof over WS and executes Non-Git WorkspaceManifest verification without opening Git adopt/PR gates", async () => {
+    const dataDir = makeShortTempDir("ap78-804-");
+    const verifyRoot = makeShortTempDir("ap78-v804-");
+    const { repoPath } = createRepoWithBareRemote("ap78-g804-", {
+      "tests/bug.test.js": "import { value } from '../app.js'; if (value !== 1) process.exit(1);\n",
+    });
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopGitAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-804-git");
+    const stopWsAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-804-nongit");
+    try {
+      // Part A: Red -> Green proof on Git repo
+      await client.sendCommand("cmd-proj-804-git", {
+        type: "CreateProject",
+        projectId: "proj-804-git",
+        repoId: "repo-804",
+        primaryThreadId: "coord-804-git",
+        name: "AC-804 Red-Green",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+
+      await client.sendCommand("cmd-spec-804", {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-804-git",
+        repoId: "repo-804",
+        commands: [
+          {
+            id: "repro-test",
+            label: "Bug repro test",
+            executable: process.execPath,
+            args: ["tests/bug.test.js"],
+            networkMode: "none",
+          },
+        ],
+        surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+        testGlobs: DEFAULT_TEST_FILE_GLOBS,
+      });
+
+      await client.sendCommand("cmd-th-804", {
+        type: "CreateThread",
+        projectId: "proj-804-git",
+        repoId: "repo-804",
+        threadId: "worker-804",
+        title: "Fix bug with regression test",
+        role: "worker",
+        preferredEngine: "codex",
+      });
+
+      // Run initial turn that adds regression test failing on base (expects 42) + fixes app.js = 42
+      await client.sendCommand("cmd-prompt-804", {
+        type: "SendPrompt",
+        projectId: "proj-804-git",
+        threadId: "worker-804",
+        text: "EDIT_FILE:tests/bug.test.js=import { value } from '../app.js'; if (value !== 42) process.exit(1);\nEDIT_FILE:app.js=export const value = 42;",
+      });
+
+      await waitFor(
+        () =>
+          server.mainDb
+            .listVerificationRuns({ threadId: "worker-804", repoId: "repo-804" })
+            .find((r) => r.status === "passed") ?? null,
+        15_000,
+        "initial standard verification passed",
+      );
+
+      // Now trigger manual RunVerification with proofMode: "red_green" via WS
+      const rgAck = await client.sendCommand("cmd-rg-804", {
+        type: "RunVerification",
+        projectId: "proj-804-git",
+        repoId: "repo-804",
+        threadId: "worker-804",
+        proofMode: "red_green",
+        reproCommandIds: ["repro-test"],
+      });
+      expect(rgAck.t).toBe("command.ack");
+
+      const rgRun = await waitFor(
+        () => {
+          const runs = server.mainDb.listVerificationRuns({
+            threadId: "worker-804",
+            repoId: "repo-804",
+          });
+          return runs.find((r) => r.redGreenProof?.required && r.status === "passed") ?? null;
+        },
+        15_000,
+        "red_green VerificationRun passed",
+      );
+      expect(rgRun.redGreenProof?.satisfied).toBe(true);
+      expect(rgRun.redGreenProof?.redExitCode).toBe(1);
+      expect(rgRun.redGreenProof?.greenExitCode).toBe(0);
+      expect(rgRun.redGreenProof?.reproTestPaths).toContain("tests/bug.test.js");
+
+      // Part B: Non-Git Workspace Manifest verification
+      await client.sendCommand("cmd-proj-804-ng", {
+        type: "CreateProject",
+        projectId: "proj-804-nongit",
+        primaryThreadId: "coord-804-nongit",
+        name: "AC-804 Non-Git",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      await client.sendCommand("cmd-th-804-ng", {
+        type: "CreateThread",
+        projectId: "proj-804-nongit",
+        repoId: null,
+        threadId: "ws-thread-804",
+        title: "Non-Git Workspace",
+        role: "worker",
+        preferredEngine: "codex",
+      });
+
+      const wsThread = server.commandQueue.getState().threads["ws-thread-804"];
+      if (!wsThread) {
+        throw new Error("Expected ws-thread-804 to exist");
+      }
+      const wsDir = await ensureWorkspace(dataDir, wsThread);
+      writeFileSync(join(wsDir, "check.js"), "console.log('ws-ok');\n", "utf8");
+
+      const wsAck = await client.sendCommand("cmd-ws-verify-804", {
+        type: "RunWorkspaceVerification",
+        projectId: "proj-804-nongit",
+        threadId: "ws-thread-804",
+        commands: [
+          {
+            id: "ws-check",
+            label: "Workspace check",
+            executable: process.execPath,
+            args: ["check.js"],
+            networkMode: "none",
+          },
+        ],
+      });
+      expect(wsAck.t).toBe("command.ack");
+
+      const wsRun = await waitFor(
+        () =>
+          server.mainDb
+            .listWorkspaceVerificationRuns("proj-804-nongit")
+            .find((r) => r.threadId === "ws-thread-804" && r.status === "passed") ?? null,
+        15_000,
+        "WorkspaceVerificationRun passed",
+      );
+      expect(wsRun.manifestSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(wsRun.fileCount).toBe(1);
+      expect(wsRun.executedCommandIds).toEqual(["ws-check"]);
+      // Never creates a Git VerificationRun or Git adopt decision
+      expect(server.mainDb.listVerificationRuns({ projectId: "proj-804-nongit" })).toHaveLength(0);
+      expect(
+        server.mainDb.listDecisions({ projectId: "proj-804-nongit", kind: "adopt" }),
+      ).toHaveLength(0);
+    } finally {
+      stopGitAutoApprove();
+      stopWsAutoApprove();
+      await client.close();
+    }
+  }, 30_000);
+});

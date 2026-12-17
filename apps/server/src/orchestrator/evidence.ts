@@ -15,6 +15,8 @@ import {
   type IntegrationTrain,
   type Permission,
   type Project,
+  type ProofMode,
+  type RedGreenProof,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
   type RoutingOutcome,
@@ -611,8 +613,25 @@ export function buildQueuedVerificationRun(input: {
   readonly requestedScope: VerificationRequestedScope;
   readonly baseRef?: string | null;
   readonly baseTarget?: "local" | "remote";
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
   readonly startedAt: number;
 }): VerificationRun {
+  const redGreenProof: RedGreenProof | undefined =
+    input.proofMode === "red_green"
+      ? {
+          required: true,
+          satisfied: false,
+          reproCommandIds: input.reproCommandIds ? [...input.reproCommandIds] : [],
+          reproTestPaths: [],
+          baseSha: null,
+          redTreeHash: null,
+          mergedTreeHash: null,
+          redExitCode: null,
+          greenExitCode: null,
+          failureReason: null,
+        }
+      : undefined;
   return {
     id: input.id,
     projectId: input.projectId,
@@ -641,6 +660,7 @@ export function buildQueuedVerificationRun(input: {
     conflictingFiles: [],
     sandboxMode: null,
     envFingerprint: null,
+    ...(redGreenProof !== undefined ? { redGreenProof } : {}),
     startedAt: input.startedAt,
     endedAt: null,
   };
@@ -918,14 +938,13 @@ export function extractRoutingRecommendationOverride(
   if (fromOptionRecord) {
     return fromOptionRecord;
   }
-  const fromOptionText =
-    tryExtractFromText(chosenOption.action) ??
-    tryExtractFromText(chosenOption.consequenceSummary) ??
-    tryExtractFromText(chosenOption.description);
-  if (fromOptionText) {
-    return fromOptionText;
+  const fromOptionAction = tryExtractFromText(chosenOption.action);
+  if (fromOptionAction) {
+    return fromOptionAction;
   }
 
+  // Prefer structured machine fields (sourceRefId / evidence) before free-form prose
+  // like consequenceSummary ("Override slot ... from <old> to <new>").
   const fromSourceRef = tryExtractFromText(decision.sourceRefId);
   if (fromSourceRef) {
     return fromSourceRef;
@@ -941,6 +960,13 @@ export function extractRoutingRecommendationOverride(
     if (fromEvText) {
       return fromEvText;
     }
+  }
+
+  const fromOptionProse =
+    tryExtractFromText(chosenOption.consequenceSummary) ??
+    tryExtractFromText(chosenOption.description);
+  if (fromOptionProse) {
+    return fromOptionProse;
   }
 
   return tryExtractFromText(decision.question);
@@ -1349,6 +1375,81 @@ export function buildWorkspaceVerificationApprovalDecision(input: {
       summary: `${input.reason} (manifest=${input.run.manifestSha256.slice(0, 12)}, files=${input.run.fileCount}, bytes=${input.run.totalBytes})`,
     },
     blockingScope: buildBlockingScope(input.state, input.run.projectId, [input.run.threadId], []),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
+}
+
+export function buildIntegrationTrainPermissionDecision(input: {
+  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly ctx: EvidenceDecisionContext;
+  readonly decisionId: string;
+  readonly train: IntegrationTrain;
+  readonly runId: string;
+  readonly baseSha: string;
+  readonly combinedTreeHash: string;
+  readonly sandboxMode: VerificationSandboxMode;
+  readonly reason: string;
+  readonly trustLevel: TrustLevel;
+  readonly verificationSurfaceTouched: boolean;
+}): Decision {
+  const isUnsandboxed = input.sandboxMode === "human_approved_unsandboxed";
+  const riskLevel: DecisionRiskLevel = isUnsandboxed
+    ? "critical"
+    : input.trustLevel === "untrusted" || input.verificationSurfaceTouched
+      ? "high"
+      : "medium";
+  const recommendedOptionId =
+    input.trustLevel === "untrusted" || isUnsandboxed || input.verificationSurfaceTouched
+      ? null
+      : "approve";
+  return {
+    id: input.decisionId,
+    projectId: input.train.projectId,
+    threadId: input.train.members[0]?.threadId ?? null,
+    kind: "permission",
+    status: "pending",
+    trustLevel: input.trustLevel,
+    sourceRefId: input.train.id,
+    riskLevel,
+    reason: input.reason,
+    question: isUnsandboxed
+      ? `Approve UNSANDBOXED integration train verification (${input.train.members.length} workers)?`
+      : `Approve integration train verification (${input.train.members.length} workers, ${input.reason})?`,
+    options: [
+      {
+        id: "approve",
+        label: isUnsandboxed ? "Approve unsandboxed execution" : "Approve train verification",
+        consequenceSummary: input.reason,
+        riskLevel,
+        action: "approve",
+      },
+      {
+        id: "deny",
+        label: "Deny verification",
+        consequenceSummary: "Reject integration train verification",
+        riskLevel: "low",
+        action: "deny",
+      },
+    ],
+    recommendedOptionId,
+    evidence: {
+      verificationRunId: input.runId,
+      baseSha: input.baseSha,
+      headTreeHash: input.combinedTreeHash,
+      mergedTreeHash: input.combinedTreeHash,
+      summary: input.reason,
+    },
+    blockingScope: buildBlockingScope(
+      input.state,
+      input.train.projectId,
+      [],
+      input.train.targetNodeId ? [input.train.targetNodeId] : [],
+      `Integration train awaiting verification approval (${input.reason})`,
+    ),
     defaultOnIdle: "hold_blocked_continue_others",
     chosenOptionId: null,
     responseNote: null,

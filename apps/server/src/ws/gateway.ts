@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
   ALL_ENGINE_IDS,
+  ALL_ROUTING_SLOTS,
   authorizeDecisionResolution,
   CHAT_SCOPE,
   type ClientCommandPayload,
@@ -14,6 +15,7 @@ import {
   type Decision,
   type EngineId,
   type ExecutionPlan,
+  type IntegrationTrain,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
   isHidden,
@@ -37,6 +39,7 @@ import {
   type VerificationRun,
   type VerificationSandboxMode,
   type WorkspaceProjectionSnapshot,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { WebSocket, WebSocketServer } from "ws";
 import type { MainDb } from "../db/main-db.js";
@@ -68,6 +71,144 @@ const DEFAULT_REMOTE_HEARTBEAT_INTERVAL_MS = 30_000;
 const MAX_DELTA_REPLAY_BATCH = 200;
 const MAX_COMPLETED_MESSAGES = 10_000;
 const VALID_ENGINE_IDS: ReadonlySet<unknown> = new Set(ALL_ENGINE_IDS);
+const VALID_ROUTING_SLOTS: ReadonlySet<unknown> = new Set(ALL_ROUTING_SLOTS);
+const VALID_PROOF_MODES: ReadonlySet<unknown> = new Set(["standard", "red_green"]);
+const VALID_NETWORK_MODES: ReadonlySet<unknown> = new Set(["none", "loopback", "full"]);
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function validateClientCommandPayloadFields(payload: ClientCommandPayload): void {
+  switch (payload.type) {
+    case "RunIntegrationTrain": {
+      if (!isNonEmptyString(payload.projectId)) {
+        throw new CommandQueueError("INVALID_COMMAND", "RunIntegrationTrain requires projectId");
+      }
+      if (
+        !Array.isArray(payload.threadIds) ||
+        payload.threadIds.length === 0 ||
+        !payload.threadIds.every((id) => isNonEmptyString(id))
+      ) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "RunIntegrationTrain requires a non-empty threadIds string array",
+        );
+      }
+      if (
+        payload.repoId !== undefined &&
+        payload.repoId !== null &&
+        !isNonEmptyString(payload.repoId)
+      ) {
+        throw new CommandQueueError("INVALID_COMMAND", "RunIntegrationTrain repoId must be valid");
+      }
+      if (
+        payload.planId !== undefined &&
+        payload.planId !== null &&
+        !isNonEmptyString(payload.planId)
+      ) {
+        throw new CommandQueueError("INVALID_COMMAND", "RunIntegrationTrain planId must be valid");
+      }
+      if (
+        payload.targetNodeId !== undefined &&
+        payload.targetNodeId !== null &&
+        !isNonEmptyString(payload.targetNodeId)
+      ) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "RunIntegrationTrain targetNodeId must be valid",
+        );
+      }
+      break;
+    }
+
+    case "RunWorkspaceVerification": {
+      if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.threadId)) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "RunWorkspaceVerification requires projectId and threadId",
+        );
+      }
+      if (!Array.isArray(payload.commands) || payload.commands.length === 0) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "RunWorkspaceVerification requires a non-empty commands array",
+        );
+      }
+      for (const cmd of payload.commands) {
+        if (
+          !cmd ||
+          typeof cmd !== "object" ||
+          !isNonEmptyString(cmd.id) ||
+          !isNonEmptyString(cmd.label) ||
+          !isNonEmptyString(cmd.executable) ||
+          !Array.isArray(cmd.args) ||
+          !cmd.args.every((arg: unknown) => typeof arg === "string") ||
+          (cmd.networkMode !== undefined && !VALID_NETWORK_MODES.has(cmd.networkMode))
+        ) {
+          throw new CommandQueueError(
+            "INVALID_COMMAND",
+            "RunWorkspaceVerification contains an invalid VerificationCommandSpec",
+          );
+        }
+      }
+      break;
+    }
+
+    case "RunVerification": {
+      if (payload.proofMode !== undefined && !VALID_PROOF_MODES.has(payload.proofMode)) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          `Invalid proofMode "${String(payload.proofMode)}"`,
+        );
+      }
+      if (
+        payload.reproCommandIds !== undefined &&
+        (!Array.isArray(payload.reproCommandIds) ||
+          !payload.reproCommandIds.every((id) => isNonEmptyString(id)))
+      ) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "RunVerification reproCommandIds must be an array of non-empty strings",
+        );
+      }
+      break;
+    }
+
+    case "UpdateProjectSettings": {
+      if (payload.slotProfileOverrides !== undefined) {
+        if (
+          typeof payload.slotProfileOverrides !== "object" ||
+          payload.slotProfileOverrides === null ||
+          Array.isArray(payload.slotProfileOverrides)
+        ) {
+          throw new CommandQueueError(
+            "INVALID_COMMAND",
+            "UpdateProjectSettings slotProfileOverrides must be a plain object",
+          );
+        }
+        for (const [slot, profileId] of Object.entries(payload.slotProfileOverrides)) {
+          if (!VALID_ROUTING_SLOTS.has(slot)) {
+            throw new CommandQueueError(
+              "INVALID_COMMAND",
+              `Invalid routing slot "${slot}" in slotProfileOverrides`,
+            );
+          }
+          if (profileId !== null && profileId !== undefined && !isNonEmptyString(profileId)) {
+            throw new CommandQueueError(
+              "INVALID_COMMAND",
+              `Invalid profileId for slot "${slot}" in slotProfileOverrides`,
+            );
+          }
+        }
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+}
 
 interface CachedDbSnapshot {
   readonly seq: number;
@@ -284,12 +425,18 @@ interface MainDbPhase7Reader {
   ): readonly VerificationRun[];
   getExecutionPlan?(planId: string): ExecutionPlan | null | undefined;
   listExecutionPlans?(projectId?: string): readonly ExecutionPlan[];
+  getIntegrationTrain?(trainId: string): IntegrationTrain | null | undefined;
+  listIntegrationTrains?(projectId?: string): readonly IntegrationTrain[];
+  getWorkspaceVerificationRun?(runId: string): WorkspaceVerificationRun | null | undefined;
+  listWorkspaceVerificationRuns?(projectId?: string): readonly WorkspaceVerificationRun[];
 }
 
 interface OrchestratorPhase7State {
   readonly decisions?: Readonly<Record<string, Decision>>;
   readonly verificationRuns?: Readonly<Record<string, VerificationRun>>;
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>>;
+  readonly integrationTrains?: Readonly<Record<string, IntegrationTrain>>;
+  readonly workspaceVerificationRuns?: Readonly<Record<string, WorkspaceVerificationRun>>;
 }
 
 /** Outcome of a daemon-wide (system) command handled outside the orchestrator. */
@@ -362,6 +509,10 @@ export interface WsGatewayOptions {
   readonly adoptWorktree?: AdoptWorktreeDecisionHandler;
   /** Optional handler running `prepareWorktreeBaseMerge` before `sync_and_repair` resolution. */
   readonly syncAndRepairDecision?: SyncAndRepairDecisionHandler;
+  /** Optional handler creating an integrated PR for an `IntegrationTrain` adopt decision. */
+  readonly createIntegrationTrainPullRequest?: AdoptWorktreeDecisionHandler;
+  /** Optional handler creating linked PRs across repositories for a cross-repo `ExecutionPlan`. */
+  readonly createLinkedPullRequests?: AdoptWorktreeDecisionHandler;
   /** Interval in ms between periodic device-token expiry sweeps (default: 15_000ms). */
   readonly authSweepIntervalMs?: number;
   /** Interval in ms for remote WebSocket ping/pong heartbeat probes (default: 30_000ms; 0 disables). */
@@ -474,6 +625,8 @@ export class WsGateway {
   private adoptWorktreeHandler: AdoptWorktreeDecisionHandler | undefined;
   private syncAndRepairDecisionHandler: SyncAndRepairDecisionHandler | undefined;
   private rerunDecisionHandler: SyncAndRepairDecisionHandler | undefined;
+  private createIntegrationTrainPullRequestHandler: AdoptWorktreeDecisionHandler | undefined;
+  private createLinkedPullRequestsHandler: AdoptWorktreeDecisionHandler | undefined;
   private readonly activeDecisionOps = new Set<string>();
   private remoteAuthenticator: RemoteAuthenticator | null;
   private systemCommandHandler: SystemCommandHandler | undefined;
@@ -531,6 +684,8 @@ export class WsGateway {
     this.runVerificationHandler = options.runVerification;
     this.adoptWorktreeHandler = options.adoptWorktree;
     this.syncAndRepairDecisionHandler = options.syncAndRepairDecision;
+    this.createIntegrationTrainPullRequestHandler = options.createIntegrationTrainPullRequest;
+    this.createLinkedPullRequestsHandler = options.createLinkedPullRequests;
     if (options.localWsToken !== undefined && !isValidLocalWsToken(options.localWsToken)) {
       throw new Error("Invalid localWsToken: expected apl_ prefix token");
     }
@@ -620,6 +775,14 @@ export class WsGateway {
 
   setRerunDecisionHandler(handler: SyncAndRepairDecisionHandler): void {
     this.rerunDecisionHandler = handler;
+  }
+
+  setCreateIntegrationTrainPullRequestHandler(handler: AdoptWorktreeDecisionHandler): void {
+    this.createIntegrationTrainPullRequestHandler = handler;
+  }
+
+  setCreateLinkedPullRequestsHandler(handler: AdoptWorktreeDecisionHandler): void {
+    this.createLinkedPullRequestsHandler = handler;
   }
 
   setRemoteAuthenticator(authenticator: RemoteAuthenticator | null): void {
@@ -2068,6 +2231,7 @@ export class WsGateway {
   ): Promise<void> {
     try {
       this.commandAdmissionGuard?.(payload);
+      validateClientCommandPayloadFields(payload);
       // Git 操作や購読の手動実行など、キューに入る前に副作用を伴う経路も拒否する。
       if (
         payload.type !== "ManageLibraryItem" &&
@@ -2336,6 +2500,48 @@ export class WsGateway {
     return null;
   }
 
+  private lookupIntegrationTrain(
+    trainId: string,
+    projectId: string | null,
+  ): IntegrationTrain | null {
+    const dbReader = this.mainDb as unknown as MainDbPhase7Reader;
+    const fromDb = dbReader.getIntegrationTrain?.(trainId);
+    if (fromDb) {
+      return fromDb;
+    }
+    const state = this.commandQueue.getState() as unknown as OrchestratorPhase7State;
+    const fromState = state.integrationTrains?.[trainId];
+    if (fromState) {
+      return fromState;
+    }
+    const listed = dbReader.listIntegrationTrains?.(projectId ?? undefined);
+    if (Array.isArray(listed)) {
+      return listed.find((t) => t.id === trainId) ?? null;
+    }
+    return null;
+  }
+
+  private lookupWorkspaceVerificationRun(
+    runId: string,
+    projectId: string | null,
+  ): WorkspaceVerificationRun | null {
+    const dbReader = this.mainDb as unknown as MainDbPhase7Reader;
+    const fromDb = dbReader.getWorkspaceVerificationRun?.(runId);
+    if (fromDb) {
+      return fromDb;
+    }
+    const state = this.commandQueue.getState() as unknown as OrchestratorPhase7State;
+    const fromState = state.workspaceVerificationRuns?.[runId];
+    if (fromState) {
+      return fromState;
+    }
+    const listed = dbReader.listWorkspaceVerificationRuns?.(projectId ?? undefined);
+    if (Array.isArray(listed)) {
+      return listed.find((r) => r.id === runId) ?? null;
+    }
+    return null;
+  }
+
   private async executeResolveDecision(
     client: ClientSubscriptionState,
     commandId: string,
@@ -2354,6 +2560,36 @@ export class WsGateway {
         const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
         const chosenAction = chosenOption?.action ?? payload.optionId;
         const state = this.commandQueue.getState();
+        const train = this.lookupIntegrationTrain(decision.sourceRefId, decision.projectId);
+        if (existingReceipt.commandType === "FinalizeIntegrationTrainAdoption" && train) {
+          const strategy = chosenAction === "create_pr" || chosenAction === "pr" ? "pr" : "merge";
+          return this.commandQueue.enqueue({
+            commandId,
+            source: "runtime",
+            command: {
+              type: "FinalizeIntegrationTrainAdoption",
+              projectId: payload.projectId,
+              trainId: train.id,
+              strategy,
+            },
+          });
+        }
+        const crossRepoPlan =
+          decision.reason === "cross_repo_plan_verified"
+            ? this.lookupExecutionPlan(decision.sourceRefId, decision.projectId)
+            : null;
+        if (existingReceipt.commandType === "RecordCrossRepoLinkedPrs" && crossRepoPlan) {
+          return this.commandQueue.enqueue({
+            commandId,
+            source: "runtime",
+            command: {
+              type: "RecordCrossRepoLinkedPrs",
+              projectId: payload.projectId,
+              planId: crossRepoPlan.id,
+              linkedPrUrlsByRepoId: crossRepoPlan.linkedPrUrlsByRepoId ?? {},
+            },
+          });
+        }
         const thread = decision.threadId ? state.threads[decision.threadId] : undefined;
         const arena =
           state.arenas[decision.sourceRefId] ??
@@ -2465,7 +2701,10 @@ export class WsGateway {
           const linkedRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
           if (linkedRunId) {
             const run = this.lookupVerificationRun(linkedRunId, decision.projectId);
-            serverDerivedSandboxMode = run?.sandboxMode ?? null;
+            const wsRun = !run
+              ? this.lookupWorkspaceVerificationRun(linkedRunId, decision.projectId)
+              : null;
+            serverDerivedSandboxMode = run?.sandboxMode ?? wsRun?.sandboxMode ?? null;
           }
         }
 
@@ -2550,7 +2789,34 @@ export class WsGateway {
             }
             return await this.adoptWorktreeHandler(commandId, payload, decision);
           }
-          if (chosenAction === "create_pr" || chosenAction === "pr") {
+          if (
+            chosenAction === "create_pr" ||
+            chosenAction === "pr" ||
+            chosenAction === "create_linked_prs"
+          ) {
+            const train = this.lookupIntegrationTrain(decision.sourceRefId, decision.projectId);
+            if (train) {
+              if (!this.createIntegrationTrainPullRequestHandler) {
+                throw new CommandQueueError(
+                  "UNSUPPORTED",
+                  "CreateIntegrationTrainPullRequest handler is not configured on this server",
+                );
+              }
+              return await this.createIntegrationTrainPullRequestHandler(
+                commandId,
+                payload,
+                decision,
+              );
+            }
+            if (decision.reason === "cross_repo_plan_verified") {
+              if (!this.createLinkedPullRequestsHandler) {
+                throw new CommandQueueError(
+                  "UNSUPPORTED",
+                  "CreateLinkedPullRequests handler is not configured on this server",
+                );
+              }
+              return await this.createLinkedPullRequestsHandler(commandId, payload, decision);
+            }
             if (!this.createPullRequestHandler || !decision.threadId) {
               throw new CommandQueueError(
                 "UNSUPPORTED",
