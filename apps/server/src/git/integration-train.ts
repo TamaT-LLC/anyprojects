@@ -327,7 +327,7 @@ export class IntegrationTrainService {
 
   constructor(options: IntegrationTrainServiceOptions = {}) {
     this.semaphores = options.semaphores ?? defaultRepoSemaphorePool;
-    this.runner = options.runner ?? defaultExecFileRunner;
+    this.runner = options.runner ?? options.prs?.runner ?? defaultExecFileRunner;
     this.prs =
       options.prs ??
       new GitHubPrService({
@@ -1359,6 +1359,154 @@ export class IntegrationTrainService {
   }
 
   /**
+   * Read-only preflight validating all IntegrationTrain PR gates and remote base match before
+   * pushing or creating any PRs (used by mixed cross-repo linked PR creation).
+   */
+  async preflightCreateIntegrationTrainPullRequest(
+    input: CreateIntegrationTrainPullRequestInput,
+  ): Promise<void> {
+    const repoPath = resolve(input.repoPath);
+    const title = input.title.trim();
+    if (title.length === 0) {
+      throw new Error("Pull request title must not be empty");
+    }
+    const baseBranch = assertNonEmptyFlagSafe("baseBranch", input.baseBranch).replace(
+      /^refs\/heads\//,
+      "",
+    );
+    const remote = assertNonEmptyFlagSafe("remote", input.remote ?? "origin");
+    const lockKey = await resolvePhysicalRepoLockKey(repoPath, input.repoId, {
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const cmdOpts = {
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    };
+    await this.semaphores.runExclusive(
+      lockKey,
+      async () => {
+        await this.validateCreateIntegrationTrainPullRequestLocked(
+          repoPath,
+          baseBranch,
+          remote,
+          input,
+          cmdOpts,
+        );
+      },
+      input.signal,
+    );
+  }
+
+  private async validateCreateIntegrationTrainPullRequestLocked(
+    repoPath: string,
+    baseBranch: string,
+    remote: string,
+    input: CreateIntegrationTrainPullRequestInput,
+    cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<{
+    readonly checkpointCommits: readonly string[];
+    readonly baseRemote: string;
+  }> {
+    const { train } = input;
+    if (train.status !== "passed") {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot create PR for integration train ${train.id}: train status must be "passed" (got ${train.status})`,
+      );
+    }
+    if (!train.adoptable) {
+      throw new VerificationAdoptGateError(
+        "NOT_ADOPTABLE",
+        `Cannot create PR for integration train ${train.id}: train is not adoptable`,
+      );
+    }
+    if (!train.baseSha || !train.combinedTreeHash) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot create PR for integration train ${train.id}: missing baseSha/combinedTreeHash`,
+      );
+    }
+    if (input.verificationSpec.commands.length === 0) {
+      throw new VerificationAdoptGateError(
+        "STALE_SPEC",
+        `Cannot create PR for integration train ${train.id}: verificationSpec has no commands`,
+      );
+    }
+    if (train.specHash !== input.verificationSpec.specHash) {
+      throw new VerificationAdoptGateError(
+        "STALE_SPEC",
+        `Cannot create PR for integration train ${train.id}: specHash (${train.specHash}) differs from current (${input.verificationSpec.specHash})`,
+      );
+    }
+    if (input.verificationRun) {
+      if (input.verificationRun.status !== "passed" || !input.verificationRun.adoptable) {
+        throw new VerificationAdoptGateError(
+          "NOT_ADOPTABLE",
+          `Cannot create PR for integration train ${train.id}: verificationRun ${input.verificationRun.id} is not adoptable`,
+        );
+      }
+      if (input.verificationRun.specHash !== input.verificationSpec.specHash) {
+        throw new VerificationAdoptGateError(
+          "STALE_SPEC",
+          `Cannot create PR for integration train ${train.id}: verificationRun specHash mismatch`,
+        );
+      }
+    }
+
+    const memberChecks: readonly (IntegrationTrainAdoptMemberInput | IntegrationTrainMember)[] =
+      input.members && input.members.length > 0 ? input.members : train.members;
+    if (memberChecks.length === 0) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot create PR for integration train ${train.id}: no members`,
+      );
+    }
+
+    const checkpointCommits = await this.verifyMembersLiveTreesLocked(
+      repoPath,
+      memberChecks,
+      train.members,
+      cmdOpts,
+    );
+
+    const baseRemote = await this.resolveRemoteNameForBase(
+      repoPath,
+      baseBranch,
+      remote,
+      cmdOpts,
+      input.baseRemoteRef,
+    );
+    const lsRemoteRes = await this.runRunnerChecked(
+      "git",
+      ["ls-remote", "--heads", baseRemote, `refs/heads/${baseBranch}`],
+      repoPath,
+      cmdOpts,
+    );
+    const expectedSuffix = `\trefs/heads/${baseBranch}`;
+    let currentRemoteBaseSha = "";
+    for (const line of lsRemoteRes.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.endsWith(expectedSuffix)) {
+        currentRemoteBaseSha = trimmed.slice(0, trimmed.length - expectedSuffix.length).trim();
+        break;
+      }
+    }
+    if (!currentRemoteBaseSha) {
+      throw new VerificationAdoptGateError(
+        "STALE_REMOTE_BASE",
+        `Remote ${baseRemote} has no branch refs/heads/${baseBranch}`,
+      );
+    }
+    if (currentRemoteBaseSha !== train.baseSha) {
+      throw new VerificationAdoptGateError(
+        "STALE_REMOTE_BASE",
+        `Remote ${baseRemote} refs/heads/${baseBranch} (${currentRemoteBaseSha}) does not match train baseSha (${train.baseSha})`,
+      );
+    }
+    return { checkpointCommits, baseRemote };
+  }
+
+  /**
    * Pushes `refs/anyprojects/pr-heads/train-<trainId>` -> `refs/heads/anyprojects/train-<trainId>`
    * without moving any local worker branches and creates/updates 1 integrated PR via `gh`.
    */
@@ -1392,103 +1540,18 @@ export class IntegrationTrainService {
       await this.semaphores.runExclusive(
         lockKey,
         async () => {
-          if (train.status !== "passed") {
-            throw new VerificationAdoptGateError(
-              "UNVERIFIED_RUN",
-              `Cannot create PR for integration train ${train.id}: train status must be "passed" (got ${train.status})`,
+          const { checkpointCommits, baseRemote } =
+            await this.validateCreateIntegrationTrainPullRequestLocked(
+              repoPath,
+              baseBranch,
+              remote,
+              input,
+              cmdOpts,
             );
-          }
-          if (!train.adoptable) {
-            throw new VerificationAdoptGateError(
-              "NOT_ADOPTABLE",
-              `Cannot create PR for integration train ${train.id}: train is not adoptable`,
-            );
-          }
-          if (!train.baseSha || !train.combinedTreeHash) {
+          if (!train.combinedTreeHash || !train.baseSha) {
             throw new VerificationAdoptGateError(
               "UNVERIFIED_RUN",
               `Cannot create PR for integration train ${train.id}: missing baseSha/combinedTreeHash`,
-            );
-          }
-          if (input.verificationSpec.commands.length === 0) {
-            throw new VerificationAdoptGateError(
-              "STALE_SPEC",
-              `Cannot create PR for integration train ${train.id}: verificationSpec has no commands`,
-            );
-          }
-          if (train.specHash !== input.verificationSpec.specHash) {
-            throw new VerificationAdoptGateError(
-              "STALE_SPEC",
-              `Cannot create PR for integration train ${train.id}: specHash (${train.specHash}) differs from current (${input.verificationSpec.specHash})`,
-            );
-          }
-          if (input.verificationRun) {
-            if (input.verificationRun.status !== "passed" || !input.verificationRun.adoptable) {
-              throw new VerificationAdoptGateError(
-                "NOT_ADOPTABLE",
-                `Cannot create PR for integration train ${train.id}: verificationRun ${input.verificationRun.id} is not adoptable`,
-              );
-            }
-            if (input.verificationRun.specHash !== input.verificationSpec.specHash) {
-              throw new VerificationAdoptGateError(
-                "STALE_SPEC",
-                `Cannot create PR for integration train ${train.id}: verificationRun specHash mismatch`,
-              );
-            }
-          }
-
-          const memberChecks: readonly (
-            | IntegrationTrainAdoptMemberInput
-            | IntegrationTrainMember
-          )[] = input.members && input.members.length > 0 ? input.members : train.members;
-          if (memberChecks.length === 0) {
-            throw new VerificationAdoptGateError(
-              "UNVERIFIED_RUN",
-              `Cannot create PR for integration train ${train.id}: no members`,
-            );
-          }
-
-          const checkpointCommits = await this.verifyMembersLiveTreesLocked(
-            repoPath,
-            memberChecks,
-            train.members,
-            cmdOpts,
-          );
-
-          const baseRemote = await this.resolveRemoteNameForBase(
-            repoPath,
-            baseBranch,
-            remote,
-            cmdOpts,
-            input.baseRemoteRef,
-          );
-          const lsRemoteRes = await this.runRunnerChecked(
-            "git",
-            ["ls-remote", "--heads", baseRemote, `refs/heads/${baseBranch}`],
-            repoPath,
-            cmdOpts,
-          );
-          const expectedSuffix = `\trefs/heads/${baseBranch}`;
-          let currentRemoteBaseSha = "";
-          for (const line of lsRemoteRes.stdout.split(/\r?\n/)) {
-            const trimmed = line.trim();
-            if (trimmed.endsWith(expectedSuffix)) {
-              currentRemoteBaseSha = trimmed
-                .slice(0, trimmed.length - expectedSuffix.length)
-                .trim();
-              break;
-            }
-          }
-          if (!currentRemoteBaseSha) {
-            throw new VerificationAdoptGateError(
-              "STALE_REMOTE_BASE",
-              `Remote ${baseRemote} has no branch refs/heads/${baseBranch}`,
-            );
-          }
-          if (currentRemoteBaseSha !== train.baseSha) {
-            throw new VerificationAdoptGateError(
-              "STALE_REMOTE_BASE",
-              `Remote ${baseRemote} refs/heads/${baseBranch} (${currentRemoteBaseSha}) does not match train baseSha (${train.baseSha})`,
             );
           }
 

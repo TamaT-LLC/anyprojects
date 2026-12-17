@@ -749,17 +749,27 @@ export class VerificationRunner {
     const missingRequestedReproIds: string[] = [];
     if (redGreenRequired && options.reproCommandIds && options.reproCommandIds.length > 0) {
       const targetById = new Map(targetCommands.map((cmd) => [cmd.id, cmd]));
-      const matched: VerificationCommandSpec[] = [];
+      const matchedSet = new Set<string>();
       for (const reqId of options.reproCommandIds) {
         const found = targetById.get(reqId);
         if (found) {
-          matched.push(found);
+          matchedSet.add(found.id);
         } else {
           missingRequestedReproIds.push(reqId);
         }
       }
-      reproCommands = matched;
+      reproCommands = targetCommands.filter((cmd) => matchedSet.has(cmd.id));
     }
+    const reproIdSet = new Set(reproCommands.map((cmd) => cmd.id));
+    let maxReproIdx = -1;
+    for (let i = 0; i < targetCommands.length; i += 1) {
+      const cmd = targetCommands[i];
+      if (cmd && reproIdSet.has(cmd.id)) {
+        maxReproIdx = i;
+      }
+    }
+    const redPhaseCommands =
+      maxReproIdx >= 0 ? targetCommands.slice(0, maxReproIdx + 1) : reproCommands;
     const resolvedReproCommandIds =
       reproCommands.length > 0 && missingRequestedReproIds.length === 0
         ? reproCommands.map((cmd) => cmd.id)
@@ -916,7 +926,7 @@ export class VerificationRunner {
         threadId: options.threadId,
         repoPath,
         mergedTreeHash: redTreeHash,
-        commands: reproCommands,
+        commands: redPhaseCommands,
         dataDir: options.dataDir,
         verifyRoot: options.verifyRoot,
         processScope: options.processScope,
@@ -1045,6 +1055,45 @@ export class VerificationRunner {
                 : redExecRes.failureKind === "signal"
                   ? "red_signaled"
                   : "red_non_exit_failure",
+          },
+        });
+      }
+
+      if (!redExecRes.failedCommandId || !reproIdSet.has(redExecRes.failedCommandId)) {
+        const logBlobSha256 = options.onLogOutput
+          ? await options.onLogOutput(redExecRes.logBuffer)
+          : null;
+        const failedPrereqReason = redExecRes.failedCommandId
+          ? `red_prerequisite_failed:${redExecRes.failedCommandId}`
+          : "red_prerequisite_failed";
+        return makeTerminal({
+          status: "failed",
+          errorKind: "red_prerequisite_failed",
+          checkpointRef: effectiveCheckpointRef,
+          baseRef,
+          baseSha,
+          headTreeHash,
+          mergedTreeHash,
+          verifiedCommitSha,
+          executedCommandIds: redExecRes.executedCommandIds,
+          exitCode: redExecRes.exitCode,
+          failedCommandId: redExecRes.failedCommandId,
+          logBlobSha256,
+          logDigest: redExecRes.logDigest,
+          testDelta,
+          sandboxMode,
+          envFingerprint: redExecRes.envFingerprint,
+          redGreenProof: {
+            required: true,
+            satisfied: false,
+            reproCommandIds: resolvedReproCommandIds,
+            reproTestPaths,
+            baseSha,
+            redTreeHash,
+            mergedTreeHash,
+            redExitCode: redExecRes.exitCode,
+            greenExitCode: null,
+            failureReason: failedPrereqReason,
           },
         });
       }

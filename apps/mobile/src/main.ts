@@ -435,6 +435,8 @@ export async function createMobileShellRuntime(
   let pairingAttemptSeq = 0;
   let sessionAttemptSeq = 0;
   let latestWorkspaceSummary: MobileWorkspaceSummary | null = null;
+  const latestSnapshotByHostId = new Map<string, Record<string, unknown>>();
+  const liveManifestByHostAndThread = new Map<string, Record<string, string>>();
   const attentionCountByHostId = new Map<string, number>();
   const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
   const reconnectListeners = new Set<(sourceSnapshotSeq?: number) => void>();
@@ -699,6 +701,7 @@ export async function createMobileShellRuntime(
       if (
         preParsed === undefined &&
         !plaintext.includes('"CompanionRoutesUpdated"') &&
+        !plaintext.includes('"LiveWorkspaceManifestUpdated"') &&
         !plaintext.includes('"snapshot"') &&
         !(
           awaitingCommandAck &&
@@ -735,10 +738,40 @@ export async function createMobileShellRuntime(
             ? (ev["routes"] as readonly CompanionRouteEndpoint[])
             : [];
           void routeManager.applyServerRoutes(target.hostId, routes);
+        } else if (
+          ev["type"] === "LiveWorkspaceManifestUpdated" &&
+          typeof ev["threadId"] === "string" &&
+          typeof ev["manifestSha256"] === "string"
+        ) {
+          const prevHostManifests = liveManifestByHostAndThread.get(target.hostId) ?? {};
+          const nextHostManifests: Record<string, string> = {
+            ...prevHostManifests,
+            [ev["threadId"]]: ev["manifestSha256"],
+          };
+          liveManifestByHostAndThread.set(target.hostId, nextHostManifests);
+          const lastSnap = latestSnapshotByHostId.get(target.hostId);
+          if (lastSnap) {
+            latestWorkspaceSummary = extractMobileWorkspaceSummaryFromSnapshot(
+              lastSnap,
+              nextHostManifests,
+            );
+            emitHostStateSnapshot();
+          }
         }
       } else if (parsed["t"] === "snapshot") {
         attentionCountByHostId.set(target.hostId, countPendingPermissionsFromSnapshot(parsed));
-        latestWorkspaceSummary = extractMobileWorkspaceSummaryFromSnapshot(parsed);
+        latestSnapshotByHostId.set(target.hostId, parsed);
+        const snapState = isPlainRecord(parsed["state"]) ? parsed["state"] : null;
+        const snapLiveHashes =
+          snapState && isPlainRecord(snapState["liveManifestSha256ByThread"])
+            ? (snapState["liveManifestSha256ByThread"] as Record<string, string>)
+            : {};
+        const mergedManifests: Record<string, string> = {
+          ...(liveManifestByHostAndThread.get(target.hostId) ?? {}),
+          ...snapLiveHashes,
+        };
+        liveManifestByHostAndThread.set(target.hostId, mergedManifests);
+        latestWorkspaceSummary = extractMobileWorkspaceSummaryFromSnapshot(parsed, mergedManifests);
         emitHostStateSnapshot();
       }
       return parsed;

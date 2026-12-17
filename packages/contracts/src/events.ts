@@ -921,13 +921,20 @@ export interface CompanionRoutesUpdatedEvent extends SystemEventBase<"CompanionR
   readonly routes: readonly CompanionRouteEndpoint[];
 }
 
+export interface LiveWorkspaceManifestUpdatedEvent
+  extends SystemEventBase<"LiveWorkspaceManifestUpdated"> {
+  readonly threadId: string;
+  readonly manifestSha256: string;
+}
+
 export type SystemEvent =
   | DeviceTokenIssuedEvent
   | DeviceTokenRevokedEvent
   | TailscaleStatusUpdatedEvent
   | DaemonDrainChangedEvent
   | CompanionTransportStatusUpdatedEvent
-  | CompanionRoutesUpdatedEvent;
+  | CompanionRoutesUpdatedEvent
+  | LiveWorkspaceManifestUpdatedEvent;
 
 export type OutboxEffect =
   | {

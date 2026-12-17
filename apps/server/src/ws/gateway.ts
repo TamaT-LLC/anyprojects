@@ -467,6 +467,7 @@ export interface SnapshotExtras {
   readonly tailscaleStatus?: TailscaleStatus | null;
   readonly companionStatus?: CompanionTransportStatus | null;
   readonly daemonStatus?: DaemonStatusSnapshot | null;
+  readonly liveManifestSha256ByThread?: Readonly<Record<string, string>>;
 }
 
 export type SnapshotExtrasProvider = () => SnapshotExtras;
@@ -633,6 +634,7 @@ export class WsGateway {
   private subscriptionPollHandler: SubscriptionPollHandler | undefined;
   private commandAdmissionGuard: CommandAdmissionGuard | undefined;
   private snapshotExtrasProvider: SnapshotExtrasProvider | undefined;
+  private subscribeRefreshHandler: ((projectId: string) => void) | undefined;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -803,6 +805,10 @@ export class WsGateway {
 
   setSnapshotExtrasProvider(provider: SnapshotExtrasProvider): void {
     this.snapshotExtrasProvider = provider;
+  }
+
+  setSubscribeRefreshHandler(handler: (projectId: string) => void): void {
+    this.subscribeRefreshHandler = handler;
   }
 
   /** Broadcasts a daemon-wide `{ t: "system" }` frame (device & host transport events are local-only). */
@@ -2071,6 +2077,10 @@ export class WsGateway {
       }
     }
 
+    if (this.subscribeRefreshHandler) {
+      this.subscribeRefreshHandler(targetProjectId);
+    }
+
     // Full synchronous snapshot with in-memory live streaming text merged in same event loop tick
     const snap = this.buildSerializedSnapshotFrame(
       client,
@@ -2980,6 +2990,9 @@ export class WsGateway {
         ? { companionStatus: extras.companionStatus }
         : {}),
       ...(extras.daemonStatus !== undefined ? { daemonStatus: extras.daemonStatus } : {}),
+      ...(extras.liveManifestSha256ByThread !== undefined
+        ? { liveManifestSha256ByThread: extras.liveManifestSha256ByThread }
+        : {}),
       authContext,
     };
     const json = JSON.stringify({

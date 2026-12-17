@@ -2534,4 +2534,977 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     );
     expect(findOutboxEffects(obsAfter.outboxEffects, "RUN_VERIFICATION")).toHaveLength(0);
   });
+
+  it("preserves manual red_green proofMode across permission approval, ObserveRepositoryBase, baseAdvancedWhileRunning, and repair_exhausted rerun", () => {
+    const nextId = makeSeqIds("rgkeep");
+    const { sink, state, now } = seedProject(nextId, { withContractCmd: false });
+    // Plan node explicitly specifies proofMode: "standard"
+    const sub = commitDecide(
+      sink,
+      state,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-rg-keep",
+        template: "custom",
+        title: "Manual RG Override",
+        goal: "Keep manual red_green across requeues",
+        nodes: [
+          {
+            nodeId: "n1",
+            stage: "implement",
+            title: "Fix",
+            prompt: "Fix bug",
+            repoId: "repo-1",
+            proofMode: "standard",
+          },
+        ],
+        decisionId: "dec-rg-keep-plan",
+      },
+      "cmd-sub-rg",
+      now(),
+      nextId,
+    );
+    const app = commitDecide(
+      sink,
+      sub.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-rg-keep-plan",
+        optionId: "approve",
+      },
+      "cmd-app-rg",
+      now(),
+      nextId,
+    );
+    const startEff = must(findOutboxEffects(app.outboxEffects, "START_TURN")[0], "startEff");
+    const cmp = completeDecidedTurn(
+      sink,
+      app.nextState,
+      startEff.payload.threadId,
+      startEff.payload.turnId,
+      now,
+      nextId,
+      "cp-rg-1",
+    );
+    const initialRunEff = must(
+      findOutboxEffects(cmp.outboxEffects, "RUN_VERIFICATION")[0],
+      "initialRunEff",
+    );
+    const initialFail = commitDecide(
+      sink,
+      cmp.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: initialRunEff.payload.runId,
+        threadId: startEff.payload.threadId,
+        status: "failed",
+        baseSha: "base-0",
+        headTreeHash: "tree-rg-1",
+        testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, touchedTestPaths: ["tests/repro.test.ts"] },
+      },
+      "cmd-init-fail",
+      now(),
+      nextId,
+    );
+
+    // 1. User manually runs verification with proofMode: "red_green" overriding node's "standard"
+    const manualRg = commitDecide(
+      sink,
+      initialFail.nextState,
+      {
+        type: "RunVerification",
+        projectId: "proj-1",
+        threadId: startEff.payload.threadId,
+        proofMode: "red_green",
+        reproCommandIds: ["test"],
+      },
+      "cmd-man-rg",
+      now(),
+      nextId,
+    );
+    const manEff = must(findOutboxEffects(manualRg.outboxEffects, "RUN_VERIFICATION")[0], "manEff");
+    expect(manEff.payload.proofMode).toBe("red_green");
+    expect(manEff.payload.reproCommandIds).toEqual(["test"]);
+
+    // 2. Approval request + ResolveDecision(approve) keeps proofMode: "red_green" & reproCommandIds
+    const reqApp = commitDecide(
+      sink,
+      manualRg.nextState,
+      {
+        type: "RequestVerificationApproval",
+        projectId: "proj-1",
+        runId: manEff.payload.runId,
+        threadId: startEff.payload.threadId,
+        repoId: "repo-1",
+        baseRef: "refs/heads/main",
+        baseSha: "base-0",
+        headTreeHash: "tree-rg-1",
+        mergedTreeHash: "merged-rg-1",
+        verifiedCommitSha: "vsha-rg-1",
+        sandboxMode: "os_sandbox",
+        reason: "verification_surface_touched",
+        testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, verificationSurfaceTouched: true },
+        decisionId: "dec-perm-rg",
+      },
+      "cmd-req-perm-rg",
+      now(),
+      nextId,
+    );
+    const permApprove = commitDecide(
+      sink,
+      reqApp.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-perm-rg",
+        optionId: "approve",
+      },
+      "cmd-perm-app-rg",
+      now(),
+      nextId,
+    );
+    const appRunEff = must(
+      findOutboxEffects(permApprove.outboxEffects, "RUN_VERIFICATION")[0],
+      "appRunEff",
+    );
+    expect(appRunEff.payload.proofMode).toBe("red_green");
+    expect(appRunEff.payload.reproCommandIds).toEqual(["test"]);
+
+    // 3. Base advances while running -> baseAdvancedWhileRunning auto-reverify preserves red_green
+    const obsWhileRunning = commitDecide(
+      sink,
+      permApprove.nextState,
+      {
+        type: "ObserveRepositoryBase",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        baseBranch: "main",
+        baseRef: "refs/heads/main",
+        currentBaseSha: "base-1",
+      },
+      "cmd-obs-1",
+      now(),
+      nextId,
+    );
+    const baseAdvPass = commitDecide(
+      sink,
+      obsWhileRunning.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: manEff.payload.runId,
+        threadId: startEff.payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "tree-rg-1",
+        mergedTreeHash: "merged-rg-1",
+        verifiedCommitSha: "vsha-rg-1",
+        sandboxMode: "os_sandbox",
+        testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, touchedTestPaths: ["tests/repro.test.ts"] },
+        redGreenProof: {
+          required: true,
+          satisfied: true,
+          reproCommandIds: ["test"],
+          reproTestPaths: ["tests/repro.test.ts"],
+          baseSha: "base-0",
+          redTreeHash: "red-1",
+          mergedTreeHash: "merged-rg-1",
+          redExitCode: 1,
+          greenExitCode: 0,
+          failureReason: null,
+        },
+      },
+      "cmd-pass-stale",
+      now(),
+      nextId,
+    );
+    const reverifyWhileRunEff = must(
+      findOutboxEffects(baseAdvPass.outboxEffects, "RUN_VERIFICATION")[0],
+      "reverifyWhileRunEff",
+    );
+    expect(reverifyWhileRunEff.payload.proofMode).toBe("red_green");
+    expect(reverifyWhileRunEff.payload.reproCommandIds).toEqual(["test"]);
+    expect(
+      baseAdvPass.nextState.verificationRuns[reverifyWhileRunEff.payload.runId]?.redGreenProof
+        ?.required,
+    ).toBe(true);
+
+    // 4. Complete that run on base-1 -> ObserveRepositoryBase(base-2) auto-reverify preserves red_green
+    const passOnBase1 = commitDecide(
+      sink,
+      baseAdvPass.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: reverifyWhileRunEff.payload.runId,
+        threadId: startEff.payload.threadId,
+        status: "passed",
+        baseSha: "base-1",
+        headTreeHash: "tree-rg-1",
+        mergedTreeHash: "merged-rg-2",
+        verifiedCommitSha: "vsha-rg-2",
+        sandboxMode: "os_sandbox",
+        testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, touchedTestPaths: ["tests/repro.test.ts"] },
+        redGreenProof: {
+          required: true,
+          satisfied: true,
+          reproCommandIds: ["test"],
+          reproTestPaths: ["tests/repro.test.ts"],
+          baseSha: "base-1",
+          redTreeHash: "red-2",
+          mergedTreeHash: "merged-rg-2",
+          redExitCode: 1,
+          greenExitCode: 0,
+          failureReason: null,
+        },
+      },
+      "cmd-pass-base1",
+      now(),
+      nextId,
+    );
+    const obsBase2 = commitDecide(
+      sink,
+      passOnBase1.nextState,
+      {
+        type: "ObserveRepositoryBase",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        baseBranch: "main",
+        baseRef: "refs/heads/main",
+        currentBaseSha: "base-2",
+      },
+      "cmd-obs-2",
+      now(),
+      nextId,
+    );
+    const obsReverifyEff = must(
+      findOutboxEffects(obsBase2.outboxEffects, "RUN_VERIFICATION")[0],
+      "obsReverifyEff",
+    );
+    expect(obsReverifyEff.payload.proofMode).toBe("red_green");
+    expect(obsReverifyEff.payload.reproCommandIds).toEqual(["test"]);
+    expect(
+      obsBase2.nextState.verificationRuns[obsReverifyEff.payload.runId]?.redGreenProof?.required,
+    ).toBe(true);
+
+    // 5. Reject approval (verification_rejected) -> ResolveDecision("rerun") preserves red_green
+    const reqApp2 = commitDecide(
+      sink,
+      obsBase2.nextState,
+      {
+        type: "RequestVerificationApproval",
+        projectId: "proj-1",
+        runId: obsReverifyEff.payload.runId,
+        threadId: startEff.payload.threadId,
+        repoId: "repo-1",
+        baseRef: "refs/heads/main",
+        baseSha: "base-2",
+        headTreeHash: "tree-rg-1",
+        mergedTreeHash: "merged-rg-3",
+        verifiedCommitSha: "vsha-rg-3",
+        sandboxMode: "human_approved_unsandboxed",
+        reason: "os_sandbox_unavailable",
+        testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, touchedTestPaths: ["tests/repro.test.ts"] },
+        decisionId: "dec-perm-deny-rg",
+      },
+      "cmd-req-deny-rg",
+      now(),
+      nextId,
+    );
+    const denyRes = commitDecide(
+      sink,
+      reqApp2.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-perm-deny-rg",
+        optionId: "deny",
+      },
+      "cmd-deny-rg",
+      now(),
+      nextId,
+    );
+    const haltDec = must(
+      Object.values(denyRes.nextState.decisions).find(
+        (d) => d.status === "pending" && d.kind === "repair_exhausted",
+      ),
+      "haltDec",
+    );
+    const rerunRes = commitDecide(
+      sink,
+      denyRes.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: haltDec.id,
+        optionId: "rerun",
+      },
+      "cmd-rerun-rg",
+      now(),
+      nextId,
+    );
+    const rerunEff = must(
+      findOutboxEffects(rerunRes.outboxEffects, "RUN_VERIFICATION")[0],
+      "rerunEff",
+    );
+    expect(rerunEff.payload.proofMode).toBe("red_green");
+    expect(rerunEff.payload.reproCommandIds).toEqual(["test"]);
+    expect(
+      rerunRes.nextState.verificationRuns[rerunEff.payload.runId]?.redGreenProof?.required,
+    ).toBe(true);
+  });
+
+  it("re-runs fan-in train and audit worker after base advances, resumes blocked fan-in audit, rejects mismatched targetTreeHash, and rejects invalid cross-repo plans", () => {
+    const nextId = makeSeqIds("fanrev");
+    const { sink, state, now } = seedProject(nextId, { withContractCmd: true });
+    const withWeb = commitDecide(
+      sink,
+      state,
+      {
+        type: "AttachRepository",
+        projectId: "proj-1",
+        repoId: "repo-web",
+        rootPath: "/tmp/repo-web",
+        defaultBaseBranch: "main",
+      },
+      "cmd-attach-web",
+      now(),
+      nextId,
+    );
+    const withWebSpec = commitDecide(
+      sink,
+      withWeb.nextState,
+      {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-1",
+        repoId: "repo-web",
+        commands: [
+          {
+            id: "web-test",
+            label: "web test",
+            executable: "pnpm",
+            args: ["test"],
+            stages: ["contract", "implement"],
+            networkMode: "none",
+          },
+        ],
+        testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+      },
+      "cmd-web-spec",
+      now(),
+      nextId,
+    );
+
+    // Reject cross-repo plan with >1 implement in same repo without fan-in audit
+    expect(() =>
+      commitDecide(
+        sink,
+        withWebSpec.nextState,
+        {
+          type: "SubmitExecutionPlan",
+          projectId: "proj-1",
+          coordinatorThreadId: "coord-1",
+          planId: "plan-bad-xrepo-no-audit",
+          template: "custom",
+          planVersion: 2,
+          title: "Missing fan-in audit",
+          goal: "Should fail",
+          nodes: [
+            { nodeId: "a1", stage: "implement", title: "A1", prompt: "A1", repoId: "repo-1" },
+            { nodeId: "a2", stage: "implement", title: "A2", prompt: "A2", repoId: "repo-1" },
+            { nodeId: "w1", stage: "implement", title: "W1", prompt: "W1", repoId: "repo-web" },
+          ],
+        },
+        "cmd-bad-xrepo-1",
+        now(),
+        nextId,
+      ),
+    ).toThrow(/fan-in audit/);
+
+    // Reject cross-repo plan with zero implement nodes
+    expect(() =>
+      commitDecide(
+        sink,
+        withWebSpec.nextState,
+        {
+          type: "SubmitExecutionPlan",
+          projectId: "proj-1",
+          coordinatorThreadId: "coord-1",
+          planId: "plan-bad-xrepo-no-impl",
+          template: "custom",
+          planVersion: 2,
+          title: "Only contracts",
+          goal: "Should fail",
+          nodes: [
+            { nodeId: "c1", stage: "contract", title: "C1", prompt: "C1", repoId: "repo-1" },
+            { nodeId: "c2", stage: "contract", title: "C2", prompt: "C2", repoId: "repo-web" },
+          ],
+        },
+        "cmd-bad-xrepo-2",
+        now(),
+        nextId,
+      ),
+    ).toThrow(/at least one implement node/);
+
+    // Fan-in plan: impl-a + impl-b -> audit -> complete -> base advance -> re-train -> new audit -> new adopt
+    const sub = commitDecide(
+      sink,
+      state,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-fanin-reverify",
+        template: "custom",
+        planVersion: 2,
+        title: "Fan-in Base Advance",
+        goal: "Re-audit after base advance",
+        nodes: [
+          { nodeId: "impl-a", stage: "implement", title: "Impl A", prompt: "A", repoId: "repo-1" },
+          { nodeId: "impl-b", stage: "implement", title: "Impl B", prompt: "B", repoId: "repo-1" },
+          {
+            nodeId: "audit",
+            stage: "audit",
+            title: "Audit",
+            prompt: "Audit combined",
+            repoId: "repo-1",
+            dependsOn: ["impl-a", "impl-b"],
+          },
+        ],
+        decisionId: "dec-fanin-reverify",
+      },
+      "cmd-sub-fanin",
+      now(),
+      nextId,
+    );
+    const app = commitDecide(
+      sink,
+      sub.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-fanin-reverify",
+        optionId: "approve",
+      },
+      "cmd-app-fanin",
+      now(),
+      nextId,
+    );
+    const turns = findOutboxEffects(app.outboxEffects, "START_TURN");
+    expect(turns).toHaveLength(2);
+    const tA = must(turns[0], "tA").payload;
+    const tB = must(turns[1], "tB").payload;
+    const cmpA = completeDecidedTurn(
+      sink,
+      app.nextState,
+      tA.threadId,
+      tA.turnId,
+      now,
+      nextId,
+      "cp-fa-1",
+    );
+    const cmpB = completeDecidedTurn(
+      sink,
+      cmpA.nextState,
+      tB.threadId,
+      tB.turnId,
+      now,
+      nextId,
+      "cp-fb-1",
+    );
+    const vRunA = must(findOutboxEffects(cmpA.outboxEffects, "RUN_VERIFICATION")[0], "vRunA");
+    const vRunB = must(findOutboxEffects(cmpB.outboxEffects, "RUN_VERIFICATION")[0], "vRunB");
+    const passA1 = commitDecide(
+      sink,
+      cmpB.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: vRunA.payload.runId,
+        threadId: tA.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "tree-fa-1",
+        mergedTreeHash: "merged-fa-1",
+        verifiedCommitSha: "sha-fa-1",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-pa1",
+      now(),
+      nextId,
+    );
+    const passB1 = commitDecide(
+      sink,
+      passA1.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: vRunB.payload.runId,
+        threadId: tB.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "tree-fb-1",
+        mergedTreeHash: "merged-fb-1",
+        verifiedCommitSha: "sha-fb-1",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-pb1",
+      now(),
+      nextId,
+    );
+    const trainEff1 = must(
+      findOutboxEffects(passB1.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "trainEff1",
+    );
+    const train1Obj = must(
+      passB1.nextState.integrationTrains[trainEff1.payload.trainId],
+      "train1Obj",
+    );
+    const train1Pass = commitDecide(
+      sink,
+      passB1.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...train1Obj,
+          status: "passed",
+          adoptable: true,
+          combinedTreeHash: "comb-tree-1",
+          verifiedCommitSha: "comb-sha-1",
+          baseSha: "base-0",
+          updatedAt: now(),
+        },
+      },
+      "cmd-t1-pass",
+      now(),
+      nextId,
+    );
+    const auditStart1 = must(
+      findOutboxEffects(train1Pass.outboxEffects, "START_TURN")[0],
+      "auditStart1",
+    );
+    const auditThread1 = must(
+      train1Pass.nextState.threads[auditStart1.payload.threadId],
+      "auditThread1",
+    );
+
+    // Mismatched targetTreeHash MUST throw INVALID_STATE and leave audit node unverified
+    expect(() =>
+      commitDecide(
+        sink,
+        train1Pass.nextState,
+        {
+          type: "RecordReviewVerdict",
+          projectId: "proj-1",
+          verdictId: "ver-bad-hash",
+          reviewerThreadId: auditThread1.id,
+          targetThreadId: tA.threadId,
+          targetTreeHash: "merged-fa-1",
+          verdict: "approve",
+          independence: "independent",
+          reviewerFamily: auditThread1.routing?.family ?? "google",
+          findings: [],
+          summary: "Wrong tree",
+          createdAt: now(),
+        },
+        "cmd-bad-verdict",
+        now(),
+        nextId,
+      ),
+    ).toThrow(/combinedTreeHash/);
+
+    // Correct combinedTreeHash completes plan
+    const verdict1 = commitDecide(
+      sink,
+      train1Pass.nextState,
+      {
+        type: "RecordReviewVerdict",
+        projectId: "proj-1",
+        verdictId: "ver-ok-1",
+        reviewerThreadId: auditThread1.id,
+        targetThreadId: tA.threadId,
+        targetTreeHash: "comb-tree-1",
+        verdict: "approve",
+        independence: "independent",
+        reviewerFamily: auditThread1.routing?.family ?? "google",
+        findings: [],
+        summary: "Good 1",
+        createdAt: now(),
+      },
+      "cmd-ok-verdict-1",
+      now(),
+      nextId,
+    );
+    expect(verdict1.nextState.executionPlans["plan-fanin-reverify"]?.status).toBe("completed");
+
+    // Advance base -> both impl-a and impl-b queue re-verify
+    const obsAdv = commitDecide(
+      sink,
+      verdict1.nextState,
+      {
+        type: "ObserveRepositoryBase",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        baseBranch: "main",
+        baseRef: "refs/heads/main",
+        currentBaseSha: "base-other-merged",
+      },
+      "cmd-obs-adv",
+      now(),
+      nextId,
+    );
+    const reRunEffs = findOutboxEffects(obsAdv.outboxEffects, "RUN_VERIFICATION");
+    expect(reRunEffs).toHaveLength(2);
+    const rA2 = must(
+      reRunEffs.find((e) => e.payload.threadId === tA.threadId),
+      "rA2",
+    );
+    const rB2 = must(
+      reRunEffs.find((e) => e.payload.threadId === tB.threadId),
+      "rB2",
+    );
+
+    // Impl A finishes first while Impl B is still verifying -> must NOT start train prematurely
+    const passA2 = commitDecide(
+      sink,
+      obsAdv.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: rA2.payload.runId,
+        threadId: tA.threadId,
+        status: "passed",
+        baseSha: "base-other-merged",
+        headTreeHash: "tree-fa-1",
+        mergedTreeHash: "merged-fa-2",
+        verifiedCommitSha: "sha-fa-2",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-pa2",
+      now(),
+      nextId,
+    );
+    expect(findOutboxEffects(passA2.outboxEffects, "RUN_INTEGRATION_TRAIN")).toHaveLength(0);
+    const auditNodeAfterA2 = passA2.nextState.executionPlanNodes["plan-fanin-reverify"]?.find(
+      (n) => n.nodeId === "audit",
+    );
+    expect(auditNodeAfterA2?.assignedThreadId).toBeNull();
+    expect(passA2.nextState.executionPlans["plan-fanin-reverify"]?.status).toBe("running");
+
+    // Impl B finishes -> queues new train #2
+    const passB2 = commitDecide(
+      sink,
+      passA2.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: rB2.payload.runId,
+        threadId: tB.threadId,
+        status: "passed",
+        baseSha: "base-other-merged",
+        headTreeHash: "tree-fb-1",
+        mergedTreeHash: "merged-fb-2",
+        verifiedCommitSha: "sha-fb-2",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-pb2",
+      now(),
+      nextId,
+    );
+    const trainEff2 = must(
+      findOutboxEffects(passB2.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "trainEff2",
+    );
+    const train2Obj = must(
+      passB2.nextState.integrationTrains[trainEff2.payload.trainId],
+      "train2Obj",
+    );
+    const train2Pass = commitDecide(
+      sink,
+      passB2.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...train2Obj,
+          status: "passed",
+          adoptable: true,
+          combinedTreeHash: "comb-tree-2",
+          verifiedCommitSha: "comb-sha-2",
+          baseSha: "base-other-merged",
+          updatedAt: now(),
+        },
+      },
+      "cmd-t2-pass",
+      now(),
+      nextId,
+    );
+    // Spawns brand new audit worker #2!
+    const auditStart2 = must(
+      findOutboxEffects(train2Pass.outboxEffects, "START_TURN")[0],
+      "auditStart2",
+    );
+    expect(auditStart2.payload.threadId).not.toBe(auditThread1.id);
+    const auditThread2 = must(
+      train2Pass.nextState.threads[auditStart2.payload.threadId],
+      "auditThread2",
+    );
+    const verdict2 = commitDecide(
+      sink,
+      train2Pass.nextState,
+      {
+        type: "RecordReviewVerdict",
+        projectId: "proj-1",
+        verdictId: "ver-ok-2",
+        reviewerThreadId: auditThread2.id,
+        targetThreadId: tA.threadId,
+        targetTreeHash: "comb-tree-2",
+        verdict: "approve",
+        independence: "independent",
+        reviewerFamily: auditThread2.routing?.family ?? "google",
+        findings: [],
+        summary: "Good 2",
+        createdAt: now(),
+      },
+      "cmd-ok-verdict-2",
+      now(),
+      nextId,
+    );
+    expect(verdict2.nextState.executionPlans["plan-fanin-reverify"]?.status).toBe("completed");
+    const newAdoptDec = Object.values(verdict2.nextState.decisions).find(
+      (d) => d.kind === "adopt" && d.status === "pending" && d.sourceRefId === train2Obj.id,
+    );
+    expect(newAdoptDec).toBeDefined();
+
+    // Blocked fan-in plan catchup: if a train passes while plan is "blocked", unblocking spawns audit via launchReadyPlanNodes
+    const subBlocked = commitDecide(
+      sink,
+      state,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-fanin-blocked-resume",
+        template: "custom",
+        planVersion: 2,
+        title: "Blocked Fan-in Resume",
+        goal: "Spawn audit when plan returns to running",
+        nodes: [
+          { nodeId: "a", stage: "implement", title: "A", prompt: "A", repoId: "repo-1" },
+          { nodeId: "b", stage: "implement", title: "B", prompt: "B", repoId: "repo-1" },
+          {
+            nodeId: "audit",
+            stage: "audit",
+            title: "Audit",
+            prompt: "Audit",
+            repoId: "repo-1",
+            dependsOn: ["a", "b"],
+          },
+          { nodeId: "c", stage: "implement", title: "C", prompt: "C", repoId: "repo-1" },
+        ],
+        decisionId: "dec-fanin-blk-app",
+      },
+      "cmd-sub-blk",
+      now(),
+      nextId,
+    );
+    const appBlk = commitDecide(
+      sink,
+      subBlocked.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-fanin-blk-app",
+        optionId: "approve",
+      },
+      "cmd-app-blk",
+      now(),
+      nextId,
+    );
+    const blkTurns = findOutboxEffects(appBlk.outboxEffects, "START_TURN");
+    expect(blkTurns).toHaveLength(3);
+    const btA = must(blkTurns[0], "btA").payload;
+    const btB = must(blkTurns[1], "btB").payload;
+    const btC = must(blkTurns[2], "btC").payload;
+    const bcA = completeDecidedTurn(
+      sink,
+      appBlk.nextState,
+      btA.threadId,
+      btA.turnId,
+      now,
+      nextId,
+      "cp-ba",
+    );
+    const bcB = completeDecidedTurn(
+      sink,
+      bcA.nextState,
+      btB.threadId,
+      btB.turnId,
+      now,
+      nextId,
+      "cp-bb",
+    );
+    const bcC = completeDecidedTurn(
+      sink,
+      bcB.nextState,
+      btC.threadId,
+      btC.turnId,
+      now,
+      nextId,
+      "cp-bc",
+    );
+    const brA = must(findOutboxEffects(bcA.outboxEffects, "RUN_VERIFICATION")[0], "brA");
+    const brB = must(findOutboxEffects(bcB.outboxEffects, "RUN_VERIFICATION")[0], "brB");
+    const brC = must(findOutboxEffects(bcC.outboxEffects, "RUN_VERIFICATION")[0], "brC");
+    const bpA = commitDecide(
+      sink,
+      bcC.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: brA.payload.runId,
+        threadId: btA.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "t-ba",
+        mergedTreeHash: "m-ba",
+        verifiedCommitSha: "s-ba",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-bpa",
+      now(),
+      nextId,
+    );
+    const bpB = commitDecide(
+      sink,
+      bpA.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: brB.payload.runId,
+        threadId: btB.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "t-bb",
+        mergedTreeHash: "m-bb",
+        verifiedCommitSha: "s-bb",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-bpb",
+      now(),
+      nextId,
+    );
+    const blkTrainEff = must(
+      findOutboxEffects(bpB.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "blkTrainEff",
+    );
+    // Sibling C verification rejected -> plan becomes "blocked" while train is running!
+    const rejC = commitDecide(
+      sink,
+      bpB.nextState,
+      {
+        type: "RequestVerificationApproval",
+        projectId: "proj-1",
+        runId: brC.payload.runId,
+        threadId: btC.threadId,
+        repoId: "repo-1",
+        baseRef: "refs/heads/main",
+        baseSha: "base-0",
+        headTreeHash: "t-bc",
+        mergedTreeHash: "m-bc",
+        verifiedCommitSha: "s-bc",
+        sandboxMode: "human_approved_unsandboxed",
+        reason: "os_sandbox_unavailable",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        decisionId: "dec-blk-c-perm",
+      },
+      "cmd-req-blk-c",
+      now(),
+      nextId,
+    );
+    const failC = commitDecide(
+      sink,
+      rejC.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-blk-c-perm",
+        optionId: "deny",
+      },
+      "cmd-deny-blk-c",
+      now(),
+      nextId,
+    );
+    const blkHalt = must(
+      Object.values(failC.nextState.decisions).find(
+        (d) =>
+          d.threadId === btC.threadId && d.status === "pending" && d.kind === "repair_exhausted",
+      ),
+      "blkHalt",
+    );
+    expect(failC.nextState.executionPlans["plan-fanin-blocked-resume"]?.status).toBe("blocked");
+    const blkTrainObj = must(
+      failC.nextState.integrationTrains[blkTrainEff.payload.trainId],
+      "blkTrainObj",
+    );
+    // Train passes WHILE plan is blocked -> audit worker does NOT spawn yet
+    const trainWhileBlk = commitDecide(
+      sink,
+      failC.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...blkTrainObj,
+          status: "passed",
+          adoptable: true,
+          combinedTreeHash: "comb-blk-1",
+          verifiedCommitSha: "sha-comb-blk-1",
+          baseSha: "base-0",
+          updatedAt: now(),
+        },
+      },
+      "cmd-train-while-blk",
+      now(),
+      nextId,
+    );
+    expect(findOutboxEffects(trainWhileBlk.outboxEffects, "START_TURN")).toHaveLength(0);
+    // Unblocking C via rerun restores plan to "running" and immediately spawns the waiting audit worker!
+    const unblockC = commitDecide(
+      sink,
+      trainWhileBlk.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: blkHalt.id,
+        optionId: "rerun",
+      },
+      "cmd-unblock-c",
+      now(),
+      nextId,
+    );
+    expect(unblockC.nextState.executionPlans["plan-fanin-blocked-resume"]?.status).toBe("running");
+    expect(findOutboxEffects(unblockC.outboxEffects, "START_TURN")).toHaveLength(1);
+  });
 });

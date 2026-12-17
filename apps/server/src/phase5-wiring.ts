@@ -67,7 +67,10 @@ export interface Phase5GatewayWiring {
   readonly commandQueue: CommandQueue;
   readonly wsGateway: WsGateway;
   readonly inboxScheduler: InboxScheduler;
-  readonly sessionManager?: Pick<SessionManager, "resumeQueuedWorkers">;
+  readonly sessionManager?: Pick<SessionManager, "resumeQueuedWorkers"> &
+    Partial<
+      Pick<SessionManager, "getLiveManifestSha256ByThread" | "refreshNonGitManifestsForProject">
+    >;
   readonly devicePairing: DevicePairingService;
   readonly tailscale: TailscaleService;
   readonly daemonLifecycle: DaemonLifecycle;
@@ -132,7 +135,14 @@ export function wirePhase5GatewayAndLifecycle(deps: Phase5GatewayWiring): () => 
       ? { companionStatus: deps.companionManager.getStatus() }
       : {}),
     daemonStatus: deps.daemonLifecycle.getStatus(),
+    ...(deps.sessionManager?.getLiveManifestSha256ByThread
+      ? { liveManifestSha256ByThread: deps.sessionManager.getLiveManifestSha256ByThread() }
+      : {}),
   }));
+
+  deps.wsGateway.setSubscribeRefreshHandler((projectId) => {
+    void deps.sessionManager?.refreshNonGitManifestsForProject?.(projectId);
+  });
 
   deps.wsGateway.setSubscriptionPollHandler(async (_commandId, payload) => {
     await deps.subscriptionRunner.triggerPoll(payload.subscriptionId);

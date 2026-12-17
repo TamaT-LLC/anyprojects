@@ -1332,4 +1332,113 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
     expect(staleSnapRun.status).toBe("awaiting_approval");
     expect(staleSnapRun.manifestSha256).toBe(m2.manifestSha256);
   }, 30_000);
+
+  it("AC-804 (Red->Green): runs prerequisite spec commands before reproCommandIds in Red phase and rejects non-repro prerequisite failures", async () => {
+    // 1. Sequential build -> test spec with NO bug: Red MUST run build before test so test passes on base -> red_passed_on_base
+    const { repoPath } = createRepoWithBareRemote({
+      "src.js": "module.exports = { val: 42 };\n",
+      "tests/val.test.js":
+        "const fs = require('node:fs'); const { val } = JSON.parse(fs.readFileSync('dist.json', 'utf8')); if (val !== 42) process.exit(1);\n",
+    });
+    const worktreesRoot = makeTempDir("anyprojects-p8-rg-order-wt-");
+    const dataDir = makeTempDir("anyprojects-p8-rg-order-data-");
+    const verifyRoot = makeTempDir("anyprojects-p8-rg-order-verify-");
+    const semaphores = new RepoSemaphorePool();
+    const checkpoints = new GitCheckpointService(semaphores);
+    const worktrees = new GitWorktreeService({ semaphores });
+    const runner = new VerificationRunner({ semaphores, checkpoints });
+
+    const buildTestSpec = makeSpec("repo-1", [
+      {
+        id: "build",
+        label: "build dist artifact",
+        executable: process.execPath,
+        args: [
+          "-e",
+          "const fs=require('node:fs'); const s=require('./src.js'); fs.writeFileSync('dist.json', JSON.stringify(s));",
+        ],
+      },
+      {
+        id: "test",
+        label: "run test",
+        executable: process.execPath,
+        args: ["tests/val.test.js"],
+      },
+    ]);
+
+    const wtNoBug = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "th-rg-prereq-nobug",
+      slug: "nobug",
+      baseBranch: "main",
+    });
+    writeFileSync(
+      join(wtNoBug.worktreePath, "tests/val.test.js"),
+      "const fs = require('node:fs'); const { val } = JSON.parse(fs.readFileSync('dist.json', 'utf8')); if (val !== 42) process.exit(1); // added comment\n",
+    );
+    const cpNoBug = await checkpoints.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: wtNoBug.worktreePath,
+      threadId: "th-rg-prereq-nobug",
+      turnId: "t1",
+    });
+    const noBugRun = await runWithLinuxSandboxApproval(runner, {
+      runId: "run-rg-prereq-nobug",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      threadId: "th-rg-prereq-nobug",
+      worktreePath: wtNoBug.worktreePath,
+      checkpointRef: cpNoBug.refName,
+      baseBranch: "main",
+      spec: buildTestSpec,
+      proofMode: "red_green",
+      reproCommandIds: ["test"],
+      dataDir,
+      verifyRoot,
+      processScope: "p8-rg-order",
+    });
+    expect(noBugRun.status).toBe("failed");
+    expect(noBugRun.adoptable).toBe(false);
+    expect(noBugRun.redGreenProof?.failureReason).toBe("red_passed_on_base");
+
+    // 2. If non-repro prerequisite ("lint") fails before "test" runs, Red MUST fail closed as red_prerequisite_failed:lint
+    const lintTestSpec = makeSpec("repo-1", [
+      {
+        id: "lint",
+        label: "lint check",
+        executable: process.execPath,
+        args: ["-e", "process.exit(1)"],
+      },
+      {
+        id: "test",
+        label: "run test",
+        executable: process.execPath,
+        args: ["tests/val.test.js"],
+      },
+    ]);
+    const prereqFailRun = await runWithLinuxSandboxApproval(runner, {
+      runId: "run-rg-prereq-fail",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      threadId: "th-rg-prereq-nobug",
+      worktreePath: wtNoBug.worktreePath,
+      checkpointRef: cpNoBug.refName,
+      baseBranch: "main",
+      spec: lintTestSpec,
+      proofMode: "red_green",
+      reproCommandIds: ["test"],
+      dataDir,
+      verifyRoot,
+      processScope: "p8-rg-order",
+    });
+    expect(prereqFailRun.status).toBe("failed");
+    expect(prereqFailRun.adoptable).toBe(false);
+    expect(prereqFailRun.errorKind).toBe("red_prerequisite_failed");
+    expect(prereqFailRun.redGreenProof?.failureReason).toBe("red_prerequisite_failed:lint");
+  }, 30_000);
 });

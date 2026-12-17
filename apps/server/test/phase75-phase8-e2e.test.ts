@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
@@ -1684,13 +1685,455 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
         type: "ResolveDecision",
         projectId: "proj-xpre",
         decisionId: crossAdopt.id,
-        optionId: "merge_local",
+        optionId: "merge",
       });
       expect(mergeErr.t).toBe("command.error");
       expect(runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"])).toBe(apiBaseBefore);
+
+      // 4. Partial cross-repo failure after Repo A adopts -> durable partial receipt + retry succeeds
+      unlinkSync(join(webRepo.repoPath, "dirty.txt"));
+      const origAdoptWorktree = server.gitWorktree.adoptWorktreeBranch.bind(server.gitWorktree);
+      let failWebOnce = true;
+      server.gitWorktree.adoptWorktreeBranch = async (opts) => {
+        if (failWebOnce && opts.repoId === webRepoId) {
+          failWebOnce = false;
+          throw new Error("Simulated Repo B hook failure after Repo A merge");
+        }
+        return origAdoptWorktree(opts);
+      };
+      const partialFailErr = await client.sendCommand("cmd-merge-partial-1", {
+        type: "ResolveDecision",
+        projectId: "proj-xpre",
+        decisionId: crossAdopt.id,
+        optionId: "merge",
+      });
+      expect(partialFailErr.t).toBe("command.error");
+      const apiCommitAfterPartial = runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"]);
+      expect(apiCommitAfterPartial).not.toBe(apiBaseBefore);
+      const pendingAfterPartial = server.mainDb.getDecision(crossAdopt.id);
+      expect(pendingAfterPartial?.status).toBe("pending");
+      expect(pendingAfterPartial?.evidence?.adoptedCommitsByRepoId?.["repo-api"]).toBe(
+        apiCommitAfterPartial,
+      );
+      expect(pendingAfterPartial?.evidence?.summary).toContain("Already adopted:");
+
+      // Retry with a brand-new commandId -> skips re-merging Repo A via decision:repo receipt & merges Repo B
+      server.gitWorktree.adoptWorktreeBranch = origAdoptWorktree;
+      const retryAck = await client.sendCommand("cmd-merge-partial-2", {
+        type: "ResolveDecision",
+        projectId: "proj-xpre",
+        decisionId: crossAdopt.id,
+        optionId: "merge",
+      });
+      expect(retryAck.t).toBe("command.ack");
+      expect(runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"])).toBe(
+        apiCommitAfterPartial,
+      );
+      expect(readFileSync(join(webRepo.repoPath, "web.js"), "utf8")).toContain(
+        "export const v = 2;",
+      );
+      expect(server.mainDb.getDecision(crossAdopt.id)?.status).toBe("resolved");
+
+      // 5. Permission policy confines extraAllowedCommands strictly to toolKind === "execute"
+      for (const nonExecuteKind of ["fetch", "other", "edit"] as const) {
+        expect(
+          evaluatePermissionPolicy({
+            role: "worker",
+            toolName: "custom_tool",
+            toolKind: nonExecuteKind,
+            rawInput: { argv: ["node", "app.js"] },
+            trustLevel: "trusted",
+            worktreePath: wtDir,
+            extraAllowedCommands: [{ executable: "node", argsPrefix: [] }],
+          }),
+        ).toBe("escalate");
+      }
     } finally {
       stopAutoApprove();
       await client.close();
     }
   }, 30_000);
+
+  it("supports contract-only repo merge, mixed IntegrationTrain + single-thread linked PRs, and liveManifestSha256ByThread snapshots", async () => {
+    // Part A: Non-Git liveManifestSha256ByThread snapshot & LiveWorkspaceManifestUpdated
+    const wsDataDir = makeShortTempDir("ap78-livews-");
+    const wsVerifyRoot = makeShortTempDir("ap78-vlivews-");
+    const acpScript = writePhase78MockAcpScript(wsDataDir);
+    const serverWs = await startAnyProjectsServer({
+      dataDir: wsDataDir,
+      verifyRoot: wsVerifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(serverWs);
+
+    const wsClient = await WsClient.connect(serverWs.wsUrl);
+    const stopWsApprove = attachUnsandboxedAutoApprover(serverWs, wsClient, "proj-livews");
+    try {
+      await wsClient.sendCommand("cmd-proj-livews", {
+        type: "CreateProject",
+        projectId: "proj-livews",
+        primaryThreadId: "coord-livews",
+        name: "Live Manifest Project",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      await wsClient.sendCommand("cmd-th-livews", {
+        type: "CreateThread",
+        projectId: "proj-livews",
+        repoId: null,
+        threadId: "th-nongit-live",
+        title: "Non-Git Live Manifest",
+        role: "worker",
+        preferredEngine: "codex",
+      });
+      const prompt1Ack = await wsClient.sendCommand("cmd-edit-ng-1", {
+        type: "SendPrompt",
+        projectId: "proj-livews",
+        threadId: "th-nongit-live",
+        userMessageId: "um-nongit-1",
+        text: "EDIT_FILE:hello.txt=v1",
+      });
+      expect(prompt1Ack.t).toBe("command.ack");
+      await waitFor(
+        () => {
+          const done = Object.values(serverWs.commandQueue.getState().turns).find(
+            (t) => t.threadId === "th-nongit-live" && t.status === "completed",
+          );
+          return done ?? null;
+        },
+        15_000,
+        "non-git turn 1 completed",
+      );
+
+      const wsVerifAck = await wsClient.sendCommand("cmd-ws-verif-1", {
+        type: "RunWorkspaceVerification",
+        projectId: "proj-livews",
+        threadId: "th-nongit-live",
+        runId: "ws-run-live-1",
+        commands: [
+          {
+            id: "check-txt",
+            label: "Check txt",
+            executable: process.execPath,
+            args: [
+              "-e",
+              "const fs=require('node:fs'); if(!fs.existsSync('hello.txt')) process.exit(1);",
+            ],
+            networkMode: "none",
+          },
+        ],
+      });
+      expect(wsVerifAck.t).toBe("command.ack");
+      const wsRun = await waitFor(
+        () => {
+          const runs = serverWs.mainDb.listWorkspaceVerificationRuns("proj-livews");
+          const r = runs.find((x) => x.threadId === "th-nongit-live");
+          if (r && r.status !== "queued" && r.status !== "running" && r.status !== "passed") {
+            throw new Error(
+              `Unexpected wsRun=${JSON.stringify(r)} decs=${JSON.stringify(serverWs.mainDb.listDecisions({ projectId: "proj-livews" }))}`,
+            );
+          }
+          return r && r.status === "passed" ? r : null;
+        },
+        3_000,
+        "ws-run-live-1 passed",
+      ).catch((err) => {
+        throw new Error(
+          `${String(err)} | runs=${JSON.stringify(serverWs.mainDb.listWorkspaceVerificationRuns("proj-livews"))} | stateRuns=${JSON.stringify(serverWs.commandQueue.getState().workspaceVerificationRuns)}`,
+        );
+      });
+
+      // Fresh client subscribes and receives liveManifestSha256ByThread matching wsRun.manifestSha256
+      const readerClient = await WsClient.connect(serverWs.wsUrl);
+      try {
+        readerClient.send({ t: "subscribe", projectId: "proj-livews" });
+        const snap = await readerClient.waitForFrame(
+          (f): f is Extract<ServerFrame, { t: "snapshot" }> => f.t === "snapshot",
+        );
+        expect(snap.state.liveManifestSha256ByThread?.["th-nongit-live"]).toBe(
+          wsRun.manifestSha256,
+        );
+
+        // Editing Non-Git workspace via another turn broadcasts LiveWorkspaceManifestUpdated with new hash
+        await wsClient.sendCommand("cmd-edit-ng-2", {
+          type: "SendPrompt",
+          projectId: "proj-livews",
+          threadId: "th-nongit-live",
+          userMessageId: "um-nongit-2",
+          text: "EDIT_FILE:hello.txt=v2-modified",
+        });
+        const liveEv = await readerClient.waitForFrame(
+          (f): f is Extract<ServerFrame, { t: "system" }> =>
+            f.t === "system" &&
+            f.event.type === "LiveWorkspaceManifestUpdated" &&
+            f.event.threadId === "th-nongit-live" &&
+            f.event.manifestSha256 !== wsRun.manifestSha256,
+        );
+        expect(liveEv.event.type).toBe("LiveWorkspaceManifestUpdated");
+      } finally {
+        await readerClient.close();
+      }
+    } finally {
+      stopWsApprove();
+      await wsClient.close();
+    }
+
+    // Part B: Contract-only repo in cross-repo plan merges cleanly & mixed train+thread creates linked PRs
+    const dataDir = makeShortTempDir("ap78-mix-");
+    const verifyRoot = makeShortTempDir("ap78-vmix-");
+    const apiRepo = createRepoWithBareRemote("ap78-mapi-", { "api.js": "export const a = 1;\n" });
+    const webRepo = createRepoWithBareRemote("ap78-mweb-", { "web.js": "export const w = 1;\n" });
+    const mixAcpScript = writePhase78MockAcpScript(dataDir);
+    let prCounter = 300;
+    const prRunner: CommandRunner = async (
+      file,
+      args,
+      options: CommandRunnerOptions,
+    ): Promise<CommandRunnerResult> => {
+      if (file === "gh") {
+        if (args[0] === "pr" && args[1] === "list") {
+          return { stdout: "[]", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          const slug = options.cwd.includes("mapi") ? "org/api" : "org/web";
+          return {
+            stdout: `https://github.com/${slug}/pull/${++prCounter}\n`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      return defaultExecFileRunner(file, args, options);
+    };
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      prRunner,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [mixAcpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-mix");
+    try {
+      await client.sendCommand("cmd-proj-mix", {
+        type: "CreateProject",
+        projectId: "proj-mix",
+        repoId: "repo-api",
+        primaryThreadId: "coord-mix",
+        name: "Mixed + Contract Only",
+        rootPath: apiRepo.repoPath,
+        additionalRootPaths: [webRepo.repoPath],
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      const webRepoId = Object.values(server.commandQueue.getState().repositories).find(
+        (r) => r.projectId === "proj-mix" && r.id !== "repo-api",
+      )?.id;
+      if (!webRepoId) throw new Error("Missing webRepoId");
+      for (const rid of ["repo-api", webRepoId]) {
+        await client.sendCommand(`cmd-mspec-${rid}`, {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-mix",
+          repoId: rid,
+          commands: [
+            {
+              id: "ok",
+              label: "OK",
+              executable: process.execPath,
+              args: ["-e", "process.exit(0)"],
+              stages: ["contract", "implement"],
+              networkMode: "none",
+            },
+          ],
+          surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+          testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        });
+      }
+
+      const { mcpSockPath, udsMcpServer } = requireMcp(server);
+      const coordToken = udsMcpServer.issueCapabilityToken({
+        threadId: "coord-mix",
+        projectId: "proj-mix",
+        role: "coordinator",
+      }).token;
+
+      // B1. Contract-only repo-api + implement webRepoId -> local merge works without error
+      const subContractOnly = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Contract-only API -> Web",
+        goal: "Merge web while excluding contract-only api",
+        planVersion: 2,
+        nodesJson: JSON.stringify([
+          {
+            nodeId: "c-api",
+            stage: "contract",
+            repoId: "repo-api",
+            title: "API Contract",
+            prompt: "EDIT_FILE:contract.md=v1",
+          },
+          {
+            nodeId: "i-web",
+            stage: "implement",
+            repoId: webRepoId,
+            dependsOn: ["c-api"],
+            title: "Web Impl",
+            prompt: "EDIT_FILE:web.js=export const w = 2;",
+          },
+        ]),
+      });
+      expect(subContractOnly.isError).toBe(false);
+      await client.sendCommand("cmd-app-c-only", {
+        type: "ResolveDecision",
+        projectId: "proj-mix",
+        decisionId: subContractOnly.payload.decisionId as string,
+        optionId: "approve",
+      });
+      const decCOnly = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-mix", kind: "adopt", status: "pending" })
+            .find(
+              (d) =>
+                d.reason === "cross_repo_plan_verified" &&
+                d.sourceRefId === subContractOnly.payload.planId,
+            ) ?? null,
+        15_000,
+        "contract-only cross-repo adopt decision",
+      );
+      const mergeCOnly = await client.sendCommand("cmd-merge-c-only", {
+        type: "ResolveDecision",
+        projectId: "proj-mix",
+        decisionId: decCOnly.id,
+        optionId: "merge",
+      });
+      expect(mergeCOnly.t).toBe("command.ack");
+      expect(readFileSync(join(webRepo.repoPath, "web.js"), "utf8")).toContain(
+        "export const w = 2;",
+      );
+      runGit(webRepo.repoPath, ["push", "origin", "main"]);
+
+      // B2. Mixed IntegrationTrain (repo-api 2 impls + fan-in audit) + single-thread implement (webRepoId) -> linked PRs
+      const subMixed = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Mixed train + thread PRs",
+        goal: "Create linked PRs across train and single-thread repos",
+        planVersion: 2,
+        nodesJson: JSON.stringify([
+          {
+            nodeId: "api-1",
+            stage: "implement",
+            repoId: "repo-api",
+            title: "API 1",
+            prompt: "EDIT_FILE:api1.js=export const a1 = 1;",
+          },
+          {
+            nodeId: "api-2",
+            stage: "implement",
+            repoId: "repo-api",
+            title: "API 2",
+            prompt: "EDIT_FILE:api2.js=export const a2 = 2;",
+          },
+          {
+            nodeId: "api-audit",
+            stage: "audit",
+            repoId: "repo-api",
+            dependsOn: ["api-1", "api-2"],
+            title: "API Audit",
+            prompt: "AUTO_SUBMIT_AUDIT",
+          },
+          {
+            nodeId: "web-1",
+            stage: "implement",
+            repoId: webRepoId,
+            title: "Web 1",
+            prompt: "EDIT_FILE:web2.js=export const w2 = 2;",
+          },
+        ]),
+      });
+      expect(subMixed.isError).toBe(false);
+      const mixedPlanId = subMixed.payload.planId as string;
+      await client.sendCommand("cmd-app-mixed", {
+        type: "ResolveDecision",
+        projectId: "proj-mix",
+        decisionId: subMixed.payload.decisionId as string,
+        optionId: "approve",
+      });
+      const mixedTrain = await waitFor(
+        () =>
+          server.mainDb
+            .listIntegrationTrains("proj-mix")
+            .find((t) => t.planId === mixedPlanId && t.status === "passed") ?? null,
+        20_000,
+        "mixed IntegrationTrain passed",
+      );
+      const mixedAuditNode = await waitFor(
+        () => {
+          const nodes = server.commandQueue.getState().executionPlanNodes[mixedPlanId] ?? [];
+          const n = nodes.find((node) => node.nodeId === "api-audit");
+          return n?.assignedThreadId ? n : null;
+        },
+        10_000,
+        "mixed api-audit thread assigned",
+      );
+      const mixedAuditThreadId = mixedAuditNode.assignedThreadId;
+      if (!mixedAuditThreadId) throw new Error("Expected mixedAuditThreadId");
+      await waitFor(
+        () => {
+          const th = server.commandQueue.getState().threads[mixedAuditThreadId];
+          return th && th.status !== "running" && th.status !== "queued";
+        },
+        10_000,
+        "mixed api-audit turn settled",
+      );
+      const mixedAuditToken = udsMcpServer.issueCapabilityToken({
+        threadId: mixedAuditThreadId,
+        projectId: "proj-mix",
+        role: "worker",
+      }).token;
+      const mixedFirstMember = mixedTrain.members[0]?.threadId;
+      const mixedCombinedHash = mixedTrain.combinedTreeHash;
+      if (!mixedFirstMember || !mixedCombinedHash) {
+        throw new Error("Expected mixedTrain member & combinedTreeHash");
+      }
+      const mixedRev = await callUdsMcpTool(mcpSockPath, mixedAuditToken, "submit_review", {
+        targetThreadId: mixedFirstMember,
+        targetTreeHash: mixedCombinedHash,
+        verdict: "approve",
+        summary: "Mixed train audit approved",
+      });
+      expect(mixedRev.isError).toBe(false);
+      const mixedAdopt = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-mix", kind: "adopt", status: "pending" })
+            .find(
+              (d) => d.reason === "cross_repo_plan_verified" && d.sourceRefId === mixedPlanId,
+            ) ?? null,
+        20_000,
+        "mixed cross-repo adopt decision",
+      );
+      const mixedPrRes = await client.sendCommand("cmd-mixed-prs", {
+        type: "ResolveDecision",
+        projectId: "proj-mix",
+        decisionId: mixedAdopt.id,
+        optionId: "create_linked_prs",
+      });
+      expect(mixedPrRes.t).toBe("command.ack");
+      const mixedPlan = server.mainDb.getExecutionPlan(mixedPlanId);
+      expect(Object.keys(mixedPlan?.linkedPrUrlsByRepoId ?? {}).sort()).toEqual(
+        ["repo-api", webRepoId].sort(),
+      );
+    } finally {
+      stopAutoApprove();
+      await client.close();
+    }
+  }, 45_000);
 });

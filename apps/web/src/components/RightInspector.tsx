@@ -307,6 +307,7 @@ export interface RightInspectorProps {
   readonly workspaceVerificationRuns?:
     | Readonly<Record<string, WorkspaceVerificationRun>>
     | undefined;
+  readonly liveManifestSha256ByThread?: Readonly<Record<string, string>> | undefined;
   readonly onUpdateVerificationSpec?: ((input: UpdateVerificationSpecInput) => void) | undefined;
   readonly onRunVerification?:
     | ((threadId: string, baseTarget?: "local" | "remote") => void)
@@ -968,6 +969,7 @@ export function RightInspector(props: RightInspectorProps) {
                   executionPlanNodes={props.executionPlanNodes}
                   integrationTrains={props.integrationTrains}
                   workspaceVerificationRuns={props.workspaceVerificationRuns}
+                  liveManifestSha256ByThread={props.liveManifestSha256ByThread}
                   isConnected={props.isConnected}
                   isDaemonDraining={isDaemonDraining()}
                   canResolvePermissions={canResolvePermissions()}

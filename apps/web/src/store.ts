@@ -159,6 +159,8 @@ export interface WorkspaceStoreState {
   integrationTrains: Record<string, IntegrationTrain>;
   /** Phase 8: Non-Git workspace verification runs keyed by `run.id`. */
   workspaceVerificationRuns: Record<string, WorkspaceVerificationRun>;
+  /** Phase 8: Live SHA-256 workspace manifests keyed by Non-Git thread ID. */
+  liveManifestSha256ByThread: Record<string, string>;
   tailscaleStatus: TailscaleStatus | null;
   companionStatus: CompanionTransportStatus | null;
   daemonStatus: DaemonStatusSnapshot | null;
@@ -784,6 +786,7 @@ function createInitialState(): WorkspaceStoreState {
     executionPlanNodes: {},
     integrationTrains: {},
     workspaceVerificationRuns: {},
+    liveManifestSha256ByThread: {},
     tailscaleStatus: null,
     companionStatus: null,
     daemonStatus: null,
@@ -1552,6 +1555,9 @@ export function createWorkspaceStore(
           );
         }
         break;
+      case "LiveWorkspaceManifestUpdated":
+        setState("liveManifestSha256ByThread", event.threadId, event.manifestSha256);
+        break;
     }
   }
 
@@ -1667,6 +1673,9 @@ export function createWorkspaceStore(
     const nextWorkspaceVerificationRuns = cloneWorkspaceVerificationRunsRecord(
       snap.workspaceVerificationRuns,
     );
+    const nextLiveManifestSha256ByThread: Record<string, string> = {
+      ...(snap.liveManifestSha256ByThread ?? {}),
+    };
     const nextTailscaleStatus = snap.tailscaleStatus ? { ...snap.tailscaleStatus } : null;
     const nextCompanionStatus = snap.companionStatus
       ? cloneCompanionStatus(snap.companionStatus)
@@ -1791,7 +1800,8 @@ export function createWorkspaceStore(
         | "executionPlans"
         | "executionPlanNodes"
         | "integrationTrains"
-        | "workspaceVerificationRuns";
+        | "workspaceVerificationRuns"
+        | "liveManifestSha256ByThread";
       const setRecord = setState as unknown as <K extends SnapshotRecordKey>(
         key: K,
         value: WorkspaceStoreState[K] | ReturnType<typeof reconcile>,
@@ -1851,6 +1861,7 @@ export function createWorkspaceStore(
       applyRecord("executionPlanNodes", nextExecutionPlanNodes);
       applyRecord("integrationTrains", nextIntegrationTrains);
       applyRecord("workspaceVerificationRuns", nextWorkspaceVerificationRuns);
+      applyRecord("liveManifestSha256ByThread", nextLiveManifestSha256ByThread);
       if (nextTailscaleStatus) {
         setState("tailscaleStatus", reconcile(nextTailscaleStatus, { merge: false }));
       } else {

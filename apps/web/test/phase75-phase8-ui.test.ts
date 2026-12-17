@@ -1179,4 +1179,67 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       settingsMount.dispose();
     }
   });
+
+  it("threads liveManifestSha256ByThread from snapshots and LiveWorkspaceManifestUpdated system events into RightInspector", () => {
+    const store = createWorkspaceStore({
+      resubscribe: () => {},
+      requestBody: () => {},
+    });
+    const wsRun = makeWorkspaceRun("ws-live-store-1", { threadId: "th-ws-1" });
+    const snap: WorkspaceProjectionSnapshot = {
+      projectId: "proj-1",
+      projects: { "proj-1": makeProject() },
+      repositories: {},
+      threads: {
+        "th-ws-1": makeThread("th-ws-1", { repoId: null }),
+      },
+      turns: {},
+      permissions: {},
+      timeline: {},
+      items: {},
+      workspaceVerificationRuns: { [wsRun.id]: wsRun },
+      liveManifestSha256ByThread: { "th-ws-1": wsRun.manifestSha256 },
+    };
+    store.applyFrame({ t: "snapshot", epoch: "ep-1", seq: 1, state: snap });
+    expect(store.state.liveManifestSha256ByThread["th-ws-1"]).toBe(wsRun.manifestSha256);
+
+    const thWs1 = store.state.threads["th-ws-1"];
+    const wsRunEntry = store.state.workspaceVerificationRuns[wsRun.id];
+    if (!thWs1 || !wsRunEntry) {
+      throw new Error("Expected thread and workspaceVerificationRun in store");
+    }
+    const verified = deriveThreadEvidenceState({
+      thread: thWs1,
+      repository: undefined,
+      verificationSpec: undefined,
+      runs: [],
+      verdicts: [],
+      workspaceRuns: [wsRunEntry],
+      liveManifestSha256: store.state.liveManifestSha256ByThread["th-ws-1"],
+    });
+    expect(verified.status).toBe("workspace_manifest_verified");
+
+    const updatedHash = "f".repeat(64);
+    store.applyFrame({
+      t: "system",
+      event: {
+        type: "LiveWorkspaceManifestUpdated",
+        threadId: "th-ws-1",
+        manifestSha256: updatedHash,
+        at: 2_000,
+      },
+    });
+    expect(store.state.liveManifestSha256ByThread["th-ws-1"]).toBe(updatedHash);
+
+    const stale = deriveThreadEvidenceState({
+      thread: thWs1,
+      repository: undefined,
+      verificationSpec: undefined,
+      runs: [],
+      verdicts: [],
+      workspaceRuns: [wsRunEntry],
+      liveManifestSha256: store.state.liveManifestSha256ByThread["th-ws-1"],
+    });
+    expect(stale.status).toBe("workspace_manifest_stale");
+  });
 });

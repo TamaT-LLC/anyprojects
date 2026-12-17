@@ -205,6 +205,8 @@ export interface WorkspaceProjectionSnapshot {
   readonly integrationTrains?: Readonly<Record<string, IntegrationTrain>>;
   /** Phase 8: Non-Git workspace verification runs keyed by `run.id`. */
   readonly workspaceVerificationRuns?: Readonly<Record<string, WorkspaceVerificationRun>>;
+  /** Phase 8: Current live SHA-256 workspace manifest per Non-Git thread ID. */
+  readonly liveManifestSha256ByThread?: Readonly<Record<string, string>>;
   /** Phase 5 (daemon-wide): paired remote devices keyed by device id. Never includes tokens. */
   readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
   readonly tailscaleStatus?: TailscaleStatus | null;

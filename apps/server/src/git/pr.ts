@@ -2394,7 +2394,7 @@ export async function fetchRemoteBaseBranch(
   return service.fetchRemoteBaseBranch(options);
 }
 
-function appendLinkedPrSection(
+export function appendLinkedPrSection(
   baseBody: string,
   siblings: readonly { readonly repoId: string; readonly prUrl: string }[],
 ): string {

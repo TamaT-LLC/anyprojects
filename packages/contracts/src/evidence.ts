@@ -256,6 +256,7 @@ export interface DecisionEvidenceRef {
   readonly deletions?: number | null;
   readonly summary?: string | null;
   readonly planPatch?: ExecutionPlanPendingPatch | null;
+  readonly adoptedCommitsByRepoId?: Readonly<Record<string, string>> | null;
 }
 
 export interface DecisionBlockingScope {

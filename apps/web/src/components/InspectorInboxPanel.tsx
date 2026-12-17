@@ -806,6 +806,19 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                           <Show when={ev().summary}>
                             <span class="text-zinc-300">{ev().summary}</span>
                           </Show>
+                          <Show
+                            when={
+                              ev().adoptedCommitsByRepoId &&
+                              Object.keys(ev().adoptedCommitsByRepoId ?? {}).length > 0
+                            }
+                          >
+                            <span data-adopted-repos={decision.id} class="text-emerald-300">
+                              Adopted:{" "}
+                              {Object.entries(ev().adoptedCommitsByRepoId ?? {})
+                                .map(([rId, sha]) => `${rId}@${shortEvidenceHash(sha)}`)
+                                .join(", ")}
+                            </span>
+                          </Show>
                         </div>
                       )}
                     </Show>

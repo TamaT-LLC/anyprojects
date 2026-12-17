@@ -998,6 +998,18 @@ export interface RecordCrossRepoLinkedPrsCommand {
   readonly linkedPrUrlsByRepoId: Readonly<Record<string, string>>;
 }
 
+export interface RecordCrossRepoRepoAdoptedCommand {
+  readonly type: "RecordCrossRepoRepoAdopted";
+  readonly projectId: string;
+  readonly planId: string;
+  readonly decisionId: string;
+  readonly repoId: string;
+  readonly threadIds: readonly string[];
+  readonly trainId?: string;
+  readonly adoptedCommit: string;
+  readonly mergedIntoBranch: string;
+}
+
 export interface RunWorkspaceVerificationCommand {
   readonly type: "RunWorkspaceVerification";
   readonly projectId: string;
@@ -1110,6 +1122,7 @@ export type Command =
   | RecordIntegrationTrainCommand
   | FinalizeIntegrationTrainAdoptionCommand
   | RecordCrossRepoLinkedPrsCommand
+  | RecordCrossRepoRepoAdoptedCommand
   | RunWorkspaceVerificationCommand
   | RecordWorkspaceVerificationResultCommand
   | RequestWorkspaceVerificationApprovalCommand

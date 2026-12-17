@@ -59,12 +59,11 @@ import {
   type IntegrationTrainMemberInput,
   IntegrationTrainService,
 } from "../git/integration-train.js";
+import { appendLinkedPrSection, GitHubPrService, type LinkedPullRequestItem } from "../git/pr.js";
 import {
-  createLinkedPullRequests,
-  GitHubPrService,
-  type LinkedPullRequestItem,
-} from "../git/pr.js";
-import { runWorkspaceManifestVerification } from "../git/workspace-manifest.js";
+  computeLiveWorkspaceManifest,
+  runWorkspaceManifestVerification,
+} from "../git/workspace-manifest.js";
 import {
   assertSafeSegment,
   GitWorktreeService,
@@ -527,6 +526,7 @@ export function evaluatePermissionPolicy(params: {
   }
 
   if (
+    params.toolKind === "execute" &&
     params.trustLevel !== "untrusted" &&
     params.worktreePath &&
     params.extraAllowedCommands &&
@@ -700,6 +700,7 @@ export class SessionManager {
   private readonly queuedWorkers: PendingWorkerLaunchRequest[] = [];
   private readonly untrustedWorkersByPermissionId = new Map<string, PendingWorkerLaunchRequest[]>();
   private readonly deferredSessionDisposals = new Map<string, SessionHandle[]>();
+  private readonly liveManifestSha256ByThread = new Map<string, string>();
   private readonly unsubscribeQueue: () => void;
   private readonly shutdownAbortController = new AbortController();
   private shuttingDown = false;
@@ -724,6 +725,7 @@ export class SessionManager {
       options.integrationTrainService ??
       new IntegrationTrainService({
         semaphores: options.gitCheckpoint.semaphores,
+        runner: this.gitHubPr.runner,
         prs: this.gitHubPr,
         ...(options.now ? { now: options.now } : {}),
       });
@@ -790,11 +792,73 @@ export class SessionManager {
     return this.canAcceptNewTurns ? this.canAcceptNewTurns() : true;
   }
 
+  getLiveManifestSha256ByThread(): Readonly<Record<string, string>> {
+    return Object.fromEntries(this.liveManifestSha256ByThread);
+  }
+
+  private updateLiveManifestSha256(threadId: string, manifestSha256: string): void {
+    const prev = this.liveManifestSha256ByThread.get(threadId);
+    this.liveManifestSha256ByThread.set(threadId, manifestSha256);
+    if (prev !== manifestSha256) {
+      this.wsGateway.broadcastSystemEvent({
+        type: "LiveWorkspaceManifestUpdated",
+        threadId,
+        manifestSha256,
+        at: this.now(),
+      });
+    }
+  }
+
+  private async refreshLiveWorkspaceManifest(
+    threadId: string,
+    workspaceDir: string,
+  ): Promise<string | null> {
+    try {
+      const live = await computeLiveWorkspaceManifest(workspaceDir);
+      this.updateLiveManifestSha256(threadId, live.manifestSha256);
+      return live.manifestSha256;
+    } catch {
+      return null;
+    }
+  }
+
+  async refreshNonGitManifestsForProject(projectId: string): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
+    const state = this.commandQueue.getState();
+    const seenThreadIds = new Set<string>();
+    for (const run of Object.values(state.workspaceVerificationRuns)) {
+      if (projectId && run.projectId !== projectId) {
+        continue;
+      }
+      if (seenThreadIds.has(run.threadId)) {
+        continue;
+      }
+      seenThreadIds.add(run.threadId);
+      const thread = state.threads[run.threadId];
+      if (!thread || thread.repoId !== null) {
+        continue;
+      }
+      const worktree = this.mainDb.getThreadWorktree(thread.id);
+      const workspaceDir = worktree?.worktreePath ?? this.sessions.get(thread.id)?.cwd;
+      if (workspaceDir && existsSync(workspaceDir)) {
+        await this.refreshLiveWorkspaceManifest(thread.id, workspaceDir);
+      } else {
+        const ensured = await ensureWorkspace(this.dataDir, thread).catch(() => null);
+        if (ensured && existsSync(ensured)) {
+          await this.refreshLiveWorkspaceManifest(thread.id, ensured);
+        }
+      }
+    }
+  }
+
   /** Re-evaluates queued workers & pending handovers (used when daemon drain is cancelled). */
   resumeQueuedWorkers(): void {
     if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
       return;
     }
+    void this.refreshNonGitManifestsForProject("");
     if (this.deferredWorkerNudges.size > 0) {
       const nudges = [...this.deferredWorkerNudges.values()];
       this.deferredWorkerNudges.clear();
@@ -4082,6 +4146,8 @@ export class SessionManager {
         } catch {
           endCheckpointRef = null;
         }
+      } else if (!repo && existsSync(cwd)) {
+        await this.refreshLiveWorkspaceManifest(threadId, cwd);
       }
 
       const completeRes = await this.commandQueue.enqueue({
@@ -6882,6 +6948,7 @@ export class SessionManager {
         signal: controller.signal,
         now: this.now,
         onApprovalRequired: async (info) => {
+          this.updateLiveManifestSha256(threadId, info.manifestSha256);
           await this.commandQueue.enqueue({
             source: "runtime",
             command: {
@@ -6907,6 +6974,8 @@ export class SessionManager {
           return this.mainDb.putBlob(logBuffer.toString("utf8"), "text/plain", this.now()).sha256;
         },
       });
+
+      await this.refreshLiveWorkspaceManifest(threadId, workspaceDir);
 
       if (
         finalRun.status === "awaiting_approval" ||
@@ -7189,6 +7258,11 @@ export class SessionManager {
     > = [];
 
     for (const repoId of repoIds) {
+      const repoNodes = planNodes.filter((n) => n.repoId === repoId);
+      // Contract nodes produce contract_partial artifacts only and are never adoptable targets.
+      if (repoNodes.every((n) => n.stage === "contract")) {
+        continue;
+      }
       const repo = state.repositories[repoId];
       if (!repo || !existsSync(repo.rootPath)) {
         throw new OrchestratorError(
@@ -7196,7 +7270,6 @@ export class SessionManager {
           `Repository ${repoId} is unavailable for cross-repo adoption`,
         );
       }
-      const repoNodes = planNodes.filter((n) => n.repoId === repoId);
       const repoImplementNodes = repoNodes.filter((n) => n.stage === "implement");
       const matchingTrain = Object.values(state.integrationTrains)
         .filter(
@@ -7204,8 +7277,8 @@ export class SessionManager {
             t.projectId === projectId &&
             t.planId === plan.id &&
             t.repoId === repoId &&
-            t.status === "passed" &&
-            t.adoptable,
+            ((t.status === "passed" && t.adoptable) ||
+              (t.status === "adopted" && t.adoptedCommit !== null)),
         )
         .sort((a, b) => b.updatedAt - a.updatedAt)[0];
       if (matchingTrain) {
@@ -7342,40 +7415,113 @@ export class SessionManager {
         });
       }
 
-      if (trainTargets.length > 0 && items.length > 0) {
-        throw new OrchestratorError(
-          "INVALID_STATE",
-          `Mixed IntegrationTrain + single-thread linked PRs in one cross-repo plan are unsupported`,
-        );
+      const trainContexts: Array<{
+        readonly repo: ProjectRepository;
+        readonly train: IntegrationTrain;
+        readonly ctx: Awaited<ReturnType<SessionManager["resolveTrainAdoptContext"]>>;
+      }> = [];
+      for (const t of trainTargets) {
+        const ctx = await this.resolveTrainAdoptContext(payload.projectId, t.train);
+        trainContexts.push({ repo: t.repo, train: t.train, ctx });
       }
 
-      const linkedPrUrlsByRepoId: Record<string, string> = {};
-      if (items.length > 0) {
-        const res = await createLinkedPullRequests({
-          items,
-          semaphores: this.gitWorktree.semaphores,
-          runner: this.gitHubPr.runner,
-          now: this.now,
+      // Phase 1: Preflight ALL targets (single-thread and IntegrationTrain) before pushing any PR.
+      for (const item of items) {
+        await this.gitHubPr.preflightCreatePullRequest({
+          ...item,
           signal: this.shutdownAbortController.signal,
         });
-        Object.assign(linkedPrUrlsByRepoId, res.prUrlsByRepoId);
-      } else {
-        for (const t of trainTargets) {
-          const ctx = await this.resolveTrainAdoptContext(payload.projectId, t.train);
-          const prRes = await this.integrationTrainService.createIntegrationTrainPullRequest({
-            repoPath: ctx.repo.rootPath,
-            repoId: ctx.repo.id,
-            baseBranch: ctx.baseBranch,
-            ...(ctx.baseRemoteRef ? { baseRemoteRef: ctx.baseRemoteRef } : {}),
-            train: t.train,
-            members: ctx.members,
-            verificationSpec: ctx.spec,
-            verificationRun: ctx.verificationRun,
-            title,
-            body,
+      }
+      for (const { train, ctx } of trainContexts) {
+        await this.integrationTrainService.preflightCreateIntegrationTrainPullRequest({
+          repoPath: ctx.repo.rootPath,
+          repoId: ctx.repo.id,
+          baseBranch: ctx.baseBranch,
+          ...(ctx.baseRemoteRef ? { baseRemoteRef: ctx.baseRemoteRef } : {}),
+          train,
+          members: ctx.members,
+          verificationSpec: ctx.spec,
+          verificationRun: ctx.verificationRun,
+          title,
+          body,
+          signal: this.shutdownAbortController.signal,
+        });
+      }
+
+      // Phase 2: Push and create PRs across all targets.
+      const totalPrCount = items.length + trainContexts.length;
+      const linkedPrUrlsByRepoId: Record<string, string> = {};
+      const createdPrs: Array<{
+        readonly repoId: string;
+        readonly prUrl: string;
+        readonly worktreePath: string;
+        readonly baseBody: string;
+        readonly alreadyLinked: boolean;
+      }> = [];
+
+      for (const item of items) {
+        const res = await this.gitHubPr.createPullRequest({
+          ...item,
+          signal: this.shutdownAbortController.signal,
+        });
+        linkedPrUrlsByRepoId[item.repoId] = res.prUrl;
+        createdPrs.push({
+          repoId: item.repoId,
+          prUrl: res.prUrl,
+          worktreePath: item.worktreePath,
+          baseBody: item.body,
+          alreadyLinked: false,
+        });
+      }
+      for (let i = 0; i < trainContexts.length; i += 1) {
+        const entry = trainContexts[i];
+        if (!entry) continue;
+        const { train, ctx } = entry;
+        const isFinalOverall = items.length + i === totalPrCount - 1 && totalPrCount > 1;
+        const effectiveBody = isFinalOverall
+          ? appendLinkedPrSection(
+              body,
+              createdPrs.map((p) => ({ repoId: p.repoId, prUrl: p.prUrl })),
+            )
+          : body;
+        const prRes = await this.integrationTrainService.createIntegrationTrainPullRequest({
+          repoPath: ctx.repo.rootPath,
+          repoId: ctx.repo.id,
+          baseBranch: ctx.baseBranch,
+          ...(ctx.baseRemoteRef ? { baseRemoteRef: ctx.baseRemoteRef } : {}),
+          train,
+          members: ctx.members,
+          verificationSpec: ctx.spec,
+          verificationRun: ctx.verificationRun,
+          title,
+          body: effectiveBody,
+          signal: this.shutdownAbortController.signal,
+        });
+        linkedPrUrlsByRepoId[ctx.repo.id] = prRes.prUrl;
+        createdPrs.push({
+          repoId: ctx.repo.id,
+          prUrl: prRes.prUrl,
+          worktreePath: ctx.repo.rootPath,
+          baseBody: body,
+          alreadyLinked: isFinalOverall && prRes.updated !== true,
+        });
+      }
+
+      // Phase 3: Cross-link all sibling PR URLs via `gh pr edit`.
+      if (createdPrs.length > 1) {
+        for (const pr of createdPrs) {
+          if (pr.alreadyLinked) {
+            continue;
+          }
+          const siblings = createdPrs
+            .filter((other) => other.repoId !== pr.repoId)
+            .map((other) => ({ repoId: other.repoId, prUrl: other.prUrl }));
+          await this.gitHubPr.editPullRequestBody({
+            worktreePath: pr.worktreePath,
+            prUrl: pr.prUrl,
+            body: appendLinkedPrSection(pr.baseBody, siblings),
             signal: this.shutdownAbortController.signal,
           });
-          linkedPrUrlsByRepoId[ctx.repo.id] = prRes.prUrl;
         }
       }
 
@@ -7418,7 +7564,7 @@ export class SessionManager {
       for (let idx = 0; idx < targets.length; idx += 1) {
         const target = targets[idx];
         if (!target) continue;
-        const targetAdoptionId = `${commandId}-${idx}`;
+        const targetAdoptionId = `${decision.id}:${target.repo.id}`;
         if (target.kind === "train") {
           const ctx = await this.resolveTrainAdoptContext(payload.projectId, target.train);
           const pre = await this.integrationTrainService.preflightAdoptIntegrationTrainMerge({
@@ -7457,24 +7603,21 @@ export class SessionManager {
         }
       }
 
-      const observedBases: Array<{
-        readonly repoId: string;
-        readonly branch: string;
-        readonly commit: string;
-      }> = [];
       for (let idx = 0; idx < targets.length; idx += 1) {
         const target = targets[idx];
         if (!target) continue;
+        const targetAdoptionId = `${decision.id}:${target.repo.id}`;
         const already = preflightAlreadyAdopted[idx];
+        const threadIds =
+          target.kind === "train"
+            ? target.train.members.map((m) => m.threadId)
+            : [target.thread.id];
+        let adoptedCommit: string;
+        let mergedIntoBranch: string;
         if (already) {
-          observedBases.push({
-            repoId: target.repo.id,
-            branch: already.mergedIntoBranch,
-            commit: already.adoptedCommit,
-          });
-          continue;
-        }
-        if (target.kind === "train") {
+          adoptedCommit = already.adoptedCommit;
+          mergedIntoBranch = already.mergedIntoBranch;
+        } else if (target.kind === "train") {
           const ctx = await this.resolveTrainAdoptContext(payload.projectId, target.train);
           const adoptRes = await this.integrationTrainService.adoptIntegrationTrainMerge({
             repoPath: ctx.repo.rootPath,
@@ -7484,18 +7627,15 @@ export class SessionManager {
             members: ctx.members,
             verificationSpec: ctx.spec,
             verificationRun: ctx.verificationRun,
-            adoptionId: `${commandId}-${idx}`,
+            adoptionId: targetAdoptionId,
             commitMessage,
             signal: this.shutdownAbortController.signal,
           });
-          observedBases.push({
-            repoId: ctx.repo.id,
-            branch: adoptRes.mergedIntoBranch,
-            commit: adoptRes.adoptedCommit,
-          });
+          adoptedCommit = adoptRes.adoptedCommit;
+          mergedIntoBranch = adoptRes.mergedIntoBranch;
         } else {
           const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
-            adoptionId: `${commandId}-${idx}`,
+            adoptionId: targetAdoptionId,
             repoPath: target.repo.rootPath,
             repoId: target.repo.id,
             baseBranch: target.worktree.baseBranch,
@@ -7512,12 +7652,35 @@ export class SessionManager {
             verificationRun: target.verificationRun,
             signal: this.shutdownAbortController.signal,
           });
-          observedBases.push({
-            repoId: target.repo.id,
-            branch: adoptRes.mergedIntoBranch,
-            commit: adoptRes.adoptedCommit,
+          adoptedCommit = adoptRes.adoptedCommit;
+          mergedIntoBranch = adoptRes.mergedIntoBranch;
+        }
+
+        const latestDecision = this.commandQueue.getState().decisions[decision.id];
+        const alreadyRecordedForRepo =
+          latestDecision?.evidence?.adoptedCommitsByRepoId?.[target.repo.id] === adoptedCommit;
+        if (!already || !alreadyRecordedForRepo) {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordCrossRepoRepoAdopted",
+              projectId: payload.projectId,
+              planId: plan.id,
+              decisionId: decision.id,
+              repoId: target.repo.id,
+              threadIds,
+              ...(target.kind === "train" ? { trainId: target.train.id } : {}),
+              adoptedCommit,
+              mergedIntoBranch,
+            },
           });
         }
+        await this.observeRepositoryLocalBase(
+          payload.projectId,
+          target.repo.id,
+          mergedIntoBranch,
+          adoptedCommit,
+        );
       }
 
       const result = await this.commandQueue.enqueue({
@@ -7535,14 +7698,6 @@ export class SessionManager {
           gitActionCompleted: true,
         },
       });
-      for (const obs of observedBases) {
-        await this.observeRepositoryLocalBase(
-          payload.projectId,
-          obs.repoId,
-          obs.branch,
-          obs.commit,
-        );
-      }
       return result;
     } finally {
       release();

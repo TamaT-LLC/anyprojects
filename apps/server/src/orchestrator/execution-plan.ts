@@ -379,6 +379,38 @@ export function validateExecutionPlanSpec(
     }
   }
 
+  if (usedRepoIds.size > 1) {
+    let totalImplementCount = 0;
+    for (const repoId of usedRepoIds) {
+      const repoImplNodes = resolvedNodes.filter(
+        (n) => n.repoId === repoId && n.raw.stage === "implement",
+      );
+      totalImplementCount += repoImplNodes.length;
+      if (repoImplNodes.length > 1) {
+        const repoImplIds = repoImplNodes.map((n) => n.nodeId);
+        const hasCoveringFanInAudit = resolvedNodes.some(
+          (n) =>
+            n.repoId === repoId &&
+            n.raw.stage === "audit" &&
+            n.dependsOn.length > 1 &&
+            repoImplIds.every((id) => n.dependsOn.includes(id)),
+        );
+        if (!hasCoveringFanInAudit) {
+          return fail(
+            "INVALID_PLAN_SPEC",
+            `Repository "${repoId}" has ${repoImplNodes.length} implement nodes in a cross-repo plan and requires a fan-in audit node depending on all of them.`,
+          );
+        }
+      }
+    }
+    if (totalImplementCount === 0) {
+      return fail(
+        "INVALID_PLAN_SPEC",
+        "Cross-repo plans must contain at least one implement node.",
+      );
+    }
+  }
+
   // Topological sort (Kahn) for cycle detection & max depth <= MAX_PLAN_DEPTH (3)
   const inDegree = new Map<string, number>();
   const childrenById = new Map<string, string[]>();
