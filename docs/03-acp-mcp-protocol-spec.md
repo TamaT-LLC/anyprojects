@@ -56,7 +56,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch?, repoId?, workspace? }` | 対象を含む依頼内容で重複を判定し、Worker を起動またはキュー投入する。`workerThreadId`、`taskId`、`repoId`、`status` を返す。`untrusted` では人間の承認を待つ |
 | `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId? }` | 選択した1件のリポジトリで同じ起点から比較する。`untrusted` では人間の承認を待つ |
 | `list_workers` | `{ statusFilter? }` | 接続一覧と、各 Worker の対象、状態、`revision`、最新の進捗要約、競合有無を返す |
-| `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の対象と結果を返す。差分は該当リポジトリに接続している場合だけ取得する |
+| `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の対象と結果（登録済み `MediaArtifact` のメタデータ要約を含む。バイナリ本体は含まない）を返す。差分は該当リポジトリに接続している場合だけ取得する |
 | `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
@@ -73,6 +73,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `checkpoint` | `{ summary, nextSteps }` | 長時間作業の区切りごとに現在の進捗と次の一手を記録する（突然の Quota 枯渇時の Handoff Packet 原料になる） |
 | `read_shared_context` | `{ docName }` | Shared Context の参照 |
 | `propose_context_update` | `{ targetDoc: "architecture" \| "decisions" \| "discoveries", title, body }` | 実装中に発見した仕様や決定事項を Coordinator へ提案する（直接書き込みによる競合を防止） |
+| `attach_artifact` | `{ path, label? }` | 自身の Worktree / Workspace 配下に生成した画像・動画・音声の相対パスを Media CAS へ登録し、`{ artifactId, kind, mimeType, byteLength }`（または容量超過・対象外形式の構造化エラー）を返す。`finish` の成否を阻害しないよう終端ツールとは分離し、最初の非同期 I/O 前に当ターンの `turnId` とサーバー導出 `trustLevel` を同期固定する。読み取り専用の `review` Worker には公開しない |
 
 ---
 

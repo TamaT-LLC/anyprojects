@@ -47,14 +47,14 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 ### 1.3 起動時リカバリの厳格な7ステップ
 1. `flock(server.lock, LOCK_EX | LOCK_NB)` を取得。取得失敗時は既に別インスタンスが稼働中とみなして即 exit する。
 2. **Reaper 実行**では、`processes` テーブルの `(pid, pgid, start_time)` を OS のプロセステーブルと照合し、一致した残存グループを回収する。環境変数による追加の走査では、自分と同じ `ANYPROJECTS_PROCESS_SCOPE` と有効な `ANYPROJECTS_THREAD_ID` を持つプロセスに限定し、終了シグナルを送る直前にも PID、グループ、開始時刻を再確認する。旧版で起動したプロセスは、スレッド ID だけでは所有者を特定できないため、DB の記録と照合できるものだけを回収する。
-3. **Git ロック清掃**では、表示中のプロジェクトに接続されたリポジトリで `git worktree prune` を実行し、管理下の作業ツリーで稼働プロセスのない古い `index.lock` を除去する。アーカイブ済みとゴミ箱内のプロジェクトは対象から外し、復元後の次の起動から再開する。
+3. **Git ロック清掃と Media CAS スイープ**では、表示中のプロジェクトに接続されたリポジトリで `git worktree prune` を実行し、管理下の作業ツリーで稼働プロセスのない古い `index.lock` を除去する。アーカイブ済みとゴミ箱内のプロジェクトは対象から外し、復元後の次の起動から再開する。あわせて `<dataDir>/media/staging/*.tmp` の残骸削除と、`media_artifacts`（`availability = 'available'`）から参照されていない孤児 CAS ファイルおよび古い `media-cache` の回収を行う。
 4. **中断ターンの確定**: `turns.status IN ('dispatched', 'streaming')` のターンは**絶対に再送せず**、`TurnInterrupted` イベントを発行する。`journal.db` に残っていた途中テキストは `MessageInterrupted` イベントとして `main.db` に昇格コミットし、`journal.db` を空にする。
 5. **未決 Permission の失効**: `permissions.status = 'pending'` をすべて `PermissionExpired` に遷移させる。
 6. **Crash-Loop Safe Mode 判定**: 直近5分以内に3回以上異常終了していた場合は **Safe Mode** で起動し、Outbox ワーカーと Subscriptions の自動実行を停止して UI に警告バナーを出す（自律ループによるクォータ焼失防止）。通常時は `idempotency_class = 'idempotent'` の未完了 Outbox のみ再開する。
 7. `mcp.sock`（パーミッション `0600`）、`127.0.0.1:<port>`、および終了ハンドラ登録完了後の `control.sock`（パーミッション `0600`）の listen を開始する。
 
 ### 1.4 Graceful Shutdown 順序
-1. 新規外部コマンドの受付を拒否。
+1. 新規外部コマンドの受付を拒否し、配信中の全 HTTP メディアストリーム（`206 Partial Content` 含む）を破棄して `httpServer.close()` の無期限待機を防ぐ。
 2. 稼働中の全 ACP セッションへ `session/cancel` を送出し、未決の `request_permission` にすべて `{ outcome: "cancelled" }` を返送（エージェント側のハング防止）。
 3. `journal.db` を最終 flush し、中断イベントを記録。
 4. 各プロセスグループへ `SIGTERM` を送り、最後に lifeline pipe を close して `flock` を解放する。
@@ -73,7 +73,7 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 
 | 層 | 保存先 | 対象 | ライフサイクル |
 | :--- | :--- | :--- | :--- |
-| **Durable** | `main.db` (`event_log` + `blobs`) | `TurnStarted/Ended/Interrupted`, `MessageStarted`, `MessageCompleted`, ToolCall 開始/終端, Permission 要求/決着, Thread/Task/Context 更新 | 永久保持（`event_version` と upcaster で前方互換性を維持。64KB 超の大きな Tool 出力は SHA-256 アドレス指定の `blobs` テーブルに外出し） |
+| **Durable** | `main.db` (`event_log` + `blobs`) | `TurnStarted/Ended/Interrupted`, `MessageStarted`, `MessageCompleted`, ToolCall 開始/終端, Permission 要求/決着, Thread/Task/Context/Media メタデータ更新 | 永久保持（`event_version` と upcaster で前方互換性を維持。64KB 超の大きなテキスト系 Tool 出力・検証ログは SHA-256 アドレス指定の `blobs` テーブルに外出しし、画像・動画・音声バイナリは SQLite に入れず `<dataDir>/media/` CAS に分離） |
 | **Journal** | `journal.db` (`inflight_messages`) | 進行中メッセージの累積 `text`（assistant / thought） | メッセージごとに1行のみ保持し、250〜500ms 間隔で UPSERT。ターン完了（`MessageCompleted`）コミット後に該当行を DELETE |
 | **Ephemeral** | `apps/server` メモリバッファ | UTF-16 offset 付きテキストストリーム、Tool 実行中プログレス | 購読中 WebSocket クライアントへ `sentOff[mid]` ベースで pull-flush 配信 |
 
@@ -521,6 +521,32 @@ CREATE TABLE pending_worker_launches (
   btw_meta_json TEXT,
   created_at INTEGER NOT NULL
 );
+
+-- 11. Media Artifacts Metadata (Binary bytes live in <dataDir>/media/<ab>/<sha256>)
+CREATE TABLE media_artifacts (
+  id TEXT PRIMARY KEY,                                  -- ULID
+  project_id TEXT REFERENCES projects(id),              -- NULL for unfiled @chats
+  repo_id TEXT REFERENCES project_repositories(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('turn', 'repository_verification', 'workspace_verification')),
+  source_id TEXT NOT NULL,                              -- turn_id or verification run_id
+  command_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio')),
+  relative_path TEXT NOT NULL,
+  label TEXT,
+  mime_type TEXT NOT NULL,
+  byte_length INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  width INTEGER,
+  height INTEGER,
+  duration_ms INTEGER,
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  availability TEXT NOT NULL DEFAULT 'available' CHECK (availability IN ('available', 'evicted')),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_media_artifacts_thread_created ON media_artifacts(thread_id, created_at DESC);
+CREATE INDEX idx_media_artifacts_source ON media_artifacts(source_kind, source_id, created_at ASC);
+CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availability);
 ```
 
 ### 3.2 `journal.db`（進行中ストリームの一時退避）
@@ -575,3 +601,26 @@ CREATE TABLE inflight_messages (
 * 探索順は `preview.html`、`preview/index.html`、`dist`・`build`・`out`・`apps/web/dist`・`web/dist` 内の `index.html`、`preview.png`・`preview.webp`・`preview.jpg`、ルートの `index.html`。ビルド前のソースを参照する入口はスキップする。自動検出できるパスと拡張子は [配信実装](../apps/server/src/ws/arena-preview.ts) で限定する。
 * 許可された Host に対する GET と HEAD だけを処理する。正規パス、ファイル種別、リンクとサイズを検査し、隠しパス、`node_modules`、シンボリックリンク・ハードリンクなどは配信しない。上限は HTML が 2 MiB、その他が 12 MiB。ルート直下の入口には静的アセットの追加制限を適用する。
 * HTTP の CSP とブラウザの iframe sandbox でスクリプトの実行範囲を制限する。管理ページの通信先は同じプレビュー配信元に限定し、フォーム送信、親画面の DOM へのアクセス、外部のスクリプト読み込みを許可しない。認証情報やトークンの注入はしない。ユーザーが手で指定するローカルアプリには iframe 側の制約を適用し、この配信サーバーは経由しない。
+
+---
+
+## 7. Media Artifact CAS と成果物メディア配信
+
+Worker の生成メディアおよび独立検証（Playwright 等）のスクリーンショット・録画を、一時領域（Verification Sandbox や整理対象の Worktree）の寿命から切り離して安全に保持・配信する。Pure Orchestrator 不変条件を守るため、ファイル検証・ハッシュ計算・容量予約・変換はすべて Runtime / Effect 層で実行し、Orchestrator には純粋なメタデータイベント（`MediaArtifactsRecorded` / `MediaArtifactsEvicted`）のみを渡す。
+
+1. **TOCTOU・ハードリンク・Confused Deputy を防ぐ単一 `fd` 取り込み**:
+   * ルート（Worktree / Workspace / `realWorkspaceDir`）を正規化し、走査時はシンボリックリンクディレクトリを一切辿らない（最大深さ 8・最大 2,000 エントリ・走査 5 秒上限）。
+   * [arena-preview.ts](../apps/server/src/ws/arena-preview.ts#L122-L152) と共通の `openVerifiedArtifact` 手順（`open` 前 `realpath` 一致 → `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` → `handle.stat()` による通常ファイル・サイズ上限・`nlink === 1` ハードリンク拒否 → `lstat` との `dev / ino` および `open` 後 `realpath` 再照合）を必須とする。
+   * パスの再 `open` を禁止し、検証済みの同一 `FileHandle` からストリーム読み取りを行いながら **Magic Bytes による MIME 検証**・画像寸法検査（上限 `64 MP`）・SHA-256 算出・`<dataDir>/media/staging/<ulid>.tmp`（`0600`）への書き込みを1パスで行い、`stat.size` 不一致時は破棄する。
+   * **v1 許可 MIME**: 画像 `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/avif`（15 MiB / 件）、動画 `video/mp4`, `video/webm`, `video/quicktime`（100 MiB / 件）、音声 `audio/mpeg`, `audio/wav`, `audio/ogg`, `audio/mp4`（30 MiB / 件）。`blob:` URL 上で HTTP CSP が効かない **`image/svg+xml` は v1 対象外**（テキスト Diff 維持）とする。1 ターンまたは 1 検証 Run あたり最大 20 件・全種別合計 250 MiB までとする。
+2. **CAS 状態遷移・事前容量予約・GC**:
+   * `sha256` 単位の In-Memory Lease を保持したまま `fsync` 後に `<dataDir>/media/<sha256[0..2]>/<sha256>`（ファイル `0600`、親ディレクトリ `0700`）へ原子的 `rename` し、`event_log` と `media_artifacts` への記録完了後に Lease を解放する（`staging -> published -> referenced -> evicted`）。
+   * 総容量上限（既定 **5 GiB**、派生キャッシュ込み）およびディスク空き容量下限（**2 GiB**）を事前予約で強制する。上限超過時は Lease 非保持かつアクティブ配信中でない古い動画から `MediaArtifactsEvicted` イベントで `availability = 'evicted'` を確定させた後に `unlink` する（削除直前に同一ロック内で `availability = 'available'` の残存参照数 0 を再確認する）。
+   * `Changes` タブのバイナリ画像・動画比較は `event_log` や `media_artifacts` を汚さず、Diff 算出時の Git スナップショット（`baseCommit` と `diffTargetRef` / `liveSnapshot.treeSha`）から解決した `beforeBlobOid` / `afterBlobOid` をサーバー内部の短命 In-Memory Capability に束縛し、`git cat-file -s` 検査後に `git cat-file blob <oid>` から直接ストリーム配信する。
+3. **トランスポート強制分離（Direct HTTP `Range` vs `ap-e2ee-v1` チャンク）**:
+   * サーバーは WS 接続登録時にクライアント変更不能な `deliveryTransport: "local" | "direct_remote" | "e2ee"` を記録する。**`deliveryTransport === "e2ee"` の接続に対する `media.issueTicket`（平文 HTTP チケット発行）はサーバー側で常に拒否**する。
+   * **Direct HTTP (`local` / `direct_remote`)**: `WsGateway` の HTTP ハンドラ先頭で `GET` / `HEAD /media/:targetId` のみを既存 `authenticateRequest` より前に分岐し、起動ごと生成の 256-bit 鍵による短命（5分）HMAC チケット（`principal: { kind: "local", bootEpoch } | { kind: "remote", deviceId }`, `targetKind`, `targetId`, `sha256`, `exp`）を定数時間検証する。`local` チケットは `classifyConnection(req).kind === "local"`（プロキシヘッダ・非ループバック `Host` なし）でない限り拒否し、URL は Electron `file://` でも解決できるよう接続中の WS エンドポイント origin から絶対 URL で組み立てる。単一 `Range`（`206 Partial Content` / 不正範囲 `416`）を返し、リクエストごとに対象デバイスの有効性と Project / Chat の非表示状態（`!isHidden`）を再検査する。進行中の HTTP ストリームは `deviceId`・`projectId` 別に追跡し、端末失効（`disconnectDevice`）・Archive/Trash 非表示化・デーモン終了時に即座に `destroy()` する。応答には `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; img-src 'self'; media-src 'self'; sandbox`、`Referrer-Policy: no-referrer`、`Cache-Control: private, no-store` を付与する。
+   * **E2EE チャンク転送 (`e2ee`)**: `ap-e2ee-v1` 暗号化チャネル上の `media.open` / `media.readChunk` / `media.close` で配信する。[gateway.ts](../apps/server/src/ws/gateway.ts#L64) の `64 KiB` バックプレッシャー閾値を圧迫して会話ストリームを遅延させないよう、サーバー側で 1 チャンクの生バイト長を **`24〜32 KiB`**・1 接続あたり in-flight 1 件に制限し、`ws.bufferedAmount > 32 KiB` の間は会話デルタ・権限要求・失効通知を優先する。
+4. **OS サンドボックス隔離 `ffmpeg` オンデマンド変換（iOS WebM 互換）**:
+   * iOS `WKWebView` クライアントが `video/webm` に対して `preferMp4: true` を要求した場合のみ、ホストのログインシェル PATH 上の `ffmpeg` を専用最小 `sandbox-exec` プロファイル（`(deny network*)`、読み取りは入力 CAS 1ファイルと実行に必要なシステムライブラリのみ、`<dataDir>` とユーザー `$HOME` 拒否、書き込みは専用一時出力先のみ）＋ `process-shim` で起動する。
+   * 引数は `-nostdin -protocol_whitelist file,pipe -f matroska -map 0:v:0 -map 0:a:0? -dn -sn` に固定し、同一 `sha256` の single-flight・`Semaphore(1)`・待機キュー上限 2 件・60 秒タイムアウト・最大再生時間 10 分・出力上限 48 MiB を強制し、正常終了後に `<dataDir>/media-cache/<sha256>.h264.mp4` へ原子的 `rename` する。`sandbox-exec` または `ffmpeg` 不在時はエラーにせず `transcode_unavailable` を返す。
