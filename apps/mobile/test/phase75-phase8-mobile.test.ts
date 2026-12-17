@@ -385,10 +385,30 @@ describe("Phase 7.5 & Phase 8 Mobile Evidence & 4-Point Plan Summary", () => {
     await vi.waitFor(() => {
       expect(runtime.getLatestWorkspaceSummary()).not.toBeNull();
     });
-    const latest = runtime.getLatestWorkspaceSummary();
-    expect(latest?.plans[0]?.goal).toBe("Verify mobile 4-point summary");
-    expect(latest?.nonGitEvidence[0]?.evidence.badgeLabel).toBe(
-      "Manifest Verified (Non-Git — No Git Adopt)",
+    const latestWithoutLive = runtime.getLatestWorkspaceSummary();
+    expect(latestWithoutLive?.plans[0]?.goal).toBe("Verify mobile 4-point summary");
+    // Without liveManifestSha256ByThread, Non-Git evidence fails closed to stale instead of assuming fresh
+    expect(latestWithoutLive?.nonGitEvidence[0]?.evidence.badgeLabel).toBe(
+      "Manifest Stale (Non-Git)",
+    );
+    expect(latestWithoutLive?.nonGitEvidence[0]?.evidence.adoptAllowed).toBe(false);
+
+    await server.sessions[0]?.sendEncryptedFromServer(
+      JSON.stringify({
+        ...snapshotFrame,
+        state: {
+          ...snapshotFrame.state,
+          liveManifestSha256ByThread: { [wsRun.threadId]: wsRun.manifestSha256 },
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(runtime.getLatestWorkspaceSummary()?.nonGitEvidence[0]?.evidence.badgeLabel).toBe(
+        "Manifest Verified (Non-Git — No Git Adopt)",
+      );
+    });
+    expect(runtime.getLatestWorkspaceSummary()?.nonGitEvidence[0]?.evidence.adoptAllowed).toBe(
+      false,
     );
     await runtime.stop();
   });

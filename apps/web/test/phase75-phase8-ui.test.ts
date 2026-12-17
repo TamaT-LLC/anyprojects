@@ -755,6 +755,18 @@ describe("Phase 8 Non-Git Manifest, Red→Green Proof & Routing Decision Auth", 
     expect(stale.isStale).toBe(true);
     expect(stale.adoptAllowed).toBe(false);
     expect(isAdoptionAllowedForThread(stale)).toBe(false);
+
+    const unconfirmedFreshness = deriveThreadEvidenceState({
+      thread: nonGitThread,
+      repository: undefined,
+      verificationSpec: undefined,
+      runs: [],
+      verdicts: [],
+      workspaceRuns: [wsRun],
+    });
+    expect(unconfirmedFreshness.status).toBe("workspace_manifest_stale");
+    expect(unconfirmedFreshness.isStale).toBe(true);
+    expect(unconfirmedFreshness.adoptAllowed).toBe(false);
   });
 
   it("derives Red→Green proof summary and blocks adoption when required && !satisfied", () => {

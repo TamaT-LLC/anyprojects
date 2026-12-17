@@ -1179,6 +1179,29 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
       runGitSync(repoPath, ["cat-file", "-p", `${runValid.redGreenProof?.redTreeHash}:buggy.js`]),
     ).toContain("a - b");
 
+    // Partial reproCommandIds with a missing ID fails closed instead of silently filtering it out
+    const runPartialMissingCmd = await runWithLinuxSandboxApproval(runner, {
+      runId: "run-rg-partial-missing",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      threadId: "th-rg-valid",
+      worktreePath: wtValid.worktreePath,
+      checkpointRef: cpValid.refName,
+      baseBranch: "main",
+      spec,
+      proofMode: "red_green",
+      reproCommandIds: ["test", "nonexistent-repro"],
+      dataDir,
+      verifyRoot,
+      processScope: "p8-rg",
+    });
+    expect(runPartialMissingCmd.status).toBe("failed");
+    expect(runPartialMissingCmd.errorKind).toBe("missing_repro_commands");
+    expect(runPartialMissingCmd.redGreenProof?.failureReason).toBe(
+      "missing_repro_commands:nonexistent-repro",
+    );
+
     // Passing run with satisfied=false is still rejected by adopt & PR gates
     await expect(
       worktrees.adoptWorktreeBranch({

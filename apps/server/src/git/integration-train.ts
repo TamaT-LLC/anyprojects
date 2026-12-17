@@ -36,7 +36,7 @@ import {
   parseGitHubRepoTarget,
   parsePullRequestUrl,
 } from "./pr.js";
-import { assertSafeSegment, normalizeBranchName } from "./worktree.js";
+import { assertSafeGitRefArg, assertSafeSegment, normalizeBranchName } from "./worktree.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1039,6 +1039,180 @@ export class IntegrationTrainService {
   }
 
   /**
+   * Read-only preflight verifying all IntegrationTrain adoption gates and clean checked-out
+   * base worktrees under `Semaphore(1)` before mutating any repository (used by cross-repo adoption).
+   */
+  async preflightAdoptIntegrationTrainMerge(
+    input: AdoptIntegrationTrainMergeInput,
+  ): Promise<{ readonly alreadyAdoptedResult: AdoptIntegrationTrainMergeResult | null }> {
+    assertSafeGitRefArg("baseBranch", input.baseBranch);
+    const baseBranch = normalizeBranchName(input.baseBranch);
+    const repoPath = resolve(input.repoPath);
+    const adoptionId = input.adoptionId?.trim() || null;
+
+    const lockKey = await resolvePhysicalRepoLockKey(repoPath, input.repoId ?? repoPath, {
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+
+    return this.semaphores.runExclusive(
+      lockKey,
+      async () => {
+        const cmdOpts = {
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        };
+        const localBaseRes = await runGit(
+          repoPath,
+          ["rev-parse", "--verify", "--quiet", `refs/heads/${baseBranch}^{commit}`],
+          { ...cmdOpts, allowNonZero: true },
+        );
+        const baseBranchExistsLocally =
+          localBaseRes.exitCode === 0 && localBaseRes.stdout.trim().length > 0;
+        const localBaseCommit = baseBranchExistsLocally ? localBaseRes.stdout.trim() : null;
+
+        if (adoptionId) {
+          const adoptionReceiptPath = await this.resolveTrainAdoptionReceiptPath(
+            repoPath,
+            adoptionId,
+          );
+          if (baseBranchExistsLocally && localBaseCommit) {
+            const matched = await this.tryReadMatchingTrainAdoptionReceipt(
+              adoptionReceiptPath,
+              adoptionId,
+              input.train.id,
+              baseBranch,
+              repoPath,
+              localBaseCommit,
+              cmdOpts,
+            );
+            if (matched) {
+              return { alreadyAdoptedResult: matched };
+            }
+          }
+        }
+
+        await this.validateAdoptIntegrationTrainLocked(
+          repoPath,
+          baseBranch,
+          baseBranchExistsLocally,
+          localBaseCommit,
+          input,
+          cmdOpts,
+        );
+        return { alreadyAdoptedResult: null };
+      },
+      input.signal,
+    );
+  }
+
+  private async validateAdoptIntegrationTrainLocked(
+    repoPath: string,
+    baseBranch: string,
+    baseBranchExistsLocally: boolean,
+    localBaseCommit: string | null,
+    input: AdoptIntegrationTrainMergeInput,
+    cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<{
+    readonly checkpointCommits: readonly string[];
+    readonly checkedOutBaseWorktrees: readonly string[];
+  }> {
+    const { train } = input;
+    if (train.status !== "passed") {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt integration train ${train.id}: train status must be "passed" (got ${train.status})`,
+      );
+    }
+    if (!train.adoptable) {
+      throw new VerificationAdoptGateError(
+        "NOT_ADOPTABLE",
+        `Cannot adopt integration train ${train.id}: train is not adoptable`,
+      );
+    }
+    if (!train.baseSha || !train.combinedTreeHash || !train.verifiedCommitSha) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt integration train ${train.id}: missing baseSha/combinedTreeHash/verifiedCommitSha`,
+      );
+    }
+    if (input.verificationSpec.commands.length === 0) {
+      throw new VerificationAdoptGateError(
+        "STALE_SPEC",
+        `Cannot adopt integration train ${train.id}: verificationSpec has no commands`,
+      );
+    }
+    if (train.specHash !== input.verificationSpec.specHash) {
+      throw new VerificationAdoptGateError(
+        "STALE_SPEC",
+        `Cannot adopt integration train ${train.id}: train specHash (${train.specHash}) differs from current (${input.verificationSpec.specHash})`,
+      );
+    }
+    if (input.verificationRun) {
+      if (input.verificationRun.status !== "passed" || !input.verificationRun.adoptable) {
+        throw new VerificationAdoptGateError(
+          "NOT_ADOPTABLE",
+          `Cannot adopt integration train ${train.id}: verificationRun ${input.verificationRun.id} is not adoptable`,
+        );
+      }
+      if (input.verificationRun.specHash !== input.verificationSpec.specHash) {
+        throw new VerificationAdoptGateError(
+          "STALE_SPEC",
+          `Cannot adopt integration train ${train.id}: verificationRun specHash mismatch`,
+        );
+      }
+    }
+    if (!baseBranchExistsLocally || !localBaseCommit) {
+      throw new VerificationAdoptGateError(
+        "BASE_BRANCH_NOT_LOCAL",
+        `Cannot adopt integration train ${train.id}: local branch refs/heads/${baseBranch} does not exist`,
+      );
+    }
+    if (localBaseCommit !== train.baseSha) {
+      throw new VerificationAdoptGateError(
+        "STALE_BASE",
+        `Cannot adopt integration train ${train.id}: local refs/heads/${baseBranch} (${localBaseCommit}) does not match train baseSha (${train.baseSha})`,
+      );
+    }
+
+    const memberChecks: readonly (IntegrationTrainAdoptMemberInput | IntegrationTrainMember)[] =
+      input.members && input.members.length > 0 ? input.members : train.members;
+    if (memberChecks.length === 0) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt integration train ${train.id}: no members`,
+      );
+    }
+
+    const checkpointCommits = await this.verifyMembersLiveTreesLocked(
+      repoPath,
+      memberChecks,
+      train.members,
+      cmdOpts,
+    );
+
+    const wtListRes = await runGit(repoPath, ["worktree", "list", "--porcelain"], cmdOpts);
+    const checkedOutBaseWorktrees = parsePorcelainWorktreesForBranch(wtListRes.stdout, baseBranch);
+    for (const baseWt of checkedOutBaseWorktrees) {
+      const statusRes = await runGit(
+        baseWt,
+        ["status", "--porcelain", "--untracked-files=normal"],
+        { ...cmdOpts, allowNonZero: true },
+      );
+      if (statusRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect target base worktree ${baseWt}: ${statusRes.stderr || statusRes.stdout}`,
+        );
+      }
+      if (statusRes.stdout.trim().length > 0) {
+        throw new Error(
+          `Cannot adopt integration train ${train.id} into ${baseBranch}: working tree at ${baseWt} has uncommitted changes`,
+        );
+      }
+    }
+    return { checkpointCommits, checkedOutBaseWorktrees };
+  }
+
+  /**
    * Atomically adopts a verified IntegrationTrain merge into local `<baseBranch>` under `Semaphore(1)`:
    * re-verifies ALL member live worktree tree hashes, `actualBase === train.baseSha`, `specHash`,
    * `train.adoptable === true`, `train.status === "passed"`, and clean checked-out base worktrees;
@@ -1047,6 +1221,7 @@ export class IntegrationTrainService {
   async adoptIntegrationTrainMerge(
     input: AdoptIntegrationTrainMergeInput,
   ): Promise<AdoptIntegrationTrainMergeResult> {
+    assertSafeGitRefArg("baseBranch", input.baseBranch);
     const repoPath = resolve(input.repoPath);
     const baseBranch = normalizeBranchName(input.baseBranch);
     const train = input.train;
@@ -1096,100 +1271,20 @@ export class IntegrationTrainService {
           }
         }
 
-        if (train.status !== "passed") {
+        const { checkpointCommits, checkedOutBaseWorktrees } =
+          await this.validateAdoptIntegrationTrainLocked(
+            repoPath,
+            baseBranch,
+            baseBranchExistsLocally,
+            localBaseCommit,
+            input,
+            cmdOpts,
+          );
+        if (!train.baseSha || !train.combinedTreeHash) {
           throw new VerificationAdoptGateError(
             "UNVERIFIED_RUN",
-            `Cannot adopt integration train ${train.id}: train status must be "passed" (got ${train.status})`,
+            `Cannot adopt integration train ${train.id}: missing baseSha/combinedTreeHash`,
           );
-        }
-        if (!train.adoptable) {
-          throw new VerificationAdoptGateError(
-            "NOT_ADOPTABLE",
-            `Cannot adopt integration train ${train.id}: train is not adoptable`,
-          );
-        }
-        if (!train.baseSha || !train.combinedTreeHash || !train.verifiedCommitSha) {
-          throw new VerificationAdoptGateError(
-            "UNVERIFIED_RUN",
-            `Cannot adopt integration train ${train.id}: missing baseSha/combinedTreeHash/verifiedCommitSha`,
-          );
-        }
-        if (input.verificationSpec.commands.length === 0) {
-          throw new VerificationAdoptGateError(
-            "STALE_SPEC",
-            `Cannot adopt integration train ${train.id}: verificationSpec has no commands`,
-          );
-        }
-        if (train.specHash !== input.verificationSpec.specHash) {
-          throw new VerificationAdoptGateError(
-            "STALE_SPEC",
-            `Cannot adopt integration train ${train.id}: train specHash (${train.specHash}) differs from current (${input.verificationSpec.specHash})`,
-          );
-        }
-        if (input.verificationRun) {
-          if (input.verificationRun.status !== "passed" || !input.verificationRun.adoptable) {
-            throw new VerificationAdoptGateError(
-              "NOT_ADOPTABLE",
-              `Cannot adopt integration train ${train.id}: verificationRun ${input.verificationRun.id} is not adoptable`,
-            );
-          }
-          if (input.verificationRun.specHash !== input.verificationSpec.specHash) {
-            throw new VerificationAdoptGateError(
-              "STALE_SPEC",
-              `Cannot adopt integration train ${train.id}: verificationRun specHash mismatch`,
-            );
-          }
-        }
-        if (!baseBranchExistsLocally || !localBaseCommit) {
-          throw new VerificationAdoptGateError(
-            "BASE_BRANCH_NOT_LOCAL",
-            `Cannot adopt integration train ${train.id}: local branch refs/heads/${baseBranch} does not exist`,
-          );
-        }
-        if (localBaseCommit !== train.baseSha) {
-          throw new VerificationAdoptGateError(
-            "STALE_BASE",
-            `Cannot adopt integration train ${train.id}: local refs/heads/${baseBranch} (${localBaseCommit}) does not match train baseSha (${train.baseSha})`,
-          );
-        }
-
-        const memberChecks: readonly (IntegrationTrainAdoptMemberInput | IntegrationTrainMember)[] =
-          input.members && input.members.length > 0 ? input.members : train.members;
-        if (memberChecks.length === 0) {
-          throw new VerificationAdoptGateError(
-            "UNVERIFIED_RUN",
-            `Cannot adopt integration train ${train.id}: no members`,
-          );
-        }
-
-        const checkpointCommits = await this.verifyMembersLiveTreesLocked(
-          repoPath,
-          memberChecks,
-          train.members,
-          cmdOpts,
-        );
-
-        const wtListRes = await runGit(repoPath, ["worktree", "list", "--porcelain"], cmdOpts);
-        const checkedOutBaseWorktrees = parsePorcelainWorktreesForBranch(
-          wtListRes.stdout,
-          baseBranch,
-        );
-        for (const baseWt of checkedOutBaseWorktrees) {
-          const statusRes = await runGit(
-            baseWt,
-            ["status", "--porcelain", "--untracked-files=normal"],
-            { ...cmdOpts, allowNonZero: true },
-          );
-          if (statusRes.exitCode !== 0) {
-            throw new Error(
-              `Failed to inspect target base worktree ${baseWt}: ${statusRes.stderr || statusRes.stdout}`,
-            );
-          }
-          if (statusRes.stdout.trim().length > 0) {
-            throw new Error(
-              `Cannot adopt integration train ${train.id} into ${baseBranch}: working tree at ${baseWt} has uncommitted changes`,
-            );
-          }
         }
 
         const identityEnv = await buildTrainCommitIdentityEnv(repoPath);

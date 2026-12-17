@@ -114,6 +114,10 @@ export function extractMobileWorkspaceSummaryFromSnapshot(
   const workspaceRuns = (state.workspaceVerificationRuns ?? {}) as Readonly<
     Record<string, WorkspaceVerificationRun>
   >;
+  const snapshotLiveHashes = isPlainRecord(rawState["liveManifestSha256ByThread"])
+    ? (rawState["liveManifestSha256ByThread"] as Readonly<Record<string, string>>)
+    : undefined;
+  const resolvedLiveHashes = liveManifestSha256ByThread ?? snapshotLiveHashes;
   const integrationTrainsMap = (state.integrationTrains ?? {}) as Readonly<
     Record<string, IntegrationTrain>
   >;
@@ -134,7 +138,7 @@ export function extractMobileWorkspaceSummaryFromSnapshot(
         context: {
           isGitRepo: false,
           workspaceRun: wsRun,
-          liveManifestSha256: liveManifestSha256ByThread?.[wsRun.threadId],
+          liveManifestSha256: resolvedLiveHashes?.[wsRun.threadId],
         },
       }),
     }));

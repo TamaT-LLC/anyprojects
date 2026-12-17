@@ -9,7 +9,7 @@ export type McpFlatScalarType = "string" | "number" | "integer" | "boolean";
 export interface McpToolPropertySchema {
   readonly type: McpFlatScalarType | "array";
   readonly description: string;
-  readonly enum?: readonly string[];
+  readonly enum?: readonly (string | number)[];
   readonly items?: {
     readonly type: "string";
     readonly enum?: readonly string[];
@@ -380,6 +380,12 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
           type: "string",
           enum: ["custom", "parallel_implement", "contract_separated"],
           description: "Optional static execution plan template (defaults to 'custom').",
+        },
+        planVersion: {
+          type: "integer",
+          enum: [1, 2],
+          description:
+            "Execution plan DAG version (1 = single-repo linear/tree barriers; 2 = IntegrationTrain fan-in & cross-repo barriers). Defaults to 1.",
         },
         nodesJson: {
           type: "string",

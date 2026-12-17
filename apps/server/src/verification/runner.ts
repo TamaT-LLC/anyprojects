@@ -746,12 +746,22 @@ export class VerificationRunner {
     const redGreenRequired = proofMode === "red_green";
     const reproTestPaths = [...(testDelta.touchedTestPaths ?? [])];
     let reproCommands: readonly VerificationCommandSpec[] = targetCommands;
+    const missingRequestedReproIds: string[] = [];
     if (redGreenRequired && options.reproCommandIds && options.reproCommandIds.length > 0) {
-      const requestedReproIds = new Set(options.reproCommandIds);
-      reproCommands = targetCommands.filter((cmd) => requestedReproIds.has(cmd.id));
+      const targetById = new Map(targetCommands.map((cmd) => [cmd.id, cmd]));
+      const matched: VerificationCommandSpec[] = [];
+      for (const reqId of options.reproCommandIds) {
+        const found = targetById.get(reqId);
+        if (found) {
+          matched.push(found);
+        } else {
+          missingRequestedReproIds.push(reqId);
+        }
+      }
+      reproCommands = matched;
     }
     const resolvedReproCommandIds =
-      reproCommands.length > 0
+      reproCommands.length > 0 && missingRequestedReproIds.length === 0
         ? reproCommands.map((cmd) => cmd.id)
         : [...(options.reproCommandIds ?? [])];
 
@@ -782,7 +792,11 @@ export class VerificationRunner {
       });
     }
 
-    if (redGreenRequired && reproCommands.length === 0) {
+    if (redGreenRequired && (reproCommands.length === 0 || missingRequestedReproIds.length > 0)) {
+      const failureReason =
+        missingRequestedReproIds.length > 0
+          ? `missing_repro_commands:${missingRequestedReproIds.join(",")}`
+          : "missing_repro_commands";
       const proof: RedGreenProof = {
         required: true,
         satisfied: false,
@@ -793,7 +807,7 @@ export class VerificationRunner {
         mergedTreeHash,
         redExitCode: null,
         greenExitCode: null,
-        failureReason: "missing_repro_commands",
+        failureReason,
       };
       return makeTerminal({
         status: "failed",

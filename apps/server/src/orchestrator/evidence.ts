@@ -12,6 +12,7 @@ import {
   EMPTY_TEST_DELTA_SUMMARY,
   type ExecutionPlan,
   type ExecutionPlanNode,
+  type ExecutionPlanPendingPatch,
   type IntegrationTrain,
   type Permission,
   type Project,
@@ -1010,14 +1011,25 @@ export function buildPlanApprovalDecision(input: {
   readonly trustLevel: TrustLevel;
   readonly isPatch: boolean;
   readonly patchReason?: string;
+  readonly planPatch?: ExecutionPlanPendingPatch | null;
 }): Decision {
-  const hasExtra = input.plan.permissionEnvelope.extraAllowedCommands.length > 0;
+  const extraCommands = input.plan.permissionEnvelope.extraAllowedCommands;
+  const hasExtra = extraCommands.length > 0;
+  const extraCommandsDesc = extraCommands
+    .map((rule) => [rule.executable, ...rule.argsPrefix].join(" "))
+    .join(", ");
   const riskLevel: DecisionRiskLevel =
     input.trustLevel === "untrusted" || hasExtra ? "high" : "medium";
   const pendingNodeIds = input.nodes
     .filter((n) => n.status === "pending" || n.status === "ready")
     .map((n) => n.nodeId);
+  const patchAddIds = input.planPatch?.addNodes.map((n) => n.nodeId) ?? [];
+  const patchCancelIds = input.planPatch?.cancelNodeIds ?? [];
   const repoCount = input.plan.permissionEnvelope.allowedRepoIds.length;
+  const patchSummary = input.planPatch
+    ? `; patch add=[${patchAddIds.join(", ")}] cancel=[${patchCancelIds.join(", ")}]`
+    : "";
+  const extraSummary = hasExtra ? `; extraAllowedCommands=[${extraCommandsDesc}]` : "";
   return {
     id: input.decisionId,
     projectId: input.plan.projectId,
@@ -1035,7 +1047,7 @@ export function buildPlanApprovalDecision(input: {
       {
         id: "approve",
         label: input.isPatch ? "Approve plan patch" : "Approve plan & envelope",
-        consequenceSummary: `Allow worktree execution across ${repoCount} repo(s) and launch ready nodes`,
+        consequenceSummary: `Allow worktree execution across ${repoCount} repo(s) and launch ready nodes${extraSummary}${patchSummary}`,
         riskLevel,
         action: "approve",
       },
@@ -1049,7 +1061,8 @@ export function buildPlanApprovalDecision(input: {
     ],
     recommendedOptionId: input.trustLevel === "untrusted" ? null : "approve",
     evidence: {
-      summary: `${input.plan.goal} (${input.nodes.length} node(s), rev=${input.plan.revision})`,
+      summary: `${input.plan.goal} (${input.nodes.length} node(s), rev=${input.plan.revision}${extraSummary}${patchSummary})`,
+      ...(input.planPatch ? { planPatch: input.planPatch } : {}),
     },
     blockingScope: buildBlockingScope(
       input.state,

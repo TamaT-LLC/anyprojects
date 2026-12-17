@@ -53,12 +53,7 @@ import {
 import { ulid } from "ulid";
 import type { JournalDb } from "../db/journal-db.js";
 import type { EngineSessionRow, MainDb, OutboxRow } from "../db/main-db.js";
-import {
-  createIsolatedGitEnv,
-  type GitCheckpointService,
-  stageCleanWorktreeTreeUnlocked,
-  VerificationAdoptGateError,
-} from "../git/checkpoint.js";
+import { createIsolatedGitEnv, type GitCheckpointService } from "../git/checkpoint.js";
 import {
   type IntegrationTrainAdoptMemberInput,
   type IntegrationTrainMemberInput,
@@ -428,14 +423,19 @@ function areCommandRawInputPathsWithinWorktree(rawInput: unknown, worktreePath: 
   if (candidatePaths.length > 0 && !areAllPathsInsideDirectory(candidatePaths, worktreePath)) {
     return false;
   }
+  let effectiveCwd = worktreePath;
   if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
     const rec = rawInput as Record<string, unknown>;
     for (const cwdKey of ["cwd", "workdir", "workingDirectory", "dir"]) {
       const val = rec[cwdKey];
       if (typeof val === "string" && val.trim().length > 0) {
-        if (!areAllPathsInsideDirectory([val.trim()], worktreePath)) {
+        const trimmedCwd = val.trim();
+        if (!areAllPathsInsideDirectory([trimmedCwd], worktreePath)) {
           return false;
         }
+        effectiveCwd = isAbsolute(trimmedCwd)
+          ? trimmedCwd
+          : resolve(canonicalizeForBoundaryCheck(worktreePath), trimmedCwd);
       }
     }
   }
@@ -444,20 +444,27 @@ function areCommandRawInputPathsWithinWorktree(rawInput: unknown, worktreePath: 
     return false;
   }
   const pathTokens: string[] = [];
-  for (const token of tokens) {
-    const value = token.includes("=") ? token.slice(token.indexOf("=") + 1) : token;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token) continue;
+    const hasAssignment = token.includes("=");
+    const value = hasAssignment ? token.slice(token.indexOf("=") + 1) : token;
     if (value.startsWith("~/") || value === "~") {
       return false;
     }
-    if (
-      value.startsWith("/") ||
-      value === ".." ||
-      value.startsWith("../") ||
-      value.startsWith("..\\") ||
-      value.includes("/../") ||
-      value.includes("\\..\\")
-    ) {
-      pathTokens.push(value);
+    if (i === 0) {
+      if (
+        value.startsWith("/") ||
+        value.startsWith(".") ||
+        value.includes("/") ||
+        value.includes("\\")
+      ) {
+        pathTokens.push(isAbsolute(value) ? value : resolve(effectiveCwd, value));
+      }
+      continue;
+    }
+    if (value.length > 0 && (!value.startsWith("-") || hasAssignment)) {
+      pathTokens.push(isAbsolute(value) ? value : resolve(effectiveCwd, value));
     }
   }
   if (pathTokens.length > 0 && !areAllPathsInsideDirectory(pathTokens, worktreePath)) {
@@ -6234,7 +6241,10 @@ export class SessionManager {
       worktree?.baseBranch ??
       repo.defaultBaseBranch;
 
-    const effectiveProofMode = effect.payload.proofMode ?? planNode?.proofMode;
+    const effectiveProofMode =
+      planNode?.proofMode === "red_green"
+        ? "red_green"
+        : (effect.payload.proofMode ?? planNode?.proofMode);
     const effectiveReproCommandIds = effect.payload.reproCommandIds ?? planNode?.reproCommandIds;
     const effectiveLockUpstreamTests =
       effect.payload.lockUpstreamTests ?? planNode?.lockUpstreamTests;
@@ -7186,6 +7196,8 @@ export class SessionManager {
           `Repository ${repoId} is unavailable for cross-repo adoption`,
         );
       }
+      const repoNodes = planNodes.filter((n) => n.repoId === repoId);
+      const repoImplementNodes = repoNodes.filter((n) => n.stage === "implement");
       const matchingTrain = Object.values(state.integrationTrains)
         .filter(
           (t) =>
@@ -7197,17 +7209,36 @@ export class SessionManager {
         )
         .sort((a, b) => b.updatedAt - a.updatedAt)[0];
       if (matchingTrain) {
+        const coveredMemberIds = new Set(matchingTrain.members.map((m) => m.threadId));
+        const uncoveredImplement = repoImplementNodes.find(
+          (n) => !n.assignedThreadId || !coveredMemberIds.has(n.assignedThreadId),
+        );
+        if (uncoveredImplement) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `IntegrationTrain ${matchingTrain.id} in repo ${repoId} does not cover implement node ${uncoveredImplement.nodeId}`,
+          );
+        }
         targets.push({ kind: "train", repo, train: matchingTrain });
         continue;
       }
 
-      const repoNodes = planNodes.filter((n) => n.repoId === repoId && n.assignedThreadId);
-      const implementNode = repoNodes.find((n) => n.stage === "implement");
-      const chosenNode = implementNode ?? repoNodes[0];
-      if (!chosenNode?.assignedThreadId) {
-        continue;
+      if (repoImplementNodes.length > 1) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repo ${repoId} has ${repoImplementNodes.length} implement nodes without a passed IntegrationTrain; run IntegrationTrain before cross-repo adoption`,
+        );
       }
-      const thread = state.threads[chosenNode.assignedThreadId];
+      const implementNode = repoImplementNodes[0];
+      const implementThreadId = implementNode?.assignedThreadId;
+      if (!implementNode || !implementThreadId) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repo ${repoId} has no adoptable implement or IntegrationTrain target in cross-repo plan ${plan.id}`,
+        );
+      }
+      const chosenNode = implementNode;
+      const thread = state.threads[implementThreadId];
       if (!thread) {
         continue;
       }
@@ -7377,53 +7408,52 @@ export class SessionManager {
     );
     try {
       const targets = await this.collectCrossRepoPlanAdoptTargets(payload.projectId, plan);
-      // Preflight every target repo before mutating any base branch
-      for (const target of targets) {
+      const commitMessage = payload.responseNote?.trim() || `Adopt cross-repo plan: ${plan.title}`;
+      const preflightAlreadyAdopted: Array<{
+        readonly adoptedCommit: string;
+        readonly mergedIntoBranch: string;
+      } | null> = [];
+      // Preflight every target repo (clean checked-out base worktrees, live tree SHA, base SHA, specHash,
+      // and idempotent adoption receipts) before mutating any base branch.
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        const target = targets[idx];
+        if (!target) continue;
+        const targetAdoptionId = `${commandId}-${idx}`;
         if (target.kind === "train") {
           const ctx = await this.resolveTrainAdoptContext(payload.projectId, target.train);
-          if (
-            target.train.status !== "passed" ||
-            !target.train.adoptable ||
-            target.train.specHash !== ctx.spec.specHash
-          ) {
-            throw new VerificationAdoptGateError(
-              "UNVERIFIED_RUN",
-              `Cross-repo integration train ${target.train.id} is not adoptable`,
-            );
-          }
-          continue;
-        }
-        if (target.verificationRun.specHash !== target.spec.specHash) {
-          throw new VerificationAdoptGateError(
-            "STALE_SPEC",
-            `Verification spec changed for repo ${target.repo.id}`,
-          );
-        }
-        const live = await stageCleanWorktreeTreeUnlocked({
-          worktreePath: target.worktree.worktreePath,
-          signal: this.shutdownAbortController.signal,
-        });
-        if (live.treeSha !== target.verificationRun.headTreeHash) {
-          throw new VerificationAdoptGateError(
-            "STALE_HEAD_TREE",
-            `Live worktree modified since verification in repo ${target.repo.id}`,
-          );
-        }
-        const localBaseSha = await runReadOnlyGit(target.repo.rootPath, [
-          "rev-parse",
-          "--verify",
-          "--quiet",
-          `refs/heads/${normalizeBranchName(target.worktree.baseBranch)}^{commit}`,
-        ]);
-        if (
-          localBaseSha &&
-          target.verificationRun.baseSha &&
-          localBaseSha !== target.verificationRun.baseSha
-        ) {
-          throw new VerificationAdoptGateError(
-            "STALE_BASE",
-            `Base branch advanced since verification in repo ${target.repo.id}`,
-          );
+          const pre = await this.integrationTrainService.preflightAdoptIntegrationTrainMerge({
+            repoPath: ctx.repo.rootPath,
+            repoId: ctx.repo.id,
+            baseBranch: ctx.baseBranch,
+            train: target.train,
+            members: ctx.members,
+            verificationSpec: ctx.spec,
+            verificationRun: ctx.verificationRun,
+            adoptionId: targetAdoptionId,
+            commitMessage,
+            signal: this.shutdownAbortController.signal,
+          });
+          preflightAlreadyAdopted.push(pre.alreadyAdoptedResult);
+        } else {
+          const pre = await this.gitWorktree.preflightAdoptWorktreeBranch({
+            adoptionId: targetAdoptionId,
+            repoPath: target.repo.rootPath,
+            repoId: target.repo.id,
+            baseBranch: target.worktree.baseBranch,
+            ...(target.worktree.baseRemoteRef
+              ? { baseRemoteRef: target.worktree.baseRemoteRef }
+              : {}),
+            winnerBranch: target.worktree.branchName,
+            ...(target.thread.latestCheckpointRef
+              ? { winnerCheckpointRef: target.thread.latestCheckpointRef }
+              : {}),
+            worktreePath: target.worktree.worktreePath,
+            commitMessage,
+            verificationSpec: target.spec,
+            verificationRun: target.verificationRun,
+            signal: this.shutdownAbortController.signal,
+          });
+          preflightAlreadyAdopted.push(pre.alreadyAdoptedResult);
         }
       }
 
@@ -7435,6 +7465,15 @@ export class SessionManager {
       for (let idx = 0; idx < targets.length; idx += 1) {
         const target = targets[idx];
         if (!target) continue;
+        const already = preflightAlreadyAdopted[idx];
+        if (already) {
+          observedBases.push({
+            repoId: target.repo.id,
+            branch: already.mergedIntoBranch,
+            commit: already.adoptedCommit,
+          });
+          continue;
+        }
         if (target.kind === "train") {
           const ctx = await this.resolveTrainAdoptContext(payload.projectId, target.train);
           const adoptRes = await this.integrationTrainService.adoptIntegrationTrainMerge({
@@ -7446,7 +7485,7 @@ export class SessionManager {
             verificationSpec: ctx.spec,
             verificationRun: ctx.verificationRun,
             adoptionId: `${commandId}-${idx}`,
-            commitMessage: payload.responseNote?.trim() || `Adopt cross-repo plan: ${plan.title}`,
+            commitMessage,
             signal: this.shutdownAbortController.signal,
           });
           observedBases.push({
@@ -7468,7 +7507,7 @@ export class SessionManager {
               ? { winnerCheckpointRef: target.thread.latestCheckpointRef }
               : {}),
             worktreePath: target.worktree.worktreePath,
-            commitMessage: payload.responseNote?.trim() || `Adopt cross-repo plan: ${plan.title}`,
+            commitMessage,
             verificationSpec: target.spec,
             verificationRun: target.verificationRun,
             signal: this.shutdownAbortController.signal,

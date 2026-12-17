@@ -20,6 +20,7 @@ import {
   type ExecutionPlan,
   type ExecutionPlanNode,
   type ExecutionPlanNodeInput,
+  type ExecutionPlanPendingPatch,
   type ExtraAllowedCommandRule,
   type FailoverSuggestion,
   type InboxItemKind,
@@ -4090,7 +4091,169 @@ function isThreadAdopted(
       return true;
     }
   }
+  for (const trainId in state.integrationTrains) {
+    const train = state.integrationTrains[trainId];
+    if (
+      train &&
+      train.projectId === projectId &&
+      train.status === "adopted" &&
+      train.adoptedCommit !== null &&
+      train.members.some((m) => m.threadId === thread.id)
+    ) {
+      return true;
+    }
+  }
   return false;
+}
+
+function emitThreadsAndTasksMerged(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  threadIds: readonly string[],
+  events: DomainEvent[],
+): void {
+  const seenThreads = new Set<string>();
+  const seenTasks = new Set<string>();
+  for (const threadId of threadIds) {
+    if (seenThreads.has(threadId)) {
+      continue;
+    }
+    seenThreads.add(threadId);
+    const thread = state.threads[threadId];
+    if (thread && thread.status !== "archived" && thread.status !== "completed") {
+      events.push(makeThreadStatusEvent(ctx, projectId, thread.id, "completed"));
+    }
+    const assignedTaskIds = getStateIndex(state).taskIdsByAssignedThread.get(threadId);
+    if (assignedTaskIds) {
+      for (const taskId of assignedTaskIds) {
+        const task = state.tasks[taskId];
+        if (
+          task &&
+          task.projectId === projectId &&
+          task.assignedThreadId === threadId &&
+          !seenTasks.has(task.id) &&
+          task.status !== "merged" &&
+          task.status !== "cancelled"
+        ) {
+          seenTasks.add(task.id);
+          events.push({
+            eventId: ctx.nextId(),
+            projectId,
+            repoId: null,
+            aggregateKind: "task",
+            aggregateId: task.id,
+            eventType: "TaskUpserted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              task: { ...task, status: "merged", updatedAt: ctx.now },
+            },
+          });
+        }
+      }
+    }
+  }
+}
+
+function buildValidatedPlanPatchResult(params: {
+  readonly state: OrchestratorState;
+  readonly projectId: string;
+  readonly plan: ExecutionPlan;
+  readonly existingNodes: readonly ExecutionPlanNode[];
+  readonly addNodes: readonly ExecutionPlanNodeInput[];
+  readonly cancelNodeIds: readonly string[];
+}): {
+  readonly mergedNodes: readonly ExecutionPlanNode[];
+  readonly updatedAllowedRepoIds: readonly string[];
+  readonly updatedSpecHashes: Readonly<Record<string, string>>;
+} {
+  const cancelIds = new Set(
+    params.cancelNodeIds.map((id) => id.trim()).filter((id) => id.length > 0),
+  );
+  const existingById = new Map(params.existingNodes.map((n) => [n.nodeId, n]));
+  for (const cancelId of cancelIds) {
+    const target = existingById.get(cancelId);
+    if (!target) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Node "${cancelId}" not found in plan ${params.plan.id}`,
+      );
+    }
+    if (target.status !== "pending" && target.status !== "ready" && target.status !== "blocked") {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot cancel node "${cancelId}" in status "${target.status}"`,
+      );
+    }
+  }
+
+  const survivingExisting = params.existingNodes.filter(
+    (n) => !cancelIds.has(n.nodeId) && n.status !== "cancelled",
+  );
+  const cancelledExisting = params.existingNodes
+    .filter((n) => cancelIds.has(n.nodeId) || n.status === "cancelled")
+    .map((n) => (cancelIds.has(n.nodeId) ? { ...n, status: "cancelled" as const } : n));
+
+  const collidingAdd = params.addNodes.find((n) => existingById.has(n.nodeId.trim()));
+  if (collidingAdd) {
+    throw new OrchestratorError(
+      "ALREADY_EXISTS",
+      `Node "${collidingAdd.nodeId}" already exists in plan ${params.plan.id}`,
+    );
+  }
+
+  const combinedInputs: ExecutionPlanNodeInput[] = [
+    ...survivingExisting.map((n) => ({
+      nodeId: n.nodeId,
+      stage: n.stage,
+      title: n.title,
+      prompt: n.prompt,
+      repoId: n.repoId,
+      dependsOn: n.dependsOn,
+      scopeHints: n.scopeHints,
+      lockUpstreamTests: n.lockUpstreamTests,
+      requestedSlot: n.requestedSlot,
+      ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
+      ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
+    })),
+    ...params.addNodes,
+  ];
+
+  const primaryRepo = findPrimaryRepo(params.state, params.projectId);
+  const validation = validateExecutionPlanSpec({
+    projectId: params.projectId,
+    planId: params.plan.id,
+    template: params.plan.template,
+    planVersion: params.plan.planVersion ?? 1,
+    nodes: combinedInputs,
+    repositories: params.state.repositories,
+    verificationSpecs: params.state.verificationSpecs,
+    primaryRepoId: primaryRepo?.id ?? null,
+  });
+  if (!validation.ok) {
+    throw new OrchestratorError("INVALID_STATE", `${validation.code}: ${validation.message}`, {
+      reason: validation.code,
+    });
+  }
+
+  const mergedNodes: ExecutionPlanNode[] = [
+    ...validation.nodes.map((validated) => {
+      const prev = existingById.get(validated.nodeId);
+      return prev ? { ...prev } : validated;
+    }),
+    ...cancelledExisting,
+  ];
+
+  const updatedAllowedRepoIds = Array.from(
+    new Set([...params.plan.permissionEnvelope.allowedRepoIds, ...validation.allowedRepoIds]),
+  );
+  const updatedSpecHashes: Record<string, string> = {
+    ...params.plan.permissionEnvelope.allowedVerificationSpecHashes,
+    ...validation.allowedVerificationSpecHashes,
+  };
+  return { mergedNodes, updatedAllowedRepoIds, updatedSpecHashes };
 }
 
 function emitVerificationInterrupted(
@@ -11140,7 +11303,33 @@ export function decide(
       const baseTarget = command.baseTarget ?? "local";
       const baseRef = baseTarget === "local" ? `refs/heads/${repo.defaultBaseBranch}` : null;
       const planVerificationExtras = resolvePlanVerificationPayloadExtras(state, thread, planNode);
-      const effectiveProofMode = command.proofMode ?? planVerificationExtras.proofMode;
+      if (planVerificationExtras.proofMode === "red_green" && command.proofMode === "standard") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot downgrade plan node ${planNode?.nodeId ?? thread.id} from required proofMode "red_green" to "standard".`,
+        );
+      }
+      if (
+        planVerificationExtras.proofMode === "red_green" &&
+        planVerificationExtras.reproCommandIds &&
+        planVerificationExtras.reproCommandIds.length > 0 &&
+        command.reproCommandIds !== undefined
+      ) {
+        const providedIds = new Set(command.reproCommandIds);
+        const missingRequired = planVerificationExtras.reproCommandIds.filter(
+          (id) => !providedIds.has(id),
+        );
+        if (missingRequired.length > 0) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Manual verification cannot omit required plan reproCommandIds: ${missingRequired.join(", ")}.`,
+          );
+        }
+      }
+      const effectiveProofMode =
+        planVerificationExtras.proofMode === "red_green"
+          ? "red_green"
+          : (command.proofMode ?? planVerificationExtras.proofMode);
       const effectiveReproCommandIds =
         command.reproCommandIds ?? planVerificationExtras.reproCommandIds;
       const run = buildQueuedVerificationRun({
@@ -12260,21 +12449,45 @@ export function decide(
             }
             if (decision.blockingScope.blockedNodeIds.length > 0) {
               const blockedNodeIdSet = new Set(decision.blockingScope.blockedNodeIds);
+              const scopedPlanIds = new Set<string>();
+              const scopedNodeKeys = new Set<string>();
+              for (const tid of decision.blockingScope.blockedThreadIds) {
+                const blockedThread = workingState.threads[tid];
+                if (blockedThread?.planId) {
+                  scopedPlanIds.add(blockedThread.planId);
+                  if (blockedThread.planNodeId && blockedNodeIdSet.has(blockedThread.planNodeId)) {
+                    scopedNodeKeys.add(`${blockedThread.planId}:${blockedThread.planNodeId}`);
+                  }
+                }
+              }
+              if (decision.threadId) {
+                const ownerThread = workingState.threads[decision.threadId];
+                if (ownerThread?.planId) {
+                  scopedPlanIds.add(ownerThread.planId);
+                }
+              }
+              if (workingState.executionPlans[decision.sourceRefId]) {
+                scopedPlanIds.add(decision.sourceRefId);
+              }
               for (const [planId, planNodes] of Object.entries(workingState.executionPlanNodes)) {
                 const plan = workingState.executionPlans[planId];
                 if (!plan || plan.projectId !== command.projectId) {
                   continue;
                 }
+                if (scopedPlanIds.size > 0 && !scopedPlanIds.has(planId)) {
+                  continue;
+                }
                 for (const pNode of planNodes) {
-                  if (
-                    blockedNodeIdSet.has(pNode.nodeId) &&
-                    pNode.status === "blocked" &&
-                    !restoredNodeKeys.has(`${planId}:${pNode.nodeId}`)
-                  ) {
+                  const key = `${planId}:${pNode.nodeId}`;
+                  const matchesTarget =
+                    scopedNodeKeys.size > 0
+                      ? scopedNodeKeys.has(key)
+                      : blockedNodeIdSet.has(pNode.nodeId);
+                  if (matchesTarget && pNode.status === "blocked" && !restoredNodeKeys.has(key)) {
                     const planWasBlocked =
                       plan.status === "blocked" && !restoredPlanIds.has(planId);
                     restoredPlanIds.add(planId);
-                    restoredNodeKeys.add(`${planId}:${pNode.nodeId}`);
+                    restoredNodeKeys.add(key);
                     const restoreEv: DomainEvent = {
                       eventId: ctx.nextId(),
                       projectId: command.projectId,
@@ -12498,6 +12711,9 @@ export function decide(
                   (n) => n.status !== "cancelled" && n.stage !== "audit" && n.assignedThreadId,
                 )
                 .map((n) => n.assignedThreadId as string);
+              if (action === "merge" || action === "merge_local") {
+                emitThreadsAndTasksMerged(state, ctx, command.projectId, adoptedThreadIds, events);
+              }
               emitAdoptedRoutingOutcomes(state, ctx, command.projectId, adoptedThreadIds, events);
               break;
             }
@@ -12679,12 +12895,72 @@ export function decide(
             );
           }
           const planNodes = state.executionPlanNodes[plan.id] ?? [];
+          const pendingPatch = decision.evidence?.planPatch ?? null;
           const isApprove = chosenOption.action === "approve" || command.optionId === "approve";
           if (isApprove) {
+            let effectivePlan = plan;
+            if (pendingPatch) {
+              if (plan.revision !== pendingPatch.baseRevision) {
+                throw new OrchestratorError(
+                  "VERSION_CONFLICT",
+                  `Plan revision changed since patch proposal on ${plan.id}: expected ${pendingPatch.baseRevision}, current is ${plan.revision}`,
+                );
+              }
+              const patchApplied = buildValidatedPlanPatchResult({
+                state,
+                projectId: command.projectId,
+                plan,
+                existingNodes: planNodes,
+                addNodes: pendingPatch.addNodes.map((n) => ({
+                  nodeId: n.nodeId,
+                  stage: n.stage,
+                  title: n.title,
+                  prompt: n.prompt,
+                  ...(n.repoId !== undefined && n.repoId !== null ? { repoId: n.repoId } : {}),
+                  ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
+                  ...(n.scopeHints !== undefined ? { scopeHints: n.scopeHints } : {}),
+                  ...(n.lockUpstreamTests !== undefined
+                    ? { lockUpstreamTests: n.lockUpstreamTests }
+                    : {}),
+                  ...(n.requestedSlot !== undefined ? { requestedSlot: n.requestedSlot } : {}),
+                  ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
+                  ...(n.reproCommandIds !== undefined
+                    ? { reproCommandIds: n.reproCommandIds }
+                    : {}),
+                })),
+                cancelNodeIds: pendingPatch.cancelNodeIds,
+              });
+              effectivePlan = {
+                ...plan,
+                revision: plan.revision + 1,
+                permissionEnvelope: {
+                  ...plan.permissionEnvelope,
+                  allowedRepoIds: patchApplied.updatedAllowedRepoIds,
+                  allowedVerificationSpecHashes: patchApplied.updatedSpecHashes,
+                },
+                updatedAt: ctx.now,
+              };
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: null,
+                aggregateKind: "plan",
+                aggregateId: plan.id,
+                eventType: "ExecutionPlanPatched",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  plan: effectivePlan,
+                  nodes: [...patchApplied.mergedNodes],
+                  reason: pendingPatch.reason,
+                },
+              });
+            }
             const mergedEnvelope: PermissionEnvelope = {
-              ...plan.permissionEnvelope,
+              ...effectivePlan.permissionEnvelope,
               extraAllowedCommands: mergeExtraAllowedCommands(
-                plan.permissionEnvelope.extraAllowedCommands,
+                effectivePlan.permissionEnvelope.extraAllowedCommands,
                 command.extraAllowedCommands,
               ),
             };
@@ -12693,14 +12969,14 @@ export function decide(
               projectId: command.projectId,
               repoId: null,
               aggregateKind: "plan",
-              aggregateId: plan.id,
+              aggregateId: effectivePlan.id,
               eventType: "ExecutionPlanApproved",
               eventVersion: 1,
               commandId: ctx.commandId,
               createdAt: ctx.now,
               payload: {
-                planId: plan.id,
-                revision: plan.revision,
+                planId: effectivePlan.id,
+                revision: effectivePlan.revision,
                 permissionEnvelope: mergedEnvelope,
                 approvedAt: ctx.now,
               },
@@ -12710,40 +12986,19 @@ export function decide(
               approvedState,
               ctx,
               command.projectId,
-              plan.id,
+              effectivePlan.id,
               events,
               outboxEffects,
             );
             return { events, outboxEffects, nextState: postLaunchState };
           }
 
-          // Reject -> transition plan & nodes to cancelled
-          const isPatchReject =
-            decision.reason === "plan_patch" &&
-            planNodes.some(
-              (n) => n.status === "running" || n.status === "verifying" || n.status === "verified",
-            );
-          if (isPatchReject) {
-            for (const node of planNodes) {
-              if (node.status === "pending" || node.status === "ready") {
-                events.push({
-                  eventId: ctx.nextId(),
-                  projectId: command.projectId,
-                  repoId: node.repoId,
-                  aggregateKind: "plan",
-                  aggregateId: plan.id,
-                  eventType: "ExecutionPlanNodeUpdated",
-                  eventVersion: 1,
-                  commandId: ctx.commandId,
-                  createdAt: ctx.now,
-                  payload: {
-                    planId: plan.id,
-                    node: { ...node, status: "cancelled" },
-                  },
-                });
-              }
-            }
-          } else {
+          // Reject -> for active-plan deferred patches, discard only the patch proposal;
+          // for awaiting_approval plans, cancel the unapproved plan & nodes.
+          const isDeferredPatchReject =
+            pendingPatch !== null ||
+            (decision.reason === "plan_patch" && plan.status !== "awaiting_approval");
+          if (!isDeferredPatchReject) {
             let setPlanCancelled = false;
             for (const node of planNodes) {
               if (node.status !== "cancelled") {
@@ -14673,7 +14928,17 @@ export function decide(
             command.train.planId,
             command.train.targetNodeId,
           );
-          if (plan && targetNode && targetNode.stage === "audit") {
+          if (
+            plan &&
+            plan.projectId === command.projectId &&
+            plan.status === "running" &&
+            targetNode &&
+            targetNode.stage === "audit" &&
+            targetNode.assignedThreadId === null &&
+            (targetNode.status === "pending" ||
+              targetNode.status === "ready" ||
+              targetNode.status === "verifying")
+          ) {
             workingState = spawnPlanNodeWorker(
               workingState,
               ctx,
@@ -14838,6 +15103,15 @@ export function decide(
             },
           });
         }
+      }
+      if (command.strategy !== "pr" && !command.prUrl && command.adoptedCommit) {
+        emitThreadsAndTasksMerged(
+          state,
+          ctx,
+          command.projectId,
+          existingTrain.members.map((m) => m.threadId),
+          events,
+        );
       }
       emitAdoptedRoutingOutcomes(
         state,
@@ -15067,129 +15341,79 @@ export function decide(
       }
 
       const existingNodes = state.executionPlanNodes[plan.id] ?? [];
-      const cancelIds = new Set(
-        (command.cancelNodeIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
-      );
+      const cancelIds = (command.cancelNodeIds ?? [])
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0);
       const addNodes = command.addNodes ?? [];
-      if (cancelIds.size === 0 && addNodes.length === 0) {
+      if (cancelIds.length === 0 && addNodes.length === 0) {
         throw new OrchestratorError(
           "INVALID_STATE",
           "ProposePlanPatch requires at least one node in addNodes or cancelNodeIds",
         );
       }
 
-      const existingById = new Map(existingNodes.map((n) => [n.nodeId, n]));
-      for (const cancelId of cancelIds) {
-        const target = existingById.get(cancelId);
-        if (!target) {
-          throw new OrchestratorError(
-            "NOT_FOUND",
-            `Node "${cancelId}" not found in plan ${plan.id}`,
-          );
-        }
-        if (
-          target.status !== "pending" &&
-          target.status !== "ready" &&
-          target.status !== "blocked"
-        ) {
-          throw new OrchestratorError(
-            "INVALID_STATE",
-            `Cannot cancel node "${cancelId}" in status "${target.status}"`,
-          );
-        }
-      }
-
-      const survivingExisting = existingNodes.filter(
-        (n) => !cancelIds.has(n.nodeId) && n.status !== "cancelled",
-      );
-      const cancelledExisting = existingNodes
-        .filter((n) => cancelIds.has(n.nodeId) || n.status === "cancelled")
-        .map((n) => (cancelIds.has(n.nodeId) ? { ...n, status: "cancelled" as const } : n));
-
-      const collidingAdd = addNodes.find((n) => existingById.has(n.nodeId.trim()));
-      if (collidingAdd) {
-        throw new OrchestratorError(
-          "ALREADY_EXISTS",
-          `Node "${collidingAdd.nodeId}" already exists in plan ${plan.id}`,
-        );
-      }
-
-      const combinedInputs: ExecutionPlanNodeInput[] = [
-        ...survivingExisting.map((n) => ({
-          nodeId: n.nodeId,
-          stage: n.stage,
-          title: n.title,
-          prompt: n.prompt,
-          repoId: n.repoId,
-          dependsOn: n.dependsOn,
-          scopeHints: n.scopeHints,
-          lockUpstreamTests: n.lockUpstreamTests,
-          requestedSlot: n.requestedSlot,
-          ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
-          ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
-        })),
-        ...addNodes,
-      ];
-
-      const primaryRepo = findPrimaryRepo(state, command.projectId);
-      const validation = validateExecutionPlanSpec({
+      const validatedPatch = buildValidatedPlanPatchResult({
+        state,
         projectId: command.projectId,
-        planId: plan.id,
-        template: plan.template,
-        planVersion: plan.planVersion ?? 1,
-        nodes: combinedInputs,
-        repositories: state.repositories,
-        verificationSpecs: state.verificationSpecs,
-        primaryRepoId: primaryRepo?.id ?? null,
+        plan,
+        existingNodes,
+        addNodes,
+        cancelNodeIds: cancelIds,
       });
-      if (!validation.ok) {
-        throw new OrchestratorError("INVALID_STATE", `${validation.code}: ${validation.message}`, {
-          reason: validation.code,
+
+      let decisionPlan = plan;
+      let decisionNodes = existingNodes;
+      let deferredPatch: ExecutionPlanPendingPatch | null = null;
+      if (plan.status === "awaiting_approval") {
+        decisionPlan = {
+          ...plan,
+          revision: plan.revision + 1,
+          permissionEnvelope: {
+            ...plan.permissionEnvelope,
+            allowedRepoIds: validatedPatch.updatedAllowedRepoIds,
+            allowedVerificationSpecHashes: validatedPatch.updatedSpecHashes,
+          },
+          updatedAt: ctx.now,
+        };
+        decisionNodes = [...validatedPatch.mergedNodes];
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "plan",
+          aggregateId: plan.id,
+          eventType: "ExecutionPlanPatched",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            plan: decisionPlan,
+            nodes: decisionNodes,
+            reason: patchReason,
+          },
         });
-      }
-
-      const mergedNodes: ExecutionPlanNode[] = [
-        ...validation.nodes.map((validated) => {
-          const prev = existingById.get(validated.nodeId);
-          return prev ? { ...prev } : validated;
-        }),
-        ...cancelledExisting,
-      ];
-
-      const updatedAllowedRepoIds = Array.from(
-        new Set([...plan.permissionEnvelope.allowedRepoIds, ...validation.allowedRepoIds]),
-      );
-      const updatedSpecHashes: Record<string, string> = {
-        ...plan.permissionEnvelope.allowedVerificationSpecHashes,
-        ...validation.allowedVerificationSpecHashes,
-      };
-      const updatedPlan: ExecutionPlan = {
-        ...plan,
-        revision: plan.revision + 1,
-        permissionEnvelope: {
-          ...plan.permissionEnvelope,
-          allowedRepoIds: updatedAllowedRepoIds,
-          allowedVerificationSpecHashes: updatedSpecHashes,
-        },
-        updatedAt: ctx.now,
-      };
-
-      events.push({
-        eventId: ctx.nextId(),
-        projectId: command.projectId,
-        repoId: null,
-        aggregateKind: "plan",
-        aggregateId: plan.id,
-        eventType: "ExecutionPlanPatched",
-        eventVersion: 1,
-        commandId: ctx.commandId,
-        createdAt: ctx.now,
-        payload: {
-          plan: updatedPlan,
-          nodes: mergedNodes,
+      } else {
+        deferredPatch = {
+          baseRevision: plan.revision,
           reason: patchReason,
-        },
-      });
+          addNodes: addNodes.map((n) => ({
+            nodeId: n.nodeId.trim(),
+            stage: n.stage,
+            title: n.title,
+            prompt: n.prompt,
+            ...(n.repoId !== undefined ? { repoId: n.repoId } : {}),
+            ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
+            ...(n.scopeHints !== undefined ? { scopeHints: n.scopeHints } : {}),
+            ...(n.lockUpstreamTests !== undefined
+              ? { lockUpstreamTests: n.lockUpstreamTests }
+              : {}),
+            ...(n.requestedSlot !== undefined ? { requestedSlot: n.requestedSlot } : {}),
+            ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
+            ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
+          })),
+          cancelNodeIds: cancelIds,
+        };
+      }
 
       const prevPendingApproval = findPendingDecisionBySourceRef(state, "plan_approval", plan.id);
       if (prevPendingApproval) {
@@ -15215,11 +15439,12 @@ export function decide(
           state,
           ctx,
           decisionId,
-          plan: updatedPlan,
-          nodes: mergedNodes,
+          plan: decisionPlan,
+          nodes: decisionNodes,
           trustLevel,
           isPatch: true,
           patchReason,
+          ...(deferredPatch ? { planPatch: deferredPatch } : {}),
         }),
         events,
       );
@@ -15440,6 +15665,77 @@ export function decide(
         });
       }
 
+      let validatedTargetNode: ExecutionPlanNode | null = null;
+      if (command.planId !== undefined || command.targetNodeId !== undefined) {
+        if (!command.planId || !command.targetNodeId) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            "RunIntegrationTrain requires both planId and targetNodeId when either is provided",
+          );
+        }
+        const plan = state.executionPlans[command.planId];
+        if (!plan || plan.projectId !== command.projectId) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `ExecutionPlan ${command.planId} not found in project ${command.projectId}`,
+          );
+        }
+        if (plan.status !== "running") {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `IntegrationTrain cannot target plan ${plan.id} in status "${plan.status}"`,
+          );
+        }
+        const targetNode = findPlanNode(state, command.planId, command.targetNodeId);
+        if (!targetNode) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Target node ${command.targetNodeId} not found in plan ${command.planId}`,
+          );
+        }
+        if (targetNode.stage !== "audit" || targetNode.repoId !== repo.id) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Target node ${targetNode.nodeId} must be an audit node in repository ${repo.id}`,
+          );
+        }
+        if (
+          (targetNode.status !== "pending" && targetNode.status !== "ready") ||
+          targetNode.assignedThreadId !== null
+        ) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Target audit node ${targetNode.nodeId} is not launchable (status=${targetNode.status})`,
+          );
+        }
+        const planNodesById = new Map(
+          (state.executionPlanNodes[plan.id] ?? []).map((n) => [n.nodeId, n]),
+        );
+        const expectedDepThreadIds = new Set<string>();
+        for (const depId of targetNode.dependsOn) {
+          const depNode = planNodesById.get(depId);
+          if (depNode?.status !== "verified" || !depNode.assignedThreadId) {
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              `Upstream dependency node "${depId}" of ${targetNode.nodeId} is not verified`,
+            );
+          }
+          expectedDepThreadIds.add(depNode.assignedThreadId);
+        }
+        const providedSet = new Set(uniqueThreadIds);
+        const membersMatchDeps =
+          expectedDepThreadIds.size > 0 &&
+          expectedDepThreadIds.size === providedSet.size &&
+          Array.from(expectedDepThreadIds).every((id) => providedSet.has(id));
+        if (!membersMatchDeps) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `IntegrationTrain threadIds must match verified dependencies of audit node ${targetNode.nodeId}`,
+          );
+        }
+        validatedTargetNode = targetNode;
+      }
+
       const train: IntegrationTrain = {
         id: trainId,
         projectId: command.projectId,
@@ -15474,25 +15770,22 @@ export function decide(
         createdAt: ctx.now,
         payload: { train },
       });
-      if (command.planId && command.targetNodeId) {
-        const targetNode = findPlanNode(state, command.planId, command.targetNodeId);
-        if (targetNode) {
-          events.push({
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: targetNode.repoId,
-            aggregateKind: "plan",
-            aggregateId: command.planId,
-            eventType: "ExecutionPlanNodeUpdated",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: {
-              planId: command.planId,
-              node: { ...targetNode, status: "verifying" },
-            },
-          });
-        }
+      if (command.planId && validatedTargetNode) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: validatedTargetNode.repoId,
+          aggregateKind: "plan",
+          aggregateId: command.planId,
+          eventType: "ExecutionPlanNodeUpdated",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            planId: command.planId,
+            node: { ...validatedTargetNode, status: "verifying" },
+          },
+        });
       }
       outboxEffects.push({
         id: ctx.nextId(),

@@ -157,11 +157,7 @@ export function deriveEvidenceBadge(
     ) {
       return { badge: "failed", adoptAllowed: false };
     }
-    const manifestMismatch =
-      ctx.liveManifestSha256 !== undefined &&
-      ctx.liveManifestSha256 !== null &&
-      wsRun.manifestSha256 !== ctx.liveManifestSha256;
-    if (manifestMismatch) {
+    if (!ctx.liveManifestSha256 || wsRun.manifestSha256 !== ctx.liveManifestSha256) {
       return { badge: "workspace_manifest_stale", adoptAllowed: false };
     }
     return { badge: "workspace_manifest_verified", adoptAllowed: false };

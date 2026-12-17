@@ -536,6 +536,8 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     "awaiting_approval",
     "running",
     "unverifiable",
+    "workspace_manifest_verified",
+    "workspace_manifest_stale",
   ]);
   const evidenceCards = Array.from(doc.querySelectorAll("[data-evidence-card]"));
   const rightEvidenceCard = rightAside?.querySelector("[data-evidence-card]") ?? null;

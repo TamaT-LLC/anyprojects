@@ -1,8 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, type Dirent } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   computeVerificationSpecHash,
@@ -148,10 +148,12 @@ async function runGitUpdateIndexInfo(
 async function stageManifestIntoEphemeralGitTree(params: {
   readonly workspaceDir: string;
   readonly entries: readonly WorkspaceManifestEntry[];
+  readonly expectedManifestSha256: string;
   readonly stageParentDir: string;
   readonly signal?: AbortSignal;
 }): Promise<{ readonly stageDir: string; readonly treeHash: string }> {
   const stageDir = await mkdtemp(join(params.stageParentDir, ".ws-stage-"));
+  const snapshotDir = join(stageDir, ".ws-snapshot");
   const gitEnv = createIsolatedGitEnv();
   const cmdOpts = {
     cwd: stageDir,
@@ -170,7 +172,30 @@ async function stageManifestIntoEphemeralGitTree(params: {
       GIT_INDEX_FILE: tmpIndexPath,
     };
 
+    // Copy workspace entries into an isolated snapshot directory, then re-hash and verify
+    // against expectedManifestSha256 before feeding git hash-object so concurrent mutations
+    // cannot sneak unapproved contents into execution (TOCTOU protection).
+    await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
+    for (const entry of params.entries) {
+      const srcPath = join(params.workspaceDir, entry.path);
+      const srcStat = await lstat(srcPath);
+      if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+        throw new Error(`Workspace entry ${entry.path} changed to non-regular file during staging`);
+      }
+      const dstPath = join(snapshotDir, entry.path);
+      await mkdir(dirname(dstPath), { recursive: true, mode: 0o700 });
+      await copyFile(srcPath, dstPath);
+      await chmod(dstPath, entry.executable ? 0o755 : 0o644);
+    }
+    const stagedManifest = await computeLiveWorkspaceManifest(snapshotDir);
+    if (stagedManifest.manifestSha256 !== params.expectedManifestSha256) {
+      throw new Error(
+        `Workspace files changed after manifest computation (${stagedManifest.manifestSha256} !== ${params.expectedManifestSha256})`,
+      );
+    }
+
     if (params.entries.length === 0) {
+      await rm(snapshotDir, { recursive: true, force: true });
       const emptyTreeRes = await execFileAsync("git", ["write-tree"], {
         cwd: stageDir,
         env: indexEnv,
@@ -181,7 +206,7 @@ async function stageManifestIntoEphemeralGitTree(params: {
 
     const indexInfoRecords: string[] = [];
     for (const chunk of chunkPathsByByteBudget(
-      params.entries.map((entry) => join(params.workspaceDir, entry.path)),
+      params.entries.map((entry) => join(snapshotDir, entry.path)),
     )) {
       // Match entry order by slicing the corresponding entry objects for this chunk.
       const startIndex = indexInfoRecords.length;
@@ -208,6 +233,7 @@ async function stageManifestIntoEphemeralGitTree(params: {
       }
     }
 
+    await rm(snapshotDir, { recursive: true, force: true });
     await runGitUpdateIndexInfo(stageDir, indexEnv, indexInfoRecords, params.signal);
     const writeRes = await execFileAsync("git", ["write-tree"], {
       cwd: stageDir,
@@ -378,6 +404,7 @@ export async function runWorkspaceManifestVerification(
   const staged = await stageManifestIntoEphemeralGitTree({
     workspaceDir: manifest.workspaceDir,
     entries: manifest.entries,
+    expectedManifestSha256: manifest.manifestSha256,
     stageParentDir: realVerifyRoot,
     ...(options.signal ? { signal: options.signal } : {}),
   });

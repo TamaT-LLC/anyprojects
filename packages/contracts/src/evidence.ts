@@ -255,6 +255,7 @@ export interface DecisionEvidenceRef {
   readonly insertions?: number | null;
   readonly deletions?: number | null;
   readonly summary?: string | null;
+  readonly planPatch?: ExecutionPlanPendingPatch | null;
 }
 
 export interface DecisionBlockingScope {
@@ -354,6 +355,27 @@ export interface ExecutionPlanNode {
   readonly verifiedRunId: string | null;
   readonly proofMode?: ProofMode;
   readonly reproCommandIds?: readonly string[];
+}
+
+export interface ExecutionPlanPendingPatchNode {
+  readonly nodeId: string;
+  readonly stage: PlanNodeStage;
+  readonly title: string;
+  readonly prompt: string;
+  readonly repoId?: string | null;
+  readonly dependsOn?: readonly string[];
+  readonly scopeHints?: readonly string[];
+  readonly lockUpstreamTests?: boolean;
+  readonly requestedSlot?: RoutingSlot | null;
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
+}
+
+export interface ExecutionPlanPendingPatch {
+  readonly baseRevision: number;
+  readonly reason: string;
+  readonly addNodes: readonly ExecutionPlanPendingPatchNode[];
+  readonly cancelNodeIds: readonly string[];
 }
 
 export type IntegrationTrainStatus =

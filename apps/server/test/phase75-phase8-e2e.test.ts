@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import {
@@ -8,6 +16,7 @@ import {
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type ServerFrame,
 } from "@anyprojects/contracts";
+import { COORDINATOR_TOOLS } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { createIsolatedGitEnv } from "../src/git/index.js";
@@ -17,7 +26,7 @@ import {
   type CommandRunnerResult,
   defaultExecFileRunner,
 } from "../src/git/pr.js";
-import { ensureWorkspace } from "../src/runtime/session-manager.js";
+import { ensureWorkspace, evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 import { isOsSandboxAvailable } from "../src/verification/sandbox.js";
 
@@ -1527,6 +1536,160 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
     } finally {
       stopGitAutoApprove();
       stopWsAutoApprove();
+      await client.close();
+    }
+  }, 30_000);
+
+  it("enforces Round 1 security & atomicity invariants: MCP planVersion schema, symlink path confinement, and cross-repo merge preflight", async () => {
+    // 1. Public MCP submit_plan schema exposes planVersion: [1, 2]
+    const submitPlanTool = COORDINATOR_TOOLS.find((t) => t.name === "submit_plan");
+    expect(submitPlanTool).toBeDefined();
+    const schemaProps = (submitPlanTool?.inputSchema as { properties?: Record<string, unknown> })
+      ?.properties;
+    expect(schemaProps?.planVersion).toEqual(
+      expect.objectContaining({ type: "integer", enum: [1, 2] }),
+    );
+
+    // 2. Relative symlink escape inside worktree is blocked by PermissionEnvelope confinement
+    const wtDir = makeShortTempDir("ap78-wt-sym-");
+    const outsideDir = makeShortTempDir("ap78-out-sym-");
+    writeFileSync(join(outsideDir, "secret.txt"), "top-secret", "utf8");
+    symlinkSync(outsideDir, join(wtDir, "output"));
+    expect(
+      evaluatePermissionPolicy({
+        role: "worker",
+        toolName: "shell",
+        toolKind: "execute",
+        rawInput: { argv: ["node", "output/secret.txt"] },
+        trustLevel: "trusted",
+        worktreePath: wtDir,
+        extraAllowedCommands: [{ executable: "node", argsPrefix: [] }],
+      }),
+    ).toBe("escalate");
+
+    // 3. Cross-repo merge preflight aborts before mutating Repo A when Repo B base worktree is dirty
+    const dataDir = makeShortTempDir("ap78-xpre-");
+    const verifyRoot = makeShortTempDir("ap78-vxpre-");
+    const apiRepo = createRepoWithBareRemote("ap78-xapi-", { "api.js": "export const v = 1;\n" });
+    const webRepo = createRepoWithBareRemote("ap78-xweb-", { "web.js": "export const v = 1;\n" });
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-xpre");
+    try {
+      await client.sendCommand("cmd-proj-xpre", {
+        type: "CreateProject",
+        projectId: "proj-xpre",
+        repoId: "repo-api",
+        primaryThreadId: "coord-xpre",
+        name: "Cross-Repo Preflight",
+        rootPath: apiRepo.repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      await client.sendCommand("cmd-attach-web-xpre", {
+        type: "AttachRepository",
+        projectId: "proj-xpre",
+        name: "Web",
+        rootPath: webRepo.repoPath,
+        defaultBaseBranch: "main",
+      });
+      const webRepoRecord = Object.values(server.commandQueue.getState().repositories).find(
+        (r) => r.projectId === "proj-xpre" && r.id !== "repo-api",
+      );
+      if (!webRepoRecord) {
+        throw new Error("Expected webRepoRecord");
+      }
+      const webRepoId = webRepoRecord.id;
+      for (const rid of ["repo-api", webRepoId]) {
+        await client.sendCommand(`cmd-spec-${rid}`, {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-xpre",
+          repoId: rid,
+          commands: [
+            {
+              id: "ok",
+              label: "OK",
+              executable: process.execPath,
+              args: ["-e", "process.exit(0)"],
+              networkMode: "none",
+            },
+          ],
+          surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+          testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        });
+      }
+
+      const { mcpSockPath, udsMcpServer } = requireMcp(server);
+      const coordToken = udsMcpServer.issueCapabilityToken({
+        threadId: "coord-xpre",
+        projectId: "proj-xpre",
+        role: "coordinator",
+      }).token;
+      const submitRes = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Atomic cross-repo",
+        goal: "Verify preflight across repos",
+        planVersion: 2,
+        nodesJson: JSON.stringify([
+          {
+            nodeId: "api-impl",
+            stage: "implement",
+            repoId: "repo-api",
+            title: "API",
+            prompt: "EDIT_FILE:api.js=export const v = 2;",
+          },
+          {
+            nodeId: "web-impl",
+            stage: "implement",
+            repoId: webRepoId,
+            title: "Web",
+            prompt: "EDIT_FILE:web.js=export const v = 2;",
+          },
+        ]),
+      });
+      expect(submitRes.isError).toBe(false);
+      const planId = submitRes.payload.planId as string;
+      await client.sendCommand("cmd-app-xpre", {
+        type: "ResolveDecision",
+        projectId: "proj-xpre",
+        decisionId: submitRes.payload.decisionId as string,
+        optionId: "approve",
+      });
+
+      const crossAdopt = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-xpre", kind: "adopt", status: "pending" })
+            .find((d) => d.reason === "cross_repo_plan_verified" && d.sourceRefId === planId) ??
+          null,
+        15_000,
+        "cross-repo adopt decision",
+      );
+
+      // Make Repo B base worktree dirty AFTER verification -> preflight MUST fail BEFORE mutating Repo A
+      writeFileSync(join(webRepo.repoPath, "dirty.txt"), "uncommitted", "utf8");
+      const apiBaseBefore = runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"]);
+      const mergeErr = await client.sendCommand("cmd-merge-fail-xpre", {
+        type: "ResolveDecision",
+        projectId: "proj-xpre",
+        decisionId: crossAdopt.id,
+        optionId: "merge_local",
+      });
+      expect(mergeErr.t).toBe("command.error");
+      expect(runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"])).toBe(apiBaseBefore);
+    } finally {
+      stopAutoApprove();
       await client.close();
     }
   }, 30_000);

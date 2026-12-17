@@ -1957,4 +1957,581 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       }),
     ).toContain("[Cross-Repo Contract Barrier]");
   });
+
+  it("defers active-plan ProposePlanPatch until approval, preserves existing pending nodes on reject, and surfaces extraAllowedCommands", () => {
+    const nextId = makeSeqIds("patch-defer");
+    const { sink, state: baseState, now } = seedProject(nextId, { withContractCmd: false });
+
+    const sub = commitDecide(
+      sink,
+      baseState,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        planId: "plan-defer",
+        coordinatorThreadId: "coord-1",
+        title: "Deferred Patch Plan",
+        goal: "Verify deferred patch safety",
+        extraAllowedCommands: [{ executable: "echo", argsPrefix: ["ok"] }],
+        nodes: [
+          { nodeId: "n1", stage: "implement", title: "Step 1", prompt: "Step 1", repoId: "repo-1" },
+          {
+            nodeId: "n2",
+            stage: "implement",
+            title: "Step 2",
+            prompt: "Step 2",
+            repoId: "repo-1",
+            dependsOn: ["n1"],
+          },
+        ],
+        decisionId: "dec-init",
+      },
+      "cmd-sub",
+      now(),
+      nextId,
+    );
+    const initDecision = sub.nextState.decisions["dec-init"];
+    expect(initDecision?.evidence?.summary).toContain("echo ok");
+    expect(initDecision?.options[0]?.consequenceSummary).toContain("echo ok");
+
+    const app = commitDecide(
+      sink,
+      sub.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-init",
+        optionId: "approve",
+      },
+      "cmd-app",
+      now(),
+      nextId,
+    );
+    const n1Turn = must(findOutboxEffects(app.outboxEffects, "START_TURN")[0], "n1Turn");
+
+    // Propose patch on running plan while n1 is running & n2 is pending
+    const patchRes = commitDecide(
+      sink,
+      app.nextState,
+      {
+        type: "ProposePlanPatch",
+        projectId: "proj-1",
+        planId: "plan-defer",
+        coordinatorThreadId: "coord-1",
+        expectedRevision: 1,
+        reason: "Add independent node extra-unapproved",
+        addNodes: [
+          {
+            nodeId: "extra-unapproved",
+            stage: "implement",
+            title: "Extra",
+            prompt: "Extra",
+            repoId: "repo-1",
+          },
+        ],
+        decisionId: "dec-patch-1",
+      },
+      "cmd-patch-1",
+      now(),
+      nextId,
+    );
+    // Unapproved node is NOT added to executionPlanNodes yet
+    expect(
+      patchRes.nextState.executionPlanNodes["plan-defer"]?.some(
+        (n) => n.nodeId === "extra-unapproved",
+      ),
+    ).toBe(false);
+
+    // Completing and verifying n1 while patch is pending MUST NOT launch extra-unapproved
+    const n1Cmp = completeDecidedTurn(
+      sink,
+      patchRes.nextState,
+      n1Turn.payload.threadId,
+      n1Turn.payload.turnId,
+      now,
+      nextId,
+      "sha-n1",
+    );
+    const n1Run = must(findOutboxEffects(n1Cmp.outboxEffects, "RUN_VERIFICATION")[0], "n1Run");
+    const n1Pass = commitDecide(
+      sink,
+      n1Cmp.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: n1Run.payload.runId,
+        threadId: n1Turn.payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "tree-n1",
+        mergedTreeHash: "merged-n1",
+        verifiedCommitSha: "sha-n1",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-n1-pass",
+      now(),
+      nextId,
+    );
+    const launchedAfterN1 = findOutboxEffects(n1Pass.outboxEffects, "START_TURN").map(
+      (e) => e.payload.threadId,
+    );
+    expect(launchedAfterN1).toHaveLength(1);
+    const n2Node = n1Pass.nextState.executionPlanNodes["plan-defer"]?.find(
+      (n) => n.nodeId === "n2",
+    );
+    expect(n2Node?.status).toBe("running");
+
+    // Propose another patch adding n3 while n2 is running, then REJECT -> n3 not added, existing pending nodes untouched
+    const patch2 = commitDecide(
+      sink,
+      n1Pass.nextState,
+      {
+        type: "ProposePlanPatch",
+        projectId: "proj-1",
+        planId: "plan-defer",
+        coordinatorThreadId: "coord-1",
+        expectedRevision: 1,
+        reason: "Add n3",
+        addNodes: [
+          { nodeId: "n3", stage: "implement", title: "N3", prompt: "N3", repoId: "repo-1" },
+        ],
+        decisionId: "dec-patch-2",
+      },
+      "cmd-patch-2",
+      now(),
+      nextId,
+    );
+    const rejPatch = commitDecide(
+      sink,
+      patch2.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-patch-2",
+        optionId: "reject",
+      },
+      "cmd-rej-patch-2",
+      now(),
+      nextId,
+    );
+    expect(
+      rejPatch.nextState.executionPlanNodes["plan-defer"]?.some((n) => n.nodeId === "n3"),
+    ).toBe(false);
+    expect(rejPatch.nextState.executionPlans["plan-defer"]?.status).toBe("running");
+
+    // Propose and APPROVE -> applies ExecutionPlanPatched & launches ready node
+    const patch3 = commitDecide(
+      sink,
+      rejPatch.nextState,
+      {
+        type: "ProposePlanPatch",
+        projectId: "proj-1",
+        planId: "plan-defer",
+        coordinatorThreadId: "coord-1",
+        expectedRevision: 1,
+        reason: "Add approved node n4",
+        addNodes: [
+          { nodeId: "n4", stage: "implement", title: "N4", prompt: "N4", repoId: "repo-1" },
+        ],
+        decisionId: "dec-patch-3",
+      },
+      "cmd-patch-3",
+      now(),
+      nextId,
+    );
+    const appPatch = commitDecide(
+      sink,
+      patch3.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-patch-3",
+        optionId: "approve",
+      },
+      "cmd-app-patch-3",
+      now(),
+      nextId,
+    );
+    expect(appPatch.nextState.executionPlans["plan-defer"]?.revision).toBe(2);
+    expect(
+      appPatch.nextState.executionPlanNodes["plan-defer"]?.find((n) => n.nodeId === "n4")?.status,
+    ).toBe("running");
+    expect(findOutboxEffects(appPatch.outboxEffects, "START_TURN")).toHaveLength(1);
+
+    // RunIntegrationTrain on active running plan rejects non-audit targetNodeId
+    expect(() =>
+      decide(
+        appPatch.nextState,
+        {
+          type: "RunIntegrationTrain",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadIds: [n1Turn.payload.threadId],
+          planId: "plan-defer",
+          targetNodeId: "n1",
+        },
+        { now: now(), commandId: "cmd-non-audit-train", nextId },
+      ),
+    ).toThrow(/audit node/);
+  });
+
+  it("blocks RunVerification downgrade from red_green, validates RunIntegrationTrain plan target, scopes blockedNodeIds, and marks merged train tasks", async () => {
+    const nextId = makeSeqIds("guards");
+    const {
+      db,
+      journalDb,
+      sink,
+      state: baseState,
+      now,
+    } = seedProject(nextId, {
+      withContractCmd: false,
+    });
+
+    // Submit plan A (red_green implement node) and plan B (same nodeId "impl" in blocked state)
+    const subA = commitDecide(
+      sink,
+      baseState,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        planId: "plan-a",
+        coordinatorThreadId: "coord-1",
+        title: "Plan A",
+        goal: "Test guards",
+        nodes: [
+          {
+            nodeId: "impl",
+            stage: "implement",
+            title: "Impl A",
+            prompt: "Impl A",
+            repoId: "repo-1",
+            proofMode: "red_green",
+            reproCommandIds: ["cmd-test"],
+          },
+        ],
+        decisionId: "dec-a",
+      },
+      "cmd-sub-a",
+      now(),
+      nextId,
+    );
+    const appA = commitDecide(
+      sink,
+      subA.nextState,
+      { type: "ResolveDecision", projectId: "proj-1", decisionId: "dec-a", optionId: "approve" },
+      "cmd-app-a",
+      now(),
+      nextId,
+    );
+    const turnA = must(findOutboxEffects(appA.outboxEffects, "START_TURN")[0], "turnA");
+
+    // Submit Plan B with colliding nodeId "impl" and run startup recovery to block both active plans
+    const subB = commitDecide(
+      sink,
+      appA.nextState,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        planId: "plan-b",
+        coordinatorThreadId: "coord-1",
+        title: "Plan B",
+        goal: "Sibling plan",
+        nodes: [
+          {
+            nodeId: "impl",
+            stage: "implement",
+            title: "Impl B",
+            prompt: "Impl B",
+            repoId: "repo-1",
+          },
+        ],
+        decisionId: "dec-b",
+      },
+      "cmd-sub-b",
+      now(),
+      nextId,
+    );
+    const appB = commitDecide(
+      sink,
+      subB.nextState,
+      { type: "ResolveDecision", projectId: "proj-1", decisionId: "dec-b", optionId: "approve" },
+      "cmd-app-b",
+      now(),
+      nextId,
+    );
+    const turnB = must(findOutboxEffects(appB.outboxEffects, "START_TURN")[0], "turnB");
+    const dspA = commitDecide(
+      sink,
+      appB.nextState,
+      {
+        type: "DispatchTurn",
+        projectId: "proj-1",
+        threadId: turnA.payload.threadId,
+        turnId: turnA.payload.turnId,
+        engineSessionId: null,
+      },
+      "cmd-dsp-a",
+      now(),
+      nextId,
+    );
+    const strA = commitDecide(
+      sink,
+      dspA.nextState,
+      {
+        type: "StartTurnStreaming",
+        projectId: "proj-1",
+        threadId: turnA.payload.threadId,
+        turnId: turnA.payload.turnId,
+      },
+      "cmd-str-a",
+      now(),
+      nextId,
+    );
+    const dspB = commitDecide(
+      sink,
+      strA.nextState,
+      {
+        type: "DispatchTurn",
+        projectId: "proj-1",
+        threadId: turnB.payload.threadId,
+        turnId: turnB.payload.turnId,
+        engineSessionId: null,
+      },
+      "cmd-dsp-b",
+      now(),
+      nextId,
+    );
+    commitDecide(
+      sink,
+      dspB.nextState,
+      {
+        type: "StartTurnStreaming",
+        projectId: "proj-1",
+        threadId: turnB.payload.threadId,
+        turnId: turnB.payload.turnId,
+      },
+      "cmd-str-b",
+      now(),
+      nextId,
+    );
+
+    await runStartupRecovery({
+      mainDb: db,
+      journalDb,
+      eventSink: sink,
+      acquireServerLock: () => ({ acquired: true }),
+      now: () => now(),
+      nextId,
+    });
+    const recoveredState = db.readOrchestratorState();
+    expect(recoveredState.executionPlanNodes["plan-b"]?.[0]?.status).toBe("blocked");
+
+    // Escalate question scoped ONLY to threadA / plan-a node "impl"
+    const escA = commitDecide(
+      sink,
+      recoveredState,
+      {
+        type: "EscalateDecision",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        question: "Resume Plan A only?",
+        options: [{ id: "yes", label: "Yes", riskLevel: "low" }],
+        blockedThreadIds: [turnA.payload.threadId],
+        decisionId: "dec-q-a",
+      },
+      "cmd-esc-a",
+      now(),
+      nextId,
+    );
+    const resA = commitDecide(
+      sink,
+      escA.nextState,
+      { type: "ResolveDecision", projectId: "proj-1", decisionId: "dec-q-a", optionId: "yes" },
+      "cmd-res-q-a",
+      now(),
+      nextId,
+    );
+    expect(resA.nextState.executionPlanNodes["plan-a"]?.[0]?.status).toBe("running");
+    expect(resA.nextState.executionPlanNodes["plan-b"]?.[0]?.status).toBe("blocked");
+    const resTurnA = must(findOutboxEffects(resA.outboxEffects, "START_TURN")[0], "resTurnA");
+
+    // FinalizeIntegrationTrainAdoption marks member threads completed & tasks merged so ObserveRepositoryBase won't re-verify
+    const taskNow = now();
+    const taskSeed = commitDecide(
+      sink,
+      resA.nextState,
+      {
+        type: "UpsertTask",
+        projectId: "proj-1",
+        task: {
+          id: "task-a",
+          projectId: "proj-1",
+          title: "Task A",
+          assignedThreadId: turnA.payload.threadId,
+          arenaGroupId: null,
+          status: "in_progress",
+          createdAt: taskNow,
+          updatedAt: taskNow,
+        },
+      },
+      "cmd-task-a",
+      taskNow,
+      nextId,
+    );
+    // Complete the turn created by ResolveDecision(question) on thread A
+    const cpSeed = completeDecidedTurn(
+      sink,
+      taskSeed.nextState,
+      turnA.payload.threadId,
+      resTurnA.payload.turnId,
+      now,
+      nextId,
+      "sha-a",
+    );
+    const passRunA = must(findOutboxEffects(cpSeed.outboxEffects, "RUN_VERIFICATION")[0], "runA");
+
+    // Manual RunVerification on idle plan thread cannot downgrade proofMode or omit required reproCommandIds
+    expect(() =>
+      decide(
+        cpSeed.nextState,
+        {
+          type: "RunVerification",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadId: turnA.payload.threadId,
+          proofMode: "standard",
+        },
+        { now: now(), commandId: "cmd-downgrade", nextId },
+      ),
+    ).toThrow(/red_green/);
+    expect(() =>
+      decide(
+        cpSeed.nextState,
+        {
+          type: "RunVerification",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadId: turnA.payload.threadId,
+          reproCommandIds: [],
+        },
+        { now: now(), commandId: "cmd-drop-repro", nextId },
+      ),
+    ).toThrow(/reproCommandIds/);
+
+    const verA = commitDecide(
+      sink,
+      cpSeed.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: passRunA.payload.runId,
+        threadId: turnA.payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "tree-a",
+        mergedTreeHash: "merged-a",
+        verifiedCommitSha: "sha-a",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        redGreenProof: {
+          required: true,
+          satisfied: true,
+          reproCommandIds: ["cmd-test"],
+          reproTestPaths: ["a.test.ts"],
+          baseSha: "base-0",
+          redTreeHash: "red-a",
+          mergedTreeHash: "merged-a",
+          redExitCode: 1,
+          greenExitCode: 0,
+        },
+      },
+      "cmd-ver-a",
+      now(),
+      nextId,
+    );
+    // RunIntegrationTrain validates planId / targetNodeId cleanly (rejects non-running plan)
+    expect(() =>
+      decide(
+        verA.nextState,
+        {
+          type: "RunIntegrationTrain",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadIds: [turnA.payload.threadId],
+          planId: "plan-a",
+          targetNodeId: "impl",
+        },
+        { now: now(), commandId: "cmd-bad-train", nextId },
+      ),
+    ).toThrow(/status "completed"/);
+
+    const trainReq = commitDecide(
+      sink,
+      verA.nextState,
+      {
+        type: "RunIntegrationTrain",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        trainId: "train-merge-1",
+        threadIds: [turnA.payload.threadId],
+      },
+      "cmd-train-1",
+      now(),
+      nextId,
+    );
+    const recTrain = commitDecide(
+      sink,
+      trainReq.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...must(trainReq.nextState.integrationTrains["train-merge-1"], "train"),
+          status: "passed",
+          adoptable: true,
+          combinedTreeHash: "comb-1",
+          verifiedCommitSha: "sha-comb-1",
+          baseSha: "base-0",
+        },
+      },
+      "cmd-rec-train-1",
+      now(),
+      nextId,
+    );
+    const finTrain = commitDecide(
+      sink,
+      recTrain.nextState,
+      {
+        type: "FinalizeIntegrationTrainAdoption",
+        projectId: "proj-1",
+        trainId: "train-merge-1",
+        strategy: "merge",
+        adoptedCommit: "adopted-1",
+        mergedIntoBranch: "main",
+      },
+      "cmd-fin-train-1",
+      now(),
+      nextId,
+    );
+    expect(finTrain.nextState.threads[turnA.payload.threadId]?.status).toBe("completed");
+    expect(finTrain.nextState.tasks["task-a"]?.status).toBe("merged");
+
+    const obsAfter = commitDecide(
+      sink,
+      finTrain.nextState,
+      {
+        type: "ObserveRepositoryBase",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        baseBranch: "main",
+        baseRef: "refs/heads/main",
+        currentBaseSha: "adopted-1",
+      },
+      "cmd-obs-after",
+      now(),
+      nextId,
+    );
+    expect(findOutboxEffects(obsAfter.outboxEffects, "RUN_VERIFICATION")).toHaveLength(0);
+  });
 });

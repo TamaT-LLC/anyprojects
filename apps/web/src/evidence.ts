@@ -411,11 +411,13 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
         wsStatus = "failed";
         break;
       case "passed": {
-        const manifestMismatch =
-          liveManifestSha256 !== undefined &&
-          liveManifestSha256 !== null &&
-          latestWorkspaceRun.manifestSha256 !== liveManifestSha256;
-        if (manifestMismatch) {
+        if (!liveManifestSha256) {
+          wsStatus = "workspace_manifest_stale";
+          wsStale = true;
+          wsStaleReasons = [
+            "Live workspace manifest freshness is unverified since the last manifest verification run.",
+          ];
+        } else if (latestWorkspaceRun.manifestSha256 !== liveManifestSha256) {
           wsStatus = "workspace_manifest_stale";
           wsStale = true;
           wsStaleReasons = ["Workspace files changed since the last manifest verification run."];
