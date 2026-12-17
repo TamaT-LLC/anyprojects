@@ -745,7 +745,9 @@ export class VerificationRunner {
     const proofMode: ProofMode = options.proofMode ?? "standard";
     const redGreenRequired = proofMode === "red_green";
     const reproTestPaths = [...(testDelta.touchedTestPaths ?? [])];
-    let reproCommands: readonly VerificationCommandSpec[] = targetCommands;
+    // Never treat all commands as repro commands when reproCommandIds is omitted/empty;
+    // otherwise a prerequisite command failing in Red (e.g. build) would falsely count as Red proof.
+    let reproCommands: readonly VerificationCommandSpec[] = redGreenRequired ? [] : targetCommands;
     const missingRequestedReproIds: string[] = [];
     if (redGreenRequired && options.reproCommandIds && options.reproCommandIds.length > 0) {
       const targetById = new Map(targetCommands.map((cmd) => [cmd.id, cmd]));

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -2132,6 +2133,294 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
         ["repo-api", webRepoId].sort(),
       );
     } finally {
+      stopAutoApprove();
+      await client.close();
+    }
+  }, 45_000);
+
+  it("recovers cross-repo partial adoption across superseded Decision re-issues and handles Non-Git manifest/prep failures safely", async () => {
+    const dataDir = makeShortTempDir("ap78-r4-");
+    const verifyRoot = makeShortTempDir("ap78-vr4-");
+    const apiRepo = createRepoWithBareRemote("r4api-", { "api.js": "export const v = 1;\n" });
+    const webRepo = createRepoWithBareRemote("r4web-", { "web.js": "export const v = 1;\n" });
+    const acpScript = writePhase78MockAcpScript(dataDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      verifyRoot,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+    });
+    activeServers.push(server);
+
+    const client = await WsClient.connect(server.wsUrl);
+    const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, "proj-r4-x");
+    const stopAutoApproveNg = attachUnsandboxedAutoApprover(server, client, "proj-ng-r4");
+    try {
+      await client.sendCommand("cmd-proj-r4", {
+        type: "CreateProject",
+        projectId: "proj-r4-x",
+        repoId: "repo-api",
+        primaryThreadId: "coord-r4",
+        name: "Round 4 Recovery",
+        rootPath: apiRepo.repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      await client.sendCommand("cmd-attach-web-r4", {
+        type: "AttachRepository",
+        projectId: "proj-r4-x",
+        name: "Web",
+        rootPath: webRepo.repoPath,
+        defaultBaseBranch: "main",
+      });
+      const webRepoRecord = Object.values(server.commandQueue.getState().repositories).find(
+        (r) => r.projectId === "proj-r4-x" && r.id !== "repo-api",
+      );
+      if (!webRepoRecord) throw new Error("Expected webRepoRecord");
+      const webRepoId = webRepoRecord.id;
+      for (const rid of ["repo-api", webRepoId]) {
+        await client.sendCommand(`cmd-spec-r4-${rid}`, {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-r4-x",
+          repoId: rid,
+          commands: [
+            {
+              id: "ok",
+              label: "OK",
+              executable: process.execPath,
+              args: ["-e", "process.exit(0)"],
+              networkMode: "none",
+            },
+          ],
+          surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+          testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        });
+      }
+
+      const { mcpSockPath, udsMcpServer } = requireMcp(server);
+      const coordToken = udsMcpServer.issueCapabilityToken({
+        threadId: "coord-r4",
+        projectId: "proj-r4-x",
+        role: "coordinator",
+      }).token;
+      const submitRes = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        title: "Cross-repo D1 -> D2 recovery",
+        goal: "Recover after Repo A adopts and Repo B is re-verified",
+        planVersion: 2,
+        nodesJson: JSON.stringify([
+          {
+            nodeId: "api-impl",
+            stage: "implement",
+            repoId: "repo-api",
+            title: "API",
+            prompt: "EDIT_FILE:api.js=export const v = 2;",
+          },
+          {
+            nodeId: "web-impl",
+            stage: "implement",
+            repoId: webRepoId,
+            title: "Web",
+            prompt: "EDIT_FILE:web.js=export const v = 2;",
+          },
+        ]),
+      });
+      expect(submitRes.isError).toBe(false);
+      const planId = submitRes.payload.planId as string;
+      await client.sendCommand("cmd-app-r4", {
+        type: "ResolveDecision",
+        projectId: "proj-r4-x",
+        decisionId: submitRes.payload.decisionId as string,
+        optionId: "approve",
+      });
+
+      const d1 = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-r4-x", kind: "adopt", status: "pending" })
+            .find((d) => d.reason === "cross_repo_plan_verified" && d.sourceRefId === planId) ??
+          null,
+        20_000,
+        "cross-repo adopt D1",
+      );
+
+      // Fail Repo B after Repo A adopts cleanly
+      const origAdoptWorktree = server.gitWorktree.adoptWorktreeBranch.bind(server.gitWorktree);
+      let failWebOnce = true;
+      server.gitWorktree.adoptWorktreeBranch = async (opts) => {
+        if (failWebOnce && opts.repoId === webRepoId) {
+          failWebOnce = false;
+          throw new Error("Simulated Repo B failure after Repo A adoption");
+        }
+        return origAdoptWorktree(opts);
+      };
+      const apiBaseBefore = runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"]);
+      const d1Fail = await client.sendCommand("cmd-d1-partial", {
+        type: "ResolveDecision",
+        projectId: "proj-r4-x",
+        decisionId: d1.id,
+        optionId: "merge",
+      });
+      expect(d1Fail.t).toBe("command.error");
+      server.gitWorktree.adoptWorktreeBranch = origAdoptWorktree;
+      const apiBaseAfterD1 = runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"]);
+      expect(apiBaseAfterD1).not.toBe(apiBaseBefore);
+
+      // Advance Repo B's base branch & trigger ObserveRepositoryBase -> re-verifies Repo B -> supersedes D1 with D2!
+      writeFileSync(join(webRepo.repoPath, "extra.txt"), "upstream\n");
+      runGit(webRepo.repoPath, ["add", "extra.txt"]);
+      runGit(webRepo.repoPath, ["commit", "-m", "web base advance"]);
+      const webMovedSha = runGit(webRepo.repoPath, ["rev-parse", "refs/heads/main"]);
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "ObserveRepositoryBase",
+          projectId: "proj-r4-x",
+          repoId: webRepoId,
+          baseBranch: "main",
+          baseRef: "refs/heads/main",
+          currentBaseSha: webMovedSha,
+        },
+      });
+      if (!isOsSandboxAvailable()) {
+        // Unsandboxed runs do not auto-reverify on base advance; user explicitly triggers re-verification.
+        const webNode = (server.commandQueue.getState().executionPlanNodes[planId] ?? []).find(
+          (n) => n.nodeId === "web-impl",
+        );
+        if (!webNode?.assignedThreadId) throw new Error("Expected web-impl assignedThreadId");
+        await client.sendCommand("cmd-reverify-web-r4", {
+          type: "RunVerification",
+          projectId: "proj-r4-x",
+          repoId: webRepoId,
+          threadId: webNode.assignedThreadId,
+        });
+      }
+
+      const d2 = await waitFor(
+        () =>
+          server.mainDb
+            .listDecisions({ projectId: "proj-r4-x", kind: "adopt", status: "pending" })
+            .find(
+              (d) =>
+                d.reason === "cross_repo_plan_verified" &&
+                d.sourceRefId === planId &&
+                d.id !== d1.id,
+            ) ?? null,
+        20_000,
+        "superseded cross-repo adopt D2",
+      );
+      expect(server.mainDb.getDecision(d1.id)?.status).toBe("superseded");
+      expect(d2.evidence?.adoptedCommitsByRepoId?.["repo-api"]).toBe(apiBaseAfterD1);
+
+      // Merging D2 succeeds cleanly without STALE_BASE on already-adopted Repo A and merges Repo B!
+      const d2Merge = await client.sendCommand("cmd-d2-merge", {
+        type: "ResolveDecision",
+        projectId: "proj-r4-x",
+        decisionId: d2.id,
+        optionId: "merge",
+      });
+      expect(d2Merge.t).toBe("command.ack");
+      expect(runGit(apiRepo.repoPath, ["rev-parse", "refs/heads/main"])).toBe(apiBaseAfterD1);
+      expect(readFileSync(join(webRepo.repoPath, "web.js"), "utf8")).toContain(
+        "export const v = 2;",
+      );
+      expect(server.mainDb.getDecision(d2.id)?.status).toBe("resolved");
+
+      // Part B: Non-Git manifest refresh failure clears liveManifestSha256ByThread to "" & symlink workspace prep errors gracefully
+      await client.sendCommand("cmd-proj-ng-r4", {
+        type: "CreateProject",
+        projectId: "proj-ng-r4",
+        repoId: null,
+        primaryThreadId: "coord-ng-r4",
+        name: "NonGit Errors",
+        rootPath: null,
+        defaultBaseBranch: null,
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      await client.sendCommand("cmd-th-ng-r4", {
+        type: "CreateThread",
+        projectId: "proj-ng-r4",
+        threadId: "th-ng-r4",
+        role: "worker",
+        title: "NonGit Error Worker",
+        repoId: null,
+        preferredEngine: "codex",
+      });
+      const ngThread = server.commandQueue.getState().threads["th-ng-r4"];
+      if (!ngThread) throw new Error("Expected ngThread");
+      const ngDir = await ensureWorkspace(dataDir, ngThread);
+      writeFileSync(join(ngDir, "app.txt"), "hello\n");
+
+      await client.sendCommand("cmd-ws-ok-r4", {
+        type: "RunWorkspaceVerification",
+        projectId: "proj-ng-r4",
+        threadId: "th-ng-r4",
+        commands: [
+          {
+            id: "ws-ok",
+            label: "WS OK",
+            executable: process.execPath,
+            args: ["-e", "process.exit(0)"],
+            networkMode: "none",
+          },
+        ],
+      });
+      await waitFor(
+        () =>
+          server.mainDb
+            .listWorkspaceVerificationRuns({ threadId: "th-ng-r4" })
+            .find((r) => r.status === "passed") ?? null,
+        15_000,
+        "initial NG run passed",
+      );
+      expect(server.sessionManager.getLiveManifestSha256ByThread()["th-ng-r4"]).toBeTruthy();
+
+      // Introduce an unreadable file in workspaceDir:
+      // 1. refreshLiveWorkspaceManifest throws -> clears cached hash to "" and broadcasts LiveWorkspaceManifestUpdated("")
+      // 2. RunWorkspaceVerification catches ensureWorkspace/prep error inside try -> records status: "error" without crashing daemon!
+      const appFile = join(ngDir, "app.txt");
+      chmodSync(appFile, 0o000);
+      try {
+        await server.sessionManager.refreshNonGitManifestsForProject("proj-ng-r4");
+      } finally {
+        chmodSync(appFile, 0o644);
+      }
+      expect(server.sessionManager.getLiveManifestSha256ByThread()["th-ng-r4"]).toBe("");
+
+      // Remove workspace dir and create symlink at workspace path itself so ensureWorkspace throws inside executeWorkspaceVerificationRun
+      const outsideFile = join(dataDir, "outside-secret.txt");
+      writeFileSync(outsideFile, "secret");
+      rmSync(ngDir, { recursive: true, force: true });
+      symlinkSync(outsideFile, ngDir);
+      await client.sendCommand("cmd-ws-err-r4", {
+        type: "RunWorkspaceVerification",
+        projectId: "proj-ng-r4",
+        threadId: "th-ng-r4",
+        commands: [
+          {
+            id: "ws-err",
+            label: "WS Err",
+            executable: process.execPath,
+            args: ["-e", "process.exit(0)"],
+            networkMode: "none",
+          },
+        ],
+      });
+      const errRun = await waitFor(
+        () =>
+          server.mainDb
+            .listWorkspaceVerificationRuns({ threadId: "th-ng-r4" })
+            .find((r) => r.status === "error") ?? null,
+        15_000,
+        "symlink prep error run recorded cleanly",
+      );
+      expect(errRun.status).toBe("error");
+    } finally {
+      stopAutoApproveNg();
       stopAutoApprove();
       await client.close();
     }

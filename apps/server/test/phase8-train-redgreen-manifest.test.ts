@@ -1440,6 +1440,29 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
     expect(prereqFailRun.adoptable).toBe(false);
     expect(prereqFailRun.errorKind).toBe("red_prerequisite_failed");
     expect(prereqFailRun.redGreenProof?.failureReason).toBe("red_prerequisite_failed:lint");
+
+    // 3. proofMode: "red_green" WITHOUT explicit reproCommandIds MUST fail closed (cannot fall back to all commands
+    //    and misclassify a failing prerequisite like build/lint as a Red proof).
+    const missingReproDefault = await runWithLinuxSandboxApproval(runner, {
+      runId: "run-rg-omitted-repro",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      threadId: "th-rg-prereq-nobug",
+      worktreePath: wtNoBug.worktreePath,
+      checkpointRef: cpNoBug.refName,
+      baseBranch: "main",
+      spec: lintTestSpec,
+      proofMode: "red_green",
+      dataDir,
+      verifyRoot,
+      processScope: "p8-rg-order",
+    });
+    expect(missingReproDefault.status).toBe("failed");
+    expect(missingReproDefault.adoptable).toBe(false);
+    expect(missingReproDefault.errorKind).toBe("missing_repro_commands");
+    expect(missingReproDefault.redGreenProof?.satisfied).toBe(false);
+    expect(missingReproDefault.redGreenProof?.failureReason).toBe("missing_repro_commands");
   }, 30_000);
 
   it("AC-804 (Non-Git): preserves byte-exact LF file contents even when .gitattributes specifies eol=crlf", async () => {

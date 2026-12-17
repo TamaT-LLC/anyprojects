@@ -201,7 +201,9 @@ export function hasDownstreamAuditNode(
   if (!nodes) {
     return false;
   }
-  return nodes.some((n) => n.stage === "audit" && n.dependsOn.includes(nodeId));
+  return nodes.some(
+    (n) => n.stage === "audit" && n.status !== "cancelled" && n.dependsOn.includes(nodeId),
+  );
 }
 
 export function findPendingDecisionsByThreadAndKind(
@@ -1225,6 +1227,7 @@ export function buildCrossRepoAdoptDecision(input: {
   readonly trustLevel: TrustLevel;
   readonly reviewVerdict?: ReviewVerdict;
   readonly steerThreadId?: string | null;
+  readonly adoptedCommitsByRepoId?: Readonly<Record<string, string>>;
 }): Decision {
   const repoIds = Array.from(
     new Set(input.nodes.filter((n) => n.status !== "cancelled").map((n) => n.repoId)),
@@ -1271,6 +1274,14 @@ export function buildCrossRepoAdoptDecision(input: {
       action: "discard",
     },
   ];
+  const adoptedEntries = Object.entries(input.adoptedCommitsByRepoId ?? {});
+  const baseCrossSummary = input.reviewVerdict
+    ? `Cross-repo plan "${input.plan.title}" (${repoIds.join(", ")}); review=${input.reviewVerdict.verdict}`
+    : `Cross-repo plan "${input.plan.title}" verified across ${repoIds.join(", ")}`;
+  const adoptedSummarySuffix =
+    adoptedEntries.length > 0
+      ? ` (Already adopted: ${adoptedEntries.map(([rId, sha]) => `${rId}@${sha.slice(0, 7)}`).join(", ")})`
+      : "";
   return {
     id: input.ctx.nextId(),
     projectId: input.plan.projectId,
@@ -1291,9 +1302,10 @@ export function buildCrossRepoAdoptDecision(input: {
       input.trustLevel === "trusted" && !requestChanges ? "create_linked_prs" : null,
     evidence: {
       ...(input.reviewVerdict ? { reviewVerdictId: input.reviewVerdict.id } : {}),
-      summary: input.reviewVerdict
-        ? `Cross-repo plan "${input.plan.title}" (${repoIds.join(", ")}); review=${input.reviewVerdict.verdict}`
-        : `Cross-repo plan "${input.plan.title}" verified across ${repoIds.join(", ")}`,
+      ...(adoptedEntries.length > 0
+        ? { adoptedCommitsByRepoId: { ...input.adoptedCommitsByRepoId } }
+        : {}),
+      summary: `${baseCrossSummary}${adoptedSummarySuffix}`,
     },
     blockingScope: buildBlockingScope(
       input.state,

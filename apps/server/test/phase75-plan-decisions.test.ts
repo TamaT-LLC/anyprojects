@@ -3904,4 +3904,365 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       newRepoSpecHash,
     );
   });
+
+  it("validates single-parent audit verdicts, completes plans and emits adopt Decisions when patch cancels audit/last nodes, and rejects rerun on cancelled train nodes", () => {
+    const nextId = makeSeqIds("r4pat");
+    const { sink, state, now } = seedProject(nextId);
+
+    // Part A: Single-parent audit validation (reviewer identity, parent targetThreadId, exact parent mergedTreeHash)
+    const subSingle = commitDecide(
+      sink,
+      state,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-r4-single",
+        template: "custom",
+        planVersion: 2,
+        title: "Single-parent Audit",
+        goal: "Enforce exact single-parent review target & hash",
+        nodes: [
+          { nodeId: "impl", stage: "implement", title: "Impl", prompt: "Impl", repoId: "repo-1" },
+          {
+            nodeId: "audit",
+            stage: "audit",
+            title: "Audit",
+            prompt: "Audit",
+            repoId: "repo-1",
+            dependsOn: ["impl"],
+          },
+        ],
+        decisionId: "dec-r4-single",
+      },
+      "cmd-r4-sub-s",
+      now(),
+      nextId,
+    );
+    const appSingle = commitDecide(
+      sink,
+      subSingle.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-r4-single",
+        optionId: "approve",
+      },
+      "cmd-r4-app-s",
+      now(),
+      nextId,
+    );
+    const implTurn = must(findOutboxEffects(appSingle.outboxEffects, "START_TURN")[0], "implTurn");
+    const implDone = completeDecidedTurn(
+      sink,
+      appSingle.nextState,
+      implTurn.payload.threadId,
+      implTurn.payload.turnId,
+      now,
+      nextId,
+      "cp-r4-s",
+    );
+    const implRun = must(
+      findOutboxEffects(implDone.outboxEffects, "RUN_VERIFICATION")[0],
+      "implRun",
+    );
+    const implPass = commitDecide(
+      sink,
+      implDone.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: implRun.payload.runId,
+        threadId: implTurn.payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "head-r4-s",
+        mergedTreeHash: "merged-r4-s",
+        verifiedCommitSha: "sha-r4-s",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r4-pass-s",
+      now(),
+      nextId,
+    );
+    // Downstream audit is pending/running, so no adopt Decision yet
+    expect(
+      Object.values(implPass.nextState.decisions).filter(
+        (d) =>
+          d.kind === "adopt" && d.status === "pending" && d.threadId === implTurn.payload.threadId,
+      ),
+    ).toHaveLength(0);
+    const auditTurn = must(findOutboxEffects(implPass.outboxEffects, "START_TURN")[0], "auditTurn");
+
+    // Wrong targetThreadId -> INVALID_STATE
+    expect(() =>
+      decide(
+        implPass.nextState,
+        {
+          type: "RecordReviewVerdict",
+          projectId: "proj-1",
+          verdictId: "ver-wrong-target",
+          reviewerThreadId: auditTurn.payload.threadId,
+          targetThreadId: auditTurn.payload.threadId,
+          targetTreeHash: "merged-r4-s",
+          verdict: "approve",
+          independence: "independent",
+          reviewerFamily: "google",
+          findings: [],
+          summary: "bad target",
+        },
+        { now: now(), commandId: "cmd-bad-target", nextId },
+      ),
+    ).toThrow(/targetThreadId/);
+
+    // Wrong targetTreeHash -> INVALID_STATE
+    expect(() =>
+      decide(
+        implPass.nextState,
+        {
+          type: "RecordReviewVerdict",
+          projectId: "proj-1",
+          verdictId: "ver-wrong-hash",
+          reviewerThreadId: auditTurn.payload.threadId,
+          targetThreadId: implTurn.payload.threadId,
+          targetTreeHash: "head-r4-s",
+          verdict: "approve",
+          independence: "independent",
+          reviewerFamily: "google",
+          findings: [],
+          summary: "wrong hash",
+        },
+        { now: now(), commandId: "cmd-bad-hash", nextId },
+      ),
+    ).toThrow(/mergedTreeHash/);
+
+    // Part B: Patch cancels blocked audit node -> emits single-repo adopt, supersedes train repair_exhausted, & completes plan
+    const subCancelAudit = commitDecide(
+      sink,
+      implPass.nextState,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-r4-cancel-audit",
+        template: "custom",
+        planVersion: 2,
+        title: "Cancel Audit Patch",
+        goal: "Verify patch cancelling audit unblocks adopt & completes plan",
+        nodes: [
+          { nodeId: "impl-1", stage: "implement", title: "Impl 1", prompt: "1", repoId: "repo-1" },
+          { nodeId: "impl-2", stage: "implement", title: "Impl 2", prompt: "2", repoId: "repo-1" },
+          {
+            nodeId: "audit",
+            stage: "audit",
+            title: "Audit",
+            prompt: "Audit",
+            repoId: "repo-1",
+            dependsOn: ["impl-1", "impl-2"],
+          },
+        ],
+        decisionId: "dec-r4-ca",
+      },
+      "cmd-r4-sub-ca",
+      now(),
+      nextId,
+    );
+    const appCa = commitDecide(
+      sink,
+      subCancelAudit.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-r4-ca",
+        optionId: "approve",
+      },
+      "cmd-r4-app-ca",
+      now(),
+      nextId,
+    );
+    const [caT1, caT2] = findOutboxEffects(appCa.outboxEffects, "START_TURN");
+    const c1 = completeDecidedTurn(
+      sink,
+      appCa.nextState,
+      must(caT1, "caT1").payload.threadId,
+      must(caT1, "caT1").payload.turnId,
+      now,
+      nextId,
+      "cp-ca-1",
+    );
+    const c2 = completeDecidedTurn(
+      sink,
+      c1.nextState,
+      must(caT2, "caT2").payload.threadId,
+      must(caT2, "caT2").payload.turnId,
+      now,
+      nextId,
+      "cp-ca-2",
+    );
+    const r1 = must(findOutboxEffects(c1.outboxEffects, "RUN_VERIFICATION")[0], "r1");
+    const r2 = must(findOutboxEffects(c2.outboxEffects, "RUN_VERIFICATION")[0], "r2");
+    const p1 = commitDecide(
+      sink,
+      c2.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: r1.payload.runId,
+        threadId: must(caT1, "caT1").payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "h-ca-1",
+        mergedTreeHash: "m-ca-1",
+        verifiedCommitSha: "s-ca-1",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r4-p1",
+      now(),
+      nextId,
+    );
+    const p2 = commitDecide(
+      sink,
+      p1.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: r2.payload.runId,
+        threadId: must(caT2, "caT2").payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "h-ca-2",
+        mergedTreeHash: "m-ca-2",
+        verifiedCommitSha: "s-ca-2",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r4-p2",
+      now(),
+      nextId,
+    );
+    const caTrainEff = must(
+      findOutboxEffects(p2.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "caTrain",
+    );
+    const caTrainObj = must(
+      p2.nextState.integrationTrains[caTrainEff.payload.trainId],
+      "caTrainObj",
+    );
+    // Fail the train with unmergeable -> blocks "audit" and emits pending repair_exhausted Decision
+    const caTrainFail = commitDecide(
+      sink,
+      p2.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...caTrainObj,
+          status: "unmergeable",
+          adoptable: false,
+          updatedAt: now(),
+        },
+      },
+      "cmd-r4-train-fail",
+      now(),
+      nextId,
+    );
+    const staleRepairDec = must(
+      Object.values(caTrainFail.nextState.decisions).find(
+        (d) =>
+          d.kind === "repair_exhausted" &&
+          d.status === "pending" &&
+          d.sourceRefId === caTrainObj.id,
+      ),
+      "staleRepairDec",
+    );
+
+    // Propose and approve a patch cancelling the blocked "audit" node
+    const revCa = must(
+      caTrainFail.nextState.executionPlans["plan-r4-cancel-audit"]?.revision,
+      "revCa",
+    );
+    const patchCancelAudit = commitDecide(
+      sink,
+      caTrainFail.nextState,
+      {
+        type: "ProposePlanPatch",
+        projectId: "proj-1",
+        planId: "plan-r4-cancel-audit",
+        coordinatorThreadId: "coord-1",
+        expectedRevision: revCa,
+        reason: "Cancel blocked audit node",
+        addNodes: [],
+        cancelNodeIds: ["audit"],
+        decisionId: "dec-r4-patch-ca",
+      },
+      "cmd-r4-patch-ca",
+      now(),
+      nextId,
+    );
+    const appPatchCancelAudit = commitDecide(
+      sink,
+      patchCancelAudit.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-r4-patch-ca",
+        optionId: "approve",
+      },
+      "cmd-r4-app-patch-ca",
+      now(),
+      nextId,
+    );
+    // 1. Plan completes because remaining active nodes (impl-1, impl-2) are all verified!
+    expect(appPatchCancelAudit.nextState.executionPlans["plan-r4-cancel-audit"]?.status).toBe(
+      "completed",
+    );
+    // 2. hasDownstreamAuditNode excludes cancelled audit, so verified implement nodes receive adopt Decisions!
+    expect(
+      Object.values(appPatchCancelAudit.nextState.decisions).filter(
+        (d) =>
+          d.kind === "adopt" &&
+          d.status === "pending" &&
+          d.threadId === must(caT1, "caT1").payload.threadId,
+      ),
+    ).toHaveLength(1);
+    expect(
+      Object.values(appPatchCancelAudit.nextState.decisions).filter(
+        (d) =>
+          d.kind === "adopt" &&
+          d.status === "pending" &&
+          d.threadId === must(caT2, "caT2").payload.threadId,
+      ),
+    ).toHaveLength(1);
+    // 3. Stale train repair_exhausted Decision was superseded when audit was cancelled!
+    expect(appPatchCancelAudit.nextState.decisions[staleRepairDec.id]?.status).toBe("superseded");
+    // And even if someone tried to rerun directly via ResolveDecision on a cancelled node, it fails with INVALID_STATE
+    expect(() =>
+      decide(
+        // Test pre-cancellation decision object or check directly on cancelled node:
+        {
+          ...appPatchCancelAudit.nextState,
+          decisions: {
+            ...appPatchCancelAudit.nextState.decisions,
+            "forced-stale-repair": {
+              ...staleRepairDec,
+              id: "forced-stale-repair",
+              status: "pending",
+            },
+          },
+        },
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: "forced-stale-repair",
+          optionId: "rerun",
+        },
+        { now: now(), commandId: "cmd-r4-stale-rerun", nextId },
+      ),
+    ).toThrow(/terminal or cancelled/);
+  });
 });

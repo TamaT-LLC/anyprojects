@@ -818,6 +818,7 @@ export class SessionManager {
       this.updateLiveManifestSha256(threadId, live.manifestSha256);
       return live.manifestSha256;
     } catch {
+      this.updateLiveManifestSha256(threadId, "");
       return null;
     }
   }
@@ -6856,7 +6857,8 @@ export class SessionManager {
       .catch(() => undefined)
       .then(async () => {
         await this.executeWorkspaceVerificationRun(effect);
-      });
+      })
+      .catch(() => undefined);
     const tracked = runPromise.finally(() => {
       this.activeVerificationPromises.delete(tracked);
       if (this.verificationQueueByRepo.get(queueKey) === tracked) {
@@ -6896,35 +6898,35 @@ export class SessionManager {
     }
 
     const worktree = this.mainDb.getThreadWorktree(threadId);
-    const workspaceDir =
-      worktree?.worktreePath ??
-      this.sessions.get(threadId)?.cwd ??
-      (await ensureWorkspace(this.dataDir, thread));
-    const trustLevel = resolveThreadTrustLevel(state, threadId, turnId);
-    const approvedSnapshot =
-      effect.payload.approvedManifestSha256 && effect.payload.approvedSandboxMode
-        ? {
-            manifestSha256: effect.payload.approvedManifestSha256,
-            sandboxMode: effect.payload.approvedSandboxMode,
-            reasons: effect.payload.approvedReason ?? null,
-          }
-        : null;
-
-    const daemonPorts = Array.from(
-      new Set(
-        [
-          this.wsGateway.port,
-          ...this.wsGateway.getActivePreviewPorts(),
-          ...(this.getDaemonPorts?.() ?? []),
-        ].filter((p) => Number.isInteger(p) && p > 0),
-      ),
-    );
-    const blockedSocketPaths = this.getBlockedSocketPaths?.() ?? [];
-
     const controller = new AbortController();
     this.activeVerificationControllers.set(`workspace:${runId}`, controller);
 
     try {
+      const workspaceDir =
+        worktree?.worktreePath ??
+        this.sessions.get(threadId)?.cwd ??
+        (await ensureWorkspace(this.dataDir, thread));
+      const trustLevel = resolveThreadTrustLevel(state, threadId, turnId);
+      const approvedSnapshot =
+        effect.payload.approvedManifestSha256 && effect.payload.approvedSandboxMode
+          ? {
+              manifestSha256: effect.payload.approvedManifestSha256,
+              sandboxMode: effect.payload.approvedSandboxMode,
+              reasons: effect.payload.approvedReason ?? null,
+            }
+          : null;
+
+      const daemonPorts = Array.from(
+        new Set(
+          [
+            this.wsGateway.port,
+            ...this.wsGateway.getActivePreviewPorts(),
+            ...(this.getDaemonPorts?.() ?? []),
+          ].filter((p) => Number.isInteger(p) && p > 0),
+        ),
+      );
+      const blockedSocketPaths = this.getBlockedSocketPaths?.() ?? [];
+
       const finalRun = await runWorkspaceManifestVerification({
         runId,
         projectId,
@@ -7564,7 +7566,29 @@ export class SessionManager {
       for (let idx = 0; idx < targets.length; idx += 1) {
         const target = targets[idx];
         if (!target) continue;
-        const targetAdoptionId = `${decision.id}:${target.repo.id}`;
+        const targetAdoptionId =
+          target.kind === "train"
+            ? `xrepo:${plan.id}:${target.repo.id}:${target.train.id}`
+            : `xrepo:${plan.id}:${target.repo.id}:${target.verificationRun.id}`;
+        const recordedAdoptedCommit =
+          decision.evidence?.adoptedCommitsByRepoId?.[target.repo.id] ?? null;
+        if (
+          recordedAdoptedCommit &&
+          ((target.kind === "train" &&
+            target.train.status === "adopted" &&
+            target.train.adoptedCommit === recordedAdoptedCommit) ||
+            (target.kind === "thread" && target.thread.status === "completed"))
+        ) {
+          const mergedIntoBranch =
+            target.kind === "train"
+              ? (await this.resolveTrainAdoptContext(payload.projectId, target.train)).baseBranch
+              : target.worktree.baseBranch;
+          preflightAlreadyAdopted.push({
+            adoptedCommit: recordedAdoptedCommit,
+            mergedIntoBranch,
+          });
+          continue;
+        }
         if (target.kind === "train") {
           const ctx = await this.resolveTrainAdoptContext(payload.projectId, target.train);
           const pre = await this.integrationTrainService.preflightAdoptIntegrationTrainMerge({
@@ -7606,7 +7630,10 @@ export class SessionManager {
       for (let idx = 0; idx < targets.length; idx += 1) {
         const target = targets[idx];
         if (!target) continue;
-        const targetAdoptionId = `${decision.id}:${target.repo.id}`;
+        const targetAdoptionId =
+          target.kind === "train"
+            ? `xrepo:${plan.id}:${target.repo.id}:${target.train.id}`
+            : `xrepo:${plan.id}:${target.repo.id}:${target.verificationRun.id}`;
         const already = preflightAlreadyAdopted[idx];
         const threadIds =
           target.kind === "train"
