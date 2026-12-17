@@ -472,8 +472,9 @@ async function resolveHostPnpmStoreDir(hostEnv?: NodeJS.ProcessEnv): Promise<str
 export interface RunCommandInSandboxOptions {
   readonly runId: string;
   readonly threadId: string;
-  readonly repoPath: string;
-  readonly mergedTreeHash: string;
+  readonly repoPath?: string;
+  readonly mergedTreeHash?: string;
+  readonly materializeWorkspace?: (targetWorkspaceDir: string) => Promise<void>;
   readonly commands: readonly VerificationCommandSpec[];
   readonly dataDir: string;
   readonly verifyRoot: string;
@@ -665,12 +666,22 @@ export async function runCommandsInVerificationSandbox(
       mkdir(tmpDir, { recursive: true, mode: 0o700 }),
     ]);
 
-    await materializeMergedTree({
-      repoPath: options.repoPath,
-      mergedTreeHash: options.mergedTreeHash,
-      targetWorkspaceDir: workspaceDir,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    if (options.materializeWorkspace) {
+      await options.materializeWorkspace(workspaceDir);
+    } else {
+      if (!options.repoPath || !options.mergedTreeHash) {
+        throw new SandboxConfigurationError(
+          "sandbox_setup_error",
+          "repoPath and mergedTreeHash are required when materializeWorkspace is not provided",
+        );
+      }
+      await materializeMergedTree({
+        repoPath: options.repoPath,
+        mergedTreeHash: options.mergedTreeHash,
+        targetWorkspaceDir: workspaceDir,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    }
 
     const realWorkspaceDir = realpathSync(workspaceDir);
     const realHomeDir = realpathSync(homeDir);

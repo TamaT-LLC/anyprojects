@@ -964,6 +964,7 @@ export interface RequestIntegrationTrainApprovalCommand {
   readonly testDelta: TestDeltaSummary;
   readonly sandboxMode: VerificationSandboxMode;
   readonly reason: string;
+  readonly specHash?: string;
   readonly decisionId?: string;
 }
 

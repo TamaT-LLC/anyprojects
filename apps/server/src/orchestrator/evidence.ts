@@ -1145,6 +1145,7 @@ export function buildIntegrationTrainAdoptDecision(input: {
   readonly reviewVerdict?: ReviewVerdict;
 }): Decision {
   const requestChanges = input.reviewVerdict?.verdict === "request_changes";
+  const commentOnly = input.reviewVerdict?.verdict === "comment";
   const memberThreadIds = input.train.members.map((m) => m.threadId);
   return {
     id: input.ctx.nextId(),
@@ -1158,7 +1159,9 @@ export function buildIntegrationTrainAdoptDecision(input: {
     reason: "integration_train_passed",
     question: requestChanges
       ? `Integration train (${memberThreadIds.length} workers) passed verification, but audit requested changes.`
-      : `Integration train (${memberThreadIds.length} workers) passed verification & audit. Adopt combined changes?`,
+      : commentOnly
+        ? `Integration train (${memberThreadIds.length} workers) passed verification with audit comments. Adopt combined changes?`
+        : `Integration train (${memberThreadIds.length} workers) passed verification & audit. Adopt combined changes?`,
     options: [
       {
         id: "merge",
@@ -1173,6 +1176,13 @@ export function buildIntegrationTrainAdoptDecision(input: {
         consequenceSummary: "Push integration train verified tree to PR branch",
         riskLevel: "low",
         action: "pr",
+      },
+      {
+        id: "steer",
+        label: "Steer implement worker",
+        consequenceSummary: "Send follow-up edits to a member implement worker",
+        riskLevel: "low",
+        action: "steer",
       },
       {
         id: "discard",
@@ -1214,48 +1224,76 @@ export function buildCrossRepoAdoptDecision(input: {
   readonly nodes: readonly ExecutionPlanNode[];
   readonly trustLevel: TrustLevel;
   readonly reviewVerdict?: ReviewVerdict;
+  readonly steerThreadId?: string | null;
 }): Decision {
   const repoIds = Array.from(
     new Set(input.nodes.filter((n) => n.status !== "cancelled").map((n) => n.repoId)),
   );
+  const requestChanges = input.reviewVerdict?.verdict === "request_changes";
+  const commentOnly = input.reviewVerdict?.verdict === "comment";
+  const fallbackSteerThreadId =
+    input.steerThreadId ??
+    input.nodes.find(
+      (n) => n.status !== "cancelled" && n.stage === "implement" && n.assignedThreadId,
+    )?.assignedThreadId ??
+    null;
+  const options: DecisionOption[] = [
+    {
+      id: "create_linked_prs",
+      label: "Create linked PRs",
+      consequenceSummary: `Push verified trees and link PRs across ${repoIds.length} repositories`,
+      riskLevel: "low",
+      action: "pr",
+    },
+    {
+      id: "merge",
+      label: "Merge all verified repos",
+      consequenceSummary: `Atomically adopt verified trees across ${repoIds.length} repositories`,
+      riskLevel: "medium",
+      action: "merge",
+    },
+    ...(fallbackSteerThreadId !== null
+      ? [
+          {
+            id: "steer",
+            label: "Steer implement worker",
+            consequenceSummary: "Send follow-up edits before cross-repo adoption",
+            riskLevel: "low" as const,
+            action: "steer" as const,
+          },
+        ]
+      : []),
+    {
+      id: "discard",
+      label: "Discard",
+      consequenceSummary: "Close cross-repo plan adoption without merging",
+      riskLevel: "medium",
+      action: "discard",
+    },
+  ];
   return {
     id: input.ctx.nextId(),
     projectId: input.plan.projectId,
-    threadId: null,
+    threadId: fallbackSteerThreadId,
     kind: "adopt",
     status: "pending",
     trustLevel: input.trustLevel,
     sourceRefId: input.plan.id,
-    riskLevel: "low",
+    riskLevel: requestChanges ? "medium" : "low",
     reason: "cross_repo_plan_verified",
-    question: `All ${repoIds.length} repositories in "${input.plan.title}" verified. Create linked PRs or adopt?`,
-    options: [
-      {
-        id: "create_linked_prs",
-        label: "Create linked PRs",
-        consequenceSummary: `Push verified trees and link PRs across ${repoIds.length} repositories`,
-        riskLevel: "low",
-        action: "pr",
-      },
-      {
-        id: "merge",
-        label: "Merge all verified repos",
-        consequenceSummary: `Atomically adopt verified trees across ${repoIds.length} repositories`,
-        riskLevel: "medium",
-        action: "merge",
-      },
-      {
-        id: "discard",
-        label: "Discard",
-        consequenceSummary: "Close cross-repo plan adoption without merging",
-        riskLevel: "medium",
-        action: "discard",
-      },
-    ],
-    recommendedOptionId: input.trustLevel === "trusted" ? "create_linked_prs" : null,
+    question: requestChanges
+      ? `Cross-repo plan "${input.plan.title}" audit requested changes (${input.reviewVerdict?.summary ?? ""}). Steer worker or adopt?`
+      : commentOnly
+        ? `Cross-repo plan "${input.plan.title}" received audit comments. Create linked PRs, adopt, or steer?`
+        : `All ${repoIds.length} repositories in "${input.plan.title}" verified. Create linked PRs or adopt?`,
+    options,
+    recommendedOptionId:
+      input.trustLevel === "trusted" && !requestChanges ? "create_linked_prs" : null,
     evidence: {
       ...(input.reviewVerdict ? { reviewVerdictId: input.reviewVerdict.id } : {}),
-      summary: `Cross-repo plan "${input.plan.title}" verified across ${repoIds.join(", ")}`,
+      summary: input.reviewVerdict
+        ? `Cross-repo plan "${input.plan.title}" (${repoIds.join(", ")}); review=${input.reviewVerdict.verdict}`
+        : `Cross-repo plan "${input.plan.title}" verified across ${repoIds.join(", ")}`,
     },
     blockingScope: buildBlockingScope(
       input.state,

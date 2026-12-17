@@ -1,9 +1,7 @@
-import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, type Dirent } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   computeVerificationSpecHash,
   computeWorkspaceManifestHash,
@@ -19,9 +17,6 @@ import {
   isOsSandboxAvailable,
   runCommandsInVerificationSandbox,
 } from "../verification/sandbox.js";
-import { chunkPathsByByteBudget, createIsolatedGitEnv } from "./checkpoint.js";
-
-const execFileAsync = promisify(execFile);
 
 function compareCodeUnits(a: string, b: string): number {
   if (a < b) return -1;
@@ -101,148 +96,48 @@ export async function computeLiveWorkspaceManifest(
   };
 }
 
-async function runGitUpdateIndexInfo(
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  records: readonly string[],
-  signal?: AbortSignal,
-): Promise<void> {
-  if (records.length === 0) {
-    return;
+async function copyVerifiedManifestEntries(params: {
+  readonly sourceRoot: string;
+  readonly targetRoot: string;
+  readonly entries: readonly WorkspaceManifestEntry[];
+  readonly expectedManifestSha256: string;
+}): Promise<void> {
+  for (const entry of params.entries) {
+    const srcPath = join(params.sourceRoot, entry.path);
+    const srcStat = await lstat(srcPath);
+    if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+      throw new Error(`Workspace entry ${entry.path} changed to non-regular file during staging`);
+    }
+    const dstPath = join(params.targetRoot, entry.path);
+    await mkdir(dirname(dstPath), { recursive: true, mode: 0o700 });
+    await copyFile(srcPath, dstPath);
+    await chmod(dstPath, entry.executable ? 0o755 : 0o644);
   }
-  const payload = `${records.join("\0")}\0`;
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn("git", ["update-index", "-z", "--index-info"], {
-      cwd,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-      ...(signal ? { signal } : {}),
-    });
-    const stderrChunks: Buffer[] = [];
-    let settled = false;
-    const finish = (err?: Error) => {
-      if (!settled) {
-        settled = true;
-        if (err) {
-          rejectPromise(err);
-        } else {
-          resolvePromise();
-        }
-      }
-    };
-    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
-    child.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
-    child.stdin.on("error", () => undefined);
-    child.on("close", (code) => {
-      if (code === 0) {
-        finish();
-      } else {
-        const detail = Buffer.concat(stderrChunks).toString("utf8").trim();
-        finish(new Error(`git update-index -z --index-info failed (exit ${code}): ${detail}`));
-      }
-    });
-    child.stdin.end(payload, "utf8");
-  });
+  const copiedManifest = await computeLiveWorkspaceManifest(params.targetRoot);
+  if (copiedManifest.manifestSha256 !== params.expectedManifestSha256) {
+    throw new Error(
+      `Workspace files changed after manifest computation (${copiedManifest.manifestSha256} !== ${params.expectedManifestSha256})`,
+    );
+  }
 }
 
-async function stageManifestIntoEphemeralGitTree(params: {
+async function stageVerifiedManifestSnapshot(params: {
   readonly workspaceDir: string;
   readonly entries: readonly WorkspaceManifestEntry[];
   readonly expectedManifestSha256: string;
   readonly stageParentDir: string;
-  readonly signal?: AbortSignal;
-}): Promise<{ readonly stageDir: string; readonly treeHash: string }> {
-  const stageDir = await mkdtemp(join(params.stageParentDir, ".ws-stage-"));
-  const snapshotDir = join(stageDir, ".ws-snapshot");
-  const gitEnv = createIsolatedGitEnv();
-  const cmdOpts = {
-    cwd: stageDir,
-    env: gitEnv,
-    maxBuffer: 32 * 1024 * 1024,
-    ...(params.signal ? { signal: params.signal } : {}),
-  };
-
+}): Promise<string> {
+  const snapshotDir = await mkdtemp(join(params.stageParentDir, ".ws-snapshot-"));
   try {
-    await execFileAsync("git", ["init", "-q"], cmdOpts);
-    const gitDir = join(stageDir, ".git");
-    const tmpIndexPath = join(stageDir, ".ws-index");
-    const indexEnv: NodeJS.ProcessEnv = {
-      ...gitEnv,
-      GIT_DIR: gitDir,
-      GIT_INDEX_FILE: tmpIndexPath,
-    };
-
-    // Copy workspace entries into an isolated snapshot directory, then re-hash and verify
-    // against expectedManifestSha256 before feeding git hash-object so concurrent mutations
-    // cannot sneak unapproved contents into execution (TOCTOU protection).
-    await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
-    for (const entry of params.entries) {
-      const srcPath = join(params.workspaceDir, entry.path);
-      const srcStat = await lstat(srcPath);
-      if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
-        throw new Error(`Workspace entry ${entry.path} changed to non-regular file during staging`);
-      }
-      const dstPath = join(snapshotDir, entry.path);
-      await mkdir(dirname(dstPath), { recursive: true, mode: 0o700 });
-      await copyFile(srcPath, dstPath);
-      await chmod(dstPath, entry.executable ? 0o755 : 0o644);
-    }
-    const stagedManifest = await computeLiveWorkspaceManifest(snapshotDir);
-    if (stagedManifest.manifestSha256 !== params.expectedManifestSha256) {
-      throw new Error(
-        `Workspace files changed after manifest computation (${stagedManifest.manifestSha256} !== ${params.expectedManifestSha256})`,
-      );
-    }
-
-    if (params.entries.length === 0) {
-      await rm(snapshotDir, { recursive: true, force: true });
-      const emptyTreeRes = await execFileAsync("git", ["write-tree"], {
-        cwd: stageDir,
-        env: indexEnv,
-        ...(params.signal ? { signal: params.signal } : {}),
-      });
-      return { stageDir, treeHash: emptyTreeRes.stdout.trim() };
-    }
-
-    const indexInfoRecords: string[] = [];
-    for (const chunk of chunkPathsByByteBudget(
-      params.entries.map((entry) => join(snapshotDir, entry.path)),
-    )) {
-      // Match entry order by slicing the corresponding entry objects for this chunk.
-      const startIndex = indexInfoRecords.length;
-      const hashRes = await execFileAsync("git", ["hash-object", "-w", "--", ...chunk], {
-        cwd: stageDir,
-        env: indexEnv,
-        maxBuffer: 32 * 1024 * 1024,
-        ...(params.signal ? { signal: params.signal } : {}),
-      });
-      const oids = hashRes.stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-      if (oids.length !== chunk.length) {
-        throw new Error(
-          `git hash-object returned ${oids.length} OIDs for ${chunk.length} workspace files`,
-        );
-      }
-      for (let i = 0; i < chunk.length; i += 1) {
-        const entry = params.entries[startIndex + i] as WorkspaceManifestEntry;
-        const oid = oids[i] as string;
-        const mode = entry.executable ? "100755" : "100644";
-        indexInfoRecords.push(`${mode} ${oid}\t${entry.path}`);
-      }
-    }
-
-    await rm(snapshotDir, { recursive: true, force: true });
-    await runGitUpdateIndexInfo(stageDir, indexEnv, indexInfoRecords, params.signal);
-    const writeRes = await execFileAsync("git", ["write-tree"], {
-      cwd: stageDir,
-      env: indexEnv,
-      ...(params.signal ? { signal: params.signal } : {}),
+    await copyVerifiedManifestEntries({
+      sourceRoot: params.workspaceDir,
+      targetRoot: snapshotDir,
+      entries: params.entries,
+      expectedManifestSha256: params.expectedManifestSha256,
     });
-    return { stageDir, treeHash: writeRes.stdout.trim() };
+    return snapshotDir;
   } catch (err) {
-    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
     throw err;
   }
 }
@@ -401,20 +296,27 @@ export async function runWorkspaceManifestVerification(
     options.verifyRoot,
   );
 
-  const staged = await stageManifestIntoEphemeralGitTree({
+  const snapshotDir = await stageVerifiedManifestSnapshot({
     workspaceDir: manifest.workspaceDir,
     entries: manifest.entries,
     expectedManifestSha256: manifest.manifestSha256,
     stageParentDir: realVerifyRoot,
-    ...(options.signal ? { signal: options.signal } : {}),
   });
 
   try {
     const execRes = await runCommandsInVerificationSandbox({
       runId: options.runId,
       threadId: options.threadId,
-      repoPath: staged.stageDir,
-      mergedTreeHash: staged.treeHash,
+      // Materialize directly from the verified immutable snapshot without passing through Git
+      // so `.gitattributes` / `core.autocrlf` cannot alter approved bytes.
+      materializeWorkspace: async (targetWorkspaceDir) => {
+        await copyVerifiedManifestEntries({
+          sourceRoot: snapshotDir,
+          targetRoot: targetWorkspaceDir,
+          entries: manifest.entries,
+          expectedManifestSha256: manifest.manifestSha256,
+        });
+      },
       commands: options.commands,
       dataDir: options.dataDir,
       verifyRoot: options.verifyRoot,
@@ -452,6 +354,6 @@ export async function runWorkspaceManifestVerification(
       endedAt: now(),
     };
   } finally {
-    await rm(staged.stageDir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

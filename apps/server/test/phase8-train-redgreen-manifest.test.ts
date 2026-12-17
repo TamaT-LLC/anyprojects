@@ -1441,4 +1441,36 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
     expect(prereqFailRun.errorKind).toBe("red_prerequisite_failed");
     expect(prereqFailRun.redGreenProof?.failureReason).toBe("red_prerequisite_failed:lint");
   }, 30_000);
+
+  it("AC-804 (Non-Git): preserves byte-exact LF file contents even when .gitattributes specifies eol=crlf", async () => {
+    const dataDir = makeTempDir("anyprojects-p8-ws-crlf-data-");
+    const verifyRoot = makeTempDir("anyprojects-p8-ws-crlf-verify-");
+    const workspaceDir = makeTempDir("anyprojects-p8-ws-crlf-dir-");
+    writeFileSync(join(workspaceDir, ".gitattributes"), "* text eol=crlf\n", "utf8");
+    writeFileSync(
+      join(workspaceDir, "script.js"),
+      "const fs = require('node:fs');\nconst self = fs.readFileSync(__filename, 'utf8');\nif (self.includes('\\r')) process.exit(1);\n",
+      "utf8",
+    );
+    const run = await runWorkspaceWithLinuxSandboxApproval({
+      runId: "ws-crlf-exact",
+      projectId: "proj-1",
+      threadId: "th-ws-crlf",
+      workspaceDir,
+      commands: [
+        {
+          id: "check-lf",
+          label: "Verify exact LF bytes",
+          executable: process.execPath,
+          args: ["script.js"],
+          networkMode: "none",
+        },
+      ],
+      dataDir,
+      verifyRoot,
+      processScope: "p8-ws-crlf",
+    });
+    expect(run.status).toBe("passed");
+    expect(run.executedCommandIds).toEqual(["check-lf"]);
+  }, 30_000);
 });

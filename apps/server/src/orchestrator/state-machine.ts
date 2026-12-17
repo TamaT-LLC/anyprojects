@@ -11414,14 +11414,16 @@ export function decide(
         planVerificationExtras.reproCommandIds.length > 0 &&
         command.reproCommandIds !== undefined
       ) {
+        const planIds = new Set(planVerificationExtras.reproCommandIds);
         const providedIds = new Set(command.reproCommandIds);
         const missingRequired = planVerificationExtras.reproCommandIds.filter(
           (id) => !providedIds.has(id),
         );
-        if (missingRequired.length > 0) {
+        const extraIds = command.reproCommandIds.filter((id) => !planIds.has(id));
+        if (missingRequired.length > 0 || extraIds.length > 0) {
           throw new OrchestratorError(
             "INVALID_STATE",
-            `Manual verification cannot omit required plan reproCommandIds: ${missingRequired.join(", ")}.`,
+            `Manual verification must match required plan reproCommandIds [${planVerificationExtras.reproCommandIds.join(", ")}] (missing=[${missingRequired.join(", ")}], extra=[${extraIds.join(", ")}]).`,
           );
         }
       }
@@ -11988,6 +11990,13 @@ export function decide(
           }
           const linkedTrain = state.integrationTrains[decision.sourceRefId];
           if (linkedTrain && action === "rerun") {
+            const currentSpec = getRepoVerificationSpec(state, linkedTrain.repoId);
+            if (!currentSpec || currentSpec.commands.length === 0) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Repository ${linkedTrain.repoId} has no configured verification commands to re-run integration train ${linkedTrain.id}.`,
+              );
+            }
             const trainId = ctx.nextId();
             const rerunTrain: IntegrationTrain = {
               ...linkedTrain,
@@ -11995,6 +12004,7 @@ export function decide(
               combinedTreeHash: null,
               verifiedCommitSha: null,
               verificationRunId: null,
+              specHash: currentSpec.specHash,
               adoptable: false,
               conflictingThreadId: null,
               conflictingFiles: [],
@@ -13006,6 +13016,29 @@ export function decide(
               },
               makeThreadStatusEvent(ctx, command.projectId, targetThread.id, "running"),
             );
+            const steerPlanNode = findPlanNode(state, targetThread.planId, targetThread.planNodeId);
+            if (
+              steerPlanNode &&
+              targetThread.planId &&
+              state.executionPlans[targetThread.planId]?.status === "completed"
+            ) {
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: steerPlanNode.repoId,
+                aggregateKind: "plan",
+                aggregateId: targetThread.planId,
+                eventType: "ExecutionPlanNodeUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  planId: targetThread.planId,
+                  node: steerPlanNode,
+                  planStatus: "running",
+                },
+              });
+            }
             maybeReopenReadyArenaForThread(state, ctx, command.projectId, targetThread.id, events);
             outboxEffects.push({
               id: ctx.nextId(),
@@ -14752,10 +14785,29 @@ export function decide(
       });
 
       if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
-        if (command.verdict !== "approve") {
-          return finalizeDecision(state, events, outboxEffects);
-        }
-        if (auditNode.status !== "verified") {
+        const currentPlan = state.executionPlans[reviewerThread.planId];
+        if (command.verdict === "approve") {
+          if (auditNode.status !== "verified") {
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: auditNode.repoId,
+              aggregateKind: "plan",
+              aggregateId: reviewerThread.planId,
+              eventType: "ExecutionPlanNodeUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt,
+              payload: {
+                planId: reviewerThread.planId,
+                node: { ...auditNode, status: "verified" },
+              },
+            });
+          }
+        } else if (
+          command.verdict === "request_changes" &&
+          (auditNode.status === "verified" || currentPlan?.status === "completed")
+        ) {
           events.push({
             eventId: ctx.nextId(),
             projectId: command.projectId,
@@ -14768,10 +14820,15 @@ export function decide(
             createdAt,
             payload: {
               planId: reviewerThread.planId,
-              node: { ...auditNode, status: "verified" },
+              node: {
+                ...auditNode,
+                status: auditNode.status === "verified" ? "running" : auditNode.status,
+              },
+              ...(currentPlan?.status === "completed" ? { planStatus: "running" as const } : {}),
             },
           });
         }
+
         let workingState = applyEventsToState(state, events);
         const planNodes = workingState.executionPlanNodes[reviewerThread.planId] ?? [];
         const multiRepo = isMultiRepoExecutionPlan(planNodes);
@@ -14811,14 +14868,113 @@ export function decide(
             events.push(...adoptEv);
             workingState = applyEventsToState(workingState, adoptEv);
           }
-          workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
-            workingState,
-            ctx,
-            command.projectId,
-            reviewerThread.planId,
-            events,
-            verdict,
-          );
+          if (multiRepo && command.verdict !== "approve") {
+            const updatedPlan = workingState.executionPlans[reviewerThread.planId];
+            if (updatedPlan) {
+              const prevCrossAdopt = findPendingDecisionBySourceRef(
+                workingState,
+                "adopt",
+                updatedPlan.id,
+              );
+              if (prevCrossAdopt) {
+                const invEv: DomainEvent[] = [];
+                emitInvalidateDecision(
+                  ctx,
+                  prevCrossAdopt,
+                  "superseded",
+                  "audit_verdict_recorded",
+                  invEv,
+                );
+                events.push(...invEv);
+                workingState = applyEventsToState(workingState, invEv);
+              }
+              let trustLevel: TrustLevel = "trusted";
+              for (const n of planNodes) {
+                if (
+                  n.assignedThreadId &&
+                  resolveThreadTrustLevel(workingState, n.assignedThreadId) === "untrusted"
+                ) {
+                  trustLevel = "untrusted";
+                  break;
+                }
+              }
+              const crossEv: DomainEvent[] = [];
+              emitUpsertDecisionEvent(
+                ctx,
+                buildCrossRepoAdoptDecision({
+                  state: workingState,
+                  ctx,
+                  plan: updatedPlan,
+                  nodes: planNodes,
+                  trustLevel,
+                  reviewVerdict: verdict,
+                  steerThreadId: targetThread.id,
+                }),
+                crossEv,
+              );
+              events.push(...crossEv);
+              workingState = applyEventsToState(workingState, crossEv);
+            }
+          }
+          if (command.verdict === "approve") {
+            workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+              workingState,
+              ctx,
+              command.projectId,
+              reviewerThread.planId,
+              events,
+              verdict,
+            );
+          }
+          return { events, outboxEffects, nextState: workingState };
+        }
+        if (multiRepo && command.verdict !== "approve") {
+          const updatedPlan = workingState.executionPlans[reviewerThread.planId];
+          if (updatedPlan) {
+            const prevCrossAdopt = findPendingDecisionBySourceRef(
+              workingState,
+              "adopt",
+              updatedPlan.id,
+            );
+            if (prevCrossAdopt) {
+              const invEv: DomainEvent[] = [];
+              emitInvalidateDecision(
+                ctx,
+                prevCrossAdopt,
+                "superseded",
+                "audit_verdict_recorded",
+                invEv,
+              );
+              events.push(...invEv);
+              workingState = applyEventsToState(workingState, invEv);
+            }
+            let trustLevel: TrustLevel = "trusted";
+            for (const n of planNodes) {
+              if (
+                n.assignedThreadId &&
+                resolveThreadTrustLevel(workingState, n.assignedThreadId) === "untrusted"
+              ) {
+                trustLevel = "untrusted";
+                break;
+              }
+            }
+            const crossEv: DomainEvent[] = [];
+            emitUpsertDecisionEvent(
+              ctx,
+              buildCrossRepoAdoptDecision({
+                state: workingState,
+                ctx,
+                plan: updatedPlan,
+                nodes: planNodes,
+                trustLevel,
+                reviewVerdict: verdict,
+                steerThreadId: targetThread.id,
+              }),
+              crossEv,
+            );
+            events.push(...crossEv);
+            workingState = applyEventsToState(workingState, crossEv);
+          }
           return { events, outboxEffects, nextState: workingState };
         }
       }
@@ -15043,6 +15199,7 @@ export function decide(
           `IntegrationTrain ${command.trainId} not found in project ${command.projectId}`,
         );
       }
+      const effectiveSpecHash = command.specHash ?? existingTrain.specHash;
       const awaitingRun: VerificationRun = {
         ...buildQueuedVerificationRun({
           id: command.runId,
@@ -15051,7 +15208,7 @@ export function decide(
           threadId: command.threadId,
           turnId: null,
           checkpointRef: `refs/anyprojects/trains/${command.projectId}/${command.trainId}`,
-          specHash: existingTrain.specHash,
+          specHash: effectiveSpecHash,
           requestedScope: "full_adoptable",
           baseRef: command.baseRef,
           baseTarget: "local",
@@ -15084,6 +15241,7 @@ export function decide(
         combinedTreeHash: command.combinedTreeHash,
         verifiedCommitSha: command.verifiedCommitSha,
         verificationRunId: awaitingRun.id,
+        specHash: effectiveSpecHash,
         status: "running",
         updatedAt: ctx.now,
       };
@@ -15154,6 +15312,14 @@ export function decide(
           createdAt: ctx.now,
           payload: { run: command.verificationRun },
         });
+      } else {
+        const existingTrain = state.integrationTrains[command.train.id];
+        const linkedRun = existingTrain?.verificationRunId
+          ? state.verificationRuns[existingTrain.verificationRunId]
+          : undefined;
+        if (linkedRun && isVerificationRunInflight(linkedRun.status)) {
+          emitVerificationInterrupted(ctx, linkedRun, "integration_train_halted", events);
+        }
       }
       events.push({
         eventId: ctx.nextId(),

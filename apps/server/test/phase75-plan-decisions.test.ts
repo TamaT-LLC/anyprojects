@@ -2418,6 +2418,19 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         { now: now(), commandId: "cmd-drop-repro", nextId },
       ),
     ).toThrow(/reproCommandIds/);
+    expect(() =>
+      decide(
+        cpSeed.nextState,
+        {
+          type: "RunVerification",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadId: turnA.payload.threadId,
+          reproCommandIds: [...(passRunA.payload.reproCommandIds ?? []), "extra-repro-cmd"],
+        },
+        { now: now(), commandId: "cmd-extra-repro", nextId },
+      ),
+    ).toThrow(/reproCommandIds/);
 
     const verA = commitDecide(
       sink,
@@ -3506,5 +3519,389 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     );
     expect(unblockC.nextState.executionPlans["plan-fanin-blocked-resume"]?.status).toBe("running");
     expect(findOutboxEffects(unblockC.outboxEffects, "START_TURN")).toHaveLength(1);
+  });
+
+  it("emits non-recommended adopt+steer Decisions on audit request_changes, interrupts queued train run on early failure, and refreshes train specHash across rerun + approval", () => {
+    const nextId = makeSeqIds("r3fix");
+    const { sink, state, now } = seedProject(nextId);
+
+    // 1. Fan-in plan: impl-a + impl-b -> audit
+    const sub = commitDecide(
+      sink,
+      state,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-r3-audit",
+        template: "custom",
+        planVersion: 2,
+        title: "Round 3 Audit & Train SpecHash",
+        goal: "Verify request_changes, early train halt, and train specHash refresh",
+        nodes: [
+          { nodeId: "impl-a", stage: "implement", title: "Impl A", prompt: "A", repoId: "repo-1" },
+          { nodeId: "impl-b", stage: "implement", title: "Impl B", prompt: "B", repoId: "repo-1" },
+          {
+            nodeId: "audit",
+            stage: "audit",
+            title: "Audit",
+            prompt: "Audit combined",
+            repoId: "repo-1",
+            dependsOn: ["impl-a", "impl-b"],
+          },
+        ],
+        decisionId: "dec-r3-plan",
+      },
+      "cmd-r3-sub",
+      now(),
+      nextId,
+    );
+    const app = commitDecide(
+      sink,
+      sub.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-r3-plan",
+        optionId: "approve",
+      },
+      "cmd-r3-app",
+      now(),
+      nextId,
+    );
+    const [turnA, turnB] = findOutboxEffects(app.outboxEffects, "START_TURN");
+    const pA = must(turnA, "turnA").payload;
+    const pB = must(turnB, "turnB").payload;
+
+    const cmpA = completeDecidedTurn(
+      sink,
+      app.nextState,
+      pA.threadId,
+      pA.turnId,
+      now,
+      nextId,
+      "cp-a",
+    );
+    const cmpB = completeDecidedTurn(
+      sink,
+      cmpA.nextState,
+      pB.threadId,
+      pB.turnId,
+      now,
+      nextId,
+      "cp-b",
+    );
+    const vRunA = must(findOutboxEffects(cmpA.outboxEffects, "RUN_VERIFICATION")[0], "vRunA");
+    const vRunB = must(findOutboxEffects(cmpB.outboxEffects, "RUN_VERIFICATION")[0], "vRunB");
+
+    const passA = commitDecide(
+      sink,
+      cmpB.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: vRunA.payload.runId,
+        threadId: pA.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "tree-a",
+        mergedTreeHash: "merged-a",
+        verifiedCommitSha: "sha-a",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r3-pa",
+      now(),
+      nextId,
+    );
+    const passB = commitDecide(
+      sink,
+      passA.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: vRunB.payload.runId,
+        threadId: pB.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "tree-b",
+        mergedTreeHash: "merged-b",
+        verifiedCommitSha: "sha-b",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r3-pb",
+      now(),
+      nextId,
+    );
+    const trainEff1 = must(
+      findOutboxEffects(passB.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "train1",
+    );
+    const train1Obj = must(
+      passB.nextState.integrationTrains[trainEff1.payload.trainId],
+      "train1Obj",
+    );
+
+    const train1Pass = commitDecide(
+      sink,
+      passB.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...train1Obj,
+          status: "passed",
+          adoptable: true,
+          combinedTreeHash: "comb-r3-1",
+          verifiedCommitSha: "sha-comb-r3-1",
+          baseSha: "base-0",
+          updatedAt: now(),
+        },
+      },
+      "cmd-r3-t1-pass",
+      now(),
+      nextId,
+    );
+    const auditStart = must(
+      findOutboxEffects(train1Pass.outboxEffects, "START_TURN")[0],
+      "auditStart",
+    );
+
+    const auditThread1 = must(
+      train1Pass.nextState.threads[auditStart.payload.threadId],
+      "auditThread1",
+    );
+
+    // 2. Audit records request_changes -> emits non-recommended adopt Decision with "steer" option & keeps plan running
+    const reqChanges = commitDecide(
+      sink,
+      train1Pass.nextState,
+      {
+        type: "RecordReviewVerdict",
+        projectId: "proj-1",
+        verdictId: "ver-req-changes",
+        reviewerThreadId: auditThread1.id,
+        targetThreadId: pA.threadId,
+        targetTreeHash: "comb-r3-1",
+        verdict: "request_changes",
+        independence: "independent",
+        reviewerFamily: auditThread1.routing?.family ?? "google",
+        findings: [],
+        summary: "Edge case missing in combined patch",
+      },
+      "cmd-r3-req-changes",
+      now(),
+      nextId,
+    );
+    expect(reqChanges.nextState.executionPlans["plan-r3-audit"]?.status).toBe("running");
+    const adoptAfterReqChanges = Object.values(reqChanges.nextState.decisions).find(
+      (d) => d.kind === "adopt" && d.status === "pending" && d.sourceRefId === train1Obj.id,
+    );
+    expect(adoptAfterReqChanges).toBeDefined();
+    expect(adoptAfterReqChanges?.recommendedOptionId).toBeNull();
+    expect(adoptAfterReqChanges?.options.some((o) => o.id === "steer")).toBe(true);
+
+    // Steering via the adopt Decision starts a turn on targetThread and keeps plan running
+    const steered = commitDecide(
+      sink,
+      reqChanges.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: must(adoptAfterReqChanges, "adoptAfterReqChanges").id,
+        optionId: "steer",
+        responseNote: "Fix the missing edge case reported by audit",
+      },
+      "cmd-r3-steer",
+      now(),
+      nextId,
+    );
+    expect(steered.nextState.executionPlans["plan-r3-audit"]?.status).toBe("running");
+    expect(
+      findOutboxEffects(steered.outboxEffects, "START_TURN").some(
+        (e) => e.payload.threadId === pA.threadId,
+      ),
+    ).toBe(true);
+
+    // 3. Test queued verificationRun interruption when train halts early before verification starts,
+    //    and train specHash refresh across RequestIntegrationTrainApproval and repair_exhausted rerun.
+    const specV2 = commitDecide(
+      sink,
+      steered.nextState,
+      {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        commands: [
+          {
+            id: "test-v2",
+            label: "test v2",
+            executable: "pnpm",
+            args: ["test"],
+            stages: ["contract", "implement"],
+            networkMode: "none",
+          },
+        ],
+        testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+      },
+      "cmd-r3-spec-v2",
+      now(),
+      nextId,
+    );
+    const specHashV2 = must(specV2.nextState.verificationSpecs["repo-1"]?.specHash, "specHashV2");
+    expect(specHashV2).not.toBe(train1Obj.specHash);
+
+    const nextTrainApproval = commitDecide(
+      sink,
+      specV2.nextState,
+      {
+        type: "RequestIntegrationTrainApproval",
+        projectId: "proj-1",
+        trainId: train1Obj.id,
+        repoId: "repo-1",
+        threadId: pA.threadId,
+        runId: "run-train-appr-1",
+        baseRef: "refs/heads/main",
+        baseSha: "base-0",
+        combinedTreeHash: "comb-r3-1",
+        verifiedCommitSha: "sha-comb-r3-1",
+        sandboxMode: "human_approved_unsandboxed",
+        reason: "os_sandbox_unavailable",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        specHash: specHashV2,
+      },
+      "cmd-r3-train-appr",
+      now(),
+      nextId,
+    );
+    const updatedTrainAppr = nextTrainApproval.nextState.integrationTrains[train1Obj.id];
+    expect(updatedTrainAppr?.specHash).toBe(specHashV2);
+    const apprRunId = must(updatedTrainAppr?.verificationRunId, "apprRunId");
+    expect(nextTrainApproval.nextState.verificationRuns[apprRunId]?.specHash).toBe(specHashV2);
+    expect(nextTrainApproval.nextState.verificationRuns[apprRunId]?.status).toBe(
+      "awaiting_approval",
+    );
+
+    const trainPermDec = Object.values(nextTrainApproval.nextState.decisions).find(
+      (d) => d.kind === "permission" && d.status === "pending" && d.sourceRefId === train1Obj.id,
+    );
+    const trainPermApproved = commitDecide(
+      sink,
+      nextTrainApproval.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: must(trainPermDec, "trainPermDec").id,
+        optionId: "approve",
+      },
+      "cmd-r3-train-perm-app",
+      now(),
+      nextId,
+    );
+    expect(trainPermApproved.nextState.verificationRuns[apprRunId]?.status).toBe("queued");
+
+    // Train fails early without verificationRun (e.g. git replay error before verification) -> interrupts queued run
+    const trainEarlyFail = commitDecide(
+      sink,
+      trainPermApproved.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...must(trainPermApproved.nextState.integrationTrains[train1Obj.id], "updatedTrainAppr"),
+          status: "failed",
+          adoptable: false,
+          updatedAt: now(),
+        },
+      },
+      "cmd-r3-train-early-fail",
+      now(),
+      nextId,
+    );
+    expect(trainEarlyFail.nextState.verificationRuns[apprRunId]?.status).toBe("interrupted");
+    expect(trainEarlyFail.nextState.verificationRuns[apprRunId]?.errorKind).toBe(
+      "integration_train_halted",
+    );
+
+    // Update repo verification spec again, then check repair_exhausted rerun picks up the NEW specHash
+    const specUpdated = commitDecide(
+      sink,
+      trainEarlyFail.nextState,
+      {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        commands: [
+          {
+            id: "test-v3",
+            label: "test v3",
+            executable: "pnpm",
+            args: ["test"],
+            stages: ["contract", "implement"],
+            networkMode: "none",
+          },
+        ],
+        testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+      },
+      "cmd-r3-spec-v3",
+      now(),
+      nextId,
+    );
+    const newRepoSpecHash = must(
+      specUpdated.nextState.verificationSpecs["repo-1"]?.specHash,
+      "newRepoSpecHash",
+    );
+    expect(newRepoSpecHash).not.toBe(specHashV2);
+
+    // Simulate a second train failing unmergeable -> repair_exhausted Decision -> rerun
+    const failTrainSeed = commitDecide(
+      sink,
+      specUpdated.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...must(updatedTrainAppr, "updatedTrainAppr2"),
+          id: "train-r3-repair",
+          status: "unmergeable",
+          adoptable: false,
+          updatedAt: now(),
+        },
+      },
+      "cmd-r3-train-repair-ex",
+      now(),
+      nextId,
+    );
+    const repairDec = Object.values(failTrainSeed.nextState.decisions).find(
+      (d) =>
+        d.kind === "repair_exhausted" &&
+        d.status === "pending" &&
+        d.sourceRefId === "train-r3-repair",
+    );
+    const rerunTrainRes = commitDecide(
+      sink,
+      failTrainSeed.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: must(repairDec, "repairDec").id,
+        optionId: "rerun",
+      },
+      "cmd-r3-train-rerun",
+      now(),
+      nextId,
+    );
+    const rerunTrainEff = must(
+      findOutboxEffects(rerunTrainRes.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "rerunTrainEff",
+    );
+    expect(rerunTrainRes.nextState.integrationTrains[rerunTrainEff.payload.trainId]?.specHash).toBe(
+      newRepoSpecHash,
+    );
   });
 });
