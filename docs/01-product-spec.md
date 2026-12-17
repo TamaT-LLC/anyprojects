@@ -90,7 +90,7 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
 * **Mac スリープ抑止ポリシー (`caffeinate`)**:
   * リモート利用時の応答性を保つため、**Mac Sleep Policy** を `ac_only`（AC 電源接続時のみスリープ抑止・推奨）、`always`（バッテリー時も含め常時抑止）、`off`（ターン実行中のみ `-i`）から選択できる。
 * **モバイル UX・RAM-only 保護・Push 通知**:
-  * `Full` スコープ接続時は `@chats` 中心の Chat-First、Supervisor スコープ接続時は **Inbox** 自動表示で迅速な承認フローを提供する。
+  * `Full` スコープ接続時は `@chats` / Global Home を 1 タップで行き来できる Chat-First、Supervisor スコープ接続時は **Global Home（Global Decision Inbox 最優先表示、[06-global-home-and-portfolio-plane-spec.md](./06-global-home-and-portfolio-plane-spec.md#21-ナビゲーション位置づけdesktop--mobile-companion)）** 自動表示で迅速かつ誤承認のない横断承認フローを提供する。
   * モバイルシェル上では会話・共有情報・PR の下書きや生トークンを `localStorage` / `sessionStorage` に保存せず、すべて RAM のみに保持する。
   * Push 通知はステートレス中継（`services/push-relay`）経由で配信し、プライバシーモード（`summary` / `redacted`）およびイベント種別フィルタ（`untrusted_approval` / `permission_requested` / `worker_finished` / `worker_failed` / `quota_failover` / `reminder_triggered` / `conflict_detected`）を端末単位で設定できる。`untrusted` 権限要求はロック画面からのクイック承認を許可しない。
 
