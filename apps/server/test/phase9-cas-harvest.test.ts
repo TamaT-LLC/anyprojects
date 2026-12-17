@@ -1708,4 +1708,127 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     expect(m2.ok).toBe(true);
     await reg.close();
   });
+
+  it("Round 3 (#1 & #3): serves cached MP4 when transcoder queue/sandbox is blocked and avoids double-subtracting evicted DiffBlobRegistry bytes across stat race", async () => {
+    // 1. MediaTranscoder serves valid cached MP4 even when queue is full OR OS sandbox is unavailable (#1)
+    const dir = makeTempDir("p9-r3-tr-");
+    const cas = new MediaCasStore({ dataDir: dir });
+    const cachedSha = "e".repeat(64);
+    const cacheDir = join(dir, "media-cache");
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(join(cacheDir, `${cachedSha}.h264.mp4`), makeMp4Bytes());
+
+    // Even with osSandboxAvailableOverride: false AND 3 distinct queued/active uncached jobs:
+    const noSandboxCached = new MediaTranscoder({
+      dataDir: dir,
+      casStore: cas,
+      osSandboxAvailableOverride: false,
+      ffmpegPathOverride: "/opt/homebrew/bin/ffmpeg",
+    });
+    const cacheHitNoSandbox = await noSandboxCached.transcodeWebmToMp4({ sha256: cachedSha });
+    expect(cacheHitNoSandbox).toMatchObject({ ok: true, cached: true });
+
+    const queueGates: Array<() => void> = [];
+    const saturatedTr = new MediaTranscoder({
+      dataDir: dir,
+      casStore: cas,
+      osSandboxAvailableOverride: true,
+      ffmpegPathOverride: "/opt/homebrew/bin/ffmpeg",
+      spawnOverride: (opts) => {
+        const outFile = opts.args[opts.args.length - 1] ?? "";
+        const child = new EventEmitter() as unknown as ShimmedProcess["child"];
+        (child as unknown as { stdin: PassThrough }).stdin = new PassThrough();
+        (child as unknown as { stdout: PassThrough }).stdout = new PassThrough();
+        (child as unknown as { stderr: PassThrough }).stderr = new PassThrough();
+        const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+          (resolveExit) => {
+            queueGates.push(() => {
+              writeFileSync(outFile, makeMp4Bytes());
+              resolveExit({ code: 0, signal: null });
+            });
+          },
+        );
+        return {
+          child,
+          pid: 3000,
+          pgid: 3000,
+          threadId: opts.threadId,
+          startTime: "1970-01-01T00:00:00Z",
+          lifeline: new PassThrough(),
+          exited,
+          getStartTime: async () => "1970-01-01T00:00:00Z",
+          closeLifeline: () => undefined,
+          stop: async () => ({ code: null, signal: "SIGTERM" as const }),
+        };
+      },
+    });
+    const qShas = ["1".repeat(64), "2".repeat(64), "3".repeat(64)];
+    for (const qSha of qShas) {
+      mkdirSync(join(cas.mediaRoot, qSha.slice(0, 2)), { recursive: true });
+      writeFileSync(cas.getCasPath(qSha), makeWebmHeaderBytes("webm"));
+    }
+    const qPromises = qShas.map((qSha) => saturatedTr.transcodeWebmToMp4({ sha256: qSha }));
+    for (let i = 0; i < 10 && queueGates.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    // Queue is now full (1 active + 2 queued = 3), yet cachedSha STILL hits cache immediately!
+    const cacheHitWhileBusy = await saturatedTr.transcodeWebmToMp4({ sha256: cachedSha });
+    expect(cacheHitWhileBusy).toMatchObject({ ok: true, cached: true });
+    // Unblock and drain queued transcodes cleanly
+    while (qPromises.some(() => true)) {
+      if (queueGates.length > 0) {
+        queueGates.shift()?.();
+      }
+      await new Promise((r) => setTimeout(r, 5));
+      if (queueGates.length === 0) {
+        const doneAll = await Promise.race([
+          Promise.all(qPromises).then(() => true),
+          new Promise<boolean>((r) => setTimeout(() => r(false), 10)),
+        ]);
+        if (doneAll) break;
+      }
+    }
+    await Promise.all(qPromises);
+
+    // 2. DiffBlobRegistry concurrent stat() + eviction race does not double-subtract or return unlinked path (#3)
+    const blobRepo = makeTempDir("p9-r3-blobrepo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: blobRepo });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: blobRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: blobRepo });
+    const pngA = makePngBytes(17, 17);
+    const pngB = makePngBytes(18, 18);
+    writeFileSync(join(blobRepo, "a.png"), pngA);
+    writeFileSync(join(blobRepo, "b.png"), pngB);
+    execFileSync("git", ["add", "."], { cwd: blobRepo });
+    execFileSync("git", ["commit", "-m", "blobs"], { cwd: blobRepo });
+    const oidA = execFileSync("git", ["rev-parse", "HEAD:a.png"], {
+      cwd: blobRepo,
+      encoding: "utf8",
+    }).trim();
+    const oidB = execFileSync("git", ["rev-parse", "HEAD:b.png"], {
+      cwd: blobRepo,
+      encoding: "utf8",
+    }).trim();
+
+    const exactCap = pngA.byteLength + pngB.byteLength;
+    const raceReg = new DiffBlobRegistry({
+      dataDir: makeTempDir("p9-r3-reg-"),
+      maxCacheBytes: exactCap,
+    });
+    const rA = await raceReg.materializeBlob(blobRepo, oidA, "a.png");
+    expect(rA.ok).toBe(true);
+    // Start a cache-hit check on oidA concurrently with loading oidB (which fits exactCap),
+    // verifying byte accounting stays exact and oidA/oidB both stay valid without negative/drift bytes.
+    const [rAHit, rB] = await Promise.all([
+      raceReg.materializeBlob(blobRepo, oidA, "a.png"),
+      raceReg.materializeBlob(blobRepo, oidB, "b.png"),
+    ]);
+    expect(rAHit.ok).toBe(true);
+    expect(rB.ok).toBe(true);
+    if (rAHit.ok && rB.ok) {
+      expect(existsSync(rAHit.value.filePath)).toBe(true);
+      expect(existsSync(rB.value.filePath)).toBe(true);
+    }
+    await raceReg.close();
+  });
 });

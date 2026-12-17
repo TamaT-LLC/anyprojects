@@ -796,11 +796,24 @@ describe("Phase 9 end-to-end Media Artifact integration", () => {
         const authOk = (await recvBox()) as E2eeServerAuthOkPayload;
         expect(authOk.t).toBe("e2ee.auth.ok");
 
+        const recvNextMatching = async <TType extends ServerFrame["t"]>(
+          type: TType,
+        ): Promise<Extract<ServerFrame, { readonly t: TType }>> => {
+          for (let i = 0; i < 20; i += 1) {
+            const frame = (await recvBox()) as ServerFrame;
+            if (frame.t === type) {
+              return frame as Extract<ServerFrame, { readonly t: TType }>;
+            }
+            if (frame.t === "delta" || frame.t === "stream") {
+              continue;
+            }
+            throw new Error(`Expected ${type}, got ${JSON.stringify(frame)}`);
+          }
+          throw new Error(`Timed out skipping broadcast frames waiting for ${type}`);
+        };
+
         await sendBox({ t: "subscribe", projectId: "proj-p9", liveThreads: ["w-p9"] });
-        const e2eeSnap = (await recvBox()) as ServerFrame;
-        if (e2eeSnap.t !== "snapshot") {
-          throw new Error("Expected snapshot on E2EE");
-        }
+        const e2eeSnap = await recvNextMatching("snapshot");
         expect(e2eeSnap.state.mediaDeliveryMode).toBe("e2ee_chunk");
 
         // INV-MED-001: E2EE connection MUST NEVER receive plaintext HTTP media tickets
@@ -809,7 +822,7 @@ describe("Phase 9 end-to-end Media Artifact integration", () => {
           requestId: "e2ee-ticket-deny",
           target: { kind: "artifact", artifactId: firstArtifact.id },
         });
-        const denyFrame = (await recvBox()) as ServerFrame;
+        const denyFrame = await recvNextMatching("mediaError");
         expect(denyFrame).toEqual({
           t: "mediaError",
           requestId: "e2ee-ticket-deny",
@@ -823,10 +836,7 @@ describe("Phase 9 end-to-end Media Artifact integration", () => {
           requestId: "e2ee-open-1",
           artifactId: firstArtifact.id,
         });
-        const opened = (await recvBox()) as ServerFrame;
-        if (opened.t !== "mediaOpened") {
-          throw new Error(`Expected mediaOpened, got ${JSON.stringify(opened)}`);
-        }
+        const opened = await recvNextMatching("mediaOpened");
         expect(opened.totalBytes).toBe(clipSize);
         expect(opened.sha256).toBe(expectedSha256);
 
@@ -843,10 +853,7 @@ describe("Phase 9 end-to-end Media Artifact integration", () => {
             offset,
             length: 64 * 1024,
           });
-          const chunkFrame = (await recvBox()) as ServerFrame;
-          if (chunkFrame.t !== "mediaChunk") {
-            throw new Error(`Expected mediaChunk, got ${JSON.stringify(chunkFrame)}`);
-          }
+          const chunkFrame = await recvNextMatching("mediaChunk");
           const raw = Buffer.from(chunkFrame.dataBase64Url, "base64url");
           expect(raw.length).toBeGreaterThan(0);
           expect(raw.length).toBeLessThanOrEqual(MAX_E2EE_MEDIA_CHUNK_BYTES);

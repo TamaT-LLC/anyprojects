@@ -4293,7 +4293,10 @@ export class WsGateway {
     }
     if (this.mediaTransferTtlMs > 0) {
       transfer.ttlTimer = setTimeout(() => {
-        this.closeMediaTransfer(transfer);
+        this.closeMediaTransfer(transfer, {
+          code: "INVALID_REQUEST",
+          message: "Media transfer expired",
+        });
       }, this.mediaTransferTtlMs);
       transfer.ttlTimer.unref();
     }
@@ -4735,7 +4738,10 @@ export class WsGateway {
   ): void {
     const transfer = client.mediaTransfers.get(frame.transferId);
     if (transfer) {
-      this.closeMediaTransfer(transfer);
+      this.closeMediaTransfer(transfer, {
+        code: "INVALID_REQUEST",
+        message: "Media transfer closed",
+      });
     }
   }
 

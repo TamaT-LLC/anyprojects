@@ -1793,5 +1793,134 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     detachReal();
     await realDiffBlobs.close();
     realDb.close();
+
+    // Round 3 (#2): media.close during a deferred media.readChunk MUST send mediaError for the
+    // deferred requestId and clear inFlightMediaRead so subsequent transfers are not deadlocked.
+    const closeDir = makeTempDir("p9-r3-close-");
+    const closeFile = join(closeDir, "payload.bin");
+    writeFileSync(closeFile, randomBytes(1024));
+    const closePngSha = sha256Hex(Buffer.from("payload"));
+    const closeSent: ServerFrame[] = [];
+    const closeListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    let closeBufferedAmount = 40 * 1024;
+    const closeWs = {
+      readyState: WebSocket.OPEN,
+      get bufferedAmount() {
+        return closeBufferedAmount;
+      },
+      on(event: string, fn: (...args: unknown[]) => void) {
+        const list = closeListeners.get(event) ?? [];
+        list.push(fn);
+        closeListeners.set(event, list);
+      },
+      send(data: string) {
+        closeSent.push(JSON.parse(data) as ServerFrame);
+      },
+      close() {},
+      terminate() {},
+    };
+    const closeGatewayHarness = await createFullHarness({
+      mediaBackend: {
+        resolveTarget: () => ({
+          ok: true,
+          filePath: closeFile,
+          mimeType: "image/png",
+          byteLength: 1024,
+          sha256: closePngSha,
+          projectId: "proj-1",
+          threadId: "coord-1",
+          retain: () => () => undefined,
+        }),
+      },
+    });
+    const closeDevice = closeGatewayHarness.pairing.issueToken({
+      deviceName: "E2EE Close Deferred",
+      scope: "supervisor",
+    });
+    const detachClose = closeGatewayHarness.gateway.attachExternalAuthenticatedClient(
+      closeWs as unknown as WebSocket,
+      {
+        mode: "remote",
+        scope: "supervisor",
+        deviceId: closeDevice.device.id,
+        deviceName: closeDevice.device.deviceName,
+      },
+      { deliveryTransport: "e2ee" },
+    );
+    const emitCloseClient = (frame: ClientFrame) => {
+      for (const fn of closeListeners.get("message") ?? []) {
+        fn(Buffer.from(JSON.stringify(frame), "utf8"));
+      }
+    };
+    emitCloseClient({
+      t: "media.open",
+      requestId: "r3-open-1",
+      target: { kind: "artifact", artifactId: "art-1" },
+    });
+    for (let i = 0; i < 40 && !closeSent.some((f) => f.t === "mediaOpened"); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const openedClose = closeSent.find((f) => f.t === "mediaOpened");
+    if (openedClose?.t !== "mediaOpened") throw new Error("Expected mediaOpened");
+
+    // Issue readChunk while ws.bufferedAmount > 32 KiB so readChunk is deferred on server
+    emitCloseClient({
+      t: "media.readChunk",
+      requestId: "r3-deferred-read",
+      transferId: openedClose.transferId,
+      offset: 0,
+      length: 512,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closeSent.some((f) => f.t === "mediaChunk")).toBe(false);
+
+    // Send media.close while deferred read is still queued -> MUST send mediaError immediately!
+    emitCloseClient({
+      t: "media.close",
+      requestId: "r3-close-1",
+      transferId: openedClose.transferId,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closeSent).toContainEqual({
+      t: "mediaError",
+      requestId: "r3-deferred-read",
+      code: "INVALID_REQUEST",
+      message: "Media transfer closed",
+    });
+
+    // Drop backpressure and verify a second transfer can still readChunk cleanly (no wedged slot/read)
+    closeBufferedAmount = 0;
+    emitCloseClient({
+      t: "media.open",
+      requestId: "r3-open-2",
+      target: { kind: "artifact", artifactId: "art-2" },
+    });
+    for (
+      let i = 0;
+      i < 40 && !closeSent.some((f) => f.t === "mediaOpened" && f.requestId === "r3-open-2");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const openedClose2 = closeSent.find(
+      (f) => f.t === "mediaOpened" && f.requestId === "r3-open-2",
+    );
+    if (openedClose2?.t !== "mediaOpened") throw new Error("Expected 2nd mediaOpened");
+    emitCloseClient({
+      t: "media.readChunk",
+      requestId: "r3-read-2",
+      transferId: openedClose2.transferId,
+      offset: 0,
+      length: 1024,
+    });
+    for (
+      let i = 0;
+      i < 40 && !closeSent.some((f) => f.t === "mediaChunk" && f.requestId === "r3-read-2");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(closeSent.some((f) => f.t === "mediaChunk" && f.requestId === "r3-read-2")).toBe(true);
+    detachClose();
   });
 });

@@ -1705,11 +1705,12 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     const audioNode = collectNodes(gallery.root, (n) => n.tag === "audio")[0];
     if (!videoNode || !audioNode) throw new Error("Expected video and audio elements");
 
-    // 1st expiry refresh + loadedmetadata reset -> 2nd expiry refresh MUST also fire for both video and audio!
+    // 1st expiry refresh + playback progress advance (onTimeUpdate) -> 2nd expiry refresh MUST fire for both video and audio!
     invokePropOrEvent(videoNode, "onError");
     await flushMicrotasks(4);
     expect(ticketCounter).toBe(3);
-    invokePropOrEvent(videoNode, "onLoadedMetadata");
+    (videoNode as unknown as { currentTime: number }).currentTime = 1.5;
+    invokePropOrEvent(videoNode, "onTimeUpdate");
     invokePropOrEvent(videoNode, "onError");
     await flushMicrotasks(4);
     expect(ticketCounter).toBe(4);
@@ -1717,7 +1718,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     invokePropOrEvent(audioNode, "onError");
     await flushMicrotasks(4);
     expect(ticketCounter).toBe(5);
-    invokePropOrEvent(audioNode, "onLoadedMetadata");
+    (audioNode as unknown as { currentTime: number }).currentTime = 2.0;
+    invokePropOrEvent(audioNode, "onTimeUpdate");
     invokePropOrEvent(audioNode, "onError");
     await flushMicrotasks(4);
     expect(ticketCounter).toBe(6);
@@ -1952,5 +1954,243 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     expect(settled.every((o) => o.status === "error")).toBe(true);
     expect(maxOpenCount).toBeLessThanOrEqual(4);
     expect(maxReadInFlight).toBe(1);
+  });
+
+  it("Round 3 (#2, #4, #5): unblocks stalled readMediaChunk on disposeAll, ignores stale dispose-race refresh, blocks decode error loops, and throttles iOS preferMp4 opens <= 2 / maps TRANSFER_BUSY to tap_to_load", async () => {
+    // 1. Client readMediaChunk deadlock unblock on disposeAll (#2)
+    const neverBytes = new Uint8Array(64).fill(3);
+    const neverSha = createHash("sha256").update(neverBytes).digest("hex");
+    let readInvocations = 0;
+    const stallSession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      requestMediaTicket: async () => {
+        throw new Error("unused");
+      },
+      openMediaTransfer: async (artifactId) => ({
+        transferId: `tr-${artifactId}`,
+        mimeType: "image/png",
+        totalBytes: neverBytes.byteLength,
+        sha256: neverSha,
+        transcodeStatus: "native",
+      }),
+      readMediaChunk: async () => {
+        readInvocations += 1;
+        // Intentionally never resolves (simulates dropped/stalled read before response)
+        return new Promise<never>(() => undefined);
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const s1 = makeArtifact({
+      id: "art-stall-1",
+      mimeType: "image/png",
+      sha256: neverSha,
+      byteLength: neverBytes.byteLength,
+    });
+    const s2 = makeArtifact({
+      id: "art-stall-2",
+      mimeType: "image/png",
+      sha256: neverSha,
+      byteLength: neverBytes.byteLength,
+    });
+    const pStall1 = stallSession.loadArtifact(s1, { userInitiated: true });
+    const pStall2 = stallSession.loadArtifact(s2, { userInitiated: true });
+    await flushMicrotasks(8);
+    expect(readInvocations).toBe(1);
+    stallSession.disposeAll();
+    const [o1, o2] = await Promise.all([pStall1, pStall2]);
+    expect(o1.status).toBe("error");
+    expect(o2.status).toBe("error");
+
+    // 2. MediaGallery (#4): stale in-flight refresh after disposeAll must NOT overwrite gated state,
+    //    MEDIA_ERR_DECODE goes straight to error with 0 refresh, and loadedmetadata without timeupdate
+    //    does NOT reset lastRefreshedTicketUrl.
+    const harness = await buildPhase9UiHarness();
+    const pendingRefreshResolvers: Array<(ticket: { url: string; expiresAt: number }) => void> = [];
+    let inflightCalls = 0;
+    const raceSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket: async (target) => {
+        inflightCalls += 1;
+        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        if (inflightCalls === 1) {
+          return {
+            url: `https://127.0.0.1:4321/media/${id}?first`,
+            expiresAt: Date.now() + 60_000,
+          };
+        }
+        return new Promise<{ url: string; expiresAt: number }>((resolve) => {
+          pendingRefreshResolvers.push(resolve);
+        });
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const untrustedVid = makeArtifact({
+      id: "art-race-vid",
+      kind: "video",
+      mimeType: "video/mp4",
+      trustLevel: "untrusted",
+      relativePath: "race.mp4",
+    });
+    const raceGallery = harness.mountMediaGallery({
+      artifacts: [untrustedVid],
+      mediaSession: raceSession,
+      mediaDeliveryMode: "direct_http",
+    });
+    const revealBtn = collectNodes(
+      raceGallery.root,
+      (n) => n.props["data-untrusted-media-gate"] === "true",
+    )[0];
+    if (!revealBtn) throw new Error("Expected reveal button");
+    invokePropOrEvent(revealBtn, "onClick");
+    await flushMicrotasks(6);
+    const rVid = collectNodes(raceGallery.root, (n) => n.tag === "video")[0];
+    if (!rVid) throw new Error("Expected revealed video");
+
+    // Start refreshVideoTicketOnExpiry, then immediately disposeAll() while ticket request is still pending
+    invokePropOrEvent(rVid, "onError");
+    await flushMicrotasks(2);
+    expect(pendingRefreshResolvers).toHaveLength(1);
+    raceSession.disposeAll();
+    // Resolve stale ticket after disposeAll -> untrusted gate button MUST remain visible (not overwritten with error)
+    pendingRefreshResolvers[0]?.({
+      url: "https://127.0.0.1:4321/media/stale",
+      expiresAt: Date.now() + 60_000,
+    });
+    await flushMicrotasks(6);
+    expect(
+      collectNodes(raceGallery.root, (n) => n.props["data-untrusted-media-gate"] === "true"),
+    ).toHaveLength(1);
+    raceGallery.dispose();
+
+    // MEDIA_ERR_DECODE (code 3) transitions straight to error without refreshing ticket
+    let decodeTicketCount = 0;
+    const decodeSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket: async () => {
+        decodeTicketCount += 1;
+        return {
+          url: `https://127.0.0.1:4321/media/d?${decodeTicketCount}`,
+          expiresAt: Date.now() + 60_000,
+        };
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const decodeGallery = harness.mountMediaGallery({
+      artifacts: [
+        makeArtifact({
+          id: "art-decode",
+          kind: "video",
+          mimeType: "video/mp4",
+          relativePath: "d.mp4",
+        }),
+      ],
+      mediaSession: decodeSession,
+      mediaDeliveryMode: "direct_http",
+    });
+    await flushMicrotasks(6);
+    expect(decodeTicketCount).toBe(1);
+    const dVid = collectNodes(decodeGallery.root, (n) => n.tag === "video")[0];
+    if (!dVid) throw new Error("Expected decode video");
+    (dVid as unknown as { error: { code: number } }).error = { code: 3 };
+    invokePropOrEvent(dVid, "onError");
+    await flushMicrotasks(6);
+    expect(decodeTicketCount).toBe(1);
+    expect(collectNodes(decodeGallery.root, (n) => n.tag === "video")).toHaveLength(0);
+    decodeGallery.dispose();
+
+    // 3. iOS preferMp4 concurrent open cap <= 2 & exhausted TRANSFER_BUSY maps to tap_to_load (#5)
+    let preferMp4InFlight = 0;
+    let maxPreferMp4InFlight = 0;
+    const webmBytes = new Uint8Array(64).fill(5);
+    const webmSha = createHash("sha256").update(webmBytes).digest("hex");
+    const webmB64 = Buffer.from(webmBytes).toString("base64url");
+    const iosSession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      preferMp4: true,
+      requestMediaTicket: async () => {
+        throw new Error("unused");
+      },
+      openMediaTransfer: async (artifactId, openOpts) => {
+        if (openOpts?.preferMp4) {
+          preferMp4InFlight += 1;
+          maxPreferMp4InFlight = Math.max(maxPreferMp4InFlight, preferMp4InFlight);
+        }
+        await Promise.resolve();
+        if (openOpts?.preferMp4) {
+          preferMp4InFlight -= 1;
+        }
+        return {
+          transferId: `tr-${artifactId}`,
+          mimeType: "video/mp4",
+          totalBytes: webmBytes.byteLength,
+          sha256: webmSha,
+          transcodeStatus: "transcoded",
+        };
+      },
+      readMediaChunk: async (transferId) => ({
+        transferId,
+        offset: 0,
+        dataBase64Url: webmB64,
+        eof: true,
+      }),
+      closeMediaTransfer: () => undefined,
+      createObjectUrl: () => "blob:ios-mp4",
+      revokeObjectUrl: () => undefined,
+    });
+    const webmArts = [1, 2, 3, 4].map((i) =>
+      makeArtifact({
+        id: `ios-webm-${i}`,
+        kind: "video",
+        mimeType: "video/webm",
+        sha256: webmSha,
+        byteLength: webmBytes.byteLength,
+        relativePath: `w-${i}.webm`,
+      }),
+    );
+    const iosResults = await Promise.all(
+      webmArts.map((a) => iosSession.loadArtifact(a, { userInitiated: true })),
+    );
+    expect(iosResults.every((r) => r.status === "ready")).toBe(true);
+    expect(maxPreferMp4InFlight).toBeLessThanOrEqual(2);
+
+    // Exhausted TRANSFER_BUSY maps to tap_to_load (retryable) rather than terminal error
+    const busySession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      preferMp4: true,
+      requestMediaTicket: async () => {
+        throw new Error("unused");
+      },
+      openMediaTransfer: async () => {
+        const err = new Error("queue full") as Error & { code: string };
+        err.code = "TRANSFER_BUSY";
+        throw err;
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const busyOut = await busySession.loadArtifact(
+      makeArtifact({
+        id: "art-always-busy",
+        kind: "video",
+        mimeType: "video/webm",
+        byteLength: 1024,
+      }),
+      { userInitiated: true },
+    );
+    expect(busyOut).toEqual({ status: "tap_to_load" });
   });
 });

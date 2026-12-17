@@ -352,22 +352,6 @@ export class MediaTranscoder {
       return existing;
     }
 
-    if (!isOsSandboxAvailable(this.osSandboxAvailableOverride)) {
-      return {
-        ok: false,
-        reason: "transcode_unavailable",
-        message: "OS sandbox (sandbox-exec) is unavailable for ffmpeg transcoding",
-      };
-    }
-
-    if (this.activeCount >= 1 && this.waitQueue.length >= this.maxQueue) {
-      return {
-        ok: false,
-        reason: "transfer_busy",
-        message: "Media transcoder queue is full",
-      };
-    }
-
     const cachePath = join(this.mediaCacheDir, `${options.sha256}.h264.mp4`);
     const combinedSignal = options.signal
       ? AbortSignal.any([this.shutdownController.signal, options.signal])
@@ -381,6 +365,22 @@ export class MediaTranscoder {
           cachePath,
           byteLength: cachedSize,
           cached: true,
+        };
+      }
+
+      if (!isOsSandboxAvailable(this.osSandboxAvailableOverride)) {
+        return {
+          ok: false,
+          reason: "transcode_unavailable",
+          message: "OS sandbox (sandbox-exec) is unavailable for ffmpeg transcoding",
+        };
+      }
+
+      if (this.activeCount >= 1 && this.waitQueue.length >= this.maxQueue) {
+        return {
+          ok: false,
+          reason: "transfer_busy",
+          message: "Media transcoder queue is full",
         };
       }
 

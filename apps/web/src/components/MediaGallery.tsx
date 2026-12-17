@@ -105,8 +105,10 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   let wasAudioPlaying = false;
   let lastRefreshedTicketUrl: string | null = null;
   let lastFailedUrl: string | null = null;
+  let failedPlaybackTime = 0;
   let lastIdentityKey = "";
   let refreshInFlight = false;
+  let refreshGeneration = 0;
 
   const clearDomMediaSrc = () => {
     if (imgEl) {
@@ -130,6 +132,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     }
     const unregister = activeSession.registerMountedView(() => {
       batch(() => {
+        refreshGeneration += 1;
         clearDomMediaSrc();
         setMediaUrl(null);
         setProgress(null);
@@ -138,6 +141,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         setDisposed(true);
         lastRefreshedTicketUrl = null;
         lastFailedUrl = null;
+        failedPlaybackTime = 0;
         refreshInFlight = false;
         if (props.artifact.availability === "evicted") {
           setStatusMessage("Evicted (storage limit)");
@@ -181,8 +185,10 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     const identityKey = `${artifact.id}:${artifact.trustLevel}:${artifact.availability}`;
     if (lastIdentityKey !== identityKey) {
       lastIdentityKey = identityKey;
+      refreshGeneration += 1;
       lastRefreshedTicketUrl = null;
       lastFailedUrl = null;
+      failedPlaybackTime = 0;
       refreshInFlight = false;
       batch(() => {
         setDisposed(false);
@@ -330,11 +336,39 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     });
   };
 
+  const handlePlaybackTimeUpdate = (kind: "video" | "audio") => {
+    const element = kind === "video" ? videoEl : audioEl;
+    const rawTime = (element as unknown as { readonly currentTime?: unknown } | undefined)
+      ?.currentTime;
+    const currentTime = typeof rawTime === "number" ? rawTime : 0;
+    if (Number.isFinite(currentTime) && currentTime > failedPlaybackTime) {
+      lastRefreshedTicketUrl = null;
+      lastFailedUrl = null;
+      failedPlaybackTime = 0;
+    }
+  };
+
   const handlePlaybackError = (kind: "video" | "audio") => {
     const activeSession = session();
     const element = kind === "video" ? videoEl : audioEl;
     const currentUrl = mediaUrl();
     if (!activeSession || !element || deliveryMode() !== "direct_http" || refreshInFlight) {
+      return;
+    }
+    const mediaErrorCode = (
+      element as unknown as { readonly error?: { readonly code?: number } | null }
+    ).error?.code;
+    const decodeErrorCode =
+      typeof MediaError !== "undefined" && typeof MediaError.MEDIA_ERR_DECODE === "number"
+        ? MediaError.MEDIA_ERR_DECODE
+        : 3;
+    if (mediaErrorCode === decodeErrorCode) {
+      batch(() => {
+        clearDomMediaSrc();
+        setMediaUrl(null);
+        setStatusMessage("Unable to decode media.");
+        setVisualState("error");
+      });
       return;
     }
     if (currentUrl && (lastRefreshedTicketUrl === currentUrl || lastFailedUrl === currentUrl)) {
@@ -346,8 +380,11 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       });
       return;
     }
+    const rawTime = (element as unknown as { readonly currentTime?: unknown }).currentTime;
+    failedPlaybackTime = typeof rawTime === "number" && Number.isFinite(rawTime) ? rawTime : 0;
     lastFailedUrl = currentUrl;
     refreshInFlight = true;
+    const opGen = refreshGeneration;
     const preferMp4 =
       kind === "video" &&
       isIosWkWebView() &&
@@ -363,6 +400,9 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         { wasPlaying: kind === "video" ? wasVideoPlaying : wasAudioPlaying },
       )
       .then((ticket) => {
+        if (opGen !== refreshGeneration) {
+          return;
+        }
         if (ticket) {
           lastRefreshedTicketUrl = ticket.url;
           setMediaUrl(ticket.url);
@@ -376,6 +416,9 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         }
       })
       .catch((err: unknown) => {
+        if (opGen !== refreshGeneration) {
+          return;
+        }
         const code =
           typeof err === "object" && err !== null && "code" in err
             ? String((err as { code?: unknown }).code)
@@ -395,7 +438,9 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         });
       })
       .finally(() => {
-        refreshInFlight = false;
+        if (opGen === refreshGeneration) {
+          refreshInFlight = false;
+        }
       });
   };
 
@@ -594,10 +639,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                     onPause={() => {
                       wasVideoPlaying = false;
                     }}
-                    onLoadedMetadata={() => {
-                      lastRefreshedTicketUrl = null;
-                      lastFailedUrl = null;
-                    }}
+                    onTimeUpdate={() => handlePlaybackTimeUpdate("video")}
                     onError={() => handlePlaybackError("video")}
                     class="max-h-64 w-full rounded bg-black"
                   >
@@ -620,10 +662,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                     onPause={() => {
                       wasAudioPlaying = false;
                     }}
-                    onLoadedMetadata={() => {
-                      lastRefreshedTicketUrl = null;
-                      lastFailedUrl = null;
-                    }}
+                    onTimeUpdate={() => handlePlaybackTimeUpdate("audio")}
                     onError={() => handlePlaybackError("audio")}
                     class="w-full"
                   >

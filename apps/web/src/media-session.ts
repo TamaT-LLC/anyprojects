@@ -282,61 +282,80 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
   const mountedViews = new Set<MountedViewEntry>();
   const activeVideoMetadataCleanups = new Set<() => void>();
   let disposeGeneration = 0;
-  const MAX_CONCURRENT_E2EE_TRANSFERS = 4;
-  let activeTransferCount = 0;
-  const transferWaiters: Array<{
-    readonly resolve: (release: () => void) => void;
-    readonly reject: (err: unknown) => void;
-    readonly cleanup: () => void;
-  }> = [];
-  let e2eeChunkReadChain: Promise<void> = Promise.resolve();
+  function createAsyncSemaphore(maxConcurrent: number): {
+    readonly acquire: (signal: AbortSignal) => Promise<() => void>;
+  } {
+    let active = 0;
+    const waiters: Array<{
+      readonly resolve: (release: () => void) => void;
+      readonly cleanup: () => void;
+    }> = [];
 
-  function makeTransferRelease(): () => void {
-    let released = false;
-    return () => {
-      if (released) {
-        return;
-      }
-      released = true;
-      activeTransferCount = Math.max(0, activeTransferCount - 1);
-      while (activeTransferCount < MAX_CONCURRENT_E2EE_TRANSFERS && transferWaiters.length > 0) {
-        const next = transferWaiters.shift();
-        if (!next) {
-          break;
+    const makeRelease = (): (() => void) => {
+      let released = false;
+      return () => {
+        if (released) {
+          return;
         }
-        next.cleanup();
-        activeTransferCount += 1;
-        next.resolve(makeTransferRelease());
-        return;
-      }
+        released = true;
+        active = Math.max(0, active - 1);
+        while (active < maxConcurrent && waiters.length > 0) {
+          const next = waiters.shift();
+          if (!next) {
+            break;
+          }
+          next.cleanup();
+          active += 1;
+          next.resolve(makeRelease());
+          return;
+        }
+      };
+    };
+
+    return {
+      acquire(signal: AbortSignal): Promise<() => void> {
+        if (signal.aborted) {
+          return Promise.reject(createAbortError());
+        }
+        if (active < maxConcurrent) {
+          active += 1;
+          return Promise.resolve(makeRelease());
+        }
+        return new Promise<() => void>((resolve, reject) => {
+          const onAbort = () => {
+            const idx = waiters.indexOf(entry);
+            if (idx >= 0) {
+              waiters.splice(idx, 1);
+            }
+            reject(createAbortError());
+          };
+          const entry = {
+            resolve,
+            cleanup: () => {
+              signal.removeEventListener("abort", onAbort);
+            },
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          waiters.push(entry);
+        });
+      },
     };
   }
 
-  function acquireTransferSlot(signal: AbortSignal): Promise<() => void> {
+  const MAX_CONCURRENT_E2EE_TRANSFERS = 4;
+  // Cap concurrent preferMp4 opens within MediaTranscoder capacity (1 active + 2 queued = 3)
+  // so multiple iOS WKWebView WebMs do not trip queue overflow in parallel.
+  const MAX_CONCURRENT_PREFER_MP4_OPENS = 2;
+  const transferSemaphore = createAsyncSemaphore(MAX_CONCURRENT_E2EE_TRANSFERS);
+  const preferMp4OpenSemaphore = createAsyncSemaphore(MAX_CONCURRENT_PREFER_MP4_OPENS);
+  let e2eeChunkReadChain: Promise<void> = Promise.resolve();
+
+  function createAbortPromise(signal: AbortSignal): Promise<never> {
     if (signal.aborted) {
       return Promise.reject(createAbortError());
     }
-    if (activeTransferCount < MAX_CONCURRENT_E2EE_TRANSFERS) {
-      activeTransferCount += 1;
-      return Promise.resolve(makeTransferRelease());
-    }
-    return new Promise<() => void>((resolve, reject) => {
-      const onAbort = () => {
-        const idx = transferWaiters.indexOf(entry);
-        if (idx >= 0) {
-          transferWaiters.splice(idx, 1);
-        }
-        reject(createAbortError());
-      };
-      const entry = {
-        resolve,
-        reject,
-        cleanup: () => {
-          signal.removeEventListener("abort", onAbort);
-        },
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      transferWaiters.push(entry);
+    return new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(createAbortError()), { once: true });
     });
   }
 
@@ -554,6 +573,8 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
   ): Promise<MediaLoadOutcome> {
     const controller = new AbortController();
     transfer.controller = controller;
+    const abortPromise = createAbortPromise(controller.signal);
+    abortPromise.catch(() => undefined);
 
     const notifyProgress = () => {
       const progress: MediaLoadProgress = {
@@ -574,7 +595,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
           const runTransferPass = async (): Promise<
             { readonly done: true; readonly outcome: MediaLoadOutcome } | { readonly done: false }
           > => {
-            const releaseSlot = await acquireTransferSlot(controller.signal);
+            const releaseSlot = await transferSemaphore.acquire(controller.signal);
             let completedChunks = false;
             try {
               if (controller.signal.aborted || startGen !== disposeGeneration) {
@@ -585,32 +606,39 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                 };
               }
               if (transfer.transferId === null) {
-                let openAttempt = 0;
+                const releasePreferMp4 = preferMp4
+                  ? await preferMp4OpenSemaphore.acquire(controller.signal)
+                  : null;
                 let opened: MediaOpenedResult | null = null;
-                while (opened === null) {
-                  if (controller.signal.aborted || startGen !== disposeGeneration) {
-                    return {
-                      done: true,
-                      outcome: { status: "error", message: "Media transfer disposed." },
-                    };
-                  }
-                  try {
-                    const openOpts =
-                      preferMp4 || transfer.openTarget
-                        ? {
-                            ...(preferMp4 ? { preferMp4: true } : {}),
-                            ...(transfer.openTarget ? { target: transfer.openTarget } : {}),
-                          }
-                        : undefined;
-                    opened = await options.openMediaTransfer(transfer.artifactId, openOpts);
-                  } catch (openErr: unknown) {
-                    if (getErrorCode(openErr) === "TRANSFER_BUSY" && openAttempt < 3) {
-                      openAttempt += 1;
-                      await waitAbortableBackoff(openAttempt - 1, controller.signal);
-                      continue;
+                try {
+                  let openAttempt = 0;
+                  while (opened === null) {
+                    if (controller.signal.aborted || startGen !== disposeGeneration) {
+                      return {
+                        done: true,
+                        outcome: { status: "error", message: "Media transfer disposed." },
+                      };
                     }
-                    throw openErr;
+                    try {
+                      const openOpts =
+                        preferMp4 || transfer.openTarget
+                          ? {
+                              ...(preferMp4 ? { preferMp4: true } : {}),
+                              ...(transfer.openTarget ? { target: transfer.openTarget } : {}),
+                            }
+                          : undefined;
+                      opened = await options.openMediaTransfer(transfer.artifactId, openOpts);
+                    } catch (openErr: unknown) {
+                      if (getErrorCode(openErr) === "TRANSFER_BUSY" && openAttempt < 3) {
+                        openAttempt += 1;
+                        await waitAbortableBackoff(openAttempt - 1, controller.signal);
+                        continue;
+                      }
+                      throw openErr;
+                    }
                   }
+                } finally {
+                  releasePreferMp4?.();
                 }
                 if (controller.signal.aborted || startGen !== disposeGeneration) {
                   try {
@@ -696,7 +724,10 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                       if (controller.signal.aborted || startGen !== disposeGeneration) {
                         throw createAbortError();
                       }
-                      return options.readMediaChunk(activeTransferId, currentOffset, requestLen);
+                      return Promise.race([
+                        options.readMediaChunk(activeTransferId, currentOffset, requestLen),
+                        abortPromise,
+                      ]);
                     });
                   } catch (readErr: unknown) {
                     if (getErrorCode(readErr) === "TRANSFER_BUSY" && chunkAttempt < 3) {
@@ -823,6 +854,9 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                   ? err.message
                   : "H.264 transcoding is unavailable on the host.",
             };
+          }
+          if (code === "TRANSFER_BUSY") {
+            return { status: "tap_to_load" };
           }
           return {
             status: "error",

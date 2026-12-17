@@ -434,7 +434,8 @@ export class DiffBlobRegistry {
     const cached = this.materialized.get(key);
     if (cached) {
       const st = await stat(cached.filePath).catch(() => null);
-      if (st?.isFile() && st.size === cached.byteLength) {
+      const stillCurrent = this.materialized.get(key) === cached;
+      if (st?.isFile() && st.size === cached.byteLength && stillCurrent) {
         this.materialized.delete(key);
         this.materialized.set(key, cached);
         return {
@@ -449,8 +450,10 @@ export class DiffBlobRegistry {
           },
         };
       }
-      this.materialized.delete(key);
-      this.totalCacheBytes = Math.max(0, this.totalCacheBytes - cached.byteLength);
+      if (stillCurrent) {
+        this.materialized.delete(key);
+        this.totalCacheBytes = Math.max(0, this.totalCacheBytes - cached.byteLength);
+      }
     }
 
     const inFlight = this.materializeInFlight.get(key);
