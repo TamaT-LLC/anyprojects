@@ -687,6 +687,31 @@
                       "../**/ws/**"
                     ],
                     "message": "state-machine.ts から ws/** への依存は禁止です（state-machine-no-io-internal-ws）。"
+                  },
+                  {
+                    "group": [
+                      "**/apps/server/src/media",
+                      "**/apps/server/src/media/**",
+                      "../media",
+                      "../media/**",
+                      "../../media",
+                      "../../media/**",
+                      "../../../media",
+                      "../../../media/**",
+                      "../../../../media",
+                      "../../../../media/**",
+                      "../../../../../media",
+                      "../../../../../media/**",
+                      "../../../../../../media",
+                      "../../../../../../media/**",
+                      "../../../../../../../media",
+                      "../../../../../../../media/**",
+                      "../../../../../../../../media",
+                      "../../../../../../../../media/**",
+                      "../**/media",
+                      "../**/media/**"
+                    ],
+                    "message": "state-machine.ts から media/** への依存は禁止です（state-machine-no-io-internal-media）。"
                   }
                 ]
               }

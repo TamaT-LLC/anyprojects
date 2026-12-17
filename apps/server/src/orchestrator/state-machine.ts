@@ -35,6 +35,7 @@ import {
   type LibraryState,
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
   type ManageLibraryItemCommand,
+  type MediaArtifact,
   type MessageItem,
   type ModelFamily,
   newConversation,
@@ -200,6 +201,7 @@ export interface OrchestratorState {
   readonly repoBaseShaByRepoId: Readonly<Record<string, string>>;
   readonly integrationTrains: Readonly<Record<string, IntegrationTrain>>;
   readonly workspaceVerificationRuns: Readonly<Record<string, WorkspaceVerificationRun>>;
+  readonly mediaArtifacts: Readonly<Record<string, MediaArtifact>>;
 }
 
 export interface DecisionResult {
@@ -798,6 +800,7 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     repoBaseShaByRepoId: {},
     integrationTrains: {},
     workspaceVerificationRuns: {},
+    mediaArtifacts: {},
   };
   stateIndexCache.set(state, createEmptyStateIndex());
   return state;
@@ -1721,6 +1724,8 @@ function applyEventsToState(
   let integrationTrainsCloned = false;
   let workspaceVerificationRuns = state.workspaceVerificationRuns;
   let workspaceVerificationRunsCloned = false;
+  let mediaArtifacts = state.mediaArtifacts;
+  let mediaArtifactsCloned = false;
 
   const prevIndex = stateIndexCache.get(state);
   const idx = prevIndex ? new IndexDraft(prevIndex) : null;
@@ -2005,6 +2010,14 @@ function applyEventsToState(
     }
     return workspaceVerificationRuns as Record<string, WorkspaceVerificationRun>;
   };
+  const mutMediaArtifacts = (): Record<string, MediaArtifact> => {
+    if (!mediaArtifactsCloned) {
+      mediaArtifacts = { ...mediaArtifacts };
+      mediaArtifactsCloned = true;
+      changed = true;
+    }
+    return mediaArtifacts as Record<string, MediaArtifact>;
+  };
 
   const syncBtwStatus = (threadId: string, status: ThreadStatus): void => {
     if (idx) {
@@ -2278,6 +2291,17 @@ function applyEventsToState(
             idx.coordinatorThreadIdsByProject.add(event.projectId, threadId);
             syncPrimaryCoordinator(thread.projectId);
             syncPrimaryCoordinator(event.projectId);
+          }
+        }
+        const movedMediaProjectId = event.projectId === CHAT_SCOPE ? null : event.projectId;
+        for (const artifactId in mediaArtifacts) {
+          const artifact = mediaArtifacts[artifactId];
+          if (
+            artifact &&
+            artifact.threadId === threadId &&
+            artifact.projectId !== movedMediaProjectId
+          ) {
+            mutMediaArtifacts()[artifactId] = { ...artifact, projectId: movedMediaProjectId };
           }
         }
         break;
@@ -3496,6 +3520,23 @@ function applyEventsToState(
         break;
       }
 
+      case "MediaArtifactsRecorded": {
+        for (const artifact of event.payload.artifacts) {
+          mutMediaArtifacts()[artifact.id] = artifact;
+        }
+        break;
+      }
+
+      case "MediaArtifactsEvicted": {
+        for (const artifactId of event.payload.artifactIds) {
+          const existing = mediaArtifacts[artifactId];
+          if (existing && existing.availability !== "evicted") {
+            mutMediaArtifacts()[artifactId] = { ...existing, availability: "evicted" };
+          }
+        }
+        break;
+      }
+
       default: {
         const exhaustive: never = event;
         throw new Error(`Unhandled domain event in applyEventsToState: ${String(exhaustive)}`);
@@ -3544,6 +3585,7 @@ function applyEventsToState(
     repoBaseShaByRepoId,
     integrationTrains,
     workspaceVerificationRuns,
+    mediaArtifacts,
   };
   if (idx) {
     stateIndexCache.set(nextState, idx.finish());
@@ -11495,10 +11537,13 @@ export function decide(
           : [...DEFAULT_VERIFICATION_SURFACE_GLOBS];
       const testGlobs =
         command.testGlobs !== undefined ? [...command.testGlobs] : [...DEFAULT_TEST_FILE_GLOBS];
+      const artifactGlobs =
+        command.artifactGlobs !== undefined ? [...command.artifactGlobs] : undefined;
       const specHash = computeVerificationSpecHash({
         commands: command.commands,
         surfaceGlobs,
         testGlobs,
+        ...(artifactGlobs !== undefined ? { artifactGlobs } : {}),
       });
       const spec: RepositoryVerificationSpec = {
         repoId: repo.id,
@@ -11506,6 +11551,7 @@ export function decide(
         commands: command.commands,
         surfaceGlobs,
         testGlobs,
+        ...(artifactGlobs !== undefined ? { artifactGlobs } : {}),
         specHash,
         updatedAt: ctx.now,
       };
@@ -14124,6 +14170,11 @@ export function decide(
           : existing.redGreenProof !== undefined
             ? { redGreenProof: existing.redGreenProof }
             : {}),
+        ...(command.harvestWarnings !== undefined
+          ? { harvestWarnings: [...command.harvestWarnings] }
+          : existing.harvestWarnings !== undefined
+            ? { harvestWarnings: existing.harvestWarnings }
+            : {}),
         endedAt,
       };
 
@@ -14140,6 +14191,18 @@ export function decide(
         createdAt: endedAt,
         payload: { run: recordedRun },
       });
+
+      if (command.mediaArtifacts && command.mediaArtifacts.length > 0) {
+        emitMediaArtifactsRecorded(
+          ctx,
+          command.projectId,
+          existing.repoId,
+          thread.id,
+          command.mediaArtifacts,
+          endedAt,
+          events,
+        );
+      }
 
       const threadEvidence = resolveThreadEvidenceFields(thread);
       const routingOutcome = buildRoutingOutcomeForRun(
@@ -16278,18 +16341,33 @@ export function decide(
           `Thread ${command.run.threadId} not found in project ${command.projectId}`,
         );
       }
+      const recordedRun: WorkspaceVerificationRun =
+        command.harvestWarnings !== undefined
+          ? { ...command.run, harvestWarnings: [...command.harvestWarnings] }
+          : command.run;
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
         repoId: null,
         aggregateKind: "verification",
-        aggregateId: command.run.id,
+        aggregateId: recordedRun.id,
         eventType: "WorkspaceVerificationRecorded",
         eventVersion: 1,
         commandId: ctx.commandId,
         createdAt: ctx.now,
-        payload: { run: command.run },
+        payload: { run: recordedRun },
       });
+      if (command.mediaArtifacts && command.mediaArtifacts.length > 0) {
+        emitMediaArtifactsRecorded(
+          ctx,
+          command.projectId,
+          null,
+          thread.id,
+          command.mediaArtifacts,
+          recordedRun.endedAt ?? ctx.now,
+          events,
+        );
+      }
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -17110,5 +17188,116 @@ export function decide(
       emitUpsertDecisionEvent(ctx, decision, events);
       return finalizeDecision(state, events, outboxEffects);
     }
+
+    case "RecordMediaArtifacts": {
+      const eventProjectId = command.projectId === CHAT_SCOPE ? CHAT_SCOPE : command.projectId;
+      if (eventProjectId !== CHAT_SCOPE && !state.projects[eventProjectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${eventProjectId} not found`);
+      }
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== eventProjectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in ${eventProjectId}`,
+        );
+      }
+      if (command.artifacts.length > 0) {
+        emitMediaArtifactsRecorded(
+          ctx,
+          command.projectId,
+          thread.repoId ?? null,
+          thread.id,
+          command.artifacts,
+          ctx.now,
+          events,
+        );
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "EvictMediaArtifacts": {
+      const eventProjectId = command.projectId === CHAT_SCOPE ? CHAT_SCOPE : command.projectId;
+      if (eventProjectId !== CHAT_SCOPE && !state.projects[eventProjectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${eventProjectId} not found`);
+      }
+      const payloadProjectId = eventProjectId === CHAT_SCOPE ? null : eventProjectId;
+      const seen = new Set<string>();
+      const evictableIds: string[] = [];
+      for (const rawId of command.artifactIds) {
+        const artifactId = rawId.trim();
+        if (!artifactId || seen.has(artifactId)) {
+          continue;
+        }
+        seen.add(artifactId);
+        const existing = state.mediaArtifacts[artifactId];
+        if (
+          existing &&
+          existing.projectId === payloadProjectId &&
+          existing.availability !== "evicted"
+        ) {
+          evictableIds.push(artifactId);
+        }
+      }
+      if (evictableIds.length > 0) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: eventProjectId,
+          repoId: null,
+          aggregateKind: "media",
+          aggregateId: evictableIds[0] as string,
+          eventType: "MediaArtifactsEvicted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: command.evictedAt,
+          payload: {
+            projectId: payloadProjectId,
+            artifactIds: evictableIds,
+            evictedAt: command.evictedAt,
+            reason: command.reason,
+          },
+        });
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
   }
+}
+
+function emitMediaArtifactsRecorded(
+  ctx: DecisionContext,
+  projectId: string | null,
+  repoId: string | null,
+  threadId: string,
+  artifacts: readonly MediaArtifact[],
+  createdAt: number,
+  events: DomainEvent[],
+): void {
+  const eventProjectId = projectId === null ? CHAT_SCOPE : projectId;
+  const payloadProjectId = eventProjectId === CHAT_SCOPE ? null : eventProjectId;
+  const normalizedArtifacts: MediaArtifact[] = artifacts.map((artifact) => {
+    if (artifact.threadId !== threadId) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `MediaArtifact ${artifact.id} threadId ${artifact.threadId} does not match ${threadId}`,
+      );
+    }
+    return artifact.projectId === payloadProjectId
+      ? artifact
+      : { ...artifact, projectId: payloadProjectId };
+  });
+  events.push({
+    eventId: ctx.nextId(),
+    projectId: eventProjectId,
+    repoId,
+    aggregateKind: "media",
+    aggregateId: threadId,
+    eventType: "MediaArtifactsRecorded",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt,
+    payload: {
+      projectId: payloadProjectId,
+      threadId,
+      artifacts: normalizedArtifacts,
+    },
+  });
 }

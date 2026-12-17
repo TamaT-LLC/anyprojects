@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS repository_verification_specs (
   commands_json TEXT NOT NULL DEFAULT '[]',
   surface_globs_json TEXT NOT NULL,
   test_globs_json TEXT NOT NULL,
+  artifact_globs_json TEXT,
   spec_hash TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS verification_runs (
   sandbox_mode TEXT CHECK (sandbox_mode IN ('os_sandbox', 'human_approved_unsandboxed')),
   env_fingerprint TEXT,
   red_green_proof_json TEXT,
+  harvest_warnings_json TEXT,
   started_at INTEGER NOT NULL,
   ended_at INTEGER,
   CHECK (
@@ -270,8 +272,32 @@ CREATE TABLE IF NOT EXISTS workspace_verification_runs (
   log_blob_sha256 TEXT REFERENCES blobs(sha256),
   log_digest TEXT,
   sandbox_mode TEXT CHECK (sandbox_mode IS NULL OR sandbox_mode IN ('os_sandbox', 'human_approved_unsandboxed')),
+  harvest_warnings_json TEXT,
   started_at INTEGER NOT NULL,
   ended_at INTEGER
+);
+
+-- 12. Phase 9: Media Artifacts Metadata (Binary bytes live in <dataDir>/media/<ab>/<sha256>)
+CREATE TABLE IF NOT EXISTS media_artifacts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id),
+  repo_id TEXT REFERENCES project_repositories(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('turn', 'repository_verification', 'workspace_verification')),
+  source_id TEXT NOT NULL,
+  command_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio')),
+  relative_path TEXT NOT NULL,
+  label TEXT,
+  mime_type TEXT NOT NULL,
+  byte_length INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  width INTEGER,
+  height INTEGER,
+  duration_ms INTEGER,
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  availability TEXT NOT NULL DEFAULT 'available' CHECK (availability IN ('available', 'evicted')),
+  created_at INTEGER NOT NULL
 );`;
 
 export const PHASE7_INDEXES_SQL = `
@@ -294,7 +320,13 @@ CREATE INDEX IF NOT EXISTS idx_integration_trains_inflight
 CREATE INDEX IF NOT EXISTS idx_workspace_verification_runs_thread
   ON workspace_verification_runs(thread_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_workspace_verification_runs_project
-  ON workspace_verification_runs(project_id, started_at DESC);`;
+  ON workspace_verification_runs(project_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_artifacts_thread_created
+  ON media_artifacts(thread_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_artifacts_source
+  ON media_artifacts(source_kind, source_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_media_artifacts_sha256_avail
+  ON media_artifacts(sha256, availability);`;
 
 export const MAIN_DB_SCHEMA_SQL = `
 -- 1. Event Sourcing & Outbox Core

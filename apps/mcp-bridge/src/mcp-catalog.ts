@@ -501,6 +501,27 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   },
 ] as const;
 
+export const ATTACH_ARTIFACT_TOOL: McpToolDefinition = {
+  name: "attach_artifact",
+  description:
+    "Attach a generated image, video, or audio file from your workspace (PNG/JPEG/WebP/GIF/AVIF/MP4/WebM/MOV/MP3/WAV/OGG/M4A; SVG excluded) to the turn Media Strip.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      path: {
+        type: "string",
+        description: "Workspace-relative path to the generated media file.",
+      },
+      label: {
+        type: "string",
+        description: "Optional human-readable caption or label for the attached artifact.",
+      },
+    },
+    required: ["path"],
+    additionalProperties: false,
+  },
+};
+
 export const WORKER_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "finish",
@@ -573,6 +594,7 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  ATTACH_ARTIFACT_TOOL,
 ] as const;
 
 export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
@@ -611,7 +633,7 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
 };
 
 export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
-  ...WORKER_TOOLS,
+  ...WORKER_TOOLS.filter((tool) => tool.name !== ATTACH_ARTIFACT_TOOL.name),
   SUBMIT_REVIEW_TOOL,
 ] as const;
 
@@ -636,7 +658,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
 ].join("\n");
 
-const WORKER_INSTRUCTIONS = [
+const BASE_WORKER_INSTRUCTIONS = [
   "ROLE CONTRACT (WORKER - ISOLATED WORKTREE EXECUTOR):",
   "1. Work strictly within your assigned Git worktree or private workspace. Do not spawn sub-workers or mutate Shared Context directly.",
   "2. MANDATORY: You MUST call finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? }) before ending your turn.",
@@ -644,8 +666,13 @@ const WORKER_INSTRUCTIONS = [
   "4. Use read_shared_context to consult goal, architecture, decisions, and discoveries, and use propose_context_update to submit new architectural findings or decisions for review.",
 ].join("\n");
 
+const WORKER_INSTRUCTIONS = [
+  BASE_WORKER_INSTRUCTIONS,
+  "5. Use attach_artifact({ path, label? }) to attach generated media files (images, videos, or audio) from your workspace to this turn.",
+].join("\n");
+
 const REVIEW_WORKER_INSTRUCTIONS = [
-  WORKER_INSTRUCTIONS,
+  BASE_WORKER_INSTRUCTIONS,
   "5. REVIEW CONTRACT: You are a read-only reviewer. Call submit_review({ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }) before calling finish.",
 ].join("\n");
 

@@ -640,6 +640,7 @@ export function normalizeClientCommand(
         commands: payload.commands,
         ...(payload.surfaceGlobs !== undefined ? { surfaceGlobs: payload.surfaceGlobs } : {}),
         ...(payload.testGlobs !== undefined ? { testGlobs: payload.testGlobs } : {}),
+        ...(payload.artifactGlobs !== undefined ? { artifactGlobs: payload.artifactGlobs } : {}),
       };
     }
 
@@ -1562,6 +1563,8 @@ export class CommandQueue {
         case "RoutingOutcomeRecorded":
         case "IntegrationTrainUpdated":
         case "WorkspaceVerificationRecorded":
+        case "MediaArtifactsRecorded":
+        case "MediaArtifactsEvicted":
           break;
         default: {
           const exhaustive: never = event;

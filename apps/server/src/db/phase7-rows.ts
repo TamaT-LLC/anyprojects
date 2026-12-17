@@ -17,6 +17,10 @@ import {
   type IntegrationTrain,
   type IntegrationTrainMember,
   type IntegrationTrainStatus,
+  type MediaArtifact,
+  type MediaAvailability,
+  type MediaKind,
+  type MediaSourceRef,
   type ModelFamily,
   type PermissionEnvelope,
   type PlanNodeStage,
@@ -47,6 +51,7 @@ export interface RawRepositoryVerificationSpecRow {
   commands_json: string;
   surface_globs_json: string;
   test_globs_json: string;
+  artifact_globs_json?: string | null;
   spec_hash: string;
   updated_at: number;
 }
@@ -83,6 +88,7 @@ export interface RawVerificationRunRow {
   sandbox_mode: string | null;
   env_fingerprint: string | null;
   red_green_proof_json?: string | null;
+  harvest_warnings_json?: string | null;
   started_at: number;
   ended_at: number | null;
 }
@@ -198,8 +204,31 @@ export interface RawWorkspaceVerificationRunRow {
   log_blob_sha256: string | null;
   log_digest: string | null;
   sandbox_mode: string | null;
+  harvest_warnings_json?: string | null;
   started_at: number;
   ended_at: number | null;
+}
+
+export interface RawMediaArtifactRow {
+  id: string;
+  project_id: string | null;
+  repo_id: string | null;
+  thread_id: string;
+  source_kind: string;
+  source_id: string;
+  command_id: string | null;
+  kind: string;
+  relative_path: string;
+  label: string | null;
+  mime_type: string;
+  byte_length: number;
+  sha256: string;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  trust_level: string;
+  availability: string;
+  created_at: number;
 }
 
 export interface RawRoutingOutcomeRow {
@@ -247,12 +276,17 @@ export function mapVerificationSpecRow(
 ): RepositoryVerificationSpec {
   const commandsRaw = parseJsonSafe<unknown>(row.commands_json, []);
   const commands = Array.isArray(commandsRaw) ? (commandsRaw as VerificationCommandSpec[]) : [];
+  const artifactGlobs =
+    row.artifact_globs_json !== undefined && row.artifact_globs_json !== null
+      ? parseStringArraySafe(row.artifact_globs_json)
+      : undefined;
   return {
     repoId: row.repo_id,
     projectId: row.project_id,
     commands,
     surfaceGlobs: parseStringArraySafe(row.surface_globs_json),
     testGlobs: parseStringArraySafe(row.test_globs_json),
+    ...(artifactGlobs !== undefined ? { artifactGlobs } : {}),
     specHash: row.spec_hash,
     updatedAt: Number(row.updated_at),
   };
@@ -282,6 +316,10 @@ export function mapVerificationRunRow(row: RawVerificationRunRow): VerificationR
   const redGreenProof = row.red_green_proof_json
     ? parseJsonSafe<RedGreenProof | null>(row.red_green_proof_json, null)
     : undefined;
+  const harvestWarnings =
+    row.harvest_warnings_json !== undefined && row.harvest_warnings_json !== null
+      ? parseStringArraySafe(row.harvest_warnings_json)
+      : undefined;
 
   return {
     id: row.id,
@@ -314,6 +352,7 @@ export function mapVerificationRunRow(row: RawVerificationRunRow): VerificationR
     sandboxMode: (row.sandbox_mode as VerificationSandboxMode | null) ?? null,
     envFingerprint: row.env_fingerprint,
     ...(redGreenProof !== undefined ? { redGreenProof } : {}),
+    ...(harvestWarnings !== undefined ? { harvestWarnings } : {}),
     startedAt: Number(row.started_at),
     endedAt: row.ended_at !== null && row.ended_at !== undefined ? Number(row.ended_at) : null,
   };
@@ -474,6 +513,10 @@ export function mapWorkspaceVerificationRunRow(
 ): WorkspaceVerificationRun {
   const commandsRaw = parseJsonSafe<unknown>(row.commands_json, []);
   const commands = Array.isArray(commandsRaw) ? (commandsRaw as VerificationCommandSpec[]) : [];
+  const harvestWarnings =
+    row.harvest_warnings_json !== undefined && row.harvest_warnings_json !== null
+      ? parseStringArraySafe(row.harvest_warnings_json)
+      : undefined;
   return {
     id: row.id,
     projectId: row.project_id,
@@ -490,8 +533,47 @@ export function mapWorkspaceVerificationRunRow(
     logBlobSha256: row.log_blob_sha256 ?? null,
     logDigest: row.log_digest ?? null,
     sandboxMode: (row.sandbox_mode as VerificationSandboxMode | null) ?? null,
+    ...(harvestWarnings !== undefined ? { harvestWarnings } : {}),
     startedAt: Number(row.started_at),
     endedAt: row.ended_at !== null && row.ended_at !== undefined ? Number(row.ended_at) : null,
+  };
+}
+
+function mapMediaSourceRef(sourceKind: string, sourceId: string): MediaSourceRef {
+  switch (sourceKind) {
+    case "repository_verification":
+      return { kind: "repository_verification", runId: sourceId };
+    case "workspace_verification":
+      return { kind: "workspace_verification", runId: sourceId };
+    default:
+      return { kind: "turn", turnId: sourceId };
+  }
+}
+
+export function mapMediaArtifactRow(row: RawMediaArtifactRow): MediaArtifact {
+  return {
+    id: row.id,
+    projectId: row.project_id ?? null,
+    repoId: row.repo_id ?? null,
+    threadId: row.thread_id,
+    source: mapMediaSourceRef(row.source_kind, row.source_id),
+    ...(row.command_id !== null && row.command_id !== undefined
+      ? { commandId: row.command_id }
+      : {}),
+    kind: row.kind as MediaKind,
+    relativePath: row.relative_path,
+    ...(row.label !== null && row.label !== undefined ? { label: row.label } : {}),
+    mimeType: row.mime_type,
+    byteLength: Number(row.byte_length),
+    sha256: row.sha256,
+    ...(row.width !== null && row.width !== undefined ? { width: Number(row.width) } : {}),
+    ...(row.height !== null && row.height !== undefined ? { height: Number(row.height) } : {}),
+    ...(row.duration_ms !== null && row.duration_ms !== undefined
+      ? { durationMs: Number(row.duration_ms) }
+      : {}),
+    trustLevel: (row.trust_level === "untrusted" ? "untrusted" : "trusted") as TrustLevel,
+    availability: (row.availability === "evicted" ? "evicted" : "available") as MediaAvailability,
+    createdAt: Number(row.created_at),
   };
 }
 

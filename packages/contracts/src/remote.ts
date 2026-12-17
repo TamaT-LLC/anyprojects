@@ -256,6 +256,11 @@ export function isClientFrameAllowedForAuthContext(
     case "requestBody":
     case "requestDiff":
     case "clientPresence":
+    case "media.issueTicket":
+    case "media.open":
+    case "media.readChunk":
+    case "media.close":
+    case "media.listHistory":
       return true;
     case "requestArenaPreview":
     case "releaseArenaPreview":

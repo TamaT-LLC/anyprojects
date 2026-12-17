@@ -24,6 +24,7 @@ import type {
   LibraryItem,
   LibraryState,
   MaxRepairAttempts,
+  MediaArtifact,
   MessageItem,
   ModelFamily,
   OutboxEffectType,
@@ -71,7 +72,13 @@ import type {
   WorkspaceVerificationRun,
   WorkspaceVerificationStatus,
 } from "@anyprojects/contracts";
-import { ALL_ROUTING_SLOTS, CHAT_SCOPE, isHidden, isTrashExpired } from "@anyprojects/contracts";
+import {
+  ALL_ROUTING_SLOTS,
+  CHAT_SCOPE,
+  isHidden,
+  isTrashExpired,
+  MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
+} from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
@@ -107,6 +114,7 @@ import {
   mapExecutionPlanNodeRow,
   mapExecutionPlanRow,
   mapIntegrationTrainRow,
+  mapMediaArtifactRow,
   mapReviewVerdictRow,
   mapRoutingOutcomeRow,
   mapVerificationRunRow,
@@ -116,6 +124,7 @@ import {
   type RawExecutionPlanNodeRow,
   type RawExecutionPlanRow,
   type RawIntegrationTrainRow,
+  type RawMediaArtifactRow,
   type RawRepositoryVerificationSpecRow,
   type RawReviewVerdictRow,
   type RawRoutingOutcomeRow,
@@ -124,7 +133,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 9;
+const MAIN_DB_SCHEMA_VERSION = 10;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1214,8 +1223,12 @@ export class MainDb {
                   WHERE name = 'repo_id') +
                  (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
                   WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('repository_verification_specs')
+                  WHERE name = 'artifact_globs_json') +
                  (SELECT COUNT(*) FROM pragma_table_info('verification_runs')
-                  WHERE name = 'red_green_proof_json') +
+                  WHERE name IN ('red_green_proof_json', 'harvest_warnings_json')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('workspace_verification_runs')
+                  WHERE name = 'harvest_warnings_json') +
                  (SELECT COUNT(*) FROM pragma_table_info('execution_plans')
                   WHERE name IN ('plan_version', 'linked_pr_urls_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('execution_plan_nodes')
@@ -1225,7 +1238,7 @@ export class MainDb {
                     'device_push_subscriptions', 'push_token_claims', 'companion_settings',
                     'repository_verification_specs', 'verification_runs', 'review_verdicts',
                     'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
-                    'integration_trains', 'workspace_verification_runs'
+                    'integration_trains', 'workspace_verification_runs', 'media_artifacts'
                   )) +
                  (SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
@@ -1233,7 +1246,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 40;
+      ) === 44;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -2149,6 +2162,14 @@ export class MainDb {
       workspaceVerificationRuns[run.id] = run;
     }
 
+    const mediaArtifacts: Record<string, MediaArtifact> = {};
+    for (const row of this.prepareRead(
+      `SELECT * FROM media_artifacts ORDER BY created_at ASC, id ASC`,
+    ).all() as RawMediaArtifactRow[]) {
+      const mapped = mapMediaArtifactRow(row);
+      mediaArtifacts[mapped.id] = mapped;
+    }
+
     const repoBaseShaByRepoId: Record<string, string> = {};
     const baseAdvancedRows = this.prepareRead(
       `SELECT payload_json
@@ -2204,6 +2225,7 @@ export class MainDb {
       repoBaseShaByRepoId,
       integrationTrains,
       workspaceVerificationRuns,
+      mediaArtifacts,
     };
   }
 
@@ -2613,6 +2635,11 @@ export class MainDb {
       }
     }
 
+    const mediaArtifacts: Record<string, MediaArtifact> = {};
+    for (const artifact of this.listMediaArtifactsForSnapshot(projectId)) {
+      mediaArtifacts[artifact.id] = artifact;
+    }
+
     const state: WorkspaceProjectionSnapshot = {
       projectId,
       libraryItems,
@@ -2644,6 +2671,7 @@ export class MainDb {
       executionPlanNodes,
       integrationTrains,
       workspaceVerificationRuns,
+      mediaArtifacts,
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -4856,6 +4884,96 @@ export class MainDb {
        ORDER BY started_at ASC`,
     ).all() as RawWorkspaceVerificationRunRow[];
     return rows.map(mapWorkspaceVerificationRunRow);
+  }
+
+  listMediaArtifactsForSnapshot(projectId: string): MediaArtifact[] {
+    const whereClause =
+      projectId === CHAT_SCOPE
+        ? `th.project_id IS NULL AND th.library_status = 'active'`
+        : projectId === ""
+          ? `th.library_status = 'active' AND (th.project_id IS NULL OR p.library_status = 'active')`
+          : `th.project_id = ? AND th.library_status = 'active'`;
+
+    const sql = `
+      SELECT *
+      FROM (
+        SELECT ma.*,
+               ROW_NUMBER() OVER (
+                 PARTITION BY CASE
+                   WHEN ma.source_kind = 'turn' THEN 'turn:' || ma.thread_id
+                   ELSE ma.source_kind || ':' || ma.source_id
+                 END
+                 ORDER BY ma.created_at DESC, ma.id DESC
+               ) AS rn
+        FROM media_artifacts ma
+        INNER JOIN threads th ON th.id = ma.thread_id
+        LEFT JOIN projects p ON p.id = th.project_id
+        WHERE ${whereClause}
+      )
+      WHERE rn <= ?
+      ORDER BY created_at ASC, id ASC`;
+
+    const stmt = this.prepareRead(sql);
+    const rows = (
+      projectId && projectId !== CHAT_SCOPE
+        ? stmt.all(projectId, MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE)
+        : stmt.all(MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE)
+    ) as RawMediaArtifactRow[];
+    return rows.map(mapMediaArtifactRow);
+  }
+
+  listMediaArtifactsByThread(
+    threadId: string,
+    beforeCreatedAt?: number,
+    limit = MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
+  ): MediaArtifact[] {
+    const cappedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = (
+      beforeCreatedAt !== undefined
+        ? this.prepareRead(
+            `SELECT * FROM media_artifacts
+             WHERE thread_id = ? AND created_at < ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?`,
+          ).all(threadId, beforeCreatedAt, cappedLimit)
+        : this.prepareRead(
+            `SELECT * FROM media_artifacts
+             WHERE thread_id = ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?`,
+          ).all(threadId, cappedLimit)
+    ) as RawMediaArtifactRow[];
+    return rows.map(mapMediaArtifactRow);
+  }
+
+  getMediaArtifactById(id: string): MediaArtifact | null {
+    const row = this.prepareRead(`SELECT * FROM media_artifacts WHERE id = ?`).get(id) as
+      | RawMediaArtifactRow
+      | undefined;
+    return row ? mapMediaArtifactRow(row) : null;
+  }
+
+  countAvailableRefsBySha256(sha256: string): number {
+    const row = this.prepareRead(
+      `SELECT COUNT(*) AS cnt FROM media_artifacts WHERE sha256 = ? AND availability = 'available'`,
+    ).get(sha256) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  listEvictableMediaArtifacts(): MediaArtifact[] {
+    const rows = this.prepareRead(
+      `SELECT * FROM media_artifacts
+       WHERE availability = 'available'
+       ORDER BY CASE kind WHEN 'video' THEN 0 WHEN 'audio' THEN 1 ELSE 2 END, created_at ASC, id ASC`,
+    ).all() as RawMediaArtifactRow[];
+    return rows.map(mapMediaArtifactRow);
+  }
+
+  listAllAvailableMediaSha256s(): string[] {
+    const rows = this.prepareRead(
+      `SELECT DISTINCT sha256 FROM media_artifacts WHERE availability = 'available' ORDER BY sha256 ASC`,
+    ).all() as Array<{ sha256: string }>;
+    return rows.map((row) => row.sha256);
   }
 
   close(): void {

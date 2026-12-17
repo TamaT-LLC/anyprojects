@@ -9,6 +9,7 @@ import {
   type ExecutionPlanNode,
   type IntegrationTrain,
   inferModelFamily,
+  type MediaArtifact,
   type ModelFamily,
   type OutboxEffect,
   type Permission,
@@ -240,6 +241,9 @@ export class EventSink {
   private readonly stmtUpsertRoutingOutcome: Database.Statement;
   private readonly stmtUpsertIntegrationTrain: Database.Statement;
   private readonly stmtUpsertWorkspaceVerificationRun: Database.Statement;
+  private readonly stmtInsertMediaArtifact: Database.Statement;
+  private readonly stmtEvictMediaArtifact: Database.Statement;
+  private readonly stmtMoveMediaArtifactsProject: Database.Statement;
 
   private readonly txCommit: Database.Transaction<
     (input: EventSinkCommitInput, now: number) => EventSinkCommitResult
@@ -615,13 +619,14 @@ export class EventSink {
 
     this.stmtUpsertVerificationSpec = w.prepare(
       `INSERT INTO repository_verification_specs
-         (repo_id, project_id, commands_json, surface_globs_json, test_globs_json, spec_hash, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+         (repo_id, project_id, commands_json, surface_globs_json, test_globs_json, artifact_globs_json, spec_hash, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(repo_id) DO UPDATE SET
          project_id = excluded.project_id,
          commands_json = excluded.commands_json,
          surface_globs_json = excluded.surface_globs_json,
          test_globs_json = excluded.test_globs_json,
+         artifact_globs_json = excluded.artifact_globs_json,
          spec_hash = excluded.spec_hash,
          updated_at = excluded.updated_at`,
     );
@@ -672,8 +677,8 @@ export class EventSink {
           exit_code, failed_command_id, error_kind, log_blob_sha256, log_digest,
           surface_touched, upstream_locked_tests_touched, touched_surface_paths_json,
           test_delta_json, conflicting_files_json, sandbox_mode, env_fingerprint,
-          red_green_proof_json, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          red_green_proof_json, harvest_warnings_json, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          base_ref = excluded.base_ref,
          base_target = excluded.base_target,
@@ -700,6 +705,7 @@ export class EventSink {
          sandbox_mode = excluded.sandbox_mode,
          env_fingerprint = excluded.env_fingerprint,
          red_green_proof_json = excluded.red_green_proof_json,
+         harvest_warnings_json = excluded.harvest_warnings_json,
          started_at = excluded.started_at,
          ended_at = excluded.ended_at`,
     );
@@ -834,8 +840,8 @@ export class EventSink {
       `INSERT INTO workspace_verification_runs
          (id, project_id, thread_id, turn_id, manifest_sha256, file_count, total_bytes,
           commands_json, executed_command_ids_json, status, exit_code, failed_command_id,
-          log_blob_sha256, log_digest, sandbox_mode, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          log_blob_sha256, log_digest, sandbox_mode, harvest_warnings_json, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          manifest_sha256 = excluded.manifest_sha256,
          file_count = excluded.file_count,
@@ -848,8 +854,27 @@ export class EventSink {
          log_blob_sha256 = excluded.log_blob_sha256,
          log_digest = excluded.log_digest,
          sandbox_mode = excluded.sandbox_mode,
+         harvest_warnings_json = excluded.harvest_warnings_json,
          started_at = excluded.started_at,
          ended_at = excluded.ended_at`,
+    );
+    this.stmtInsertMediaArtifact = w.prepare(
+      `INSERT INTO media_artifacts
+         (id, project_id, repo_id, thread_id, source_kind, source_id, command_id,
+          kind, relative_path, label, mime_type, byte_length, sha256,
+          width, height, duration_ms, trust_level, availability, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         project_id = excluded.project_id,
+         repo_id = excluded.repo_id,
+         label = excluded.label,
+         availability = excluded.availability`,
+    );
+    this.stmtEvictMediaArtifact = w.prepare(
+      `UPDATE media_artifacts SET availability = 'evicted' WHERE id = ?`,
+    );
+    this.stmtMoveMediaArtifactsProject = w.prepare(
+      `UPDATE media_artifacts SET project_id = ? WHERE thread_id = ?`,
     );
 
     this.txCommit = w.transaction(
@@ -1318,6 +1343,10 @@ export class EventSink {
             event.payload.previousProjectId,
           ) as Record<string, unknown> | undefined;
           if (!updatedRow) throw new Error("Chat membership has changed");
+          this.stmtMoveMediaArtifactsProject.run(
+            event.projectId === CHAT_SCOPE ? null : event.projectId,
+            threadId,
+          );
         }
         this.stmtSupersedeActiveSessions.run(threadId);
         const thread = this.mapThreadRow(updatedRow);
@@ -2071,6 +2100,7 @@ export class EventSink {
           JSON.stringify(spec.commands),
           JSON.stringify(spec.surfaceGlobs),
           JSON.stringify(spec.testGlobs),
+          spec.artifactGlobs !== undefined ? JSON.stringify(spec.artifactGlobs) : null,
           spec.specHash,
           spec.updatedAt,
         );
@@ -2313,6 +2343,28 @@ export class EventSink {
         break;
       }
 
+      case "MediaArtifactsRecorded": {
+        const { projectId, threadId, artifacts } = event.payload;
+        for (const artifact of artifacts) {
+          this.insertMediaArtifactRow(artifact);
+        }
+        if (artifacts.length > 0) {
+          ops.push({ op: "mediaArtifact.recorded", projectId, threadId, artifacts });
+        }
+        break;
+      }
+
+      case "MediaArtifactsEvicted": {
+        const { projectId, artifactIds, evictedAt, reason } = event.payload;
+        for (const artifactId of artifactIds) {
+          this.stmtEvictMediaArtifact.run(artifactId);
+        }
+        if (artifactIds.length > 0) {
+          ops.push({ op: "mediaArtifact.evicted", projectId, artifactIds, evictedAt, reason });
+        }
+        break;
+      }
+
       default: {
         const exhaustive: never = event;
         throw new Error(`Unhandled domain event in EventSink: ${String(exhaustive)}`);
@@ -2460,6 +2512,7 @@ export class EventSink {
       run.sandboxMode,
       run.envFingerprint,
       run.redGreenProof ? JSON.stringify(run.redGreenProof) : null,
+      run.harvestWarnings !== undefined ? JSON.stringify(run.harvestWarnings) : null,
       run.startedAt,
       run.endedAt,
     );
@@ -2593,8 +2646,35 @@ export class EventSink {
       run.logBlobSha256,
       run.logDigest,
       run.sandboxMode,
+      run.harvestWarnings !== undefined ? JSON.stringify(run.harvestWarnings) : null,
       run.startedAt,
       run.endedAt,
+    );
+  }
+
+  private insertMediaArtifactRow(artifact: MediaArtifact): void {
+    const sourceId =
+      artifact.source.kind === "turn" ? artifact.source.turnId : artifact.source.runId;
+    this.stmtInsertMediaArtifact.run(
+      artifact.id,
+      artifact.projectId === null || artifact.projectId === CHAT_SCOPE ? null : artifact.projectId,
+      artifact.repoId ?? null,
+      artifact.threadId,
+      artifact.source.kind,
+      sourceId,
+      artifact.commandId ?? null,
+      artifact.kind,
+      artifact.relativePath,
+      artifact.label ?? null,
+      artifact.mimeType,
+      artifact.byteLength,
+      artifact.sha256,
+      artifact.width ?? null,
+      artifact.height ?? null,
+      artifact.durationMs ?? null,
+      artifact.trustLevel,
+      artifact.availability,
+      artifact.createdAt,
     );
   }
 }

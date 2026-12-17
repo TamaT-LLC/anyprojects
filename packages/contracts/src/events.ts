@@ -46,6 +46,7 @@ import type {
   WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { LibraryAction, LibraryState, LibraryTarget } from "./library.js";
+import type { MediaArtifact } from "./media.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
 import type { WorkerRoutingMetadata } from "./routing.js";
 import type { SubscriptionRecord, SubscriptionTriggerPayload } from "./subscriptions.js";
@@ -761,6 +762,25 @@ export type WorkspaceVerificationRecordedEvent = DomainEventBase<
   }
 >;
 
+export type MediaArtifactsRecordedEvent = DomainEventBase<
+  "MediaArtifactsRecorded",
+  {
+    readonly projectId: string | null;
+    readonly threadId: string;
+    readonly artifacts: readonly MediaArtifact[];
+  }
+>;
+
+export type MediaArtifactsEvictedEvent = DomainEventBase<
+  "MediaArtifactsEvicted",
+  {
+    readonly projectId: string | null;
+    readonly artifactIds: readonly string[];
+    readonly evictedAt: number;
+    readonly reason: "quota" | "retention";
+  }
+>;
+
 export type EvidenceDomainEvent =
   | RepositoryVerificationSpecUpdatedEvent
   | RepositoryBaseAdvancedEvent
@@ -881,6 +901,8 @@ export type DomainEvent =
   | SubscriptionUpdatedEvent
   | SubscriptionDeletedEvent
   | SubscriptionTriggeredEvent
+  | MediaArtifactsRecordedEvent
+  | MediaArtifactsEvictedEvent
   | EvidenceDomainEvent;
 
 /**
