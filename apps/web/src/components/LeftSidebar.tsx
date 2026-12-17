@@ -48,6 +48,7 @@ import {
   isUntrustedSubscription,
   SubscriptionSourceBadge,
 } from "./subscription-meta.js";
+import { TourButton } from "./Tour.js";
 
 const LibraryDialog = lazy(() =>
   import("./LibraryDialog.js").then((m) => ({ default: m.LibraryDialog })),
@@ -536,6 +537,7 @@ export function buildWorkerThreadInput(
 
 export interface LeftSidebarProps {
   readonly modelHistory: ModelHistory;
+  readonly onOpenTour: () => void;
   readonly onNewChat: (projectId?: string) => void;
   readonly onMoveChat: (source: MovableChat, target?: string) => void;
   readonly movingChat: boolean;
@@ -1625,6 +1627,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               </button>
             </div>
           </Show>
+          <TourButton sidebar onOpen={props.onOpenTour} />
           <button type="button" class="ap-nav-row" onClick={() => props.onOpenPanel("settings")}>
             <Icon name={Settings2} size={16} />
             Settings &amp; status

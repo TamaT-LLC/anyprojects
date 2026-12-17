@@ -72,6 +72,7 @@ import {
   shouldClearGoalDraftOnAck,
 } from "./components/shared-context-drafts.js";
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
+import { Tour } from "./components/Tour.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import {
@@ -379,6 +380,8 @@ export function App() {
     initialSession.taskShowCancelled ?? false,
   );
   const [startWithRepository, setStartWithRepository] = createSignal(false);
+  const [tourOpen, setTourOpen] = createSignal(false);
+  const openTour = () => setTourOpen(true);
   const [openNewProjectTick, setOpenNewProjectTick] = createSignal(0);
   const [projectCreateReset, setProjectCreateReset] = createSignal<ProjectCreateResetSignal | null>(
     null,
@@ -1927,6 +1930,10 @@ export function App() {
     pendingDraftSettlements.set(result.commandId, { kind: "repository", settle });
   };
 
+  const requestNewProject = (connect: boolean) => {
+    setStartWithRepository(connect);
+    setOpenNewProjectTick((n) => n + 1);
+  };
   const handleCreateProject = (input: {
     readonly additionalRootPaths: readonly string[];
     readonly name: string;
@@ -2587,6 +2594,14 @@ export function App() {
         data-pending-failover-ids={projectPendingFailoverIds()}
         class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
       >
+        <Show when={tourOpen()}>
+          <Tour
+            onClose={() => setTourOpen(false)}
+            onCreate={
+              store.isCommandAllowed("CreateProject") ? () => requestNewProject(false) : undefined
+            }
+          />
+        </Show>
         <SystemStatusBar
           isRemoteSupervisor={isRemoteSupervisor()}
           remoteDeviceName={remoteDeviceName()}
@@ -2637,6 +2652,7 @@ export function App() {
             )}
           </Show>
           <LeftSidebar
+            onOpenTour={openTour}
             modelHistory={modelHistory}
             onNewChat={handleNewChat}
             onMoveChat={requestMove}
@@ -2779,10 +2795,8 @@ export function App() {
                     !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
                   }
                   repositories={repositories()}
-                  onRequestCreateProject={(connect) => {
-                    setStartWithRepository(connect);
-                    setOpenNewProjectTick((n) => n + 1);
-                  }}
+                  onOpenTour={openTour}
+                  onRequestCreateProject={requestNewProject}
                   draft={currentThreadDraft()}
                   onDraftChange={handleDraftChange}
                   modelDraftsByKey={modelDraftsByKey()}
