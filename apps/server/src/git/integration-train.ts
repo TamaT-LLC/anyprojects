@@ -633,6 +633,25 @@ export class IntegrationTrainService {
             };
           }
 
+          if (cpTreeSha !== expectedHeadTree) {
+            return {
+              kind: "terminal",
+              result: {
+                status: "error",
+                adoptable: false,
+                trainRef: null,
+                baseRef,
+                baseSha,
+                combinedTreeHash: null,
+                verifiedCommitSha: null,
+                verificationRun: null,
+                conflictingThreadId: member.threadId,
+                conflictingFiles: [],
+                errorKind: "stale_head_tree",
+              },
+            };
+          }
+
           if (member.worktreePath) {
             const resolvedWt = resolve(member.worktreePath);
             if (!existsSync(resolvedWt)) {
@@ -675,23 +694,6 @@ export class IntegrationTrainService {
                 },
               };
             }
-          } else if (cpTreeSha !== expectedHeadTree) {
-            return {
-              kind: "terminal",
-              result: {
-                status: "error",
-                adoptable: false,
-                trainRef: null,
-                baseRef,
-                baseSha,
-                combinedTreeHash: null,
-                verifiedCommitSha: null,
-                verificationRun: null,
-                conflictingThreadId: member.threadId,
-                conflictingFiles: [],
-                errorKind: "stale_head_tree",
-              },
-            };
           }
 
           resolvedCheckpoints.push(cpCommitSha);
@@ -1654,6 +1656,8 @@ export class IntegrationTrainService {
       };
     }
 
+    const expectedHeadOwnerRepo =
+      headOwner && headRepoName ? `${headOwner}/${headRepoName}`.toLowerCase() : null;
     const listArgs = [
       "pr",
       "list",
@@ -1665,9 +1669,9 @@ export class IntegrationTrainService {
       "--state",
       "open",
       "--json",
-      "url",
+      "url,headRepository,headRepositoryOwner,headRefOid",
       "--limit",
-      "1",
+      "100",
     ];
     const listRes = await this.runRunner("gh", listArgs, repoPath, cmdOpts);
     if (listRes.exitCode === 0 && !listRes.executionError && listRes.stdout.trim()) {
@@ -1677,24 +1681,52 @@ export class IntegrationTrainService {
       } catch {
         parsed = null;
       }
-      if (
-        Array.isArray(parsed) &&
-        parsed[0] &&
-        typeof parsed[0] === "object" &&
-        typeof (parsed[0] as { url?: unknown }).url === "string" &&
-        (parsed[0] as { url: string }).url.trim().length > 0
-      ) {
-        return {
-          trainId: train.id,
-          repoId: input.repoId,
-          prUrl: (parsed[0] as { url: string }).url.trim(),
-          branchName,
-          baseBranch,
-          title,
-          updated: true,
-          verifiedPrCommit,
-          createdAt: this.now(),
-        };
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed as Array<{
+          url?: unknown;
+          headRefOid?: unknown;
+          headRepository?: { name?: unknown } | null;
+          headRepositoryOwner?: { login?: unknown } | null;
+        }>) {
+          if (typeof entry?.url !== "string" || entry.url.trim().length === 0) {
+            continue;
+          }
+          if (expectedHeadOwnerRepo) {
+            const ownerLogin =
+              typeof entry.headRepositoryOwner?.login === "string"
+                ? entry.headRepositoryOwner.login.trim()
+                : "";
+            const repoName =
+              typeof entry.headRepository?.name === "string"
+                ? entry.headRepository.name.trim()
+                : "";
+            if (
+              !ownerLogin ||
+              !repoName ||
+              `${ownerLogin}/${repoName}`.toLowerCase() !== expectedHeadOwnerRepo
+            ) {
+              continue;
+            }
+          }
+          const headRefOid =
+            typeof entry.headRefOid === "string" && entry.headRefOid.trim().length > 0
+              ? entry.headRefOid.trim()
+              : null;
+          if (!headRefOid || headRefOid !== verifiedPrCommit) {
+            continue;
+          }
+          return {
+            trainId: train.id,
+            repoId: input.repoId,
+            prUrl: entry.url.trim(),
+            branchName,
+            baseBranch,
+            title,
+            updated: true,
+            verifiedPrCommit,
+            createdAt: this.now(),
+          };
+        }
       }
     }
 
@@ -1805,6 +1837,13 @@ export class IntegrationTrainService {
       const expectedHeadTree =
         member.headTreeHash ?? trainMemberByThread.get(member.threadId)?.headTreeHash ?? cpTree;
 
+      if (cpTree !== expectedHeadTree) {
+        throw new VerificationAdoptGateError(
+          "STALE_HEAD_TREE",
+          `Member ${member.threadId} checkpoint tree (${cpTree}) differs from verified headTreeHash (${expectedHeadTree})`,
+        );
+      }
+
       const worktreePath =
         "worktreePath" in member && member.worktreePath ? resolve(member.worktreePath) : null;
       if (worktreePath) {
@@ -1825,11 +1864,6 @@ export class IntegrationTrainService {
             `Member ${member.threadId} live worktree tree (${liveSnapshot.treeSha}) differs from verified headTreeHash (${expectedHeadTree})`,
           );
         }
-      } else if (cpTree !== expectedHeadTree) {
-        throw new VerificationAdoptGateError(
-          "STALE_HEAD_TREE",
-          `Member ${member.threadId} checkpoint tree (${cpTree}) differs from verified headTreeHash (${expectedHeadTree})`,
-        );
       }
 
       checkpointCommits.push(cpCommit);

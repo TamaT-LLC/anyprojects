@@ -5700,7 +5700,7 @@ export class SessionManager {
         const thread = state.threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
         const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId);
-        const activeTurnTrust = state.turns[turnId]?.trustLevel ?? "trusted";
+        const activeTurnTrust = resolveThreadTrustLevel(state, threadId, turnId);
         const activePlan = thread?.planId ? state.executionPlans[thread.planId] : undefined;
         const extraAllowedCommands =
           activePlan && activePlan.status === "running" && activeTurnTrust !== "untrusted"
@@ -6722,6 +6722,10 @@ export class SessionManager {
 
     const controller = new AbortController();
     this.activeVerificationControllers.set(`train:${trainId}`, controller);
+    const effectiveBaseTarget =
+      effect.payload.baseTarget ??
+      existingTrain.baseTarget ??
+      (existingTrain.baseRef?.startsWith("refs/remotes/") ? "remote" : "local");
 
     try {
       const verifyRes = await this.integrationTrainService.verifyIntegrationTrain({
@@ -6733,7 +6737,7 @@ export class SessionManager {
         targetNodeId: effect.payload.targetNodeId ?? existingTrain.targetNodeId ?? null,
         baseBranch,
         baseRemoteRef: firstWorktree?.baseRemoteRef ?? null,
-        baseTarget: "local",
+        baseTarget: effectiveBaseTarget,
         spec,
         members,
         runId,
@@ -6761,6 +6765,7 @@ export class SessionManager {
               trainId,
               runId,
               threadId: members[0]?.threadId ?? `train-${trainId}`,
+              baseTarget: effectiveBaseTarget,
               baseRef: info.baseRef,
               baseSha: info.baseSha,
               combinedTreeHash: info.combinedTreeHash,
@@ -6768,6 +6773,7 @@ export class SessionManager {
               testDelta: info.testDelta,
               sandboxMode: info.sandboxMode,
               reason: info.reason,
+              specHash: spec.specHash,
             },
           });
         },
@@ -6795,6 +6801,7 @@ export class SessionManager {
           nodeId: m.nodeId ?? null,
           baseSha: m.verificationRun.baseSha ?? null,
         })),
+        baseTarget: effectiveBaseTarget,
         baseRef: verifyRes.baseRef,
         baseSha: verifyRes.baseSha,
         combinedTreeHash: verifyRes.combinedTreeHash,

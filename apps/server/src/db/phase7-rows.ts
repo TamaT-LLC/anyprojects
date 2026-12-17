@@ -451,6 +451,7 @@ export function mapIntegrationTrainRow(row: RawIntegrationTrainRow): Integration
     planId: row.plan_id ?? null,
     targetNodeId: row.target_node_id ?? null,
     members,
+    ...(row.base_ref?.startsWith("refs/remotes/") ? { baseTarget: "remote" as const } : {}),
     baseRef: row.base_ref ?? null,
     baseSha: row.base_sha ?? null,
     combinedTreeHash: row.combined_tree_hash ?? null,

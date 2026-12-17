@@ -154,6 +154,7 @@ export function extractMobileWorkspaceSummaryFromSnapshot(
     .map((decision) => {
       const runId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
       const run = verificationRuns[runId] ?? null;
+      const workspaceRun = workspaceRuns[decision.sourceRefId] ?? workspaceRuns[runId] ?? null;
       const verdict = run?.mergedTreeHash
         ? verdictsList.find(
             (v) => v.targetThreadId === run.threadId && v.targetTreeHash === run.mergedTreeHash,
@@ -162,7 +163,17 @@ export function extractMobileWorkspaceSummaryFromSnapshot(
       return mapMobileDecisionSummaryCard({
         decision,
         run,
+        workspaceRun,
         reviewVerdict: verdict,
+        ...(workspaceRun && !run
+          ? {
+              context: {
+                isGitRepo: false,
+                workspaceRun,
+                liveManifestSha256: resolvedLiveHashes?.[workspaceRun.threadId],
+              },
+            }
+          : {}),
       });
     });
 

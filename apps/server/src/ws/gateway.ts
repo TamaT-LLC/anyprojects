@@ -119,6 +119,16 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
           "RunIntegrationTrain targetNodeId must be valid",
         );
       }
+      if (
+        payload.baseTarget !== undefined &&
+        payload.baseTarget !== "local" &&
+        payload.baseTarget !== "remote"
+      ) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "RunIntegrationTrain baseTarget must be local or remote",
+        );
+      }
       break;
     }
 

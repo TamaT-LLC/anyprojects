@@ -348,6 +348,35 @@ describe("Phase 7.5 & Phase 8 Mobile Evidence & 4-Point Plan Summary", () => {
     expect(extracted.integrationTrains[0]?.status).toBe("passed");
     expect(extracted.decisions[0]?.decisionId).toBe("dec-plan");
 
+    // Non-Git workspace verification permission decision receives workspaceRun + non-Git context (Claude F6)
+    const wsAwaitingRun: WorkspaceVerificationRun = {
+      ...wsRun,
+      id: "ws-await-1",
+      status: "awaiting_approval",
+      sandboxMode: "human_approved_unsandboxed",
+    };
+    const wsPermDec = makeDecision({
+      id: "dec-ws-perm",
+      threadId: wsRun.threadId,
+      kind: "permission",
+      sourceRefId: wsAwaitingRun.id,
+      riskLevel: "critical",
+      reason: "os_sandbox_unavailable",
+      question: "Approve UNSANDBOXED workspace verification?",
+      recommendedOptionId: null,
+      evidence: { summary: "os_sandbox_unavailable" },
+    });
+    const wsExtracted = extractMobileWorkspaceSummaryFromSnapshot({
+      ...snapshotFrame,
+      state: {
+        ...snapshotFrame.state,
+        workspaceVerificationRuns: { [wsAwaitingRun.id]: wsAwaitingRun },
+        decisions: { [wsPermDec.id]: wsPermDec },
+      },
+    });
+    expect(wsExtracted.decisions[0]?.evidence.badge).toBe("awaiting_approval");
+    expect(wsExtracted.decisions[0]?.lockScreenApprovalBlocked).toBe(true);
+
     // Verify runtime tracks latest workspace summary when snapshot arrives over E2EE socket
     const identity = await createTestHostIdentity("host_p8_1", "Phase 8 Mac");
     const server = createMockE2eeServerSocketFactory(identity, {

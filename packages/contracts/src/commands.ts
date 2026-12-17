@@ -940,6 +940,7 @@ export interface RunIntegrationTrainCommand {
   readonly threadIds: readonly string[];
   readonly planId?: string | null;
   readonly targetNodeId?: string | null;
+  readonly baseTarget?: "local" | "remote";
   readonly trainId?: string;
 }
 
@@ -957,6 +958,7 @@ export interface RequestIntegrationTrainApprovalCommand {
   readonly trainId: string;
   readonly runId: string;
   readonly threadId: string;
+  readonly baseTarget?: "local" | "remote";
   readonly baseRef: string | null;
   readonly baseSha: string;
   readonly combinedTreeHash: string;
@@ -1447,6 +1449,7 @@ export type ClientCommandPayload =
       readonly threadIds: readonly string[];
       readonly planId?: string;
       readonly targetNodeId?: string;
+      readonly baseTarget?: "local" | "remote";
     }
   | {
       readonly type: "RunWorkspaceVerification";

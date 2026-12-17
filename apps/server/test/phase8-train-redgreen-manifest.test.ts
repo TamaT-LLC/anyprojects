@@ -387,13 +387,19 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
 
     const ghCalls: string[][] = [];
     let openTrainPrExists = false;
+    let pushedTrainPrCommit = "";
     const ghRunner: CommandRunner = async (file, args, opts) => {
       if (file === "gh") {
         ghCalls.push([...args]);
         if (args[0] === "pr" && args[1] === "list") {
           return {
             stdout: openTrainPrExists
-              ? JSON.stringify([{ url: "https://github.com/org/repo/pull/501" }])
+              ? JSON.stringify([
+                  {
+                    url: "https://github.com/org/repo/pull/501",
+                    headRefOid: pushedTrainPrCommit,
+                  },
+                ])
               : "[]",
             stderr: "",
             exitCode: 0,
@@ -407,6 +413,9 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
             exitCode: 0,
           };
         }
+      }
+      if (file === "git" && args[0] === "push" && typeof args[2] === "string") {
+        pushedTrainPrCommit = args[2].split(":")[0] ?? "";
       }
       return defaultExecFileRunner(file, args, opts);
     };
@@ -1495,5 +1504,278 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
     });
     expect(run.status).toBe("passed");
     expect(run.executedCommandIds).toEqual(["check-lf"]);
+  }, 30_000);
+
+  it("rejects tampered checkpoint trees even when live worktree matches headTreeHash, and matches train PRs by headRepositoryOwner/headRefOid (Codex P1/P2)", async () => {
+    const { repoPath } = createRepoWithBareRemote({
+      "base.txt": "base\n",
+    });
+    const worktreesRoot = makeTempDir("anyprojects-p8-r5-wt-");
+    const dataDir = makeTempDir("anyprojects-p8-r5-data-");
+    const verifyRoot = makeTempDir("anyprojects-p8-r5-verify-");
+    const semaphores = new RepoSemaphorePool();
+    const checkpoints = new GitCheckpointService(semaphores);
+    const gitWt = new GitWorktreeService({ semaphores });
+
+    const wt1 = await gitWt.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "th-r5-m1",
+      slug: "r5m1",
+      baseBranch: "main",
+    });
+    writeFileSync(join(wt1.worktreePath, "m1.ts"), "export const m1 = 1;\n");
+    const cpVerified = await checkpoints.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: wt1.worktreePath,
+      threadId: "th-r5-m1",
+      turnId: "turn-1",
+    });
+
+    const spec = makeSpec("repo-1", [
+      {
+        id: "ok",
+        label: "OK",
+        executable: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        networkMode: "none",
+      },
+    ]);
+    const runner = new VerificationRunner({
+      semaphores,
+      checkpoints,
+    });
+    const run1 = await runWithLinuxSandboxApproval(runner, {
+      runId: "run-r5-m1",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      threadId: "th-r5-m1",
+      worktreePath: wt1.worktreePath,
+      checkpointRef: cpVerified.refName,
+      baseBranch: "main",
+      spec,
+      dataDir,
+      verifyRoot,
+      processScope: "p8-r5",
+    });
+    expect(run1.status).toBe("passed");
+
+    // Tamper: overwrite checkpointRef with a different tree, then restore live worktree to match headTreeHash!
+    writeFileSync(join(wt1.worktreePath, "m1.ts"), "export const m1 = 999;\n");
+    await checkpoints.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: wt1.worktreePath,
+      threadId: "th-r5-m1",
+      turnId: "turn-1",
+    });
+    writeFileSync(join(wt1.worktreePath, "m1.ts"), "export const m1 = 1;\n");
+
+    const trainServiceNoGh = new IntegrationTrainService({
+      semaphores,
+      now: () => 1_700_000_000_000,
+    });
+    const tamperedTrain = await verifyTrainWithLinuxSandboxApproval(trainServiceNoGh, {
+      trainId: "train-tampered",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      baseBranch: "main",
+      spec,
+      members: [
+        {
+          threadId: "th-r5-m1",
+          checkpointRef: cpVerified.refName,
+          headTreeHash: cpVerified.treeSha,
+          worktreePath: wt1.worktreePath,
+          verificationRun: run1,
+        },
+      ],
+      dataDir,
+      verifyRoot,
+      processScope: "p8-r5",
+    });
+    expect(tamperedTrain.status).toBe("error");
+    expect(tamperedTrain.errorKind).toBe("stale_head_tree");
+
+    // Codex P1 in verifyMembersLiveTreesLocked (preflightAdoptIntegrationTrainMerge):
+    await expect(
+      trainServiceNoGh.preflightAdoptIntegrationTrainMerge({
+        repoPath,
+        repoId: "repo-1",
+        baseBranch: "main",
+        train: {
+          id: "train-r5-adopt",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          planId: null,
+          targetNodeId: null,
+          members: [
+            {
+              threadId: "th-r5-m1",
+              checkpointRef: cpVerified.refName,
+              headTreeHash: cpVerified.treeSha,
+              verificationRunId: run1.id,
+              nodeId: null,
+              baseSha: run1.baseSha,
+            },
+          ],
+          baseRef: "refs/heads/main",
+          baseSha: run1.baseSha,
+          combinedTreeHash: cpVerified.treeSha,
+          verifiedCommitSha: cpVerified.commitSha,
+          verificationRunId: run1.id,
+          specHash: spec.specHash,
+          adoptable: true,
+          conflictingThreadId: null,
+          conflictingFiles: [],
+          prUrl: null,
+          adoptedCommit: null,
+          status: "passed",
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+        },
+        members: [
+          {
+            threadId: "th-r5-m1",
+            checkpointRef: cpVerified.refName,
+            headTreeHash: cpVerified.treeSha,
+            worktreePath: wt1.worktreePath,
+          },
+        ],
+        verificationSpec: spec,
+        verificationRun: run1,
+      }),
+    ).rejects.toThrow(/checkpoint tree/i);
+
+    // Codex P2: restore valid checkpoint and verify gh pr list skips foreign fork PRs and stale headRefOid
+    await checkpoints.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: wt1.worktreePath,
+      threadId: "th-r5-m1",
+      turnId: "turn-1",
+    });
+    const validTrain = await verifyTrainWithLinuxSandboxApproval(trainServiceNoGh, {
+      trainId: "train-r5-prmatch",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      baseBranch: "main",
+      spec,
+      members: [
+        {
+          threadId: "th-r5-m1",
+          checkpointRef: cpVerified.refName,
+          headTreeHash: cpVerified.treeSha,
+          worktreePath: wt1.worktreePath,
+          verificationRun: run1,
+        },
+      ],
+      dataDir,
+      verifyRoot,
+      processScope: "p8-r5",
+    });
+    expect(validTrain.status).toBe("passed");
+
+    let pushedSha = "";
+    const forkAwareRunner: CommandRunner = async (file, args, opts) => {
+      if (file === "git" && args[0] === "remote" && args[1] === "get-url") {
+        if (args[2] === "origin") {
+          return { stdout: "https://github.com/myfork/repo.git\n", stderr: "", exitCode: 0 };
+        }
+        if (args[2] === "upstream") {
+          return { stdout: "https://github.com/upstreamorg/repo.git\n", stderr: "", exitCode: 0 };
+        }
+      }
+      if (file === "git" && args[0] === "push" && typeof args[2] === "string") {
+        pushedSha = args[2].split(":")[0] ?? "";
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      if (file === "gh" && args[0] === "pr" && args[1] === "list") {
+        return {
+          stdout: JSON.stringify([
+            {
+              url: "https://github.com/upstreamorg/repo/pull/99",
+              headRepositoryOwner: { login: "other-fork" },
+              headRepository: { name: "repo" },
+              headRefOid: pushedSha,
+            },
+            {
+              url: "https://github.com/upstreamorg/repo/pull/100",
+              headRepositoryOwner: { login: "myfork" },
+              headRepository: { name: "repo" },
+              headRefOid: "0000000000000000000000000000000000000000",
+            },
+            {
+              url: "https://github.com/upstreamorg/repo/pull/101",
+              headRepositoryOwner: { login: "myfork" },
+              headRepository: { name: "repo" },
+              headRefOid: pushedSha,
+            },
+          ]),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return defaultExecFileRunner(file, args, opts);
+    };
+
+    const trainPrService = new IntegrationTrainService({
+      semaphores,
+      runner: forkAwareRunner,
+      now: () => 1_700_000_000_000,
+    });
+    const prRes = await trainPrService.createIntegrationTrainPullRequest({
+      repoPath,
+      repoId: "repo-1",
+      baseBranch: "main",
+      train: {
+        id: "train-r5-prmatch",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        planId: null,
+        targetNodeId: null,
+        members: [
+          {
+            threadId: "th-r5-m1",
+            checkpointRef: cpVerified.refName,
+            headTreeHash: cpVerified.treeSha,
+            verificationRunId: run1.id,
+            nodeId: null,
+            baseSha: run1.baseSha,
+          },
+        ],
+        baseRef: validTrain.baseRef,
+        baseSha: validTrain.baseSha,
+        combinedTreeHash: validTrain.combinedTreeHash,
+        verifiedCommitSha: validTrain.verifiedCommitSha,
+        verificationRunId: validTrain.verificationRun?.id ?? run1.id,
+        specHash: spec.specHash,
+        adoptable: true,
+        conflictingThreadId: null,
+        conflictingFiles: [],
+        prUrl: null,
+        adoptedCommit: null,
+        status: "passed",
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+      },
+      members: [
+        {
+          threadId: "th-r5-m1",
+          checkpointRef: cpVerified.refName,
+          headTreeHash: cpVerified.treeSha,
+          worktreePath: wt1.worktreePath,
+        },
+      ],
+      verificationSpec: spec,
+      verificationRun: run1,
+      title: "Match fork + commit PR",
+      body: "Body",
+    });
+    expect(prRes.prUrl).toBe("https://github.com/upstreamorg/repo/pull/101");
+    expect(prRes.updated).toBe(true);
   }, 30_000);
 });

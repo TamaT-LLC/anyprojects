@@ -406,6 +406,7 @@ export interface IntegrationTrain {
   readonly planId: string | null;
   readonly targetNodeId: string | null;
   readonly members: readonly IntegrationTrainMember[];
+  readonly baseTarget?: "local" | "remote";
   readonly baseRef: string | null;
   readonly baseSha: string | null;
   readonly combinedTreeHash: string | null;

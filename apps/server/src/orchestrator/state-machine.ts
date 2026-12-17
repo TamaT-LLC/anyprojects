@@ -106,6 +106,7 @@ import {
   getRepoVerificationSpec,
   hasDownstreamAuditNode,
   hasInflightVerificationForThread,
+  isIntegrationTrainRun,
   isLocalBaseRef,
   isVerificationRunInflight,
   resolveThreadTrustLevel,
@@ -4287,7 +4288,11 @@ function invalidatePendingVerificationApprovals(
   const interruptedRunIds = new Set<string>();
   for (const dec of findPendingDecisionsByThreadAndKind(state, threadId, "permission")) {
     const linkedRun = state.verificationRuns[dec.sourceRefId];
-    if (linkedRun && linkedRun.status === "awaiting_approval") {
+    if (
+      linkedRun &&
+      !isIntegrationTrainRun(linkedRun) &&
+      linkedRun.status === "awaiting_approval"
+    ) {
       emitInvalidateDecision(ctx, dec, "superseded", reason, events);
       if (!interruptedRunIds.has(linkedRun.id)) {
         interruptedRunIds.add(linkedRun.id);
@@ -4297,10 +4302,81 @@ function invalidatePendingVerificationApprovals(
   }
   for (const runId in state.verificationRuns) {
     const run = state.verificationRuns[runId];
-    if (run && run.threadId === threadId && run.status === "awaiting_approval") {
+    if (
+      run &&
+      run.threadId === threadId &&
+      !isIntegrationTrainRun(run) &&
+      run.status === "awaiting_approval"
+    ) {
       if (!interruptedRunIds.has(run.id)) {
         interruptedRunIds.add(run.id);
         emitVerificationInterrupted(ctx, run, reason, events);
+      }
+    }
+  }
+}
+
+function invalidateAffectedIntegrationTrainsForThread(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  threadId: string,
+  reason: string,
+  events: DomainEvent[],
+): void {
+  for (const train of Object.values(state.integrationTrains)) {
+    if (train.status !== "queued" && train.status !== "running") {
+      continue;
+    }
+    if (!train.members.some((m) => m.threadId === threadId)) {
+      continue;
+    }
+    const permDec = findPendingDecisionBySourceRef(state, "permission", train.id);
+    if (permDec) {
+      emitInvalidateDecision(ctx, permDec, "superseded", reason, events);
+    }
+    if (train.verificationRunId) {
+      const linkedRun = state.verificationRuns[train.verificationRunId];
+      if (linkedRun && isVerificationRunInflight(linkedRun.status)) {
+        emitVerificationInterrupted(ctx, linkedRun, reason, events);
+      }
+    }
+    events.push({
+      eventId: ctx.nextId(),
+      projectId: train.projectId,
+      repoId: train.repoId,
+      aggregateKind: "verification",
+      aggregateId: train.id,
+      eventType: "IntegrationTrainUpdated",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: {
+        train: {
+          ...train,
+          status: "cancelled",
+          adoptable: false,
+          updatedAt: ctx.now,
+        },
+      },
+    });
+    if (train.planId && train.targetNodeId) {
+      const targetNode = findPlanNode(state, train.planId, train.targetNodeId);
+      if (targetNode && targetNode.status === "verifying" && targetNode.assignedThreadId === null) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: train.projectId,
+          repoId: targetNode.repoId,
+          aggregateKind: "plan",
+          aggregateId: train.planId,
+          eventType: "ExecutionPlanNodeUpdated",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            planId: train.planId,
+            node: { ...targetNode, status: "pending" },
+          },
+        });
       }
     }
   }
@@ -5384,7 +5460,13 @@ function queueIntegrationTrainForPlanAuditNode(
           assignedThreadId: null,
           verifiedRunId: null,
         },
-        ...(plan.status === "completed" ? { planStatus: "running" as const } : {}),
+        ...(plan.status === "completed" ||
+        (plan.status === "blocked" &&
+          !(workingState.executionPlanNodes[plan.id] ?? []).some(
+            (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
+          ))
+          ? { planStatus: "running" as const }
+          : {}),
       },
     },
   ];
@@ -5430,6 +5512,7 @@ function launchReadyPlanNodes(
 
   const nodes = workingState.executionPlanNodes[planId] ?? [];
   const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
+  const project = workingState.projects[projectId];
   for (const node of nodes) {
     const isPendingFanInAuditCatchup =
       node.stage === "audit" &&
@@ -5490,6 +5573,12 @@ function launchReadyPlanNodes(
             }),
           );
         if (passedTrain) {
+          if (
+            project &&
+            countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers
+          ) {
+            continue;
+          }
           workingState = spawnPlanNodeWorker(
             workingState,
             ctx,
@@ -5516,6 +5605,28 @@ function launchReadyPlanNodes(
         outboxEffects,
       );
     } else {
+      if (project && countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers) {
+        if (node.status === "pending") {
+          const readyEv: DomainEvent = {
+            eventId: ctx.nextId(),
+            projectId,
+            repoId: node.repoId,
+            aggregateKind: "plan",
+            aggregateId: plan.id,
+            eventType: "ExecutionPlanNodeUpdated",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              planId: plan.id,
+              node: { ...node, status: "ready" },
+            },
+          };
+          events.push(readyEv);
+          workingState = applyEventsToState(workingState, [readyEv]);
+        }
+        continue;
+      }
       workingState = spawnPlanNodeWorker(
         workingState,
         ctx,
@@ -5526,6 +5637,40 @@ function launchReadyPlanNodes(
         outboxEffects,
       );
     }
+  }
+  return workingState;
+}
+
+function launchReadyPlansForProject(
+  initialState: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string | null | undefined,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+): OrchestratorState {
+  if (!projectId) {
+    return initialState;
+  }
+  let workingState = initialState;
+  const project = workingState.projects[projectId];
+  if (!project || countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers) {
+    return workingState;
+  }
+  const activePlans = Object.values(workingState.executionPlans)
+    .filter((p) => p.projectId === projectId && p.status === "running")
+    .sort((a, b) => a.createdAt - b.createdAt);
+  for (const plan of activePlans) {
+    if (countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers) {
+      break;
+    }
+    workingState = launchReadyPlanNodes(
+      workingState,
+      ctx,
+      projectId,
+      plan.id,
+      events,
+      outboxEffects,
+    );
   }
   return workingState;
 }
@@ -5595,11 +5740,11 @@ function findLatestPassedVerificationRunForThread(
   let candidate: VerificationRun | undefined = preferredRunId
     ? state.verificationRuns[preferredRunId]
     : undefined;
-  if (!candidate || candidate.threadId !== thread.id) {
+  if (!candidate || candidate.threadId !== thread.id || isIntegrationTrainRun(candidate)) {
     candidate = undefined;
     for (const runId in state.verificationRuns) {
       const r = state.verificationRuns[runId];
-      if (!r || r.threadId !== thread.id) {
+      if (!r || r.threadId !== thread.id || isIntegrationTrainRun(r)) {
         continue;
       }
       if (thread.latestCheckpointRef && r.checkpointRef !== thread.latestCheckpointRef) {
@@ -6656,7 +6801,10 @@ export function decide(
         threadId: command.threadId,
         engineSessionId: null,
         triggerKind,
-        trustLevel: command.trustLevel ?? "trusted",
+        trustLevel:
+          command.trustLevel === "untrusted"
+            ? "untrusted"
+            : resolveThreadTrustLevel(state, command.threadId),
         status: "requested",
         ordinal: getNextTurnOrdinal(state, command.threadId),
         preambleBlobSha256: null,
@@ -6707,6 +6855,13 @@ export function decide(
         makeThreadStatusEvent(ctx, command.projectId, command.threadId, "running"),
       );
       invalidatePendingVerificationApprovals(
+        state,
+        ctx,
+        command.threadId,
+        "new_turn_started",
+        events,
+      );
+      invalidateAffectedIntegrationTrainsForThread(
         state,
         ctx,
         command.threadId,
@@ -7336,10 +7491,20 @@ export function decide(
             turn.id,
           );
         }
+        const afterCancelState = applyEventsToState(
+          postInterruptState,
+          events.slice(preTrailingCount),
+        );
         return {
           events,
           outboxEffects,
-          nextState: applyEventsToState(postInterruptState, events.slice(preTrailingCount)),
+          nextState: launchReadyPlansForProject(
+            afterCancelState,
+            ctx,
+            command.projectId,
+            events,
+            outboxEffects,
+          ),
         };
       }
       maybeEmitArenaReadyEvent(
@@ -7351,7 +7516,14 @@ export function decide(
         events,
         turn.id,
       );
-      return finalizeDecision(state, events, outboxEffects);
+      const nextCancelState = launchReadyPlansForProject(
+        applyEventsToState(state, events),
+        ctx,
+        command.projectId,
+        events,
+        outboxEffects,
+      );
+      return { events, outboxEffects, nextState: nextCancelState };
     }
 
     case "CompleteTurn": {
@@ -7583,7 +7755,14 @@ export function decide(
           });
         }
       }
-      return finalizeDecision(state, events, outboxEffects);
+      const afterCompleteState = launchReadyPlansForProject(
+        applyEventsToState(state, events),
+        ctx,
+        command.projectId,
+        events,
+        outboxEffects,
+      );
+      return { events, outboxEffects, nextState: afterCompleteState };
     }
 
     case "FailTurn": {
@@ -7720,7 +7899,14 @@ export function decide(
           turn.id,
         );
       }
-      return finalizeDecision(state, events, outboxEffects);
+      const afterFailState = launchReadyPlansForProject(
+        applyEventsToState(state, events),
+        ctx,
+        command.projectId,
+        events,
+        outboxEffects,
+      );
+      return { events, outboxEffects, nextState: afterFailState };
     }
 
     case "ExpirePendingPermissions": {
@@ -10939,7 +11125,17 @@ export function decide(
         createdAt: ctx.now,
         payload: { project: updatedProject },
       });
-      return finalizeDecision(state, events, outboxEffects);
+      let settingsState = applyEventsToState(state, events);
+      if (updatedProject.maxConcurrentWorkers > project.maxConcurrentWorkers) {
+        settingsState = launchReadyPlansForProject(
+          settingsState,
+          ctx,
+          command.projectId,
+          events,
+          outboxEffects,
+        );
+      }
+      return { events, outboxEffects, nextState: settingsState };
     }
 
     case "BatchResolvePermissions": {
@@ -12014,6 +12210,9 @@ export function decide(
                   ...(trainTarget.targetNodeId !== null
                     ? { targetNodeId: trainTarget.targetNodeId }
                     : {}),
+                  ...(trainTarget.baseTarget !== undefined
+                    ? { baseTarget: trainTarget.baseTarget }
+                    : {}),
                   approvedCombinedTreeHash: trainTarget.combinedTreeHash,
                   approvedBaseSha: trainTarget.baseSha,
                   approvedSpecHash: trainTarget.specHash,
@@ -12089,7 +12288,7 @@ export function decide(
             break;
           }
           const linkedTrain = state.integrationTrains[decision.sourceRefId];
-          if (linkedTrain && action === "rerun") {
+          if (linkedTrain && (action === "rerun" || action === "rerun_remote")) {
             const currentSpec = getRepoVerificationSpec(state, linkedTrain.repoId);
             if (!currentSpec || currentSpec.commands.length === 0) {
               throw new OrchestratorError(
@@ -12097,10 +12296,28 @@ export function decide(
                 `Repository ${linkedTrain.repoId} has no configured verification commands to re-run integration train ${linkedTrain.id}.`,
               );
             }
+            const repo = state.repositories[linkedTrain.repoId];
+            const rerunBaseTarget: "local" | "remote" =
+              action === "rerun_remote"
+                ? "remote"
+                : (linkedTrain.baseTarget ??
+                  (linkedTrain.baseRef?.startsWith("refs/remotes/") ? "remote" : "local"));
+            const rerunBaseRef =
+              rerunBaseTarget === "remote"
+                ? linkedTrain.baseRef?.startsWith("refs/remotes/")
+                  ? linkedTrain.baseRef
+                  : repo
+                    ? `refs/remotes/origin/${repo.defaultBaseBranch}`
+                    : linkedTrain.baseRef
+                : repo
+                  ? `refs/heads/${repo.defaultBaseBranch}`
+                  : linkedTrain.baseRef;
             const trainId = ctx.nextId();
             const rerunTrain: IntegrationTrain = {
               ...linkedTrain,
               id: trainId,
+              baseTarget: rerunBaseTarget,
+              baseRef: rerunBaseRef,
               combinedTreeHash: null,
               verifiedCommitSha: null,
               verificationRunId: null,
@@ -12137,6 +12354,7 @@ export function decide(
                 threadIds: linkedTrain.members.map((m) => m.threadId),
                 ...(linkedTrain.planId ? { planId: linkedTrain.planId } : {}),
                 ...(linkedTrain.targetNodeId ? { targetNodeId: linkedTrain.targetNodeId } : {}),
+                ...(rerunBaseTarget === "remote" ? { baseTarget: "remote" } : {}),
               },
             });
             if (linkedTrain.planId && linkedTrain.targetNodeId) {
@@ -12380,6 +12598,13 @@ export function decide(
               );
             }
             invalidatePendingVerificationApprovals(
+              state,
+              ctx,
+              targetThread.id,
+              "decision_steer_started",
+              events,
+            );
+            invalidateAffectedIntegrationTrainsForThread(
               state,
               ctx,
               targetThread.id,
@@ -12639,7 +12864,7 @@ export function decide(
                 threadId: tid,
                 engineSessionId: null,
                 triggerKind: "user",
-                trustLevel: "trusted",
+                trustLevel: resolveThreadTrustLevel(workingState, tid),
                 status: "requested",
                 ordinal: getNextTurnOrdinal(workingState, tid),
                 preambleBlobSha256: null,
@@ -13079,6 +13304,13 @@ export function decide(
               );
             }
             invalidatePendingVerificationApprovals(
+              state,
+              ctx,
+              targetThread.id,
+              "decision_steer_started",
+              events,
+            );
+            invalidateAffectedIntegrationTrainsForThread(
               state,
               ctx,
               targetThread.id,
@@ -13549,7 +13781,12 @@ export function decide(
         let latestMatchingRun: VerificationRun | undefined;
         for (const runId in state.verificationRuns) {
           const run = state.verificationRuns[runId];
-          if (!run || run.threadId !== tid || run.checkpointRef !== thread.latestCheckpointRef) {
+          if (
+            !run ||
+            run.threadId !== tid ||
+            isIntegrationTrainRun(run) ||
+            run.checkpointRef !== thread.latestCheckpointRef
+          ) {
             continue;
           }
           if (!latestMatchingRun || run.startedAt >= latestMatchingRun.startedAt) {
@@ -13987,12 +14224,16 @@ export function decide(
       const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
 
       if (recordedRun.status === "passed") {
-        // Supersede any stale repair_exhausted decisions on this thread once verification passes.
+        // Supersede any stale thread-level repair_exhausted decisions once verification passes,
+        // while keeping integration-train repair_exhausted decisions intact until the train re-queues or settles.
         for (const prevHalt of findPendingDecisionsByThreadAndKind(
           state,
           thread.id,
           "repair_exhausted",
         )) {
+          if (state.integrationTrains[prevHalt.sourceRefId]) {
+            continue;
+          }
           emitInvalidateDecision(ctx, prevHalt, "superseded", "verification_passed", events);
         }
         const alreadyAdopted = isThreadAdopted(state, command.projectId, thread, recordedRun);
@@ -14310,7 +14551,8 @@ export function decide(
                     !auditNode.dependsOn.includes(planNode.nodeId) ||
                     (auditNode.status !== "running" &&
                       auditNode.status !== "verifying" &&
-                      auditNode.status !== "verified")
+                      auditNode.status !== "verified" &&
+                      auditNode.status !== "blocked")
                   ) {
                     continue;
                   }
@@ -14345,41 +14587,81 @@ export function decide(
                     workingState = applyEventsToState(workingState, supersededEvents);
                   }
                   if (auditNode.dependsOn.length === 1) {
-                    workingState = spawnPlanNodeWorker(
-                      workingState,
-                      ctx,
-                      command.projectId,
-                      currentPlan,
-                      auditNode,
-                      events,
-                      outboxEffects,
-                      {
-                        fromCommitOverride:
-                          recordedRun.verifiedCommitSha ?? recordedRun.checkpointRef,
-                      },
-                    );
+                    const projectForCap = workingState.projects[command.projectId];
+                    if (
+                      projectForCap &&
+                      countRunningWorkers(workingState, command.projectId) >=
+                        projectForCap.maxConcurrentWorkers
+                    ) {
+                      const hasOtherBlocked = currentNodes.some(
+                        (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
+                      );
+                      const readyEv: DomainEvent = {
+                        eventId: ctx.nextId(),
+                        projectId: command.projectId,
+                        repoId: auditNode.repoId,
+                        aggregateKind: "plan",
+                        aggregateId: currentPlan.id,
+                        eventType: "ExecutionPlanNodeUpdated",
+                        eventVersion: 1,
+                        commandId: ctx.commandId,
+                        createdAt: ctx.now,
+                        payload: {
+                          planId: currentPlan.id,
+                          node: {
+                            ...auditNode,
+                            status: "ready",
+                            assignedThreadId: null,
+                            verifiedRunId: null,
+                          },
+                          ...((currentPlan.status === "completed" ||
+                            currentPlan.status === "blocked") &&
+                          !hasOtherBlocked
+                            ? { planStatus: "running" as const }
+                            : {}),
+                        },
+                      };
+                      events.push(readyEv);
+                      workingState = applyEventsToState(workingState, [readyEv]);
+                    } else {
+                      workingState = spawnPlanNodeWorker(
+                        workingState,
+                        ctx,
+                        command.projectId,
+                        currentPlan,
+                        auditNode,
+                        events,
+                        outboxEffects,
+                        {
+                          fromCommitOverride:
+                            recordedRun.verifiedCommitSha ?? recordedRun.checkpointRef,
+                        },
+                      );
+                    }
                   } else {
                     for (const oldTrain of Object.values(workingState.integrationTrains)) {
                       if (
                         oldTrain.planId === currentPlan.id &&
                         oldTrain.targetNodeId === auditNode.nodeId
                       ) {
-                        const oldAdopt = findPendingDecisionBySourceRef(
-                          workingState,
-                          "adopt",
-                          oldTrain.id,
-                        );
-                        if (oldAdopt) {
-                          const invEvents: DomainEvent[] = [];
-                          emitInvalidateDecision(
-                            ctx,
-                            oldAdopt,
-                            "superseded",
-                            "superseded_by_reverification",
-                            invEvents,
+                        for (const decKind of ["adopt", "repair_exhausted"] as const) {
+                          const oldDec = findPendingDecisionBySourceRef(
+                            workingState,
+                            decKind,
+                            oldTrain.id,
                           );
-                          events.push(...invEvents);
-                          workingState = applyEventsToState(workingState, invEvents);
+                          if (oldDec) {
+                            const invEvents: DomainEvent[] = [];
+                            emitInvalidateDecision(
+                              ctx,
+                              oldDec,
+                              "superseded",
+                              "superseded_by_reverification",
+                              invEvents,
+                            );
+                            events.push(...invEvents);
+                            workingState = applyEventsToState(workingState, invEvents);
+                          }
                         }
                       }
                     }
@@ -14409,6 +14691,9 @@ export function decide(
                     } else {
                       const refreshedPlan =
                         workingState.executionPlans[currentPlan.id] ?? currentPlan;
+                      const hasOtherBlocked = latestNodes.some(
+                        (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
+                      );
                       const resetEv: DomainEvent = {
                         eventId: ctx.nextId(),
                         projectId: command.projectId,
@@ -14427,7 +14712,9 @@ export function decide(
                             assignedThreadId: null,
                             verifiedRunId: null,
                           },
-                          ...(refreshedPlan.status === "completed"
+                          ...((refreshedPlan.status === "completed" ||
+                            refreshedPlan.status === "blocked") &&
+                          !hasOtherBlocked
                             ? { planStatus: "running" as const }
                             : {}),
                         },
@@ -15290,7 +15577,7 @@ export function decide(
         let latestRun: VerificationRun | undefined;
         for (const runId in state.verificationRuns) {
           const r = state.verificationRuns[runId];
-          if (!r || r.threadId !== targetThread.id) {
+          if (!r || r.threadId !== targetThread.id || isIntegrationTrainRun(r)) {
             continue;
           }
           if (
@@ -15466,6 +15753,7 @@ export function decide(
         makeThreadStatusEvent(ctx, command.projectId, worker.id, "running"),
       );
       invalidatePendingVerificationApprovals(state, ctx, worker.id, "worker_steered", events);
+      invalidateAffectedIntegrationTrainsForThread(state, ctx, worker.id, "worker_steered", events);
       for (const kind of ["adopt", "question"] as const) {
         for (const dec of findPendingDecisionsByThreadAndKind(state, worker.id, kind)) {
           emitInvalidateDecision(ctx, dec, "superseded", "worker_steered", events);
@@ -15499,6 +15787,10 @@ export function decide(
         );
       }
       const effectiveSpecHash = command.specHash ?? existingTrain.specHash;
+      const effectiveBaseTarget: "local" | "remote" =
+        command.baseTarget ??
+        existingTrain.baseTarget ??
+        (command.baseRef?.startsWith("refs/remotes/") ? "remote" : "local");
       const awaitingRun: VerificationRun = {
         ...buildQueuedVerificationRun({
           id: command.runId,
@@ -15510,7 +15802,7 @@ export function decide(
           specHash: effectiveSpecHash,
           requestedScope: "full_adoptable",
           baseRef: command.baseRef,
-          baseTarget: "local",
+          baseTarget: effectiveBaseTarget,
           startedAt: ctx.now,
         }),
         baseSha: command.baseSha,
@@ -15535,6 +15827,7 @@ export function decide(
       });
       const updatedTrain: IntegrationTrain = {
         ...existingTrain,
+        baseTarget: effectiveBaseTarget,
         baseRef: command.baseRef,
         baseSha: command.baseSha,
         combinedTreeHash: command.combinedTreeHash,
@@ -15664,19 +15957,25 @@ export function decide(
               targetNode.status === "ready" ||
               targetNode.status === "verifying")
           ) {
-            workingState = spawnPlanNodeWorker(
-              workingState,
-              ctx,
-              command.projectId,
-              plan,
-              targetNode,
-              events,
-              outboxEffects,
-              {
-                fromCommitOverride: command.train.verifiedCommitSha,
-                train: command.train,
-              },
-            );
+            const capProject = workingState.projects[command.projectId];
+            if (
+              !capProject ||
+              countRunningWorkers(workingState, command.projectId) < capProject.maxConcurrentWorkers
+            ) {
+              workingState = spawnPlanNodeWorker(
+                workingState,
+                ctx,
+                command.projectId,
+                plan,
+                targetNode,
+                events,
+                outboxEffects,
+                {
+                  fromCommitOverride: command.train.verifiedCommitSha,
+                  train: command.train,
+                },
+              );
+            }
           }
         } else {
           const prevAdopt = findPendingDecisionBySourceRef(workingState, "adopt", command.train.id);
@@ -16527,6 +16826,7 @@ export function decide(
         validatedTargetNode = targetNode;
       }
 
+      const requestedBaseTarget: "local" | "remote" = command.baseTarget ?? "local";
       const train: IntegrationTrain = {
         id: trainId,
         projectId: command.projectId,
@@ -16534,7 +16834,11 @@ export function decide(
         planId: command.planId ?? null,
         targetNodeId: command.targetNodeId ?? null,
         members,
-        baseRef: `refs/heads/${repo.defaultBaseBranch}`,
+        baseTarget: requestedBaseTarget,
+        baseRef:
+          requestedBaseTarget === "remote"
+            ? `refs/remotes/origin/${repo.defaultBaseBranch}`
+            : `refs/heads/${repo.defaultBaseBranch}`,
         baseSha,
         combinedTreeHash: null,
         verifiedCommitSha: null,
@@ -16589,6 +16893,7 @@ export function decide(
           threadIds: uniqueThreadIds,
           ...(command.planId !== undefined ? { planId: command.planId } : {}),
           ...(command.targetNodeId !== undefined ? { targetNodeId: command.targetNodeId } : {}),
+          ...(requestedBaseTarget === "remote" ? { baseTarget: "remote" } : {}),
         },
       });
       return finalizeDecision(state, events, outboxEffects);

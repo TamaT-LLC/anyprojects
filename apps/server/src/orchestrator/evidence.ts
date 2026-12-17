@@ -62,6 +62,10 @@ export function getRepoVerificationSpec(
   return spec && spec.commands.length > 0 ? spec : undefined;
 }
 
+export function isIntegrationTrainRun(run: Pick<VerificationRun, "checkpointRef">): boolean {
+  return run.checkpointRef.startsWith("refs/anyprojects/trains/");
+}
+
 export function isVerificationRunInflight(status: VerificationRun["status"]): boolean {
   return status === "queued" || status === "awaiting_approval" || status === "running";
 }
@@ -76,7 +80,12 @@ export function hasInflightVerificationForThread(
       continue;
     }
     const run = state.verificationRuns[runId];
-    if (run && run.threadId === threadId && isVerificationRunInflight(run.status)) {
+    if (
+      run &&
+      run.threadId === threadId &&
+      !isIntegrationTrainRun(run) &&
+      isVerificationRunInflight(run.status)
+    ) {
       return true;
     }
   }
@@ -1354,6 +1363,14 @@ export function buildIntegrationTrainRepairDecision(input: {
         consequenceSummary: "Queue a fresh integration train run across current member checkpoints",
         riskLevel: "low",
         action: "rerun",
+      },
+      {
+        id: "rerun_remote",
+        label: "Re-run train against remote base",
+        consequenceSummary:
+          "Fetch remote base branch and run integration train against remote HEAD",
+        riskLevel: "low",
+        action: "rerun_remote",
       },
       {
         id: "dismiss",

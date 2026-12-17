@@ -4265,4 +4265,515 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       ),
     ).toThrow(/terminal or cancelled/);
   });
+
+  it("recovers blocked fan-in train after member reverification, caps plan nodes at maxConcurrentWorkers, filters train runs per-thread, propagates baseTarget remote, and preserves untrusted question turns", () => {
+    const nextId = makeSeqIds("r5");
+    const { sink, state, now } = seedProject(nextId);
+
+    // 1. F2: maxConcurrentWorkers=1 caps parallel root plan nodes and resumes ready nodes on CompleteTurn & UpdateProjectSettings
+    const cap1State = commitDecide(
+      sink,
+      state,
+      { type: "UpdateProjectSettings", projectId: "proj-1", maxConcurrentWorkers: 1 },
+      "cmd-r5-cap1",
+      now(),
+      nextId,
+    ).nextState;
+    const subCapPlan = commitDecide(
+      sink,
+      cap1State,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-r5-cap",
+        template: "custom",
+        planVersion: 2,
+        title: "Concurrency Cap",
+        goal: "Enforce maxConcurrentWorkers",
+        nodes: [
+          { nodeId: "n1", stage: "implement", title: "N1", prompt: "N1", repoId: "repo-1" },
+          { nodeId: "n2", stage: "implement", title: "N2", prompt: "N2", repoId: "repo-1" },
+          { nodeId: "n3", stage: "implement", title: "N3", prompt: "N3", repoId: "repo-1" },
+        ],
+        decisionId: "dec-r5-cap",
+      },
+      "cmd-r5-sub-cap",
+      now(),
+      nextId,
+    );
+    const appCap = commitDecide(
+      sink,
+      subCapPlan.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-r5-cap",
+        optionId: "approve",
+      },
+      "cmd-r5-app-cap",
+      now(),
+      nextId,
+    );
+    const capStartTurns1 = findOutboxEffects(appCap.outboxEffects, "START_TURN");
+    expect(capStartTurns1).toHaveLength(1);
+    const capNodes1 = appCap.nextState.executionPlanNodes["plan-r5-cap"] ?? [];
+    expect(capNodes1.find((n) => n.nodeId === "n1")?.status).toBe("running");
+    expect(capNodes1.find((n) => n.nodeId === "n2")?.status).toBe("ready");
+    expect(capNodes1.find((n) => n.nodeId === "n3")?.status).toBe("ready");
+
+    // Completing N1's turn frees worker slot and immediately spawns N2 (keeping N3 ready)
+    const n1Turn = must(capStartTurns1[0], "n1Turn").payload;
+    const dspN1 = commitDecide(
+      sink,
+      appCap.nextState,
+      {
+        type: "DispatchTurn",
+        projectId: "proj-1",
+        threadId: n1Turn.threadId,
+        turnId: n1Turn.turnId,
+        engineSessionId: null,
+      },
+      "cmd-r5-dsp-n1",
+      now(),
+      nextId,
+    );
+    const cmpN1 = commitDecide(
+      sink,
+      dspN1.nextState,
+      {
+        type: "CompleteTurn",
+        projectId: "proj-1",
+        threadId: n1Turn.threadId,
+        turnId: n1Turn.turnId,
+        endCheckpointRef: "refs/anyprojects/cp/n1",
+      },
+      "cmd-r5-cmp-n1",
+      now(),
+      nextId,
+    );
+    expect(findOutboxEffects(cmpN1.outboxEffects, "START_TURN")).toHaveLength(1);
+    expect(
+      cmpN1.nextState.executionPlanNodes["plan-r5-cap"]?.find((n) => n.nodeId === "n2")?.status,
+    ).toBe("running");
+    expect(
+      cmpN1.nextState.executionPlanNodes["plan-r5-cap"]?.find((n) => n.nodeId === "n3")?.status,
+    ).toBe("ready");
+
+    // Increasing maxConcurrentWorkers to 2 immediately spawns N3
+    const raiseCap = commitDecide(
+      sink,
+      cmpN1.nextState,
+      { type: "UpdateProjectSettings", projectId: "proj-1", maxConcurrentWorkers: 2 },
+      "cmd-r5-cap2",
+      now(),
+      nextId,
+    );
+    expect(findOutboxEffects(raiseCap.outboxEffects, "START_TURN")).toHaveLength(1);
+    expect(
+      raiseCap.nextState.executionPlanNodes["plan-r5-cap"]?.find((n) => n.nodeId === "n3")?.status,
+    ).toBe("running");
+
+    // 2. F5: Resolving a question preserves "untrusted" on an untrusted thread (INV-EVD-004)
+    const untrustedSeed = commitDecide(
+      sink,
+      state,
+      {
+        type: "CreateThread",
+        projectId: "proj-1",
+        threadId: "th-untrusted-q",
+        role: "worker",
+        origin: "spawned",
+        title: "Untrusted Worker",
+        repoId: "repo-1",
+        preferredEngine: "codex",
+      },
+      "cmd-r5-ct-untrusted",
+      now(),
+      nextId,
+    );
+    const untrustedPrompt = commitDecide(
+      sink,
+      untrustedSeed.nextState,
+      {
+        type: "SendPrompt",
+        projectId: "proj-1",
+        threadId: "th-untrusted-q",
+        turnId: "turn-unt-1",
+        userMessageId: "msg-unt-1",
+        text: "Untrusted prompt",
+        trustLevel: "untrusted",
+      },
+      "cmd-r5-sp-unt1",
+      now(),
+      nextId,
+    );
+    const untDsp = commitDecide(
+      sink,
+      untrustedPrompt.nextState,
+      {
+        type: "DispatchTurn",
+        projectId: "proj-1",
+        threadId: "th-untrusted-q",
+        turnId: "turn-unt-1",
+        engineSessionId: null,
+      },
+      "cmd-r5-dsp-unt",
+      now(),
+      nextId,
+    );
+    const untCmp = commitDecide(
+      sink,
+      untDsp.nextState,
+      {
+        type: "CompleteTurn",
+        projectId: "proj-1",
+        threadId: "th-untrusted-q",
+        turnId: "turn-unt-1",
+      },
+      "cmd-r5-cmp-unt",
+      now(),
+      nextId,
+    );
+    // Subsequent SendPrompt without trustLevel preserves untrusted
+    const untPrompt2 = commitDecide(
+      sink,
+      untCmp.nextState,
+      {
+        type: "SendPrompt",
+        projectId: "proj-1",
+        threadId: "th-untrusted-q",
+        turnId: "turn-unt-2",
+        userMessageId: "msg-unt-2",
+        text: "Follow up",
+      },
+      "cmd-r5-sp-unt2",
+      now(),
+      nextId,
+    );
+    expect(untPrompt2.nextState.turns["turn-unt-2"]?.trustLevel).toBe("untrusted");
+    const untCmp2 = commitDecide(
+      sink,
+      commitDecide(
+        sink,
+        untPrompt2.nextState,
+        {
+          type: "DispatchTurn",
+          projectId: "proj-1",
+          threadId: "th-untrusted-q",
+          turnId: "turn-unt-2",
+          engineSessionId: null,
+        },
+        "cmd-r5-dsp-unt2",
+        now(),
+        nextId,
+      ).nextState,
+      {
+        type: "CompleteTurn",
+        projectId: "proj-1",
+        threadId: "th-untrusted-q",
+        turnId: "turn-unt-2",
+      },
+      "cmd-r5-cmp-unt2",
+      now(),
+      nextId,
+    );
+    const escUnt = commitDecide(
+      sink,
+      untCmp2.nextState,
+      {
+        type: "EscalateDecision",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        question: "Pick option",
+        options: [
+          { id: "a", label: "A", consequenceSummary: "A", riskLevel: "low", action: "answer" },
+        ],
+        recommendedOptionId: "a",
+        blockedThreadIds: ["th-untrusted-q"],
+        blockedNodeIds: [],
+        decisionId: "dec-unt-q",
+      },
+      "cmd-r5-esc-unt",
+      now(),
+      nextId,
+    );
+    const resUntQ = commitDecide(
+      sink,
+      escUnt.nextState,
+      { type: "ResolveDecision", projectId: "proj-1", decisionId: "dec-unt-q", optionId: "a" },
+      "cmd-r5-res-unt",
+      now(),
+      nextId,
+    );
+    const resUntTurn = must(
+      findOutboxEffects(resUntQ.outboxEffects, "START_TURN")[0],
+      "resUntTurn",
+    );
+    expect(resUntQ.nextState.turns[resUntTurn.payload.turnId]?.trustLevel).toBe("untrusted");
+
+    // 3. F1, F3, F4: fan-in train blocked -> member re-verifies -> recovers plan & re-queues train;
+    //    train awaiting_approval run does not block ObserveRepositoryBase for members; baseTarget "remote" propagates.
+    const subFan = commitDecide(
+      sink,
+      state,
+      {
+        type: "SubmitExecutionPlan",
+        projectId: "proj-1",
+        coordinatorThreadId: "coord-1",
+        planId: "plan-r5-fan",
+        template: "custom",
+        planVersion: 2,
+        title: "F1/F3/F4 Fan-in",
+        goal: "Recover blocked train and propagate baseTarget remote",
+        nodes: [
+          { nodeId: "a", stage: "implement", title: "A", prompt: "A", repoId: "repo-1" },
+          { nodeId: "b", stage: "implement", title: "B", prompt: "B", repoId: "repo-1" },
+          {
+            nodeId: "audit",
+            stage: "audit",
+            title: "Audit",
+            prompt: "Audit",
+            repoId: "repo-1",
+            dependsOn: ["a", "b"],
+          },
+        ],
+        decisionId: "dec-r5-fan",
+      },
+      "cmd-r5-sub-fan",
+      now(),
+      nextId,
+    );
+    const appFan = commitDecide(
+      sink,
+      subFan.nextState,
+      {
+        type: "ResolveDecision",
+        projectId: "proj-1",
+        decisionId: "dec-r5-fan",
+        optionId: "approve",
+      },
+      "cmd-r5-app-fan",
+      now(),
+      nextId,
+    );
+    const [fTA, fTB] = findOutboxEffects(appFan.outboxEffects, "START_TURN");
+    const cFA = completeDecidedTurn(
+      sink,
+      appFan.nextState,
+      must(fTA, "fTA").payload.threadId,
+      must(fTA, "fTA").payload.turnId,
+      now,
+      nextId,
+      "cp-fa",
+    );
+    const cFB = completeDecidedTurn(
+      sink,
+      cFA.nextState,
+      must(fTB, "fTB").payload.threadId,
+      must(fTB, "fTB").payload.turnId,
+      now,
+      nextId,
+      "cp-fb",
+    );
+    const rFA = must(findOutboxEffects(cFA.outboxEffects, "RUN_VERIFICATION")[0], "rFA");
+    const rFB = must(findOutboxEffects(cFB.outboxEffects, "RUN_VERIFICATION")[0], "rFB");
+    const pFA = commitDecide(
+      sink,
+      cFB.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: rFA.payload.runId,
+        threadId: must(fTA, "fTA").payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "h-fa",
+        mergedTreeHash: "m-fa",
+        verifiedCommitSha: "s-fa",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r5-pfa",
+      now(),
+      nextId,
+    );
+    const pFB = commitDecide(
+      sink,
+      pFA.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: rFB.payload.runId,
+        threadId: must(fTB, "fTB").payload.threadId,
+        status: "passed",
+        baseSha: "base-0",
+        headTreeHash: "h-fb",
+        mergedTreeHash: "m-fb",
+        verifiedCommitSha: "s-fb",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r5-pfb",
+      now(),
+      nextId,
+    );
+    const tEff1 = must(findOutboxEffects(pFB.outboxEffects, "RUN_INTEGRATION_TRAIN")[0], "tEff1");
+    const tObj1 = must(pFB.nextState.integrationTrains[tEff1.payload.trainId], "tObj1");
+
+    // Put train into awaiting_approval (assigned to fTA threadId via refs/anyprojects/trains/...)
+    const tAppr1 = commitDecide(
+      sink,
+      pFB.nextState,
+      {
+        type: "RequestIntegrationTrainApproval",
+        projectId: "proj-1",
+        trainId: tObj1.id,
+        repoId: "repo-1",
+        threadId: must(fTA, "fTA").payload.threadId,
+        runId: "run-train-f4",
+        baseTarget: "remote",
+        baseRef: "refs/remotes/origin/main",
+        baseSha: "base-0",
+        combinedTreeHash: "comb-f4",
+        verifiedCommitSha: "sha-comb-f4",
+        sandboxMode: "human_approved_unsandboxed",
+        reason: "os_sandbox_unavailable",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        specHash: tObj1.specHash,
+      },
+      "cmd-r5-t-appr",
+      now(),
+      nextId,
+    );
+    expect(tAppr1.nextState.verificationRuns["run-train-f4"]?.baseTarget).toBe("remote");
+    expect(tAppr1.nextState.integrationTrains[tObj1.id]?.baseTarget).toBe("remote");
+    // F4: Train run awaiting approval does NOT block ObserveRepositoryBase for fTA!
+    const obsWhileTrainAppr = commitDecide(
+      sink,
+      tAppr1.nextState,
+      {
+        type: "ObserveRepositoryBase",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        baseBranch: "main",
+        baseRef: "refs/heads/main",
+        currentBaseSha: "base-moved-f4",
+      },
+      "cmd-r5-obs-f4",
+      now(),
+      nextId,
+    );
+    expect(findOutboxEffects(obsWhileTrainAppr.outboxEffects, "RUN_VERIFICATION")).toHaveLength(2);
+
+    // Fail the train -> plan & audit become blocked with pending repair_exhausted Decision
+    const tFail1 = commitDecide(
+      sink,
+      obsWhileTrainAppr.nextState,
+      {
+        type: "RecordIntegrationTrain",
+        projectId: "proj-1",
+        train: {
+          ...must(obsWhileTrainAppr.nextState.integrationTrains[tObj1.id], "t1"),
+          status: "error",
+          adoptable: false,
+          updatedAt: now(),
+        },
+      },
+      "cmd-r5-t-fail",
+      now(),
+      nextId,
+    );
+    expect(tFail1.nextState.executionPlans["plan-r5-fan"]?.status).toBe("blocked");
+    const trainRepairDec = must(
+      Object.values(tFail1.nextState.decisions).find(
+        (d) =>
+          d.kind === "repair_exhausted" && d.status === "pending" && d.sourceRefId === tObj1.id,
+      ),
+      "trainRepairDec",
+    );
+
+    // Re-verification of first member passes -> keeps trainRepairDec alive while second member is still running, resets audit to pending
+    const obsRuns = findOutboxEffects(obsWhileTrainAppr.outboxEffects, "RUN_VERIFICATION");
+    const obsRunA = must(
+      obsRuns.find((e) => e.payload.threadId === must(fTA, "fTA").payload.threadId),
+      "obsRunA",
+    );
+    const obsRunB = must(
+      obsRuns.find((e) => e.payload.threadId === must(fTB, "fTB").payload.threadId),
+      "obsRunB",
+    );
+    const passA2 = commitDecide(
+      sink,
+      tFail1.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: obsRunA.payload.runId,
+        threadId: obsRunA.payload.threadId,
+        status: "passed",
+        baseSha: "base-moved-f4",
+        headTreeHash: "h-fa2",
+        mergedTreeHash: "m-fa2",
+        verifiedCommitSha: "s-fa2",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r5-pa2",
+      now(),
+      nextId,
+    );
+    expect(passA2.nextState.decisions[trainRepairDec.id]?.status).toBe("superseded");
+    // Once second member passes too, plan resumes "running" and queues a fresh IntegrationTrain!
+    const passB2 = commitDecide(
+      sink,
+      passA2.nextState,
+      {
+        type: "RecordVerificationResult",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        runId: obsRunB.payload.runId,
+        threadId: obsRunB.payload.threadId,
+        status: "passed",
+        baseSha: "base-moved-f4",
+        headTreeHash: "h-fb2",
+        mergedTreeHash: "m-fb2",
+        verifiedCommitSha: "s-fb2",
+        sandboxMode: "os_sandbox",
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      },
+      "cmd-r5-pb2",
+      now(),
+      nextId,
+    );
+    expect(passB2.nextState.executionPlans["plan-r5-fan"]?.status).toBe("running");
+    expect(findOutboxEffects(passB2.outboxEffects, "RUN_INTEGRATION_TRAIN")).toHaveLength(1);
+
+    // Also test F3 RunIntegrationTrain(baseTarget: "remote") directly & rerun_remote option
+    const remoteTrainRes = commitDecide(
+      sink,
+      passB2.nextState,
+      {
+        type: "RunIntegrationTrain",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        threadIds: [must(fTA, "fTA").payload.threadId, must(fTB, "fTB").payload.threadId],
+        baseTarget: "remote",
+      },
+      "cmd-r5-run-remote",
+      now(),
+      nextId,
+    );
+    const rTrainEff = must(
+      findOutboxEffects(remoteTrainRes.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "rTrainEff",
+    );
+    expect(rTrainEff.payload.baseTarget).toBe("remote");
+    expect(remoteTrainRes.nextState.integrationTrains[rTrainEff.payload.trainId]?.baseRef).toBe(
+      "refs/remotes/origin/main",
+    );
+  });
 });
