@@ -17,6 +17,8 @@ import {
   isTrashExpired,
   type LibraryItem,
   LOCAL_AUTH_CONTEXT,
+  type MediaArtifact,
+  type MediaDeliveryMode,
   type MessageItem,
   type MobilePairingTicketQrPayload,
   type PairedDeviceRecord,
@@ -161,6 +163,10 @@ export interface WorkspaceStoreState {
   workspaceVerificationRuns: Record<string, WorkspaceVerificationRun>;
   /** Phase 8: Live SHA-256 workspace manifests keyed by Non-Git thread ID. */
   liveManifestSha256ByThread: Record<string, string>;
+  /** Phase 9: Media artifacts keyed by `artifact.id`. */
+  mediaArtifacts: Record<string, MediaArtifact>;
+  /** Phase 9: Server-determined media delivery mode for this connection. */
+  mediaDeliveryMode: MediaDeliveryMode;
   tailscaleStatus: TailscaleStatus | null;
   companionStatus: CompanionTransportStatus | null;
   daemonStatus: DaemonStatusSnapshot | null;
@@ -467,6 +473,7 @@ function cloneVerificationSpec(spec: RepositoryVerificationSpec): RepositoryVeri
     })),
     surfaceGlobs: [...spec.surfaceGlobs],
     testGlobs: [...spec.testGlobs],
+    ...(spec.artifactGlobs !== undefined ? { artifactGlobs: [...spec.artifactGlobs] } : {}),
   };
 }
 
@@ -506,6 +513,7 @@ function cloneVerificationRun(run: VerificationRun): VerificationRun {
           redGreenProof: run.redGreenProof === null ? null : cloneRedGreenProof(run.redGreenProof),
         }
       : {}),
+    ...(run.harvestWarnings !== undefined ? { harvestWarnings: [...run.harvestWarnings] } : {}),
   };
 }
 
@@ -659,6 +667,7 @@ function cloneWorkspaceVerificationRun(run: WorkspaceVerificationRun): Workspace
       ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
     })),
     executedCommandIds: [...run.executedCommandIds],
+    ...(run.harvestWarnings !== undefined ? { harvestWarnings: [...run.harvestWarnings] } : {}),
   };
 }
 
@@ -669,6 +678,24 @@ function cloneWorkspaceVerificationRunsRecord(
   if (!record) return out;
   for (const [k, v] of Object.entries(record)) {
     out[k] = cloneWorkspaceVerificationRun(v);
+  }
+  return out;
+}
+
+function cloneMediaArtifact(artifact: MediaArtifact): MediaArtifact {
+  return {
+    ...artifact,
+    source: { ...artifact.source },
+  };
+}
+
+function cloneMediaArtifactsRecord(
+  record: Readonly<Record<string, MediaArtifact>> | undefined,
+): Record<string, MediaArtifact> {
+  const out: Record<string, MediaArtifact> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneMediaArtifact(v);
   }
   return out;
 }
@@ -787,6 +814,8 @@ function createInitialState(): WorkspaceStoreState {
     integrationTrains: {},
     workspaceVerificationRuns: {},
     liveManifestSha256ByThread: {},
+    mediaArtifacts: {},
+    mediaDeliveryMode: "direct_http",
     tailscaleStatus: null,
     companionStatus: null,
     daemonStatus: null,
@@ -1508,6 +1537,33 @@ export function createWorkspaceStore(
         setState("workspaceVerificationRuns", op.run.id, cloneWorkspaceVerificationRun(op.run));
         break;
       }
+
+      case "mediaArtifact.recorded": {
+        setState(
+          "mediaArtifacts",
+          produce((draft) => {
+            for (const artifact of op.artifacts) {
+              draft[artifact.id] = cloneMediaArtifact(artifact);
+            }
+          }),
+        );
+        break;
+      }
+
+      case "mediaArtifact.evicted": {
+        setState(
+          "mediaArtifacts",
+          produce((draft) => {
+            for (const id of op.artifactIds) {
+              const existing = draft[id];
+              if (existing) {
+                draft[id] = { ...existing, availability: "evicted" };
+              }
+            }
+          }),
+        );
+        break;
+      }
     }
   }
 
@@ -1676,6 +1732,8 @@ export function createWorkspaceStore(
     const nextLiveManifestSha256ByThread: Record<string, string> = {
       ...(snap.liveManifestSha256ByThread ?? {}),
     };
+    const nextMediaArtifacts = cloneMediaArtifactsRecord(snap.mediaArtifacts);
+    const nextMediaDeliveryMode: MediaDeliveryMode = snap.mediaDeliveryMode ?? "direct_http";
     const nextTailscaleStatus = snap.tailscaleStatus ? { ...snap.tailscaleStatus } : null;
     const nextCompanionStatus = snap.companionStatus
       ? cloneCompanionStatus(snap.companionStatus)
@@ -1801,7 +1859,8 @@ export function createWorkspaceStore(
         | "executionPlanNodes"
         | "integrationTrains"
         | "workspaceVerificationRuns"
-        | "liveManifestSha256ByThread";
+        | "liveManifestSha256ByThread"
+        | "mediaArtifacts";
       const setRecord = setState as unknown as <K extends SnapshotRecordKey>(
         key: K,
         value: WorkspaceStoreState[K] | ReturnType<typeof reconcile>,
@@ -1862,6 +1921,8 @@ export function createWorkspaceStore(
       applyRecord("integrationTrains", nextIntegrationTrains);
       applyRecord("workspaceVerificationRuns", nextWorkspaceVerificationRuns);
       applyRecord("liveManifestSha256ByThread", nextLiveManifestSha256ByThread);
+      applyRecord("mediaArtifacts", nextMediaArtifacts);
+      setState("mediaDeliveryMode", nextMediaDeliveryMode);
       if (nextTailscaleStatus) {
         setState("tailscaleStatus", reconcile(nextTailscaleStatus, { merge: false }));
       } else {
@@ -2294,6 +2355,20 @@ export function createWorkspaceStore(
     setState("diffLoading", reconcile({}, { merge: false }));
   }
 
+  function mergeMediaArtifacts(artifacts: readonly MediaArtifact[]): void {
+    if (artifacts.length === 0) {
+      return;
+    }
+    setState(
+      "mediaArtifacts",
+      produce((draft) => {
+        for (const artifact of artifacts) {
+          draft[artifact.id] = cloneMediaArtifact(artifact);
+        }
+      }),
+    );
+  }
+
   function getHiddenBufferSize(): number {
     return hiddenStreamBuffer.size;
   }
@@ -2336,6 +2411,7 @@ export function createWorkspaceStore(
     markDiffLoading,
     markDiffError,
     clearDiffLoading,
+    mergeMediaArtifacts,
     onCommandAck,
     onCommandError,
     addOptimisticUserMessage,

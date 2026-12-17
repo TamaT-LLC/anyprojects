@@ -1,0 +1,1386 @@
+import { createHash } from "node:crypto";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  CHAT_SCOPE,
+  type ClientFrame,
+  EMPTY_TEST_DELTA_SUMMARY,
+  MAX_E2EE_MEDIA_CHUNK_BYTES,
+  MAX_MOBILE_VIDEO_BYTES,
+  type MediaArtifact,
+  type MediaDeliveryMode,
+  type ServerFrame,
+  type Thread,
+  type ThreadDiffPayload,
+  type VerificationRun,
+  type WorkspaceProjectionSnapshot,
+} from "@anyprojects/contracts";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ThreadEvidenceState } from "../src/evidence.js";
+import { parseInlineMarkdown, resolveTurnMediaArtifact } from "../src/markdown.js";
+import { createMediaSessionManager, type VideoElementLike } from "../src/media-session.js";
+import { createWorkspaceStore } from "../src/store.js";
+import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
+
+class MockWebSocket implements WebSocketLike {
+  readyState = 0;
+  onopen: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  readonly sent: ClientFrame[] = [];
+
+  constructor(readonly url: string) {}
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as ClientFrame);
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+
+  simulateOpen(): void {
+    this.readyState = 1;
+    this.onopen?.({} as Event);
+  }
+
+  simulateMessage(frame: ServerFrame): void {
+    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+  }
+
+  simulateClose(): void {
+    this.readyState = 3;
+    this.onclose?.({ code: 1006, reason: "closed" } as CloseEvent);
+  }
+}
+
+function sha256Hex(data: Uint8Array): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function toBase64Url(data: Uint8Array): string {
+  return Buffer.from(data).toString("base64url");
+}
+
+function makeArtifact(overrides: Partial<MediaArtifact> = {}): MediaArtifact {
+  return {
+    id: "art-1",
+    projectId: "proj-1",
+    repoId: "repo-1",
+    threadId: "th-1",
+    source: { kind: "turn", turnId: "turn-1" },
+    kind: "image",
+    relativePath: "artifacts/shot.png",
+    label: "Screenshot",
+    mimeType: "image/png",
+    byteLength: 1024,
+    sha256: "a".repeat(64),
+    width: 1280,
+    height: 720,
+    trustLevel: "trusted",
+    availability: "available",
+    createdAt: 1_000,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(
+  overrides: Partial<WorkspaceProjectionSnapshot> = {},
+): WorkspaceProjectionSnapshot {
+  return {
+    projectId: "proj-1",
+    projects: {
+      "proj-1": {
+        id: "proj-1",
+        name: "Media Project",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+        autoFailoverEnabled: false,
+        maxConcurrentWorkers: 4,
+        maxAutonomousTurns: 6,
+        worktreeSetupScript: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+    repositories: {},
+    threads: {
+      "th-1": {
+        id: "th-1",
+        projectId: "proj-1",
+        role: "worker",
+        repoId: "repo-1",
+        origin: "spawned",
+        arenaGroupId: null,
+        parentThreadId: null,
+        forkFromSeq: null,
+        title: "Worker 1",
+        preferredEngine: "codex",
+        preferredModel: null,
+        preferredEffort: null,
+        status: "idle",
+        remindAt: null,
+        finishSummary: null,
+        finishNextSteps: null,
+        latestCheckpointSummary: null,
+        latestCheckpointRef: null,
+        conflictThreadIds: [],
+        revision: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+    turns: {},
+    permissions: {},
+    timeline: { "th-1": ["msg-1"] },
+    items: {
+      "msg-1": {
+        kind: "message",
+        id: "msg-1",
+        threadId: "th-1",
+        turnId: "turn-1",
+        role: "assistant",
+        status: "streaming",
+        text: "Streaming response",
+      },
+    },
+    ...overrides,
+  };
+}
+
+interface TestNode {
+  readonly kind: "element" | "text";
+  readonly tag?: string;
+  readonly props: Record<string, unknown>;
+  readonly listeners: Record<string, Array<(ev?: unknown) => void>>;
+  text: string;
+  src: string;
+  open: boolean;
+  readonly children: TestNode[];
+  parent: TestNode | null;
+  setAttribute?: (k: string, v: string) => void;
+  removeAttribute?: (k: string) => void;
+  hasAttribute?: (k: string) => boolean;
+}
+
+function collectNodes(
+  node: TestNode,
+  predicate: (n: TestNode) => boolean,
+  out: TestNode[] = [],
+): TestNode[] {
+  if (predicate(node)) {
+    out.push(node);
+  }
+  for (const child of node.children) {
+    collectNodes(child, predicate, out);
+  }
+  return out;
+}
+
+function collectText(node: TestNode): string {
+  if (node.kind === "text") {
+    return node.text;
+  }
+  return node.children.map(collectText).join("");
+}
+
+function invokePropOrEvent(node: TestNode, propName: string, ev: unknown = {}): void {
+  const fn = node.props[propName] ?? node.props[propName.toLowerCase()];
+  if (typeof fn === "function") {
+    (fn as (e: unknown) => void)(ev);
+  }
+}
+
+async function flushMicrotasks(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+let uiHarnessCounter = 0;
+
+async function buildPhase9UiHarness() {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const webRoot = resolve(testDir, "..");
+  const mediaGalleryPath = resolve(webRoot, "src/components/MediaGallery.tsx");
+  const markdownRendererPath = resolve(webRoot, "src/components/MarkdownRenderer.tsx");
+  const chatTimelinePath = resolve(webRoot, "src/components/ChatTimeline.tsx");
+  const evidenceCardPath = resolve(webRoot, "src/components/EvidenceCard.tsx");
+  const diffViewerPath = resolve(webRoot, "src/components/DiffViewer.tsx");
+  const universalModuleId = "virtual:test-p9-universal";
+  const resolvedUniversalId = "\0test-p9-universal";
+  const entryModuleId = "virtual:test-p9-entry";
+  const resolvedEntryId = "\0test-p9-entry";
+  const iconStubId = "\0test-p9-icon-stub";
+  const modelPickerStubId = "\0test-p9-model-picker-stub";
+  const compareDialogStubId = "\0test-p9-compare-dialog-stub";
+  const shikiClientStubId = "\0test-p9-shiki-stub";
+
+  const universalRendererSource = `
+    import { createRenderer } from "solid-js/universal";
+    const renderer = createRenderer({
+      createElement(tag) {
+        const node = {
+          kind: "element",
+          tag,
+          props: {},
+          listeners: {},
+          text: "",
+          open: false,
+          children: [],
+          parent: null,
+          get src() {
+            return node.props.src ?? "";
+          },
+          set src(val) {
+            node.props.src = val;
+          },
+          setAttribute(k, v) {
+            node.props[k] = v;
+            if (k === "open") node.open = true;
+          },
+          removeAttribute(k) {
+            delete node.props[k];
+            if (k === "open") node.open = false;
+          },
+          hasAttribute(k) {
+            return k in node.props;
+          },
+          addEventListener(type, fn) {
+            if (!node.listeners[type]) node.listeners[type] = [];
+            node.listeners[type].push(fn);
+          },
+          removeEventListener(type, fn) {
+            if (!node.listeners[type]) return;
+            node.listeners[type] = node.listeners[type].filter((x) => x !== fn);
+          },
+          showModal() {
+            node.open = true;
+            node.props.open = "";
+          },
+          close() {
+            node.open = false;
+            delete node.props.open;
+          },
+          play() {
+            return Promise.resolve();
+          },
+        };
+        return node;
+      },
+      createTextNode(value) {
+        return { kind: "text", props: {}, listeners: {}, text: String(value), src: "", open: false, children: [], parent: null };
+      },
+      replaceText(node, value) {
+        node.text = String(value);
+      },
+      setProperty(node, name, value) {
+        if (value === undefined) {
+          delete node.props[name];
+        } else {
+          node.props[name] = value;
+        }
+      },
+      insertNode(parent, node, anchor) {
+        if (node.parent) {
+          const prevIdx = node.parent.children.indexOf(node);
+          if (prevIdx !== -1) node.parent.children.splice(prevIdx, 1);
+        }
+        node.parent = parent;
+        if (anchor) {
+          const idx = parent.children.indexOf(anchor);
+          if (idx !== -1) {
+            parent.children.splice(idx, 0, node);
+            return;
+          }
+        }
+        parent.children.push(node);
+      },
+      isTextNode(node) {
+        return node.kind === "text";
+      },
+      removeNode(parent, node) {
+        const idx = parent.children.indexOf(node);
+        if (idx !== -1) parent.children.splice(idx, 1);
+        node.parent = null;
+      },
+      getParentNode(node) {
+        return node.parent ?? undefined;
+      },
+      getFirstChild(node) {
+        return node.children[0];
+      },
+      getNextSibling(node) {
+        const parent = node.parent;
+        if (!parent) return undefined;
+        const idx = parent.children.indexOf(node);
+        return idx >= 0 ? parent.children[idx + 1] : undefined;
+      },
+    });
+    export const {
+      render,
+      effect,
+      memo,
+      createComponent,
+      createElement,
+      createTextNode,
+      insertNode,
+      insert,
+      spread,
+      setProp,
+      mergeProps,
+      use,
+    } = renderer;
+  `;
+
+  const entrySource = `
+    import { createSignal } from "solid-js";
+    import { createComponent, createElement, render } from ${JSON.stringify(universalModuleId)};
+    import { MediaGallery } from ${JSON.stringify(mediaGalleryPath)};
+    import { MarkdownRenderer } from ${JSON.stringify(markdownRendererPath)};
+    import { ChatTimeline } from ${JSON.stringify(chatTimelinePath)};
+    import { EvidenceCard } from ${JSON.stringify(evidenceCardPath)};
+    import { DiffViewer } from ${JSON.stringify(diffViewerPath)};
+
+    export function mountMediaGallery(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = render(() => createComponent(MediaGallery, state()), root);
+      return { root, setState, dispose };
+    }
+
+    export function mountMarkdown(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = render(() => createComponent(MarkdownRenderer, state()), root);
+      return { root, setState, dispose };
+    }
+
+    export function mountChatTimeline(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = render(() => createComponent(ChatTimeline, state()), root);
+      return { root, setState, dispose };
+    }
+
+    export function mountEvidenceCard(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = render(() => createComponent(EvidenceCard, state()), root);
+      return { root, setState, dispose };
+    }
+
+    export function mountDiffViewer(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = render(() => createComponent(DiffViewer, state()), root);
+      return { root, setState, dispose };
+    }
+  `;
+
+  uiHarnessCounter += 1;
+  const tag = String(uiHarnessCounter);
+
+  const built = await build({
+    root: webRoot,
+    configFile: false,
+    logLevel: "silent",
+    resolve: { conditions: ["browser"] },
+    plugins: [
+      {
+        name: `phase9-ui-harness-${tag}`,
+        enforce: "pre",
+        resolveId(id) {
+          if (id === universalModuleId || id.endsWith(universalModuleId))
+            return resolvedUniversalId;
+          if (id === entryModuleId || id.endsWith(entryModuleId)) return resolvedEntryId;
+          if (id.endsWith("/Icon.js") || id === "./Icon.js") return iconStubId;
+          if (id.endsWith("/ModelPicker.js") || id === "./ModelPicker.js") return modelPickerStubId;
+          if (id.endsWith("/CompareDialog.js") || id === "./CompareDialog.js") {
+            return compareDialogStubId;
+          }
+          if (id.endsWith("/shiki-client.js") || id === "../shiki-client.js") {
+            return shikiClientStubId;
+          }
+          return null;
+        },
+        load(id) {
+          if (id === resolvedUniversalId) return universalRendererSource;
+          if (id === resolvedEntryId) return entrySource;
+          if (id === iconStubId) return "export function Icon() { return []; }";
+          if (id === modelPickerStubId) return "export function ModelPicker() { return []; }";
+          if (id === compareDialogStubId) return "export function CompareDialog() { return []; }";
+          if (id === shikiClientStubId) {
+            return `
+              export function createPlainTokens(lines) { return lines.map((l) => [{ content: l }]); }
+              export function getSharedShikiHighlightClient() {
+                return {
+                  getCachedHighlight: () => null,
+                  highlightLines: async (_lang, lines) => lines.map((l) => [{ content: l }]),
+                };
+              }
+            `;
+          }
+          return null;
+        },
+      },
+      solidPlugin({
+        solid: {
+          generate: "universal",
+          moduleName: universalModuleId,
+        },
+      }),
+    ],
+    build: {
+      write: false,
+      minify: false,
+      sourcemap: false,
+      lib: {
+        entry: entryModuleId,
+        formats: ["es"],
+      },
+    },
+  });
+
+  const outputs = Array.isArray(built) ? built : [built];
+  const firstOutput = outputs[0];
+  if (!firstOutput || !("output" in firstOutput)) {
+    throw new Error("Expected Vite RollupOutput");
+  }
+  const chunk = firstOutput.output.find((item) => item.type === "chunk");
+  if (chunk?.type !== "chunk") {
+    throw new Error("Expected JS chunk");
+  }
+  const modUrl = `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`;
+  return (await import(modUrl)) as {
+    readonly mountMediaGallery: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (p: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+    readonly mountMarkdown: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (p: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+    readonly mountChatTimeline: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (p: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+    readonly mountEvidenceCard: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (p: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+    readonly mountDiffViewer: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (p: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+  };
+}
+
+const OriginalResizeObserver = globalThis.ResizeObserver;
+
+describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (OriginalResizeObserver === undefined) {
+      delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+    } else {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+    }
+  });
+
+  it("hydrates mediaArtifacts & mediaDeliveryMode from snapshot and applies recorded/evicted ops without mutating items[mid].text", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const art1 = makeArtifact({ id: "art-1" });
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 1,
+      state: makeSnapshot({
+        mediaArtifacts: { "art-1": art1 },
+        mediaDeliveryMode: "e2ee_chunk",
+      }),
+    });
+
+    expect(store.state.mediaDeliveryMode).toBe("e2ee_chunk");
+    expect(store.state.mediaArtifacts["art-1"]).toEqual(art1);
+
+    const msgBefore = store.state.items["msg-1"];
+    expect(msgBefore?.kind === "message" ? msgBefore.text : "").toBe("Streaming response");
+
+    const art2 = makeArtifact({
+      id: "art-2",
+      kind: "video",
+      mimeType: "video/mp4",
+      relativePath: "artifacts/demo.mp4",
+    });
+    const delta1 = store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        {
+          op: "mediaArtifact.recorded",
+          projectId: "proj-1",
+          threadId: "th-1",
+          artifacts: [art2],
+        },
+      ],
+    });
+    expect(delta1).toEqual({ action: "applied", seq: 2 });
+    expect(store.state.mediaArtifacts["art-2"]).toEqual(art2);
+    expect(store.state.items["msg-1"]).toBe(msgBefore);
+
+    const delta2 = store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [
+        {
+          op: "mediaArtifact.evicted",
+          projectId: "proj-1",
+          artifactIds: ["art-2"],
+          evictedAt: 2_000,
+          reason: "quota",
+        },
+      ],
+    });
+    expect(delta2).toEqual({ action: "applied", seq: 3 });
+    expect(store.state.mediaArtifacts["art-2"]?.availability).toBe("evicted");
+    expect(store.state.items["msg-1"]).toBe(msgBefore);
+  });
+
+  it("handles media WS RPC methods and rejects pending media requests cleanly on close and switchEndpoint", async () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket1 = new MockWebSocket("ws://127.0.0.1:43120/ws");
+    const socket2 = new MockWebSocket("ws://127.0.0.1:43121/ws");
+    let useSecond = false;
+    const client = createWorkspaceWsClient({
+      store,
+      createSocket: () => (useSecond ? socket2 : socket1),
+    });
+
+    try {
+      socket1.simulateOpen();
+
+      // 1. Ticket RPC
+      const ticketPromise = client.requestMediaTicket({ kind: "artifact", artifactId: "art-1" });
+      const ticketReq = socket1.sent.at(-1);
+      expect(ticketReq?.t).toBe("media.issueTicket");
+      if (ticketReq?.t !== "media.issueTicket") throw new Error("Expected media.issueTicket");
+      socket1.simulateMessage({
+        t: "mediaTicket",
+        requestId: ticketReq.requestId,
+        url: "http://127.0.0.1:43120/media/art-1?ticket=abc",
+        expiresAt: 10_000,
+      });
+      await expect(ticketPromise).resolves.toMatchObject({
+        t: "mediaTicket",
+        url: "http://127.0.0.1:43120/media/art-1?ticket=abc",
+      });
+
+      // 2. Open / ReadChunk / Close / History RPC
+      const openPromise = client.openMediaTransfer("art-2", { preferMp4: true });
+      const openReq = socket1.sent.at(-1);
+      if (openReq?.t !== "media.open") throw new Error("Expected media.open");
+      expect(openReq.preferMp4).toBe(true);
+      socket1.simulateMessage({
+        t: "mediaOpened",
+        requestId: openReq.requestId,
+        transferId: "tr-1",
+        mimeType: "video/mp4",
+        totalBytes: 4,
+        sha256: "b".repeat(64),
+      });
+      await expect(openPromise).resolves.toMatchObject({ transferId: "tr-1" });
+
+      const chunkPromise = client.readMediaChunk("tr-1", 0, 1024);
+      const chunkReq = socket1.sent.at(-1);
+      if (chunkReq?.t !== "media.readChunk") throw new Error("Expected media.readChunk");
+      socket1.simulateMessage({
+        t: "mediaChunk",
+        requestId: chunkReq.requestId,
+        transferId: "tr-1",
+        offset: 0,
+        dataBase64Url: "AQIDBA",
+        eof: true,
+      });
+      await expect(chunkPromise).resolves.toMatchObject({ eof: true, dataBase64Url: "AQIDBA" });
+
+      expect(client.closeMediaTransfer("tr-1")).toBe(true);
+      expect(socket1.sent.at(-1)).toMatchObject({ t: "media.close", transferId: "tr-1" });
+
+      const histArt = makeArtifact({ id: "art-old", createdAt: 500 });
+      const histPromise = client.requestMediaHistory("th-1", { beforeCreatedAt: 1_000, limit: 10 });
+      const histReq = socket1.sent.at(-1);
+      if (histReq?.t !== "media.listHistory") throw new Error("Expected media.listHistory");
+      socket1.simulateMessage({
+        t: "mediaHistory",
+        requestId: histReq.requestId,
+        threadId: "th-1",
+        artifacts: [histArt],
+        hasMore: false,
+      });
+      await expect(histPromise).resolves.toMatchObject({ hasMore: false, artifacts: [histArt] });
+      expect(store.state.mediaArtifacts["art-old"]).toEqual(histArt);
+
+      // 3. Reject pending requests cleanly on socket close
+      const pendingOnClose = client.requestMediaTicket({ kind: "artifact", artifactId: "art-x" });
+      socket1.simulateClose();
+      await expect(pendingOnClose).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+
+      // 4. Reject pending requests cleanly on switchEndpoint
+      useSecond = true;
+      client.switchEndpoint({ url: "ws://127.0.0.1:43121/ws" });
+      socket2.simulateOpen();
+      const pendingOnSwitch = client.openMediaTransfer("art-y");
+      client.switchEndpoint({ url: "ws://127.0.0.1:43122/ws" });
+      await expect(pendingOnSwitch).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("enforces INV-MED-003 untrusted gate and direct_http video ticket refresh on expiry", async () => {
+    const requestMediaTicket = vi.fn(async () => ({
+      url: "http://127.0.0.1:43120/media/art-v?ticket=fresh",
+      expiresAt: 60_000,
+    }));
+    const openMediaTransfer = vi.fn();
+    const readMediaChunk = vi.fn();
+
+    const session = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket,
+      openMediaTransfer,
+      readMediaChunk,
+      closeMediaTransfer: vi.fn(),
+    });
+
+    const untrusted = makeArtifact({ id: "art-untrusted", trustLevel: "untrusted" });
+    expect(session.canAutoLoad(untrusted)).toBe(false);
+    const gatedOutcome = await session.loadArtifact(untrusted);
+    expect(gatedOutcome).toEqual({ status: "gated" });
+    expect(requestMediaTicket).not.toHaveBeenCalled();
+    expect(openMediaTransfer).not.toHaveBeenCalled();
+
+    // User click reveals untrusted artifact
+    const revealedOutcome = await session.loadArtifact(untrusted, { userInitiated: true });
+    expect(revealedOutcome).toMatchObject({
+      status: "ready",
+      url: "http://127.0.0.1:43120/media/art-v?ticket=fresh",
+    });
+    expect(requestMediaTicket).toHaveBeenCalledTimes(1);
+
+    // Direct HTTP video ticket expiry refresh preserves currentTime & !paused
+    const listeners = new Map<string, Set<(ev: Event) => void>>();
+    const playSpy = vi.fn();
+    const videoEl: VideoElementLike = {
+      src: "http://127.0.0.1:43120/media/art-v?ticket=expired",
+      currentTime: 42.5,
+      paused: false,
+      play: playSpy,
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+
+    const refreshed = await session.refreshVideoTicketOnExpiry(videoEl, {
+      kind: "artifact",
+      artifactId: "art-v",
+    });
+    expect(refreshed?.url).toBe("http://127.0.0.1:43120/media/art-v?ticket=fresh");
+    expect(videoEl.src).toBe("http://127.0.0.1:43120/media/art-v?ticket=fresh");
+
+    // Simulate browser resetting currentTime during src swap before loadedmetadata fires
+    videoEl.currentTime = 0;
+    for (const fn of Array.from(listeners.get("loadedmetadata") ?? [])) {
+      fn({} as Event);
+    }
+    expect(videoEl.currentTime).toBe(42.5);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles e2ee_chunk rules: <=5MiB image auto-load, >48MiB upfront reject, resumable switchEndpoint, SHA-256, LRU eviction, and disposeAll", async () => {
+    const smallImgBytes = new Uint8Array(64).fill(7);
+    const smallImgSha = sha256Hex(smallImgBytes);
+    const bigVideoBytes = new Uint8Array(MAX_E2EE_MEDIA_CHUNK_BYTES * 2 + 100).fill(9);
+    const bigVideoSha = sha256Hex(bigVideoBytes);
+
+    let revokedUrls: string[] = [];
+    let blobSeq = 0;
+    const currentHost = "host-1";
+    const restoreListeners = new Set<() => void>();
+    let interruptAtSecondChunk = true;
+    const readOffsets: number[] = [];
+    const closedTransfers: string[] = [];
+
+    const session = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      getHostId: () => currentHost,
+      maxImageCacheBytes: 100, // Small LRU ceiling for deterministic image LRU test
+      requestMediaTicket: vi.fn(),
+      openMediaTransfer: async (artifactId) => {
+        if (artifactId === "art-img-a") {
+          return {
+            transferId: "tr-a",
+            mimeType: "image/png",
+            totalBytes: smallImgBytes.byteLength,
+            sha256: smallImgSha,
+          };
+        }
+        if (artifactId === "art-img-b") {
+          return {
+            transferId: "tr-b",
+            mimeType: "image/png",
+            totalBytes: smallImgBytes.byteLength,
+            sha256: smallImgSha,
+          };
+        }
+        return {
+          transferId: `tr-vid-${readOffsets.length}`,
+          mimeType: "video/mp4",
+          totalBytes: bigVideoBytes.byteLength,
+          sha256: bigVideoSha,
+        };
+      },
+      readMediaChunk: async (transferId, offset, length = MAX_E2EE_MEDIA_CHUNK_BYTES) => {
+        readOffsets.push(offset);
+        if (transferId.startsWith("tr-vid-") && offset > 0 && interruptAtSecondChunk) {
+          interruptAtSecondChunk = false;
+          const err = new Error("endpoint switched") as Error & { code: string };
+          err.code = "CONNECTION_CLOSED";
+          throw err;
+        }
+        const source = transferId.startsWith("tr-vid-") ? bigVideoBytes : smallImgBytes;
+        const slice = source.subarray(offset, offset + length);
+        return {
+          transferId,
+          offset,
+          dataBase64Url: toBase64Url(slice),
+          eof: offset + slice.byteLength >= source.byteLength,
+        };
+      },
+      closeMediaTransfer: (id) => {
+        closedTransfers.push(id);
+      },
+      onConnectionRestored: (cb) => {
+        restoreListeners.add(cb);
+        return () => {
+          restoreListeners.delete(cb);
+        };
+      },
+      createObjectUrl: () => `blob:test-${++blobSeq}`,
+      revokeObjectUrl: (url) => {
+        revokedUrls.push(url);
+      },
+    });
+
+    // 1. >48 MiB rejected upfront with zero WS calls
+    const oversized = makeArtifact({
+      id: "art-huge",
+      kind: "video",
+      mimeType: "video/mp4",
+      byteLength: MAX_MOBILE_VIDEO_BYTES + 1,
+    });
+    expect(await session.loadArtifact(oversized, { userInitiated: true })).toMatchObject({
+      status: "too_large",
+    });
+
+    // 2. Trusted image <= 5 MiB auto-loads; LRU evicts oldest when exceeding ceiling
+    const imgA = makeArtifact({
+      id: "art-img-a",
+      byteLength: smallImgBytes.byteLength,
+      sha256: smallImgSha,
+    });
+    const imgB = makeArtifact({
+      id: "art-img-b",
+      byteLength: smallImgBytes.byteLength,
+      sha256: smallImgSha,
+    });
+    expect(session.canAutoLoad(imgA)).toBe(true);
+    const resA = await session.loadArtifact(imgA);
+    expect(resA).toEqual({
+      status: "ready",
+      url: "blob:test-1",
+      mimeType: "image/png",
+      transcoded: false,
+    });
+    const resB = await session.loadArtifact(imgB);
+    expect(resB).toEqual({
+      status: "ready",
+      url: "blob:test-2",
+      mimeType: "image/png",
+      transcoded: false,
+    });
+    // imgA (64B) + imgB (64B) > 100B -> imgA's blob:test-1 must be revoked via LRU
+    expect(revokedUrls).toEqual(["blob:test-1"]);
+
+    // 3. Video requires tap (not auto-loaded), reports progress, and resumes from receivedOffset on switchEndpoint
+    const vid = makeArtifact({
+      id: "art-vid",
+      kind: "video",
+      mimeType: "video/mp4",
+      byteLength: bigVideoBytes.byteLength,
+      sha256: bigVideoSha,
+    });
+    expect(session.canAutoLoad(vid)).toBe(false);
+    expect(await session.loadArtifact(vid)).toEqual({ status: "tap_to_load" });
+
+    const progressUpdates: number[] = [];
+    const vidPromise = session.loadArtifact(vid, {
+      userInitiated: true,
+      onProgress: (p) => progressUpdates.push(p.loadedBytes),
+    });
+    await flushMicrotasks(10);
+    // Transfer paused at offset 32768 after interruption; simulate endpoint reconnect
+    expect(session.getActiveTransferOffset("art-vid", bigVideoSha, currentHost)).toBe(
+      MAX_E2EE_MEDIA_CHUNK_BYTES,
+    );
+    for (const cb of restoreListeners) {
+      cb();
+    }
+    const vidResult = await vidPromise;
+    expect(vidResult).toMatchObject({ status: "ready", url: "blob:test-3" });
+    expect(readOffsets).toContain(MAX_E2EE_MEDIA_CHUNK_BYTES);
+    expect(progressUpdates.at(-1)).toBe(bigVideoBytes.byteLength);
+
+    // 4. disposeAll() clears mounted views and revokes all active Blob URLs
+    const clearedViews: string[] = [];
+    session.registerMountedView(() => clearedViews.push("cleared"));
+    revokedUrls = [];
+    session.disposeAll();
+    expect(clearedViews).toEqual(["cleared"]);
+    expect(revokedUrls).toContain("blob:test-2");
+    expect(revokedUrls).toContain("blob:test-3");
+    expect(session.getCachedImageCount()).toBe(0);
+    expect(session.hasCachedVideo()).toBe(false);
+  });
+
+  it("parses ![alt](path) before [label](href) and restricts resolution to matching turn relative paths", () => {
+    const tokens = parseInlineMarkdown(
+      "Look ![preview](artifacts/shot.png) and ![](empty-alt.webp) and [docs](https://example.com) and ![ext](https://evil.com/x.png)",
+    );
+    expect(tokens).toEqual([
+      { type: "text", value: "Look " },
+      { type: "image", alt: "preview", src: "artifacts/shot.png" },
+      { type: "text", value: " and " },
+      { type: "image", alt: "", src: "empty-alt.webp" },
+      { type: "text", value: " and " },
+      { type: "link", label: "docs", href: "https://example.com" },
+      { type: "text", value: " and " },
+      { type: "image", alt: "ext", src: "https://evil.com/x.png" },
+    ]);
+
+    const turnArt = makeArtifact({
+      id: "art-turn-1",
+      source: { kind: "turn", turnId: "turn-1" },
+      relativePath: "artifacts/shot.png",
+    });
+    const otherTurnArt = makeArtifact({
+      id: "art-turn-2",
+      source: { kind: "turn", turnId: "turn-2" },
+      relativePath: "artifacts/other.png",
+    });
+    expect(
+      resolveTurnMediaArtifact([turnArt, otherTurnArt], "turn-1", "./artifacts/shot.png"),
+    ).toBe(turnArt);
+    expect(
+      resolveTurnMediaArtifact([turnArt, otherTurnArt], "turn-1", "artifacts/other.png"),
+    ).toBeUndefined();
+    expect(
+      resolveTurnMediaArtifact([turnArt], "turn-1", "https://evil.com/artifacts/shot.png"),
+    ).toBeUndefined();
+    expect(resolveTurnMediaArtifact([turnArt], "turn-1", "../artifacts/shot.png")).toBeUndefined();
+  });
+
+  it("renders MediaGallery, MarkdownRenderer, ChatTimeline, EvidenceCard, and DiffViewer with INV-MED-003 and binary diff panes", async () => {
+    globalThis.ResizeObserver = class MockResizeObserver {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    } as unknown as typeof ResizeObserver;
+    const harness = await buildPhase9UiHarness();
+
+    const ticketCalls: unknown[] = [];
+    const session = createMediaSessionManager({
+      getDeliveryMode: (): MediaDeliveryMode => "direct_http",
+      requestMediaTicket: async (target) => {
+        ticketCalls.push(target);
+        if (target.kind === "artifact" && target.artifactId === "art-transcode") {
+          return {
+            url: "http://127.0.0.1/media/art-transcode",
+            expiresAt: 99_999,
+            transcodeStatus: "transcode_unavailable",
+          };
+        }
+        if (target.kind === "diff_blob" && target.blobOid === "oid-lfs") {
+          throw new Error("Git LFS pointer cannot be previewed directly");
+        }
+        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        return {
+          url: `http://127.0.0.1/media/${id}`,
+          expiresAt: 99_999,
+        };
+      },
+      openMediaTransfer: vi.fn(),
+      readMediaChunk: vi.fn(),
+      closeMediaTransfer: vi.fn(),
+    });
+
+    // 1. MediaGallery: untrusted gate, evicted, transcode_unavailable, video/audio attrs, Lightbox keyboard nav
+    const img1 = makeArtifact({
+      id: "art-img-1",
+      width: 800,
+      height: 600,
+      relativePath: "a.png",
+      label: "First",
+    });
+    const img2 = makeArtifact({
+      id: "art-img-2",
+      width: 640,
+      height: 480,
+      relativePath: "b.png",
+      label: "Second",
+    });
+    const untrustedImg = makeArtifact({
+      id: "art-untrusted",
+      trustLevel: "untrusted",
+      relativePath: "u.png",
+    });
+    const evictedVid = makeArtifact({
+      id: "art-evicted",
+      kind: "video",
+      mimeType: "video/mp4",
+      availability: "evicted",
+    });
+    const transcodeVid = makeArtifact({
+      id: "art-transcode",
+      kind: "video",
+      mimeType: "video/webm",
+    });
+    const okVid = makeArtifact({ id: "art-vid-ok", kind: "video", mimeType: "video/mp4" });
+    const okAudio = makeArtifact({ id: "art-aud-ok", kind: "audio", mimeType: "audio/mpeg" });
+
+    const gallery = harness.mountMediaGallery({
+      artifacts: [img1, img2, untrustedImg, evictedVid, transcodeVid, okVid, okAudio],
+      mediaSession: session,
+      mediaDeliveryMode: "direct_http",
+    });
+    await flushMicrotasks(8);
+
+    // Untrusted image must have ZERO ticket requests and render gate button
+    expect(ticketCalls).not.toContainEqual({ kind: "artifact", artifactId: "art-untrusted" });
+    const gates = collectNodes(
+      gallery.root,
+      (n) => n.props["data-untrusted-media-gate"] === "true",
+    );
+    expect(gates).toHaveLength(1);
+
+    // Evicted text & transcode unavailable notice & video/audio attributes
+    expect(collectText(gallery.root)).toContain("Evicted (storage limit)");
+    expect(collectText(gallery.root)).toContain("ffmpeg not found");
+
+    const videos = collectNodes(gallery.root, (n) => n.tag === "video");
+    expect(videos).toHaveLength(1);
+    expect(videos[0]?.props["playsinline"]).toBe(true);
+    expect(videos[0]?.props["preload"]).toBe("metadata");
+
+    const audios = collectNodes(gallery.root, (n) => n.tag === "audio");
+    expect(audios).toHaveLength(1);
+    expect(audios[0]?.props["preload"]).toBe("metadata");
+
+    // Click image tile -> opens Lightbox <dialog aria-label="Media preview"> with ArrowRight/ArrowLeft/Escape
+    const previewBtn = collectNodes(
+      gallery.root,
+      (n) => n.props["data-media-preview-trigger"] === "art-img-1",
+    )[0];
+    if (!previewBtn) throw new Error("Expected previewBtn");
+    invokePropOrEvent(previewBtn, "onClick");
+    await flushMicrotasks(6);
+
+    const dialog = collectNodes(
+      gallery.root,
+      (n) => n.tag === "dialog" && n.props["aria-label"] === "Media preview",
+    )[0];
+    if (!dialog) throw new Error("Expected dialog");
+    expect(dialog.open).toBe(true);
+    expect(collectText(dialog)).toContain("First");
+
+    invokePropOrEvent(dialog, "onKeyDown", { key: "ArrowRight", preventDefault: vi.fn() });
+    await flushMicrotasks(6);
+    expect(collectText(dialog)).toContain("Second");
+
+    invokePropOrEvent(dialog, "onKeyDown", { key: "ArrowLeft", preventDefault: vi.fn() });
+    await flushMicrotasks(6);
+    expect(collectText(dialog)).toContain("First");
+
+    invokePropOrEvent(dialog, "onKeyDown", { key: "Escape", preventDefault: vi.fn() });
+    expect(dialog.open).toBe(false);
+
+    // Clicking untrusted gate triggers ticket request
+    const gateBtn = gates[0];
+    if (!gateBtn) throw new Error("Expected gate button");
+    invokePropOrEvent(gateBtn, "onClick");
+    await flushMicrotasks(6);
+    expect(ticketCalls).toContainEqual({ kind: "artifact", artifactId: "art-untrusted" });
+    gallery.dispose();
+
+    // 2. MarkdownRenderer: matched relative image renders inline, external URL renders [Image: alt]
+    const md = harness.mountMarkdown({
+      text: "Here: ![Local Shot](./a.png) and ![External](https://example.com/x.png)",
+      turnId: "turn-1",
+      mediaArtifacts: [
+        makeArtifact({
+          id: "art-md-1",
+          source: { kind: "turn", turnId: "turn-1" },
+          relativePath: "a.png",
+        }),
+      ],
+      mediaSession: session,
+      mediaDeliveryMode: "direct_http",
+    });
+    await flushMicrotasks(6);
+    const mdImgs = collectNodes(md.root, (n) => n.tag === "img");
+    expect(mdImgs).toHaveLength(1);
+    expect(mdImgs[0]?.props["src"]).toBe("http://127.0.0.1/media/art-md-1");
+    expect(collectText(md.root)).toContain("[Image: External]");
+    md.dispose();
+
+    // 3. ChatTimeline: renders Turn Media Strip for source.kind === "turn"
+    const thread: Thread = {
+      id: "th-1",
+      projectId: CHAT_SCOPE,
+      role: "chat",
+      repoId: null,
+      origin: "primary",
+      arenaGroupId: null,
+      parentThreadId: null,
+      forkFromSeq: null,
+      title: "Chat",
+      preferredEngine: "claude",
+      preferredModel: null,
+      preferredEffort: null,
+      status: "idle",
+      remindAt: null,
+      finishSummary: null,
+      finishNextSteps: null,
+      latestCheckpointSummary: null,
+      latestCheckpointRef: null,
+      conflictThreadIds: [],
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const timeline = harness.mountChatTimeline({
+      activity: {
+        tasks: [],
+        independent: [],
+        comparing: [],
+        ready: [],
+        permissions: [],
+        attention: 0,
+        byId: new Map(),
+        arenaIds: new Set(),
+        manualWorkerCount: 0,
+      },
+      onOpenPanel: vi.fn(),
+      onSelectArena: vi.fn(),
+      onOpenDiff: vi.fn(),
+      onSelectThread: vi.fn(),
+      showApprovalNotice: false,
+      startingComparison: false,
+      onReconnect: vi.fn(),
+      thread,
+      threads: { "th-1": thread },
+      activeTurn: undefined,
+      itemIds: ["m1"],
+      items: {
+        m1: {
+          kind: "message",
+          id: "m1",
+          threadId: "th-1",
+          turnId: "turn-9",
+          role: "assistant",
+          status: "complete",
+          text: "See ![TurnImg](shot.png)",
+        },
+      },
+      pendingMessageIds: new Set(),
+      safeMode: { active: false },
+      engineCircuits: {},
+      autonomousPaused: false,
+      autonomousTurnsSinceUser: 0,
+      autonomousPauseReason: null,
+      lastError: null,
+      isConnected: true,
+      focusComposer: false,
+      onComposerFocused: vi.fn(),
+      hasProjectGoal: false,
+      loadingProject: false,
+      repositories: [],
+      onSendPrompt: vi.fn(),
+      onBtwRequested: vi.fn(),
+      onForkThread: vi.fn(),
+      onStartArena: vi.fn(),
+      onCancelTurn: vi.fn(),
+      modelHistory: { connected: true, recent: [], load: async () => ({}) },
+      switchingModel: false,
+      onSwitchEngine: vi.fn(),
+      onResumeAutonomousLoop: vi.fn(),
+      onDismissError: vi.fn(),
+      mediaArtifacts: {
+        "art-t9": makeArtifact({
+          id: "art-t9",
+          threadId: "th-1",
+          source: { kind: "turn", turnId: "turn-9" },
+          relativePath: "shot.png",
+        }),
+      },
+      mediaDeliveryMode: "direct_http",
+      mediaSession: session,
+    });
+    await flushMicrotasks(6);
+    const strips = collectNodes(
+      timeline.root,
+      (n) => n.tag === "section" && n.props["aria-label"] === "Turn Media Strip",
+    );
+    expect(strips).toHaveLength(1);
+    timeline.dispose();
+
+    // 4. EvidenceCard: renders <section aria-label="Captured Media"> above log digest
+    const failedRun: VerificationRun = {
+      id: "run-media-1",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      threadId: "th-1",
+      turnId: "turn-1",
+      specHash: "a".repeat(64),
+      baseRef: "main",
+      baseSha: "1".repeat(40),
+      mergedTreeHash: "2".repeat(40),
+      headTreeHash: "3".repeat(40),
+      verifiedCommitSha: null,
+      checkpointRef: "refs/cp/1",
+      requestedScope: "full_adoptable",
+      status: "failed",
+      failureKind: "command_exit",
+      failedCommandId: "playwright",
+      exitCode: 1,
+      errorKind: null,
+      executedCommandIds: ["playwright"],
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: [],
+      adoptable: false,
+      logBlobSha256: null,
+      logDigest: "test failed",
+      sandboxMode: "os_sandbox",
+      envFingerprint: null,
+      harvestWarnings: ["Skipped SVG screenshot"],
+      startedAt: 100,
+      endedAt: 200,
+    };
+    const evidenceState: ThreadEvidenceState = {
+      status: "failed",
+      badgeLabel: "Failed",
+      isNonGit: false,
+      hasConfiguredSpec: true,
+      latestRun: failedRun,
+      latestWorkspaceRun: null,
+      latestVerdict: null,
+      verdictMatchesLatestTree: false,
+      isStale: false,
+      staleReasons: [],
+      flakySummary: null,
+      redGreenProof: null,
+      adoptAllowed: false,
+      adoptDisabledReason: "Failed",
+    };
+    const evCard = harness.mountEvidenceCard({
+      threadId: "th-1",
+      evidence: evidenceState,
+      isConnected: true,
+      mediaArtifacts: [
+        makeArtifact({
+          id: "art-ver-1",
+          source: { kind: "repository_verification", runId: "run-media-1" },
+          relativePath: "test-results/fail.png",
+        }),
+      ],
+      mediaSession: session,
+      mediaDeliveryMode: "direct_http",
+    });
+    await flushMicrotasks(6);
+    const capturedSections = collectNodes(
+      evCard.root,
+      (n) => n.tag === "section" && n.props["aria-label"] === "Captured Media",
+    );
+    expect(capturedSections).toHaveLength(1);
+    const capturedSection = capturedSections[0];
+    if (!capturedSection) throw new Error("Expected Captured Media section");
+    expect(collectText(capturedSection)).toContain("Skipped SVG screenshot");
+    evCard.dispose();
+
+    // 5. DiffViewer: Before/After comparison, renamed oldPath on Before, added single pane, SVG excluded, LFS notice
+    const diffPayload: ThreadDiffPayload = {
+      repoId: "repo-1",
+      threadId: "th-1",
+      baseCommit: "1".repeat(40),
+      headRef: "HEAD",
+      truncated: false,
+      files: [
+        {
+          path: "assets/new-name.png",
+          oldPath: "assets/old-name.png",
+          status: "renamed",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: "oid-before",
+          newBlobOid: "oid-after",
+          patch: "",
+        },
+        {
+          path: "assets/added.png",
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: null,
+          newBlobOid: "oid-added",
+          patch: "",
+        },
+        {
+          path: "assets/vector.svg",
+          status: "modified",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: "oid-svg-1",
+          newBlobOid: "oid-svg-2",
+          patch: "",
+        },
+        {
+          path: "assets/lfs.png",
+          status: "modified",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: "oid-lfs",
+          newBlobOid: "oid-lfs",
+          patch: "",
+        },
+        {
+          path: "assets/lfs-patch.png",
+          status: "modified",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: "oid-a",
+          newBlobOid: "oid-b",
+          patch: "version https://git-lfs.github.com/spec/v1\noid sha256:1234\nsize 100\n",
+        },
+      ],
+    };
+    const diffView = harness.mountDiffViewer({
+      thread,
+      worktree: undefined,
+      diff: diffPayload,
+      diffLoading: false,
+      diffError: null,
+      conflicts: [],
+      threads: { "th-1": thread },
+      prs: [],
+      defaultBaseBranch: "main",
+      isConnected: true,
+      isCreatingPr: false,
+      onRequestDiff: vi.fn(),
+      onCreatePullRequest: vi.fn(),
+      mediaSession: session,
+    });
+
+    // Open renamed PNG
+    const renamedBtn = collectNodes(
+      diffView.root,
+      (n) => n.props["data-review-file"] === "assets/new-name.png",
+    )[0];
+    if (!renamedBtn) throw new Error("Expected renamedBtn");
+    invokePropOrEvent(renamedBtn, "onClick");
+    await flushMicrotasks(6);
+    const beforePane = collectNodes(
+      diffView.root,
+      (n) => n.props["data-diff-media-pane"] === "before",
+    )[0];
+    const afterPane = collectNodes(
+      diffView.root,
+      (n) => n.props["data-diff-media-pane"] === "after",
+    )[0];
+    expect(beforePane?.props["data-diff-media-path"]).toBe("assets/old-name.png");
+    expect(afterPane?.props["data-diff-media-path"]).toBe("assets/new-name.png");
+
+    // Open added PNG -> single After pane only
+    const addedBtn = collectNodes(
+      diffView.root,
+      (n) => n.props["data-review-file"] === "assets/added.png",
+    )[0];
+    if (!addedBtn) throw new Error("Expected addedBtn");
+    invokePropOrEvent(addedBtn, "onClick");
+    await flushMicrotasks(6);
+    expect(
+      collectNodes(diffView.root, (n) => n.props["data-diff-media-pane"] === "before"),
+    ).toHaveLength(0);
+    expect(
+      collectNodes(diffView.root, (n) => n.props["data-diff-media-pane"] === "after"),
+    ).toHaveLength(1);
+
+    // Open SVG -> excluded from media preview
+    const svgBtn = collectNodes(
+      diffView.root,
+      (n) => n.props["data-review-file"] === "assets/vector.svg",
+    )[0];
+    if (!svgBtn) throw new Error("Expected svgBtn");
+    invokePropOrEvent(svgBtn, "onClick");
+    await flushMicrotasks(4);
+    expect(collectText(diffView.root)).toContain("Binary file changed — patch preview omitted.");
+
+    // Open LFS pointer (per-pane error) -> LFS notice shown on Before and After
+    const lfsBtn = collectNodes(
+      diffView.root,
+      (n) => n.props["data-review-file"] === "assets/lfs.png",
+    )[0];
+    if (!lfsBtn) throw new Error("Expected lfsBtn");
+    invokePropOrEvent(lfsBtn, "onClick");
+    await flushMicrotasks(6);
+    expect(
+      collectNodes(diffView.root, (n) => n.props["data-diff-lfs-notice"] === "true"),
+    ).toHaveLength(2);
+
+    // Open LFS pointer (patch spec) -> single LFS notice banner
+    const lfsPatchBtn = collectNodes(
+      diffView.root,
+      (n) => n.props["data-review-file"] === "assets/lfs-patch.png",
+    )[0];
+    if (!lfsPatchBtn) throw new Error("Expected lfsPatchBtn");
+    invokePropOrEvent(lfsPatchBtn, "onClick");
+    await flushMicrotasks(4);
+    expect(
+      collectNodes(diffView.root, (n) => n.props["data-diff-lfs-notice"] === "true"),
+    ).toHaveLength(1);
+    diffView.dispose();
+  });
+});

@@ -1,8 +1,16 @@
-import { readdir, stat } from "node:fs/promises";
-import { createServer, type Server as HttpServer, type IncomingMessage } from "node:http";
+import { randomUUID } from "node:crypto";
+import { createReadStream, constants as fsConstants, read as fsRead } from "node:fs";
+import { type FileHandle, open, readdir, stat } from "node:fs/promises";
+import {
+  createServer,
+  type Server as HttpServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { Readable } from "node:stream";
 import {
   ALL_ENGINE_IDS,
   ALL_ROUTING_SLOTS,
@@ -11,8 +19,10 @@ import {
   type ClientCommandPayload,
   type ClientFrame,
   type CompanionTransportStatus,
+  classifyMediaMimeType,
   type DaemonStatusSnapshot,
   type Decision,
+  type DeliveryTransport,
   type EngineId,
   type ExecutionPlan,
   type IntegrationTrain,
@@ -22,7 +32,14 @@ import {
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
   LOCAL_WS_TOKEN_QUERY_PARAM,
+  MAX_E2EE_MEDIA_CHUNK_BYTES,
   MAX_INITIAL_REPOSITORIES,
+  MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
+  MEDIA_TICKET_TTL_MS,
+  type MediaArtifact,
+  type MediaDeliveryMode,
+  type MediaErrorCode,
+  type MediaTicketTarget,
   type MobilePairingTicketQrPayload,
   type ModelCatalog,
   type PairedDeviceRecord,
@@ -45,7 +62,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { MainDb } from "../db/main-db.js";
 import { runWithConcurrency } from "../git/checkpoint.js";
 import { assertSafeSegment, resolveRepositoryRoot } from "../git/worktree.js";
-import { OrchestratorError } from "../orchestrator/state-machine.js";
+import { OrchestratorError, type OrchestratorState } from "../orchestrator/state-machine.js";
 import {
   type CommandQueue,
   CommandQueueError,
@@ -53,6 +70,14 @@ import {
 } from "../runtime/command-queue.js";
 import { ArenaPreviewSession, previewCandidates } from "./arena-preview.js";
 import { generateEphemeralLocalWsToken, isValidLocalWsToken } from "./local-token.js";
+import {
+  getMediaTicketTargetId,
+  type MediaGatewayBackend,
+  type MediaResolvedTarget,
+  type MediaResolveResult,
+  MediaTicketSigner,
+  reconstructMediaTicketTarget,
+} from "./media-ticket.js";
 import {
   authenticateConnection,
   classifyConnection,
@@ -68,12 +93,305 @@ const DEFAULT_FLUSH_INTERVAL_MS = 16;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
 const DEFAULT_AUTH_SWEEP_INTERVAL_MS = 15_000;
 const DEFAULT_REMOTE_HEARTBEAT_INTERVAL_MS = 30_000;
+const DEFAULT_MEDIA_STREAM_IDLE_TIMEOUT_MS = 60_000;
+const MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT = 4;
+const E2EE_MEDIA_BACKPRESSURE_WATERMARK_BYTES = MAX_E2EE_MEDIA_CHUNK_BYTES;
+const HTTP_MEDIA_READ_CHUNK_BYTES = 64 * 1024;
+const MEDIA_CSP_HEADER = "default-src 'none'; img-src 'self'; media-src 'self'; sandbox";
 const MAX_DELTA_REPLAY_BATCH = 200;
 const MAX_COMPLETED_MESSAGES = 10_000;
 const VALID_ENGINE_IDS: ReadonlySet<unknown> = new Set(ALL_ENGINE_IDS);
 const VALID_ROUTING_SLOTS: ReadonlySet<unknown> = new Set(ALL_ROUTING_SLOTS);
 const VALID_PROOF_MODES: ReadonlySet<unknown> = new Set(["standard", "red_green"]);
 const VALID_NETWORK_MODES: ReadonlySet<unknown> = new Set(["none", "loopback", "full"]);
+
+function buildMediaSecurityHeaders(
+  extra: Record<string, string | number> = {},
+): Record<string, string | number> {
+  return {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": MEDIA_CSP_HEADER,
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "private, no-store",
+    ...extra,
+  };
+}
+
+function mapMediaErrorCodeToHttpStatus(code: MediaErrorCode): number {
+  switch (code) {
+    case "FORBIDDEN":
+    case "HIDDEN":
+      return 403;
+    case "NOT_FOUND":
+      return 404;
+    case "EVICTED":
+      return 410;
+    case "INVALID_REQUEST":
+      return 400;
+    case "RANGE_NOT_SATISFIABLE":
+      return 416;
+    case "TOO_LARGE":
+      return 413;
+    case "UNSUPPORTED_MEDIA_TYPE":
+      return 415;
+    case "TRANSFER_BUSY":
+    case "TRANSCODE_UNAVAILABLE":
+      return 503;
+    case "INTERNAL":
+      return 500;
+  }
+}
+
+type ParsedByteRangeResult =
+  | { readonly ok: true; readonly start: number; readonly end: number }
+  | { readonly ok: false };
+
+const RANGE_BYTES_PREFIX_RE = /^bytes=(.+)$/i;
+const RANGE_EXPLICIT_RE = /^(\d+)-(\d+)$/;
+const RANGE_SUFFIX_LENGTH_RE = /^-(\d+)$/;
+const RANGE_OPEN_END_RE = /^(\d+)-$/;
+
+/** Parses an RFC 9110 single byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`). */
+function parseHttpByteRange(rawHeader: string, totalBytes: number): ParsedByteRangeResult {
+  if (totalBytes <= 0) {
+    return { ok: false };
+  }
+  const prefixMatch = RANGE_BYTES_PREFIX_RE.exec(rawHeader.trim());
+  if (!prefixMatch?.[1]) {
+    return { ok: false };
+  }
+  const spec = prefixMatch[1].trim();
+  if (spec.length === 0 || spec.includes(",")) {
+    return { ok: false };
+  }
+  const explicit = RANGE_EXPLICIT_RE.exec(spec);
+  if (explicit) {
+    const start = Number(explicit[1]);
+    const end = Number(explicit[2]);
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      start > end ||
+      start >= totalBytes
+    ) {
+      return { ok: false };
+    }
+    return { ok: true, start, end: Math.min(end, totalBytes - 1) };
+  }
+  const openEnd = RANGE_OPEN_END_RE.exec(spec);
+  if (openEnd) {
+    const start = Number(openEnd[1]);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= totalBytes) {
+      return { ok: false };
+    }
+    return { ok: true, start, end: totalBytes - 1 };
+  }
+  const suffix = RANGE_SUFFIX_LENGTH_RE.exec(spec);
+  if (suffix) {
+    const suffixLength = Number(suffix[1]);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+      return { ok: false };
+    }
+    return { ok: true, start: Math.max(0, totalBytes - suffixLength), end: totalBytes - 1 };
+  }
+  return { ok: false };
+}
+
+function firstHeaderToken(raw: string | string[] | undefined): string | null {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== "string") {
+    return null;
+  }
+  const first = value.split(",")[0]?.trim();
+  return first && first.length > 0 ? first : null;
+}
+
+function resolveTranscodeStatus(
+  resolved: MediaResolvedTarget,
+  preferMp4: boolean,
+): "native" | "transcoded" | "transcode_unavailable" {
+  if (resolved.transcodeStatus !== undefined) {
+    return resolved.transcodeStatus;
+  }
+  if (resolved.transcoded === true) {
+    return "transcoded";
+  }
+  if (resolved.transcoded === false && preferMp4 && resolved.mimeType === "video/webm") {
+    return "transcode_unavailable";
+  }
+  return "native";
+}
+
+function openReadableForResolvedTarget(
+  resolved: MediaResolvedTarget,
+  range: { readonly start: number; readonly end: number },
+): Readable {
+  if (resolved.openReadStream) {
+    return resolved.openReadStream(range);
+  }
+  if (resolved.filePath) {
+    return createReadStream(resolved.filePath, { start: range.start, end: range.end });
+  }
+  if (resolved.openHandle) {
+    let handle: FileHandle | null = null;
+    let cursor = range.start;
+    let reading = false;
+    const openHandleFn = resolved.openHandle;
+    return new Readable({
+      async read() {
+        if (reading) {
+          return;
+        }
+        reading = true;
+        try {
+          if (!handle) {
+            handle = await openHandleFn();
+          }
+          if (cursor > range.end) {
+            this.push(null);
+            return;
+          }
+          const toRead = Math.min(HTTP_MEDIA_READ_CHUNK_BYTES, range.end - cursor + 1);
+          const buf = Buffer.allocUnsafe(toRead);
+          const { bytesRead } = await handle.read(buf, 0, toRead, cursor);
+          if (bytesRead === 0) {
+            this.push(null);
+            return;
+          }
+          cursor += bytesRead;
+          this.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+        } catch (err) {
+          this.destroy(err instanceof Error ? err : new Error(String(err)));
+        } finally {
+          reading = false;
+        }
+      },
+      destroy(err, cb) {
+        const current = handle;
+        handle = null;
+        if (current) {
+          void current.close().then(
+            () => cb(err),
+            () => cb(err),
+          );
+        } else {
+          cb(err);
+        }
+      },
+    });
+  }
+  if (resolved.fd !== undefined) {
+    const fd = resolved.fd;
+    let cursor = range.start;
+    let reading = false;
+    return new Readable({
+      read() {
+        if (reading) {
+          return;
+        }
+        if (cursor > range.end) {
+          this.push(null);
+          return;
+        }
+        reading = true;
+        const toRead = Math.min(HTTP_MEDIA_READ_CHUNK_BYTES, range.end - cursor + 1);
+        const buf = Buffer.allocUnsafe(toRead);
+        fsRead(fd, buf, 0, toRead, cursor, (err, bytesRead) => {
+          reading = false;
+          if (err) {
+            this.destroy(err);
+            return;
+          }
+          if (bytesRead === 0) {
+            this.push(null);
+            return;
+          }
+          cursor += bytesRead;
+          this.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+        });
+      },
+    });
+  }
+  if (resolved.readRange) {
+    const readRangeFn = resolved.readRange;
+    let cursor = range.start;
+    let reading = false;
+    return new Readable({
+      async read() {
+        if (reading) {
+          return;
+        }
+        if (cursor > range.end) {
+          this.push(null);
+          return;
+        }
+        reading = true;
+        try {
+          const toRead = Math.min(HTTP_MEDIA_READ_CHUNK_BYTES, range.end - cursor + 1);
+          const slice = await readRangeFn(cursor, toRead);
+          if (slice.byteLength === 0) {
+            this.push(null);
+            return;
+          }
+          cursor += slice.byteLength;
+          this.push(Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength));
+        } catch (err) {
+          this.destroy(err instanceof Error ? err : new Error(String(err)));
+        } finally {
+          reading = false;
+        }
+      },
+    });
+  }
+  throw new Error("MediaResolvedTarget has no readable data source");
+}
+
+function readFromFd(fd: number, offset: number, length: number): Promise<Buffer> {
+  return new Promise((resolvePromise, reject) => {
+    const buf = Buffer.allocUnsafe(length);
+    let totalRead = 0;
+    const step = () => {
+      if (totalRead >= length) {
+        resolvePromise(buf);
+        return;
+      }
+      fsRead(fd, buf, totalRead, length - totalRead, offset + totalRead, (err, bytesRead) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        if (bytesRead === 0) {
+          reject(new Error("Unexpected EOF while reading media fd"));
+          return;
+        }
+        totalRead += bytesRead;
+        step();
+      });
+    };
+    step();
+  });
+}
+
+function readFromStreamExact(stream: Readable, expectedLength: number): Promise<Buffer> {
+  return new Promise((resolvePromise, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    stream.on("data", (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buf.byteLength;
+      chunks.push(buf);
+    });
+    stream.once("error", reject);
+    stream.once("end", () => {
+      if (total !== expectedLength) {
+        reject(new Error(`Expected ${expectedLength} bytes from media stream, got ${total}`));
+        return;
+      }
+      resolvePromise(Buffer.concat(chunks, total));
+    });
+  });
+}
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -351,9 +669,53 @@ function sliceLiveEntry(entry: LiveStreamEntry, start: number, end: number): str
   return parts.join("");
 }
 
+interface OpenE2eeMediaTransfer {
+  readonly transferId: string;
+  readonly client: ClientSubscriptionState;
+  readonly artifactId: string;
+  readonly resolved: MediaResolvedTarget;
+  readonly projectId: string | null;
+  readonly threadId: string;
+  readonly totalBytes: number;
+  readonly sha256: string;
+  readonly release: () => void;
+  handle: FileHandle | null;
+  ttlTimer: ReturnType<typeof setTimeout> | null;
+  closed: boolean;
+  released: boolean;
+}
+
+interface InFlightE2eeMediaRead {
+  readonly requestId: string;
+  readonly transferId: string;
+  readonly offset: number;
+  readonly length: number;
+  deferred: boolean;
+  executing: boolean;
+  cancelled: boolean;
+}
+
+interface ActiveHttpMediaStream {
+  readonly req: IncomingMessage;
+  readonly res: ServerResponse;
+  readonly deviceId: string | null;
+  readonly projectId: string | null;
+  readonly threadId: string;
+  readonly readStream: Readable;
+  readonly release: () => void;
+  readonly destroy: (reason?: string) => void;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  destroyed: boolean;
+}
+
 interface ClientSubscriptionState {
   readonly ws: WebSocket;
   readonly authContext: RemoteAuthContext;
+  readonly deliveryTransport: DeliveryTransport;
+  readonly mediaBaseUrl: string;
+  readonly mediaTransfers: Map<string, OpenE2eeMediaTransfer>;
+  pendingMediaOpens: number;
+  inFlightMediaRead: InFlightE2eeMediaRead | null;
   foreground: boolean;
   alive: boolean;
   preview: ArenaPreviewSession | null;
@@ -528,6 +890,14 @@ export interface WsGatewayOptions {
   readonly authSweepIntervalMs?: number;
   /** Interval in ms for remote WebSocket ping/pong heartbeat probes (default: 30_000ms; 0 disables). */
   readonly remoteHeartbeatIntervalMs?: number;
+  /** Phase 9: Media CAS / Diff Blob / Transcoder backend for HTTP and E2EE chunk delivery. */
+  readonly mediaBackend?: MediaGatewayBackend;
+  /** Phase 9: Idle timeout in ms for active HTTP media streams (default: 60_000ms). */
+  readonly mediaStreamIdleTimeoutMs?: number;
+  /** Phase 9: Inactivity TTL in ms for open E2EE media transfers (default: MEDIA_TICKET_TTL_MS). */
+  readonly mediaTransferTtlMs?: number;
+  /** Optional clock override for media ticket expiry and transfer TTLs. */
+  readonly now?: () => number;
 }
 
 const DIR_NAME_COLLATOR = new Intl.Collator();
@@ -550,6 +920,14 @@ export function clampUtf16SliceEnd(text: string, start: number, desiredEnd: numb
     return clamped - 1;
   }
   return clamped;
+}
+
+function isPlainMediaRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidMediaRequestId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128;
 }
 
 function isClientFrame(value: unknown): value is ClientFrame {
@@ -592,6 +970,60 @@ function isClientFrame(value: unknown): value is ClientFrame {
     return (
       "foreground" in value &&
       typeof (value as { readonly foreground?: unknown }).foreground === "boolean"
+    );
+  }
+  if (obj.t === "media.issueTicket") {
+    const target = (value as { readonly target?: unknown }).target;
+    return isValidMediaRequestId(obj.requestId) && isPlainMediaRecord(target);
+  }
+  if (obj.t === "media.open") {
+    const { artifactId, preferMp4 } = value as { artifactId?: unknown; preferMp4?: unknown };
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      typeof artifactId === "string" &&
+      artifactId.length > 0 &&
+      artifactId.length <= 256 &&
+      (preferMp4 === undefined || typeof preferMp4 === "boolean")
+    );
+  }
+  if (obj.t === "media.readChunk") {
+    const { transferId, offset, length } = value as {
+      transferId?: unknown;
+      offset?: unknown;
+      length?: unknown;
+    };
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      typeof transferId === "string" &&
+      transferId.length > 0 &&
+      transferId.length <= 128 &&
+      typeof offset === "number" &&
+      typeof length === "number"
+    );
+  }
+  if (obj.t === "media.close") {
+    const { transferId } = value as { transferId?: unknown };
+    return (
+      typeof transferId === "string" &&
+      transferId.length > 0 &&
+      transferId.length <= 128 &&
+      (obj.requestId === undefined || isValidMediaRequestId(obj.requestId))
+    );
+  }
+  if (obj.t === "media.listHistory") {
+    const { threadId, beforeCreatedAt, limit } = value as {
+      threadId?: unknown;
+      beforeCreatedAt?: unknown;
+      limit?: unknown;
+    };
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      typeof threadId === "string" &&
+      threadId.length > 0 &&
+      threadId.length <= 256 &&
+      (beforeCreatedAt === undefined ||
+        (typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt))) &&
+      (limit === undefined || (typeof limit === "number" && Number.isFinite(limit)))
     );
   }
   if (obj.t === "command") {
@@ -645,6 +1077,11 @@ export class WsGateway {
   private commandAdmissionGuard: CommandAdmissionGuard | undefined;
   private snapshotExtrasProvider: SnapshotExtrasProvider | undefined;
   private subscribeRefreshHandler: ((projectId: string) => void) | undefined;
+  private mediaBackend: MediaGatewayBackend | undefined;
+  private readonly mediaTicketSigner: MediaTicketSigner;
+  private readonly mediaStreamIdleTimeoutMs: number;
+  private readonly mediaTransferTtlMs: number;
+  private readonly now: () => number;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -662,6 +1099,10 @@ export class WsGateway {
   private readonly clientsByProject = new Map<string, Set<ClientSubscriptionState>>();
   private readonly clientsByLiveThread = new Map<string, Set<ClientSubscriptionState>>();
   private readonly previewClients = new Set<ClientSubscriptionState>();
+  private readonly activeMediaStreams = new Set<ActiveHttpMediaStream>();
+  private readonly mediaStreamsByDeviceId = new Map<string, Set<ActiveHttpMediaStream>>();
+  private readonly mediaStreamsByProjectId = new Map<string, Set<ActiveHttpMediaStream>>();
+  private readonly mediaStreamsByThreadId = new Map<string, Set<ActiveHttpMediaStream>>();
   private readonly liveBuffers = new Map<string, LiveStreamEntry>();
   private readonly dirtyLiveBuffers = new Set<LiveStreamEntry>();
   private readonly completedMessages = new Set<string>();
@@ -706,6 +1147,12 @@ export class WsGateway {
     this.authSweepIntervalMs = options.authSweepIntervalMs ?? DEFAULT_AUTH_SWEEP_INTERVAL_MS;
     this.remoteHeartbeatIntervalMs =
       options.remoteHeartbeatIntervalMs ?? DEFAULT_REMOTE_HEARTBEAT_INTERVAL_MS;
+    this.mediaBackend = options.mediaBackend;
+    this.mediaStreamIdleTimeoutMs =
+      options.mediaStreamIdleTimeoutMs ?? DEFAULT_MEDIA_STREAM_IDLE_TIMEOUT_MS;
+    this.mediaTransferTtlMs = options.mediaTransferTtlMs ?? MEDIA_TICKET_TTL_MS;
+    this.now = options.now ?? Date.now;
+    this.mediaTicketSigner = new MediaTicketSigner({ now: this.now });
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -821,6 +1268,18 @@ export class WsGateway {
     this.subscribeRefreshHandler = handler;
   }
 
+  setMediaBackend(backend: MediaGatewayBackend | undefined): void {
+    this.mediaBackend = backend;
+  }
+
+  getClientDeliveryTransport(ws: WebSocket): DeliveryTransport | null {
+    return this.clients.get(ws)?.deliveryTransport ?? null;
+  }
+
+  getActiveMediaStreamCount(): number {
+    return this.activeMediaStreams.size;
+  }
+
   /** Broadcasts a daemon-wide `{ t: "system" }` frame (device & host transport events are local-only). */
   broadcastSystemEvent(event: SystemEvent): void {
     if (this.clients.size === 0) {
@@ -845,12 +1304,18 @@ export class WsGateway {
     }
   }
 
-  /** Immediately closes every connection authenticated by `deviceId` (token revocation). */
+  /** Immediately closes every connection and active media transfer/stream authenticated by `deviceId`. */
   disconnectDevice(
     deviceId: string,
     code = WS_CLOSE_DEVICE_TOKEN_REVOKED,
     reason = WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
   ): number {
+    const deviceStreams = this.mediaStreamsByDeviceId.get(deviceId);
+    if (deviceStreams) {
+      for (const stream of Array.from(deviceStreams)) {
+        stream.destroy("device_disconnected");
+      }
+    }
     const deviceClients = this.clientsByDeviceId.get(deviceId);
     if (!deviceClients || deviceClients.size === 0) {
       return 0;
@@ -873,6 +1338,11 @@ export class WsGateway {
     return Array.from(this.clients.values(), (client) => client.authContext);
   }
 
+  /** Delivery transports of currently connected clients (diagnostics/tests). */
+  listClientDeliveryTransports(): DeliveryTransport[] {
+    return Array.from(this.clients.values(), (client) => client.deliveryTransport);
+  }
+
   /** True when at least one active connection for `deviceId` reported `clientPresence.foreground: true`. */
   isDeviceForeground(deviceId: string): boolean {
     const deviceClients = this.clientsByDeviceId.get(deviceId);
@@ -891,7 +1361,11 @@ export class WsGateway {
    * Attaches a pre-authenticated external socket (e.g. `E2eeCompanionGateway` virtual socket)
    * so snapshot caching, delta replay, pull-conflation, and revocation work identically.
    */
-  attachExternalAuthenticatedClient(ws: WebSocket, authContext: RemoteAuthContext): () => void {
+  attachExternalAuthenticatedClient(
+    ws: WebSocket,
+    authContext: RemoteAuthContext,
+    options?: { readonly deliveryTransport?: DeliveryTransport },
+  ): () => void {
     if (this.closed) {
       try {
         ws.close(1001, "server shutting down");
@@ -900,7 +1374,12 @@ export class WsGateway {
       }
       return () => undefined;
     }
-    const client = this.registerClientSocket(ws, authContext);
+    const deliveryTransport: DeliveryTransport =
+      options?.deliveryTransport ?? (authContext.mode === "local" ? "local" : "e2ee");
+    const client = this.registerClientSocket(ws, authContext, {
+      deliveryTransport,
+      mediaBaseUrl: `http://${this.host}:${this.port}`,
+    });
     return () => {
       if (this.clients.get(ws) === client) {
         this.removeClient(client);
@@ -983,27 +1462,29 @@ export class WsGateway {
     this.scheduleFlush();
   }
 
-  /** Immediately runs pull-flush across all connected clients for all active messages. */
+  /** Immediately runs pull-flush across all connected clients for all active messages and deferred E2EE media reads. */
   flushAllStreams(forceIgnoreBackpressure = false): void {
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (this.dirtyLiveBuffers.size === 0) {
-      return;
-    }
     let hasDeferredWork = false;
-    const batch = Array.from(this.dirtyLiveBuffers);
-    this.dirtyLiveBuffers.clear();
-    for (const entry of batch) {
-      if (entry.completed) {
-        continue;
+    if (this.dirtyLiveBuffers.size > 0) {
+      const batch = Array.from(this.dirtyLiveBuffers);
+      this.dirtyLiveBuffers.clear();
+      for (const entry of batch) {
+        if (entry.completed) {
+          continue;
+        }
+        const deferred = this.flushMessageToClients(entry, forceIgnoreBackpressure);
+        if (deferred) {
+          this.dirtyLiveBuffers.add(entry);
+          hasDeferredWork = true;
+        }
       }
-      const deferred = this.flushMessageToClients(entry, forceIgnoreBackpressure);
-      if (deferred) {
-        this.dirtyLiveBuffers.add(entry);
-        hasDeferredWork = true;
-      }
+    }
+    if (this.flushDeferredMediaReads(forceIgnoreBackpressure)) {
+      hasDeferredWork = true;
     }
     if (hasDeferredWork && !this.closed) {
       this.scheduleFlush();
@@ -1021,6 +1502,18 @@ export class WsGateway {
     }
 
     const httpServer = createServer((req, res) => {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://localhost");
+      } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Malformed request URL" }));
+        return;
+      }
+      if (url.pathname.startsWith("/media/")) {
+        void this.handleMediaHttpRequest(req, res, url);
+        return;
+      }
       const auth = this.authenticateRequest(req);
       if (!auth.ok) {
         res.writeHead(401, {
@@ -1030,8 +1523,7 @@ export class WsGateway {
         res.end(JSON.stringify({ ok: false, error: WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON }));
         return;
       }
-      const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
-      if (pathname === "/health") {
+      if (url.pathname === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -1076,7 +1568,13 @@ export class WsGateway {
         ws.close(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
         return;
       }
-      const client = this.registerClientSocket(ws, auth.context);
+      const deliveryTransport: DeliveryTransport =
+        auth.context.mode === "local" ? "local" : "direct_remote";
+      const mediaBaseUrl = this.resolveMediaBaseUrl(req, deliveryTransport);
+      const client = this.registerClientSocket(ws, auth.context, {
+        deliveryTransport,
+        mediaBaseUrl,
+      });
       void client;
     });
 
@@ -1137,9 +1635,14 @@ export class WsGateway {
       return;
     }
     this.authSweepTimer = setInterval(() => {
-      for (const client of this.clients.values()) {
+      for (const client of Array.from(this.clients.values())) {
         if (client.authContext.mode === "remote") {
           this.isClientStillAuthorized(client);
+        }
+      }
+      for (const deviceId of Array.from(this.mediaStreamsByDeviceId.keys())) {
+        if (!this.resolveActiveRemoteContext(deviceId)) {
+          this.disconnectDevice(deviceId);
         }
       }
     }, this.authSweepIntervalMs);
@@ -1149,12 +1652,21 @@ export class WsGateway {
   private registerClientSocket(
     ws: WebSocket,
     authContext: RemoteAuthContext,
+    transportInfo: {
+      readonly deliveryTransport: DeliveryTransport;
+      readonly mediaBaseUrl: string;
+    },
   ): ClientSubscriptionState {
     this.ensureAuthSweepTimer();
     this.ensureRemoteHeartbeatTimer();
     const client: ClientSubscriptionState = {
       ws,
       authContext,
+      deliveryTransport: transportInfo.deliveryTransport,
+      mediaBaseUrl: transportInfo.mediaBaseUrl,
+      mediaTransfers: new Map(),
+      pendingMediaOpens: 0,
+      inFlightMediaRead: null,
       foreground: false,
       alive: true,
       preview: null,
@@ -1217,7 +1729,16 @@ export class WsGateway {
       this.unsubscribeQueue = null;
     }
 
-    for (const client of this.clients.values()) {
+    for (const stream of Array.from(this.activeMediaStreams)) {
+      stream.destroy("server_shutdown");
+    }
+    this.activeMediaStreams.clear();
+    this.mediaStreamsByDeviceId.clear();
+    this.mediaStreamsByProjectId.clear();
+    this.mediaStreamsByThreadId.clear();
+
+    for (const client of Array.from(this.clients.values())) {
+      this.closeAllClientMediaTransfers(client);
       this.releasePreview(client);
       try {
         client.ws.close(1001, "server shutting down");
@@ -1244,6 +1765,8 @@ export class WsGateway {
     if (this.httpServer) {
       const server = this.httpServer;
       this.httpServer = null;
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
@@ -1278,6 +1801,7 @@ export class WsGateway {
   }
 
   private removeClient(client: ClientSubscriptionState): void {
+    this.closeAllClientMediaTransfers(client);
     this.releasePreview(client);
     this.unindexClientSubscription(client);
     this.clients.delete(client.ws);
@@ -1458,6 +1982,7 @@ export class WsGateway {
   }
 
   private refreshLibrary(result: ExecutedCommandResult): void {
+    this.evictHiddenMediaSessions(result.state);
     if (result.events.length === 0) {
       return;
     }
@@ -1625,6 +2150,9 @@ export class WsGateway {
           return op.train.projectId;
         case "workspaceVerificationRun.upserted":
           return op.run.projectId;
+        case "mediaArtifact.recorded":
+        case "mediaArtifact.evicted":
+          return op.projectId ?? CHAT_SCOPE;
         default:
           return defaultProjectId;
       }
@@ -1949,6 +2477,21 @@ export class WsGateway {
         break;
       case "clientPresence":
         client.foreground = parsed.foreground;
+        break;
+      case "media.issueTicket":
+        void this.handleMediaIssueTicket(client, parsed);
+        break;
+      case "media.open":
+        void this.handleMediaOpen(client, parsed);
+        break;
+      case "media.readChunk":
+        this.handleMediaReadChunk(client, parsed);
+        break;
+      case "media.close":
+        this.handleMediaClose(client, parsed);
+        break;
+      case "media.listHistory":
+        void this.handleMediaListHistory(client, parsed);
         break;
       case "command":
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
@@ -2956,11 +3499,16 @@ export class WsGateway {
     readonly json: string;
   } {
     const baseSnap = this.getCachedDbSnapshot(projectId, cache);
-    // Test stubs calling private `handleSubscribe` directly may omit `authContext`.
+    // Test stubs calling private `handleSubscribe` directly may omit `authContext` / `deliveryTransport`.
     const authContext: RemoteAuthContext =
       (client as { readonly authContext?: RemoteAuthContext }).authContext ?? LOCAL_AUTH_CONTEXT;
     const isLocal = authContext.mode === "local";
-    if (isLocal && cache) {
+    const deliveryTransport: DeliveryTransport =
+      (client as { readonly deliveryTransport?: DeliveryTransport }).deliveryTransport ??
+      (isLocal ? "local" : "direct_remote");
+    const mediaDeliveryMode: MediaDeliveryMode =
+      deliveryTransport === "e2ee" ? "e2ee_chunk" : "direct_http";
+    if (isLocal && mediaDeliveryMode === "direct_http" && cache) {
       const cachedJson =
         redirectedFrom === undefined
           ? cache.localDirectFrames.get(projectId)
@@ -3003,6 +3551,7 @@ export class WsGateway {
       ...(extras.liveManifestSha256ByThread !== undefined
         ? { liveManifestSha256ByThread: extras.liveManifestSha256ByThread }
         : {}),
+      mediaDeliveryMode,
       authContext,
     };
     const json = JSON.stringify({
@@ -3012,7 +3561,7 @@ export class WsGateway {
       seq: baseSnap.seq,
       state,
     });
-    if (isLocal && cache) {
+    if (isLocal && mediaDeliveryMode === "direct_http" && cache) {
       if (redirectedFrom === undefined) {
         cache.localDirectFrames.set(projectId, json);
       } else {
@@ -3082,5 +3631,1148 @@ export class WsGateway {
       );
     }
     return this.discardArenaHandler(commandId, payload);
+  }
+
+  private resolveMediaBaseUrl(req: IncomingMessage, deliveryTransport: DeliveryTransport): string {
+    const fallback = `http://${this.host}:${this.port}`;
+    let proto: "http" | "https" = "http";
+    if (deliveryTransport === "direct_remote") {
+      const forwardedProto = firstHeaderToken(req.headers["x-forwarded-proto"])?.toLowerCase();
+      if (forwardedProto === "https" || forwardedProto === "wss") {
+        proto = "https";
+      } else if (forwardedProto === "http" || forwardedProto === "ws") {
+        proto = "http";
+      } else {
+        const forwarded = req.headers.forwarded;
+        const forwardedStr = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+        if (typeof forwardedStr === "string" && /\bproto=https\b/i.test(forwardedStr)) {
+          proto = "https";
+        } else if ((req.socket as { readonly encrypted?: boolean }).encrypted) {
+          proto = "https";
+        }
+      }
+    }
+    const rawHost =
+      deliveryTransport === "direct_remote"
+        ? (firstHeaderToken(req.headers["x-forwarded-host"]) ?? firstHeaderToken(req.headers.host))
+        : firstHeaderToken(req.headers.host);
+    if (!rawHost) {
+      return fallback;
+    }
+    try {
+      const parsed = new URL(`${proto}://${rawHost}`);
+      if (
+        parsed.username !== "" ||
+        parsed.password !== "" ||
+        parsed.pathname !== "/" ||
+        parsed.search !== "" ||
+        parsed.hash !== ""
+      ) {
+        return fallback;
+      }
+      return parsed.origin;
+    } catch {
+      return fallback;
+    }
+  }
+
+  private resolveActiveRemoteContext(deviceId: string): RemoteAuthContext | null {
+    if (!this.remoteAuthenticator?.isDeviceActive(deviceId)) {
+      return null;
+    }
+    const nowMs = this.now();
+    const row = this.mainDb.getDeviceToken?.(deviceId);
+    if (row) {
+      if (row.revokedAt !== null || (row.expiresAt !== null && nowMs >= row.expiresAt)) {
+        return null;
+      }
+      return {
+        mode: "remote",
+        scope: row.scope,
+        deviceId: row.id,
+        deviceName: row.deviceName,
+      };
+    }
+    return {
+      mode: "remote",
+      scope: "supervisor",
+      deviceId,
+      deviceName: deviceId,
+    };
+  }
+
+  private isTargetHiddenInState(
+    projectId: string | null,
+    threadId: string,
+    state: OrchestratorState = this.commandQueue.getState(),
+  ): boolean {
+    const thread = state.threads[threadId];
+    if (isHidden(thread)) {
+      return true;
+    }
+    if (thread && isHidden(state.projects[thread.projectId])) {
+      return true;
+    }
+    if (projectId !== null && projectId !== CHAT_SCOPE && isHidden(state.projects[projectId])) {
+      return true;
+    }
+    return false;
+  }
+
+  private async isTargetHidden(projectId: string | null, threadId: string): Promise<boolean> {
+    if (this.isTargetHiddenInState(projectId, threadId)) {
+      return true;
+    }
+    if (this.mediaBackend?.isHiddenTarget) {
+      return await this.mediaBackend.isHiddenTarget(projectId, threadId);
+    }
+    return false;
+  }
+
+  private evictHiddenMediaSessions(state: OrchestratorState): void {
+    for (const stream of Array.from(this.activeMediaStreams)) {
+      if (this.isTargetHiddenInState(stream.projectId, stream.threadId, state)) {
+        stream.destroy("hidden");
+      }
+    }
+    for (const client of Array.from(this.clients.values())) {
+      for (const transfer of Array.from(client.mediaTransfers.values())) {
+        if (this.isTargetHiddenInState(transfer.projectId, transfer.threadId, state)) {
+          this.closeMediaTransfer(transfer, {
+            code: "HIDDEN",
+            message: "Media target is archived or trashed",
+          });
+        }
+      }
+    }
+  }
+
+  private sendMediaError(
+    client: ClientSubscriptionState,
+    requestId: string,
+    code: MediaErrorCode,
+    message: string,
+  ): void {
+    this.sendFrame(client.ws, {
+      t: "mediaError",
+      requestId,
+      code,
+      message,
+    });
+  }
+
+  private writeMediaHttpError(
+    res: ServerResponse,
+    status: number,
+    code: MediaErrorCode,
+    message: string,
+  ): void {
+    if (res.headersSent || res.destroyed) {
+      return;
+    }
+    res.writeHead(status, buildMediaSecurityHeaders({ "Content-Type": "application/json" }));
+    res.end(JSON.stringify({ ok: false, code, error: message }));
+  }
+
+  private validateTicketTarget(target: unknown): target is MediaTicketTarget {
+    if (!isPlainMediaRecord(target)) {
+      return false;
+    }
+    if (target["kind"] === "artifact") {
+      return (
+        typeof target["artifactId"] === "string" &&
+        target["artifactId"].length > 0 &&
+        target["artifactId"].length <= 256 &&
+        (target["preferMp4"] === undefined || typeof target["preferMp4"] === "boolean")
+      );
+    }
+    if (target["kind"] === "diff_blob") {
+      return (
+        typeof target["threadId"] === "string" &&
+        target["threadId"].length > 0 &&
+        target["threadId"].length <= 256 &&
+        typeof target["blobOid"] === "string" &&
+        target["blobOid"].length > 0 &&
+        target["blobOid"].length <= 256 &&
+        (target["repoId"] === undefined ||
+          target["repoId"] === null ||
+          typeof target["repoId"] === "string") &&
+        (target["path"] === undefined || typeof target["path"] === "string")
+      );
+    }
+    return false;
+  }
+
+  private async handleMediaIssueTicket(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "media.issueTicket" }>,
+  ): Promise<void> {
+    // INV-MED-001: Never issue plaintext HTTP media tickets over an E2EE connection.
+    if (client.deliveryTransport === "e2ee") {
+      this.sendMediaError(
+        client,
+        frame.requestId,
+        "FORBIDDEN",
+        "Plaintext HTTP media tickets are forbidden on E2EE connections",
+      );
+      return;
+    }
+    if (!this.validateTicketTarget(frame.target)) {
+      this.sendMediaError(client, frame.requestId, "INVALID_REQUEST", "Invalid media target");
+      return;
+    }
+    if (!this.mediaBackend) {
+      this.sendMediaError(client, frame.requestId, "NOT_FOUND", "Media backend is not configured");
+      return;
+    }
+    const preferMp4 = frame.target.kind === "artifact" ? Boolean(frame.target.preferMp4) : false;
+    let resolved: MediaResolveResult;
+    try {
+      resolved = await this.mediaBackend.resolveTarget(client.authContext, frame.target, {
+        preferMp4,
+      });
+    } catch (err) {
+      if (this.clients.has(client.ws)) {
+        this.sendMediaError(
+          client,
+          frame.requestId,
+          "INTERNAL",
+          err instanceof Error ? err.message : "Failed to resolve media target",
+        );
+      }
+      return;
+    }
+    if (!resolved.ok) {
+      if (this.clients.has(client.ws)) {
+        this.sendMediaError(client, frame.requestId, resolved.code, resolved.message);
+      }
+      return;
+    }
+    const release = resolved.retain();
+    try {
+      if (!this.clients.has(client.ws) || !this.isClientStillAuthorized(client)) {
+        return;
+      }
+      if (await this.isTargetHidden(resolved.projectId, resolved.threadId)) {
+        this.sendMediaError(client, frame.requestId, "HIDDEN", "Media target is hidden");
+        return;
+      }
+      if (!classifyMediaMimeType(resolved.mimeType)) {
+        this.sendMediaError(
+          client,
+          frame.requestId,
+          "UNSUPPORTED_MEDIA_TYPE",
+          `Unsupported media MIME type: ${resolved.mimeType}`,
+        );
+        return;
+      }
+      const principal =
+        client.authContext.mode === "local"
+          ? ({ kind: "local", bootEpoch: this.epoch } as const)
+          : ({ kind: "remote", deviceId: client.authContext.deviceId } as const);
+      const { token, expiresAt } = this.mediaTicketSigner.sign({
+        principal,
+        target: frame.target,
+        sha256: resolved.sha256,
+        threadId: resolved.threadId,
+        nowMs: this.now(),
+      });
+      const targetId = getMediaTicketTargetId(frame.target);
+      const url = `${client.mediaBaseUrl}/media/${encodeURIComponent(targetId)}?ticket=${encodeURIComponent(token)}`;
+      this.sendFrame(client.ws, {
+        t: "mediaTicket",
+        requestId: frame.requestId,
+        url,
+        expiresAt,
+        mimeType: resolved.mimeType,
+        byteLength: resolved.byteLength,
+        sha256: resolved.sha256,
+        transcodeStatus: resolveTranscodeStatus(resolved, preferMp4),
+      });
+    } finally {
+      try {
+        release();
+      } catch {
+        // ignore retainer release error
+      }
+    }
+  }
+
+  private async handleMediaHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<void> {
+    if (this.closed) {
+      this.writeMediaHttpError(res, 503, "INTERNAL", "Server is shutting down");
+      return;
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(
+          405,
+          buildMediaSecurityHeaders({
+            Allow: "GET, HEAD",
+            "Content-Type": "application/json",
+          }),
+        );
+        res.end(
+          JSON.stringify({ ok: false, code: "INVALID_REQUEST", error: "Method Not Allowed" }),
+        );
+      }
+      return;
+    }
+    const rawSegment = url.pathname.slice("/media/".length);
+    if (!rawSegment || rawSegment.includes("/")) {
+      this.writeMediaHttpError(res, 400, "INVALID_REQUEST", "Invalid media target path");
+      return;
+    }
+    let targetId: string;
+    try {
+      targetId = decodeURIComponent(rawSegment);
+    } catch {
+      this.writeMediaHttpError(res, 400, "INVALID_REQUEST", "Malformed media target path");
+      return;
+    }
+    if (!targetId || targetId.includes("/")) {
+      this.writeMediaHttpError(res, 400, "INVALID_REQUEST", "Invalid media target id");
+      return;
+    }
+
+    const ticketToken = url.searchParams.get("ticket");
+    if (!ticketToken) {
+      this.writeMediaHttpError(res, 401, "FORBIDDEN", "Missing media ticket");
+      return;
+    }
+    const verified = this.mediaTicketSigner.verify(ticketToken, this.now());
+    if (!verified.ok) {
+      this.writeMediaHttpError(
+        res,
+        401,
+        "FORBIDDEN",
+        verified.reason === "expired" ? "Media ticket expired" : "Invalid media ticket",
+      );
+      return;
+    }
+    const { claims } = verified;
+    if (claims.targetId !== targetId) {
+      this.writeMediaHttpError(res, 403, "FORBIDDEN", "Media ticket target mismatch");
+      return;
+    }
+
+    let authContext: RemoteAuthContext;
+    let remoteDeviceId: string | null = null;
+    if (claims.principal.kind === "local") {
+      if (claims.principal.bootEpoch !== this.epoch) {
+        this.writeMediaHttpError(res, 401, "FORBIDDEN", "Media ticket boot epoch mismatch");
+        return;
+      }
+      const classification = classifyConnection(req);
+      if (classification.kind !== "local" || !isAllowedLocalOrigin(req.headers.origin)) {
+        this.writeMediaHttpError(
+          res,
+          403,
+          "FORBIDDEN",
+          "Local media tickets require a direct loopback connection without proxy headers",
+        );
+        return;
+      }
+      authContext = LOCAL_AUTH_CONTEXT;
+    } else {
+      const resolvedCtx = this.resolveActiveRemoteContext(claims.principal.deviceId);
+      if (!resolvedCtx) {
+        this.writeMediaHttpError(res, 401, "FORBIDDEN", "Device token is revoked or expired");
+        return;
+      }
+      authContext = resolvedCtx;
+      remoteDeviceId = claims.principal.deviceId;
+    }
+
+    if (claims.threadId && (await this.isTargetHidden(null, claims.threadId))) {
+      this.writeMediaHttpError(res, 403, "HIDDEN", "Target thread or project is hidden");
+      return;
+    }
+    if (!this.mediaBackend) {
+      this.writeMediaHttpError(res, 404, "NOT_FOUND", "Media backend is not configured");
+      return;
+    }
+
+    const target = reconstructMediaTicketTarget(claims);
+    let resolved: MediaResolveResult;
+    try {
+      resolved = await this.mediaBackend.resolveTarget(authContext, target, {
+        preferMp4: claims.preferMp4,
+      });
+    } catch (err) {
+      this.writeMediaHttpError(
+        res,
+        500,
+        "INTERNAL",
+        err instanceof Error ? err.message : "Failed to resolve media target",
+      );
+      return;
+    }
+    if (!resolved.ok) {
+      this.writeMediaHttpError(
+        res,
+        mapMediaErrorCodeToHttpStatus(resolved.code),
+        resolved.code,
+        resolved.message,
+      );
+      return;
+    }
+
+    const rawRelease = resolved.retain();
+    let released = false;
+    const releaseOnce = () => {
+      if (!released) {
+        released = true;
+        try {
+          rawRelease();
+        } catch {
+          // ignore retainer release error
+        }
+      }
+    };
+    let handedOffToStream = false;
+
+    try {
+      if (this.closed || req.destroyed || res.destroyed) {
+        return;
+      }
+      if (remoteDeviceId !== null && !this.resolveActiveRemoteContext(remoteDeviceId)) {
+        this.writeMediaHttpError(res, 401, "FORBIDDEN", "Device token is revoked or expired");
+        return;
+      }
+      if (resolved.sha256 !== claims.sha256) {
+        this.writeMediaHttpError(res, 403, "FORBIDDEN", "Media digest mismatch");
+        return;
+      }
+      if (await this.isTargetHidden(resolved.projectId, resolved.threadId)) {
+        this.writeMediaHttpError(res, 403, "HIDDEN", "Target thread or project is hidden");
+        return;
+      }
+      if (!classifyMediaMimeType(resolved.mimeType)) {
+        this.writeMediaHttpError(
+          res,
+          415,
+          "UNSUPPORTED_MEDIA_TYPE",
+          `Unsupported media MIME type: ${resolved.mimeType}`,
+        );
+        return;
+      }
+
+      const totalBytes = resolved.byteLength;
+      const rangeHeader = req.headers.range;
+      let statusCode = 200;
+      let start = 0;
+      let end = totalBytes > 0 ? totalBytes - 1 : -1;
+
+      if (rangeHeader !== undefined) {
+        const parsedRange = parseHttpByteRange(rangeHeader, totalBytes);
+        if (!parsedRange.ok) {
+          res.writeHead(
+            416,
+            buildMediaSecurityHeaders({
+              "Content-Range": `bytes */${totalBytes}`,
+              "Accept-Ranges": "bytes",
+              "Content-Type": "application/json",
+            }),
+          );
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "RANGE_NOT_SATISFIABLE",
+              error: "Range Not Satisfiable",
+            }),
+          );
+          return;
+        }
+        statusCode = 206;
+        start = parsedRange.start;
+        end = parsedRange.end;
+      }
+
+      const contentLength = totalBytes === 0 ? 0 : end - start + 1;
+      const headers = buildMediaSecurityHeaders({
+        "Content-Type": resolved.mimeType,
+        "Accept-Ranges": "bytes",
+        "Content-Length": contentLength,
+        ...(statusCode === 206 ? { "Content-Range": `bytes ${start}-${end}/${totalBytes}` } : {}),
+      });
+
+      if (req.method === "HEAD" || totalBytes === 0) {
+        res.writeHead(statusCode, headers);
+        res.end();
+        return;
+      }
+
+      const readStream = openReadableForResolvedTarget(resolved, { start, end });
+      res.writeHead(statusCode, headers);
+      this.trackAndPipeMediaStream({
+        req,
+        res,
+        readStream,
+        deviceId: remoteDeviceId,
+        projectId: resolved.projectId,
+        threadId: resolved.threadId,
+        release: releaseOnce,
+      });
+      handedOffToStream = true;
+    } finally {
+      if (!handedOffToStream) {
+        releaseOnce();
+      }
+    }
+  }
+
+  private trackAndPipeMediaStream(input: {
+    readonly req: IncomingMessage;
+    readonly res: ServerResponse;
+    readonly readStream: Readable;
+    readonly deviceId: string | null;
+    readonly projectId: string | null;
+    readonly threadId: string;
+    readonly release: () => void;
+  }): void {
+    const projectKey = input.projectId ?? CHAT_SCOPE;
+    const addToIndex = <K>(
+      map: Map<K, Set<ActiveHttpMediaStream>>,
+      key: K,
+      stream: ActiveHttpMediaStream,
+    ) => {
+      let set = map.get(key);
+      if (!set) {
+        set = new Set();
+        map.set(key, set);
+      }
+      set.add(stream);
+    };
+    const removeFromIndex = <K>(
+      map: Map<K, Set<ActiveHttpMediaStream>>,
+      key: K,
+      stream: ActiveHttpMediaStream,
+    ) => {
+      const set = map.get(key);
+      if (set) {
+        set.delete(stream);
+        if (set.size === 0) {
+          map.delete(key);
+        }
+      }
+    };
+
+    const cleanupCommon = () => {
+      if (stream.idleTimer !== null) {
+        clearTimeout(stream.idleTimer);
+        stream.idleTimer = null;
+      }
+      this.activeMediaStreams.delete(stream);
+      if (stream.deviceId !== null) {
+        removeFromIndex(this.mediaStreamsByDeviceId, stream.deviceId, stream);
+      }
+      removeFromIndex(this.mediaStreamsByProjectId, projectKey, stream);
+      removeFromIndex(this.mediaStreamsByThreadId, stream.threadId, stream);
+      stream.release();
+    };
+
+    const stream: ActiveHttpMediaStream = {
+      req: input.req,
+      res: input.res,
+      deviceId: input.deviceId,
+      projectId: input.projectId,
+      threadId: input.threadId,
+      readStream: input.readStream,
+      release: input.release,
+      idleTimer: null,
+      destroyed: false,
+      destroy: () => {
+        if (stream.destroyed) {
+          return;
+        }
+        stream.destroyed = true;
+        cleanupCommon();
+        if (!input.readStream.destroyed) {
+          input.readStream.destroy();
+        }
+        if (!input.res.destroyed) {
+          input.res.destroy();
+        }
+      },
+    };
+
+    const resetIdleTimer = () => {
+      if (stream.destroyed || this.mediaStreamIdleTimeoutMs <= 0) {
+        return;
+      }
+      if (stream.idleTimer !== null) {
+        clearTimeout(stream.idleTimer);
+      }
+      stream.idleTimer = setTimeout(() => {
+        stream.destroy("idle_timeout");
+      }, this.mediaStreamIdleTimeoutMs);
+      stream.idleTimer.unref();
+    };
+
+    this.activeMediaStreams.add(stream);
+    if (input.deviceId !== null) {
+      addToIndex(this.mediaStreamsByDeviceId, input.deviceId, stream);
+    }
+    addToIndex(this.mediaStreamsByProjectId, projectKey, stream);
+    addToIndex(this.mediaStreamsByThreadId, input.threadId, stream);
+    resetIdleTimer();
+
+    const onFinished = () => {
+      if (stream.destroyed) {
+        return;
+      }
+      stream.destroyed = true;
+      cleanupCommon();
+      if (!input.readStream.destroyed) {
+        input.readStream.destroy();
+      }
+    };
+
+    input.readStream.on("data", resetIdleTimer);
+    input.res.on("drain", resetIdleTimer);
+    input.res.once("finish", onFinished);
+    input.res.once("close", onFinished);
+    input.req.once("close", () => {
+      if (!input.res.writableFinished) {
+        stream.destroy("client_aborted");
+      }
+    });
+    input.readStream.once("error", () => {
+      stream.destroy("read_error");
+    });
+    input.res.once("error", () => {
+      stream.destroy("response_error");
+    });
+
+    input.readStream.pipe(input.res);
+  }
+
+  private getE2eeMediaHighWaterMark(): number {
+    return Math.min(
+      E2EE_MEDIA_BACKPRESSURE_WATERMARK_BYTES,
+      Math.max(1, Math.floor(this.bufferedAmountHighWaterMark / 2)),
+    );
+  }
+
+  private hasPendingStreamForClient(client: ClientSubscriptionState): boolean {
+    if (!client.subscribed || this.dirtyLiveBuffers.size === 0) {
+      return false;
+    }
+    for (const entry of this.dirtyLiveBuffers) {
+      if (
+        !entry.completed &&
+        entry.projectId === client.projectId &&
+        client.liveThreads.has(entry.threadId) &&
+        (client.sentOff.get(entry.messageId) ?? 0) < entry.totalLen
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private touchMediaTransfer(transfer: OpenE2eeMediaTransfer): void {
+    if (transfer.closed) {
+      return;
+    }
+    if (transfer.ttlTimer !== null) {
+      clearTimeout(transfer.ttlTimer);
+      transfer.ttlTimer = null;
+    }
+    if (this.mediaTransferTtlMs > 0) {
+      transfer.ttlTimer = setTimeout(() => {
+        this.closeMediaTransfer(transfer);
+      }, this.mediaTransferTtlMs);
+      transfer.ttlTimer.unref();
+    }
+  }
+
+  private closeMediaTransfer(
+    transfer: OpenE2eeMediaTransfer,
+    errorForInFlight?: { readonly code: MediaErrorCode; readonly message: string },
+  ): void {
+    if (transfer.closed) {
+      return;
+    }
+    transfer.closed = true;
+    if (transfer.ttlTimer !== null) {
+      clearTimeout(transfer.ttlTimer);
+      transfer.ttlTimer = null;
+    }
+    transfer.client.mediaTransfers.delete(transfer.transferId);
+    const inflight = transfer.client.inFlightMediaRead;
+    if (inflight && inflight.transferId === transfer.transferId) {
+      inflight.cancelled = true;
+      transfer.client.inFlightMediaRead = null;
+      if (errorForInFlight && transfer.client.ws.readyState === WebSocket.OPEN) {
+        this.sendMediaError(
+          transfer.client,
+          inflight.requestId,
+          errorForInFlight.code,
+          errorForInFlight.message,
+        );
+      }
+    }
+    const handle = transfer.handle;
+    transfer.handle = null;
+    if (handle) {
+      void handle.close().catch(() => undefined);
+    }
+    if (!transfer.released) {
+      transfer.released = true;
+      try {
+        transfer.release();
+      } catch {
+        // ignore retainer release error
+      }
+    }
+  }
+
+  private closeAllClientMediaTransfers(client: ClientSubscriptionState): void {
+    if (client.inFlightMediaRead) {
+      client.inFlightMediaRead.cancelled = true;
+      client.inFlightMediaRead = null;
+    }
+    for (const transfer of Array.from(client.mediaTransfers.values())) {
+      this.closeMediaTransfer(transfer);
+    }
+    client.mediaTransfers.clear();
+  }
+
+  private async handleMediaOpen(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "media.open" }>,
+  ): Promise<void> {
+    if (
+      client.mediaTransfers.size + client.pendingMediaOpens >=
+      MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT
+    ) {
+      this.sendMediaError(
+        client,
+        frame.requestId,
+        "TRANSFER_BUSY",
+        `Maximum concurrent open media transfers (${MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT}) reached`,
+      );
+      return;
+    }
+    if (!this.mediaBackend) {
+      this.sendMediaError(client, frame.requestId, "NOT_FOUND", "Media backend is not configured");
+      return;
+    }
+    client.pendingMediaOpens += 1;
+    let release: (() => void) | null = null;
+    try {
+      const preferMp4 = Boolean(frame.preferMp4);
+      const resolved = await this.mediaBackend.resolveTarget(
+        client.authContext,
+        {
+          kind: "artifact",
+          artifactId: frame.artifactId,
+          ...(frame.preferMp4 !== undefined ? { preferMp4: frame.preferMp4 } : {}),
+        },
+        { preferMp4 },
+      );
+      if (!resolved.ok) {
+        if (this.clients.has(client.ws)) {
+          this.sendMediaError(client, frame.requestId, resolved.code, resolved.message);
+        }
+        return;
+      }
+      release = resolved.retain();
+      if (
+        this.closed ||
+        !this.clients.has(client.ws) ||
+        client.ws.readyState !== WebSocket.OPEN ||
+        !this.isClientStillAuthorized(client)
+      ) {
+        return;
+      }
+      if (await this.isTargetHidden(resolved.projectId, resolved.threadId)) {
+        this.sendMediaError(client, frame.requestId, "HIDDEN", "Media target is hidden");
+        return;
+      }
+      if (!classifyMediaMimeType(resolved.mimeType)) {
+        this.sendMediaError(
+          client,
+          frame.requestId,
+          "UNSUPPORTED_MEDIA_TYPE",
+          `Unsupported media MIME type: ${resolved.mimeType}`,
+        );
+        return;
+      }
+      if (client.mediaTransfers.size >= MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT) {
+        this.sendMediaError(
+          client,
+          frame.requestId,
+          "TRANSFER_BUSY",
+          `Maximum concurrent open media transfers (${MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT}) reached`,
+        );
+        return;
+      }
+      const transferId = randomUUID();
+      const transferRelease = release;
+      release = null;
+      const transfer: OpenE2eeMediaTransfer = {
+        transferId,
+        client,
+        artifactId: frame.artifactId,
+        resolved,
+        projectId: resolved.projectId,
+        threadId: resolved.threadId,
+        totalBytes: resolved.byteLength,
+        sha256: resolved.sha256,
+        release: transferRelease,
+        handle: null,
+        ttlTimer: null,
+        closed: false,
+        released: false,
+      };
+      client.mediaTransfers.set(transferId, transfer);
+      this.touchMediaTransfer(transfer);
+      this.sendFrame(client.ws, {
+        t: "mediaOpened",
+        requestId: frame.requestId,
+        transferId,
+        mimeType: resolved.mimeType,
+        totalBytes: resolved.byteLength,
+        sha256: resolved.sha256,
+        transcodeStatus: resolveTranscodeStatus(resolved, preferMp4),
+      });
+    } catch (err) {
+      if (this.clients.has(client.ws)) {
+        this.sendMediaError(
+          client,
+          frame.requestId,
+          "INTERNAL",
+          err instanceof Error ? err.message : "Failed to open media transfer",
+        );
+      }
+    } finally {
+      client.pendingMediaOpens = Math.max(0, client.pendingMediaOpens - 1);
+      if (release) {
+        try {
+          release();
+        } catch {
+          // ignore retainer release error
+        }
+      }
+    }
+  }
+
+  private handleMediaReadChunk(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "media.readChunk" }>,
+  ): void {
+    const transfer = client.mediaTransfers.get(frame.transferId);
+    if (!transfer || transfer.closed) {
+      this.sendMediaError(
+        client,
+        frame.requestId,
+        "NOT_FOUND",
+        `Media transfer ${frame.transferId} is not open`,
+      );
+      return;
+    }
+    if (this.isTargetHiddenInState(transfer.projectId, transfer.threadId)) {
+      this.closeMediaTransfer(transfer);
+      this.sendMediaError(client, frame.requestId, "HIDDEN", "Media target is hidden");
+      return;
+    }
+    if (!Number.isSafeInteger(frame.offset) || frame.offset < 0) {
+      this.sendMediaError(client, frame.requestId, "INVALID_REQUEST", "Invalid chunk offset");
+      return;
+    }
+    if (frame.offset > transfer.totalBytes) {
+      this.sendMediaError(
+        client,
+        frame.requestId,
+        "RANGE_NOT_SATISFIABLE",
+        "Requested chunk offset exceeds total byte length",
+      );
+      return;
+    }
+    if (!Number.isFinite(frame.length) || Math.floor(frame.length) < 1) {
+      this.sendMediaError(client, frame.requestId, "INVALID_REQUEST", "Invalid chunk length");
+      return;
+    }
+    if (client.inFlightMediaRead !== null) {
+      this.sendMediaError(
+        client,
+        frame.requestId,
+        "TRANSFER_BUSY",
+        "Another media chunk read is already in flight on this connection",
+      );
+      return;
+    }
+
+    const clampedLength = Math.min(Math.floor(frame.length), MAX_E2EE_MEDIA_CHUNK_BYTES);
+    const bytesToRead = Math.min(clampedLength, transfer.totalBytes - frame.offset);
+    this.touchMediaTransfer(transfer);
+
+    const inFlight: InFlightE2eeMediaRead = {
+      requestId: frame.requestId,
+      transferId: frame.transferId,
+      offset: frame.offset,
+      length: bytesToRead,
+      deferred: false,
+      executing: false,
+      cancelled: false,
+    };
+    client.inFlightMediaRead = inFlight;
+
+    if (
+      client.ws.bufferedAmount > this.getE2eeMediaHighWaterMark() ||
+      this.hasPendingStreamForClient(client)
+    ) {
+      inFlight.deferred = true;
+      this.scheduleFlush();
+      return;
+    }
+
+    void this.executeMediaChunkRead(client, transfer, inFlight);
+  }
+
+  private flushDeferredMediaReads(forceIgnoreBackpressure: boolean): boolean {
+    let anyDeferred = false;
+    const mediaHighWater = this.getE2eeMediaHighWaterMark();
+    for (const client of Array.from(this.clients.values())) {
+      const inFlight = client.inFlightMediaRead;
+      if (!inFlight?.deferred || inFlight.executing || inFlight.cancelled) {
+        continue;
+      }
+      if (client.ws.readyState !== WebSocket.OPEN || !this.isClientStillAuthorized(client)) {
+        continue;
+      }
+      if (!forceIgnoreBackpressure && client.ws.bufferedAmount > mediaHighWater) {
+        anyDeferred = true;
+        continue;
+      }
+      const transfer = client.mediaTransfers.get(inFlight.transferId);
+      if (!transfer || transfer.closed) {
+        client.inFlightMediaRead = null;
+        this.sendMediaError(
+          client,
+          inFlight.requestId,
+          "NOT_FOUND",
+          `Media transfer ${inFlight.transferId} is not open`,
+        );
+        continue;
+      }
+      inFlight.deferred = false;
+      void this.executeMediaChunkRead(client, transfer, inFlight);
+    }
+    return anyDeferred;
+  }
+
+  private async readChunkBytesFromTransfer(
+    transfer: OpenE2eeMediaTransfer,
+    offset: number,
+    length: number,
+  ): Promise<Buffer> {
+    if (length === 0) {
+      return Buffer.alloc(0);
+    }
+    if (transfer.resolved.readRange) {
+      const slice = await transfer.resolved.readRange(offset, length);
+      if (slice.byteLength !== length) {
+        throw new Error(`Expected ${length} bytes from media readRange, got ${slice.byteLength}`);
+      }
+      return Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength);
+    }
+    if (transfer.resolved.openHandle || transfer.resolved.filePath) {
+      if (!transfer.handle) {
+        const opened = transfer.resolved.openHandle
+          ? await transfer.resolved.openHandle()
+          : await open(
+              transfer.resolved.filePath as string,
+              fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+            );
+        if (transfer.closed) {
+          await opened.close().catch(() => undefined);
+          throw new Error("Media transfer closed while opening handle");
+        }
+        transfer.handle = opened;
+      }
+      const buf = Buffer.allocUnsafe(length);
+      let totalRead = 0;
+      while (totalRead < length) {
+        const { bytesRead } = await transfer.handle.read(
+          buf,
+          totalRead,
+          length - totalRead,
+          offset + totalRead,
+        );
+        if (bytesRead === 0) {
+          throw new Error("Unexpected EOF while reading media chunk");
+        }
+        totalRead += bytesRead;
+      }
+      return buf;
+    }
+    if (transfer.resolved.fd !== undefined) {
+      return readFromFd(transfer.resolved.fd, offset, length);
+    }
+    if (transfer.resolved.openReadStream) {
+      const stream = transfer.resolved.openReadStream({
+        start: offset,
+        end: offset + length - 1,
+      });
+      return readFromStreamExact(stream, length);
+    }
+    throw new Error("MediaResolvedTarget has no readable data source");
+  }
+
+  private async executeMediaChunkRead(
+    client: ClientSubscriptionState,
+    transfer: OpenE2eeMediaTransfer,
+    inFlight: InFlightE2eeMediaRead,
+  ): Promise<void> {
+    inFlight.executing = true;
+    try {
+      if (
+        inFlight.cancelled ||
+        transfer.closed ||
+        this.closed ||
+        !this.clients.has(client.ws) ||
+        client.ws.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+      const chunk = await this.readChunkBytesFromTransfer(
+        transfer,
+        inFlight.offset,
+        inFlight.length,
+      );
+      if (
+        inFlight.cancelled ||
+        transfer.closed ||
+        this.closed ||
+        !this.clients.has(client.ws) ||
+        client.ws.readyState !== WebSocket.OPEN ||
+        !this.isClientStillAuthorized(client)
+      ) {
+        return;
+      }
+      if (await this.isTargetHidden(transfer.projectId, transfer.threadId)) {
+        this.closeMediaTransfer(transfer);
+        this.sendMediaError(client, inFlight.requestId, "HIDDEN", "Media target is hidden");
+        return;
+      }
+      if (client.inFlightMediaRead === inFlight) {
+        client.inFlightMediaRead = null;
+      }
+      this.touchMediaTransfer(transfer);
+      const eof = inFlight.offset + chunk.byteLength >= transfer.totalBytes;
+      this.sendFrame(client.ws, {
+        t: "mediaChunk",
+        requestId: inFlight.requestId,
+        transferId: inFlight.transferId,
+        offset: inFlight.offset,
+        dataBase64Url: chunk.toString("base64url"),
+        eof,
+      });
+    } catch (err) {
+      if (client.inFlightMediaRead === inFlight) {
+        client.inFlightMediaRead = null;
+      }
+      if (
+        !inFlight.cancelled &&
+        !transfer.closed &&
+        !this.closed &&
+        this.clients.has(client.ws) &&
+        client.ws.readyState === WebSocket.OPEN
+      ) {
+        this.sendMediaError(
+          client,
+          inFlight.requestId,
+          "INTERNAL",
+          err instanceof Error ? err.message : "Failed to read media chunk",
+        );
+      }
+    } finally {
+      if (client.inFlightMediaRead === inFlight && !inFlight.deferred) {
+        client.inFlightMediaRead = null;
+      }
+    }
+  }
+
+  private handleMediaClose(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "media.close" }>,
+  ): void {
+    const transfer = client.mediaTransfers.get(frame.transferId);
+    if (transfer) {
+      this.closeMediaTransfer(transfer);
+    }
+  }
+
+  private async handleMediaListHistory(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "media.listHistory" }>,
+  ): Promise<void> {
+    try {
+      const state = this.commandQueue.getState();
+      const threadProjectId = state.threads[frame.threadId]?.projectId ?? null;
+      if (await this.isTargetHidden(threadProjectId, frame.threadId)) {
+        this.sendMediaError(client, frame.requestId, "HIDDEN", "Thread or project is hidden");
+        return;
+      }
+      const requestedLimit = frame.limit ?? MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE;
+      const limit = Math.max(1, Math.min(100, Math.floor(requestedLimit)));
+      let artifacts: readonly MediaArtifact[];
+      let hasMore: boolean;
+
+      if (this.mediaBackend?.listHistory) {
+        const result = await this.mediaBackend.listHistory(
+          frame.threadId,
+          frame.beforeCreatedAt,
+          limit,
+        );
+        if (Array.isArray(result)) {
+          hasMore = result.length > limit;
+          artifacts = hasMore ? result.slice(0, limit) : result;
+        } else {
+          const page = result as {
+            readonly artifacts: readonly MediaArtifact[];
+            readonly hasMore: boolean;
+          };
+          artifacts = page.artifacts;
+          hasMore = page.hasMore;
+        }
+      } else {
+        const rows = this.mainDb.listMediaArtifactsByThread(
+          frame.threadId,
+          frame.beforeCreatedAt,
+          limit + 1,
+        );
+        hasMore = rows.length > limit;
+        artifacts = hasMore ? rows.slice(0, limit) : rows;
+      }
+
+      if (!this.clients.has(client.ws) || !this.isClientStillAuthorized(client)) {
+        return;
+      }
+      this.sendFrame(client.ws, {
+        t: "mediaHistory",
+        requestId: frame.requestId,
+        threadId: frame.threadId,
+        artifacts,
+        hasMore,
+      });
+    } catch (err) {
+      if (this.clients.has(client.ws)) {
+        this.sendMediaError(
+          client,
+          frame.requestId,
+          "INTERNAL",
+          err instanceof Error ? err.message : "Failed to list media history",
+        );
+      }
+    }
   }
 }

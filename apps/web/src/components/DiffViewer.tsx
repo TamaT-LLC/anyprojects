@@ -1,5 +1,6 @@
 import type {
   DiffFileEntry,
+  MediaKind,
   PullRequestInfo,
   Thread,
   ThreadConflictInfo,
@@ -24,6 +25,7 @@ import {
   parseUnifiedPatch,
 } from "../diff-parser.js";
 import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidence.js";
+import type { MediaSessionManager } from "../media-session.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import {
   buildPullRequestDraftKey,
@@ -33,6 +35,7 @@ import {
 } from "./diff-draft.js";
 import { ConflictBadge, collectConflictFiles } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
+import { useMediaContext } from "./MediaGallery.js";
 
 export {
   buildPullRequestDraftKey,
@@ -49,6 +52,39 @@ const DIFF_TAB_SIZE = 2; // Matches `.ap-diff-line { tab-size: 2 }` in styles.cs
 const DIFF_VIRTUALIZE_THRESHOLD = 120;
 const DIFF_OVERSCAN_ROWS = 16;
 const DEFAULT_DIFF_VIEWPORT_PX = 640;
+
+const DIFF_MEDIA_EXT_TO_KIND: Readonly<Record<string, MediaKind>> = {
+  png: "image",
+  jpg: "image",
+  jpeg: "image",
+  webp: "image",
+  gif: "image",
+  avif: "image",
+  mp4: "video",
+  webm: "video",
+  mov: "video",
+  mp3: "audio",
+  wav: "audio",
+  ogg: "audio",
+  m4a: "audio",
+};
+
+export function classifyDiffMediaExtension(path: string): MediaKind | null {
+  const lower = path.trim().toLowerCase();
+  const dotIdx = lower.lastIndexOf(".");
+  if (dotIdx < 0 || dotIdx === lower.length - 1) {
+    return null;
+  }
+  const ext = lower.slice(dotIdx + 1);
+  if (ext === "svg" || ext === "svgz") {
+    return null;
+  }
+  return Object.hasOwn(DIFF_MEDIA_EXT_TO_KIND, ext) ? (DIFF_MEDIA_EXT_TO_KIND[ext] ?? null) : null;
+}
+
+function isLfsPointerPatch(patch: string): boolean {
+  return patch.includes("https://git-lfs.github.com/spec/v1");
+}
 
 export interface DiffViewerProps {
   readonly projectId?: string | undefined;
@@ -77,6 +113,7 @@ export interface DiffViewerProps {
   readonly canRunVerification?: boolean | undefined;
   readonly isTurnActive?: boolean | undefined;
   readonly onRunVerification?: ((baseTarget?: "local" | "remote") => void) | undefined;
+  readonly mediaSession?: MediaSessionManager | undefined;
 }
 
 function sanitizeSafeHttpUrl(url: string): string | null {
@@ -135,9 +172,213 @@ export function estimateDiffLineColumns(line: ParsedDiffLine): number {
   return cols;
 }
 
+function DiffBlobPane(props: {
+  readonly label: "Before" | "After";
+  readonly path: string;
+  readonly threadId: string;
+  readonly repoId?: string | null | undefined;
+  readonly blobOid: string;
+  readonly kind: MediaKind;
+  readonly mediaSession: MediaSessionManager;
+}) {
+  const [url, setUrl] = createSignal<string | null>(null);
+  const [lfsNotice, setLfsNotice] = createSignal<string | null>(null);
+  const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  let imgEl: HTMLImageElement | undefined;
+  let videoEl: HTMLVideoElement | undefined;
+  let audioEl: HTMLAudioElement | undefined;
+
+  const clearElementSrc = () => {
+    if (imgEl) {
+      imgEl.src = "";
+      imgEl.removeAttribute?.("src");
+    }
+    if (videoEl) {
+      videoEl.src = "";
+      videoEl.removeAttribute?.("src");
+    }
+    if (audioEl) {
+      audioEl.src = "";
+      audioEl.removeAttribute?.("src");
+    }
+  };
+
+  createEffect(() => {
+    const unregister = props.mediaSession.registerMountedView(() => {
+      clearElementSrc();
+      setUrl(null);
+    });
+    onCleanup(unregister);
+  });
+
+  createEffect(() => {
+    const blobOid = props.blobOid;
+    const threadId = props.threadId;
+    const repoId = props.repoId;
+    const path = props.path;
+    const kind = props.kind;
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    setUrl(null);
+    setLfsNotice(null);
+    setErrorMsg(null);
+    void props.mediaSession
+      .loadDiffBlob({
+        threadId,
+        ...(repoId !== undefined ? { repoId } : {}),
+        blobOid,
+        path,
+        kind,
+        trustLevel: "trusted",
+        userInitiated: true,
+      })
+      .then((outcome) => {
+        if (cancelled) {
+          return;
+        }
+        if (outcome.status === "ready") {
+          setUrl(outcome.url);
+        } else if (outcome.status === "lfs_pointer") {
+          setLfsNotice(outcome.message);
+        } else if (outcome.status === "error" || outcome.status === "transcode_unavailable") {
+          setErrorMsg(outcome.message);
+        } else {
+          setErrorMsg("Preview unavailable.");
+        }
+      });
+  });
+
+  return (
+    <div
+      data-diff-media-pane={props.label.toLowerCase()}
+      data-diff-blob-oid={props.blobOid}
+      data-diff-media-path={props.path}
+      class="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/50 p-2"
+    >
+      <div class="flex items-center justify-between gap-2 text-[10.5px] font-mono">
+        <span class="font-semibold uppercase tracking-wider text-zinc-400">{props.label}</span>
+        <span class="truncate text-zinc-300" title={props.path}>
+          {props.path}
+        </span>
+      </div>
+      <Show when={lfsNotice()}>
+        {(notice) => (
+          <div
+            data-diff-lfs-notice="true"
+            class="rounded border border-amber-500/35 bg-amber-950/30 px-2 py-1.5 text-[11px] text-amber-200"
+          >
+            {notice()}
+          </div>
+        )}
+      </Show>
+      <Show when={!lfsNotice() && errorMsg()}>
+        {(err) => <div class="text-[11px] text-zinc-400">{err()}</div>}
+      </Show>
+      <Show when={!lfsNotice() && !errorMsg() && !url()}>
+        <div class="text-[11px] text-zinc-500">Loading {props.label.toLowerCase()} preview…</div>
+      </Show>
+      <Show when={url()}>
+        {(resolvedUrl) => (
+          <>
+            <Show when={props.kind === "image"}>
+              <img
+                ref={imgEl}
+                src={resolvedUrl()}
+                alt={`${props.label}: ${props.path}`}
+                class="max-h-64 w-full rounded bg-zinc-950 object-contain"
+              />
+            </Show>
+            <Show when={props.kind === "video"}>
+              <video
+                ref={videoEl}
+                controls
+                playsinline
+                preload="metadata"
+                src={resolvedUrl()}
+                class="max-h-64 w-full rounded bg-black"
+              >
+                <track kind="captions" />
+              </video>
+            </Show>
+            <Show when={props.kind === "audio"}>
+              <audio ref={audioEl} controls preload="metadata" src={resolvedUrl()} class="w-full">
+                <track kind="captions" />
+              </audio>
+            </Show>
+          </>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+function BinaryMediaDiff(props: {
+  readonly file: DiffFileEntry;
+  readonly kind: MediaKind;
+  readonly threadId: string;
+  readonly repoId?: string | null | undefined;
+  readonly mediaSession: MediaSessionManager;
+}) {
+  const showBefore = () => props.file.status !== "added" && Boolean(props.file.oldBlobOid);
+  const showAfter = () => props.file.status !== "deleted" && Boolean(props.file.newBlobOid);
+  const beforePath = () => props.file.oldPath ?? props.file.path;
+
+  return (
+    <Show
+      when={!isLfsPointerPatch(props.file.patch)}
+      fallback={
+        <div
+          data-diff-lfs-notice="true"
+          class="m-2 rounded border border-amber-500/35 bg-amber-950/30 px-3 py-2 text-[11.5px] text-amber-200"
+        >
+          Git LFS pointer file — binary content is stored externally in Git LFS and cannot be
+          previewed inline.
+        </div>
+      }
+    >
+      <div
+        data-diff-binary-media={props.file.status}
+        class={`grid gap-2 p-2.5 ${showBefore() && showAfter() ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1"}`}
+      >
+        <Show when={showBefore() && props.file.oldBlobOid}>
+          {(oldOid) => (
+            <DiffBlobPane
+              label="Before"
+              path={beforePath()}
+              threadId={props.threadId}
+              repoId={props.repoId}
+              blobOid={oldOid()}
+              kind={props.kind}
+              mediaSession={props.mediaSession}
+            />
+          )}
+        </Show>
+        <Show when={showAfter() && props.file.newBlobOid}>
+          {(newOid) => (
+            <DiffBlobPane
+              label="After"
+              path={props.file.path}
+              threadId={props.threadId}
+              repoId={props.repoId}
+              blobOid={newOid()}
+              kind={props.kind}
+              mediaSession={props.mediaSession}
+            />
+          )}
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
 export function UnifiedFilePatch(props: {
   readonly file: DiffFileEntry;
   readonly highlightClient: ShikiHighlightClient;
+  readonly threadId?: string | undefined;
+  readonly repoId?: string | null | undefined;
+  readonly mediaSession?: MediaSessionManager | undefined;
 }) {
   const parsedLines = createMemo<readonly ParsedDiffLine[]>(() =>
     props.file.binary ? [] : parseUnifiedPatch(props.file.patch),
@@ -387,13 +628,53 @@ export function UnifiedFilePatch(props: {
     }
   };
 
+  const diffMediaKind = createMemo(() => {
+    if (!props.file.binary) {
+      return null;
+    }
+    if (!props.file.oldBlobOid && !props.file.newBlobOid) {
+      return null;
+    }
+    return (
+      classifyDiffMediaExtension(props.file.path) ??
+      (props.file.oldPath ? classifyDiffMediaExtension(props.file.oldPath) : null)
+    );
+  });
+
+  const binaryMediaContext = createMemo(() => {
+    const kind = diffMediaKind();
+    if (kind === null || !props.threadId || !props.mediaSession) {
+      return null;
+    }
+    return {
+      kind,
+      threadId: props.threadId,
+      mediaSession: props.mediaSession,
+    };
+  });
+
   return (
     <Show
       when={!props.file.binary}
       fallback={
-        <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-400">
-          Binary file changed — patch preview omitted.
-        </div>
+        <Show
+          when={binaryMediaContext()}
+          fallback={
+            <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-400">
+              Binary file changed — patch preview omitted.
+            </div>
+          }
+        >
+          {(ctx) => (
+            <BinaryMediaDiff
+              file={props.file}
+              kind={ctx().kind}
+              threadId={ctx().threadId}
+              repoId={props.repoId}
+              mediaSession={ctx().mediaSession}
+            />
+          )}
+        </Show>
       }
     >
       <Show
@@ -504,6 +785,8 @@ export function UnifiedFilePatch(props: {
 }
 
 export function DiffViewer(props: DiffViewerProps) {
+  const mediaCtx = useMediaContext();
+  const effectiveMediaSession = () => props.mediaSession ?? mediaCtx?.mediaSession;
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
@@ -631,6 +914,7 @@ export function DiffViewer(props: DiffViewerProps) {
             canRunVerification={props.canRunVerification}
             isTurnActive={props.isTurnActive}
             onRunVerification={props.onRunVerification}
+            mediaSession={effectiveMediaSession()}
           />
         )}
       </Show>
@@ -768,7 +1052,13 @@ export function DiffViewer(props: DiffViewerProps) {
                     </button>
                     <Show when={selected()}>
                       <div class="overflow-hidden rounded-b-lg border border-zinc-800 bg-zinc-950">
-                        <UnifiedFilePatch file={file} highlightClient={highlightClient()} />
+                        <UnifiedFilePatch
+                          file={file}
+                          highlightClient={highlightClient()}
+                          threadId={props.thread?.id ?? props.diff?.threadId}
+                          repoId={props.diff?.repoId ?? props.thread?.repoId}
+                          mediaSession={effectiveMediaSession()}
+                        />
                       </div>
                     </Show>
                   </div>

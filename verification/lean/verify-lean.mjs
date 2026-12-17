@@ -65,6 +65,12 @@ const PRIMARY_TARGETS = [
     theorem: "VerifiedFanIn.verifiedFanInAndRouting_invariants",
     view: "VerifiedFanInAndRouting.view.mjs",
   },
+  {
+    id: "media-delivery",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.mediaDeliveryAndProvenance_invariants",
+    view: "MediaDeliveryAndProvenance.view.mjs",
+  },
 ];
 
 const AUXILIARY_AUDIT_TARGETS = [
@@ -152,6 +158,36 @@ const AUXILIARY_AUDIT_TARGETS = [
     id: "aux-non-git-manifest",
     file: "VerifiedFanInAndRouting.lean",
     theorem: "VerifiedFanIn.non_git_manifest_never_enables_git_adopt",
+  },
+  {
+    id: "aux-media-e2ee-ticket",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.e2ee_never_issues_plaintext_ticket",
+  },
+  {
+    id: "aux-media-proxied-local",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.local_ticket_rejected_when_proxied",
+  },
+  {
+    id: "aux-media-proxied-remote",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.proxied_connection_classified_remote",
+  },
+  {
+    id: "aux-media-harvest-diff",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.harvest_excludes_preexisting_unchanged",
+  },
+  {
+    id: "aux-media-untrusted-zero",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.untrusted_media_zero_network_before_reveal",
+  },
+  {
+    id: "aux-media-cas-unlink",
+    file: "MediaDeliveryAndProvenance.lean",
+    theorem: "MediaDelivery.cas_unlink_preserves_live_references_and_streams",
   },
 ];
 
