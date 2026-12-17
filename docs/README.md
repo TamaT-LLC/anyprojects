@@ -28,3 +28,7 @@
    - 人間の認知負荷 `O(N) -> O(1)` 原則と新規不変条件（`INV-EVD` / `INV-DEC` / `INV-PLN` / `INV-MED`）
    - Turn 完了境界での 1段 `git merge-tree` + OS サンドボックス独立検証、Playwright 等の検証メディア自動回収、Goodhart 防御、CAS + `updateInstead` ツリー同一性採用ゲート
    - 有界自己修復ループ、単一 `Decision` キューと質問圧縮、制限付き静的 `ExecutionPlan` v1（権限エンベロープ・Verified Barrier・4点サマリ UI）、Media Artifact 段階導入（Phase 9A〜9C）
+6. **[06-global-home-and-portfolio-plane-spec.md](./06-global-home-and-portfolio-plane-spec.md) — Global Home & 0-Token Portfolio Control Plane 設計仕様書（Phase 10A）**
+   - 複数プロジェクト数 `P` の横断認知負荷を上位 LLM なし（0トークン）で圧縮する原則と新規不変条件（`INV-PRI-001`〜`INV-PRI-005`）
+   - 有界 `@global` ポートフォリオ投影（専用単調カーソル `global_portfolio_cursor`・サーバー側非表示除外）、4点サマリ横断ボード、`classifyGlobalDecisionActionMode` リスク別2段階 Global Decision Inbox と `ResolveDecision.projectId` 誤承認遮断
+   - Project `@alias` 部分一意スラッグ、案件間テキスト非混入の行頭 `@alias` セクション分割パーサ、`_pendingNotifications` 漏洩を遮断した非割り込み `EnqueueProjectIntake` ターン境界配送
