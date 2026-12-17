@@ -109,8 +109,10 @@ describe("EngineUsageService & MainDb consumption aggregation", () => {
       now: () => 1_800_000_000_000,
     });
 
-    await service.refresh({ force: true, allowSubprocessProbe: false });
+    const snap = await service.refresh({ force: true, allowSubprocessProbe: false });
     expect(probeQuota).not.toHaveBeenCalled();
+    expect(snap.refreshingEngines).toEqual([]);
+    expect(service.getSnapshot().refreshingEngines).toEqual([]);
 
     db.close();
   });

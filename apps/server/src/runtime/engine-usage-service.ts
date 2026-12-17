@@ -138,7 +138,9 @@ export class EngineUsageService {
         // Protect CLIs from rapid-fire double clicks while still allowing responsive manual refresh.
         continue;
       }
-      const task = this.refreshSingleEngine(engine, allowSubprocessProbe);
+      const task = Promise.resolve().then(() =>
+        this.refreshSingleEngine(engine, allowSubprocessProbe),
+      );
       this.inFlight.set(engine, task);
       tasks.push(task);
     }

@@ -392,23 +392,6 @@ export function App() {
   const [tourOpen, setTourOpen] = createSignal(false);
   const openTour = () => setTourOpen(true);
   const [usagePopoverAnchor, setUsagePopoverAnchor] = createSignal<HTMLElement | null>(null);
-  const usageFooterSummary = createMemo(() =>
-    buildEngineUsageFooterSummary(
-      store.state.engineUsage,
-      store.state.engineCircuits,
-      store.circuitNowMs(),
-    ),
-  );
-  const openUsagePopover = (anchor: HTMLElement) => {
-    setUsagePopoverAnchor(anchor);
-    if (isConnected()) {
-      wsClient?.requestEngineUsage({ refresh: !isRemoteSupervisor(), force: false });
-    }
-  };
-  const handleRefreshEngineUsage = (engine?: EngineId) => {
-    if (!isConnected() || isRemoteSupervisor()) return;
-    wsClient?.requestEngineUsage({ refresh: true, force: true, ...(engine ? { engine } : {}) });
-  };
   const [openNewProjectTick, setOpenNewProjectTick] = createSignal(0);
   const [projectCreateReset, setProjectCreateReset] = createSignal<ProjectCreateResetSignal | null>(
     null,
@@ -1662,6 +1645,24 @@ export function App() {
       store.state.loadedProjectId,
     ),
   );
+
+  const usageFooterSummary = createMemo(() =>
+    buildEngineUsageFooterSummary(
+      store.state.engineUsage,
+      store.state.engineCircuits,
+      store.circuitNowMs(),
+    ),
+  );
+  const openUsagePopover = (anchor: HTMLElement) => {
+    setUsagePopoverAnchor(anchor);
+    if (isConnected()) {
+      wsClient?.requestEngineUsage({ refresh: !isRemoteSupervisor(), force: false });
+    }
+  };
+  const handleRefreshEngineUsage = (engine?: EngineId) => {
+    if (!isConnected() || isRemoteSupervisor()) return;
+    wsClient?.requestEngineUsage({ refresh: true, force: true, ...(engine ? { engine } : {}) });
+  };
 
   const isConnected = () => wsClient?.status() === "connected";
 
