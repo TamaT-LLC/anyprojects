@@ -1,5 +1,17 @@
 export { App } from "./App.js";
 export {
+  applyComposerCommandToDraft,
+  buildComposerCommandOptions,
+  type CommandCatalogSource,
+  type ComposerCommandCategory,
+  type ComposerCommandOption,
+  extractLeadingTriggerQuery,
+  filterComposerCommandOptions,
+  isCommandCatalog,
+  type LeadingTriggerQuery,
+  type LoadCommands,
+} from "./command-options.js";
+export {
   type ArenaAdoptionStrategy,
   type ArenaDiffTotals,
   type ArenaWorkerEntry,

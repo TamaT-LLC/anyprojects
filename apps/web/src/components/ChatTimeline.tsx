@@ -1,6 +1,7 @@
 import type {
   BtwChipItem,
   EngineCircuitStatus,
+  EngineCommandOption,
   EngineId,
   MediaArtifact,
   MediaDeliveryMode,
@@ -29,6 +30,7 @@ import {
   Terminal,
 } from "lucide";
 import {
+  batch,
   createEffect,
   createMemo,
   createSelector,
@@ -41,6 +43,15 @@ import {
   Show,
   Switch,
 } from "solid-js";
+import {
+  applyComposerCommandToDraft,
+  applySlashHintToDraft,
+  buildComposerCommandOptions,
+  type CommandCatalogSource,
+  type ComposerCommandOption,
+  extractLeadingTriggerQuery,
+  filterComposerCommandOptions,
+} from "../command-options.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
 import type { ModelHistory } from "../model-options.js";
@@ -49,7 +60,6 @@ import {
   getLiveSlashValidationError,
   matchLeadingSlashCommand,
   parseSlashCommand,
-  SLASH_COMMAND_HINTS,
   type SlashCommandHint,
   stripLeadingSlashCommandBody,
 } from "../slash-commands.js";
@@ -91,11 +101,18 @@ function areToolCallGroupsEqual(
   return true;
 }
 
-const commandLabels: Record<string, string> = {
-  "/btw": "Side task",
-  "/ask": "Ask read-only",
-  "/fork": "Fork thread",
-  "/arena": "Compare engines",
+const commandSourceLabels: Record<ComposerCommandOption["source"], string> = {
+  workspace: "Workspace",
+  project: "Project",
+  user: "User",
+  session: "Session",
+  builtin: "Built-in",
+};
+
+const commandCategoryLabels: Record<ComposerCommandOption["category"], string> = {
+  workspace: "Workspace",
+  skill: "Skill",
+  command: "Command",
 };
 
 export interface EngineModelDraft {
@@ -123,19 +140,7 @@ export function formatMiddleTruncate(value: string, maxLength: number): string {
 }
 
 export function applySlashCommandToDraft(currentDraft: string, hint: SlashCommandHint): string {
-  const trimmedStart = currentDraft.trimStart();
-  if (trimmedStart.length === 0) {
-    return hint.template;
-  }
-  const matched = matchLeadingSlashCommand(trimmedStart);
-  if (!matched) {
-    return `${hint.template}${trimmedStart}`;
-  }
-  if (matched.isExact && matched.hint.command === hint.command) {
-    return currentDraft;
-  }
-  const remainder = stripLeadingSlashCommandBody(trimmedStart);
-  return remainder.length > 0 ? `${hint.template}${remainder}` : hint.template;
+  return applySlashHintToDraft(currentDraft, hint);
 }
 
 export function stripLeadingSlashCommand(currentDraft: string): string {
@@ -204,6 +209,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onStartArena: (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => void;
   readonly onCancelTurn: (turnId: string) => void;
   readonly modelHistory: ModelHistory;
+  readonly commandCatalog?: CommandCatalogSource | undefined;
   readonly switchingModel: boolean;
   readonly onSwitchEngine: (input: SwitchEngineInput) => void;
   readonly onResumeAutonomousLoop: () => void;
@@ -553,7 +559,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
           ],
   );
   const [commandMenu, setShowCommands] = createSignal<boolean | undefined>();
-  const showCommands = () => !isChat() && (commandMenu() ?? !!leadingSlashMatch());
   const [awayFromBottom, setAwayFromBottom] = createSignal(false);
   const isMain = () => props.thread?.role === "coordinator";
   const next = createMemo(() =>
@@ -591,6 +596,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
     resolveDraftRepository(props.thread, props.repositories, target(), slashDraft()),
   );
   const [slashError, setSlashError] = createSignal<string | null>(null);
+  const [commandCatalogByKey, setCommandCatalogByKey] = createSignal<
+    Record<string, readonly EngineCommandOption[]>
+  >({});
+  const [loadedTurnEpochByKey, setLoadedTurnEpochByKey] = createSignal<Record<string, number>>({});
+  const [commandsLoading, setCommandsLoading] = createSignal(false);
+  const [manualFilter, setManualFilter] = createSignal("");
+  const [activeCommandIndex, setActiveCommandIndex] = createSignal(0);
+  const [turnCompletionTick, setTurnCompletionTick] = createSignal(0);
   const [localAppliedConfigByKey, setLocalAppliedConfigByKey] = createSignal<
     Record<string, AppliedEngineConfig>
   >({});
@@ -600,13 +613,31 @@ export function ChatTimeline(props: ChatTimelineProps) {
   let scrollContainer: HTMLDivElement | undefined;
   let historyContent: HTMLDivElement | undefined;
   let composerTextarea: HTMLTextAreaElement | undefined;
+  let commandListbox: HTMLDivElement | undefined;
   let stickToBottom = true;
+
+  const currentEngine = () => props.thread?.preferredEngine;
+  const commandThreadId = () => (props.newChat ? undefined : props.thread?.id);
+  const catalogScopeKey = createMemo(
+    () => `${props.thread?.projectId ?? ""}:${commandThreadId() ?? "new"}:${currentEngine() ?? ""}`,
+  );
+  const triggerQuery = createMemo(() =>
+    extractLeadingTriggerQuery(draft(), currentEngine() === "codex"),
+  );
+  const canControlThread = () => props.canControlThread !== false;
+  const showCommandPopover = createMemo(
+    () =>
+      canControlThread() &&
+      (commandMenu() === true || (commandMenu() !== false && triggerQuery() !== null)),
+  );
+  const showCommands = () => showCommandPopover() || showInlineSlashBar();
 
   const dismissComposerOptions = (ev: KeyboardEvent) => {
     if (ev.key !== "Escape" || ev.isComposing || ev.defaultPrevented || !showCommands()) return;
     if (ev.target instanceof Element && ev.target.closest("dialog[open]")) return;
     ev.preventDefault();
     setShowCommands(false);
+    setManualFilter("");
     composerTextarea?.focus();
   };
 
@@ -646,6 +677,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
       () => {
         setTarget(undefined);
         setShowCommands(undefined);
+        setManualFilter("");
+        setActiveCommandIndex(0);
         stickToBottom = true;
         setAwayFromBottom(false);
         if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
@@ -669,6 +702,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
   });
   const exactSlashHint = createMemo(() =>
     leadingSlashMatch()?.isExact ? (leadingSlashMatch()?.hint ?? null) : null,
+  );
+  const showInlineSlashBar = createMemo(
+    () =>
+      !isChat() &&
+      canControlThread() &&
+      commandMenu() !== false &&
+      !showCommandPopover() &&
+      !!exactSlashHint(),
   );
   const partialSlashHint = createMemo(() => {
     const m = leadingSlashMatch();
@@ -730,7 +771,89 @@ export function ChatTimeline(props: ChatTimelineProps) {
     return status === "requested" || status === "dispatched" || status === "streaming";
   };
 
-  const canControlThread = () => props.canControlThread !== false;
+  let wasTurnActive = false;
+  createEffect(() => {
+    const active = isTurnActive();
+    if (wasTurnActive && !active) {
+      setTurnCompletionTick((n) => n + 1);
+    }
+    wasTurnActive = active;
+  });
+
+  createEffect(() => {
+    const open = showCommandPopover();
+    const source = props.commandCatalog;
+    const engine = currentEngine();
+    const connected = source?.connected ?? false;
+    const key = catalogScopeKey();
+    const threadId = commandThreadId();
+    const turnEpoch = turnCompletionTick();
+    if (!open || !source || !connected || !engine) {
+      setCommandsLoading(false);
+      return;
+    }
+    if (loadedTurnEpochByKey()[key] === turnEpoch && key in commandCatalogByKey()) {
+      setCommandsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    setCommandsLoading(true);
+    void source
+      .load(engine, threadId)
+      .then((result) => {
+        if (cancelled) return;
+        const group = result[engine];
+        if (!group) return;
+        batch(() => {
+          setCommandCatalogByKey((prev) => ({ ...prev, [key]: group.commands }));
+          setLoadedTurnEpochByKey((prev) => ({ ...prev, [key]: turnEpoch }));
+        });
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCommandsLoading(false);
+        }
+      });
+  });
+
+  const allCommandOptions = createMemo(() =>
+    buildComposerCommandOptions({
+      includeWorkspaceCommands: !isChat(),
+      engineCommands: commandCatalogByKey()[catalogScopeKey()] ?? [],
+    }),
+  );
+
+  const filteredCommandOptions = createMemo(() => {
+    const tq = triggerQuery();
+    const query = tq ? tq.query : manualFilter();
+    const prefix = tq ? tq.prefix : null;
+    return filterComposerCommandOptions(allCommandOptions(), query, prefix);
+  });
+
+  createEffect(() => {
+    filteredCommandOptions();
+    setActiveCommandIndex(0);
+  });
+
+  const scrollActiveCommandIntoView = (index: number) => {
+    const row = commandListbox?.querySelectorAll<HTMLButtonElement>('[role="option"]')[index];
+    row?.scrollIntoView({ block: "nearest" });
+  };
+
+  const selectCommandOption = (option: ComposerCommandOption) => {
+    const nextDraft = applyComposerCommandToDraft(draft(), option);
+    setDraft(nextDraft);
+    setShowCommands(undefined);
+    setManualFilter("");
+    setSlashError(null);
+    composerTextarea?.focus();
+    const endPos = nextDraft.length;
+    composerTextarea?.setSelectionRange(endPos, endPos);
+  };
+
   const isComposerBlocked = () => props.composerBlockedReason != null;
   const submissionBlockedReason = () =>
     props.composerBlockedReason ??
@@ -792,6 +915,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
       props.onSendPrompt(text);
       // 初回送信時は作成の応答を受け取るまで下書きを残す。
       if (!props.newChat) setDraft("");
+      setShowCommands(undefined);
+      setManualFilter("");
       stickToBottom = true;
       setAwayFromBottom(false);
       return;
@@ -846,11 +971,60 @@ export function ChatTimeline(props: ChatTimelineProps) {
     setDraft("");
     setTarget(undefined);
     setShowCommands(undefined);
+    setManualFilter("");
     stickToBottom = true;
     setAwayFromBottom(false);
   };
 
+  const handleCommandPopoverKeyDown = (ev: KeyboardEvent): boolean => {
+    if (!showCommandPopover() || ev.isComposing) {
+      return false;
+    }
+    const options = filteredCommandOptions();
+    if (options.length === 0) {
+      return false;
+    }
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      const next = (activeCommandIndex() + 1) % options.length;
+      setActiveCommandIndex(next);
+      scrollActiveCommandIntoView(next);
+      return true;
+    }
+    if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      const next = (activeCommandIndex() - 1 + options.length) % options.length;
+      setActiveCommandIndex(next);
+      scrollActiveCommandIntoView(next);
+      return true;
+    }
+    if (ev.key === "Tab" && !ev.shiftKey) {
+      const chosen = options[activeCommandIndex()];
+      if (chosen) {
+        ev.preventDefault();
+        selectCommandOption(chosen);
+        return true;
+      }
+    }
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      const chosen = options[activeCommandIndex()];
+      const tq = triggerQuery();
+      if (chosen) {
+        const exactTyped = tq !== null && tq.token.toLowerCase() === chosen.trigger.toLowerCase();
+        if (!exactTyped) {
+          ev.preventDefault();
+          selectCommandOption(chosen);
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const handleKeyDown = (ev: KeyboardEvent) => {
+    if (handleCommandPopoverKeyDown(ev)) {
+      return;
+    }
     if (ev.key === "Tab" && !ev.shiftKey && !ev.isComposing && showCommands()) {
       const partial = partialSlashHint();
       if (partial) {
@@ -1317,80 +1491,118 @@ export function ChatTimeline(props: ChatTimelineProps) {
             onOpenDiff={props.onOpenDiff}
           />
           <Show when={canControlThread() && showCommands()}>
-            {/* Quick Slash Command Hints */}
-            <section
-              aria-label="Slash Command Hints"
-              class="mx-auto mb-2 flex max-w-3xl flex-wrap items-center justify-between gap-2"
-            >
-              <div class="flex flex-wrap items-center gap-1.5">
-                <For each={SLASH_COMMAND_HINTS}>
-                  {(hint) => {
-                    const isExact = () => exactSlashHint()?.command === hint.command;
-                    const isSuggestion = () => partialSlashHint()?.command === hint.command;
-                    return (
-                      <button
-                        type="button"
-                        title={`${hint.description} — ${hint.syntax}`}
-                        aria-pressed={isExact()}
-                        disabled={!props.thread || !props.isConnected || isComposerBlocked()}
-                        onClick={() => {
-                          setDraft(applySlashCommandToDraft(draft(), hint));
-                          setShowCommands(undefined);
-                          setSlashError(null);
-                          composerTextarea?.focus();
-                        }}
-                        class={`rounded-md border px-2 py-1.5 font-mono text-xs transition-colors disabled:opacity-45 ${
-                          isExact()
-                            ? "border-indigo-400/70 bg-indigo-500/25 text-indigo-100"
-                            : isSuggestion()
-                              ? "border-dashed border-sky-400/60 bg-sky-500/10 text-sky-200"
-                              : "border-zinc-700/80 bg-zinc-900/80 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
-                        }`}
-                      >
-                        {hint.command}
-                        <Show when={!leadingSlashMatch()}>
-                          <span class="ml-1.5 font-sans text-xs">
-                            {commandLabels[hint.command]}
-                          </span>
-                        </Show>
-                      </button>
-                    );
-                  }}
-                </For>
-                <Show when={leadingSlashMatch()}>
-                  <button
-                    type="button"
-                    aria-label="Clear slash command"
-                    onClick={() => {
-                      setDraft(stripLeadingSlashCommand(draft()));
-                      setShowCommands(undefined);
-                      setSlashError(null);
-                      composerTextarea?.focus();
-                    }}
-                    class="rounded-md border border-zinc-700/80 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
-                  >
-                    Clear
-                  </button>
-                </Show>
-              </div>
+            {/* Quick Slash Command & Skill Popover / Syntax Bar */}
+            <section aria-label="Slash Command Hints" class="mx-auto mb-2 max-w-3xl">
               <Show
-                when={exactSlashHint()}
+                when={showCommandPopover()}
                 fallback={
-                  <Show when={partialSlashHint()}>
+                  <Show when={exactSlashHint()}>
                     {(hint) => (
-                      <span class="text-xs text-sky-300/90">
-                        Suggestion: {hint().command} (press Tab to complete · sends as plain prompt
-                        until completed)
-                      </span>
+                      <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/75 px-3 py-1.5">
+                        <div class="flex items-center gap-2">
+                          <span class="font-mono text-xs text-indigo-200">{hint().command}</span>
+                          <span class="text-xs text-zinc-400">
+                            {hint().description} · {hint().syntax}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="Clear slash command"
+                          onClick={() => {
+                            setDraft(stripLeadingSlashCommand(draft()));
+                            setShowCommands(undefined);
+                            setManualFilter("");
+                            setSlashError(null);
+                            composerTextarea?.focus();
+                          }}
+                          class="rounded-md border border-zinc-700/80 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                        >
+                          Clear
+                        </button>
+                      </div>
                     )}
                   </Show>
                 }
               >
-                {(hint) => (
-                  <span class="text-xs text-zinc-400">
-                    {hint().description} · {hint().syntax}
-                  </span>
-                )}
+                <div class="ap-command-popover">
+                  <div class="ap-command-popover-header">
+                    <span class="ap-command-popover-title">Commands &amp; Skills</span>
+                    <Show when={triggerQuery() === null}>
+                      <input
+                        type="search"
+                        class="ap-command-search"
+                        aria-label="Filter commands and skills"
+                        placeholder="Filter commands or skills…"
+                        value={manualFilter()}
+                        onInput={(ev) => setManualFilter(ev.currentTarget.value)}
+                        onKeyDown={(ev) => {
+                          handleCommandPopoverKeyDown(ev);
+                        }}
+                      />
+                    </Show>
+                    <Show when={commandsLoading()}>
+                      <span class="ap-command-loading">Loading…</span>
+                    </Show>
+                    <span class="ap-command-keys">↑↓ · Tab/Enter · Esc</span>
+                  </div>
+                  <div
+                    ref={commandListbox}
+                    role="listbox"
+                    aria-label="Commands and skills"
+                    class="ap-command-list ap-scroll"
+                  >
+                    <Show
+                      when={filteredCommandOptions().length > 0}
+                      fallback={
+                        <div class="ap-command-empty">
+                          {commandsLoading()
+                            ? "Loading commands and skills…"
+                            : "No matching commands or skills"}
+                        </div>
+                      }
+                    >
+                      <For each={filteredCommandOptions()}>
+                        {(opt, idx) => {
+                          const isActive = () => activeCommandIndex() === idx();
+                          return (
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isActive()}
+                              data-active={isActive() ? "true" : undefined}
+                              data-command-trigger={opt.trigger}
+                              data-command-category={opt.category}
+                              disabled={!props.thread || !props.isConnected || isComposerBlocked()}
+                              class="ap-command-row"
+                              onPointerMove={() => setActiveCommandIndex(idx())}
+                              onClick={() => selectCommandOption(opt)}
+                            >
+                              <div class="ap-command-row-top">
+                                <span class="ap-command-trigger">{opt.trigger}</span>
+                                <Show when={opt.argumentHint}>
+                                  {(argHint) => <span class="ap-command-hint">{argHint()}</span>}
+                                </Show>
+                                <span class="ap-command-badges">
+                                  <Show when={opt.source === "project"}>
+                                    <span class="ap-command-badge" data-kind="project">
+                                      {commandSourceLabels.project}
+                                    </span>
+                                  </Show>
+                                  <span class="ap-command-badge" data-kind={opt.category}>
+                                    {commandCategoryLabels[opt.category]}
+                                  </span>
+                                </span>
+                              </div>
+                              <Show when={opt.description}>
+                                <div class="ap-command-desc">{opt.description}</div>
+                              </Show>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </Show>
+                  </div>
+                </div>
               </Show>
             </section>
           </Show>
@@ -1450,8 +1662,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
               disabled={!props.thread || !props.isConnected || isComposerBlocked()}
               value={draft()}
               onInput={(ev) => {
-                if (!leadingSlashMatch()) setShowCommands(undefined);
-                setDraft(ev.currentTarget.value);
+                const prevTrigger = triggerQuery()?.token ?? null;
+                const nextValue = ev.currentTarget.value;
+                setDraft(nextValue);
+                const nextTrigger =
+                  extractLeadingTriggerQuery(nextValue, currentEngine() === "codex")?.token ?? null;
+                if (nextTrigger !== prevTrigger) {
+                  setShowCommands(undefined);
+                  setManualFilter("");
+                } else if (!nextTrigger && !leadingSlashMatch()) {
+                  setShowCommands(undefined);
+                }
                 if (slashError() !== null) {
                   setSlashError(null);
                 }
@@ -1470,23 +1691,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
               }
             />
             <div class="ap-controls">
-              <Show when={!isChat()}>
-                <button
-                  type="button"
-                  class="ap-icon ap-command-toggle"
-                  aria-label="Commands"
-                  title="Commands"
-                  aria-expanded={showCommands()}
-                  disabled={!props.isConnected || isComposerBlocked()}
-                  onClick={() => {
-                    setShowCommands(!showCommands());
-                    composerTextarea?.focus();
-                  }}
-                >
-                  <Icon name={Terminal} size={17} />
-                  <span class="ap-command-label">Commands</span>
-                </button>
-              </Show>
+              <button
+                type="button"
+                class="ap-icon ap-command-toggle"
+                aria-label="Commands"
+                title="Commands & Skills"
+                aria-expanded={showCommandPopover() || showCommands()}
+                disabled={!props.isConnected || isComposerBlocked()}
+                onClick={() => {
+                  const nextOpen = !showCommandPopover();
+                  setShowCommands(nextOpen);
+                  if (!nextOpen) {
+                    setManualFilter("");
+                  }
+                  composerTextarea?.focus();
+                }}
+              >
+                <Icon name={Terminal} size={17} />
+                <span class="ap-command-label">Commands</span>
+              </button>
               <Show when={!isChat() && canControlThread() && props.repositories.length > 0}>
                 <button
                   type="button"

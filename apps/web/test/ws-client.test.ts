@@ -88,6 +88,46 @@ describe("WorkspaceWsClient", () => {
     }
   });
 
+  it("loads command and skill catalog via requestCommandCatalog and resolves empty on disconnect or forbidden scope", async () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost/ws");
+    const client = createWorkspaceWsClient({ store, createSocket: () => socket });
+    try {
+      socket.simulateOpen();
+      const pending = client.loadCommands("claude", "th-1");
+      const frame = socket.sent.at(-1);
+      expect(frame).toMatchObject({
+        t: "requestCommandCatalog",
+        engine: "claude",
+        threadId: "th-1",
+      });
+      if (frame?.t !== "requestCommandCatalog") {
+        throw new Error("Expected requestCommandCatalog frame");
+      }
+      const catalog = {
+        claude: {
+          commands: [
+            {
+              name: "create-pr",
+              trigger: "/create-pr",
+              kind: "skill" as const,
+              source: "user" as const,
+              description: "Create PR",
+            },
+          ],
+        },
+      };
+      socket.simulateMessage({ t: "commandCatalog", requestId: frame.requestId, catalog });
+      expect(await pending).toEqual(catalog);
+
+      const inflight = client.loadCommands("codex");
+      socket.simulateClose();
+      expect(await inflight).toEqual({});
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("初回の応答をデルタより後に受けても、新しいチャットと移動の完了を一度ずつ通知する", () => {
     const settled = vi.fn();
     const store = createWorkspaceStore({

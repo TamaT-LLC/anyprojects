@@ -1246,3 +1246,163 @@ dialog.ap-mobile-hosts-sheet::backdrop {
     max(16px, var(--safe-left));
   box-shadow: 0 -12px 44px #0009;
 }
+
+.ap-command-popover {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #ffffff21;
+  border-radius: 14px;
+  background: #23252a;
+  color: #eceef3;
+  box-shadow:
+    0 14px 42px #0007,
+    0 3px 10px #0003;
+  overflow: hidden;
+}
+.ap-command-popover-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: #a4a8b2;
+}
+.ap-command-popover-title {
+  font-weight: 550;
+  color: #d7dae3;
+  white-space: nowrap;
+}
+.ap-command-search {
+  flex: 1 1 140px;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid #ffffff1c;
+  background: #17181c;
+  color: #f4f5f8;
+  font-size: 12.5px;
+}
+.ap-command-search::placeholder {
+  color: #8f94a0;
+}
+.ap-command-loading {
+  color: #93c5fd;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.ap-command-keys {
+  margin-left: auto;
+  font-size: 11px;
+  color: #8f94a0;
+  white-space: nowrap;
+}
+.ap-command-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  max-height: min(280px, 38dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ap-command-empty {
+  padding: 16px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #989faa;
+}
+.ap-command-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 9px;
+  text-align: left;
+  transition: background-color 100ms ease;
+}
+.ap-command-row:disabled {
+  opacity: 0.45;
+}
+.ap-command-row[data-active="true"],
+.ap-command-row:hover:enabled {
+  background: #ffffff12;
+}
+.ap-command-row-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ap-command-trigger {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: #f3f4f8;
+  white-space: nowrap;
+}
+.ap-command-hint {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #9da2af;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ap-command-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.ap-command-badge {
+  border-radius: 9999px;
+  border: 1px solid #ffffff1c;
+  background: #ffffff0c;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: #c3c7d2;
+}
+.ap-command-badge[data-kind="skill"] {
+  border-color: #34d3994d;
+  background: #10b9811c;
+  color: #86efac;
+}
+.ap-command-badge[data-kind="workspace"] {
+  border-color: #818cf855;
+  background: #6366f124;
+  color: #c7d2fe;
+}
+.ap-command-badge[data-kind="command"] {
+  border-color: #60a5fa4d;
+  background: #3b82f61c;
+  color: #bfdbfe;
+}
+.ap-command-badge[data-kind="project"] {
+  border-color: #fbbf244d;
+  background: #f59e0b1c;
+  color: #fde68a;
+}
+.ap-command-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #a4a8b4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (pointer: coarse) {
+  .ap-command-row {
+    min-height: 44px;
+    padding: 9px 12px;
+  }
+  .ap-command-search {
+    font-size: 16px;
+  }
+}

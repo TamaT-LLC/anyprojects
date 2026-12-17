@@ -3464,6 +3464,18 @@ export class MainDb {
     return rows.map(mapTurn);
   }
 
+  /** Point lookup for the first user message text on a single turn. */
+  getFirstUserMessageTextForTurn(threadId: string, turnId: string): string | null {
+    const row = this.prepareRead(
+      `SELECT text
+       FROM messages
+       WHERE thread_id = ? AND turn_id = ? AND role = 'user'
+       ORDER BY ordinal ASC
+       LIMIT 1`,
+    ).get(threadId, turnId) as { text: string } | undefined;
+    return row ? row.text : null;
+  }
+
   /** Point lookup for the most recent non-null turn end checkpoint ref on a thread. */
   getLatestEndCheckpointRefForThread(threadId: string): string | null {
     const row = this.prepareRead(

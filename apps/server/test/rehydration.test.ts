@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -198,7 +198,7 @@ rl.on("line", async (line) => {
     const sessionId = msg.params.sessionId;
     const promptText = msg.params.prompt.map((b) => b.text ?? "").join("");
     activePromptRpcId = msg.id;
-    log({ event: "session_prompt", sessionId, promptText });
+    log({ event: "session_prompt", sessionId, promptText, promptBlocks: msg.params.prompt });
 
     if (promptText.includes("SCENARIO:CANCEL_WAIT")) {
       sendUpdate(sessionId, {
@@ -1377,6 +1377,1320 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       const clearedSnapshot = server.mainDb.readWorkspaceSnapshot("proj-wt");
       expect(clearedSnapshot.state.conflicts?.["th-worker-a"]).toEqual([]);
       expect(clearedSnapshot.state.conflicts?.["th-worker-b"]).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
+  it("defers Rehydration Packet and preserves pending inbox across Codex local slash commands until the next normal prompt", async () => {
+    const dir = makeTempDir("ap-slash-rehydrate-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-log.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      inboxDebounceMs: 60_000,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "proj-sr", liveThreads: [] });
+      await client.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-sr",
+          repoId: "repo-sr",
+          primaryThreadId: "th-coord-sr",
+          name: "Slash Rehydrate",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      // Turn 1 on Claude establishes conversation history
+      client.send({
+        t: "command",
+        commandId: "cmd-p1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-sr",
+          threadId: "th-coord-sr",
+          turnId: "turn-sr-1",
+          userMessageId: "u-sr-1",
+          text: "Initial coordinator turn",
+        },
+      });
+      await waitForTurnStatus(client, "turn-sr-1", "completed");
+
+      // Switch Coordinator to Codex (sets needsRehydration = true)
+      client.send({
+        t: "command",
+        commandId: "cmd-sw",
+        payload: {
+          type: "SwitchEngine",
+          projectId: "proj-sr",
+          threadId: "th-coord-sr",
+          engine: "codex",
+        },
+      });
+      await client.waitFor((f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-sw");
+
+      // Enqueue a pending inbox notification before `/status`
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-sr",
+          itemId: "inbox-sr-1",
+          threadId: "th-coord-sr",
+          kind: "worker_finished",
+          refId: "th-worker-sr",
+          refRev: 1,
+          wakes: false,
+          trustLevel: "trusted",
+          summary: "Worker finished important task",
+        },
+      });
+
+      // Turn 2: user sends Codex local command `/status`
+      client.send({
+        t: "command",
+        commandId: "cmd-status",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-sr",
+          threadId: "th-coord-sr",
+          turnId: "turn-sr-2",
+          userMessageId: "u-sr-2",
+          text: "/status",
+        },
+      });
+      await waitForTurnStatus(client, "turn-sr-2", "completed");
+
+      // Turn 3: user sends normal prompt -> MUST still receive Rehydration Packet + Inbox notification!
+      client.send({
+        t: "command",
+        commandId: "cmd-p3",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-sr",
+          threadId: "th-coord-sr",
+          turnId: "turn-sr-3",
+          userMessageId: "u-sr-3",
+          text: "Proceed with next step",
+        },
+      });
+      await waitForTurnStatus(client, "turn-sr-3", "completed");
+
+      const logEntries = readJsonlLog(logPath) as Array<{
+        event: string;
+        engine: string;
+        promptText?: string;
+        promptBlocks?: Array<{ type: string; text?: string }>;
+      }>;
+      const codexPrompts = logEntries.filter(
+        (e) => e.engine === "codex" && e.event === "session_prompt",
+      );
+      expect(codexPrompts).toHaveLength(2);
+      expect(codexPrompts[0]?.promptBlocks).toEqual([{ type: "text", text: "/status" }]);
+      expect(codexPrompts[1]?.promptText).toContain("[Rehydration Handoff Packet — Generation 2]");
+      expect(codexPrompts[1]?.promptText).toContain("Initial coordinator turn");
+      expect(codexPrompts[1]?.promptText).toContain("[Pending Inbox Notifications]");
+      expect(codexPrompts[1]?.promptText).toContain("Worker finished important task");
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
+  it("preserves deferred Rehydration across daemon restart when only a local slash command ran after engine switch", async () => {
+    const dir = makeTempDir("ap-slash-restart-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-log.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+
+    const server1 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+
+    const client1 = await TestWsClient.connect(server1.wsUrl);
+    try {
+      client1.send({ t: "subscribe", projectId: "proj-srr", liveThreads: [] });
+      await client1.waitFor((f: ServerFrame) => f.t === "snapshot");
+      client1.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-srr",
+          repoId: "repo-srr",
+          primaryThreadId: "th-coord-srr",
+          name: "Slash Restart",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client1.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-srr",
+          threadId: "th-coord-srr",
+          turnId: "turn-srr-1",
+          userMessageId: "u-srr-1",
+          text: "History before restart",
+        },
+      });
+      await waitForTurnStatus(client1, "turn-srr-1", "completed");
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-sw",
+        payload: {
+          type: "SwitchEngine",
+          projectId: "proj-srr",
+          threadId: "th-coord-srr",
+          engine: "codex",
+        },
+      });
+      await client1.waitFor((f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-sw");
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-rev",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-srr",
+          threadId: "th-coord-srr",
+          turnId: "turn-srr-2",
+          userMessageId: "u-srr-2",
+          text: "/review",
+        },
+      });
+      await waitForTurnStatus(client1, "turn-srr-2", "completed");
+    } finally {
+      await client1.close();
+      await server1.shutdown();
+    }
+
+    const server2 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+    activeServers.push(server2);
+
+    const client2 = await TestWsClient.connect(server2.wsUrl);
+    try {
+      client2.send({ t: "subscribe", projectId: "proj-srr", liveThreads: [] });
+      await client2.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client2.send({
+        t: "command",
+        commandId: "cmd-after-restart",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-srr",
+          threadId: "th-coord-srr",
+          turnId: "turn-srr-3",
+          userMessageId: "u-srr-3",
+          text: "Continue after restart",
+        },
+      });
+      await waitForTurnStatus(client2, "turn-srr-3", "completed");
+
+      const logEntries = readJsonlLog(logPath) as Array<{
+        event: string;
+        engine: string;
+        promptText?: string;
+      }>;
+      const codexPrompts = logEntries.filter(
+        (e) => e.engine === "codex" && e.event === "session_prompt",
+      );
+      expect(codexPrompts).toHaveLength(2);
+      expect(codexPrompts[1]?.promptText).toContain("[Rehydration Handoff Packet — Generation 2]");
+      expect(codexPrompts[1]?.promptText).toContain("History before restart");
+    } finally {
+      await client2.close();
+    }
+  }, 15_000);
+
+  it("preserves parent fork history when a forked thread sends a slash command before its first normal turn (including across restart)", async () => {
+    const dir = makeTempDir("rehydration-fork-slash-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-events.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+    const server1 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+    activeServers.push(server1);
+
+    let forkedThreadId = "";
+    const client1 = await TestWsClient.connect(server1.wsUrl);
+    try {
+      client1.send({ t: "subscribe", projectId: "proj-fork-slash", liveThreads: [] });
+      await client1.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-create-proj",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-fork-slash",
+          repoId: "repo-fork-slash",
+          primaryThreadId: "th-parent",
+          name: "Fork Slash Repro",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client1.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create-proj",
+      );
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-parent-turn",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-fork-slash",
+          threadId: "th-parent",
+          turnId: "turn-parent-1",
+          userMessageId: "u-parent-1",
+          text: "Original parent task",
+        },
+      });
+      await waitForTurnStatus(client1, "turn-parent-1", "completed");
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-fork-codex",
+        payload: {
+          type: "ForkThread",
+          projectId: "proj-fork-slash",
+          sourceThreadId: "th-parent",
+          engine: "codex",
+          title: "Forked to Codex",
+        },
+      });
+      await client1.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-fork-codex",
+      );
+      const forkedThread = Object.values(server1.commandQueue.getState().threads).find(
+        (t) => t.projectId === "proj-fork-slash" && t.origin === "fork",
+      );
+      expect(forkedThread).toBeDefined();
+      forkedThreadId = forkedThread?.id ?? "";
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-fork-slash-1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-fork-slash",
+          threadId: forkedThreadId,
+          turnId: "turn-fork-1",
+          userMessageId: "u-fork-1",
+          text: "/status",
+        },
+      });
+      await waitForTurnStatus(client1, "turn-fork-1", "completed");
+    } finally {
+      await client1.close();
+      await server1.shutdown();
+    }
+
+    const server2 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+    activeServers.push(server2);
+
+    const client2 = await TestWsClient.connect(server2.wsUrl);
+    try {
+      client2.send({ t: "subscribe", projectId: "proj-fork-slash", liveThreads: [] });
+      await client2.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client2.send({
+        t: "command",
+        commandId: "cmd-fork-normal-2",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-fork-slash",
+          threadId: forkedThreadId,
+          turnId: "turn-fork-2",
+          userMessageId: "u-fork-2",
+          text: "Continue forked work",
+        },
+      });
+      await waitForTurnStatus(client2, "turn-fork-2", "completed");
+
+      const logEntries = readJsonlLog(logPath) as Array<{
+        event: string;
+        engine: string;
+        promptText?: string;
+      }>;
+      const codexPrompts = logEntries.filter(
+        (e) => e.engine === "codex" && e.event === "session_prompt",
+      );
+      expect(codexPrompts).toHaveLength(2);
+      expect(codexPrompts[1]?.promptText).toContain("[Rehydration Handoff Packet — Generation 1]");
+      expect(codexPrompts[1]?.promptText).toContain("reason=fork)");
+      expect(codexPrompts[1]?.promptText).toContain("Original parent task");
+      expect(codexPrompts[1]?.promptText).toContain("/status");
+    } finally {
+      await client2.close();
+    }
+  }, 15_000);
+
+  it("preserves interruption notice across an intervening engine-handled slash command turn", async () => {
+    const dir = makeTempDir("rehydration-interrupt-slash-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-events.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    const origPrompt = AcpSessionClient.prototype.prompt;
+    let releasePrompt!: () => void;
+    let signalPromptEntered!: () => void;
+    const promptEntered = new Promise<void>((res) => {
+      signalPromptEntered = res;
+    });
+
+    try {
+      client.send({ t: "subscribe", projectId: "proj-int-slash", liveThreads: [] });
+      await client.waitFor((f: ServerFrame) => f.t === "snapshot");
+      client.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-int-slash",
+          repoId: "repo-int-slash",
+          primaryThreadId: "th-int",
+          name: "Interrupt Slash",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "codex",
+          defaultWorkerEngine: "claude",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      client.send({
+        t: "command",
+        commandId: "cmd-1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-int-slash",
+          threadId: "th-int",
+          turnId: "turn-int-1",
+          userMessageId: "u-int-1",
+          text: "Start baseline work",
+        },
+      });
+      await waitForTurnStatus(client, "turn-int-1", "completed");
+
+      const promptSpy = vi
+        .spyOn(AcpSessionClient.prototype, "prompt")
+        .mockImplementationOnce(async function (this: AcpSessionClient) {
+          signalPromptEntered();
+          await new Promise<void>((res) => {
+            releasePrompt = res;
+          });
+          return {
+            sessionId: this.getSessionId() ?? "s-mock",
+            stopReason: "cancelled",
+            cancelSemantics: this.getCancelSemantics(),
+            rewound: false,
+            rawResult: { stopReason: "cancelled" },
+          };
+        })
+        .mockImplementation(origPrompt);
+
+      try {
+        client.send({
+          t: "command",
+          commandId: "cmd-2",
+          payload: {
+            type: "SendPrompt",
+            projectId: "proj-int-slash",
+            threadId: "th-int",
+            turnId: "turn-int-2",
+            userMessageId: "u-int-2",
+            text: "Editing files before interruption",
+          },
+        });
+        await promptEntered;
+
+        client.send({
+          t: "command",
+          commandId: "cmd-cancel-2",
+          payload: {
+            type: "CancelTurn",
+            projectId: "proj-int-slash",
+            threadId: "th-int",
+            turnId: "turn-int-2",
+            reason: "user_cancelled",
+          },
+        });
+        releasePrompt();
+        await waitForTurnStatus(client, "turn-int-2", "interrupted");
+      } finally {
+        promptSpy.mockRestore();
+      }
+
+      client.send({
+        t: "command",
+        commandId: "cmd-3-status",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-int-slash",
+          threadId: "th-int",
+          turnId: "turn-int-3",
+          userMessageId: "u-int-3",
+          text: "/status",
+        },
+      });
+      await waitForTurnStatus(client, "turn-int-3", "completed");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-4-continue",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-int-slash",
+          threadId: "th-int",
+          turnId: "turn-int-4",
+          userMessageId: "u-int-4",
+          text: "Continue editing",
+        },
+      });
+      await waitForTurnStatus(client, "turn-int-4", "completed");
+
+      const codexPrompts = (
+        readJsonlLog(logPath) as Array<{ event: string; engine: string; promptText?: string }>
+      ).filter((e) => e.engine === "codex" && e.event === "session_prompt");
+      const lastPrompt = codexPrompts.at(-1)?.promptText ?? "";
+      expect(lastPrompt).toContain(
+        "Previous turn was interrupted; verify git status before continuing",
+      );
+      expect(lastPrompt).toContain("Continue editing");
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
+  it("preserves parent fork history when a forked thread sends a slash command and then switches engine before its first normal turn", async () => {
+    const dir = makeTempDir("rehydration-fork-switch-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-events.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "proj-fork-sw", liveThreads: [] });
+      await client.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-fork-sw",
+          repoId: "repo-fork-sw",
+          primaryThreadId: "th-parent-sw",
+          name: "Fork Switch",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      client.send({
+        t: "command",
+        commandId: "cmd-parent-1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-fork-sw",
+          threadId: "th-parent-sw",
+          turnId: "turn-parent-sw-1",
+          userMessageId: "u-parent-sw-1",
+          text: "Important parent discovery",
+        },
+      });
+      await waitForTurnStatus(client, "turn-parent-sw-1", "completed");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-fork",
+        payload: {
+          type: "ForkThread",
+          projectId: "proj-fork-sw",
+          sourceThreadId: "th-parent-sw",
+          engine: "codex",
+          title: "Forked Codex then Claude",
+        },
+      });
+      await client.waitFor((f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-fork");
+      const forkedThread = Object.values(server.commandQueue.getState().threads).find(
+        (t) => t.projectId === "proj-fork-sw" && t.origin === "fork",
+      );
+      expect(forkedThread).toBeDefined();
+      const forkedId = forkedThread?.id ?? "";
+
+      client.send({
+        t: "command",
+        commandId: "cmd-fork-slash",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-fork-sw",
+          threadId: forkedId,
+          turnId: "turn-fork-sw-1",
+          userMessageId: "u-fork-sw-1",
+          text: "/status",
+        },
+      });
+      await waitForTurnStatus(client, "turn-fork-sw-1", "completed");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-switch-claude",
+        payload: {
+          type: "SwitchEngine",
+          projectId: "proj-fork-sw",
+          threadId: forkedId,
+          engine: "claude",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-switch-claude",
+      );
+
+      client.send({
+        t: "command",
+        commandId: "cmd-fork-normal",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-fork-sw",
+          threadId: forkedId,
+          turnId: "turn-fork-sw-2",
+          userMessageId: "u-fork-sw-2",
+          text: "Implement switched fork task",
+        },
+      });
+      await waitForTurnStatus(client, "turn-fork-sw-2", "completed");
+
+      const claudePrompts = (
+        readJsonlLog(logPath) as Array<{ event: string; engine: string; promptText?: string }>
+      ).filter((e) => e.engine === "claude" && e.event === "session_prompt");
+      const switchedForkPrompt = claudePrompts.at(-1)?.promptText ?? "";
+      expect(switchedForkPrompt).toContain("[Rehydration Handoff Packet — Generation 2]");
+      expect(switchedForkPrompt).toContain("codex -> claude");
+      expect(switchedForkPrompt).toContain("Important parent discovery");
+      expect(switchedForkPrompt).toContain("/status");
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
+  it("requeues deferred Coordinator inbox BEFORE prompt() runs so crash mid-slash-command does not lose inbox notifications", async () => {
+    const dir = makeTempDir("rehydration-inbox-crash-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-events.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+    const server1 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+      },
+    });
+    activeServers.push(server1);
+
+    const client1 = await TestWsClient.connect(server1.wsUrl);
+    const origPrompt = AcpSessionClient.prototype.prompt;
+    let releaseSlashPrompt!: () => void;
+    let signalSlashPromptEntered!: () => void;
+    const slashPromptEntered = new Promise<void>((res) => {
+      signalSlashPromptEntered = res;
+    });
+    let observedDeliveredDuringPrompt = -1;
+    let observedPersistedStatusDuringPrompt: string | undefined;
+
+    try {
+      client1.send({ t: "subscribe", projectId: "proj-inbox-crash", liveThreads: [] });
+      await client1.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client1.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-inbox-crash",
+          repoId: "repo-inbox-crash",
+          primaryThreadId: "th-coord-crash",
+          name: "Inbox Crash Safety",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "codex",
+          defaultWorkerEngine: "claude",
+        },
+      });
+      await client1.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      await server1.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-inbox-crash",
+          itemId: "inbox-crash-1",
+          threadId: "th-coord-crash",
+          kind: "worker_finished",
+          refId: "th-worker-crash",
+          refRev: 1,
+          wakes: false,
+          trustLevel: "trusted",
+          summary: "Worker completed critical migration",
+        },
+      });
+
+      const promptSpy = vi
+        .spyOn(AcpSessionClient.prototype, "prompt")
+        .mockImplementationOnce(async function (this: AcpSessionClient) {
+          observedDeliveredDuringPrompt = server1.commandQueue.getDeliveredInboxItemsForTurn(
+            "th-coord-crash",
+            "turn-slash-crash",
+          ).length;
+          observedPersistedStatusDuringPrompt =
+            server1.mainDb.readOrchestratorState()?.inboxItems["inbox-crash-1"]?.status;
+          signalSlashPromptEntered();
+          await new Promise<void>((res) => {
+            releaseSlashPrompt = res;
+          });
+          return {
+            sessionId: this.getSessionId() ?? "s-mock",
+            stopReason: "cancelled",
+            cancelSemantics: this.getCancelSemantics(),
+            rewound: false,
+            rawResult: { stopReason: "cancelled" },
+          };
+        })
+        .mockImplementation(origPrompt);
+
+      try {
+        client1.send({
+          t: "command",
+          commandId: "cmd-slash-crash",
+          payload: {
+            type: "SendPrompt",
+            projectId: "proj-inbox-crash",
+            threadId: "th-coord-crash",
+            turnId: "turn-slash-crash",
+            userMessageId: "u-slash-crash",
+            text: "/status",
+          },
+        });
+        await slashPromptEntered;
+        expect(observedDeliveredDuringPrompt).toBe(0);
+        expect(observedPersistedStatusDuringPrompt).toBe("pending");
+      } finally {
+        releaseSlashPrompt?.();
+        promptSpy.mockRestore();
+      }
+    } finally {
+      await client1.close();
+      await server1.shutdown();
+    }
+
+    const server2 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+      },
+    });
+    activeServers.push(server2);
+
+    const client2 = await TestWsClient.connect(server2.wsUrl);
+    try {
+      client2.send({ t: "subscribe", projectId: "proj-inbox-crash", liveThreads: [] });
+      await client2.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client2.send({
+        t: "command",
+        commandId: "cmd-after-crash",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-inbox-crash",
+          threadId: "th-coord-crash",
+          turnId: "turn-after-crash",
+          userMessageId: "u-after-crash",
+          text: "Proceed after restart",
+        },
+      });
+      await waitForTurnStatus(client2, "turn-after-crash", "completed");
+
+      const codexPrompts = (
+        readJsonlLog(logPath) as Array<{ event: string; engine: string; promptText?: string }>
+      ).filter((e) => e.engine === "codex" && e.event === "session_prompt");
+      expect(codexPrompts.at(-1)?.promptText).toContain("[Pending Inbox Notifications]");
+      expect(codexPrompts.at(-1)?.promptText).toContain("Worker completed critical migration");
+    } finally {
+      await client2.close();
+    }
+  }, 15_000);
+
+  it("prepends Interruption Notice to /btw Brief Packet when an initial /btw turn is interrupted before contractVersionInjected advances", async () => {
+    const dir = makeTempDir("rehydration-btw-int-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-events.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        grok: {
+          engine: "grok",
+          command: process.execPath,
+          args: [mockScript, "--engine", "grok"],
+        },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    const origPrompt = AcpSessionClient.prototype.prompt;
+    let releasePrompt!: () => void;
+    let signalPromptEntered!: () => void;
+    const promptEntered = new Promise<void>((res) => {
+      signalPromptEntered = res;
+    });
+
+    try {
+      client.send({ t: "subscribe", projectId: "proj-btw-int", liveThreads: [] });
+      await client.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-btw-int",
+          repoId: "repo-btw-int",
+          primaryThreadId: "th-btw-coord",
+          name: "Btw Interrupt",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "grok",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      let btwWorkerId = "";
+      let initialTurnId = "";
+      const promptSpy = vi
+        .spyOn(AcpSessionClient.prototype, "prompt")
+        .mockImplementationOnce(async function (this: AcpSessionClient) {
+          signalPromptEntered();
+          await new Promise<void>((res) => {
+            releasePrompt = res;
+          });
+          return {
+            sessionId: this.getSessionId() ?? "s-grok",
+            stopReason: "cancelled",
+            cancelSemantics: this.getCancelSemantics(),
+            rewound: true,
+            rawResult: { stopReason: "cancelled" },
+          };
+        })
+        .mockImplementation(origPrompt);
+
+      try {
+        client.send({
+          t: "command",
+          commandId: "cmd-btw-launch",
+          payload: {
+            type: "BtwRequested",
+            projectId: "proj-btw-int",
+            coordinatorThreadId: "th-btw-coord",
+            text: "Initial btw task",
+            engine: "grok",
+          },
+        });
+        await promptEntered;
+
+        const stateSnapshot = server.commandQueue.getState();
+        const btwThread = Object.values(stateSnapshot.threads).find(
+          (t) => t.projectId === "proj-btw-int" && t.origin === "btw",
+        );
+        expect(btwThread).toBeDefined();
+        btwWorkerId = btwThread?.id ?? "";
+        const initialTurn = Object.values(stateSnapshot.turns).find(
+          (t) => t.threadId === btwWorkerId,
+        );
+        expect(initialTurn).toBeDefined();
+        initialTurnId = initialTurn?.id ?? "";
+
+        client.send({
+          t: "command",
+          commandId: "cmd-cancel-btw",
+          payload: {
+            type: "CancelTurn",
+            projectId: "proj-btw-int",
+            threadId: btwWorkerId,
+            turnId: initialTurnId,
+            reason: "user_cancelled",
+          },
+        });
+        releasePrompt();
+        await waitForTurnStatus(client, initialTurnId, "interrupted");
+      } finally {
+        promptSpy.mockRestore();
+      }
+
+      client.send({
+        t: "command",
+        commandId: "cmd-btw-retry",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-btw-int",
+          threadId: btwWorkerId,
+          turnId: "turn-btw-retry",
+          userMessageId: "u-btw-retry",
+          text: "Retry btw work",
+        },
+      });
+      await waitForTurnStatus(client, "turn-btw-retry", "completed");
+
+      const grokPrompts = (
+        readJsonlLog(logPath) as Array<{ event: string; engine: string; promptText?: string }>
+      ).filter((e) => e.engine === "grok" && e.event === "session_prompt");
+      const lastPrompt = grokPrompts.at(-1)?.promptText ?? "";
+      expect(lastPrompt).toContain(
+        "[Interruption Notice] Previous turn was interrupted; verify git status before continuing",
+      );
+      expect(lastPrompt).toContain("Retry btw work");
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
+  it("preserves Rehydration Packet and pending inbox across Claude /usage local command before next normal prompt", async () => {
+    const dir = makeTempDir("rehydration-claude-usage-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-events.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "proj-cu", liveThreads: [] });
+      await client.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-cu",
+          repoId: "repo-cu",
+          primaryThreadId: "th-coord-cu",
+          name: "Claude Usage Repro",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "codex",
+          defaultWorkerEngine: "claude",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      client.send({
+        t: "command",
+        commandId: "cmd-t1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-cu",
+          threadId: "th-coord-cu",
+          turnId: "turn-cu-1",
+          userMessageId: "u-cu-1",
+          text: "Baseline codex history",
+        },
+      });
+      await waitForTurnStatus(client, "turn-cu-1", "completed");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-switch",
+        payload: {
+          type: "SwitchEngine",
+          projectId: "proj-cu",
+          threadId: "th-coord-cu",
+          engine: "claude",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-switch",
+      );
+
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-cu",
+          itemId: "inbox-cu-1",
+          threadId: "th-coord-cu",
+          kind: "worker_finished",
+          refId: "th-worker-cu",
+          refRev: 1,
+          wakes: false,
+          trustLevel: "trusted",
+          summary: "Worker finished migration task",
+        },
+      });
+
+      client.send({
+        t: "command",
+        commandId: "cmd-usage",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-cu",
+          threadId: "th-coord-cu",
+          turnId: "turn-cu-2",
+          userMessageId: "u-cu-2",
+          text: "/usage",
+        },
+      });
+      await waitForTurnStatus(client, "turn-cu-2", "completed");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-t3",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-cu",
+          threadId: "th-coord-cu",
+          turnId: "turn-cu-3",
+          userMessageId: "u-cu-3",
+          text: "Continue on Claude",
+        },
+      });
+      await waitForTurnStatus(client, "turn-cu-3", "completed");
+
+      const claudePrompts = (
+        readJsonlLog(logPath) as Array<{
+          event: string;
+          engine: string;
+          promptText?: string;
+          promptBlocks?: Array<{ type: string; text?: string }>;
+        }>
+      ).filter((e) => e.engine === "claude" && e.event === "session_prompt");
+      expect(claudePrompts).toHaveLength(2);
+      expect(claudePrompts[0]?.promptBlocks).toEqual([{ type: "text", text: "/usage" }]);
+      expect(claudePrompts[1]?.promptText).toContain("[Rehydration Handoff Packet — Generation 2]");
+      expect(claudePrompts[1]?.promptText).toContain("Baseline codex history");
+      expect(claudePrompts[1]?.promptText).toContain("[Pending Inbox Notifications]");
+      expect(claudePrompts[1]?.promptText).toContain("Worker finished migration task");
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
+  it("treats project-defined .claude/commands/new.md as a normal model turn rather than a Claude local clear command", async () => {
+    const dir = makeTempDir("rehydration-claude-custom-new-");
+    const repoPath = createTempGitRepo(dir);
+    mkdirSync(join(repoPath, ".claude", "commands"), { recursive: true });
+    writeFileSync(
+      join(repoPath, ".claude", "commands", "new.md"),
+      "---\ndescription: Create new UI component\n---\nGenerate a new component for $ARGUMENTS\n",
+    );
+    execFileSync("git", ["add", ".claude/commands/new.md"], { cwd: repoPath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "Add project /new command"], {
+      cwd: repoPath,
+      stdio: "ignore",
+    });
+
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-events.jsonl");
+    const mockScript = writeMultiEngineMockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: {
+        claude: {
+          engine: "claude",
+          command: process.execPath,
+          args: [mockScript, "--engine", "claude"],
+        },
+        codex: {
+          engine: "codex",
+          command: process.execPath,
+          args: [mockScript, "--engine", "codex"],
+        },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "proj-newcmd", liveThreads: [] });
+      await client.waitFor((f: ServerFrame) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-newcmd",
+          repoId: "repo-newcmd",
+          primaryThreadId: "th-coord-newcmd",
+          name: "Custom /new Command",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor(
+        (f: ServerFrame) => f.t === "command.ack" && f.commandId === "cmd-create",
+      );
+
+      client.send({
+        t: "command",
+        commandId: "cmd-new-btn",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-newcmd",
+          threadId: "th-coord-newcmd",
+          turnId: "turn-new-1",
+          userMessageId: "u-new-1",
+          text: "/new Button",
+        },
+      });
+      await waitForTurnStatus(client, "turn-new-1", "completed");
+
+      const claudePrompts = (
+        readJsonlLog(logPath) as Array<{
+          event: string;
+          engine: string;
+          promptBlocks?: Array<{ type: string; text?: string }>;
+        }>
+      ).filter((e) => e.engine === "claude" && e.event === "session_prompt");
+      expect(claudePrompts).toHaveLength(1);
+      expect(claudePrompts[0]?.promptBlocks).toHaveLength(2);
+      expect(claudePrompts[0]?.promptBlocks?.[0]?.text).toContain("[Role Contract v1]");
+      expect(claudePrompts[0]?.promptBlocks?.[1]).toEqual({ type: "text", text: "/new Button" });
     } finally {
       await client.close();
     }

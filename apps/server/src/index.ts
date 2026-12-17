@@ -13,6 +13,7 @@ export * from "./remote/pairing.js";
 export * from "./remote/push-dispatcher.js";
 export * from "./remote/tailscale.js";
 export * from "./runtime/caffeinate.js";
+export * from "./runtime/command-catalog.js";
 export * from "./runtime/command-queue.js";
 export * from "./runtime/control-socket.js";
 export * from "./runtime/daemon-lifecycle.js";
