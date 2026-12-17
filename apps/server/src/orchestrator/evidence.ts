@@ -1,4 +1,6 @@
 import {
+  ALL_ROUTING_SLOTS,
+  BUILTIN_EXECUTION_PROFILES,
   CHAT_SCOPE,
   type Decision,
   type DecisionBlockingScope,
@@ -8,19 +10,25 @@ import {
   type DecisionRiskLevel,
   type DomainEvent,
   EMPTY_TEST_DELTA_SUMMARY,
+  type ExecutionPlan,
   type ExecutionPlanNode,
+  type IntegrationTrain,
   type Permission,
   type Project,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
   type RoutingOutcome,
+  type RoutingSlot,
   resolveProjectRepairSettings,
   resolveThreadEvidenceFields,
   type Thread,
   type TrustLevel,
   type Turn,
+  type VerificationCommandSpec,
   type VerificationRequestedScope,
   type VerificationRun,
+  type VerificationSandboxMode,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 
 /** Minimal state view needed by pure Evidence & Decision helpers. */
@@ -802,4 +810,549 @@ export function isLocalBaseRef(
     return true;
   }
   return baseRef.startsWith("refs/heads/");
+}
+
+const VALID_ROUTING_SLOT_SET = new Set<string>(ALL_ROUTING_SLOTS);
+
+export interface RoutingOverrideTarget {
+  readonly slot: RoutingSlot;
+  readonly profileId: string;
+}
+
+function tryValidateRoutingPair(
+  rawSlot: unknown,
+  rawProfileId: unknown,
+): RoutingOverrideTarget | null {
+  if (typeof rawSlot !== "string" || typeof rawProfileId !== "string") {
+    return null;
+  }
+  const slot = rawSlot.trim();
+  const profileId = rawProfileId.trim();
+  if (VALID_ROUTING_SLOT_SET.has(slot) && Object.hasOwn(BUILTIN_EXECUTION_PROFILES, profileId)) {
+    return { slot: slot as RoutingSlot, profileId };
+  }
+  return null;
+}
+
+function tryExtractFromRecord(
+  record: Readonly<Record<string, unknown>>,
+): RoutingOverrideTarget | null {
+  const direct =
+    tryValidateRoutingPair(record["slot"], record["profileId"]) ??
+    tryValidateRoutingPair(record["slot"], record["recommendedProfileId"]);
+  if (direct) {
+    return direct;
+  }
+  const overrides = record["slotProfileOverrides"];
+  if (typeof overrides === "object" && overrides !== null && !Array.isArray(overrides)) {
+    for (const [k, v] of Object.entries(overrides as Record<string, unknown>)) {
+      const pair = tryValidateRoutingPair(k, v);
+      if (pair) {
+        return pair;
+      }
+    }
+  }
+  return null;
+}
+
+function tryExtractFromText(raw: string | null | undefined): RoutingOverrideTarget | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const recHit = tryExtractFromRecord(parsed as Record<string, unknown>);
+        if (recHit) {
+          return recHit;
+        }
+      }
+    } catch {
+      // Fall through to token parsing
+    }
+  }
+
+  // Delimited token scan (supports "rec:<slot>:<profileId>", "apply:<slot>=<profileId>", "slot -> profileId", etc.)
+  const tokens = trimmed
+    .split(/[\s:,;/|=()[\]{}'"`]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+
+  let foundSlot: RoutingSlot | null = null;
+  let foundProfileId: string | null = null;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] as string;
+    if (VALID_ROUTING_SLOT_SET.has(tok)) {
+      const next = tokens[i + 1];
+      if (next && Object.hasOwn(BUILTIN_EXECUTION_PROFILES, next)) {
+        return { slot: tok as RoutingSlot, profileId: next };
+      }
+      if (!foundSlot) {
+        foundSlot = tok as RoutingSlot;
+      }
+    } else if (Object.hasOwn(BUILTIN_EXECUTION_PROFILES, tok) && !foundProfileId) {
+      foundProfileId = tok;
+    }
+  }
+  if (foundSlot && foundProfileId) {
+    return { slot: foundSlot, profileId: foundProfileId };
+  }
+  return null;
+}
+
+/**
+ * Extracts the target `{ slot, profileId }` for `AC-803` `routing_recommendation` decisions
+ * from `chosenOption`, `decision.sourceRefId`, or `decision.evidence`.
+ */
+export function extractRoutingRecommendationOverride(
+  decision: Pick<Decision, "sourceRefId" | "evidence" | "question">,
+  chosenOption: DecisionOption,
+): RoutingOverrideTarget | null {
+  const optionRecord = chosenOption as unknown as Record<string, unknown>;
+  const fromOptionRecord = tryExtractFromRecord(optionRecord);
+  if (fromOptionRecord) {
+    return fromOptionRecord;
+  }
+  const fromOptionText =
+    tryExtractFromText(chosenOption.action) ??
+    tryExtractFromText(chosenOption.consequenceSummary) ??
+    tryExtractFromText(chosenOption.description);
+  if (fromOptionText) {
+    return fromOptionText;
+  }
+
+  const fromSourceRef = tryExtractFromText(decision.sourceRefId);
+  if (fromSourceRef) {
+    return fromSourceRef;
+  }
+
+  if (decision.evidence) {
+    const evRecord = decision.evidence as unknown as Record<string, unknown>;
+    const fromEvRecord = tryExtractFromRecord(evRecord);
+    if (fromEvRecord) {
+      return fromEvRecord;
+    }
+    const fromEvText = tryExtractFromText(decision.evidence.summary);
+    if (fromEvText) {
+      return fromEvText;
+    }
+  }
+
+  return tryExtractFromText(decision.question);
+}
+
+export function buildDecisionAnswerPromptText(input: {
+  readonly decision: Pick<Decision, "id" | "kind" | "question" | "options" | "reason">;
+  readonly chosenOptionId: string;
+  readonly responseNote?: string | null;
+  readonly recordedToDecisionsDoc?: boolean;
+}): string {
+  const option = input.decision.options.find((o) => o.id === input.chosenOptionId);
+  const optionLabel = option?.label ?? input.chosenOptionId;
+  const lines: string[] = [
+    `[Decision Answer] ${input.decision.question}`,
+    `- Decision ID: ${input.decision.id}`,
+    `- Selected Option: ${optionLabel} (${input.chosenOptionId})`,
+  ];
+  if (option?.consequenceSummary) {
+    lines.push(`- Expected Action: ${option.consequenceSummary}`);
+  }
+  const trimmedNote = input.responseNote?.trim() ?? "";
+  if (trimmedNote.length > 0) {
+    lines.push(`- Note: ${trimmedNote}`);
+  }
+  if (input.recordedToDecisionsDoc) {
+    lines.push("- Recorded to Shared Context: decisions");
+  }
+  lines.push(
+    '- Continue your assigned task incorporating this decision and call finish({ status: "done", summary, nextSteps? }) when ready.',
+  );
+  return lines.join("\n");
+}
+
+export function buildPlanApprovalDecision(input: {
+  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly ctx: EvidenceDecisionContext;
+  readonly decisionId: string;
+  readonly plan: ExecutionPlan;
+  readonly nodes: readonly ExecutionPlanNode[];
+  readonly trustLevel: TrustLevel;
+  readonly isPatch: boolean;
+  readonly patchReason?: string;
+}): Decision {
+  const hasExtra = input.plan.permissionEnvelope.extraAllowedCommands.length > 0;
+  const riskLevel: DecisionRiskLevel =
+    input.trustLevel === "untrusted" || hasExtra ? "high" : "medium";
+  const pendingNodeIds = input.nodes
+    .filter((n) => n.status === "pending" || n.status === "ready")
+    .map((n) => n.nodeId);
+  const repoCount = input.plan.permissionEnvelope.allowedRepoIds.length;
+  return {
+    id: input.decisionId,
+    projectId: input.plan.projectId,
+    threadId: input.plan.coordinatorThreadId,
+    kind: "plan_approval",
+    status: "pending",
+    trustLevel: input.trustLevel,
+    sourceRefId: input.plan.id,
+    riskLevel,
+    reason: input.isPatch ? "plan_patch" : "plan_approval",
+    question: input.isPatch
+      ? `Approve patch to plan "${input.plan.title}": ${input.patchReason ?? "update nodes"}?`
+      : `Approve execution plan "${input.plan.title}" (${input.nodes.length} node(s))?`,
+    options: [
+      {
+        id: "approve",
+        label: input.isPatch ? "Approve plan patch" : "Approve plan & envelope",
+        consequenceSummary: `Allow worktree execution across ${repoCount} repo(s) and launch ready nodes`,
+        riskLevel,
+        action: "approve",
+      },
+      {
+        id: "reject",
+        label: "Reject",
+        consequenceSummary: input.isPatch ? "Reject patch" : "Cancel execution plan",
+        riskLevel: "low",
+        action: "reject",
+      },
+    ],
+    recommendedOptionId: input.trustLevel === "untrusted" ? null : "approve",
+    evidence: {
+      summary: `${input.plan.goal} (${input.nodes.length} node(s), rev=${input.plan.revision})`,
+    },
+    blockingScope: buildBlockingScope(
+      input.state,
+      input.plan.projectId,
+      [],
+      pendingNodeIds,
+      `${pendingNodeIds.length} pending plan node(s) awaiting plan approval`,
+    ),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
+}
+
+export function buildEscalateQuestionDecision(input: {
+  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly ctx: EvidenceDecisionContext;
+  readonly decisionId: string;
+  readonly projectId: string;
+  readonly sourceRefId: string;
+  readonly question: string;
+  readonly options: readonly DecisionOption[];
+  readonly recommendedOptionId: string | null;
+  readonly blockedThreadIds: readonly string[];
+  readonly blockedNodeIds: readonly string[];
+  readonly impactSummary?: string;
+  readonly reason: string;
+  readonly trustLevel: TrustLevel;
+}): Decision {
+  const rank: Readonly<Record<DecisionRiskLevel, number>> = {
+    low: 0,
+    medium: 1,
+    high: 2,
+    critical: 3,
+  };
+  let maxRisk: DecisionRiskLevel = input.trustLevel === "untrusted" ? "high" : "low";
+  for (const opt of input.options) {
+    if (rank[opt.riskLevel] > rank[maxRisk]) {
+      maxRisk = opt.riskLevel;
+    }
+  }
+  return {
+    id: input.decisionId,
+    projectId: input.projectId,
+    threadId: input.blockedThreadIds.length === 1 ? (input.blockedThreadIds[0] ?? null) : null,
+    kind: "question",
+    status: "pending",
+    trustLevel: input.trustLevel,
+    sourceRefId: input.sourceRefId,
+    riskLevel: maxRisk,
+    reason: input.reason,
+    question: input.question,
+    options: input.options,
+    recommendedOptionId: input.trustLevel === "untrusted" ? null : input.recommendedOptionId,
+    evidence: {
+      summary: `Compressed question blocking ${input.blockedThreadIds.length} worker(s)`,
+    },
+    blockingScope: buildBlockingScope(
+      input.state,
+      input.projectId,
+      input.blockedThreadIds,
+      input.blockedNodeIds,
+      input.impactSummary,
+    ),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
+}
+
+export function buildIntegrationTrainAdoptDecision(input: {
+  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly ctx: EvidenceDecisionContext;
+  readonly train: IntegrationTrain;
+  readonly trustLevel: TrustLevel;
+  readonly reviewVerdict?: ReviewVerdict;
+}): Decision {
+  const requestChanges = input.reviewVerdict?.verdict === "request_changes";
+  const memberThreadIds = input.train.members.map((m) => m.threadId);
+  return {
+    id: input.ctx.nextId(),
+    projectId: input.train.projectId,
+    threadId: memberThreadIds[0] ?? null,
+    kind: "adopt",
+    status: "pending",
+    trustLevel: input.trustLevel,
+    sourceRefId: input.train.id,
+    riskLevel: requestChanges ? "medium" : "low",
+    reason: "integration_train_passed",
+    question: requestChanges
+      ? `Integration train (${memberThreadIds.length} workers) passed verification, but audit requested changes.`
+      : `Integration train (${memberThreadIds.length} workers) passed verification & audit. Adopt combined changes?`,
+    options: [
+      {
+        id: "merge",
+        label: "Merge integrated tree",
+        consequenceSummary: "Atomically adopt integration train combinedTreeHash into base branch",
+        riskLevel: "low",
+        action: "merge",
+      },
+      {
+        id: "pr",
+        label: "Create integrated PR",
+        consequenceSummary: "Push integration train verified tree to PR branch",
+        riskLevel: "low",
+        action: "pr",
+      },
+      {
+        id: "discard",
+        label: "Discard",
+        consequenceSummary: "Close integration train without adopting",
+        riskLevel: "medium",
+        action: "discard",
+      },
+    ],
+    recommendedOptionId: input.trustLevel === "trusted" && !requestChanges ? "merge" : null,
+    evidence: {
+      verificationRunId: input.train.verificationRunId,
+      ...(input.reviewVerdict ? { reviewVerdictId: input.reviewVerdict.id } : {}),
+      baseSha: input.train.baseSha,
+      mergedTreeHash: input.train.combinedTreeHash,
+      summary: input.reviewVerdict
+        ? `Integration train passed (${memberThreadIds.length} members); review=${input.reviewVerdict.verdict}`
+        : `Integration train passed (${memberThreadIds.length} members)`,
+    },
+    blockingScope: buildBlockingScope(
+      input.state,
+      input.train.projectId,
+      [],
+      [],
+      `Combined ${memberThreadIds.length} verified branch(es) ready for adoption`,
+    ),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
+}
+
+export function buildCrossRepoAdoptDecision(input: {
+  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly ctx: EvidenceDecisionContext;
+  readonly plan: ExecutionPlan;
+  readonly nodes: readonly ExecutionPlanNode[];
+  readonly trustLevel: TrustLevel;
+  readonly reviewVerdict?: ReviewVerdict;
+}): Decision {
+  const repoIds = Array.from(
+    new Set(input.nodes.filter((n) => n.status !== "cancelled").map((n) => n.repoId)),
+  );
+  return {
+    id: input.ctx.nextId(),
+    projectId: input.plan.projectId,
+    threadId: null,
+    kind: "adopt",
+    status: "pending",
+    trustLevel: input.trustLevel,
+    sourceRefId: input.plan.id,
+    riskLevel: "low",
+    reason: "cross_repo_plan_verified",
+    question: `All ${repoIds.length} repositories in "${input.plan.title}" verified. Create linked PRs or adopt?`,
+    options: [
+      {
+        id: "create_linked_prs",
+        label: "Create linked PRs",
+        consequenceSummary: `Push verified trees and link PRs across ${repoIds.length} repositories`,
+        riskLevel: "low",
+        action: "pr",
+      },
+      {
+        id: "merge",
+        label: "Merge all verified repos",
+        consequenceSummary: `Atomically adopt verified trees across ${repoIds.length} repositories`,
+        riskLevel: "medium",
+        action: "merge",
+      },
+      {
+        id: "discard",
+        label: "Discard",
+        consequenceSummary: "Close cross-repo plan adoption without merging",
+        riskLevel: "medium",
+        action: "discard",
+      },
+    ],
+    recommendedOptionId: input.trustLevel === "trusted" ? "create_linked_prs" : null,
+    evidence: {
+      ...(input.reviewVerdict ? { reviewVerdictId: input.reviewVerdict.id } : {}),
+      summary: `Cross-repo plan "${input.plan.title}" verified across ${repoIds.join(", ")}`,
+    },
+    blockingScope: buildBlockingScope(
+      input.state,
+      input.plan.projectId,
+      [],
+      [],
+      `Verified across ${repoIds.length} repositories`,
+    ),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
+}
+
+export function buildIntegrationTrainRepairDecision(input: {
+  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly ctx: EvidenceDecisionContext;
+  readonly train: IntegrationTrain;
+  readonly reason: string;
+  readonly trustLevel: TrustLevel;
+}): Decision {
+  const blockedThreadIds = input.train.conflictingThreadId
+    ? [input.train.conflictingThreadId]
+    : input.train.members.map((m) => m.threadId);
+  const blockedNodeIds = input.train.targetNodeId ? [input.train.targetNodeId] : [];
+  return {
+    id: input.ctx.nextId(),
+    projectId: input.train.projectId,
+    threadId: blockedThreadIds[0] ?? null,
+    kind: "repair_exhausted",
+    status: "pending",
+    trustLevel: input.trustLevel,
+    sourceRefId: input.train.id,
+    riskLevel: "medium",
+    reason: input.reason,
+    question:
+      input.train.status === "unmergeable"
+        ? `Integration train "${input.train.id}" encountered merge conflicts.`
+        : `Integration train "${input.train.id}" halted (${input.reason}).`,
+    options: [
+      {
+        id: "rerun",
+        label: "Re-run integration train",
+        consequenceSummary: "Queue a fresh integration train run across current member checkpoints",
+        riskLevel: "low",
+        action: "rerun",
+      },
+      {
+        id: "dismiss",
+        label: "Dismiss",
+        consequenceSummary: "Leave integration train halted",
+        riskLevel: "low",
+        action: "dismiss",
+      },
+    ],
+    recommendedOptionId: null,
+    evidence: {
+      verificationRunId: input.train.verificationRunId,
+      baseSha: input.train.baseSha,
+      mergedTreeHash: input.train.combinedTreeHash,
+      summary:
+        input.train.conflictingFiles.length > 0
+          ? `Conflicting files: ${input.train.conflictingFiles.join(", ")}`
+          : `Integration train status=${input.train.status} (${input.reason})`,
+    },
+    blockingScope: buildBlockingScope(
+      input.state,
+      input.train.projectId,
+      blockedThreadIds,
+      blockedNodeIds,
+    ),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
+}
+
+export function buildWorkspaceVerificationApprovalDecision(input: {
+  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly ctx: EvidenceDecisionContext;
+  readonly decisionId: string;
+  readonly run: WorkspaceVerificationRun;
+  readonly threadTitle: string;
+  readonly commands: readonly VerificationCommandSpec[];
+  readonly sandboxMode: VerificationSandboxMode;
+  readonly reason: string;
+  readonly trustLevel: TrustLevel;
+}): Decision {
+  const isUnsandboxed = input.sandboxMode === "human_approved_unsandboxed";
+  const riskLevel: DecisionRiskLevel = isUnsandboxed
+    ? "critical"
+    : input.trustLevel === "untrusted"
+      ? "high"
+      : "medium";
+  return {
+    id: input.decisionId,
+    projectId: input.run.projectId,
+    threadId: input.run.threadId,
+    kind: "permission",
+    status: "pending",
+    trustLevel: input.trustLevel,
+    sourceRefId: input.run.id,
+    riskLevel,
+    reason: input.reason,
+    question: isUnsandboxed
+      ? `Approve UNSANDBOXED workspace verification for "${input.threadTitle}"?`
+      : `Approve workspace verification for "${input.threadTitle}" (${input.reason})?`,
+    options: [
+      {
+        id: "approve",
+        label: isUnsandboxed ? "Approve unsandboxed execution" : "Approve workspace verification",
+        consequenceSummary: `${input.reason} (${input.commands.length} command(s))`,
+        riskLevel,
+        action: "approve",
+      },
+      {
+        id: "deny",
+        label: "Deny verification",
+        consequenceSummary: "Reject workspace verification execution",
+        riskLevel: "low",
+        action: "deny",
+      },
+    ],
+    recommendedOptionId: input.trustLevel === "untrusted" || isUnsandboxed ? null : "approve",
+    evidence: {
+      summary: `${input.reason} (manifest=${input.run.manifestSha256.slice(0, 12)}, files=${input.run.fileCount}, bytes=${input.run.totalBytes})`,
+    },
+    blockingScope: buildBlockingScope(input.state, input.run.projectId, [input.run.threadId], []),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
 }

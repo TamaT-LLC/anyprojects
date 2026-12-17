@@ -1,0 +1,1960 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CHAT_SCOPE,
+  computeVerificationSpecHash,
+  DEFAULT_TEST_FILE_GLOBS,
+  DEFAULT_VERIFICATION_SURFACE_GLOBS,
+  type DecisionOption,
+  EMPTY_TEST_DELTA_SUMMARY,
+  type ExecutionPlanNodeInput,
+  type OutboxEffect,
+  type VerificationCommandSpec,
+} from "@anyprojects/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventSink, JournalDb, MainDb } from "../src/db/index.js";
+import type { GitWorktreeService } from "../src/git/worktree.js";
+import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
+import { validateExecutionPlanSpec } from "../src/orchestrator/execution-plan.js";
+import {
+  createEmptyOrchestratorState,
+  decide,
+  type OrchestratorState,
+  runStartupRecovery,
+} from "../src/orchestrator/index.js";
+import {
+  composeCrossRepoContractBarrierPreamble,
+  composeDecisionAnswerPrompt,
+} from "../src/prompt/composer.js";
+import { CommandQueue } from "../src/runtime/command-queue.js";
+import {
+  DEFAULT_QUESTION_BATCH_WINDOW_MS,
+  InboxScheduler,
+} from "../src/runtime/inbox-scheduler.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeSeqIds(prefix = "p75"): () => string {
+  let n = 0;
+  return () => `${prefix}-${++n}`;
+}
+
+function must<T>(val: T | undefined | null, label: string): T {
+  if (val === undefined || val === null) {
+    throw new Error(`Expected ${label} to be defined`);
+  }
+  return val;
+}
+
+function findOutboxEffects<T extends OutboxEffect["effectType"]>(
+  effects: readonly OutboxEffect[],
+  effectType: T,
+): Array<Extract<OutboxEffect, { readonly effectType: T }>> {
+  return effects.filter(
+    (e): e is Extract<OutboxEffect, { readonly effectType: T }> => e.effectType === effectType,
+  );
+}
+
+function commitDecide(
+  sink: EventSink,
+  state: OrchestratorState,
+  command: Parameters<typeof decide>[1],
+  commandId: string,
+  now: number,
+  nextId: () => string,
+) {
+  const res = decide(state, command, { now, commandId, nextId });
+  sink.commit({
+    commandId,
+    commandType: command.type,
+    projectId:
+      "projectId" in command && typeof command.projectId === "string"
+        ? command.projectId
+        : CHAT_SCOPE,
+    events: res.events,
+    outboxEffects: res.outboxEffects,
+    now,
+  });
+  return res;
+}
+
+function makeVerificationCommands(includeContract = false): VerificationCommandSpec[] {
+  return [
+    ...(includeContract
+      ? [
+          {
+            id: "cmd-contract",
+            label: "Contract Tests",
+            executable: "pnpm",
+            args: ["test:contract"],
+            stages: ["contract"] as const,
+            networkMode: "loopback" as const,
+            timeoutMs: 60_000,
+          },
+        ]
+      : []),
+    {
+      id: "cmd-test",
+      label: "Unit Tests",
+      executable: "pnpm",
+      args: ["test"],
+      stages: ["implement"] as const,
+      networkMode: "loopback" as const,
+      timeoutMs: 60_000,
+    },
+  ];
+}
+
+function setupDbHarness() {
+  const dir = makeTempDir("anyprojects-p75-");
+  const mainDb = new MainDb(join(dir, "main.db"));
+  const journalDb = new JournalDb(join(dir, "journal.db"));
+  const sink = new EventSink(mainDb);
+  cleanups.push(() => {
+    journalDb.close();
+    mainDb.close();
+  });
+  return { dir, db: mainDb, journalDb, sink };
+}
+
+function seedProject(
+  nextId: () => string,
+  options?: {
+    readonly isNonGit?: boolean;
+    readonly withContractCmd?: boolean;
+    readonly extraRepoId?: string;
+    readonly extraRepoContractCmd?: boolean;
+  },
+) {
+  const { db, journalDb, sink } = setupDbHarness();
+  let state = createEmptyOrchestratorState();
+  let t = 1000;
+
+  if (options?.isNonGit) {
+    state = commitDecide(
+      sink,
+      state,
+      {
+        type: "CreateProject",
+        projectId: "proj-1",
+        primaryThreadId: "coord-1",
+        name: "NonGitProj",
+        rootPath: "/tmp/non-git",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+      `cmd-${++t}`,
+      t,
+      nextId,
+    ).nextState;
+    return { db, journalDb, sink, state, now: () => ++t };
+  }
+
+  state = commitDecide(
+    sink,
+    state,
+    {
+      type: "CreateProject",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      primaryThreadId: "coord-1",
+      name: "P75Project",
+      rootPath: "/tmp/p75-repo-1",
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    },
+    `cmd-${++t}`,
+    t,
+    nextId,
+  ).nextState;
+
+  state = commitDecide(
+    sink,
+    state,
+    {
+      type: "UpdateRepositoryVerificationSpec",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      commands: makeVerificationCommands(Boolean(options?.withContractCmd)),
+    },
+    `cmd-${++t}`,
+    t,
+    nextId,
+  ).nextState;
+
+  if (options?.extraRepoId) {
+    state = commitDecide(
+      sink,
+      state,
+      {
+        type: "AttachRepository",
+        projectId: "proj-1",
+        repoId: options.extraRepoId,
+        rootPath: `/tmp/${options.extraRepoId}`,
+        defaultBaseBranch: "main",
+      },
+      `cmd-${++t}`,
+      t,
+      nextId,
+    ).nextState;
+    state = commitDecide(
+      sink,
+      state,
+      {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "proj-1",
+        repoId: options.extraRepoId,
+        commands: makeVerificationCommands(Boolean(options?.extraRepoContractCmd)),
+      },
+      `cmd-${++t}`,
+      t,
+      nextId,
+    ).nextState;
+  }
+
+  return { db, journalDb, sink, state, now: () => ++t };
+}
+
+function makeStubGitWorktree(): GitWorktreeService {
+  return {
+    resolveBranchStartTarget: vi.fn(async () => ({
+      commit: "base-sha-001",
+      baseBranch: "main",
+      remoteTrackingRef: null,
+    })),
+    resolveCommit: vi.fn(async (_root: string, ref: string) => ref),
+  } as unknown as GitWorktreeService;
+}
+
+async function createAndStartWorker(
+  queue: CommandQueue,
+  workerThreadId: string,
+  turnId: string,
+  nextId: () => string,
+) {
+  await queue.enqueue({
+    source: "external",
+    command: {
+      type: "CreateThread",
+      projectId: "proj-1",
+      threadId: workerThreadId,
+      repoId: "repo-1",
+      role: "worker",
+      origin: "spawned",
+      title: workerThreadId,
+      preferredEngine: "codex",
+    },
+  });
+  await queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "SendPrompt",
+      projectId: "proj-1",
+      threadId: workerThreadId,
+      turnId,
+      userMessageId: nextId(),
+      text: "do work",
+      triggerKind: "handover",
+    },
+  });
+  await queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "DispatchTurn",
+      projectId: "proj-1",
+      threadId: workerThreadId,
+      turnId,
+      engineSessionId: null,
+    },
+  });
+  await queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "StartTurnStreaming",
+      projectId: "proj-1",
+      threadId: workerThreadId,
+      turnId,
+    },
+  });
+}
+
+async function completeQueuedTurn(
+  queue: CommandQueue,
+  threadId: string,
+  turnId: string,
+  endCheckpointRef?: string,
+) {
+  await queue.enqueue({
+    source: "runtime",
+    command: { type: "DispatchTurn", projectId: "proj-1", threadId, turnId, engineSessionId: null },
+  });
+  await queue.enqueue({
+    source: "runtime",
+    command: { type: "StartTurnStreaming", projectId: "proj-1", threadId, turnId },
+  });
+  return queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "CompleteTurn",
+      projectId: "proj-1",
+      threadId,
+      turnId,
+      ...(endCheckpointRef !== undefined ? { endCheckpointRef } : {}),
+    },
+  });
+}
+
+function completeDecidedTurn(
+  sink: EventSink,
+  state: OrchestratorState,
+  threadId: string,
+  turnId: string,
+  now: () => number,
+  nextId: () => string,
+  endCheckpointRef?: string,
+) {
+  let s = commitDecide(
+    sink,
+    state,
+    { type: "DispatchTurn", projectId: "proj-1", threadId, turnId, engineSessionId: null },
+    `dsp-${nextId()}`,
+    now(),
+    nextId,
+  ).nextState;
+  s = commitDecide(
+    sink,
+    s,
+    { type: "StartTurnStreaming", projectId: "proj-1", threadId, turnId },
+    `str-${nextId()}`,
+    now(),
+    nextId,
+  ).nextState;
+  return commitDecide(
+    sink,
+    s,
+    {
+      type: "CompleteTurn",
+      projectId: "proj-1",
+      threadId,
+      turnId,
+      ...(endCheckpointRef !== undefined ? { endCheckpointRef } : {}),
+    },
+    `cmp-${nextId()}`,
+    now(),
+    nextId,
+  );
+}
+
+afterEach(async () => {
+  vi.useRealTimers();
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) {
+      await fn();
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () => {
+  describe("AC-751: InboxScheduler question batching", () => {
+    it("defaults questionBatchWindowMs to 15_000ms and holds worker_question while sibling runs, flushing immediately when last sibling ends", async () => {
+      expect(DEFAULT_QUESTION_BATCH_WINDOW_MS).toBe(15_000);
+      vi.useFakeTimers();
+
+      const { db, sink } = setupDbHarness();
+      const nextId = makeSeqIds("inbox");
+      let t = 1000;
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+      const scheduler = new InboxScheduler({
+        mainDb: db,
+        commandQueue: queue,
+        debounceMs: 20,
+        questionBatchWindowMs: 500,
+        nextId,
+      });
+      cleanups.push(() => scheduler.close());
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          primaryThreadId: "coord-1",
+          name: "InboxProj",
+          rootPath: "/tmp/inbox-proj",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await createAndStartWorker(queue, "w-1", "turn-w-1", nextId);
+      await createAndStartWorker(queue, "w-2", "turn-w-2", nextId);
+
+      // w-1 asks a question while w-2 is still running
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-1",
+          workerThreadId: "w-1",
+          turnId: "turn-w-1",
+          status: "needs_input",
+          summary: "Which auth library?",
+          nextSteps: null,
+        },
+      });
+
+      // Past debounceMs (20ms) but inside questionBatchWindowMs (500ms) -> still held!
+      await vi.advanceTimersByTimeAsync(100);
+      expect(queue.getActiveTurnForThread("coord-1")).toBeUndefined();
+
+      // Now w-2 finishes its turn (last running sibling!) -> flushes immediately without waiting 400ms
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CompleteTurn",
+          projectId: "proj-1",
+          threadId: "w-2",
+          turnId: "turn-w-2",
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const coordTurn = queue.getActiveTurnForThread("coord-1");
+      expect(coordTurn).toBeDefined();
+      expect(coordTurn?.triggerKind).toBe("inbox");
+    });
+
+    it("flushes held worker_question batch when questionBatchWindowMs expires even if sibling still runs", async () => {
+      vi.useFakeTimers();
+
+      const { db, sink } = setupDbHarness();
+      const nextId = makeSeqIds("inbox-exp");
+      let t = 1000;
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+      const scheduler = new InboxScheduler({
+        mainDb: db,
+        commandQueue: queue,
+        debounceMs: 20,
+        questionBatchWindowMs: 200,
+        nextId,
+      });
+      cleanups.push(() => scheduler.close());
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          primaryThreadId: "coord-1",
+          name: "InboxExp",
+          rootPath: "/tmp/inbox-exp",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await createAndStartWorker(queue, "w-1", "turn-w-1", nextId);
+      await createAndStartWorker(queue, "w-2", "turn-w-2", nextId);
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-1",
+          workerThreadId: "w-1",
+          turnId: "turn-w-1",
+          status: "needs_input",
+          summary: "Q1",
+          nextSteps: null,
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(150);
+      expect(queue.getActiveTurnForThread("coord-1")).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(60);
+      expect(queue.getActiveTurnForThread("coord-1")?.triggerKind).toBe("inbox");
+    });
+
+    it("wakes immediately for urgent non-question item during batch hold", async () => {
+      vi.useFakeTimers();
+
+      const { db, sink } = setupDbHarness();
+      const nextId = makeSeqIds("inbox-urg");
+      let t = 1000;
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+      const scheduler = new InboxScheduler({
+        mainDb: db,
+        commandQueue: queue,
+        debounceMs: 20,
+        questionBatchWindowMs: 5000,
+        nextId,
+      });
+      cleanups.push(() => scheduler.close());
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          primaryThreadId: "coord-1",
+          name: "InboxUrg",
+          rootPath: "/tmp/inbox-urg",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await createAndStartWorker(queue, "w-1", "turn-w-1", nextId);
+      await createAndStartWorker(queue, "w-2", "turn-w-2", nextId);
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-1",
+          workerThreadId: "w-1",
+          turnId: "turn-w-1",
+          status: "needs_input",
+          summary: "Q1",
+          nextSteps: null,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(30);
+      expect(queue.getActiveTurnForThread("coord-1")).toBeUndefined();
+
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-1",
+          threadId: "coord-1",
+          itemId: "urg-1",
+          kind: "worker_failed",
+          refId: "w-1",
+          refRev: 1,
+          summary: "Urgent failure",
+          wakes: true,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      expect(queue.getActiveTurnForThread("coord-1")?.triggerKind).toBe("inbox");
+    });
+
+    it("keeps normal debounce behavior when questionBatchWindowMs is 0", async () => {
+      vi.useFakeTimers();
+
+      const { db, sink } = setupDbHarness();
+      const nextId = makeSeqIds("inbox-zero");
+      let t = 1000;
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+      const scheduler = new InboxScheduler({
+        mainDb: db,
+        commandQueue: queue,
+        debounceMs: 20,
+        questionBatchWindowMs: 0,
+        nextId,
+      });
+      cleanups.push(() => scheduler.close());
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          primaryThreadId: "coord-1",
+          name: "InboxZero",
+          rootPath: "/tmp/inbox-zero",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await createAndStartWorker(queue, "w-1", "turn-w-1", nextId);
+      await createAndStartWorker(queue, "w-2", "turn-w-2", nextId);
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-1",
+          workerThreadId: "w-1",
+          turnId: "turn-w-1",
+          status: "needs_input",
+          summary: "Q1",
+          nextSteps: null,
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+      expect(queue.getActiveTurnForThread("coord-1")?.triggerKind).toBe("inbox");
+    });
+  });
+
+  describe("AC-751 & AC-803: escalate_decision MCP, atomic answer propagation, and routing recommendation apply", () => {
+    it("escalates compressed question via MCP, resumes all blocked threads with [Decision Answer], appends decisions doc, and applies routing_recommendation", async () => {
+      const { dir, db, sink } = setupDbHarness();
+      const nextId = makeSeqIds("esc");
+      let t = 1000;
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+      const mcp = new UdsMcpServer({
+        sockPath: join(dir, "mcp.sock"),
+        mainDb: db,
+        commandQueue: queue,
+        gitWorktree: makeStubGitWorktree(),
+        nextId,
+        now: () => ++t,
+      });
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          primaryThreadId: "coord-1",
+          name: "EscProj",
+          rootPath: "/tmp/esc-proj",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+
+      await createAndStartWorker(queue, "w-1", "t-w-1", nextId);
+      await createAndStartWorker(queue, "w-2", "t-w-2", nextId);
+      await createAndStartWorker(queue, "w-3", "t-w-3", nextId);
+
+      // w-1 and w-2 ask needs_input and complete their turns while w-3 stays running
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-1",
+          workerThreadId: "w-1",
+          turnId: "t-w-1",
+          status: "needs_input",
+          summary: "REST or GraphQL?",
+          nextSteps: null,
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "CompleteTurn", projectId: "proj-1", threadId: "w-1", turnId: "t-w-1" },
+      });
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-1",
+          workerThreadId: "w-2",
+          turnId: "t-w-2",
+          status: "needs_input",
+          summary: "REST or GraphQL?",
+          nextSteps: null,
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "CompleteTurn", projectId: "proj-1", threadId: "w-2", turnId: "t-w-2" },
+      });
+
+      const workerGrant = mcp.issueCapabilityToken({
+        projectId: "proj-1",
+        threadId: "w-1",
+        role: "worker",
+      });
+      const coordGrant = mcp.issueCapabilityToken({
+        projectId: "proj-1",
+        threadId: "coord-1",
+        role: "coordinator",
+      });
+
+      const forbiddenRes = await mcp.handleRequest({
+        id: 1,
+        token: workerGrant.token,
+        method: "tools/call",
+        params: {
+          name: "escalate_decision",
+          arguments: {
+            question: "API style?",
+            optionsJson: JSON.stringify([{ id: "rest", label: "REST", riskLevel: "low" }]),
+            blockedThreadIds: ["w-1"],
+          },
+        },
+      });
+      expect(forbiddenRes.error).toBeDefined();
+
+      const options: DecisionOption[] = [
+        { id: "rest", label: "Use REST JSON", riskLevel: "low" },
+        { id: "graphql", label: "Use GraphQL", riskLevel: "medium" },
+      ];
+      const escalateRes = await mcp.handleRequest({
+        id: 2,
+        token: coordGrant.token,
+        method: "tools/call",
+        params: {
+          name: "escalate_decision",
+          arguments: {
+            question: "API style for w-1 & w-2?",
+            optionsJson: JSON.stringify(options),
+            recommendedOptionId: "rest",
+            blockedThreadIds: ["w-1", "w-2"],
+          },
+        },
+      });
+      expect(escalateRes.error).toBeUndefined();
+      const escalatePayload = (escalateRes.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      expect(escalatePayload.ok).toBe(true);
+      expect(escalatePayload.blockedThreadIds).toEqual(["w-1", "w-2"]);
+      expect(escalatePayload.continuingCount).toBe(1);
+
+      const decisionId = escalatePayload.decisionId as string;
+      const resolveRes = await queue.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId,
+          optionId: "rest",
+          responseNote: "Keep existing REST conventions",
+          recordToDecisionsDoc: true,
+        },
+      });
+
+      const startTurnEffects = findOutboxEffects(resolveRes.outboxEffects, "START_TURN");
+      expect(startTurnEffects.map((e) => e.payload.threadId).sort()).toEqual(["w-1", "w-2"]);
+      for (const effect of startTurnEffects) {
+        expect(effect.payload.text).toContain("[Decision Answer]");
+        expect(effect.payload.text).toContain("Use REST JSON");
+        expect(effect.payload.text).toContain("Keep existing REST conventions");
+      }
+
+      const decisionsEntries = resolveRes.state.sharedContextByProject["proj-1"]?.entries.filter(
+        (e) => e.docName === "decisions",
+      );
+      const decisionsDocSections =
+        resolveRes.state.sharedContextByProject["proj-1"]?.docs.decisions?.sections ?? [];
+      const decisionsSnapshot = JSON.stringify({ decisionsEntries, decisionsDocSections });
+      expect(decisionsSnapshot).toContain("API style for w-1 & w-2?");
+      expect(decisionsSnapshot).toContain("Use REST JSON");
+
+      // AC-803: routing_recommendation apply updates project slotProfileOverrides
+      const escalateRouting = commitDecide(
+        sink,
+        resolveRes.state,
+        {
+          type: "EscalateDecision",
+          projectId: "proj-1",
+          decisionId: "dec-route-1",
+          coordinatorThreadId: "coord-1",
+          sourceRefId: "implement:impl-codex-high",
+          question: "Apply faster routing profile for implement?",
+          options: [
+            { id: "apply", label: "Apply implement -> impl-codex-high", riskLevel: "low" },
+            { id: "dismiss", label: "Keep current routing", riskLevel: "low" },
+          ],
+          recommendedOptionId: "apply",
+          blockedThreadIds: ["w-1"],
+          reason: "routing_recommendation",
+        },
+        "cmd-route-esc",
+        ++t,
+        nextId,
+      );
+      const applied = commitDecide(
+        sink,
+        escalateRouting.nextState,
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: "dec-route-1",
+          optionId: "apply",
+        },
+        "cmd-route-apply",
+        ++t,
+        nextId,
+      );
+      expect(applied.nextState.projects["proj-1"]?.slotProfileOverrides?.implement).toBe(
+        "impl-codex-high",
+      );
+      expect(applied.events.some((e) => e.eventType === "ProjectSettingsUpdated")).toBe(true);
+    });
+  });
+
+  describe("AC-752: Static ExecutionPlan validation, single-approval launch, and contract_separated barrier", () => {
+    it("enforces validateExecutionPlanSpec boundaries for NonGit, missing contract cmd, v1 multi-parent, v1 cross-repo, cycles, and depth/count", () => {
+      const nextId = makeSeqIds("val");
+      const validateForState = (
+        state: OrchestratorState,
+        opts: {
+          readonly planVersion?: 1 | 2;
+          readonly nodes: readonly ExecutionPlanNodeInput[];
+        },
+      ) => {
+        const repositories = Object.fromEntries(
+          Object.values(state.repositories)
+            .filter((r) => r.projectId === "proj-1")
+            .map((r) => [r.id, r]),
+        );
+        const primaryRepo = Object.values(repositories).find((r) => r.isPrimary);
+        return validateExecutionPlanSpec({
+          projectId: "proj-1",
+          planId: "val-plan",
+          ...(opts.planVersion !== undefined ? { planVersion: opts.planVersion } : {}),
+          nodes: opts.nodes,
+          repositories,
+          verificationSpecs: state.verificationSpecs,
+          primaryRepoId: primaryRepo?.id ?? null,
+        });
+      };
+
+      const { state: nonGitState } = seedProject(nextId, { isNonGit: true });
+      const nonGitRes = validateForState(nonGitState, {
+        nodes: [{ nodeId: "n1", stage: "implement", title: "Do", prompt: "Do" }],
+      });
+      expect(nonGitRes.ok).toBe(false);
+      if (!nonGitRes.ok) {
+        expect(nonGitRes.code).toBe("PLAN_REQUIRES_VERIFIABLE_REPO");
+      }
+
+      const { state: noContractState } = seedProject(nextId, { withContractCmd: false });
+      const noContractRes = validateForState(noContractState, {
+        nodes: [{ nodeId: "c1", stage: "contract", title: "Contract", prompt: "Write tests" }],
+      });
+      expect(noContractRes.ok).toBe(false);
+      if (!noContractRes.ok) {
+        expect(noContractRes.code).toBe("CONTRACT_STAGE_REQUIRES_VERIFICATION_COMMAND");
+      }
+
+      const { state: validState } = seedProject(nextId, {
+        withContractCmd: true,
+        extraRepoId: "repo-2",
+        extraRepoContractCmd: true,
+      });
+
+      const v1FanIn = validateForState(validState, {
+        planVersion: 1,
+        nodes: [
+          { nodeId: "a", stage: "implement", title: "A", prompt: "A" },
+          { nodeId: "b", stage: "implement", title: "B", prompt: "B" },
+          {
+            nodeId: "aud",
+            stage: "audit",
+            title: "Audit",
+            prompt: "Audit",
+            dependsOn: ["a", "b"],
+          },
+        ],
+      });
+      expect(v1FanIn.ok).toBe(false);
+      if (!v1FanIn.ok) {
+        expect(v1FanIn.code).toBe("MULTI_PARENT_DEPENDENCY_UNSUPPORTED_IN_V1");
+      }
+
+      const v1CrossRepo = validateForState(validState, {
+        planVersion: 1,
+        nodes: [
+          { nodeId: "c", stage: "contract", title: "C", prompt: "C", repoId: "repo-1" },
+          {
+            nodeId: "i",
+            stage: "implement",
+            title: "I",
+            prompt: "I",
+            repoId: "repo-2",
+            dependsOn: ["c"],
+          },
+        ],
+      });
+      expect(v1CrossRepo.ok).toBe(false);
+      if (!v1CrossRepo.ok) {
+        expect(v1CrossRepo.code).toBe("CROSS_REPO_DEPENDENCY_UNSUPPORTED_IN_V1");
+      }
+
+      const cycleRes = validateForState(validState, {
+        nodes: [
+          { nodeId: "a", stage: "implement", title: "A", prompt: "A", dependsOn: ["b"] },
+          { nodeId: "b", stage: "implement", title: "B", prompt: "B", dependsOn: ["a"] },
+        ],
+      });
+      expect(cycleRes.ok).toBe(false);
+      if (!cycleRes.ok) {
+        expect(cycleRes.code).toBe("PLAN_CYCLE_DETECTED");
+      }
+
+      const depthRes = validateForState(validState, {
+        nodes: [
+          { nodeId: "d1", stage: "contract", title: "1", prompt: "1" },
+          { nodeId: "d2", stage: "implement", title: "2", prompt: "2", dependsOn: ["d1"] },
+          { nodeId: "d3", stage: "implement", title: "3", prompt: "3", dependsOn: ["d2"] },
+          { nodeId: "d4", stage: "audit", title: "4", prompt: "4", dependsOn: ["d3"] },
+        ],
+      });
+      expect(depthRes.ok).toBe(false);
+      if (!depthRes.ok) {
+        expect(depthRes.code).toBe("PLAN_DEPTH_EXCEEDED");
+      }
+
+      const tooMany: ExecutionPlanNodeInput[] = Array.from({ length: 9 }, (_, i) => ({
+        nodeId: `n-${i}`,
+        stage: "implement",
+        title: `N${i}`,
+        prompt: `P${i}`,
+      }));
+      const countRes = validateForState(validState, { nodes: tooMany });
+      expect(countRes.ok).toBe(false);
+      if (!countRes.ok) {
+        expect(countRes.code).toBe("PLAN_NODE_LIMIT_EXCEEDED");
+      }
+    });
+
+    it("supports submit_plan MCP -> single approval -> immediate root launch -> contract barrier -> audit & superseded_by_reverification", async () => {
+      const { dir, db, sink } = setupDbHarness();
+      const nextId = makeSeqIds("pln");
+      let t = 1000;
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+      const mcp = new UdsMcpServer({
+        sockPath: join(dir, "mcp.sock"),
+        mainDb: db,
+        commandQueue: queue,
+        gitWorktree: makeStubGitWorktree(),
+        nextId,
+        now: () => ++t,
+      });
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          primaryThreadId: "coord-1",
+          name: "PlanProj",
+          rootPath: "/tmp/plan-proj",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          commands: makeVerificationCommands(true),
+        },
+      });
+
+      const coordGrant = mcp.issueCapabilityToken({
+        projectId: "proj-1",
+        threadId: "coord-1",
+        role: "coordinator",
+      });
+
+      const nodes: ExecutionPlanNodeInput[] = [
+        {
+          nodeId: "contract-1",
+          stage: "contract",
+          title: "Write contract test",
+          prompt: "Add failing contract tests",
+          scopeHints: ["tests/contract/**"],
+          proofMode: "red_green",
+          reproCommandIds: ["cmd-contract"],
+        },
+        {
+          nodeId: "impl-1",
+          stage: "implement",
+          title: "Implement feature",
+          prompt: "Make contract tests pass",
+          dependsOn: ["contract-1"],
+          lockUpstreamTests: true,
+        },
+        {
+          nodeId: "audit-1",
+          stage: "audit",
+          title: "Independent review",
+          prompt: "Review diff",
+          dependsOn: ["impl-1"],
+        },
+      ];
+
+      const submitRes = await mcp.handleRequest({
+        id: 1,
+        token: coordGrant.token,
+        method: "tools/call",
+        params: {
+          name: "submit_plan",
+          arguments: {
+            title: "Feature A",
+            goal: "Ship Feature A safely",
+            template: "contract_separated",
+            nodesJson: JSON.stringify(nodes),
+          },
+        },
+      });
+      expect(submitRes.error).toBeUndefined();
+      const submitPayload = (submitRes.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      const planId = submitPayload.planId as string;
+      const decisionId = submitPayload.decisionId as string;
+      expect(submitPayload.status).toBe("awaiting_approval");
+
+      const approveRes = await queue.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId,
+          optionId: "approve",
+          extraAllowedCommands: [{ executable: "pnpm", argsPrefix: ["test:e2e"] }],
+        },
+      });
+      expect(approveRes.state.executionPlans[planId]?.status).toBe("running");
+      expect(
+        approveRes.state.executionPlans[planId]?.permissionEnvelope.extraAllowedCommands,
+      ).toHaveLength(1);
+      expect(findOutboxEffects(approveRes.outboxEffects, "CREATE_WORKTREE")).toHaveLength(1);
+      const rootStartTurn = must(
+        findOutboxEffects(approveRes.outboxEffects, "START_TURN")[0],
+        "rootStartTurn",
+      );
+
+      const contractThreadId = rootStartTurn.payload.threadId;
+      const contractTurnId = rootStartTurn.payload.turnId;
+
+      const contractDoneRes = await completeQueuedTurn(
+        queue,
+        contractThreadId,
+        contractTurnId,
+        "sha-contract-01",
+      );
+      const runVerifEffect = must(
+        findOutboxEffects(contractDoneRes.outboxEffects, "RUN_VERIFICATION")[0],
+        "contract RUN_VERIFICATION",
+      );
+      expect(runVerifEffect.payload.requestedScope).toBe("contract_partial");
+      expect(runVerifEffect.payload.proofMode).toBe("red_green");
+      expect(runVerifEffect.payload.reproCommandIds).toEqual(["cmd-contract"]);
+
+      const contractPassRes = await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runVerifEffect.payload.runId,
+          threadId: contractThreadId,
+          status: "passed",
+          baseSha: "base-0",
+          headTreeHash: "tree-contract-01",
+          verifiedCommitSha: "sha-contract-01",
+          testDelta: {
+            ...EMPTY_TEST_DELTA_SUMMARY,
+            touchedTestPaths: ["tests/contract/a.test.ts"],
+          },
+        },
+      });
+
+      const contractNodeAfter = contractPassRes.state.executionPlanNodes[planId]?.find(
+        (n) => n.nodeId === "contract-1",
+      );
+      expect(contractNodeAfter?.status).toBe("verified");
+      expect(contractNodeAfter?.lockedTestPaths).toEqual(["tests/contract/a.test.ts"]);
+
+      const implStartTurn = must(
+        findOutboxEffects(contractPassRes.outboxEffects, "START_TURN")[0],
+        "implStartTurn",
+      );
+      const implCreateWt = must(
+        findOutboxEffects(contractPassRes.outboxEffects, "CREATE_WORKTREE")[0],
+        "implCreateWt",
+      );
+      expect(implCreateWt.payload.fromCommit).toBe("sha-contract-01");
+
+      // ObserveRepositoryBase should NOT auto-reverify frozen contract node!
+      const obsAfterContract = await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "ObserveRepositoryBase",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          baseBranch: "main",
+          baseRef: "refs/heads/main",
+          currentBaseSha: "base-moved-1",
+        },
+      });
+      expect(
+        findOutboxEffects(obsAfterContract.outboxEffects, "RUN_VERIFICATION").filter(
+          (e) => e.payload.threadId === contractThreadId,
+        ),
+      ).toHaveLength(0);
+
+      // Implement finishes -> CompleteTurn locks upstream tests + passes contractCheckpointRef
+      const implThreadId = implStartTurn.payload.threadId;
+      const implTurnId = implStartTurn.payload.turnId;
+      const implComplete = await completeQueuedTurn(queue, implThreadId, implTurnId, "sha-impl-01");
+      const implVerifEffect = must(
+        findOutboxEffects(implComplete.outboxEffects, "RUN_VERIFICATION")[0],
+        "implVerifEffect",
+      );
+      expect(implVerifEffect.payload.lockUpstreamTests).toBe(true);
+      expect(implVerifEffect.payload.lockedTestPaths).toEqual(["tests/contract/a.test.ts"]);
+      expect(implVerifEffect.payload.contractCheckpointRef).toBe("sha-contract-01");
+
+      const implPass = await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: implVerifEffect.payload.runId,
+          threadId: implThreadId,
+          status: "passed",
+          baseSha: "base-moved-1",
+          headTreeHash: "tree-impl-01",
+          mergedTreeHash: "merged-impl-01",
+          verifiedCommitSha: "sha-impl-01",
+          sandboxMode: "os_sandbox",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        },
+      });
+      const auditStart1 = must(
+        findOutboxEffects(implPass.outboxEffects, "START_TURN")[0],
+        "auditStart1",
+      );
+      const auditWt1 = must(
+        findOutboxEffects(implPass.outboxEffects, "CREATE_WORKTREE")[0],
+        "auditWt1",
+      );
+      expect(auditWt1.payload.detached).toBe(true);
+      expect(auditWt1.payload.fromCommit).toBe("sha-impl-01");
+      const auditThread1 = auditStart1.payload.threadId;
+      expect(implPass.state.threads[auditThread1]?.routing?.reviewAuthorFamilies).toContain(
+        "openai",
+      );
+      expect(implPass.state.threads[auditThread1]?.routing?.family).not.toBe("openai");
+
+      // ObserveRepositoryBase triggers re-verification of impl-1 -> new verifiedCommitSha supersedes running audit!
+      const obsReverify = await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "ObserveRepositoryBase",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          baseBranch: "main",
+          baseRef: "refs/heads/main",
+          currentBaseSha: "base-moved-2",
+        },
+      });
+      const reverifyEffect = must(
+        findOutboxEffects(obsReverify.outboxEffects, "RUN_VERIFICATION").find(
+          (e) => e.payload.threadId === implThreadId,
+        ),
+        "reverifyEffect",
+      );
+
+      const reverifyPass = await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: reverifyEffect.payload.runId,
+          threadId: implThreadId,
+          status: "passed",
+          baseSha: "base-moved-2",
+          headTreeHash: "tree-impl-02",
+          mergedTreeHash: "merged-impl-02",
+          verifiedCommitSha: "sha-impl-02",
+          sandboxMode: "os_sandbox",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        },
+      });
+      expect(reverifyPass.state.turns[auditStart1.payload.turnId]?.status).toBe("interrupted");
+      expect(reverifyPass.state.threads[auditThread1]?.status).toBe("idle");
+      const auditStart2 = must(
+        findOutboxEffects(reverifyPass.outboxEffects, "START_TURN")[0],
+        "auditStart2",
+      );
+      const auditWt2 = must(
+        findOutboxEffects(reverifyPass.outboxEffects, "CREATE_WORKTREE")[0],
+        "auditWt2",
+      );
+      expect(auditStart2.payload.threadId).not.toBe(auditThread1);
+      expect(auditWt2.payload.fromCommit).toBe("sha-impl-02");
+
+      // ProposePlanPatch version check + valid propose_plan_patch MCP call
+      await expect(
+        queue.enqueue({
+          source: "external",
+          command: {
+            type: "ProposePlanPatch",
+            projectId: "proj-1",
+            planId,
+            coordinatorThreadId: "coord-1",
+            expectedRevision: 99,
+            reason: "stale revision",
+            addNodes: [{ nodeId: "extra-1", stage: "implement", title: "Extra", prompt: "Extra" }],
+          },
+        }),
+      ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+
+      const currentRev = reverifyPass.state.executionPlans[planId]?.revision ?? 0;
+      const patchMcpRes = await mcp.handleRequest({
+        id: 3,
+        token: coordGrant.token,
+        method: "tools/call",
+        params: {
+          name: "propose_plan_patch",
+          arguments: {
+            planId,
+            expectedRevision: currentRev,
+            reason: "Add extra verification node",
+            addNodesJson: JSON.stringify([
+              { nodeId: "extra-1", stage: "implement", title: "Extra", prompt: "Extra work" },
+            ]),
+          },
+        },
+      });
+      expect(patchMcpRes.error).toBeUndefined();
+      const patchPayload = (patchMcpRes.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      expect(patchPayload.ok).toBe(true);
+
+      // run_integration_train MCP call on verified impl thread
+      const trainMcpRes = await mcp.handleRequest({
+        id: 4,
+        token: coordGrant.token,
+        method: "tools/call",
+        params: {
+          name: "run_integration_train",
+          arguments: {
+            repoId: "repo-1",
+            threadIds: [implThreadId],
+          },
+        },
+      });
+      expect(trainMcpRes.error).toBeUndefined();
+      const trainPayload = (trainMcpRes.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      expect(trainPayload.ok).toBe(true);
+      expect(trainPayload.status).toBe("queued");
+
+      // Submit second plan and reject it -> cancelled
+      const rejectSub = await mcp.handleRequest({
+        id: 5,
+        token: coordGrant.token,
+        method: "tools/call",
+        params: {
+          name: "submit_plan",
+          arguments: {
+            title: "Rejectable",
+            goal: "Test plan rejection",
+            nodesJson: JSON.stringify([
+              { nodeId: "r1", stage: "implement", title: "R1", prompt: "R1" },
+            ]),
+          },
+        },
+      });
+      const rejectSubPayload = (rejectSub.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      const rejRes = await queue.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: rejectSubPayload.decisionId as string,
+          optionId: "reject",
+        },
+      });
+      expect(rejRes.state.executionPlans[rejectSubPayload.planId as string]?.status).toBe(
+        "cancelled",
+      );
+    });
+
+    it("blocks contract node and emits contract_missing_tests when contract completes without test changes", () => {
+      const nextId = makeSeqIds("cmiss");
+      const { sink, state: baseState, now } = seedProject(nextId, { withContractCmd: true });
+
+      const sub = commitDecide(
+        sink,
+        baseState,
+        {
+          type: "SubmitExecutionPlan",
+          projectId: "proj-1",
+          planId: "plan-miss",
+          coordinatorThreadId: "coord-1",
+          title: "Contract Missing Tests",
+          goal: "Verify missing tests guard",
+          template: "contract_separated",
+          nodes: [
+            { nodeId: "c1", stage: "contract", title: "C", prompt: "C" },
+            { nodeId: "i1", stage: "implement", title: "I", prompt: "I", dependsOn: ["c1"] },
+          ],
+          decisionId: "dec-miss",
+        },
+        "cmd-sub",
+        now(),
+        nextId,
+      );
+      const app = commitDecide(
+        sink,
+        sub.nextState,
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: "dec-miss",
+          optionId: "approve",
+        },
+        "cmd-app",
+        now(),
+        nextId,
+      );
+      const rootTurn = must(findOutboxEffects(app.outboxEffects, "START_TURN")[0], "rootTurn");
+      const cThread = rootTurn.payload.threadId;
+      const cTurn = rootTurn.payload.turnId;
+
+      const s4 = completeDecidedTurn(
+        sink,
+        app.nextState,
+        cThread,
+        cTurn,
+        now,
+        nextId,
+        "sha-c-empty",
+      );
+      const runVerif = must(findOutboxEffects(s4.outboxEffects, "RUN_VERIFICATION")[0], "runVerif");
+      const s5 = commitDecide(
+        sink,
+        s4.nextState,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runVerif.payload.runId,
+          threadId: cThread,
+          status: "passed",
+          baseSha: "base-0",
+          headTreeHash: "tree-c-empty",
+          verifiedCommitSha: "sha-c-empty",
+          testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, touchedTestPaths: [] },
+        },
+        "cmd-ver-empty",
+        now(),
+        nextId,
+      );
+
+      expect(s5.nextState.executionPlans["plan-miss"]?.status).toBe("blocked");
+      expect(
+        s5.nextState.executionPlanNodes["plan-miss"]?.find((n) => n.nodeId === "c1")?.status,
+      ).toBe("blocked");
+      const dec = Object.values(s5.nextState.decisions).find(
+        (d) => d.kind === "repair_exhausted" && d.reason === "contract_missing_tests",
+      );
+      expect(dec).toBeDefined();
+    });
+  });
+
+  describe("AC-801 & AC-802: Plan v2 Fan-in Integration Train, Cross-Repo Barrier, and WorkspaceVerification", () => {
+    it("runs multi-parent fan-in IntegrationTrain, spawns union-family audit, and emits adopt decision (AC-801)", () => {
+      const nextId = makeSeqIds("fanin");
+      const { sink, state: baseState, now } = seedProject(nextId);
+
+      const sub = commitDecide(
+        sink,
+        baseState,
+        {
+          type: "SubmitExecutionPlan",
+          projectId: "proj-1",
+          planId: "plan-v2",
+          coordinatorThreadId: "coord-1",
+          title: "Fan-in Plan",
+          goal: "Parallel implement -> Integration Train -> Audit",
+          planVersion: 2,
+          nodes: [
+            {
+              nodeId: "impl-a",
+              stage: "implement",
+              title: "A",
+              prompt: "A",
+              requestedSlot: "implement",
+            },
+            {
+              nodeId: "impl-b",
+              stage: "implement",
+              title: "B",
+              prompt: "B",
+              requestedSlot: "implement",
+            },
+            {
+              nodeId: "audit-all",
+              stage: "audit",
+              title: "Fan-in Audit",
+              prompt: "Audit merged tree",
+              dependsOn: ["impl-a", "impl-b"],
+            },
+          ],
+          decisionId: "dec-v2",
+        },
+        "cmd-sub",
+        now(),
+        nextId,
+      );
+      const app = commitDecide(
+        sink,
+        sub.nextState,
+        { type: "ResolveDecision", projectId: "proj-1", decisionId: "dec-v2", optionId: "approve" },
+        "cmd-app",
+        now(),
+        nextId,
+      );
+
+      const rootTurns = findOutboxEffects(app.outboxEffects, "START_TURN");
+      expect(rootTurns).toHaveLength(2);
+      let s = app.nextState;
+      const verifRuns: Array<{ runId: string; threadId: string; turnId: string }> = [];
+
+      for (const [idx, eff] of rootTurns.entries()) {
+        const cmp = completeDecidedTurn(
+          sink,
+          s,
+          eff.payload.threadId,
+          eff.payload.turnId,
+          now,
+          nextId,
+          `sha-root-${idx}`,
+        );
+        s = cmp.nextState;
+        const rv = must(findOutboxEffects(cmp.outboxEffects, "RUN_VERIFICATION")[0], "rv");
+        verifRuns.push({
+          runId: rv.payload.runId,
+          threadId: eff.payload.threadId,
+          turnId: eff.payload.turnId,
+        });
+      }
+
+      const vr0 = must(verifRuns[0], "vr0");
+      const vr1 = must(verifRuns[1], "vr1");
+
+      // First implement passes -> no train yet
+      const p0 = commitDecide(
+        sink,
+        s,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: vr0.runId,
+          threadId: vr0.threadId,
+          status: "passed",
+          baseSha: "base-0",
+          headTreeHash: "tree-root-0",
+          mergedTreeHash: "merged-root-0",
+          verifiedCommitSha: "sha-root-0",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        },
+        "pass-0",
+        now(),
+        nextId,
+      );
+      expect(findOutboxEffects(p0.outboxEffects, "RUN_INTEGRATION_TRAIN")).toHaveLength(0);
+
+      // Second implement passes -> queues IntegrationTrain + RUN_INTEGRATION_TRAIN!
+      const p1 = commitDecide(
+        sink,
+        p0.nextState,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: vr1.runId,
+          threadId: vr1.threadId,
+          status: "passed",
+          baseSha: "base-0",
+          headTreeHash: "tree-root-1",
+          mergedTreeHash: "merged-root-1",
+          verifiedCommitSha: "sha-root-1",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        },
+        "pass-1",
+        now(),
+        nextId,
+      );
+      const trainEff = must(
+        findOutboxEffects(p1.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+        "RUN_INTEGRATION_TRAIN",
+      );
+      expect(p1.nextState.integrationTrains[trainEff.payload.trainId]?.status).toBe("queued");
+
+      const trainObj = must(p1.nextState.integrationTrains[trainEff.payload.trainId], "trainObj");
+      const trainPass = commitDecide(
+        sink,
+        p1.nextState,
+        {
+          type: "RecordIntegrationTrain",
+          projectId: "proj-1",
+          train: {
+            ...trainObj,
+            status: "passed",
+            combinedTreeHash: "tree-merged-1",
+            verifiedCommitSha: "sha-train-merged-1",
+            adoptable: true,
+            updatedAt: now(),
+          },
+        },
+        "train-pass",
+        now(),
+        nextId,
+      );
+      const auditStart = must(
+        findOutboxEffects(trainPass.outboxEffects, "START_TURN")[0],
+        "auditStart",
+      );
+      const auditWt = must(
+        findOutboxEffects(trainPass.outboxEffects, "CREATE_WORKTREE")[0],
+        "auditWt",
+      );
+      expect(auditWt.payload.fromCommit).toBe("sha-train-merged-1");
+      const auditThread = must(
+        trainPass.nextState.threads[auditStart.payload.threadId],
+        "auditThread",
+      );
+      expect(auditThread.routing?.reviewAuthorFamilies?.length).toBeGreaterThanOrEqual(1);
+      expect(auditThread.routing?.reviewAuthorFamilies).not.toContain(auditThread.routing?.family);
+
+      const targetThread = must(trainObj.members[0]?.threadId, "targetThread");
+      const verdictRes = commitDecide(
+        sink,
+        trainPass.nextState,
+        {
+          type: "RecordReviewVerdict",
+          projectId: "proj-1",
+          verdictId: "ver-fanin-1",
+          reviewerThreadId: auditThread.id,
+          targetThreadId: targetThread,
+          targetTreeHash: "tree-merged-1",
+          verdict: "approve",
+          independence: "independent",
+          reviewerFamily: auditThread.routing?.family ?? "google",
+          findings: [],
+          summary: "Looks clean",
+          createdAt: now(),
+        },
+        "verdict-1",
+        now(),
+        nextId,
+      );
+      expect(verdictRes.nextState.executionPlans["plan-v2"]?.status).toBe("completed");
+      const adoptDec = Object.values(verdictRes.nextState.decisions).find(
+        (d) =>
+          d.kind === "adopt" &&
+          d.sourceRefId === trainObj.id &&
+          d.reason === "integration_train_passed",
+      );
+      expect(adoptDec).toBeDefined();
+
+      // Conflict train blocks node/plan and emits repair_exhausted
+      const trainConflict = commitDecide(
+        sink,
+        p1.nextState,
+        {
+          type: "RecordIntegrationTrain",
+          projectId: "proj-1",
+          train: {
+            ...trainObj,
+            id: "train-conflict",
+            status: "unmergeable",
+            conflictingFiles: ["src/index.ts"],
+            adoptable: false,
+            updatedAt: now(),
+          },
+        },
+        "train-conflict",
+        now(),
+        nextId,
+      );
+      expect(trainConflict.nextState.executionPlans["plan-v2"]?.status).toBe("blocked");
+      expect(
+        Object.values(trainConflict.nextState.decisions).some((d) => d.kind === "repair_exhausted"),
+      ).toBe(true);
+    });
+
+    it("executes planVersion: 2 cross-repo contract -> implement barrier with preamble and emits cross_repo_plan_verified (AC-802)", () => {
+      const nextId = makeSeqIds("xrepo");
+      const {
+        sink,
+        state: baseState,
+        now,
+      } = seedProject(nextId, {
+        withContractCmd: true,
+        extraRepoId: "repo-web",
+        extraRepoContractCmd: false,
+      });
+
+      const sub = commitDecide(
+        sink,
+        baseState,
+        {
+          type: "SubmitExecutionPlan",
+          projectId: "proj-1",
+          planId: "plan-xrepo",
+          coordinatorThreadId: "coord-1",
+          title: "Cross-Repo Plan",
+          goal: "API schema contract -> Web client implement",
+          planVersion: 2,
+          nodes: [
+            {
+              nodeId: "api-c",
+              stage: "contract",
+              title: "API Schema",
+              prompt: "Define schema",
+              repoId: "repo-1",
+            },
+            {
+              nodeId: "web-i",
+              stage: "implement",
+              title: "Web Client",
+              prompt: "Use schema",
+              repoId: "repo-web",
+              dependsOn: ["api-c"],
+            },
+          ],
+          decisionId: "dec-xrepo",
+        },
+        "cmd-sub",
+        now(),
+        nextId,
+      );
+      const app = commitDecide(
+        sink,
+        sub.nextState,
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: "dec-xrepo",
+          optionId: "approve",
+        },
+        "cmd-app",
+        now(),
+        nextId,
+      );
+      const cEff = must(findOutboxEffects(app.outboxEffects, "START_TURN")[0], "cEff");
+      const cCmp = completeDecidedTurn(
+        sink,
+        app.nextState,
+        cEff.payload.threadId,
+        cEff.payload.turnId,
+        now,
+        nextId,
+        "sha-api-c",
+      );
+      const cRunVerif = must(
+        findOutboxEffects(cCmp.outboxEffects, "RUN_VERIFICATION")[0],
+        "cRunVerif",
+      );
+      const cVer = commitDecide(
+        sink,
+        cCmp.nextState,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: cRunVerif.payload.runId,
+          threadId: cEff.payload.threadId,
+          status: "passed",
+          baseSha: "base-0",
+          headTreeHash: "tree-api-c",
+          verifiedCommitSha: "sha-api-c",
+          testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, touchedTestPaths: ["schema.test.ts"] },
+        },
+        "c-pass",
+        now(),
+        nextId,
+      );
+
+      const webWt = must(findOutboxEffects(cVer.outboxEffects, "CREATE_WORKTREE")[0], "webWt");
+      const webTurn = must(findOutboxEffects(cVer.outboxEffects, "START_TURN")[0], "webTurn");
+      expect(webWt.payload.repoId).toBe("repo-web");
+      expect(webWt.payload.fromCommit).toBeUndefined();
+      expect(webTurn.payload.text).toContain("[Cross-Repo Contract Barrier]");
+      expect(webTurn.payload.text).toContain("sha-api-c");
+
+      const wCmp = completeDecidedTurn(
+        sink,
+        cVer.nextState,
+        webTurn.payload.threadId,
+        webTurn.payload.turnId,
+        now,
+        nextId,
+        "sha-web-i",
+      );
+      const wRunVerif = must(
+        findOutboxEffects(wCmp.outboxEffects, "RUN_VERIFICATION")[0],
+        "wRunVerif",
+      );
+      const wPass = commitDecide(
+        sink,
+        wCmp.nextState,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-web",
+          runId: wRunVerif.payload.runId,
+          threadId: webTurn.payload.threadId,
+          status: "passed",
+          baseSha: "web-base-0",
+          headTreeHash: "tree-web-i",
+          mergedTreeHash: "merged-web-i",
+          verifiedCommitSha: "sha-web-i",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        },
+        "w-pass",
+        now(),
+        nextId,
+      );
+
+      expect(wPass.nextState.executionPlans["plan-xrepo"]?.status).toBe("completed");
+      const xAdopt = Object.values(wPass.nextState.decisions).find(
+        (d) =>
+          d.kind === "adopt" &&
+          d.sourceRefId === "plan-xrepo" &&
+          d.reason === "cross_repo_plan_verified",
+      );
+      expect(xAdopt).toBeDefined();
+    });
+
+    it("handles WorkspaceVerification approval and execution without opening Git adopt gates", () => {
+      const nextId = makeSeqIds("ws");
+      const { sink, state: baseState, now } = seedProject(nextId, { isNonGit: true });
+
+      const commands = makeVerificationCommands(false);
+      const req = commitDecide(
+        sink,
+        baseState,
+        {
+          type: "RequestWorkspaceVerificationApproval",
+          projectId: "proj-1",
+          runId: "ws-run-1",
+          threadId: "coord-1",
+          manifestSha256: computeVerificationSpecHash({
+            commands,
+            surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+            testGlobs: DEFAULT_TEST_FILE_GLOBS,
+          }),
+          fileCount: 3,
+          totalBytes: 1024,
+          commands,
+          sandboxMode: "os_sandbox",
+          reason: "Verify scripts in non-git workspace",
+          decisionId: "dec-ws-1",
+        },
+        "ws-req",
+        now(),
+        nextId,
+      );
+      expect(req.nextState.decisions["dec-ws-1"]?.kind).toBe("permission");
+
+      const app = commitDecide(
+        sink,
+        req.nextState,
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: "dec-ws-1",
+          optionId: "approve",
+        },
+        "ws-app",
+        now(),
+        nextId,
+      );
+      const eff = must(
+        findOutboxEffects(app.outboxEffects, "RUN_WORKSPACE_VERIFICATION")[0],
+        "RUN_WORKSPACE_VERIFICATION",
+      );
+      expect(eff.payload.commands).toHaveLength(1);
+
+      const wsRun = must(app.nextState.workspaceVerificationRuns["ws-run-1"], "wsRun");
+      const done = commitDecide(
+        sink,
+        app.nextState,
+        {
+          type: "RecordWorkspaceVerificationResult",
+          projectId: "proj-1",
+          run: {
+            ...wsRun,
+            status: "passed",
+            exitCode: 0,
+            endedAt: now(),
+          },
+        },
+        "ws-done",
+        now(),
+        nextId,
+      );
+      expect(done.nextState.workspaceVerificationRuns["ws-run-1"]?.status).toBe("passed");
+      expect(Object.values(done.nextState.decisions).some((d) => d.kind === "adopt")).toBe(false);
+    });
+  });
+
+  describe("Recovery Step 4: interrupted plan nodes & integration trains transition to blocked", () => {
+    it("transitions running/verifying plan nodes whose turn or verification run was interrupted to blocked with recovery Decision in same tx", async () => {
+      const nextId = makeSeqIds("rec");
+      const { db, journalDb, sink, state: baseState, now } = seedProject(nextId);
+
+      const sub = commitDecide(
+        sink,
+        baseState,
+        {
+          type: "SubmitExecutionPlan",
+          projectId: "proj-1",
+          planId: "plan-rec",
+          coordinatorThreadId: "coord-1",
+          title: "Recovery Plan",
+          goal: "Survive daemon restart",
+          planVersion: 2,
+          nodes: [
+            { nodeId: "n1", stage: "implement", title: "N1", prompt: "N1" },
+            { nodeId: "n2", stage: "implement", title: "N2", prompt: "N2" },
+            {
+              nodeId: "aud",
+              stage: "audit",
+              title: "Audit",
+              prompt: "Aud",
+              dependsOn: ["n1", "n2"],
+            },
+          ],
+          decisionId: "dec-rec",
+        },
+        "rec-sub",
+        now(),
+        nextId,
+      );
+      const app = commitDecide(
+        sink,
+        sub.nextState,
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: "dec-rec",
+          optionId: "approve",
+        },
+        "rec-app",
+        now(),
+        nextId,
+      );
+      const starts = findOutboxEffects(app.outboxEffects, "START_TURN");
+      const s0 = must(starts[0], "starts[0]");
+      const s1 = must(starts[1], "starts[1]");
+      let s = commitDecide(
+        sink,
+        app.nextState,
+        {
+          type: "DispatchTurn",
+          projectId: "proj-1",
+          threadId: s0.payload.threadId,
+          turnId: s0.payload.turnId,
+          engineSessionId: null,
+        },
+        "n1-dsp",
+        now(),
+        nextId,
+      ).nextState;
+      s = commitDecide(
+        sink,
+        s,
+        {
+          type: "StartTurnStreaming",
+          projectId: "proj-1",
+          threadId: s0.payload.threadId,
+          turnId: s0.payload.turnId,
+        },
+        "n1-str",
+        now(),
+        nextId,
+      ).nextState;
+      s = completeDecidedTurn(
+        sink,
+        s,
+        s1.payload.threadId,
+        s1.payload.turnId,
+        now,
+        nextId,
+        "sha-n2",
+      ).nextState;
+
+      const report = await runStartupRecovery({
+        mainDb: db,
+        journalDb,
+        eventSink: sink,
+        acquireServerLock: () => ({ acquired: true }),
+        now: () => now(),
+        nextId,
+      });
+
+      expect(report.interruptedTurnIds).toContain(s0.payload.turnId);
+      expect(report.interruptedVerificationRunIds.length).toBeGreaterThanOrEqual(1);
+      expect(report.blockedPlanNodeIds).toEqual(expect.arrayContaining(["n1", "n2"]));
+
+      const postState = db.readOrchestratorState();
+      expect(postState.executionPlans["plan-rec"]?.status).toBe("blocked");
+      expect(postState.executionPlanNodes["plan-rec"]?.find((n) => n.nodeId === "n1")?.status).toBe(
+        "blocked",
+      );
+      expect(postState.executionPlanNodes["plan-rec"]?.find((n) => n.nodeId === "n2")?.status).toBe(
+        "blocked",
+      );
+      expect(
+        Object.values(postState.decisions).some(
+          (d) => d.kind === "repair_exhausted" || d.kind === "question",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("composes Decision Answer and Cross-Repo Contract Barrier preambles", () => {
+    expect(
+      composeDecisionAnswerPrompt({
+        decision: {
+          id: "d-1",
+          kind: "question",
+          question: "Pick option",
+          options: [{ id: "a", label: "Option A", riskLevel: "low" }],
+          reason: "user_decision",
+        },
+        chosenOptionId: "a",
+      }),
+    ).toContain("[Decision Answer]");
+    expect(
+      composeCrossRepoContractBarrierPreamble({
+        contractNodeId: "c-1",
+        contractNodeTitle: "API Contract",
+        contractRepoId: "repo-api",
+        verifiedRunId: "vr-1",
+        checkpointRef: "sha-123",
+      }),
+    ).toContain("[Cross-Repo Contract Barrier]");
+  });
+});
