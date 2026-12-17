@@ -59,6 +59,12 @@ const PRIMARY_TARGETS = [
     theorem: "EvidenceDecision.evidenceAndDecisionSafety_invariants",
     view: "EvidenceAndDecisionSafety.view.mjs",
   },
+  {
+    id: "fanin-routing",
+    file: "VerifiedFanInAndRouting.lean",
+    theorem: "VerifiedFanIn.verifiedFanInAndRouting_invariants",
+    view: "VerifiedFanInAndRouting.view.mjs",
+  },
 ];
 
 const AUXILIARY_AUDIT_TARGETS = [
@@ -126,6 +132,26 @@ const AUXILIARY_AUDIT_TARGETS = [
     id: "aux-contract-partial-not-adoptable",
     file: "EvidenceAndDecisionSafety.lean",
     theorem: "EvidenceDecision.contractPartial_never_adoptable",
+  },
+  {
+    id: "aux-v2-plan-fanin",
+    file: "VerifiedFanInAndRouting.lean",
+    theorem: "VerifiedFanIn.v2_plan_acyclic_bounded_and_fanin_gated",
+  },
+  {
+    id: "aux-integration-train-adopt",
+    file: "VerifiedFanInAndRouting.lean",
+    theorem: "VerifiedFanIn.integration_train_adopt_requires_combined_verification_and_live_trees",
+  },
+  {
+    id: "aux-red-green-proof",
+    file: "VerifiedFanInAndRouting.lean",
+    theorem: "VerifiedFanIn.red_green_requires_base_fail_and_merged_pass",
+  },
+  {
+    id: "aux-non-git-manifest",
+    file: "VerifiedFanInAndRouting.lean",
+    theorem: "VerifiedFanIn.non_git_manifest_never_enables_git_adopt",
   },
 ];
 

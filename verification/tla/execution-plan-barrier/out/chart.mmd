@@ -1,0 +1,113 @@
+---
+title: "Phase 7.5 Static Execution Plan / Verified Fan-In Barrier"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 承認待機と契約
+    lg1: 並列実装
+    lg2: 監査と再検証
+    lg3: 停止と終端
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 teal
+  class lg3 orange
+  s0: 計画承認待ち
+  s1: Contract (running)
+  s2: ノード停止 (Blocked)
+  s3: Contract (verifying)
+  s4: 計画キャンセル確定
+  s5: 並列 Impl (running / running)
+  s6: Impl1 判断待ち / Impl2 (running)
+  s7: 並列 Impl (running / verifying)
+  s8: 並列 Impl (verifying / running)
+  s9: 並列 Impl (running / verified)
+  s10: Impl1 判断待ち / Impl2 (verifying)
+  s11: 並列 Impl (verified / running)
+  s12: 並列 Impl (verifying / verifying)
+  s13: Impl1 判断待ち / Impl2 (verified)
+  s14: 並列 Impl (verified / verifying)
+  s15: 並列 Impl (verifying / verified)
+  s16: Impl 完了 (Audit 待機)
+  s17: Audit 実行中
+  s18: 再監査中 (旧ターン中断)
+  s19: 監査完了 (採用待ち)
+  s20: 採用解決済 (完了)
+  [*] --> s0
+  s0 --> s1: 計画承認
+  s1 --> s2: クラッシュ/検証拒否
+  s1 --> s3: 独立検証開始
+  s2 --> s1: Blocked 復帰
+  s2 --> s3: Blocked 復帰
+  s2 --> s4: Blocked 計画取消
+  s3 --> s2: クラッシュ/検証拒否
+  s3 --> s5: Contract 合格
+  s5 --> s2: クラッシュ/検証拒否
+  s5 --> s6: Impl1 判断停止
+  s5 --> s7: 独立検証開始
+  s5 --> s8: 独立検証開始
+  s2 --> s5: Blocked 復帰
+  s2 --> s8: Blocked 復帰
+  s2 --> s7: Blocked 復帰
+  s6 --> s5: Impl1 判断解決
+  s6 --> s2: クラッシュ/検証拒否
+  s6 --> s10: 独立検証開始
+  s7 --> s2: クラッシュ/検証拒否
+  s7 --> s9: Impl2 合格
+  s7 --> s10: Impl1 判断停止
+  s7 --> s12: 独立検証開始
+  s8 --> s2: クラッシュ/検証拒否
+  s8 --> s11: Impl1 合格
+  s8 --> s12: 独立検証開始
+  s2 --> s12: Blocked 復帰
+  s2 --> s6: Blocked 復帰
+  s2 --> s10: Blocked 復帰
+  s9 --> s2: クラッシュ/検証拒否
+  s9 --> s13: Impl1 判断停止
+  s9 --> s15: 独立検証開始
+  s10 --> s7: Impl1 判断解決
+  s10 --> s2: クラッシュ/検証拒否
+  s10 --> s13: Impl2 合格
+  s11 --> s2: クラッシュ/検証拒否
+  s11 --> s14: 独立検証開始
+  s12 --> s2: クラッシュ/検証拒否
+  s12 --> s14: Impl1 合格
+  s12 --> s15: Impl2 合格
+  s2 --> s9: Blocked 復帰
+  s2 --> s15: Blocked 復帰
+  s2 --> s11: Blocked 復帰
+  s2 --> s14: Blocked 復帰
+  s13 --> s9: Impl1 判断解決
+  s14 --> s2: クラッシュ/検証拒否
+  s14 --> s16: Impl2 合格
+  s15 --> s2: クラッシュ/検証拒否
+  s15 --> s16: Impl1 合格
+  s16 --> s17: Audit 開始
+  s17 --> s2: クラッシュ/検証拒否
+  s17 --> s18: Base 進行#12539;再監査
+  s17 --> s19: Audit 完了
+  s2 --> s17: Blocked 復帰
+  s18 --> s17: 旧 Audit 中断回収
+  s19 --> s20: 採用 Decision 解決
+  s19 --> s17: Base 進行#12539;再監査
+  class s0 blue
+  class s1 blue
+  class s2 orange
+  class s3 blue
+  class s4 orange
+  class s5 purple
+  class s6 purple
+  class s7 purple
+  class s8 purple
+  class s9 purple
+  class s10 purple
+  class s11 purple
+  class s12 purple
+  class s13 purple
+  class s14 purple
+  class s15 purple
+  class s16 purple
+  class s17 teal
+  class s18 teal
+  class s19 orange
+  class s20 orange
