@@ -17,6 +17,7 @@ import {
 } from "./transport-filter.js";
 
 const execFileAsync = promisify(execFile);
+const DEFAULT_CLI_USAGE_TIMEOUT_MS = 15_000;
 
 export interface AcpTurnModelUsage {
   readonly model: string | null;
@@ -155,12 +156,26 @@ function periodToIsoWindow(period: string | null): string | null {
     case "daily":
     case "day":
       return "P1D";
+    case "5h":
+    case "5_hour":
+    case "five_hour":
+      return "PT5H";
+    case "1h":
     case "hourly":
     case "hour":
       return "PT1H";
     default:
       return null;
   }
+}
+
+function slugifyPoolId(value: string, fallback: string): string {
+  const slug = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return slug || fallback;
 }
 
 /**
@@ -277,6 +292,108 @@ export function parseGrokUsageJson(rawJson: string): {
   }
 
   return { planLabel, pools };
+}
+
+/**
+ * Parses `agy usage --json` output into normalized `EngineQuotaPool[]`.
+ * Converts each bucket's `remaining_fraction` (0..1) into `usedPercent` (0..100).
+ */
+export function parseAgyUsageJson(rawJson: string): {
+  readonly pools: readonly EngineQuotaPool[];
+} | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) {
+    return null;
+  }
+  const command = isRecord(parsed["command"]) ? parsed["command"] : null;
+  const data = command && isRecord(command["data"]) ? command["data"] : null;
+  const rawGroups = data && Array.isArray(data["groups"]) ? data["groups"] : null;
+  if (!rawGroups) {
+    return null;
+  }
+
+  const pools: EngineQuotaPool[] = [];
+  for (let idx = 0; idx < rawGroups.length; idx += 1) {
+    const rawGroup = rawGroups[idx];
+    if (!isRecord(rawGroup)) {
+      continue;
+    }
+    const groupName = asNonEmptyString(rawGroup["name"]);
+    if (!groupName) {
+      continue;
+    }
+    const rawBuckets = Array.isArray(rawGroup["buckets"]) ? rawGroup["buckets"] : [];
+    const meters: EngineQuotaMeter[] = [];
+    let anyExhausted = false;
+    for (let bIdx = 0; bIdx < rawBuckets.length; bIdx += 1) {
+      const rawBucket = rawBuckets[bIdx];
+      if (!isRecord(rawBucket)) {
+        continue;
+      }
+      const remainingFraction = asFiniteNumber(rawBucket["remaining_fraction"]);
+      const windowRaw = asNonEmptyString(rawBucket["window"]);
+      const windowIso = periodToIsoWindow(windowRaw);
+      const resetsAt = parseTimestampMs(rawBucket["reset_time"]);
+      if (remainingFraction === null && resetsAt === null) {
+        continue;
+      }
+      const clampedRemaining =
+        remainingFraction === null ? null : Math.min(1, Math.max(0, remainingFraction));
+      const usedPercent =
+        clampedRemaining === null ? null : Math.round((1 - clampedRemaining) * 1000) / 10;
+      if (usedPercent !== null && usedPercent >= 100) {
+        anyExhausted = true;
+      }
+      const meterId =
+        asNonEmptyString(rawBucket["id"]) ??
+        windowRaw?.toLowerCase() ??
+        `bucket_${String(bIdx + 1)}`;
+      const meterLabel =
+        windowIso === "P7D"
+          ? "Weekly limit"
+          : windowIso === "PT5H"
+            ? "5-hour limit"
+            : asNonEmptyString(rawBucket["name"]);
+      const status: EngineQuotaMeterStatus | null =
+        usedPercent === null
+          ? null
+          : usedPercent >= 100
+            ? "exceeded"
+            : usedPercent >= 80
+              ? "warning"
+              : "ok";
+      meters.push({
+        meterId,
+        label: meterLabel,
+        usedPercent,
+        used: null,
+        limit: null,
+        remaining: null,
+        unit: null,
+        window: windowIso,
+        resetsAt,
+        status,
+      });
+    }
+    if (meters.length === 0) {
+      continue;
+    }
+    pools.push({
+      poolId: slugifyPoolId(groupName, `group_${String(idx + 1)}`),
+      label: groupName,
+      description: asNonEmptyString(rawGroup["description"]),
+      state: anyExhausted ? "exhausted" : "available",
+      modelHint: null,
+      meters,
+    });
+  }
+
+  return { pools };
 }
 
 /**
@@ -712,6 +829,47 @@ async function probeAcpEngineQuota(
   });
 }
 
+async function probeAntigravityCliQuota(timeoutMs: number): Promise<EngineQuotaProbeResult> {
+  const fetchedAt = Date.now();
+  try {
+    const { stdout } = await execFileAsync("agy", ["usage", "--json"], {
+      timeout: timeoutMs,
+      maxBuffer: 512 * 1024,
+      env: { ...process.env },
+    });
+    const parsed = parseAgyUsageJson(stdout);
+    if (!parsed) {
+      return {
+        engine: "antigravity",
+        ok: false,
+        quotaSource: "unavailable",
+        planLabel: null,
+        pools: [],
+        fetchedAt: Date.now(),
+        error: "Could not parse `agy usage --json` output",
+      };
+    }
+    return {
+      engine: "antigravity",
+      ok: true,
+      quotaSource: parsed.pools.length > 0 ? "cli_usage" : "unavailable",
+      planLabel: null,
+      pools: parsed.pools,
+      fetchedAt: Date.now(),
+    };
+  } catch (err) {
+    return {
+      engine: "antigravity",
+      ok: false,
+      quotaSource: "unavailable",
+      planLabel: null,
+      pools: [],
+      fetchedAt,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 /**
  * Runs a 0-token quota/tier probe for the requested engine when no live ACP session is active.
  */
@@ -724,7 +882,18 @@ export async function probeEngineQuota(
   },
 ): Promise<EngineQuotaProbeResult> {
   if (engine === "grok") {
-    return probeGrokCliQuota(options?.timeoutMs ?? 5_000);
+    return probeGrokCliQuota(options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS);
+  }
+  if (engine === "antigravity") {
+    const cliResult = await probeAntigravityCliQuota(
+      options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
+    );
+    if (cliResult.ok && cliResult.pools.length > 0) {
+      return cliResult;
+    }
+    // Fall back to ACP tier detection when `agy usage --json` is unavailable or returns no groups.
+    const acpResult = await probeAcpEngineQuota("antigravity", options);
+    return acpResult.ok ? acpResult : cliResult;
   }
   return probeAcpEngineQuota(engine, options);
 }
