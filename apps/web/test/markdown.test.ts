@@ -3,16 +3,20 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it } from "vitest";
+import { resolveShikiLang } from "../src/diff-parser.js";
 import {
   getAllMarkdownBlocks,
   parseInlineMarkdown,
   parseMarkdownIncremental,
+  parseTaskListItem,
 } from "../src/markdown.js";
+import type { ShikiHighlightClient } from "../src/shiki-client.js";
 
 interface TestTreeNode {
   readonly kind: "element" | "text";
   readonly tag?: string;
   text: string;
+  readonly props: Record<string, unknown>;
   readonly children: TestTreeNode[];
   parent: TestTreeNode | null;
 }
@@ -46,6 +50,7 @@ function getTextContent(node: TestTreeNode): string {
 async function mountMarkdownRendererInSolid(
   initialText: string,
   initialStreaming = true,
+  highlightClient?: ShikiHighlightClient,
 ): Promise<MarkdownTestHarness> {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const webRoot = resolve(testDir, "..");
@@ -54,20 +59,23 @@ async function mountMarkdownRendererInSolid(
   const resolvedUniversalId = "\0test-universal-renderer";
   const entryModuleId = "virtual:test-markdown-entry";
   const resolvedEntryId = "\0test-markdown-entry";
+  const shikiStubId = "\0test-markdown-shiki-stub";
 
   const universalRendererSource = `
     import { createRenderer } from "solid-js/universal";
     const renderer = createRenderer({
       createElement(tag) {
-        return { kind: "element", tag, text: "", children: [], parent: null };
+        return { kind: "element", tag, text: "", props: {}, children: [], parent: null };
       },
       createTextNode(value) {
-        return { kind: "text", text: String(value), children: [], parent: null };
+        return { kind: "text", text: String(value), props: {}, children: [], parent: null };
       },
       replaceText(node, value) {
         node.text = String(value);
       },
-      setProperty() {},
+      setProperty(node, name, value) {
+        node.props[name] = value;
+      },
       insertNode(parent, node, anchor) {
         if (node.parent) {
           const prevIdx = node.parent.children.indexOf(node);
@@ -125,7 +133,7 @@ async function mountMarkdownRendererInSolid(
     import { createComponent, createElement, insert } from ${JSON.stringify(universalModuleId)};
     import { MarkdownRenderer } from ${JSON.stringify(rendererPath)};
 
-    export function mount(initialText, initialStreaming) {
+    export function mount(initialText, initialStreaming, highlightClient) {
       let dispose = () => {};
       const root = createElement("div");
       const [text, setText] = createSignal(initialText);
@@ -141,6 +149,7 @@ async function mountMarkdownRendererInSolid(
             get streaming() {
               return streaming();
             },
+            highlightClient,
           }),
         );
       });
@@ -164,11 +173,25 @@ async function mountMarkdownRendererInSolid(
           if (id === universalModuleId || id.endsWith(universalModuleId)) {
             return resolvedUniversalId;
           }
+          if (id === "../shiki-client.js" || id.endsWith("/shiki-client.js")) {
+            return shikiStubId;
+          }
           return null;
         },
         load(id) {
           if (id === resolvedUniversalId) return universalRendererSource;
           if (id === resolvedEntryId) return entrySource;
+          if (id === shikiStubId) {
+            return `
+              export function getSharedShikiHighlightClient() {
+                return {
+                  getCachedHighlight: () => undefined,
+                  highlightLines: async (_lang, lines) => lines.map((l) => [{ content: l }]),
+                  dispose: () => {},
+                };
+              }
+            `;
+          }
           return null;
         },
       },
@@ -201,9 +224,13 @@ async function mountMarkdownRendererInSolid(
   }
   const modUrl = `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`;
   const mod = (await import(modUrl)) as {
-    readonly mount: (text: string, streaming: boolean) => MarkdownTestHarness;
+    readonly mount: (
+      text: string,
+      streaming: boolean,
+      highlightClient?: ShikiHighlightClient,
+    ) => MarkdownTestHarness;
   };
-  return mod.mount(initialText, initialStreaming);
+  return mod.mount(initialText, initialStreaming, highlightClient);
 }
 
 describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
@@ -477,5 +504,320 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
     }
     listFenceState = parseMarkdownIncremental(listFenceState, indentedListFenceMd);
     expect(getAllMarkdownBlocks(listFenceState)).toEqual(listFenceFull);
+  });
+
+  it("parses GFM pipe tables with alignments, escapes, code spans, normalization, and streaming convergence", () => {
+    const md = [
+      "| Name | Align | Score | Notes |",
+      "| :--- | :---: | ---: | --- |",
+      "| **Alpha** | center | 98 | uses `a | b` pipe |",
+      "| Beta \\| 2 | mid | 75 | extra | ignored |",
+      "| Short | only-two |",
+      "",
+      "After table.",
+    ].join("\n");
+
+    const full = getAllMarkdownBlocks(parseMarkdownIncremental(undefined, md));
+    expect(full).toMatchObject([
+      {
+        type: "table",
+        headers: ["Name", "Align", "Score", "Notes"],
+        alignments: ["left", "center", "right", null],
+        rows: [
+          ["**Alpha**", "center", "98", "uses `a | b` pipe"],
+          ["Beta | 2", "mid", "75", "extra"],
+          ["Short", "only-two", "", ""],
+        ],
+        closed: true,
+      },
+      { type: "paragraph", text: "After table." },
+    ]);
+
+    // Streaming at every single character converges identically to full parse
+    let state: ReturnType<typeof parseMarkdownIncremental> | undefined;
+    for (let i = 1; i <= md.length; i += 1) {
+      state = parseMarkdownIncremental(state, md.slice(0, i));
+    }
+    expect(getAllMarkdownBlocks(state ?? parseMarkdownIncremental(undefined, ""))).toEqual(full);
+    const sealedTableRef = state?.sealedBlocks[0];
+    expect(sealedTableRef?.type).toBe("table");
+
+    // Appending after the sealed table preserves its reference
+    const extended = parseMarkdownIncremental(state, `${md} More text.`);
+    expect(extended.sealedBlocks[0]).toBe(sealedTableRef);
+
+    // Table without outer pipes & header-only table
+    const compact = getAllMarkdownBlocks(
+      parseMarkdownIncremental(undefined, "Key | Value\n--- | ---:\nfoo | 1"),
+    );
+    expect(compact).toMatchObject([
+      {
+        type: "table",
+        headers: ["Key", "Value"],
+        alignments: [null, "right"],
+        rows: [["foo", "1"]],
+      },
+    ]);
+
+    const headerOnly = getAllMarkdownBlocks(
+      parseMarkdownIncremental(undefined, "| Only | Header |\n| --- | --- |"),
+    );
+    expect(headerOnly).toMatchObject([
+      { type: "table", headers: ["Only", "Header"], alignments: [null, null], rows: [] },
+    ]);
+
+    // Column mismatch is not a table; partial delimiter does not prematurely seal preceding paragraph
+    const mismatchPartial = parseMarkdownIncremental(undefined, "Intro\n| a | b |\n| --- | ---");
+    expect(mismatchPartial.sealedBlocks).toHaveLength(0);
+    const mismatchFull = "Intro\n| a | b |\n| --- | --- | ---\n";
+    expect(getAllMarkdownBlocks(parseMarkdownIncremental(mismatchPartial, mismatchFull))).toEqual(
+      getAllMarkdownBlocks(parseMarkdownIncremental(undefined, mismatchFull)),
+    );
+    expect(getAllMarkdownBlocks(parseMarkdownIncremental(undefined, mismatchFull))).toMatchObject([
+      { type: "paragraph" },
+    ]);
+
+    // Paragraph directly followed by table splits cleanly and converges when streamed;
+    // a trailing line without a newline ("Done") keeps the table unsealed until terminated.
+    const tightPartial = "Summary:\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\nNext | 3\nDone";
+    expect(getAllMarkdownBlocks(parseMarkdownIncremental(undefined, tightPartial))).toMatchObject([
+      { type: "paragraph", text: "Summary:", closed: true },
+      { type: "table", closed: false },
+      { type: "paragraph", text: "Done", closed: false },
+    ]);
+
+    const tightMd = `${tightPartial}\n`;
+    const tightFull = getAllMarkdownBlocks(parseMarkdownIncremental(undefined, tightMd));
+    expect(tightFull).toMatchObject([
+      { type: "paragraph", text: "Summary:", closed: true },
+      {
+        type: "table",
+        headers: ["Col A", "Col B"],
+        rows: [
+          ["1", "2"],
+          ["Next", "3"],
+        ],
+        closed: true,
+      },
+      { type: "paragraph", text: "Done" },
+    ]);
+    let tightState: ReturnType<typeof parseMarkdownIncremental> | undefined;
+    for (let i = 1; i <= tightMd.length; i += 1) {
+      tightState = parseMarkdownIncremental(tightState, tightMd.slice(0, i));
+    }
+    expect(getAllMarkdownBlocks(tightState ?? parseMarkdownIncremental(undefined, ""))).toEqual(
+      tightFull,
+    );
+  });
+
+  it("parses nested lists, task list items, indented/closed headings, and extended inline syntax safely", () => {
+    const nestedMd = [
+      "  ## Section Title ##",
+      "",
+      "1. First",
+      "   - Sub A",
+      "     - Sub A1",
+      "   - [x] Done task",
+      "2. [ ] Open task",
+    ].join("\n");
+    const nestedFull = getAllMarkdownBlocks(parseMarkdownIncremental(undefined, nestedMd));
+    expect(nestedFull).toMatchObject([
+      { type: "heading", level: 2, text: "Section Title" },
+      {
+        type: "list",
+        ordered: true,
+        items: ["First", "[ ] Open task"],
+        children: [
+          [
+            {
+              type: "list",
+              ordered: false,
+              items: ["Sub A", "[x] Done task"],
+              children: [[{ type: "list", ordered: false, items: ["Sub A1"] }], undefined],
+            },
+          ],
+          undefined,
+        ],
+      },
+    ]);
+
+    expect(parseTaskListItem("[x] Shipped")).toEqual({ checked: true, text: "Shipped" });
+    expect(parseTaskListItem("[X] Upper")).toEqual({ checked: true, text: "Upper" });
+    expect(parseTaskListItem("[ ] Pending")).toEqual({ checked: false, text: "Pending" });
+    expect(parseTaskListItem("[ ]")).toEqual({ checked: false, text: "" });
+    expect(parseTaskListItem("Plain item")).toBeNull();
+
+    // Extended inline syntax, snake_case preservation, Japanese emphasis, balanced parens, escapes, XSS
+    expect(
+      parseInlineMarkdown("これは**「重要」**で ~~旧仕様~~ と _note_ と __bold__ です"),
+    ).toEqual([
+      { type: "text", value: "これは" },
+      { type: "strong", value: "「重要」" },
+      { type: "text", value: "で " },
+      { type: "del", value: "旧仕様" },
+      { type: "text", value: " と " },
+      { type: "em", value: "note" },
+      { type: "text", value: " と " },
+      { type: "strong", value: "bold" },
+      { type: "text", value: " です" },
+    ]);
+
+    expect(
+      parseInlineMarkdown("Keep snake_case_var, foo__bar__baz, and 2 * 3 * 4 literal"),
+    ).toEqual([
+      { type: "text", value: "Keep snake_case_var, foo__bar__baz, and 2 * 3 * 4 literal" },
+    ]);
+
+    expect(
+      parseInlineMarkdown(
+        "Escaped \\*star\\* and `` `ticks` `` and [wiki](https://en.wikipedia.org/wiki/Foo_(bar))",
+      ),
+    ).toEqual([
+      { type: "text", value: "Escaped *star* and " },
+      { type: "code", value: "`ticks`" },
+      { type: "text", value: " and " },
+      { type: "link", label: "wiki", href: "https://en.wikipedia.org/wiki/Foo_(bar)" },
+    ]);
+
+    expect(
+      parseInlineMarkdown("Bad [**x**](JAVASCRIPT:alert(1)) and [d](data:text/html,hi)"),
+    ).toEqual([
+      { type: "text", value: "Bad [**x**](JAVASCRIPT:alert(1)) and [d](data:text/html,hi)" },
+    ]);
+
+    expect(parseInlineMarkdown("***both*** and **`cmd`**")).toEqual([
+      { type: "strong", value: "*both*" },
+      { type: "text", value: " and " },
+      { type: "strong", value: "`cmd`" },
+    ]);
+
+    // Shiki language alias resolution
+    expect(resolveShikiLang("ts")).toBe("typescript");
+    expect(resolveShikiLang("TypeScript")).toBe("typescript");
+    expect(resolveShikiLang("shell")).toBe("bash");
+    expect(resolveShikiLang("yml")).toBe("yaml");
+    expect(resolveShikiLang("py")).toBe("python");
+    expect(resolveShikiLang("unknown-lang")).toBe("text");
+    expect(resolveShikiLang("")).toBe("text");
+  });
+
+  it("renders tables, task lists, nested inline, blockquotes, copy button, and Shiki highlights without remounting", async () => {
+    const highlightCalls: Array<{ lang: string; lines: readonly string[] }> = [];
+    const mockHighlightClient: ShikiHighlightClient = {
+      getCachedHighlight: () => undefined,
+      highlightLines: async (lang, lines) => {
+        highlightCalls.push({ lang, lines });
+        return lines.map((line) => [{ content: line, color: "#79c0ff" }]);
+      },
+      dispose: () => {},
+    };
+
+    const initialTable = "| Item | Qty |\n| :--- | ---: |\n| **Apple** | 3 |\n";
+    const harness = await mountMarkdownRendererInSolid(initialTable, true, mockHighlightClient);
+    try {
+      const tableBefore = collectElementsByTag(harness.root, "table")[0];
+      const firstRowBefore = collectElementsByTag(harness.root, "tbody")[0]?.children[0];
+      expect(tableBefore).toBeDefined();
+      expect(collectElementsByTag(harness.root, "th").map((n) => n.props["data-align"])).toEqual([
+        "left",
+        "right",
+      ]);
+      const tableWrap = tableBefore?.parent;
+      expect(tableWrap?.tag).toBe("figure");
+      expect(tableWrap?.props["tabindex"]).toBe("0");
+      expect(tableWrap?.props["aria-label"]).toBe("Table: Item, Qty");
+
+      // Stream another table row -> reuses table & first row DOM nodes
+      harness.setText(`${initialTable}| ~~Pear~~ | 1 |\n`);
+      expect(collectElementsByTag(harness.root, "table")[0]).toBe(tableBefore);
+      expect(collectElementsByTag(harness.root, "tbody")[0]?.children[0]).toBe(firstRowBefore);
+      expect(collectElementsByTag(harness.root, "del").map(getTextContent)).toEqual(["Pear"]);
+
+      // Nested inline, task lists, nested lists, and nested blockquote
+      harness.setText(
+        [
+          "# Top",
+          "",
+          "> Quoted lead",
+          "> - item with **`code`** and ***both***",
+          "",
+          "- [x] Done",
+          "  - [ ] Nested",
+        ].join("\n"),
+      );
+      expect(collectElementsByTag(harness.root, "h2").map(getTextContent)).toEqual(["Top"]);
+      expect(collectElementsByTag(harness.root, "blockquote")).toHaveLength(1);
+      expect(collectElementsByTag(harness.root, "input").map((n) => n.props["checked"])).toEqual([
+        true,
+        false,
+      ]);
+      const strongs = collectElementsByTag(harness.root, "strong");
+      expect(strongs.some((s) => collectElementsByTag(s, "code").length === 1)).toBe(true);
+      expect(strongs.some((s) => collectElementsByTag(s, "em").length === 1)).toBe(true);
+
+      // Nested links never emit nested <a> elements (even across inline emphasis)
+      harness.setText(
+        "[[inner](https://x.example)](https://y.example) and [**[deep](https://x.example)**](https://z.example)",
+      );
+      const anchors = collectElementsByTag(harness.root, "a");
+      expect(anchors.map((a) => a.props["href"])).toEqual([
+        "https://y.example",
+        "https://z.example",
+      ]);
+      expect(anchors.map(getTextContent)).toEqual(["inner", "deep"]);
+
+      // Open streaming code block skips highlighting and hides copy button
+      harness.setText("```ts\nconst x = 1;");
+      harness.setStreaming(true);
+      expect(highlightCalls).toHaveLength(0);
+      expect(
+        collectElementsByTag(harness.root, "button").filter(
+          (b) => b.props["data-markdown-copy-code"] === "",
+        ),
+      ).toHaveLength(0);
+
+      // Closed code block triggers Shiki highlighting and shows copy button
+      harness.setText("```ts\nconst x = 1;\n```\n");
+      harness.setStreaming(false);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(highlightCalls).toEqual([{ lang: "typescript", lines: ["const x = 1;"] }]);
+      const coloredSpans = collectElementsByTag(harness.root, "span").filter(
+        (s) => (s.props["style"] as { color?: string } | undefined)?.color === "#79c0ff",
+      );
+      expect(coloredSpans.map(getTextContent)).toEqual(["const x = 1;"]);
+
+      const copyBtn = collectElementsByTag(harness.root, "button").find(
+        (b) => b.props["data-markdown-copy-code"] === "",
+      );
+      expect(copyBtn).toBeDefined();
+      const copiedValues: string[] = [];
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async (val: string) => {
+              copiedValues.push(val);
+            },
+          },
+        },
+      });
+      try {
+        (copyBtn?.props["onClick"] as (() => void) | undefined)?.();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(copiedValues).toEqual(["const x = 1;"]);
+        expect(copyBtn?.props["data-copied"]).toBe("true");
+      } finally {
+        if (originalNavigator) {
+          Object.defineProperty(globalThis, "navigator", originalNavigator);
+        } else {
+          Reflect.deleteProperty(globalThis, "navigator");
+        }
+      }
+    } finally {
+      harness.dispose();
+    }
   });
 });

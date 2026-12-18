@@ -1,15 +1,36 @@
 import type { MediaArtifact, MediaDeliveryMode } from "@anyprojects/contracts";
-import { createMemo, For, Index, Match, Show, Switch } from "solid-js";
 import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Index,
+  Match,
+  on,
+  onCleanup,
+  Show,
+  Switch,
+} from "solid-js";
+import { type HighlightedLines, resolveShikiLang } from "../diff-parser.js";
+import {
+  getAllMarkdownBlocks,
   type IncrementalParseState,
   type InlineToken,
   type MarkdownBlock,
   parseInlineMarkdown,
   parseMarkdownIncremental,
+  parseTaskListItem,
   resolveTurnMediaArtifact,
+  type TableAlignment,
 } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
+import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import { MediaGalleryItem, useMediaContext } from "./MediaGallery.js";
+
+const MAX_INLINE_DEPTH = 4;
+const MAX_BLOCK_DEPTH = 4;
+const MAX_HIGHLIGHT_LINES = 1000;
+const COPY_FEEDBACK_MS = 1600;
 
 export interface MarkdownMediaContext {
   readonly resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
@@ -17,22 +38,75 @@ export interface MarkdownMediaContext {
   readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
 }
 
-function InlineTokenView(props: { token: InlineToken; media?: MarkdownMediaContext | undefined }) {
+function CopyIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2.1"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M20 6 9 17l-5-5" />
+    </svg>
+  );
+}
+
+function InlineTokenView(props: {
+  token: InlineToken;
+  media?: MarkdownMediaContext | undefined;
+  depth: number;
+  insideLink: boolean;
+}) {
+  const renderNested = (value: string, insideLink = props.insideLink) =>
+    props.depth < MAX_INLINE_DEPTH ? (
+      <InlineContent
+        text={value}
+        media={props.media}
+        depth={props.depth + 1}
+        insideLink={insideLink}
+      />
+    ) : (
+      value
+    );
+
   return (
     <Switch>
       <Match when={props.token.type === "text" && props.token}>{(t) => <>{t().value}</>}</Match>
       <Match when={props.token.type === "code" && props.token}>
-        {(t) => (
-          <code class="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[12.5px] text-sky-300 border border-zinc-700/60">
-            {t().value}
-          </code>
-        )}
+        {(t) => <code class="ap-md-inline-code">{t().value}</code>}
       </Match>
       <Match when={props.token.type === "strong" && props.token}>
-        {(t) => <strong class="font-semibold text-zinc-50">{t().value}</strong>}
+        {(t) => <strong class="ap-md-strong">{renderNested(t().value)}</strong>}
       </Match>
       <Match when={props.token.type === "em" && props.token}>
-        {(t) => <em class="italic text-zinc-200">{t().value}</em>}
+        {(t) => <em class="ap-md-em">{renderNested(t().value)}</em>}
+      </Match>
+      <Match when={props.token.type === "del" && props.token}>
+        {(t) => <del class="ap-md-del">{renderNested(t().value)}</del>}
       </Match>
       <Match when={props.token.type === "image" && props.token}>
         {(t) => {
@@ -41,7 +115,7 @@ function InlineTokenView(props: { token: InlineToken; media?: MarkdownMediaConte
             <Show
               when={matched()}
               fallback={
-                <span data-markdown-image-fallback="true" class="font-mono text-xs text-zinc-400">
+                <span data-markdown-image-fallback="true" class="ap-md-image-fallback">
                   {`[Image: ${t().alt || t().src}]`}
                 </span>
               }
@@ -60,14 +134,11 @@ function InlineTokenView(props: { token: InlineToken; media?: MarkdownMediaConte
       </Match>
       <Match when={props.token.type === "link" && props.token}>
         {(t) => (
-          <a
-            href={t().href}
-            target="_blank"
-            rel="noopener noreferrer"
-            class="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
-          >
-            {t().label}
-          </a>
+          <Show when={!props.insideLink} fallback={renderNested(t().label, true)}>
+            <a href={t().href} target="_blank" rel="noopener noreferrer" class="ap-md-link">
+              {renderNested(t().label, true)}
+            </a>
+          </Show>
         )}
       </Match>
     </Switch>
@@ -90,7 +161,14 @@ function inlineTokensEqual(a: InlineToken, b: InlineToken): boolean {
   return false;
 }
 
-function InlineContent(props: { text: string; media?: MarkdownMediaContext | undefined }) {
+function InlineContent(props: {
+  text: string;
+  media?: MarkdownMediaContext | undefined;
+  depth?: number;
+  insideLink?: boolean;
+}) {
+  const depth = () => props.depth ?? 0;
+  const insideLink = () => props.insideLink === true;
   const tokens = createMemo<readonly InlineToken[]>((prev) => {
     const next = parseInlineMarkdown(props.text);
     if (!prev || prev.length === 0 || next.length === 0) {
@@ -128,9 +206,418 @@ function InlineContent(props: { text: string; media?: MarkdownMediaContext | und
   return (
     <Show when={!isPlainSingle()} fallback={plainText()}>
       <Index each={tokens()}>
-        {(token) => <InlineTokenView token={token()} media={props.media} />}
+        {(token) => (
+          <InlineTokenView
+            token={token()}
+            media={props.media}
+            depth={depth()}
+            insideLink={insideLink()}
+          />
+        )}
       </Index>
     </Show>
+  );
+}
+
+function CodeBlockView(props: {
+  lang: string;
+  code: string;
+  closed: boolean;
+  streaming: boolean;
+  highlightClient: ShikiHighlightClient;
+}) {
+  const isStreamingOpen = () => props.streaming && !props.closed;
+  const shikiLang = createMemo(() => resolveShikiLang(props.lang));
+  const shouldHighlight = createMemo(
+    () => !isStreamingOpen() && props.code.length > 0 && shikiLang() !== "text",
+  );
+  const codeLines = createMemo<readonly string[] | null>(() => {
+    if (!shouldHighlight()) {
+      return null;
+    }
+    const split = props.code.split("\n");
+    return split.length <= MAX_HIGHLIGHT_LINES ? split : null;
+  });
+
+  const cachedTokens = createMemo<HighlightedLines | null>(() => {
+    const lines = codeLines();
+    if (!lines) {
+      return null;
+    }
+    return props.highlightClient.getCachedHighlight?.(shikiLang(), lines) ?? null;
+  });
+
+  const [asyncTokens, setAsyncTokens] = createSignal<{
+    readonly code: string;
+    readonly lang: string;
+    readonly tokens: HighlightedLines;
+  } | null>(null);
+
+  createEffect(() => {
+    const lines = codeLines();
+    const lang = shikiLang();
+    const code = props.code;
+    setAsyncTokens(null);
+    if (!lines || lang === "text" || cachedTokens() !== null) {
+      return;
+    }
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    void props.highlightClient.highlightLines(lang, lines).then((tokens) => {
+      if (!cancelled) {
+        setAsyncTokens({ code, lang, tokens });
+      }
+    });
+  });
+
+  const highlightedTokens = createMemo<HighlightedLines | null>(() => {
+    const cached = cachedTokens();
+    if (cached !== null) {
+      return cached;
+    }
+    const hit = asyncTokens();
+    if (hit !== null && hit.code === props.code && hit.lang === shikiLang()) {
+      return hit.tokens;
+    }
+    return null;
+  });
+
+  const [copied, setCopied] = createSignal(false);
+  let resetSignal: AbortSignal | null = null;
+  let resetHandler: (() => void) | null = null;
+
+  const clearCopiedReset = () => {
+    if (resetSignal && resetHandler) {
+      resetSignal.removeEventListener("abort", resetHandler);
+    }
+    resetSignal = null;
+    resetHandler = null;
+  };
+
+  createEffect(
+    on(
+      () => props.code,
+      () => {
+        clearCopiedReset();
+        setCopied(false);
+      },
+    ),
+  );
+  onCleanup(clearCopiedReset);
+
+  const handleCopy = () => {
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard?.writeText) {
+      return;
+    }
+    void clipboard
+      .writeText(props.code)
+      .then(() => {
+        clearCopiedReset();
+        setCopied(true);
+        if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+          const signal = AbortSignal.timeout(COPY_FEEDBACK_MS);
+          const onAbort = () => {
+            setCopied(false);
+            resetSignal = null;
+            resetHandler = null;
+          };
+          resetSignal = signal;
+          resetHandler = onAbort;
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      })
+      .catch(() => {
+        clearCopiedReset();
+        setCopied(false);
+      });
+  };
+
+  const displayLang = () => props.lang.trim() || "text";
+
+  return (
+    <div class="ap-md-code-card" data-code-lang={displayLang()}>
+      <div class="ap-md-code-head">
+        <span class="ap-md-code-lang">{displayLang()}</span>
+        <div class="ap-md-code-actions">
+          <Show
+            when={!isStreamingOpen()}
+            fallback={<span class="ap-md-code-streaming">streaming…</span>}
+          >
+            <Show when={props.code.length > 0}>
+              <button
+                type="button"
+                class="ap-md-copy-btn"
+                data-markdown-copy-code=""
+                data-copied={copied() ? "true" : "false"}
+                aria-label={copied() ? "Copied code" : "Copy code"}
+                onClick={handleCopy}
+              >
+                <Show when={copied()} fallback={<CopyIcon />}>
+                  <CheckIcon />
+                </Show>
+                <span>{copied() ? "Copied" : "Copy"}</span>
+              </button>
+            </Show>
+          </Show>
+        </div>
+      </div>
+      <pre class="ap-code-block ap-md-code-pre ap-scroll">
+        <code>
+          <Show when={highlightedTokens()} fallback={props.code}>
+            {(tokens) => (
+              <For each={tokens()}>
+                {(line, idx) => (
+                  <>
+                    {idx() > 0 ? "\n" : ""}
+                    <For each={line}>
+                      {(tok) =>
+                        tok.color ? (
+                          <span style={{ color: tok.color }}>{tok.content}</span>
+                        ) : (
+                          tok.content
+                        )
+                      }
+                    </For>
+                  </>
+                )}
+              </For>
+            )}
+          </Show>
+        </code>
+      </pre>
+    </div>
+  );
+}
+
+function HeadingBlockView(props: {
+  level: 1 | 2 | 3 | 4 | 5 | 6;
+  text: string;
+  media?: MarkdownMediaContext | undefined;
+}) {
+  // Shift by one level (h2..h6) so the workspace header `main header h1` stays the page's unique h1.
+  return (
+    <Switch>
+      <Match when={props.level === 1}>
+        <h2 class="ap-md-heading ap-md-h1">
+          <InlineContent text={props.text} media={props.media} />
+        </h2>
+      </Match>
+      <Match when={props.level === 2}>
+        <h3 class="ap-md-heading ap-md-h2">
+          <InlineContent text={props.text} media={props.media} />
+        </h3>
+      </Match>
+      <Match when={props.level === 3}>
+        <h4 class="ap-md-heading ap-md-h3">
+          <InlineContent text={props.text} media={props.media} />
+        </h4>
+      </Match>
+      <Match when={props.level === 4}>
+        <h5 class="ap-md-heading ap-md-h4">
+          <InlineContent text={props.text} media={props.media} />
+        </h5>
+      </Match>
+      <Match when={props.level === 5}>
+        <h6 class="ap-md-heading ap-md-h5">
+          <InlineContent text={props.text} media={props.media} />
+        </h6>
+      </Match>
+      <Match when={props.level === 6}>
+        <h6 class="ap-md-heading ap-md-h6">
+          <InlineContent text={props.text} media={props.media} />
+        </h6>
+      </Match>
+    </Switch>
+  );
+}
+
+function alignmentStyle(
+  align: TableAlignment | undefined,
+): { "text-align": Exclude<TableAlignment, null> } | undefined {
+  return align ? { "text-align": align } : undefined;
+}
+
+function extractInlinePlainText(text: string, depth = 0): string {
+  if (depth >= MAX_INLINE_DEPTH || text.length === 0) {
+    return text;
+  }
+  const tokens = parseInlineMarkdown(text);
+  let out = "";
+  for (const token of tokens) {
+    if (token.type === "text" || token.type === "code") {
+      out += token.value;
+    } else if (token.type === "strong" || token.type === "em" || token.type === "del") {
+      out += extractInlinePlainText(token.value, depth + 1);
+    } else if (token.type === "link") {
+      out += extractInlinePlainText(token.label, depth + 1);
+    } else if (token.type === "image") {
+      out += token.alt;
+    }
+  }
+  return out;
+}
+
+function buildTableAccessibleLabel(headers: readonly string[]): string {
+  const parts: string[] = [];
+  for (const header of headers) {
+    const plain = extractInlinePlainText(header).trim();
+    if (plain.length > 0) {
+      parts.push(plain);
+      if (parts.length === 3) {
+        break;
+      }
+    }
+  }
+  if (parts.length === 0) {
+    return "Table";
+  }
+  const summary = parts.join(", ");
+  return summary.length > 80 ? `Table: ${summary.slice(0, 79)}…` : `Table: ${summary}`;
+}
+
+function TableBlockView(props: {
+  headers: readonly string[];
+  alignments: readonly TableAlignment[];
+  rows: readonly (readonly string[])[];
+  media?: MarkdownMediaContext | undefined;
+}) {
+  const label = createMemo(() => buildTableAccessibleLabel(props.headers));
+  return (
+    <figure
+      class="ap-md-table-wrap ap-scroll"
+      aria-label={label()}
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: Scrollable table wrapper needs focus for keyboard horizontal scrolling (e.g. Safari).
+      tabindex="0"
+    >
+      <table class="ap-md-table">
+        <thead>
+          <tr>
+            <Index each={props.headers}>
+              {(header, colIdx) => {
+                const align = () => props.alignments[colIdx] ?? null;
+                return (
+                  <th scope="col" data-align={align() ?? undefined} style={alignmentStyle(align())}>
+                    <InlineContent text={header()} media={props.media} />
+                  </th>
+                );
+              }}
+            </Index>
+          </tr>
+        </thead>
+        <Show when={props.rows.length > 0}>
+          <tbody>
+            <Index each={props.rows}>
+              {(row) => (
+                <tr>
+                  <Index each={row()}>
+                    {(cell, colIdx) => {
+                      const align = () => props.alignments[colIdx] ?? null;
+                      return (
+                        <td data-align={align() ?? undefined} style={alignmentStyle(align())}>
+                          <InlineContent text={cell()} media={props.media} />
+                        </td>
+                      );
+                    }}
+                  </Index>
+                </tr>
+              )}
+            </Index>
+          </tbody>
+        </Show>
+      </table>
+    </figure>
+  );
+}
+
+function ListItemView(props: {
+  text: string;
+  nestedBlocks?: readonly MarkdownBlock[] | undefined;
+  streaming: boolean;
+  media?: MarkdownMediaContext | undefined;
+  highlightClient: ShikiHighlightClient;
+  depth: number;
+}) {
+  const task = createMemo(() => parseTaskListItem(props.text));
+  return (
+    <li
+      class={task() ? "ap-md-task-item" : undefined}
+      data-checked={task() ? (task()?.checked ? "true" : "false") : undefined}
+    >
+      <Show when={task()} fallback={<InlineContent text={props.text} media={props.media} />}>
+        {(t) => (
+          <div class="ap-md-task-row">
+            <input
+              type="checkbox"
+              class="ap-md-checkbox"
+              checked={t().checked}
+              disabled
+              aria-label={t().checked ? "Completed" : "Not completed"}
+            />
+            <span class="ap-md-task-text">
+              <InlineContent text={t().text} media={props.media} />
+            </span>
+          </div>
+        )}
+      </Show>
+      <Show
+        when={props.nestedBlocks && props.nestedBlocks.length > 0 && props.depth < MAX_BLOCK_DEPTH}
+      >
+        <Index each={props.nestedBlocks ?? []}>
+          {(child) => (
+            <BlockView
+              block={child()}
+              streaming={props.streaming}
+              media={props.media}
+              highlightClient={props.highlightClient}
+              depth={props.depth + 1}
+            />
+          )}
+        </Index>
+      </Show>
+    </li>
+  );
+}
+
+function BlockquoteBlockView(props: {
+  text: string;
+  streaming: boolean;
+  media?: MarkdownMediaContext | undefined;
+  highlightClient: ShikiHighlightClient;
+  depth: number;
+}) {
+  const innerParsed = createMemo<IncrementalParseState>((prev) =>
+    props.depth < MAX_BLOCK_DEPTH
+      ? parseMarkdownIncremental(prev, props.text)
+      : { source: "", sealedEndOffset: 0, sealedBlocks: [], tailBlocks: [] },
+  );
+  const innerBlocks = createMemo(() => getAllMarkdownBlocks(innerParsed()));
+
+  return (
+    <blockquote class="ap-md-blockquote">
+      <Show
+        when={props.depth < MAX_BLOCK_DEPTH && innerBlocks().length > 0}
+        fallback={
+          <p class="ap-md-p">
+            <InlineContent text={props.text} media={props.media} />
+          </p>
+        }
+      >
+        <Index each={innerBlocks()}>
+          {(child) => (
+            <BlockView
+              block={child()}
+              streaming={props.streaming}
+              media={props.media}
+              highlightClient={props.highlightClient}
+              depth={props.depth + 1}
+            />
+          )}
+        </Index>
+      </Show>
+    </blockquote>
   );
 }
 
@@ -138,56 +625,51 @@ function BlockView(props: {
   block: MarkdownBlock;
   streaming: boolean;
   media?: MarkdownMediaContext | undefined;
+  highlightClient: ShikiHighlightClient;
+  depth: number;
 }) {
   return (
     <Switch>
       <Match when={props.block.type === "heading" && props.block}>
-        {(b) => {
-          const sizeClass = () => {
-            switch (b().level) {
-              case 1:
-                return "text-base font-semibold text-zinc-50 mt-3 mb-1";
-              case 2:
-                return "text-sm font-semibold text-zinc-100 mt-3 mb-1";
-              default:
-                return "text-[13px] font-semibold text-zinc-200 mt-2 mb-1";
-            }
-          };
-          return (
-            <div class={sizeClass()}>
-              <InlineContent text={b().text} media={props.media} />
-            </div>
-          );
-        }}
+        {(b) => <HeadingBlockView level={b().level} text={b().text} media={props.media} />}
       </Match>
 
       <Match when={props.block.type === "code" && props.block}>
         {(b) => (
-          <div class="my-2 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950/90">
-            <div class="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1 text-[11px] text-zinc-400">
-              <span class="font-mono uppercase tracking-wider">{b().lang || "text"}</span>
-              {props.streaming && !b().closed && (
-                <span class="text-sky-400/80 font-mono">streaming…</span>
-              )}
-            </div>
-            <pre class="ap-code-block ap-scroll px-3 py-2.5 text-zinc-200">
-              <code>{b().code}</code>
-            </pre>
-          </div>
+          <CodeBlockView
+            lang={b().lang}
+            code={b().code}
+            closed={b().closed}
+            streaming={props.streaming}
+            highlightClient={props.highlightClient}
+          />
+        )}
+      </Match>
+
+      <Match when={props.block.type === "table" && props.block}>
+        {(b) => (
+          <TableBlockView
+            headers={b().headers}
+            alignments={b().alignments}
+            rows={b().rows}
+            media={props.media}
+          />
         )}
       </Match>
 
       <Match when={props.block.type === "list" && props.block.ordered && props.block}>
         {(b) => (
-          <ol
-            start={b().start}
-            class="my-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200"
-          >
+          <ol start={b().start} class="ap-md-list ap-md-ol">
             <Index each={b().items}>
-              {(item) => (
-                <li>
-                  <InlineContent text={item()} media={props.media} />
-                </li>
+              {(item, idx) => (
+                <ListItemView
+                  text={item()}
+                  nestedBlocks={b().children?.[idx]}
+                  streaming={props.streaming}
+                  media={props.media}
+                  highlightClient={props.highlightClient}
+                  depth={props.depth}
+                />
               )}
             </Index>
           </ol>
@@ -196,12 +678,17 @@ function BlockView(props: {
 
       <Match when={props.block.type === "list" && !props.block.ordered && props.block}>
         {(b) => (
-          <ul class="my-1.5 list-disc space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
+          <ul class="ap-md-list ap-md-ul">
             <Index each={b().items}>
-              {(item) => (
-                <li>
-                  <InlineContent text={item()} media={props.media} />
-                </li>
+              {(item, idx) => (
+                <ListItemView
+                  text={item()}
+                  nestedBlocks={b().children?.[idx]}
+                  streaming={props.streaming}
+                  media={props.media}
+                  highlightClient={props.highlightClient}
+                  depth={props.depth}
+                />
               )}
             </Index>
           </ul>
@@ -210,19 +697,23 @@ function BlockView(props: {
 
       <Match when={props.block.type === "blockquote" && props.block}>
         {(b) => (
-          <blockquote class="my-2 border-l-2 border-zinc-700 pl-3 text-[13px] italic leading-relaxed text-zinc-400 whitespace-pre-wrap">
-            <InlineContent text={b().text} media={props.media} />
-          </blockquote>
+          <BlockquoteBlockView
+            text={b().text}
+            streaming={props.streaming}
+            media={props.media}
+            highlightClient={props.highlightClient}
+            depth={props.depth}
+          />
         )}
       </Match>
 
       <Match when={props.block.type === "hr"}>
-        <hr class="my-3 border-zinc-800" />
+        <hr class="ap-md-hr" />
       </Match>
 
       <Match when={props.block.type === "paragraph" && props.block}>
         {(b) => (
-          <p class="my-1.5 text-[13.5px] leading-relaxed text-zinc-200 whitespace-pre-wrap break-words">
+          <p class="ap-md-p">
             <InlineContent text={b().text} media={props.media} />
           </p>
         )}
@@ -242,6 +733,7 @@ export interface MarkdownRendererProps {
     | undefined;
   readonly mediaSession?: MediaSessionManager | undefined;
   readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
+  readonly highlightClient?: ShikiHighlightClient | undefined;
 }
 
 /**
@@ -256,6 +748,7 @@ export function MarkdownRenderer(props: MarkdownRendererProps) {
   );
   const sealedBlocks = createMemo(() => parsed().sealedBlocks);
   const tailBlocks = createMemo(() => parsed().tailBlocks);
+  const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const mediaContext: MarkdownMediaContext = {
     resolveMediaArtifact: (src: string) => {
@@ -276,11 +769,25 @@ export function MarkdownRenderer(props: MarkdownRendererProps) {
   return (
     <div class="ap-markdown min-w-0">
       <For each={sealedBlocks()}>
-        {(block) => <BlockView block={block} streaming={false} media={mediaContext} />}
+        {(block) => (
+          <BlockView
+            block={block}
+            streaming={false}
+            media={mediaContext}
+            highlightClient={highlightClient()}
+            depth={0}
+          />
+        )}
       </For>
       <Index each={tailBlocks()}>
         {(block) => (
-          <BlockView block={block()} streaming={props.streaming === true} media={mediaContext} />
+          <BlockView
+            block={block()}
+            streaming={props.streaming === true}
+            media={mediaContext}
+            highlightClient={highlightClient()}
+            depth={0}
+          />
         )}
       </Index>
     </div>

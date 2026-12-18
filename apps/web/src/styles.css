@@ -1,5 +1,6 @@
 @import "tailwindcss" source("./");
 @import "./inspector.css";
+@import "./markdown.css";
 @import "./model-picker.css";
 @import "./engine-usage.css";
 @source "../index.html";
@@ -395,7 +396,7 @@
   max-width: 88%;
   align-self: flex-end;
   border-radius: 18px 18px 5px;
-  padding: 6px 16px;
+  padding: 10px 16px;
   background: #2a3039;
   contain: layout style;
 }
@@ -415,10 +416,6 @@
   font-size: 13px;
   font-weight: 600;
   color: #dddfe4;
-}
-.ap-markdown :is(p, ul, ol, blockquote) {
-  font-size: 15px;
-  line-height: 1.65;
 }
 .ap-markdown pre {
   max-width: 100%;
@@ -827,7 +824,7 @@
     padding: 9px 10px;
     gap: 6px;
   }
-  .ap-markdown :is(p, ul, ol, blockquote) {
+  .ap-markdown {
     font-size: 14px;
   }
   .ap-header {

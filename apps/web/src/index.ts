@@ -51,6 +51,7 @@ export {
   type HighlightedToken,
   type ParsedDiffLine,
   parseUnifiedPatch,
+  resolveShikiLang,
   type ShikiWorkerRequest,
   type ShikiWorkerResponse,
   type SupportedShikiLang,
@@ -62,6 +63,9 @@ export {
   type MarkdownBlock,
   parseInlineMarkdown,
   parseMarkdownIncremental,
+  parseTaskListItem,
+  type TableAlignment,
+  type TaskListItem,
 } from "./markdown.js";
 export {
   getMobileBridge,
