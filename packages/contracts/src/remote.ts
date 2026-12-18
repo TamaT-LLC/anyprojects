@@ -267,6 +267,7 @@ export function isClientFrameAllowedForAuthContext(
       return true;
     case "requestArenaPreview":
     case "releaseArenaPreview":
+    case "requestPickRepositoryDirectories":
       return context.mode === "local";
     case "command":
       return isCommandAllowedForAuthContext(frame.payload.type, context);

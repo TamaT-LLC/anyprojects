@@ -269,6 +269,14 @@ export type ServerFrame =
       readonly requestId: string;
       readonly directory: RepositoryDirectory | null;
     }
+  | {
+      readonly t: "repositoryDirectoryPickResult";
+      readonly requestId: string;
+      readonly supported: boolean;
+      readonly cancelled: boolean;
+      readonly paths: readonly string[];
+      readonly reason?: "busy" | "timeout" | "error";
+    }
   | { readonly t: "modelCatalog"; readonly requestId: string; readonly catalog: ModelCatalog }
   | { readonly t: "commandCatalog"; readonly requestId: string; readonly catalog: CommandCatalog }
   | { readonly t: "engineUsage"; readonly requestId: string; readonly usage: EngineUsageSnapshot }
@@ -392,6 +400,12 @@ export type ServerFrame =
 
 export type ClientFrame =
   | { readonly t: "requestRepositoryDirectory"; readonly requestId: string; readonly path: string }
+  | {
+      readonly t: "requestPickRepositoryDirectories";
+      readonly requestId: string;
+      readonly defaultPath?: string;
+      readonly multiple?: boolean;
+    }
   | {
       readonly t: "requestModelCatalog";
       readonly engine: EngineId;

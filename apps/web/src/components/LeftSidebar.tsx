@@ -38,7 +38,11 @@ import { buildEngineUsageFooterSummary } from "../engine-usage.js";
 import type { ModelHistory } from "../model-options.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionModeLabel } from "../remote-auth.js";
-import type { ConnectionStatus } from "../ws-client.js";
+import type {
+  ConnectionStatus,
+  PickRepositoryDirectoriesOptions,
+  PickRepositoryDirectoriesResult,
+} from "../ws-client.js";
 import { chatMoveBlockedReason, type MovableChat } from "./chat-move.js";
 import { ENGINE_META, ProviderIcon, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
@@ -582,6 +586,9 @@ export interface LeftSidebarProps {
   readonly onSelectArena: (arenaId: string) => void;
   readonly onCancelReminder: (threadId: string) => void;
   readonly listDirectory: (path: string) => Promise<RepositoryDirectory | null>;
+  readonly pickDirectories?: (
+    options?: PickRepositoryDirectoriesOptions,
+  ) => Promise<PickRepositoryDirectoriesResult>;
   readonly onCreateProject: (input: {
     readonly additionalRootPaths: readonly string[];
     readonly name: string;
@@ -1747,6 +1754,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               projectName={projectName()}
               paths={paths()}
               listDirectory={props.listDirectory}
+              {...(props.pickDirectories ? { pickDirectories: props.pickDirectories } : {})}
               baseBranch={baseBranch()}
               coordEngine={coordEngine()}
               workerEngine={workerEngine()}

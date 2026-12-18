@@ -20,6 +20,7 @@ import {
   type ProjectRepository,
   type PullRequestInfo,
   type RemoteAuthContext,
+  type RepositoryDirectory,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
   type SharedContextDocName,
@@ -57,7 +58,11 @@ import {
   type ThreadEvidenceState,
 } from "../evidence.js";
 import type { ProjectActivity } from "../project-activity.js";
-import type { ConnectionStatus } from "../ws-client.js";
+import type {
+  ConnectionStatus,
+  PickRepositoryDirectoriesOptions,
+  PickRepositoryDirectoriesResult,
+} from "../ws-client.js";
 import type { CreatePullRequestFormInput, PullRequestDraftState } from "./diff-draft.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
@@ -175,6 +180,10 @@ export interface RightInspectorProps {
   readonly localChatsPath: string | null;
   readonly repositories: readonly ProjectRepository[];
   readonly onRepositoryChange: ChangeRepository;
+  readonly pickRepositoryDirectory?: (
+    options?: PickRepositoryDirectoriesOptions,
+  ) => Promise<PickRepositoryDirectoriesResult>;
+  readonly listDirectory?: (path: string) => Promise<RepositoryDirectory | null>;
   readonly activeTurn: Turn | undefined;
   readonly selectedThreadId: string | null;
   readonly threads: Readonly<Record<string, Thread>>;
@@ -1005,6 +1014,10 @@ export function RightInspector(props: RightInspectorProps) {
                         repositories={props.repositories}
                         editable={props.isConnected && isAllowed("AttachRepository")}
                         onChange={props.onRepositoryChange}
+                        {...(props.pickRepositoryDirectory
+                          ? { pickDirectory: props.pickRepositoryDirectory }
+                          : {})}
+                        {...(props.listDirectory ? { listDirectory: props.listDirectory } : {})}
                       />
                     </Suspense>
                   )}

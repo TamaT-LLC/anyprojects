@@ -300,6 +300,25 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
               // Keep the first request intentionally in-flight (never calling _settle)
               actions.push(action);
             },
+            pickRepositoryDirectory: async () => ({
+              supported: false,
+              cancelled: true,
+              paths: [],
+            }),
+            listDirectory: async (targetPath) =>
+              targetPath === "/Users/dev/repos/app-b"
+                ? {
+                    path: "/Users/dev/repos/app-b",
+                    parent: "/Users/dev/repos",
+                    isRepository: true,
+                    folders: [],
+                  }
+                : {
+                    path: "/Users/dev/repos",
+                    parent: "/Users/dev",
+                    isRepository: false,
+                    folders: [{ name: "app-b", path: "/Users/dev/repos/app-b" }],
+                  },
             activeTurn: undefined,
             selectedThreadId: reviewThread.id,
             threads: { [reviewThread.id]: reviewThread },
@@ -854,6 +873,60 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
       expect(harness.getAttempts()).toBe(2);
       expect(collectNodes(harness.root, (n) => n.props["role"] === "alert")).toHaveLength(0);
       expect(getText(harness.root)).toContain("dialog-loaded");
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("falls back to daemon folder browser in RepositorySettings when native picker is unsupported", async () => {
+    const harness = await mountRightInspectorInSolid();
+    try {
+      const clickTab = (label: string) => {
+        const tab = collectNodes(
+          harness.root,
+          (n) => n.kind === "element" && n.tag === "button" && n.props["role"] === "tab",
+        ).find((b) => getText(b).includes(label));
+        expect(tab).toBeDefined();
+        (tab?.props["onClick"] as (() => void) | undefined)?.();
+      };
+      const findButton = (label: string) =>
+        collectNodes(harness.root, (n) => n.kind === "element" && n.tag === "button").find((b) =>
+          getText(b).includes(label),
+        );
+
+      clickTab("Settings");
+      await flushMicrotasks();
+      harness.resolveModule("SettingsPanels");
+      await flushMicrotasks();
+
+      (findButton("Connect repository")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
+
+      // Clicking "Choose folder…" gets supported=false (e.g. Android remote session) and opens
+      // the daemon host folder browser so the user can pick a PC folder.
+      (findButton("Choose folder…")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
+      expect(getText(harness.root)).toContain("Folder on daemon host");
+      expect(getText(harness.root)).toContain("Choose a Git repository");
+      expect(findButton("Use this folder")?.props["disabled"]).toBe(true);
+
+      // Navigate into the Git repository folder on the PC host
+      (findButton("app-b")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
+      expect(getText(harness.root)).toContain("Git repository");
+      expect(findButton("Use this folder")?.props["disabled"]).toBe(false);
+
+      // Apply the selected folder to the Local repository path input
+      (findButton("Use this folder")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
+      const pathInput = collectNodes(
+        harness.root,
+        (n) =>
+          n.kind === "element" &&
+          n.tag === "input" &&
+          n.props["placeholder"] === "/path/to/repository",
+      )[0];
+      expect(pathInput?.props["value"]).toBe("/Users/dev/repos/app-b");
     } finally {
       harness.dispose();
     }

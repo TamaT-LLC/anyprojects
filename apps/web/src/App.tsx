@@ -2729,6 +2729,10 @@ export function App() {
             onSelectArena={handleSelectArena}
             onCancelReminder={handleCancelReminder}
             listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
+            pickDirectories={(options) =>
+              wsClient?.pickRepositoryDirectories(options) ??
+              Promise.resolve({ supported: false, cancelled: true, paths: [] })
+            }
             onCreateProject={handleCreateProject}
             onCreateThread={handleCreateThread}
             subscriptions={projectSubscriptions()}
@@ -2934,6 +2938,11 @@ export function App() {
             activeProject={activeProject()}
             repositories={repositories()}
             onRepositoryChange={handleRepositoryChange}
+            pickRepositoryDirectory={(options) =>
+              wsClient?.pickRepositoryDirectories(options) ??
+              Promise.resolve({ supported: false, cancelled: true, paths: [] })
+            }
+            listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
             activeTurn={activeTurn()}
             selectedThreadId={store.state.selectedThreadId}
             threads={store.state.threads}

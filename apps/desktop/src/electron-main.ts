@@ -60,6 +60,10 @@ interface ElectronModuleLike {
   };
   readonly dialog: {
     showMessageBox(options: Record<string, unknown>): Promise<{ readonly response: number }>;
+    showOpenDialog(
+      windowOrOptions: BrowserWindowLike | Record<string, unknown>,
+      options?: Record<string, unknown>,
+    ): Promise<{ readonly canceled: boolean; readonly filePaths: readonly string[] }>;
   };
   readonly shell?: {
     openExternal(url: string): Promise<void>;
@@ -231,6 +235,27 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
         cancelId: 1,
       });
       return response === 0;
+    },
+    async pickDirectories(request) {
+      const properties: string[] = ["openDirectory"];
+      if (request.multiple) {
+        properties.push("multiSelections");
+      }
+      const dialogOptions: Record<string, unknown> = {
+        properties,
+        ...(request.title ? { title: request.title } : {}),
+        ...(request.defaultPath && existsSync(request.defaultPath)
+          ? { defaultPath: request.defaultPath }
+          : {}),
+      };
+      const result =
+        request.parentWindow && !request.parentWindow.isDestroyed()
+          ? await electron.dialog.showOpenDialog(request.parentWindow, dialogOptions)
+          : await electron.dialog.showOpenDialog(dialogOptions);
+      return {
+        cancelled: result.canceled,
+        paths: result.canceled ? [] : [...result.filePaths],
+      };
     },
   };
 }

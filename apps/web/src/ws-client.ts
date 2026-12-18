@@ -101,15 +101,51 @@ function isLoopbackWsUrl(wsUrl: string): boolean {
   }
 }
 
-function getDesktopLocalWsTokenFetcher(): (() => Promise<string | null>) | null {
+export interface PickRepositoryDirectoriesOptions {
+  readonly defaultPath?: string;
+  readonly multiple?: boolean;
+  readonly title?: string;
+}
+
+export interface PickRepositoryDirectoriesResult {
+  readonly supported: boolean;
+  readonly cancelled: boolean;
+  readonly paths: readonly string[];
+  readonly reason?: "busy" | "timeout" | "error";
+}
+
+interface DesktopBridgeSubset {
+  readonly getLocalWsToken?: () => Promise<string | null>;
+  readonly pickRepositoryDirectories?: (options?: PickRepositoryDirectoriesOptions) => Promise<{
+    readonly cancelled: boolean;
+    readonly paths: readonly string[];
+    readonly error?: boolean;
+  }>;
+}
+
+function getDesktopBridge(): DesktopBridgeSubset | null {
   if (typeof window === "undefined") {
     return null;
   }
-  const bridge = (
-    window as { anyprojectsDesktop?: { getLocalWsToken?: () => Promise<string | null> } }
-  ).anyprojectsDesktop;
+  return (window as { anyprojectsDesktop?: DesktopBridgeSubset }).anyprojectsDesktop ?? null;
+}
+
+function getDesktopLocalWsTokenFetcher(): (() => Promise<string | null>) | null {
+  const bridge = getDesktopBridge();
   const fn = bridge?.getLocalWsToken;
   return typeof fn === "function" ? () => fn.call(bridge) : null;
+}
+
+function getDesktopDirectoryPicker():
+  | ((options?: PickRepositoryDirectoriesOptions) => Promise<{
+      readonly cancelled: boolean;
+      readonly paths: readonly string[];
+      readonly error?: boolean;
+    }>)
+  | null {
+  const bridge = getDesktopBridge();
+  const fn = bridge?.pickRepositoryDirectories;
+  return typeof fn === "function" ? (options) => fn.call(bridge, options) : null;
 }
 
 export interface WorkspaceWsClientOptions {
@@ -191,6 +227,25 @@ function isServerFrame(value: unknown): value is ServerFrame {
     return true;
   }
   if (t === "repositoryDirectory") return typeof obj.requestId === "string" && "directory" in value;
+  if (t === "repositoryDirectoryPickResult") {
+    const frame = value as {
+      supported?: unknown;
+      cancelled?: unknown;
+      paths?: unknown;
+      reason?: unknown;
+    };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.supported === "boolean" &&
+      typeof frame.cancelled === "boolean" &&
+      Array.isArray(frame.paths) &&
+      frame.paths.every((p) => typeof p === "string") &&
+      (frame.reason === undefined ||
+        frame.reason === "busy" ||
+        frame.reason === "timeout" ||
+        frame.reason === "error")
+    );
+  }
   if (t === "modelCatalog") {
     return (
       typeof obj.requestId === "string" && isModelCatalog((value as { catalog?: unknown }).catalog)
@@ -613,6 +668,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
   }
   const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
+  const directoryPickRequests = new Map<string, (value: PickRepositoryDirectoriesResult) => void>();
   type MediaResponseFrame = Extract<
     ServerFrame,
     { t: "mediaTicket" | "mediaOpened" | "mediaChunk" | "mediaHistory" }
@@ -739,8 +795,51 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (!sendFrame({ t: "requestRepositoryDirectory", requestId, path })) finish(null);
     });
   }
+  async function pickRepositoryDirectories(
+    options: PickRepositoryDirectoriesOptions = {},
+  ): Promise<PickRepositoryDirectoriesResult> {
+    const desktopPicker = getDesktopDirectoryPicker();
+    if (desktopPicker) {
+      try {
+        const picked = await desktopPicker(options);
+        if (picked.error) {
+          return { supported: false, cancelled: true, paths: [], reason: "error" };
+        }
+        return {
+          supported: true,
+          cancelled: picked.cancelled,
+          paths: picked.cancelled ? [] : [...picked.paths],
+        };
+      } catch {
+        return { supported: false, cancelled: true, paths: [], reason: "error" };
+      }
+    }
+    const requestId = ulid();
+    const frame: ClientFrame = {
+      t: "requestPickRepositoryDirectories",
+      requestId,
+      ...(options.defaultPath !== undefined ? { defaultPath: options.defaultPath } : {}),
+      ...(options.multiple !== undefined ? { multiple: options.multiple } : {}),
+    };
+    if (!localEndpoint || !isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return { supported: false, cancelled: true, paths: [] };
+    }
+    return new Promise((resolve) => {
+      function finish(value: PickRepositoryDirectoriesResult) {
+        directoryPickRequests.delete(requestId);
+        resolve(value);
+      }
+      directoryPickRequests.set(requestId, finish);
+      if (!sendFrame(frame)) {
+        finish({ supported: false, cancelled: true, paths: [] });
+      }
+    });
+  }
   function clearPendingQueries() {
     for (const finish of directoryRequests.values()) finish(null);
+    for (const finish of directoryPickRequests.values()) {
+      finish({ supported: false, cancelled: true, paths: [] });
+    }
     for (const id of catalogRequests.keys()) finishModels(id);
     for (const id of commandCatalogRequests.keys()) finishCommands(id);
     rejectPendingMediaRequests("WebSocket connection closed.");
@@ -1022,6 +1121,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "repositoryDirectory") {
         directoryRequests.get(parsed.requestId)?.(parsed.directory);
+        return;
+      }
+      if (parsed.t === "repositoryDirectoryPickResult") {
+        directoryPickRequests.get(parsed.requestId)?.({
+          supported: parsed.supported,
+          cancelled: parsed.cancelled,
+          paths: parsed.paths,
+          ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
+        });
         return;
       }
       if (parsed.t === "modelCatalog") {
@@ -2436,6 +2544,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     closeMediaTransfer,
     requestMediaHistory,
     listDirectory,
+    pickRepositoryDirectories,
     loadModels,
     loadCommands,
     requestEngineUsage,

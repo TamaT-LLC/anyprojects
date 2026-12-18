@@ -23,6 +23,8 @@ import {
 import {
   DESKTOP_IPC_CHANNELS,
   type DesktopActionResult,
+  type DesktopDirectoryPickerOptions,
+  type DesktopDirectoryPickerResult,
   type DesktopNavigateRequest,
   type DesktopStatusPayload,
 } from "./preload.js";
@@ -105,6 +107,10 @@ export interface ConfirmRequest {
   readonly confirmLabel: string;
 }
 
+export interface DirectoryPickRequest extends DesktopDirectoryPickerOptions {
+  readonly parentWindow?: BrowserWindowLike | null;
+}
+
 export interface ElectronHost {
   readonly app: ElectronAppLike;
   readonly ipcMain: IpcMainLike;
@@ -117,6 +123,8 @@ export interface ElectronHost {
   createTray(): TrayHost;
   /** Native confirmation dialog; when absent, destructive actions proceed without prompting. */
   confirm?(request: ConfirmRequest): Promise<boolean>;
+  /** Native folder picker dialog; when absent, returns cancelled. */
+  pickDirectories?(request: DirectoryPickRequest): Promise<DesktopDirectoryPickerResult>;
 }
 
 export interface DesktopLogger {
@@ -468,6 +476,7 @@ export class AnyProjectsDesktopShell {
     for (const channel of [
       DESKTOP_IPC_CHANNELS.getStatus,
       DESKTOP_IPC_CHANNELS.getLocalWsToken,
+      DESKTOP_IPC_CHANNELS.pickRepositoryDirectories,
       DESKTOP_IPC_CHANNELS.drainAndInstallUpdate,
       DESKTOP_IPC_CHANNELS.cancelDrain,
       DESKTOP_IPC_CHANNELS.forceInterruptAndDrain,
@@ -480,6 +489,37 @@ export class AnyProjectsDesktopShell {
 
   private async confirm(request: ConfirmRequest): Promise<boolean> {
     return this.options.host.confirm ? this.options.host.confirm(request) : true;
+  }
+
+  async pickRepositoryDirectories(rawOptions?: unknown): Promise<DesktopDirectoryPickerResult> {
+    if (!this.options.host.pickDirectories) {
+      return { cancelled: true, paths: [] };
+    }
+    const opts =
+      typeof rawOptions === "object" && rawOptions !== null
+        ? (rawOptions as Record<string, unknown>)
+        : {};
+    const defaultPath =
+      typeof opts["defaultPath"] === "string" && opts["defaultPath"].trim().length > 0
+        ? opts["defaultPath"]
+        : undefined;
+    const multiple = opts["multiple"] === true;
+    const title =
+      typeof opts["title"] === "string" && opts["title"].trim().length > 0
+        ? opts["title"]
+        : undefined;
+    const parentWindow = this.window && !this.window.isDestroyed() ? this.window : null;
+    try {
+      return await this.options.host.pickDirectories({
+        ...(defaultPath ? { defaultPath } : {}),
+        multiple,
+        ...(title ? { title } : {}),
+        parentWindow,
+      });
+    } catch (error) {
+      this.logger.warn(`failed to open native directory picker: ${describeError(error)}`);
+      return { cancelled: true, paths: [], error: true };
+    }
   }
 
   private setOffline(reason: string): void {
@@ -516,6 +556,9 @@ export class AnyProjectsDesktopShell {
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () =>
       this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
+    );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.pickRepositoryDirectories, (_event, options) =>
+      this.pickRepositoryDirectories(options),
     );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, (): DesktopActionResult => {
       if (!this.availableVersion) {
