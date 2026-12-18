@@ -222,7 +222,8 @@ try {
   for (const file of ["package.json", "LICENSE", "lib", "prebuilds/darwin-arm64.node"]) {
     copy("node_modules/electron-sqlite/" + file, "node_modules/better-sqlite3/" + file);
   }
-  const { version } = JSON.parse(readFileSync("apps/desktop/package.json", "utf8"));
+  const { version: pkgVersion } = JSON.parse(readFileSync("apps/desktop/package.json", "utf8"));
+  const version = process.env.RELEASE_VERSION?.trim() || pkgVersion;
   writeFileSync(
     path.join(dir, "package.json"),
     JSON.stringify({ name: "anyprojects", version, type: "module", main: "desktop/main.js" }),
@@ -276,6 +277,7 @@ try {
     dir,
     name: "AnyProjects",
     appBundleId: "com.tamat.anyprojects",
+    appVersion: version,
     electronVersion: "44.10.2",
     platform: "darwin",
     arch: "arm64",
@@ -310,8 +312,27 @@ try {
       `パッケージ内に better-sqlite3 prebuild が見つかりません: ${packagedSqlitePrebuild}`,
     );
   }
-  run("codesign", "--force", "--deep", "--sign", "-", app);
-  run("codesign", "--verify", "--deep", "--strict", app);
+  const signingIdentity = process.env.APPLE_SIGNING_IDENTITY?.trim() || "";
+  if (signingIdentity) {
+    const entitlements =
+      process.env.APPLE_ENTITLEMENTS_PATH?.trim() || path.resolve("tools/entitlements.mac.plist");
+    run(
+      "codesign",
+      "--force",
+      "--deep",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--entitlements",
+      entitlements,
+      "--sign",
+      signingIdentity,
+      app,
+    );
+  } else {
+    run("codesign", "--force", "--deep", "--sign", "-", app);
+  }
+  run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app);
   console.log(app);
 } finally {
   rmSync(tmp, { recursive: true, force: true });

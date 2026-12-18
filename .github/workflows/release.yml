@@ -1,0 +1,627 @@
+name: Release
+
+# Triggers on semver tags (`v*`) or manual `workflow_dispatch`.
+#
+# Optional Repository Secrets for full signed & notarized releases:
+# - macOS signing:
+#     APPLE_CERTIFICATE_BASE64       (base64-encoded Developer ID Application .p12)
+#     APPLE_CERTIFICATE_PASSWORD     (.p12 export password)
+#     APPLE_SIGNING_IDENTITY         (e.g. "Developer ID Application: TamaT LLC (TEAMID)")
+# - macOS notarization (App Store Connect API key):
+#     APPLE_API_KEY_BASE64           (base64-encoded AuthKey_XXXX.p8)
+#     APPLE_API_KEY_ID               (10-char Key ID)
+#     APPLE_API_ISSUER_ID            (UUID Issuer ID)
+# - Android signing & FCM:
+#     ANDROID_KEYSTORE_BASE64        (base64-encoded .jks / .keystore)
+#     ANDROID_KEYSTORE_PASSWORD
+#     ANDROID_KEY_ALIAS
+#     ANDROID_KEY_PASSWORD
+#     ANDROID_GOOGLE_SERVICES_JSON_BASE64 (optional Firebase google-services.json)
+# - iOS signing (active once apps/mobile/ios/App/App.xcodeproj is generated):
+#     IOS_CERTIFICATE_BASE64         (base64-encoded Apple Distribution .p12)
+#     IOS_CERTIFICATE_PASSWORD
+#     IOS_PROVISIONING_PROFILE_BASE64 (base64-encoded .mobileprovision)
+#     IOS_TEAM_ID
+#     IOS_EXPORT_METHOD              (optional: "app-store-connect" | "ad-hoc" | "development", default: "ad-hoc")
+#
+# Fallback behavior:
+#   If macOS signing/notarization secrets are absent, the workflow builds an ad-hoc signed
+#   macOS artifact and creates a DRAFT GitHub Release instead of publishing publicly.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty for a draft build from current commit."
+        required: false
+        type: string
+      draft:
+        description: "Create as draft release"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-release:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      force_draft: ${{ steps.meta.outputs.force_draft }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Determine version and release flags
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            FORCE_DRAFT="false"
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            if [ -n "${INPUT_TAG}" ]; then
+              TAG="${INPUT_TAG}"
+            else
+              PKG_VER=$(node -p 'JSON.parse(require("node:fs").readFileSync("apps/desktop/package.json", "utf8")).version')
+              SHORT_SHA="${GITHUB_SHA:0:7}"
+              TAG="v${PKG_VER}-dev.${SHORT_SHA}"
+            fi
+            FORCE_DRAFT="${INPUT_DRAFT:-true}"
+            PRERELEASE="${INPUT_PRERELEASE:-false}"
+          fi
+          VERSION="${TAG#v}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "force_draft=${FORCE_DRAFT}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: tag=${TAG}, version=${VERSION}, prerelease=${PRERELEASE}, force_draft=${FORCE_DRAFT}"
+
+  build-macos:
+    name: Build macOS (darwin-arm64)
+    needs: resolve-release
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.status.outputs.signed }}
+      notarized: ${{ steps.status.outputs.notarized }}
+      asset_name: ${{ steps.package.outputs.asset_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Detect macOS signing and notarization configuration
+        id: status
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          SIGNED="false"
+          NOTARIZED="false"
+          if [ -n "${APPLE_CERTIFICATE_BASE64}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD}" ] && [ -n "${APPLE_SIGNING_IDENTITY}" ]; then
+            SIGNED="true"
+            if [ -n "${APPLE_API_KEY_BASE64}" ] && [ -n "${APPLE_API_KEY_ID}" ] && [ -n "${APPLE_API_ISSUER_ID}" ]; then
+              NOTARIZED="true"
+            fi
+          fi
+          {
+            echo "signed=${SIGNED}"
+            echo "notarized=${NOTARIZED}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "macOS signing=${SIGNED}, notarization=${NOTARIZED}"
+
+      - name: Import Apple Developer ID certificate
+        if: steps.status.outputs.signed == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/anyprojects-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+
+          printf '%s' "${APPLE_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+          rm -f "${CERT_PATH}"
+
+      - name: Package macOS app
+        id: package
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.status.outputs.signed }}" != "true" ]; then
+            unset APPLE_SIGNING_IDENTITY
+          fi
+          pnpm run package:mac
+          ASSET_NAME="AnyProjects-${RELEASE_VERSION}-darwin-arm64.zip"
+          mkdir -p dist-release
+          ditto -c -k --keepParent release/AnyProjects-darwin-arm64/AnyProjects.app "dist-release/${ASSET_NAME}"
+          echo "asset_name=${ASSET_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Notarize and staple macOS app
+        if: steps.status.outputs.notarized == 'true'
+        shell: bash
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          ASSET_NAME: ${{ steps.package.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          API_KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
+          printf '%s' "${APPLE_API_KEY_BASE64}" | base64 --decode > "${API_KEY_PATH}"
+          xcrun notarytool submit "dist-release/${ASSET_NAME}" \
+            --key "${API_KEY_PATH}" \
+            --key-id "${APPLE_API_KEY_ID}" \
+            --issuer "${APPLE_API_ISSUER_ID}" \
+            --wait
+          xcrun stapler staple release/AnyProjects-darwin-arm64/AnyProjects.app
+          xcrun stapler validate release/AnyProjects-darwin-arm64/AnyProjects.app
+          rm -f "dist-release/${ASSET_NAME}"
+          ditto -c -k --keepParent release/AnyProjects-darwin-arm64/AnyProjects.app "dist-release/${ASSET_NAME}"
+          rm -f "${API_KEY_PATH}"
+
+      - name: Cleanup macOS signing artifacts
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/anyprojects-signing.keychain-db" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/developer-id.p12" "${RUNNER_TEMP}"/AuthKey_*.p8
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-macos
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (APK)
+    needs: resolve-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.android.outputs.signed }}
+      fcm_enabled: ${{ steps.android.outputs.fcm_enabled }}
+      asset_name: ${{ steps.android.outputs.asset_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android SDK Platform 36 and Build-Tools 36.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and optionally sign Android APK
+        id: android
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          FCM_ENABLED="false"
+          BUILD_ARGS=(--release --no-daemon)
+          if [ -n "${ANDROID_GOOGLE_SERVICES_JSON_BASE64}" ]; then
+            printf '%s' "${ANDROID_GOOGLE_SERVICES_JSON_BASE64}" | base64 --decode > apps/mobile/android/app/google-services.json
+            FCM_ENABLED="true"
+          else
+            BUILD_ARGS+=(--allow-missing-google-services)
+          fi
+
+          node tools/build-android.mjs "${BUILD_ARGS[@]}"
+
+          RAW_APK="apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          mkdir -p dist-release
+
+          SIGNED="false"
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/android-release.keystore"
+            ALIGNED_APK="${RUNNER_TEMP}/app-release-aligned.apk"
+            ASSET_NAME="AnyProjects-${RELEASE_VERSION}-android.apk"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+
+            "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -v -p 4 "${RAW_APK}" "${ALIGNED_APK}"
+            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" sign \
+              --ks "${KEYSTORE_PATH}" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "dist-release/${ASSET_NAME}" \
+              "${ALIGNED_APK}"
+            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose "dist-release/${ASSET_NAME}"
+            SIGNED="true"
+          else
+            ASSET_NAME="AnyProjects-${RELEASE_VERSION}-android-unsigned.apk"
+            cp "${RAW_APK}" "dist-release/${ASSET_NAME}"
+          fi
+
+          {
+            echo "signed=${SIGNED}"
+            echo "fcm_enabled=${FCM_ENABLED}"
+            echo "asset_name=${ASSET_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Cleanup Android signing artifacts
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/android-release.keystore" "${RUNNER_TEMP}/app-release-aligned.apk"
+          git checkout -- apps/mobile/android/app/google-services.json 2>/dev/null || rm -f apps/mobile/android/app/google-services.json
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-android
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS (IPA)
+    needs: resolve-release
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.check.outputs.status }}
+      asset_name: ${{ steps.build.outputs.asset_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Check iOS project and signing prerequisites
+        id: check
+        shell: bash
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "apps/mobile/ios/App/App.xcworkspace" ] && [ ! -d "apps/mobile/ios/App/App.xcodeproj" ]; then
+            echo "status=skipped-no-project" >> "${GITHUB_OUTPUT}"
+            echo "::notice::iOS Xcode project not found (apps/mobile/ios/App/App.xcodeproj). Run 'pnpm --filter @anyprojects/mobile add @capacitor/ios && pnpm --filter @anyprojects/mobile exec cap add ios' to enable iOS builds."
+            exit 0
+          fi
+
+          if [ -z "${IOS_CERTIFICATE_BASE64}" ] || [ -z "${IOS_CERTIFICATE_PASSWORD}" ] || [ -z "${IOS_PROVISIONING_PROFILE_BASE64}" ] || [ -z "${IOS_TEAM_ID}" ]; then
+            echo "status=skipped-no-signing" >> "${GITHUB_OUTPUT}"
+            echo "::notice::iOS signing secrets are not configured; skipping IPA build."
+            exit 0
+          fi
+
+          echo "status=ready" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup pnpm
+        if: steps.check.outputs.status == 'ready'
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        if: steps.check.outputs.status == 'ready'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies and sync Capacitor iOS
+        if: steps.check.outputs.status == 'ready'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @anyprojects/mobile run build
+          pnpm --filter @anyprojects/mobile exec cap sync ios
+
+      - name: Archive and export signed iOS IPA
+        id: build
+        if: steps.check.outputs.status == 'ready'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/anyprojects-ios.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/ios-dist.p12"
+          PROFILE_DIR="${HOME}/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PATH="${RUNNER_TEMP}/ios-dist.mobileprovision"
+
+          printf '%s' "${IOS_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${IOS_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+          rm -f "${CERT_PATH}"
+
+          mkdir -p "${PROFILE_DIR}"
+          printf '%s' "${IOS_PROVISIONING_PROFILE_BASE64}" | base64 --decode > "${PROFILE_PATH}"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "${PROFILE_PATH}")")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "${PROFILE_PATH}")")
+          cp "${PROFILE_PATH}" "${PROFILE_DIR}/${PROFILE_UUID}.mobileprovision"
+          rm -f "${PROFILE_PATH}"
+
+          EXPORT_METHOD="${IOS_EXPORT_METHOD:-ad-hoc}"
+          ARCHIVE_PATH="${RUNNER_TEMP}/AnyProjects.xcarchive"
+          EXPORT_DIR="${RUNNER_TEMP}/ios-export"
+          EXPORT_OPTIONS="${RUNNER_TEMP}/ExportOptions.plist"
+
+          cat > "${EXPORT_OPTIONS}" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${IOS_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.tamat.anyprojects.mobile</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          XCODE_TARGET_ARGS=()
+          if [ -d "apps/mobile/ios/App/App.xcworkspace" ]; then
+            XCODE_TARGET_ARGS=(-workspace apps/mobile/ios/App/App.xcworkspace)
+          else
+            XCODE_TARGET_ARGS=(-project apps/mobile/ios/App/App.xcodeproj)
+          fi
+
+          xcodebuild "${XCODE_TARGET_ARGS[@]}" \
+            -scheme App \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "${ARCHIVE_PATH}" \
+            DEVELOPMENT_TEAM="${IOS_TEAM_ID}" \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}" \
+            archive
+
+          xcodebuild -exportArchive \
+            -archivePath "${ARCHIVE_PATH}" \
+            -exportOptionsPlist "${EXPORT_OPTIONS}" \
+            -exportPath "${EXPORT_DIR}"
+
+          IPA_FILE=$(find "${EXPORT_DIR}" -maxdepth 1 -name '*.ipa' | head -n 1)
+          if [ -z "${IPA_FILE}" ]; then
+            echo "Exported .ipa file not found in ${EXPORT_DIR}" >&2
+            exit 1
+          fi
+
+          ASSET_NAME="AnyProjects-${RELEASE_VERSION}-ios.ipa"
+          mkdir -p dist-release
+          cp "${IPA_FILE}" "dist-release/${ASSET_NAME}"
+          echo "asset_name=${ASSET_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cleanup iOS signing artifacts
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/anyprojects-ios.keychain-db" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/ios-dist.p12" "${RUNNER_TEMP}/ios-dist.mobileprovision" "${RUNNER_TEMP}/ExportOptions.plist"
+
+      - name: Upload iOS release artifact
+        if: steps.check.outputs.status == 'ready'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-ios
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve-release, build-macos, build-android, build-ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          PRERELEASE: ${{ needs.resolve-release.outputs.prerelease }}
+          FORCE_DRAFT: ${{ needs.resolve-release.outputs.force_draft }}
+          MAC_SIGNED: ${{ needs.build-macos.outputs.signed }}
+          MAC_NOTARIZED: ${{ needs.build-macos.outputs.notarized }}
+          MAC_ASSET: ${{ needs.build-macos.outputs.asset_name }}
+          ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
+          ANDROID_FCM: ${{ needs.build-android.outputs.fcm_enabled }}
+          ANDROID_ASSET: ${{ needs.build-android.outputs.asset_name }}
+          IOS_STATUS: ${{ needs.build-ios.outputs.status }}
+          IOS_ASSET: ${{ needs.build-ios.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+
+          IS_DRAFT="false"
+          if [ "${FORCE_DRAFT}" = "true" ] || [ "${MAC_NOTARIZED}" != "true" ]; then
+            IS_DRAFT="true"
+          fi
+
+          if [ "${MAC_NOTARIZED}" = "true" ]; then
+            MAC_STATUS="Signed (Developer ID) & Notarized"
+          elif [ "${MAC_SIGNED}" = "true" ]; then
+            MAC_STATUS="Signed (Developer ID) — Notarization pending (Draft)"
+          else
+            MAC_STATUS="Ad-hoc signed only — not notarized (Draft)"
+          fi
+
+          if [ "${ANDROID_SIGNED}" = "true" ]; then
+            ANDROID_STATUS="Signed release APK (FCM: ${ANDROID_FCM})"
+          else
+            ANDROID_STATUS="Unsigned release APK (FCM: ${ANDROID_FCM})"
+          fi
+
+          case "${IOS_STATUS}" in
+            ready)
+              IOS_SUMMARY="\`${IOS_ASSET}\` — Signed IPA"
+              ;;
+            skipped-no-project)
+              IOS_SUMMARY="Skipped (iOS Xcode project not yet generated in \`apps/mobile/ios\`)"
+              ;;
+            *)
+              IOS_SUMMARY="Skipped (iOS signing secrets not configured)"
+              ;;
+          esac
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ## AnyProjects ${TAG}
+
+          ### Artifacts & Signing Status
+
+          | Platform | Artifact | Status |
+          | :--- | :--- | :--- |
+          | **macOS (Apple Silicon)** | \`${MAC_ASSET}\` | ${MAC_STATUS} |
+          | **Android** | \`${ANDROID_ASSET}\` | ${ANDROID_STATUS} |
+          | **iOS** | ${IOS_SUMMARY} | — |
+
+          ### Verify Checksums
+
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+          if [ "${MAC_NOTARIZED}" != "true" ]; then
+            cat >> "${NOTES_FILE}" <<'EOF'
+
+          > **Note (Draft / Ad-hoc macOS build):** This release was built without Apple Developer ID notarization secrets and created as a Draft. Configure `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER_ID` in Repository Secrets to publish notarized releases automatically.
+          EOF
+          fi
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" * --repo "${GITHUB_REPOSITORY}" --clobber
+            EDIT_ARGS=(--repo "${GITHUB_REPOSITORY}" --title "AnyProjects ${TAG}" --notes-file "${NOTES_FILE}")
+            if [ "${IS_DRAFT}" = "true" ]; then
+              EDIT_ARGS+=(--draft)
+            fi
+            if [ "${PRERELEASE}" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            fi
+            gh release edit "${TAG}" "${EDIT_ARGS[@]}"
+          else
+            CREATE_ARGS=(--repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "AnyProjects ${TAG}" --notes-file "${NOTES_FILE}" --generate-notes)
+            if [ "${IS_DRAFT}" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            if [ "${PRERELEASE}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" * "${CREATE_ARGS[@]}"
+          fi
