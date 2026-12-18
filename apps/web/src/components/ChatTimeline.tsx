@@ -1,5 +1,6 @@
 import type {
   BtwChipItem,
+  CoordinatorViolation,
   EngineCircuitStatus,
   EngineCommandOption,
   EngineId,
@@ -174,6 +175,52 @@ export interface ArenaSlashSubmitInput {
   readonly prompt: string;
 }
 
+export function formatCoordinatorViolationHeading(
+  violation: Pick<CoordinatorViolation, "kind" | "revertedFiles">,
+): string {
+  switch (violation.kind) {
+    case "disallowed_tool":
+      return "Tool blocked by Coordinator policy";
+    case "dirty_worktree":
+      return violation.revertedFiles && violation.revertedFiles.length > 0
+        ? "Coordinator edits reverted"
+        : "Coordinator read-only worktree modified";
+    case "wall_clock_exceeded":
+      return "Coordinator turn time budget exceeded";
+  }
+}
+
+export function partitionThreadCoordinatorViolations(
+  violations: readonly CoordinatorViolation[],
+  threadId: string | undefined,
+  lastVisibleItemIdByTurn: ReadonlyMap<string, string>,
+): {
+  readonly byTurnId: ReadonlyMap<string, readonly CoordinatorViolation[]>;
+  readonly orphan: readonly CoordinatorViolation[];
+} {
+  const byTurnId = new Map<string, CoordinatorViolation[]>();
+  const orphan: CoordinatorViolation[] = [];
+  if (!threadId || violations.length === 0) {
+    return { byTurnId, orphan };
+  }
+  for (const violation of violations) {
+    if (violation.threadId !== threadId) {
+      continue;
+    }
+    if (violation.turnId && lastVisibleItemIdByTurn.has(violation.turnId)) {
+      const existing = byTurnId.get(violation.turnId);
+      if (existing) {
+        existing.push(violation);
+      } else {
+        byTurnId.set(violation.turnId, [violation]);
+      }
+    } else {
+      orphan.push(violation);
+    }
+  }
+  return { byTurnId, orphan };
+}
+
 export interface ChatTimelineProps extends ProjectActions {
   readonly newChat?: boolean;
   readonly startingChat?: boolean;
@@ -197,6 +244,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
   readonly autonomousPauseReason: string | null;
+  readonly coordinatorViolations?: readonly CoordinatorViolation[] | undefined;
+  readonly onDismissCoordinatorViolation?: ((violationId: string) => void) | undefined;
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
   readonly focusComposer: boolean;
@@ -310,6 +359,63 @@ function MessageCard(props: {
         />
       </div>
     </Show>
+  );
+}
+
+function CoordinatorViolationCard(props: {
+  readonly violation: CoordinatorViolation;
+  readonly onDismiss?: ((violationId: string) => void) | undefined;
+}) {
+  const isBlocked = () => props.violation.kind === "disallowed_tool";
+  return (
+    <div
+      role="alert"
+      data-coordinator-violation={props.violation.id}
+      data-violation-kind={props.violation.kind}
+      class={`my-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+        isBlocked()
+          ? "border-rose-500/35 bg-rose-950/35 text-rose-100"
+          : "border-amber-500/35 bg-amber-950/35 text-amber-100"
+      }`}
+    >
+      <div class="flex items-start justify-between gap-3">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              class={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                isBlocked() ? "bg-rose-500/20 text-rose-200" : "bg-amber-500/20 text-amber-200"
+              }`}
+            >
+              {props.violation.kind}
+            </span>
+            <span class="font-semibold">{formatCoordinatorViolationHeading(props.violation)}</span>
+          </div>
+          <p class="mt-1 break-words font-mono text-[11px] opacity-90">{props.violation.detail}</p>
+          <Show when={isBlocked()}>
+            <p class="mt-1 text-[11px] opacity-80">
+              Coordinator threads cannot edit files or run shell commands. Delegate them to a worker
+              or use an approved MCP tool.
+            </p>
+          </Show>
+        </div>
+        <Show when={props.onDismiss}>
+          {(onDismiss) => (
+            <button
+              type="button"
+              aria-label="Dismiss policy notice"
+              onClick={() => onDismiss()(props.violation.id)}
+              class={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${
+                isBlocked()
+                  ? "text-rose-200 hover:bg-rose-900/50"
+                  : "text-amber-200 hover:bg-amber-900/50"
+              }`}
+            >
+              Dismiss
+            </button>
+          )}
+        </Show>
+      </div>
+    </div>
   );
 }
 
@@ -524,6 +630,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
     return entries;
   });
+  const threadViolations = createMemo(() =>
+    partitionThreadCoordinatorViolations(
+      props.coordinatorViolations ?? [],
+      props.thread?.id,
+      lastVisibleItemIdByTurn(),
+    ),
+  );
   const isChat = () => props.thread?.role === "chat";
   const contextBoundary = createMemo(() => {
     const start = props.thread?.chatContextStart;
@@ -1372,6 +1485,30 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             </section>
                           )}
                         </Show>
+                        <Show
+                          when={(() => {
+                            const r = item();
+                            if (!r || (r.kind !== "message" && r.kind !== "toolCall")) {
+                              return undefined;
+                            }
+                            if (lastVisibleItemIdByTurn().get(r.turnId) !== itemId) {
+                              return undefined;
+                            }
+                            const list = threadViolations().byTurnId.get(r.turnId);
+                            return list && list.length > 0 ? list : undefined;
+                          })()}
+                        >
+                          {(violations) => (
+                            <For each={violations()}>
+                              {(violation) => (
+                                <CoordinatorViolationCard
+                                  violation={violation}
+                                  onDismiss={props.onDismissCoordinatorViolation}
+                                />
+                              )}
+                            </For>
+                          )}
+                        </Show>
                         <Show when={isContextBoundary(itemId)}>
                           <p
                             role="note"
@@ -1399,6 +1536,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         label="Turn media attachments"
                       />
                     </section>
+                  )}
+                </For>
+              </div>
+            </Show>
+            <Show when={threadViolations().orphan.length > 0}>
+              <div class="ap-messages mt-2">
+                <For each={threadViolations().orphan}>
+                  {(violation) => (
+                    <CoordinatorViolationCard
+                      violation={violation}
+                      onDismiss={props.onDismissCoordinatorViolation}
+                    />
                   )}
                 </For>
               </div>

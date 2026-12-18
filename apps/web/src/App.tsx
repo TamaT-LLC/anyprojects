@@ -2827,6 +2827,8 @@ export function App() {
                   autonomousPaused={store.state.autonomousPaused}
                   autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
                   autonomousPauseReason={store.state.autonomousPauseReason}
+                  coordinatorViolations={store.state.coordinatorViolations}
+                  onDismissCoordinatorViolation={(id) => store.dismissCoordinatorViolation(id)}
                   lastError={store.state.lastError}
                   isConnected={isConnected()}
                   focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}

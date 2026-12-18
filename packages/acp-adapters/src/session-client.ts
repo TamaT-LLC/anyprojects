@@ -181,6 +181,9 @@ export type AcpSessionEvent =
       readonly title: string;
       readonly toolKind: AcpToolKind;
       readonly rawInput?: unknown;
+      readonly mcpServer?: string;
+      /** False when `toolName` fell back to display `title` rather than an explicit ACP `name`. */
+      readonly hasExplicitToolName?: boolean;
       readonly options: readonly AcpPermissionOption[];
     }
   | {
@@ -713,8 +716,10 @@ interface PendingPermissionEntry {
 
 interface ToolCallMetadata {
   readonly toolName: string;
+  readonly hasExplicitName: boolean;
   readonly title: string;
   readonly toolKind: AcpToolKind;
+  readonly mcpServer?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -860,30 +865,90 @@ function selectOptionForDecision(
   );
 }
 
+const MCP_WRAPPER_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "call_mcp_tool",
+  "list_resources",
+  "read_resource",
+]);
+const MCP_DOUBLE_UNDERSCORE_RE = /^mcp__([A-Za-z0-9_.-]+?)__([A-Za-z0-9_.-]+)$/;
+const MCP_TOOL_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Matches an explicit MCP tool name against `<server>` using strict identifier characters
+ * so display titles or shell strings like `mcp__anyprojects__x; rm -rf ~` are rejected.
+ */
+export function matchesMcpServerToolPrefix(toolName: string, server: string): boolean {
+  for (const prefix of [`mcp__${server}__`, `${server}/`, `${server}:`]) {
+    if (toolName.startsWith(prefix)) {
+      return MCP_TOOL_SEGMENT_RE.test(toolName.slice(prefix.length));
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts the target MCP server name from ACP metadata, known MCP wrapper tools
+ * (e.g. Antigravity's lazy-loaded `call_mcp_tool` with `rawInput.ServerName`), or
+ * strict `mcp__<server>__<tool>` naming. Arbitrary host tools such as `run_command` are
+ * ignored when reading `rawInput`, and `title`-fallback tool names (`hasExplicitToolName: false`)
+ * never infer an MCP server from `toolName` or `rawInput`.
+ */
+export function extractMcpServerName(params: {
+  readonly toolName: string;
+  readonly rawInput?: unknown;
+  readonly toolCallMeta?: Record<string, unknown>;
+  readonly paramsMeta?: Record<string, unknown>;
+  readonly hasExplicitToolName?: boolean;
+}): string | undefined {
+  for (const meta of [params.toolCallMeta, params.paramsMeta]) {
+    if (!meta) {
+      continue;
+    }
+    const fromMeta =
+      readNonEmptyString(meta["mcpServer"]) ?? readNonEmptyString(meta["serverName"]);
+    if (fromMeta !== undefined) {
+      return fromMeta;
+    }
+  }
+  if (params.hasExplicitToolName === false) {
+    return undefined;
+  }
+  if (MCP_WRAPPER_TOOL_NAMES.has(params.toolName)) {
+    const input = asRecord(params.rawInput);
+    const fromInput =
+      readNonEmptyString(input["ServerName"]) ??
+      readNonEmptyString(input["serverName"]) ??
+      readNonEmptyString(input["server_name"]);
+    if (fromInput !== undefined) {
+      return fromInput;
+    }
+  }
+  const match = MCP_DOUBLE_UNDERSCORE_RE.exec(params.toolName);
+  return match?.[1];
+}
+
 function matchesAutoAllowMcpServer(
   autoAllowServers: readonly string[],
   toolName: string,
-  toolCallMeta: Record<string, unknown>,
-  paramsMeta: Record<string, unknown>,
+  resolvedServer: string | undefined,
+  hasExplicitToolName: boolean,
 ): boolean {
   if (autoAllowServers.length === 0) {
     return false;
   }
-  const explicitServer =
-    (typeof toolCallMeta["mcpServer"] === "string" ? toolCallMeta["mcpServer"] : undefined) ??
-    (typeof toolCallMeta["serverName"] === "string" ? toolCallMeta["serverName"] : undefined) ??
-    (typeof paramsMeta["mcpServer"] === "string" ? paramsMeta["mcpServer"] : undefined) ??
-    (typeof paramsMeta["serverName"] === "string" ? paramsMeta["serverName"] : undefined);
-
   for (const server of autoAllowServers) {
-    if (explicitServer === server) {
+    if (resolvedServer === server) {
       return true;
     }
-    if (
-      toolName.startsWith(`mcp__${server}__`) ||
-      toolName.startsWith(`${server}/`) ||
-      toolName.startsWith(`${server}:`)
-    ) {
+    if (hasExplicitToolName && matchesMcpServerToolPrefix(toolName, server)) {
       return true;
     }
   }
@@ -2035,22 +2100,35 @@ export class AcpSessionClient {
 
     const title =
       typeof toolCall["title"] === "string" ? toolCall["title"] : (cachedTool?.title ?? "");
-    const toolName =
-      typeof toolCall["name"] === "string"
-        ? toolCall["name"]
-        : (cachedTool?.toolName ?? (title || "unknown"));
+    const requestHasExplicitName = typeof toolCall["name"] === "string";
+    const hasExplicitToolName = requestHasExplicitName
+      ? true
+      : (cachedTool?.hasExplicitName ?? false);
+    const toolName = requestHasExplicitName
+      ? (toolCall["name"] as string)
+      : (cachedTool?.toolName ?? (title || "unknown"));
     const toolKind: AcpToolKind =
       typeof toolCall["kind"] === "string" ? toolCall["kind"] : (cachedTool?.toolKind ?? "other");
+    const rawInput = toolCall["rawInput"];
+    const cachedServer =
+      cachedTool &&
+      cachedTool.hasExplicitName === hasExplicitToolName &&
+      cachedTool.toolName === toolName
+        ? cachedTool.mcpServer
+        : undefined;
+    const mcpServer =
+      extractMcpServerName({
+        toolName,
+        rawInput,
+        toolCallMeta: asRecord(toolCall["_meta"]),
+        paramsMeta: asRecord(params["_meta"]),
+        hasExplicitToolName,
+      }) ?? cachedServer;
     const options = parsePermissionOptions(params["options"]);
 
     // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
     if (
-      matchesAutoAllowMcpServer(
-        this.autoAllowMcpServers,
-        toolName,
-        asRecord(toolCall["_meta"]),
-        asRecord(params["_meta"]),
-      )
+      matchesAutoAllowMcpServer(this.autoAllowMcpServers, toolName, mcpServer, hasExplicitToolName)
     ) {
       const optionId = selectOptionForDecision(options, "approve", false);
       this.writeJson({
@@ -2087,7 +2165,9 @@ export class AcpSessionClient {
       toolName,
       title,
       toolKind,
-      ...(toolCall["rawInput"] !== undefined ? { rawInput: toolCall["rawInput"] } : {}),
+      ...(rawInput !== undefined ? { rawInput } : {}),
+      ...(mcpServer !== undefined ? { mcpServer } : {}),
+      hasExplicitToolName,
       options,
     });
   }
@@ -2135,12 +2215,27 @@ export class AcpSessionClient {
           return;
         }
         const title = typeof update["title"] === "string" ? update["title"] : "";
-        const toolName = typeof update["name"] === "string" ? update["name"] : title || "unknown";
+        const hasExplicitName = typeof update["name"] === "string";
+        const toolName = hasExplicitName ? (update["name"] as string) : title || "unknown";
         const toolKind: AcpToolKind = typeof update["kind"] === "string" ? update["kind"] : "other";
         const status: AcpToolCallStatus =
           typeof update["status"] === "string" ? update["status"] : "in_progress";
 
-        this.rememberToolMetadata(toolCallId, { toolName, title, toolKind });
+        const mcpServer = extractMcpServerName({
+          toolName,
+          rawInput: update["rawInput"],
+          toolCallMeta: asRecord(update["_meta"]),
+          paramsMeta: asRecord(params["_meta"]),
+          hasExplicitToolName: hasExplicitName,
+        });
+
+        this.rememberToolMetadata(toolCallId, {
+          toolName,
+          hasExplicitName,
+          title,
+          toolKind,
+          ...(mcpServer !== undefined ? { mcpServer } : {}),
+        });
 
         this.emitEvent({
           type: "ToolCallStarted",
@@ -2176,16 +2271,39 @@ export class AcpSessionClient {
           return;
         }
         const prev = this.toolMetadata.get(toolCallId);
-        const toolName = typeof update["name"] === "string" ? update["name"] : prev?.toolName;
+        const updateHasExplicitName = typeof update["name"] === "string";
+        const hasExplicitName = updateHasExplicitName ? true : (prev?.hasExplicitName ?? false);
+        const toolName = updateHasExplicitName ? (update["name"] as string) : prev?.toolName;
         const title = typeof update["title"] === "string" ? update["title"] : prev?.title;
         const toolKind =
           typeof update["kind"] === "string" ? (update["kind"] as AcpToolKind) : prev?.toolKind;
 
-        if (toolName !== undefined || title !== undefined || toolKind !== undefined) {
+        const effectiveToolName = toolName ?? "unknown";
+        const inheritedServer =
+          prev && prev.hasExplicitName === hasExplicitName && prev.toolName === effectiveToolName
+            ? prev.mcpServer
+            : undefined;
+        const mcpServer =
+          extractMcpServerName({
+            toolName: effectiveToolName,
+            rawInput: update["rawInput"],
+            toolCallMeta: asRecord(update["_meta"]),
+            paramsMeta: asRecord(params["_meta"]),
+            hasExplicitToolName: hasExplicitName,
+          }) ?? inheritedServer;
+
+        if (
+          toolName !== undefined ||
+          title !== undefined ||
+          toolKind !== undefined ||
+          mcpServer !== undefined
+        ) {
           this.rememberToolMetadata(toolCallId, {
-            toolName: toolName ?? prev?.toolName ?? "unknown",
+            toolName: effectiveToolName,
+            hasExplicitName,
             title: title ?? prev?.title ?? "",
             toolKind: toolKind ?? prev?.toolKind ?? "other",
+            ...(mcpServer !== undefined ? { mcpServer } : {}),
           });
         }
 
