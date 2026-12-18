@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -50,7 +50,13 @@ import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
 import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
 import { MediaCasStore } from "../media/cas-store.js";
-import { normalizeVerifiedRelativePath } from "../media/verified-open.js";
+import {
+  isPathStrictlyInside,
+  normalizeVerifiedRelativePath,
+  openVerifiedFile,
+  resolveCanonicalRoot,
+  traverseDirectoryNoSymlinks,
+} from "../media/verified-open.js";
 import {
   buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
@@ -137,6 +143,67 @@ export interface UdsMcpServerOptions {
   readonly resolveWorkspaceDir?: (threadId: string) => string | undefined;
   readonly nextId?: () => string;
   readonly now?: () => number;
+}
+
+const DEFAULT_READ_EXCLUDE_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  "dist",
+  "build",
+  "coverage",
+  ".turbo",
+  ".cache",
+  "release",
+]);
+const LIST_FILES_DEFAULT_MAX_DEPTH = 4;
+const LIST_FILES_MAX_DEPTH = 8;
+const LIST_FILES_DEFAULT_MAX_ENTRIES = 200;
+const LIST_FILES_MAX_ENTRIES = 1000;
+const LIST_FILES_TIMEOUT_MS = 1500;
+const SEARCH_FILES_DEFAULT_MAX_RESULTS = 50;
+const SEARCH_FILES_MAX_RESULTS = 200;
+const SEARCH_FILES_MAX_QUERY_LENGTH = 512;
+const SEARCH_FILES_MAX_FILE_BYTES = 256 * 1024;
+const SEARCH_FILES_BINARY_PROBE_BYTES = 8 * 1024;
+const SEARCH_FILES_MAX_LINE_CHARS = 240;
+const SEARCH_FILES_TRAVERSAL_TIMEOUT_MS = 1200;
+const SEARCH_FILES_TOTAL_TIMEOUT_MS = 1800;
+
+function optionalBoolean(args: Record<string, unknown>, key: string): boolean | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== "boolean") {
+    throw new Error(`Invalid argument "${key}": expected boolean`);
+  }
+  return val;
+}
+
+function optionalBoundedInt(
+  args: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return fallback;
+  }
+  if (typeof val !== "number" || !Number.isInteger(val) || val < min || val > max) {
+    throw new Error(`Invalid argument "${key}": expected integer between ${min} and ${max}`);
+  }
+  return val;
+}
+
+function hasGitSegment(relativePath: string): boolean {
+  return relativePath.split("/").includes(".git");
+}
+
+function hasHiddenSegment(relativePath: string): boolean {
+  return relativePath.split("/").some((segment) => segment.startsWith("."));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -981,6 +1048,10 @@ export class UdsMcpServer {
         return this.handleCancelWorker(grant, args);
       case "git_summary":
         return this.handleGitSummary(grant, args);
+      case "list_files":
+        return this.handleListFiles(grant, args);
+      case "search_files":
+        return this.handleSearchFiles(grant, args);
       case "read_shared_context":
         return this.handleReadSharedContext(grant, args);
       case "append_context_entry":
@@ -2014,6 +2085,332 @@ export class UdsMcpServer {
       log: summary.log,
       diffStat: summary.diffStat,
       statusShort: summary.statusShort,
+    };
+  }
+
+  private async resolveReadableTarget(
+    grant: CapabilityTokenGrant,
+    requestedRepoId: string | undefined,
+    rawSubpath: string | undefined,
+  ): Promise<{
+    readonly repoId: string | null;
+    readonly realRoot: string;
+    readonly normalizedSubpath: string | null;
+    readonly realTarget: string;
+    readonly isFile: boolean;
+  }> {
+    const repo =
+      requestedRepoId === undefined
+        ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
+        : this.commandQueue.selectRepository(grant.projectId, requestedRepoId);
+
+    let rawRoot: string | undefined;
+    if (requestedRepoId !== undefined && !repo) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Connected repository "${requestedRepoId}" not found for project ${grant.projectId}`,
+      );
+    }
+    if (repo) {
+      const state = this.commandQueue.getState();
+      const worktree =
+        state.worktrees[grant.threadId] ?? this.mainDb.getThreadWorktree(grant.threadId, repo.id);
+      rawRoot =
+        worktree && worktree.repoId === repo.id && existsSync(worktree.worktreePath)
+          ? worktree.worktreePath
+          : repo.rootPath;
+    } else {
+      rawRoot =
+        this.resolveWorkspaceDir?.(grant.threadId) ??
+        this.resolveDefaultWorkerWorkspaceRootSync(grant.threadId, grant.role, grant.projectId) ??
+        undefined;
+    }
+
+    if (!rawRoot || !existsSync(rawRoot)) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Readable repository or workspace not found for project ${grant.projectId}`,
+      );
+    }
+
+    const realRoot = await resolveCanonicalRoot(rawRoot, { rejectSymlinkRoot: true });
+    if (!realRoot) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Readable root directory is unavailable or symlinked for project ${grant.projectId}`,
+      );
+    }
+
+    const trimmedSubpath = rawSubpath?.trim().replace(/\/+$/, "") ?? "";
+    if (trimmedSubpath === "" || trimmedSubpath === ".") {
+      return {
+        repoId: repo?.id ?? null,
+        realRoot,
+        normalizedSubpath: null,
+        realTarget: realRoot,
+        isFile: false,
+      };
+    }
+
+    const normalizedSubpath = normalizeVerifiedRelativePath(trimmedSubpath);
+    if (!normalizedSubpath) {
+      throw new Error(
+        `Invalid argument "path": expected repository-relative path without traversal`,
+      );
+    }
+
+    if (normalizedSubpath.split("/").includes(".git")) {
+      throw new OrchestratorError("FORBIDDEN", `Refusing .git metadata path: ${normalizedSubpath}`);
+    }
+
+    const candidate = join(realRoot, normalizedSubpath);
+    if (!isPathStrictlyInside(candidate, realRoot)) {
+      throw new OrchestratorError("FORBIDDEN", `Path escapes root directory: ${normalizedSubpath}`);
+    }
+
+    let targetStat: Awaited<ReturnType<typeof lstat>>;
+    let realTarget: string;
+    try {
+      targetStat = await lstat(candidate);
+      realTarget = await realpath(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        throw new OrchestratorError("NOT_FOUND", `Path not found: ${normalizedSubpath}`);
+      }
+      throw err;
+    }
+
+    if (
+      targetStat.isSymbolicLink() ||
+      realTarget !== candidate ||
+      !isPathStrictlyInside(realTarget, realRoot)
+    ) {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        `Refusing symlinked path or ancestor: ${normalizedSubpath}`,
+      );
+    }
+
+    if (!targetStat.isDirectory() && !targetStat.isFile()) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Path "${normalizedSubpath}" is neither a regular file nor a directory`,
+      );
+    }
+
+    return {
+      repoId: repo?.id ?? null,
+      realRoot,
+      normalizedSubpath,
+      realTarget,
+      isFile: targetStat.isFile(),
+    };
+  }
+
+  private async handleListFiles(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorCaller(grant, "list_files");
+    const requestedRepoId = optionalString(args, "repoId");
+    const rawSubpath = optionalString(args, "path");
+    const maxDepth = optionalBoundedInt(
+      args,
+      "maxDepth",
+      1,
+      LIST_FILES_MAX_DEPTH,
+      LIST_FILES_DEFAULT_MAX_DEPTH,
+    );
+    const maxEntries = optionalBoundedInt(
+      args,
+      "maxEntries",
+      1,
+      LIST_FILES_MAX_ENTRIES,
+      LIST_FILES_DEFAULT_MAX_ENTRIES,
+    );
+    const includeHidden = optionalBoolean(args, "includeHidden") ?? false;
+
+    const target = await this.resolveReadableTarget(grant, requestedRepoId, rawSubpath);
+    if (!includeHidden && target.normalizedSubpath && hasHiddenSegment(target.normalizedSubpath)) {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        `Hidden path requires includeHidden: true: ${target.normalizedSubpath}`,
+      );
+    }
+    if (target.isFile) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Path "${target.normalizedSubpath}" is a file; expected a directory`,
+      );
+    }
+
+    const traversed = await traverseDirectoryNoSymlinks(target.realTarget, {
+      maxDepth,
+      maxEntries: Math.min(maxEntries * 4, 4000),
+      timeoutMs: LIST_FILES_TIMEOUT_MS,
+      excludeDirNames: DEFAULT_READ_EXCLUDE_DIRS,
+      excludeHiddenDirs: !includeHidden,
+      truncateOnMaxDepth: true,
+    });
+
+    const files: string[] = [];
+    let hitEntryCap = false;
+    for (const entry of traversed.files) {
+      const fullRel = target.normalizedSubpath
+        ? `${target.normalizedSubpath}/${entry.relativePath}`
+        : entry.relativePath;
+      if (hasGitSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+        continue;
+      }
+      if (files.length >= maxEntries) {
+        hitEntryCap = true;
+        break;
+      }
+      files.push(fullRel);
+    }
+
+    return {
+      repoId: target.repoId,
+      rootPath: target.realRoot,
+      path: target.normalizedSubpath ?? ".",
+      files,
+      count: files.length,
+      truncated: traversed.truncated || hitEntryCap,
+    };
+  }
+
+  private async handleSearchFiles(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorCaller(grant, "search_files");
+    const query = requireNonEmptyString(args, "query");
+    if (query.length > SEARCH_FILES_MAX_QUERY_LENGTH) {
+      throw new Error(
+        `Invalid argument "query": length must not exceed ${SEARCH_FILES_MAX_QUERY_LENGTH} characters`,
+      );
+    }
+    const requestedRepoId = optionalString(args, "repoId");
+    const rawSubpath = optionalString(args, "path");
+    const caseSensitive = optionalBoolean(args, "caseSensitive") ?? false;
+    const maxResults = optionalBoundedInt(
+      args,
+      "maxResults",
+      1,
+      SEARCH_FILES_MAX_RESULTS,
+      SEARCH_FILES_DEFAULT_MAX_RESULTS,
+    );
+    const includeHidden = optionalBoolean(args, "includeHidden") ?? false;
+
+    const target = await this.resolveReadableTarget(grant, requestedRepoId, rawSubpath);
+    if (!includeHidden && target.normalizedSubpath && hasHiddenSegment(target.normalizedSubpath)) {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        `Hidden path requires includeHidden: true: ${target.normalizedSubpath}`,
+      );
+    }
+    const deadline = Date.now() + SEARCH_FILES_TOTAL_TIMEOUT_MS;
+    const needle = caseSensitive ? query : query.toLowerCase();
+
+    const candidateRelPaths: string[] = [];
+    let truncated = false;
+    if (target.isFile && target.normalizedSubpath) {
+      candidateRelPaths.push(target.normalizedSubpath);
+    } else {
+      const traversed = await traverseDirectoryNoSymlinks(target.realTarget, {
+        maxDepth: LIST_FILES_MAX_DEPTH,
+        maxEntries: 2000,
+        timeoutMs: SEARCH_FILES_TRAVERSAL_TIMEOUT_MS,
+        excludeDirNames: DEFAULT_READ_EXCLUDE_DIRS,
+        excludeHiddenDirs: !includeHidden,
+        truncateOnMaxDepth: true,
+      });
+      truncated = traversed.truncated;
+      for (const entry of traversed.files) {
+        const fullRel = target.normalizedSubpath
+          ? `${target.normalizedSubpath}/${entry.relativePath}`
+          : entry.relativePath;
+        if (hasGitSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+          continue;
+        }
+        candidateRelPaths.push(fullRel);
+      }
+    }
+
+    const matches: Array<{ readonly file: string; readonly line: number; readonly text: string }> =
+      [];
+    let searchedFiles = 0;
+    let skippedFiles = 0;
+
+    for (const relPath of candidateRelPaths) {
+      if (Date.now() > deadline) {
+        truncated = true;
+        break;
+      }
+      if (matches.length >= maxResults) {
+        truncated = true;
+        break;
+      }
+      const opened = await openVerifiedFile({
+        rootDir: target.realRoot,
+        relativePath: relPath,
+        maxBytes: SEARCH_FILES_MAX_FILE_BYTES,
+        minBytes: 1,
+        requireCanonicalRoot: true,
+      });
+      if (!opened.ok) {
+        skippedFiles += 1;
+        continue;
+      }
+      let buf: Buffer;
+      try {
+        buf = await opened.handle.readFile();
+      } catch {
+        skippedFiles += 1;
+        continue;
+      } finally {
+        await opened.handle.close().catch(() => undefined);
+      }
+
+      const probeLen = Math.min(buf.length, SEARCH_FILES_BINARY_PROBE_BYTES);
+      if (buf.subarray(0, probeLen).includes(0)) {
+        skippedFiles += 1;
+        continue;
+      }
+
+      searchedFiles += 1;
+      const text = buf.toString("utf8");
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i] ?? "";
+        const haystack = caseSensitive ? line : line.toLowerCase();
+        if (haystack.includes(needle)) {
+          matches.push({
+            file: relPath,
+            line: i + 1,
+            text:
+              line.length > SEARCH_FILES_MAX_LINE_CHARS
+                ? `${line.slice(0, SEARCH_FILES_MAX_LINE_CHARS)}…`
+                : line,
+          });
+          if (matches.length >= maxResults) {
+            truncated = true;
+            break;
+          }
+        }
+      }
+    }
+
+    return {
+      repoId: target.repoId,
+      rootPath: target.realRoot,
+      path: target.normalizedSubpath ?? ".",
+      query,
+      matches,
+      searchedFiles,
+      skippedFiles,
+      truncated,
     };
   }
 

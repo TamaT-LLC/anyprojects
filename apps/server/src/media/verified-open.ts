@@ -44,6 +44,9 @@ export interface TraverseDirectoryOptions {
   readonly maxEntries?: number;
   readonly timeoutMs?: number;
   readonly excludeDirNames?: ReadonlySet<string>;
+  readonly excludeHiddenDirs?: boolean;
+  /** When true, marks the result `truncated: true` if any directory is skipped due to `maxDepth`. */
+  readonly truncateOnMaxDepth?: boolean;
 }
 
 export interface TraversedFileEntry {
@@ -328,6 +331,8 @@ export async function traverseDirectoryNoSymlinks(
   const maxEntries = options?.maxEntries ?? DEFAULT_TRAVERSAL_MAX_ENTRIES;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TRAVERSAL_TIMEOUT_MS;
   const excludeDirNames = options?.excludeDirNames ?? new Set([".git", "node_modules"]);
+  const excludeHiddenDirs = options?.excludeHiddenDirs === true;
+  const truncateOnMaxDepth = options?.truncateOnMaxDepth === true;
 
   const realRoot = await resolveCanonicalRoot(rootDir);
   if (!realRoot) {
@@ -344,6 +349,7 @@ export async function traverseDirectoryNoSymlinks(
   const warnings: string[] = [];
   let visitedEntries = 0;
   let truncated = false;
+  let depthTruncated = false;
 
   const visit = async (dirPath: string, relPrefix: string, depth: number): Promise<void> => {
     if (truncated) {
@@ -397,10 +403,11 @@ export async function traverseDirectoryNoSymlinks(
       }
 
       if (lst.isDirectory()) {
-        if (excludeDirNames.has(entry.name)) {
+        if (excludeDirNames.has(entry.name) || (excludeHiddenDirs && entry.name.startsWith("."))) {
           continue;
         }
         if (depth + 1 > maxDepth) {
+          depthTruncated = true;
           continue;
         }
         await visit(absPath, relPath, depth + 1);
@@ -415,6 +422,10 @@ export async function traverseDirectoryNoSymlinks(
   };
 
   await visit(realRoot, "", 0);
+  if (truncateOnMaxDepth && depthTruncated) {
+    truncated = true;
+    warnings.push(`Directory traversal reached max depth (${maxDepth})`);
+  }
   return { realRoot, files, warnings, truncated };
 }
 

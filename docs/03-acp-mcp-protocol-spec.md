@@ -60,6 +60,8 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
+| `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | Coordinator に `ls` / `find` を許さない代替として、シンボリックリンクを追跡せず接続リポジトリ（未接続時はプロジェクト Workspace）配下のファイル一覧を件数・深さ・時間上限付きで返す |
+| `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | Coordinator に `rg` / `grep` を許さない代替として、リテラル部分一致（バイナリ・256KB超・シンボリックリンク・ハードリンク除外）でテキスト検索し、`{ file, line, text }` を上限付きで返す |
 | `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在版と本文を返す |
 | `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | 追記型ドキュメントに ID 付きエントリを追加し、新 `contextVersion` を返す |
 | `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | 楽観ロック付きでセクションを更新。版不一致時は最新本文と現在版を返して再試行させる（`goal` はユーザー専用のため更新不可） |
@@ -82,7 +84,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 ### 3.1 Coordinator のファイル書き換え防止（4層防御）
 1. **エンジン別プロファイル制限**: Write / Edit / Bash ツールを起動オプションまたはセッション設定で無効化（Codex は read-only sandbox を適用）。
 2. **作業場所の分離**。Git 接続時は `<dataDir>/worktrees/<projectId>/coordinator-ro-<repoId>` の detached HEAD で動かし、ターン終了時に意図しない変更を破棄して違反を記録する。Git なしでは専用の Workspace を使う。いずれもエンジンの読み取り専用設定と権限判定を適用する。
-3. **ACP Permission ハンドラ強制**: `"anyprojects"` MCP（`call_mcp_tool` 等のラッパー経由を含む）は自動許可し、`"anyprojects"` 以外の外部 MCP ツールは `tool_kind` によらず（`read` 等でも）人間の明示承認（`escalate`）へ回す。ホストツールは `tool_kind` が `read` / `search` / `think` のみ自動許可し、それ以外（`edit` / `delete` / `move` / シェル `execute` 等）は機械的に `deny` を返す。なお、明示 `name` を持たず `title` にフォールバックしたツール名は MCP 判定に使わない。
+3. **ACP Permission ハンドラ強制**: `"anyprojects"` MCP（`call_mcp_tool` 等のラッパー経由を含む）は自動許可し、`"anyprojects"` 以外の外部 MCP ツールは `trusted` ターンでは自動許可、`untrusted` ターンでは `tool_kind` によらず人間の明示承認（`escalate`）へ回す。ホストツールは `tool_kind` が `read` / `search` / `think` のみ自動許可し、それ以外（`edit` / `delete` / `move` / シェル `execute` 等）は機械的に `deny` を返す。なお、明示 `name` を持たず `title` にフォールバックしたツール名は MCP 判定に使わない。
 4. **Wall-Clock ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、1ターン 90秒を超過したら警告または委譲促進を行う。
 
 ### 3.2 Worker の既定 Permission ポリシー

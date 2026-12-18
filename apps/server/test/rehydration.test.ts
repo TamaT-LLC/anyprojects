@@ -441,7 +441,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       ]);
       for (const s of sessions) {
         expect(s.syncedThroughSeq).toBeGreaterThan(0);
-        expect(s.contractVersionInjected).toBe(1);
+        expect(s.contractVersionInjected).toBe(2);
         expect(s.cliVersion).toBe("2.0.0");
       }
 
@@ -468,7 +468,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       expect(
         (agyNew?.meta as { antigravity?: { systemPrompt?: { append?: string } } })?.antigravity
           ?.systemPrompt?.append,
-      ).toContain("[Role Contract v1]");
+      ).toContain("[Role Contract v2]");
       expect(claudeNew?.meta).toBeNull();
 
       // Verify preamble blob was recorded on Turn 4
@@ -2689,7 +2689,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       ).filter((e) => e.engine === "claude" && e.event === "session_prompt");
       expect(claudePrompts).toHaveLength(1);
       expect(claudePrompts[0]?.promptBlocks).toHaveLength(2);
-      expect(claudePrompts[0]?.promptBlocks?.[0]?.text).toContain("[Role Contract v1]");
+      expect(claudePrompts[0]?.promptBlocks?.[0]?.text).toContain("[Role Contract v2]");
       expect(claudePrompts[0]?.promptBlocks?.[1]).toEqual({ type: "text", text: "/new Button" });
     } finally {
       await client.close();
