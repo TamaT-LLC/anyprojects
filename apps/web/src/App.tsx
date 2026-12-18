@@ -3097,6 +3097,18 @@ export function App() {
                   wsClient?.reconnectNow();
                 }
               }}
+              onSelectPreferredTransport={(hostId, preferredTransport) => {
+                triggerMobileHaptic("light");
+                Promise.resolve(
+                  mobileBridge?.updateHostSettings(hostId, { preferredTransport }),
+                ).catch((err: unknown) => {
+                  setMobileScanError(
+                    err instanceof Error && err.message
+                      ? err.message
+                      : "Failed to update preferred route.",
+                  );
+                });
+              }}
               onToggleBiometrics={(hostId, enabled) => {
                 triggerMobileHaptic("light");
                 Promise.resolve(

@@ -15,9 +15,12 @@ import {
 } from "../src/App.js";
 import { buildMobileNavItems } from "../src/components/MobileBottomNav.js";
 import {
+  buildHostRouteEntries,
+  buildPreferredTransportOptions,
   formatRouteE2eeBadge,
   resolvePushFilter,
   resolvePushPrivacyMode,
+  resolveSelectedPreferredTransport,
 } from "../src/components/MobileHostsSheet.js";
 import {
   evaluateIssuedQrRouteState,
@@ -756,6 +759,137 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       expect(resolvePendingAuthGate(client.authState(), true)).toBeNull();
       expect(resolvePendingAuthGate("remoteAuthRequired", false)).toBe("remoteAuthRequired");
       expect(resolvePendingAuthGate("remoteAuthRequired", true)).toBeNull();
+
+      // MobileHostsSheet saved route display & preferred transport selector helpers
+      expect(
+        buildHostRouteEntries({
+          localUrl: "ws://192.168.10.123:43121/ws",
+          tailscaleUrl: "wss://mac.ts.net:8443/ws",
+          cloudflareUrl: "wss://mac.trycloudflare.com/ws",
+          customRouteUrl: "wss://custom.example.com/ws",
+          activeTransport: "local_mdns",
+          wsUrl: "ws://192.168.10.123:43121/ws",
+        }),
+      ).toEqual([
+        {
+          transport: "local_lan",
+          label: "LAN (mDNS)",
+          wsUrl: "ws://192.168.10.123:43121/ws",
+          active: true,
+        },
+        {
+          transport: "tailscale",
+          label: "Tailscale",
+          wsUrl: "wss://mac.ts.net:8443/ws",
+          active: false,
+        },
+        {
+          transport: "cloudflare",
+          label: "Cloudflare",
+          wsUrl: "wss://mac.trycloudflare.com/ws",
+          active: false,
+        },
+        {
+          transport: "relay",
+          label: "Custom",
+          wsUrl: "wss://custom.example.com/ws",
+          active: false,
+        },
+      ]);
+      // Duplicate URL between two transports marks only the activeTransport as active
+      expect(
+        buildHostRouteEntries({
+          tailscaleUrl: "wss://shared.ts.net/ws",
+          cloudflareUrl: "wss://shared.ts.net/ws",
+          activeTransport: "cloudflare",
+          wsUrl: "wss://shared.ts.net/ws",
+        }).map((e) => [e.transport, e.active]),
+      ).toEqual([
+        ["tailscale", false],
+        ["cloudflare", true],
+      ]);
+      // Distinct mDNS and stored LAN URLs both render, marking only the active fallback LAN row
+      expect(
+        buildHostRouteEntries({
+          mdnsUrl: "ws://192.168.1.99:43121/ws",
+          localUrl: "ws://192.168.1.42:43121/ws",
+          activeTransport: "local_lan",
+          wsUrl: "ws://192.168.1.42:43121/ws",
+        }),
+      ).toEqual([
+        {
+          transport: "local_mdns",
+          label: "LAN (mDNS)",
+          wsUrl: "ws://192.168.1.99:43121/ws",
+          active: false,
+        },
+        {
+          transport: "local_lan",
+          label: "LAN",
+          wsUrl: "ws://192.168.1.42:43121/ws",
+          active: true,
+        },
+      ]);
+      // Identical mDNS and stored LAN URLs deduplicate into one row and stay active for local_lan
+      expect(
+        buildHostRouteEntries({
+          mdnsUrl: "ws://192.168.1.42:43121/ws",
+          localUrl: "ws://192.168.1.42:43121/ws",
+          activeTransport: "local_lan",
+          wsUrl: "ws://192.168.1.42:43121/ws",
+        }),
+      ).toEqual([
+        {
+          transport: "local_mdns",
+          label: "LAN (mDNS)",
+          wsUrl: "ws://192.168.1.42:43121/ws",
+          active: true,
+        },
+      ]);
+      // Secondary active LAN URL not covered by localUrl/mdnsUrl is still appended as active
+      expect(
+        buildHostRouteEntries({
+          localUrl: "ws://192.168.1.42:43121/ws",
+          tailscaleUrl: "wss://mac.ts.net:8443/ws",
+          activeTransport: "local_lan",
+          wsUrl: "ws://192.168.1.77:43121/ws",
+        }),
+      ).toEqual([
+        {
+          transport: "local_lan",
+          label: "LAN",
+          wsUrl: "ws://192.168.1.42:43121/ws",
+          active: false,
+        },
+        {
+          transport: "tailscale",
+          label: "Tailscale",
+          wsUrl: "wss://mac.ts.net:8443/ws",
+          active: false,
+        },
+        {
+          transport: "local_lan",
+          label: "LAN",
+          wsUrl: "ws://192.168.1.77:43121/ws",
+          active: true,
+        },
+      ]);
+      expect(buildHostRouteEntries({})).toEqual([]);
+      expect(resolveSelectedPreferredTransport(undefined)).toBe("auto");
+      expect(resolveSelectedPreferredTransport("local_mdns")).toBe("local_lan");
+      expect(resolveSelectedPreferredTransport("tailscale")).toBe("tailscale");
+      expect(
+        buildPreferredTransportOptions({
+          localUrl: "ws://192.168.10.123:43121/ws",
+          tailscaleUrl: "wss://mac.ts.net:8443/ws",
+          preferredTransport: "cloudflare",
+        }),
+      ).toEqual([
+        { value: "auto", label: "Auto" },
+        { value: "local_lan", label: "LAN" },
+        { value: "tailscale", label: "Tailscale" },
+        { value: "cloudflare", label: "Cloudflare" },
+      ]);
     } finally {
       client.dispose();
     }

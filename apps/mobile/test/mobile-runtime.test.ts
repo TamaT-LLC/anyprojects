@@ -1628,4 +1628,100 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
 
     await runtime.stop();
   });
+
+  it("does not bounce back to LAN during resume onAuthOk after cooldown expiry and exposes/clears cooldown on preferredTransport update", async () => {
+    let clock = 100_000;
+    const lanUrl = "ws://192.168.10.123:43121/ws";
+    const tsUrl = "wss://mac.tail1234.ts.net:8443/ws";
+    const routes = [
+      { kind: "lan" as const, wsUrl: lanUrl, label: "LAN Direct" },
+      { kind: "tailscale" as const, wsUrl: tsUrl, label: "Tailscale" },
+    ];
+    const identity = await createTestHostIdentity("host_resume_pin", "Studio Mac");
+    const server = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "tkt_rp",
+      expectedTicketSecret: "sec_rp",
+      routes,
+    });
+    const secureStorage = createInMemorySecureStorageFallback();
+    const runtime = await createMobileShellRuntime({
+      now: () => clock,
+      plugins: {
+        secureStorage,
+        network: {
+          async getStatus() {
+            return { connected: true, connectionType: "wifi" };
+          },
+          addListener: () => ({ remove() {} }),
+        },
+      },
+      createRawSocket: (url) => {
+        if (url === tsUrl) {
+          // Simulate LAN cooldown expiring while Tailscale resume is still in flight
+          clock += 20_000;
+        }
+        return server.createRawSocket(url);
+      },
+    });
+    await runtime.prepareLaunch();
+    await runtime.start();
+
+    // Initial pairing over LAN
+    await runtime.vault.beginPairing({
+      v: 1,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      hostPubKey: identity.hostPubKey,
+      ticketId: "tkt_rp",
+      ticketSecret: "sec_rp",
+      expiresAt: clock + 60_000,
+      suggestedDeviceName: "Android",
+      scope: "full",
+      routes,
+    });
+    const pairSock = runtime.bridge.createSocket?.(lanUrl);
+    let pairOpened = false;
+    if (pairSock) pairSock.onopen = () => (pairOpened = true);
+    await vi.waitFor(() => expect(pairOpened).toBe(true));
+    pairSock?.close();
+    await vi.waitFor(async () =>
+      expect((await runtime.bridge.getHosts())[0]?.connected).toBe(false),
+    );
+
+    // Mark LAN failed, then resume over Tailscale while LAN cooldown expires mid-handshake
+    runtime.routeManager.markRouteFailed(identity.hostId, lanUrl);
+    const snapshots: MobileHostStateSnapshot[] = [];
+    runtime.bridge.onHostStateChanged((snap) => snapshots.push(snap));
+    const resumeSock = runtime.bridge.createSocket?.(tsUrl);
+    let resumeOpened = false;
+    if (resumeSock) resumeSock.onopen = () => (resumeOpened = true);
+    await vi.waitFor(() => expect(resumeOpened).toBe(true));
+    expect(snapshots.some((s) => s.activeWsUrl === lanUrl)).toBe(false);
+    expect(runtime.bridge.getActiveWsUrl?.()).toBe(tsUrl);
+
+    // Explicit preferredTransport clears cooldown on the selected route and surfaces in getHosts()
+    resumeSock?.close();
+    await vi.waitFor(async () =>
+      expect((await runtime.bridge.getHosts())[0]?.connected).toBe(false),
+    );
+    runtime.routeManager.markRouteFailed(identity.hostId, tsUrl);
+    expect(runtime.bridge.getActiveWsUrl?.()).toBe(lanUrl);
+
+    const reconnectSeqs: Array<number | undefined> = [];
+    const unsubReconnect = runtime.bridge.onReconnectRequested?.((seq) => reconnectSeqs.push(seq));
+    snapshots.length = 0;
+    await runtime.bridge.updateHostSettings(identity.hostId, { preferredTransport: "tailscale" });
+    expect((await runtime.bridge.getHosts())[0]?.preferredTransport).toBe("tailscale");
+    expect(runtime.bridge.getActiveWsUrl?.()).toBe(tsUrl);
+    expect(snapshots.at(-1)?.activeWsUrl).toBe(tsUrl);
+    expect(reconnectSeqs).toEqual([snapshots.at(-1)?.snapshotSeq]);
+
+    // Re-selecting the already-active preferredTransport is a no-op (no extra reconnect or cooldown wipe)
+    runtime.routeManager.markRouteFailed(identity.hostId, lanUrl);
+    await runtime.bridge.updateHostSettings(identity.hostId, { preferredTransport: "tailscale" });
+    expect(reconnectSeqs).toHaveLength(1);
+    unsubReconnect?.();
+
+    await runtime.stop();
+  });
 });

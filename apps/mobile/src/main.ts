@@ -415,6 +415,9 @@ async function ensureAndroidBarcodeScannerModuleAvailable(
 export const PAIRING_NO_ROUTES_ERROR =
   "This pairing QR code has no active connection routes. Open Remote Access on your desktop, enable LAN Direct, Tailscale, or Cloudflare Tunnel, then generate a new QR code.";
 
+/** Tighter LAN handshake timeout when a remote fallback route (Tailscale/Cloudflare/custom) exists. */
+export const LAN_FAILOVER_HANDSHAKE_TIMEOUT_MS = 2_500;
+
 function parsePairingInput(rawText: string): MobilePairingTicketQrPayload | null {
   return parseMobilePairingDeepLink(rawText) ?? parseMobilePairingQrPayload(rawText);
 }
@@ -654,7 +657,7 @@ export async function createMobileShellRuntime(
             : {}),
           ...(bestRouteKind !== undefined ? { routeKind: bestRouteKind } : {}),
           ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
-          ...(mdns ? { localUrl: mdns.wsUrl } : {}),
+          ...(mdns ? { mdnsUrl: mdns.wsUrl } : {}),
         };
       }),
       activeHostId: activeId,
@@ -781,6 +784,13 @@ export async function createMobileShellRuntime(
           emitHostStateSnapshot();
         }
       }
+      if (
+        target &&
+        candidate?.kind === "lan" &&
+        routeManager.hasNonLanFallbackForActiveTarget(pending)
+      ) {
+        target = { ...target, handshakeTimeoutMs: LAN_FAILOVER_HANDSHAKE_TIMEOUT_MS };
+      }
       if (target) {
         attemptContextByTarget.set(target, { pending, route: candidate });
       }
@@ -789,43 +799,50 @@ export async function createMobileShellRuntime(
     onAuthOk: async (authOk, target) => {
       const attemptCtx = attemptContextByTarget.get(target);
       const pending = attemptCtx?.pending;
-      if (target.auth.kind === "pair" && pending && pending.qrPayload.hostId === authOk.hostId) {
-        suppressHostStateSnapshots = true;
-        deferredHostStateSnapshot = false;
-        try {
-          // The single-use ticket is already spent on the server once e2ee.auth.ok is issued;
-          // consume it silently before persisting so neither a vault failure replays the ticket
-          // nor an intermediate snapshot flashes back to the previous paired host.
-          vault.consumePendingPairing(pending, { silent: true });
-          const completed = await vault.completePairing(pending, authOk);
-          lastPairingError = null;
-          if (vault.getActiveHostId() !== completed.hostId || vault.getPendingPairing() !== null) {
+      // Suppress intermediate host-state snapshots across persistence and markRouteSucceeded so
+      // an expired LAN failure cooldown cannot emit a LAN activeWsUrl before onSocketReady.
+      suppressHostStateSnapshots = true;
+      deferredHostStateSnapshot = false;
+      try {
+        if (target.auth.kind === "pair" && pending && pending.qrPayload.hostId === authOk.hostId) {
+          try {
+            // The single-use ticket is already spent on the server once e2ee.auth.ok is issued;
+            // consume it silently before persisting so neither a vault failure replays the ticket
+            // nor an intermediate snapshot flashes back to the previous paired host.
+            vault.consumePendingPairing(pending, { silent: true });
+            const completed = await vault.completePairing(pending, authOk);
+            lastPairingError = null;
+            if (
+              vault.getActiveHostId() !== completed.hostId ||
+              vault.getPendingPairing() !== null
+            ) {
+              deferredHostStateSnapshot = true;
+              return false;
+            }
+          } catch (err: unknown) {
+            lastPairingError = `Pairing persistence failed (${err instanceof Error ? err.message : String(err)}). Scan a new QR code to retry.`;
             deferredHostStateSnapshot = true;
-            return false;
+            throw new LocalVaultPersistenceError(lastPairingError, err);
           }
-        } catch (err: unknown) {
-          lastPairingError = `Pairing persistence failed (${err instanceof Error ? err.message : String(err)}). Scan a new QR code to retry.`;
-          deferredHostStateSnapshot = true;
-          throw new LocalVaultPersistenceError(lastPairingError, err);
-        } finally {
-          suppressHostStateSnapshots = false;
-          if (deferredHostStateSnapshot) {
-            deferredHostStateSnapshot = false;
-            emitHostStateSnapshot();
+        } else {
+          try {
+            await vault.recordResumeAuthOk(authOk, attemptCtx?.route);
+            lastPairingError = null;
+          } catch (err: unknown) {
+            lastPairingError = `Failed to update host credentials (${err instanceof Error ? err.message : String(err)}).`;
+            deferredHostStateSnapshot = true;
+            throw new LocalVaultPersistenceError(lastPairingError, err);
           }
         }
-      } else {
-        try {
-          await vault.recordResumeAuthOk(authOk, attemptCtx?.route);
-          lastPairingError = null;
-        } catch (err: unknown) {
-          lastPairingError = `Failed to update host credentials (${err instanceof Error ? err.message : String(err)}).`;
+        if (attemptCtx?.route) {
+          routeManager.markRouteSucceeded(authOk.hostId, attemptCtx.route);
+        }
+      } finally {
+        suppressHostStateSnapshots = false;
+        if (deferredHostStateSnapshot) {
+          deferredHostStateSnapshot = false;
           emitHostStateSnapshot();
-          throw new LocalVaultPersistenceError(lastPairingError, err);
         }
-      }
-      if (attemptCtx?.route) {
-        routeManager.markRouteSucceeded(authOk.hostId, attemptCtx.route);
       }
     },
     onSocketReady: (sendPlaintext, forceReconnect, target, socketId) => {
@@ -1004,6 +1021,7 @@ export async function createMobileShellRuntime(
       if (
         !(err instanceof LocalVaultPersistenceError) &&
         !(err instanceof BiometricAuthError) &&
+        !(err instanceof E2eeTransportError && err.afterAuthOk === true) &&
         target?.wsUrlOverride
       ) {
         routeManager.markRouteFailed(target.hostId, target.wsUrlOverride);
@@ -1076,7 +1094,7 @@ export async function createMobileShellRuntime(
             : {}),
           ...(bestRouteKind !== undefined ? { routeKind: bestRouteKind } : {}),
           ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
-          ...(mdns ? { localUrl: mdns.wsUrl } : {}),
+          ...(mdns ? { mdnsUrl: mdns.wsUrl } : {}),
         };
       }),
     getActiveHostId: () => vault.getActiveHostId(),
@@ -1223,6 +1241,17 @@ export async function createMobileShellRuntime(
     },
     updateHostSettings: async (hostId: string, patch: MobileHostSettingsPatch) => {
       const seqBeforeSettings = sessionAttemptSeq;
+      const snapshotSeqBefore = snapshotSeq;
+      const existingBefore = vault.getHost(hostId);
+      const preferredChanged =
+        patch.preferredTransport !== undefined &&
+        patch.preferredTransport !== existingBefore?.preferredTransport;
+      const customUrlChanged =
+        patch.customRouteUrl !== undefined &&
+        patch.customRouteUrl.trim() !== (existingBefore?.customRouteUrl ?? "");
+      const routePreferenceChanged = preferredChanged || customUrlChanged;
+      const nonRouteSettingChanged =
+        patch.biometricsEnabled !== undefined || patch.hostName !== undefined;
       try {
         await vault.updateHostSettings(hostId, patch);
       } catch (err: unknown) {
@@ -1234,10 +1263,17 @@ export async function createMobileShellRuntime(
         throw err;
       }
       const isActiveHost = vault.getActiveHostId() === hostId;
-      if (isActiveHost) {
+      if (isActiveHost && (routePreferenceChanged || nonRouteSettingChanged)) {
         sessionAttemptSeq += 1;
       }
       let clearedState = false;
+      if (routePreferenceChanged) {
+        const prevWsUrl = routeManager.selectBestRouteForActiveTarget()?.wsUrl;
+        routeManager.clearFailureCooldowns(hostId);
+        if (routeManager.selectBestRouteForActiveTarget()?.wsUrl !== prevWsUrl) {
+          clearedState = true;
+        }
+      }
       if (biometricLockedHostId === hostId) {
         biometricLockedHostId = null;
         clearedState = true;
@@ -1248,7 +1284,9 @@ export async function createMobileShellRuntime(
       } else if (
         biometricLockedHostId === null &&
         lastErrorFromBiometrics &&
-        seqBeforeSettings === sessionAttemptSeq - (isActiveHost ? 1 : 0)
+        seqBeforeSettings ===
+          sessionAttemptSeq -
+            (isActiveHost && (routePreferenceChanged || nonRouteSettingChanged) ? 1 : 0)
       ) {
         lastErrorFromBiometrics = false;
         lastPairingError = null;
@@ -1257,8 +1295,8 @@ export async function createMobileShellRuntime(
       if (clearedState) {
         emitHostStateSnapshot();
       }
-      if (isActiveHost) {
-        triggerReconnect();
+      if (isActiveHost && (routePreferenceChanged || nonRouteSettingChanged)) {
+        triggerReconnect(snapshotSeq !== snapshotSeqBefore ? snapshotSeq : undefined);
       }
     },
     haptic: async (kind: MobileHapticKind) => {

@@ -434,4 +434,258 @@ describe("route-manager", () => {
     expect(mdnsResolvedRemoved).toHaveBeenCalledTimes(1);
     await mdnsPartialManager.stop();
   });
+
+  it("keeps connected fallback routes pinned on redundant network ticks, foreground resume, and expired LAN cooldown during markRouteSucceeded", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const vault = new HostVault({ secureStorage });
+    const lanUrl = "ws://192.168.1.42:43121/ws";
+    const tsUrl = "wss://mac.tail1234.ts.net:8443/ws";
+    await seedPairedHost(
+      vault,
+      "host-pin",
+      [
+        { kind: "lan", wsUrl: lanUrl, label: "LAN Direct" },
+        { kind: "tailscale", wsUrl: tsUrl, label: "Tailscale" },
+      ],
+      bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
+    );
+
+    const hooks: {
+      netListener: ((status: NetworkStatusLike) => void) | null;
+      appListener: ((state: AppStateLike) => void) | null;
+    } = { netListener: null, appListener: null };
+    const reconnectSpy = vi.fn();
+    let nowMs = 10_000;
+    const manager = new RouteManager({
+      vault,
+      zeroconf: {},
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "wifi" };
+        },
+        addListener(_ev, cb) {
+          hooks.netListener = cb;
+          return { remove() {} };
+        },
+      },
+      app: {
+        addListener(ev, cb) {
+          if (ev === "appStateChange") {
+            hooks.appListener = cb as (state: AppStateLike) => void;
+          }
+          return { remove() {} };
+        },
+      },
+      onReconnectNeeded: reconnectSpy,
+      now: () => nowMs,
+    });
+    await manager.start();
+    expect(manager.hasNonLanFallbackForActiveTarget()).toBe(true);
+
+    // LAN fails; clock advances past 15s while Tailscale finishes authenticating (still not connected)
+    manager.markRouteFailed("host-pin", lanUrl);
+    const tsCandidate = manager.selectBestRouteForActiveTarget();
+    expect(tsCandidate?.wsUrl).toBe(tsUrl);
+    nowMs += 20_000;
+    if (tsCandidate) {
+      manager.markRouteSucceeded("host-pin", tsCandidate);
+    }
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(tsUrl);
+
+    // Once connected on Tailscale over Wi-Fi, quick foreground resume (<60s) stays pinned on Tailscale
+    manager.setHostConnected("host-pin", true);
+    nowMs += 20_000;
+    hooks.appListener?.({ isActive: false });
+    hooks.appListener?.({ isActive: true });
+    expect(reconnectSpy).toHaveBeenCalledTimes(1);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(tsUrl);
+
+    // Same-type `wifi -> wifi` tick while on a non-LAN fallback still re-probes LAN (SSID switch)
+    hooks.netListener?.({ connected: true, connectionType: "wifi" });
+    expect(reconnectSpy).toHaveBeenCalledTimes(2);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
+
+    // Failure cooldown on non-LAN fallback is excluded from hasNonLanFallbackForActiveTarget
+    manager.markRouteFailed("host-pin", tsUrl);
+    expect(manager.hasNonLanFallbackForActiveTarget()).toBe(false);
+    nowMs += 20_000;
+    expect(manager.hasNonLanFallbackForActiveTarget()).toBe(true);
+
+    // Stale LAN failure (>=60s) is expired on non-cellular foreground resume so returning home retries LAN
+    manager.markRouteFailed("host-pin", lanUrl);
+    if (tsCandidate) {
+      manager.markRouteSucceeded("host-pin", tsCandidate);
+    }
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(tsUrl);
+    nowMs += 65_000;
+    hooks.appListener?.({ isActive: false });
+    hooks.appListener?.({ isActive: true });
+    expect(reconnectSpy).toHaveBeenCalledTimes(3);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
+
+    // On cellular, redundant `cellular -> cellular` ticks while connected on Tailscale are ignored
+    hooks.netListener?.({ connected: true, connectionType: "cellular" });
+    expect(reconnectSpy).toHaveBeenCalledTimes(4);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(tsUrl);
+    if (tsCandidate) {
+      manager.markRouteSucceeded("host-pin", tsCandidate);
+    }
+    hooks.netListener?.({ connected: true, connectionType: "cellular" });
+    expect(reconnectSpy).toHaveBeenCalledTimes(4);
+
+    // Switching back to Wi-Fi clears cooldowns and retries LAN
+    hooks.netListener?.({ connected: true, connectionType: "wifi" });
+    expect(reconnectSpy).toHaveBeenCalledTimes(5);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
+
+    // When disconnected, same-type network tick still clears cooldowns and reconnects
+    manager.setHostConnected("host-pin", false);
+    manager.markRouteFailed("host-pin", lanUrl);
+    hooks.netListener?.({ connected: true, connectionType: "wifi" });
+    expect(reconnectSpy).toHaveBeenCalledTimes(6);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
+
+    await manager.stop();
+  });
+
+  it("orders remote routes before LAN on cellular, treats local_lan preference as including mDNS, and reports LAN-only hosts accurately", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const vault = new HostVault({ secureStorage });
+    await seedPairedHost(
+      vault,
+      "host-lan-only",
+      [{ kind: "lan", wsUrl: "ws://192.168.1.42:43121/ws", label: "LAN Direct" }],
+      bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
+    );
+
+    const hooks: { mDnsCallback: ((event: ZeroconfServiceEvent) => void) | null } = {
+      mDnsCallback: null,
+    };
+    const manager = new RouteManager({
+      vault,
+      zeroconf: {
+        async watch(_opts, cb) {
+          hooks.mDnsCallback = cb;
+        },
+        async unwatch() {},
+      },
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "cellular" };
+        },
+        addListener: () => ({ remove() {} }),
+      },
+      app: {
+        addListener: () => ({ remove() {} }),
+      },
+    });
+    await manager.start();
+    expect(manager.getNetworkConnectionType()).toBe("cellular");
+    expect(manager.hasNonLanFallbackForActiveTarget()).toBe(false);
+
+    hooks.mDnsCallback?.({
+      action: "resolved",
+      service: {
+        name: "anyprojects-host-cell",
+        port: 43121,
+        ipv4Addresses: ["192.168.1.77"],
+        txtRecord: { hostId: "host-cell", v: "1" },
+      },
+    });
+
+    const routes: readonly CompanionRouteEndpoint[] = [
+      { kind: "lan", wsUrl: "ws://192.168.1.42:43121/ws", label: "LAN Direct" },
+      { kind: "tailscale", wsUrl: "wss://mac.tail1234.ts.net:8443/ws", label: "Tailscale" },
+      { kind: "cloudflared", wsUrl: "wss://mac.trycloudflare.com/ws", label: "Cloudflare" },
+    ];
+    expect(
+      manager.getOrderedCandidatesForRoutes("host-cell", routes, "auto").map((c) => c.transport),
+    ).toEqual(["tailscale", "cloudflare", "local_mdns", "local_lan"]);
+
+    // Explicit `local_lan` preference still promotes mDNS + LAN even on cellular
+    expect(
+      manager
+        .getOrderedCandidatesForRoutes("host-cell", routes, "local_lan")
+        .map((c) => c.transport),
+    ).toEqual(["local_mdns", "local_lan", "tailscale", "cloudflare"]);
+
+    await manager.stop();
+  });
+
+  it("suppresses mDNS reconnect storms for recently failed URLs and explicit remote preferences", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const vault = new HostVault({ secureStorage });
+    const mdnsUrl = "ws://192.168.1.77:43121/ws";
+    const tsUrl = "wss://mac.tail1234.ts.net:8443/ws";
+    await seedPairedHost(
+      vault,
+      "host-mdns",
+      [{ kind: "tailscale", wsUrl: tsUrl, label: "Tailscale" }],
+      bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
+    );
+    const hooks: { mDnsCallback: ((event: ZeroconfServiceEvent) => void) | null } = {
+      mDnsCallback: null,
+    };
+    const reconnectSpy = vi.fn();
+    let nowMs = 50_000;
+    const manager = new RouteManager({
+      vault,
+      zeroconf: {
+        async watch(_opts, cb) {
+          hooks.mDnsCallback = cb;
+        },
+        async unwatch() {},
+      },
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "wifi" };
+        },
+        addListener: () => ({ remove() {} }),
+      },
+      app: { addListener: () => ({ remove() {} }) },
+      onReconnectNeeded: reconnectSpy,
+      now: () => nowMs,
+    });
+    await manager.start();
+
+    const announce = () =>
+      hooks.mDnsCallback?.({
+        action: "resolved",
+        service: {
+          name: "anyprojects-host-mdns",
+          port: 43121,
+          ipv4Addresses: ["192.168.1.77"],
+          txtRecord: { hostId: "host-mdns", v: "1" },
+        },
+      });
+
+    announce();
+    expect(reconnectSpy).toHaveBeenCalledTimes(1);
+
+    // Recent failure on the same mDNS URL is ignored when re-announced (<60s)
+    manager.markRouteFailed("host-mdns", mdnsUrl);
+    const tsCandidate = manager.selectBestRouteForActiveTarget();
+    expect(tsCandidate?.wsUrl).toBe(tsUrl);
+    if (tsCandidate) manager.markRouteSucceeded("host-mdns", tsCandidate);
+    manager.setHostConnected("host-mdns", true);
+    nowMs += 20_000;
+    announce();
+    expect(reconnectSpy).toHaveBeenCalledTimes(1);
+
+    // Once stale (>=60s), explicit `tailscale` preference still prevents interrupting Tailscale
+    await vault.updateHostSettings("host-mdns", { preferredTransport: "tailscale" });
+    nowMs += 50_000;
+    announce();
+    expect(reconnectSpy).toHaveBeenCalledTimes(1);
+
+    // Under `auto`, a stale failure re-announcement promotes back to mDNS
+    await vault.updateHostSettings("host-mdns", { preferredTransport: "auto" });
+    manager.markRouteFailed("host-mdns", mdnsUrl);
+    nowMs += 65_000;
+    announce();
+    expect(reconnectSpy).toHaveBeenCalledTimes(2);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(mdnsUrl);
+
+    await manager.stop();
+  });
 });
