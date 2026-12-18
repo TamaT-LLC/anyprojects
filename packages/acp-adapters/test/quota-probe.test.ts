@@ -4,6 +4,7 @@ import {
   extractAntigravityTierLabel,
   extractTurnUsageMeta,
   parseAcpQuotaPools,
+  parseAgyUsageJson,
   parseGrokUsageJson,
   QuotaExceededError,
 } from "../src/index.js";
@@ -94,6 +95,81 @@ describe("ACP quota & usage parsing", () => {
       },
     });
     expect(label).toBe("Google AI Ultra");
+  });
+
+  it("parses agy usage --json output into model group pools with remaining_fraction converted to usedPercent", () => {
+    const parsed = parseAgyUsageJson(
+      JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                buckets: [
+                  {
+                    id: "gemini-weekly",
+                    name: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remaining_fraction: 0.4155375,
+                    reset_time: "2026-12-21T03:31:24Z",
+                  },
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remaining_fraction: 0.9205619,
+                    reset_time: "2026-12-18T07:29:39Z",
+                  },
+                ],
+              },
+              {
+                name: "Claude and GPT models",
+                description: "Models within this group: Claude Opus 5.5",
+                buckets: [
+                  {
+                    id: "3p-weekly",
+                    name: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remaining_fraction: 0,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    );
+
+    expect(parsed).not.toBeNull();
+    expect(parsed?.pools).toHaveLength(2);
+    expect(parsed?.pools[0]?.poolId).toBe("gemini_models");
+    expect(parsed?.pools[0]?.label).toBe("Gemini Models");
+    expect(parsed?.pools[0]?.state).toBe("available");
+    expect(parsed?.pools[0]?.modelHint).toBeNull();
+    expect(parsed?.pools[0]?.meters[0]).toMatchObject({
+      meterId: "gemini-weekly",
+      label: "Weekly limit",
+      usedPercent: 58.4,
+      window: "P7D",
+      resetsAt: Date.parse("2026-12-21T03:31:24Z"),
+      status: "ok",
+    });
+    expect(parsed?.pools[0]?.meters[1]).toMatchObject({
+      meterId: "gemini-5h",
+      label: "5-hour limit",
+      usedPercent: 7.9,
+      window: "PT5H",
+      resetsAt: Date.parse("2026-12-18T07:29:39Z"),
+      status: "ok",
+    });
+    expect(parsed?.pools[1]?.poolId).toBe("claude_and_gpt_models");
+    expect(parsed?.pools[1]?.state).toBe("exhausted");
+    expect(parsed?.pools[1]?.meters[0]?.usedPercent).toBe(100);
+    expect(parsed?.pools[1]?.meters[0]?.status).toBe("exceeded");
+    expect(parseAgyUsageJson("not json")).toBeNull();
   });
 
   it("extracts per-model token usage from Claude _meta.quota.model_usage", () => {
