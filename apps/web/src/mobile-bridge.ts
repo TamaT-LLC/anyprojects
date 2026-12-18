@@ -40,6 +40,9 @@ export interface MobileHostSummary {
   readonly tailscaleUrl?: string | undefined;
   readonly cloudflareUrl?: string | undefined;
   readonly localUrl?: string | undefined;
+  readonly mdnsUrl?: string | undefined;
+  readonly preferredTransport?: MobileRouteTransport | "auto" | undefined;
+  readonly customRouteUrl?: string | undefined;
 }
 
 export interface MobileHostSettingsPatch {

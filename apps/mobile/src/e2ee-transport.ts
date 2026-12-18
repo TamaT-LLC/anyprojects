@@ -84,11 +84,16 @@ export class E2eeTransportError extends Error {
   readonly code: E2eeTransportErrorCode;
   readonly closeCode?: number;
   readonly authPhaseRejected?: boolean;
+  readonly afterAuthOk?: boolean;
 
   constructor(
     code: E2eeTransportErrorCode,
     message: string,
-    meta?: { readonly closeCode?: number; readonly authPhaseRejected?: boolean },
+    meta?: {
+      readonly closeCode?: number;
+      readonly authPhaseRejected?: boolean;
+      readonly afterAuthOk?: boolean;
+    },
   ) {
     super(message);
     this.name = "E2eeTransportError";
@@ -98,6 +103,9 @@ export class E2eeTransportError extends Error {
     }
     if (meta?.authPhaseRejected !== undefined) {
       this.authPhaseRejected = meta.authPhaseRejected;
+    }
+    if (meta?.afterAuthOk !== undefined) {
+      this.afterAuthOk = meta.afterAuthOk;
     }
   }
 }
@@ -143,6 +151,8 @@ export interface E2eeSessionTarget {
   readonly pinnedHostPubKey: string;
   readonly auth: E2eeAuthMode;
   readonly wsUrlOverride?: string;
+  /** Optional tighter timeout (in ms) applied once the target socket starts connecting. */
+  readonly handshakeTimeoutMs?: number;
 }
 
 export interface E2eeSocketFactoryOptions {
@@ -969,7 +979,11 @@ export function createE2eeSocketFactory(
     let clientEphPubBase64Url = "";
     let channel: E2eeWebCryptoBoxChannel | null = null;
     const handshakeAbort = new AbortController();
+    const initialHandshakeDeadlineMs: number | null =
+      handshakeTimeoutMs > 0 ? Date.now() + handshakeTimeoutMs : null;
     let timeoutSignal: AbortSignal | null = null;
+    let handshakeDeadlineMs: number | null = null;
+    let timerTightened = false;
     let pendingMessageChain: Promise<void> = Promise.resolve();
 
     const notifySocketClosedOnce = (): void => {
@@ -1002,6 +1016,21 @@ export function createE2eeSocketFactory(
         timeoutSignal.removeEventListener("abort", onHandshakeTimeout);
         timeoutSignal = null;
       }
+      handshakeDeadlineMs = null;
+    };
+
+    const armHandshakeTimer = (ms: number): void => {
+      if (ms <= 0 || handshakeAbort.signal.aborted || typeof AbortSignal.timeout !== "function") {
+        return;
+      }
+      if (timeoutSignal) {
+        timeoutSignal.removeEventListener("abort", onHandshakeTimeout);
+        timeoutSignal = null;
+      }
+      const nextSignal = AbortSignal.timeout(ms);
+      timeoutSignal = nextSignal;
+      handshakeDeadlineMs = Date.now() + ms;
+      nextSignal.addEventListener("abort", onHandshakeTimeout, { once: true });
     };
 
     const failHandshake = (err: Error, closeCode = WS_CLOSE_E2EE_PROTOCOL_ERROR): void => {
@@ -1024,13 +1053,18 @@ export function createE2eeSocketFactory(
       );
     };
 
-    const onHandshakeTimeout = (): void => {
+    const onHandshakeTimeout = (ev?: Event): void => {
       if (handshakeAbort.signal.aborted) {
+        return;
+      }
+      if (ev?.target !== undefined && timeoutSignal !== null && ev.target !== timeoutSignal) {
         return;
       }
       if (handshakePhase !== "established" && handshakePhase !== "closed") {
         failHandshake(
-          new E2eeTransportError("HANDSHAKE_TIMEOUT", "E2EE handshake timed out"),
+          new E2eeTransportError("HANDSHAKE_TIMEOUT", "E2EE handshake timed out", {
+            afterAuthOk: authenticatedDeviceId !== null,
+          }),
           WS_CLOSE_E2EE_PROTOCOL_ERROR,
         );
       }
@@ -1084,9 +1118,8 @@ export function createE2eeSocketFactory(
       },
     };
 
-    if (handshakeTimeoutMs > 0 && typeof AbortSignal.timeout === "function") {
-      timeoutSignal = AbortSignal.timeout(handshakeTimeoutMs);
-      timeoutSignal.addEventListener("abort", onHandshakeTimeout, { once: true });
+    if (handshakeTimeoutMs > 0) {
+      armHandshakeTimer(handshakeTimeoutMs);
     }
 
     const handleRawMessage = async (
@@ -1204,6 +1237,14 @@ export function createE2eeSocketFactory(
         const authBox = await channel.sealText(JSON.stringify(authPayload));
         if (handshakePhase !== "hello") {
           return;
+        }
+        // Tight per-target timeouts (e.g. LAN failover) cover reachability up through verified
+        // `serverHello`. Restore the remaining factory deadline BEFORE sending `e2ee.auth.*` so a
+        // slow pairing registration (which spends the single-use ticket on the server) or `onAuthOk`
+        // vault write cannot abort an already-reachable host.
+        if (timerTightened && initialHandshakeDeadlineMs !== null) {
+          timerTightened = false;
+          armHandshakeTimer(Math.max(1, initialHandshakeDeadlineMs - Date.now()));
         }
         handshakePhase = "auth";
         activeRaw.send(JSON.stringify(authBox));
@@ -1377,6 +1418,15 @@ export function createE2eeSocketFactory(
       }
       rawCloseReceived = false;
       target = resolvedTarget;
+      if (
+        resolvedTarget.handshakeTimeoutMs !== undefined &&
+        resolvedTarget.handshakeTimeoutMs > 0 &&
+        handshakeDeadlineMs !== null &&
+        Date.now() + resolvedTarget.handshakeTimeoutMs < handshakeDeadlineMs
+      ) {
+        timerTightened = true;
+        armHandshakeTimer(resolvedTarget.handshakeTimeoutMs);
+      }
       const connectUrl = resolvedTarget.wsUrlOverride ?? requestedUrl;
       let activeRaw: WebSocketLike;
       try {

@@ -14,6 +14,11 @@ const MDNS_SERVICE_TYPE = "_anyprojects._tcp";
 const MDNS_SERVICE_TYPE_DOT = "_anyprojects._tcp.";
 const MDNS_DOMAIN = "local.";
 const ROUTE_FAILURE_COOLDOWN_MS = 15_000;
+/**
+ * Maximum age of a recorded route failure kept pinned across non-cellular foreground resumes so
+ * quick app switches stay on the active fallback while returning home eventually re-probes LAN.
+ */
+const FOREGROUND_LAN_REPROBE_MS = 60_000;
 
 export interface ResolvedRouteCandidate {
   readonly transport: MobileRouteTransport;
@@ -169,12 +174,14 @@ export class RouteManager {
 
   private readonly mdnsRoutesByHostId = new Map<string, CompanionRouteEndpoint>();
   private readonly failedRoutesUntil = new Map<string, number>();
+  private readonly failedRoutesRecordedAt = new Map<string, number>();
   private readonly connectedHostIds = new Set<string>();
   private readonly listenerHandles: PluginListenerHandleLike[] = [];
   private started = false;
   private startGeneration = 0;
   private mdnsOpQueue: Promise<void> = Promise.resolve();
   private networkConnected = true;
+  private networkConnectionType = "unknown";
   private appActive = true;
   private lastConnectedRouteByHostId = new Map<string, ResolvedRouteCandidate>();
   private readonly listeners = new Set<() => void>();
@@ -204,6 +211,50 @@ export class RouteManager {
 
   isNetworkConnected(): boolean {
     return this.networkConnected;
+  }
+
+  getNetworkConnectionType(): string {
+    return this.networkConnectionType;
+  }
+
+  private isActiveHostConnected(): boolean {
+    const activeHostId = this.vault.getActiveHostId();
+    return activeHostId !== null && this.connectedHostIds.has(activeHostId);
+  }
+
+  private isRouteBlocked(
+    hostId: string,
+    wsUrl: string,
+    nowMs: number,
+    isConnected: boolean,
+  ): boolean {
+    const blockedUntil = this.failedRoutesUntil.get(`${hostId}:${wsUrl}`);
+    return blockedUntil !== undefined && (nowMs < blockedUntil || isConnected);
+  }
+
+  private refreshFailedRouteCooldowns(hostId: string): void {
+    const nextUntil = this.now() + ROUTE_FAILURE_COOLDOWN_MS;
+    const prefix = `${hostId}:`;
+    for (const [key, until] of this.failedRoutesUntil.entries()) {
+      if (key.startsWith(prefix) && until < nextUntil) {
+        this.failedRoutesUntil.set(key, nextUntil);
+      }
+    }
+  }
+
+  private expireStaleFailedRoutes(hostId: string, maxAgeMs: number): void {
+    const nowMs = this.now();
+    const prefix = `${hostId}:`;
+    for (const key of Array.from(this.failedRoutesUntil.keys())) {
+      if (!key.startsWith(prefix)) {
+        continue;
+      }
+      const recordedAt = this.failedRoutesRecordedAt.get(key) ?? 0;
+      if (nowMs - recordedAt >= maxAgeMs) {
+        this.failedRoutesUntil.delete(key);
+        this.failedRoutesRecordedAt.delete(key);
+      }
+    }
   }
 
   isAppActive(): boolean {
@@ -257,23 +308,32 @@ export class RouteManager {
 
   /** Queries initial network connectivity and foreground state before first socket mount. */
   async syncInitialState(): Promise<void> {
-    const [nextNetworkConnected, nextAppActive] = await Promise.all([
+    const [nextNetworkStatus, nextAppActive] = await Promise.all([
       this.network
         .getStatus()
-        .then((netStatus) => netStatus.connected)
-        .catch(() => true),
+        .then((netStatus) => ({
+          connected: netStatus.connected,
+          connectionType: netStatus.connectionType || "unknown",
+        }))
+        .catch(() => ({ connected: true, connectionType: this.networkConnectionType })),
       (this.app.getState?.() ?? Promise.resolve(undefined))
         .then((appState) => (appState ? appState.isActive : this.appActive))
         .catch(() => true),
     ]);
     const prevNetworkConnected = this.networkConnected;
+    const prevConnectionType = this.networkConnectionType;
     const prevAppActive = this.appActive;
-    this.networkConnected = nextNetworkConnected;
+    this.networkConnected = nextNetworkStatus.connected;
+    this.networkConnectionType = nextNetworkStatus.connectionType;
     this.appActive = nextAppActive;
     if (nextAppActive !== prevAppActive) {
       this.onPresenceChange?.(nextAppActive);
     }
-    if (nextNetworkConnected !== prevNetworkConnected || nextAppActive !== prevAppActive) {
+    if (
+      nextNetworkStatus.connected !== prevNetworkConnected ||
+      nextNetworkStatus.connectionType !== prevConnectionType ||
+      nextAppActive !== prevAppActive
+    ) {
       this.notify();
     }
   }
@@ -287,11 +347,14 @@ export class RouteManager {
     this.started = true;
 
     try {
-      const [nextNetworkConnected, nextAppActive] = await Promise.all([
+      const [nextNetworkStatus, nextAppActive] = await Promise.all([
         this.network
           .getStatus()
-          .then((netStatus) => netStatus.connected)
-          .catch(() => true),
+          .then((netStatus) => ({
+            connected: netStatus.connected,
+            connectionType: netStatus.connectionType || "unknown",
+          }))
+          .catch(() => ({ connected: true, connectionType: this.networkConnectionType })),
         (this.app.getState?.() ?? Promise.resolve(undefined))
           .then((appState) => (appState ? appState.isActive : this.appActive))
           .catch(() => true),
@@ -300,13 +363,19 @@ export class RouteManager {
         return;
       }
       const prevNetworkConnected = this.networkConnected;
+      const prevConnectionType = this.networkConnectionType;
       const prevAppActive = this.appActive;
-      this.networkConnected = nextNetworkConnected;
+      this.networkConnected = nextNetworkStatus.connected;
+      this.networkConnectionType = nextNetworkStatus.connectionType;
       this.appActive = nextAppActive;
       if (nextAppActive !== prevAppActive) {
         this.onPresenceChange?.(nextAppActive);
       }
-      if (nextNetworkConnected !== prevNetworkConnected || nextAppActive !== prevAppActive) {
+      if (
+        nextNetworkStatus.connected !== prevNetworkConnected ||
+        nextNetworkStatus.connectionType !== prevConnectionType ||
+        nextAppActive !== prevAppActive
+      ) {
         this.notify();
       }
       if (!this.started || this.startGeneration !== runGen) {
@@ -320,13 +389,34 @@ export class RouteManager {
               return;
             }
             const wasConnected = this.networkConnected;
+            const prevType = this.networkConnectionType;
+            const nextType = status.connectionType || "unknown";
             this.networkConnected = status.connected;
+            this.networkConnectionType = nextType;
+            // Ignore redundant ticks of the same connected transport (e.g. cellular handoff or
+            // VPN rebind jitter) while the active host already has a live connection, EXCEPT
+            // `wifi -> wifi` while on a non-LAN fallback route (an SSID switch such as
+            // office Wi-Fi -> home Wi-Fi may emit a single `wifi` tick without disconnecting).
+            const activeHostId = this.vault.getActiveHostId();
+            const activeLastRoute =
+              activeHostId !== null ? this.lastConnectedRouteByHostId.get(activeHostId) : undefined;
+            const isWifiOnFallback =
+              nextType === "wifi" &&
+              activeLastRoute !== undefined &&
+              activeLastRoute.kind !== "lan";
+            if (
+              status.connected &&
+              wasConnected &&
+              nextType === prevType &&
+              this.isActiveHostConnected() &&
+              !isWifiOnFallback
+            ) {
+              return;
+            }
             // Network switches (e.g. Cellular -> Home Wi-Fi) invalidate old route failures.
-            this.failedRoutesUntil.clear();
+            this.clearFailureCooldowns();
             this.notify();
-            if (status.connected && !wasConnected) {
-              this.reconnectNow();
-            } else if (status.connected) {
+            if (status.connected) {
               this.reconnectNow();
             }
           }),
@@ -337,10 +427,26 @@ export class RouteManager {
             }
             this.appActive = state.isActive;
             this.onPresenceChange?.(state.isActive);
-            this.notify();
             if (state.isActive) {
-              this.failedRoutesUntil.clear();
+              // Keep recently failed higher-priority routes (e.g. unreachable LAN while on
+              // Tailscale) blocked when foregrounding a still-connected host without a network
+              // change; on non-cellular links, expire failures older than 60s so returning home
+              // eventually re-probes LAN instead of staying permanently on a fallback route.
+              if (this.isActiveHostConnected()) {
+                const activeHostId = this.vault.getActiveHostId();
+                if (activeHostId !== null) {
+                  if (this.networkConnectionType !== "cellular") {
+                    this.expireStaleFailedRoutes(activeHostId, FOREGROUND_LAN_REPROBE_MS);
+                  }
+                  this.refreshFailedRouteCooldowns(activeHostId);
+                }
+              } else {
+                this.clearFailureCooldowns();
+              }
+              this.notify();
               this.reconnectNow();
+            } else {
+              this.notify();
             }
           }),
       ]);
@@ -410,17 +516,28 @@ export class RouteManager {
         return;
       }
       const prev = this.mdnsRoutesByHostId.get(parsed.hostId);
-      if (prev?.wsUrl === parsed.endpoint.wsUrl) {
+      const failKey = `${parsed.hostId}:${parsed.endpoint.wsUrl}`;
+      const recordedAt = this.failedRoutesRecordedAt.get(failKey);
+      const hasStaleFailure =
+        recordedAt !== undefined && this.now() - recordedAt >= FOREGROUND_LAN_REPROBE_MS;
+      if (prev?.wsUrl === parsed.endpoint.wsUrl && !hasStaleFailure) {
         return;
       }
+      this.failedRoutesUntil.delete(failKey);
+      this.failedRoutesRecordedAt.delete(failKey);
       this.mdnsRoutesByHostId.set(parsed.hostId, parsed.endpoint);
-      this.failedRoutesUntil.delete(`${parsed.hostId}:${parsed.endpoint.wsUrl}`);
       this.notify();
 
-      // If our active host just appeared on LAN mDNS while we were on a remote route, switch up!
+      // If our active host just appeared on LAN mDNS and mDNS is now the chosen route, switch up
+      // without disturbing an explicit remote preference (e.g. Tailscale) or cellular ordering.
       if (this.vault.getActiveHostId() === parsed.hostId) {
         const current = this.lastConnectedRouteByHostId.get(parsed.hostId);
-        if (current?.transport !== "local_mdns") {
+        const nextBest = this.selectBestRouteForActiveTarget();
+        if (
+          current?.transport !== "local_mdns" &&
+          nextBest?.wsUrl === parsed.endpoint.wsUrl &&
+          current?.wsUrl !== parsed.endpoint.wsUrl
+        ) {
           this.reconnectNow();
         }
       }
@@ -489,12 +606,20 @@ export class RouteManager {
   }
 
   markRouteFailed(hostId: string, wsUrl: string): void {
-    this.failedRoutesUntil.set(`${hostId}:${wsUrl}`, this.now() + ROUTE_FAILURE_COOLDOWN_MS);
+    const nowMs = this.now();
+    const key = `${hostId}:${wsUrl}`;
+    this.failedRoutesUntil.set(key, nowMs + ROUTE_FAILURE_COOLDOWN_MS);
+    this.failedRoutesRecordedAt.set(key, nowMs);
     this.notify();
   }
 
   markRouteSucceeded(hostId: string, candidate: ResolvedRouteCandidate): void {
-    this.failedRoutesUntil.delete(`${hostId}:${candidate.wsUrl}`);
+    const key = `${hostId}:${candidate.wsUrl}`;
+    this.failedRoutesUntil.delete(key);
+    this.failedRoutesRecordedAt.delete(key);
+    // Extend any already-failed routes (e.g. unreachable LAN whose 15s cooldown expired during a
+    // slow Tailscale resume) so snapshots emitted before onSocketReady cannot bounce back to LAN.
+    this.refreshFailedRouteCooldowns(hostId);
     this.lastConnectedRouteByHostId.set(hostId, candidate);
     this.notify();
   }
@@ -502,12 +627,14 @@ export class RouteManager {
   clearFailureCooldowns(hostId?: string): void {
     if (!hostId) {
       this.failedRoutesUntil.clear();
+      this.failedRoutesRecordedAt.clear();
       return;
     }
     const prefix = `${hostId}:`;
     for (const key of this.failedRoutesUntil.keys()) {
       if (key.startsWith(prefix)) {
         this.failedRoutesUntil.delete(key);
+        this.failedRoutesRecordedAt.delete(key);
       }
     }
   }
@@ -521,18 +648,27 @@ export class RouteManager {
     const rawCandidates: ResolvedRouteCandidate[] = [];
 
     const mdns = this.mdnsRoutesByHostId.get(hostId);
-    if (mdns && isValidEndpointForKind(mdns)) {
-      rawCandidates.push({
-        transport: "local_mdns",
-        kind: "lan",
-        wsUrl: mdns.wsUrl,
-        label: mdns.label || "Local (mDNS)",
-        source: "mdns",
-      });
-    }
+    const mdnsCandidate: ResolvedRouteCandidate | null =
+      mdns && isValidEndpointForKind(mdns)
+        ? {
+            transport: "local_mdns",
+            kind: "lan",
+            wsUrl: mdns.wsUrl,
+            label: mdns.label || "Local (mDNS)",
+            source: "mdns",
+          }
+        : null;
 
-    const byKindPriority: readonly CompanionRouteKind[] = ["lan", "tailscale", "cloudflared"];
+    // On cellular links, try remote routes before local RFC 1918 LAN endpoints while keeping LAN
+    // as a fallback (explicit `preferredTransport` below still overrides this default order).
+    const byKindPriority: readonly CompanionRouteKind[] =
+      this.networkConnectionType === "cellular"
+        ? ["tailscale", "cloudflared", "lan"]
+        : ["lan", "tailscale", "cloudflared"];
     for (const kind of byKindPriority) {
+      if (kind === "lan" && mdnsCandidate) {
+        rawCandidates.push(mdnsCandidate);
+      }
       for (const route of storedRoutes) {
         if (route.kind !== kind || !isValidEndpointForKind(route)) {
           continue;
@@ -562,9 +698,12 @@ export class RouteManager {
     }
 
     if (preferredTransport !== "auto") {
+      const matchesPreferred = (candidate: ResolvedRouteCandidate): boolean =>
+        candidate.transport === preferredTransport ||
+        (preferredTransport === "local_lan" && candidate.transport === "local_mdns");
       rawCandidates.sort((a, b) => {
-        const aPref = a.transport === preferredTransport ? 0 : 1;
-        const bPref = b.transport === preferredTransport ? 0 : 1;
+        const aPref = matchesPreferred(a) ? 0 : 1;
+        const bPref = matchesPreferred(b) ? 0 : 1;
         return aPref - bPref;
       });
     }
@@ -595,17 +734,49 @@ export class RouteManager {
     const nowMs = this.now();
     const isConnected = this.connectedHostIds.has(host.hostId);
     for (const candidate of candidates) {
-      const blockedUntil = this.failedRoutesUntil.get(`${host.hostId}:${candidate.wsUrl}`);
       // Do not drop an active healthy fallback connection purely because an unreachable higher-priority
-      // route's cooldown elapsed; network switches, app foregrounding, and mDNS discovery clear
+      // route's cooldown elapsed; network switches, stale foreground expiry, and mDNS discovery clear
       // failedRoutesUntil explicitly when promoting back to LAN.
-      const blocked = blockedUntil !== undefined && (nowMs < blockedUntil || isConnected);
-      if (!blocked) {
+      if (!this.isRouteBlocked(host.hostId, candidate.wsUrl, nowMs, isConnected)) {
         return candidate;
       }
     }
     // If every candidate is in cooldown, pick the highest priority one to avoid starving.
     return candidates[0] ?? null;
+  }
+
+  /**
+   * Returns `true` when at least one non-LAN candidate for the active target is currently eligible
+   * (not blocked by failure cooldown). Used to tighten LAN timeouts only when a fallback can run.
+   */
+  hasNonLanFallbackForActiveTarget(pendingOverride?: PendingPairingSession | null): boolean {
+    const nowMs = this.now();
+    const pending =
+      pendingOverride !== undefined ? pendingOverride : this.vault.getPendingPairing();
+    if (pending) {
+      return this.getOrderedCandidatesForRoutes(
+        pending.qrPayload.hostId,
+        pending.qrPayload.routes,
+      ).some(
+        (candidate) =>
+          candidate.kind !== "lan" &&
+          !this.isRouteBlocked(pending.qrPayload.hostId, candidate.wsUrl, nowMs, false),
+      );
+    }
+    const host = this.vault.getActiveHost();
+    if (!host) {
+      return false;
+    }
+    return this.getOrderedCandidatesForRoutes(
+      host.hostId,
+      host.routes,
+      host.preferredTransport,
+      host.customRouteUrl,
+    ).some(
+      (candidate) =>
+        candidate.kind !== "lan" &&
+        !this.isRouteBlocked(host.hostId, candidate.wsUrl, nowMs, false),
+    );
   }
 
   selectBestRouteForActiveTarget(

@@ -3,9 +3,13 @@ import {
   type PushPrivacyMode,
   type PushSubscriptionFilter,
 } from "@anyprojects/contracts";
-import { Fingerprint, QrCode, RefreshCw, Server, ShieldCheck, Trash2, X } from "lucide";
+import { Fingerprint, QrCode, RefreshCw, Route, Server, ShieldCheck, Trash2, X } from "lucide";
 import { createEffect, createMemo, createSelector, For, onCleanup, Show } from "solid-js";
-import type { MobileHostSummary, MobilePushSettings } from "../mobile-bridge.js";
+import type {
+  MobileHostSummary,
+  MobilePushSettings,
+  MobileRouteTransport,
+} from "../mobile-bridge.js";
 import { Icon } from "./Icon.js";
 
 export const PUSH_FILTER_ITEMS: readonly {
@@ -47,6 +51,134 @@ export function formatRouteE2eeBadge(
   return "Offline";
 }
 
+export interface HostRouteDisplayEntry {
+  readonly transport: MobileRouteTransport;
+  readonly label: string;
+  readonly wsUrl: string;
+  readonly active: boolean;
+}
+
+export interface PreferredTransportOption {
+  readonly value: MobileRouteTransport | "auto";
+  readonly label: string;
+}
+
+const TRANSPORT_OPTION_LABELS: Readonly<Record<MobileRouteTransport | "auto", string>> = {
+  auto: "Auto",
+  local_mdns: "LAN",
+  local_lan: "LAN",
+  tailscale: "Tailscale",
+  cloudflare: "Cloudflare",
+  relay: "Custom",
+};
+
+/**
+ * Returns the host's saved route endpoints in display order with active-route matching.
+ */
+export function buildHostRouteEntries(
+  host: Pick<
+    MobileHostSummary,
+    | "localUrl"
+    | "mdnsUrl"
+    | "tailscaleUrl"
+    | "cloudflareUrl"
+    | "customRouteUrl"
+    | "activeTransport"
+    | "wsUrl"
+  >,
+): readonly HostRouteDisplayEntry[] {
+  const entries: HostRouteDisplayEntry[] = [];
+  const hasSeparateMdns = Boolean(host.mdnsUrl && host.mdnsUrl.trim().length > 0);
+  const hasDistinctLanRows = Boolean(
+    hasSeparateMdns &&
+      host.localUrl &&
+      host.localUrl.trim().length > 0 &&
+      host.localUrl !== host.mdnsUrl,
+  );
+  const push = (transport: MobileRouteTransport, label: string, wsUrl: string | undefined) => {
+    if (!wsUrl || wsUrl.trim().length === 0) {
+      return;
+    }
+    const isLanMatch =
+      !hasDistinctLanRows &&
+      (transport === "local_lan" || transport === "local_mdns") &&
+      (host.activeTransport === "local_lan" || host.activeTransport === "local_mdns");
+    const transportMatches = isLanMatch || host.activeTransport === transport;
+    const active =
+      host.wsUrl !== undefined
+        ? host.wsUrl === wsUrl && (host.activeTransport === undefined || transportMatches)
+        : transportMatches;
+    entries.push({ transport, label, wsUrl, active });
+  };
+  if (hasSeparateMdns) {
+    push("local_mdns", "LAN (mDNS)", host.mdnsUrl);
+    if (host.localUrl && host.localUrl !== host.mdnsUrl) {
+      push("local_lan", "LAN", host.localUrl);
+    }
+  } else {
+    push("local_lan", host.activeTransport === "local_mdns" ? "LAN (mDNS)" : "LAN", host.localUrl);
+  }
+  push("tailscale", "Tailscale", host.tailscaleUrl);
+  push("cloudflare", "Cloudflare", host.cloudflareUrl);
+  push("relay", "Custom", host.customRouteUrl);
+  // Ensure an active secondary route of the same kind (e.g. a preserved LAN URL after resume)
+  // is still visible and marked active even when the summary holds only the first URL per kind.
+  if (
+    host.wsUrl &&
+    host.wsUrl.trim().length > 0 &&
+    !entries.some((entry) => entry.wsUrl === host.wsUrl)
+  ) {
+    const transport: MobileRouteTransport = host.activeTransport ?? "local_lan";
+    const label = transport === "local_mdns" ? "LAN (mDNS)" : TRANSPORT_OPTION_LABELS[transport];
+    entries.push({ transport, label, wsUrl: host.wsUrl, active: true });
+  }
+  return entries;
+}
+
+/**
+ * Normalizes a persisted `preferredTransport` to the selector option (`local_mdns` maps to `local_lan`).
+ */
+export function resolveSelectedPreferredTransport(
+  preferredTransport: MobileRouteTransport | "auto" | undefined,
+): MobileRouteTransport | "auto" {
+  if (!preferredTransport || preferredTransport === "auto") {
+    return "auto";
+  }
+  return preferredTransport === "local_mdns" ? "local_lan" : preferredTransport;
+}
+
+/**
+ * Builds the `Auto` + available saved transport selector options (retaining a currently selected
+ * unavailable transport so the user can always inspect or switch it back to `Auto`).
+ */
+export function buildPreferredTransportOptions(
+  host: Pick<
+    MobileHostSummary,
+    | "localUrl"
+    | "mdnsUrl"
+    | "tailscaleUrl"
+    | "cloudflareUrl"
+    | "customRouteUrl"
+    | "preferredTransport"
+  >,
+): readonly PreferredTransportOption[] {
+  const options: PreferredTransportOption[] = [{ value: "auto", label: "Auto" }];
+  const add = (value: MobileRouteTransport) => {
+    if (!options.some((opt) => opt.value === value)) {
+      options.push({ value, label: TRANSPORT_OPTION_LABELS[value] });
+    }
+  };
+  if (host.localUrl || host.mdnsUrl) add("local_lan");
+  if (host.tailscaleUrl) add("tailscale");
+  if (host.cloudflareUrl) add("cloudflare");
+  if (host.customRouteUrl) add("relay");
+  const selected = resolveSelectedPreferredTransport(host.preferredTransport);
+  if (selected !== "auto") {
+    add(selected);
+  }
+  return options;
+}
+
 export function resolvePushPrivacyMode(
   settings: MobilePushSettings | null | undefined,
 ): PushPrivacyMode {
@@ -72,6 +204,9 @@ export interface MobileHostsSheetProps {
   readonly onRemoveHost: (hostId: string) => void;
   readonly onScanPairingQr: () => void;
   readonly onReconnectNow?: (() => void) | undefined;
+  readonly onSelectPreferredTransport?:
+    | ((hostId: string, transport: MobileRouteTransport | "auto") => void)
+    | undefined;
   readonly onToggleBiometrics: (hostId: string, enabled: boolean) => void;
   readonly onUpdatePushSettings: (
     hostId: string,
@@ -106,6 +241,17 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
   const isActiveHost = createSelector(() => props.activeHostId);
   const activeHost = createMemo(() =>
     props.activeHostId ? (hostById().get(props.activeHostId) ?? null) : null,
+  );
+  const activeRouteEntries = createMemo(() => {
+    const host = activeHost();
+    return host ? buildHostRouteEntries(host) : [];
+  });
+  const activeTransportOptions = createMemo(() => {
+    const host = activeHost();
+    return host ? buildPreferredTransportOptions(host) : [];
+  });
+  const activeSelectedTransport = createMemo(() =>
+    resolveSelectedPreferredTransport(activeHost()?.preferredTransport),
   );
   const pushLoading = createMemo(() => props.pushSettings === null);
   const privacyMode = createMemo(() => resolvePushPrivacyMode(props.pushSettings));
@@ -317,11 +463,95 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                   </ul>
                 </Show>
 
-                {/* Active host security & push preferences */}
+                {/* Active host route, security & push preferences */}
                 <Show when={activeHost()}>
                   {(host) => (
                     <div class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
-                      <div class="flex items-center justify-between gap-2">
+                      <section aria-label="Connection Routes" class="space-y-2">
+                        <div class="flex items-center gap-2">
+                          <Icon name={Route} size={16} class="text-sky-300" />
+                          <div>
+                            <div class="text-xs font-medium text-zinc-100">Connection Routes</div>
+                            <div class="text-[11px] text-zinc-400">
+                              Auto prefers LAN on Wi-Fi and Tailscale on cellular
+                            </div>
+                          </div>
+                        </div>
+
+                        <Show when={props.onSelectPreferredTransport}>
+                          <fieldset class="m-0 flex flex-wrap gap-1.5 border-0 p-0">
+                            <legend class="sr-only">Preferred Route</legend>
+                            <For each={activeTransportOptions()}>
+                              {(opt) => (
+                                <button
+                                  type="button"
+                                  aria-pressed={activeSelectedTransport() === opt.value}
+                                  data-preferred-transport-option={opt.value}
+                                  onClick={() => {
+                                    if (activeSelectedTransport() === opt.value) {
+                                      return;
+                                    }
+                                    props.onSelectPreferredTransport?.(host().hostId, opt.value);
+                                  }}
+                                  class={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                                    activeSelectedTransport() === opt.value
+                                      ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                                      : "border-zinc-700 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              )}
+                            </For>
+                          </fieldset>
+                        </Show>
+
+                        <Show
+                          when={activeRouteEntries().length > 0}
+                          fallback={
+                            <p class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-2.5 py-2 text-[11px] text-zinc-400">
+                              No routes saved yet. Enable a route on your Mac and scan a new QR
+                              code.
+                            </p>
+                          }
+                        >
+                          <ul class="space-y-1" aria-label="Saved Routes">
+                            <For each={activeRouteEntries()}>
+                              {(entry) => (
+                                <li
+                                  data-saved-route-transport={entry.transport}
+                                  data-saved-route-active={entry.active ? "true" : "false"}
+                                  class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5"
+                                >
+                                  <div class="min-w-0 flex-1">
+                                    <div class="flex items-center gap-1.5">
+                                      <span class="text-[11px] font-medium text-zinc-200">
+                                        {entry.label}
+                                      </span>
+                                      <Show when={entry.active}>
+                                        <span
+                                          class={`rounded border px-1 py-0.5 font-mono text-[9px] uppercase ${
+                                            host().connected
+                                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                                              : "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                                          }`}
+                                        >
+                                          {host().connected ? "Active" : "Selected"}
+                                        </span>
+                                      </Show>
+                                    </div>
+                                    <p class="truncate font-mono text-[10px] text-zinc-400">
+                                      {entry.wsUrl}
+                                    </p>
+                                  </div>
+                                </li>
+                              )}
+                            </For>
+                          </ul>
+                        </Show>
+                      </section>
+
+                      <div class="flex items-center justify-between gap-2 border-t border-zinc-800 pt-3">
                         <div class="flex items-center gap-2">
                           <Icon name={Fingerprint} size={16} class="text-sky-300" />
                           <div>

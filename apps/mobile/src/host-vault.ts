@@ -1895,6 +1895,7 @@ export class HostVault {
       readonly wsUrl?: string | undefined;
       readonly pendingAttentionCount?: number | undefined;
       readonly localUrl?: string | undefined;
+      readonly mdnsUrl?: string | undefined;
     },
   ): readonly MobileHostSummary[] {
     const result: MobileHostSummary[] = [];
@@ -1903,7 +1904,8 @@ export class HostVault {
       const cloudflareUrl = host.routes.find((r) => r.kind === "cloudflared")?.wsUrl;
       const storedLocalUrl = host.routes.find((r) => r.kind === "lan")?.wsUrl;
       const status = statusProvider?.(host);
-      const localUrl = status?.localUrl ?? storedLocalUrl;
+      const mdnsUrl = status?.mdnsUrl;
+      const localUrl = storedLocalUrl ?? status?.localUrl;
 
       result.push({
         hostId: host.hostId,
@@ -1927,6 +1929,9 @@ export class HostVault {
         ...(tailscaleUrl !== undefined ? { tailscaleUrl } : {}),
         ...(cloudflareUrl !== undefined ? { cloudflareUrl } : {}),
         ...(localUrl !== undefined ? { localUrl } : {}),
+        ...(mdnsUrl !== undefined ? { mdnsUrl } : {}),
+        preferredTransport: host.preferredTransport,
+        ...(host.customRouteUrl !== undefined ? { customRouteUrl: host.customRouteUrl } : {}),
       });
     }
     return result;

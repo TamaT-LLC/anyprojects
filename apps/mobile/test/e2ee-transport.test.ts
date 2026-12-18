@@ -337,6 +337,152 @@ describe("e2ee-transport", () => {
     expect((errors[0] as E2eeTransportError).code).toBe("HANDSHAKE_TIMEOUT");
   });
 
+  it("applies a tighter per-target handshakeTimeoutMs without extending a shorter factory timeout", async () => {
+    const device = await generateDeviceSigningKeyPair();
+    const makeStalledSocket = () => ({
+      readyState: 0,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send() {},
+      close() {},
+    });
+
+    const tightErrors: Error[] = [];
+    const tightStart = Date.now();
+    const tightFactory = createE2eeSocketFactory({
+      handshakeTimeoutMs: 5_000,
+      createRawSocket: makeStalledSocket,
+      getSessionTarget: async () => ({
+        hostId: "host-tight",
+        pinnedHostPubKey: "pub",
+        auth: {
+          kind: "pair",
+          ticketId: "t1",
+          ticketSecret: "s1",
+          deviceName: "Android",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+        wsUrlOverride: "ws://192.168.10.123:43121/ws",
+        handshakeTimeoutMs: 30,
+      }),
+      onHandshakeError: (err) => tightErrors.push(err),
+    });
+    tightFactory("ws://192.168.10.123:43121/ws");
+    await vi.waitFor(() => expect(tightErrors).toHaveLength(1));
+    expect((tightErrors[0] as E2eeTransportError).code).toBe("HANDSHAKE_TIMEOUT");
+    expect(Date.now() - tightStart).toBeLessThan(2_000);
+
+    const floorErrors: Error[] = [];
+    const floorStart = Date.now();
+    const floorFactory = createE2eeSocketFactory({
+      handshakeTimeoutMs: 30,
+      createRawSocket: makeStalledSocket,
+      getSessionTarget: () => ({
+        hostId: "host-floor",
+        pinnedHostPubKey: "pub",
+        auth: {
+          kind: "pair",
+          ticketId: "t2",
+          ticketSecret: "s2",
+          deviceName: "Android",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+        handshakeTimeoutMs: 5_000,
+      }),
+      onHandshakeError: (err) => floorErrors.push(err),
+    });
+    floorFactory("ws://192.168.10.123:43121/ws");
+    await vi.waitFor(() => expect(floorErrors).toHaveLength(1));
+    expect((floorErrors[0] as E2eeTransportError).code).toBe("HANDSHAKE_TIMEOUT");
+    expect(Date.now() - floorStart).toBeLessThan(2_000);
+
+    // Restores the factory deadline right after verified serverHello (before sending e2ee.auth.pair)
+    // so both a delayed auth.ok response (after single-use ticket redemption) and slow onAuthOk
+    // persistence survive past the tight LAN reachability timeout.
+    const identity = await createTestHostIdentity("host-persist-after-auth");
+    const server = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "t-persist",
+      expectedTicketSecret: "s-persist",
+    });
+    const persistErrors: Error[] = [];
+    let opened = false;
+    const persistFactory = createE2eeSocketFactory({
+      handshakeTimeoutMs: 5_000,
+      createRawSocket: (url) => {
+        const inner = server.createRawSocket(url);
+        let inboundCount = 0;
+        let clientHandler: ((ev: MessageEvent) => void) | null = null;
+        return {
+          get readyState() {
+            return inner.readyState;
+          },
+          get onopen() {
+            return inner.onopen;
+          },
+          set onopen(fn) {
+            inner.onopen = fn;
+          },
+          get onclose() {
+            return inner.onclose;
+          },
+          set onclose(fn) {
+            inner.onclose = fn;
+          },
+          get onerror() {
+            return inner.onerror;
+          },
+          set onerror(fn) {
+            inner.onerror = fn;
+          },
+          get onmessage() {
+            return clientHandler;
+          },
+          set onmessage(fn) {
+            clientHandler = fn;
+            inner.onmessage = fn
+              ? (ev) => {
+                  inboundCount += 1;
+                  if (inboundCount === 2) {
+                    setTimeout(() => fn(ev), 120);
+                  } else {
+                    fn(ev);
+                  }
+                }
+              : null;
+          },
+          send: (data) => inner.send(data),
+          close: (code, reason) => inner.close(code, reason),
+        };
+      },
+      getSessionTarget: () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "t-persist",
+          ticketSecret: "s-persist",
+          deviceName: "Android",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+        wsUrlOverride: "ws://192.168.10.123:43121/ws",
+        handshakeTimeoutMs: 80,
+      }),
+      onAuthOk: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+      },
+      onHandshakeError: (err) => persistErrors.push(err),
+    });
+    const persistSock = persistFactory("ws://192.168.10.123:43121/ws");
+    persistSock.onopen = () => {
+      opened = true;
+    };
+    await vi.waitFor(() => expect(opened).toBe(true));
+    expect(persistErrors).toEqual([]);
+    persistSock.close();
+  });
+
   it("ignores unauthenticated 4403 close before verified serverHello and supports async getSessionTarget + single-fire onSocketClosed", async () => {
     const identity = await createTestHostIdentity("host_auth_gate");
     const device = await generateDeviceSigningKeyPair();
