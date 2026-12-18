@@ -290,11 +290,11 @@ afterEach(async () => {
 });
 
 describe("MCP tool catalog", () => {
-  it("defines 15 Coordinator tools and 5 Worker tools with strictly flat schemas", () => {
+  it("defines 17 Coordinator tools and 5 Worker tools with strictly flat schemas", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(15);
+    expect(coordTools).toHaveLength(17);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "spawn_worker",
       "fork_arena",
@@ -303,6 +303,8 @@ describe("MCP tool catalog", () => {
       "steer_worker",
       "cancel_worker",
       "git_summary",
+      "list_files",
+      "search_files",
       "read_shared_context",
       "append_context_entry",
       "replace_context_section",
@@ -351,6 +353,11 @@ describe("MCP tool catalog", () => {
     expect(isToolAllowedForRole("chat", "read_shared_context")).toBe(true);
     expect(isToolAllowedForRole("chat", "spawn_worker")).toBe(false);
     expect(isToolAllowedForRole("chat", "finish")).toBe(false);
+    expect(isToolAllowedForRole("coordinator", "list_files")).toBe(true);
+    expect(isToolAllowedForRole("coordinator", "search_files")).toBe(true);
+    expect(isToolAllowedForRole("worker", "list_files")).toBe(false);
+    expect(isToolAllowedForRole("worker", "search_files")).toBe(false);
+    expect(isToolAllowedForRole("chat", "list_files")).toBe(false);
 
     // Review workers receive submit_review without attach_artifact; other worker roles receive attach_artifact.
     const reviewTools = getToolsForRole("review");
@@ -473,7 +480,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     const coordListReply = await coordClient.nextReply();
     expect(coordListReply.id).toBe(2);
     const coordTools = coordListReply.result?.["tools"] as Array<{ name: string }>;
-    expect(coordTools).toHaveLength(15);
+    expect(coordTools).toHaveLength(COORDINATOR_TOOL_NAMES.length);
     expect(coordTools.map((t) => t.name)).toEqual(COORDINATOR_TOOL_NAMES);
 
     // tools/call roundtrip must finish in < 2s and bind identity from env token, not spoofed args

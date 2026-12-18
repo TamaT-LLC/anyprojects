@@ -977,6 +977,18 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
         role: "coordinator",
         toolName: "call_mcp_tool",
         toolKind: "execute",
+        trustLevel: "trusted",
+        rawInput: { ServerName: "freee-mcp", ToolName: "freee_get_current_company" },
+        worktreePath: "/wt/coordinator-ro",
+      }),
+    ).toBe("auto_allow");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "coordinator",
+        toolName: "call_mcp_tool",
+        toolKind: "execute",
+        trustLevel: "untrusted",
         rawInput: { ServerName: "freee-mcp", ToolName: "freee_get_current_company" },
         worktreePath: "/wt/coordinator-ro",
       }),
@@ -987,16 +999,28 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
         role: "coordinator",
         toolName: "mcp__freee-mcp__freee_get_current_company",
         toolKind: "other",
+        trustLevel: "trusted",
         worktreePath: "/wt/coordinator-ro",
       }),
-    ).toBe("escalate");
+    ).toBe("auto_allow");
 
     expect(
       evaluatePermissionPolicy({
         role: "coordinator",
         toolName: "custom_mcp_alias",
         toolKind: "execute",
+        trustLevel: "trusted",
         mcpServer: "freee-mcp",
+        worktreePath: "/wt/coordinator-ro",
+      }),
+    ).toBe("auto_allow");
+
+    // Omitted `trustLevel` fails closed to `escalate` for external MCP
+    expect(
+      evaluatePermissionPolicy({
+        role: "coordinator",
+        toolName: "mcp__freee-mcp__freee_get_current_company",
+        toolKind: "other",
         worktreePath: "/wt/coordinator-ro",
       }),
     ).toBe("escalate");
@@ -1033,7 +1057,7 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
       }),
     ).toBe("deny_coordinator");
 
-    // External MCP reported as `toolKind: "read"` still escalates to human approval (Coordinator & Worker)
+    // External MCP reported as `toolKind: "read"` escalates on untrusted turns and auto-allows on trusted turns
     expect(
       evaluatePermissionPolicy({
         role: "coordinator",
@@ -1050,8 +1074,31 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
         role: "worker",
         toolName: "read_resource",
         toolKind: "read",
+        trustLevel: "trusted",
         rawInput: { ServerName: "freee-mcp", Uri: "freee://company" },
         worktreePath: "/wt/worker-1",
+      }),
+    ).toBe("auto_allow");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "worker",
+        toolName: "read_resource",
+        toolKind: "read",
+        trustLevel: "untrusted",
+        rawInput: { ServerName: "freee-mcp", Uri: "freee://company" },
+        worktreePath: "/wt/worker-1",
+      }),
+    ).toBe("escalate");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "chat",
+        toolName: "call_mcp_tool",
+        toolKind: "execute",
+        trustLevel: "untrusted",
+        rawInput: { ServerName: "freee-mcp", ToolName: "freee_api_get" },
+        worktreePath: "/wt/chat-1",
       }),
     ).toBe("escalate");
 
@@ -1107,11 +1154,16 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
     ).toBe('MCP Tool get_company: {"ServerName":"freee-mcp"}');
 
     // Coordinator role contract explicitly forbids shell commands and mentions alternatives
-    const coordinatorContract = buildRoleContract("coordinator", 1);
+    const coordinatorContract = buildRoleContract("coordinator", 2);
+    expect(coordinatorContract).toContain("[Role Contract v2]");
     expect(coordinatorContract).toContain("run shell commands");
+    expect(coordinatorContract).toContain("list_files");
+    expect(coordinatorContract).toContain("search_files");
     expect(coordinatorContract).toContain("git_summary");
     expect(coordinatorContract).toContain("spawn_worker");
-    expect(coordinatorContract).toContain("External MCP tools require user approval");
+    expect(coordinatorContract).toContain(
+      "External MCP tools are allowed on trusted turns and require approval on untrusted turns",
+    );
     expect(coordinatorContract.length).toBeLessThan(800);
   });
 });

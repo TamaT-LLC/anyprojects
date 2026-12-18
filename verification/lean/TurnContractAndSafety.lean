@@ -257,7 +257,10 @@ def evaluateToolPolicy (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind
   | .coordinator, .read => .autoAllow
   | .coordinator, .search => .autoAllow
   | .coordinator, .mcpReadOnly => .autoAllow
-  | .coordinator, .mcpExternal => .requireHumanApproval
+  | .coordinator, .mcpExternal =>
+    match trust with
+    | .trusted => .autoAllow
+    | .untrusted => .requireHumanApproval
   | .coordinator, .mcpSpawnWorker =>
     match trust with
     | .trusted => .autoAllow
@@ -268,7 +271,10 @@ def evaluateToolPolicy (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind
   | .chat, .read | .worker, .read => .autoAllow
   | .chat, .search | .worker, .search => .autoAllow
   | .chat, .mcpReadOnly | .worker, .mcpReadOnly => .autoAllow
-  | .chat, .mcpExternal | .worker, .mcpExternal => .requireHumanApproval
+  | .chat, .mcpExternal | .worker, .mcpExternal =>
+    match trust with
+    | .trusted => .autoAllow
+    | .untrusted => .requireHumanApproval
   | .chat, .mcpSpawnWorker | .worker, .mcpSpawnWorker => .deny
   | .chat, .write | .worker, .write =>
     match trust with
@@ -304,12 +310,12 @@ theorem coordinator_untrusted_spawn_waits_human :
   rfl
 
 /--
-Coordinator external MCP calls always escalate to explicit human approval
-under `docs/03-acp-mcp-protocol-spec.md` §3.1(3), regardless of trust level.
+External MCP calls from any untrusted turn always escalate to explicit human approval
+under `docs/03-acp-mcp-protocol-spec.md` §3.1(3), regardless of thread role.
 -/
-theorem coordinator_external_mcp_requires_human (trust : TrustLevel) :
-    evaluateToolPolicy .coordinator trust .mcpExternal = .requireHumanApproval := by
-  rfl
+theorem untrusted_external_mcp_requires_approval (role : ThreadRole) :
+    evaluateToolPolicy role .untrusted .mcpExternal = .requireHumanApproval := by
+  cases role <;> rfl
 
 /--
 Coordinator Read-Only Defense (`coordinator_readonly_denies_mutations`):
@@ -508,7 +514,7 @@ theorem turnContractAndSafety_invariants
     (evaluateToolPolicy role .untrusted .mcpSpawnWorker ≠ .autoAllow) ∧
     (isMutatingHostTool tool = true →
       evaluateToolPolicy .coordinator trust tool = .deny) ∧
-    (evaluateToolPolicy .coordinator trust .mcpExternal = .requireHumanApproval) ∧
+    (evaluateToolPolicy role .untrusted .mcpExternal = .requireHumanApproval) ∧
     (evaluateToolPolicy .chat trust .mcpSpawnWorker = .deny) ∧
     (redeemPairingTicket ticket t1 = some nextTicket →
       redeemPairingTicket nextTicket t2 = none) ∧
@@ -531,7 +537,7 @@ theorem turnContractAndSafety_invariants
   · exact untrusted_spawn_requires_approval role
   · intro hMut
     exact coordinator_readonly_denies_mutations trust tool hMut
-  · exact coordinator_external_mcp_requires_human trust
+  · exact untrusted_external_mcp_requires_approval role
   · exact chat_cannot_spawn trust
   · intro hFirst
     exact pairingTicket_single_consumption ticket nextTicket t1 t2 hFirst

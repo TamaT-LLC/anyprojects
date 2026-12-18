@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -325,6 +325,136 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect(gitSum.isError).toBe(false);
     expect(gitSum.elapsedMs).toBeLessThan(2_000);
     expect(String(gitSum.payload["log"])).toContain("initial commit");
+
+    // Coordinator Tools: list_files & search_files (bounded, symlink-safe Bash alternatives)
+    mkdirSync(join(repoPath, "docs", "nested", "deep"), { recursive: true });
+    writeFileSync(join(repoPath, "docs", "guide.md"), "# Guide\nPriority: Ship MCP safely\n");
+    writeFileSync(join(repoPath, "docs", "nested", "deep", "notes.md"), "deep priority note\n");
+    writeFileSync(join(repoPath, "docs", ".hidden.md"), "hidden priority secret\n");
+    writeFileSync(join(repoPath, "docs", "blob.bin"), Buffer.from([0x70, 0x00, 0x71, 0x00]));
+    const outsideFile = join(dir, "outside.txt");
+    writeFileSync(outsideFile, "outside secret priority\n");
+    symlinkSync(outsideFile, join(repoPath, "docs", "escape-link.txt"));
+
+    const listed = await coordBridge.callTool("list_files", { path: "docs" });
+    expect(listed.isError).toBe(false);
+    expect(listed.elapsedMs).toBeLessThan(2_000);
+    expect(listed.payload["files"]).toEqual([
+      "docs/blob.bin",
+      "docs/guide.md",
+      "docs/nested/deep/notes.md",
+    ]);
+    expect(listed.payload["truncated"]).toBe(false);
+
+    const listedHidden = await coordBridge.callTool("list_files", {
+      path: "docs/",
+      includeHidden: true,
+      maxDepth: 1,
+    });
+    expect(listedHidden.isError).toBe(false);
+    expect(listedHidden.payload["files"]).toEqual([
+      "docs/.hidden.md",
+      "docs/blob.bin",
+      "docs/guide.md",
+    ]);
+    expect(listedHidden.payload["truncated"]).toBe(true);
+
+    const listedCapped = await coordBridge.callTool("list_files", {
+      path: "docs",
+      maxEntries: 1,
+    });
+    expect(listedCapped.isError).toBe(false);
+    expect(listedCapped.payload["files"]).toHaveLength(1);
+    expect(listedCapped.payload["truncated"]).toBe(true);
+
+    expect((await coordBridge.callTool("list_files", { path: "../outside.txt" })).isError).toBe(
+      true,
+    );
+    expect((await coordBridge.callTool("list_files", { path: ".git" })).isError).toBe(true);
+    expect(
+      (await coordBridge.callTool("list_files", { path: "docs/escape-link.txt" })).isError,
+    ).toBe(true);
+    expect((await coordBridge.callTool("list_files", { path: "docs/guide.md" })).isError).toBe(
+      true,
+    );
+
+    const searched = await coordBridge.callTool("search_files", {
+      path: "docs",
+      query: "priority",
+    });
+    expect(searched.isError).toBe(false);
+    expect(searched.elapsedMs).toBeLessThan(2_000);
+    expect(searched.payload["matches"]).toEqual([
+      { file: "docs/guide.md", line: 2, text: "Priority: Ship MCP safely" },
+      { file: "docs/nested/deep/notes.md", line: 1, text: "deep priority note" },
+    ]);
+
+    const searchedCase = await coordBridge.callTool("search_files", {
+      path: "docs/guide.md",
+      query: "priority",
+      caseSensitive: true,
+    });
+    expect(searchedCase.isError).toBe(false);
+    expect(searchedCase.payload["matches"]).toEqual([]);
+
+    const searchedHidden = await coordBridge.callTool("search_files", {
+      path: "docs",
+      query: "hidden",
+      includeHidden: true,
+    });
+    expect(searchedHidden.isError).toBe(false);
+    expect(searchedHidden.payload["matches"]).toHaveLength(1);
+
+    expect((await coordBridge.callTool("search_files", { query: "   " })).isError).toBe(true);
+    expect(
+      (
+        await coordBridge.callTool("search_files", {
+          path: "docs/escape-link.txt",
+          query: "secret",
+        })
+      ).isError,
+    ).toBe(true);
+    // Explicit hidden path requires `includeHidden: true`
+    expect(
+      (
+        await coordBridge.callTool("search_files", {
+          path: "docs/.hidden.md",
+          query: "hidden",
+        })
+      ).isError,
+    ).toBe(true);
+    mkdirSync(join(repoPath, "docs", ".secretdir"), { recursive: true });
+    writeFileSync(join(repoPath, "docs", ".secretdir", "a.txt"), "topsecret\n");
+    expect((await coordBridge.callTool("list_files", { path: "docs/.secretdir" })).isError).toBe(
+      true,
+    );
+    // Linked worktree-style `.git` regular file is excluded even with `includeHidden: true`
+    mkdirSync(join(repoPath, "docs", "subwt"), { recursive: true });
+    writeFileSync(join(repoPath, "docs", "subwt", ".git"), "gitdir: /internal/path\n");
+    const listedWithDotGitFile = await coordBridge.callTool("list_files", {
+      path: "docs/subwt",
+      includeHidden: true,
+    });
+    expect(listedWithDotGitFile.isError).toBe(false);
+    expect(listedWithDotGitFile.payload["files"]).toEqual([]);
+    const searchedDotGitFile = await coordBridge.callTool("search_files", {
+      path: "docs/subwt",
+      query: "gitdir:",
+      includeHidden: true,
+    });
+    expect(searchedDotGitFile.isError).toBe(false);
+    expect(searchedDotGitFile.payload["matches"]).toEqual([]);
+    // Deep directory exceeding maxDepth=8 marks search_files `truncated: true`
+    const deepDir = join(repoPath, "docs", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9");
+    mkdirSync(deepDir, { recursive: true });
+    writeFileSync(join(deepDir, "leaf.txt"), "deepneedle\n");
+    const searchedDeep = await coordBridge.callTool("search_files", {
+      path: "docs",
+      query: "deepneedle",
+    });
+    expect(searchedDeep.isError).toBe(false);
+    expect(searchedDeep.payload["truncated"]).toBe(true);
+    rmSync(join(repoPath, "docs"), { recursive: true, force: true });
 
     // Coordinator Tool 2: read_shared_context
     const readGoal = await coordBridge.callTool("read_shared_context", { docName: "goal" });

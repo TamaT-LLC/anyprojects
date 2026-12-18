@@ -31,8 +31,8 @@ const LEMMA_LABELS = {
     label: "Coordinator は write/edit/bash を機械的に deny",
     group: "認可・Read-Only 防御",
   },
-  coordinator_external_mcp_requires_human: {
-    label: "Coordinator の外部 MCP 呼び出しは常に人間承認必須",
+  untrusted_external_mcp_requires_approval: {
+    label: "untrusted トリガーは外部 MCP 呼び出しに人間承認必須",
     group: "認可・Read-Only 防御",
   },
   pairingTicket_single_consumption: {
@@ -80,8 +80,8 @@ const BRANCH_LABELS = {
     detail: "coordinator_readonly_denies_mutations",
   },
   "root.5": {
-    label: "Coordinator 外部 MCP 承認必須定理を適用",
-    detail: "coordinator_external_mcp_requires_human",
+    label: "untrusted 外部 MCP 承認必須定理を適用",
+    detail: "untrusted_external_mcp_requires_approval",
   },
   "root.6": { label: "Chat の Worker 起動禁止を適用", detail: "chat_cannot_spawn" },
   "root.7": {
@@ -108,7 +108,7 @@ const CASE_LABELS = {
   "root.2": "Safe Mode 単調性",
   "root.3": "untrusted 承認必須",
   "root.4": "Coordinator RO",
-  "root.5": "外部 MCP 承認必須",
+  "root.5": "untrusted 外部 MCP 承認",
   "root.6": "Chat から起動不可",
   "root.7": "チケット1回消費",
   "root.8": "E2EE 境界",

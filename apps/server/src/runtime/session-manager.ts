@@ -123,7 +123,7 @@ const execFileAsync = promisify(execFile);
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 120_000;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
-const DEFAULT_CONTRACT_VERSION = 1;
+const DEFAULT_CONTRACT_VERSION = 2;
 const DEFAULT_COORDINATOR_TURN_BUDGET_MS = 90_000;
 const COORDINATOR_ALLOWED_TOOL_KINDS = new Set(["read", "search", "think"]);
 const WORKER_FILE_WRITE_TOOL_KINDS = new Set(["edit", "delete", "move"]);
@@ -544,9 +544,9 @@ export function evaluatePermissionPolicy(params: {
 
   if (params.role === "coordinator") {
     if (mcpServer !== undefined) {
-      // External MCP tools always require explicit human approval — even when reported with
-      // `toolKind: "read"` — matching Lean `coordinator_external_mcp_requires_human` and docs §3.1(3).
-      return "escalate";
+      // Only explicitly trusted turns auto-allow external MCP tools (fail-closed when omitted or untrusted),
+      // matching Lean `untrusted_external_mcp_requires_approval` and docs §3.1(3).
+      return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
     }
     return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? "auto_allow" : "deny_coordinator";
   }
@@ -556,8 +556,8 @@ export function evaluatePermissionPolicy(params: {
   }
 
   if (mcpServer !== undefined) {
-    // External MCP tools for workers/chat also require human approval (Lean `mcpExternal`).
-    return "escalate";
+    // External MCP tools for workers/chat also fail closed unless explicitly trusted.
+    return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
   }
 
   // Worker policy (docs/03 §3.2):

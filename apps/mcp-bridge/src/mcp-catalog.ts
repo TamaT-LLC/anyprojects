@@ -280,6 +280,82 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "list_files",
+    description:
+      "Read-only bounded listing of files in a connected repository (or the project workspace when no Git repository is connected). Use this instead of ls or find shell commands.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoId: {
+          type: "string",
+          description: "Connected repository ID. Defaults to the primary repository.",
+        },
+        path: {
+          type: "string",
+          description:
+            "Optional repository-relative subdirectory path (e.g., docs or src/runtime).",
+        },
+        maxDepth: {
+          type: "integer",
+          minimum: 1,
+          maximum: 8,
+          description: "Maximum directory depth relative to the target path (default 4, max 8).",
+        },
+        maxEntries: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1000,
+          description: "Maximum number of file paths to return (default 200, max 1000).",
+        },
+        includeHidden: {
+          type: "boolean",
+          description: "Include dotfiles and hidden directories other than .git (default false).",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "search_files",
+    description:
+      "Read-only bounded literal text search across files in a connected repository (or the project workspace). Use this instead of rg or grep shell commands.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description:
+            "Literal substring to search for (case-insensitive by default, max 512 chars).",
+        },
+        repoId: {
+          type: "string",
+          description: "Connected repository ID. Defaults to the primary repository.",
+        },
+        path: {
+          type: "string",
+          description: "Optional repository-relative subdirectory or file scope.",
+        },
+        caseSensitive: {
+          type: "boolean",
+          description: "When true, perform a case-sensitive match (default false).",
+        },
+        maxResults: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum matching lines to return (default 50, max 200).",
+        },
+        includeHidden: {
+          type: "boolean",
+          description: "Include dotfiles and hidden directories other than .git (default false).",
+        },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
   READ_SHARED_CONTEXT_TOOL,
   {
     name: "append_context_entry",
@@ -652,7 +728,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "1. NEVER edit files, create files, or run shell commands. You run in a read-only project workspace or detached HEAD worktree.",
   "2. Delegate all code edits, builds, and tests to Workers via spawn_worker or fork_arena. Use list_workers for repository IDs. Each Worker has one target. Use workspace=true for non-Git tasks.",
   "3. All anyprojects MCP tools are non-blocking and return immediately. Do NOT poll or wait for Workers; end your turn and the inbox will wake you when Workers report back.",
-  "4. Inspect Worker results with list_workers, inspect_worker, and git_summary; follow up via steer_worker or cancel_worker.",
+  "4. Inspect repositories and Worker results with list_files, search_files, list_workers, inspect_worker, and git_summary; follow up via steer_worker or cancel_worker.",
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
   "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
