@@ -1,0 +1,41 @@
+name: Feature Request / 機能提案・改善要望
+description: Propose a new feature, architecture change, or improvement / 新機能や改善を提案する
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please open and discuss an issue before submitting a pull request. You can write in **English or Japanese**.
+        PR を作成する前に Issue で方針を相談してください。**英語・日本語どちらで記入しても構いません。**
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation / 課題・背景
+      description: What problem does this solve? / どのような課題を解決したいですか？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 提案内容
+      description: Describe the desired behavior or design / 期待する仕様や設計案を書いてください
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected Areas & Invariants / 影響範囲・不変条件
+      description: Mention relevant packages/apps or specs in docs/ if known / 関連するパッケージや docs/ 仕様があれば記載してください
+      placeholder: |
+        - apps/server, apps/web, packages/acp-adapters, etc.
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution Intent / 実装の意向
+      options:
+        - label: I plan to submit a PR for this issue after alignment / 方針合意後に自分で PR を出す予定です

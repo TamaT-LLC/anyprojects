@@ -1,0 +1,67 @@
+name: Bug Report / バグ報告
+description: Report a reproducible bug in AnyProjects / 再現可能な不具合を報告する
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues before opening a new one. You can write in **English or Japanese**.
+        既存の Issue を検索してから作成してください。**英語・日本語どちらで記入しても構いません。**
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary / 概要
+      description: Clear and concise description of what happened / 何が起きたかを簡潔に書いてください
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce / 再現手順
+      description: Minimal steps to reproduce the issue / 最小の再現手順を記載してください
+      placeholder: |
+        1. Start server / desktop app
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior / 期待される動作と実際の動作
+      description: What did you expect, and what happened instead? / 本来どう動くべきで、実際に何が起きたか
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: engines
+    attributes:
+      label: Affected ACP Engine(s) / 対象の ACP エンジン
+      options:
+        - label: Claude Code (`claude-agent-acp`)
+        - label: OpenAI Codex (`codex-acp`)
+        - label: Google Antigravity (`agy`)
+        - label: xAI Grok Build (`grok`)
+        - label: Not engine-specific / エンジン非依存
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 実行環境
+      placeholder: |
+        - OS: macOS 15.x (arm64)
+        - Node.js: v24.x
+        - pnpm: 10.x
+        - Commit / Version:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots / ログ・スクリーンショット
+      description: Redact any secrets or tokens before pasting / トークンや秘密情報は必ず伏せてください

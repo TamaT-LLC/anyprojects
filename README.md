@@ -89,6 +89,12 @@ pnpm probe:acp                 # Live ACP capability probe against locally insta
 
 ---
 
+## Contributing
+
+External pull requests require a linked issue first. See [CONTRIBUTING.md](./CONTRIBUTING.md) (English / 日本語) before opening a PR.
+
+---
+
 ## License
 
 MIT © [TamaT LLC](https://github.com/TamaT-LLC)
