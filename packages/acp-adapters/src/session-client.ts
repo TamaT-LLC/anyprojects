@@ -246,6 +246,7 @@ export interface AcpErrorDetails {
   readonly signal?: NodeJS.Signals | null;
   readonly rpcCode?: number;
   readonly rpcData?: unknown;
+  readonly timedOut?: boolean;
   readonly cause?: unknown;
 }
 
@@ -257,6 +258,7 @@ export abstract class AcpEngineError extends Error {
   public readonly signal: NodeJS.Signals | null;
   public readonly rpcCode?: number;
   public readonly rpcData?: unknown;
+  public readonly timedOut: boolean;
 
   protected constructor(name: string, details: AcpErrorDetails) {
     super(details.message, details.cause !== undefined ? { cause: details.cause } : undefined);
@@ -265,6 +267,7 @@ export abstract class AcpEngineError extends Error {
     this.stderr = details.stderr ?? "";
     this.exitCode = details.exitCode ?? null;
     this.signal = details.signal ?? null;
+    this.timedOut = details.timedOut === true;
     if (details.rpcCode !== undefined) {
       this.rpcCode = details.rpcCode;
     }
@@ -324,6 +327,7 @@ export interface ClassifyAcpErrorInput {
   readonly rpcCode?: number;
   readonly rpcData?: unknown;
   readonly crashed?: boolean;
+  readonly timedOut?: boolean;
   readonly cause?: unknown;
 }
 
@@ -533,8 +537,13 @@ export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
     ...(input.signal !== undefined ? { signal: input.signal } : {}),
     ...(input.rpcCode !== undefined ? { rpcCode: input.rpcCode } : {}),
     ...(input.rpcData !== undefined ? { rpcData: input.rpcData } : {}),
+    ...(input.timedOut === true ? { timedOut: true } : {}),
     ...(input.cause !== undefined ? { cause: input.cause } : {}),
   };
+
+  if (input.timedOut === true) {
+    return new UnknownEngineError(details);
+  }
 
   if (
     input.rpcCode === JSON_RPC_QUOTA_EXCEEDED ||
@@ -701,9 +710,13 @@ export interface AcpExitInfo {
 
 interface PendingRpcRequest {
   readonly method: string;
+  readonly sessionId?: string;
   readonly resolve: (result: unknown) => void;
   readonly reject: (error: AcpEngineError) => void;
-  readonly timer?: ReturnType<typeof setTimeout>;
+  readonly timeoutMs?: number;
+  readonly resetOnActivity?: boolean;
+  timer?: ReturnType<typeof setTimeout> | undefined;
+  readonly onTimeout?: () => void;
   readonly onSettled?: () => void;
 }
 
@@ -1602,6 +1615,8 @@ export class AcpSessionClient {
     this.activePromptCount += 1;
     try {
       const raw = await this.sendRequest("session/prompt", payload, {
+        sessionId: targetSessionId,
+        resetOnActivity: true,
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
       });
       const rawResult = asRecord(raw);
@@ -1739,6 +1754,7 @@ export class AcpSessionClient {
       id: entry.jsonRpcId,
       result: { outcome },
     });
+    this.syncActivityTimers(entry.sessionId);
     return true;
   }
 
@@ -1756,20 +1772,30 @@ export class AcpSessionClient {
       });
       cancelled += 1;
     }
+    if (cancelled > 0) {
+      this.syncActivityTimers(sessionId);
+    }
     return cancelled;
   }
 
-  public async shutdown(options?: { readonly timeoutMs?: number }): Promise<void> {
+  public async shutdown(options?: {
+    readonly timeoutMs?: number;
+    readonly escalateSigkill?: boolean;
+  }): Promise<void> {
     return this.close(options);
   }
 
-  public async close(options?: { readonly timeoutMs?: number }): Promise<void> {
+  public async close(options?: {
+    readonly timeoutMs?: number;
+    readonly escalateSigkill?: boolean;
+  }): Promise<void> {
     if (this.closePromise) {
       return this.closePromise;
     }
 
     this.closing = true;
     const timeoutMs = options?.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    const escalateSigkill = options?.escalateSigkill ?? true;
 
     // 1. Reply cancelled to every pending permission so the agent cannot hang.
     this.cancelPendingPermissions();
@@ -1832,7 +1858,11 @@ export class AcpSessionClient {
       termTimer.unref();
 
       const killTimer = setTimeout(() => {
-        if (!this.processExited && !child.killed) {
+        const isAlive =
+          !this.processExited &&
+          (child.exitCode === null || child.exitCode === undefined) &&
+          (child.signalCode === null || child.signalCode === undefined);
+        if (escalateSigkill && isAlive) {
           try {
             child.kill("SIGKILL");
           } catch {
@@ -1859,11 +1889,56 @@ export class AcpSessionClient {
     return this.closePromise;
   }
 
+  private hasPendingPermissionForSession(sessionId?: string): boolean {
+    if (sessionId === undefined) {
+      return this.pendingPermissions.size > 0;
+    }
+    for (const entry of this.pendingPermissions.values()) {
+      if (entry.sessionId === sessionId || entry.sessionId === "") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private armRequestTimer(pending: PendingRpcRequest): void {
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+    if (pending.timeoutMs === undefined || pending.timeoutMs <= 0 || !pending.onTimeout) {
+      return;
+    }
+    if (pending.resetOnActivity && this.hasPendingPermissionForSession(pending.sessionId)) {
+      return;
+    }
+    pending.timer = setTimeout(pending.onTimeout, pending.timeoutMs);
+  }
+
+  private syncActivityTimers(sessionId?: string): void {
+    for (const pending of this.pendingRequests.values()) {
+      if (!pending.resetOnActivity) {
+        continue;
+      }
+      if (
+        sessionId !== undefined &&
+        sessionId !== "" &&
+        pending.sessionId !== undefined &&
+        pending.sessionId !== sessionId
+      ) {
+        continue;
+      }
+      this.armRequestTimer(pending);
+    }
+  }
+
   private sendRequest(
     method: string,
     params: Record<string, unknown>,
     options?: {
       readonly timeoutMs?: number;
+      readonly sessionId?: string;
+      readonly resetOnActivity?: boolean;
       readonly onSettled?: () => void;
     },
   ): Promise<unknown> {
@@ -1884,33 +1959,38 @@ export class AcpSessionClient {
     this.nextRequestId += 1;
 
     return new Promise<unknown>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      if (options?.timeoutMs !== undefined && options.timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const entry = this.pendingRequests.get(id);
-          if (!entry) {
-            return;
-          }
-          this.pendingRequests.delete(id);
-          entry.onSettled?.();
-          reject(
-            classifyAcpError({
-              engine: this.engine,
-              message: `ACP request "${method}" timed out after ${options.timeoutMs}ms`,
-              stderr: this.getStderr(),
-            }),
-          );
-        }, options.timeoutMs);
-      }
+      const onTimeout =
+        options?.timeoutMs !== undefined && options.timeoutMs > 0
+          ? () => {
+              const entry = this.pendingRequests.get(id);
+              if (!entry) {
+                return;
+              }
+              this.pendingRequests.delete(id);
+              entry.onSettled?.();
+              reject(
+                classifyAcpError({
+                  engine: this.engine,
+                  message: `ACP request "${method}" timed out after ${options.timeoutMs}ms`,
+                  stderr: this.getStderr(),
+                  timedOut: true,
+                }),
+              );
+            }
+          : undefined;
 
       const pending: PendingRpcRequest = {
         method,
         resolve,
         reject,
-        ...(timer !== undefined ? { timer } : {}),
+        ...(options?.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options?.resetOnActivity === true ? { resetOnActivity: true } : {}),
+        ...(onTimeout !== undefined ? { onTimeout } : {}),
         ...(options?.onSettled !== undefined ? { onSettled: options.onSettled } : {}),
       };
       this.pendingRequests.set(id, pending);
+      this.armRequestTimer(pending);
 
       const wrote = this.writeJson({
         jsonrpc: "2.0",
@@ -1921,8 +2001,9 @@ export class AcpSessionClient {
 
       if (!wrote) {
         this.pendingRequests.delete(id);
-        if (timer) {
-          clearTimeout(timer);
+        if (pending.timer) {
+          clearTimeout(pending.timer);
+          pending.timer = undefined;
         }
         options?.onSettled?.();
         reject(
@@ -2022,6 +2103,10 @@ export class AcpSessionClient {
     // Hot path: Agent-initiated JSON-RPC Notification (method, no id — e.g. streaming session/update)
     if (!hasId) {
       if (msg["method"] === "session/update") {
+        const updateParams = asRecord(msg["params"]);
+        const updateSessionId =
+          typeof updateParams["sessionId"] === "string" ? updateParams["sessionId"] : undefined;
+        this.syncActivityTimers(updateSessionId);
         this.handleSessionUpdate(msg["params"]);
       } else if (msg["method"] === "quota/status_update") {
         const pools = parseAcpQuotaPools(msg["params"]);
@@ -2156,6 +2241,7 @@ export class AcpSessionClient {
       sessionId,
       options,
     });
+    this.syncActivityTimers(sessionId);
 
     this.emitEvent({
       type: "PermissionRequested",

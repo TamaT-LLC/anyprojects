@@ -1,5 +1,4 @@
-import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import {
   type EngineId,
   type EngineQuotaMeter,
@@ -16,8 +15,158 @@ import {
   DEFAULT_MAX_NDJSON_LINE_LENGTH,
 } from "./transport-filter.js";
 
-const execFileAsync = promisify(execFile);
 const DEFAULT_CLI_USAGE_TIMEOUT_MS = 15_000;
+const DEFAULT_CLI_SIGKILL_GRACE_MS = 1_500;
+const MAX_CLI_STDERR_BYTES = 16 * 1024;
+
+async function execCliUsageCommand(
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly timeoutMs: number;
+    readonly maxBuffer: number;
+    readonly sigkillGraceMs: number;
+  },
+): Promise<{ readonly stdout: string }> {
+  const useProcessGroup = process.platform !== "win32";
+  return new Promise<{ readonly stdout: string }>((resolveExec, rejectExec) => {
+    let settled = false;
+    let terminating = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const child = spawn(command, [...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env },
+      ...(useProcessGroup ? { detached: true } : {}),
+    });
+
+    const isAlive = (): boolean => child.exitCode === null && child.signalCode === null;
+
+    const isGroupAlive = (): boolean => {
+      if (!useProcessGroup || child.pid === undefined) {
+        return isAlive();
+      }
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const clearKillTimerIfDone = (): void => {
+      if (killTimer !== undefined && !isGroupAlive()) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
+    const sendSignal = (signal: "SIGTERM" | "SIGKILL"): void => {
+      if (useProcessGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          if (!isAlive()) {
+            return;
+          }
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Process already exited.
+      }
+    };
+
+    const terminate = (): void => {
+      if (terminating || !isGroupAlive()) {
+        return;
+      }
+      terminating = true;
+      sendSignal("SIGTERM");
+      if (isGroupAlive()) {
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          if (isGroupAlive()) {
+            sendSignal("SIGKILL");
+          }
+        }, options.sigkillGraceMs);
+        killTimer.unref();
+      }
+    };
+
+    const finishOk = (stdout: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      resolveExec({ stdout });
+    };
+
+    const finishErr = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      rejectExec(err);
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      terminate();
+      finishErr(new Error(`${command} ${args.join(" ")} timed out after ${options.timeoutMs}ms`));
+    }, options.timeoutMs);
+    timeoutTimer.unref();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > options.maxBuffer) {
+        terminate();
+        finishErr(
+          new Error(
+            `${command} ${args.join(" ")} stdout exceeded maxBuffer (${options.maxBuffer} bytes)`,
+          ),
+        );
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= MAX_CLI_STDERR_BYTES) return;
+      const remaining = MAX_CLI_STDERR_BYTES - stderrBytes;
+      const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+      stderrChunks.push(slice);
+      stderrBytes += slice.byteLength;
+    });
+
+    child.once("exit", clearKillTimerIfDone);
+
+    child.once("error", (err) => {
+      finishErr(err);
+    });
+
+    child.once("close", (code, signal) => {
+      clearKillTimerIfDone();
+      if (settled) return;
+      if (code === 0 && signal === null) {
+        finishOk(Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"));
+        return;
+      }
+      const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
+      const reason =
+        signal !== null ? `killed with signal ${signal}` : `exited with code ${String(code)}`;
+      finishErr(
+        new Error(
+          `${command} ${args.join(" ")} ${reason}${stderrText.length > 0 ? `: ${stderrText.slice(0, 300)}` : ""}`,
+        ),
+      );
+    });
+  });
+}
 
 export interface AcpTurnModelUsage {
   readonly model: string | null;
@@ -493,13 +642,16 @@ export function extractTurnUsageMeta(
   return [];
 }
 
-async function probeGrokCliQuota(timeoutMs: number): Promise<EngineQuotaProbeResult> {
+async function probeGrokCliQuota(
+  timeoutMs: number,
+  sigkillGraceMs = DEFAULT_CLI_SIGKILL_GRACE_MS,
+): Promise<EngineQuotaProbeResult> {
   const fetchedAt = Date.now();
   try {
-    const { stdout } = await execFileAsync("grok", ["usage", "--json"], {
-      timeout: timeoutMs,
+    const { stdout } = await execCliUsageCommand("grok", ["usage", "--json"], {
+      timeoutMs,
       maxBuffer: 256 * 1024,
-      env: { ...process.env },
+      sigkillGraceMs,
     });
     const parsed = parseGrokUsageJson(stdout);
     if (!parsed) {
@@ -829,13 +981,16 @@ async function probeAcpEngineQuota(
   });
 }
 
-async function probeAntigravityCliQuota(timeoutMs: number): Promise<EngineQuotaProbeResult> {
+async function probeAntigravityCliQuota(
+  timeoutMs: number,
+  sigkillGraceMs = DEFAULT_CLI_SIGKILL_GRACE_MS,
+): Promise<EngineQuotaProbeResult> {
   const fetchedAt = Date.now();
   try {
-    const { stdout } = await execFileAsync("agy", ["usage", "--json"], {
-      timeout: timeoutMs,
+    const { stdout } = await execCliUsageCommand("agy", ["usage", "--json"], {
+      timeoutMs,
       maxBuffer: 512 * 1024,
-      env: { ...process.env },
+      sigkillGraceMs,
     });
     const parsed = parseAgyUsageJson(stdout);
     if (!parsed) {
@@ -879,14 +1034,17 @@ export async function probeEngineQuota(
     readonly spec?: EngineSpawnSpec;
     readonly cwd?: string;
     readonly timeoutMs?: number;
+    readonly sigkillGraceMs?: number;
   },
 ): Promise<EngineQuotaProbeResult> {
+  const sigkillGraceMs = options?.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
   if (engine === "grok") {
-    return probeGrokCliQuota(options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS);
+    return probeGrokCliQuota(options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS, sigkillGraceMs);
   }
   if (engine === "antigravity") {
     const cliResult = await probeAntigravityCliQuota(
       options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
+      sigkillGraceMs,
     );
     if (cliResult.ok && cliResult.pools.length > 0) {
       return cliResult;

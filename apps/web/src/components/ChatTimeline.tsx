@@ -175,6 +175,20 @@ export interface ArenaSlashSubmitInput {
   readonly prompt: string;
 }
 
+export function shouldShowTurnFailureAlert(
+  thread: Pick<Thread, "id"> | undefined,
+  activeTurn: Pick<Turn, "threadId" | "status"> | undefined,
+  newChat?: boolean,
+): boolean {
+  return Boolean(
+    !newChat &&
+      thread &&
+      activeTurn &&
+      activeTurn.threadId === thread.id &&
+      activeTurn.status === "failed",
+  );
+}
+
 export function formatCoordinatorViolationHeading(
   violation: Pick<CoordinatorViolation, "kind" | "revertedFiles">,
 ): string {
@@ -1563,9 +1577,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <Show when={props.thread?.finishNextSteps}>{(steps) => <p>{steps()}</p>}</Show>
               </div>
             </Show>
-            <Show when={isChat() && props.activeTurn?.status === "failed"}>
+            <Show when={shouldShowTurnFailureAlert(props.thread, props.activeTurn, props.newChat)}>
               <div
                 role="alert"
+                data-turn-failure-alert="true"
                 class="mx-auto my-4 max-w-3xl rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200"
               >
                 <p class="font-medium">Couldn’t get a response. Try again or switch engines.</p>

@@ -2358,4 +2358,262 @@ describe("AcpSessionClient", () => {
       { name: "plugin:deploy", description: "Deploy via plugin" },
     ]);
   });
+
+  it("marks timed-out RPC requests with timedOut=true without misclassifying stale stderr", async () => {
+    vi.useFakeTimers();
+    try {
+      const { EventEmitter } = await import("node:events");
+      const { PassThrough } = await import("node:stream");
+
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const fakeChild = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        pid: 424242,
+        killed: false,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill(signal?: NodeJS.Signals) {
+          fakeChild.killed = true;
+          fakeChild.signalCode = signal ?? "SIGTERM";
+          fakeChild.emit("exit", null, fakeChild.signalCode);
+          fakeChild.emit("close", null, fakeChild.signalCode);
+          return true;
+        },
+      });
+
+      let buf = "";
+      stdin.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === "initialize") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+            } else if (msg.method === "session/new") {
+              stdout.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-timeout" } })}\n`,
+              );
+            } else if (msg.method === "session/prompt") {
+              stderr.write("warning: previous 429 quota exceeded notice\n");
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "antigravity",
+          cwd: process.cwd(),
+          spawner: () =>
+            fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+        }),
+      );
+      await client.initialize();
+      await client.newSession({ cwd: process.cwd() });
+
+      const promptPromise = client.prompt({ prompt: "hang", timeoutMs: 500 });
+      const rejection = promptPromise.catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(500);
+      const err = await rejection;
+      expect(err).toBeInstanceOf(UnknownEngineError);
+      expect((err as UnknownEngineError).timedOut).toBe(true);
+      expect((err as UnknownEngineError).message).toContain(
+        'ACP request "session/prompt" timed out after 500ms',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("escalates close() from SIGTERM to SIGKILL even after child.killed is set, unless escalateSigkill=false", async () => {
+    vi.useFakeTimers();
+    try {
+      const { EventEmitter } = await import("node:events");
+      const { PassThrough } = await import("node:stream");
+
+      const makeStubbornClient = () => {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        const signals: NodeJS.Signals[] = [];
+        const child = Object.assign(new EventEmitter(), {
+          stdin,
+          stdout,
+          stderr,
+          pid: 424243,
+          killed: false,
+          exitCode: null as number | null,
+          signalCode: null as NodeJS.Signals | null,
+          kill(signal: NodeJS.Signals = "SIGTERM") {
+            signals.push(signal);
+            child.killed = true;
+            if (signal === "SIGKILL") {
+              child.signalCode = "SIGKILL";
+              child.emit("exit", null, "SIGKILL");
+              child.emit("close", null, "SIGKILL");
+            }
+            return true;
+          },
+        });
+        stdin.on("data", (chunk: Buffer) => {
+          const msg = JSON.parse(chunk.toString("utf8").trim()) as { id?: number; method?: string };
+          if (msg.method === "initialize") {
+            stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+          }
+        });
+        const client = new AcpSessionClient({
+          engine: "antigravity",
+          cwd: process.cwd(),
+          spawner: () => child as unknown as ReturnType<typeof import("node:child_process").spawn>,
+        });
+        return { client, signals };
+      };
+
+      const defaultEsc = makeStubbornClient();
+      await defaultEsc.client.initialize();
+      const closeDefault = defaultEsc.client.close({ timeoutMs: 400 });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(defaultEsc.signals).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(300);
+      await closeDefault;
+      expect(defaultEsc.signals).toEqual(["SIGTERM", "SIGKILL"]);
+
+      const skipEsc = makeStubbornClient();
+      await skipEsc.client.initialize();
+      const closeSkip = skipEsc.client.close({ timeoutMs: 400, escalateSigkill: false });
+      await vi.advanceTimersByTimeAsync(400);
+      await closeSkip;
+      expect(skipEsc.signals).toEqual(["SIGTERM"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resets prompt inactivity timeout on session/update and pauses while awaiting permission approval", async () => {
+    vi.useFakeTimers();
+    try {
+      const { EventEmitter } = await import("node:events");
+      const { PassThrough } = await import("node:stream");
+
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const fakeChild = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        pid: 424244,
+        killed: false,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill(signal: NodeJS.Signals = "SIGTERM") {
+          fakeChild.killed = true;
+          fakeChild.signalCode = signal;
+          fakeChild.emit("exit", null, signal);
+          fakeChild.emit("close", null, signal);
+          return true;
+        },
+      });
+
+      let buf = "";
+      stdin.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === "initialize") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+            } else if (msg.method === "session/new") {
+              stdout.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-active" } })}\n`,
+              );
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "antigravity",
+          cwd: process.cwd(),
+          spawner: () =>
+            fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+        }),
+      );
+      let permissionRequestId: string | null = null;
+      client.onEvent((event) => {
+        if (event.type === "PermissionRequested") {
+          permissionRequestId = event.requestId;
+        }
+      });
+
+      await client.initialize();
+      await client.newSession({ cwd: process.cwd() });
+
+      let settledError: unknown = null;
+      const promptPromise = client.prompt({ prompt: "long work", timeoutMs: 500 }).catch((err) => {
+        settledError = err;
+        return err;
+      });
+
+      // Activity resets the inactivity timer beyond the original 500ms window.
+      await vi.advanceTimersByTimeAsync(400);
+      stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "s-active",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "still working..." },
+            },
+          },
+        })}\n`,
+      );
+      await vi.advanceTimersByTimeAsync(400);
+      expect(settledError).toBeNull();
+
+      // Pending human permission pauses the timer indefinitely until resolved.
+      stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: "perm-1",
+          method: "session/request_permission",
+          params: {
+            sessionId: "s-active",
+            toolCall: { title: "Run tool", kind: "execute" },
+            options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
+          },
+        })}\n`,
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settledError).toBeNull();
+      expect(permissionRequestId).toBe("perm-1");
+
+      // Once resolved, silence resumes the inactivity timeout.
+      expect(client.resolvePermission("perm-1", { decision: "approved" })).toBe(true);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(settledError).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(1);
+      const err = await promptPromise;
+      expect(err).toBeInstanceOf(UnknownEngineError);
+      expect((err as UnknownEngineError).timedOut).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

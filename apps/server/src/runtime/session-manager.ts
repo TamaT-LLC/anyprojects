@@ -3738,12 +3738,16 @@ export class SessionManager {
     }
     if (handle.unsubscribeEvents) {
       handle.unsubscribeEvents();
+      handle.unsubscribeEvents = null;
     }
     if (handle.unsubscribeExit) {
       handle.unsubscribeExit();
+      handle.unsubscribeExit = null;
     }
     try {
-      await handle.client.close({ timeoutMs: 2_000 });
+      // When managed by process-shim, leave SIGKILL escalation to shimmed.stop()
+      // so the entire process group (-pgid) is terminated without orphaning descendants.
+      await handle.client.close({ timeoutMs: 2_000, escalateSigkill: !handle.shimmed });
     } catch {
       // ignore
     }
@@ -4442,10 +4446,47 @@ export class SessionManager {
         );
       }
     } catch (err) {
+      const timedOut = err instanceof AcpEngineError && err.timedOut;
+      if (timedOut && !this.abortedForCrashTest && turnCtx.sessionHandle?.unsubscribeEvents) {
+        // Stop queueing new ACP notifications while draining already-queued events in eventChain.
+        turnCtx.sessionHandle.unsubscribeEvents();
+        turnCtx.sessionHandle.unsubscribeEvents = null;
+      }
       await turnCtx.eventChain.catch(() => undefined);
+      if (timedOut && turnCtx.sessionHandle) {
+        turnCtx.finished = true;
+      }
 
       if (this.abortedForCrashTest) {
         return;
+      }
+
+      if (timedOut && turnCtx.sessionHandle) {
+        const staleSession = turnCtx.sessionHandle;
+        this.clearPendingPermissionsForTurn(turnId, true);
+        await staleSession.client.cancel().catch(() => undefined);
+        if (this.sessions.get(threadId) === staleSession) {
+          this.sessions.delete(threadId);
+        }
+        const deferred = this.deferredSessionDisposals.get(turnId);
+        if (deferred) {
+          const remaining = deferred.filter((handle) => handle !== staleSession);
+          if (remaining.length > 0) {
+            this.deferredSessionDisposals.set(turnId, remaining);
+          } else {
+            this.deferredSessionDisposals.delete(turnId);
+          }
+        }
+        if (!this.shuttingDown) {
+          try {
+            // Mark the timed-out session crashed so the next turn starts a fresh session/new
+            // with deterministic crash_recovery rehydration instead of reloading a wedged session.
+            this.mainDb.markEngineSessionCrashedIfActive(staleSession.engineSessionId);
+          } catch {
+            // ignore if DB closed
+          }
+        }
+        void this.trackSessionDisposal(staleSession);
       }
 
       if (
@@ -5770,7 +5811,7 @@ export class SessionManager {
     } catch (err) {
       shimmedRef = shimmedRef ?? getShimmed();
       try {
-        await client.close({ timeoutMs: 2_000 });
+        await client.close({ timeoutMs: 2_000, escalateSigkill: !shimmedRef });
       } catch {
         // ignore
       }
