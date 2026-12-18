@@ -31,6 +31,10 @@ const LEMMA_LABELS = {
     label: "Coordinator は write/edit/bash を機械的に deny",
     group: "認可・Read-Only 防御",
   },
+  coordinator_external_mcp_requires_human: {
+    label: "Coordinator の外部 MCP 呼び出しは常に人間承認必須",
+    group: "認可・Read-Only 防御",
+  },
   pairingTicket_single_consumption: {
     label: "ワンタイムペアリングチケットは1回限り消費",
     group: "モバイル E2EE 境界",
@@ -51,9 +55,9 @@ const LEMMA_LABELS = {
 
 const BRANCH_LABELS = {
   root: {
-    label: "10個のターン契約・E2EE 安全境界不変条件へ分解",
+    label: "11個のターン契約・E2EE 安全境界不変条件へ分解",
     detail:
-      "終端不可逆・at-most-once・Safe Mode・untrusted 承認・Coordinator RO・Chat 権限・E2EE/Push 境界",
+      "終端不可逆・at-most-once・Safe Mode・untrusted 承認・Coordinator RO・外部 MCP 承認・Chat 権限・E2EE/Push 境界",
   },
   "root.0": {
     label: "終端ターン不可逆性を適用",
@@ -71,24 +75,28 @@ const BRANCH_LABELS = {
     label: "untrusted spawn_worker 承認ゲート定理を適用",
     detail: "untrusted_spawn_requires_approval",
   },
-  "root.5": { label: "Chat の Worker 起動禁止を適用", detail: "chat_cannot_spawn" },
   "root.4": {
     label: "Coordinator Read-Only 防御定理を適用",
     detail: "coordinator_readonly_denies_mutations",
   },
-  "root.6": {
+  "root.5": {
+    label: "Coordinator 外部 MCP 承認必須定理を適用",
+    detail: "coordinator_external_mcp_requires_human",
+  },
+  "root.6": { label: "Chat の Worker 起動禁止を適用", detail: "chat_cannot_spawn" },
+  "root.7": {
     label: "ペアリングチケット単一消費定理を適用",
     detail: "pairingTicket_single_consumption",
   },
-  "root.7": {
+  "root.8": {
     label: "E2EE ゲートウェイ境界定理を適用",
     detail: "e2eeGateway_rejects_bearer_and_local",
   },
-  "root.8": {
+  "root.9": {
     label: "Push 端末分離・失効遮断定理を適用",
     detail: "push_isolation_and_revocation",
   },
-  "root.9": {
+  "root.10": {
     label: "untrusted ロック画面承認禁止定理を適用",
     detail: "untrusted_never_lockscreen_approved",
   },
@@ -100,11 +108,12 @@ const CASE_LABELS = {
   "root.2": "Safe Mode 単調性",
   "root.3": "untrusted 承認必須",
   "root.4": "Coordinator RO",
-  "root.5": "Chat から起動不可",
-  "root.6": "チケット1回消費",
-  "root.7": "E2EE 境界",
-  "root.8": "Push 分離・失効",
-  "root.9": "ロック画面承認禁止",
+  "root.5": "外部 MCP 承認必須",
+  "root.6": "Chat から起動不可",
+  "root.7": "チケット1回消費",
+  "root.8": "E2EE 境界",
+  "root.9": "Push 分離・失効",
+  "root.10": "ロック画面承認禁止",
 };
 
 export const title = {

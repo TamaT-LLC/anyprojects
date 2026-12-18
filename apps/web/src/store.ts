@@ -2361,6 +2361,13 @@ export function createWorkspaceStore(
     setState("lastError", null);
   }
 
+  function dismissCoordinatorViolation(violationId: string): void {
+    const next = state.coordinatorViolations.filter((entry) => entry.id !== violationId);
+    if (next.length !== state.coordinatorViolations.length) {
+      setState("coordinatorViolations", next);
+    }
+  }
+
   function clearDiffLoading(): void {
     setState("diffLoading", reconcile({}, { merge: false }));
   }
@@ -2446,6 +2453,7 @@ export function createWorkspaceStore(
     resetForHostSwitch,
     isCommandAllowed,
     clearError,
+    dismissCoordinatorViolation,
     flushHiddenBuffer,
     getHiddenBufferSize,
     dispose,

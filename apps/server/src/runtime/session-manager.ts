@@ -13,7 +13,9 @@ import {
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   EngineSpawnStagger,
+  extractMcpServerName,
   type McpServerStdioConfig,
+  matchesMcpServerToolPrefix,
   QuotaExceededError,
 } from "@anyprojects/acp-adapters";
 import type {
@@ -297,11 +299,33 @@ export interface SessionManagerOptions {
   readonly nextId?: () => string;
 }
 
-function isAnyProjectsMcpToolName(toolName: string): boolean {
+function resolvePermissionMcpServer(params: {
+  readonly toolName: string;
+  readonly rawInput?: unknown;
+  readonly mcpServer?: string;
+  readonly hasExplicitToolName?: boolean;
+}): string | undefined {
+  const explicit = params.mcpServer?.trim();
+  if (explicit && explicit.length > 0) {
+    return explicit;
+  }
+  return extractMcpServerName({
+    toolName: params.toolName,
+    rawInput: params.rawInput,
+    ...(params.hasExplicitToolName !== undefined
+      ? { hasExplicitToolName: params.hasExplicitToolName }
+      : {}),
+  });
+}
+
+function isAnyProjectsMcpToolName(
+  toolName: string,
+  mcpServer: string | undefined,
+  hasExplicitToolName: boolean,
+): boolean {
   return (
-    toolName.startsWith(`mcp__${ANYPROJECTS_MCP_SERVER_NAME}__`) ||
-    toolName.startsWith(`${ANYPROJECTS_MCP_SERVER_NAME}/`) ||
-    toolName.startsWith(`${ANYPROJECTS_MCP_SERVER_NAME}:`)
+    mcpServer === ANYPROJECTS_MCP_SERVER_NAME ||
+    (hasExplicitToolName && matchesMcpServerToolPrefix(toolName, ANYPROJECTS_MCP_SERVER_NAME))
   );
 }
 
@@ -496,6 +520,8 @@ export function evaluatePermissionPolicy(params: {
   readonly toolName: string;
   readonly toolKind: string;
   readonly rawInput?: unknown;
+  readonly mcpServer?: string;
+  readonly hasExplicitToolName?: boolean;
   readonly worktreePath: string | null;
   readonly readOnly?: boolean;
   /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
@@ -503,17 +529,35 @@ export function evaluatePermissionPolicy(params: {
   /** Extra shell-free commands approved on a running `ExecutionPlan.permissionEnvelope`. */
   readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
 }): PermissionPolicyOutcome {
-  if (isAnyProjectsMcpToolName(params.toolName)) {
+  const hasExplicitToolName = params.hasExplicitToolName !== false;
+  const mcpServer = resolvePermissionMcpServer({
+    toolName: params.toolName,
+    rawInput: params.rawInput,
+    ...(params.mcpServer !== undefined ? { mcpServer: params.mcpServer } : {}),
+    hasExplicitToolName,
+  });
+
+  if (isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName)) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
     return "auto_allow";
   }
 
   if (params.role === "coordinator") {
+    if (mcpServer !== undefined) {
+      // External MCP tools always require explicit human approval — even when reported with
+      // `toolKind: "read"` — matching Lean `coordinator_external_mcp_requires_human` and docs §3.1(3).
+      return "escalate";
+    }
     return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? "auto_allow" : "deny_coordinator";
   }
 
   if (params.readOnly === true && !COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind)) {
     return "deny_coordinator";
+  }
+
+  if (mcpServer !== undefined) {
+    // External MCP tools for workers/chat also require human approval (Lean `mcpExternal`).
+    return "escalate";
   }
 
   // Worker policy (docs/03 §3.2):
@@ -555,6 +599,19 @@ export function evaluatePermissionPolicy(params: {
   }
 
   return "escalate";
+}
+
+export function formatPermissionInputSummary(
+  title: string,
+  rawInput: unknown,
+  mcpServer?: string,
+): string {
+  const base = summarizeInput(title, rawInput);
+  const server = mcpServer?.trim();
+  if (!server || base.includes(server)) {
+    return base;
+  }
+  return base ? `[MCP: ${server}] ${base}` : `[MCP: ${server}]`;
 }
 
 function summarizeInput(title: string, rawInput: unknown): string {
@@ -6052,11 +6109,20 @@ export class SessionManager {
           activePlan && activePlan.status === "running" && activeTurnTrust !== "untrusted"
             ? activePlan.permissionEnvelope.extraAllowedCommands
             : undefined;
+        const hasExplicitToolName = event.hasExplicitToolName !== false;
+        const resolvedMcpServer = resolvePermissionMcpServer({
+          toolName: event.toolName,
+          rawInput: event.rawInput,
+          ...(event.mcpServer !== undefined ? { mcpServer: event.mcpServer } : {}),
+          hasExplicitToolName,
+        });
         const policy = evaluatePermissionPolicy({
           role,
           toolName: event.toolName,
           toolKind: event.toolKind,
           rawInput: event.rawInput,
+          ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
+          hasExplicitToolName,
           worktreePath: worktree?.worktreePath ?? (thread?.repoId === null ? session.cwd : null),
           ...(thread?.readOnly === true ? { readOnly: true } : {}),
           trustLevel: activeTurnTrust,
@@ -6105,7 +6171,11 @@ export class SessionManager {
             acpRequestId: event.requestId,
             toolName: event.toolName,
             toolKind: event.toolKind,
-            inputSummary: summarizeInput(event.title, event.rawInput),
+            inputSummary: formatPermissionInputSummary(
+              event.title,
+              event.rawInput,
+              resolvedMcpServer,
+            ),
             trustLevel: activeTurnTrust,
             origin: "acp",
           },

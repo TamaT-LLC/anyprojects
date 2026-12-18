@@ -12,6 +12,10 @@ import type {
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
+  formatCoordinatorViolationHeading,
+  partitionThreadCoordinatorViolations,
+} from "../src/components/ChatTimeline.js";
+import {
   getContextEntriesByDoc,
   partitionContextProposals,
   searchProjectContext,
@@ -332,6 +336,53 @@ describe("Phase 3 Shared Task Board, Shared Context, Autonomous Guard & WS Comma
     expect(store.state.coordinatorViolations).toHaveLength(0);
     expect(store.state.inboxPendingCount).toBe(0);
     expect(store.state.autonomousPaused).toBe(false);
+
+    // Dismissing removes only the targeted violation and ignores unknown IDs
+    const secondViolation: CoordinatorViolation = {
+      ...violation,
+      id: "viol-2",
+      turnId: "turn-missing",
+      kind: "disallowed_tool",
+      detail: 'Mechanically denied Coordinator tool "run_command" (kind=execute): ls',
+    };
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        { op: "coordinator.violationRecorded", violation },
+        { op: "coordinator.violationRecorded", violation: secondViolation },
+      ],
+    });
+    expect(store.state.coordinatorViolations).toHaveLength(2);
+    store.dismissCoordinatorViolation("missing-id");
+    expect(store.state.coordinatorViolations).toHaveLength(2);
+
+    const partitionedViolations = partitionThreadCoordinatorViolations(
+      [
+        ...store.state.coordinatorViolations,
+        { ...violation, id: "viol-other-thread", threadId: "t-other" },
+      ],
+      "t-coord",
+      new Map([["turn-9", "item-1"]]),
+    );
+    expect(partitionedViolations.byTurnId.get("turn-9")?.map((entry) => entry.id)).toEqual([
+      "viol-1",
+    ]);
+    expect(partitionedViolations.orphan.map((entry) => entry.id)).toEqual(["viol-2"]);
+    expect(formatCoordinatorViolationHeading({ kind: "disallowed_tool" })).toContain(
+      "Tool blocked",
+    );
+    expect(
+      formatCoordinatorViolationHeading({ kind: "dirty_worktree", revertedFiles: ["src/a.ts"] }),
+    ).toContain("reverted");
+    expect(formatCoordinatorViolationHeading({ kind: "dirty_worktree", revertedFiles: [] })).toBe(
+      "Coordinator read-only worktree modified",
+    );
+    expect(formatCoordinatorViolationHeading({ kind: "wall_clock_exceeded" })).toContain("budget");
+
+    store.dismissCoordinatorViolation("viol-1");
+    expect(store.state.coordinatorViolations.map((entry) => entry.id)).toEqual(["viol-2"]);
   });
 
   it("sends all Phase 3 commands with optimistic expectedVersion and preserves zero-flicker streaming", () => {

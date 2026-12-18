@@ -38,7 +38,7 @@ TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding�
 ### 2.1 接続と認可の仕組み
 1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。**`ANYPROJECTS_CONTROL_SOCK` には Desktop 制御用の `control.sock` ではなく、MCP 専用の `mcp.sock`（`0600`）を渡す**ことで、MCP トークンしか持たないエージェントプロセスからデーモン制御（`drain` / `shutdown`）を物理的に隔離する。
 2. `apps/server` はトークンから `(projectId, threadId, role, trustLevel)` を解決し、ロールに応じたツール一覧（`tools/list`）のみを公開・認可する。**ツール引数でエージェントが自己申告する `threadId` 等は認可に使わない。**
-3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示承認ゲートへ入れる。
+3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合（`_meta` / `mcp__anyprojects__*` 等のツール名に加え、Antigravity 等の `call_mcp_tool` / `list_resources` / `read_resource` ラッパーの `rawInput.ServerName` を含む）、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示承認ゲートへ入れる。
 4. エンジンごとの MCP タイムアウト差を踏まえ、**すべての内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計**とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
 
 #### Chat のツールと所属変更
@@ -82,7 +82,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 ### 3.1 Coordinator のファイル書き換え防止（4層防御）
 1. **エンジン別プロファイル制限**: Write / Edit / Bash ツールを起動オプションまたはセッション設定で無効化（Codex は read-only sandbox を適用）。
 2. **作業場所の分離**。Git 接続時は `<dataDir>/worktrees/<projectId>/coordinator-ro-<repoId>` の detached HEAD で動かし、ターン終了時に意図しない変更を破棄して違反を記録する。Git なしでは専用の Workspace を使う。いずれもエンジンの読み取り専用設定と権限判定を適用する。
-3. **ACP Permission ハンドラ強制**: `tool_kind` が `read` / `search`（および `"anyprojects"` MCP）以外の要求は機械的に `deny` を返す。
+3. **ACP Permission ハンドラ強制**: `"anyprojects"` MCP（`call_mcp_tool` 等のラッパー経由を含む）は自動許可し、`"anyprojects"` 以外の外部 MCP ツールは `tool_kind` によらず（`read` 等でも）人間の明示承認（`escalate`）へ回す。ホストツールは `tool_kind` が `read` / `search` / `think` のみ自動許可し、それ以外（`edit` / `delete` / `move` / シェル `execute` 等）は機械的に `deny` を返す。なお、明示 `name` を持たず `title` にフォールバックしたツール名は MCP 判定に使わない。
 4. **Wall-Clock ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、1ターン 90秒を超過したら警告または委譲促進を行う。
 
 ### 3.2 Worker の既定 Permission ポリシー
