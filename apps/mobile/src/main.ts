@@ -412,6 +412,9 @@ async function ensureAndroidBarcodeScannerModuleAvailable(
   });
 }
 
+export const PAIRING_NO_ROUTES_ERROR =
+  "This pairing QR code has no active connection routes. Open Remote Access on your desktop, enable LAN Direct, Tailscale, or Cloudflare Tunnel, then generate a new QR code.";
+
 function parsePairingInput(rawText: string): MobilePairingTicketQrPayload | null {
   return parseMobilePairingDeepLink(rawText) ?? parseMobilePairingQrPayload(rawText);
 }
@@ -674,6 +677,48 @@ export async function createMobileShellRuntime(
   vault.subscribe(emitHostStateSnapshot);
   routeManager.subscribe(emitHostStateSnapshot);
 
+  const startPairingFromPayload = async (
+    payload: MobilePairingTicketQrPayload,
+    rethrow: boolean,
+  ): Promise<"started" | "superseded" | "failed"> => {
+    const candidates = routeManager.getOrderedCandidatesForRoutes(payload.hostId, payload.routes);
+    if (candidates.length === 0) {
+      const err = new Error(PAIRING_NO_ROUTES_ERROR);
+      lastPairingError = err.message;
+      emitHostStateSnapshot();
+      if (rethrow) {
+        throw err;
+      }
+      return "failed";
+    }
+    const attemptSeq = ++pairingAttemptSeq;
+    sessionAttemptSeq += 1;
+    biometricLockedHostId = null;
+    lastErrorFromBiometrics = false;
+    lastPairingError = null;
+    const seqBefore = snapshotSeq;
+    try {
+      const session = await vault.beginPairing(payload);
+      if (attemptSeq !== pairingAttemptSeq) {
+        return "superseded";
+      }
+      if (vault.getPendingPairing() === session) {
+        triggerReconnect(snapshotSeq !== seqBefore ? snapshotSeq : undefined);
+      }
+      return "started";
+    } catch (err: unknown) {
+      if (attemptSeq !== pairingAttemptSeq) {
+        return "superseded";
+      }
+      lastPairingError = err instanceof Error ? err.message : String(err);
+      emitHostStateSnapshot();
+      if (rethrow) {
+        throw err;
+      }
+      return "failed";
+    }
+  };
+
   pushClient = new PushClient({
     pushNotifications: plugins.pushNotifications,
     app: plugins.app,
@@ -683,23 +728,7 @@ export async function createMobileShellRuntime(
     sendClientFrame,
     ...(options.now ? { now: options.now } : {}),
     onPairingDeepLink: async (qrPayload) => {
-      const attemptSeq = ++pairingAttemptSeq;
-      sessionAttemptSeq += 1;
-      biometricLockedHostId = null;
-      lastErrorFromBiometrics = false;
-      lastPairingError = null;
-      const seqBefore = snapshotSeq;
-      try {
-        const session = await vault.beginPairing(qrPayload);
-        if (attemptSeq === pairingAttemptSeq && vault.getPendingPairing() === session) {
-          triggerReconnect(snapshotSeq !== seqBefore ? snapshotSeq : undefined);
-        }
-      } catch (err: unknown) {
-        if (attemptSeq === pairingAttemptSeq) {
-          lastPairingError = err instanceof Error ? err.message : String(err);
-          emitHostStateSnapshot();
-        }
-      }
+      await startPairingFromPayload(qrPayload, false);
     },
   });
 
@@ -718,6 +747,13 @@ export async function createMobileShellRuntime(
       const pending = vault.getPendingPairing();
       const targetHostId = pending ? pending.qrPayload.hostId : vault.getActiveHostId();
       const candidate = routeManager.selectBestRouteForActiveTarget(pending);
+      if (pending && !candidate) {
+        if (attemptSeq === sessionAttemptSeq && lastPairingError !== PAIRING_NO_ROUTES_ERROR) {
+          lastPairingError = PAIRING_NO_ROUTES_ERROR;
+          emitHostStateSnapshot();
+        }
+        return null;
+      }
       let target: E2eeSessionTarget | null;
       try {
         target = await vault.buildSessionTarget(candidate?.wsUrl, pending);
@@ -1083,27 +1119,9 @@ export async function createMobileShellRuntime(
       }
       const payload = parsePairingInput(rawText);
       if (payload) {
-        const attemptSeq = ++pairingAttemptSeq;
-        sessionAttemptSeq += 1;
-        biometricLockedHostId = null;
-        lastErrorFromBiometrics = false;
-        lastPairingError = null;
-        const seqBefore = snapshotSeq;
-        try {
-          const session = await vault.beginPairing(payload);
-          if (attemptSeq !== pairingAttemptSeq) {
-            return { rawText: "", cancelled: true };
-          }
-          if (vault.getPendingPairing() === session) {
-            triggerReconnect(snapshotSeq !== seqBefore ? snapshotSeq : undefined);
-          }
-        } catch (err: unknown) {
-          if (attemptSeq !== pairingAttemptSeq) {
-            return { rawText: "", cancelled: true };
-          }
-          lastPairingError = err instanceof Error ? err.message : String(err);
-          emitHostStateSnapshot();
-          throw err;
+        const outcome = await startPairingFromPayload(payload, true);
+        if (outcome === "superseded") {
+          return { rawText: "", cancelled: true };
         }
       }
       return { rawText };
