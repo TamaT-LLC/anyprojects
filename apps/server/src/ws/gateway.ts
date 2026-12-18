@@ -81,6 +81,10 @@ import {
   reconstructMediaTicketTarget,
 } from "./media-ticket.js";
 import {
+  pickNativeDirectories as defaultPickNativeDirectories,
+  type NativeDirectoryPicker,
+} from "./native-directory-picker.js";
+import {
   authenticateConnection,
   classifyConnection,
   isAllowedLocalOrigin,
@@ -912,6 +916,8 @@ export interface WsGatewayOptions {
   readonly mediaTransferTtlMs?: number;
   /** Optional clock override for media ticket expiry and transfer TTLs. */
   readonly now?: () => number;
+  /** Optional native folder picker override for local WS clients (defaults to macOS osascript). */
+  readonly pickNativeDirectories?: NativeDirectoryPicker;
 }
 
 const DIR_NAME_COLLATOR = new Intl.Collator();
@@ -965,6 +971,17 @@ function isClientFrame(value: unknown): value is ClientFrame {
       "path" in value &&
       typeof value.path === "string" &&
       value.path.length <= 4096
+    );
+  }
+  if (obj.t === "requestPickRepositoryDirectories") {
+    const { defaultPath, multiple } = value as { defaultPath?: unknown; multiple?: unknown };
+    return (
+      typeof obj.requestId === "string" &&
+      obj.requestId.length > 0 &&
+      obj.requestId.length <= 128 &&
+      (defaultPath === undefined ||
+        (typeof defaultPath === "string" && defaultPath.length <= 4096)) &&
+      (multiple === undefined || typeof multiple === "boolean")
     );
   }
   if (obj.t === "requestModelCatalog" || obj.t === "requestCommandCatalog") {
@@ -1130,6 +1147,8 @@ export class WsGateway {
   private readonly getCommandCatalog: WsGatewayOptions["getCommandCatalog"];
   private readonly getEngineUsageSnapshot: WsGatewayOptions["getEngineUsageSnapshot"];
   private readonly refreshEngineUsage: WsGatewayOptions["refreshEngineUsage"];
+  private readonly pickNativeDirectoriesHandler: NativeDirectoryPicker;
+  private pickingNativeDirectories = false;
   private readonly localProjectsPath: string | undefined;
   private readonly localChatsPath: string | undefined;
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
@@ -1154,6 +1173,8 @@ export class WsGateway {
     this.getCommandCatalog = options.getCommandCatalog;
     this.getEngineUsageSnapshot = options.getEngineUsageSnapshot;
     this.refreshEngineUsage = options.refreshEngineUsage;
+    this.pickNativeDirectoriesHandler =
+      options.pickNativeDirectories ?? defaultPickNativeDirectories;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
     if (options.mainDb.dbPath && options.mainDb.dbPath !== ":memory:") {
@@ -2439,6 +2460,59 @@ export class WsGateway {
     });
   }
 
+  private async handlePickRepositoryDirectories(
+    client: ClientSubscriptionState,
+    parsed: Extract<ClientFrame, { t: "requestPickRepositoryDirectories" }>,
+  ) {
+    if (client.authContext.mode !== "local") {
+      this.sendFrame(client.ws, {
+        t: "repositoryDirectoryPickResult",
+        requestId: parsed.requestId,
+        supported: false,
+        cancelled: true,
+        paths: [],
+      });
+      return;
+    }
+    if (this.pickingNativeDirectories) {
+      this.sendFrame(client.ws, {
+        t: "repositoryDirectoryPickResult",
+        requestId: parsed.requestId,
+        supported: false,
+        cancelled: true,
+        paths: [],
+        reason: "busy",
+      });
+      return;
+    }
+    this.pickingNativeDirectories = true;
+    try {
+      const result = await this.pickNativeDirectoriesHandler({
+        ...(parsed.defaultPath !== undefined ? { defaultPath: parsed.defaultPath } : {}),
+        ...(parsed.multiple !== undefined ? { multiple: parsed.multiple } : {}),
+      });
+      this.sendFrame(client.ws, {
+        t: "repositoryDirectoryPickResult",
+        requestId: parsed.requestId,
+        supported: result.supported,
+        cancelled: result.cancelled,
+        paths: result.paths,
+        ...(result.reason !== undefined ? { reason: result.reason } : {}),
+      });
+    } catch {
+      this.sendFrame(client.ws, {
+        t: "repositoryDirectoryPickResult",
+        requestId: parsed.requestId,
+        supported: false,
+        cancelled: true,
+        paths: [],
+        reason: "error",
+      });
+    } finally {
+      this.pickingNativeDirectories = false;
+    }
+  }
+
   private handleClientRawMessage(client: ClientSubscriptionState, raw: WebSocket.RawData): void {
     const text =
       typeof raw === "string"
@@ -2490,6 +2564,14 @@ export class WsGateway {
           code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
           message: `Command ${parsed.payload.type} is not allowed for remote scope "${client.authContext.scope}"`,
         });
+      } else if (parsed.t === "requestPickRepositoryDirectories") {
+        this.sendFrame(client.ws, {
+          t: "repositoryDirectoryPickResult",
+          requestId: parsed.requestId,
+          supported: false,
+          cancelled: true,
+          paths: [],
+        });
       }
       return;
     }
@@ -2497,6 +2579,10 @@ export class WsGateway {
     switch (parsed.t) {
       case "requestRepositoryDirectory": {
         void this.listDirectory(client, parsed);
+        break;
+      }
+      case "requestPickRepositoryDirectories": {
+        void this.handlePickRepositoryDirectories(client, parsed);
         break;
       }
       case "requestModelCatalog":

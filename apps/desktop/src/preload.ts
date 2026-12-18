@@ -11,6 +11,7 @@ export const DESKTOP_BRIDGE_GLOBAL = "anyprojectsDesktop";
 export const DESKTOP_IPC_CHANNELS = {
   getStatus: "anyprojects:desktop:get-status",
   getLocalWsToken: "anyprojects:desktop:get-local-ws-token",
+  pickRepositoryDirectories: "anyprojects:desktop:pick-repository-directories",
   drainAndInstallUpdate: "anyprojects:desktop:drain-and-install-update",
   cancelDrain: "anyprojects:desktop:cancel-drain",
   forceInterruptAndDrain: "anyprojects:desktop:force-interrupt-and-drain",
@@ -42,10 +43,25 @@ export interface DesktopActionResult {
   readonly message?: string;
 }
 
+export interface DesktopDirectoryPickerOptions {
+  readonly defaultPath?: string;
+  readonly multiple?: boolean;
+  readonly title?: string;
+}
+
+export interface DesktopDirectoryPickerResult {
+  readonly cancelled: boolean;
+  readonly paths: readonly string[];
+  readonly error?: boolean;
+}
+
 /** API exposed to the renderer as `window.anyprojectsDesktop`. */
 export interface AnyProjectsDesktopBridge {
   getStatus(): Promise<DesktopStatusPayload>;
   getLocalWsToken(): Promise<string | null>;
+  pickRepositoryDirectories(
+    options?: DesktopDirectoryPickerOptions,
+  ): Promise<DesktopDirectoryPickerResult>;
   drainAndInstallUpdate(): Promise<DesktopActionResult>;
   cancelDrain(): Promise<DesktopActionResult>;
   forceInterruptAndDrain(reason?: string): Promise<DesktopActionResult>;
@@ -82,6 +98,11 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
     getStatus: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getStatus) as Promise<DesktopStatusPayload>,
     getLocalWsToken: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken) as Promise<string | null>,
+    pickRepositoryDirectories: (options) =>
+      ipc.invoke(
+        DESKTOP_IPC_CHANNELS.pickRepositoryDirectories,
+        options,
+      ) as Promise<DesktopDirectoryPickerResult>,
     drainAndInstallUpdate: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate) as Promise<DesktopActionResult>,
     cancelDrain: () => ipc.invoke(DESKTOP_IPC_CHANNELS.cancelDrain) as Promise<DesktopActionResult>,

@@ -797,6 +797,7 @@ describe("createElectronHost", () => {
       },
       dialog: {
         showMessageBox: async () => ({ response: 0 }),
+        showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
       },
     };
 
@@ -905,7 +906,10 @@ describe("createElectronHost", () => {
         on() {}
         show() {}
       },
-      dialog: { showMessageBox: async () => ({ response: 0 }) },
+      dialog: {
+        showMessageBox: async () => ({ response: 0 }),
+        showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+      },
       shell: {
         openExternal: async (url: string) => {
           openedExternal.push(url);
@@ -1016,7 +1020,10 @@ describe("createElectronHost", () => {
         on() {}
         show() {}
       },
-      dialog: { showMessageBox: async () => ({ response: 0 }) },
+      dialog: {
+        showMessageBox: async () => ({ response: 0 }),
+        showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+      },
     });
 
     const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-icon-"));
@@ -1074,6 +1081,84 @@ describe("createElectronHost", () => {
       } finally {
         warnSpy.mockRestore();
       }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("opens Electron native openDirectory dialog via pickDirectories", async () => {
+    const calls: { windowArg?: unknown; options: Record<string, unknown> }[] = [];
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-picker-"));
+    try {
+      const host = createElectronHost({
+        app: {
+          whenReady: async () => undefined,
+          on: () => undefined,
+          quit: () => undefined,
+          requestSingleInstanceLock: () => true,
+          getAppPath: () => tmpRoot,
+          isPackaged: false,
+        },
+        ipcMain: {
+          handle: () => undefined,
+          removeHandler: () => undefined,
+        },
+        BrowserWindow: class {
+          show() {}
+          hide() {}
+          focus() {}
+          isDestroyed() {
+            return false;
+          }
+          async loadURL() {}
+          on() {}
+          webContents = { send: () => undefined };
+        },
+        Tray: class {
+          setTitle() {}
+          setToolTip() {}
+          setContextMenu() {}
+          destroy() {}
+        },
+        Menu: { buildFromTemplate: (items: unknown[]) => items },
+        nativeImage: { createEmpty: () => ({}) },
+        Notification: class {
+          static isSupported() {
+            return true;
+          }
+          on() {}
+          show() {}
+        },
+        dialog: {
+          showMessageBox: async () => ({ response: 0 }),
+          showOpenDialog: async (first, second) => {
+            if (second) {
+              calls.push({ windowArg: first, options: second });
+            } else {
+              calls.push({ options: first as Record<string, unknown> });
+            }
+            return { canceled: false, filePaths: [tmpRoot] };
+          },
+        },
+      });
+      const win = host.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
+      const picked = await host.pickDirectories?.({
+        defaultPath: tmpRoot,
+        multiple: true,
+        title: "Select Git repositories",
+        parentWindow: win,
+      });
+      expect(picked).toEqual({ cancelled: false, paths: [tmpRoot] });
+      expect(calls).toEqual([
+        {
+          windowArg: win,
+          options: {
+            properties: ["openDirectory", "multiSelections"],
+            title: "Select Git repositories",
+            defaultPath: tmpRoot,
+          },
+        },
+      ]);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

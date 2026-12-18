@@ -1134,3 +1134,101 @@ describe("Ephemeral Arena previews", () => {
     client.disconnect();
   });
 });
+
+describe("Native repository directory picker", () => {
+  it("prefers window.anyprojectsDesktop.pickRepositoryDirectories when available", async () => {
+    const socket = new MockWebSocket("ws://localhost:43120/ws");
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const client = createWorkspaceWsClient({
+      url: "ws://localhost:43120/ws",
+      store,
+      initialProjectId: "project",
+      createSocket: () => socket,
+    });
+    socket.simulateOpen();
+
+    const picker = vi.fn(async () => ({ cancelled: false, paths: ["/Users/dev/repo-a"] }));
+    const origWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      anyprojectsDesktop: { pickRepositoryDirectories: picker },
+    };
+    try {
+      const result = await client.pickRepositoryDirectories({
+        defaultPath: "/Users/dev",
+        multiple: true,
+        title: "Select Git repositories",
+      });
+      expect(result).toEqual({
+        supported: true,
+        cancelled: false,
+        paths: ["/Users/dev/repo-a"],
+      });
+      expect(picker).toHaveBeenCalledExactlyOnceWith({
+        defaultPath: "/Users/dev",
+        multiple: true,
+        title: "Select Git repositories",
+      });
+      expect(socket.sent.filter((f) => f.t === "requestPickRepositoryDirectories")).toHaveLength(0);
+    } finally {
+      if (origWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = origWindow;
+      }
+      client.dispose();
+    }
+  });
+
+  it("falls back to local WS requestPickRepositoryDirectories when desktop bridge is absent", async () => {
+    const socket = new MockWebSocket("ws://localhost:43120/ws");
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const client = createWorkspaceWsClient({
+      url: "ws://localhost:43120/ws",
+      store,
+      initialProjectId: "project",
+      createSocket: () => socket,
+    });
+    socket.simulateOpen();
+
+    const pending = client.pickRepositoryDirectories({ defaultPath: "/Users/dev", multiple: true });
+    const req = socket.sent.find((f) => f.t === "requestPickRepositoryDirectories");
+    expect(req).toMatchObject({
+      t: "requestPickRepositoryDirectories",
+      defaultPath: "/Users/dev",
+      multiple: true,
+    });
+    if (req?.t !== "requestPickRepositoryDirectories") {
+      throw new Error("Expected requestPickRepositoryDirectories frame");
+    }
+    socket.simulateMessage({
+      t: "repositoryDirectoryPickResult",
+      requestId: req.requestId,
+      supported: true,
+      cancelled: false,
+      paths: ["/Users/dev/repo-a", "/Users/dev/repo-b"],
+    });
+    await expect(pending).resolves.toEqual({
+      supported: true,
+      cancelled: false,
+      paths: ["/Users/dev/repo-a", "/Users/dev/repo-b"],
+    });
+    client.dispose();
+  });
+
+  it("returns unsupported immediately for remote hosts without sending WS frames", async () => {
+    const socket = new MockWebSocket("wss://work.example.org/ws");
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const client = createWorkspaceWsClient({
+      url: "wss://work.example.org/ws",
+      store,
+      initialProjectId: "project",
+      createSocket: () => socket,
+    });
+    socket.simulateOpen();
+
+    const result = await client.pickRepositoryDirectories({ multiple: false });
+    expect(result).toEqual({ supported: false, cancelled: true, paths: [] });
+    expect(socket.sent.filter((f) => f.t === "requestPickRepositoryDirectories")).toHaveLength(0);
+    client.dispose();
+  });
+});

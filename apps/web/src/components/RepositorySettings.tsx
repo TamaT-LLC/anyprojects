@@ -1,6 +1,13 @@
-import type { ProjectRepository } from "@anyprojects/contracts";
-import { createSignal, For, Show } from "solid-js";
+import type { ProjectRepository, RepositoryDirectory } from "@anyprojects/contracts";
+import { FolderOpen } from "lucide";
+import { batch, createSignal, For, onCleanup, Show } from "solid-js";
+import { folderLabel, parentDirOf } from "../path-utils.js";
+import type {
+  PickRepositoryDirectoriesOptions,
+  PickRepositoryDirectoriesResult,
+} from "../ws-client.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
+import { Icon } from "./Icon.js";
 import {
   type ChangeRepository,
   type RepositoryAction,
@@ -12,14 +19,92 @@ export function RepositorySettings(props: {
   repositories: readonly ProjectRepository[];
   editable: boolean;
   onChange: ChangeRepository;
+  pickDirectory?: (
+    options?: PickRepositoryDirectoriesOptions,
+  ) => Promise<PickRepositoryDirectoriesResult>;
+  listDirectory?: (path: string) => Promise<RepositoryDirectory | null>;
 }) {
   const [path, setPath] = createSignal("");
   const [branch, setBranch] = createSignal("main");
   const [adding, setAdding] = createSignal(false);
   const [pending, setPending] = createSignal(false);
+  const [pickingFolder, setPickingFolder] = createSignal(false);
+  const [browsing, setBrowsing] = createSignal(false);
+  const [loadingDirectory, setLoadingDirectory] = createSignal(false);
+  const [browseFailed, setBrowseFailed] = createSignal(false);
+  const [directory, setDirectory] = createSignal<RepositoryDirectory | null>(null);
   const [error, setError] = createSignal<string>();
   const [disconnectId, setDisconnectId] = createSignal<string>();
-  const disabled = () => !props.editable || pending();
+  let mounted = true;
+  let browseRequest = 0;
+  onCleanup(() => {
+    mounted = false;
+    browseRequest++;
+  });
+  const disabled = () => !props.editable || pending() || pickingFolder();
+  const closeBrowser = () => {
+    browseRequest++;
+    batch(() => {
+      setBrowsing(false);
+      setLoadingDirectory(false);
+      setBrowseFailed(false);
+      setDirectory(null);
+    });
+  };
+  const browseDirectory = async (target: string) => {
+    if (!props.listDirectory) return;
+    const id = ++browseRequest;
+    batch(() => {
+      setError(undefined);
+      setBrowsing(true);
+      setLoadingDirectory(true);
+      setBrowseFailed(false);
+      setDirectory(null);
+    });
+    const result = await props.listDirectory(target);
+    if (!mounted || id !== browseRequest) return;
+    batch(() => {
+      setLoadingDirectory(false);
+      setDirectory(result);
+      setBrowseFailed(!result);
+    });
+  };
+  const handleChooseFolder = async () => {
+    if ((!props.pickDirectory && !props.listDirectory) || disabled()) return;
+    setError(undefined);
+    const defaultPath = path().trim() || parentDirOf(props.repositories[0]?.rootPath) || undefined;
+    if (!props.pickDirectory) {
+      void browseDirectory(defaultPath ?? "");
+      return;
+    }
+    setPickingFolder(true);
+    let result: PickRepositoryDirectoriesResult;
+    try {
+      result = await props.pickDirectory({
+        ...(defaultPath ? { defaultPath } : {}),
+        multiple: false,
+        title: "Select Git repository",
+      });
+    } catch {
+      result = { supported: false, cancelled: true, paths: [] };
+    }
+    if (!mounted) return;
+    setPickingFolder(false);
+    if (!result.supported) {
+      if (result.reason === "busy") {
+        setError("Another folder picker is already open.");
+      } else if (props.listDirectory) {
+        void browseDirectory(defaultPath ?? "");
+      } else {
+        setError("Folder picker is unavailable in this environment. Enter the path manually.");
+      }
+      return;
+    }
+    if (!result.cancelled && result.paths[0]) {
+      setPath(result.paths[0]);
+      closeBrowser();
+    }
+  };
   const change = (action: RepositoryAction) => {
     if (disabled()) return;
     setError(undefined);
@@ -31,6 +116,7 @@ export function RepositorySettings(props: {
         setPath("");
         setBranch("main");
         setAdding(false);
+        closeBrowser();
       }
     });
   };
@@ -114,16 +200,104 @@ export function RepositorySettings(props: {
         >
           <label class="block text-xs text-zinc-300">
             Local repository path
-            <input
-              required
-              disabled={disabled()}
-              class="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 p-2"
-              value={path()}
-              spellcheck={false}
-              placeholder="/path/to/repository"
-              onInput={(ev) => setPath(ev.currentTarget.value)}
-            />
+            <div class="mt-1 flex items-center gap-2">
+              <input
+                required
+                disabled={disabled()}
+                class="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-950 p-2"
+                value={path()}
+                spellcheck={false}
+                placeholder="/path/to/repository"
+                onInput={(ev) => setPath(ev.currentTarget.value)}
+              />
+              <Show when={props.pickDirectory || props.listDirectory}>
+                <button
+                  type="button"
+                  class="ap-small inline-flex shrink-0 items-center gap-1.5"
+                  disabled={disabled()}
+                  onClick={() => void handleChooseFolder()}
+                >
+                  <Icon name={FolderOpen} size={14} />
+                  <span>{pickingFolder() ? "Choosing…" : "Choose folder…"}</span>
+                </button>
+              </Show>
+            </div>
           </label>
+          <Show when={browsing()}>
+            <div class="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-medium text-zinc-200">Folder on daemon host</span>
+                <button type="button" class="ap-small" onClick={closeBrowser}>
+                  Close
+                </button>
+              </div>
+              <Show when={loadingDirectory()}>
+                <p role="status" class="text-zinc-400">
+                  Loading folders…
+                </p>
+              </Show>
+              <Show when={browseFailed()}>
+                <p role="alert" class="text-rose-300">
+                  Cannot list folders. Check the path or enter it manually.
+                </p>
+              </Show>
+              <Show when={directory()}>
+                {(dir) => (
+                  <>
+                    <div class="flex items-center justify-between gap-2">
+                      <span
+                        class="min-w-0 truncate font-mono text-[11px] text-zinc-200"
+                        title={dir().path}
+                      >
+                        {folderLabel(dir().path)}
+                      </span>
+                      <span class="shrink-0 text-[11px] text-zinc-400">
+                        {dir().isRepository ? "Git repository" : "Choose a Git repository"}
+                      </span>
+                    </div>
+                    <div class="ap-scroll max-h-40 overflow-y-auto">
+                      <Show when={dir().parent}>
+                        {(parent) => (
+                          <button
+                            type="button"
+                            class="block w-full rounded p-1.5 text-left text-zinc-400 hover:bg-white/10"
+                            onClick={() => void browseDirectory(parent())}
+                          >
+                            ↑ Parent folder
+                          </button>
+                        )}
+                      </Show>
+                      <For each={dir().folders}>
+                        {(folder) => (
+                          <button
+                            type="button"
+                            class="flex w-full items-center gap-2 rounded p-1.5 text-left hover:bg-white/10"
+                            onClick={() => void browseDirectory(folder.path)}
+                          >
+                            <Icon name={FolderOpen} size={14} class="shrink-0 text-sky-300" />
+                            <span class="truncate">{folder.name}</span>
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                    <div class="flex justify-end">
+                      <button
+                        type="button"
+                        class="ap-small"
+                        disabled={!dir().isRepository}
+                        onClick={() => {
+                          setPath(dir().path);
+                          closeBrowser();
+                        }}
+                      >
+                        Use this folder
+                      </button>
+                    </div>
+                  </>
+                )}
+              </Show>
+            </div>
+          </Show>
           <label class="block text-xs text-zinc-300">
             Base branch
             <input
@@ -142,6 +316,7 @@ export function RepositorySettings(props: {
               onClick={() => {
                 setAdding(false);
                 setError(undefined);
+                closeBrowser();
               }}
             >
               Cancel

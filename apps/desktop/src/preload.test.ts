@@ -64,6 +64,11 @@ describe("preload desktop bridge", () => {
     fake.setNextResult(statusPayload);
     await expect(bridge.getStatus()).resolves.toEqual(statusPayload);
 
+    fake.setNextResult({ cancelled: false, paths: ["/tmp/repo-a"] });
+    await expect(
+      bridge.pickRepositoryDirectories({ defaultPath: "/tmp", multiple: true }),
+    ).resolves.toEqual({ cancelled: false, paths: ["/tmp/repo-a"] });
+
     fake.setNextResult({ ok: true });
     await expect(bridge.drainAndInstallUpdate()).resolves.toEqual({ ok: true });
     await expect(bridge.cancelDrain()).resolves.toEqual({ ok: true });
@@ -71,6 +76,10 @@ describe("preload desktop bridge", () => {
 
     expect(fake.invoked).toEqual([
       { channel: DESKTOP_IPC_CHANNELS.getStatus, args: [] },
+      {
+        channel: DESKTOP_IPC_CHANNELS.pickRepositoryDirectories,
+        args: [{ defaultPath: "/tmp", multiple: true }],
+      },
       { channel: DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, args: [] },
       { channel: DESKTOP_IPC_CHANNELS.cancelDrain, args: [] },
       { channel: DESKTOP_IPC_CHANNELS.forceInterruptAndDrain, args: ["manual"] },

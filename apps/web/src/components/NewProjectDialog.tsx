@@ -6,6 +6,11 @@ import {
 } from "@anyprojects/contracts";
 import { ChevronDown, FolderOpen, X } from "lucide";
 import { batch, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { parentDirOf } from "../path-utils.js";
+import type {
+  PickRepositoryDirectoriesOptions,
+  PickRepositoryDirectoriesResult,
+} from "../ws-client.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 
@@ -14,6 +19,9 @@ export interface NewProjectDialogProps {
   readonly projectName: string;
   readonly paths: readonly string[];
   readonly listDirectory: (path: string) => Promise<RepositoryDirectory | null>;
+  readonly pickDirectories?: (
+    options?: PickRepositoryDirectoriesOptions,
+  ) => Promise<PickRepositoryDirectoriesResult>;
   readonly baseBranch: string;
   readonly coordEngine: EngineId;
   readonly workerEngine: EngineId;
@@ -34,17 +42,22 @@ export interface NewProjectDialogProps {
 export function NewProjectDialog(props: NewProjectDialogProps) {
   let dialog!: HTMLDialogElement;
   let projectNameInput: HTMLInputElement | undefined;
+  let addRepoButton: HTMLButtonElement | undefined;
   const [picking, setPicking] = createSignal(false);
+  const [nativePicking, setNativePicking] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
   const [directory, setDirectory] = createSignal<RepositoryDirectory | null>(null);
   const [path, setPath] = createSignal("");
   const [failed, setFailed] = createSignal(false);
+  const [pickError, setPickError] = createSignal<string | undefined>(undefined);
   const atLimit = () => props.paths.length >= MAX_INITIAL_REPOSITORIES;
   const primary = () => props.paths[0] ?? "";
   let request = 0;
+  let mounted = true;
   async function browse(target: string) {
     const id = ++request;
     batch(() => {
+      setPickError(undefined);
       setPicking(true);
       setPath(target);
       setLoading(true);
@@ -60,6 +73,108 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
       if (result) setPath(result.path);
     });
   }
+  async function pickWithNativeDialog() {
+    if (!props.pickDirectories) {
+      void browse(directory()?.parent ?? "");
+      return;
+    }
+    const remaining = MAX_INITIAL_REPOSITORIES - props.paths.length;
+    if (remaining <= 0) return;
+    setPickError(undefined);
+    setNativePicking(true);
+    let fallbackToBrowse = false;
+    try {
+      const defaultPath = directory()?.parent ?? parentDirOf(props.paths[props.paths.length - 1]);
+      let result: PickRepositoryDirectoriesResult;
+      try {
+        result = await props.pickDirectories({
+          ...(defaultPath ? { defaultPath } : {}),
+          multiple: remaining > 1,
+          title: remaining > 1 ? "Select Git repositories" : "Select Git repository",
+        });
+      } catch {
+        result = { supported: false, cancelled: true, paths: [] };
+      }
+      if (!mounted) return;
+      if (!result.supported) {
+        if (result.reason === "busy") {
+          setPickError("Another folder picker is already open.");
+          return;
+        }
+        fallbackToBrowse = true;
+        return;
+      }
+      if (result.cancelled || result.paths.length === 0) {
+        return;
+      }
+      const uniqueRaw: string[] = [];
+      for (const rawPath of result.paths) {
+        const normalized = rawPath.trimStart();
+        if (normalized && !uniqueRaw.includes(normalized)) {
+          uniqueRaw.push(normalized);
+        }
+      }
+      if (uniqueRaw.length === 0) {
+        return;
+      }
+      const checked = await Promise.all(
+        uniqueRaw.map(async (candidate) => ({
+          candidate,
+          dir: await props.listDirectory(candidate),
+        })),
+      );
+      if (!mounted) return;
+      const current = new Set(props.paths);
+      const room = Math.max(0, MAX_INITIAL_REPOSITORIES - props.paths.length);
+      const accepted: string[] = [];
+      const rejected: string[] = [];
+      let skippedDuplicate = false;
+      let truncatedByLimit = false;
+      for (const { candidate, dir } of checked) {
+        if (!dir?.isRepository) {
+          rejected.push(candidate);
+          continue;
+        }
+        if (current.has(dir.path) || accepted.includes(dir.path)) {
+          skippedDuplicate = true;
+          continue;
+        }
+        if (accepted.length >= room) {
+          truncatedByLimit = true;
+          continue;
+        }
+        accepted.push(dir.path);
+      }
+      if (accepted.length > 0) {
+        props.onPathsChange([...props.paths, ...accepted]);
+      }
+      const messages: string[] = [];
+      if (rejected.length > 0) {
+        const names = rejected.map((p) => props.inferName(p) || p).join(", ");
+        messages.push(`Not a Git repository: ${names}`);
+      }
+      if (truncatedByLimit) {
+        messages.push(
+          accepted.length > 0
+            ? `Added ${accepted.length} ${accepted.length === 1 ? "repository" : "repositories"} (maximum ${MAX_INITIAL_REPOSITORIES}).`
+            : `Maximum ${MAX_INITIAL_REPOSITORIES} repositories reached.`,
+        );
+      }
+      if (messages.length === 0 && accepted.length === 0 && skippedDuplicate) {
+        messages.push("Already selected.");
+      }
+      if (messages.length > 0) {
+        setPickError(messages.join(" "));
+      }
+    } finally {
+      if (mounted) {
+        setNativePicking(false);
+        if (fallbackToBrowse) {
+          void browse(directory()?.parent ?? "");
+        }
+      }
+    }
+  }
   function closePicker() {
     request++;
     setPicking(false);
@@ -74,9 +189,14 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
 
   onMount(() => {
     dialog.showModal();
-    if (props.focusPath && !atLimit()) void browse("");
-    else projectNameInput?.focus();
+    if (props.focusPath && !atLimit()) {
+      if (props.pickDirectories) addRepoButton?.focus();
+      else void browse("");
+    } else {
+      projectNameInput?.focus();
+    }
     onCleanup(() => {
+      mounted = false;
       request++;
       if (dialog.open) dialog.close();
     });
@@ -158,15 +278,32 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                 </div>
               )}
             </For>
-            <button
-              type="button"
-              class="rounded-lg border border-dashed border-white/25 py-2 text-sky-300 hover:bg-white/5"
-              aria-expanded={picking()}
-              disabled={atLimit() || picking() || !props.isConnected || !props.canEdit}
-              onClick={() => void browse(directory()?.parent ?? "")}
-            >
-              + Add repository
-            </button>
+            <div class="flex items-center gap-2">
+              <button
+                ref={addRepoButton}
+                type="button"
+                class="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/25 py-2 text-sky-300 hover:bg-white/5"
+                aria-expanded={picking()}
+                disabled={
+                  atLimit() || picking() || nativePicking() || !props.isConnected || !props.canEdit
+                }
+                onClick={() => void pickWithNativeDialog()}
+              >
+                <Icon name={FolderOpen} size={15} />
+                <span>{nativePicking() ? "Choosing folder…" : "+ Add repository"}</span>
+              </button>
+              <Show when={props.pickDirectories && !picking() && !atLimit()}>
+                <button
+                  type="button"
+                  class="ap-small shrink-0"
+                  disabled={nativePicking() || !props.isConnected || !props.canEdit}
+                  onClick={() => void browse(directory()?.parent ?? "")}
+                >
+                  Enter path
+                </button>
+              </Show>
+            </div>
+            <Show when={pickError()}>{(message) => <p role="alert">{message()}</p>}</Show>
             <Show when={atLimit()}>
               <p>Add more repositories in Settings after creating the project.</p>
             </Show>
@@ -338,6 +475,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             class="ap-primary"
             disabled={
               picking() ||
+              nativePicking() ||
               props.creatingProject ||
               !props.isConnected ||
               !props.canEdit ||
