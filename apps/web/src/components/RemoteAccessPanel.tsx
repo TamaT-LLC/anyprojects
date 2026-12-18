@@ -181,6 +181,8 @@ export interface ResolvedCompanionTransportDefaults {
   readonly sleepPolicy: RemoteSleepPolicy;
   readonly caffeinateActive: boolean;
   readonly mdnsActive: boolean;
+  readonly lanError?: string | undefined;
+  readonly mdnsError?: string | undefined;
   readonly cloudflaredRunning: boolean;
   readonly cloudflaredPublicUrl: string | null;
   readonly cloudflaredError?: string | undefined;
@@ -212,6 +214,8 @@ export function resolveCompanionTransportDefaults(
     sleepPolicy: status.sleepPolicy,
     caffeinateActive: status.caffeinateActive,
     mdnsActive: status.mdnsActive,
+    ...(status.lanError !== undefined ? { lanError: status.lanError } : {}),
+    ...(status.mdnsError !== undefined ? { mdnsError: status.mdnsError } : {}),
     cloudflaredRunning: status.cloudflaredRunning,
     cloudflaredPublicUrl: status.cloudflaredPublicUrl,
     ...(status.cloudflaredError !== undefined ? { cloudflaredError: status.cloudflaredError } : {}),
@@ -224,6 +228,85 @@ export function formatPairingExpiryText(expiresAt: number, nowMs: number): strin
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   return remainingSec === 0 ? "Expired" : `Expires in ${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+export interface MobilePairingReadiness {
+  readonly ready: boolean;
+  readonly status: "ready" | "no_transports" | "starting";
+  readonly message: string | null;
+  readonly suggestEnableLan: boolean;
+}
+
+export function evaluateMobilePairingReadiness(
+  companion: Pick<
+    ResolvedCompanionTransportDefaults,
+    "lanEnabled" | "tailscaleEnabled" | "cloudflaredEnabled" | "activeRoutes"
+  >,
+): MobilePairingReadiness {
+  if (companion.activeRoutes.length > 0) {
+    return { ready: true, status: "ready", message: null, suggestEnableLan: false };
+  }
+  if (companion.lanEnabled || companion.tailscaleEnabled || companion.cloudflaredEnabled) {
+    return {
+      ready: false,
+      status: "starting",
+      message: "Waiting for an enabled transport to become active before generating a QR code.",
+      suggestEnableLan: !companion.lanEnabled,
+    };
+  }
+  return {
+    ready: false,
+    status: "no_transports",
+    message:
+      "Enable at least one transport above (LAN Direct, Tailscale, or Cloudflare Tunnel) before generating a QR code.",
+    suggestEnableLan: true,
+  };
+}
+
+export interface IssuedQrRouteState {
+  readonly status: "current" | "empty" | "stale";
+  readonly message: string | null;
+}
+
+export function evaluateIssuedQrRouteState(
+  ticketRoutes: readonly CompanionRouteEndpoint[],
+  activeRoutes: readonly CompanionRouteEndpoint[],
+): IssuedQrRouteState {
+  if (ticketRoutes.length === 0) {
+    return {
+      status: "empty",
+      message:
+        "This QR code has no active connection routes and cannot connect. Enable a transport above and generate a new QR code.",
+    };
+  }
+  if (activeRoutes.length === 0) {
+    return {
+      status: "stale",
+      message:
+        "No companion routes are currently active. Enable a transport above and generate a new QR code.",
+    };
+  }
+  const toKeySet = (routes: readonly CompanionRouteEndpoint[]) =>
+    new Set(routes.map((route) => `${route.kind}:${route.wsUrl}`));
+  const ticketKeys = toKeySet(ticketRoutes);
+  const activeKeys = toKeySet(activeRoutes);
+  if (ticketKeys.size !== activeKeys.size) {
+    return {
+      status: "stale",
+      message:
+        "Active routes changed since this QR code was generated. Generate a new QR code to include the latest routes.",
+    };
+  }
+  for (const key of ticketKeys) {
+    if (!activeKeys.has(key)) {
+      return {
+        status: "stale",
+        message:
+          "Active routes changed since this QR code was generated. Generate a new QR code to include the latest routes.",
+      };
+    }
+  }
+  return { status: "current", message: null };
 }
 
 export interface IssueDeviceTokenFormInput {
@@ -284,6 +367,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
   const isLocal = createMemo(() => props.authContext.mode === "local");
   const serveActive = createMemo(() => props.tailscaleStatus?.serveActive === true);
   const companion = createMemo(() => resolveCompanionTransportDefaults(props.companionStatus));
+  const pairingReadiness = createMemo(() => evaluateMobilePairingReadiness(companion()));
   const tailscaleRoutePublished = createMemo(() =>
     companion().activeRoutes.some((route) => route.kind === "tailscale"),
   );
@@ -473,7 +557,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
   };
 
   const handleIssueMobileQr = () => {
-    if (!props.isConnected || !canIssueMobilePairing()) {
+    if (!props.isConnected || !canIssueMobilePairing() || !pairingReadiness().ready) {
       return;
     }
     const name = mobileDeviceName().trim();
@@ -615,6 +699,13 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             {companion().lanEnabled ? "On" : "Off"}
           </button>
         </div>
+        <Show when={companion().lanError ?? companion().mdnsError}>
+          {(err) => (
+            <p class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words">
+              {err()}
+            </p>
+          )}
+        </Show>
 
         {/* 2. Tailscale route toggle */}
         <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
@@ -909,10 +1000,36 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
               )}
             </For>
           </fieldset>
+          <Show when={!pairingReadiness().ready}>
+            <div
+              role="status"
+              data-pairing-readiness={pairingReadiness().status}
+              class="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-950/35 px-2.5 py-2 text-[11px] text-amber-100"
+            >
+              <p>{pairingReadiness().message}</p>
+              <Show
+                when={
+                  pairingReadiness().suggestEnableLan &&
+                  props.isConnected &&
+                  canConfigureCompanion() &&
+                  props.onConfigureCompanionTransports
+                }
+              >
+                <button
+                  type="button"
+                  aria-label="Enable LAN Direct"
+                  onClick={() => props.onConfigureCompanionTransports?.({ lanEnabled: true })}
+                  class="rounded border border-amber-400/40 bg-amber-500/20 px-2 py-1 text-[10.5px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                >
+                  Enable LAN Direct
+                </button>
+              </Show>
+            </div>
+          </Show>
           <button
             type="button"
             aria-label="Pair Mobile App (QR)"
-            disabled={!props.isConnected || !canIssueMobilePairing()}
+            disabled={!props.isConnected || !canIssueMobilePairing() || !pairingReadiness().ready}
             onClick={handleIssueMobileQr}
             class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
           >
@@ -932,6 +1049,50 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     {formatPairingExpiryText(qrData().ticket.expiresAt, pairingNowMs())}
                   </span>
                 </div>
+                <section class="flex flex-wrap gap-1" aria-label="QR Code Routes">
+                  <Show
+                    when={qrData().ticket.routes.length > 0}
+                    fallback={
+                      <span class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[9.5px] text-rose-200">
+                        No routes
+                      </span>
+                    }
+                  >
+                    <For each={qrData().ticket.routes}>
+                      {(route) => (
+                        <span
+                          class="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[9.5px] text-sky-200"
+                          title={route.wsUrl}
+                        >
+                          {route.label ?? route.kind}
+                        </span>
+                      )}
+                    </For>
+                  </Show>
+                </section>
+                <Show
+                  when={(() => {
+                    const state = evaluateIssuedQrRouteState(
+                      qrData().ticket.routes,
+                      companion().activeRoutes,
+                    );
+                    return state.status !== "current" ? state : undefined;
+                  })()}
+                >
+                  {(routeWarning) => (
+                    <p
+                      role="alert"
+                      data-pairing-qr-route-state={routeWarning().status}
+                      class={`rounded border px-2.5 py-1.5 text-[10.5px] ${
+                        routeWarning().status === "empty"
+                          ? "border-rose-500/40 bg-rose-950/40 text-rose-200"
+                          : "border-amber-500/40 bg-amber-950/40 text-amber-200"
+                      }`}
+                    >
+                      {routeWarning().message}
+                    </p>
+                  )}
+                </Show>
                 <Show
                   when={qrData().qr}
                   fallback={

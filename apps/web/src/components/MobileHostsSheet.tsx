@@ -230,8 +230,9 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                   when={props.hosts.length > 0}
                   fallback={
                     <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 px-4 py-5 text-center text-xs text-zinc-400">
-                      No Macs paired yet. Open Remote Access on your desktop, click “Pair Mobile App
-                      (QR)”, and scan it using “Scan Pairing QR” above.
+                      No Macs paired yet. Open Remote Access on your desktop, enable LAN Direct,
+                      Tailscale, or Cloudflare Tunnel, click “Pair Mobile App (QR)”, and scan it
+                      using “Scan Pairing QR” above.
                     </div>
                   }
                 >

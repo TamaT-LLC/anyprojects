@@ -20,6 +20,8 @@ import {
   resolvePushPrivacyMode,
 } from "../src/components/MobileHostsSheet.js";
 import {
+  evaluateIssuedQrRouteState,
+  evaluateMobilePairingReadiness,
   formatPairingExpiryText,
   resolveCompanionTransportDefaults,
 } from "../src/components/RemoteAccessPanel.js";
@@ -698,6 +700,59 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       s3?.simulateClose(4403);
       expect(client.authState()).toBe("remoteRevoked");
       expect(resolvePendingAuthGate(client.authState(), false)).toBe("remoteRevoked");
+
+      // Pairing readiness & issued QR route state helpers
+      const allOff = resolveCompanionTransportDefaults(null);
+      expect(evaluateMobilePairingReadiness(allOff)).toMatchObject({
+        ready: false,
+        status: "no_transports",
+        suggestEnableLan: true,
+      });
+      const tailscaleStartingStatus: CompanionTransportStatus = {
+        hostId: "h1",
+        hostName: "Mac",
+        hostPublicKeyBase64Url: "pub",
+        hostKeyFingerprint: "fp",
+        lanEnabled: false,
+        lanPort: null,
+        lanError: "bind EADDRINUSE",
+        mdnsActive: false,
+        mdnsError: "dns-sd failed",
+        tailscaleEnabled: true,
+        cloudflaredEnabled: false,
+        cloudflaredMode: { kind: "quick" },
+        cloudflaredRunning: false,
+        cloudflaredPublicUrl: null,
+        sleepPolicy: "ac_only",
+        caffeinateActive: false,
+        activeRoutes: [],
+      };
+      const tailscaleStarting = resolveCompanionTransportDefaults(tailscaleStartingStatus);
+      expect(tailscaleStarting.lanError).toBe("bind EADDRINUSE");
+      expect(tailscaleStarting.mdnsError).toBe("dns-sd failed");
+      expect(evaluateMobilePairingReadiness(tailscaleStarting)).toMatchObject({
+        ready: false,
+        status: "starting",
+        suggestEnableLan: true,
+      });
+      const lanStarting = { ...tailscaleStarting, lanEnabled: true };
+      expect(evaluateMobilePairingReadiness(lanStarting).suggestEnableLan).toBe(false);
+
+      const lanRoute = { kind: "lan" as const, wsUrl: "ws://192.168.1.10:43121/ws", label: "LAN" };
+      const tsRoute = {
+        kind: "tailscale" as const,
+        wsUrl: "wss://mac.ts.net:8443/ws",
+        label: "Tailscale",
+      };
+      expect(
+        evaluateMobilePairingReadiness({ ...lanStarting, activeRoutes: [lanRoute] }).ready,
+      ).toBe(true);
+      expect(evaluateIssuedQrRouteState([], [lanRoute]).status).toBe("empty");
+      expect(evaluateIssuedQrRouteState([lanRoute], []).status).toBe("stale");
+      expect(evaluateIssuedQrRouteState([lanRoute, tsRoute], [tsRoute, lanRoute]).status).toBe(
+        "current",
+      );
+      expect(evaluateIssuedQrRouteState([lanRoute], [lanRoute, tsRoute]).status).toBe("stale");
       expect(resolvePendingAuthGate(client.authState(), true)).toBeNull();
       expect(resolvePendingAuthGate("remoteAuthRequired", false)).toBe("remoteAuthRequired");
       expect(resolvePendingAuthGate("remoteAuthRequired", true)).toBeNull();

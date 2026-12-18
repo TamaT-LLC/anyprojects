@@ -4,7 +4,7 @@ import {
 } from "@anyprojects/contracts";
 import { getMobileBridge, isMobileShell, type MobileHostStateSnapshot } from "@anyprojects/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createMobileShellRuntime } from "../src/main.js";
+import { createMobileShellRuntime, PAIRING_NO_ROUTES_ERROR } from "../src/main.js";
 import {
   createInMemorySecureStorageFallback,
   resolveNativePlugins,
@@ -1573,5 +1573,59 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
         (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;
       }
     }
+  });
+
+  it("rejects pairing QR codes and deep links that contain no active routes without mutating pendingPairing", async () => {
+    const identity = await createTestHostIdentity("host_no_routes", "Offline Mac");
+    const emptyPayload: MobilePairingTicketQrPayload = {
+      v: 1,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      hostPubKey: identity.hostPubKey,
+      ticketId: "tkt_empty_routes",
+      ticketSecret: "sec_empty_routes",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "Pixel",
+      scope: "full",
+      routes: [],
+    };
+    const deepLink = buildMobilePairingDeepLink(emptyPayload);
+    const urlListeners: Array<(ev: { url: string }) => void> = [];
+    const runtime = await createMobileShellRuntime({
+      plugins: {
+        secureStorage: createInMemorySecureStorageFallback(),
+        barcodeScanner: {
+          isSupported: async () => ({ supported: true }),
+          requestPermissions: async () => ({ camera: "granted" }),
+          scan: async () => ({ barcodes: [{ rawValue: JSON.stringify(emptyPayload) }] }),
+        },
+        app: {
+          addListener: (eventName, cb) => {
+            if (eventName === "appUrlOpen") {
+              urlListeners.push(cb as (ev: { url: string }) => void);
+            }
+            return { remove() {} };
+          },
+        },
+      },
+    });
+    await runtime.prepareLaunch();
+    const snapshots: MobileHostStateSnapshot[] = [];
+    runtime.bridge.onHostStateChanged((snap) => snapshots.push(snap));
+
+    await expect(runtime.bridge.scanPairingQr()).rejects.toThrow(PAIRING_NO_ROUTES_ERROR);
+    expect(runtime.vault.getPendingPairing()).toBeNull();
+    expect(snapshots.at(-1)?.pairingError).toBe(PAIRING_NO_ROUTES_ERROR);
+
+    snapshots.length = 0;
+    for (const cb of urlListeners) {
+      cb({ url: deepLink });
+    }
+    await vi.waitFor(() => {
+      expect(snapshots.at(-1)?.pairingError).toBe(PAIRING_NO_ROUTES_ERROR);
+    });
+    expect(runtime.vault.getPendingPairing()).toBeNull();
+
+    await runtime.stop();
   });
 });
