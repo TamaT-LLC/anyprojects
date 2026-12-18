@@ -1,5 +1,12 @@
 import type { MediaArtifact } from "@anyprojects/contracts";
 
+export type TableAlignment = "left" | "center" | "right" | null;
+
+export interface TaskListItem {
+  readonly checked: boolean;
+  readonly text: string;
+}
+
 export type MarkdownBlock =
   | {
       readonly key: string;
@@ -17,10 +24,19 @@ export type MarkdownBlock =
     }
   | {
       readonly key: string;
+      readonly type: "table";
+      readonly headers: readonly string[];
+      readonly alignments: readonly TableAlignment[];
+      readonly rows: readonly (readonly string[])[];
+      readonly closed: boolean;
+    }
+  | {
+      readonly key: string;
       readonly type: "list";
       readonly ordered: boolean;
       readonly start?: number;
       readonly items: readonly string[];
+      readonly children?: readonly (readonly MarkdownBlock[] | undefined)[];
       readonly closed: boolean;
     }
   | {
@@ -46,6 +62,7 @@ export type InlineToken =
   | { readonly type: "code"; readonly value: string }
   | { readonly type: "strong"; readonly value: string }
   | { readonly type: "em"; readonly value: string }
+  | { readonly type: "del"; readonly value: string }
   | { readonly type: "image"; readonly alt: string; readonly src: string }
   | { readonly type: "link"; readonly label: string; readonly href: string };
 
@@ -65,19 +82,58 @@ const EMPTY_STATE: IncrementalParseState = {
   tailBlocks: [],
 };
 
+const MAX_NESTED_BLOCK_DEPTH = 4;
+
 // Backtick fences cannot contain backticks in their info string (CommonMark §4.5); tilde fences allow any info string.
 const FENCE_OPEN_RE = /^[ \t]*(`{3,}(?=[^`]*$)|~{3,})[ \t]*(\S*).*$/;
 const PARTIAL_FENCE_PREFIX_RE = /^[ \t]*(?:`{1,2}|~{1,2})$/;
 const HR_RE = /^(\*{3,}|-{3,}|_{3,})\s*$/;
 const HEADING_RE = /^(#{1,6})\s+(.*)$/;
+const TRAILING_HASHES_RE = /\s+#+\s*$/;
 const BLOCKQUOTE_RE = /^\s*>\s?/;
 const UL_RE = /^\s*[-*+]\s+(.*)$/;
 const OL_RE = /^\s*(\d+)\.\s+(.*)$/;
 const LIST_CONT_RE = /^\s{2,}\S/;
+const TASK_LIST_ITEM_RE = /^\[([ xX])\](?:\s+(.*)|)$/;
+const TABLE_DELIM_CELL_RE = /^:?-{1,}:?$/;
 const PARA_BREAK_RE =
   /^(?:[ \t]*(?:`{3,}(?=[^`]*$)|~{3,})|#{1,6}\s+|\s*>\s?|\s*[-*+]\s+|\s*\d+\.\s+)/;
-const INLINE_TOKEN_RE =
-  /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(\*[^*\n]+?\*)|(!\[([^\]\n]*)\]\(([^)\s]+)\))|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+const ESCAPABLE_PUNCTUATION = new Set([
+  "\\",
+  "`",
+  "*",
+  "_",
+  "{",
+  "}",
+  "[",
+  "]",
+  "(",
+  ")",
+  "#",
+  "+",
+  "-",
+  ".",
+  "!",
+  "~",
+  "|",
+  ">",
+]);
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+function isWhitespaceChar(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (code <= 32) {
+    return isAsciiWhitespace(code);
+  }
+  if (code < 160) {
+    return false;
+  }
+  return /\s/.test(text[index] ?? "");
+}
 
 function firstNonWhitespaceInRange(text: string, from: number, to: number): number {
   let i = from;
@@ -86,7 +142,7 @@ function firstNonWhitespaceInRange(text: string, from: number, to: number): numb
     if (c > 32 && (c < 160 || !/\s/.test(text[i] ?? ""))) {
       return i;
     }
-    if (c <= 32 && c !== 32 && c !== 9 && c !== 13 && c !== 10 && c !== 12 && c !== 11) {
+    if (c <= 32 && !isAsciiWhitespace(c)) {
       return i;
     }
     i += 1;
@@ -157,6 +213,234 @@ function stripLeadingIndent(line: string, indentChars: number): string {
   return drop > 0 ? line.slice(drop) : line;
 }
 
+function findClosingBackticks(text: string, from: number, tickLen: number, limit: number): number {
+  let i = from;
+  while (i < limit) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10) {
+      return -1;
+    }
+    if (ch === 96) {
+      let run = 1;
+      while (i + run < limit && text.charCodeAt(i + run) === 96) {
+        run += 1;
+      }
+      if (run === tickLen) {
+        return i;
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Splits a single GFM pipe-table row into trimmed cells.
+ * Respects escaped pipes (`\|`) and pipes inside inline backtick code spans.
+ * Returns `null` when the line contains no unescaped table pipe or yields zero cells.
+ */
+function splitTableRow(line: string): string[] | null {
+  if (line.indexOf("|") === -1) {
+    return null;
+  }
+  const len = line.length;
+  const cells: string[] = [];
+  let current = "";
+  let hasPipe = false;
+  let i = 0;
+
+  while (i < len) {
+    const ch = line.charCodeAt(i);
+    if (ch === 92 /* \ */ && i + 1 < len && line.charCodeAt(i + 1) === 124 /* | */) {
+      current += "|";
+      i += 2;
+      continue;
+    }
+    if (ch === 96 /* ` */) {
+      let tickLen = 1;
+      while (i + tickLen < len && line.charCodeAt(i + tickLen) === 96) {
+        tickLen += 1;
+      }
+      const closeIdx = findClosingBackticks(line, i + tickLen, tickLen, len);
+      if (closeIdx !== -1) {
+        const spanEnd = closeIdx + tickLen;
+        // GFM §4.10: `\|` inside code spans in table cells renders as `|`.
+        current += line.slice(i, spanEnd).replaceAll("\\|", "|");
+        i = spanEnd;
+        continue;
+      }
+      current += line.slice(i, i + tickLen);
+      i += tickLen;
+      continue;
+    }
+    if (ch === 124 /* | */) {
+      hasPipe = true;
+      cells.push(current);
+      current = "";
+      i += 1;
+      continue;
+    }
+    current += line[i] ?? "";
+    i += 1;
+  }
+
+  if (!hasPipe) {
+    return null;
+  }
+  cells.push(current);
+
+  const firstNonWs = firstNonWhitespaceIndex(line);
+  if (firstNonWs !== -1 && line.charCodeAt(firstNonWs) === 124 && cells.length > 0) {
+    cells.shift();
+  }
+
+  let lastNonWs = len - 1;
+  while (lastNonWs >= 0 && isWhitespaceChar(line, lastNonWs)) {
+    lastNonWs -= 1;
+  }
+  if (lastNonWs >= 0 && line.charCodeAt(lastNonWs) === 124) {
+    // Check whether the trailing `|` is escaped by an odd number of backslashes.
+    let backslashes = 0;
+    let k = lastNonWs - 1;
+    while (k >= 0 && line.charCodeAt(k) === 92) {
+      backslashes += 1;
+      k -= 1;
+    }
+    if (backslashes % 2 === 0 && cells.length > 0) {
+      cells.pop();
+    }
+  }
+
+  if (cells.length === 0) {
+    return null;
+  }
+  return cells.map((cell) => cell.trim());
+}
+
+function parseTableDelimiterRow(line: string, expectedCols: number): TableAlignment[] | null {
+  if (line.indexOf("|") === -1 || line.indexOf("-") === -1) {
+    return null;
+  }
+  const cells = splitTableRow(line);
+  if (!cells || cells.length !== expectedCols) {
+    return null;
+  }
+  const alignments: TableAlignment[] = [];
+  for (const cell of cells) {
+    if (!TABLE_DELIM_CELL_RE.test(cell)) {
+      return null;
+    }
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) {
+      alignments.push("center");
+    } else if (left) {
+      alignments.push("left");
+    } else if (right) {
+      alignments.push("right");
+    } else {
+      alignments.push(null);
+    }
+  }
+  return alignments;
+}
+
+function normalizeTableRow(cells: readonly string[], colCount: number): string[] {
+  if (cells.length === colCount) {
+    return [...cells];
+  }
+  const normalized = new Array<string>(colCount);
+  for (let i = 0; i < colCount; i += 1) {
+    normalized[i] = cells[i] ?? "";
+  }
+  return normalized;
+}
+
+function startsTableInterruptingBlock(line: string, nonWs: number): boolean {
+  const c = line.charCodeAt(nonWs);
+  if ((c === 96 || c === 126) && FENCE_OPEN_RE.test(line)) {
+    return true;
+  }
+  if (c === 35 && nonWs <= 3 && HEADING_RE.test(line.slice(nonWs))) {
+    return true;
+  }
+  if (c === 62) {
+    return true;
+  }
+  if ((c === 42 || c === 45 || c === 95) && HR_RE.test(line.slice(nonWs))) {
+    return true;
+  }
+  if ((c === 45 || c === 42 || c === 43) && UL_RE.test(line)) {
+    return true;
+  }
+  if (c >= 48 && c <= 57 && OL_RE.test(line)) {
+    return true;
+  }
+  return false;
+}
+
+function tryStartTable(
+  text: string,
+  headerLine: string,
+  secondLineStart: number,
+  len: number,
+): {
+  readonly headers: string[];
+  readonly alignments: TableAlignment[];
+  readonly bodyStart: number;
+  readonly delimHasNewline: boolean;
+} | null {
+  if (secondLineStart >= len || headerLine.indexOf("|") === -1) {
+    return null;
+  }
+  const headers = splitTableRow(headerLine);
+  if (!headers) {
+    return null;
+  }
+  const secondNl = text.indexOf("\n", secondLineStart);
+  const secondHasNewline = secondNl !== -1;
+  const secondLine = extractLine(text, secondLineStart, secondNl);
+  const alignments = parseTableDelimiterRow(secondLine, headers.length);
+  if (!alignments) {
+    return null;
+  }
+  return {
+    headers,
+    alignments,
+    bodyStart: secondHasNewline ? secondNl + 1 : len,
+    delimHasNewline: secondHasNewline,
+  };
+}
+
+function parseNestedListBlocks(
+  rawLines: readonly string[],
+  baseOffset: number,
+  depth: number,
+): readonly MarkdownBlock[] | undefined {
+  if (rawLines.length === 0 || depth >= MAX_NESTED_BLOCK_DEPTH) {
+    return undefined;
+  }
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of rawLines) {
+    const idx = firstNonWhitespaceIndex(line);
+    if (idx !== -1 && idx < minIndent) {
+      minIndent = idx;
+    }
+  }
+  const indent = Number.isFinite(minIndent) ? minIndent : 0;
+  const dedented = rawLines.map((line) => stripLeadingIndent(line, indent)).join("\n");
+  const parsed = parseSlice(dedented, baseOffset, 0, depth + 1);
+  if (parsed.tailBlocks.length === 0) {
+    return parsed.sealedBlocks.length > 0 ? parsed.sealedBlocks : undefined;
+  }
+  if (parsed.sealedBlocks.length === 0) {
+    return parsed.tailBlocks;
+  }
+  return [...parsed.sealedBlocks, ...parsed.tailBlocks];
+}
+
 /**
  * Splits a markdown string into blocks from a starting character offset.
  * Returns closed blocks (up to the last sealed boundary) and any trailing open block(s).
@@ -165,6 +449,7 @@ function parseSlice(
   text: string,
   baseOffset: number,
   startingIndex: number,
+  depth = 0,
 ): {
   sealedBlocks: MarkdownBlock[];
   sealedEndOffset: number;
@@ -194,8 +479,7 @@ function parseSlice(
     const firstNonWs = firstNonWsAbs - pos;
 
     const startOff = baseOffset + pos;
-    const key = `b-${blockIdx}-${startOff}`;
-    const c0 = firstLine.charCodeAt(0);
+    const key = `b-${depth}-${blockIdx}-${startOff}`;
     const cNonWs = firstLine.charCodeAt(firstNonWs);
 
     // 1. Fenced code block ``` or ~~~ (including indented fences inside lists and info-string attributes)
@@ -275,9 +559,9 @@ function parseSlice(
       continue;
     }
 
-    // 3. ATX Heading
-    if (c0 === 35) {
-      const headingMatch = HEADING_RE.exec(firstLine);
+    // 3. ATX Heading (up to 3 leading spaces; strips optional closing hash sequence)
+    if (cNonWs === 35 && firstNonWs <= 3) {
+      const headingMatch = HEADING_RE.exec(firstLine.slice(firstNonWs));
       if (headingMatch) {
         const level = Math.min(6, Math.max(1, (headingMatch[1] ?? "#").length)) as
           | 1
@@ -286,11 +570,13 @@ function parseSlice(
           | 4
           | 5
           | 6;
+        const rawHeading = (headingMatch[2] ?? "").trim();
+        const headingText = rawHeading.replace(TRAILING_HASHES_RE, "").trimEnd();
         blocks.push({
           key,
           type: "heading",
           level,
-          text: (headingMatch[2] ?? "").trim(),
+          text: headingText,
           closed: firstHasNewline,
         });
         blockEndOffsets.push(firstNextPos);
@@ -336,44 +622,77 @@ function parseSlice(
       continue;
     }
 
-    // 5. List (unordered or ordered)
+    // 5. List (unordered or ordered, with optional indented nested sub-lists)
     const ulMatch = cNonWs === 45 || cNonWs === 42 || cNonWs === 43 ? UL_RE.exec(firstLine) : null;
     const olMatch = !ulMatch && cNonWs >= 48 && cNonWs <= 57 ? OL_RE.exec(firstLine) : null;
     if (ulMatch || olMatch) {
       const ordered = Boolean(olMatch);
       const olStart = olMatch ? Number.parseInt(olMatch[1] ?? "1", 10) : undefined;
+      const baseIndent = firstNonWs;
       const items: string[] = [(ulMatch?.[1] ?? olMatch?.[2] ?? "").trim()];
+      const childLines: (string[] | undefined)[] = [undefined];
+      const childOffsets: number[] = [firstNextPos];
+      let hasChildLines = false;
       let cursor = firstNextPos;
       let closed = false;
 
       while (cursor < len) {
         const curNl = text.indexOf("\n", cursor);
-        const curNextPos = curNl !== -1 ? curNl + 1 : len;
+        const curHasNewline = curNl !== -1;
+        const curNextPos = curHasNewline ? curNl + 1 : len;
         const curLine = extractLine(text, cursor, curNl);
         const curNonWs = firstNonWhitespaceIndex(curLine);
         if (curNonWs === -1) {
           cursor = curNextPos;
-          closed = curNl !== -1;
+          closed = curHasNewline;
           break;
         }
         const curC = curLine.charCodeAt(curNonWs);
-        const nextMatch = ordered
-          ? curC >= 48 && curC <= 57
-            ? OL_RE.exec(curLine)
-            : null
-          : curC === 45 || curC === 42 || curC === 43
-            ? UL_RE.exec(curLine)
+
+        if (
+          (curC === 96 || curC === 126) &&
+          (FENCE_OPEN_RE.test(curLine) || (!curHasNewline && PARTIAL_FENCE_PREFIX_RE.test(curLine)))
+        ) {
+          // Close the list before an indented fenced code block (or partial trailing fence prefix).
+          closed = curHasNewline;
+          break;
+        }
+
+        if (curNonWs > baseIndent && depth < MAX_NESTED_BLOCK_DEPTH) {
+          const lastIdx = items.length - 1;
+          const existingChildren = childLines[lastIdx];
+          if (existingChildren !== undefined) {
+            existingChildren.push(curLine);
+            cursor = curNextPos;
+            continue;
+          }
+          const isNestedItem =
+            ((curC === 45 || curC === 42 || curC === 43) && UL_RE.test(curLine)) ||
+            (curC >= 48 && curC <= 57 && OL_RE.test(curLine));
+          if (isNestedItem) {
+            childLines[lastIdx] = [curLine];
+            childOffsets[lastIdx] = cursor;
+            hasChildLines = true;
+            cursor = curNextPos;
+            continue;
+          }
+        }
+
+        const nextMatch =
+          curNonWs <= baseIndent
+            ? ordered
+              ? curC >= 48 && curC <= 57
+                ? OL_RE.exec(curLine)
+                : null
+              : curC === 45 || curC === 42 || curC === 43
+                ? UL_RE.exec(curLine)
+                : null
             : null;
         if (nextMatch) {
           items.push((ordered ? (nextMatch[2] ?? "") : (nextMatch[1] ?? "")).trim());
+          childLines.push(undefined);
+          childOffsets.push(curNextPos);
           cursor = curNextPos;
-        } else if (
-          (curC === 96 || curC === 126) &&
-          (FENCE_OPEN_RE.test(curLine) || (curNl === -1 && PARTIAL_FENCE_PREFIX_RE.test(curLine)))
-        ) {
-          // Close the list before an indented fenced code block (or partial trailing fence prefix).
-          closed = curNl !== -1;
-          break;
         } else if (curNonWs >= 2 && LIST_CONT_RE.test(curLine) && items.length > 0) {
           const lastIdx = items.length - 1;
           items[lastIdx] = `${items[lastIdx]} ${curLine.trim()}`;
@@ -381,9 +700,18 @@ function parseSlice(
         } else {
           // A trailing line without a newline (e.g. "2" or "-") may still grow into a list item
           // or indented continuation in subsequent streaming chunks.
-          closed = curNl !== -1;
+          closed = curHasNewline;
           break;
         }
+      }
+
+      let children: (readonly MarkdownBlock[] | undefined)[] | undefined;
+      if (hasChildLines) {
+        children = childLines.map((raw, idx) =>
+          raw
+            ? parseNestedListBlocks(raw, baseOffset + (childOffsets[idx] ?? 0), depth)
+            : undefined,
+        );
       }
 
       blocks.push({
@@ -394,6 +722,7 @@ function parseSlice(
           ? { start: olStart }
           : {}),
         items,
+        ...(children ? { children } : {}),
         closed,
       });
       blockEndOffsets.push(cursor);
@@ -402,7 +731,58 @@ function parseSlice(
       continue;
     }
 
-    // 6. Paragraph
+    // 6. GFM Pipe Table
+    if (firstHasNewline && firstLine.indexOf("|") !== -1) {
+      const tableStart = tryStartTable(text, firstLine, firstNextPos, len);
+      if (tableStart) {
+        const colCount = tableStart.headers.length;
+        const rows: string[][] = [];
+        let cursor = tableStart.bodyStart;
+        let closed = false;
+
+        if (tableStart.delimHasNewline) {
+          while (cursor < len) {
+            const curNl = text.indexOf("\n", cursor);
+            const curHasNewline = curNl !== -1;
+            const curNextPos = curHasNewline ? curNl + 1 : len;
+            const curLine = extractLine(text, cursor, curNl);
+            const curNonWs = firstNonWhitespaceIndex(curLine);
+            if (curNonWs === -1) {
+              cursor = curNextPos;
+              closed = curHasNewline;
+              break;
+            }
+            if (startsTableInterruptingBlock(curLine, curNonWs)) {
+              closed = curHasNewline;
+              break;
+            }
+            const rowCells = splitTableRow(curLine);
+            if (!rowCells) {
+              // Wait for a trailing newline before sealing (a partial line may still receive `|`).
+              closed = curHasNewline;
+              break;
+            }
+            rows.push(normalizeTableRow(rowCells, colCount));
+            cursor = curNextPos;
+          }
+        }
+
+        blocks.push({
+          key,
+          type: "table",
+          headers: tableStart.headers,
+          alignments: tableStart.alignments,
+          rows,
+          closed,
+        });
+        blockEndOffsets.push(cursor);
+        pos = cursor;
+        blockIdx += 1;
+        continue;
+      }
+    }
+
+    // 7. Paragraph
     const paraStart = pos;
     let lastLineEnd = firstLineEnd;
     let hasCr = firstHasCr;
@@ -421,13 +801,20 @@ function parseSlice(
         closed = curHasNewline;
         break;
       }
-      if (
-        mightBreakParagraph(text.charCodeAt(curNonWsAbs)) &&
-        PARA_BREAK_RE.test(text.slice(cursor, curLineEnd))
-      ) {
+      const curFirstCode = text.charCodeAt(curNonWsAbs);
+      const curLineSlice = text.slice(cursor, curLineEnd);
+      if (mightBreakParagraph(curFirstCode) && PARA_BREAK_RE.test(curLineSlice)) {
         // Wait for a trailing newline before sealing (e.g. "---" can still become "---text").
         closed = curHasNewline;
         break;
+      }
+      if (curHasNewline && curLineSlice.indexOf("|") !== -1) {
+        const nextTable = tryStartTable(text, curLineSlice, curNextPos, len);
+        if (nextTable) {
+          // Only seal the paragraph once the delimiter row itself is newline-terminated.
+          closed = nextTable.delimHasNewline;
+          break;
+        }
       }
       if (curHasCr) {
         hasCr = true;
@@ -544,6 +931,23 @@ export function getAllMarkdownBlocks(state: IncrementalParseState): readonly Mar
   return [...state.sealedBlocks, ...state.tailBlocks];
 }
 
+/**
+ * Parses a GFM task-list prefix (`[ ] `, `[x] `, `[X] `) from a single list item's text.
+ */
+export function parseTaskListItem(text: string): TaskListItem | null {
+  if (text.length < 3 || text.charCodeAt(0) !== 91 /* [ */) {
+    return null;
+  }
+  const match = TASK_LIST_ITEM_RE.exec(text);
+  if (!match) {
+    return null;
+  }
+  return {
+    checked: match[1] === "x" || match[1] === "X",
+    text: match[2] ?? "",
+  };
+}
+
 function isSafeHref(href: string): boolean {
   const trimmed = href.trim().toLowerCase();
   return (
@@ -611,15 +1015,149 @@ export function resolveTurnMediaArtifact(
   return undefined;
 }
 
+function findMatchingBracket(text: string, openIdx: number, len: number): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10) {
+      return -1;
+    }
+    if (ch === 92 /* \ */ && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (ch === 96 /* ` */) {
+      let tickLen = 1;
+      while (i + tickLen < len && text.charCodeAt(i + tickLen) === 96) {
+        tickLen += 1;
+      }
+      const closeTick = findClosingBackticks(text, i + tickLen, tickLen, len);
+      if (closeTick !== -1) {
+        i = closeTick + tickLen;
+        continue;
+      }
+      i += tickLen;
+      continue;
+    }
+    if (ch === 91 /* [ */) {
+      depth += 1;
+    } else if (ch === 93 /* ] */) {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findLinkDestinationEnd(text: string, openParenIdx: number, len: number): number {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10 || isWhitespaceChar(text, i)) {
+      return -1;
+    }
+    if (ch === 92 /* \ */ && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (ch === 40 /* ( */) {
+      depth += 1;
+    } else if (ch === 41 /* ) */) {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findClosingDelimiter(
+  text: string,
+  from: number,
+  len: number,
+  delimCode: number,
+  delimLen: number,
+  requireOuterWordBoundary: boolean,
+): number {
+  let i = from;
+  while (i + delimLen <= len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10) {
+      return -1;
+    }
+    if (ch === 92 /* \ */ && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (ch === 96 /* ` */) {
+      let tickLen = 1;
+      while (i + tickLen < len && text.charCodeAt(i + tickLen) === 96) {
+        tickLen += 1;
+      }
+      const closeTick = findClosingBackticks(text, i + tickLen, tickLen, len);
+      if (closeTick !== -1) {
+        i = closeTick + tickLen;
+        continue;
+      }
+      i += tickLen;
+      continue;
+    }
+    if (ch === delimCode) {
+      let run = 1;
+      while (i + run < len && text.charCodeAt(i + run) === delimCode) {
+        run += 1;
+      }
+      // Allow `**a *b***` (run 3) to close the outer `**` using the final two characters.
+      const candidate = run === delimLen ? i : delimLen === 2 && run === 3 ? i + 1 : -1;
+      if (candidate > from && !isWhitespaceChar(text, candidate - 1)) {
+        const afterIdx = candidate + delimLen;
+        if (
+          !requireOuterWordBoundary ||
+          afterIdx >= len ||
+          !WORD_CHAR_RE.test(text[afterIdx] ?? "")
+        ) {
+          return candidate;
+        }
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function isWordCharAt(text: string, index: number): boolean {
+  if (index < 0 || index >= text.length) {
+    return false;
+  }
+  return WORD_CHAR_RE.test(text[index] ?? "");
+}
+
 /**
  * Tokenizes inline Markdown syntax safely without HTML injection.
  */
 export function parseInlineMarkdown(text: string): readonly InlineToken[] {
-  if (text.length === 0) {
+  const len = text.length;
+  if (len === 0) {
     return [];
   }
   // Fast path: plain text without any inline syntax delimiters
-  if (text.indexOf("`") === -1 && text.indexOf("*") === -1 && text.indexOf("[") === -1) {
+  if (
+    text.indexOf("`") === -1 &&
+    text.indexOf("*") === -1 &&
+    text.indexOf("_") === -1 &&
+    text.indexOf("~") === -1 &&
+    text.indexOf("[") === -1 &&
+    text.indexOf("\\") === -1
+  ) {
     return [{ type: "text", value: text }];
   }
 
@@ -628,6 +1166,7 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
     | { type: "code"; value: string }
     | { type: "strong"; value: string }
     | { type: "em"; value: string }
+    | { type: "del"; value: string }
     | { type: "image"; alt: string; src: string }
     | { type: "link"; label: string; href: string }
   > = [];
@@ -644,47 +1183,191 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
     }
   };
 
-  INLINE_TOKEN_RE.lastIndex = 0;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null = INLINE_TOKEN_RE.exec(text);
+  let i = 0;
+  let plainStart = 0;
+  const flushPlain = (end: number) => {
+    if (end > plainStart) {
+      pushText(text.slice(plainStart, end));
+    }
+  };
 
-  while (match !== null) {
-    const idx = match.index;
-    if (idx > lastIndex) {
-      pushText(text.slice(lastIndex, idx));
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+
+    // 1. Backslash escape
+    if (ch === 92 /* \ */ && i + 1 < len) {
+      const nextChar = text[i + 1] ?? "";
+      if (ESCAPABLE_PUNCTUATION.has(nextChar)) {
+        flushPlain(i);
+        pushText(nextChar);
+        i += 2;
+        plainStart = i;
+        continue;
+      }
+      i += 1;
+      continue;
     }
 
-    const codeMatch = match[1];
-    const strongMatch = match[2];
-    const emMatch = match[3];
-    const imageMatch = match[4];
-    const imageAlt = match[5];
-    const imageSrc = match[6];
-    const linkMatch = match[7];
-    const linkLabel = match[8];
-    const linkHref = match[9];
-
-    if (codeMatch) {
-      tokens.push({ type: "code", value: codeMatch.slice(1, -1) });
-    } else if (strongMatch) {
-      tokens.push({ type: "strong", value: strongMatch.slice(2, -2) });
-    } else if (emMatch) {
-      tokens.push({ type: "em", value: emMatch.slice(1, -1) });
-    } else if (imageMatch !== undefined && imageSrc) {
-      tokens.push({ type: "image", alt: imageAlt ?? "", src: imageSrc });
-    } else if (linkMatch && linkLabel && linkHref && isSafeHref(linkHref)) {
-      tokens.push({ type: "link", label: linkLabel, href: linkHref });
-    } else {
-      pushText(match[0]);
+    // 2. Inline code span (`...` or ``...``)
+    if (ch === 96 /* ` */) {
+      let tickLen = 1;
+      while (i + tickLen < len && text.charCodeAt(i + tickLen) === 96) {
+        tickLen += 1;
+      }
+      const closeIdx = findClosingBackticks(text, i + tickLen, tickLen, len);
+      if (closeIdx !== -1 && closeIdx > i + tickLen) {
+        let code = text.slice(i + tickLen, closeIdx);
+        if (
+          tickLen > 1 &&
+          code.length >= 2 &&
+          code.startsWith(" ") &&
+          code.endsWith(" ") &&
+          code.trim().length > 0
+        ) {
+          code = code.slice(1, -1);
+        }
+        flushPlain(i);
+        tokens.push({ type: "code", value: code });
+        i = closeIdx + tickLen;
+        plainStart = i;
+        continue;
+      }
+      i += tickLen;
+      continue;
     }
 
-    lastIndex = idx + match[0].length;
-    match = INLINE_TOKEN_RE.exec(text);
+    // 3. Image `![alt](src)` (evaluated before links)
+    if (ch === 33 /* ! */ && i + 1 < len && text.charCodeAt(i + 1) === 91 /* [ */) {
+      const closeBracket = findMatchingBracket(text, i + 1, len);
+      if (
+        closeBracket !== -1 &&
+        closeBracket + 1 < len &&
+        text.charCodeAt(closeBracket + 1) === 40
+      ) {
+        const closeParen = findLinkDestinationEnd(text, closeBracket + 1, len);
+        if (closeParen !== -1) {
+          const src = text.slice(closeBracket + 2, closeParen);
+          if (src.length > 0) {
+            const alt = text.slice(i + 2, closeBracket);
+            flushPlain(i);
+            tokens.push({ type: "image", alt, src });
+            i = closeParen + 1;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    // 4. Link `[label](href)`
+    if (ch === 91 /* [ */) {
+      const closeBracket = findMatchingBracket(text, i, len);
+      if (
+        closeBracket !== -1 &&
+        closeBracket + 1 < len &&
+        text.charCodeAt(closeBracket + 1) === 40
+      ) {
+        const closeParen = findLinkDestinationEnd(text, closeBracket + 1, len);
+        if (closeParen !== -1) {
+          const label = text.slice(i + 1, closeBracket);
+          const href = text.slice(closeBracket + 2, closeParen);
+          if (label.length > 0 && href.length > 0) {
+            if (isSafeHref(href)) {
+              flushPlain(i);
+              tokens.push({ type: "link", label, href });
+              i = closeParen + 1;
+              plainStart = i;
+              continue;
+            }
+            // Keep unsafe links as untouched literal text.
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    // 5. Asterisk emphasis (`***`, `**`, `*`)
+    if (ch === 42 /* * */) {
+      let run = 1;
+      while (i + run < len && text.charCodeAt(i + run) === 42) {
+        run += 1;
+      }
+      if (run <= 3 && i + run < len && !isWhitespaceChar(text, i + run)) {
+        const closeIdx = findClosingDelimiter(text, i + run, len, 42, run, false);
+        if (closeIdx !== -1) {
+          const inner = text.slice(i + run, closeIdx);
+          flushPlain(i);
+          if (run === 3) {
+            tokens.push({ type: "strong", value: `*${inner}*` });
+          } else if (run === 2) {
+            tokens.push({ type: "strong", value: inner });
+          } else {
+            tokens.push({ type: "em", value: inner });
+          }
+          i = closeIdx + run;
+          plainStart = i;
+          continue;
+        }
+      }
+      i += run;
+      continue;
+    }
+
+    // 6. Underscore emphasis (`__`, `_`) — guarded against intra-word snake_case
+    if (ch === 95 /* _ */) {
+      let run = 1;
+      while (i + run < len && text.charCodeAt(i + run) === 95) {
+        run += 1;
+      }
+      if (
+        (run === 1 || run === 2) &&
+        !isWordCharAt(text, i - 1) &&
+        i + run < len &&
+        !isWhitespaceChar(text, i + run)
+      ) {
+        const closeIdx = findClosingDelimiter(text, i + run, len, 95, run, true);
+        if (closeIdx !== -1) {
+          const inner = text.slice(i + run, closeIdx);
+          flushPlain(i);
+          tokens.push({ type: run === 2 ? "strong" : "em", value: inner });
+          i = closeIdx + run;
+          plainStart = i;
+          continue;
+        }
+      }
+      i += run;
+      continue;
+    }
+
+    // 7. Strikethrough (`~~`)
+    if (ch === 126 /* ~ */ && i + 1 < len && text.charCodeAt(i + 1) === 126) {
+      let run = 2;
+      while (i + run < len && text.charCodeAt(i + run) === 126) {
+        run += 1;
+      }
+      if (run === 2 && i + 2 < len && !isWhitespaceChar(text, i + 2)) {
+        const closeIdx = findClosingDelimiter(text, i + 2, len, 126, 2, false);
+        if (closeIdx !== -1) {
+          const inner = text.slice(i + 2, closeIdx);
+          flushPlain(i);
+          tokens.push({ type: "del", value: inner });
+          i = closeIdx + 2;
+          plainStart = i;
+          continue;
+        }
+      }
+      i += run;
+      continue;
+    }
+
+    i += 1;
   }
 
-  if (lastIndex < text.length) {
-    pushText(text.slice(lastIndex));
-  }
-
+  flushPlain(len);
   return tokens;
 }

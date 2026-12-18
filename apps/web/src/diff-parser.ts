@@ -51,29 +51,55 @@ const EXTENSION_TO_LANG: Readonly<Record<string, SupportedShikiLang>> = {
   ts: "typescript",
   mts: "typescript",
   cts: "typescript",
+  typescript: "typescript",
   tsx: "tsx",
   js: "javascript",
   mjs: "javascript",
   cjs: "javascript",
+  javascript: "javascript",
   jsx: "jsx",
   json: "json",
   jsonc: "json",
+  json5: "json",
   css: "css",
   html: "html",
   htm: "html",
+  xml: "html",
+  svg: "html",
   md: "markdown",
   mdx: "markdown",
+  markdown: "markdown",
   sh: "bash",
   bash: "bash",
   zsh: "bash",
+  shell: "bash",
+  shellscript: "bash",
+  console: "bash",
+  dockerfile: "bash",
   py: "python",
+  python: "python",
   rs: "rust",
+  rust: "rust",
   go: "go",
+  golang: "go",
   yaml: "yaml",
   yml: "yaml",
   toml: "toml",
   sql: "sql",
+  sqlite: "sql",
+  postgres: "sql",
+  postgresql: "sql",
 };
+
+export function resolveShikiLang(lang: string): SupportedShikiLang {
+  const normalized = lang.trim().toLowerCase();
+  if (!normalized) {
+    return "text";
+  }
+  return Object.hasOwn(EXTENSION_TO_LANG, normalized)
+    ? (EXTENSION_TO_LANG[normalized] ?? "text")
+    : "text";
+}
 
 export function detectShikiLang(filePath: string): SupportedShikiLang {
   const normalized = filePath.trim().toLowerCase();
@@ -86,8 +112,7 @@ export function detectShikiLang(filePath: string): SupportedShikiLang {
   if (dotIdx < 0 || dotIdx === baseName.length - 1) {
     return "text";
   }
-  const ext = baseName.slice(dotIdx + 1);
-  return EXTENSION_TO_LANG[ext] ?? "text";
+  return resolveShikiLang(baseName.slice(dotIdx + 1));
 }
 
 export function createPlainTokens(lines: readonly string[]): HighlightedLines {
