@@ -881,20 +881,12 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
   it("falls back to daemon folder browser in RepositorySettings when native picker is unsupported", async () => {
     const harness = await mountRightInspectorInSolid();
     try {
-      const clickTab = (label: string) => {
-        const tab = collectNodes(
-          harness.root,
-          (n) => n.kind === "element" && n.tag === "button" && n.props["role"] === "tab",
-        ).find((b) => getText(b).includes(label));
-        expect(tab).toBeDefined();
-        (tab?.props["onClick"] as (() => void) | undefined)?.();
-      };
       const findButton = (label: string) =>
         collectNodes(harness.root, (n) => n.kind === "element" && n.tag === "button").find((b) =>
           getText(b).includes(label),
         );
 
-      clickTab("Settings");
+      harness.setActiveTab("settings");
       await flushMicrotasks();
       harness.resolveModule("SettingsPanels");
       await flushMicrotasks();

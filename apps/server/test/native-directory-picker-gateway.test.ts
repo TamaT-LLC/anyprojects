@@ -113,7 +113,7 @@ describe("WsGateway native directory picker", () => {
         isDeviceActive: () => true,
       },
     });
-    const port = await gateway.start();
+    const { port } = await gateway.start();
     cleanups.push(async () => {
       await gateway.close();
       mainDb.close();
