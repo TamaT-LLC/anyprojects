@@ -5,6 +5,7 @@ import { ANYPROJECTS_MCP_SERVER_NAME } from "./mcp-catalog.js";
 
 export const CAPABILITY_TOKEN_ENV = "ANYPROJECTS_CAP_TOKEN";
 export const CONTROL_SOCKET_ENV = "ANYPROJECTS_CONTROL_SOCK";
+export const ELECTRON_RUN_AS_NODE_ENV = "ELECTRON_RUN_AS_NODE";
 
 export interface ResolveMcpBridgeLaunchSpecOptions {
   readonly controlSockPath: string;
@@ -71,6 +72,10 @@ export function resolveMcpBridgeLaunchSpec(
   }
 
   const cliPath = resolveMcpBridgeCliPath(options.cliPath);
+  const usesElectronAsNode =
+    options.nodeExecPath === undefined &&
+    (typeof process.versions.electron === "string" ||
+      process.env[ELECTRON_RUN_AS_NODE_ENV] === "1");
 
   return {
     name: ANYPROJECTS_MCP_SERVER_NAME,
@@ -79,6 +84,7 @@ export function resolveMcpBridgeLaunchSpec(
     env: {
       [CONTROL_SOCKET_ENV]: controlSockPath,
       [CAPABILITY_TOKEN_ENV]: capabilityToken,
+      ...(usesElectronAsNode ? { [ELECTRON_RUN_AS_NODE_ENV]: "1" } : {}),
     },
   };
 }
