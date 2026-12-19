@@ -988,6 +988,12 @@ export function createWorkspaceStore(
         }
       }
     }
+    // 承認カードは作成時刻を基準に、次に分表示が変わるときだけ共有時計を進める。
+    for (const permission of Object.values(state.permissions)) {
+      if (permission.status !== "pending") continue;
+      const nextMinute = 60_000 - ((currentMs - permission.createdAt) % 60_000);
+      earliestRemainingMs = Math.min(earliestRemainingMs ?? nextMinute, nextMinute);
+    }
     if (earliestRemainingMs !== null) {
       const delayMs = Math.min(earliestRemainingMs + 25, 2_147_483_647);
       const timer = globalThis.setTimeout(() => {
@@ -1024,6 +1030,7 @@ export function createWorkspaceStore(
     pendingPermissionCount: number,
     pendingElicitationCount: number,
     conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>,
+    previous: ProjectThreadSummary | undefined,
   ): ProjectThreadSummary {
     const conflictCount =
       conflictsByThread[thread.id]?.length ??
@@ -1040,6 +1047,9 @@ export function createWorkspaceStore(
       status: thread.status,
       ...(thread.readOnly ? { readOnly: true } : {}),
       remindAt: thread.remindAt,
+      ...(thread.status === "idle" && previous?.interruptedByRestart
+        ? { interruptedByRestart: true }
+        : {}),
       pendingPermissionCount,
       ...(pendingElicitationCount > 0 ? { pendingElicitationCount } : {}),
       conflictCount,
@@ -1087,6 +1097,7 @@ export function createWorkspaceStore(
       countPendingPermissionsForThread(threadId, state.permissions),
       countPendingElicitationsForThread(threadId, state.elicitations),
       state.conflicts,
+      state.threadSummaries[threadId],
     );
     setState("threadSummaries", threadId, reconcile(nextSummary, { merge: true }));
   }
@@ -1403,6 +1414,7 @@ export function createWorkspaceStore(
       case "permission.upserted": {
         setState("permissions", op.permission.id, { ...op.permission });
         syncActiveThreadSummary(op.permission.threadId);
+        scheduleCircuitCooldownTick(state.engineCircuits);
         break;
       }
 
@@ -1802,6 +1814,7 @@ export function createWorkspaceStore(
         pendingPermCountsByThread.get(thread.id) ?? 0,
         pendingElicitCountsByThread.get(thread.id) ?? 0,
         nextConflicts,
+        nextThreadSummaries[thread.id],
       );
     }
     const nextSubscriptions = cloneSubscriptionsRecord(snap.subscriptions);

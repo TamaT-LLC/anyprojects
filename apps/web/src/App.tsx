@@ -48,6 +48,7 @@ import {
 import type { ResolveElicitationDockInput } from "./components/ElicitationPromptDock.js";
 import { EngineUsagePopover } from "./components/EngineUsagePopover.js";
 import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
+import { canApproveAndEnableAutoWorktree } from "./components/inspector-helpers.js";
 import { LazyPanelBoundary } from "./components/LazyBoundary.js";
 import {
   type CreateWorkerThreadInput,
@@ -2416,6 +2417,23 @@ export function App() {
     wsClient?.resolvePermission({ projectId, permissionId, decision });
   };
 
+  const handleApproveAndEnableAutoWorktree = (permissionId: string, threadId: string) => {
+    const { projectId, loadedProjectId, permissions, threads } = store.state;
+    const permission = permissions[permissionId];
+    const thread = threads[threadId];
+    if (
+      !isWorkspaceCurrent() ||
+      !projectId ||
+      projectId !== loadedProjectId ||
+      !permission ||
+      thread?.projectId !== projectId ||
+      !canApproveAndEnableAutoWorktree(permission, thread, activeProject(), authContext())
+    )
+      return;
+    wsClient?.updateThreadPermissionMode({ projectId, threadId, permissionMode: "auto_worktree" });
+    handleResolvePermission(permissionId, "approved");
+  };
+
   const handleResolveElicitation = (input: ResolveElicitationDockInput) => {
     const projectId = store.state.projectId;
     if (!projectId) {
@@ -3165,6 +3183,11 @@ export function App() {
                   showApprovalNotice={(!mobileBridge || isWorkspaceCurrent()) && !panels.right()}
                   onReconnect={reconnectWorkspace}
                   projectCount={projectsList().length}
+                  worktreePath={selectedWorktree()?.worktreePath}
+                  subscriptionsById={store.state.subscriptions}
+                  canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
+                  onResolvePermission={handleResolvePermission}
+                  onApproveAndEnableAutoWorktree={handleApproveAndEnableAutoWorktree}
                   worktreeBranch={selectedWorktree()?.branchName ?? undefined}
                   thread={composerThread()}
                   newChat={store.state.composingChat}
@@ -3325,6 +3348,7 @@ export function App() {
             activeTurn={activeTurn()}
             selectedThreadId={store.state.selectedThreadId}
             threads={store.state.threads}
+            threadSummaries={store.state.threadSummaries}
             permissions={allPermissions()}
             tasks={projectTasks()}
             sharedContext={projectContext()}
@@ -3381,13 +3405,7 @@ export function App() {
             onSelectThread={handleSelectThread}
             onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
             onResolvePermission={handleResolvePermission}
-            onApproveAndSetThreadMode={(permissionId, threadId, permissionMode) => {
-              const projectId = store.state.projectId;
-              if (projectId) {
-                wsClient?.updateThreadPermissionMode({ projectId, threadId, permissionMode });
-              }
-              handleResolvePermission(permissionId, "approved");
-            }}
+            onApproveAndEnableAutoWorktree={handleApproveAndEnableAutoWorktree}
             canUpdateThreadPermissionMode={store.isCommandAllowed("UpdateThreadPermissionMode")}
             worktreesByThread={store.state.worktrees}
             onReconnect={() => {

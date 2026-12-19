@@ -5,6 +5,7 @@ import {
   CHAT_SCOPE,
   type ClientFrame,
   EMPTY_TEST_DELTA_SUMMARY,
+  LOCAL_AUTH_CONTEXT,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   MAX_MOBILE_VIDEO_BYTES,
   MEDIA_TICKET_TTL_MS,
@@ -1234,6 +1235,43 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         locked.dispose();
       }
     }
+    const permission = {
+      id: "active",
+      threadId: thread.id,
+      status: "pending",
+      toolKind: "execute",
+      toolName: "Bash",
+      inputSummary: "pnpm test",
+      createdAt: 1000,
+      trustLevel: "trusted",
+    };
+    const onApproveAndEnableAutoWorktree = vi.fn();
+    const approval = harness.mountChatTimeline({
+      ...baseTimelineProps,
+      activity: {
+        ...(baseTimelineProps["activity"] as object),
+        permissions: [permission, { ...permission, id: "other", threadId: "other" }],
+      },
+      authContext: LOCAL_AUTH_CONTEXT,
+      canResolvePermissions: true,
+      canUpdateThreadPermissionMode: true,
+      circuitNowMs: 181000,
+      onApproveAndEnableAutoWorktree,
+    });
+    try {
+      expect(collectNodes(approval.root, (n) => !!n.props["data-permission-card"])).toHaveLength(1);
+      expect(collectText(approval.root)).toContain("Waiting 3m");
+      const button = collectNodes(
+        approval.root,
+        (n) => n.props["data-approve-auto-worktree"] === "active",
+      )[0];
+      if (!button) throw new Error("Auto (Worktree) の切替がありません");
+      (button.props["onClick"] as (event: Pick<MouseEvent, "detail">) => void)({ detail: 0 });
+      expect(onApproveAndEnableAutoWorktree).toHaveBeenCalledWith(permission.id, thread.id);
+    } finally {
+      approval.dispose();
+    }
+
     const timeline = harness.mountChatTimeline(baseTimelineProps);
     await flushMicrotasks(6);
     const strips = collectNodes(

@@ -18,9 +18,9 @@ import {
   type PairedDeviceRecord,
   type Permission,
   type PermissionDecision,
-  type PermissionMode,
   type Project,
   type ProjectRepository,
+  type ProjectThreadSummary,
   type PullRequestInfo,
   type RemoteAuthContext,
   type RepositoryDirectory,
@@ -191,6 +191,7 @@ export interface RightInspectorProps {
   readonly activeTurn: Turn | undefined;
   readonly selectedThreadId: string | null;
   readonly threads: Readonly<Record<string, Thread>>;
+  readonly threadSummaries?: Readonly<Record<string, ProjectThreadSummary>> | undefined;
   readonly permissions: readonly Permission[];
   readonly tasks: readonly TaskItem[];
   readonly sharedContext: SharedContextState;
@@ -265,8 +266,8 @@ export interface RightInspectorProps {
   readonly onSelectThread: (threadId: string) => void;
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
-  readonly onApproveAndSetThreadMode?:
-    | ((permissionId: string, threadId: string, mode: PermissionMode) => void)
+  readonly onApproveAndEnableAutoWorktree?:
+    | ((permissionId: string, threadId: string) => void)
     | undefined;
   readonly canUpdateThreadPermissionMode?: boolean | undefined;
   readonly worktreesByThread?: Readonly<Record<string, ThreadWorktreeInfo>> | undefined;
@@ -723,6 +724,7 @@ export function RightInspector(props: RightInspectorProps) {
                   comparisons={activeComparisons()}
                   onSelectArena={props.onSelectArena}
                   threads={props.threads}
+                  threadSummaries={props.threadSummaries}
                   conflictsByThread={props.conflictsByThread}
                   prsByThread={props.prsByThread}
                   selectedThreadId={props.selectedThreadId}
@@ -1022,7 +1024,7 @@ export function RightInspector(props: RightInspectorProps) {
                   onOpenTasksTab={() => setActiveTab("tasks")}
                   onToggleProposals={props.onToggleProposals}
                   onResolvePermission={props.onResolvePermission}
-                  onApproveAndSetThreadMode={props.onApproveAndSetThreadMode}
+                  onApproveAndEnableAutoWorktree={props.onApproveAndEnableAutoWorktree}
                   onBatchResolve={handleBatchResolve}
                   onResolveDecision={props.onResolveDecision}
                   onRunVerification={props.onRunVerification}
