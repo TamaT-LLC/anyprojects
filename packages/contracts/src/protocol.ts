@@ -39,6 +39,7 @@ import type {
   VerificationRun,
   WorkspaceVerificationRun,
 } from "./evidence.js";
+import type { FilePreviewAction, FilePreviewResult } from "./file-preview.js";
 import type { LibraryItem } from "./library.js";
 import type {
   MediaArtifact,
@@ -268,6 +269,12 @@ export interface RepositoryDirectory {
 
 export type ServerFrame =
   | {
+      readonly t: "filePreview.result";
+      readonly requestId: string;
+      readonly result: FilePreviewResult;
+    }
+  | { readonly t: "filePreview.revoked"; readonly id: string }
+  | {
       readonly t: "repositoryDirectory";
       readonly requestId: string;
       readonly directory: RepositoryDirectory | null;
@@ -402,6 +409,11 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | {
+      readonly t: "filePreview.request";
+      readonly requestId: string;
+      readonly action: FilePreviewAction;
+    }
   | { readonly t: "requestRepositoryDirectory"; readonly requestId: string; readonly path: string }
   | {
       readonly t: "requestPickRepositoryDirectories";

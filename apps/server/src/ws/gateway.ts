@@ -27,10 +27,12 @@ import {
   type EngineId,
   type EngineUsageSnapshot,
   type ExecutionPlan,
+  type FilePreviewResult,
   type IntegrationTrain,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
   isElicitationAction,
+  isFilePreviewAction,
   isHidden,
   isPermissionMode,
   isSystemClientCommand,
@@ -96,6 +98,8 @@ import {
   WS_CLOSE_REMOTE_AUTH_REQUIRED,
   WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON,
 } from "./remote-auth.js";
+
+import { isAllowedSharedFilePath, SharedFileStore } from "./shared-file-store.js";
 
 const DEFAULT_FLUSH_INTERVAL_MS = 16;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
@@ -1006,6 +1010,12 @@ function isClientFrame(value: unknown): value is ClientFrame {
     return false;
   }
   const obj = value as { t?: unknown; requestId?: unknown; commandId?: unknown; arenaId?: unknown };
+  if (obj.t === "filePreview.request") {
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      isFilePreviewAction((value as { action?: unknown }).action)
+    );
+  }
   if (obj.t === "requestArenaPreview" || obj.t === "releaseArenaPreview") {
     return (
       typeof obj.requestId === "string" &&
@@ -1187,6 +1197,7 @@ export class WsGateway {
   private readonly mediaStreamIdleTimeoutMs: number;
   private readonly mediaTransferTtlMs: number;
   private readonly now: () => number;
+  private readonly sharedFiles: SharedFileStore;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -1268,6 +1279,7 @@ export class WsGateway {
       options.mediaStreamIdleTimeoutMs ?? DEFAULT_MEDIA_STREAM_IDLE_TIMEOUT_MS;
     this.mediaTransferTtlMs = options.mediaTransferTtlMs ?? MEDIA_TICKET_TTL_MS;
     this.now = options.now ?? Date.now;
+    this.sharedFiles = new SharedFileStore(this.now);
     this.mediaTicketSigner = new MediaTicketSigner({ now: this.now });
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
@@ -1430,6 +1442,7 @@ export class WsGateway {
     code = WS_CLOSE_DEVICE_TOKEN_REVOKED,
     reason = WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
   ): number {
+    this.sharedFiles.revokeDevice(deviceId);
     const deviceStreams = this.mediaStreamsByDeviceId.get(deviceId);
     if (deviceStreams) {
       for (const stream of Array.from(deviceStreams)) {
@@ -1755,6 +1768,7 @@ export class WsGateway {
       return;
     }
     this.authSweepTimer = setInterval(() => {
+      this.sharedFiles.pruneExpired();
       for (const client of Array.from(this.clients.values())) {
         if (client.authContext.mode === "remote") {
           this.isClientStillAuthorized(client);
@@ -1827,6 +1841,7 @@ export class WsGateway {
   }
 
   async close(): Promise<void> {
+    this.sharedFiles.clear();
     if (this.closed) {
       return;
     }
@@ -2625,6 +2640,12 @@ export class WsGateway {
           code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
           message: `Command ${parsed.payload.type} is not allowed for remote scope "${client.authContext.scope}"`,
         });
+      } else if (parsed.t === "filePreview.request") {
+        this.sendFrame(client.ws, {
+          t: "filePreview.result",
+          requestId: parsed.requestId,
+          result: { kind: "unavailable" },
+        });
       } else if (parsed.t === "requestPickRepositoryDirectories") {
         this.sendFrame(client.ws, {
           t: "repositoryDirectoryPickResult",
@@ -2638,6 +2659,9 @@ export class WsGateway {
     }
 
     switch (parsed.t) {
+      case "filePreview.request":
+        this.handleFilePreview(client, parsed);
+        break;
       case "requestRepositoryDirectory": {
         void this.listDirectory(client, parsed);
         break;
@@ -2690,6 +2714,120 @@ export class WsGateway {
         break;
       case "command":
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
+        break;
+    }
+  }
+
+  private notifyFilePreviewRevoked(deviceId: string, id: string): void {
+    for (const target of this.clientsByDeviceId.get(deviceId) ?? []) {
+      if (target.deliveryTransport === "e2ee")
+        this.sendFrame(target.ws, { t: "filePreview.revoked", id });
+    }
+  }
+
+  private handleFilePreview(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "filePreview.request" }>,
+  ): void {
+    const respond = (result: FilePreviewResult) =>
+      this.sendFrame(client.ws, { t: "filePreview.result", requestId: frame.requestId, result });
+    const unavailable = () => respond({ kind: "unavailable" });
+    const { action } = frame;
+    const projectId = client.projectId;
+    const state = this.commandQueue.getState();
+    const project = state.projects[projectId];
+    if (
+      !client.subscribed ||
+      !project ||
+      projectId === CHAT_SCOPE ||
+      isHidden(project) ||
+      ("projectId" in action && action.projectId !== projectId)
+    ) {
+      unavailable();
+      return;
+    }
+
+    const roots = [
+      ...Object.values(state.repositories)
+        .filter((repo) => repo.projectId === projectId)
+        .map((repo) => repo.rootPath),
+      ...Object.values(state.worktrees)
+        .filter((worktree) => {
+          const thread = state.threads[worktree.threadId];
+          return (
+            thread?.projectId === projectId &&
+            !isHidden(thread) &&
+            state.repositories[worktree.repoId]?.projectId === projectId
+          );
+        })
+        .map((worktree) => worktree.worktreePath),
+    ];
+
+    const ctx = client.authContext;
+    if (ctx.mode === "remote") {
+      if (
+        client.deliveryTransport !== "e2ee" ||
+        ctx.scope !== "full" ||
+        !client.foreground ||
+        this.resolveActiveRemoteContext(ctx.deviceId)?.scope !== "full"
+      ) {
+        unavailable();
+        return;
+      }
+      const files = this.sharedFiles
+        .list(projectId, ctx.deviceId)
+        .filter((file) => isAllowedSharedFilePath(file.path, roots));
+      if (action.kind === "list") {
+        respond({ kind: "list", files });
+      } else if (action.kind === "read" && files.some((file) => file.id === action.id)) {
+        const file = this.sharedFiles.read(action.id, projectId, ctx.deviceId);
+        if (!file) unavailable();
+        else respond({ kind: "read", file });
+      } else {
+        unavailable();
+      }
+      return;
+    }
+
+    if (client.deliveryTransport !== "local") {
+      unavailable();
+      return;
+    }
+    switch (action.kind) {
+      case "list":
+        respond({ kind: "list", files: this.sharedFiles.list(projectId) });
+        break;
+      case "share": {
+        const device = this.mainDb.getDeviceToken(action.deviceId);
+        if (
+          device?.authMethod !== "e2ee_key" ||
+          this.resolveActiveRemoteContext(action.deviceId)?.scope !== "full" ||
+          !isAllowedSharedFilePath(action.path, roots)
+        ) {
+          unavailable();
+          return;
+        }
+        const shared = this.sharedFiles.share(action);
+        if (!shared) unavailable();
+        else if (shared === "limit") respond({ kind: "limit" });
+        else {
+          if (shared.replacedId) this.notifyFilePreviewRevoked(action.deviceId, shared.replacedId);
+          respond({ kind: "share", file: shared.file });
+        }
+        break;
+      }
+      case "revoke": {
+        const revoked = this.sharedFiles.revoke(action.id, projectId);
+        if (!revoked) {
+          unavailable();
+          return;
+        }
+        this.notifyFilePreviewRevoked(revoked.deviceId, revoked.id);
+        respond({ kind: "revoked" });
+        break;
+      }
+      case "read":
+        unavailable();
         break;
     }
   }

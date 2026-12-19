@@ -250,6 +250,13 @@ export function isClientFrameAllowedForAuthContext(
   context: RemoteAuthContext,
 ): boolean {
   switch (frame.t) {
+    case "filePreview.request":
+      if (frame.action.kind === "share" || frame.action.kind === "revoke") {
+        return context.mode === "local";
+      }
+      if (frame.action.kind === "read")
+        return context.mode === "remote" && context.scope === "full";
+      return context.mode === "local" || context.scope === "full";
     case "requestRepositoryDirectory":
       return isCommandAllowedForAuthContext("CreateProject", context);
     case "requestModelCatalog":

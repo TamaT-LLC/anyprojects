@@ -50,6 +50,7 @@ import {
   createSignal,
   createUniqueId,
   For,
+  type JSX,
   lazy,
   Match,
   on,
@@ -302,6 +303,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onOpenTour: () => void;
   readonly onRequestCreateProject?: (connect: boolean) => void;
   readonly repositories: readonly ProjectRepository[];
+  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly onSendPrompt: (text: string) => boolean;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
@@ -339,6 +341,7 @@ export interface ChatTimelineProps extends ProjectActions {
 }
 
 function MessageCard(props: {
+  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   item: MessageItem;
   isPendingAck: boolean;
@@ -409,6 +412,7 @@ function MessageCard(props: {
           turnId={props.item.turnId}
           resolveMediaArtifact={props.resolveMediaArtifact}
           resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+          renderSharedFilePreview={props.renderSharedFilePreview}
           mediaSession={props.mediaSession}
           mediaDeliveryMode={props.mediaDeliveryMode}
         />
@@ -1637,6 +1641,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                     item={msg() as MessageItem}
                                     isPendingAck={isPendingMessage(itemId)}
                                     resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+                                    renderSharedFilePreview={props.renderSharedFilePreview}
                                     resolveMediaArtifact={(src) =>
                                       resolveTurnMediaArtifact(
                                         turnMediaByTurnId().get((msg() as MessageItem).turnId),

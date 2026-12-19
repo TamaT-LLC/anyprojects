@@ -56,6 +56,7 @@ import {
   shouldClearSetupScriptDraftOnAck,
   type UpdateVerificationSpecInput,
 } from "./components/RightInspector.js";
+import { SharedFilePreview } from "./components/SharedFilePreview.js";
 import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import {
   type AppendContextEntryInput,
@@ -79,7 +80,7 @@ import { Tour } from "./components/Tour.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
-import { createGithubFileResolver } from "./file-references.js";
+import { createGithubFileResolver, type LocalFileReference } from "./file-references.js";
 import {
   createMediaSessionManager,
   isIosWkWebView,
@@ -1734,6 +1735,54 @@ export function App() {
       .sort((a, b) => a.createdAt - b.createdAt);
   });
   const pairedDevicesList = createMemo(() => Object.values(store.state.pairedDevices));
+  const renderSharedFilePreview = (reference: LocalFileReference) => {
+    const projectId = store.state.projectId;
+    if (!projectId || projectId === CHAT_SCOPE) return null;
+    const status = () => (isWorkspaceCurrent() ? "ready" : isConnected() ? "syncing" : "offline");
+    const canRead = () =>
+      mobileBridge !== null &&
+      authState() === "ok" &&
+      store.state.authContext.scope === "full" &&
+      store.state.mediaDeliveryMode === "e2ee_chunk";
+    const line = Number(/^L(\d+)/.exec(reference.line)?.[1]);
+    return (
+      <SharedFilePreview
+        path={reference.path}
+        line={Number.isSafeInteger(line) ? line : undefined}
+        projectId={projectId}
+        routeKey={`${mobileActiveHostId() ?? "local"}:${store.state.projectId}`}
+        status={status()}
+        remoteMediaAllowed={canRead()}
+        localDevices={
+          mobileBridge === null && store.state.authContext.mode === "local"
+            ? pairedDevicesList()
+            : undefined
+        }
+        revokedShareId={wsClient.revokedSharedFileId()}
+        onList={async (pid) => {
+          const result = await wsClient.requestFilePreview({ kind: "list", projectId: pid });
+          return result.kind === "list" ? result.files : [];
+        }}
+        onRead={async (id) => {
+          const result = await wsClient.requestFilePreview({ kind: "read", id });
+          return result.kind === "read" ? result.file : null;
+        }}
+        onShare={async (pid, path, deviceId, text) => {
+          const result = await wsClient.requestFilePreview({
+            kind: "share",
+            projectId: pid,
+            path,
+            deviceId,
+            text,
+          });
+          return result.kind === "share" ? result.file : result.kind === "limit" ? "limit" : null;
+        }}
+        onRevoke={async (id) =>
+          (await wsClient.requestFilePreview({ kind: "revoke", id })).kind === "revoked"
+        }
+      />
+    );
+  };
 
   const handleCreateSubscription = (input: CreateSubscriptionInput): boolean => {
     const projectId = store.state.projectId;
@@ -2887,6 +2936,7 @@ export function App() {
                   }
                   repositories={repositories()}
                   resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
+                  renderSharedFilePreview={renderSharedFilePreview}
                   onOpenTour={openTour}
                   onRequestCreateProject={requestNewProject}
                   draft={currentThreadDraft()}
