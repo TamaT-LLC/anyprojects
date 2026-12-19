@@ -4,6 +4,14 @@
 
 Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**, and **xAI Grok Build (`grok`)** inside a single project workspace.
 
+![AnyProjects multi-agent workspace and independent verification](docs/images/overview-3col.png)
+
+<details>
+<summary><b><code>/fork</code> Arena — Compare 2 to 4 engines side-by-side from an identical checkpoint</b></summary>
+
+![AnyProjects Compare approaches modal](docs/images/compare-arena.png)
+</details>
+
 ---
 
 ## Why AnyProjects?
