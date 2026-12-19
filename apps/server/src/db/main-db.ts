@@ -3056,6 +3056,16 @@ export class MainDb {
     }));
   }
 
+  listRunningToolCallsOnClosedTurns(): { toolCallId: string; turnId: string }[] {
+    return this.prepareRead(
+      `SELECT tc.id AS toolCallId, tc.turn_id AS turnId
+       FROM tool_calls tc
+       INNER JOIN turns ON turns.id = tc.turn_id
+       WHERE tc.status = 'running' AND turns.status IN ('completed', 'failed', 'interrupted')
+       ORDER BY tc.turn_id, tc.ordinal`,
+    ).all() as { toolCallId: string; turnId: string }[];
+  }
+
   listPendingPermissions(): PendingPermissionRecord[] {
     const rows = this.prepareRead(
       `SELECT permissions.*, threads.project_id AS _project_id
