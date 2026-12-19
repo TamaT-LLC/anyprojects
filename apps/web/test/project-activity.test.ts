@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import type {
   ArenaGroup,
   FailoverSuggestion,
@@ -7,7 +8,10 @@ import type {
   TaskItem,
   Thread,
 } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { renderToString } from "solid-js/web";
+import { createServer } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { describe, expect, it, vi } from "vitest";
 import {
   chatComparisons,
   contextForProject,
@@ -373,4 +377,118 @@ it("uses the same task count before and after the individual comparison tasks ar
     groupComparisonTasks([single, candidates[0] ?? single], [{ ...arena, status: "adopted" }])
       .groups.size,
   ).toBe(0);
+});
+
+it("excludes archived assignments and counts read-only reviews as done", () => {
+  const activity = projectActivity({
+    ...empty,
+    threads: [worker("past", "archived"), worker("research", "completed", { readOnly: true })],
+    tasks: [
+      task("old", "review", "past"),
+      task("old-active", "in_progress", "past"),
+      task("old-queued", "queued", "past"),
+      task("report", "review", "research"),
+    ],
+  });
+  expect(activity).toMatchObject({ review: [], attention: 0, inProgress: 0, queued: 0, done: 1 });
+  expect(nextProjectAction(activity)).toBeNull();
+});
+
+it("renders only active progress and keeps completed edits accessible in NextAction and Tasks", async () => {
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { middlewareMode: true, ws: false, hmr: false, watch: null },
+    plugins: [
+      {
+        name: "stub-icons",
+        enforce: "pre",
+        resolveId(id) {
+          if (id.endsWith("/Icon.js")) return "\0icon";
+        },
+        load(id) {
+          if (id === "\0icon") return "export function Icon(){return null}";
+        },
+      },
+      solidPlugin({ ssr: true }),
+    ],
+  });
+  try {
+    const { WorkSummary, NextAction } = await server.ssrLoadModule(
+      "/src/components/ProjectActivity.tsx",
+    );
+    const { TaskBoard } = await server.ssrLoadModule("/src/components/TaskBoard.tsx");
+    const threads = [
+      worker("edit", "completed", { repoId: "repo" }),
+      worker("readonly", "completed", { readOnly: true }),
+      worker("old", "archived"),
+      worker("side", "completed"),
+      worker("stale", "completed"),
+    ];
+    const tasks = [
+      task("pending-edit", "review", "edit"),
+      task("research", "review", "readonly"),
+      task("archived-task", "queued", "old"),
+      task("finished", "merged", null),
+      task("cancel", "cancelled", null),
+      task("stale-task", "in_progress", "stale"),
+      task("unassigned-review", "review", null),
+    ];
+    const finished = projectActivity({ ...empty, threads, tasks });
+    const render = (activity: typeof finished) =>
+      renderToString(() => WorkSummary({ activity, next: nextProjectAction(activity) }));
+    const active = projectActivity({
+      ...empty,
+      threads: [...threads, worker("live", "running"), worker("waiting", "queued")],
+      tasks: [...tasks, task("current", "in_progress", "live")],
+    });
+    const html = render(active);
+    expect(html).toContain("1 in progress · 1 queued");
+    expect(html).toContain("current");
+    expect(html).toContain("waiting");
+    expect(html.match(/ap-work-row/g)).toHaveLength(2);
+    expect(html).not.toMatch(
+      /in review| done|archived-task|pending-edit|research|finished|stale-task/,
+    );
+    expect(render(finished)).not.toContain("Project progress");
+
+    for (const status of ["awaiting_permission", "needs_input", "blocked", "failed"] as const) {
+      const attention = render(
+        projectActivity({
+          ...empty,
+          threads: [worker("assigned", status), worker("independent", "blocked")],
+          tasks: [task("action-required", "in_progress", "assigned")],
+        }),
+      );
+      expect(attention).toContain("2 needs attention");
+      expect(attention).toContain("action-required");
+      expect(attention).toContain("independent");
+      expect(attention).not.toMatch(/in progress|queued/i);
+    }
+
+    const comparison = render(
+      projectActivity({ ...empty, arenas: [{ ...arena, status: "running" }] }),
+    );
+    expect(comparison).not.toContain("<details");
+    expect(comparison).toContain('class="ap-compare"');
+    expect(comparison).toContain("0 of 2 ready");
+
+    expect(renderToString(() => NextAction({ next: nextProjectAction(finished) }))).toContain(
+      "Ready for review · pending-edit",
+    );
+    const board = renderToString(() =>
+      TaskBoard({
+        tasks,
+        comparisons: [],
+        threads: Object.fromEntries(threads.map((t) => [t.id, t])),
+        repositories: [{ id: "repo", name: "Repo", rootPath: "/repo" }],
+        conflictsByThread: {},
+        prsByThread: {},
+        onOpenThreadDiff: vi.fn(),
+      }),
+    );
+    expect(board).toContain("View diff for pending-edit");
+  } finally {
+    await server.close();
+  }
 });

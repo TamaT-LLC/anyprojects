@@ -130,31 +130,53 @@ function areStringArraysEqual(a: readonly string[], b: readonly string[]): boole
 export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
   const comparisons = createMemo(() => chatComparisons(props.activity, props.next));
   const work = () => props.activity;
-  const total = () => work().tasks.length + work().independent.length;
   const rowsData = createMemo(() => {
-    const list = [
-      ...work().tasks.map((task) => ({
+    const list = [];
+    let running = 0;
+    let queued = 0;
+    for (const task of work().tasks) {
+      if (task.status !== "in_progress" && task.status !== "queued") continue;
+      const thread = task.assignedThreadId ? work().byId.get(task.assignedThreadId) : undefined;
+      if (thread?.status === "completed" || thread?.status === "archived") continue;
+      const meta = TASK_STATUS_META[task.status];
+      const attentionStatus =
+        task.status === "in_progress" &&
+        (thread?.status === "awaiting_permission" ||
+          thread?.status === "needs_input" ||
+          thread?.status === "blocked" ||
+          thread?.status === "failed")
+          ? thread.status
+          : undefined;
+      list.push({
         id: `task:${task.id}`,
         title: task.title,
-        thread: task.assignedThreadId ? work().byId.get(task.assignedThreadId) : undefined,
-        status: TASK_STATUS_META[task.status].label,
-        dot: TASK_STATUS_META[task.status].dotClass,
-        finished: task.status === "merged",
-      })),
-      ...work().independent.map((thread) => ({
+        thread,
+        status: attentionStatus ? THREAD_LABEL[attentionStatus] : meta.label,
+        dot: meta.dotClass,
+      });
+      if (task.status === "queued") queued += 1;
+      else if (!attentionStatus) running += 1;
+    }
+    for (const thread of work().independent) {
+      if (thread.status === "completed" || thread.status === "archived") continue;
+      list.push({
         id: `thread:${thread.id}`,
         title: thread.title,
         thread,
         status: THREAD_LABEL[thread.status],
-        dot:
-          thread.status === "completed"
-            ? "bg-emerald-400"
-            : thread.status === "running"
-              ? "bg-sky-400"
-              : "bg-zinc-400",
-        finished: thread.status === "completed",
-      })),
-    ].sort((a, b) => Number(a.finished) - Number(b.finished));
+        dot: thread.status === "running" ? "bg-sky-400" : "bg-zinc-400",
+      });
+      if (thread.status === "running") running += 1;
+      else if (thread.status === "queued") queued += 1;
+    }
+    const attention = list.length - running - queued;
+    const summary = [
+      running && `${running} in progress`,
+      queued && `${queued} queued`,
+      attention && `${attention} needs attention`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
 
     const ids: string[] = new Array(list.length);
     const byId = new Map<string, (typeof list)[number]>();
@@ -164,34 +186,25 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
       ids[i] = entry.id;
       byId.set(entry.id, entry);
     }
-    return { ids, byId };
+    return { ids, byId, summary };
   });
   const rowIds = createMemo(() => rowsData().ids, undefined, { equals: areStringArraysEqual });
-  const summary = () =>
-    [
-      work().inProgress && `${work().inProgress} in progress`,
-      work().queued && `${work().queued} queued`,
-      work().review.length && `${work().review.length} in review`,
-      work().done && `${work().done} done`,
-    ]
-      .filter(Boolean)
-      .join(" · ");
   return (
-    <Show when={total() || comparisons().visible.length}>
+    <Show when={rowIds().length || comparisons().visible.length}>
       <section class="ap-work" aria-label="Project progress">
-        <Show when={total()}>
+        <Show when={rowIds().length}>
           <details
             open={
               !(
                 typeof window !== "undefined" &&
                 window.matchMedia?.("(max-width: 540px), (pointer: coarse)")?.matches
-              ) && total() > work().done
+              )
             }
           >
             <summary class="flex items-center gap-2">
               <Icon name={ListChecks} size={17} class="text-sky-300" />
               <span class="font-medium text-zinc-100">Progress</span>
-              <span class="min-w-0 flex-1 truncate text-zinc-400">{summary()}</span>
+              <span class="min-w-0 flex-1 truncate text-zinc-400">{rowsData().summary}</span>
               <Icon name={ChevronDown} size={15} />
             </summary>
             <div class="ap-scroll max-h-52 overflow-y-auto">
@@ -237,7 +250,12 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
                           <Show
                             when={(() => {
                               const t = thread();
-                              return t && t.repoId !== null && !t.readOnly ? t : false;
+                              return t &&
+                                t.status !== "archived" &&
+                                t.repoId !== null &&
+                                !t.readOnly
+                                ? t
+                                : false;
                             })()}
                           >
                             {(t) => (
