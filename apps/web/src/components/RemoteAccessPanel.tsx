@@ -6,6 +6,8 @@ import {
   type DaemonStatusSnapshot,
   DEFAULT_DEVICE_TOKEN_TTL_MS,
   DEFAULT_REMOTE_SCOPE,
+  type DesktopHostsSnapshot,
+  describeDesktopHostTransport,
   type IssuedDeviceToken,
   isPairedDeviceActive,
   type MobilePairingTicketQrPayload,
@@ -343,6 +345,10 @@ export interface RemoteAccessPanelProps {
   readonly onDismissIssuedToken: () => void;
   readonly onDismissPairingTicket?: (() => void) | undefined;
   readonly onBeginDrain: () => void;
+  readonly desktopHostsSnapshot?: DesktopHostsSnapshot | null | undefined;
+  readonly onSelectDesktopHost?: ((hostId: string) => void) | undefined;
+  readonly onReconnectDesktopHost?: (() => void) | undefined;
+  readonly onOpenDesktopHosts?: (() => void) | undefined;
 }
 
 export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
@@ -634,6 +640,94 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             and Tailscale configuration are local-only.
           </p>
         )}
+      </Show>
+
+      <Show when={props.desktopHostsSnapshot}>
+        {(snapshot) => {
+          const endpoint = () => snapshot().endpoint;
+          const activeHost = () =>
+            snapshot().hosts.find((host) => host.id === snapshot().activeHostId) ?? null;
+          return (
+            <section
+              aria-label="Desktop Connected Host"
+              data-desktop-connected-host="true"
+              class="space-y-2.5 rounded-xl border border-sky-500/35 bg-sky-950/20 p-3"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[10.5px] font-semibold uppercase tracking-wider text-sky-200">
+                  Connected Host
+                </span>
+                <Show when={!endpoint().isLocal}>
+                  <span
+                    class={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                      endpoint().tunnelState === "error"
+                        ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                        : endpoint().tunnelState === "starting"
+                          ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                          : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    }`}
+                  >
+                    {endpoint().tunnelState === "starting"
+                      ? "Starting SSH…"
+                      : endpoint().tunnelState === "error"
+                        ? "Tunnel Error"
+                        : endpoint().tunnelState === "connected"
+                          ? "SSH Tunnel"
+                          : "Remote WS"}
+                  </span>
+                </Show>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Active AnyProjects Host"
+                  value={snapshot().activeHostId}
+                  onChange={(ev) => props.onSelectDesktopHost?.(ev.currentTarget.value)}
+                  class="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                >
+                  <For each={snapshot().hosts}>
+                    {(host) => (
+                      <option value={host.id}>
+                        {host.name} ({describeDesktopHostTransport(host.transport)})
+                      </option>
+                    )}
+                  </For>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => props.onOpenDesktopHosts?.()}
+                  class="shrink-0 rounded-lg border border-sky-500/45 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-100 hover:bg-sky-500/25"
+                >
+                  Manage Hosts…
+                </button>
+              </div>
+              <Show when={activeHost()}>
+                {(host) => (
+                  <div class="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                    <span class="truncate font-mono">
+                      {describeDesktopHostTransport(host().transport)}
+                    </span>
+                    <Show when={!endpoint().isLocal}>
+                      <button
+                        type="button"
+                        onClick={() => props.onReconnectDesktopHost?.()}
+                        class="shrink-0 text-[11px] text-sky-300 hover:text-sky-200"
+                      >
+                        Reconnect
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+              <Show when={endpoint().errorMessage}>
+                {(err) => (
+                  <p class="rounded-lg border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200 break-words">
+                    {err()}
+                  </p>
+                )}
+              </Show>
+            </section>
+          );
+        }}
       </Show>
 
       {/* Companion 3-Route Transports & Mac Sleep Policy */}

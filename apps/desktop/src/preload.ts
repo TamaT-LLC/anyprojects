@@ -1,4 +1,9 @@
-import type { DaemonStatusSnapshot } from "@anyprojects/contracts";
+import type {
+  DaemonStatusSnapshot,
+  DesktopHostMutationResult,
+  DesktopHostsSnapshot,
+  UpsertDesktopHostInput,
+} from "@anyprojects/contracts";
 
 /**
  * Typed renderer bridge (Electron preload). This module must stay free of Node-only imports: it
@@ -11,6 +16,11 @@ export const DESKTOP_BRIDGE_GLOBAL = "anyprojectsDesktop";
 export const DESKTOP_IPC_CHANNELS = {
   getStatus: "anyprojects:desktop:get-status",
   getLocalWsToken: "anyprojects:desktop:get-local-ws-token",
+  getHosts: "anyprojects:desktop:get-hosts",
+  selectHost: "anyprojects:desktop:select-host",
+  upsertHost: "anyprojects:desktop:upsert-host",
+  removeHost: "anyprojects:desktop:remove-host",
+  reconnectHost: "anyprojects:desktop:reconnect-host",
   pickRepositoryDirectories: "anyprojects:desktop:pick-repository-directories",
   drainAndInstallUpdate: "anyprojects:desktop:drain-and-install-update",
   cancelDrain: "anyprojects:desktop:cancel-drain",
@@ -19,6 +29,10 @@ export const DESKTOP_IPC_CHANNELS = {
   status: "anyprojects:desktop:status",
   /** main -> renderer: `DesktopNavigateRequest` after a notification click. */
   navigate: "anyprojects:desktop:navigate",
+  /** main -> renderer: `DesktopHostsSnapshot` whenever host list, active host, or SSH tunnel changes. */
+  hostsChanged: "anyprojects:desktop:hosts-changed",
+  /** main -> renderer: asks the renderer to open the desktop host manager dialog. */
+  openHostsManager: "anyprojects:desktop:open-hosts-manager",
 } as const;
 
 export type DesktopUpdateStatus =
@@ -59,6 +73,11 @@ export interface DesktopDirectoryPickerResult {
 export interface AnyProjectsDesktopBridge {
   getStatus(): Promise<DesktopStatusPayload>;
   getLocalWsToken(): Promise<string | null>;
+  getHosts(): Promise<DesktopHostsSnapshot>;
+  selectHost(hostId: string): Promise<DesktopHostMutationResult>;
+  upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult>;
+  removeHost(hostId: string): Promise<DesktopHostMutationResult>;
+  reconnectHost(): Promise<DesktopHostMutationResult>;
   pickRepositoryDirectories(
     options?: DesktopDirectoryPickerOptions,
   ): Promise<DesktopDirectoryPickerResult>;
@@ -67,6 +86,8 @@ export interface AnyProjectsDesktopBridge {
   forceInterruptAndDrain(reason?: string): Promise<DesktopActionResult>;
   onStatus(listener: (status: DesktopStatusPayload) => void): () => void;
   onNavigate(listener: (request: DesktopNavigateRequest) => void): () => void;
+  onHostsChanged(listener: (snapshot: DesktopHostsSnapshot) => void): () => void;
+  onOpenHostsManager(listener: () => void): () => void;
 }
 
 type IpcListener = (event: unknown, payload: unknown) => void;
@@ -98,6 +119,15 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
     getStatus: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getStatus) as Promise<DesktopStatusPayload>,
     getLocalWsToken: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken) as Promise<string | null>,
+    getHosts: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getHosts) as Promise<DesktopHostsSnapshot>,
+    selectHost: (hostId) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.selectHost, hostId) as Promise<DesktopHostMutationResult>,
+    upsertHost: (input) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.upsertHost, input) as Promise<DesktopHostMutationResult>,
+    removeHost: (hostId) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.removeHost, hostId) as Promise<DesktopHostMutationResult>,
+    reconnectHost: () =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.reconnectHost) as Promise<DesktopHostMutationResult>,
     pickRepositoryDirectories: (options) =>
       ipc.invoke(
         DESKTOP_IPC_CHANNELS.pickRepositoryDirectories,
@@ -113,6 +143,9 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
       ) as Promise<DesktopActionResult>,
     onStatus: (listener) => subscribe(ipc, DESKTOP_IPC_CHANNELS.status, listener),
     onNavigate: (listener) => subscribe(ipc, DESKTOP_IPC_CHANNELS.navigate, listener),
+    onHostsChanged: (listener) => subscribe(ipc, DESKTOP_IPC_CHANNELS.hostsChanged, listener),
+    onOpenHostsManager: (listener) =>
+      subscribe<unknown>(ipc, DESKTOP_IPC_CHANNELS.openHostsManager, () => listener()),
   };
 }
 
