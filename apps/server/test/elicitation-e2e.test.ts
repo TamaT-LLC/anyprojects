@@ -461,7 +461,57 @@ afterEach(async () => {
 });
 
 describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
-  it("upgrades an existing v11 SQLite database to v12, rebuilding decisions CHECK for @chats question decisions and adding elicitations", () => {
+  it.each(["auto_worktree", "auto_trusted"] as const)(
+    "%s はローカルコマンドを許可しても、同時に届いたフォームには自動応答しない",
+    async (permissionMode) => {
+      const dir = makeTempDir("anyprojects-elicit-mode-");
+      const logPath = join(dir, "acp.log");
+      const mock = writeElicitationMockAcpScript(dir, logPath);
+      const server = await startAnyProjectsServer({
+        dataDir: join(dir, "data"),
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [mock] } },
+      });
+      activeServers.push(server);
+      const queue = server.commandQueue;
+      const chat = { projectId: CHAT_SCOPE, threadId: "chat" };
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "StartChat",
+          ...chat,
+          turnId: "first",
+          userMessageId: "u1",
+          engine: "claude",
+          text: "hello",
+        },
+      });
+      await expect.poll(() => queue.getState().turns.first?.status).toBe("completed");
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "UpdateThreadPermissionMode", ...chat, permissionMode },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SendPrompt",
+          ...chat,
+          turnId: "second",
+          userMessageId: "u2",
+          text: "SCENARIO:AGENT_CANCEL_BOTH",
+        },
+      });
+      await expect.poll(() => queue.getState().turns.second?.status).toBe("completed");
+      expect(readFileSync(logPath, "utf8")).toContain("allow_once");
+      expect(Object.values(queue.getState().permissions)).toHaveLength(0);
+      expect(Object.values(queue.getState().elicitations)).toEqual([
+        expect.objectContaining({ turnId: "second", status: "cancelled" }),
+      ]);
+    },
+  );
+
+  it("v11 から v13 へ移行し、権限設定と未所属 Chat の質問用 decisions 制約・elicitations を追加する", () => {
     const dir = makeTempDir("anyprojects-v11-upgrade-");
     const dbPath = join(dir, "main.db");
 
@@ -472,6 +522,8 @@ describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
     ).replace(/CREATE TABLE IF NOT EXISTS elicitations[\s\S]*?\);/, "");
     const rawDb = new Database(dbPath);
     rawDb.exec(legacySql);
+    rawDb.exec("ALTER TABLE projects DROP COLUMN permission_mode");
+    rawDb.exec("ALTER TABLE threads DROP COLUMN permission_mode");
     rawDb.pragma("user_version = 11");
     rawDb.close();
 
@@ -479,7 +531,7 @@ describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
     const sink = new EventSink(upgraded);
     try {
       const version = Number(upgraded.writer.pragma("user_version", { simple: true }));
-      expect(version).toBe(12);
+      expect(version).toBe(13);
 
       // Start an unaffiliated @chats thread & turn and commit RequestElicitation (NULL project_id decision of kind='question')
       let state = createEmptyOrchestratorState();
@@ -546,6 +598,7 @@ describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
       expect(snap.decisions?.["decision:elicit:elicit-v12"]?.kind).toBe("question");
       expect(snap.decisions?.["decision:elicit:elicit-v12"]?.projectId).toBeNull();
       expect(snap.threadSummaries?.["chat-v12"]?.pendingElicitationCount).toBe(1);
+      expect(snap.threads["chat-v12"]?.permissionMode).toBeNull();
     } finally {
       upgraded.close();
     }

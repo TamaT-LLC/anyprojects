@@ -688,6 +688,12 @@ describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", ()
       client.updateProjectSettings({
         projectId: "proj-1",
         slotProfileOverrides: { implement: null },
+        permissionMode: "auto_trusted",
+      });
+      client.updateThreadPermissionMode({
+        projectId: "proj-1",
+        threadId: "worker",
+        permissionMode: null,
       });
       const sentCommands = sockets[0]?.sent.filter(
         (frame): frame is { readonly t: "command"; readonly payload: Record<string, unknown> } =>
@@ -696,8 +702,15 @@ describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", ()
           "t" in frame &&
           (frame as { t: unknown }).t === "command",
       );
+      expect(sentCommands?.[1]?.payload).toEqual({
+        type: "UpdateThreadPermissionMode",
+        projectId: "proj-1",
+        threadId: "worker",
+        permissionMode: null,
+      });
       expect(sentCommands?.[0]?.payload).toMatchObject({
         type: "UpdateProjectSettings",
+        permissionMode: "auto_trusted",
         projectId: "proj-1",
         slotProfileOverrides: { implement: null },
       });
@@ -1144,7 +1157,7 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
 
     // 3. SettingsPanels slotProfileOverrides + Clear button
     const onUpdateProjectSettings = vi.fn();
-    const settingsMount = harness.mountSettingsFields({
+    const settingsProps = {
       project: makeProject({
         slotProfileOverrides: {
           implement: "impl-claude-max",
@@ -1161,8 +1174,27 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       onUpdateProjectSettings,
       onSetupScriptInput: vi.fn(),
       onSaveProjectSettings: vi.fn(),
-    });
+    };
+    const locked = harness.mountSettingsFields({ ...settingsProps, canEditProjectSettings: false });
     try {
+      const mode = findOne(locked.root, (n) => hasProp(n, "aria-label", "Permission Mode"));
+      expect(mode.props["disabled"]).toBe(true);
+      (mode.props["onChange"] as (e: unknown) => void)({
+        currentTarget: { value: "auto_trusted" },
+      });
+      expect(onUpdateProjectSettings).not.toHaveBeenCalled();
+    } finally {
+      locked.dispose();
+    }
+    const settingsMount = harness.mountSettingsFields(settingsProps);
+    try {
+      const mode = findOne(settingsMount.root, (n) => hasProp(n, "aria-label", "Permission Mode"));
+      expect(getText(mode)).toContain("Auto in worktree");
+      expect(getText(settingsMount.root)).toContain("Coordinator stays read-only");
+      (mode.props["onChange"] as (e: unknown) => void)({
+        currentTarget: { value: "auto_worktree" },
+      });
+      expect(onUpdateProjectSettings).toHaveBeenCalledWith({ permissionMode: "auto_worktree" });
       const section = findOne(settingsMount.root, (n) =>
         hasProp(n, "data-slot-profile-overrides", "true"),
       );

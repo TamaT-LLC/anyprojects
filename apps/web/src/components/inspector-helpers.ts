@@ -5,6 +5,7 @@ import {
   isUntrustedPermission,
   type MaxRepairAttempts,
   type Permission,
+  type PermissionMode,
   type RoutingPreset,
   type RoutingSlot,
   type VerificationCommandSpec,
@@ -213,7 +214,22 @@ export function shouldClearSetupScriptDraftOnAck(
   return currentDraft === submittedScript;
 }
 
+export const permissionModeLabels: Record<PermissionMode, string> = {
+  standard: "Standard",
+  auto_worktree: "Auto in worktree",
+  auto_trusted: "Auto (trusted)",
+};
+
+export const permissionModeDescriptions: Record<PermissionMode, string> = {
+  standard: "Ask before running commands unless the active plan allows them.",
+  auto_worktree:
+    "Also allow recognized local commands inside the worktree or workspace. Project scripts can run code.",
+  auto_trusted:
+    "Allow all permitted tools on trusted turns, including network access and changes outside the worktree.",
+};
+
 export interface ProjectSettingsUpdateInput {
+  readonly permissionMode?: PermissionMode;
   readonly autoFailoverEnabled?: boolean;
   readonly worktreeSetupScript?: string | null;
   readonly routingPreset?: RoutingPreset;

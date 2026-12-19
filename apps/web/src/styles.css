@@ -609,6 +609,37 @@
   align-items: center;
   padding: 6px 11px 11px;
 }
+.ap-permission-mode {
+  min-width: 0;
+  max-width: 13rem;
+  padding: 5px 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: #c1c4cd;
+  background: transparent;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+.ap-permission-mode:is(:hover, :focus-visible) {
+  border-color: var(--muted);
+}
+@container workspace (max-width: 530px) {
+  .ap-controls:has(.ap-permission-mode) {
+    flex-wrap: wrap;
+  }
+  .ap-controls:has(.ap-permission-mode) .ap-model-picker {
+    flex: 1 1 0;
+  }
+  .ap-controls .ap-permission-mode {
+    order: 1;
+    flex-basis: 100%;
+    max-width: 100%;
+    border-color: #ffffff1a;
+  }
+}
+.ap-permission-mode:disabled {
+  opacity: 0.55;
+}
 .ap-controls .ap-icon {
   color: #c1c4cd;
 }

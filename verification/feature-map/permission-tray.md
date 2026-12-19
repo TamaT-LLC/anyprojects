@@ -1,5 +1,11 @@
 # Permission Approval Tray & Daemon Telemetry
 
+## Permission Mode の切り替え
+
+1. Project Settings の `select[aria-label="Permission Mode"]` または Coordinator の Composer でプロジェクト既定を変更する。Coordinator 自体は読み取り専用のまま。
+2. Worker / Chat の `select[aria-label="Permission mode"]` に既定値が Inherit として反映される。Standard、Auto in worktree、Auto (trusted) で上書きし、Inherit で解除する。未所属 Chat に Inherit はない。
+3. 未接続、supervisor、新規 Chat の作成前は変更できない。readOnly のスレッドでは非表示。外部 Subscription などの untrusted ターンには自動承認の拡大を適用しない。
+
 ## Sub-features
 
 - Each card explains the requested action and shows the input, source and conversation. **Tool details** discloses the underlying tool. **Bulk actions** keeps trusted approvals separate from external requests. **Deny All** includes both.

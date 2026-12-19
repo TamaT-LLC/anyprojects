@@ -286,6 +286,35 @@ def evaluateToolPolicy (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind
     | .untrusted => .requireHumanApproval
   | .chat, .bash | .worker, .bash => .requireHumanApproval
 
+inductive PermissionMode where
+  | standard
+  | autoWorktree
+  | autoTrusted
+  deriving DecidableEq, Repr
+
+/-- safeLocal はコマンド解析と作業領域の境界検査の両方を通った場合のみ真。 -/
+def evaluateToolPolicyWithMode (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind)
+    (mode : PermissionMode) (safeLocal : Bool) : PermissionOutcome :=
+  match role, trust, tool, mode with
+  | .worker, .trusted, .bash, .autoTrusted
+  | .chat, .trusted, .bash, .autoTrusted => .autoAllow
+  | .worker, .trusted, .bash, .autoWorktree
+  | .chat, .trusted, .bash, .autoWorktree =>
+    if safeLocal then .autoAllow else .requireHumanApproval
+  | _, _, _, _ => evaluateToolPolicy role trust tool
+
+theorem coordinator_mode_denies_mutations (mode : PermissionMode) (safeLocal : Bool)
+    (trust : TrustLevel) (tool : ToolKind) (h : isMutatingHostTool tool = true) :
+    evaluateToolPolicyWithMode .coordinator trust tool mode safeLocal = .deny := by
+  cases tool <;> simp [isMutatingHostTool, evaluateToolPolicyWithMode, evaluateToolPolicy] at h ⊢
+
+theorem untrusted_mode_never_allows (mode : PermissionMode) (safeLocal : Bool)
+    (role : ThreadRole) (tool : ToolKind)
+    (h : isMutatingHostTool tool = true ∨ tool = .mcpSpawnWorker ∨ tool = .mcpExternal) :
+    evaluateToolPolicyWithMode role .untrusted tool mode safeLocal ≠ .autoAllow := by
+  cases role <;> cases tool <;>
+    simp [isMutatingHostTool, evaluateToolPolicyWithMode, evaluateToolPolicy] at h ⊢
+
 /--
 Invariant 4 (`untrusted_spawn_requires_approval`):
 An `untrusted` trigger can NEVER auto-approve `spawn_worker` under any thread role

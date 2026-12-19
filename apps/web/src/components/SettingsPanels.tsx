@@ -1,5 +1,6 @@
 import {
   ALL_ENGINE_IDS,
+  ALL_PERMISSION_MODES,
   ALL_ROUTING_PRESETS,
   ALL_ROUTING_SLOTS,
   BUILTIN_EXECUTION_PROFILES,
@@ -10,6 +11,7 @@ import {
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   type EngineCircuitStatus,
   type EngineId,
+  isPermissionMode,
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
   type MaxRepairAttempts,
   type Project,
@@ -17,6 +19,7 @@ import {
   previewProjectRoutingSlots,
   type RepositoryVerificationSpec,
   type RoutingSlot,
+  resolveProjectPermissionMode,
   resolveProjectRepairSettings,
   type ThreadWorktreeInfo,
   type Turn,
@@ -33,6 +36,8 @@ import {
   formatRoutingCandidateLabel,
   handleRoutingPresetSelectChange,
   type ProjectSettingsUpdateInput,
+  permissionModeDescriptions,
+  permissionModeLabels,
   resolveEffectiveCircuitState,
   type UpdateVerificationSpecInput,
 } from "./inspector-helpers.js";
@@ -534,6 +539,7 @@ export function ProjectSettingsExtraFields(props: {
   readonly onSetupScriptInput: (value: string) => void;
   readonly onSaveProjectSettings: (ev: SubmitEvent) => void;
 }) {
+  const permissionMode = () => resolveProjectPermissionMode(props.project);
   const repairSettings = () => resolveProjectRepairSettings(props.project);
   const [routingPreviewOpen, setRoutingPreviewOpen] = createSignal(false);
   const approvedSlotOverrides = createMemo(() => {
@@ -564,6 +570,33 @@ export function ProjectSettingsExtraFields(props: {
 
   return (
     <>
+      <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
+        <label for="project-permission-mode" class="block text-[10.5px] font-medium text-zinc-300">
+          Permission Mode
+        </label>
+        <select
+          id="project-permission-mode"
+          aria-label="Permission Mode"
+          data-permission-mode-select="project"
+          value={permissionMode()}
+          disabled={!props.canEditProjectSettings}
+          onChange={(ev) => {
+            const next = ev.currentTarget.value;
+            ev.currentTarget.value = permissionMode();
+            if (props.canEditProjectSettings && isPermissionMode(next) && next !== permissionMode())
+              props.onUpdateProjectSettings({ permissionMode: next });
+          }}
+          class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+        >
+          <For each={ALL_PERMISSION_MODES}>
+            {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
+          </For>
+        </select>
+        <p class="text-[10px] text-zinc-400">
+          {permissionModeDescriptions[permissionMode()]} The Coordinator stays read-only. Untrusted
+          turns from external subscriptions still require approval for changes and external tools.
+        </p>
+      </div>
       <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
         <div>
           <label for="project-routing-preset" class="block text-[10.5px] font-medium text-zinc-300">

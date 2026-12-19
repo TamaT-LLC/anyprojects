@@ -5,7 +5,12 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
-import { CHAT_SCOPE, chatTitle, newConversation } from "../../packages/contracts/src/domain.ts";
+import {
+  CHAT_SCOPE,
+  chatTitle,
+  isPermissionMode,
+  newConversation,
+} from "../../packages/contracts/src/domain.ts";
 import {
   computeVerificationSpecHash,
   computeWorkspaceManifestHash,
@@ -3538,6 +3543,34 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "UpdateThreadPermissionMode": {
+        const thread = state.threads[payload.threadId];
+        if (
+          !thread ||
+          (thread.projectId ?? CHAT_SCOPE) !== payload.projectId ||
+          thread.role === "coordinator" ||
+          thread.readOnly ||
+          (payload.permissionMode !== null && !isPermissionMode(payload.permissionMode))
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_COMMAND",
+            message: "Invalid permission mode update.",
+          });
+          return;
+        }
+        const updated = {
+          ...thread,
+          permissionMode: payload.permissionMode,
+          revision: thread.revision + 1,
+          updatedAt: now,
+        };
+        state.threads[thread.id] = updated;
+        const seq = broadcastDelta([{ op: "thread.upserted", thread: updated }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
       case "SwitchEngine": {
         const thread = state.threads[payload.threadId];
         if (!thread || !VALID_ENGINES.has(payload.engine)) {
@@ -4693,6 +4726,15 @@ export async function startHarnessServer(options = {}) {
       }
 
       case "UpdateProjectSettings": {
+        if (payload.permissionMode !== undefined && !isPermissionMode(payload.permissionMode)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_COMMAND",
+            message: "Invalid project permission mode.",
+          });
+          return;
+        }
         const project = state.projects[payload.projectId];
         if (!project) {
           safeSend(ws, {
@@ -4718,6 +4760,9 @@ export async function startHarnessServer(options = {}) {
         }
         const updatedProject = {
           ...project,
+          ...(payload.permissionMode !== undefined
+            ? { permissionMode: payload.permissionMode }
+            : {}),
           ...(typeof payload.autoFailoverEnabled === "boolean"
             ? { autoFailoverEnabled: payload.autoFailoverEnabled }
             : {}),

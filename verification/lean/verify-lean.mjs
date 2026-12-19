@@ -75,6 +75,16 @@ const PRIMARY_TARGETS = [
 
 const AUXILIARY_AUDIT_TARGETS = [
   {
+    id: "aux-coordinator-mode",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.coordinator_mode_denies_mutations",
+  },
+  {
+    id: "aux-untrusted-mode",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.untrusted_mode_never_allows",
+  },
+  {
     id: "aux-stream-twice",
     file: "StreamSyncInvariants.lean",
     theorem: "StreamSync.applyStream_twice_eq",

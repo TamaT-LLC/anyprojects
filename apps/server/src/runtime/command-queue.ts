@@ -12,7 +12,7 @@ import type {
   Thread,
   Turn,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden, isPermissionMode } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
@@ -613,9 +613,29 @@ export function normalizeClientCommand(
       };
     }
 
+    case "UpdateThreadPermissionMode": {
+      if (
+        !payload.projectId ||
+        !payload.threadId ||
+        (payload.permissionMode !== null && !isPermissionMode(payload.permissionMode))
+      ) {
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid thread permission mode update");
+      }
+      return {
+        type: payload.type,
+        projectId: payload.projectId,
+        threadId: payload.threadId,
+        permissionMode: payload.permissionMode,
+      };
+    }
+
     case "UpdateProjectSettings": {
+      if (payload.permissionMode !== undefined && !isPermissionMode(payload.permissionMode)) {
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid project permission mode");
+      }
       return {
         type: "UpdateProjectSettings",
+        ...(payload.permissionMode !== undefined ? { permissionMode: payload.permissionMode } : {}),
         projectId: payload.projectId,
         ...(payload.autoFailoverEnabled !== undefined
           ? { autoFailoverEnabled: payload.autoFailoverEnabled }
@@ -1627,6 +1647,7 @@ export class CommandQueue {
           break;
         }
         case "ChatLeft":
+        case "ThreadPermissionModeUpdated":
         case "ThreadEngineSwitched":
         case "MessageStarted":
         case "MessageCompleted":

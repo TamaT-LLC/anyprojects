@@ -9,6 +9,11 @@ const LIBRARY_COLUMNS_SQL = Object.entries(LIBRARY_COLUMNS)
   .map(([column, type]) => `${column} ${type}`)
   .join(",\n  ");
 
+export const PROJECT_PERMISSION_SQL =
+  "TEXT NOT NULL DEFAULT 'standard' CHECK (permission_mode IN ('standard','auto_worktree','auto_trusted'))";
+export const THREAD_PERMISSION_SQL =
+  "TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('standard','auto_worktree','auto_trusted'))";
+
 export const THREAD_COLUMNS_SQL = `
   id TEXT PRIMARY KEY,
   project_id TEXT REFERENCES projects(id),
@@ -27,6 +32,7 @@ export const THREAD_COLUMNS_SQL = `
     'idle', 'queued', 'running', 'awaiting_permission',
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
+  permission_mode ${THREAD_PERMISSION_SQL},
   read_only INTEGER NOT NULL DEFAULT 0,
   requires_worktree INTEGER NOT NULL DEFAULT 0,
   requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
@@ -421,6 +427,7 @@ CREATE TABLE IF NOT EXISTS projects (
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   slot_profile_overrides_json TEXT,
   auto_repair_enabled INTEGER NOT NULL DEFAULT 0,
+  permission_mode ${PROJECT_PERMISSION_SQL},
   max_repair_attempts INTEGER NOT NULL DEFAULT 2 CHECK (max_repair_attempts BETWEEN 1 AND 3),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,

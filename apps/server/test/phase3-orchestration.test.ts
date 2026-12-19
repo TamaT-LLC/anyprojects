@@ -950,6 +950,7 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
         role: "worker",
         toolName: "write_file",
         toolKind: "edit",
+        trustLevel: "trusted",
         rawInput: { path: "/wt/worker-1/src/app.ts" },
         worktreePath: "/wt/worker-1",
       }),

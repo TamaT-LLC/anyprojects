@@ -1160,6 +1160,65 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       mediaDeliveryMode: "direct_http",
       mediaSession: session,
     };
+    for (const [role, projectId, disabled] of [
+      ["coordinator", "p", false],
+      ["worker", "p", false],
+      ["chat", "p", false],
+      ["chat", CHAT_SCOPE, false],
+      ["worker", "p", true],
+      ["coordinator", "p", true],
+    ] as const) {
+      const onUpdateProjectSettings = vi.fn();
+      const onUpdateThreadPermissionMode = vi.fn();
+      const mounted = harness.mountChatTimeline({
+        ...baseTimelineProps,
+        thread: { ...thread, role, projectId },
+        project: projectId === CHAT_SCOPE ? undefined : { permissionMode: "auto_worktree" },
+        onUpdateProjectSettings,
+        onUpdateThreadPermissionMode,
+        canUpdateThreadPermissionMode: !disabled,
+        canUpdateProjectSettings: !disabled,
+      });
+      try {
+        const mode = collectNodes(
+          mounted.root,
+          (n) => n.props["aria-label"] === "Permission mode",
+        )[0];
+        if (!mode) throw new Error("Permission mode missing");
+        expect(!!mode.props["disabled"]).toBe(disabled);
+        const inherits = role !== "coordinator" && projectId !== CHAT_SCOPE;
+        expect(collectText(mode).includes("Inherit (Auto in worktree)")).toBe(inherits);
+        const change = mode.props["onChange"] as (e: unknown) => void;
+        change({ currentTarget: { value: "auto_trusted" } });
+        if (disabled) {
+          expect(onUpdateProjectSettings).not.toHaveBeenCalled();
+          expect(onUpdateThreadPermissionMode).not.toHaveBeenCalled();
+        } else if (role === "coordinator")
+          expect(onUpdateProjectSettings).toHaveBeenCalledWith({ permissionMode: "auto_trusted" });
+        else expect(onUpdateThreadPermissionMode).toHaveBeenCalledWith(thread.id, "auto_trusted");
+      } finally {
+        mounted.dispose();
+      }
+    }
+    for (const extra of [
+      { newChat: true },
+      { isConnected: false },
+      { thread: { ...thread, readOnly: true } },
+    ]) {
+      const locked = harness.mountChatTimeline({
+        ...baseTimelineProps,
+        canUpdateThreadPermissionMode: true,
+        onUpdateThreadPermissionMode: vi.fn(),
+        ...extra,
+      });
+      try {
+        const modes = collectNodes(locked.root, (n) => n.props["aria-label"] === "Permission mode");
+        if (extra.thread) expect(modes).toHaveLength(0);
+        else expect(modes[0]?.props["disabled"]).toBe(true);
+      } finally {
+        locked.dispose();
+      }
+    }
     const timeline = harness.mountChatTimeline(baseTimelineProps);
     await flushMicrotasks(6);
     const strips = collectNodes(

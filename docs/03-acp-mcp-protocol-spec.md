@@ -100,7 +100,17 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 3. **ACP Permission ハンドラ強制**: `"anyprojects"` MCP（`call_mcp_tool` 等のラッパー経由を含む）は自動許可し、`"anyprojects"` 以外の外部 MCP ツールは `trusted` ターンでは自動許可、`untrusted` ターンでは `tool_kind` によらず人間の明示承認（`escalate`）へ回す。ホストツールは `tool_kind` が `read` / `search` / `think` のみ自動許可し、それ以外（`edit` / `delete` / `move` / シェル `execute` 等）は機械的に `deny` を返す。なお、明示 `name` を持たず `title` にフォールバックしたツール名は MCP 判定に使わない。
 4. **Wall-Clock ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、1ターン 90秒を超過したら警告または委譲促進を行う。
 
-### 3.2 Worker の既定 Permission ポリシー
+### 3.2 Worker / Chat の Permission ポリシー
+
+Project Settings と Coordinator の Composer でプロジェクト既定値を変更できる。Worker / Chat はスレッドの設定を優先し、未指定または `null` ならプロジェクト設定を継承する。未所属 Chat（`@chats`）の既定は `standard`。次の権限要求から評価し、承認待ちの要求には遡及しない。設定変更コマンド `UpdateProjectSettings` と `UpdateThreadPermissionMode` は local / full に限定し、supervisor には `REMOTE_SCOPE_FORBIDDEN` を返す。
+
+* `standard`（既定）では以下の規則に加え、trusted の外部 MCP と実行中の計画の `extraAllowedCommands` に一致する作業領域内の単一コマンドを自動許可する。
+* `auto_worktree` では trusted の実行要求について、認識できるローカルコマンドを追加で許可する。複合コマンドは全区間を解析し、作業ディレクトリ・引数・リダイレクト先の実パスを Worktree / Workspace 内に制限する（リダイレクトの /dev/null は例外）。展開、外部通信、権限昇格、破壊的な操作、判別不能な構文は承認に回す。Git はサブコマンドとオプションを完全一致で検査する。参照操作に加えて最終区間の `git add` / `git commit` を許可し、`git config`、`git stash`、共有 ref の変更、オプションの省略形は承認に回す。前置の環境変数は `env` 経由を含め許可したキーに限る。出力リダイレクトやファイルの変更に後続区間がある場合も承認に回す。検証タスク同士は `CI=1 pnpm test && pnpm typecheck` のように引数とファイル参照を伴わない場合に連結できる。この検査はコマンド入力が対象で、プロジェクトのスクリプトや Git フックが内部で行う操作までは隔離できない。
+* `auto_trusted` は trusted の Worker / Chat で、外部通信や作業領域外の変更を含む禁止対象外のツールを自動許可する。
+
+Coordinator と readOnly スレッドの非読取ホスト操作は常に拒否する。外部 Subscription 等による untrusted ターンや信頼度未指定時には緩和せず、変更、実行、外部 MCP は承認に回す。内蔵 MCP の Worker 起動には §2 の承認規則が適用される。
+
+#### standard のファイル操作と承認要求
 * **自動許可（`trusted` ターン）**: 自身の割り当て `worktree_path` または専用 Workspace 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
 * **人間への非同期承認要求**（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信、および **`trustLevel = "untrusted"` ターン（承認済み外部 Subscription 由来 Worker を含む）におけるファイル変更・外部通信**（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。
 

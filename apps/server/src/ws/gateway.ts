@@ -32,6 +32,7 @@ import {
   isClientFrameAllowedForAuthContext,
   isElicitationAction,
   isHidden,
+  isPermissionMode,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
   LOCAL_WS_TOKEN_QUERY_PARAM,
@@ -510,7 +511,21 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
       break;
     }
 
+    case "UpdateThreadPermissionMode": {
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.threadId) ||
+        (payload.permissionMode !== null && !isPermissionMode(payload.permissionMode))
+      ) {
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid thread permission mode update");
+      }
+      break;
+    }
+
     case "UpdateProjectSettings": {
+      if (payload.permissionMode !== undefined && !isPermissionMode(payload.permissionMode)) {
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid project permission mode");
+      }
       if (payload.slotProfileOverrides !== undefined) {
         if (
           typeof payload.slotProfileOverrides !== "object" ||

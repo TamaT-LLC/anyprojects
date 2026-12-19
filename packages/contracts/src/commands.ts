@@ -12,6 +12,7 @@ import type {
   InboxItemKind,
   MaxRepairAttempts,
   PermissionDecision,
+  PermissionMode,
   PermissionOrigin,
   PullRequestInfo,
   SharedContextAuthorRole,
@@ -167,6 +168,13 @@ export interface SendPromptCommand {
   readonly trustLevel?: TrustLevel;
   readonly promoteTaskId?: string;
   readonly promoteQueued?: boolean;
+}
+
+export interface UpdateThreadPermissionModeCommand {
+  readonly type: "UpdateThreadPermissionMode";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly permissionMode: PermissionMode | null;
 }
 
 export interface SwitchEngineCommand {
@@ -742,6 +750,7 @@ export interface DismissFailoverCommand {
 
 export interface UpdateProjectSettingsCommand {
   readonly type: "UpdateProjectSettings";
+  readonly permissionMode?: PermissionMode;
   readonly projectId: string;
   readonly autoFailoverEnabled?: boolean;
   readonly worktreeSetupScript?: string | null;
@@ -1151,6 +1160,7 @@ export type Command =
   | RepositorySelectionCommand
   | CreateThreadCommand
   | SendPromptCommand
+  | UpdateThreadPermissionModeCommand
   | SwitchEngineCommand
   | DispatchTurnCommand
   | StartTurnStreamingCommand
@@ -1298,6 +1308,7 @@ export type ClientCommandPayload =
       readonly turnId?: string;
       readonly reason?: string;
     }
+  | UpdateThreadPermissionModeCommand
   | {
       readonly type: "SwitchEngine";
       readonly projectId: string;
@@ -1430,6 +1441,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "UpdateProjectSettings";
+      readonly permissionMode?: PermissionMode;
       readonly projectId: string;
       readonly autoFailoverEnabled?: boolean;
       readonly worktreeSetupScript?: string | null;
