@@ -11,7 +11,7 @@
 
 ## How to get to it (user POV)
 
-1. Click **Changes** in **Project progress**, or use **Changes** in the header. On compact screens use **Toggle project details** and **Changes**.
+1. For an active worker with write access, select **Changes** in **Project progress**. After the worker finishes, use **Ready for review** or **Tasks** to review unmerged changes. You can also select **Changes** in the header. On compact screens use **Toggle project details** and **Changes**.
 2. Choose the target in **Review changes in**. The conversation stays on its current thread. Changing the active chat or project resets the review target.
 3. Read the summary, next steps and conflicted files when available. Inspect the changed files list (`+add / -del`) and click any file to view its syntax-highlighted unified diff; click `"Refresh Diff"` to re-query the latest checkpoint diff.
 4. Open **Prepare a pull request**. Fill `"PR Title"` (and optional `"PR Body"`, `"Base Branch"`, `"Draft PR"`) and click `"Create PR"` to dispatch `CreatePullRequest` and display the resulting PR link.

@@ -183,8 +183,12 @@ export function projectActivity(input: ActivityInput) {
     if (task.status === "cancelled") continue;
     if (task.arenaGroupId && activeComparisonIds.has(task.arenaGroupId)) continue;
     tasks.push(task);
-    if (task.status === "review") review.push(task);
-    else if (task.status === "in_progress") taskInProgress += 1;
+    const assignedThread = task.assignedThreadId ? byId.get(task.assignedThreadId) : undefined;
+    if (assignedThread?.status === "archived" && task.status !== "merged") continue;
+    if (task.status === "review") {
+      if (assignedThread?.readOnly) taskDone += 1;
+      else review.push(task);
+    } else if (task.status === "in_progress") taskInProgress += 1;
     else if (task.status === "queued") taskQueued += 1;
     else if (task.status === "merged") taskDone += 1;
   }
