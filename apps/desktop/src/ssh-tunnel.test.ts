@@ -168,4 +168,42 @@ describe("SSH tunnel helpers and manager", () => {
       updates.some((u) => u.state === "connected" && u.wsUrl === "ws://127.0.0.1:55201/ws"),
     ).toBe(true);
   });
+
+  it("emits exactly one timeout error and reconnect schedule when readyTimeoutMs expires", async () => {
+    const updates: SshTunnelStatusUpdate[] = [];
+    let spawnCount = 0;
+
+    const manager = new SshTunnelManager({
+      readyTimeoutMs: 30,
+      pollIntervalMs: 5,
+      reconnectBaseMs: 200,
+      reconnectMaxMs: 500,
+      onStateChange: (u) => updates.push(u),
+      reservePort: async () => 55_300 + spawnCount,
+      probePort: async () => false,
+      spawnProcess: () => {
+        spawnCount += 1;
+        return new FakeChildProcess();
+      },
+    });
+
+    await manager.activate(
+      "host_timeout",
+      {
+        kind: "ssh",
+        sshTarget: "tanakamac-mini",
+        remotePort: 43_120,
+        fetchRemoteLocalToken: false,
+      },
+      { needAutoLocalToken: false },
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    await manager.dispose();
+
+    const errors = updates.filter((u) => u.state === "error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.errorMessage).toContain("Timed out waiting for SSH tunnel");
+    expect(spawnCount).toBe(1);
+  });
 });

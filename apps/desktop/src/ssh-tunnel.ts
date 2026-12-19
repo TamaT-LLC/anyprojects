@@ -408,7 +408,7 @@ export class SshTunnelManager {
 
     let stderrBuf = "";
     let exited = false;
-    let exitError: string | null = null;
+    let timedOut = false;
 
     const child = this.spawnProcess(this.sshBinary, args);
     this.activeChild = child;
@@ -422,11 +422,10 @@ export class SshTunnelManager {
 
     const onClosed = (reason: string): void => {
       exited = true;
-      exitError = reason;
       if (this.activeChild === child) {
         this.activeChild = null;
       }
-      if (gen !== this.generation || this.disposed) {
+      if (timedOut || gen !== this.generation || this.disposed) {
         return;
       }
       this.options.onStateChange({
@@ -473,6 +472,7 @@ export class SshTunnelManager {
     }
 
     // Tunnel did not open within readyTimeoutMs.
+    timedOut = true;
     await this.terminateProcess(child);
     if (this.activeChild === child) {
       this.activeChild = null;
@@ -486,7 +486,6 @@ export class SshTunnelManager {
       wsUrl: null,
       fetchedLocalToken: null,
       errorMessage:
-        exitError ||
         summarizeStderr(stderrBuf) ||
         `Timed out waiting for SSH tunnel to ${config.sshTarget}:${config.remotePort}`,
     });

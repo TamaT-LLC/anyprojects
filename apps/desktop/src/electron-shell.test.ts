@@ -67,6 +67,7 @@ function createHarness(
     readonly initialStatus?: DaemonStatusSnapshot;
     readonly backlog?: DesktopNotificationEvent[];
     readonly hostStore?: DesktopHostStore;
+    readonly onEnsureRunning?: () => Promise<void>;
   } = {},
 ) {
   const appListeners = new Map<string, (() => void)[]>();
@@ -236,6 +237,9 @@ function createHarness(
   const daemon: DesktopDaemonService = {
     async ensureRunning() {
       daemonCalls.push("ensureRunning");
+      if (options.onEnsureRunning) {
+        await options.onEnsureRunning();
+      }
       return { loaded: true, running: true, pid: 4242, state: "running", lastExitCode: null };
     },
     async kickstart() {
@@ -1221,6 +1225,60 @@ describe("createElectronHost", () => {
       expect(
         h.windows[0]?.sent.some((msg) => msg.channel === DESKTOP_IPC_CHANNELS.hostsChanged),
       ).toBe(true);
+
+      await shell.dispose();
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent local -> remote host switches so the local connect loop never leaks into remote mode", async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-race-"));
+    try {
+      const hostStore = new DesktopHostStore({
+        dataDir: tmpRoot,
+        generateId: () => "host_remote",
+      });
+      expect(
+        hostStore.upsertHost({
+          name: "Remote Mini",
+          transport: { kind: "ws", wsUrl: "wss://mini.tail26c338.ts.net/ws" },
+          token: "apd_race_token",
+        }).ok,
+      ).toBe(true);
+      expect(hostStore.selectHost("host_remote").ok).toBe(true);
+
+      let resolveEnsure: (() => void) | undefined;
+      const ensureStarted = new Promise<void>((resolve) => {
+        resolveEnsure = resolve;
+      });
+      let finishEnsure: (() => void) | undefined;
+      const ensureGate = new Promise<void>((resolve) => {
+        finishEnsure = resolve;
+      });
+
+      const h = createHarness({
+        hostStore,
+        onEnsureRunning: async () => {
+          resolveEnsure?.();
+          await ensureGate;
+        },
+      });
+      const { shell } = h;
+
+      await shell.start();
+      expect(shell.getHostsSnapshot().activeHostId).toBe("host_remote");
+
+      // Trigger switch to local (blocks inside ensureRunning), then immediately switch back to remote
+      const localSwitch = shell.selectHost("local");
+      await ensureStarted;
+      const remoteSwitch = shell.selectHost("host_remote");
+      finishEnsure?.();
+      await Promise.all([localSwitch, remoteSwitch]);
+
+      expect(shell.getHostsSnapshot().activeHostId).toBe("host_remote");
+      // Local control.sock polling must never have been started while active host is remote.
+      expect(h.controlCalls).toEqual([]);
 
       await shell.dispose();
     } finally {
