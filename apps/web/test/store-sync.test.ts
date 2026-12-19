@@ -4,6 +4,7 @@ import {
   type Permission,
   type Project,
   type Thread,
+  type ToolCallItem,
   TRASH_RETENTION_MS,
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
@@ -87,6 +88,46 @@ function makeStreamingMessage(id: string, text = "", threadId = "thread-coord"):
 }
 
 describe("Workspace SolidJS Store Sync Invariants", () => {
+  it.each(["cancelled", "failed"] as const)(
+    "ツールの %s への更新でタイムラインの行を維持する",
+    (status) => {
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const item: ToolCallItem = {
+        kind: "toolCall",
+        id: "tool",
+        threadId: "thread-coord",
+        turnId: "turn-1",
+        acpToolCallId: "acp",
+        toolName: "ask_question",
+        toolKind: "other",
+        inputSummary: "input",
+        status: "running",
+        outputBlobSha256: null,
+      };
+      store.onSnapshot({
+        t: "snapshot",
+        epoch: "epoch-1",
+        seq: 1,
+        state: makeSnapshot({
+          timeline: { [item.threadId]: [item.id] },
+          items: { [item.id]: item },
+        }),
+      });
+      const ids = store.state.timeline[item.threadId];
+      const row = store.state.items[item.id];
+      store.onDelta({
+        t: "delta",
+        prevSeq: 1,
+        seq: 2,
+        ops: [{ op: "toolCall.upserted", item: { ...item, status } }],
+      });
+      expect(store.state.timeline[item.threadId]).toBe(ids);
+      expect(ids).toEqual([item.id]);
+      expect(store.state.items[item.id]).toBe(row);
+      expect(row).toMatchObject({ status });
+    },
+  );
+
   it("detects prevSeq gaps and triggers resubscribe without applying out-of-order ops, and drops duplicate seqs", () => {
     const resubscribe = vi.fn();
     const requestBody = vi.fn();

@@ -320,6 +320,7 @@ export async function runStartupRecovery(
   // Step 4: Interrupt dispatched/streaming turns & inflight verification runs/trains (NEVER re-send)
   stepsExecuted.push("4_interrupt_inflight_turns");
   const inflightTurns = deps.mainDb.listInflightTurns();
+  const staleToolCalls = deps.mainDb.listRunningToolCallsOnClosedTurns();
   const inflightRuns = deps.mainDb.listInflightVerificationRuns();
   const inflightTrains = deps.mainDb.listInflightIntegrationTrains();
   const inflightWorkspaceRuns = deps.mainDb.listInflightWorkspaceVerificationRuns();
@@ -333,11 +334,46 @@ export async function runStartupRecovery(
 
   if (
     inflightTurns.length > 0 ||
+    staleToolCalls.length > 0 ||
     inflightRuns.length > 0 ||
     inflightTrains.length > 0 ||
     inflightWorkspaceRuns.length > 0
   ) {
     orchState = deps.mainDb.readOrchestratorState();
+  }
+
+  // 旧版で終了済みのターンにも補完イベントを残し、履歴の再投影と一致させる。
+  if (orchState !== null) {
+    for (const { toolCallId, turnId } of staleToolCalls) {
+      const turn = orchState.turns[turnId];
+      const thread = turn && orchState.threads[turn.threadId];
+      const call = orchState.toolCalls[toolCallId];
+      if (!turn || !thread || !call) continue;
+      const commandId = `recovery:close-tool-call:${toolCallId}:${nextId()}`;
+      const timestamp = now();
+      const decision = decide(
+        orchState,
+        {
+          type: "RecordToolCallCompleted",
+          projectId: thread.projectId,
+          threadId: thread.id,
+          turnId,
+          toolCallId,
+          status: turn.status === "failed" ? "failed" : "cancelled",
+          outputBlobSha256: call.outputBlobSha256,
+        },
+        { now: timestamp, commandId, nextId },
+      );
+      deps.eventSink.commit({
+        commandId,
+        commandType: "RecordToolCallCompleted",
+        projectId: thread.projectId,
+        events: decision.events,
+        outboxEffects: decision.outboxEffects,
+        now: timestamp,
+      });
+      orchState = decision.nextState;
+    }
   }
 
   if (inflightTurns.length > 0 && orchState !== null) {

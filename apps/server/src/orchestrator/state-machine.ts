@@ -49,6 +49,7 @@ import {
   type ProjectRepository,
   type ProofMode,
   type PullRequestInfo,
+  type RecordToolCallCompletedCommand,
   type RepositoryVerificationSpec,
   type ReviewIndependence,
   type ReviewVerdict,
@@ -349,6 +350,7 @@ interface StateIndex {
   readonly pendingElicitationsByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingElicitationsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly streamingMessagesByTurn: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly runningToolCallsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingInboxByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly deliveredInboxByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly btwChipsByWorker: ReadonlyMap<string, ReadonlySet<string>>;
@@ -386,6 +388,7 @@ function createEmptyStateIndex(): StateIndex {
     pendingElicitationsByThread: new Map(),
     pendingElicitationsByTurn: new Map(),
     streamingMessagesByTurn: new Map(),
+    runningToolCallsByTurn: new Map(),
     pendingInboxByThread: new Map(),
     deliveredInboxByTurn: new Map(),
     btwChipsByWorker: new Map(),
@@ -412,6 +415,7 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
   const pendingElicitationsByThread = new Map<string, Set<string>>();
   const pendingElicitationsByTurn = new Map<string, Set<string>>();
   const streamingMessagesByTurn = new Map<string, Set<string>>();
+  const runningToolCallsByTurn = new Map<string, Set<string>>();
   const pendingInboxByThread = new Map<string, Set<string>>();
   const deliveredInboxByTurn = new Map<string, Set<string>>();
   const btwChipsByWorker = new Map<string, Set<string>>();
@@ -478,6 +482,13 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     const msg = state.messages[msgId];
     if (msg?.status === "streaming") {
       addToSetMap(streamingMessagesByTurn, msg.turnId, msg.id);
+    }
+  }
+
+  for (const id in state.toolCalls) {
+    const call = state.toolCalls[id];
+    if (call?.status === "running") {
+      addToSetMap(runningToolCallsByTurn, call.turnId, call.id);
     }
   }
 
@@ -560,6 +571,7 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     pendingElicitationsByThread,
     pendingElicitationsByTurn,
     streamingMessagesByTurn,
+    runningToolCallsByTurn,
     pendingInboxByThread,
     deliveredInboxByTurn,
     btwChipsByWorker,
@@ -1322,6 +1334,61 @@ function deriveRestoredThreadStatusAfterPermission(
   return null;
 }
 
+function makeToolCallCompletedEvent(
+  ctx: DecisionContext,
+  projectId: string,
+  tc: ToolCallItem,
+  result: Pick<
+    RecordToolCallCompletedCommand,
+    "status" | "outputBlobSha256" | "toolName" | "toolKind" | "inputSummary"
+  >,
+): DomainEvent {
+  return {
+    eventId: ctx.nextId(),
+    projectId,
+    repoId: null,
+    aggregateKind: "turn",
+    aggregateId: tc.turnId,
+    eventType: "ToolCallCompleted",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: {
+      toolCallId: tc.id,
+      threadId: tc.threadId,
+      turnId: tc.turnId,
+      status: result.status,
+      outputBlobSha256: result.outputBlobSha256 ?? null,
+      ...(result.toolName !== undefined ? { toolName: result.toolName } : {}),
+      ...(result.toolKind !== undefined ? { toolKind: result.toolKind } : {}),
+      ...(result.inputSummary !== undefined ? { inputSummary: result.inputSummary } : {}),
+    },
+  };
+}
+
+function closeRunningToolCallsForTurn(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  turnId: string,
+  status: "failed" | "cancelled",
+  events: DomainEvent[],
+): void {
+  const ids = getStateIndex(state).runningToolCallsByTurn.get(turnId);
+  if (!ids) return;
+  for (const id of ids) {
+    const tc = state.toolCalls[id];
+    if (tc?.turnId === turnId && tc.status === "running") {
+      events.push(
+        makeToolCallCompletedEvent(ctx, projectId, tc, {
+          status,
+          outputBlobSha256: tc.outputBlobSha256,
+        }),
+      );
+    }
+  }
+}
+
 function cancelPendingElicitationsForTurn(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -1374,6 +1441,7 @@ class IndexDraft {
   private _pendingElicitationsByThread: SetMapDraft | null = null;
   private _pendingElicitationsByTurn: SetMapDraft | null = null;
   private _streamingMessagesByTurn: SetMapDraft | null = null;
+  private _runningToolCallsByTurn: SetMapDraft | null = null;
   private _pendingInboxByThread: SetMapDraft | null = null;
   private _deliveredInboxByTurn: SetMapDraft | null = null;
   private _btwChipsByWorker: SetMapDraft | null = null;
@@ -1493,6 +1561,14 @@ class IndexDraft {
       this._streamingMessagesByTurn = new SetMapDraft(this.prev.streamingMessagesByTurn);
     }
     return this._streamingMessagesByTurn;
+  }
+
+  get runningToolCallsByTurn(): SetMapDraft {
+    this.dirty = true;
+    if (!this._runningToolCallsByTurn) {
+      this._runningToolCallsByTurn = new SetMapDraft(this.prev.runningToolCallsByTurn);
+    }
+    return this._runningToolCallsByTurn;
   }
 
   get pendingInboxByThread(): SetMapDraft {
@@ -1735,6 +1811,9 @@ class IndexDraft {
       streamingMessagesByTurn: this._streamingMessagesByTurn
         ? this._streamingMessagesByTurn.finish()
         : this.prev.streamingMessagesByTurn,
+      runningToolCallsByTurn: this._runningToolCallsByTurn
+        ? this._runningToolCallsByTurn.finish()
+        : this.prev.runningToolCallsByTurn,
       pendingInboxByThread: this._pendingInboxByThread
         ? this._pendingInboxByThread.finish()
         : this.prev.pendingInboxByThread,
@@ -2853,6 +2932,13 @@ function applyEventsToState(
       case "ToolCallStarted": {
         const { item, ordinal } = event.payload;
         const currentNext = nextOrdinalByThread[item.threadId] ?? 0;
+        const prev = toolCalls[item.id];
+        if (idx && prev) {
+          idx.runningToolCallsByTurn.delete(prev.turnId, prev.id);
+        }
+        if (idx && item.status === "running") {
+          idx.runningToolCallsByTurn.add(item.turnId, item.id);
+        }
         mutToolCalls()[item.id] = {
           ...item,
           ordinal,
@@ -2883,6 +2969,7 @@ function applyEventsToState(
         if (!existing) {
           break;
         }
+        idx?.runningToolCallsByTurn.delete(existing.turnId, existing.id);
         mutToolCalls()[existing.id] = {
           ...existing,
           status: event.payload.status,
@@ -5238,6 +5325,7 @@ function interruptSupersededPlanAuditTurn(
   if (!activeTurn) {
     return;
   }
+  closeRunningToolCallsForTurn(state, ctx, projectId, activeTurn.id, "cancelled", events);
   const pendingPermIds = getStateIndex(state).pendingPermissionsByTurn.get(activeTurn.id);
   if (pendingPermIds) {
     for (const permId of orderedCandidateIds(state.permissions, pendingPermIds)) {
@@ -7535,27 +7623,7 @@ export function decide(
       if (!tc || tc.turnId !== command.turnId) {
         throw new OrchestratorError("NOT_FOUND", `ToolCall ${command.toolCallId} not found`);
       }
-      events.push({
-        eventId: ctx.nextId(),
-        projectId: command.projectId,
-        repoId: null,
-        aggregateKind: "turn",
-        aggregateId: command.turnId,
-        eventType: "ToolCallCompleted",
-        eventVersion: 1,
-        commandId: ctx.commandId,
-        createdAt: ctx.now,
-        payload: {
-          toolCallId: tc.id,
-          threadId: tc.threadId,
-          turnId: tc.turnId,
-          status: command.status,
-          outputBlobSha256: command.outputBlobSha256 ?? null,
-          ...(command.toolName !== undefined ? { toolName: command.toolName } : {}),
-          ...(command.toolKind !== undefined ? { toolKind: command.toolKind } : {}),
-          ...(command.inputSummary !== undefined ? { inputSummary: command.inputSummary } : {}),
-        },
-      });
+      events.push(makeToolCallCompletedEvent(ctx, command.projectId, tc, command));
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -8184,6 +8252,7 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "interrupted");
+      closeRunningToolCallsForTurn(state, ctx, command.projectId, turn.id, "cancelled", events);
 
       const inflightById = new Map<string, string>();
       for (const entry of command.inflightMessages ?? []) {
@@ -8465,6 +8534,7 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "completed");
+      closeRunningToolCallsForTurn(state, ctx, command.projectId, turn.id, "cancelled", events);
       cancelPendingElicitationsForTurn(
         state,
         ctx,
@@ -8712,6 +8782,7 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "failed");
+      closeRunningToolCallsForTurn(state, ctx, command.projectId, turn.id, "failed", events);
       const failInflightById = new Map<string, string>();
       for (const entry of command.inflightMessages ?? []) {
         failInflightById.set(entry.messageId, entry.text);
