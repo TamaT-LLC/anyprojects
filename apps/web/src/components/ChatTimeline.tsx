@@ -2202,37 +2202,41 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     <Icon name={Shield} size={14} />
                     {isMain() ? "Default tool execution permissions" : "Tool execution permissions"}
                   </label>
-                  <select
-                    class="ap-permission-mode"
-                    id={permissionFieldId}
-                    aria-label="Tool execution permissions"
-                    aria-describedby={permissionHelpId}
-                    data-permission-mode-select={isMain() ? "project" : "thread"}
-                    title={
-                      (isMain()
-                        ? "Project default for workers and chats. Coordinator stays read-only. "
-                        : "") + permissionModeDescriptions[effectivePermission()]
-                    }
-                    disabled={modeDisabled()}
-                    value={selectedPermission()}
-                    onChange={(ev) => {
-                      const next = ev.currentTarget.value;
-                      ev.currentTarget.value = selectedPermission();
-                      if (modeDisabled() || !props.thread || next === selectedPermission()) return;
-                      if (isPermissionMode(next)) {
-                        if (isMain()) props.onUpdateProjectSettings?.({ permissionMode: next });
-                        else props.onUpdateThreadPermissionMode?.(props.thread.id, next);
-                      } else if (next === "" && inherits())
-                        props.onUpdateThreadPermissionMode?.(props.thread.id, null);
-                    }}
-                  >
-                    <Show when={inherits()}>
-                      <option value="">Use project default</option>
-                    </Show>
-                    <For each={ALL_PERMISSION_MODES}>
-                      {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
-                    </For>
-                  </select>
+                  <div class="ap-permission-select">
+                    <select
+                      class="ap-permission-mode"
+                      id={permissionFieldId}
+                      aria-label="Tool execution permissions"
+                      aria-describedby={permissionHelpId}
+                      data-permission-mode-select={isMain() ? "project" : "thread"}
+                      title={
+                        (isMain()
+                          ? "Project default for workers and chats. Coordinator stays read-only. "
+                          : "") + permissionModeDescriptions[effectivePermission()]
+                      }
+                      disabled={modeDisabled()}
+                      value={selectedPermission()}
+                      onChange={(ev) => {
+                        const next = ev.currentTarget.value;
+                        ev.currentTarget.value = selectedPermission();
+                        if (modeDisabled() || !props.thread || next === selectedPermission())
+                          return;
+                        if (isPermissionMode(next)) {
+                          if (isMain()) props.onUpdateProjectSettings?.({ permissionMode: next });
+                          else props.onUpdateThreadPermissionMode?.(props.thread.id, next);
+                        } else if (next === "" && inherits())
+                          props.onUpdateThreadPermissionMode?.(props.thread.id, null);
+                      }}
+                    >
+                      <Show when={inherits()}>
+                        <option value="">Use project default</option>
+                      </Show>
+                      <For each={ALL_PERMISSION_MODES}>
+                        {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
+                      </For>
+                    </select>
+                    <Icon name={ChevronDown} size={14} class="ap-permission-chevron" />
+                  </div>
                   <p id={permissionHelpId} class="ap-permission-hint">
                     <Show when={selectedPermission() === ""}>
                       {permissionModeLabels[projectMode()]}.{" "}

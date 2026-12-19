@@ -1188,8 +1188,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         expect(!!mode.props["disabled"]).toBe(disabled);
         const inherits = role !== "coordinator" && projectId !== CHAT_SCOPE;
         expect(collectText(mode).includes("Use project default")).toBe(inherits);
-        expect(collectText(mode)).toContain("Standard: ask when required");
-        expect(collectText(mode)).toContain("Auto: local worktree commands");
+        expect(collectText(mode)).toContain("Standard: ask as needed");
+        expect(collectText(mode)).toContain("Auto: local commands");
         expect(collectText(mode)).toContain("Auto: all permitted tools");
         const hint = collectNodes(
           mounted.root,
@@ -1199,7 +1199,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         expect(collectText(hint)).toContain(
           projectId === CHAT_SCOPE ? "usual approval rules" : "For trusted requests",
         );
-        expect(collectText(hint).includes("Auto: local worktree commands")).toBe(inherits);
+        expect(collectText(hint).includes("Auto: local commands")).toBe(inherits);
         const change = mode.props["onChange"] as (e: unknown) => void;
         change({ currentTarget: { value: "auto_trusted" } });
         if (disabled) {

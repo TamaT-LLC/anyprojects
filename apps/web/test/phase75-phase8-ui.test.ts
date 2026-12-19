@@ -1193,7 +1193,7 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       const mode = findOne(settingsMount.root, (n) =>
         hasProp(n, "aria-label", "Default tool execution permissions"),
       );
-      expect(getText(mode)).toContain("Auto: local worktree commands");
+      expect(getText(mode)).toContain("Auto: local commands");
       expect(getText(mode)).toContain("Auto: all permitted tools");
       expect(mode.props["aria-describedby"]).toBe("project-permission-mode-help");
       expect(getText(settingsMount.root)).toContain("Coordinator stays read-only");

@@ -215,8 +215,8 @@ export function shouldClearSetupScriptDraftOnAck(
 }
 
 export const permissionModeLabels: Record<PermissionMode, string> = {
-  standard: "Standard: ask when required",
-  auto_worktree: "Auto: local worktree commands",
+  standard: "Standard: ask as needed",
+  auto_worktree: "Auto: local commands",
   auto_trusted: "Auto: all permitted tools",
 };
 

@@ -614,7 +614,8 @@
   max-width: 13rem;
 }
 .ap-permission-label,
-.ap-permission-hint {
+.ap-permission-hint,
+.ap-permission-chevron {
   display: none;
 }
 .ap-permission-mode {
@@ -645,6 +646,7 @@
     flex-basis: 100%;
     max-width: 100%;
     padding-block: 8px 6px;
+    padding-inline: 12px;
   }
   .ap-permission-label,
   .ap-permission-hint {
@@ -658,10 +660,25 @@
     gap: 6px;
     color: var(--muted);
   }
+  .ap-permission-select {
+    position: relative;
+    min-width: 0;
+  }
   .ap-permission-mode {
+    display: block;
+    appearance: none;
     min-height: 44px;
-    padding-inline: 12px;
+    padding-inline: 12px 36px;
     border-color: #ffffff2a;
+  }
+  .ap-permission-chevron {
+    display: block;
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-end: 12px;
+    transform: translateY(-50%);
+    color: var(--muted);
+    pointer-events: none;
   }
   .ap-permission-hint {
     color: var(--muted);
