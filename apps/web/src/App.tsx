@@ -79,6 +79,7 @@ import { Tour } from "./components/Tour.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
+import { createGithubFileResolver } from "./file-references.js";
 import {
   createMediaSessionManager,
   isIosWkWebView,
@@ -1526,6 +1527,13 @@ export function App() {
     const tid = store.state.selectedThreadId;
     return tid ? store.state.worktrees[tid] : undefined;
   });
+  const githubFileResolver = createMemo(() =>
+    createGithubFileResolver(
+      repositories(),
+      Object.values(store.state.prs).flat(),
+      selectedWorktree(),
+    ),
+  );
 
   const hasUnsavedPrDraft = createMemo(() =>
     isPrDraftDirty(
@@ -2878,6 +2886,7 @@ export function App() {
                     !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
                   }
                   repositories={repositories()}
+                  resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
                   onOpenTour={openTour}
                   onRequestCreateProject={requestNewProject}
                   draft={currentThreadDraft()}

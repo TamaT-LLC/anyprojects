@@ -1,4 +1,5 @@
 import type { MediaArtifact } from "@anyprojects/contracts";
+import { type LocalFileReference, parseLocalFileReference } from "./file-references.js";
 
 export type TableAlignment = "left" | "center" | "right" | null;
 
@@ -63,6 +64,11 @@ export type InlineToken =
   | { readonly type: "strong"; readonly value: string }
   | { readonly type: "em"; readonly value: string }
   | { readonly type: "del"; readonly value: string }
+  | {
+      readonly type: "file-reference";
+      readonly label: string;
+      readonly reference: LocalFileReference;
+    }
   | { readonly type: "image"; readonly alt: string; readonly src: string }
   | { readonly type: "link"; readonly label: string; readonly href: string };
 
@@ -1167,6 +1173,7 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
     | { type: "strong"; value: string }
     | { type: "em"; value: string }
     | { type: "del"; value: string }
+    | { type: "file-reference"; label: string; reference: LocalFileReference }
     | { type: "image"; alt: string; src: string }
     | { type: "link"; label: string; href: string }
   > = [];
@@ -1281,7 +1288,15 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
               plainStart = i;
               continue;
             }
-            // Keep unsafe links as untouched literal text.
+            const reference = parseLocalFileReference(href);
+            if (reference) {
+              flushPlain(i);
+              tokens.push({ type: "file-reference", label, reference });
+              i = closeParen + 1;
+              plainStart = i;
+              continue;
+            }
+            // Keep other disallowed destinations as untouched literal text.
             i = closeParen + 1;
             continue;
           }

@@ -70,6 +70,7 @@ import {
   createElicitationDraftManager,
   formatSettledElicitationSummary,
 } from "../elicitation-form.js";
+import type { LocalFileReference } from "../file-references.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
 import type { ModelHistory } from "../model-options.js";
@@ -301,6 +302,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onOpenTour: () => void;
   readonly onRequestCreateProject?: (connect: boolean) => void;
   readonly repositories: readonly ProjectRepository[];
+  readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly onSendPrompt: (text: string) => boolean;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
@@ -337,6 +339,7 @@ export interface ChatTimelineProps extends ProjectActions {
 }
 
 function MessageCard(props: {
+  readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   item: MessageItem;
   isPendingAck: boolean;
   resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
@@ -405,6 +408,7 @@ function MessageCard(props: {
           streaming={props.item.status === "streaming"}
           turnId={props.item.turnId}
           resolveMediaArtifact={props.resolveMediaArtifact}
+          resolveFileReferenceUrl={props.resolveFileReferenceUrl}
           mediaSession={props.mediaSession}
           mediaDeliveryMode={props.mediaDeliveryMode}
         />
@@ -1632,6 +1636,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                   <MessageCard
                                     item={msg() as MessageItem}
                                     isPendingAck={isPendingMessage(itemId)}
+                                    resolveFileReferenceUrl={props.resolveFileReferenceUrl}
                                     resolveMediaArtifact={(src) =>
                                       resolveTurnMediaArtifact(
                                         turnMediaByTurnId().get((msg() as MessageItem).turnId),

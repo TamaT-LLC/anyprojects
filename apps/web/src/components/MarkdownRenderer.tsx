@@ -12,6 +12,7 @@ import {
   Switch,
 } from "solid-js";
 import { type HighlightedLines, resolveShikiLang } from "../diff-parser.js";
+import type { LocalFileReference } from "../file-references.js";
 import {
   getAllMarkdownBlocks,
   type IncrementalParseState,
@@ -33,6 +34,7 @@ const MAX_HIGHLIGHT_LINES = 1000;
 const COPY_FEEDBACK_MS = 1600;
 
 export interface MarkdownMediaContext {
+  readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
   readonly mediaSession?: MediaSessionManager | undefined;
   readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
@@ -72,6 +74,72 @@ function CheckIcon() {
     >
       <path d="M20 6 9 17l-5-5" />
     </svg>
+  );
+}
+
+function FileReferenceView(props: {
+  label: string;
+  reference: LocalFileReference;
+  href: string | null;
+}) {
+  const [showPath, setShowPath] = createSignal(false);
+  const [copyStatus, setCopyStatus] = createSignal("");
+  const target = () => props.reference.path;
+  const caption = () => props.label + (props.reference.line ? `#${props.reference.line}` : "");
+  createEffect(
+    on(target, () => {
+      setShowPath(false);
+      setCopyStatus("");
+    }),
+  );
+  const copyPath = async () => {
+    const path = target();
+    try {
+      await navigator.clipboard.writeText(path);
+      if (target() === path) setCopyStatus("Path copied");
+    } catch {
+      if (target() === path) setCopyStatus("Select the path to copy it");
+    }
+  };
+  return (
+    <span class="ap-md-file-reference">
+      <Show when={props.href}>
+        {(href) => (
+          <a
+            href={href()}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="ap-md-link"
+            aria-label={`Open ${caption()} on GitHub (default branch)`}
+          >
+            <code class="ap-md-inline-code">{caption()}</code>{" "}
+            <small>GitHub (default branch) ↗</small>
+          </a>
+        )}
+      </Show>
+      <button
+        type="button"
+        class="ap-md-file-path-toggle"
+        aria-expanded={showPath()}
+        onClick={() => setShowPath(!showPath())}
+        aria-label={(showPath() ? "Hide host path for " : "Show host path for ") + caption()}
+      >
+        <Show when={!props.href} fallback="Host path">
+          <code class="ap-md-inline-code">{caption()}</code> <small>Host path</small>
+        </Show>
+      </button>
+      <Show when={showPath()}>
+        <span class="ap-md-file-path">
+          <code class="ap-md-inline-code">{target()}</code>
+          <button type="button" class="ap-md-file-path-toggle" onClick={() => void copyPath()}>
+            Copy path
+          </button>
+          <Show when={copyStatus()}>
+            <small role="status">{copyStatus()}</small>
+          </Show>
+        </span>
+      </Show>
+    </span>
   );
 }
 
@@ -132,6 +200,20 @@ function InlineTokenView(props: {
           );
         }}
       </Match>
+      <Match when={props.token.type === "file-reference" && props.token}>
+        {(t) => {
+          const label = () => extractInlinePlainText(t().label, props.depth + 1);
+          return props.insideLink ? (
+            label()
+          ) : (
+            <FileReferenceView
+              label={label()}
+              reference={t().reference}
+              href={props.media?.resolveFileReferenceUrl?.(t().reference) ?? null}
+            />
+          );
+        }}
+      </Match>
       <Match when={props.token.type === "link" && props.token}>
         {(t) => (
           <Show when={!props.insideLink} fallback={renderNested(t().label, true)}>
@@ -155,7 +237,14 @@ function inlineTokensEqual(a: InlineToken, b: InlineToken): boolean {
   if (a.type === "image" && b.type === "image") {
     return a.alt === b.alt && a.src === b.src;
   }
-  if (a.type !== "link" && b.type !== "link" && a.type !== "image" && b.type !== "image") {
+  if (a.type === "file-reference" && b.type === "file-reference") {
+    return (
+      a.label === b.label &&
+      a.reference.path === b.reference.path &&
+      a.reference.line === b.reference.line
+    );
+  }
+  if ("value" in a && "value" in b) {
     return a.value === b.value;
   }
   return false;
@@ -451,7 +540,7 @@ function extractInlinePlainText(text: string, depth = 0): string {
       out += token.value;
     } else if (token.type === "strong" || token.type === "em" || token.type === "del") {
       out += extractInlinePlainText(token.value, depth + 1);
-    } else if (token.type === "link") {
+    } else if (token.type === "link" || token.type === "file-reference") {
       out += extractInlinePlainText(token.label, depth + 1);
     } else if (token.type === "image") {
       out += token.alt;
@@ -723,6 +812,7 @@ function BlockView(props: {
 }
 
 export interface MarkdownRendererProps {
+  readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly text: string;
   readonly streaming?: boolean;
   readonly turnId?: string | undefined;
@@ -751,6 +841,7 @@ export function MarkdownRenderer(props: MarkdownRendererProps) {
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const mediaContext: MarkdownMediaContext = {
+    resolveFileReferenceUrl: (file) => props.resolveFileReferenceUrl?.(file) ?? null,
     resolveMediaArtifact: (src: string) => {
       if (props.resolveMediaArtifact) {
         return props.resolveMediaArtifact(src);
