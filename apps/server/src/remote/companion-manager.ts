@@ -45,12 +45,15 @@ export interface CompanionTransportManagerOptions {
   readonly onStatusUpdated?: (status: CompanionTransportStatus) => void;
   readonly onRoutesUpdated?: (routes: readonly CompanionRouteEndpoint[]) => void;
   readonly tailscaleRetryBaseDelayMs?: number;
+  readonly tailscaleHealthCheckIntervalMs?: number;
   readonly now?: () => number;
 }
 
 const LAN_ADDRESS_CACHE_TTL_MS = 3_000;
 const DEFAULT_TAILSCALE_RETRY_BASE_DELAY_MS = 5_000;
 const MAX_TAILSCALE_RETRY_DELAY_MS = 60_000;
+const DEFAULT_TAILSCALE_HEALTH_CHECK_INTERVAL_MS = 30_000;
+const TAILSCALE_PORT_CONFLICT_ERROR = `Tailscale HTTPS port ${COMPANION_TAILSCALE_HTTPS_PORT} is already used by another service. Free the port; the route will be restored automatically.`;
 
 /** Resolves the first non-internal IPv4 address for LAN mDNS/QR route endpoints. */
 export function detectLocalLanIpv4Address(): string | null {
@@ -136,6 +139,7 @@ export class CompanionTransportManager {
   private readonly tunnelPort: number;
   private readonly customGetLanAddress: (() => string | null) | undefined;
   private readonly tailscaleRetryBaseDelayMs: number;
+  private readonly tailscaleHealthCheckIntervalMs: number;
   private readonly now: () => number;
   private readonly unsubscribeCloudflared: () => void;
   private readonly unsubscribeMdns: () => void;
@@ -149,6 +153,7 @@ export class CompanionTransportManager {
   private tailscaleCompanionPort: number | null = null;
   private tailscaleRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private tailscaleRetryAttempts = 0;
+  private tailscaleHealthCheckTimer: ReturnType<typeof setTimeout> | null = null;
   private cachedLanAddress: { readonly value: string | null; readonly expiresAt: number } | null =
     null;
   private pendingCaffeinateSync: Promise<void> | null = null;
@@ -169,6 +174,10 @@ export class CompanionTransportManager {
     this.tailscaleRetryBaseDelayMs = Math.max(
       10,
       options.tailscaleRetryBaseDelayMs ?? DEFAULT_TAILSCALE_RETRY_BASE_DELAY_MS,
+    );
+    this.tailscaleHealthCheckIntervalMs = Math.max(
+      10,
+      options.tailscaleHealthCheckIntervalMs ?? DEFAULT_TAILSCALE_HEALTH_CHECK_INTERVAL_MS,
     );
     this.now = options.now ?? Date.now;
     this.settings = options.mainDb.getCompanionSettings();
@@ -378,6 +387,7 @@ export class CompanionTransportManager {
   async close(): Promise<void> {
     this.closed = true;
     this.clearTailscaleRetry();
+    this.clearTailscaleHealthCheck();
     this.unsubscribeCloudflared();
     this.unsubscribeMdns();
     this.options.mdns.cancelPendingRegistrationNow?.();
@@ -570,6 +580,7 @@ export class CompanionTransportManager {
     await this.syncCaffeinateInternal();
     this.lastCaffeinateActive = this.options.caffeinate.isActive();
     this.scheduleTailscaleRetryIfNeeded();
+    this.scheduleTailscaleHealthCheckIfNeeded();
   }
 
   private async enableTailscaleCompanionServe(
@@ -587,9 +598,11 @@ export class CompanionTransportManager {
           status: undefined,
         }));
       if (probe.ownership === "unowned" && probe.portActive === true) {
-        const error = `Tailscale HTTPS port ${COMPANION_TAILSCALE_HTTPS_PORT} is already used by another service. Free the port, then enable Tailscale Route again.`;
         if (probe.status) {
-          this.options.setCachedTailscaleStatus({ ...probe.status, error });
+          this.options.setCachedTailscaleStatus({
+            ...probe.status,
+            error: TAILSCALE_PORT_CONFLICT_ERROR,
+          });
         }
         this.tailscaleCompanionActive = false;
         this.tailscaleCompanionPort = null;
@@ -636,6 +649,110 @@ export class CompanionTransportManager {
     this.tailscaleRetryAttempts = 0;
   }
 
+  private clearTailscaleHealthCheck(): void {
+    if (this.tailscaleHealthCheckTimer !== null) {
+      clearTimeout(this.tailscaleHealthCheckTimer);
+      this.tailscaleHealthCheckTimer = null;
+    }
+  }
+
+  private scheduleTailscaleHealthCheckIfNeeded(): void {
+    const tunnelPort = this.options.e2eeGateway.getTunnelPort();
+    if (
+      this.closed ||
+      !this.settings.tailscaleEnabled ||
+      !this.tailscaleCompanionActive ||
+      tunnelPort === null ||
+      typeof this.options.tailscale.inspectServePortOwnership !== "function"
+    ) {
+      this.clearTailscaleHealthCheck();
+      return;
+    }
+    if (this.tailscaleHealthCheckTimer !== null) {
+      return;
+    }
+    this.tailscaleHealthCheckTimer = setTimeout(() => {
+      this.tailscaleHealthCheckTimer = null;
+      if (this.closed) {
+        return;
+      }
+      void this.enqueue(async () => {
+        if (this.closed || !this.settings.tailscaleEnabled || !this.tailscaleCompanionActive) {
+          this.clearTailscaleHealthCheck();
+          return;
+        }
+        const activeTunnelPort = this.options.e2eeGateway.getTunnelPort();
+        if (activeTunnelPort === null) {
+          this.clearTailscaleHealthCheck();
+          return;
+        }
+        const expectedUrls = this.collectExpectedTailscaleProxyUrls(
+          this.settings,
+          activeTunnelPort,
+        );
+        const probe = await this.options.tailscale
+          .inspectServePortOwnership(COMPANION_TAILSCALE_HTTPS_PORT, expectedUrls)
+          .catch(() => ({
+            ownership: "unknown" as const,
+            portActive: undefined,
+            status: undefined,
+          }));
+        if (this.closed || !this.settings.tailscaleEnabled || !this.tailscaleCompanionActive) {
+          this.clearTailscaleHealthCheck();
+          return;
+        }
+        if (probe.ownership === "owned") {
+          if (probe.status) {
+            this.options.setCachedTailscaleStatus(probe.status);
+          }
+          this.emitChanges(false);
+          this.scheduleTailscaleHealthCheckIfNeeded();
+          return;
+        }
+        if (probe.ownership === "unowned" && probe.portActive === false) {
+          // Port 8443 serve mapping disappeared externally (e.g. tailscale serve reset / restart);
+          // immediately re-publish it so mobile clients can reconnect without manual intervention.
+          this.tailscaleCompanionActive = false;
+          this.tailscaleCompanionPort = null;
+          await this.enableTailscaleCompanionServe(activeTunnelPort, this.settings);
+          this.emitChanges(true);
+          if (this.tailscaleCompanionActive) {
+            this.clearTailscaleRetry();
+            this.scheduleTailscaleHealthCheckIfNeeded();
+          } else {
+            this.scheduleTailscaleRetryIfNeeded();
+          }
+          return;
+        }
+        if (probe.ownership === "unowned" && probe.portActive === true) {
+          if (probe.status) {
+            this.options.setCachedTailscaleStatus({
+              ...probe.status,
+              error: TAILSCALE_PORT_CONFLICT_ERROR,
+            });
+          }
+          this.tailscaleCompanionActive = false;
+          this.tailscaleCompanionPort = null;
+          this.emitChanges(true);
+          this.scheduleTailscaleRetryIfNeeded();
+          return;
+        }
+        // Ownership unknown (e.g. tailscaled stopped or transient CLI hiccup):
+        // reflect stopped daemon in cached status so unreachable routes are withdrawn, then re-check.
+        if (probe.status && !probe.status.running) {
+          this.options.setCachedTailscaleStatus(probe.status);
+          this.emitChanges(false);
+        }
+        this.scheduleTailscaleHealthCheckIfNeeded();
+      }).catch(() => {
+        if (!this.closed) {
+          this.scheduleTailscaleHealthCheckIfNeeded();
+        }
+      });
+    }, this.tailscaleHealthCheckIntervalMs);
+    this.tailscaleHealthCheckTimer.unref?.();
+  }
+
   private scheduleTailscaleRetryIfNeeded(): void {
     const tunnelPort = this.options.e2eeGateway.getTunnelPort();
     if (
@@ -673,6 +790,7 @@ export class CompanionTransportManager {
         await this.enableTailscaleCompanionServe(activeTunnelPort, this.settings);
         if (this.tailscaleCompanionActive) {
           this.clearTailscaleRetry();
+          this.scheduleTailscaleHealthCheckIfNeeded();
           this.emitChanges(true);
         } else {
           this.scheduleTailscaleRetryIfNeeded();

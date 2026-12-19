@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { TailscaleStatus } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { MainDb } from "../src/db/main-db.js";
@@ -18,6 +21,7 @@ import { COMPANION_TAILSCALE_HTTPS_PORT, TailscaleService } from "../src/remote/
 import { CaffeinateService, computeCaffeinateFlags } from "../src/runtime/caffeinate.js";
 import type { ChildProcessSpawner, ManagedChildProcess } from "../src/runtime/managed-child.js";
 import { terminateChildProcess } from "../src/runtime/managed-child.js";
+import { startAnyProjectsServer } from "../src/server.js";
 
 class MockChildProcess extends EventEmitter implements ManagedChildProcess {
   readonly stdout = new EventEmitter();
@@ -1196,6 +1200,169 @@ describe("Round-2 transport hardening", () => {
     } finally {
       await conflictMgr2.close();
       conflictDb.close();
+    }
+  });
+
+  it("detects external Tailscale Serve 8443 disappearance via health check and re-publishes automatically", async () => {
+    const db = new MainDb(":memory:");
+    const hostIdentity = generateHostIdentity();
+    const pairing = new DevicePairingService({ store: db });
+    const gw = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Drift Mac",
+      getActiveRoutes: () => [],
+      devicePairing: pairing,
+      attachClient: () => () => {},
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      tunnelPort: 0,
+    });
+    const activeServePorts = new Map<number, string>();
+    let enableCalls = 0;
+    let backendRunning = true;
+    const tsSvc = new TailscaleService({
+      runner: async (_file, args) => {
+        if (args[0] === "status") {
+          return {
+            stdout: JSON.stringify({
+              BackendState: backendRunning ? "Running" : "Stopped",
+              Self: { DNSName: "drift.tail99.ts.net.", TailscaleIPs: ["100.64.0.9"] },
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (args[0] === "serve" && args[1] === "status") {
+          const tcp: Record<string, unknown> = {};
+          const web: Record<string, unknown> = {};
+          for (const [httpsPort, target] of activeServePorts.entries()) {
+            tcp[String(httpsPort)] = { HTTPS: true };
+            web[`drift.tail99.ts.net:${httpsPort}`] = { Handlers: { "/": { Proxy: target } } };
+          }
+          return { stdout: JSON.stringify({ TCP: tcp, Web: web }), stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "serve" && args[1] === "--bg") {
+          const httpsFlag = args.find((a) => a.startsWith("--https="));
+          const httpsPort = httpsFlag ? Number(httpsFlag.slice("--https=".length)) : 443;
+          const target = args[args.length - 1] ?? "";
+          activeServePorts.set(httpsPort, target);
+          if (httpsPort === COMPANION_TAILSCALE_HTTPS_PORT) {
+            enableCalls += 1;
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "serve" && args[args.length - 1] === "off") {
+          const httpsFlag = args.find((a) => a.startsWith("--https="));
+          const httpsPort = httpsFlag ? Number(httpsFlag.slice("--https=".length)) : 443;
+          activeServePorts.delete(httpsPort);
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    let cachedTs: TailscaleStatus | null = null;
+    const fakeCaffeinate = {
+      isActive: () => false,
+      update: async () => undefined,
+      stop: async () => undefined,
+    } as unknown as CaffeinateService;
+
+    const manager = new CompanionTransportManager({
+      mainDb: db,
+      hostIdentity,
+      hostName: "Drift Mac",
+      e2eeGateway: gw,
+      cloudflared: new CloudflaredService({ spawner: createMockSpawner().spawner }),
+      mdns: new MdnsAdvertiser({ platform: "linux" }),
+      tailscale: tsSvc,
+      caffeinate: fakeCaffeinate,
+      getCachedTailscaleStatus: () => cachedTs,
+      setCachedTailscaleStatus: (s) => {
+        cachedTs = s;
+      },
+      getActiveTurnCount: () => 0,
+      lanPort: 0,
+      tunnelPort: 0,
+      tailscaleRetryBaseDelayMs: 25,
+      tailscaleHealthCheckIntervalMs: 25,
+    });
+
+    try {
+      const s1 = await manager.configure({ tailscaleEnabled: true });
+      const tunnelPort = gw.getTunnelPort();
+      expect(tunnelPort).not.toBeNull();
+      expect(s1.activeRoutes.some((r) => r.kind === "tailscale")).toBe(true);
+      expect(activeServePorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(
+        `http://127.0.0.1:${tunnelPort}`,
+      );
+      expect(enableCalls).toBe(1);
+
+      // Simulate external `tailscale serve --https=8443 off` / reset clearing port 8443
+      activeServePorts.delete(COMPANION_TAILSCALE_HTTPS_PORT);
+
+      await vi.waitFor(
+        () => {
+          expect(activeServePorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(
+            `http://127.0.0.1:${tunnelPort}`,
+          );
+          expect(enableCalls).toBeGreaterThanOrEqual(2);
+        },
+        { timeout: 1_500 },
+      );
+      expect(manager.getActiveRoutes().some((r) => r.kind === "tailscale")).toBe(true);
+
+      // If tailscaled stops temporarily, unreachable route is withdrawn and restored once it resumes
+      backendRunning = false;
+      await vi.waitFor(
+        () => {
+          expect(manager.getActiveRoutes().some((r) => r.kind === "tailscale")).toBe(false);
+        },
+        { timeout: 1_500 },
+      );
+      backendRunning = true;
+      await vi.waitFor(
+        () => {
+          expect(manager.getActiveRoutes().some((r) => r.kind === "tailscale")).toBe(true);
+        },
+        { timeout: 1_500 },
+      );
+
+      // If another service takes over port 8443, health check must NOT overwrite it and drops the route
+      activeServePorts.set(COMPANION_TAILSCALE_HTTPS_PORT, "http://127.0.0.1:9999");
+      await vi.waitFor(
+        () => {
+          expect(manager.getActiveRoutes().some((r) => r.kind === "tailscale")).toBe(false);
+        },
+        { timeout: 1_500 },
+      );
+      expect(activeServePorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe("http://127.0.0.1:9999");
+      expect((cachedTs as TailscaleStatus | null)?.error).toContain("8443");
+    } finally {
+      await manager.close();
+      db.close();
+    }
+  });
+
+  it("disables the real tailscale CLI by default in Vitest when startAnyProjectsServer omits tailscaleRunner", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "anyprojects-ts-test-guard-"));
+    const verifyRoot = await mkdtemp(join(tmpdir(), "anyprojects-ts-verify-guard-"));
+    const server = await startAnyProjectsServer({
+      dataDir: dir,
+      verifyRoot,
+      port: 0,
+      enableControlSocket: false,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+    });
+    try {
+      const status = await server.tailscale.getStatus();
+      expect(status.installed).toBe(false);
+      expect(status.running).toBe(false);
+      expect(status.error).toContain("disabled in test environment");
+    } finally {
+      await server.shutdown();
+      await rm(dir, { recursive: true, force: true });
+      await rm(verifyRoot, { recursive: true, force: true });
     }
   });
 });
