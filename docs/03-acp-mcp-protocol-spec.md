@@ -27,7 +27,9 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 
 ### 1.2 OAuth トークンリフレッシュ競合とエラー分類
 * 同一エンジンの複数 Worker を同時起動する際は、OAuth リフレッシュトークンのローテーション競合を避けるため spawn を 250〜500ms ずつスタッガリングする。
-* エラー分類は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `UnknownEngineError` の4種に正規化する。`AuthExpiredError` 発生時はそのエンジンの新規起動を一時ポーズしてユーザーに再ログイン（例: `agy acp --login` 等）を案内する。
+* `EngineErrorKind` は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError` の5種に正規化する。`AuthExpiredError` 発生時はそのエンジンの新規起動を一時ポーズしてユーザーに再ログイン（例: `agy acp --login` 等）を案内する。
+* ACP リクエストのタイマーが満了した場合は、過去の標準エラー出力にかかわらず `TimeoutError` とする。`session/prompt` の無通信タイムアウトは既定で180秒。承認待ちと同期フォーム入力待ちの間は計測を止め、すべて解決した時点から再び計測する。
+* タイムアウトは可用性エラーとして扱い、Circuit Breaker を開かず、プロンプトを自動再送しない。タイムラインの Retry では、失敗したターンのユーザー入力を新しいターンとして送信する。
 
 ### 1.3 ACP Form Elicitation（`elicitation/create`, `mode: "form"`）と Alignment vs Delegation 境界
 Claude Code `AskUserQuestion`（`@agentclientprotocol/claude-agent-acp`）、OpenAI Codex `request_user_input` / `request_user_input_async`（`@agentclientprotocol/codex-acp`）、および MCP サーバーのフォーム入力要求は、すべて標準 ACP v1 クライアント要求 **`elicitation/create`（`mode: "form"`）** として正規化する。

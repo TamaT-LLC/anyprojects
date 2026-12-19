@@ -48,6 +48,7 @@ export type EngineErrorKind =
   | "QuotaExceededError"
   | "AuthExpiredError"
   | "ProcessCrashedError"
+  | "TimeoutError"
   | "UnknownEngineError";
 
 export interface EngineCaps {

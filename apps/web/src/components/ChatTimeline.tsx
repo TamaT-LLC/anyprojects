@@ -1986,7 +1986,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
               >
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div class="min-w-0">
-                    <p class="font-medium">Couldn’t get a response. Try again or switch engines.</p>
+                    <p class="font-medium">
+                      {props.activeTurn?.errorKind === "TimeoutError"
+                        ? "Timed out waiting for response."
+                        : "Couldn’t get a response. Try again or switch engines."}
+                    </p>
                     <Show when={props.activeTurn?.errorDetail}>
                       {(detail) => (
                         <p class="mt-1 max-h-32 overflow-auto break-words text-xs">{detail()}</p>

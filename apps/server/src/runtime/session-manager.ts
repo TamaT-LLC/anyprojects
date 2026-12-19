@@ -140,7 +140,7 @@ import type { InboxScheduler } from "./inbox-scheduler.js";
 const execFileAsync = promisify(execFile);
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
-const DEFAULT_PROMPT_TIMEOUT_MS = 120_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 180_000;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_CONTRACT_VERSION = 2;
 const DEFAULT_COORDINATOR_TURN_BUDGET_MS = 90_000;

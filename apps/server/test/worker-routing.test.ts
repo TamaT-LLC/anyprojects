@@ -292,7 +292,10 @@ describe("Deterministic worker routing policy & resolveWorkerRoute()", () => {
 });
 
 describe("MCP spawn_worker deterministic routing integration & event replay", () => {
-  it("routes via MCP spawn_worker, rejects raw engine/model, enforces multi-gen separation & auto-binds baseBranch", async () => {
+  it.each([
+    { errorKind: "UnknownEngineError", slot: "implement_hard", reason: "retry_quality_escalation" },
+    { errorKind: "TimeoutError", slot: "implement", reason: "workClass:standard" },
+  ])("routes spawn_worker, separates reviewers and retries $errorKind", async (scenario) => {
     const baseDir = makeTempDir("anyprojects-routing-");
     const repoPath = createTempGitRepo(baseDir);
     const db = new MainDb(join(baseDir, "main.db"));
@@ -475,7 +478,7 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
         implThreadId,
       );
 
-      // Dispatch & fail implThreadId with quality error then retry -> escalates to implement_hard!
+      // 実際の失敗ターンから MCP が再試行の系譜を判定し、品質エラーだけを昇格させる。
       const implTurn = Object.values(queue.getState().turns).find(
         (t) => t.threadId === implThreadId,
       );
@@ -498,24 +501,23 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
             projectId: "proj-r",
             threadId: implThreadId,
             turnId: implTurn.id,
-            errorKind: "UnknownEngineError",
-            errorDetail: "Tests failed",
+            errorKind: scenario.errorKind,
+            errorDetail: scenario.errorKind,
           },
         });
       }
       const retryRes = await callTool("spawn_worker", {
         taskTitle: "Retry Feature",
-        prompt: "Fix test failure",
+        prompt: "Retry the implementation",
         role: "implement",
         retryOf: implThreadId,
       });
       expect(retryRes.isError).toBe(false);
-      const retryRouting = retryRes.payload["routing"] as {
-        slot?: string;
-        slotReason?: string;
-      };
-      expect(retryRouting.slot).toBe("implement_hard");
-      expect(retryRouting.slotReason).toBe("retry_quality_escalation");
+      expect(retryRes.payload["routing"]).toMatchObject({
+        retryOfThreadId: implThreadId,
+        slot: scenario.slot,
+        slotReason: scenario.reason,
+      });
     } finally {
       await mcp.close();
       db.close();

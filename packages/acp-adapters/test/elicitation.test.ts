@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AcpSessionClient, type AcpSessionEvent } from "../src/index.js";
 
 interface FakeSubprocess {
@@ -106,6 +106,49 @@ async function initFakeSession(options?: {
 }
 
 describe("AcpSessionClient elicitation/create & $/cancel_request", () => {
+  it("restarts the full inactivity timer only after both permission and sync form resolve", async () => {
+    const { sub, client } = await initFakeSession();
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      const prompt = client.prompt({ prompt: "Plan", timeoutMs: 500 }).then(settled, settled);
+      sub.sendFromAgent({
+        jsonrpc: "2.0",
+        id: "perm",
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess-1",
+          toolCall: { title: "Run tool", kind: "execute" },
+          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
+        },
+      });
+      sub.sendFromAgent({
+        jsonrpc: "2.0",
+        id: "form",
+        method: "elicitation/create",
+        params: {
+          sessionId: "sess-1",
+          message: "Which provider?",
+          requestedSchema: { type: "object", properties: { provider: { type: "string" } } },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).not.toHaveBeenCalled();
+      expect(client.resolvePermission("perm", { decision: "approved" })).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).not.toHaveBeenCalled();
+      expect(client.resolveElicitation("elicit:form", { action: "decline" })).toBe(true);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ kind: "TimeoutError" }));
+      await prompt;
+    } finally {
+      sub.closeProcess();
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects elicitation/create with -32601 when form capability was not advertised", async () => {
     const { sub, client, events } = await initFakeSession({ advertiseFormElicitation: false });
     const promptP = client.prompt({ prompt: "hello" });

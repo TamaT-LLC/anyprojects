@@ -349,6 +349,14 @@ export class ProcessCrashedError extends AcpEngineError {
   }
 }
 
+export class TimeoutError extends AcpEngineError {
+  public readonly kind = "TimeoutError" as const;
+
+  public constructor(details: AcpErrorDetails) {
+    super("TimeoutError", { ...details, timedOut: true });
+  }
+}
+
 export class UnknownEngineError extends AcpEngineError {
   public readonly kind = "UnknownEngineError" as const;
 
@@ -576,12 +584,11 @@ export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
     ...(input.signal !== undefined ? { signal: input.signal } : {}),
     ...(input.rpcCode !== undefined ? { rpcCode: input.rpcCode } : {}),
     ...(input.rpcData !== undefined ? { rpcData: input.rpcData } : {}),
-    ...(input.timedOut === true ? { timedOut: true } : {}),
     ...(input.cause !== undefined ? { cause: input.cause } : {}),
   };
 
   if (input.timedOut === true) {
-    return new UnknownEngineError(details);
+    return new TimeoutError(details);
   }
 
   if (
@@ -2327,8 +2334,9 @@ export class AcpSessionClient {
     this.nextRequestId += 1;
 
     return new Promise<unknown>((resolve, reject) => {
+      const timeoutMs = options?.timeoutMs;
       const onTimeout =
-        options?.timeoutMs !== undefined && options.timeoutMs > 0
+        timeoutMs !== undefined && timeoutMs > 0
           ? () => {
               const entry = this.pendingRequests.get(id);
               if (!entry) {
@@ -2339,7 +2347,9 @@ export class AcpSessionClient {
               reject(
                 classifyAcpError({
                   engine: this.engine,
-                  message: `ACP request "${method}" timed out after ${options.timeoutMs}ms`,
+                  message: options?.resetOnActivity
+                    ? `No response from ${this.engine} for ${timeoutMs / 1000} seconds.`
+                    : `ACP request "${method}" to ${this.engine} timed out after ${timeoutMs / 1000} seconds.`,
                   stderr: this.getStderr(),
                   timedOut: true,
                 }),
@@ -2352,7 +2362,7 @@ export class AcpSessionClient {
         resolve,
         reject,
         ...(options?.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
-        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(options?.resetOnActivity === true ? { resetOnActivity: true } : {}),
         ...(onTimeout !== undefined ? { onTimeout } : {}),
         ...(options?.onSettled !== undefined ? { onSettled: options.onSettled } : {}),

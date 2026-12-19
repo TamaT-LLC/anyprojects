@@ -9,7 +9,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ClientCommandPayload, ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import {
+  type ClientCommandPayload,
+  type ClientFrame,
+  isAvailabilityErrorKind,
+  type ServerFrame,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
@@ -301,6 +306,8 @@ rl.on("line", async (line) => {
     const promptText = msg.params.prompt.map((b) => b.text ?? "").join("");
     activePromptRpcId = msg.id;
     log({ event: "session_prompt", promptText });
+
+    if (promptText.includes("SCENARIO:SILENT_COORDINATOR")) return;
 
     if (
       promptText.includes("SCENARIO:HANG_UNTIL_KILLED_WITH_PERM") &&
@@ -1978,7 +1985,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     }
   });
 
-  it("pauses timeout while awaiting human permission, then recycles a silently hung ACP session", async () => {
+  it("classifies silent coordinator timeouts and pauses the worker timer during approval before recycling", async () => {
     const dir = makeTempDir("anyprojects-p3-timeout-recycle-");
     const repoPath = createTempGitRepo(dir);
     const dataDir = join(dir, "data");
@@ -2018,6 +2025,38 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
         },
       });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-p-to");
+
+      client.send({
+        t: "command",
+        commandId: "c-silent",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-to",
+          threadId: "th-coord-to",
+          turnId: "t-silent",
+          userMessageId: "u-silent",
+          text: "SCENARIO:SILENT_COORDINATOR",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "t-silent" &&
+              op.turn.status === "failed" &&
+              op.turn.errorKind === "TimeoutError",
+          ),
+      );
+      await server.sessionManager.waitForTurnSettled("th-coord-to");
+      expect(readJsonlLog(logPath).filter((e) => e["event"] === "session_prompt")).toHaveLength(1);
+      const state = server.commandQueue.getState();
+      expect(state.turns["t-silent"]?.errorDetail).toBe(
+        "No response from claude for 0.25 seconds.",
+      );
+      expect(state.engineCircuits.claude?.state).not.toBe("open");
+      expect(state.failoverSuggestions).toEqual({});
 
       client.send({
         t: "command",
@@ -2105,19 +2144,26 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       );
       expect(failedFrame.t).toBe("delta");
       const failedTurn = server.commandQueue.getState().turns["t-hang"];
-      expect(failedTurn?.errorDetail).toContain("timed out after 250ms");
+      expect(failedTurn?.errorKind).toBe("TimeoutError");
+      expect(isAvailabilityErrorKind(failedTurn?.errorKind)).toBe(true);
+      expect(failedTurn?.errorDetail).toBe("No response from codex for 0.25 seconds.");
+      expect(server.mainDb.listTurnsForThread("th-worker-to")).toContainEqual(
+        expect.objectContaining({ id: "t-hang", status: "failed", errorKind: "TimeoutError" }),
+      );
+      expect(server.commandQueue.getState().engineCircuits.codex?.state).not.toBe("open");
       const firstEngineSessionId = failedTurn?.engineSessionId;
       expect(typeof firstEngineSessionId).toBe("string");
       const timedOutDbSession = server.mainDb.getLatestEngineSession("th-worker-to");
       expect(timedOutDbSession?.id).toBe(firstEngineSessionId);
       expect(timedOutDbSession?.status).toBe("crashed");
 
-      const firstPrompt = readJsonlLog(logPath).find(
+      const workerPrompts = readJsonlLog(logPath).filter(
         (e) =>
           e["event"] === "session_prompt" &&
           String(e["promptText"] ?? "").includes("SCENARIO:HANG_UNTIL_KILLED_WITH_PERM"),
       );
-      const firstPid = Number(firstPrompt?.["pid"]);
+      expect(workerPrompts).toHaveLength(1);
+      const firstPid = Number(workerPrompts[0]?.["pid"]);
       expect(Number.isInteger(firstPid) && firstPid > 0).toBe(true);
 
       await expect
@@ -2135,6 +2181,8 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
         .toBe(true);
 
       const logsAfterTimeout = readJsonlLog(logPath);
+      // 明示的な再試行前に送られたのは Coordinator と Worker で各1回。
+      expect(logsAfterTimeout.filter((e) => e["event"] === "session_prompt")).toHaveLength(2);
       expect(
         logsAfterTimeout.some((e) => e["pid"] === firstPid && e["event"] === "session_cancel"),
       ).toBe(true);
