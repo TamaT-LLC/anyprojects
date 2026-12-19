@@ -572,11 +572,12 @@ export function ProjectSettingsExtraFields(props: {
     <>
       <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
         <label for="project-permission-mode" class="block text-[10.5px] font-medium text-zinc-300">
-          Permission Mode
+          Default tool execution permissions
         </label>
         <select
           id="project-permission-mode"
-          aria-label="Permission Mode"
+          aria-label="Default tool execution permissions"
+          aria-describedby="project-permission-mode-help"
           data-permission-mode-select="project"
           value={permissionMode()}
           disabled={!props.canEditProjectSettings}
@@ -592,7 +593,7 @@ export function ProjectSettingsExtraFields(props: {
             {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
           </For>
         </select>
-        <p class="text-[10px] text-zinc-400">
+        <p id="project-permission-mode-help" class="text-[10px] text-zinc-400">
           {permissionModeDescriptions[permissionMode()]} The Coordinator stays read-only. Untrusted
           turns from external subscriptions still require approval for changes and external tools.
         </p>

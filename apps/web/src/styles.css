@@ -609,9 +609,17 @@
   align-items: center;
   padding: 6px 11px 11px;
 }
-.ap-permission-mode {
+.ap-permission-field {
   min-width: 0;
   max-width: 13rem;
+}
+.ap-permission-label,
+.ap-permission-hint {
+  display: none;
+}
+.ap-permission-mode {
+  min-width: 0;
+  width: 100%;
   padding: 5px 4px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -624,17 +632,35 @@
   border-color: var(--muted);
 }
 @container workspace (max-width: 530px) {
-  .ap-controls:has(.ap-permission-mode) {
+  .ap-controls:has(.ap-permission-field) {
     flex-wrap: wrap;
   }
-  .ap-controls:has(.ap-permission-mode) .ap-model-picker {
+  .ap-controls:has(.ap-permission-field) .ap-model-picker {
     flex: 1 1 0;
   }
-  .ap-controls .ap-permission-mode {
+  .ap-controls .ap-permission-field {
     order: 1;
     flex-basis: 100%;
     max-width: 100%;
-    border-color: #ffffff1a;
+  }
+  .ap-permission-label,
+  .ap-permission-hint {
+    display: block;
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .ap-permission-label {
+    color: var(--muted);
+    margin: 2px 0 4px;
+  }
+  .ap-permission-mode {
+    min-height: 40px;
+    padding-inline: 8px;
+    border-color: #ffffff2a;
+  }
+  .ap-permission-hint {
+    color: var(--muted);
+    margin: 4px 0 0;
   }
 }
 .ap-permission-mode:disabled {

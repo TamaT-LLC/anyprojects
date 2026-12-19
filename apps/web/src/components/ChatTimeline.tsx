@@ -47,6 +47,7 @@ import {
   createMemo,
   createSelector,
   createSignal,
+  createUniqueId,
   For,
   lazy,
   Match,
@@ -874,6 +875,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const inherits = () => !isMain() && props.thread?.projectId !== CHAT_SCOPE;
   const selectedPermission = () =>
     isMain() ? projectMode() : (props.thread?.permissionMode ?? (inherits() ? "" : "standard"));
+  const permissionFieldId = createUniqueId();
+  const permissionHelpId = `${permissionFieldId}-help`;
+  const effectivePermission = () => selectedPermission() || projectMode();
   const modeDisabled = () =>
     !props.isConnected ||
     !!props.newChat ||
@@ -2192,35 +2196,51 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 )}
               </Show>
               <Show when={props.thread && !props.thread.readOnly}>
-                <select
-                  class="ap-permission-mode"
-                  aria-label="Permission mode"
-                  data-permission-mode-select={isMain() ? "project" : "thread"}
-                  title={
-                    (isMain()
-                      ? "Project default for workers and chats. Coordinator stays read-only. "
-                      : "") + permissionModeDescriptions[selectedPermission() || projectMode()]
-                  }
-                  disabled={modeDisabled()}
-                  value={selectedPermission()}
-                  onChange={(ev) => {
-                    const next = ev.currentTarget.value;
-                    ev.currentTarget.value = selectedPermission();
-                    if (modeDisabled() || !props.thread || next === selectedPermission()) return;
-                    if (isPermissionMode(next)) {
-                      if (isMain()) props.onUpdateProjectSettings?.({ permissionMode: next });
-                      else props.onUpdateThreadPermissionMode?.(props.thread.id, next);
-                    } else if (next === "" && inherits())
-                      props.onUpdateThreadPermissionMode?.(props.thread.id, null);
-                  }}
-                >
-                  <Show when={inherits()}>
-                    <option value="">Inherit ({permissionModeLabels[projectMode()]})</option>
-                  </Show>
-                  <For each={ALL_PERMISSION_MODES}>
-                    {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
-                  </For>
-                </select>
+                <div class="ap-permission-field">
+                  <label class="ap-permission-label" for={permissionFieldId}>
+                    {isMain() ? "Default tool execution permissions" : "Tool execution permissions"}
+                  </label>
+                  <select
+                    class="ap-permission-mode"
+                    id={permissionFieldId}
+                    aria-label="Tool execution permissions"
+                    aria-describedby={permissionHelpId}
+                    data-permission-mode-select={isMain() ? "project" : "thread"}
+                    title={
+                      (isMain()
+                        ? "Project default for workers and chats. Coordinator stays read-only. "
+                        : "") + permissionModeDescriptions[effectivePermission()]
+                    }
+                    disabled={modeDisabled()}
+                    value={selectedPermission()}
+                    onChange={(ev) => {
+                      const next = ev.currentTarget.value;
+                      ev.currentTarget.value = selectedPermission();
+                      if (modeDisabled() || !props.thread || next === selectedPermission()) return;
+                      if (isPermissionMode(next)) {
+                        if (isMain()) props.onUpdateProjectSettings?.({ permissionMode: next });
+                        else props.onUpdateThreadPermissionMode?.(props.thread.id, next);
+                      } else if (next === "" && inherits())
+                        props.onUpdateThreadPermissionMode?.(props.thread.id, null);
+                    }}
+                  >
+                    <Show when={inherits()}>
+                      <option value="">Use project default</option>
+                    </Show>
+                    <For each={ALL_PERMISSION_MODES}>
+                      {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
+                    </For>
+                  </select>
+                  <p id={permissionHelpId} class="ap-permission-hint">
+                    <Show when={selectedPermission() === ""}>
+                      {permissionModeLabels[projectMode()]}.{" "}
+                    </Show>
+                    <Show when={isMain()}>
+                      For workers and chats. The Coordinator stays read-only.{" "}
+                    </Show>
+                    {permissionModeDescriptions[effectivePermission()]}
+                  </p>
+                </div>
               </Show>
               <div class="ap-actions ml-auto flex min-w-0 items-center gap-2">
                 <Show when={composerModeSummary()}>
