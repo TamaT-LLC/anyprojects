@@ -165,6 +165,7 @@ export function migratePhase7Schema(db: Database.Database): void {
       ["plan_id", "TEXT"],
       ["plan_node_id", "TEXT"],
     ]);
+    ensureColumnsIdempotent(db, "tool_calls", [["output_summary", "TEXT"]]);
     ensureColumnsIdempotent(db, "turns", [["ordinal", "INTEGER"]]);
     ensureColumnsIdempotent(db, "repository_verification_specs", [["artifact_globs_json", "TEXT"]]);
     ensureColumnsIdempotent(db, "verification_runs", [

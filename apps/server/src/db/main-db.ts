@@ -140,7 +140,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 13;
+const MAIN_DB_SCHEMA_VERSION = 14;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -549,6 +549,7 @@ interface RawToolCallRow {
   tool_kind: string;
   status: ToolCallItem["status"];
   input_summary: string;
+  output_summary: string | null;
   output_blob_sha256: string | null;
   ordinal: number;
   created_at: number;
@@ -980,6 +981,7 @@ function mapToolCall(row: RawToolCallRow): ToolCallItem {
     toolKind: row.tool_kind,
     status: row.status,
     inputSummary: row.input_summary,
+    outputSummary: row.output_summary,
     outputBlobSha256: row.output_blob_sha256,
     ordinal: row.ordinal,
     createdAt: row.created_at,
@@ -1273,6 +1275,7 @@ export class MainDb {
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
                   WHERE name = 'repo_id') +
                  (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
@@ -1304,7 +1307,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 48;
+      ) === 49;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -3610,7 +3613,10 @@ export class MainDb {
           const item = parsed["item"] as ToolCallItem | undefined;
           const ordinal = typeof parsed["ordinal"] === "number" ? parsed["ordinal"] : 0;
           if (item && item.threadId === threadId) {
-            toolCallsById.set(item.id, { ordinal, item });
+            toolCallsById.set(item.id, {
+              ordinal,
+              item: { ...item, outputSummary: item.outputSummary ?? null },
+            });
           }
           break;
         }
@@ -3644,6 +3650,8 @@ export class MainDb {
                 st === "completed" || st === "failed" || st === "cancelled"
                   ? st
                   : entry.item.status,
+              outputSummary:
+                typeof parsed["outputSummary"] === "string" ? parsed["outputSummary"] : null,
               outputBlobSha256:
                 typeof parsed["outputBlobSha256"] === "string" ||
                 parsed["outputBlobSha256"] === null

@@ -2,8 +2,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as contracts from "@anyprojects/contracts";
 import { isCommandAllowedForRemoteScope, REMOTE_COMMAND_ACCESS } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
@@ -105,6 +106,63 @@ rl.on("line", (line) => {
         rawInput: { command: "echo hi" },
         rawOutput: "hi",
       });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call", toolCallId: "tc-failed", status: "failed",
+        rawOutput: {stderr: "denied token=sensitive", stdout: "x".repeat(70000)},
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call", toolCallId: "tc-cancelled", status: "cancelled",
+        content: [{type:"content", content: {type:"text", text:"user cancelled"}}],
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call", toolCallId: "tc-short", status: "failed",
+        rawOutput: {error: {message: "no such file"}},
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call", toolCallId: "tc-progress", status: "in_progress",
+      });
+      for (let i = 1; i <= 8; i++) {
+        sendUpdate("sess-ux-1", {
+          sessionUpdate: "tool_call_update", toolCallId: "tc-progress", status: "in_progress",
+          rawOutput: {stdout: "progress".repeat(1024 * i)},
+        });
+      }
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call_update", toolCallId: "tc-progress", status: "in_progress",
+        rawOutput: {stderr: "timed out"},
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call_update", toolCallId: "tc-progress", status: "in_progress", title: "waiting",
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call_update", toolCallId: "tc-progress", status: "failed",
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call", toolCallId: "tc-content", status: "in_progress",
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call_update", toolCallId: "tc-content", status: "in_progress",
+        content: [{type:"text",text:"AWS_SECRET_ACCESS_KEY=" + "sensitive".repeat(10000)}],
+      });
+      sendUpdate("sess-ux-1", {
+        sessionUpdate: "tool_call_update", toolCallId: "tc-content", status: "cancelled",
+      });
+      for (const phase of ["update", "end"]) {
+        const toolCallId = "tc-split-" + phase;
+        sendUpdate("sess-ux-1", { sessionUpdate: "tool_call", toolCallId, status: "in_progress" });
+        sendUpdate("sess-ux-1", {
+          sessionUpdate: "tool_call_update", toolCallId, status: "in_progress",
+          rawOutput: { stderr: "permission denied" },
+        });
+        const content = [{ type: "text", text: "exit 1" }];
+        if (phase === "update") {
+          sendUpdate("sess-ux-1", { sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", content });
+        }
+        sendUpdate("sess-ux-1", {
+          sessionUpdate: "tool_call_update", toolCallId, status: "failed",
+          ...(phase === "end" ? { content } : {}),
+        });
+      }
       send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
       return;
     }
@@ -592,7 +650,7 @@ describe("UX log-driven improvements (server)", () => {
     expect(state.turns.t1?.status).toBe("failed");
   });
 
-  it("ToolCallUpdated persists metadata updates and Replay matches EventSink", () => {
+  function seedCompletedTool() {
     const dir = makeTempDir("anyp-tc-upd-");
     const db = new MainDb(join(dir, "main.db"));
     const sink = new EventSink(db);
@@ -603,7 +661,7 @@ describe("UX log-driven improvements (server)", () => {
     const commit = (cmd: Parameters<typeof decide>[1]) => {
       const c = ctx();
       const res = decide(state, cmd, c);
-      sink.commit({
+      const result = sink.commit({
         commandId: c.commandId,
         commandType: cmd.type,
         projectId: "p1",
@@ -614,6 +672,7 @@ describe("UX log-driven improvements (server)", () => {
       for (const ev of res.events) {
         state = applyEventToState(state, ev);
       }
+      return result.ops;
     };
 
     commit({
@@ -676,21 +735,71 @@ describe("UX log-driven improvements (server)", () => {
       toolCallId: "tc1",
       inputSummary: "git status --short",
     });
-    commit({
+    const ops = commit({
       type: "RecordToolCallCompleted",
       projectId: "p1",
       threadId: "coord",
       turnId: "t1",
       toolCallId: "tc1",
       status: "completed",
+      outputSummary: "clean",
       outputBlobSha256: null,
     });
 
+    return { db, state, ops, path: join(dir, "main.db") };
+  }
+
+  it("完了時の要約が状態、差分、スナップショット、分岐履歴で一致する", () => {
+    const { db, state, ops } = seedCompletedTool();
+    expect(state.toolCalls.tc1?.outputSummary).toBe("clean");
+    expect(ops).toContainEqual({
+      op: "toolCall.upserted",
+      item: expect.objectContaining({ outputSummary: "clean" }),
+    });
+    expect(db.readWorkspaceSnapshot("p1").state.items.tc1).toMatchObject({
+      outputSummary: "clean",
+    });
     const latestSeq = db.readLatestSeq("p1");
     const replayed = db.reconstructThreadHistoryUpToSeq("p1", "coord", latestSeq);
     expect(replayed.toolCalls[0]?.inputSummary).toBe("git status --short");
     expect(replayed.toolCalls[0]?.status).toBe("completed");
+    expect(replayed.toolCalls[0]?.outputSummary).toBe("clean");
     db.close();
+  });
+
+  it("v13 の既存行と旧イベントは v14 で要約が null になり、再移行しても行を維持する", () => {
+    const { db, path } = seedCompletedTool();
+    db.writer.exec(`
+      ALTER TABLE tool_calls DROP COLUMN output_summary;
+      UPDATE event_log SET payload_json = json_remove(payload_json, '$.outputSummary', '$.item.outputSummary')
+        WHERE event_type IN ('ToolCallStarted', 'ToolCallCompleted');
+      PRAGMA user_version = 13;
+    `);
+    db.close();
+    const upgraded = new MainDb(path);
+    try {
+      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(14);
+      expect(upgraded.listToolCallsForThread("coord")[0]).toMatchObject({
+        id: "tc1",
+        outputSummary: null,
+      });
+      expect(
+        upgraded.reconstructThreadHistoryUpToSeq("p1", "coord", upgraded.readLatestSeq("p1"))
+          .toolCalls[0]?.outputSummary,
+      ).toBeNull();
+      upgraded.writer.exec(
+        "UPDATE tool_calls SET output_summary = 'new'; PRAGMA user_version = 13;",
+      );
+    } finally {
+      upgraded.close();
+    }
+    const reopened = new MainDb(path);
+    try {
+      expect(reopened.listToolCallsForThread("coord")[0]?.outputSummary).toBe("new");
+      expect(reopened.writer.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      reopened.close();
+    }
   });
 
   it("exposes interruptedByRestart in MainDb thread summaries for idle threads interrupted by graceful_shutdown", () => {
@@ -1171,27 +1280,61 @@ describe("UX log-driven improvements (server)", () => {
     expect(roViolation?.detail).toContain("Mechanically denied read-only worker tool");
 
     // Unpersisted toolKind change during placeholder ToolCallUpdated must be persisted on ToolCallCompleted
-    await server.commandQueue.enqueue({
-      source: "runtime",
-      command: {
-        type: "SendPrompt",
-        projectId: "p-e2e",
-        threadId: "coord-e2e",
-        turnId: "turn-kind-1",
-        userMessageId: "u-kind-1",
-        text: "KIND_CHANGE",
-      },
-    });
-    const kindDeadline = Date.now() + 8000;
-    while (Date.now() < kindDeadline) {
-      const turn = server.commandQueue.getState().turns["turn-kind-1"];
-      if (turn?.status === "completed") break;
-      await new Promise((r) => setTimeout(r, 30));
+    const summarize = vi.spyOn(contracts, "summarizeToolOutput");
+    try {
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SendPrompt",
+          projectId: "p-e2e",
+          threadId: "coord-e2e",
+          turnId: "turn-kind-1",
+          userMessageId: "u-kind-1",
+          text: "KIND_CHANGE",
+        },
+      });
+      const kindDeadline = Date.now() + 8000;
+      while (Date.now() < kindDeadline) {
+        const turn = server.commandQueue.getState().turns["turn-kind-1"];
+        if (turn?.status === "completed") break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const completedCalls = Object.values(server.commandQueue.getState().toolCalls).filter(
+        (tc) => tc.turnId === "turn-kind-1" && tc.status !== "running",
+      );
+      expect(summarize).toHaveBeenCalledTimes(completedCalls.length);
+    } finally {
+      summarize.mockRestore();
     }
     const kindTool = Object.values(server.commandQueue.getState().toolCalls).find(
       (tc) => tc.turnId === "turn-kind-1",
     );
     expect(kindTool?.toolKind).toBe("execute");
     expect(kindTool?.inputSummary).toBe("echo hi");
+    expect(kindTool?.outputSummary).toBe("hi");
+    const calls = Object.values(server.commandQueue.getState().toolCalls);
+    const failed = calls.find((tc) => tc.acpToolCallId === "tc-failed");
+    expect(failed?.outputSummary).toContain("denied token=[REDACTED]");
+    expect(failed?.outputSummary).not.toContain("sensitive");
+    expect(failed?.outputBlobSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(calls.find((tc) => tc.acpToolCallId === "tc-cancelled")).toMatchObject({
+      status: "cancelled",
+      outputSummary: "user cancelled",
+      outputBlobSha256: null,
+    });
+    expect(calls.find((tc) => tc.acpToolCallId === "tc-progress")?.outputSummary).toBe("timed out");
+    expect(calls.find((tc) => tc.acpToolCallId === "tc-content")?.outputSummary).toBe(
+      "AWS_SECRET_ACCESS_KEY=[REDACTED]",
+    );
+    for (const id of ["tc-split-update", "tc-split-end"]) {
+      expect(calls.find((tc) => tc.acpToolCallId === id)?.outputSummary).toBe(
+        "permission denied\nexit 1",
+      );
+    }
+    expect(calls.find((tc) => tc.acpToolCallId === "tc-short")).toMatchObject({
+      status: "failed",
+      outputSummary: "no such file",
+      outputBlobSha256: null,
+    });
   });
 });

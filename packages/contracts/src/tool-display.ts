@@ -349,3 +349,167 @@ export function formatCompactPermissionCommand(
     hadPrefixStripped,
   };
 }
+
+const ESC = "\x1b";
+const BEL = "\x07";
+const ANSI_OSC = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, "g");
+const ANSI_CSI = new RegExp(`(?:${ESC}\\[|\x9b)[0-?]*[ -/]*[@-~]`, "g");
+const SECRET_FIELD =
+  /(?:^|[^a-z0-9])(?:(?:auth|api|access|refresh)?tokens?|secrets?|(?:pg)?passwords?|passwd|(?:mysql|db)[_-]?(?:pwd|pass)|(?:api|private|access|encryption|signing|master|auth)[_-]?keys?|authorization|cookie|credentials?|database[_-]?url)(?:$|[^a-z0-9])/i;
+
+function isSecretField(key: string): boolean {
+  const words = key.replace(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g, "_");
+  return SECRET_FIELD.test(words) && !/^(?:token[_-](?:count|usage)|max[_-]tokens)$/i.test(words);
+}
+
+const MASK = "[REDACTED]";
+const MAX_OUTPUT_LEN = 1800;
+const OUTPUT_FIELDS = [
+  "error",
+  "stderr",
+  "reason",
+  "message",
+  "text",
+  "content",
+  "stdout",
+  "output",
+];
+
+function toolOutputText(value: unknown, depth = 0): string {
+  if (value == null || depth > 12) return "";
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text.startsWith("{") && text.endsWith("}")) {
+      try {
+        return toolOutputText(JSON.parse(text), depth + 1);
+      } catch {
+        return text;
+      }
+    }
+    return text;
+  }
+  if (value instanceof Error) return value.message;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => toolOutputText(item, depth + 1))
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (typeof value !== "object") return String(value);
+
+  const record = value as Record<string, unknown>;
+  if (record["type"] === "image" || record["type"] === "audio") return "";
+  if (record["type"] === "diff") {
+    const path = record["path"];
+    return typeof path === "string" && path.trim() ? `diff: ${path.trim()}` : "";
+  }
+  if (record["type"] === "terminal") {
+    return toolOutputText(record["output"], depth + 1) || toolOutputText(record["text"], depth + 1);
+  }
+  const fields = OUTPUT_FIELDS.filter((key) => Object.hasOwn(record, key));
+  if (fields.length) {
+    const parts = new Set<string>();
+    for (const key of fields) {
+      const text = toolOutputText(record[key], depth + 1);
+      if (!text) continue;
+      // 長い標準出力で標準エラー末尾の診断が押し出されないようにする。
+      if ((key === "stdout" || key === "output") && parts.size) {
+        const diagnostic = [...parts].join("\n");
+        if (diagnostic.length + 1 + text.length > MAX_OUTPUT_LEN) return diagnostic;
+      }
+      parts.add(text);
+    }
+    if (!parts.size && typeof record["exitCode"] === "number" && record["exitCode"] !== 0) {
+      return `exit ${record["exitCode"]}`;
+    }
+    return [...parts].join("\n");
+  }
+  if (!Object.keys(record).length) return "";
+  try {
+    return JSON.stringify(record, (key, item) => {
+      if (isSecretField(key)) return MASK;
+      // JSON のエスケープで引用符の境界が失われる前に、引数などの文字列もマスクする。
+      return typeof item === "string" ? cleanToolOutput(item) : item;
+    });
+  } catch {
+    return "";
+  }
+}
+
+// 値を先に読み飛ばすと、非機密の引数やログの中にある --token 等を見落とす。
+function maskAssignments(text: string): string {
+  const prefix =
+    /(?<![\w.-])(?:--([\w-]+)(?:[ \t]*=[ \t]*|[ \t]+)|([\w.-]+)["']?[ \t]*[:=][ \t]*)/g;
+  const value = /"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s"',;&}]+/y;
+  let result = "";
+  let cursor = 0;
+  for (const match of text.matchAll(prefix)) {
+    if (match.index < cursor || !isSecretField(match[1] ?? match[2] ?? "")) continue;
+    const start = match.index + match[0].length;
+    value.lastIndex = start;
+    const found = value.exec(text);
+    if (!found) continue;
+    const quote = match[0].includes('"') ? '"' : "";
+    result += text.slice(cursor, start) + quote + MASK + quote;
+    cursor = value.lastIndex;
+  }
+  return result + text.slice(cursor);
+}
+
+// 途中で切った資格情報が末尾に残らないよう、必ず省略前に処理する。
+function cleanToolOutput(text: string): string {
+  const cleaned = text
+    .replace(ANSI_OSC, "")
+    .replace(ANSI_CSI, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\p{Cc}/gu, (char) => (char === "\n" || char === "\t" ? char : ""))
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+      MASK,
+    )
+    .replace(
+      /(\b(?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*[:=][ \t]*)(?![ \t"])(?:[^"\n]|(?<==)"[^"\n]*")+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /(^|[ \t])((?:-u|--user)(?:[ \t]+|=))(?:"[^":\n]*:[^"\n]*"|'[^':\n]*:[^'\n]*'|[^\s'":]*:[^\s"']+)/gm,
+      "$1$2[REDACTED]",
+    )
+    .replace(/\bBearer[ \t]+[^\s"',;]+/gi, "Bearer [REDACTED]")
+    .replace(/(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^/\s@]+@/gi, "$1[REDACTED]@");
+  // npm_config_token のようなキーを既知プレフィックスと誤認する前に値を伏せる。
+  return maskAssignments(cleaned)
+    .replace(
+      /\b(?:(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|apd_|glpat-|npm_(?!config_|package_))[\w-]{8,}|[sr]k_(?:live|test)_[\w-]+)/g,
+      MASK,
+    )
+    .replace(/\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{20,})/g, MASK)
+    .trim();
+}
+
+function excerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const half = Math.floor((limit - 3) / 2);
+  return (
+    text.slice(0, half).replace(/[\uD800-\uDBFF]$/, "") +
+    "\n…\n" +
+    text.slice(-half).replace(/^[\uDC00-\uDFFF]/, "")
+  );
+}
+
+export function summarizeToolOutput(
+  rawOutput: unknown,
+  content?: readonly unknown[],
+  status: "completed" | "failed" | "cancelled" = "failed",
+): string | null {
+  const limit = status === "completed" ? 500 : MAX_OUTPUT_LEN;
+  const raw = cleanToolOutput(toolOutputText(rawOutput));
+  if (raw && status === "completed") return excerpt(raw, limit);
+  const detail = cleanToolOutput(toolOutputText(content));
+  if (raw && detail && raw !== detail) {
+    // ACP は失敗理由だけを content に入れることがある。
+    const detailExcerpt = excerpt(detail, limit / 2);
+    return [excerpt(raw, limit - detailExcerpt.length - 1), detailExcerpt].join("\n");
+  }
+  return excerpt(raw || detail, limit) || null;
+}

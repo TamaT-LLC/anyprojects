@@ -1406,7 +1406,7 @@ export function createWorkspaceStore(
       }
 
       case "toolCall.upserted": {
-        setState("items", op.item.id, { ...op.item });
+        setState("items", op.item.id, { ...op.item, outputSummary: op.item.outputSummary ?? null });
         ensureTimelineContains(op.item.threadId, op.item.id);
         break;
       }
@@ -1768,7 +1768,13 @@ export function createWorkspaceStore(
     const nextPermissions = cloneRecordValues(snap.permissions);
     const nextElicitations = cloneElicitationsRecord(snap.elicitations);
     const nextTimeline = cloneTimeline(snap.timeline);
-    const nextItems = cloneRecordValues(snap.items);
+    const nextItems: Record<string, TimelineItem> = {};
+    for (const [id, item] of Object.entries(snap.items)) {
+      nextItems[id] =
+        item.kind === "toolCall"
+          ? { ...item, outputSummary: item.outputSummary ?? null }
+          : { ...item };
+    }
     const nextWorktrees = snap.worktrees ? cloneRecordValues(snap.worktrees) : {};
     const nextConflicts = cloneConflictsRecord(snap.conflicts);
     // Ensure thread-embedded conflictDetails are also indexed in state.conflicts if top-level omitted

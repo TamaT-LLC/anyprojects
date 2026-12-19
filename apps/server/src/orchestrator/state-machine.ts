@@ -1340,7 +1340,7 @@ function makeToolCallCompletedEvent(
   tc: ToolCallItem,
   result: Pick<
     RecordToolCallCompletedCommand,
-    "status" | "outputBlobSha256" | "toolName" | "toolKind" | "inputSummary"
+    "status" | "outputSummary" | "outputBlobSha256" | "toolName" | "toolKind" | "inputSummary"
   >,
 ): DomainEvent {
   return {
@@ -1358,6 +1358,7 @@ function makeToolCallCompletedEvent(
       threadId: tc.threadId,
       turnId: tc.turnId,
       status: result.status,
+      outputSummary: result.outputSummary ?? null,
       outputBlobSha256: result.outputBlobSha256 ?? null,
       ...(result.toolName !== undefined ? { toolName: result.toolName } : {}),
       ...(result.toolKind !== undefined ? { toolKind: result.toolKind } : {}),
@@ -2941,6 +2942,7 @@ function applyEventsToState(
         }
         mutToolCalls()[item.id] = {
           ...item,
+          outputSummary: item.outputSummary ?? null,
           ordinal,
           createdAt: item.createdAt ?? event.createdAt,
         };
@@ -2973,6 +2975,7 @@ function applyEventsToState(
         mutToolCalls()[existing.id] = {
           ...existing,
           status: event.payload.status,
+          outputSummary: event.payload.outputSummary ?? null,
           outputBlobSha256: event.payload.outputBlobSha256,
           ...(event.payload.toolName !== undefined ? { toolName: event.payload.toolName } : {}),
           ...(event.payload.toolKind !== undefined ? { toolKind: event.payload.toolKind } : {}),
@@ -7572,6 +7575,7 @@ export function decide(
         toolKind: command.toolKind,
         status: "running",
         inputSummary: command.inputSummary,
+        outputSummary: null,
         outputBlobSha256: null,
         ordinal,
         createdAt: ctx.now,

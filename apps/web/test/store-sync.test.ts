@@ -128,6 +128,54 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     },
   );
 
+  it("旧スナップショットと完了差分で出力要約を反映し、メッセージ本文を維持する", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const item: ToolCallItem = {
+      kind: "toolCall",
+      id: "tc",
+      threadId: "thread-coord",
+      turnId: "turn-1",
+      acpToolCallId: "acp",
+      toolName: "Bash",
+      toolKind: "execute",
+      status: "running",
+      inputSummary: "git status",
+      outputBlobSha256: null,
+    };
+    const msg = makeStreamingMessage("msg", "本文");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 1,
+      state: makeSnapshot({
+        items: { tc: item, msg },
+        timeline: { "thread-coord": ["msg", "tc"] },
+      }),
+    });
+    expect(store.state.items.tc).toMatchObject({ outputSummary: null });
+    const before = store.state.items.msg;
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        {
+          op: "toolCall.upserted",
+          item: { ...item, status: "failed", outputSummary: "fatal: denied" },
+        },
+      ],
+    });
+    expect(store.state.items.tc).toMatchObject({
+      status: "failed",
+      outputSummary: "fatal: denied",
+    });
+    expect(store.state.timeline["thread-coord"]).toEqual(["msg", "tc"]);
+    expect(store.state.items.msg).toBe(before);
+    expect(store.state.items.msg).toMatchObject({ text: "本文" });
+    store.onDelta({ t: "delta", prevSeq: 2, seq: 3, ops: [{ op: "toolCall.upserted", item }] });
+    expect(store.state.items.tc).toMatchObject({ outputSummary: null });
+  });
+
   it("detects prevSeq gaps and triggers resubscribe without applying out-of-order ops, and drops duplicate seqs", () => {
     const resubscribe = vi.fn();
     const requestBody = vi.fn();
