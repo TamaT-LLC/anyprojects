@@ -75,6 +75,7 @@ import {
   type UpdateVerificationSpecInput,
 } from "./inspector-helpers.js";
 import { LazyPanelBoundary, PanelErrorBoundary, PanelLoadingFallback } from "./LazyBoundary.js";
+import { MobileSyncNotice, type MobileSyncNoticeState } from "./MobileSyncNotice.js";
 import type {
   ConfigureCompanionTransportsInput,
   IssueDeviceTokenFormInput,
@@ -211,6 +212,8 @@ export interface RightInspectorProps {
   readonly prsByThread: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly defaultBaseBranch: string;
   readonly isConnected: boolean;
+  readonly mobileSyncNotice?: MobileSyncNoticeState | undefined;
+  readonly onReconnectWorkspace?: (() => void) | undefined;
   readonly isCreatingPr: boolean;
   readonly activeTab?: RightPaneTab | undefined;
   readonly onActiveTabChange?: ((tab: RightPaneTab) => void) | undefined;
@@ -637,6 +640,9 @@ export function RightInspector(props: RightInspectorProps) {
           <Icon name={X} size={18} />
         </button>
       </div>
+      <Show when={props.mobileSyncNotice}>
+        {(notice) => <MobileSyncNotice state={notice()} onReconnect={props.onReconnectWorkspace} />}
+      </Show>
       <div
         role="tablist"
         aria-label="Right Inspector Tabs"
