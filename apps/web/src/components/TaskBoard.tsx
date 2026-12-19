@@ -7,9 +7,9 @@ import type {
   Thread,
   ThreadConflictInfo,
 } from "@anyprojects/contracts";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { groupComparisonTasks } from "../project-activity.js";
-import { ConflictBadge, ENGINE_META } from "./EngineBadge.js";
+import { ConflictBadge, collectConflictFiles, ENGINE_META } from "./EngineBadge.js";
 import { repositoryName, threadTarget } from "./RepositoryControls.js";
 import {
   ALL_TASK_STATUSES,
@@ -66,6 +66,36 @@ export interface TaskBoardProps {
   readonly onOpenThreadDiff?: ((threadId: string) => void) | undefined;
 }
 
+function TaskSummary(props: { text: string }) {
+  let paragraph!: HTMLParagraphElement;
+  const [expanded, setExpanded] = createSignal(false);
+  const [clipped, setClipped] = createSignal(false);
+  onMount(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (!expanded()) setClipped(paragraph.scrollHeight > paragraph.clientHeight + 1);
+    });
+    observer.observe(paragraph);
+    onCleanup(() => observer.disconnect());
+  });
+  return (
+    <div class="ap-task-summary">
+      <p
+        ref={paragraph}
+        data-expanded={expanded()}
+        class="text-[13px] leading-relaxed text-zinc-300 break-words"
+      >
+        {props.text}
+      </p>
+      <Show when={clipped()}>
+        <button type="button" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
+          {expanded() ? "Show less" : "Full summary"}
+        </button>
+      </Show>
+    </div>
+  );
+}
+
 function TaskCard(props: {
   readonly task: TaskItem;
   readonly repositories: readonly ProjectRepository[];
@@ -94,6 +124,12 @@ function TaskCard(props: {
     () => assignedThread()?.conflictThreadIds ?? [],
   );
 
+  const conflictList = createMemo(() => {
+    const files = collectConflictFiles(conflicts());
+    if (files.length) return { unit: "file", entries: files };
+    const ids = new Set([...conflictThreadIds(), ...conflicts().map((c) => c.conflictingThreadId)]);
+    return { unit: "thread", entries: Array.from(ids, (id) => props.threads[id]?.title || id) };
+  });
   const hasConflicts = createMemo(() => conflicts().length > 0 || conflictThreadIds().length > 0);
 
   const latestPr = createMemo<PullRequestInfo | undefined>(() => {
@@ -164,14 +200,19 @@ function TaskCard(props: {
         </select>
       </div>
 
-      <Show when={checkpointSummary()}>
-        {(summary) => (
-          <p class="text-[13px] leading-relaxed text-zinc-300 break-words">{summary()}</p>
-        )}
-      </Show>
+      <Show when={checkpointSummary()}>{(summary) => <TaskSummary text={summary()} />}</Show>
 
       <Show when={hasConflicts()}>
-        <div>
+        <div class="ap-task-conflicts">
+          <details>
+            <summary>
+              Conflicts · {conflictList().entries.length} {conflictList().unit}
+              {conflictList().entries.length === 1 ? "" : "s"}
+            </summary>
+            <ul>
+              <For each={conflictList().entries}>{(entry) => <li>{entry}</li>}</For>
+            </ul>
+          </details>
           <ConflictBadge
             conflictThreadIds={conflictThreadIds()}
             conflictDetails={conflicts()}
@@ -279,6 +320,14 @@ export function TaskBoard(props: TaskBoardProps) {
 
   const board = createMemo(() => groupComparisonTasks(visibleFlatTasks(), props.comparisons));
   const groupedTasks = createMemo(() => groupTasksByStatus(board().normal, showCancelled()));
+  const [selectedColumn, setSelectedColumn] = createSignal<TaskStatus>();
+  const occupied = createMemo(() =>
+    visibleStatuses().filter((status) => groupedTasks()[status].length > 0),
+  );
+  const currentColumn = () => {
+    const selected = selectedColumn();
+    return selected && occupied().includes(selected) ? selected : occupied()[0];
+  };
   const renderCard = (task: TaskItem) => (
     <TaskCard
       task={task}
@@ -460,6 +509,19 @@ export function TaskBoard(props: TaskBoardProps) {
             }
           >
             <div class="space-y-3" data-task-board-view="kanban">
+              <fieldset class="ap-task-filters" aria-label="Filter tasks by status">
+                <For each={occupied()}>
+                  {(status) => (
+                    <button
+                      type="button"
+                      aria-pressed={currentColumn() === status}
+                      onClick={() => setSelectedColumn(status)}
+                    >
+                      {TASK_STATUS_META[status].label} · {groupedTasks()[status].length}
+                    </button>
+                  )}
+                </For>
+              </fieldset>
               <For each={visibleStatuses()}>
                 {(status) => {
                   const columnTasks = () => groupedTasks()[status];
@@ -467,6 +529,7 @@ export function TaskBoard(props: TaskBoardProps) {
                   return (
                     <div
                       data-task-column={status}
+                      data-current={currentColumn() === status}
                       class="rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-2.5 space-y-2"
                     >
                       <div class="flex items-center justify-between px-0.5">

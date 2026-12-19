@@ -26,6 +26,45 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     }
   });
 
+  it("restores mobile navigation after keyboard dismissal and cleans up listeners", async () => {
+    const events = new Map<string, () => void>();
+    const runtime = await createMobileShellRuntime({
+      plugins: {
+        keyboard: {
+          addListener(event, handler) {
+            events.set(event, () => handler({}));
+            return {
+              remove() {
+                events.delete(event);
+              },
+            };
+          },
+        },
+      },
+    });
+    const toggleAttribute = vi.fn();
+    const removeAttribute = vi.fn();
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { documentElement: { toggleAttribute, removeAttribute } }),
+    );
+    try {
+      await runtime.start();
+      events.get("keyboardDidShow")?.();
+      expect(toggleAttribute).toHaveBeenLastCalledWith("data-keyboard-open", true);
+      events.get("keyboardDidHide")?.();
+      expect(toggleAttribute).toHaveBeenLastCalledWith("data-keyboard-open", false);
+    } finally {
+      try {
+        await runtime.stop();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+    expect(events.size).toBe(0);
+    expect(removeAttribute).toHaveBeenCalledWith("data-keyboard-open");
+  });
+
   it("wires __ANYPROJECTS_MOBILE__ with createSocket, activeWsUrl, biometrics, push settings, host switching, and 4403 purge", async () => {
     const identity1 = await createTestHostIdentity("host_rt_1", "Runtime Mac 1");
     const identity2 = await createTestHostIdentity("host_rt_2", "Runtime Mac 2");

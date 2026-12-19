@@ -1065,31 +1065,6 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         </section>
       </Show>
 
-      {/* Selected Thread Evidence Summary */}
-      <Show when={selectedThreadEvidence()}>
-        {(ev) => (
-          <EvidenceCard
-            threadId={props.selectedThread?.id}
-            evidence={ev()}
-            isConnected={props.isConnected}
-            canRunVerification={props.canRunVerification}
-            isTurnActive={
-              props.selectedThread?.status === "running" ||
-              props.selectedThread?.status === "queued"
-            }
-            onRunVerification={
-              props.selectedThread && props.onRunVerification
-                ? (baseTarget) => {
-                    const thread = props.selectedThread;
-                    if (thread) {
-                      props.onRunVerification?.(thread.id, baseTarget);
-                    }
-                  }
-                : undefined
-            }
-          />
-        )}
-      </Show>
       {/* Keep approvals first, with external requests outside batch approval. */}
       <Show when={pendingPermissions().length > 0}>
         <section aria-label="Permission Approval Tray" class="space-y-2.5">
@@ -1293,6 +1268,31 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
           )}
         </Show>
       </div>
+      {/* Selected Thread Evidence Summary */}
+      <Show when={selectedThreadEvidence()}>
+        {(ev) => (
+          <EvidenceCard
+            threadId={props.selectedThread?.id}
+            evidence={ev()}
+            isConnected={props.isConnected}
+            canRunVerification={props.canRunVerification}
+            isTurnActive={
+              props.selectedThread?.status === "running" ||
+              props.selectedThread?.status === "queued"
+            }
+            onRunVerification={
+              props.selectedThread && props.onRunVerification
+                ? (baseTarget) => {
+                    const thread = props.selectedThread;
+                    if (thread) {
+                      props.onRunVerification?.(thread.id, baseTarget);
+                    }
+                  }
+                : undefined
+            }
+          />
+        )}
+      </Show>
       <Show when={hasConflicts() && props.selectedThread}>
         {(t) => (
           <div class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3 py-2">

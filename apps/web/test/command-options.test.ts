@@ -5,6 +5,7 @@ import {
   extractLeadingTriggerQuery,
   filterComposerCommandOptions,
   isCommandCatalog,
+  prioritizeRecentCommands,
 } from "../src/command-options.js";
 
 describe("Composer Command & Skill Options", () => {
@@ -267,4 +268,19 @@ describe("Composer Command & Skill Options", () => {
       );
     }
   });
+});
+
+it("promotes recent commands without reintroducing unavailable or duplicate entries", () => {
+  const options = buildComposerCommandOptions({
+    includeWorkspaceCommands: true,
+    engineCommands: [],
+  });
+  const ranked = prioritizeRecentCommands(options, [
+    "stale",
+    "workspace:/arena",
+    "workspace:/ask",
+    "workspace:/arena",
+  ]);
+  expect(ranked.map((option) => option.trigger)).toEqual(["/arena", "/ask", "/btw", "/fork"]);
+  expect(options[0]?.trigger).toBe("/btw");
 });

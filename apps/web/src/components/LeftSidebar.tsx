@@ -1095,8 +1095,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </Show>
           <span class="min-w-0 flex-1">
             <span class="flex items-center gap-1.5">
-              <span class="flex-1 truncate">{coordinator() ? "Coordinator" : title()}</span>
-              <Show when={showStatus()}>
+              <span class="ap-thread-title flex-1 truncate">
+                {coordinator() ? "Coordinator" : title()}
+              </span>
+              <Show when={showStatus() && !(item()?.conflictCount && status() === "completed")}>
                 <span class="inline-flex shrink-0" aria-hidden="true">
                   <Show when={reminder()} fallback={<ThreadStatusDot status={dotStatus()} />}>
                     <Icon name={Clock3} size={14} />
@@ -1125,6 +1127,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   </Show>
                 </span>
               </span>
+            </Show>
+            <Show when={item()?.conflictCount}>
+              <span class="ap-worker-conflict">Worktree conflicts · {item()?.conflictCount}</span>
             </Show>
           </span>
           <Show when={item()?.conflictCount}>
@@ -1663,9 +1668,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                 handleSelectProjectRow(projectId);
                               }
                             }}
-                            class="rounded-full bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200 hover:bg-amber-500/35"
+                            class="ap-permission-button group grid shrink-0 place-items-center"
                           >
-                            {stats().pendingPermissionCount}
+                            <span class="ap-project-count bg-amber-500/25 text-amber-200 group-hover:bg-amber-500/35">
+                              {stats().pendingPermissionCount}
+                            </span>
                           </button>
                         </Show>
                         <Show when={(!isActive() || !expanded()) && stats().conflictCount > 0}>

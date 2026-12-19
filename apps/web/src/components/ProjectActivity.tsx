@@ -180,7 +180,14 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
     <Show when={total() || comparisons().visible.length}>
       <section class="ap-work" aria-label="Project progress">
         <Show when={total()}>
-          <details open={total() > work().done}>
+          <details
+            open={
+              !(
+                typeof window !== "undefined" &&
+                window.matchMedia?.("(max-width: 540px), (pointer: coarse)")?.matches
+              ) && total() > work().done
+            }
+          >
             <summary class="flex items-center gap-2">
               <Icon name={ListChecks} size={17} class="text-sky-300" />
               <span class="font-medium text-zinc-100">Progress</span>

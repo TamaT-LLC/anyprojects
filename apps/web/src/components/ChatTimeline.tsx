@@ -41,6 +41,7 @@ import {
   PenLine,
   ScanSearch,
   Shield,
+  SlidersHorizontal,
   Square,
   Terminal,
 } from "lucide";
@@ -57,6 +58,7 @@ import {
   Match,
   on,
   onCleanup,
+  onMount,
   Show,
   Switch,
 } from "solid-js";
@@ -68,6 +70,7 @@ import {
   type ComposerCommandOption,
   extractLeadingTriggerQuery,
   filterComposerCommandOptions,
+  prioritizeRecentCommands,
 } from "../command-options.js";
 import {
   createElicitationDraftManager,
@@ -809,6 +812,34 @@ export function resolveDraftRepository(
   return { parsed, repoId, arenaRepoId: repoId ?? primary, isArena, showTarget, needsReconnect };
 }
 
+function CommandSurface(props: { sheet: boolean; close: () => void; children: JSX.Element }) {
+  let dialog!: HTMLDialogElement;
+  onMount(() => {
+    if (!props.sheet) return;
+    dialog.showModal();
+    onCleanup(() => dialog.close());
+  });
+  return (
+    <Show when={props.sheet} fallback={props.children}>
+      <dialog
+        ref={dialog}
+        class="ap-command-sheet"
+        aria-label="Commands and skills"
+        onCancel={props.close}
+        onPointerDown={(event) => {
+          if (event.target === dialog && event.clientY < dialog.getBoundingClientRect().top)
+            props.close();
+        }}
+      >
+        <button type="button" class="ap-sheet-close" onClick={props.close}>
+          Close
+        </button>
+        {props.children}
+      </dialog>
+    </Show>
+  );
+}
+
 export function ChatTimeline(props: ChatTimelineProps) {
   const elicitationDraftManager = createElicitationDraftManager();
   onCleanup(() => elicitationDraftManager.clearAll());
@@ -1031,6 +1062,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
   >({});
   const [loadedTurnEpochByKey, setLoadedTurnEpochByKey] = createSignal<Record<string, number>>({});
   const [commandsLoading, setCommandsLoading] = createSignal(false);
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [commandSheet, setCommandSheet] = createSignal(false);
+  const [category, setCategory] = createSignal<ComposerCommandOption["category"] | "all">("all");
+  const closeCommands = () => {
+    setShowCommands(false);
+    setManualFilter("");
+  };
+  createEffect(() => {
+    if (!showCommandPopover()) {
+      setCommandSheet(false);
+      setFullDescriptions(false);
+      setCategory("all");
+    }
+  });
+  const [fullDescriptions, setFullDescriptions] = createSignal(false);
+  const [recentCommands, setRecentCommands] = createSignal<readonly string[]>([]);
   const [manualFilter, setManualFilter] = createSignal("");
   const [activeCommandIndex, setActiveCommandIndex] = createSignal(0);
   const [turnCompletionTick, setTurnCompletionTick] = createSignal(0);
@@ -1106,6 +1153,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       () => props.thread?.id,
       () => {
         setTarget(undefined);
+        setSettingsOpen(false);
         setShowCommands(undefined);
         setManualFilter("");
         setActiveCommandIndex(0);
@@ -1260,12 +1308,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const tq = triggerQuery();
     const query = tq ? tq.query : manualFilter();
     const prefix = tq ? tq.prefix : null;
-    return filterComposerCommandOptions(allCommandOptions(), query, prefix);
+    const options = filterComposerCommandOptions(allCommandOptions(), query, prefix);
+    const filtered =
+      category() === "all" ? options : options.filter((option) => option.category === category());
+    return commandSheet() && !query.trim()
+      ? prioritizeRecentCommands(filtered, recentCommands())
+      : filtered;
   });
 
   createEffect(() => {
     filteredCommandOptions();
     setActiveCommandIndex(0);
+    if (commandListbox) commandListbox.scrollTop = 0;
   });
 
   const scrollActiveCommandIntoView = (index: number) => {
@@ -1275,6 +1329,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const selectCommandOption = (option: ComposerCommandOption) => {
     const nextDraft = applyComposerCommandToDraft(draft(), option);
+    setRecentCommands((ids) => [option.id, ...ids.filter((id) => id !== option.id)].slice(0, 4));
     setDraft(nextDraft);
     setShowCommands(undefined);
     setManualFilter("");
@@ -2073,6 +2128,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
       <Show when={props.thread}>
         <fieldset
           class="ap-composer-wrap ap-scroll min-w-0"
+          data-reading={awayFromBottom()}
+          data-command-entry={showCommands() && !commandSheet()}
           aria-label="Message composer"
           disabled={props.newChat && props.startingChat}
           onKeyDown={dismissComposerOptions}
@@ -2145,8 +2202,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 fallback={
                   <Show when={exactSlashHint()}>
                     {(hint) => (
-                      <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/75 px-3 py-1.5">
+                      <div class="ap-slash-meta flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/75 px-3 py-1.5">
                         <div class="flex items-center gap-2">
+                          <details class="ap-slash-help">
+                            <summary aria-label={`Help for ${hint().command}`}>
+                              {hint().command} ⓘ
+                            </summary>
+                            <p>
+                              {hint().description} · {hint().syntax}
+                            </p>
+                          </details>
                           <span class="font-mono text-xs text-indigo-200">{hint().command}</span>
                           <span class="text-xs text-zinc-400">
                             {hint().description} · {hint().syntax}
@@ -2171,85 +2236,125 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   </Show>
                 }
               >
-                <div class="ap-command-popover">
-                  <div class="ap-command-popover-header">
-                    <span class="ap-command-popover-title">Commands &amp; Skills</span>
-                    <Show when={triggerQuery() === null}>
-                      <input
-                        type="search"
-                        class="ap-command-search"
-                        aria-label="Filter commands and skills"
-                        placeholder="Filter commands or skills…"
-                        value={manualFilter()}
-                        onInput={(ev) => setManualFilter(ev.currentTarget.value)}
-                        onKeyDown={(ev) => {
-                          handleCommandPopoverKeyDown(ev);
-                        }}
-                      />
-                    </Show>
-                    <Show when={commandsLoading()}>
-                      <span class="ap-command-loading">Loading…</span>
-                    </Show>
-                    <span class="ap-command-keys">↑↓ · Tab/Enter · Esc</span>
-                  </div>
-                  <div
-                    ref={commandListbox}
-                    role="listbox"
-                    aria-label="Commands and skills"
-                    class="ap-command-list ap-scroll"
-                  >
-                    <Show
-                      when={filteredCommandOptions().length > 0}
-                      fallback={
-                        <div class="ap-command-empty">
-                          {commandsLoading()
-                            ? "Loading commands and skills…"
-                            : "No matching commands or skills"}
-                        </div>
-                      }
-                    >
-                      <For each={filteredCommandOptions()}>
-                        {(opt, idx) => {
-                          const isActive = () => activeCommandIndex() === idx();
-                          return (
+                <CommandSurface sheet={commandSheet()} close={closeCommands}>
+                  <div class="ap-command-popover" data-expanded={fullDescriptions()}>
+                    <div class="ap-command-popover-header">
+                      <span class="ap-command-popover-title">Commands &amp; Skills</span>
+                      <Show when={commandSheet()}>
+                        <button
+                          type="button"
+                          class="ap-description-toggle"
+                          aria-pressed={fullDescriptions()}
+                          onClick={() => setFullDescriptions(!fullDescriptions())}
+                        >
+                          {fullDescriptions() ? "Compact" : "Full text"}
+                        </button>
+                      </Show>
+                      <Show when={triggerQuery() === null}>
+                        <input
+                          type="search"
+                          class="ap-command-search"
+                          aria-label="Filter commands and skills"
+                          placeholder="Filter commands or skills…"
+                          value={manualFilter()}
+                          onInput={(ev) => setManualFilter(ev.currentTarget.value)}
+                          onKeyDown={(ev) => {
+                            handleCommandPopoverKeyDown(ev);
+                          }}
+                        />
+                      </Show>
+                      <Show when={commandsLoading()}>
+                        <span class="ap-command-loading">Loading…</span>
+                      </Show>
+                      <span class="ap-command-keys">↑↓ · Tab/Enter · Esc</span>
+                    </div>
+                    <Show when={commandSheet()}>
+                      <div class="ap-command-tabs">
+                        <For each={["all", "workspace", "skill", "command"] as const}>
+                          {(kind) => (
                             <button
                               type="button"
-                              role="option"
-                              aria-selected={isActive()}
-                              data-active={isActive() ? "true" : undefined}
-                              data-command-trigger={opt.trigger}
-                              data-command-category={opt.category}
-                              disabled={!props.thread || !props.isConnected || isComposerBlocked()}
-                              class="ap-command-row"
-                              onPointerMove={() => setActiveCommandIndex(idx())}
-                              onClick={() => selectCommandOption(opt)}
+                              aria-pressed={category() === kind}
+                              onClick={() => setCategory(kind)}
                             >
-                              <div class="ap-command-row-top">
-                                <span class="ap-command-trigger">{opt.trigger}</span>
-                                <Show when={opt.argumentHint}>
-                                  {(argHint) => <span class="ap-command-hint">{argHint()}</span>}
-                                </Show>
-                                <span class="ap-command-badges">
-                                  <Show when={opt.source === "project"}>
-                                    <span class="ap-command-badge" data-kind="project">
-                                      {commandSourceLabels.project}
-                                    </span>
-                                  </Show>
-                                  <span class="ap-command-badge" data-kind={opt.category}>
-                                    {commandCategoryLabels[opt.category]}
-                                  </span>
-                                </span>
-                              </div>
-                              <Show when={opt.description}>
-                                <div class="ap-command-desc">{opt.description}</div>
-                              </Show>
+                              {kind === "all" ? "All" : commandCategoryLabels[kind]}
                             </button>
-                          );
-                        }}
-                      </For>
+                          )}
+                        </For>
+                      </div>
                     </Show>
+                    <div
+                      ref={commandListbox}
+                      role="listbox"
+                      aria-label="Commands and skills"
+                      class="ap-command-list ap-scroll"
+                    >
+                      <Show
+                        when={filteredCommandOptions().length > 0}
+                        fallback={
+                          <div class="ap-command-empty">
+                            {commandsLoading()
+                              ? "Loading commands and skills…"
+                              : "No matching commands or skills"}
+                          </div>
+                        }
+                      >
+                        <For each={filteredCommandOptions()}>
+                          {(opt, idx) => {
+                            const isActive = () => activeCommandIndex() === idx();
+                            return (
+                              <button
+                                type="button"
+                                role="option"
+                                aria-selected={isActive()}
+                                data-active={isActive() ? "true" : undefined}
+                                data-command-trigger={opt.trigger}
+                                data-command-category={opt.category}
+                                disabled={
+                                  !props.thread || !props.isConnected || isComposerBlocked()
+                                }
+                                class="ap-command-row"
+                                onPointerMove={() => setActiveCommandIndex(idx())}
+                                onClick={() => selectCommandOption(opt)}
+                              >
+                                <div class="ap-command-row-top">
+                                  <span class="ap-command-trigger">{opt.trigger}</span>
+                                  <Show when={opt.argumentHint}>
+                                    {(argHint) => <span class="ap-command-hint">{argHint()}</span>}
+                                  </Show>
+                                  <span class="ap-command-badges">
+                                    <Show when={opt.source === "project"}>
+                                      <span class="ap-command-badge" data-kind="project">
+                                        {commandSourceLabels.project}
+                                      </span>
+                                    </Show>
+                                    <Show
+                                      when={
+                                        commandSheet() &&
+                                        !manualFilter().trim() &&
+                                        recentCommands().includes(opt.id)
+                                      }
+                                    >
+                                      <span class="ap-command-badge">Recent</span>
+                                    </Show>
+                                    <Show when={category() === "all"}>
+                                      <span class="ap-command-badge" data-kind={opt.category}>
+                                        {commandCategoryLabels[opt.category]}
+                                      </span>
+                                    </Show>
+                                  </span>
+                                </div>
+                                <Show when={opt.description}>
+                                  <div class="ap-command-desc">{opt.description}</div>
+                                </Show>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </Show>
+                    </div>
                   </div>
-                </div>
+                </CommandSurface>
               </Show>
             </section>
           </Show>
@@ -2284,7 +2389,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           </div>
 
           <Show when={canControlThread() && draftRepository().showTarget}>
-            <div class="mb-2">
+            <div class="ap-command-target mb-2">
               <RepositorySelect
                 label="Task target"
                 repositories={props.repositories}
@@ -2304,7 +2409,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <div class="ap-composer" hidden={!canControlThread()}>
             <textarea
               ref={composerTextarea}
-              rows={2}
+              rows={1}
               aria-label="Message"
               disabled={!props.thread || !props.isConnected || isComposerBlocked()}
               value={draft()}
@@ -2337,7 +2442,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         : "Message this worker…"
               }
             />
-            <div class="ap-controls">
+            <div class="ap-controls" data-settings={settingsOpen()}>
+              <button
+                type="button"
+                class="ap-settings-toggle"
+                aria-label="Composer settings"
+                aria-expanded={settingsOpen()}
+                onClick={() => setSettingsOpen(!settingsOpen())}
+              >
+                <Icon name={SlidersHorizontal} size={18} />
+              </button>
               <button
                 type="button"
                 class="ap-icon ap-command-toggle"
@@ -2347,11 +2461,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 disabled={!props.isConnected || isComposerBlocked()}
                 onClick={() => {
                   const nextOpen = !showCommandPopover();
+                  const mobile = window.matchMedia?.(
+                    "(max-width: 540px), (pointer: coarse)",
+                  )?.matches;
+                  if (nextOpen && mobile) {
+                    composerTextarea?.blur();
+                    setCommandSheet(true);
+                    setSettingsOpen(false);
+                  }
                   setShowCommands(nextOpen);
                   if (!nextOpen) {
                     setManualFilter("");
                   }
-                  composerTextarea?.focus();
+                  if (!mobile) composerTextarea?.focus();
                 }}
               >
                 <Icon name={Terminal} size={17} />

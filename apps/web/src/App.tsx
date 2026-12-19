@@ -13,7 +13,17 @@ import {
   type TaskStatus,
   type Turn,
 } from "@anyprojects/contracts";
-import { batch, createEffect, createMemo, createSignal, lazy, on, onCleanup, Show } from "solid-js";
+import {
+  batch,
+  createEffect,
+  createMemo,
+  createSignal,
+  lazy,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+} from "solid-js";
 import { ulid } from "ulid";
 import { type ArenaAdoptionStrategy, matchesArenaDraft } from "./arena-review.js";
 import type { CommandCatalogSource } from "./command-options.js";
@@ -807,6 +817,14 @@ export function App() {
   });
 
   if (mobileBridge) {
+    onMount(() => {
+      const refreshPermission = () => {
+        if (document.visibilityState === "visible" && mobileHostsOpen())
+          syncPushSettingsForHost(mobileActiveHostId());
+      };
+      document.addEventListener("visibilitychange", refreshPermission);
+      onCleanup(() => document.removeEventListener("visibilitychange", refreshPermission));
+    });
     let receivedHostStateEvent = false;
     const syncPushSettingsForHost = (hostId: string | null) => {
       const reqSeq = ++pushSettingsRequestSeq;
@@ -3351,6 +3369,7 @@ export function App() {
                   );
                 });
               }}
+              onOpenNotificationSettings={mobileBridge?.openNotificationSettings}
               onUpdatePushSettings={handleMobileUpdatePushSettings}
             />
           </LazyPanelBoundary>

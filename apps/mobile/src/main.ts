@@ -431,6 +431,7 @@ export async function createMobileShellRuntime(
 ): Promise<MobileShellRuntime> {
   const plugins = await resolveNativePlugins(options.plugins);
   const platform = detectMobilePlatform();
+  const keyboardListeners: Array<{ remove(): Promise<void> | void }> = [];
   const preferMp4 = platform === "ios";
   const vault = new HostVault({
     secureStorage: plugins.secureStorage,
@@ -1321,6 +1322,14 @@ export async function createMobileShellRuntime(
         reconnectListeners.delete(cb);
       };
     },
+    ...(platform === "android"
+      ? {
+          openNotificationSettings: async () => {
+            const { registerPlugin } = await import("@capacitor/core");
+            await registerPlugin<{ open(): Promise<void> }>("NotificationSettings").open();
+          },
+        }
+      : {}),
     getPushSettings: async (hostId: string) => {
       const settings = vault.getPushSettings(hostId);
       const osPermission = await pushClient.getPermissionState();
@@ -1365,6 +1374,26 @@ export async function createMobileShellRuntime(
       }
     },
     async start() {
+      if (
+        typeof document !== "undefined" &&
+        plugins.keyboard.addListener &&
+        !keyboardListeners.length
+      ) {
+        for (const event of ["keyboardDidShow", "keyboardDidHide"] as const) {
+          try {
+            keyboardListeners.push(
+              await plugins.keyboard.addListener(event, () => {
+                document.documentElement.toggleAttribute(
+                  "data-keyboard-open",
+                  event === "keyboardDidShow",
+                );
+              }),
+            );
+          } catch {
+            // Browser previews may not provide native keyboard events.
+          }
+        }
+      }
       // Wait for all startup tasks to settle before rejecting so a subsequent Retry never races
       // with a still-in-flight sibling start() whose `started` flag has not yet rolled back.
       const outcomes = await Promise.allSettled([
@@ -1380,6 +1409,9 @@ export async function createMobileShellRuntime(
       }
     },
     async stop() {
+      await Promise.allSettled(keyboardListeners.splice(0).map((handle) => handle.remove()));
+      if (typeof document !== "undefined")
+        document.documentElement.removeAttribute("data-keyboard-open");
       disposeAllMedia();
       await Promise.all([pushClient.stop(), routeManager.stop()]);
     },

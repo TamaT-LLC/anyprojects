@@ -342,3 +342,33 @@
     padding-inline: 3px;
   }
 }
+
+@media (max-width: 540px), (pointer: coarse) {
+  .ap-model-dialog:has(.ap-model-list) {
+    height: 86dvh;
+    max-height: calc(var(--picker-viewport, 100dvh) - 8px);
+  }
+  .ap-model-engines {
+    overflow-x: auto;
+    flex: none;
+  }
+  .ap-model-engines button {
+    font-size: 14px;
+    padding-inline: 10px;
+  }
+  .ap-root .ap-model-dialog .ap-model-row {
+    min-height: 54px;
+    font-size: 15px;
+  }
+  .ap-model-list {
+    overscroll-behavior: contain;
+  }
+  .ap-controls:has(.ap-command-toggle) .ap-effort-trigger span {
+    display: inline;
+  }
+}
+@media (min-width: 390px) and (max-width: 540px) {
+  .ap-controls .ap-model-trigger .ap-model-detail:last-of-type {
+    display: inline;
+  }
+}
