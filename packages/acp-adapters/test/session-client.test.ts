@@ -990,6 +990,7 @@ describe("AcpSessionClient", () => {
         title: "Read package.json",
         toolKind: "read",
         status: "in_progress",
+        rawInput: { path: "package.json" },
         content: [{ type: "text", text: "reading..." }],
       },
       {
@@ -1000,6 +1001,7 @@ describe("AcpSessionClient", () => {
         title: "Read package.json",
         toolKind: "read",
         status: "completed",
+        rawInput: { path: "package.json" },
         rawOutput: { ok: true },
       },
       { type: "TextDelta", sessionId: "sess-1", text: "Hello, " },
@@ -2616,5 +2618,148 @@ describe("AcpSessionClient", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("carries rawInput populated by tool_call_update when initial tool_call had empty rawInput", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout,
+      stderr,
+      pid: 99999,
+      killed: false,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill(signal: NodeJS.Signals = "SIGTERM") {
+        fakeChild.killed = true;
+        fakeChild.signalCode = signal;
+        fakeChild.emit("exit", null, signal);
+        fakeChild.emit("close", null, signal);
+        return true;
+      },
+    });
+    let buf = "";
+    stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let nl = buf.indexOf("\n");
+      while (nl >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line) as { id?: number; method?: string };
+          if (msg.method === "initialize") {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { protocolVersion: 1, agentCapabilities: {} },
+              })}\n`,
+            );
+          } else if (msg.method === "session/new") {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { sessionId: "s-rawinput" },
+              })}\n`,
+            );
+          } else if (msg.method === "session/prompt") {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "s-rawinput",
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "tc-empty",
+                    title: "Terminal: {}",
+                    kind: "execute",
+                    status: "in_progress",
+                    rawInput: {},
+                  },
+                },
+              })}\n`,
+            );
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "s-rawinput",
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "tc-empty",
+                    status: "in_progress",
+                    rawInput: { command: "git status" },
+                  },
+                },
+              })}\n`,
+            );
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "s-rawinput",
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "tc-empty",
+                    status: "completed",
+                    rawOutput: { exitCode: 0 },
+                  },
+                },
+              })}\n`,
+            );
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { stopReason: "end_turn" },
+              })}\n`,
+            );
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "claude",
+        cwd: process.cwd(),
+        spawner: () =>
+          fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+      }),
+    );
+    const events: Array<{ type: string; rawInput?: unknown; status?: string }> = [];
+    client.onEvent((event) => {
+      if (
+        event.type === "ToolCallStarted" ||
+        event.type === "ToolCallUpdated" ||
+        event.type === "ToolCallCompleted"
+      ) {
+        events.push({
+          type: event.type,
+          ...(event.rawInput !== undefined ? { rawInput: event.rawInput } : {}),
+          ...(event.status !== undefined ? { status: event.status } : {}),
+        });
+      }
+    });
+
+    await client.initialize();
+    await client.newSession({ cwd: process.cwd() });
+    await client.prompt({ prompt: "run git status" });
+
+    expect(events).toEqual([
+      { type: "ToolCallStarted", rawInput: {}, status: "in_progress" },
+      { type: "ToolCallUpdated", rawInput: { command: "git status" }, status: "in_progress" },
+      { type: "ToolCallCompleted", rawInput: { command: "git status" }, status: "completed" },
+    ]);
   });
 });

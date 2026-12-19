@@ -231,6 +231,22 @@ function selectPreferredWorktrees(
   return worktrees;
 }
 
+function buildInterruptedByRestartSql(threadAlias: string): string {
+  const col = threadAlias ? `${threadAlias}.` : "";
+  return `CASE WHEN ${col}status = 'idle' AND EXISTS (
+    SELECT 1 FROM turns lt
+    WHERE lt.thread_id = ${col}id
+      AND lt.id = (
+        SELECT t2.id FROM turns t2
+        WHERE t2.thread_id = ${col}id
+        ORDER BY t2.started_at DESC, t2.rowid DESC
+        LIMIT 1
+      )
+      AND lt.status = 'interrupted'
+      AND lt.error_detail IN ('graceful_shutdown', 'daemon_restarted')
+  ) THEN 1 ELSE 0 END AS interrupted_by_restart`;
+}
+
 function selectPreferredWorktreeBranches(
   rows: ReadonlyArray<{
     thread_id: string;
@@ -493,6 +509,7 @@ interface RawThreadSummaryRow extends LibraryRow {
   remind_at: number | null;
   conflict_thread_ids_json: string;
   updated_at: number;
+  interrupted_by_restart?: number;
 }
 
 interface RawTurnRow {
@@ -2806,6 +2823,7 @@ export class MainDb {
         pendingPermissionCount: pendingCounts.get(row.id) ?? 0,
         pendingElicitationCount: pendingElicitationCounts.get(row.id) ?? 0,
         conflictCount: countConflictIds(row.conflict_thread_ids_json),
+        ...(row.interrupted_by_restart === 1 ? { interruptedByRestart: true } : {}),
         updatedAt: row.updated_at,
       });
     }
@@ -2824,7 +2842,8 @@ export class MainDb {
         ? this.prepareRead(
             `SELECT id, project_id, role, origin, title, preferred_engine, status,
                     read_only, remind_at, conflict_thread_ids_json, updated_at,
-                    library_status, library_changed_at, library_version
+                    library_status, library_changed_at, library_version,
+                    ${buildInterruptedByRestartSql("threads")}
              FROM threads
              WHERE library_status = 'active'
              ORDER BY created_at ASC`,
@@ -2832,7 +2851,8 @@ export class MainDb {
         : this.prepareRead(
             `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
                     th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
-                    th.library_status, th.library_changed_at, th.library_version
+                    th.library_status, th.library_changed_at, th.library_version,
+                    ${buildInterruptedByRestartSql("th")}
              FROM threads th
              ${VISIBLE_THREAD_JOIN}
              WHERE ${VISIBLE_THREAD_WHERE}
@@ -2904,7 +2924,8 @@ export class MainDb {
       const singleThread = this.prepareRead(
         `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
-                th.library_status, th.library_changed_at, th.library_version
+                th.library_status, th.library_changed_at, th.library_version,
+                ${buildInterruptedByRestartSql("th")}
          FROM threads th
          ${VISIBLE_THREAD_JOIN}
          WHERE th.id = ? AND ${VISIBLE_THREAD_WHERE}`,
@@ -2938,7 +2959,8 @@ export class MainDb {
       threadRows = this.prepareRead(
         `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
-                th.library_status, th.library_changed_at, th.library_version
+                th.library_status, th.library_changed_at, th.library_version,
+                ${buildInterruptedByRestartSql("th")}
          FROM threads th
          ${VISIBLE_THREAD_JOIN}
          WHERE th.id IN (SELECT value FROM json_each(?)) AND ${VISIBLE_THREAD_WHERE}
@@ -3517,6 +3539,7 @@ export class MainDb {
            'MessageCompleted',
            'MessageInterrupted',
            'ToolCallStarted',
+           'ToolCallUpdated',
            'ToolCallCompleted'
          )
        ORDER BY seq ASC`,
@@ -3581,6 +3604,23 @@ export class MainDb {
           }
           break;
         }
+        case "ToolCallUpdated": {
+          if (parsed["threadId"] !== threadId || typeof parsed["toolCallId"] !== "string") {
+            break;
+          }
+          const entry = toolCallsById.get(parsed["toolCallId"]);
+          if (entry) {
+            entry.item = {
+              ...entry.item,
+              ...(typeof parsed["toolName"] === "string" ? { toolName: parsed["toolName"] } : {}),
+              ...(typeof parsed["toolKind"] === "string" ? { toolKind: parsed["toolKind"] } : {}),
+              ...(typeof parsed["inputSummary"] === "string"
+                ? { inputSummary: parsed["inputSummary"] }
+                : {}),
+            };
+          }
+          break;
+        }
         case "ToolCallCompleted": {
           if (parsed["threadId"] !== threadId || typeof parsed["toolCallId"] !== "string") {
             break;
@@ -3599,6 +3639,11 @@ export class MainDb {
                 parsed["outputBlobSha256"] === null
                   ? parsed["outputBlobSha256"]
                   : entry.item.outputBlobSha256,
+              ...(typeof parsed["toolName"] === "string" ? { toolName: parsed["toolName"] } : {}),
+              ...(typeof parsed["toolKind"] === "string" ? { toolKind: parsed["toolKind"] } : {}),
+              ...(typeof parsed["inputSummary"] === "string"
+                ? { inputSummary: parsed["inputSummary"] }
+                : {}),
             };
           }
           break;

@@ -2144,6 +2144,21 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
 
+  function archiveWorkers(input: {
+    readonly projectId: string;
+    readonly threadIds: readonly string[];
+  }) {
+    const commandId = ulid();
+    return sendCommand(
+      {
+        type: "ArchiveWorkers",
+        projectId: input.projectId,
+        threadIds: [...input.threadIds],
+      },
+      commandId,
+    );
+  }
+
   function scheduleReminder(input: {
     readonly projectId: string;
     readonly threadId: string;
@@ -2719,6 +2734,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     startArena,
     adoptArenaWinner,
     discardArena,
+    archiveWorkers,
     scheduleReminder,
     cancelReminder,
     acceptFailover,

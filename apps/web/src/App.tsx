@@ -1595,6 +1595,102 @@ export function App() {
     return latestId ? store.state.turns[latestId] : undefined;
   });
 
+  const latestTurnsByThread = createMemo<Record<string, Turn | undefined>>(() => {
+    const out: Record<string, Turn | undefined> = {};
+    const latestMap = store.state.latestTurnIdByThread;
+    for (const tid of Object.keys(latestMap)) {
+      const turnId = latestMap[tid];
+      if (turnId) {
+        out[tid] = store.state.turns[turnId];
+      }
+    }
+    return out;
+  });
+
+  const adoptedWorkerIds = createMemo<ReadonlySet<string>>(() => {
+    const projectId = store.state.projectId;
+    const adopted = new Set<string>();
+    if (!projectId) {
+      return adopted;
+    }
+    const latestTurns = latestTurnsByThread();
+    const taskByThread = new Map<string, (typeof store.state.tasks)[string]>();
+    for (const task of Object.values(store.state.tasks)) {
+      if (task.projectId === projectId && task.assignedThreadId) {
+        taskByThread.set(task.assignedThreadId, task);
+      }
+    }
+    const getLastWorkAt = (threadId: string): number => {
+      const turn = latestTurns[threadId];
+      return turn ? Math.max(turn.startedAt, turn.endedAt ?? 0) : 0;
+    };
+    const getCurrentCheckpointRef = (threadId: string): string | null =>
+      store.state.threads[threadId]?.latestCheckpointRef ??
+      latestTurns[threadId]?.endCheckpointRef ??
+      null;
+
+    for (const task of taskByThread.values()) {
+      if (
+        task.status === "merged" &&
+        task.assignedThreadId &&
+        task.updatedAt >= getLastWorkAt(task.assignedThreadId)
+      ) {
+        adopted.add(task.assignedThreadId);
+      }
+    }
+    for (const arena of Object.values(store.state.arenas)) {
+      if (arena.projectId === projectId && arena.status === "adopted" && arena.winnerThreadId) {
+        const wid = arena.winnerThreadId;
+        const task = taskByThread.get(wid);
+        const hasPr = (store.state.prs[wid]?.length ?? 0) > 0;
+        if (
+          (!task || task.status === "merged") &&
+          !hasPr &&
+          arena.updatedAt >= getLastWorkAt(wid)
+        ) {
+          adopted.add(wid);
+        }
+      }
+    }
+    for (const dec of Object.values(store.state.decisions)) {
+      if (
+        dec.projectId === projectId &&
+        dec.kind === "adopt" &&
+        dec.status === "resolved" &&
+        dec.threadId &&
+        (dec.chosenOptionId === "merge" || dec.chosenOptionId === "merge_local") &&
+        (dec.resolvedAt ?? dec.createdAt) >= getLastWorkAt(dec.threadId)
+      ) {
+        const runId = dec.evidence?.verificationRunId ?? dec.sourceRefId;
+        const run = runId ? store.state.verificationRuns[runId] : undefined;
+        const currentCp = getCurrentCheckpointRef(dec.threadId);
+        if (run && currentCp !== null && run.checkpointRef !== currentCp) {
+          continue;
+        }
+        adopted.add(dec.threadId);
+      }
+    }
+    for (const train of Object.values(store.state.integrationTrains)) {
+      if (
+        train.projectId === projectId &&
+        train.status === "adopted" &&
+        train.adoptedCommit &&
+        train.prUrl === null
+      ) {
+        for (const member of train.members) {
+          const currentCp = getCurrentCheckpointRef(member.threadId);
+          if (
+            train.updatedAt >= getLastWorkAt(member.threadId) &&
+            (currentCp === null || member.checkpointRef === currentCp)
+          ) {
+            adopted.add(member.threadId);
+          }
+        }
+      }
+    }
+    return adopted;
+  });
+
   const pendingMessageIds = createMemo(
     (): ReadonlySet<string> => {
       const set = new Set<string>();
@@ -2835,6 +2931,14 @@ export function App() {
             }
             onCreateProject={handleCreateProject}
             onCreateThread={handleCreateThread}
+            latestTurnsByThread={latestTurnsByThread()}
+            adoptedWorkerIds={adoptedWorkerIds()}
+            canArchiveWorkers={store.isCommandAllowed("ArchiveWorkers")}
+            onArchiveWorkers={(projectId, threadIds) => {
+              if (projectId && threadIds.length > 0) {
+                wsClient?.archiveWorkers({ projectId, threadIds });
+              }
+            }}
             subscriptions={projectSubscriptions()}
             connectionModeLabel={connectionModeLabel()}
             isDraining={isDraining()}
@@ -3118,6 +3222,15 @@ export function App() {
             onSelectThread={handleSelectThread}
             onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
             onResolvePermission={handleResolvePermission}
+            onApproveAndSetThreadMode={(permissionId, threadId, permissionMode) => {
+              const projectId = store.state.projectId;
+              if (projectId) {
+                wsClient?.updateThreadPermissionMode({ projectId, threadId, permissionMode });
+              }
+              handleResolvePermission(permissionId, "approved");
+            }}
+            canUpdateThreadPermissionMode={store.isCommandAllowed("UpdateThreadPermissionMode")}
+            worktreesByThread={store.state.worktrees}
             onReconnect={() => {
               if (!disconnectedForMissingUrl) {
                 wsClient?.connect();

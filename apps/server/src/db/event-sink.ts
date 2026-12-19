@@ -197,6 +197,7 @@ export class EventSink {
   private readonly stmtUpdateMessageInterrupted: Database.Statement;
 
   private readonly stmtInsertToolCall: Database.Statement;
+  private readonly stmtUpdateToolCallMetadata: Database.Statement;
   private readonly stmtUpdateToolCallCompleted: Database.Statement;
 
   private readonly stmtInsertPermission: Database.Statement;
@@ -505,8 +506,21 @@ export class EventSink {
           status, input_summary, output_blob_sha256, ordinal, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
+    this.stmtUpdateToolCallMetadata = w.prepare(
+      `UPDATE tool_calls
+       SET tool_name = COALESCE(?, tool_name),
+           tool_kind = COALESCE(?, tool_kind),
+           input_summary = COALESCE(?, input_summary)
+       WHERE id = ? RETURNING *`,
+    );
     this.stmtUpdateToolCallCompleted = w.prepare(
-      `UPDATE tool_calls SET status = ?, output_blob_sha256 = ? WHERE id = ? RETURNING *`,
+      `UPDATE tool_calls
+       SET status = ?,
+           output_blob_sha256 = ?,
+           tool_name = COALESCE(?, tool_name),
+           tool_kind = COALESCE(?, tool_kind),
+           input_summary = COALESCE(?, input_summary)
+       WHERE id = ? RETURNING *`,
     );
 
     this.stmtInsertPermission = w.prepare(
@@ -1651,10 +1665,27 @@ export class EventSink {
         break;
       }
 
+      case "ToolCallUpdated": {
+        const updatedRow = this.stmtUpdateToolCallMetadata.get(
+          event.payload.toolName ?? null,
+          event.payload.toolKind ?? null,
+          event.payload.inputSummary ?? null,
+          event.payload.toolCallId,
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapToolCallRow(updatedRow);
+        if (updated) {
+          ops.push({ op: "toolCall.upserted", item: updated });
+        }
+        break;
+      }
+
       case "ToolCallCompleted": {
         const updatedRow = this.stmtUpdateToolCallCompleted.get(
           event.payload.status,
           event.payload.outputBlobSha256,
+          event.payload.toolName ?? null,
+          event.payload.toolKind ?? null,
+          event.payload.inputSummary ?? null,
           event.payload.toolCallId,
         ) as Record<string, unknown> | undefined;
         const updated = this.mapToolCallRow(updatedRow);

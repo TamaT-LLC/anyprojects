@@ -72,7 +72,9 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の対象と結果（登録済み `MediaArtifact` のメタデータ要約を含む。バイナリ本体は含まない）を返す。差分は該当リポジトリに接続している場合だけ取得する |
 | `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
+| `archive_worker` | `{ workerThreadId?, allCompleted? }` | 完了・非アクティブな単体 Worker をアーカイブし、競合解除・紐づきタスク同期（採用済みのみ `merged`、未採用は `cancelled`）・`REMOVE_WORKTREE` を実行する（`allCompleted: true` は採用済み・readOnly・worktree 無しの完了 Worker のみを対象にし、未マージ worktree はスキップする。未採用 Worker を明示指定してアーカイブする場合は `ap/*` ブランチを保持する。`untrusted` ターンでは拒否） |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
+| `git_diff` | `{ repoId?, baseRef, targetRef?, path?, statOnly?, maxBytes? }` | 2つの ref / コミット / チェックポイント間の差分を読み取り専用で返す（オプションインジェクション・パストラバーサルを拒否し、`maxBytes` 上限で切り詰め） |
 | `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | Coordinator に `ls` / `find` を許さない代替として、シンボリックリンクを追跡せず接続リポジトリ（未接続時はプロジェクト Workspace）配下のファイル一覧を件数・深さ・時間上限付きで返す |
 | `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | Coordinator に `rg` / `grep` を許さない代替として、リテラル部分一致（バイナリ・256KB超・シンボリックリンク・ハードリンク除外）でテキスト検索し、`{ file, line, text }` を上限付きで返す |
 | `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在版と本文を返す |
@@ -89,6 +91,8 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `read_shared_context` | `{ docName }` | Shared Context の参照 |
 | `propose_context_update` | `{ targetDoc: "architecture" \| "decisions" \| "discoveries", title, body }` | 実装中に発見した仕様や決定事項を Coordinator へ提案する（直接書き込みによる競合を防止） |
 | `attach_artifact` | `{ path, label? }` | 自身の Worktree / Workspace 配下に生成した画像・動画・音声の相対パスを Media CAS へ登録し、`{ artifactId, kind, mimeType, byteLength }`（または容量超過・対象外形式の構造化エラー）を返す。`finish` の成否を阻害しないよう終端ツールとは分離し、最初の非同期 I/O 前に当ターンの `turnId` とサーバー導出 `trustLevel` を同期固定する。読み取り専用の `review` Worker には公開しない |
+| `list_files` / `search_files` / `git_summary` / `git_diff`（`review` Worker 専用） | Coordinator と同じ読み取り専用スキーマ | 読み取り専用 `review` Worker はシェル実行が機械拒否されるため、チェックポイント比較とコード調査を内蔵 MCP ツールで完結できるようにする |
+| `submit_review`（`review` Worker 専用） | `{ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }` | 対象 Worker とツリーハッシュに束縛した構造化レビュー判定を記録する |
 
 ---
 
@@ -98,7 +102,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 1. **エンジン別プロファイル制限**: Write / Edit / Bash ツールを起動オプションまたはセッション設定で無効化（Codex は read-only sandbox を適用）。
 2. **作業場所の分離**。Git 接続時は `<dataDir>/worktrees/<projectId>/coordinator-ro-<repoId>` の detached HEAD で動かし、ターン終了時に意図しない変更を破棄して違反を記録する。Git なしでは専用の Workspace を使う。いずれもエンジンの読み取り専用設定と権限判定を適用する。
 3. **ACP Permission ハンドラ強制**: `"anyprojects"` MCP（`call_mcp_tool` 等のラッパー経由を含む）は自動許可し、`"anyprojects"` 以外の外部 MCP ツールは `trusted` ターンでは自動許可、`untrusted` ターンでは `tool_kind` によらず人間の明示承認（`escalate`）へ回す。ホストツールは `tool_kind` が `read` / `search` / `think` のみ自動許可し、それ以外（`edit` / `delete` / `move` / シェル `execute` 等）は機械的に `deny` を返す。なお、明示 `name` を持たず `title` にフォールバックしたツール名は MCP 判定に使わない。
-4. **Wall-Clock ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、1ターン 90秒を超過したら警告または委譲促進を行う。
+4. **アクティビティ連動ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、無通信/停滞 90秒または 1ターン絶対上限 240秒（同期フォーム質問・承認待ち中は一時停止）を超過したら警告または委譲促進を行う。
 
 ### 3.2 Worker / Chat の Permission ポリシー
 

@@ -114,6 +114,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   StartArena: "full",
   AdoptArenaWinner: "full",
   DiscardArena: "full",
+  ArchiveWorkers: "full",
   ScheduleReminder: "full",
   CancelReminder: "full",
   AcceptFailover: "full",

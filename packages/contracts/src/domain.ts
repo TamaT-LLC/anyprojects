@@ -110,6 +110,12 @@ export type TurnTriggerKind =
 
 export type TrustLevel = "trusted" | "untrusted";
 
+export const RESTART_INTERRUPT_REASONS = ["graceful_shutdown", "daemon_restarted"] as const;
+
+export function isRestartInterruptReason(reason: string | null | undefined): boolean {
+  return reason === "graceful_shutdown" || reason === "daemon_restarted";
+}
+
 export type TurnStatus =
   | "requested"
   | "dispatched"
@@ -370,6 +376,7 @@ export interface ProjectThreadSummary {
   readonly pendingPermissionCount: number;
   readonly pendingElicitationCount?: number;
   readonly conflictCount: number;
+  readonly interruptedByRestart?: boolean;
   readonly updatedAt: number;
 }
 

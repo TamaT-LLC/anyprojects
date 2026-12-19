@@ -213,6 +213,23 @@ export interface GitSummaryResult {
   readonly statusShort: string;
 }
 
+export interface GitDiffOptions {
+  readonly repoPath: string;
+  readonly baseRef: string;
+  readonly targetRef?: string;
+  readonly path?: string;
+  readonly statOnly?: boolean;
+  readonly maxBytes?: number;
+}
+
+export interface GitDiffResult {
+  readonly baseSha: string;
+  readonly targetSha: string;
+  readonly diff: string;
+  readonly truncated: boolean;
+  readonly byteLength: number;
+}
+
 export interface DiffStatOptions {
   readonly repoPath: string;
   readonly baseCommit: string;
@@ -3716,6 +3733,250 @@ export class GitWorktreeService {
       diffStat: diffRes.stdout,
       statusShort: statusRes.stdout,
     };
+  }
+
+  /**
+   * Read-only git diff for Coordinator and read-only Review Worker `git_diff` MCP tool.
+   * Rejects option-injected refs, path traversal, and `.git` metadata paths.
+   */
+  async getGitDiff(options: GitDiffOptions): Promise<GitDiffResult> {
+    const repoPath = resolve(options.repoPath);
+    const baseRef = options.baseRef.trim();
+    const targetRef = (options.targetRef ?? "HEAD").trim() || "HEAD";
+    assertSafeGitRefArg("baseRef", baseRef);
+    assertSafeGitRefArg("targetRef", targetRef);
+    if (
+      baseRef.includes("\0") ||
+      targetRef.includes("\0") ||
+      baseRef.includes("..") ||
+      targetRef.includes("..")
+    ) {
+      throw new Error("Invalid git ref: contains forbidden sequence");
+    }
+
+    let safePath: string | null = null;
+    if (
+      options.path !== undefined &&
+      options.path.trim().length > 0 &&
+      options.path.trim() !== "."
+    ) {
+      const rawTrimmed = options.path.trim();
+      const normalized = rawTrimmed.replaceAll("\\", "/").replace(/^\/+/, "").replace(/\/+$/, "");
+      if (rawTrimmed.startsWith("/") || rawTrimmed.includes("\0")) {
+        throw new Error(`Invalid argument "path": ${JSON.stringify(options.path)}`);
+      }
+      if (normalized.length > 0 && normalized !== ".") {
+        if (normalized.split("/").some((seg) => seg === ".." || seg === ".git" || seg === "")) {
+          throw new Error(`Invalid argument "path": ${JSON.stringify(options.path)}`);
+        }
+        safePath = normalized;
+      }
+    }
+
+    const [baseVerify, targetVerify] = await Promise.all([
+      this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`],
+        true,
+      ),
+      this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", "--end-of-options", `${targetRef}^{commit}`],
+        true,
+      ),
+    ]);
+    if (baseVerify.exitCode !== 0) {
+      throw new Error(
+        `Invalid baseRef "${baseRef}": ${baseVerify.stderr.trim() || "ref not found"}`,
+      );
+    }
+    if (targetVerify.exitCode !== 0) {
+      throw new Error(
+        `Invalid targetRef "${targetRef}": ${targetVerify.stderr.trim() || "ref not found"}`,
+      );
+    }
+    const baseSha = baseVerify.stdout.trim();
+    const targetSha = targetVerify.stdout.trim();
+
+    const diffArgs = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    if (options.statOnly === true) {
+      diffArgs.push("--stat");
+    }
+    diffArgs.push(baseSha, targetSha);
+    if (safePath !== null) {
+      diffArgs.push("--", safePath);
+    }
+    const maxBytes = Math.min(262_144, Math.max(1024, Math.floor(options.maxBytes ?? 65_536)));
+    const diffRes = await this.runGitStreamCapped(repoPath, diffArgs, maxBytes, 15_000);
+    if (!diffRes.truncated && diffRes.exitCode !== 0) {
+      throw new Error(`git diff failed: ${diffRes.stderr.trim() || `exit ${diffRes.exitCode}`}`);
+    }
+
+    return {
+      baseSha,
+      targetSha,
+      diff: diffRes.diff,
+      truncated: diffRes.truncated,
+      byteLength: diffRes.byteLength,
+    };
+  }
+
+  private runGitStreamCapped(
+    cwd: string,
+    args: readonly string[],
+    maxBytes: number,
+    timeoutMs: number,
+  ): Promise<{
+    readonly diff: string;
+    readonly truncated: boolean;
+    readonly byteLength: number;
+    readonly exitCode: number;
+    readonly stderr: string;
+  }> {
+    this.onGitCommand?.(args, cwd);
+    return new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn("git", [...args], {
+        cwd,
+        env: createIsolatedGitEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let truncated = false;
+      let stderrBytes = 0;
+      const stderrChunks: Buffer[] = [];
+      const MAX_STDERR_BYTES = 64 * 1024;
+      let settled = false;
+      let timedOut = false;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const scheduleForceKill = () => {
+        if (killTimer !== null) return;
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process may already have exited
+          }
+        }, 500);
+        killTimer.unref();
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore
+        }
+        scheduleForceKill();
+      }, timeoutMs);
+      timeoutTimer.unref();
+
+      const clearTimers = () => {
+        clearTimeout(timeoutTimer);
+        if (killTimer !== null) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+      };
+
+      const sliceUtf8Safe = (buf: Buffer): Buffer => {
+        if (buf.byteLength <= maxBytes) {
+          return buf;
+        }
+        let leadIdx = maxBytes - 1;
+        while (leadIdx > 0 && ((buf[leadIdx] ?? 0) & 0xc0) === 0x80) {
+          leadIdx -= 1;
+        }
+        const lead = buf[leadIdx] ?? 0;
+        const seqLen =
+          (lead & 0x80) === 0
+            ? 1
+            : (lead & 0xe0) === 0xc0
+              ? 2
+              : (lead & 0xf0) === 0xe0
+                ? 3
+                : (lead & 0xf8) === 0xf0
+                  ? 4
+                  : 1;
+        const end = leadIdx + seqLen <= maxBytes ? maxBytes : leadIdx;
+        return buf.subarray(0, end);
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (truncated) return;
+        const remaining = maxBytes + 1 - totalBytes;
+        if (remaining <= 0) {
+          truncated = true;
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Ignore
+          }
+          scheduleForceKill();
+          return;
+        }
+        if (chunk.byteLength > remaining) {
+          chunks.push(chunk.subarray(0, remaining));
+          totalBytes += remaining;
+          truncated = true;
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Ignore
+          }
+          scheduleForceKill();
+        } else {
+          chunks.push(chunk);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            truncated = true;
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // Ignore
+            }
+            scheduleForceKill();
+          }
+        }
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderrBytes >= MAX_STDERR_BYTES) return;
+        const take = Math.min(chunk.byteLength, MAX_STDERR_BYTES - stderrBytes);
+        stderrChunks.push(chunk.subarray(0, take));
+        stderrBytes += take;
+      });
+
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        rejectPromise(err);
+      });
+
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        if (timedOut) {
+          rejectPromise(new Error(`git diff timed out after ${timeoutMs}ms`));
+          return;
+        }
+        const combined = Buffer.concat(chunks);
+        const safeBuf = truncated ? sliceUtf8Safe(combined) : combined;
+        resolvePromise({
+          diff: safeBuf.toString("utf8"),
+          truncated,
+          byteLength: safeBuf.byteLength,
+          exitCode: code ?? (truncated ? 0 : 1),
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        });
+      });
+    });
   }
 
   /**

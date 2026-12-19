@@ -175,6 +175,7 @@ export type AcpSessionEvent =
       readonly title?: string;
       readonly toolKind?: AcpToolKind;
       readonly status: AcpTerminalToolCallStatus;
+      readonly rawInput?: unknown;
       readonly rawOutput?: unknown;
       readonly content?: readonly unknown[];
     }
@@ -803,6 +804,16 @@ interface ToolCallMetadata {
   readonly title: string;
   readonly toolKind: AcpToolKind;
   readonly mcpServer?: string;
+  readonly rawInput?: unknown;
+}
+
+function isEmptyPlainObject(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.keys(value as Record<string, unknown>).length === 0
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2898,6 +2909,7 @@ export class AcpSessionClient {
           title,
           toolKind,
           ...(mcpServer !== undefined ? { mcpServer } : {}),
+          ...(update["rawInput"] !== undefined ? { rawInput: update["rawInput"] } : {}),
         });
 
         this.emitEvent({
@@ -2921,6 +2933,7 @@ export class AcpSessionClient {
             title,
             toolKind,
             status,
+            ...(update["rawInput"] !== undefined ? { rawInput: update["rawInput"] } : {}),
             ...(update["rawOutput"] !== undefined ? { rawOutput: update["rawOutput"] } : {}),
             ...(Array.isArray(update["content"]) ? { content: update["content"] } : {}),
           });
@@ -2955,11 +2968,23 @@ export class AcpSessionClient {
             hasExplicitToolName: hasExplicitName,
           }) ?? inheritedServer;
 
+        const incomingRawInput = update["rawInput"];
+        const effectiveRawInput =
+          incomingRawInput !== undefined &&
+          !(
+            isEmptyPlainObject(incomingRawInput) &&
+            prev?.rawInput !== undefined &&
+            !isEmptyPlainObject(prev.rawInput)
+          )
+            ? incomingRawInput
+            : prev?.rawInput;
+
         if (
           toolName !== undefined ||
           title !== undefined ||
           toolKind !== undefined ||
-          mcpServer !== undefined
+          mcpServer !== undefined ||
+          effectiveRawInput !== undefined
         ) {
           this.rememberToolMetadata(toolCallId, {
             toolName: effectiveToolName,
@@ -2967,6 +2992,7 @@ export class AcpSessionClient {
             title: title ?? prev?.title ?? "",
             toolKind: toolKind ?? prev?.toolKind ?? "other",
             ...(mcpServer !== undefined ? { mcpServer } : {}),
+            ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
           });
         }
 
@@ -2980,6 +3006,7 @@ export class AcpSessionClient {
             ...(title !== undefined ? { title } : {}),
             ...(toolKind !== undefined ? { toolKind } : {}),
             status: rawStatus,
+            ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
             ...(update["rawOutput"] !== undefined ? { rawOutput: update["rawOutput"] } : {}),
             ...(Array.isArray(update["content"]) ? { content: update["content"] } : {}),
           });
@@ -2994,7 +3021,7 @@ export class AcpSessionClient {
           ...(title !== undefined ? { title } : {}),
           ...(toolKind !== undefined ? { toolKind } : {}),
           ...(typeof rawStatus === "string" ? { status: rawStatus } : {}),
-          ...(update["rawInput"] !== undefined ? { rawInput: update["rawInput"] } : {}),
+          ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
           ...(update["rawOutput"] !== undefined ? { rawOutput: update["rawOutput"] } : {}),
           ...(Array.isArray(update["content"]) ? { content: update["content"] } : {}),
           ...(Array.isArray(update["locations"]) ? { locations: update["locations"] } : {}),

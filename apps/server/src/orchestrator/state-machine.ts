@@ -2862,6 +2862,22 @@ function applyEventsToState(
         break;
       }
 
+      case "ToolCallUpdated": {
+        const existing = toolCalls[event.payload.toolCallId];
+        if (!existing) {
+          break;
+        }
+        mutToolCalls()[existing.id] = {
+          ...existing,
+          ...(event.payload.toolName !== undefined ? { toolName: event.payload.toolName } : {}),
+          ...(event.payload.toolKind !== undefined ? { toolKind: event.payload.toolKind } : {}),
+          ...(event.payload.inputSummary !== undefined
+            ? { inputSummary: event.payload.inputSummary }
+            : {}),
+        };
+        break;
+      }
+
       case "ToolCallCompleted": {
         const existing = toolCalls[event.payload.toolCallId];
         if (!existing) {
@@ -2871,6 +2887,11 @@ function applyEventsToState(
           ...existing,
           status: event.payload.status,
           outputBlobSha256: event.payload.outputBlobSha256,
+          ...(event.payload.toolName !== undefined ? { toolName: event.payload.toolName } : {}),
+          ...(event.payload.toolKind !== undefined ? { toolKind: event.payload.toolKind } : {}),
+          ...(event.payload.inputSummary !== undefined
+            ? { inputSummary: event.payload.inputSummary }
+            : {}),
         };
         break;
       }
@@ -4332,6 +4353,70 @@ function isUnsettledArenaParticipant(state: OrchestratorState, thread: Thread): 
   }
   const arena = state.arenas[thread.arenaGroupId];
   return arena !== undefined && arena.status !== "adopted" && arena.status !== "discarded";
+}
+
+export function isWorkerThreadAdopted(
+  state: OrchestratorState,
+  projectId: string,
+  thread: Thread,
+): boolean {
+  const latestTurn = findLatestTurnForThread(state, thread.id);
+  const lastWorkAt = latestTurn ? Math.max(latestTurn.startedAt, latestTurn.endedAt ?? 0) : 0;
+  const currentCheckpointRef = thread.latestCheckpointRef ?? latestTurn?.endCheckpointRef ?? null;
+  const task = findAssignedTask(state, projectId, thread.id);
+  if (task?.status === "merged" && task.updatedAt >= lastWorkAt) {
+    return true;
+  }
+  if (thread.arenaGroupId) {
+    const arena = state.arenas[thread.arenaGroupId];
+    if (
+      arena?.status === "adopted" &&
+      arena.winnerThreadId === thread.id &&
+      (!task || task.status === "merged") &&
+      (state.prs[thread.id]?.length ?? 0) === 0 &&
+      arena.updatedAt >= lastWorkAt
+    ) {
+      return true;
+    }
+  }
+  for (const decId in state.decisions) {
+    const dec = state.decisions[decId];
+    if (
+      dec &&
+      dec.kind === "adopt" &&
+      dec.status === "resolved" &&
+      dec.threadId === thread.id &&
+      (dec.chosenOptionId === "merge" || dec.chosenOptionId === "merge_local") &&
+      (dec.resolvedAt ?? dec.createdAt) >= lastWorkAt
+    ) {
+      const runId = dec.evidence?.verificationRunId ?? dec.sourceRefId;
+      const run = runId ? state.verificationRuns[runId] : undefined;
+      if (run && currentCheckpointRef !== null && run.checkpointRef !== currentCheckpointRef) {
+        continue;
+      }
+      return true;
+    }
+  }
+  for (const trainId in state.integrationTrains) {
+    const train = state.integrationTrains[trainId];
+    if (
+      train &&
+      train.projectId === projectId &&
+      train.status === "adopted" &&
+      train.adoptedCommit !== null &&
+      train.prUrl === null &&
+      train.updatedAt >= lastWorkAt
+    ) {
+      const member = train.members.find((m) => m.threadId === thread.id);
+      if (
+        member &&
+        (currentCheckpointRef === null || member.checkpointRef === currentCheckpointRef)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function isThreadAdopted(
@@ -7418,6 +7503,33 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "RecordToolCallUpdated": {
+      const tc = state.toolCalls[command.toolCallId];
+      if (!tc || tc.turnId !== command.turnId) {
+        throw new OrchestratorError("NOT_FOUND", `ToolCall ${command.toolCallId} not found`);
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: command.turnId,
+        eventType: "ToolCallUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          toolCallId: tc.id,
+          threadId: tc.threadId,
+          turnId: tc.turnId,
+          ...(command.toolName !== undefined ? { toolName: command.toolName } : {}),
+          ...(command.toolKind !== undefined ? { toolKind: command.toolKind } : {}),
+          ...(command.inputSummary !== undefined ? { inputSummary: command.inputSummary } : {}),
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
     case "RecordToolCallCompleted": {
       const tc = state.toolCalls[command.toolCallId];
       if (!tc || tc.turnId !== command.turnId) {
@@ -7439,8 +7551,193 @@ export function decide(
           turnId: tc.turnId,
           status: command.status,
           outputBlobSha256: command.outputBlobSha256 ?? null,
+          ...(command.toolName !== undefined ? { toolName: command.toolName } : {}),
+          ...(command.toolKind !== undefined ? { toolKind: command.toolKind } : {}),
+          ...(command.inputSummary !== undefined ? { inputSummary: command.inputSummary } : {}),
         },
       });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ArchiveWorkers": {
+      const uniqueIds: string[] = [];
+      const seen = new Set<string>();
+      for (const rawId of command.threadIds) {
+        const id = rawId.trim();
+        if (id.length > 0 && !seen.has(id)) {
+          seen.add(id);
+          uniqueIds.push(id);
+        }
+      }
+      if (uniqueIds.length === 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "ArchiveWorkers requires at least one worker thread ID",
+        );
+      }
+
+      const activeArenaWorkerIds = new Set<string>();
+      for (const arena of Object.values(state.arenas)) {
+        if (
+          arena.projectId === command.projectId &&
+          (arena.status === "running" || arena.status === "ready")
+        ) {
+          for (const wid of arena.workerThreadIds) {
+            activeArenaWorkerIds.add(wid);
+          }
+        }
+      }
+
+      const toArchive: Thread[] = [];
+      for (const workerId of uniqueIds) {
+        const worker = state.threads[workerId];
+        if (!worker || worker.projectId !== command.projectId || worker.role !== "worker") {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Worker thread ${workerId} not found in project ${command.projectId}`,
+          );
+        }
+        if (worker.status === "archived") {
+          continue;
+        }
+        if (
+          worker.status === "running" ||
+          worker.status === "awaiting_permission" ||
+          worker.status === "queued" ||
+          findActiveTurnForThread(state, worker.id) !== undefined
+        ) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Cannot archive active worker thread ${worker.id} (${worker.status})`,
+          );
+        }
+        if (hasInflightVerificationForThread(state, worker.id)) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Cannot archive worker thread ${worker.id} while verification is in progress`,
+          );
+        }
+        if (activeArenaWorkerIds.has(worker.id)) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Cannot archive worker thread ${worker.id} while it belongs to an open Arena`,
+          );
+        }
+        toArchive.push(worker);
+      }
+
+      if (toArchive.length === 0) {
+        return finalizeDecision(state, events, outboxEffects);
+      }
+
+      const archivedIdSet = new Set(toArchive.map((w) => w.id));
+      for (const worker of toArchive) {
+        events.push(makeThreadStatusEvent(ctx, command.projectId, worker.id, "archived"));
+
+        // Clear archived worker's conflict list immediately
+        const ownConflicts = state.conflicts[worker.id] ?? worker.conflictDetails ?? [];
+        if (ownConflicts.length > 0 || worker.conflictThreadIds.length > 0) {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: worker.repoId ?? null,
+            aggregateKind: "thread",
+            aggregateId: worker.id,
+            eventType: "ConflictsUpdated",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { threadId: worker.id, conflicts: [] },
+          });
+        }
+
+        const adopted = isWorkerThreadAdopted(state, command.projectId, worker);
+
+        // Sync linked Task status (schema supports 'queued'|'in_progress'|'review'|'merged'|'cancelled').
+        // Only mark "merged" when the worker's output was actually adopted; otherwise cancel.
+        const task = findAssignedTask(state, command.projectId, worker.id);
+        if (task && task.status !== "merged" && task.status !== "cancelled") {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "task",
+            aggregateId: task.id,
+            eventType: "TaskUpserted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              task: {
+                ...task,
+                status: adopted ? "merged" : "cancelled",
+                updatedAt: ctx.now,
+              },
+            },
+          });
+        }
+
+        // Supersede pending decisions targeting the archived worker
+        for (const dec of Object.values(state.decisions)) {
+          if (
+            dec.projectId === command.projectId &&
+            dec.threadId === worker.id &&
+            dec.status === "pending"
+          ) {
+            emitInvalidateDecision(ctx, dec, "superseded", "worker_archived", events);
+          }
+        }
+
+        // Queue idempotent worktree cleanup when a managed worktree exists.
+        // Preserve unmerged non-readOnly worker Git branches so work is never silently lost.
+        const wt = state.worktrees[worker.id];
+        const repoId = wt?.repoId ?? (worker.requiresWorktree ? worker.repoId : null);
+        if (repoId && (wt !== undefined || worker.requiresWorktree)) {
+          const preserveBranch = !adopted && worker.readOnly !== true;
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "REMOVE_WORKTREE",
+            idempotencyClass: "idempotent",
+            payload: {
+              threadId: worker.id,
+              repoId,
+              force: true,
+              preserveBranch,
+              ...(!preserveBranch && wt?.branchName ? { branchName: wt.branchName } : {}),
+              ...(wt?.worktreePath ? { worktreePath: wt.worktreePath } : {}),
+            },
+          });
+        }
+      }
+
+      // Symmetrically strip archived worker IDs from remaining threads' conflict lists
+      for (const other of Object.values(state.threads)) {
+        if (other.projectId !== command.projectId || archivedIdSet.has(other.id)) {
+          continue;
+        }
+        const existingConflicts = state.conflicts[other.id] ?? other.conflictDetails ?? [];
+        const hasConflictRef =
+          existingConflicts.some((c) => archivedIdSet.has(c.conflictingThreadId)) ||
+          other.conflictThreadIds.some((cid) => archivedIdSet.has(cid));
+        if (!hasConflictRef) {
+          continue;
+        }
+        const filtered = existingConflicts.filter((c) => !archivedIdSet.has(c.conflictingThreadId));
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: other.repoId ?? null,
+          aggregateKind: "thread",
+          aggregateId: other.id,
+          eventType: "ConflictsUpdated",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { threadId: other.id, conflicts: filtered },
+        });
+      }
+
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -8415,7 +8712,39 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "failed");
-      const pendingFailPermIds = getStateIndex(state).pendingPermissionsByTurn.get(turn.id);
+      const failInflightById = new Map<string, string>();
+      for (const entry of command.inflightMessages ?? []) {
+        failInflightById.set(entry.messageId, entry.text);
+      }
+      const failStateIndex = getStateIndex(state);
+      const failStreamingMsgIds = failStateIndex.streamingMessagesByTurn.get(turn.id);
+      if (failStreamingMsgIds) {
+        for (const msgId of orderedCandidateIds(state.messages, failStreamingMsgIds)) {
+          const msg = state.messages[msgId];
+          if (msg && msg.turnId === turn.id && msg.status === "streaming") {
+            const promotedText = failInflightById.get(msg.id) ?? msg.text;
+            failInflightById.delete(msg.id);
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: turn.id,
+              eventType: "MessageInterrupted",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                messageId: msg.id,
+                threadId: msg.threadId,
+                turnId: msg.turnId,
+                text: promotedText,
+              },
+            });
+          }
+        }
+      }
+      const pendingFailPermIds = failStateIndex.pendingPermissionsByTurn.get(turn.id);
       if (pendingFailPermIds) {
         for (const permId of orderedCandidateIds(state.permissions, pendingFailPermIds)) {
           const permission = state.permissions[permId];
@@ -9737,6 +10066,12 @@ export function decide(
                 label: "Respond to worker",
                 riskLevel: "low",
                 action: "reply",
+              },
+              {
+                id: "mark_done",
+                label: "Mark as completed",
+                riskLevel: "low",
+                action: "mark_done",
               },
               {
                 id: "dismiss",
@@ -13545,6 +13880,127 @@ export function decide(
             });
           }
           const isDismiss = chosenOption.action === "dismiss" || command.optionId === "dismiss";
+          const isMarkDone =
+            chosenOption.action === "mark_done" || command.optionId === "mark_done";
+          if (isMarkDone) {
+            const targetId = decision.threadId;
+            const target = targetId ? state.threads[targetId] : undefined;
+            if (target && target.role === "worker" && target.status !== "archived") {
+              const summary =
+                command.responseNote?.trim() || target.finishSummary || "Marked completed by user";
+              const activeTurn = findActiveTurnForThread(state, target.id);
+              const latestTurn = findLatestTurnForThread(state, target.id);
+              const postDec = applyEventsToState(state, events);
+              const subRes = decide(
+                postDec,
+                {
+                  type: "RecordWorkerFinished",
+                  projectId: command.projectId,
+                  workerThreadId: target.id,
+                  turnId: activeTurn ? activeTurn.id : null,
+                  status: "done",
+                  summary,
+                  nextSteps: null,
+                },
+                ctx,
+              );
+              events.push(...subRes.events);
+              outboxEffects.push(...subRes.outboxEffects);
+              let nextState = subRes.nextState;
+
+              // When VerificationSpec defers task update & Coordinator notification and no turn is active,
+              // queue verification immediately so completion proceeds through the verification gate.
+              const repoSpec = getRepoVerificationSpec(nextState, target.repoId);
+              const updatedTarget = nextState.threads[target.id];
+              if (
+                repoSpec !== undefined &&
+                updatedTarget &&
+                !updatedTarget.readOnly &&
+                !activeTurn &&
+                !hasInflightVerificationForThread(nextState, target.id)
+              ) {
+                const checkpointRef =
+                  updatedTarget.latestCheckpointRef ?? latestTurn?.endCheckpointRef ?? null;
+                const planNode =
+                  updatedTarget.planId && updatedTarget.planNodeId
+                    ? findPlanNode(nextState, updatedTarget.planId, updatedTarget.planNodeId)
+                    : undefined;
+                const requestedScope: VerificationRequestedScope =
+                  planNode?.stage === "contract" ? "contract_partial" : "full_adoptable";
+                const planVerificationExtras = resolvePlanVerificationPayloadExtras(
+                  nextState,
+                  updatedTarget,
+                  planNode,
+                );
+                const runId = ctx.nextId();
+                const run = buildQueuedVerificationRun({
+                  id: runId,
+                  projectId: command.projectId,
+                  repoId: repoSpec.repoId,
+                  threadId: updatedTarget.id,
+                  turnId: latestTurn?.id ?? null,
+                  checkpointRef: checkpointRef ?? `refs/anyprojects/manual/${updatedTarget.id}`,
+                  specHash: repoSpec.specHash,
+                  requestedScope,
+                  baseTarget: "local",
+                  ...(planVerificationExtras.proofMode !== undefined
+                    ? { proofMode: planVerificationExtras.proofMode }
+                    : {}),
+                  ...(planVerificationExtras.reproCommandIds !== undefined
+                    ? { reproCommandIds: planVerificationExtras.reproCommandIds }
+                    : {}),
+                  startedAt: ctx.now,
+                });
+                const verifyEvents: DomainEvent[] = [
+                  {
+                    eventId: ctx.nextId(),
+                    projectId: command.projectId,
+                    repoId: repoSpec.repoId,
+                    aggregateKind: "verification",
+                    aggregateId: runId,
+                    eventType: "VerificationQueued",
+                    eventVersion: 1,
+                    commandId: ctx.commandId,
+                    createdAt: ctx.now,
+                    payload: { run },
+                  },
+                ];
+                events.push(...verifyEvents);
+                outboxEffects.push({
+                  id: ctx.nextId(),
+                  projectId: command.projectId,
+                  effectType: "RUN_VERIFICATION",
+                  idempotencyClass: "at-most-once",
+                  payload: {
+                    runId,
+                    repoId: repoSpec.repoId,
+                    threadId: updatedTarget.id,
+                    turnId: latestTurn?.id ?? null,
+                    checkpointRef: run.checkpointRef,
+                    specHash: repoSpec.specHash,
+                    requestedScope,
+                    baseTarget: "local",
+                    ...(checkpointRef === null ? { captureManualCheckpoint: true } : {}),
+                    ...planVerificationExtras,
+                  },
+                });
+                nextState = applyEventsToState(nextState, verifyEvents);
+              }
+
+              return { events, outboxEffects, nextState };
+            }
+            return finalizeDecision(state, events, outboxEffects);
+          }
+          if (
+            decision.reason === "needs_input" &&
+            (chosenOption.action === "reply" || command.optionId === "reply") &&
+            !command.responseNote?.trim()
+          ) {
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              "Response note is required when replying to a worker question",
+            );
+          }
           const isApplyRouting =
             decision.reason === "routing_recommendation" &&
             (command.optionId === "apply" ||

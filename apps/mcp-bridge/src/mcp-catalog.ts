@@ -52,6 +52,172 @@ const SHARED_CONTEXT_ENTRY_DOC_ENUM = ["decisions", "discoveries"] as const;
 
 const SHARED_CONTEXT_PROPOSAL_TARGET_ENUM = ["architecture", "decisions", "discoveries"] as const;
 
+const GIT_SUMMARY_TOOL: McpToolDefinition = {
+  name: "git_summary",
+  description:
+    "Read-only Git history and diff --stat summary for the project repository. Use this instead of shell commands.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repoId: {
+        type: "string",
+        description: "Connected repository ID. Defaults to the primary repository.",
+      },
+      refRange: {
+        type: "string",
+        description: "Optional git revision range (e.g., main..HEAD) for log and diff --stat.",
+      },
+      maxCommits: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+        description: "Maximum number of commits to include in git log --oneline (default 20).",
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+};
+
+export const GIT_DIFF_TOOL: McpToolDefinition = {
+  name: "git_diff",
+  description:
+    "Read-only Git diff between two refs, commits, or checkpoint refs (with optional path filter and --stat mode). Use this instead of shell git diff commands.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repoId: {
+        type: "string",
+        description: "Connected repository ID. Defaults to the caller repo or primary repository.",
+      },
+      baseRef: {
+        type: "string",
+        description: "Base Git ref or commit SHA (e.g., origin/main or commit hash).",
+      },
+      targetRef: {
+        type: "string",
+        description:
+          "Target Git ref, commit SHA, or checkpoint ref (e.g., refs/anyprojects/checkpoints/<threadId>/<turnId>). Defaults to HEAD.",
+      },
+      path: {
+        type: "string",
+        description: "Optional repository-relative file or directory path filter.",
+      },
+      statOnly: {
+        type: "boolean",
+        description: "When true, return git diff --stat instead of the full patch.",
+      },
+      maxBytes: {
+        type: "integer",
+        minimum: 1024,
+        maximum: 262144,
+        description: "Maximum UTF-8 bytes to return (default 65536, max 262144).",
+      },
+    },
+    required: ["baseRef"],
+    additionalProperties: false,
+  },
+};
+
+const LIST_FILES_TOOL: McpToolDefinition = {
+  name: "list_files",
+  description:
+    "Read-only bounded listing of files in a connected repository (or the project workspace when no Git repository is connected). Use this instead of ls or find shell commands.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repoId: {
+        type: "string",
+        description: "Connected repository ID. Defaults to the primary repository.",
+      },
+      path: {
+        type: "string",
+        description: "Optional repository-relative subdirectory path (e.g., docs or src/runtime).",
+      },
+      maxDepth: {
+        type: "integer",
+        minimum: 1,
+        maximum: 8,
+        description: "Maximum directory depth relative to the target path (default 4, max 8).",
+      },
+      maxEntries: {
+        type: "integer",
+        minimum: 1,
+        maximum: 1000,
+        description: "Maximum number of file paths to return (default 200, max 1000).",
+      },
+      includeHidden: {
+        type: "boolean",
+        description: "Include dotfiles and hidden directories other than .git (default false).",
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+};
+
+const SEARCH_FILES_TOOL: McpToolDefinition = {
+  name: "search_files",
+  description:
+    "Read-only bounded literal text search across files in a connected repository (or the project workspace). Use this instead of rg or grep shell commands.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      query: {
+        type: "string",
+        description:
+          "Literal substring to search for (case-insensitive by default, max 512 chars).",
+      },
+      repoId: {
+        type: "string",
+        description: "Connected repository ID. Defaults to the primary repository.",
+      },
+      path: {
+        type: "string",
+        description: "Optional repository-relative subdirectory or file scope.",
+      },
+      caseSensitive: {
+        type: "boolean",
+        description: "When true, perform a case-sensitive match (default false).",
+      },
+      maxResults: {
+        type: "integer",
+        minimum: 1,
+        maximum: 200,
+        description: "Maximum matching lines to return (default 50, max 200).",
+      },
+      includeHidden: {
+        type: "boolean",
+        description: "Include dotfiles and hidden directories other than .git (default false).",
+      },
+    },
+    required: ["query"],
+    additionalProperties: false,
+  },
+};
+
+export const ARCHIVE_WORKER_TOOL: McpToolDefinition = {
+  name: "archive_worker",
+  description:
+    "Archive finished/inactive Worker threads, clear symmetric conflict badges, sync linked tasks, and schedule safe worktree cleanup. When allCompleted is true, only adopted, read-only, or non-worktree completed Workers are archived (unmerged worktrees are skipped). Archiving an explicit unmerged Worker preserves its ap/* Git branch.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      workerThreadId: {
+        type: "string",
+        description: "Single Worker thread ID, or comma-separated Worker thread IDs to archive.",
+      },
+      allCompleted: {
+        type: "boolean",
+        description:
+          "When true, archive all completed Workers in the current project that are not in an open Arena.",
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+};
+
 const READ_SHARED_CONTEXT_TOOL: McpToolDefinition = {
   name: "read_shared_context",
   description:
@@ -254,108 +420,11 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
-  {
-    name: "git_summary",
-    description:
-      "Read-only Git history and diff --stat summary for the project repository. Use this instead of shell commands.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repoId: {
-          type: "string",
-          description: "Connected repository ID. Defaults to the primary repository.",
-        },
-        refRange: {
-          type: "string",
-          description: "Optional git revision range (e.g., main..HEAD) for log and diff --stat.",
-        },
-        maxCommits: {
-          type: "integer",
-          minimum: 1,
-          maximum: 100,
-          description: "Maximum number of commits to include in git log --oneline (default 20).",
-        },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "list_files",
-    description:
-      "Read-only bounded listing of files in a connected repository (or the project workspace when no Git repository is connected). Use this instead of ls or find shell commands.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repoId: {
-          type: "string",
-          description: "Connected repository ID. Defaults to the primary repository.",
-        },
-        path: {
-          type: "string",
-          description:
-            "Optional repository-relative subdirectory path (e.g., docs or src/runtime).",
-        },
-        maxDepth: {
-          type: "integer",
-          minimum: 1,
-          maximum: 8,
-          description: "Maximum directory depth relative to the target path (default 4, max 8).",
-        },
-        maxEntries: {
-          type: "integer",
-          minimum: 1,
-          maximum: 1000,
-          description: "Maximum number of file paths to return (default 200, max 1000).",
-        },
-        includeHidden: {
-          type: "boolean",
-          description: "Include dotfiles and hidden directories other than .git (default false).",
-        },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "search_files",
-    description:
-      "Read-only bounded literal text search across files in a connected repository (or the project workspace). Use this instead of rg or grep shell commands.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          description:
-            "Literal substring to search for (case-insensitive by default, max 512 chars).",
-        },
-        repoId: {
-          type: "string",
-          description: "Connected repository ID. Defaults to the primary repository.",
-        },
-        path: {
-          type: "string",
-          description: "Optional repository-relative subdirectory or file scope.",
-        },
-        caseSensitive: {
-          type: "boolean",
-          description: "When true, perform a case-sensitive match (default false).",
-        },
-        maxResults: {
-          type: "integer",
-          minimum: 1,
-          maximum: 200,
-          description: "Maximum matching lines to return (default 50, max 200).",
-        },
-        includeHidden: {
-          type: "boolean",
-          description: "Include dotfiles and hidden directories other than .git (default false).",
-        },
-      },
-      required: ["query"],
-      additionalProperties: false,
-    },
-  },
+  ARCHIVE_WORKER_TOOL,
+  GIT_SUMMARY_TOOL,
+  GIT_DIFF_TOOL,
+  LIST_FILES_TOOL,
+  SEARCH_FILES_TOOL,
   READ_SHARED_CONTEXT_TOOL,
   {
     name: "append_context_entry",
@@ -710,6 +779,10 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
 
 export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
   ...WORKER_TOOLS.filter((tool) => tool.name !== ATTACH_ARTIFACT_TOOL.name),
+  LIST_FILES_TOOL,
+  SEARCH_FILES_TOOL,
+  GIT_SUMMARY_TOOL,
+  GIT_DIFF_TOOL,
   SUBMIT_REVIEW_TOOL,
 ] as const;
 
@@ -728,7 +801,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "1. NEVER edit files, create files, or run shell commands. You run in a read-only project workspace or detached HEAD worktree.",
   "2. Delegate all code edits, builds, and tests to Workers via spawn_worker or fork_arena. Use list_workers for repository IDs. Each Worker has one target. Use workspace=true for non-Git tasks.",
   "3. All anyprojects MCP tools are non-blocking and return immediately. Do NOT poll or wait for Workers; end your turn and the inbox will wake you when Workers report back.",
-  "4. Inspect repositories and Worker results with list_files, search_files, list_workers, inspect_worker, and git_summary; follow up via steer_worker or cancel_worker.",
+  "4. Inspect repositories and Worker results with list_files, search_files, list_workers, inspect_worker, git_summary, and git_diff; follow up via steer_worker, cancel_worker, or archive_worker (for completed/inactive Workers).",
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
   "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
@@ -737,19 +810,20 @@ const COORDINATOR_INSTRUCTIONS = [
 const BASE_WORKER_INSTRUCTIONS = [
   "ROLE CONTRACT (WORKER - ISOLATED WORKTREE EXECUTOR):",
   "1. Work strictly within your assigned Git worktree or private workspace. Do not spawn sub-workers or mutate Shared Context directly.",
-  "2. MANDATORY: You MUST call finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? }) before ending your turn.",
-  "3. For multi-step tasks, call checkpoint({ summary, nextSteps }) at meaningful milestones to preserve handoff state.",
-  "4. Use read_shared_context to consult goal, architecture, decisions, and discoveries, and use propose_context_update to submit new architectural findings or decisions for review.",
+  "2. NO NESTED SUBAGENTS: Do NOT invoke host CLI subagent tools (e.g. Agent / Task) inside an AnyProjects Worker; perform edits, reviews, and verification directly yourself so permissions and recovery stay deterministic (this overrides repository-local guidance asking you to delegate to subagents).",
+  "3. MANDATORY: You MUST call finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? }) before ending your turn.",
+  "4. For multi-step tasks, call checkpoint({ summary, nextSteps }) at meaningful milestones to preserve handoff state.",
+  "5. Use read_shared_context to consult goal, architecture, decisions, and discoveries, and use propose_context_update to submit new architectural findings or decisions for review.",
 ].join("\n");
 
 const WORKER_INSTRUCTIONS = [
   BASE_WORKER_INSTRUCTIONS,
-  "5. Use attach_artifact({ path, label? }) to attach generated media files (images, videos, or audio) from your workspace to this turn.",
+  "6. Use attach_artifact({ path, label? }) to attach generated media files (images, videos, or audio) from your workspace to this turn.",
 ].join("\n");
 
 const REVIEW_WORKER_INSTRUCTIONS = [
   BASE_WORKER_INSTRUCTIONS,
-  "5. REVIEW CONTRACT: You are a read-only reviewer. Call submit_review({ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }) before calling finish.",
+  "6. REVIEW CONTRACT: You are a read-only reviewer. Shell/execute tools (Bash, run_command) are mechanically denied. Always inspect diffs and files with built-in MCP tools (git_diff with explicit targetRef such as refs/anyprojects/checkpoints/<targetThreadId>/<turnId>, git_summary, list_files, search_files), then call submit_review({ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }) before calling finish.",
 ].join("\n");
 
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。

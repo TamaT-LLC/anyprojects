@@ -526,6 +526,21 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
       break;
     }
 
+    case "ArchiveWorkers": {
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !Array.isArray(payload.threadIds) ||
+        payload.threadIds.length === 0 ||
+        !payload.threadIds.every((id) => isNonEmptyString(id))
+      ) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "ArchiveWorkers requires a non-empty array of worker thread IDs",
+        );
+      }
+      break;
+    }
+
     case "UpdateProjectSettings": {
       if (payload.permissionMode !== undefined && !isPermissionMode(payload.permissionMode)) {
         throw new CommandQueueError("INVALID_COMMAND", "Invalid project permission mode");

@@ -4418,6 +4418,30 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "ArchiveWorkers": {
+        const ids = Array.isArray(payload.threadIds) ? payload.threadIds : [];
+        const ops = [];
+        for (const id of ids) {
+          const th = state.threads[id];
+          if (
+            th &&
+            th.projectId === payload.projectId &&
+            th.role === "worker" &&
+            th.status !== "archived" &&
+            th.status !== "running" &&
+            th.status !== "awaiting_permission" &&
+            th.status !== "queued"
+          ) {
+            th.status = "archived";
+            th.updatedAt = Date.now();
+            ops.push({ op: "thread.upserted", thread: { ...th } });
+          }
+        }
+        const seq = ops.length > 0 ? broadcastDelta(ops) : state.seq;
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
       case "DiscardArena": {
         const arena = state.arenas[payload.arenaGroupId];
         if (!arena) {

@@ -242,6 +242,26 @@ export interface RecordToolCallCompletedCommand {
   readonly toolCallId: string;
   readonly status: "completed" | "failed" | "cancelled";
   readonly outputBlobSha256?: string | null;
+  readonly toolName?: string;
+  readonly toolKind?: string;
+  readonly inputSummary?: string;
+}
+
+export interface RecordToolCallUpdatedCommand {
+  readonly type: "RecordToolCallUpdated";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly toolCallId: string;
+  readonly toolName?: string;
+  readonly toolKind?: string;
+  readonly inputSummary?: string;
+}
+
+export interface ArchiveWorkersCommand {
+  readonly type: "ArchiveWorkers";
+  readonly projectId: string;
+  readonly threadIds: readonly string[];
 }
 
 export interface RequestPermissionCommand {
@@ -363,6 +383,10 @@ export interface FailTurnCommand {
   readonly errorDetail: string;
   readonly repoId?: string | null;
   readonly endCheckpointRef?: string | null;
+  readonly inflightMessages?: readonly {
+    readonly messageId: string;
+    readonly text: string;
+  }[];
 }
 
 export interface InterruptTurnCommand {
@@ -1167,7 +1191,9 @@ export type Command =
   | StartMessageCommand
   | CompleteMessageCommand
   | RecordToolCallStartedCommand
+  | RecordToolCallUpdatedCommand
   | RecordToolCallCompletedCommand
+  | ArchiveWorkersCommand
   | RequestPermissionCommand
   | ResolvePermissionCommand
   | CancelPermissionCommand
@@ -1416,6 +1442,7 @@ export type ClientCommandPayload =
       readonly projectId: string;
       readonly arenaGroupId: string;
     }
+  | ArchiveWorkersCommand
   | {
       readonly type: "ScheduleReminder";
       readonly projectId: string;
