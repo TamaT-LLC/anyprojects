@@ -2,12 +2,25 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
   type DaemonStatusSnapshot,
+  type DesktopActiveEndpoint,
+  type DesktopHostMutationResult,
+  type DesktopHostsSnapshot,
   type DesktopNotificationEvent,
+  describeDesktopHostTransport,
+  LOCAL_DESKTOP_HOST_ID,
+  LOCAL_DESKTOP_HOST_NAME,
   LOCAL_WS_TOKEN_PREFIX,
   LOCAL_WS_TOKEN_QUERY_PARAM,
+  type UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 import { DEFAULT_DAEMON_WS_PORT } from "./constants.js";
 import { ControlClient, type ControlClientError, type DaemonControl } from "./control-client.js";
+import {
+  buildLocalDesktopHostSummary,
+  createSafeStorageVault,
+  DesktopHostStore,
+  type SafeStorageLike,
+} from "./host-store.js";
 import {
   defaultAppDataDir,
   defaultLaunchAgentPaths,
@@ -28,7 +41,15 @@ import {
   type DesktopNavigateRequest,
   type DesktopStatusPayload,
 } from "./preload.js";
-import { type TrayActionId, TrayController, type TrayHost, type TrayUpdateState } from "./tray.js";
+import { SshTunnelManager, type SshTunnelStatusUpdate } from "./ssh-tunnel.js";
+import {
+  parseSelectHostTrayAction,
+  type TrayActionId,
+  TrayController,
+  type TrayHost,
+  type TrayHostSwitcherState,
+  type TrayUpdateState,
+} from "./tray.js";
 import {
   createLaunchdServiceController,
   type DaemonServiceController,
@@ -45,6 +66,7 @@ import {
 
 export const DEFAULT_RECONNECT_DELAY_MS = 2_000;
 export const LOCAL_WS_TOKEN_FILE_NAME = "local-ws.token";
+export const DESKTOP_REMOTE_BOOT_QUERY_PARAM = "desktopRemote";
 
 /** Reads `<dataDir>/local-ws.token` when present and validly prefixed with `apl_`. */
 export function readLocalWsToken(dataDir: string): string | null {
@@ -154,6 +176,11 @@ export interface AnyProjectsDesktopShellOptions {
   readonly preloadPath: string;
   readonly resolveRendererUrl: (status: DaemonStatusSnapshot | null) => string;
   readonly getLocalWsToken?: () => string | null;
+  readonly hostStore?: DesktopHostStore;
+  readonly createSshTunnelManager?: (
+    onStateChange: (update: SshTunnelStatusUpdate) => void,
+  ) => SshTunnelManager;
+  readonly defaultWsPort?: number;
   readonly startHidden?: boolean;
   readonly reconnectDelayMs?: number;
   readonly logger?: DesktopLogger;
@@ -170,6 +197,7 @@ export function buildRendererUrl(
   localWsToken?: string | null,
 ): string {
   const url = new URL(baseUrl);
+  url.searchParams.delete(DESKTOP_REMOTE_BOOT_QUERY_PARAM);
   url.searchParams.set("port", String(wsPort));
   if (typeof localWsToken === "string" && localWsToken.length > 0) {
     url.searchParams.set(LOCAL_WS_TOKEN_QUERY_PARAM, localWsToken);
@@ -177,6 +205,25 @@ export function buildRendererUrl(
     url.searchParams.delete(LOCAL_WS_TOKEN_QUERY_PARAM);
   }
   return url.toString();
+}
+
+/** Strips local port/token query params and marks initial boot for IPC-driven remote host handoff. */
+export function buildRemoteBootRendererUrl(baseUrl: string): string {
+  const url = new URL(baseUrl);
+  url.searchParams.delete("port");
+  url.searchParams.delete(LOCAL_WS_TOKEN_QUERY_PARAM);
+  url.searchParams.delete("token");
+  url.searchParams.set(DESKTOP_REMOTE_BOOT_QUERY_PARAM, "1");
+  return url.toString();
+}
+
+function extractOrigin(wsUrl: string): string[] {
+  try {
+    const parsed = new URL(wsUrl);
+    return parsed.origin && parsed.origin !== "null" ? [parsed.origin] : [];
+  } catch {
+    return [];
+  }
 }
 
 export class AnyProjectsDesktopShell {
@@ -191,15 +238,29 @@ export class AnyProjectsDesktopShell {
   private connectedOnce = false;
   private readonly router: NotificationRouter;
   private readonly logger: DesktopLogger;
+  private readonly hostStore: DesktopHostStore | null;
+  private readonly sshTunnel: SshTunnelManager | null;
+  private readonly defaultWsPort: number;
   private loadedRendererUrl: string | null = null;
   private lastDockBadge: string | null = null;
   private wakeReconnect: (() => void) | null = null;
   private connectLoop: Promise<void> | null = null;
+  private localLoopGen = 0;
   private closeSubscription: (() => Promise<void>) | null = null;
   private resolveInitialStatusWait: (() => void) | null = null;
+  private hostSnapshotSeq = 0;
+  private sshState: SshTunnelStatusUpdate | null = null;
 
   constructor(private readonly options: AnyProjectsDesktopShellOptions) {
     this.logger = options.logger ?? silentLogger;
+    this.defaultWsPort = options.defaultWsPort ?? DEFAULT_DAEMON_WS_PORT;
+    this.hostStore = options.hostStore ?? null;
+    this.sshTunnel = this.hostStore
+      ? (options.createSshTunnelManager?.((update) => this.handleSshTunnelUpdate(update)) ??
+        new SshTunnelManager({
+          onStateChange: (update) => this.handleSshTunnelUpdate(update),
+        }))
+      : null;
     this.router = new NotificationRouter({
       host: options.host.notifications,
       onNavigate: (target) => this.navigateTo(target),
@@ -236,11 +297,19 @@ export class AnyProjectsDesktopShell {
       void this.handleTrayAction(id);
     });
     this.registerIpc();
+    this.syncTrayHostSwitcher();
+    if (this.isRemoteHostActive()) {
+      await this.activateActiveRemoteHost();
+      if (!this.options.startHidden && !this.stopped) {
+        this.openWindow();
+      }
+      return true;
+    }
     await this.ensureDaemon();
     const initialStatusSettled = new Promise<void>((resolve) => {
       this.resolveInitialStatusWait = resolve;
     });
-    this.connectLoop = this.runConnectLoop();
+    this.startLocalConnectLoop();
     if (!this.options.startHidden) {
       await initialStatusSettled;
       if (!this.stopped) {
@@ -269,7 +338,8 @@ export class AnyProjectsDesktopShell {
       existing.focus();
       return;
     }
-    const rendererUrl = this.options.resolveRendererUrl(this.status);
+    const baseUrl = this.options.resolveRendererUrl(this.status);
+    const rendererUrl = this.isRemoteHostActive() ? buildRemoteBootRendererUrl(baseUrl) : baseUrl;
     const window = this.options.host.createWindow({
       preloadPath: this.options.preloadPath,
       title: "AnyProjects",
@@ -391,10 +461,116 @@ export class AnyProjectsDesktopShell {
     }
   }
 
+  openHostsManager(): void {
+    this.openWindow();
+    this.window?.webContents.send(DESKTOP_IPC_CHANNELS.openHostsManager, {});
+  }
+
+  getHostsSnapshot(): DesktopHostsSnapshot {
+    const hosts = this.hostStore
+      ? this.hostStore.listSummaries()
+      : [buildLocalDesktopHostSummary()];
+    const activeHostId = this.getActiveHostId();
+    const endpoint = this.resolveActiveEndpoint(activeHostId);
+    return {
+      hosts,
+      activeHostId,
+      endpoint,
+      snapshotSeq: this.hostSnapshotSeq,
+    };
+  }
+
+  async selectHost(hostId: string): Promise<DesktopHostMutationResult> {
+    if (!this.hostStore) {
+      if (hostId === LOCAL_DESKTOP_HOST_ID) {
+        return { ok: true, hostId, snapshot: this.getHostsSnapshot() };
+      }
+      return { ok: false, message: "Remote hosts are not configured in this desktop shell." };
+    }
+    const previousHostId = this.hostStore.getActiveHostId();
+    const result = this.hostStore.selectHost(hostId);
+    if (!result.ok) {
+      return { ok: false, message: result.error };
+    }
+    if (hostId !== previousHostId || hostId !== LOCAL_DESKTOP_HOST_ID) {
+      await this.transitionActiveHost(hostId);
+    } else {
+      this.hostSnapshotSeq += 1;
+      this.syncTrayHostSwitcher();
+      this.broadcastHosts();
+    }
+    return { ok: true, hostId, snapshot: this.getHostsSnapshot() };
+  }
+
+  async upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult> {
+    if (!this.hostStore) {
+      return { ok: false, message: "Remote hosts are not configured in this desktop shell." };
+    }
+    const result = this.hostStore.upsertHost(input);
+    if (!result.ok) {
+      return { ok: false, message: result.error };
+    }
+    const activeHostId = this.hostStore.getActiveHostId();
+    if (activeHostId === result.host.id) {
+      await this.transitionActiveHost(activeHostId);
+    } else {
+      this.hostSnapshotSeq += 1;
+      this.syncTrayHostSwitcher();
+      this.broadcastHosts();
+    }
+    return { ok: true, hostId: result.host.id, snapshot: this.getHostsSnapshot() };
+  }
+
+  async removeHost(hostId: string): Promise<DesktopHostMutationResult> {
+    if (!this.hostStore) {
+      return { ok: false, message: "Remote hosts are not configured in this desktop shell." };
+    }
+    const result = this.hostStore.removeHost(hostId);
+    if (!result.ok) {
+      return { ok: false, message: result.error };
+    }
+    if (result.activeHostChanged) {
+      await this.transitionActiveHost(LOCAL_DESKTOP_HOST_ID);
+    } else {
+      this.hostSnapshotSeq += 1;
+      this.syncTrayHostSwitcher();
+      this.broadcastHosts();
+    }
+    return {
+      ok: true,
+      hostId: this.hostStore.getActiveHostId(),
+      snapshot: this.getHostsSnapshot(),
+    };
+  }
+
+  async reconnectHost(): Promise<DesktopHostMutationResult> {
+    const activeHostId = this.getActiveHostId();
+    if (activeHostId === LOCAL_DESKTOP_HOST_ID) {
+      await this.ensureDaemon();
+      this.wakeReconnect?.();
+      this.hostSnapshotSeq += 1;
+      this.broadcastHosts();
+      return { ok: true, hostId: activeHostId, snapshot: this.getHostsSnapshot() };
+    }
+    await this.activateActiveRemoteHost();
+    return { ok: true, hostId: activeHostId, snapshot: this.getHostsSnapshot() };
+  }
+
   async handleTrayAction(id: TrayActionId): Promise<void> {
+    const selectedHostId = parseSelectHostTrayAction(id);
+    if (selectedHostId !== null) {
+      await this.selectHost(selectedHostId);
+      return;
+    }
     switch (id) {
       case "open_window":
         this.openWindow();
+        return;
+      case "open_hosts":
+        this.openHostsManager();
+        return;
+      case "reconnect_host":
+        await this.reconnectHost();
         return;
       case "start_daemon":
         if (await this.ensureDaemon()) {
@@ -442,8 +618,12 @@ export class AnyProjectsDesktopShell {
   }
 
   applyStatus(status: DaemonStatusSnapshot): void {
+    const previousPort = this.status?.wsPort;
     this.status = status;
     this.online = true;
+    if (this.isRemoteHostActive()) {
+      return;
+    }
     this.tray?.setStatus(status);
     const pendingAttention = status.pendingPermissionCount + (status.pendingElicitationCount ?? 0);
     const nextBadge = pendingAttention > 0 ? String(pendingAttention) : "";
@@ -462,6 +642,10 @@ export class AnyProjectsDesktopShell {
       }
     }
     this.broadcastStatus();
+    if (previousPort !== status.wsPort) {
+      this.hostSnapshotSeq += 1;
+      this.broadcastHosts();
+    }
   }
 
   async dispose(): Promise<void> {
@@ -470,12 +654,16 @@ export class AnyProjectsDesktopShell {
     }
     this.stopped = true;
     this.settleInitialStatusWait();
-    this.wakeReconnect?.();
-    await this.closeSubscription?.().catch(() => undefined);
-    await this.connectLoop?.catch(() => undefined);
+    await this.stopLocalConnectLoop();
+    await this.sshTunnel?.dispose().catch(() => undefined);
     for (const channel of [
       DESKTOP_IPC_CHANNELS.getStatus,
       DESKTOP_IPC_CHANNELS.getLocalWsToken,
+      DESKTOP_IPC_CHANNELS.getHosts,
+      DESKTOP_IPC_CHANNELS.selectHost,
+      DESKTOP_IPC_CHANNELS.upsertHost,
+      DESKTOP_IPC_CHANNELS.removeHost,
+      DESKTOP_IPC_CHANNELS.reconnectHost,
       DESKTOP_IPC_CHANNELS.pickRepositoryDirectories,
       DESKTOP_IPC_CHANNELS.drainAndInstallUpdate,
       DESKTOP_IPC_CHANNELS.cancelDrain,
@@ -522,10 +710,201 @@ export class AnyProjectsDesktopShell {
     }
   }
 
+  private getActiveHostId(): string {
+    return this.hostStore ? this.hostStore.getActiveHostId() : LOCAL_DESKTOP_HOST_ID;
+  }
+
+  private isRemoteHostActive(): boolean {
+    return this.getActiveHostId() !== LOCAL_DESKTOP_HOST_ID;
+  }
+
+  private resolveActiveEndpoint(activeHostId: string): DesktopActiveEndpoint {
+    if (activeHostId === LOCAL_DESKTOP_HOST_ID || !this.hostStore) {
+      const wsPort = this.status?.wsPort ?? this.defaultWsPort;
+      return {
+        hostId: LOCAL_DESKTOP_HOST_ID,
+        hostName: LOCAL_DESKTOP_HOST_NAME,
+        isLocal: true,
+        wsUrl: `ws://127.0.0.1:${wsPort}/ws`,
+        pairingToken: null,
+        localToken: this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
+        trustedWsOrigins: [],
+        allowTailscaleWss: false,
+        tunnelState: "not_applicable",
+      };
+    }
+
+    const creds = this.hostStore.resolveCredentials(activeHostId);
+    if (!creds) {
+      const wsPort = this.status?.wsPort ?? this.defaultWsPort;
+      return {
+        hostId: LOCAL_DESKTOP_HOST_ID,
+        hostName: LOCAL_DESKTOP_HOST_NAME,
+        isLocal: true,
+        wsUrl: `ws://127.0.0.1:${wsPort}/ws`,
+        pairingToken: null,
+        localToken: this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
+        trustedWsOrigins: [],
+        allowTailscaleWss: false,
+        tunnelState: "not_applicable",
+      };
+    }
+
+    const { host, token, tokenKind } = creds;
+    if (host.transport.kind === "ws") {
+      return {
+        hostId: host.id,
+        hostName: host.name,
+        isLocal: false,
+        wsUrl: host.transport.wsUrl,
+        pairingToken: tokenKind === "pairing_token" ? token : null,
+        localToken: tokenKind === "local_token" ? token : null,
+        trustedWsOrigins: extractOrigin(host.transport.wsUrl),
+        allowTailscaleWss: true,
+        tunnelState: "not_applicable",
+      };
+    }
+
+    const activeTunnel = this.sshState?.hostId === host.id ? this.sshState : null;
+    const pairingToken = tokenKind === "pairing_token" ? token : null;
+    const localToken =
+      tokenKind === "local_token" ? token : (activeTunnel?.fetchedLocalToken ?? null);
+
+    return {
+      hostId: host.id,
+      hostName: host.name,
+      isLocal: false,
+      wsUrl: activeTunnel?.wsUrl ?? null,
+      pairingToken,
+      localToken,
+      trustedWsOrigins: [],
+      allowTailscaleWss: false,
+      tunnelState: activeTunnel?.state ?? "starting",
+      ...(activeTunnel?.errorMessage ? { errorMessage: activeTunnel.errorMessage } : {}),
+    };
+  }
+
+  private handleSshTunnelUpdate(update: SshTunnelStatusUpdate): void {
+    if (this.stopped || this.getActiveHostId() !== update.hostId) {
+      return;
+    }
+    this.sshState = update;
+    this.hostSnapshotSeq += 1;
+    this.syncTrayHostSwitcher();
+    this.broadcastHosts();
+  }
+
+  private async activateActiveRemoteHost(): Promise<void> {
+    if (!this.hostStore) {
+      return;
+    }
+    const activeHostId = this.hostStore.getActiveHostId();
+    if (activeHostId === LOCAL_DESKTOP_HOST_ID) {
+      return;
+    }
+    const creds = this.hostStore.resolveCredentials(activeHostId);
+    if (!creds) {
+      return;
+    }
+    if (creds.host.transport.kind === "ssh" && this.sshTunnel) {
+      this.sshState = {
+        hostId: creds.host.id,
+        state: "starting",
+        wsUrl: null,
+        fetchedLocalToken: null,
+      };
+      this.hostSnapshotSeq += 1;
+      this.syncTrayHostSwitcher();
+      this.broadcastHosts();
+      await this.sshTunnel.activate(creds.host.id, creds.host.transport, {
+        needAutoLocalToken: creds.token === null && creds.host.transport.fetchRemoteLocalToken,
+      });
+      return;
+    }
+    this.sshState = null;
+    await this.sshTunnel?.stop();
+    this.hostSnapshotSeq += 1;
+    this.syncTrayHostSwitcher();
+    this.broadcastHosts();
+  }
+
+  private async transitionActiveHost(hostId: string): Promise<void> {
+    if (hostId === LOCAL_DESKTOP_HOST_ID) {
+      this.sshState = null;
+      await this.sshTunnel?.stop();
+      this.hostSnapshotSeq += 1;
+      this.syncTrayHostSwitcher();
+      if (this.status) {
+        this.tray?.setStatus(this.status);
+      }
+      await this.ensureDaemon();
+      this.startLocalConnectLoop();
+      this.broadcastHosts();
+      return;
+    }
+    await this.stopLocalConnectLoop();
+    if (this.lastDockBadge !== "") {
+      this.lastDockBadge = "";
+      this.options.host.app.dock?.setBadge("");
+    }
+    await this.activateActiveRemoteHost();
+  }
+
+  private syncTrayHostSwitcher(): void {
+    if (!this.tray || !this.hostStore) {
+      return;
+    }
+    const snapshot = this.getHostsSnapshot();
+    const switcher: TrayHostSwitcherState = {
+      hosts: snapshot.hosts.map((host) => ({
+        id: host.id,
+        name: host.name,
+        isLocal: host.isLocal,
+        detail: describeDesktopHostTransport(host.transport),
+      })),
+      activeHostId: snapshot.activeHostId,
+      activeHostName: snapshot.endpoint.hostName,
+      isRemote: !snapshot.endpoint.isLocal,
+      tunnelState: snapshot.endpoint.tunnelState,
+      ...(snapshot.endpoint.errorMessage ? { errorMessage: snapshot.endpoint.errorMessage } : {}),
+    };
+    this.tray.setHostSwitcher(switcher);
+  }
+
+  private broadcastHosts(): void {
+    const window = this.window;
+    if (window && !window.isDestroyed()) {
+      window.webContents.send(DESKTOP_IPC_CHANNELS.hostsChanged, this.getHostsSnapshot());
+    }
+  }
+
+  private startLocalConnectLoop(): void {
+    if (this.stopped || this.connectLoop !== null) {
+      return;
+    }
+    const gen = ++this.localLoopGen;
+    this.connectLoop = this.runConnectLoop(gen).finally(() => {
+      if (this.localLoopGen === gen) {
+        this.connectLoop = null;
+      }
+    });
+  }
+
+  private async stopLocalConnectLoop(): Promise<void> {
+    this.localLoopGen += 1;
+    this.wakeReconnect?.();
+    await this.closeSubscription?.().catch(() => undefined);
+    const loop = this.connectLoop;
+    this.connectLoop = null;
+    await loop?.catch(() => undefined);
+  }
+
   private setOffline(reason: string): void {
     this.online = false;
-    this.tray?.setOffline(reason);
-    this.broadcastStatus();
+    if (!this.isRemoteHostActive()) {
+      this.tray?.setOffline(reason);
+      this.broadcastStatus();
+    }
   }
 
   private setUpdateState(update: TrayUpdateState): void {
@@ -554,9 +933,32 @@ export class AnyProjectsDesktopShell {
   private registerIpc(): void {
     const { ipcMain } = this.options.host;
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
-    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () =>
-      this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () => {
+      if (this.isRemoteHostActive()) {
+        return this.resolveActiveEndpoint(this.getActiveHostId()).localToken;
+      }
+      return this.options.getLocalWsToken ? this.options.getLocalWsToken() : null;
+    });
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getHosts, () => this.getHostsSnapshot());
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.selectHost, (_event, hostId) =>
+      typeof hostId === "string"
+        ? this.selectHost(hostId)
+        : ({ ok: false, message: "Invalid host ID." } satisfies DesktopHostMutationResult),
     );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.upsertHost, (_event, input) =>
+      typeof input === "object" && input !== null
+        ? this.upsertHost(input as UpsertDesktopHostInput)
+        : ({
+            ok: false,
+            message: "Invalid host configuration.",
+          } satisfies DesktopHostMutationResult),
+    );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.removeHost, (_event, hostId) =>
+      typeof hostId === "string"
+        ? this.removeHost(hostId)
+        : ({ ok: false, message: "Invalid host ID." } satisfies DesktopHostMutationResult),
+    );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.reconnectHost, () => this.reconnectHost());
     ipcMain.handle(DESKTOP_IPC_CHANNELS.pickRepositoryDirectories, (_event, options) =>
       this.pickRepositoryDirectories(options),
     );
@@ -608,42 +1010,59 @@ export class AnyProjectsDesktopShell {
   }
 
   /** Keeps one notification/status subscription alive, reconnecting with a fixed delay. */
-  private async runConnectLoop(): Promise<void> {
+  private async runConnectLoop(gen: number): Promise<void> {
     const delay = this.options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
-    while (!this.stopped) {
+    const isActive = (): boolean => !this.stopped && this.localLoopGen === gen;
+    while (isActive()) {
       try {
-        this.applyStatus(await this.options.control.getStatus());
+        const status = await this.options.control.getStatus();
+        if (!isActive()) {
+          break;
+        }
+        this.applyStatus(status);
         this.settleInitialStatusWait();
         const cursorBeforeSubscribe = this.router.lastEventId;
         const subscription = await this.options.control.subscribeNotifications(
-          (event) => this.handleNotification(event),
-          (status) => this.applyStatus(status),
+          (event) => {
+            if (isActive()) {
+              this.handleNotification(event);
+            }
+          },
+          (nextStatus) => {
+            if (isActive()) {
+              this.applyStatus(nextStatus);
+            }
+          },
         );
+        if (!isActive()) {
+          await subscription.close().catch(() => undefined);
+          break;
+        }
         this.closeSubscription = () => subscription.close();
         let closeError: ControlClientError | null = null;
         try {
           // Poll after subscribing using the pre-subscribe cursor so pushes in between never skip backlog.
-          if (!this.stopped) {
+          if (isActive()) {
             await this.catchUpNotifications(cursorBeforeSubscribe);
           }
-          if (!this.stopped) {
+          if (isActive()) {
             closeError = await subscription.closed;
           }
         } finally {
           this.closeSubscription = null;
           await subscription.close().catch(() => undefined);
         }
-        if (!this.stopped && !this.options.updater.busy) {
+        if (isActive() && !this.options.updater.busy) {
           this.setOffline(closeError ? closeError.message : "control socket closed");
         }
       } catch (error) {
         this.settleInitialStatusWait();
         this.closeSubscription = null;
-        if (!this.stopped && !this.options.updater.busy) {
+        if (isActive() && !this.options.updater.busy) {
           this.setOffline(describeError(error));
         }
       }
-      if (!this.stopped) {
+      if (isActive()) {
         await this.sleepUntilWoken(delay);
       }
     }
@@ -670,6 +1089,8 @@ export interface CreateDesktopShellOptions {
   readonly startHidden?: boolean;
   readonly logger?: DesktopLogger;
   readonly readLocalWsToken?: () => string | null;
+  readonly safeStorage?: SafeStorageLike | null;
+  readonly hostStore?: DesktopHostStore;
 }
 
 export interface DesktopShellComponents {
@@ -678,6 +1099,7 @@ export interface DesktopShellComponents {
   readonly launchd: LaunchdAgentManager;
   readonly updater: DrainSafeUpdateCoordinator;
   readonly service: DaemonServiceController;
+  readonly hostStore: DesktopHostStore;
 }
 
 /** Production composition: launchd manager + control.sock client + drain updater + shell. */
@@ -687,6 +1109,12 @@ export function createAnyProjectsDesktopShell(
   const dataDir = options.dataDir ?? defaultAppDataDir(options.homeDir);
   const wsPort = options.wsPort ?? DEFAULT_DAEMON_WS_PORT;
   const getLocalWsToken = options.readLocalWsToken ?? (() => readLocalWsToken(dataDir));
+  const hostStore =
+    options.hostStore ??
+    new DesktopHostStore({
+      dataDir,
+      vault: createSafeStorageVault(options.safeStorage ?? null),
+    });
   const paths = defaultLaunchAgentPaths(options.homeDir, dataDir, {
     uid: options.uid,
     platform: process.platform,
@@ -725,8 +1153,10 @@ export function createAnyProjectsDesktopShell(
     resolveRendererUrl: (status) =>
       buildRendererUrl(options.rendererBaseUrl, status?.wsPort ?? wsPort, getLocalWsToken()),
     getLocalWsToken,
+    hostStore,
+    defaultWsPort: wsPort,
     ...(options.startHidden !== undefined ? { startHidden: options.startHidden } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
-  return { shell, control, launchd, updater, service };
+  return { shell, control, launchd, updater, service, hostStore };
 }

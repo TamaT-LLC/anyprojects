@@ -1,19 +1,38 @@
-import type { DaemonStatusSnapshot } from "@anyprojects/contracts";
+import {
+  type DaemonStatusSnapshot,
+  type DesktopTunnelState,
+  LOCAL_DESKTOP_HOST_ID,
+} from "@anyprojects/contracts";
 
 /**
- * Tray residency. `buildTrayPresentation` is a pure function of the daemon status and update
- * state; `TrayController` pushes the result into a host-injected `TrayHost` (Electron `Tray`).
+ * Tray residency. `buildTrayPresentation` is a pure function of the daemon status, update state,
+ * and active host state; `TrayController` pushes the result into a host-injected `TrayHost`.
  */
+
+export const TRAY_SELECT_HOST_PREFIX = "select_host:" as const;
+
+export type TraySelectHostActionId = `${typeof TRAY_SELECT_HOST_PREFIX}${string}`;
 
 export type TrayActionId =
   | "open_window"
+  | "open_hosts"
+  | "reconnect_host"
   | "start_daemon"
   | "restart_daemon"
   | "drain_and_update"
   | "cancel_drain"
   | "force_interrupt_drain"
   | "quit_ui"
-  | "stop_daemon_and_quit";
+  | "stop_daemon_and_quit"
+  | TraySelectHostActionId;
+
+export function formatSelectHostTrayAction(hostId: string): TraySelectHostActionId {
+  return `${TRAY_SELECT_HOST_PREFIX}${hostId}`;
+}
+
+export function parseSelectHostTrayAction(id: TrayActionId): string | null {
+  return id.startsWith(TRAY_SELECT_HOST_PREFIX) ? id.slice(TRAY_SELECT_HOST_PREFIX.length) : null;
+}
 
 export type TrayMenuItem =
   | {
@@ -35,9 +54,26 @@ export type TrayUpdateState =
   | { readonly kind: "available"; readonly version: string }
   | { readonly kind: "in_progress"; readonly version: string; readonly stage: string };
 
+export interface TrayHostOption {
+  readonly id: string;
+  readonly name: string;
+  readonly isLocal: boolean;
+  readonly detail?: string;
+}
+
+export interface TrayHostSwitcherState {
+  readonly hosts: readonly TrayHostOption[];
+  readonly activeHostId: string;
+  readonly activeHostName: string;
+  readonly isRemote: boolean;
+  readonly tunnelState: DesktopTunnelState;
+  readonly errorMessage?: string;
+}
+
 export interface TrayState {
   readonly connection: TrayConnection;
   readonly update: TrayUpdateState;
+  readonly hostSwitcher?: TrayHostSwitcherState;
 }
 
 export type TraySeverity = "normal" | "attention" | "warning" | "offline";
@@ -68,6 +104,16 @@ function action(id: TrayActionId, label: string, enabled = true): TrayMenuItem {
 }
 
 function describeTitle(state: TrayState): string {
+  const switcher = state.hostSwitcher;
+  if (switcher?.isRemote) {
+    if (switcher.tunnelState === "starting") {
+      return "SSH…";
+    }
+    if (switcher.tunnelState === "error") {
+      return "Remote!";
+    }
+    return "Remote";
+  }
   const { connection } = state;
   if (connection.kind === "connecting") {
     return "…";
@@ -93,6 +139,10 @@ function pendingAttentionCount(status: DaemonStatusSnapshot): number {
 }
 
 function describeSeverity(state: TrayState): TraySeverity {
+  const switcher = state.hostSwitcher;
+  if (switcher?.isRemote) {
+    return switcher.tunnelState === "error" ? "warning" : "normal";
+  }
   const { connection } = state;
   if (connection.kind !== "online") {
     return connection.kind === "offline" ? "offline" : "normal";
@@ -117,6 +167,17 @@ function describePhase(status: DaemonStatusSnapshot): string {
 }
 
 function describeTooltip(state: TrayState): string {
+  const switcher = state.hostSwitcher;
+  if (switcher?.isRemote) {
+    if (switcher.tunnelState === "starting") {
+      return `${APP_NAME} — connecting to remote host ${switcher.activeHostName}…`;
+    }
+    if (switcher.tunnelState === "error") {
+      const reason = switcher.errorMessage ? ` (${switcher.errorMessage})` : "";
+      return `${APP_NAME} — remote host ${switcher.activeHostName} error${reason}`;
+    }
+    return `${APP_NAME} — Remote: ${switcher.activeHostName}`;
+  }
   const { connection } = state;
   if (connection.kind === "connecting") {
     return `${APP_NAME} — connecting to daemon…`;
@@ -141,7 +202,32 @@ function describeTooltip(state: TrayState): string {
   return `${APP_NAME} — ${parts.join(" · ")}`;
 }
 
-function statusItems(connection: TrayConnection): TrayMenuItem[] {
+function statusItems(state: TrayState): TrayMenuItem[] {
+  const switcher = state.hostSwitcher;
+  if (switcher?.isRemote) {
+    const items: TrayMenuItem[] = [
+      {
+        kind: "status",
+        id: "status.remote_host",
+        label: `Remote Host: ${switcher.activeHostName}`,
+      },
+    ];
+    if (switcher.tunnelState === "starting") {
+      items.push({ kind: "status", id: "status.remote_tunnel", label: "Starting SSH tunnel…" });
+    } else if (switcher.tunnelState === "connected") {
+      items.push({ kind: "status", id: "status.remote_tunnel", label: "SSH tunnel connected" });
+    } else if (switcher.tunnelState === "error") {
+      items.push({
+        kind: "status",
+        id: "status.remote_tunnel",
+        label: switcher.errorMessage
+          ? `Connection error: ${switcher.errorMessage}`
+          : "Connection error",
+      });
+    }
+    return items;
+  }
+  const { connection } = state;
   if (connection.kind === "connecting") {
     return [{ kind: "status", id: "status.connection", label: "Connecting to daemon…" }];
   }
@@ -172,7 +258,31 @@ function statusItems(connection: TrayConnection): TrayMenuItem[] {
   return items;
 }
 
+function hostSwitcherItems(switcher: TrayHostSwitcherState | undefined): TrayMenuItem[] {
+  if (!switcher) {
+    return [];
+  }
+  const items: TrayMenuItem[] = [SEPARATOR, { kind: "status", id: "hosts.header", label: "Hosts" }];
+  for (const host of switcher.hosts) {
+    const active = host.id === switcher.activeHostId;
+    const prefix = active ? "✓ " : "   ";
+    const suffix = host.detail ? ` (${host.detail})` : "";
+    items.push(
+      action(formatSelectHostTrayAction(host.id), `${prefix}${host.name}${suffix}`, !active),
+    );
+  }
+  items.push(action("open_hosts", "Manage Remote Hosts…"));
+  return items;
+}
+
 function daemonItems(state: TrayState): TrayMenuItem[] {
+  const switcher = state.hostSwitcher;
+  if (switcher?.isRemote) {
+    return [
+      action("reconnect_host", "Reconnect Remote Host"),
+      action(formatSelectHostTrayAction(LOCAL_DESKTOP_HOST_ID), "Switch to This Mac (Local)"),
+    ];
+  }
   const { connection, update } = state;
   const updating = update.kind === "in_progress";
   if (connection.kind !== "online") {
@@ -210,21 +320,30 @@ function daemonItems(state: TrayState): TrayMenuItem[] {
 }
 
 export function buildTrayMenu(state: TrayState): TrayMenuItem[] {
+  const isRemote = state.hostSwitcher?.isRemote === true;
+  const quitItems: TrayMenuItem[] = isRemote
+    ? [action("quit_ui", "Quit AnyProjects")]
+    : [
+        action("quit_ui", "Quit UI (Keep Daemon Running)"),
+        action("stop_daemon_and_quit", "Stop Daemon & Quit", state.update.kind !== "in_progress"),
+      ];
   return [
     action("open_window", "Open AnyProjects Window"),
     SEPARATOR,
-    ...statusItems(state.connection),
+    ...statusItems(state),
+    ...hostSwitcherItems(state.hostSwitcher),
     SEPARATOR,
     ...daemonItems(state),
     SEPARATOR,
-    action("quit_ui", "Quit UI (Keep Daemon Running)"),
-    action("stop_daemon_and_quit", "Stop Daemon & Quit", state.update.kind !== "in_progress"),
+    ...quitItems,
   ];
 }
 
 export function buildTrayPresentation(state: TrayState): TrayPresentation {
   const pending =
-    state.connection.kind === "online" ? pendingAttentionCount(state.connection.status) : 0;
+    !state.hostSwitcher?.isRemote && state.connection.kind === "online"
+      ? pendingAttentionCount(state.connection.status)
+      : 0;
   return {
     title: describeTitle(state),
     tooltip: describeTooltip(state),
@@ -298,6 +417,43 @@ function isSameTrayUpdate(a: TrayUpdateState, b: TrayUpdateState): boolean {
   return false;
 }
 
+function isSameHostSwitcher(
+  a: TrayHostSwitcherState | undefined,
+  b: TrayHostSwitcherState | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  if (
+    a.activeHostId !== b.activeHostId ||
+    a.activeHostName !== b.activeHostName ||
+    a.isRemote !== b.isRemote ||
+    a.tunnelState !== b.tunnelState ||
+    a.errorMessage !== b.errorMessage ||
+    a.hosts.length !== b.hosts.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.hosts.length; i += 1) {
+    const left = a.hosts[i];
+    const right = b.hosts[i];
+    if (
+      !left ||
+      !right ||
+      left.id !== right.id ||
+      left.name !== right.name ||
+      left.isLocal !== right.isLocal ||
+      left.detail !== right.detail
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class TrayController {
   private state: TrayState = INITIAL_TRAY_STATE;
   private presentation: TrayPresentation = buildTrayPresentation(INITIAL_TRAY_STATE);
@@ -336,19 +492,29 @@ export class TrayController {
     this.update({ update });
   }
 
+  setHostSwitcher(hostSwitcher: TrayHostSwitcherState | undefined): void {
+    this.update(hostSwitcher ? { hostSwitcher } : {});
+  }
+
   update(patch: Partial<TrayState>): void {
     if (this.disposed) {
       return;
     }
     const nextConnection = patch.connection ?? this.state.connection;
     const nextUpdate = patch.update ?? this.state.update;
+    const nextHostSwitcher = "hostSwitcher" in patch ? patch.hostSwitcher : this.state.hostSwitcher;
     if (
       isSameTrayConnection(this.state.connection, nextConnection) &&
-      isSameTrayUpdate(this.state.update, nextUpdate)
+      isSameTrayUpdate(this.state.update, nextUpdate) &&
+      isSameHostSwitcher(this.state.hostSwitcher, nextHostSwitcher)
     ) {
       return;
     }
-    this.state = { connection: nextConnection, update: nextUpdate };
+    this.state = {
+      connection: nextConnection,
+      update: nextUpdate,
+      ...(nextHostSwitcher ? { hostSwitcher: nextHostSwitcher } : {}),
+    };
     this.render();
   }
 

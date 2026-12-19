@@ -12,6 +12,7 @@ import {
   type IpcMainLike,
   type WebContentsLike,
 } from "./electron-shell.js";
+import type { SafeStorageLike } from "./host-store.js";
 import type { NativeNotificationSpec, NotificationHost } from "./notifications.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
 
@@ -68,6 +69,7 @@ interface ElectronModuleLike {
   readonly shell?: {
     openExternal(url: string): Promise<void>;
   };
+  readonly safeStorage?: SafeStorageLike;
 }
 
 /**
@@ -297,6 +299,7 @@ export async function main(): Promise<void> {
       throw new Error(`no update installer configured for v${version}`);
     },
     env,
+    safeStorage: electron.safeStorage ?? null,
     startHidden: env["ANYPROJECTS_START_HIDDEN"] === "1",
     logger: consoleLogger,
   });

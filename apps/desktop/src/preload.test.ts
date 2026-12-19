@@ -102,6 +102,38 @@ describe("preload desktop bridge", () => {
     expect(navigates).toEqual([nav]);
     expect(fake.listeners.get(DESKTOP_IPC_CHANNELS.status)?.size).toBe(0);
     expect(fake.listeners.get(DESKTOP_IPC_CHANNELS.navigate)?.size).toBe(0);
+
+    const hostsEvents: unknown[] = [];
+    let openHostsCount = 0;
+    const stopHosts = bridge.onHostsChanged((snapshot) => hostsEvents.push(snapshot));
+    const stopOpenHosts = bridge.onOpenHostsManager(() => {
+      openHostsCount += 1;
+    });
+
+    fake.setNextResult({ hosts: [], activeHostId: "local", endpoint: {}, snapshotSeq: 1 });
+    await bridge.getHosts();
+    await bridge.selectHost("host_1");
+    await bridge.upsertHost({
+      name: "Mini",
+      transport: { kind: "ws", wsUrl: "wss://mini.tail.ts.net/ws" },
+    });
+    await bridge.removeHost("host_1");
+    await bridge.reconnectHost();
+
+    fake.emit(DESKTOP_IPC_CHANNELS.hostsChanged, { snapshotSeq: 2 });
+    fake.emit(DESKTOP_IPC_CHANNELS.openHostsManager, {});
+    stopHosts();
+    stopOpenHosts();
+    fake.emit(DESKTOP_IPC_CHANNELS.hostsChanged, { snapshotSeq: 3 });
+
+    expect(hostsEvents).toEqual([{ snapshotSeq: 2 }]);
+    expect(openHostsCount).toBe(1);
+    expect(fake.invoked.map((entry) => entry.channel)).toContain(DESKTOP_IPC_CHANNELS.selectHost);
+    expect(fake.invoked.map((entry) => entry.channel)).toContain(DESKTOP_IPC_CHANNELS.upsertHost);
+    expect(fake.invoked.map((entry) => entry.channel)).toContain(DESKTOP_IPC_CHANNELS.removeHost);
+    expect(fake.invoked.map((entry) => entry.channel)).toContain(
+      DESKTOP_IPC_CHANNELS.reconnectHost,
+    );
   });
 
   it("exposes the bridge on the configured global key", () => {

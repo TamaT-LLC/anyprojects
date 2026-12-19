@@ -1,6 +1,7 @@
 export * from "./commands.js";
 export * from "./companion-e2ee.js";
 export * from "./daemon.js";
+export * from "./desktop-hosts.js";
 export * from "./domain.js";
 export * from "./elicitation.js";
 export * from "./engines.js";

@@ -1,6 +1,7 @@
 import {
   type ArenaGroup,
   CHAT_SCOPE,
+  type DesktopHostsSnapshot,
   type EngineCircuitStatus,
   type EngineId,
   type EngineUsageSnapshot,
@@ -30,6 +31,7 @@ import {
   PanelLeft,
   Plus,
   Radio,
+  Server,
   Settings2,
   SquarePen,
   Trash2,
@@ -628,6 +630,8 @@ export interface LeftSidebarProps {
   readonly connectionModeLabel?: ConnectionModeLabel | undefined;
   readonly isDraining?: boolean | undefined;
   readonly onOpenSubscriptions?: (() => void) | undefined;
+  readonly desktopHostsSnapshot?: DesktopHostsSnapshot | null | undefined;
+  readonly onOpenDesktopHosts?: (() => void) | undefined;
 }
 
 const ARENA_STATUS = {
@@ -1861,6 +1865,43 @@ export function LeftSidebar(props: LeftSidebarProps) {
               <span class="ap-unsaved" title="Unsaved project settings draft" />
             </Show>
           </button>
+          <Show when={props.desktopHostsSnapshot}>
+            {(snapshot) => {
+              const endpoint = () => snapshot().endpoint;
+              const tunnelDot = () => {
+                const state = endpoint().tunnelState;
+                if (state === "starting") return "bg-amber-400 animate-pulse";
+                if (state === "error") return "bg-rose-500";
+                return endpoint().isLocal ? "bg-zinc-500" : "bg-sky-400";
+              };
+              return (
+                <button
+                  type="button"
+                  class="ap-nav-row"
+                  data-desktop-host-switcher="true"
+                  title={
+                    endpoint().errorMessage
+                      ? `Host: ${endpoint().hostName} (${endpoint().errorMessage})`
+                      : `Switch host (current: ${endpoint().hostName})`
+                  }
+                  onClick={() => props.onOpenDesktopHosts?.()}
+                >
+                  <Icon name={Server} size={16} />
+                  <span class="min-w-0 flex-1 truncate text-left">{endpoint().hostName}</span>
+                  <Show when={!endpoint().isLocal}>
+                    <span class="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-sky-300">
+                      {endpoint().tunnelState === "starting"
+                        ? "SSH…"
+                        : endpoint().tunnelState === "error"
+                          ? "Err"
+                          : "Remote"}
+                    </span>
+                  </Show>
+                  <span class={`h-2 w-2 shrink-0 rounded-full ${tunnelDot()}`} />
+                </button>
+              );
+            }}
+          </Show>
           <button
             type="button"
             class="ap-nav-row"

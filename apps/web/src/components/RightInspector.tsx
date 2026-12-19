@@ -4,6 +4,7 @@ import {
   type CompanionTransportStatus,
   type DaemonStatusSnapshot,
   type Decision,
+  type DesktopHostsSnapshot,
   type Elicitation,
   type EngineCircuitStatus,
   type EngineId,
@@ -315,6 +316,10 @@ export interface RightInspectorProps {
   readonly onDismissIssuedToken?: (() => void) | undefined;
   readonly onDismissPairingTicket?: (() => void) | undefined;
   readonly onBeginDrain?: (() => void) | undefined;
+  readonly desktopHostsSnapshot?: DesktopHostsSnapshot | null | undefined;
+  readonly onSelectDesktopHost?: ((hostId: string) => void) | undefined;
+  readonly onReconnectDesktopHost?: (() => void) | undefined;
+  readonly onOpenDesktopHosts?: (() => void) | undefined;
   // --- Phase 7 (optional so earlier callers keep compiling) ---
   readonly turns?: Readonly<Record<string, Turn>> | undefined;
   readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
@@ -967,6 +972,10 @@ export function RightInspector(props: RightInspectorProps) {
                   onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
                   onDismissPairingTicket={() => props.onDismissPairingTicket?.()}
                   onBeginDrain={() => props.onBeginDrain?.()}
+                  desktopHostsSnapshot={props.desktopHostsSnapshot}
+                  onSelectDesktopHost={props.onSelectDesktopHost}
+                  onReconnectDesktopHost={props.onReconnectDesktopHost}
+                  onOpenDesktopHosts={props.onOpenDesktopHosts}
                 />
               </LazyPanelBoundary>
             </Match>

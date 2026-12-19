@@ -199,4 +199,34 @@ describe("TrayController", () => {
     controller.setStatus(makeStatus({ activeWorkerCount: 3 }));
     expect(renderCount).toBe(3);
   });
+
+  it("renders host switcher entries and remote-safe menu items when connected to a remote host", () => {
+    const presentation = buildTrayPresentation({
+      connection: { kind: "offline" },
+      update: { kind: "none" },
+      hostSwitcher: {
+        hosts: [
+          { id: "local", name: "This Mac", isLocal: true, detail: "Local daemon" },
+          { id: "host_1", name: "Tanaka Mac mini", isLocal: false, detail: "SSH · tanakamac-mini" },
+        ],
+        activeHostId: "host_1",
+        activeHostName: "Tanaka Mac mini",
+        isRemote: true,
+        tunnelState: "connected",
+      },
+    });
+
+    expect(presentation.title).toBe("Remote");
+    expect(presentation.tooltip).toContain("Tanaka Mac mini");
+    expect(action(presentation.menu, "select_host:local")).toMatchObject({
+      enabled: true,
+    });
+    expect(action(presentation.menu, "select_host:host_1")).toMatchObject({
+      label: "✓ Tanaka Mac mini (SSH · tanakamac-mini)",
+      enabled: false,
+    });
+    expect(action(presentation.menu, "open_hosts")?.enabled).toBe(true);
+    expect(action(presentation.menu, "reconnect_host")?.enabled).toBe(true);
+    expect(action(presentation.menu, "stop_daemon_and_quit")).toBeUndefined();
+  });
 });

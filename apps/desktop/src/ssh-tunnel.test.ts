@@ -1,0 +1,171 @@
+import { EventEmitter } from "node:events";
+import { describe, expect, it } from "vitest";
+import {
+  buildSshFetchLocalTokenArgs,
+  buildSshTunnelArgs,
+  type SpawnedSshProcessLike,
+  SshTunnelManager,
+  type SshTunnelStatusUpdate,
+} from "./ssh-tunnel.js";
+
+class FakeChildProcess extends EventEmitter implements SpawnedSshProcessLike {
+  readonly stderr = new EventEmitter();
+  exitCode: number | null = null;
+  killed = false;
+  signals: (NodeJS.Signals | number | undefined)[] = [];
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.signals.push(signal);
+    this.killed = true;
+    this.exitCode = 0;
+    queueMicrotask(() => {
+      this.emit("exit", 0, typeof signal === "string" ? signal : null);
+    });
+    return true;
+  }
+}
+
+describe("SSH tunnel helpers and manager", () => {
+  it("builds sanitized argv for tunnel and token fetch and rejects option injection", () => {
+    const args = buildSshTunnelArgs(
+      {
+        kind: "ssh",
+        sshTarget: "tanakamac-mini",
+        sshPort: 2222,
+        remotePort: 43_120,
+        identityFile: "~/.ssh/id_ed25519",
+        fetchRemoteLocalToken: true,
+      },
+      54_321,
+    );
+    expect(args).toContain("-N");
+    expect(args).toContain("-T");
+    expect(args).toContain("BatchMode=yes");
+    expect(args).toContain("ExitOnForwardFailure=yes");
+    expect(args).toContain("127.0.0.1:54321:127.0.0.1:43120");
+    expect(args).toContain("-p");
+    expect(args).toContain("2222");
+    expect(args).toContain("-i");
+    expect(args).toContain("~/.ssh/id_ed25519");
+    expect(args[args.length - 1]).toBe("tanakamac-mini");
+
+    const fetchArgs = buildSshFetchLocalTokenArgs({
+      kind: "ssh",
+      sshTarget: "tanakamac-mini",
+      remotePort: 43_120,
+      fetchRemoteLocalToken: true,
+    });
+    expect(fetchArgs[fetchArgs.length - 2]).toBe("tanakamac-mini");
+    expect(fetchArgs[fetchArgs.length - 1]).toContain("local-ws.token");
+
+    expect(() =>
+      buildSshTunnelArgs(
+        {
+          kind: "ssh",
+          sshTarget: "-oProxyCommand=evil",
+          remotePort: 43_120,
+          fetchRemoteLocalToken: true,
+        },
+        54_321,
+      ),
+    ).toThrow(/Invalid SSH target/);
+  });
+
+  it("fetches remote local-ws.token, starts tunnel, emits connected state, and stops cleanly", async () => {
+    const updates: SshTunnelStatusUpdate[] = [];
+    const spawned: FakeChildProcess[] = [];
+
+    const manager = new SshTunnelManager({
+      readyTimeoutMs: 2_000,
+      pollIntervalMs: 5,
+      reconnectBaseMs: 50,
+      onStateChange: (u) => updates.push(u),
+      reservePort: async () => 55_123,
+      probePort: async () => true,
+      execFetchToken: async () => ({
+        stdout: "apl_remote_auto_token_1234567890\n",
+        stderr: "",
+        exitCode: 0,
+      }),
+      spawnProcess: () => {
+        const child = new FakeChildProcess();
+        spawned.push(child);
+        return child;
+      },
+    });
+
+    await manager.activate(
+      "host_tanaka",
+      {
+        kind: "ssh",
+        sshTarget: "tanakamac-mini",
+        remotePort: 43_120,
+        fetchRemoteLocalToken: true,
+      },
+      { needAutoLocalToken: true },
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(updates[0]).toMatchObject({ hostId: "host_tanaka", state: "starting", wsUrl: null });
+    expect(updates[updates.length - 1]).toEqual({
+      hostId: "host_tanaka",
+      state: "connected",
+      wsUrl: "ws://127.0.0.1:55123/ws",
+      fetchedLocalToken: "apl_remote_auto_token_1234567890",
+    });
+
+    await manager.dispose();
+    expect(spawned[0]?.signals).toContain("SIGTERM");
+  });
+
+  it("surfaces stderr on premature tunnel exit and retries automatically", async () => {
+    const updates: SshTunnelStatusUpdate[] = [];
+    let attempt = 0;
+
+    const manager = new SshTunnelManager({
+      readyTimeoutMs: 1_000,
+      pollIntervalMs: 5,
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 50,
+      onStateChange: (u) => updates.push(u),
+      reservePort: async () => 55_200 + attempt,
+      probePort: async () => attempt >= 2,
+      spawnProcess: () => {
+        attempt += 1;
+        const child = new FakeChildProcess();
+        if (attempt === 1) {
+          queueMicrotask(() => {
+            child.stderr.emit("data", "Permission denied (publickey).\n");
+            child.exitCode = 255;
+            child.emit("exit", 255, null);
+          });
+        }
+        return child;
+      },
+    });
+
+    await manager.activate(
+      "host_retry",
+      {
+        kind: "ssh",
+        sshTarget: "tanakamac-mini",
+        remotePort: 43_120,
+        fetchRemoteLocalToken: false,
+      },
+      { needAutoLocalToken: false },
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    await manager.dispose();
+
+    expect(
+      updates.some(
+        (u) => u.state === "error" && u.errorMessage?.includes("Permission denied (publickey)."),
+      ),
+    ).toBe(true);
+    expect(
+      updates.some((u) => u.state === "connected" && u.wsUrl === "ws://127.0.0.1:55201/ws"),
+    ).toBe(true);
+  });
+});

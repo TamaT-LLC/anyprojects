@@ -2,6 +2,7 @@ import {
   CHAT_SCOPE,
   type ChatDestination,
   canDaemonAcceptNewTurns,
+  type DesktopHostsSnapshot,
   type EngineId,
   newConversation,
   type PermissionDecision,
@@ -89,6 +90,7 @@ import type { CreateSubscriptionInput } from "./components/subscription-meta.js"
 import { Tour } from "./components/Tour.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
+import { getDesktopHostsBridge, hasDesktopRemoteBootParam } from "./desktop-bridge.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
 import { createGithubFileResolver, type LocalFileReference } from "./file-references.js";
 import {
@@ -126,6 +128,9 @@ import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js"
 
 const ArenaSplitView = lazy(() =>
   import("./components/ArenaSplitView.js").then((m) => ({ default: m.ArenaSplitView })),
+);
+const DesktopHostsDialog = lazy(() =>
+  import("./components/DesktopHostsDialog.js").then((m) => ({ default: m.DesktopHostsDialog })),
 );
 const MobileHostsSheet = lazy(() =>
   import("./components/MobileHostsSheet.js").then((m) => ({ default: m.MobileHostsSheet })),
@@ -742,17 +747,25 @@ export function App() {
   const [mobileScanningQr, setMobileScanningQr] = createSignal(false);
   const [mobileScanError, setMobileScanError] = createSignal<string | null>(null);
   const [pendingDeepLink, setPendingDeepLink] = createSignal<MobileDeepLinkEvent | null>(null);
+  const desktopHostsBridge = mobileBridge === null ? getDesktopHostsBridge() : null;
+  const [desktopHostsSnapshot, setDesktopHostsSnapshot] = createSignal<DesktopHostsSnapshot | null>(
+    null,
+  );
+  const [desktopHostsOpen, setDesktopHostsOpen] = createSignal(false);
   let appliedScopeLanding = false;
   let pendingHostWsReset = false;
   let disconnectedForMissingUrl = false;
   let switchedEndpointInCurrentTick = false;
   let lastSwitchedSnapshotSeq: number | null = null;
+  let lastDesktopEndpointSignature: string | null = null;
 
   const initialBridgeWsUrl = (() => {
     const raw = mobileBridge?.getActiveWsUrl?.();
     return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
   })();
-  const shouldAutoConnectWs = shouldAutoConnectMobileWs(mobileBridge, initialBridgeWsUrl);
+  const desktopRemoteBootPending = desktopHostsBridge !== null && hasDesktopRemoteBootParam();
+  const shouldAutoConnectWs =
+    !desktopRemoteBootPending && shouldAutoConnectMobileWs(mobileBridge, initialBridgeWsUrl);
   if (!shouldAutoConnectWs) {
     pendingHostWsReset = true;
     disconnectedForMissingUrl = true;
@@ -770,7 +783,7 @@ export function App() {
   const mediaRestoreListeners = new Set<() => void>();
   const mediaSession = createMediaSessionManager({
     getDeliveryMode: () => store.state.mediaDeliveryMode,
-    getHostId: () => mobileActiveHostId() ?? "local",
+    getHostId: () => mobileActiveHostId() ?? desktopHostsSnapshot()?.activeHostId ?? "local",
     preferMp4: () => mobileBridge?.platform === "ios" || isIosWkWebView(),
     requestMediaTicket: (target) => {
       if (!wsClient) {
@@ -975,6 +988,122 @@ export function App() {
 
     onCleanup(() => {
       unsubHostState();
+    });
+  }
+
+  if (desktopHostsBridge) {
+    let receivedDesktopHostEvent = false;
+    let lastDesktopHostId: string | null = null;
+
+    const resetWorkspaceForDesktopHostSwitch = () => {
+      appliedScopeLanding = false;
+      setStartingChat(false);
+      setMovingChat(false);
+      setMoveSource(undefined);
+      setMoveError(undefined);
+      for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
+        if (settlement.kind === "chat" || settlement.kind === "move") {
+          pendingDraftSettlements.delete(cmdId);
+        } else if (settlement.kind === "library") {
+          settlement.settle("Switched hosts before update completed.");
+          pendingDraftSettlements.delete(cmdId);
+        }
+      }
+      store.resetForHostSwitch();
+      mediaSession.disposeAll();
+      setDraftsByThread({});
+      setGoalDraftsByProject({});
+      setArchNewByProject({});
+      setArchEditByProject({});
+      setEntryDraftsByKey({});
+      setPrDraftsByKey({});
+      setSetupScriptDraftsByProject({});
+      setModelDraftsByKey({});
+      setAppliedConfigByKey({});
+    };
+
+    const applyDesktopHostsSnapshot = (snapshot: DesktopHostsSnapshot, isInitial: boolean) => {
+      const hostChanged = lastDesktopHostId !== null && snapshot.activeHostId !== lastDesktopHostId;
+      lastDesktopHostId = snapshot.activeHostId;
+      const endpoint = snapshot.endpoint;
+      const nextSignature = JSON.stringify([
+        endpoint.hostId,
+        endpoint.wsUrl,
+        endpoint.pairingToken,
+        endpoint.localToken,
+        endpoint.trustedWsOrigins,
+        endpoint.allowTailscaleWss,
+      ]);
+
+      batch(() => {
+        setDesktopHostsSnapshot(snapshot);
+        if (hostChanged) {
+          resetWorkspaceForDesktopHostSwitch();
+        }
+      });
+
+      if (!wsClient) {
+        lastDesktopEndpointSignature = nextSignature;
+        return;
+      }
+
+      if (endpoint.wsUrl) {
+        const alreadyOnMatchingLocalBoot =
+          isInitial &&
+          !desktopRemoteBootPending &&
+          endpoint.isLocal &&
+          !disconnectedForMissingUrl &&
+          endpoint.wsUrl === wsClient.wsUrl;
+        if (
+          !alreadyOnMatchingLocalBoot &&
+          (hostChanged ||
+            pendingHostWsReset ||
+            disconnectedForMissingUrl ||
+            nextSignature !== lastDesktopEndpointSignature)
+        ) {
+          const resetSubscription = hostChanged || pendingHostWsReset;
+          pendingHostWsReset = false;
+          disconnectedForMissingUrl = false;
+          wsClient.switchEndpoint({
+            url: endpoint.wsUrl,
+            pairingToken: endpoint.pairingToken,
+            localToken: endpoint.localToken,
+            trustedWsOrigins: endpoint.trustedWsOrigins,
+            allowTailscaleWss: endpoint.allowTailscaleWss,
+            resetSubscription,
+          });
+        }
+      } else {
+        if (hostChanged) {
+          pendingHostWsReset = true;
+        }
+        disconnectedForMissingUrl = true;
+        wsClient.disconnect();
+      }
+      lastDesktopEndpointSignature = nextSignature;
+    };
+
+    desktopHostsBridge
+      .getHosts()
+      .then((snapshot) => {
+        if (!receivedDesktopHostEvent) {
+          applyDesktopHostsSnapshot(snapshot, true);
+        }
+      })
+      .catch(() => {
+        // Ignore bridge initialization failures in degraded environments.
+      });
+
+    const unsubDesktopHosts = desktopHostsBridge.onHostsChanged((snapshot) => {
+      receivedDesktopHostEvent = true;
+      applyDesktopHostsSnapshot(snapshot, false);
+    });
+    const unsubOpenHostsManager = desktopHostsBridge.onOpenHostsManager(() => {
+      setDesktopHostsOpen(true);
+    });
+    onCleanup(() => {
+      unsubDesktopHosts();
+      unsubOpenHostsManager();
     });
   }
 
@@ -2858,7 +2987,7 @@ export function App() {
         />
         <div
           class="ap-workspace"
-          inert={!!pendingAuthGate() || mobileHostsOpen()}
+          inert={!!pendingAuthGate() || mobileHostsOpen() || desktopHostsOpen()}
           data-details-open={panels.right()}
         >
           <Show when={panels.overlay()}>
@@ -2943,10 +3072,15 @@ export function App() {
             onSelectArena={handleSelectArena}
             onCancelReminder={handleCancelReminder}
             listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
-            pickDirectories={(options) =>
-              wsClient?.pickRepositoryDirectories(options) ??
-              Promise.resolve({ supported: false, cancelled: true, paths: [] })
-            }
+            pickDirectories={(options) => {
+              if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
+                return Promise.resolve({ supported: false, cancelled: true, paths: [] });
+              }
+              return (
+                wsClient?.pickRepositoryDirectories(options) ??
+                Promise.resolve({ supported: false, cancelled: true, paths: [] })
+              );
+            }}
             onCreateProject={handleCreateProject}
             onCreateThread={handleCreateThread}
             latestTurnsByThread={latestTurnsByThread()}
@@ -2961,6 +3095,8 @@ export function App() {
             connectionModeLabel={connectionModeLabel()}
             isDraining={isDraining()}
             onOpenSubscriptions={() => openPanel("subs")}
+            desktopHostsSnapshot={desktopHostsSnapshot()}
+            onOpenDesktopHosts={() => setDesktopHostsOpen(true)}
           />
 
           <main
@@ -3176,10 +3312,15 @@ export function App() {
             activeProject={activeProject()}
             repositories={repositories()}
             onRepositoryChange={handleRepositoryChange}
-            pickRepositoryDirectory={(options) =>
-              wsClient?.pickRepositoryDirectories(options) ??
-              Promise.resolve({ supported: false, cancelled: true, paths: [] })
-            }
+            pickRepositoryDirectory={(options) => {
+              if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
+                return Promise.resolve({ supported: false, cancelled: true, paths: [] });
+              }
+              return (
+                wsClient?.pickRepositoryDirectories(options) ??
+                Promise.resolve({ supported: false, cancelled: true, paths: [] })
+              );
+            }}
             listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
             activeTurn={activeTurn()}
             selectedThreadId={store.state.selectedThreadId}
@@ -3290,6 +3431,14 @@ export function App() {
             onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
             onDismissPairingTicket={() => wsClient?.dismissPairingTicket()}
             onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
+            desktopHostsSnapshot={desktopHostsSnapshot()}
+            onSelectDesktopHost={(hostId) => {
+              void desktopHostsBridge?.selectHost(hostId);
+            }}
+            onReconnectDesktopHost={() => {
+              void desktopHostsBridge?.reconnectHost();
+            }}
+            onOpenDesktopHosts={() => setDesktopHostsOpen(true)}
             turns={store.state.turns}
             verificationSpecs={store.state.verificationSpecs}
             verificationRuns={store.state.verificationRuns}
@@ -3387,6 +3536,43 @@ export function App() {
               onRefresh={handleRefreshEngineUsage}
               onClose={() => setUsagePopoverAnchor(null)}
             />
+          )}
+        </Show>
+
+        <Show when={desktopHostsBridge !== null && desktopHostsOpen() && desktopHostsSnapshot()}>
+          {(snapshot) => (
+            <LazyPanelBoundary
+              modal
+              title="Couldn't load Hosts dialog."
+              onDismiss={() => setDesktopHostsOpen(false)}
+            >
+              <DesktopHostsDialog
+                open={desktopHostsOpen()}
+                snapshot={snapshot()}
+                wsStatus={wsClient.status()}
+                onClose={() => setDesktopHostsOpen(false)}
+                onSelectHost={(hostId) =>
+                  desktopHostsBridge
+                    ? desktopHostsBridge.selectHost(hostId)
+                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                }
+                onUpsertHost={(input) =>
+                  desktopHostsBridge
+                    ? desktopHostsBridge.upsertHost(input)
+                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                }
+                onRemoveHost={(hostId) =>
+                  desktopHostsBridge
+                    ? desktopHostsBridge.removeHost(hostId)
+                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                }
+                onReconnectHost={() =>
+                  desktopHostsBridge
+                    ? desktopHostsBridge.reconnectHost()
+                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                }
+              />
+            </LazyPanelBoundary>
           )}
         </Show>
 

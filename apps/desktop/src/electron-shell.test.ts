@@ -24,6 +24,7 @@ import {
 import {
   AnyProjectsDesktopShell,
   type BrowserWindowLike,
+  buildRemoteBootRendererUrl,
   buildRendererUrl,
   type ConfirmRequest,
   createAnyProjectsDesktopShell,
@@ -33,6 +34,7 @@ import {
   type PreventableEvent,
   readLocalWsToken,
 } from "./electron-shell.js";
+import { DesktopHostStore } from "./host-store.js";
 import type { LaunchAgentConfig } from "./launchd.js";
 import type { NativeNotificationSpec } from "./notifications.js";
 import { DESKTOP_IPC_CHANNELS } from "./preload.js";
@@ -64,6 +66,7 @@ function createHarness(
     readonly confirmResult?: boolean;
     readonly initialStatus?: DaemonStatusSnapshot;
     readonly backlog?: DesktopNotificationEvent[];
+    readonly hostStore?: DesktopHostStore;
   } = {},
 ) {
   const appListeners = new Map<string, (() => void)[]>();
@@ -269,6 +272,7 @@ function createHarness(
     preloadPath: "/app/preload.cjs",
     resolveRendererUrl: (status) =>
       buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
+    ...(options.hostStore ? { hostStore: options.hostStore } : {}),
     reconnectDelayMs: 50,
   });
 
@@ -1159,6 +1163,66 @@ describe("createElectronHost", () => {
           },
         },
       ]);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("supports switching to a remote WS host without starting the local daemon and exposes IPC/tray controls", async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-remote-"));
+    try {
+      const hostStore = new DesktopHostStore({
+        dataDir: tmpRoot,
+        generateId: () => "host_tanaka",
+      });
+      const added = hostStore.upsertHost({
+        name: "Tanaka Mac mini",
+        transport: { kind: "ws", wsUrl: "wss://tanakamac-mini.tail26c338.ts.net/ws" },
+        token: "apd_remote_token_123",
+      });
+      expect(added.ok).toBe(true);
+      expect(hostStore.selectHost("host_tanaka").ok).toBe(true);
+
+      const h = createHarness({ hostStore });
+      const { shell } = h;
+
+      await shell.start();
+      // Local daemon must NOT be started when booting directly into a remote host.
+      expect(h.daemonCalls).toEqual([]);
+      expect(h.windows).toHaveLength(1);
+      expect(h.windows[0]?.loadedUrls[0]).toBe(
+        buildRemoteBootRendererUrl("file:///app/web/index.html?port=43120&localToken=apl_local"),
+      );
+      expect(h.windows[0]?.loadedUrls[0]).not.toContain("apd_remote_token_123");
+      expect(h.windows[0]?.loadedUrls[0]).not.toContain("apl_local");
+
+      const getHosts = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.getHosts);
+      const snapshot = (await getHosts?.({})) as {
+        activeHostId: string;
+        endpoint: { wsUrl: string | null; pairingToken: string | null; isLocal: boolean };
+      };
+      expect(snapshot.activeHostId).toBe("host_tanaka");
+      expect(snapshot.endpoint).toMatchObject({
+        isLocal: false,
+        wsUrl: "wss://tanakamac-mini.tail26c338.ts.net/ws",
+        pairingToken: "apd_remote_token_123",
+      });
+
+      // Open hosts manager from tray sends IPC event to renderer
+      await shell.handleTrayAction("open_hosts");
+      expect(
+        h.windows[0]?.sent.some((msg) => msg.channel === DESKTOP_IPC_CHANNELS.openHostsManager),
+      ).toBe(true);
+
+      // Switch back to local via tray starts the local daemon and broadcasts hostsChanged
+      await shell.handleTrayAction("select_host:local");
+      expect(h.daemonCalls).toContain("ensureRunning");
+      expect(shell.getHostsSnapshot().activeHostId).toBe("local");
+      expect(
+        h.windows[0]?.sent.some((msg) => msg.channel === DESKTOP_IPC_CHANNELS.hostsChanged),
+      ).toBe(true);
+
+      await shell.dispose();
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
