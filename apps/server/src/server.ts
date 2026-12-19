@@ -242,6 +242,8 @@ export interface StartServerOptions {
   readonly subscriptionTickIntervalMs?: number;
   /** Phase 5: injectable `tailscale` CLI runner. */
   readonly tailscaleRunner?: CommandRunner;
+  /** Phase 5: allow invoking the real `tailscale` CLI when `tailscaleRunner` is omitted (defaults to false under Vitest/test env). */
+  readonly enableTailscale?: boolean;
   /** Phase 5: daemon version reported on `control.sock` status (default "0.1.0"). */
   readonly version?: string;
   /** Phase 5 test hook: invoked once `DaemonLifecycle` is created during startup. */
@@ -680,8 +682,24 @@ export async function startAnyProjectsServer(
         });
 
         const devicePairing = new DevicePairingService({ store: mainDb });
+        const isTestProcess =
+          Boolean(process.env["VITEST"]) ||
+          process.env["NODE_ENV"] === "test" ||
+          options.env?.["NODE_ENV"] === "test";
+        const tailscaleCliEnabled =
+          options.enableTailscale ?? (options.tailscaleRunner !== undefined || !isTestProcess);
+        const disabledTailscaleRunner: CommandRunner = async () => ({
+          stdout: "",
+          stderr: "tailscale CLI disabled in test environment",
+          exitCode: 127,
+          executionError: true,
+        });
         const tailscale = new TailscaleService(
-          options.tailscaleRunner !== undefined ? { runner: options.tailscaleRunner } : {},
+          options.tailscaleRunner !== undefined
+            ? { runner: options.tailscaleRunner }
+            : tailscaleCliEnabled
+              ? {}
+              : { runner: disabledTailscaleRunner },
         );
         const hostIdentity = await loadOrCreateHostIdentity(dataDir);
         const cloudflared = new CloudflaredService({
@@ -1079,7 +1097,7 @@ export async function startAnyProjectsServer(
         };
         if (options.tailscaleRunner !== undefined) {
           await refreshTailscale();
-        } else {
+        } else if (tailscaleCliEnabled) {
           void refreshTailscale().catch(() => undefined);
         }
 

@@ -51,6 +51,7 @@ async function main(): Promise<void> {
   try {
     const handle = await startAnyProjectsServer({
       enableCaffeinate: true,
+      enableTailscale: true,
       ...(args.host !== undefined ? { host: args.host } : {}),
       ...(args.port !== undefined
         ? { port: args.port }
