@@ -428,6 +428,32 @@ describe("MCP tool catalog", () => {
       resolveMcpBridgeLaunchSpec({ controlSockPath: "/tmp/s.sock", capabilityToken: "" }),
     ).toThrow(/capabilityToken/);
   });
+
+  it("includes ELECTRON_RUN_AS_NODE=1 in launch spec env when daemon runs under Electron-as-Node", () => {
+    const prev = process.env["ELECTRON_RUN_AS_NODE"];
+    process.env["ELECTRON_RUN_AS_NODE"] = "1";
+    try {
+      const electronSpec = resolveMcpBridgeLaunchSpec({
+        controlSockPath: "/tmp/control.sock",
+        capabilityToken: "tok_electron",
+      });
+      expect(electronSpec.env["ELECTRON_RUN_AS_NODE"]).toBe("1");
+
+      // Explicit custom nodeExecPath does not force ELECTRON_RUN_AS_NODE
+      const customNodeSpec = resolveMcpBridgeLaunchSpec({
+        controlSockPath: "/tmp/control.sock",
+        capabilityToken: "tok_node",
+        nodeExecPath: "/usr/local/bin/node",
+      });
+      expect(customNodeSpec.env["ELECTRON_RUN_AS_NODE"]).toBeUndefined();
+    } finally {
+      if (prev === undefined) {
+        delete process.env["ELECTRON_RUN_AS_NODE"];
+      } else {
+        process.env["ELECTRON_RUN_AS_NODE"] = prev;
+      }
+    }
+  });
 });
 
 describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
