@@ -5,6 +5,7 @@ import {
   createSignal,
   For,
   Index,
+  type JSX,
   Match,
   on,
   onCleanup,
@@ -34,6 +35,7 @@ const MAX_HIGHLIGHT_LINES = 1000;
 const COPY_FEEDBACK_MS = 1600;
 
 export interface MarkdownMediaContext {
+  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
   readonly mediaSession?: MediaSessionManager | undefined;
@@ -81,6 +83,7 @@ function FileReferenceView(props: {
   label: string;
   reference: LocalFileReference;
   href: string | null;
+  renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
 }) {
   const [showPath, setShowPath] = createSignal(false);
   const [copyStatus, setCopyStatus] = createSignal("");
@@ -128,6 +131,7 @@ function FileReferenceView(props: {
           <code class="ap-md-inline-code">{caption()}</code> <small>Host path</small>
         </Show>
       </button>
+      {props.renderSharedFilePreview?.(props.reference)}
       <Show when={showPath()}>
         <span class="ap-md-file-path">
           <code class="ap-md-inline-code">{target()}</code>
@@ -210,6 +214,7 @@ function InlineTokenView(props: {
               label={label()}
               reference={t().reference}
               href={props.media?.resolveFileReferenceUrl?.(t().reference) ?? null}
+              renderSharedFilePreview={props.media?.renderSharedFilePreview}
             />
           );
         }}
@@ -812,6 +817,7 @@ function BlockView(props: {
 }
 
 export interface MarkdownRendererProps {
+  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly text: string;
   readonly streaming?: boolean;
@@ -841,6 +847,7 @@ export function MarkdownRenderer(props: MarkdownRendererProps) {
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const mediaContext: MarkdownMediaContext = {
+    renderSharedFilePreview: (file) => props.renderSharedFilePreview?.(file),
     resolveFileReferenceUrl: (file) => props.resolveFileReferenceUrl?.(file) ?? null,
     resolveMediaArtifact: (src: string) => {
       if (props.resolveMediaArtifact) {

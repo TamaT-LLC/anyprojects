@@ -8,7 +8,10 @@ import {
   type ElicitationResponseContent,
   type EngineId,
   type ExtraAllowedCommandRule,
+  type FilePreviewAction,
+  type FilePreviewResult,
   isClientFrameAllowedForAuthContext,
+  isFilePreviewResult,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   type MaxRepairAttempts,
   type MediaErrorCode,
@@ -227,6 +230,15 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
+  if (t === "filePreview.result") {
+    return (
+      typeof obj.requestId === "string" &&
+      isFilePreviewResult((value as { result?: unknown }).result)
+    );
+  }
+  if (t === "filePreview.revoked") {
+    return "id" in value && typeof value.id === "string" && value.id.length <= 128;
+  }
   if (t === "stream" || t === "delta") {
     return true;
   }
@@ -687,6 +699,29 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
   const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
   const directoryPickRequests = new Map<string, (value: PickRepositoryDirectoriesResult) => void>();
+  const [revokedSharedFileId, setRevokedSharedFileId] = createSignal<string>();
+  const filePreviewRequests = new Map<string, (value: FilePreviewResult | null) => void>();
+  function requestFilePreview(action: FilePreviewAction): Promise<FilePreviewResult> {
+    const frame: Extract<ClientFrame, { t: "filePreview.request" }> = {
+      t: "filePreview.request",
+      requestId: ulid(),
+      action,
+    };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return Promise.resolve({ kind: "unavailable" });
+    }
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => finish(null), 5000);
+      function finish(value: FilePreviewResult | null) {
+        clearTimeout(timeout);
+        filePreviewRequests.delete(frame.requestId);
+        if (value) resolve(value);
+        else reject(new Error("File preview connection is unavailable."));
+      }
+      filePreviewRequests.set(frame.requestId, finish);
+      if (!sendFrame(frame)) finish(null);
+    });
+  }
   type MediaResponseFrame = Extract<
     ServerFrame,
     { t: "mediaTicket" | "mediaOpened" | "mediaChunk" | "mediaHistory" }
@@ -861,6 +896,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     for (const id of catalogRequests.keys()) finishModels(id);
     for (const id of commandCatalogRequests.keys()) finishCommands(id);
     rejectPendingMediaRequests("WebSocket connection closed.");
+    for (const finish of filePreviewRequests.values()) finish(null);
   }
 
   function loadModels(engine: EngineId, threadId?: string): Promise<ModelCatalog> {
@@ -1152,6 +1188,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           paths: parsed.paths,
           ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
         });
+        return;
+      }
+      if (parsed.t === "filePreview.result") {
+        filePreviewRequests.get(parsed.requestId)?.(parsed.result);
+        return;
+      }
+      if (parsed.t === "filePreview.revoked") {
+        setRevokedSharedFileId(parsed.id);
         return;
       }
       if (parsed.t === "modelCatalog") {
@@ -2638,6 +2682,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    requestFilePreview,
+    revokedSharedFileId,
     requestMediaTicket,
     openMediaTransfer,
     readMediaChunk,

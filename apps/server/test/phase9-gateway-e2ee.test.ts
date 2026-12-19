@@ -11,6 +11,7 @@ import {
   type E2eeBoxFrame,
   type E2eeServerAuthOkPayload,
   type E2eeServerHelloFrame,
+  type FilePreviewAction,
   LOCAL_AUTH_CONTEXT,
   LOCAL_WS_TOKEN_HEADER,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
@@ -589,6 +590,129 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       e2eeGateway,
     };
   }
+
+  it("delivers a Mac-selected text snapshot only to its paired Full device over E2EE and revokes it live", async () => {
+    const harness = await createFullHarness();
+    const rootPath = makeTempDir("file-preview-project-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: rootPath });
+    await harness.commandQueue.enqueueClientCommand("create-preview-project", {
+      type: "CreateProject",
+      projectId: "preview-project",
+      primaryThreadId: "preview-coordinator",
+      name: "Preview Test",
+      repoId: "preview-repo",
+      rootPath,
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "codex",
+      defaultWorkerEngine: "codex",
+    });
+    const local = await TestWsClient.connect(harness.gateway.baseWsUrl, {
+      headers: { [LOCAL_WS_TOKEN_HEADER]: harness.gateway.localWsToken, Origin: "file://" },
+    });
+    cleanups.push(() => local.close());
+    const lan = harness.e2eeGateway.getLanPort();
+    if (!lan) throw new Error("Missing E2EE LAN port");
+    const connect = async (scope: "full" | "supervisor") => {
+      const client = await connectE2eeClient({
+        port: lan,
+        hostId: harness.hostIdentity.hostId,
+        ticket: harness.pairing.issuePairingTicket({
+          hostId: harness.hostIdentity.hostId,
+          hostName: "Test Mac",
+          hostPubKey: harness.hostIdentity.hostPublicKeyBase64Url,
+          routes: [],
+          scope,
+        }),
+      });
+      cleanups.push(() => client.close());
+      client.sendFrame({ t: "clientPresence", foreground: true });
+      client.sendFrame({ t: "subscribe", projectId: "preview-project", liveThreads: [] });
+      await client.waitForFrame((f) => f.t === "snapshot");
+      return client;
+    };
+    const [phone, otherPhone, supervisor] = await Promise.all([
+      connect("full"),
+      connect("full"),
+      connect("supervisor"),
+    ]);
+    local.send({ t: "subscribe", projectId: "preview-project", liveThreads: [] });
+    await local.waitFor((f) => f.t === "snapshot");
+    const result =
+      (requestId: string) =>
+      (f: ServerFrame): f is Extract<ServerFrame, { t: "filePreview.result" }> =>
+        f.t === "filePreview.result" && f.requestId === requestId;
+    const localCall = async (requestId: string, action: FilePreviewAction) => {
+      local.send({ t: "filePreview.request", requestId, action });
+      const frame = await local.waitFor(result(requestId));
+      if (frame.t !== "filePreview.result") throw new Error("Missing preview result");
+      return frame.result;
+    };
+    const remoteCall = async (
+      client: typeof phone,
+      requestId: string,
+      action: FilePreviewAction,
+    ) => {
+      client.sendFrame({ t: "filePreview.request", requestId, action });
+      const frame = await client.waitForFrame(result(requestId));
+      if (frame.t !== "filePreview.result") throw new Error("Missing preview result");
+      return frame.result;
+    };
+    const share = {
+      kind: "share" as const,
+      projectId: "preview-project",
+      path: join(rootPath, "saved.ts"),
+      deviceId: phone.deviceId,
+      text: "const selectedByOwner = true;",
+    };
+    expect(await localCall("outside", { ...share, path: "/outside/another.ts" })).toEqual({
+      kind: "unavailable",
+    });
+    expect(await remoteCall(phone, "remote-cannot-share", share)).toEqual({ kind: "unavailable" });
+    const published = await localCall("publish", share);
+    if (published.kind !== "share") throw new Error("Local sharing failed");
+    const id = published.file.id;
+    expect(JSON.stringify(published)).not.toContain(share.text);
+    expect(
+      await remoteCall(otherPhone, "wrong-device-list", {
+        kind: "list",
+        projectId: share.projectId,
+      }),
+    ).toEqual({ kind: "list", files: [] });
+    expect(await remoteCall(otherPhone, "wrong-device-read", { kind: "read", id })).toEqual({
+      kind: "unavailable",
+    });
+    expect(await remoteCall(supervisor, "supervisor-read", { kind: "read", id })).toEqual({
+      kind: "unavailable",
+    });
+    expect(await remoteCall(phone, "read", { kind: "read", id })).toMatchObject({
+      kind: "read",
+      file: { id, text: share.text },
+    });
+    const replacement = await localCall("replace", { ...share, text: "const fresh = true;" });
+    if (replacement.kind !== "share") throw new Error("Replacement sharing failed");
+    const newId = replacement.file.id;
+    expect(await phone.waitForFrame((f) => f.t === "filePreview.revoked" && f.id === id)).toEqual({
+      t: "filePreview.revoked",
+      id,
+    });
+    expect(await remoteCall(phone, "after-replacement", { kind: "read", id })).toEqual({
+      kind: "unavailable",
+    });
+    expect(await remoteCall(phone, "read-new", { kind: "read", id: newId })).toMatchObject({
+      kind: "read",
+      file: { id: newId, text: "const fresh = true;" },
+    });
+    expect(await localCall("revoke", { kind: "revoke", id: newId })).toEqual({ kind: "revoked" });
+    expect(
+      await phone.waitForFrame((f) => f.t === "filePreview.revoked" && f.id === newId),
+    ).toEqual({
+      t: "filePreview.revoked",
+      id: newId,
+    });
+    expect(await remoteCall(phone, "after-revocation", { kind: "read", id: newId })).toEqual({
+      kind: "unavailable",
+    });
+  });
 
   it("enforces immutable deliveryTransport, isolates SnapshotBroadcastCache, and enforces INV-MED-001", async () => {
     const dir = makeTempDir("p9-media-files-");
