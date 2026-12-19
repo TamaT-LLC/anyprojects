@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isClientFrameAllowedForAuthContext } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -113,5 +116,68 @@ describe("モデル一覧の取得", () => {
       false,
     );
     expect(isClientFrameAllowedForAuthContext(request, { ...device, scope: "full" })).toBe(true);
+  });
+  it("対象エンジンがターン実行中の間はCLI起動を避け、終了後に取得を再開する", async () => {
+    let busy = true;
+    const runCli = vi.fn(async () => ({
+      stdout: "gemini-4-neon-medium\tGemini Neon (Medium)\n",
+    }));
+    const catalog = createModelCatalog(undefined, {
+      isEngineBusy: (engine) => engine === "antigravity" && busy,
+      runCli,
+      ttlMs: 0,
+    });
+
+    expect(await catalog("antigravity")).toEqual({ antigravity: { models: [] } });
+    expect(runCli).not.toHaveBeenCalled();
+
+    busy = false;
+    expect(await catalog("antigravity")).toEqual({
+      antigravity: { models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }] },
+    });
+    expect(runCli).toHaveBeenCalledTimes(1);
+
+    // Once cached, expires -> busy again returns lastNonEmpty without spawning CLI
+    busy = true;
+    expect(await catalog("antigravity")).toEqual({
+      antigravity: { models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }] },
+    });
+    expect(runCli).toHaveBeenCalledTimes(1);
+
+    // Codex local models_cache.json is still read without spawning CLI even when codex is busy
+    const codexHome = mkdtempSync(join(tmpdir(), "anyprojects-codex-busy-"));
+    const prevCodexHome = process.env["CODEX_HOME"];
+    process.env["CODEX_HOME"] = codexHome;
+    try {
+      writeFileSync(
+        join(codexHome, "models_cache.json"),
+        JSON.stringify({
+          models: [
+            {
+              visibility: "list",
+              slug: "gpt-5.4",
+              display_name: "GPT 5.4",
+              supported_reasoning_levels: [{ effort: "medium" }, { effort: "high" }],
+            },
+          ],
+        }),
+        "utf8",
+      );
+      const defaultCatalog = createModelCatalog(undefined, {
+        isEngineBusy: () => true,
+      });
+      expect(await defaultCatalog("codex")).toEqual({
+        codex: {
+          models: [{ id: "gpt-5.4", label: "GPT 5.4", efforts: ["medium", "high"] }],
+        },
+      });
+    } finally {
+      if (prevCodexHome === undefined) {
+        delete process.env["CODEX_HOME"];
+      } else {
+        process.env["CODEX_HOME"] = prevCodexHome;
+      }
+      rmSync(codexHome, { recursive: true, force: true });
+    }
   });
 });

@@ -406,4 +406,186 @@ describe("ACP quota & usage parsing", () => {
       }
     },
   );
+
+  it.skipIf(process.platform === "win32")(
+    "resolves agy usage --json promptly and reaps orphan MCP grandchildren holding stdout open",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "anyprojects-quota-probe-holdfd-"));
+      const childPidFile = join(dir, "mcp-grandchild.pid");
+      const fallbackMarker = join(dir, "fallback-called");
+      const agyPath = join(dir, "agy");
+
+      const sampleUsageJson = JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remaining_fraction: 0.75,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+
+      writeFileSync(
+        agyPath,
+        [
+          "#!/bin/sh",
+          // Keep stdout/stderr inherited on background child and synchronously record $! before exit 0.
+          "sleep 30 &",
+          `printf '%s' "$!" > ${JSON.stringify(childPidFile)}`,
+          `printf '%s\\n' '${sampleUsageJson}'`,
+          "exit 0",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(agyPath, 0o755);
+
+      const originalPath = process.env["PATH"] ?? "";
+      process.env["PATH"] = `${dir}:${originalPath}`;
+      const startedAt = Date.now();
+      try {
+        const result = await probeEngineQuota("antigravity", {
+          timeoutMs: 5_000,
+          sigkillGraceMs: 200,
+          spec: {
+            engine: "antigravity",
+            command: process.execPath,
+            args: [
+              "-e",
+              `require("node:fs").writeFileSync(${JSON.stringify(fallbackMarker)}, "1"); process.exit(1);`,
+            ],
+          },
+        });
+        const elapsedMs = Date.now() - startedAt;
+        expect(result.ok).toBe(true);
+        expect(result.quotaSource).toBe("cli_usage");
+        expect(result.pools).toHaveLength(1);
+        expect(result.pools[0]?.meters[0]?.usedPercent).toBe(25);
+        expect(elapsedMs).toBeLessThan(3_000);
+        expect(() => readFileSync(fallbackMarker, "utf8")).toThrow();
+
+        await expect
+          .poll(
+            () => {
+              try {
+                const pid = Number(readFileSync(childPidFile, "utf8").trim());
+                if (!Number.isInteger(pid) || pid <= 0) return false;
+                process.kill(pid, 0);
+                return false;
+              } catch (err) {
+                return (err as NodeJS.ErrnoException).code === "ESRCH";
+              }
+            },
+            { timeout: 3_000, interval: 20 },
+          )
+          .toBe(true);
+      } finally {
+        process.env["PATH"] = originalPath;
+        try {
+          const pid = Number(readFileSync(childPidFile, "utf8").trim());
+          if (Number.isInteger(pid) && pid > 0) {
+            process.kill(pid, "SIGKILL");
+          }
+        } catch {
+          // Already reaped.
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "passes --include-default-customizations=false on antigravity ACP fallback probe and reaps worker grandchildren",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "anyprojects-quota-probe-acpfb-"));
+      const argsFile = join(dir, "acp-args.json");
+      const workerPidFile = join(dir, "acp-worker.pid");
+      const agyStubJs = join(dir, "agy-stub.js");
+      const agyPath = join(dir, "agy");
+
+      writeFileSync(
+        agyStubJs,
+        [
+          'const { spawn } = require("node:child_process");',
+          'const fs = require("node:fs");',
+          'const readline = require("node:readline");',
+          "const argv = process.argv.slice(2);",
+          'if (argv[0] === "usage") { process.exit(1); }',
+          `fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(argv));`,
+          'const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });',
+          `fs.writeFileSync(${JSON.stringify(workerPidFile)}, String(worker.pid));`,
+          "const rl = readline.createInterface({ input: process.stdin });",
+          'rl.on("line", (line) => {',
+          "  const msg = JSON.parse(line);",
+          "  if (msg.id === 1) {",
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: {} } }) + "\\n");',
+          "  } else if (msg.id === 3) {",
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { sessionId: "s1", _meta: { antigravity: { tier: { name: "Google AI Ultra" } } } } }) + "\\n");',
+          "  }",
+          "});",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        agyPath,
+        `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(agyStubJs)} "$@"\n`,
+        "utf8",
+      );
+      chmodSync(agyPath, 0o755);
+
+      const originalPath = process.env["PATH"] ?? "";
+      process.env["PATH"] = `${dir}:${originalPath}`;
+      try {
+        const result = await probeEngineQuota("antigravity", {
+          timeoutMs: 4_000,
+          sigkillGraceMs: 200,
+        });
+        expect(result.ok).toBe(true);
+        expect(result.quotaSource).toBe("tier_only");
+        expect(result.planLabel).toBe("Google AI Ultra");
+        const recordedArgs = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+        expect(recordedArgs).toContain("--include-default-customizations=false");
+
+        const workerPid = Number(readFileSync(workerPidFile, "utf8").trim());
+        expect(Number.isInteger(workerPid) && workerPid > 0).toBe(true);
+        await expect
+          .poll(
+            () => {
+              try {
+                process.kill(workerPid, 0);
+                return false;
+              } catch (err) {
+                return (err as NodeJS.ErrnoException).code === "ESRCH";
+              }
+            },
+            { timeout: 3_000, interval: 20 },
+          )
+          .toBe(true);
+      } finally {
+        process.env["PATH"] = originalPath;
+        try {
+          const workerPid = Number(readFileSync(workerPidFile, "utf8").trim());
+          if (Number.isInteger(workerPid) && workerPid > 0) {
+            process.kill(workerPid, "SIGKILL");
+          }
+        } catch {
+          // Already reaped.
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -109,7 +109,7 @@ describe("buildLaunchAgentPlist", () => {
       "<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>",
     );
     expect(xml).toContain("<key>RunAtLoad</key>\n\t<true/>");
-    expect(xml).toContain("<key>ProcessType</key>\n\t<string>Background</string>");
+    expect(xml).toContain("<key>ProcessType</key>\n\t<string>Interactive</string>");
     expect(xml).toContain(
       `<key>StandardOutPath</key>\n\t<string>${baseConfig.stdoutPath}</string>`,
     );

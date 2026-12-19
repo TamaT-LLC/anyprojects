@@ -216,4 +216,77 @@ describe("EngineUsageService & MainDb consumption aggregation", () => {
 
     db.close();
   });
+
+  it("defers subprocess quota probes while an engine has an active turn without burning refresh cooldown", async () => {
+    const db = new MainDb(":memory:");
+    let nowMs = 1_800_000_000_000;
+    let antigravityBusy = true;
+
+    const probeQuota = vi.fn(async (engine) => ({
+      engine,
+      ok: true,
+      quotaSource: "cli_usage" as const,
+      planLabel: engine === "antigravity" ? "Google AI Ultra" : null,
+      pools: [
+        {
+          poolId: "gemini_models",
+          label: "Gemini Models",
+          description: null,
+          state: "available" as const,
+          modelHint: null,
+          meters: [
+            {
+              meterId: "gemini-5h",
+              label: "5-hour limit",
+              usedPercent: 10,
+              used: null,
+              limit: null,
+              remaining: null,
+              unit: null,
+              window: "PT5H",
+              resetsAt: nowMs + 3_600_000,
+              status: "ok" as const,
+            },
+          ],
+        },
+      ],
+      fetchedAt: nowMs,
+    }));
+
+    const service = new EngineUsageService({
+      mainDb: db,
+      isEngineBusy: (engine) => engine === "antigravity" && antigravityBusy,
+      probeQuota,
+      now: () => nowMs,
+    });
+
+    const whileBusy = await service.refresh({ engine: "antigravity", force: false });
+    expect(probeQuota).not.toHaveBeenCalled();
+    expect(whileBusy.engines.antigravity.pools).toHaveLength(0);
+
+    // Rapid repeated live-only refresh while busy is throttled for 3s,
+    // yet once busy clears, non-forced subprocess probe still runs immediately!
+    const requestLiveQuota = vi.fn(async () => null);
+    const throttledService = new EngineUsageService({
+      mainDb: db,
+      requestLiveQuota,
+      isEngineBusy: (engine) => engine === "antigravity" && antigravityBusy,
+      probeQuota,
+      now: () => nowMs,
+    });
+    await throttledService.refresh({ engine: "antigravity", force: false });
+    nowMs += 500;
+    await throttledService.refresh({ engine: "antigravity", force: false });
+    expect(requestLiveQuota).toHaveBeenCalledTimes(1);
+
+    // 1 second later the turn finishes: non-forced refresh must still run immediately because
+    // the skipped busy refresh did not consume the 15s subprocess probe cooldown.
+    antigravityBusy = false;
+    nowMs += 500;
+    const afterTurn = await throttledService.refresh({ engine: "antigravity", force: false });
+    expect(probeQuota).toHaveBeenCalledTimes(1);
+    expect(afterTurn.engines.antigravity.pools).toHaveLength(1);
+
+    db.close();
+  });
 });

@@ -19,15 +19,19 @@ const DEFAULT_CLI_USAGE_TIMEOUT_MS = 15_000;
 const DEFAULT_CLI_SIGKILL_GRACE_MS = 1_500;
 const MAX_CLI_STDERR_BYTES = 16 * 1024;
 
-async function execCliUsageCommand(
+export interface ExecCliUsageCommandOptions {
+  readonly timeoutMs: number;
+  readonly maxBuffer: number;
+  readonly sigkillGraceMs?: number;
+  readonly cwd?: string;
+}
+
+export async function execCliUsageCommand(
   command: string,
   args: readonly string[],
-  options: {
-    readonly timeoutMs: number;
-    readonly maxBuffer: number;
-    readonly sigkillGraceMs: number;
-  },
+  options: ExecCliUsageCommandOptions,
 ): Promise<{ readonly stdout: string }> {
+  const sigkillGraceMs = options.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
   const useProcessGroup = process.platform !== "win32";
   return new Promise<{ readonly stdout: string }>((resolveExec, rejectExec) => {
     let settled = false;
@@ -37,8 +41,14 @@ async function execCliUsageCommand(
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let postExitDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    let leaderExit: {
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    } | null = null;
 
     const child = spawn(command, [...args], {
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env },
       ...(useProcessGroup ? { detached: true } : {}),
@@ -83,6 +93,13 @@ async function execCliUsageCommand(
       }
     };
 
+    const clearPostExitDrainTimer = (): void => {
+      if (postExitDrainTimer !== undefined) {
+        clearTimeout(postExitDrainTimer);
+        postExitDrainTimer = undefined;
+      }
+    };
+
     const terminate = (): void => {
       if (terminating || !isGroupAlive()) {
         return;
@@ -95,7 +112,7 @@ async function execCliUsageCommand(
           if (isGroupAlive()) {
             sendSignal("SIGKILL");
           }
-        }, options.sigkillGraceMs);
+        }, sigkillGraceMs);
         killTimer.unref();
       }
     };
@@ -104,6 +121,7 @@ async function execCliUsageCommand(
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
+      clearPostExitDrainTimer();
       resolveExec({ stdout });
     };
 
@@ -111,7 +129,26 @@ async function execCliUsageCommand(
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
+      clearPostExitDrainTimer();
       rejectExec(err);
+    };
+
+    const settleFromExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      clearPostExitDrainTimer();
+      clearKillTimerIfDone();
+      if (settled) return;
+      if (code === 0 && signal === null) {
+        finishOk(Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"));
+        return;
+      }
+      const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
+      const reason =
+        signal !== null ? `killed with signal ${signal}` : `exited with code ${String(code)}`;
+      finishErr(
+        new Error(
+          `${command} ${args.join(" ")} ${reason}${stderrText.length > 0 ? `: ${stderrText.slice(0, 300)}` : ""}`,
+        ),
+      );
     };
 
     const timeoutTimer = setTimeout(() => {
@@ -143,27 +180,33 @@ async function execCliUsageCommand(
       stderrBytes += slice.byteLength;
     });
 
-    child.once("exit", clearKillTimerIfDone);
+    child.once("exit", (code, signal) => {
+      leaderExit = { code, signal };
+      clearKillTimerIfDone();
+      if (settled) return;
+      // Reap any leftover process-group descendants (e.g. `agy` background MCP servers)
+      // that inherited stdout/stderr pipe descriptors so `close` is not held open until timeout.
+      if (isGroupAlive()) {
+        terminate();
+      }
+      if (postExitDrainTimer === undefined) {
+        postExitDrainTimer = setTimeout(() => {
+          postExitDrainTimer = undefined;
+          child.stdout.destroy();
+          child.stderr.destroy();
+          settleFromExit(code, signal);
+        }, sigkillGraceMs + 250);
+        postExitDrainTimer.unref();
+      }
+    });
 
     child.once("error", (err) => {
+      terminate();
       finishErr(err);
     });
 
     child.once("close", (code, signal) => {
-      clearKillTimerIfDone();
-      if (settled) return;
-      if (code === 0 && signal === null) {
-        finishOk(Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"));
-        return;
-      }
-      const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
-      const reason =
-        signal !== null ? `killed with signal ${signal}` : `exited with code ${String(code)}`;
-      finishErr(
-        new Error(
-          `${command} ${args.join(" ")} ${reason}${stderrText.length > 0 ? `: ${stderrText.slice(0, 300)}` : ""}`,
-        ),
-      );
+      settleFromExit(leaderExit ? leaderExit.code : code, leaderExit ? leaderExit.signal : signal);
     });
   });
 }
@@ -695,10 +738,20 @@ async function probeAcpEngineQuota(
     readonly maxStdoutLineLength?: number;
   },
 ): Promise<EngineQuotaProbeResult> {
-  const spec = options?.spec ?? getDefaultEngineSpawnSpec(engine);
+  const baseSpec = options?.spec ?? getDefaultEngineSpawnSpec(engine);
+  const spec: EngineSpawnSpec =
+    options?.spec === undefined &&
+    engine === "antigravity" &&
+    !baseSpec.args.includes("--include-default-customizations=false")
+      ? {
+          ...baseSpec,
+          args: [...baseSpec.args, "--include-default-customizations=false"],
+        }
+      : baseSpec;
   const timeoutMs = options?.timeoutMs ?? 8_000;
   const cwd = options?.cwd ?? process.cwd();
   const maxStdoutLineLength = options?.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
+  const useProcessGroup = process.platform !== "win32";
 
   return new Promise<EngineQuotaProbeResult>((resolveProbe) => {
     let settled = false;
@@ -710,7 +763,40 @@ async function probeAcpEngineQuota(
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env },
+      ...(useProcessGroup ? { detached: true } : {}),
     });
+
+    const isLeaderAlive = (): boolean => child.exitCode === null && child.signalCode === null;
+
+    const isGroupAlive = (): boolean => {
+      if (!useProcessGroup || child.pid === undefined) {
+        return isLeaderAlive();
+      }
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const sendProbeSignal = (signal: "SIGTERM" | "SIGKILL"): void => {
+      if (useProcessGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          if (!isLeaderAlive()) {
+            return;
+          }
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Process already exited.
+      }
+    };
 
     const stderrChunks: string[] = [];
     child.stderr.setEncoding("utf8");
@@ -737,23 +823,21 @@ async function probeAcpEngineQuota(
       clearTimeout(timer);
       detachStdout?.();
       detachStdout = undefined;
-      if (child.exitCode === null && child.signalCode === null && !child.killed) {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Process already exited.
-        }
-        const killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Process already exited.
+      if (isGroupAlive()) {
+        sendProbeSignal("SIGTERM");
+        if (isGroupAlive()) {
+          const killTimer = setTimeout(() => {
+            if (isGroupAlive()) {
+              sendProbeSignal("SIGKILL");
             }
-          }
-        }, 1_500);
-        killTimer.unref();
-        child.once("exit", () => clearTimeout(killTimer));
+          }, 1_500);
+          killTimer.unref();
+          child.once("exit", () => {
+            if (!isGroupAlive()) {
+              clearTimeout(killTimer);
+            }
+          });
+        }
       }
       resolveProbe(result);
     };
@@ -1035,6 +1119,7 @@ export async function probeEngineQuota(
     readonly cwd?: string;
     readonly timeoutMs?: number;
     readonly sigkillGraceMs?: number;
+    readonly shouldAbortFallback?: () => boolean;
   },
 ): Promise<EngineQuotaProbeResult> {
   const sigkillGraceMs = options?.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
@@ -1047,6 +1132,9 @@ export async function probeEngineQuota(
       sigkillGraceMs,
     );
     if (cliResult.ok && cliResult.pools.length > 0) {
+      return cliResult;
+    }
+    if (options?.shouldAbortFallback?.()) {
       return cliResult;
     }
     // Fall back to ACP tier detection when `agy usage --json` is unavailable or returns no groups.

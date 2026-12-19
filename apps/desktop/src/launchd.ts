@@ -205,7 +205,7 @@ export function buildLaunchAgentPlist(config: LaunchAgentConfig): string {
     plistKey("RunAtLoad", "\t"),
     "\t<true/>",
     plistKey("ProcessType", "\t"),
-    plistString("Background", "\t"),
+    plistString("Interactive", "\t"),
     ...(config.workingDirectory
       ? [plistKey("WorkingDirectory", "\t"), plistString(config.workingDirectory, "\t")]
       : []),
