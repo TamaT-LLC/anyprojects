@@ -249,6 +249,18 @@ export type ToolCallStartedEvent = DomainEventBase<
   }
 >;
 
+export type ToolCallUpdatedEvent = DomainEventBase<
+  "ToolCallUpdated",
+  {
+    readonly toolCallId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly toolName?: string;
+    readonly toolKind?: string;
+    readonly inputSummary?: string;
+  }
+>;
+
 export type ToolCallCompletedEvent = DomainEventBase<
   "ToolCallCompleted",
   {
@@ -257,6 +269,9 @@ export type ToolCallCompletedEvent = DomainEventBase<
     readonly turnId: string;
     readonly status: "completed" | "failed" | "cancelled";
     readonly outputBlobSha256: string | null;
+    readonly toolName?: string;
+    readonly toolKind?: string;
+    readonly inputSummary?: string;
   }
 >;
 
@@ -934,6 +949,7 @@ export type DomainEvent =
   | MessageCompletedEvent
   | MessageInterruptedEvent
   | ToolCallStartedEvent
+  | ToolCallUpdatedEvent
   | ToolCallCompletedEvent
   | PermissionRequestedEvent
   | PermissionResolvedEvent
@@ -1076,6 +1092,7 @@ export type OutboxEffect =
         readonly threadId: string;
         readonly repoId: string;
         readonly force?: boolean;
+        readonly preserveBranch?: boolean;
         readonly branchName?: string | null;
         readonly worktreePath?: string | null;
       };

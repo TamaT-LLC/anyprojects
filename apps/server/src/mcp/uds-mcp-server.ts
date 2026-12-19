@@ -57,9 +57,11 @@ import {
   resolveCanonicalRoot,
   traverseDirectoryNoSymlinks,
 } from "../media/verified-open.js";
+import { hasInflightVerificationForThread } from "../orchestrator/evidence.js";
 import {
   buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
+  isWorkerThreadAdopted,
   OrchestratorError,
 } from "../orchestrator/state-machine.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
@@ -1046,8 +1048,12 @@ export class UdsMcpServer {
         return this.handleSteerWorker(grant, args);
       case "cancel_worker":
         return this.handleCancelWorker(grant, args);
+      case "archive_worker":
+        return this.handleArchiveWorker(grant, args);
       case "git_summary":
         return this.handleGitSummary(grant, args);
+      case "git_diff":
+        return this.handleGitDiff(grant, args);
       case "list_files":
         return this.handleListFiles(grant, args);
       case "search_files":
@@ -2052,10 +2058,133 @@ export class UdsMcpServer {
     };
   }
 
+  private async handleArchiveWorker(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (grant.role !== "coordinator") {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        'Tool "archive_worker" is restricted to Coordinator',
+      );
+    }
+    if (grant.trustLevel === "untrusted") {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        'Tool "archive_worker" is blocked on untrusted Coordinator turns',
+      );
+    }
+
+    const allCompleted = optionalBoolean(args, "allCompleted") === true;
+    const rawIds = optionalString(args, "workerThreadId");
+    const state = this.commandQueue.getState();
+
+    const targetIds: string[] = [];
+    const seen = new Set<string>();
+    const addId = (id: string): void => {
+      const trimmed = id.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        targetIds.push(trimmed);
+      }
+    };
+
+    const skippedUnmergedThreadIds: string[] = [];
+    if (allCompleted) {
+      const activeArenaWorkerIds = new Set<string>();
+      for (const arena of Object.values(state.arenas)) {
+        if (
+          arena.projectId === grant.projectId &&
+          (arena.status === "running" || arena.status === "ready")
+        ) {
+          for (const wid of arena.workerThreadIds) {
+            activeArenaWorkerIds.add(wid);
+          }
+        }
+      }
+      for (const tid of this.commandQueue.getThreadIdsForProject(grant.projectId)) {
+        const th = state.threads[tid];
+        if (
+          th &&
+          th.role === "worker" &&
+          th.status === "completed" &&
+          !activeArenaWorkerIds.has(th.id)
+        ) {
+          if (hasInflightVerificationForThread(state, th.id)) {
+            skippedUnmergedThreadIds.push(th.id);
+            continue;
+          }
+          const safeToAutoArchive =
+            isWorkerThreadAdopted(state, grant.projectId, th) ||
+            th.readOnly === true ||
+            (!state.worktrees[th.id] && !th.requiresWorktree);
+          if (safeToAutoArchive) {
+            addId(th.id);
+          } else {
+            skippedUnmergedThreadIds.push(th.id);
+          }
+        }
+      }
+    }
+
+    if (rawIds) {
+      for (const part of rawIds.split(",")) {
+        addId(part);
+      }
+    }
+
+    if (targetIds.length === 0) {
+      return {
+        archivedThreadIds: [],
+        count: 0,
+        skippedUnmergedThreadIds,
+        preservedBranchThreadIds: [],
+        message:
+          skippedUnmergedThreadIds.length > 0
+            ? "No eligible adopted/read-only completed workers to archive; unmerged worktrees were skipped."
+            : "No eligible workers to archive.",
+      };
+    }
+
+    const res = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ArchiveWorkers",
+        projectId: grant.projectId,
+        threadIds: targetIds,
+      },
+    });
+
+    const archivedThreadIds = res.events
+      .filter(
+        (ev): ev is Extract<typeof ev, { eventType: "ThreadStatusChanged" }> =>
+          ev.eventType === "ThreadStatusChanged" && ev.payload.status === "archived",
+      )
+      .map((ev) => ev.payload.threadId);
+    const preservedBranchThreadIds = res.outboxEffects
+      .filter(
+        (fx): fx is Extract<typeof fx, { effectType: "REMOVE_WORKTREE" }> =>
+          fx.effectType === "REMOVE_WORKTREE" && fx.payload.preserveBranch === true,
+      )
+      .map((fx) => fx.payload.threadId);
+    const worktreeRemovalsQueued = res.outboxEffects.filter(
+      (fx) => fx.effectType === "REMOVE_WORKTREE",
+    ).length;
+
+    return {
+      archivedThreadIds,
+      count: archivedThreadIds.length,
+      worktreeRemovalsQueued,
+      skippedUnmergedThreadIds,
+      preservedBranchThreadIds,
+    };
+  }
+
   private async handleGitSummary(
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorOrReviewer(grant, "git_summary");
     const refRange = optionalString(args, "refRange");
     const rawMaxCommits = args["maxCommits"];
     const maxCommits =
@@ -2085,6 +2214,66 @@ export class UdsMcpServer {
       log: summary.log,
       diffStat: summary.diffStat,
       statusShort: summary.statusShort,
+    };
+  }
+
+  private async handleGitDiff(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorOrReviewer(grant, "git_diff");
+    const baseRef = requireNonEmptyString(args, "baseRef");
+    const targetRef = optionalString(args, "targetRef");
+    const pathFilter = optionalString(args, "path");
+    const statOnly = optionalBoolean(args, "statOnly");
+    const maxBytes = optionalBoundedInt(args, "maxBytes", 1024, 262_144, 65_536);
+    const requestedRepoId = optionalString(args, "repoId");
+
+    const state = this.commandQueue.getState();
+    const callerThread = state.threads[grant.threadId];
+    const effectiveRepoId = requestedRepoId ?? callerThread?.repoId ?? undefined;
+    const repo =
+      effectiveRepoId === undefined
+        ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
+        : this.commandQueue.selectRepository(grant.projectId, effectiveRepoId);
+    if (!repo || !existsSync(repo.rootPath)) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Connected repository not found for project ${grant.projectId}`,
+      );
+    }
+
+    const isReviewer = grant.role === "worker" && grant.workerIntentRole === "review";
+    if (isReviewer && targetRef === undefined) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        'Review workers must pass an explicit "targetRef" (e.g., refs/anyprojects/checkpoints/<threadId>/<turnId>) to git_diff.',
+      );
+    }
+
+    const callerWorktree = state.worktrees[grant.threadId];
+    const diffRepoPath =
+      targetRef === undefined &&
+      callerWorktree &&
+      callerWorktree.repoId === repo.id &&
+      existsSync(callerWorktree.worktreePath)
+        ? callerWorktree.worktreePath
+        : repo.rootPath;
+
+    const result = await this.gitWorktree.getGitDiff({
+      repoPath: diffRepoPath,
+      baseRef,
+      ...(targetRef !== undefined ? { targetRef } : {}),
+      ...(pathFilter !== undefined ? { path: pathFilter } : {}),
+      ...(statOnly !== undefined ? { statOnly } : {}),
+      maxBytes,
+    });
+    return {
+      baseSha: result.baseSha,
+      targetSha: result.targetSha,
+      diff: result.diff,
+      truncated: result.truncated,
+      byteLength: result.byteLength,
     };
   }
 
@@ -2212,7 +2401,7 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    this.requireCoordinatorCaller(grant, "list_files");
+    this.requireCoordinatorOrReviewer(grant, "list_files");
     const requestedRepoId = optionalString(args, "repoId");
     const rawSubpath = optionalString(args, "path");
     const maxDepth = optionalBoundedInt(
@@ -2284,7 +2473,7 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    this.requireCoordinatorCaller(grant, "search_files");
+    this.requireCoordinatorOrReviewer(grant, "search_files");
     const query = requireNonEmptyString(args, "query");
     if (query.length > SEARCH_FILES_MAX_QUERY_LENGTH) {
       throw new Error(
@@ -3012,6 +3201,19 @@ export class UdsMcpServer {
     if (grant.role !== "coordinator") {
       throw new OrchestratorError("FORBIDDEN", `Only coordinator threads may invoke "${toolName}"`);
     }
+  }
+
+  private requireCoordinatorOrReviewer(grant: CapabilityTokenGrant, toolName: string): void {
+    if (grant.role === "coordinator") {
+      return;
+    }
+    if (grant.role === "worker" && grant.workerIntentRole === "review") {
+      return;
+    }
+    throw new OrchestratorError(
+      "FORBIDDEN",
+      `Only coordinator or review workers may invoke "${toolName}"`,
+    );
   }
 
   private async handleSubmitPlan(

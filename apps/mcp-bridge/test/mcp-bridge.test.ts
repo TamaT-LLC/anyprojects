@@ -14,10 +14,12 @@ import { PersistentUdsTransport, runBridgeCli, type TimeoutScheduler } from "../
 import {
   ANYPROJECTS_MCP_PROTOCOL_VERSION,
   ANYPROJECTS_MCP_SERVER_NAME,
+  ARCHIVE_WORKER_TOOL,
   ATTACH_ARTIFACT_TOOL,
   CAPABILITY_TOKEN_ENV,
   CONTROL_SOCKET_ENV,
   COORDINATOR_TOOL_NAMES,
+  GIT_DIFF_TOOL,
   getServerInstructionsForRole,
   getToolsForRole,
   isToolAllowedForRole,
@@ -290,11 +292,11 @@ afterEach(async () => {
 });
 
 describe("MCP tool catalog", () => {
-  it("defines 17 Coordinator tools and 5 Worker tools with strictly flat schemas", () => {
+  it("defines 19 Coordinator tools and 5 Worker tools with strictly flat schemas", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(17);
+    expect(coordTools).toHaveLength(19);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "spawn_worker",
       "fork_arena",
@@ -302,7 +304,9 @@ describe("MCP tool catalog", () => {
       "inspect_worker",
       "steer_worker",
       "cancel_worker",
+      "archive_worker",
       "git_summary",
+      "git_diff",
       "list_files",
       "search_files",
       "read_shared_context",
@@ -359,15 +363,39 @@ describe("MCP tool catalog", () => {
     expect(isToolAllowedForRole("worker", "search_files")).toBe(false);
     expect(isToolAllowedForRole("chat", "list_files")).toBe(false);
 
-    // Review workers receive submit_review without attach_artifact; other worker roles receive attach_artifact.
+    // Review workers receive read-only inspection tools + submit_review without attach_artifact.
     const reviewTools = getToolsForRole("review");
     const expectedReviewToolNames = [
       ...WORKER_TOOL_NAMES.filter((name) => name !== "attach_artifact"),
+      "list_files",
+      "search_files",
+      "git_summary",
+      "git_diff",
       "submit_review",
     ];
-    expect(reviewTools).toHaveLength(5);
+    expect(reviewTools).toHaveLength(9);
     expect(reviewTools.map((t) => t.name)).toEqual(expectedReviewToolNames);
     expect(REVIEW_WORKER_TOOL_NAMES).toEqual(expectedReviewToolNames);
+    expect(ARCHIVE_WORKER_TOOL.inputSchema.additionalProperties).toBe(false);
+    expect(GIT_DIFF_TOOL.inputSchema.additionalProperties).toBe(false);
+    expect(GIT_DIFF_TOOL.inputSchema.required).toEqual(["baseRef"]);
+    for (const tool of [ARCHIVE_WORKER_TOOL, GIT_DIFF_TOOL]) {
+      for (const prop of Object.values(tool.inputSchema.properties)) {
+        expect(["string", "number", "integer", "boolean"]).toContain(prop.type);
+      }
+    }
+    expect(isToolAllowedForRole("coordinator", "archive_worker")).toBe(true);
+    expect(isToolAllowedForRole("worker", "archive_worker")).toBe(false);
+    expect(isToolAllowedForRole("review", "archive_worker")).toBe(false);
+    expect(isToolAllowedForRole("coordinator", "git_diff")).toBe(true);
+    expect(isToolAllowedForRole("review", "git_diff")).toBe(true);
+    expect(isToolAllowedForRole("review", "list_files")).toBe(true);
+    expect(isToolAllowedForRole("review", "search_files")).toBe(true);
+    expect(isToolAllowedForRole("review", "git_summary")).toBe(true);
+    expect(isToolAllowedForRole("worker", "git_diff")).toBe(false);
+    expect(getServerInstructionsForRole("worker")).toContain("NO NESTED SUBAGENTS");
+    expect(getServerInstructionsForRole("review")).toContain("git_diff");
+    expect(getServerInstructionsForRole("coordinator")).toContain("archive_worker");
     expect(isToolAllowedForRole("worker", "attach_artifact")).toBe(true);
     expect(isToolAllowedForRole("worker", "attach_artifact", "implement")).toBe(true);
     expect(isToolAllowedForRole("review", "attach_artifact")).toBe(false);

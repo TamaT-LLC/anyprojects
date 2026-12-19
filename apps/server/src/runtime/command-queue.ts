@@ -576,6 +576,25 @@ export function normalizeClientCommand(
       };
     }
 
+    case "ArchiveWorkers": {
+      if (
+        !payload.projectId ||
+        !Array.isArray(payload.threadIds) ||
+        payload.threadIds.length === 0 ||
+        !payload.threadIds.every((id) => typeof id === "string" && id.trim().length > 0)
+      ) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "ArchiveWorkers requires a non-empty array of worker thread IDs",
+        );
+      }
+      return {
+        type: "ArchiveWorkers",
+        projectId: payload.projectId,
+        threadIds: payload.threadIds,
+      };
+    }
+
     case "ScheduleReminder": {
       return {
         type: "ScheduleReminder",
@@ -1653,6 +1672,7 @@ export class CommandQueue {
         case "MessageCompleted":
         case "MessageInterrupted":
         case "ToolCallStarted":
+        case "ToolCallUpdated":
         case "ToolCallCompleted":
         case "WorktreeCreated":
         case "WorktreeRemoved":

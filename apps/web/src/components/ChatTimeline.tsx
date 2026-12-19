@@ -13,6 +13,7 @@ import type {
   RemoteAuthContext,
   SafeModeState,
   Thread,
+  ThreadRole,
   ThreadStatus,
   TimelineItem,
   ToolCallItem,
@@ -22,6 +23,7 @@ import {
   ALL_PERMISSION_MODES,
   CHAT_SCOPE,
   isPermissionMode,
+  isRestartInterruptReason,
   type PermissionMode,
   type Project,
   resolveProjectPermissionMode,
@@ -217,12 +219,98 @@ export function shouldShowTurnFailureAlert(
   );
 }
 
+export function shouldShowTurnInterruptedAlert(
+  thread: Pick<Thread, "id"> | undefined,
+  activeTurn:
+    | (Pick<Turn, "threadId" | "status"> & { readonly errorDetail?: string | null })
+    | undefined,
+  newChat?: boolean,
+): boolean {
+  if (!newChat && thread && activeTurn && activeTurn.threadId === thread.id) {
+    if (activeTurn.status !== "interrupted") {
+      return false;
+    }
+    if (
+      activeTurn.errorDetail === "cancelled_by_user" ||
+      activeTurn.errorDetail === "worktree_removed"
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export const RESUME_INTERRUPTED_TURN_PROMPT =
+  "The previous turn was interrupted. Inspect the worktree and latest progress, then continue and finish the remaining work.";
+
+export function isEmptyCompletedTurn(
+  turn:
+    | (Pick<Turn, "id" | "threadId" | "status"> & {
+        readonly triggerKind?: Turn["triggerKind"];
+      })
+    | undefined,
+  itemIds: readonly string[],
+  items: Readonly<Record<string, TimelineItem>>,
+  hasTurnMedia: boolean,
+): boolean {
+  if (turn?.status !== "completed" || hasTurnMedia) {
+    return false;
+  }
+  if (turn.triggerKind !== undefined && turn.triggerKind !== "user") {
+    return false;
+  }
+  let sawUserMessage = false;
+  for (const id of itemIds) {
+    const item = items[id];
+    if (!item || item.kind === "btwChip" || item.turnId !== turn.id) {
+      continue;
+    }
+    if (item.kind === "toolCall") {
+      return false;
+    }
+    if (item.role === "user") {
+      sawUserMessage = true;
+    } else if (
+      (item.role === "assistant" || item.role === "thought") &&
+      item.text.trim().length > 0
+    ) {
+      return false;
+    }
+  }
+  return sawUserMessage;
+}
+
+export function findLastUserPromptForTurn(
+  turnId: string | undefined,
+  itemIds: readonly string[],
+  items: Readonly<Record<string, TimelineItem>>,
+): string | null {
+  if (!turnId) {
+    return null;
+  }
+  let lastText: string | null = null;
+  for (const id of itemIds) {
+    const item = items[id];
+    if (item?.kind === "message" && item.turnId === turnId && item.role === "user") {
+      const trimmed = item.text.trim();
+      if (trimmed.length > 0) {
+        lastText = trimmed;
+      }
+    }
+  }
+  return lastText;
+}
+
 export function formatCoordinatorViolationHeading(
   violation: Pick<CoordinatorViolation, "kind" | "revertedFiles">,
+  threadRole?: ThreadRole,
 ): string {
   switch (violation.kind) {
     case "disallowed_tool":
-      return "Tool blocked by Coordinator policy";
+      return threadRole === "worker"
+        ? "Read-only worker policy blocked tool"
+        : "Tool blocked by Coordinator policy";
     case "dirty_worktree":
       return violation.revertedFiles && violation.revertedFiles.length > 0
         ? "Coordinator edits reverted"
@@ -351,81 +439,87 @@ function MessageCard(props: {
 }) {
   const isUser = () => props.item.role === "user";
   const isThought = () => props.item.role === "thought";
+  const isEmptyInterrupted = () =>
+    props.item.status === "interrupted" && props.item.text.trim().length === 0;
 
   return (
-    <Show
-      when={!isThought()}
-      fallback={
+    <Show when={!isEmptyInterrupted()}>
+      <Show
+        when={!isThought()}
+        fallback={
+          <div
+            data-message-id={props.item.id}
+            data-message-role={props.item.role}
+            data-message-status={props.item.status}
+            class="my-1.5 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3.5 py-2.5"
+          >
+            <div class="mb-1 flex items-center gap-2 text-[11px] font-mono text-zinc-500">
+              <span>Thought</span>
+              <Show when={props.item.status === "streaming"}>
+                <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+              </Show>
+            </div>
+            <div class="text-[12.5px] leading-relaxed text-zinc-400 whitespace-pre-wrap break-words">
+              {props.item.text}
+            </div>
+          </div>
+        }
+      >
         <div
           data-message-id={props.item.id}
           data-message-role={props.item.role}
           data-message-status={props.item.status}
-          class="my-1.5 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3.5 py-2.5"
+          class={isUser() ? "ap-bubble" : "ap-reply"}
         >
-          <div class="mb-1 flex items-center gap-2 text-[11px] font-mono text-zinc-500">
-            <span>Thought</span>
+          <div class="flex items-center gap-2">
+            <Show when={!isUser()} fallback={<span class="sr-only">You</span>}>
+              <span class="ap-author">
+                <Icon name={Blocks} size={17} class="text-sky-300" />
+                AnyProjects
+              </span>
+            </Show>
+            <Show when={props.isPendingAck}>
+              <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                sending…
+              </span>
+            </Show>
             <Show when={props.item.status === "streaming"}>
-              <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+              <span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                streaming
+              </span>
+            </Show>
+            <Show when={props.item.status === "interrupted"}>
+              <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                interrupted
+              </span>
             </Show>
           </div>
-          <div class="text-[12.5px] leading-relaxed text-zinc-400 whitespace-pre-wrap break-words">
-            {props.item.text}
-          </div>
-        </div>
-      }
-    >
-      <div
-        data-message-id={props.item.id}
-        data-message-role={props.item.role}
-        data-message-status={props.item.status}
-        class={isUser() ? "ap-bubble" : "ap-reply"}
-      >
-        <div class="flex items-center gap-2">
-          <Show when={!isUser()} fallback={<span class="sr-only">You</span>}>
-            <span class="ap-author">
-              <Icon name={Blocks} size={17} class="text-sky-300" />
-              AnyProjects
-            </span>
-          </Show>
-          <Show when={props.isPendingAck}>
-            <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              sending…
-            </span>
-          </Show>
-          <Show when={props.item.status === "streaming"}>
-            <span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
-              <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-              streaming
-            </span>
-          </Show>
-          <Show when={props.item.status === "interrupted"}>
-            <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-              interrupted
-            </span>
-          </Show>
-        </div>
 
-        {/* Single text field rendered identically during streaming & after completion */}
-        <MarkdownRenderer
-          text={props.item.text}
-          streaming={props.item.status === "streaming"}
-          turnId={props.item.turnId}
-          resolveMediaArtifact={props.resolveMediaArtifact}
-          resolveFileReferenceUrl={props.resolveFileReferenceUrl}
-          renderSharedFilePreview={props.renderSharedFilePreview}
-          mediaSession={props.mediaSession}
-          mediaDeliveryMode={props.mediaDeliveryMode}
-        />
-      </div>
+          {/* Single text field rendered identically during streaming & after completion */}
+          <MarkdownRenderer
+            text={props.item.text}
+            streaming={props.item.status === "streaming"}
+            turnId={props.item.turnId}
+            resolveMediaArtifact={props.resolveMediaArtifact}
+            resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+            renderSharedFilePreview={props.renderSharedFilePreview}
+            mediaSession={props.mediaSession}
+            mediaDeliveryMode={props.mediaDeliveryMode}
+          />
+        </div>
+      </Show>
     </Show>
   );
 }
 
 function CoordinatorViolationCard(props: {
   readonly violation: CoordinatorViolation;
+  readonly threadRole?: ThreadRole | undefined;
   readonly onDismiss?: ((violationId: string) => void) | undefined;
 }) {
   const isBlocked = () => props.violation.kind === "disallowed_tool";
+  const isWorkerReadOnly = () => isBlocked() && props.threadRole === "worker";
   return (
     <div
       role="alert"
@@ -447,13 +541,16 @@ function CoordinatorViolationCard(props: {
             >
               {props.violation.kind}
             </span>
-            <span class="font-semibold">{formatCoordinatorViolationHeading(props.violation)}</span>
+            <span class="font-semibold">
+              {formatCoordinatorViolationHeading(props.violation, props.threadRole)}
+            </span>
           </div>
           <p class="mt-1 break-words font-mono text-[11px] opacity-90">{props.violation.detail}</p>
           <Show when={isBlocked()}>
             <p class="mt-1 text-[11px] opacity-80">
-              Coordinator threads cannot edit files or run shell commands. Delegate them to a worker
-              or use an approved MCP tool.
+              {isWorkerReadOnly()
+                ? "Read-only workers cannot edit files or run shell commands. Use built-in read/diff MCP tools (git_diff, git_summary, list_files, search_files)."
+                : "Coordinator threads cannot edit files or run shell commands. Delegate them to a worker or use an approved MCP tool."}
             </p>
           </Show>
         </div>
@@ -1752,6 +1849,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                               {(violation) => (
                                 <CoordinatorViolationCard
                                   violation={violation}
+                                  threadRole={props.thread?.role}
                                   onDismiss={props.onDismissCoordinatorViolation}
                                 />
                               )}
@@ -1802,6 +1900,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   {(violation) => (
                     <CoordinatorViolationCard
                       violation={violation}
+                      threadRole={props.thread?.role}
                       onDismiss={props.onDismissCoordinatorViolation}
                     />
                   )}
@@ -1830,12 +1929,125 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 data-turn-failure-alert="true"
                 class="mx-auto my-4 max-w-3xl rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200"
               >
-                <p class="font-medium">Couldn’t get a response. Try again or switch engines.</p>
-                <Show when={props.activeTurn?.errorDetail}>
-                  {(detail) => (
-                    <p class="mt-1 max-h-32 overflow-auto break-words text-xs">{detail()}</p>
-                  )}
-                </Show>
+                <div class="flex flex-wrap items-start justify-between gap-3">
+                  <div class="min-w-0">
+                    <p class="font-medium">Couldn’t get a response. Try again or switch engines.</p>
+                    <Show when={props.activeTurn?.errorDetail}>
+                      {(detail) => (
+                        <p class="mt-1 max-h-32 overflow-auto break-words text-xs">{detail()}</p>
+                      )}
+                    </Show>
+                  </div>
+                  <Show
+                    when={findLastUserPromptForTurn(
+                      props.activeTurn?.id,
+                      props.itemIds,
+                      props.items,
+                    )}
+                  >
+                    {(retryPrompt) => (
+                      <button
+                        type="button"
+                        data-turn-retry-button="true"
+                        disabled={
+                          !props.isConnected ||
+                          props.canControlThread === false ||
+                          Boolean(props.composerBlockedReason)
+                        }
+                        onClick={() => props.onSendPrompt(retryPrompt())}
+                        class="shrink-0 rounded-md border border-rose-400/40 bg-rose-500/20 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </Show>
+                </div>
+              </div>
+            </Show>
+            <Show
+              when={
+                !props.mobileSyncNotice &&
+                shouldShowTurnInterruptedAlert(props.thread, props.activeTurn, props.newChat)
+              }
+            >
+              <div
+                role="status"
+                data-turn-interrupted-alert="true"
+                class="mx-auto my-4 max-w-3xl rounded-lg border border-amber-500/35 bg-amber-950/30 px-4 py-3 text-sm text-amber-100"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div class="min-w-0">
+                    <p class="font-medium">
+                      {isRestartInterruptReason(props.activeTurn?.errorDetail)
+                        ? "Turn was interrupted by server restart."
+                        : "Turn was interrupted."}
+                    </p>
+                    <p class="mt-0.5 text-xs text-amber-200/80">
+                      Resume from the saved worktree and latest progress.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-turn-resume-button="true"
+                    disabled={
+                      !props.isConnected ||
+                      props.canControlThread === false ||
+                      Boolean(props.composerBlockedReason)
+                    }
+                    onClick={() => props.onSendPrompt(RESUME_INTERRUPTED_TURN_PROMPT)}
+                    class="shrink-0 rounded-md border border-amber-400/45 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+                  >
+                    Resume
+                  </button>
+                </div>
+              </div>
+            </Show>
+            <Show
+              when={
+                !props.mobileSyncNotice &&
+                !props.newChat &&
+                props.thread &&
+                props.activeTurn &&
+                props.activeTurn.threadId === props.thread.id &&
+                isEmptyCompletedTurn(
+                  props.activeTurn,
+                  props.itemIds,
+                  props.items,
+                  (turnMediaByTurnId().get(props.activeTurn.id)?.length ?? 0) > 0,
+                )
+              }
+            >
+              <div
+                role="status"
+                data-empty-turn-alert="true"
+                class="mx-auto my-4 max-w-3xl rounded-lg border border-zinc-700/80 bg-zinc-900/50 px-4 py-3 text-sm text-zinc-200"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <p class="font-medium">Turn completed with no assistant response.</p>
+                  <Show
+                    when={findLastUserPromptForTurn(
+                      props.activeTurn?.id,
+                      props.itemIds,
+                      props.items,
+                    )}
+                  >
+                    {(retryPrompt) => (
+                      <button
+                        type="button"
+                        data-turn-retry-button="true"
+                        disabled={
+                          !props.isConnected ||
+                          props.canControlThread === false ||
+                          Boolean(props.composerBlockedReason)
+                        }
+                        onClick={() => props.onSendPrompt(retryPrompt())}
+                        class="shrink-0 rounded-md border border-zinc-600 bg-zinc-800 px-3 py-1 text-xs font-semibold text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </Show>
+                </div>
               </div>
             </Show>
             <Show when={isTurnActive() && !props.mobileSyncNotice}>

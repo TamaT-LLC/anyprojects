@@ -55,7 +55,9 @@ import {
   isElicitationAction,
   isElicitationAllowedForTurn,
   isHidden,
+  isPlaceholderToolSummary,
   matchesExtraAllowedCommands,
+  normalizeToolCallDisplay,
   type PermissionMode,
   redactSecretElicitationContent,
   resolveEffectivePermissionMode,
@@ -200,9 +202,12 @@ function getActiveMessageText(buf: ActiveMessageBuffer): string {
 }
 
 class PausableBudgetTimer {
+  private readonly stallBudgetMs: number;
   private remainingMs: number;
+  private hardRemainingMs: number;
   private startedAt: number | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private hardTimer: ReturnType<typeof setTimeout> | null = null;
   private paused = false;
   private firedOrDisposed = false;
 
@@ -210,8 +215,23 @@ class PausableBudgetTimer {
     budgetMs: number,
     private readonly now: () => number,
     private readonly onExpire: () => void,
+    hardCapMs?: number,
   ) {
+    this.stallBudgetMs = budgetMs;
     this.remainingMs = budgetMs;
+    this.hardRemainingMs = hardCapMs ?? Math.max(budgetMs * 3, budgetMs);
+    this.arm();
+  }
+
+  recordActivity(): void {
+    if (this.firedOrDisposed || this.paused) {
+      return;
+    }
+    if (this.startedAt !== null) {
+      const elapsed = Math.max(0, this.now() - this.startedAt);
+      this.hardRemainingMs = Math.max(1, this.hardRemainingMs - elapsed);
+    }
+    this.remainingMs = this.stallBudgetMs;
     this.arm();
   }
 
@@ -223,6 +243,7 @@ class PausableBudgetTimer {
     if (this.startedAt !== null) {
       const elapsed = Math.max(0, this.now() - this.startedAt);
       this.remainingMs = Math.max(1, this.remainingMs - elapsed);
+      this.hardRemainingMs = Math.max(1, this.hardRemainingMs - elapsed);
     }
     this.clearTimer();
   }
@@ -245,14 +266,30 @@ class PausableBudgetTimer {
     this.startedAt = this.now();
     this.timer = setTimeout(() => {
       this.timer = null;
+      this.hardTimer = null;
       this.startedAt = null;
       if (this.firedOrDisposed || this.paused) {
         return;
       }
       this.firedOrDisposed = true;
+      this.clearTimer();
       this.onExpire();
     }, this.remainingMs);
     this.timer.unref();
+    if (this.hardRemainingMs > 0) {
+      this.hardTimer = setTimeout(() => {
+        this.timer = null;
+        this.hardTimer = null;
+        this.startedAt = null;
+        if (this.firedOrDisposed || this.paused) {
+          return;
+        }
+        this.firedOrDisposed = true;
+        this.clearTimer();
+        this.onExpire();
+      }, this.hardRemainingMs);
+      this.hardTimer.unref();
+    }
   }
 
   private clearTimer(): void {
@@ -260,8 +297,23 @@ class PausableBudgetTimer {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.hardTimer !== null) {
+      clearTimeout(this.hardTimer);
+      this.hardTimer = null;
+    }
     this.startedAt = null;
   }
+}
+
+interface ToolCallMetaEntry {
+  toolName: string;
+  toolKind: string;
+  persistedToolKind: string;
+  title: string;
+  rawInput?: unknown;
+  normalizedToolName: string;
+  normalizedSummary: string;
+  updatedCount: number;
 }
 
 interface ActiveTurnContext {
@@ -274,6 +326,7 @@ interface ActiveTurnContext {
   sessionHandle: SessionHandle | null;
   activeMessage: ActiveMessageBuffer | null;
   readonly toolCallIdMap: Map<string, string>;
+  readonly toolCallMetaMap: Map<string, ToolCallMetaEntry>;
   readonly pendingPermissionIds: Set<string>;
   readonly pendingSyncElicitationIds: Set<string>;
   budgetTimer: PausableBudgetTimer | null;
@@ -1412,6 +1465,9 @@ export class SessionManager {
           threadId: parsed["threadId"],
           repoId: parsed["repoId"],
           ...(typeof parsed["force"] === "boolean" ? { force: parsed["force"] } : {}),
+          ...(typeof parsed["preserveBranch"] === "boolean"
+            ? { preserveBranch: parsed["preserveBranch"] }
+            : {}),
           ...(typeof parsed["branchName"] === "string" || parsed["branchName"] === null
             ? { branchName: parsed["branchName"] }
             : {}),
@@ -2834,7 +2890,24 @@ export class SessionManager {
     }
 
     // Cancel active turns and deny pending permissions BEFORE dispatching any handover START_TURN
+    const queuedWorktreeRemovalIds = new Set<string>();
+    for (const fx of result.outboxEffects) {
+      if (fx.effectType === "REMOVE_WORKTREE") {
+        queuedWorktreeRemovalIds.add(fx.payload.threadId);
+      }
+    }
     for (const event of result.events) {
+      if (
+        event.eventType === "ThreadStatusChanged" &&
+        event.payload.status === "archived" &&
+        !queuedWorktreeRemovalIds.has(event.payload.threadId)
+      ) {
+        const cachedSession = this.sessions.get(event.payload.threadId);
+        if (cachedSession) {
+          this.sessions.delete(event.payload.threadId);
+          void this.trackSessionDisposal(cachedSession);
+        }
+      }
       if (
         event.eventType === "TurnInterrupted" &&
         (result.command.type === "CancelTurn" || result.command.type === "InterruptTurn")
@@ -3915,8 +3988,28 @@ export class SessionManager {
           worktree?.worktreePath ??
           fallbackWorktreePath ??
           join(repo.rootPath, ".anyprojects-removed-worktree");
-        const targetBranchName = worktree?.branchName ?? fallbackBranchName;
+        const targetBranchName =
+          effect.payload.preserveBranch === true
+            ? null
+            : (worktree?.branchName ?? fallbackBranchName);
         try {
+          if (effect.payload.preserveBranch === true && existsSync(targetWorktreePath)) {
+            const cp = await this.gitCheckpoint.createCheckpointChecked({
+              repoId: repo.id,
+              threadId,
+              turnId: `archive-${this.now()}`,
+              worktreePath: targetWorktreePath,
+              message: `anyprojects: pre-archive safety checkpoint for ${threadId}`,
+            });
+            if (!cp.ok) {
+              this.safeUpdateOutboxStatus(
+                effect.id,
+                "failed",
+                `Refused to remove unmerged worktree with unresolved merge conflicts: ${cp.conflictedPaths.join(", ")}`,
+              );
+              return;
+            }
+          }
           await this.gitWorktree.removeWorktree({
             repoPath: repo.rootPath,
             repoId: repo.id,
@@ -4357,6 +4450,7 @@ export class SessionManager {
       sessionHandle: null,
       activeMessage: null,
       toolCallIdMap: new Map(),
+      toolCallMetaMap: new Map(),
       pendingPermissionIds: new Set(),
       pendingSyncElicitationIds: new Set(),
       budgetTimer: null,
@@ -4706,8 +4800,12 @@ export class SessionManager {
         },
       });
 
-      // Coordinator Layer 4: Wall-clock turn budget monitor (default 90s; paused while sync form elicitations await user answers)
+      // Coordinator Layer 4: Activity-aware turn budget monitor (default 90s inactivity, 240s hard cap; paused while sync form elicitations/permissions await user answers)
       if (thread.role === "coordinator" && this.coordinatorTurnBudgetMs > 0) {
+        const hardCapMs = Math.max(
+          Math.round((this.coordinatorTurnBudgetMs * 8) / 3),
+          this.coordinatorTurnBudgetMs,
+        );
         turnCtx.budgetTimer = new PausableBudgetTimer(
           this.coordinatorTurnBudgetMs,
           this.now,
@@ -4725,11 +4823,12 @@ export class SessionManager {
                   threadId,
                   turnId,
                   kind: "wall_clock_exceeded",
-                  detail: `Coordinator turn ${turnId} exceeded wall-clock budget of ${this.coordinatorTurnBudgetMs}ms; delegate heavy work to Workers.`,
+                  detail: `Coordinator turn ${turnId} exceeded inactivity budget (${this.coordinatorTurnBudgetMs}ms) or hard cap (${hardCapMs}ms); delegate heavy work to Workers.`,
                 },
               })
               .catch(() => undefined);
           },
+          hardCapMs,
         );
         this.syncTurnBudgetTimer(turnCtx);
       }
@@ -4888,22 +4987,7 @@ export class SessionManager {
       }
 
       // Complete any active streaming message (Invariant I3 & I5)
-      if (turnCtx.activeMessage) {
-        const finalMsg = turnCtx.activeMessage;
-        turnCtx.activeMessage = null;
-        await this.commandQueue.enqueue({
-          source: "runtime",
-          command: {
-            type: "CompleteMessage",
-            projectId,
-            threadId,
-            turnId,
-            messageId: finalMsg.messageId,
-            text: getActiveMessageText(finalMsg),
-          },
-        });
-        this.journalDb.deleteMessage(finalMsg.messageId);
-      }
+      await this.flushActiveMessage(turnCtx);
 
       // Post-turn invisible Git checkpoint -> refs/anyprojects/checkpoints/<threadId>/<turnId>
       let endCheckpointRef: string | null = null;
@@ -5109,6 +5193,16 @@ export class SessionManager {
         }
       }
 
+      const inflightOnFail = turnCtx.activeMessage
+        ? [
+            {
+              messageId: turnCtx.activeMessage.messageId,
+              text: getActiveMessageText(turnCtx.activeMessage),
+            },
+          ]
+        : [];
+      turnCtx.activeMessage = null;
+
       const currentTurn = this.commandQueue.getState().turns[turnId];
       if (
         currentTurn &&
@@ -5129,6 +5223,7 @@ export class SessionManager {
               errorDetail,
               ...(wtForRepo?.repoId ? { repoId: wtForRepo.repoId } : {}),
               ...(endCheckpointRef !== null ? { endCheckpointRef } : {}),
+              ...(inflightOnFail.length > 0 ? { inflightMessages: inflightOnFail } : {}),
             },
           });
         } catch {
@@ -5252,6 +5347,26 @@ export class SessionManager {
     }
 
     // Second miss (nudge turn also ended without calling `finish`) -> escalate as needs_input + worker_question
+    const latestStateForExcerpt = this.commandQueue.getState();
+    let lastAssistantExcerpt = "";
+    let lastAssistantOrd = -1;
+    for (const msg of Object.values(latestStateForExcerpt.messages)) {
+      if (msg.threadId !== threadId || msg.role !== "assistant") {
+        continue;
+      }
+      const trimmed = msg.text.replace(/\s+/g, " ").trim();
+      const ord = msg.ordinal ?? 0;
+      if (trimmed.length > 0 && ord >= lastAssistantOrd) {
+        lastAssistantOrd = ord;
+        lastAssistantExcerpt = trimmed.length > 160 ? `${trimmed.slice(0, 160)}…` : trimmed;
+      }
+    }
+    const escalationSummary = lastAssistantExcerpt
+      ? `Worker ended without calling finish after automatic nudge. Last output: "${lastAssistantExcerpt}"`
+      : "Worker ended turn without calling finish after automatic nudge; escalated for Coordinator review.";
+    const escalationNextSteps = lastAssistantExcerpt
+      ? `Worker ended without calling finish: "${lastAssistantExcerpt}". Reply with instructions or mark as completed.`
+      : "Worker ended without calling finish. Reply with instructions or mark as completed.";
     try {
       await this.commandQueue.enqueue({
         source: "runtime",
@@ -5261,9 +5376,8 @@ export class SessionManager {
           workerThreadId: threadId,
           turnId,
           status: "needs_input",
-          summary:
-            "Worker ended turn without calling finish after automatic nudge; escalated for Coordinator review.",
-          nextSteps: "Inspect worker output and steer or cancel the worker.",
+          summary: escalationSummary,
+          nextSteps: escalationNextSteps,
         },
       });
     } catch {
@@ -6594,6 +6708,26 @@ export class SessionManager {
     return handle;
   }
 
+  private async flushActiveMessage(turnCtx: ActiveTurnContext): Promise<void> {
+    if (!turnCtx.activeMessage) {
+      return;
+    }
+    const prev = turnCtx.activeMessage;
+    turnCtx.activeMessage = null;
+    await this.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "CompleteMessage",
+        projectId: turnCtx.projectId,
+        threadId: turnCtx.threadId,
+        turnId: turnCtx.turnId,
+        messageId: prev.messageId,
+        text: getActiveMessageText(prev),
+      },
+    });
+    this.journalDb.deleteMessage(prev.messageId);
+  }
+
   private async handleAcpEvent(
     turnCtx: ActiveTurnContext,
     session: SessionHandle,
@@ -6619,24 +6753,12 @@ export class SessionManager {
         if (event.text.length === 0) {
           return;
         }
+        turnCtx.budgetTimer?.recordActivity();
         const role = event.type === "TextDelta" ? "assistant" : "thought";
 
         // If transitioning between thought and assistant text, close the previous message cleanly
         if (turnCtx.activeMessage && turnCtx.activeMessage.role !== role) {
-          const prev = turnCtx.activeMessage;
-          turnCtx.activeMessage = null;
-          await this.commandQueue.enqueue({
-            source: "runtime",
-            command: {
-              type: "CompleteMessage",
-              projectId,
-              threadId,
-              turnId,
-              messageId: prev.messageId,
-              text: getActiveMessageText(prev),
-            },
-          });
-          this.journalDb.deleteMessage(prev.messageId);
+          await this.flushActiveMessage(turnCtx);
         }
 
         if (!turnCtx.activeMessage) {
@@ -6674,8 +6796,28 @@ export class SessionManager {
       }
 
       case "ToolCallStarted": {
+        turnCtx.budgetTimer?.recordActivity();
+        await this.flushActiveMessage(turnCtx);
         const toolCallId = this.nextId();
         turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
+        const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
+        const normalized = normalizeToolCallDisplay({
+          toolName: event.toolName,
+          title: event.title,
+          toolKind: event.toolKind,
+          rawInput: event.rawInput,
+          worktreePath: wtPath,
+        });
+        turnCtx.toolCallMetaMap.set(event.toolCallId, {
+          toolName: event.toolName,
+          toolKind: event.toolKind,
+          persistedToolKind: event.toolKind,
+          title: event.title,
+          ...(event.rawInput !== undefined ? { rawInput: event.rawInput } : {}),
+          normalizedToolName: normalized.toolName,
+          normalizedSummary: normalized.inputSummary,
+          updatedCount: 0,
+        });
         await this.commandQueue.enqueue({
           source: "runtime",
           command: {
@@ -6685,19 +6827,95 @@ export class SessionManager {
             turnId,
             toolCallId,
             acpToolCallId: event.toolCallId,
-            toolName: event.toolName,
+            toolName: normalized.toolName,
             toolKind: event.toolKind,
-            inputSummary: summarizeInput(event.title, event.rawInput),
+            inputSummary: normalized.inputSummary,
           },
         });
         break;
       }
 
+      case "ToolCallUpdated": {
+        turnCtx.budgetTimer?.recordActivity();
+        const toolCallId = turnCtx.toolCallIdMap.get(event.toolCallId);
+        const prevMeta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        if (!toolCallId || !prevMeta) {
+          break;
+        }
+        const mergedToolName = event.toolName ?? prevMeta.toolName;
+        const mergedToolKind = event.toolKind ?? prevMeta.toolKind;
+        const mergedTitle = event.title ?? prevMeta.title;
+        const mergedRawInput = event.rawInput !== undefined ? event.rawInput : prevMeta.rawInput;
+        const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
+        const normalized = normalizeToolCallDisplay({
+          toolName: mergedToolName,
+          title: mergedTitle,
+          toolKind: mergedToolKind,
+          rawInput: mergedRawInput,
+          worktreePath: wtPath,
+        });
+        const changed =
+          normalized.toolName !== prevMeta.normalizedToolName ||
+          mergedToolKind !== prevMeta.persistedToolKind ||
+          normalized.inputSummary !== prevMeta.normalizedSummary;
+        prevMeta.toolName = mergedToolName;
+        prevMeta.toolKind = mergedToolKind;
+        prevMeta.title = mergedTitle;
+        if (mergedRawInput !== undefined) {
+          prevMeta.rawInput = mergedRawInput;
+        }
+        if (
+          changed &&
+          prevMeta.updatedCount < 2 &&
+          !isPlaceholderToolSummary(normalized.toolName, normalized.inputSummary)
+        ) {
+          prevMeta.normalizedToolName = normalized.toolName;
+          prevMeta.persistedToolKind = mergedToolKind;
+          prevMeta.normalizedSummary = normalized.inputSummary;
+          prevMeta.updatedCount += 1;
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordToolCallUpdated",
+              projectId,
+              threadId,
+              turnId,
+              toolCallId,
+              toolName: normalized.toolName,
+              toolKind: mergedToolKind,
+              inputSummary: normalized.inputSummary,
+            },
+          });
+        }
+        break;
+      }
+
       case "ToolCallCompleted": {
+        turnCtx.budgetTimer?.recordActivity();
+        const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         let toolCallId = turnCtx.toolCallIdMap.get(event.toolCallId);
+        let prevMeta = turnCtx.toolCallMetaMap.get(event.toolCallId);
         if (!toolCallId) {
           toolCallId = this.nextId();
           turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
+          const normStart = normalizeToolCallDisplay({
+            toolName: event.toolName ?? "tool",
+            title: event.title ?? event.toolName ?? "tool",
+            toolKind: event.toolKind ?? "other",
+            rawInput: event.rawInput,
+            worktreePath: wtPath,
+          });
+          prevMeta = {
+            toolName: event.toolName ?? "tool",
+            toolKind: event.toolKind ?? "other",
+            persistedToolKind: event.toolKind ?? "other",
+            title: event.title ?? event.toolName ?? "tool",
+            ...(event.rawInput !== undefined ? { rawInput: event.rawInput } : {}),
+            normalizedToolName: normStart.toolName,
+            normalizedSummary: normStart.inputSummary,
+            updatedCount: 0,
+          };
+          turnCtx.toolCallMetaMap.set(event.toolCallId, prevMeta);
           await this.commandQueue.enqueue({
             source: "runtime",
             command: {
@@ -6707,11 +6925,45 @@ export class SessionManager {
               turnId,
               toolCallId,
               acpToolCallId: event.toolCallId,
-              toolName: event.toolName ?? "tool",
+              toolName: normStart.toolName,
               toolKind: event.toolKind ?? "other",
-              inputSummary: event.title ?? event.toolName ?? "tool",
+              inputSummary: normStart.inputSummary,
             },
           });
+        }
+
+        let metadataUpdates: {
+          toolName?: string;
+          toolKind?: string;
+          inputSummary?: string;
+        } = {};
+        if (prevMeta) {
+          const mergedToolName = event.toolName ?? prevMeta.toolName;
+          const mergedToolKind = event.toolKind ?? prevMeta.toolKind;
+          const mergedTitle = event.title ?? prevMeta.title;
+          const mergedRawInput = event.rawInput !== undefined ? event.rawInput : prevMeta.rawInput;
+          const normalized = normalizeToolCallDisplay({
+            toolName: mergedToolName,
+            title: mergedTitle,
+            toolKind: mergedToolKind,
+            rawInput: mergedRawInput,
+            worktreePath: wtPath,
+          });
+          if (
+            !isPlaceholderToolSummary(normalized.toolName, normalized.inputSummary) &&
+            (normalized.toolName !== prevMeta.normalizedToolName ||
+              mergedToolKind !== prevMeta.persistedToolKind ||
+              normalized.inputSummary !== prevMeta.normalizedSummary)
+          ) {
+            metadataUpdates = {
+              toolName: normalized.toolName,
+              toolKind: mergedToolKind,
+              inputSummary: normalized.inputSummary,
+            };
+            prevMeta.persistedToolKind = mergedToolKind;
+            prevMeta.normalizedToolName = normalized.toolName;
+            prevMeta.normalizedSummary = normalized.inputSummary;
+          }
         }
 
         let outputBlobSha256: string | null = null;
@@ -6741,6 +6993,7 @@ export class SessionManager {
             toolCallId,
             status: event.status,
             outputBlobSha256,
+            ...metadataUpdates,
           },
         });
         break;
@@ -6791,6 +7044,7 @@ export class SessionManager {
 
         if (policy === "deny_coordinator") {
           session.client.resolvePermission(event.requestId, { decision: "denied" });
+          const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
           await this.commandQueue.enqueue({
             source: "runtime",
             command: {
@@ -6800,7 +7054,7 @@ export class SessionManager {
               threadId,
               turnId,
               kind: "disallowed_tool",
-              detail: `Mechanically denied Coordinator tool "${event.toolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput)}`,
+              detail: `Mechanically denied ${subject} tool "${event.toolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput)}`,
             },
           });
           break;
@@ -7024,7 +7278,6 @@ export class SessionManager {
         break;
       }
 
-      case "ToolCallUpdated":
       case "UsageUpdated":
       case "ExtNotification":
         break;

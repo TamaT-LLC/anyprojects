@@ -17,6 +17,7 @@ import {
   type PairedDeviceRecord,
   type Permission,
   type PermissionDecision,
+  type PermissionMode,
   type Project,
   type ProjectRepository,
   type PullRequestInfo,
@@ -263,6 +264,11 @@ export interface RightInspectorProps {
   readonly onSelectThread: (threadId: string) => void;
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onApproveAndSetThreadMode?:
+    | ((permissionId: string, threadId: string, mode: PermissionMode) => void)
+    | undefined;
+  readonly canUpdateThreadPermissionMode?: boolean | undefined;
+  readonly worktreesByThread?: Readonly<Record<string, ThreadWorktreeInfo>> | undefined;
   readonly onReconnect: () => void;
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
   readonly onRequestDiff: () => void;
@@ -971,6 +977,11 @@ export function RightInspector(props: RightInspectorProps) {
                   activity={props.activity}
                   selectedThread={selectedThread()}
                   threads={props.threads}
+                  project={props.activeProject}
+                  worktreesByThread={props.worktreesByThread}
+                  canUpdateThreadPermissionMode={
+                    props.canUpdateThreadPermissionMode ?? isAllowed("UpdateThreadPermissionMode")
+                  }
                   permissions={props.permissions}
                   conflicts={props.conflicts}
                   engineCircuits={props.engineCircuits}
@@ -1002,6 +1013,7 @@ export function RightInspector(props: RightInspectorProps) {
                   onOpenTasksTab={() => setActiveTab("tasks")}
                   onToggleProposals={props.onToggleProposals}
                   onResolvePermission={props.onResolvePermission}
+                  onApproveAndSetThreadMode={props.onApproveAndSetThreadMode}
                   onBatchResolve={handleBatchResolve}
                   onResolveDecision={props.onResolveDecision}
                   onRunVerification={props.onRunVerification}

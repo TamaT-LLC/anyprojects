@@ -949,10 +949,13 @@ describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
       await server.inboxScheduler.flushInboxNow("proj-s", "coord-s");
 
       await expect
-        .poll(() => {
-          const msgs = server.mainDb.listMessagesForThread("coord-s");
-          return msgs.find((m) => m.role === "assistant")?.text ?? "";
-        })
+        .poll(
+          () => {
+            const msgs = server.mainDb.listMessagesForThread("coord-s");
+            return msgs.find((m) => m.role === "assistant")?.text ?? "";
+          },
+          { timeout: 10_000 },
+        )
         .toContain("ERR:-32000");
       expect(Object.keys(server.commandQueue.getState().elicitations)).toHaveLength(0);
     } finally {

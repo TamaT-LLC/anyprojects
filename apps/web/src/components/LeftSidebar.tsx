@@ -4,6 +4,7 @@ import {
   type EngineCircuitStatus,
   type EngineId,
   type EngineUsageSnapshot,
+  isRestartInterruptReason,
   type LibraryItem,
   type Project,
   type ProjectRepository,
@@ -13,6 +14,7 @@ import {
   type Thread,
   type ThreadConflictInfo,
   type ThreadWorktreeInfo,
+  type Turn,
 } from "@anyprojects/contracts";
 import {
   Archive,
@@ -90,6 +92,7 @@ export function areTreeItemsVisuallyEqual(
     a.worktreeBranch === b.worktreeBranch &&
     a.pendingPermissionCount === b.pendingPermissionCount &&
     a.conflictCount === b.conflictCount &&
+    a.interruptedByRestart === b.interruptedByRestart &&
     Boolean(a.thread) === Boolean(b.thread) &&
     a.thread?.remindNote === b.thread?.remindNote &&
     a.thread?.repoId === b.thread?.repoId &&
@@ -161,6 +164,7 @@ export interface ProjectTreeThreadItem {
   readonly worktreeBranch?: string | null;
   readonly pendingPermissionCount: number;
   readonly conflictCount: number;
+  readonly interruptedByRestart?: boolean;
   readonly createdAt: number;
   readonly thread?: Thread;
 }
@@ -353,6 +357,7 @@ export function groupProjectTreeThreads(params: {
       pendingPermissionCount:
         summary.pendingPermissionCount + (summary.pendingElicitationCount ?? 0),
       conflictCount: summary.conflictCount,
+      ...(summary.interruptedByRestart === true ? { interruptedByRestart: true } : {}),
       createdAt: summary.updatedAt,
     };
     const existingList = byProject[summary.projectId];
@@ -612,6 +617,12 @@ export interface LeftSidebarProps {
     readonly defaultWorkerEngine: EngineId;
   }) => { readonly sent?: boolean } | undefined;
   readonly onCreateThread: (input: CreateWorkerThreadInput) => void;
+  readonly latestTurnsByThread?: Readonly<Record<string, Turn | undefined>> | undefined;
+  readonly adoptedWorkerIds?: ReadonlySet<string> | undefined;
+  readonly canArchiveWorkers?: boolean | undefined;
+  readonly onArchiveWorkers?:
+    | ((projectId: string, threadIds: readonly string[]) => void)
+    | undefined;
   // --- Phase 5 (optional for Phase 1-4 callers) ---
   readonly subscriptions?: readonly SubscriptionRecord[] | undefined;
   readonly connectionModeLabel?: ConnectionModeLabel | undefined;
@@ -675,6 +686,19 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const [newThreadDraftByProject, setNewThreadDraftByProject] = createSignal<
     Record<string, NewThreadDraft>
   >({});
+  const [confirmArchiveThreadId, setConfirmArchiveThreadId] = createSignal<string | null>(null);
+  createEffect(() => {
+    void props.activeProjectId;
+    setConfirmArchiveThreadId(null);
+  });
+  const isSafeToQuickArchive = (wid: string): boolean => {
+    if (props.adoptedWorkerIds?.has(wid) === true) return true;
+    const treeItem = treeItemById().get(wid);
+    if (treeItem?.readOnly === true) return true;
+    return (
+      props.worktreesByThread[wid] === undefined && treeItem?.thread?.requiresWorktree !== true
+    );
+  };
 
   const defaultWorkerEngineFor = (projectId: string): EngineId =>
     projectById().get(projectId)?.defaultWorkerEngine ?? "codex";
@@ -990,10 +1014,37 @@ export function LeftSidebar(props: LeftSidebarProps) {
     };
     const title = () => item()?.title ?? id;
     const reminder = () => (status() === "archived" ? null : item()?.remindAt);
+    const isRestartInterrupted = () => {
+      if (status() !== "idle") {
+        return false;
+      }
+      if (item()?.interruptedByRestart === true) {
+        return true;
+      }
+      const latestTurn = props.latestTurnsByThread?.[id];
+      return (
+        latestTurn?.status === "interrupted" && isRestartInterruptReason(latestTurn.errorDetail)
+      );
+    };
+    const dotStatus = (): Thread["status"] => (isRestartInterrupted() ? "needs_input" : status());
     const statusLabel = () => {
       const time = reminder();
-      return time ? formatReminderTime(time) : THREAD_LABEL[status()];
+      if (time) return formatReminderTime(time);
+      if (isRestartInterrupted()) return "Interrupted";
+      return THREAD_LABEL[status()];
     };
+    const canArchiveThisWorker = () =>
+      !coordinator() &&
+      !chat() &&
+      status() !== "archived" &&
+      status() !== "running" &&
+      status() !== "queued" &&
+      status() !== "awaiting_permission" &&
+      !openArenaWorkerIds().has(id) &&
+      item()?.projectId === props.activeProjectId &&
+      props.isConnected &&
+      props.canArchiveWorkers === true &&
+      props.onArchiveWorkers !== undefined;
     const providerSummary = () => {
       const engine = provider();
       return engine ? `${engine.label} · ${statusLabel()}` : undefined;
@@ -1047,7 +1098,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               <span class="flex-1 truncate">{coordinator() ? "Coordinator" : title()}</span>
               <Show when={showStatus()}>
                 <span class="inline-flex shrink-0" aria-hidden="true">
-                  <Show when={reminder()} fallback={<ThreadStatusDot status={status()} />}>
+                  <Show when={reminder()} fallback={<ThreadStatusDot status={dotStatus()} />}>
                     <Icon name={Clock3} size={14} />
                   </Show>
                 </span>
@@ -1120,6 +1171,57 @@ export function LeftSidebar(props: LeftSidebarProps) {
           >
             <Icon name={Ellipsis} size={16} />
           </button>
+        </Show>
+        <Show when={canArchiveThisWorker()}>
+          <Show
+            when={confirmArchiveThreadId() === id}
+            fallback={
+              <button
+                type="button"
+                class="ap-icon"
+                data-archive-worker={id}
+                aria-label={`Archive worker ${title()}`}
+                title={
+                  isSafeToQuickArchive(id)
+                    ? "Archive worker"
+                    : "Archive unmerged worker (requires confirmation; Git branch preserved)"
+                }
+                onClick={() => {
+                  if (isSafeToQuickArchive(id)) {
+                    props.onArchiveWorkers?.(item()?.projectId ?? props.activeProjectId, [id]);
+                  } else {
+                    setConfirmArchiveThreadId(id);
+                  }
+                }}
+              >
+                <Icon name={Archive} size={14} />
+              </button>
+            }
+          >
+            <div class="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                class="ap-small"
+                data-confirm-archive-worker={id}
+                title="Archive unmerged worker (worktree removed, Git branch preserved)"
+                onClick={() => {
+                  setConfirmArchiveThreadId(null);
+                  props.onArchiveWorkers?.(item()?.projectId ?? props.activeProjectId, [id]);
+                }}
+              >
+                Archive?
+              </button>
+              <button
+                type="button"
+                class="ap-small"
+                data-cancel-archive-worker={id}
+                aria-label="Cancel archive"
+                onClick={() => setConfirmArchiveThreadId(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </Show>
         </Show>
         <Show when={reminder() && item()?.projectId === props.activeProjectId}>
           <button
@@ -1307,20 +1409,55 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             <span data-worker-count="true">{activeWorkerIds().length}</span>
                           </Show>
                         </span>
-                        <Show when={isActive() && props.canEdit}>
-                          <button
-                            type="button"
-                            class="ap-small"
-                            aria-expanded={threadDraft().open}
-                            aria-label={threadDraft().open ? "Cancel new worker" : "New worker"}
-                            onClick={() => {
-                              updateNewThreadDraft(projectId, { open: !threadDraft().open });
-                              document.getElementById("new-worker-title")?.focus();
-                            }}
+                        <div class="flex items-center gap-1">
+                          <Show
+                            when={(() => {
+                              if (
+                                !isActive() ||
+                                !props.isConnected ||
+                                props.canArchiveWorkers !== true ||
+                                !props.onArchiveWorkers
+                              ) {
+                                return undefined;
+                              }
+                              const completedIds = activeWorkerIds().filter((wid) => {
+                                const w = treeItemById().get(wid);
+                                return (
+                                  w?.status === "completed" &&
+                                  !openArenaWorkerIds().has(wid) &&
+                                  isSafeToQuickArchive(wid)
+                                );
+                              });
+                              return completedIds.length > 0 ? completedIds : undefined;
+                            })()}
                           >
-                            {threadDraft().open ? "Cancel" : "+ Thread"}
-                          </button>
-                        </Show>
+                            {(completedIds) => (
+                              <button
+                                type="button"
+                                class="ap-small"
+                                data-cleanup-completed-workers={projectId}
+                                aria-label="Archive completed workers"
+                                onClick={() => props.onArchiveWorkers?.(projectId, completedIds())}
+                              >
+                                Clean up ({completedIds().length})
+                              </button>
+                            )}
+                          </Show>
+                          <Show when={isActive() && props.canEdit}>
+                            <button
+                              type="button"
+                              class="ap-small"
+                              aria-expanded={threadDraft().open}
+                              aria-label={threadDraft().open ? "Cancel new worker" : "New worker"}
+                              onClick={() => {
+                                updateNewThreadDraft(projectId, { open: !threadDraft().open });
+                                document.getElementById("new-worker-title")?.focus();
+                              }}
+                            >
+                              {threadDraft().open ? "Cancel" : "+ Thread"}
+                            </button>
+                          </Show>
+                        </div>
                       </div>
                       <Show when={isActive() && threadDraft().open}>
                         <form
