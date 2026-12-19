@@ -578,6 +578,97 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     store.dispose();
   });
 
+  it("中断フラグをスナップショットから保持し、Worker が再開したら消す", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const worker = makeThread("worker", "proj-1", "worker");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch",
+      seq: 1,
+      state: makeSnapshot({
+        threads: { worker },
+        threadSummaries: {
+          worker: {
+            ...worker,
+            interruptedByRestart: true,
+            pendingPermissionCount: 0,
+            conflictCount: 0,
+          },
+        },
+      }),
+    });
+    expect(store.state.threadSummaries["worker"]?.interruptedByRestart).toBe(true);
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [{ op: "thread.upserted", thread: { ...worker, title: "Updated" } }],
+    });
+    expect(store.state.threadSummaries["worker"]?.interruptedByRestart).toBe(true);
+    store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [{ op: "thread.upserted", thread: { ...worker, status: "running" } }],
+    });
+    expect(store.state.threadSummaries["worker"]?.interruptedByRestart).toBeUndefined();
+    store.dispose();
+  });
+
+  it("承認待ちの分境界で時計を更新し、解決時と破棄時に停止する", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(600_000);
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const permission: Permission = {
+      id: "p",
+      threadId: "thread-coord",
+      turnId: "t",
+      engineGeneration: 1,
+      acpRequestId: "r",
+      toolName: "Bash",
+      toolKind: "execute",
+      inputSummary: "pnpm test",
+      status: "pending",
+      createdAt: 1000,
+      resolvedAt: null,
+    };
+    try {
+      store.onSnapshot({
+        t: "snapshot",
+        epoch: "epoch",
+        seq: 1,
+        state: makeSnapshot({ permissions: { p: permission } }),
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(1100);
+      expect(store.circuitNowMs()).toBeGreaterThanOrEqual(601000);
+      store.onDelta({
+        t: "delta",
+        prevSeq: 1,
+        seq: 2,
+        ops: [
+          {
+            op: "permission.upserted",
+            permission: { ...permission, status: "cancelled", resolvedAt: Date.now() },
+          },
+        ],
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      store.onDelta({
+        t: "delta",
+        prevSeq: 2,
+        seq: 3,
+        ops: [{ op: "permission.upserted", permission: { ...permission, id: "p2" } }],
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      store.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("applies permission and safeMode projection ops cleanly", () => {
     const store = createWorkspaceStore({
       resubscribe: vi.fn(),

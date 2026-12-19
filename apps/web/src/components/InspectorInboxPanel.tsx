@@ -8,20 +8,16 @@ import {
   type EngineId,
   type ExecutionPlan,
   type ExecutionPlanNode,
-  formatCompactPermissionCommand,
   type IntegrationTrain,
   type IntegrationTrainStatus,
-  isUntrustedPermission,
   LOCAL_AUTH_CONTEXT,
   type Permission,
   type PermissionDecision,
-  type PermissionMode,
   type Project,
   type ProjectRepository,
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
-  resolveEffectivePermissionMode,
   type SubscriptionRecord,
   type Thread,
   type ThreadConflictInfo,
@@ -45,12 +41,11 @@ import { EvidenceCard } from "./EvidenceCard.js";
 import { Icon } from "./Icon.js";
 import {
   computeReminderTimestamp,
-  describeUntrustedPermission,
   partitionPendingPermissionsByTrust,
-  permissionPrompt,
   resolveEffectiveCircuitState,
 } from "./inspector-helpers.js";
 import { formatReminderTime } from "./LeftSidebar.js";
+import { PermissionCard } from "./PermissionCard.js";
 import { UntrustedBadge } from "./subscription-meta.js";
 
 export interface ResolveDecisionFormInput {
@@ -100,8 +95,8 @@ export interface InspectorInboxPanelProps {
   readonly onOpenTasksTab: () => void;
   readonly onToggleProposals: () => void;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
-  readonly onApproveAndSetThreadMode?:
-    | ((permissionId: string, threadId: string, mode: PermissionMode) => void)
+  readonly onApproveAndEnableAutoWorktree?:
+    | ((permissionId: string, threadId: string) => void)
     | undefined;
   readonly onBatchResolve: (ids: readonly string[], decision: PermissionDecision) => void;
   readonly onResolveDecision?: ((input: ResolveDecisionFormInput) => void) | undefined;
@@ -150,16 +145,6 @@ function isSteerActionOption(option: DecisionOption): boolean {
 function isReplyActionOption(option: DecisionOption): boolean {
   return (option.action ?? option.id).toLowerCase() === "reply";
 }
-
-const PERMISSION_CATEGORY_LABEL: Readonly<
-  Record<ReturnType<typeof formatCompactPermissionCommand>["category"], string>
-> = {
-  read_only: "Read-only",
-  edit: "Edit",
-  network: "Network",
-  execute: "Shell",
-  mcp: "MCP",
-};
 
 function isSafeExternalUrl(url: string | null | undefined): url is string {
   return typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"));
@@ -293,113 +278,24 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       : undefined;
   };
 
-  const renderPermissionCard = (perm: Permission) => {
-    const thread = () => props.threads[perm.threadId];
-    const threadTitle = () => thread()?.title ?? perm.threadId.slice(-6);
-    const untrusted = isUntrustedPermission(perm);
-    const subscriptionName = () =>
-      perm.subscriptionId ? props.subscriptionsById?.[perm.subscriptionId]?.name : undefined;
-    const worktreePath = () => props.worktreesByThread?.[perm.threadId]?.worktreePath;
-    const compact = () =>
-      formatCompactPermissionCommand(perm.inputSummary || perm.toolName, worktreePath());
-    const canEscalateAutoWorktree = () => {
-      const th = thread();
-      return (
-        !untrusted &&
-        perm.toolKind === "execute" &&
-        th !== undefined &&
-        th.role !== "coordinator" &&
-        th.readOnly !== true &&
-        resolveEffectivePermissionMode(props.project, th) === "standard" &&
-        props.canUpdateThreadPermissionMode === true &&
-        props.onApproveAndSetThreadMode !== undefined
-      );
-    };
-    return (
-      <div
-        tabindex="-1"
-        data-permission-card={perm.id}
-        data-permission-trust={untrusted ? "untrusted" : "trusted"}
-        class="ap-permission"
-      >
-        <header>
-          <strong>{permissionPrompt(perm)}</strong>
-          <span
-            data-permission-category={compact().category}
-            class={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-              compact().category === "read_only"
-                ? "bg-sky-500/20 text-sky-200"
-                : compact().category === "network"
-                  ? "bg-amber-500/20 text-amber-200"
-                  : "bg-zinc-800 text-zinc-300"
-            }`}
-          >
-            {PERMISSION_CATEGORY_LABEL[compact().category]}
-          </span>
-          <Show when={untrusted}>
-            <UntrustedBadge title="External request. Approve individually." />
-          </Show>
-        </header>
-        <Show when={untrusted}>
-          <p role="note" data-untrusted-approval-gate="true">
-            {describeUntrustedPermission(perm, subscriptionName())}
-          </p>
-        </Show>
-        <button
-          type="button"
-          class="ap-permission-source"
-          onClick={() => props.onSelectThread(perm.threadId)}
-        >
-          {threadTitle()} <Icon name={ArrowUpRight} size={14} />
-        </button>
-        <pre class="ap-scroll">{compact().primaryCommand}</pre>
-        <details>
-          <summary>Tool details</summary>
-          <code>{[perm.toolName, perm.toolKind, perm.origin].filter(Boolean).join(" · ")}</code>
-          <Show when={compact().hadPrefixStripped}>
-            <pre class="ap-scroll mt-1">{compact().fullSummary}</pre>
-          </Show>
-        </details>
-        <div class="space-y-1.5">
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              aria-label={
-                untrusted ? `Approve untrusted ${perm.toolName}` : `Approve ${perm.toolName}`
-              }
-              disabled={!props.canResolvePermissions}
-              onClick={() => props.onResolvePermission(perm.id, "approved")}
-              class="flex-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:opacity-50"
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              aria-label={untrusted ? `Deny untrusted ${perm.toolName}` : `Deny ${perm.toolName}`}
-              disabled={!props.canResolvePermissions}
-              onClick={() => props.onResolvePermission(perm.id, "denied")}
-              class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
-            >
-              Deny
-            </button>
-          </div>
-          <Show when={canEscalateAutoWorktree()}>
-            <button
-              type="button"
-              data-approve-auto-worktree={perm.id}
-              disabled={!props.canResolvePermissions}
-              onClick={() =>
-                props.onApproveAndSetThreadMode?.(perm.id, perm.threadId, "auto_worktree")
-              }
-              class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
-            >
-              Approve &amp; Auto-allow worktree
-            </button>
-          </Show>
-        </div>
-      </div>
-    );
-  };
+  const renderPermissionCard = (perm: Permission) => (
+    <PermissionCard
+      permission={perm}
+      thread={props.threads[perm.threadId]}
+      project={props.project}
+      authContext={props.authContext}
+      nowMs={props.circuitNowMs}
+      subscriptionName={
+        perm.subscriptionId ? props.subscriptionsById?.[perm.subscriptionId]?.name : undefined
+      }
+      worktreePath={props.worktreesByThread?.[perm.threadId]?.worktreePath}
+      canResolvePermissions={props.canResolvePermissions}
+      canUpdateThreadPermissionMode={props.canUpdateThreadPermissionMode}
+      onResolvePermission={props.onResolvePermission}
+      onApproveAndEnableAutoWorktree={props.onApproveAndEnableAutoWorktree}
+      onSelectThread={props.onSelectThread}
+    />
+  );
 
   return (
     <>

@@ -1,15 +1,54 @@
 import {
+  CHAT_SCOPE,
   type CircuitBreakerState,
   type EngineCircuitStatus,
   type EngineId,
+  isCommandAllowedForAuthContext,
   isUntrustedPermission,
   type MaxRepairAttempts,
   type Permission,
   type PermissionMode,
+  type Project,
+  type RemoteAuthContext,
   type RoutingPreset,
   type RoutingSlot,
+  resolveEffectivePermissionMode,
+  type Thread,
   type VerificationCommandSpec,
 } from "@anyprojects/contracts";
+
+export function permissionWait(createdAt: number, now: number) {
+  const minutes = Math.max(0, Math.floor((now - createdAt) / 60_000));
+  const duration =
+    minutes === 0
+      ? "<1m"
+      : minutes < 60
+        ? `${minutes}m`
+        : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return { label: `Waiting ${duration}`, overdue: minutes >= 10 };
+}
+
+export function canApproveAndEnableAutoWorktree(
+  permission: Permission,
+  thread: Thread | undefined,
+  project: Project | undefined,
+  auth: RemoteAuthContext | undefined,
+): boolean {
+  return (
+    permission.status === "pending" &&
+    permission.trustLevel === "trusted" &&
+    permission.toolKind === "execute" &&
+    thread !== undefined &&
+    thread.id === permission.threadId &&
+    (thread.role === "worker" || thread.role === "chat") &&
+    thread.readOnly !== true &&
+    (thread.projectId === CHAT_SCOPE || thread.projectId === project?.id) &&
+    resolveEffectivePermissionMode(project, thread) === "standard" &&
+    auth !== undefined &&
+    isCommandAllowedForAuthContext("UpdateThreadPermissionMode", auth) &&
+    isCommandAllowedForAuthContext("ResolvePermission", auth)
+  );
+}
 
 export interface PendingPermissionsByTrust {
   readonly untrusted: readonly Permission[];

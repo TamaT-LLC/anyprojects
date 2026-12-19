@@ -9,9 +9,11 @@ import type {
   MediaArtifact,
   MediaDeliveryMode,
   MessageItem,
+  PermissionDecision,
   ProjectRepository,
   RemoteAuthContext,
   SafeModeState,
+  SubscriptionRecord,
   Thread,
   ThreadRole,
   ThreadStatus,
@@ -107,6 +109,7 @@ import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 import { MobileSyncNotice, type MobileSyncNoticeState } from "./MobileSyncNotice.js";
 import { ModelPicker } from "./ModelPicker.js";
+import { PermissionCard } from "./PermissionCard.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
 import { TourButton } from "./Tour.js";
@@ -367,6 +370,11 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly startingComparison: boolean;
   readonly onReconnect: () => void;
   readonly projectCount?: number | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly subscriptionsById?: Readonly<Record<string, SubscriptionRecord>>;
+  readonly canResolvePermissions: boolean;
+  readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onApproveAndEnableAutoWorktree: (permissionId: string, threadId: string) => void;
   readonly worktreeBranch?: string | undefined;
   readonly thread: Thread | undefined;
   readonly threads: Readonly<Record<string, Thread>>;
@@ -914,6 +922,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
       props.thread?.id,
       lastVisibleItemIdByTurn(),
     ),
+  );
+  const pendingThreadPermissions = createMemo(() =>
+    props.newChat
+      ? []
+      : props.activity.permissions.filter(
+          (p) => p.threadId === props.thread?.id && p.status === "pending",
+        ),
   );
   const threadElicitations = createMemo(() => {
     const tid = props.thread?.id;
@@ -2107,6 +2122,31 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     )}
                   </Show>
                 </div>
+              </div>
+            </Show>
+            <Show when={pendingThreadPermissions().length > 0}>
+              <div class="ap-messages mt-3">
+                <For each={pendingThreadPermissions()}>
+                  {(perm) => (
+                    <PermissionCard
+                      permission={perm}
+                      thread={props.thread}
+                      project={props.project}
+                      authContext={props.authContext}
+                      nowMs={props.circuitNowMs}
+                      worktreePath={props.worktreePath}
+                      subscriptionName={
+                        perm.subscriptionId
+                          ? props.subscriptionsById?.[perm.subscriptionId]?.name
+                          : undefined
+                      }
+                      canResolvePermissions={props.isConnected && props.canResolvePermissions}
+                      canUpdateThreadPermissionMode={props.canUpdateThreadPermissionMode}
+                      onResolvePermission={props.onResolvePermission}
+                      onApproveAndEnableAutoWorktree={props.onApproveAndEnableAutoWorktree}
+                    />
+                  )}
+                </For>
               </div>
             </Show>
             <Show when={isTurnActive() && !props.mobileSyncNotice}>

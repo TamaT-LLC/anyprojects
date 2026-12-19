@@ -11,6 +11,7 @@ import {
   type IntegrationTrain,
   LOCAL_AUTH_CONTEXT,
   type MessageItem,
+  type Permission,
   type Project,
   type ProjectRepository,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
@@ -23,7 +24,8 @@ import {
 } from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { permissionWait } from "../src/components/inspector-helpers.js";
 import {
   authorizeDecisionForClient,
   deriveThreadEvidenceState,
@@ -331,6 +333,7 @@ let componentHarnessCounter = 0;
 async function buildUiHarness() {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const webRoot = resolve(testDir, "..");
+  const taskBoardPath = resolve(webRoot, "src/components/TaskBoard.tsx");
   const inboxPanelPath = resolve(webRoot, "src/components/InspectorInboxPanel.tsx");
   const evidenceCardPath = resolve(webRoot, "src/components/EvidenceCard.tsx");
   const settingsPanelsPath = resolve(webRoot, "src/components/SettingsPanels.tsx");
@@ -414,9 +417,16 @@ async function buildUiHarness() {
   const entrySource = `
     import { createSignal } from "solid-js";
     import { createComponent, createElement } from ${JSON.stringify(universalModuleId)};
+    import { TaskBoard } from ${JSON.stringify(taskBoardPath)};
     import { InspectorInboxPanel } from ${JSON.stringify(inboxPanelPath)};
     import { EvidenceCard } from ${JSON.stringify(evidenceCardPath)};
     import { ProjectSettingsExtraFields } from ${JSON.stringify(settingsPanelsPath)};
+
+    export function mountTaskBoard(props) {
+      const root = createElement("div");
+      const dispose = renderProxy(() => createComponent(TaskBoard, props), root);
+      return { root, dispose };
+    }
 
     export function mountInboxPanel(props) {
       const root = createElement("div");
@@ -493,6 +503,7 @@ async function buildUiHarness() {
                 gemini: { label: "Gemini" },
                 grok: { label: "Grok" },
               };
+              export function collectConflictFiles() { return []; }
               export function ConflictBadge() { return createElement("span"); }
               export function PermissionStatusBadge() { return createElement("span"); }
               export function TurnStatusPill() { return createElement("span"); }
@@ -500,6 +511,7 @@ async function buildUiHarness() {
           }
           if (id === repoControlsStubId) {
             return `
+              export function threadTarget(thread) { return thread.id; }
               export function repositoryName(repo) { return repo.id; }
             `;
           }
@@ -543,6 +555,7 @@ async function buildUiHarness() {
   return (await import(
     `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`
   )) as {
+    mountTaskBoard: (props: Record<string, unknown>) => { root: TestNode; dispose: () => void };
     mountInboxPanel: (props: Record<string, unknown>) => {
       root: TestNode;
       setState: (next: Record<string, unknown>) => void;
@@ -1279,5 +1292,212 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       liveManifestSha256: store.state.liveManifestSha256ByThread["th-ws-1"],
     });
     expect(stale.status).toBe("workspace_manifest_stale");
+  });
+});
+
+describe("承認待ちと再起動中断", () => {
+  let harness: Awaited<ReturnType<typeof buildUiHarness>>;
+  beforeAll(async () => {
+    harness = await buildUiHarness();
+  });
+  it("待ち時間を分単位で表示し、10 分から強調する", () => {
+    expect(permissionWait(1, 0)).toEqual({ label: "Waiting <1m", overdue: false });
+    expect(permissionWait(100, 180100).label).toBe("Waiting 3m");
+    expect(permissionWait(0, 599999)).toEqual({ label: "Waiting 9m", overdue: false });
+    expect(permissionWait(0, 600000)).toEqual({ label: "Waiting 10m", overdue: true });
+    expect(permissionWait(0, 72 * 60000).label).toBe("Waiting 1h 12m");
+  });
+
+  it("Inbox の切替は明示的に信頼された標準モードの実行要求に限定する", async () => {
+    const permission: Permission = {
+      id: "p1",
+      threadId: "t-worker-1",
+      turnId: "turn1",
+      engineGeneration: 1,
+      acpRequestId: "req1",
+      toolName: "Bash",
+      toolKind: "execute",
+      inputSummary: "pnpm test",
+      status: "pending",
+      trustLevel: "trusted",
+      createdAt: 1000,
+      resolvedAt: null,
+    };
+    for (const [expected, thread, request, authContext, project] of [
+      [true, makeThread(), permission, LOCAL_AUTH_CONTEXT, makeProject()],
+      [
+        true,
+        makeThread(undefined, { role: "chat", permissionMode: "standard" }),
+        permission,
+        { mode: "remote", scope: "full" },
+        makeProject({ permissionMode: "auto_worktree" }),
+      ],
+      [false, makeThread(), permission, { mode: "remote", scope: "supervisor" }, makeProject()],
+      [
+        false,
+        makeThread(),
+        { ...permission, trustLevel: "untrusted" },
+        LOCAL_AUTH_CONTEXT,
+        makeProject(),
+      ],
+      [
+        false,
+        makeThread(),
+        { ...permission, trustLevel: undefined },
+        LOCAL_AUTH_CONTEXT,
+        makeProject(),
+      ],
+      [false, makeThread(), { ...permission, toolKind: "edit" }, LOCAL_AUTH_CONTEXT, makeProject()],
+      [
+        false,
+        makeThread(undefined, { role: "coordinator" }),
+        permission,
+        LOCAL_AUTH_CONTEXT,
+        makeProject(),
+      ],
+      [
+        false,
+        makeThread(undefined, { readOnly: true }),
+        permission,
+        LOCAL_AUTH_CONTEXT,
+        makeProject(),
+      ],
+      [
+        false,
+        makeThread(undefined, { permissionMode: "auto_worktree" }),
+        permission,
+        LOCAL_AUTH_CONTEXT,
+        makeProject(),
+      ],
+      [
+        false,
+        makeThread(),
+        permission,
+        LOCAL_AUTH_CONTEXT,
+        makeProject({ permissionMode: "auto_trusted" }),
+      ],
+    ] as const) {
+      const onApproveAndEnableAutoWorktree = vi.fn();
+      const mounted = harness.mountInboxPanel({
+        activity: {
+          ...projectActivity({
+            projectId: project.id,
+            threads: [thread],
+            tasks: [],
+            arenas: [],
+            proposals: [],
+            permissions: [],
+            failovers: [],
+          }),
+          permissions: [request],
+        },
+        project,
+        threads: { [thread.id]: thread },
+        permissions: [request],
+        conflicts: [],
+        engineCircuits: {},
+        authContext,
+        isConnected: true,
+        canResolvePermissions: true,
+        canUpdateThreadPermissionMode: true,
+        circuitNowMs: 601000,
+        onApproveAndEnableAutoWorktree,
+      });
+      try {
+        const card = findOne(mounted.root, (n) =>
+          hasProp(n, "data-permission-card", permission.id),
+        );
+        expect(getText(card)).toContain("Waiting 10m");
+        const buttons = collectNodes(card, (n) =>
+          hasProp(n, "data-approve-auto-worktree", permission.id),
+        );
+        expect(buttons).toHaveLength(expected ? 1 : 0);
+        if (expected) {
+          const button = buttons[0];
+          if (!button) throw new Error("Auto (Worktree) の切替がありません");
+          const click = button.props["onClick"] as (event: Pick<MouseEvent, "detail">) => void;
+          click({ detail: 1 });
+          click({ detail: 2 });
+          expect(onApproveAndEnableAutoWorktree).toHaveBeenCalledTimes(1);
+          expect(onApproveAndEnableAutoWorktree).toHaveBeenCalledWith(permission.id, thread.id);
+        }
+      } finally {
+        mounted.dispose();
+      }
+    }
+  });
+
+  it("アーカイブ済み Worker は中断フラグが残っていても再開・会話・差分へのリンクを表示しない", () => {
+    const thread = makeThread(undefined, { status: "archived" });
+    const mounted = harness.mountTaskBoard({
+      tasks: [
+        {
+          id: "task",
+          title: "Test",
+          assignedThreadId: thread.id,
+          status: "in_progress",
+          arenaGroupId: null,
+        },
+      ],
+      repositories: [makeRepo()],
+      comparisons: [],
+      threads: { [thread.id]: thread },
+      threadSummaries: { [thread.id]: { interruptedByRestart: true } },
+      prsByThread: {},
+      conflictsByThread: {},
+      onSelectThread: vi.fn(),
+      onOpenThreadDiff: vi.fn(),
+    });
+    try {
+      const card = findOne(mounted.root, (n) => hasProp(n, "data-task-id", "task"));
+      expect(getText(card)).toContain(thread.title);
+      expect(getText(card)).not.toMatch(/Interrupted|Waiting for approval|Conversation|Changes/);
+    } finally {
+      mounted.dispose();
+    }
+  });
+
+  it("進行中の担当 Worker のみ中断と承認待ちを表示し、クリックで移動する", async () => {
+    for (const [status, thread, interruptedByRestart, label] of [
+      ["in_progress", makeThread(), true, "Interrupted — resume"],
+      [
+        "in_progress",
+        makeThread(undefined, { status: "awaiting_permission" }),
+        false,
+        "Waiting for approval",
+      ],
+      ["in_progress", makeThread(), false, null],
+      ["in_progress", makeThread(undefined, { status: "running" }), true, null],
+      ["in_progress", makeThread(undefined, { role: "coordinator" }), true, null],
+      ["review", makeThread(), true, null],
+    ] as const) {
+      const onSelectThread = vi.fn();
+      const mounted = harness.mountTaskBoard({
+        tasks: [
+          { id: "task", title: "Test", assignedThreadId: thread.id, status, arenaGroupId: null },
+        ],
+        repositories: [],
+        comparisons: [],
+        threads: { [thread.id]: thread },
+        threadSummaries: { [thread.id]: { interruptedByRestart } },
+        prsByThread: {},
+        conflictsByThread: {},
+        onSelectThread,
+      });
+      try {
+        const badges = collectNodes(
+          mounted.root,
+          (n) => n.tag === "button" && /Waiting for approval|Interrupted — resume/.test(getText(n)),
+        );
+        expect(badges).toHaveLength(label ? 1 : 0);
+        if (label) {
+          const button = findOne(mounted.root, (n) => n.tag === "button" && getText(n) === label);
+          (button.props["onClick"] as () => void)();
+          expect(onSelectThread).toHaveBeenCalledWith(thread.id);
+        }
+      } finally {
+        mounted.dispose();
+      }
+    }
   });
 });

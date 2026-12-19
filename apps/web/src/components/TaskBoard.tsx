@@ -1,6 +1,7 @@
 import type {
   ArenaGroup,
   ProjectRepository,
+  ProjectThreadSummary,
   PullRequestInfo,
   TaskItem,
   TaskStatus,
@@ -51,6 +52,7 @@ export interface TaskBoardProps {
   readonly onSelectArena: (id: string) => void;
   readonly repositories: readonly ProjectRepository[];
   readonly threads: Readonly<Record<string, Thread>>;
+  readonly threadSummaries?: Readonly<Record<string, ProjectThreadSummary>> | undefined;
   readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prsByThread: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly selectedThreadId: string | null;
@@ -100,6 +102,7 @@ function TaskCard(props: {
   readonly task: TaskItem;
   readonly repositories: readonly ProjectRepository[];
   readonly threads: Readonly<Record<string, Thread>>;
+  readonly threadSummaries?: Readonly<Record<string, ProjectThreadSummary>> | undefined;
   readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prsByThread: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly selectedThreadId: string | null;
@@ -111,6 +114,11 @@ function TaskCard(props: {
   const assignedThread = createMemo(() =>
     props.task.assignedThreadId ? props.threads[props.task.assignedThreadId] : undefined,
   );
+
+  const navigableThreadId = () => {
+    const thread = assignedThread();
+    return thread?.status === "archived" ? undefined : thread?.id;
+  };
 
   const conflicts = createMemo<readonly ThreadConflictInfo[]>(() => {
     const tid = props.task.assignedThreadId;
@@ -146,6 +154,16 @@ function TaskCard(props: {
     return pr ? sanitizeSafeHttpUrl(pr.prUrl) : null;
   });
 
+  const workerAttention = createMemo(() => {
+    const thread = assignedThread();
+    if (props.task.status !== "in_progress" || thread?.role !== "worker") return null;
+    if (thread.status === "awaiting_permission") return "Waiting for approval";
+    if (thread.status === "idle" && props.threadSummaries?.[thread.id]?.interruptedByRestart) {
+      return "Interrupted — resume";
+    }
+    return null;
+  });
+
   const checkpointSummary = createMemo(() => {
     const thread = assignedThread();
     if (!thread) {
@@ -176,6 +194,17 @@ function TaskCard(props: {
           <Show when={assignedThread()}>
             {(thread) => (
               <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                <Show when={workerAttention()}>
+                  {(label) => (
+                    <button
+                      type="button"
+                      class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                      onClick={() => props.onSelectThread(thread().id)}
+                    >
+                      {label()}
+                    </button>
+                  )}
+                </Show>
                 <span class="truncate text-xs text-zinc-400">
                   {ENGINE_META[thread().preferredEngine].label} ·{" "}
                   {threadTarget(thread(), props.repositories)}
@@ -222,10 +251,10 @@ function TaskCard(props: {
         </div>
       </Show>
 
-      <Show when={assignedThread() || safePrHref()}>
+      <Show when={navigableThreadId() || safePrHref()}>
         <div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
           <div class="flex flex-wrap items-center gap-1.5">
-            <Show when={props.task.assignedThreadId && assignedThread()?.id}>
+            <Show when={navigableThreadId()}>
               {(threadId) => (
                 <>
                   <button
@@ -333,6 +362,7 @@ export function TaskBoard(props: TaskBoardProps) {
       task={task}
       repositories={props.repositories}
       threads={props.threads}
+      threadSummaries={props.threadSummaries}
       conflictsByThread={props.conflictsByThread}
       prsByThread={props.prsByThread}
       selectedThreadId={props.selectedThreadId}
