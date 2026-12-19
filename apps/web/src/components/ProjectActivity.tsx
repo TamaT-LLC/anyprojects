@@ -45,6 +45,7 @@ export interface ProjectActions {
 
 const actionIcons = {
   permission: ShieldCheck,
+  question: MessageSquare,
   limit: Inbox,
   input: MessageSquare,
   comparison: GitCompare,
@@ -55,7 +56,7 @@ const actionIcons = {
 export function NextAction(props: Omit<ProjectActions, "activity"> & { next: ProjectAction }) {
   const external = () => {
     const action = props.next;
-    return action?.kind === "permission" && action.external > 0;
+    return (action?.kind === "permission" || action?.kind === "question") && action.external > 0;
   };
   function open() {
     const target = props.next;
@@ -71,6 +72,15 @@ export function NextAction(props: Omit<ProjectActions, "activity"> & { next: Pro
           ).find((element) => element.getAttribute(attribute) === target.id);
           card?.focus({ preventScroll: true });
           card?.scrollIntoView({ block: "nearest" });
+        });
+        return;
+      case "question":
+        props.onSelectThread(target.threadId);
+        queueMicrotask(() => {
+          if (typeof document === "undefined") return;
+          const dock = document.querySelector<HTMLElement>("[data-elicitation-dock]");
+          dock?.focus({ preventScroll: true });
+          dock?.scrollIntoView({ block: "nearest" });
         });
         return;
       case "input":

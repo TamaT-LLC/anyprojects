@@ -7,6 +7,14 @@ import {
   type DecisionOption,
   type DecisionRiskLevel,
   type DecisionStatus,
+  type Elicitation,
+  type ElicitationAction,
+  type ElicitationDeliveryMode,
+  type ElicitationDeliveryStatus,
+  type ElicitationFormSchema,
+  type ElicitationResponseContent,
+  type ElicitationSourceKind,
+  type ElicitationStatus,
   EMPTY_TEST_DELTA_SUMMARY,
   type EngineId,
   type ExecutionPlan,
@@ -246,6 +254,30 @@ export interface RawRoutingOutcomeRow {
   adopted: number;
   arena_group_id: string | null;
   recorded_at: number;
+}
+
+export interface RawElicitationRow {
+  id: string;
+  thread_id: string;
+  turn_id: string;
+  engine_generation: number;
+  acp_request_id: string;
+  tool_call_id: string | null;
+  source_kind: string;
+  delivery: string;
+  trust_level: string;
+  subscription_id?: string | null;
+  message: string;
+  requested_schema_json: string;
+  has_secret_field: number;
+  has_freeform_field: number;
+  auto_resolution_at: number | null;
+  status: string;
+  delivery_status: string;
+  response_action: string | null;
+  response_content_json: string | null;
+  created_at: number;
+  resolved_at: number | null;
 }
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -593,5 +625,42 @@ export function mapRoutingOutcomeRow(row: RawRoutingOutcomeRow): RoutingOutcome 
     adopted: row.adopted !== 0,
     arenaGroupId: row.arena_group_id ?? null,
     recordedAt: Number(row.recorded_at),
+  };
+}
+
+export function mapElicitationRow(row: RawElicitationRow): Elicitation {
+  const requestedSchema = parseJsonSafe<ElicitationFormSchema>(row.requested_schema_json, {
+    type: "object",
+    properties: {},
+  });
+  const responseContent = row.response_content_json
+    ? parseJsonSafe<ElicitationResponseContent | null>(row.response_content_json, null)
+    : null;
+  return {
+    id: row.id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+    engineGeneration: Number(row.engine_generation),
+    acpRequestId: row.acp_request_id,
+    toolCallId: row.tool_call_id ?? null,
+    sourceKind: row.source_kind as ElicitationSourceKind,
+    delivery: (row.delivery === "async" ? "async" : "sync") as ElicitationDeliveryMode,
+    trustLevel: (row.trust_level === "untrusted" ? "untrusted" : "trusted") as TrustLevel,
+    ...(row.subscription_id !== undefined ? { subscriptionId: row.subscription_id } : {}),
+    message: row.message,
+    requestedSchema,
+    hasSecretField: row.has_secret_field !== 0,
+    hasFreeformField: row.has_freeform_field !== 0,
+    autoResolutionAt:
+      row.auto_resolution_at !== null && row.auto_resolution_at !== undefined
+        ? Number(row.auto_resolution_at)
+        : null,
+    status: row.status as ElicitationStatus,
+    deliveryStatus: row.delivery_status as ElicitationDeliveryStatus,
+    responseAction: (row.response_action as ElicitationAction | null) ?? null,
+    responseContent,
+    createdAt: Number(row.created_at),
+    resolvedAt:
+      row.resolved_at !== null && row.resolved_at !== undefined ? Number(row.resolved_at) : null,
   };
 }

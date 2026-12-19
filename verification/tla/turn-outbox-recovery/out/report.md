@@ -1,7 +1,7 @@
 # TurnOutboxRecovery
 
-TLC reached 44 states and 81 steps. The chart draws 13 states and 27 arrows.
-The chart does not draw 19 steps that stay in one chart state.
+TLC reached 289 states and 690 steps. The chart draws 16 states and 50 arrows.
+The chart does not draw 131 steps that stay in one chart state.
 
 ## Rules that hold
-TypeOK, AtMostOncePromptDispatch, NoOrphanRunningAfterRecovery, NoPendingPermissionAfterTerminalOrRecovery, OutboxTurnConsistent, NoDeadlock, TerminalTurnIrreversible
+TypeOK, AtMostOncePromptDispatch, NoOrphanRunningAfterRecovery, NoPendingPermissionAfterTerminalOrRecovery, NoPendingElicitationDuringCheckpoint, OutboxTurnConsistent, NoDeadlock, TerminalTurnIrreversible

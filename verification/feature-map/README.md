@@ -29,6 +29,7 @@ All harness interactions and manual checks use **ARIA roles, accessible names, l
 - **Thread heading**: `heading` level 1 (`main header h1`) showing the project, worker or Arena title. Use `main[data-thread-id]` for chat identity
 - **Prompt composer**: `textbox` (`main textarea`) + `button` `"Send"` (and `"Stop Turn"` while a turn is active)
 - **Permission actions**: `button` `"Approve"` and `button` `"Deny"` inside the `Permission Approval Tray` section
+- **Agent Question / Form Elicitation controls**: `section[aria-label="Agent question"][data-elicitation-dock]` docked above composer (`button[data-elicitation-option]`, `button[data-elicitation-custom-toggle]`, `input[data-elicitation-input]`, `button[data-elicitation-action="accept" | "decline" | "cancel"]`), settled summary `[data-settled-elicitation]`, and Inbox Decision jump `button[data-elicitation-jump]` `"Answer in thread"`
 - **Project tabs** use `#ap-right [role="tablist"]` for **Inbox**, **Tasks**, **Context** and **Changes**. **Project settings** opens **General**, **Subscriptions** and **Remote access**. **Back to project details** returns to the previous project tab.
 - **Task Board controls**: `section` `"Shared Task Board"`, `button` `"Kanban View"` / `"List View"`, `checkbox` `"Show Cancelled Tasks"`, `select` `"Task Status: <title>"`, `button` `"Open Thread"`
 - **Shared Context controls**: `section` `"Shared Context"`, `searchbox` **Search project context**, `button` **Suggested updates** → `section` `"Worker Proposals Queue"` (`button` `"Accept"` / `"Reject"`), `group` `"Context Document Selector"` (`Goal`, `Architecture`, `Decisions`, `Discoveries`), `textbox` `"Context Entry Title"` / `"Context Entry Body"`, `button` `"Append Entry"`
@@ -53,7 +54,7 @@ All harness interactions and manual checks use **ARIA roles, accessible names, l
   - `thread-coord-01`: `"Coordinator — Harness Session"` (`role: coordinator`, `preferredEngine: claude`)
   - `thread-worker-01`: `"Worker — Verify Streaming"` (`role: worker`, `preferredEngine: grok`)
 - **Seed Timeline**: Welcome assistant message (with Markdown, safe same-origin link, and `[click](javascript:alert(1))` XSS probe) + completed `workspace.inspect` tool call
-- **Seed Permission**: `perm-seed-01` (`shell.exec`, `status: pending`)
+- **Seed Permission & Elicitation**: `perm-seed-01` (`shell.exec`, `status: pending`) and `elicit-seed-01` (`ask_user_question`, `delivery: "async"`, `status: pending`, paired with `decision:elicit:elicit-seed-01`)
 - **Seed Tasks**: `task-seed-01` (`"Verify Streaming & Checkpoint Diff"`, `in_progress`, assigned to `thread-worker-01`) & `task-seed-02` (`"Audit Coordinator Read-Only Guard"`, `queued`)
 - **Seed Shared Context**: `goal` v1, `architecture` v1 (`#sync-spine`), `decisions` entry (`entry-dec-01`), `discoveries` entry (`entry-disc-01`), and 2 pending Worker proposals (`prop-seed-01`, `prop-seed-02`)
 - **Seed Phase 4 Fixtures**: `arena-seed-01` (`"Conference schedule"`, `claude` vs `codex`, `status: ready`), `thread-reminded-01` (`"Worker — Deferred Audit"`, `status: reminded`), `engineCircuits` (`grok: open`, others `closed`), and `failover-seed-01` (`grok` -> `codex`, `status: pending`)
@@ -89,3 +90,4 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 - [Arena previews, summaries, decisions and failover](./arena-and-failover.md)
 - [Subscriptions, Untrusted Approval Gate, Remote Pairing & Daemon Drain](./subscriptions-and-remote.md)
 - [Mobile Companion (Android & iOS E2EE Shell)](./mobile-companion.md)
+- [Agent Form Elicitations (`AskUserQuestion` / `request_user_input` / MCP Form)](./elicitation.md)

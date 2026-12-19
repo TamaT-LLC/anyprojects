@@ -1,12 +1,17 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import type {
-  CancelSemantics,
-  EngineCaps,
-  EngineErrorKind,
-  EngineId,
-  EngineLimitKind,
-  EngineQuotaPool,
-  ModelSwitchMode,
+import {
+  type CancelSemantics,
+  type ElicitationDeliveryMode,
+  type ElicitationFormSchema,
+  type ElicitationResponseContent,
+  type EngineCaps,
+  type EngineErrorKind,
+  type EngineId,
+  type EngineLimitKind,
+  type EngineQuotaPool,
+  type ModelSwitchMode,
+  normalizeElicitationFormSchema,
+  sanitizeElicitationMessage,
 } from "@anyprojects/contracts";
 import { deriveEngineCaps } from "./caps.js";
 import {
@@ -27,6 +32,7 @@ import {
 
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
 const JSON_RPC_INVALID_PARAMS = -32602;
+const JSON_RPC_REQUEST_CANCELLED = -32800;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
 const MAX_STDERR_CHARS = 64 * 1024;
@@ -187,6 +193,34 @@ export type AcpSessionEvent =
       readonly options: readonly AcpPermissionOption[];
     }
   | {
+      readonly type: "PermissionCancelled";
+      readonly requestId: string;
+      readonly sessionId: string;
+      readonly reason: "agent_cancelled";
+    }
+  | {
+      readonly type: "ElicitationRequested";
+      readonly requestId: string;
+      readonly sessionId: string;
+      readonly promptGeneration: number;
+      readonly toolCallId?: string;
+      readonly toolName?: string;
+      readonly mcpServer?: string;
+      readonly message: string;
+      readonly requestedSchema: ElicitationFormSchema;
+      readonly hasSecretField: boolean;
+      readonly hasFreeformField: boolean;
+      readonly delivery: ElicitationDeliveryMode;
+      readonly autoResolutionMs: number | null;
+      readonly meta?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly type: "ElicitationCancelled";
+      readonly requestId: string;
+      readonly sessionId: string;
+      readonly reason: "agent_cancelled" | "turn_ended";
+    }
+  | {
       readonly type: "TurnEnded";
       readonly sessionId: string;
       readonly stopReason: AcpStopReason;
@@ -237,6 +271,10 @@ export type PermissionResolution =
   | { readonly decision: "cancel" | "cancelled" }
   | { readonly outcome: "selected"; readonly optionId: string }
   | { readonly outcome: "cancelled" };
+
+export type ElicitationResolution =
+  | { readonly action: "accept"; readonly content: ElicitationResponseContent }
+  | { readonly action: "decline" | "cancel" };
 
 export interface AcpErrorDetails {
   readonly engine: EngineId;
@@ -682,6 +720,7 @@ export interface CancelSessionResult {
   readonly sessionId: string | undefined;
   readonly sent: boolean;
   readonly cancelledPermissionCount: number;
+  readonly cancelledElicitationCount?: number;
   readonly cancelSemantics: CancelSemantics;
   readonly rewindsHistory: boolean;
 }
@@ -723,8 +762,39 @@ interface PendingRpcRequest {
 interface PendingPermissionEntry {
   readonly requestId: string;
   readonly jsonRpcId: string | number;
+  readonly jsonRpcKey: string;
   readonly sessionId: string;
   readonly options: readonly AcpPermissionOption[];
+  state: "pending" | "claimed";
+  deferredCancel: boolean;
+}
+
+interface PendingElicitationEntry {
+  readonly requestId: string;
+  readonly jsonRpcId: string | number;
+  readonly jsonRpcKey: string;
+  readonly sessionId: string;
+  readonly promptGeneration: number;
+  readonly delivery: ElicitationDeliveryMode;
+  state: "pending" | "claimed";
+  deferredCancel: boolean;
+  deferredCancelOrigin: "agent_cancelled" | "client_cancelled" | "turn_ended" | null;
+  turnClosed: boolean;
+}
+
+function toJsonRpcIdKey(id: string | number): string {
+  return typeof id === "number" ? `n:${String(id)}` : `s:${id}`;
+}
+
+function hasFormElicitationCap(capabilities: unknown): boolean {
+  if (!isRecord(capabilities)) {
+    return false;
+  }
+  const elicitation = capabilities["elicitation"];
+  if (!isRecord(elicitation)) {
+    return false;
+  }
+  return isRecord(elicitation["form"]);
 }
 
 interface ToolCallMetadata {
@@ -1002,11 +1072,17 @@ export class AcpSessionClient {
 
   private readonly pendingRequests = new Map<number, PendingRpcRequest>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly pendingPermissionByRpcKey = new Map<string, string>();
+  private readonly pendingElicitations = new Map<string, PendingElicitationEntry>();
+  private readonly pendingElicitationByRpcKey = new Map<string, string>();
   private readonly toolMetadata = new Map<string, ToolCallMetadata>();
 
   private child: ChildProcess | undefined;
   private detachStdout: (() => void) | undefined;
   private nextRequestId = 1;
+  private nextPromptGeneration = 0;
+  private currentPromptGeneration = 0;
+  private initializedClientCapabilities: Record<string, unknown> = {};
   private caps: EngineCaps | undefined;
   private sessionId: string | undefined;
   private sessionModels: unknown;
@@ -1137,6 +1213,10 @@ export class AcpSessionClient {
     return [...this.pendingPermissions.keys()];
   }
 
+  public getPendingElicitationIds(): readonly string[] {
+    return [...this.pendingElicitations.keys()];
+  }
+
   public isClosed(): boolean {
     return this.closing || this.processClosed;
   }
@@ -1218,11 +1298,15 @@ export class AcpSessionClient {
       await this.spawnStagger.waitTurn(this.engine);
     }
     this.start();
+    const effectiveCapabilities = options?.clientCapabilities ?? this.clientCapabilities;
+    this.initializedClientCapabilities = isRecord(effectiveCapabilities)
+      ? effectiveCapabilities
+      : {};
     const raw = await this.sendRequest(
       "initialize",
       {
         protocolVersion: options?.protocolVersion ?? 1,
-        clientCapabilities: options?.clientCapabilities ?? this.clientCapabilities,
+        clientCapabilities: this.initializedClientCapabilities,
         clientInfo: options?.clientInfo ?? this.clientInfo,
       },
       {
@@ -1612,11 +1696,20 @@ export class AcpSessionClient {
       payload["_meta"] = params._meta;
     }
 
+    this.nextPromptGeneration += 1;
+    const promptGeneration = this.nextPromptGeneration;
+    this.currentPromptGeneration = promptGeneration;
     this.activePromptCount += 1;
     try {
       const raw = await this.sendRequest("session/prompt", payload, {
         sessionId: targetSessionId,
         resetOnActivity: true,
+        // Synchronously close all pending elicitations belonging to this prompt generation the
+        // moment the `session/prompt` response line arrives (before checkpointing or resolving)
+        // so late async replies can never spawn an unmanaged turn when the engine becomes idle.
+        onSettled: () => {
+          this.closePendingElicitationsForPrompt(promptGeneration);
+        },
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
       });
       const rawResult = asRecord(raw);
@@ -1645,6 +1738,7 @@ export class AcpSessionClient {
         rawResult,
       };
     } finally {
+      this.closePendingElicitationsForPrompt(promptGeneration);
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
     }
   }
@@ -1668,15 +1762,17 @@ export class AcpSessionClient {
   public async cancel(sessionId?: string): Promise<CancelSessionResult> {
     const targetSessionId = sessionId ?? this.sessionId;
     const cancelSemantics = this.getCancelSemantics();
-    // Always reply `{ outcome: "cancelled" }` to pending permission requests first so
-    // the agent never deadlocks waiting for a permission response while handling cancel.
+    // Always reply cancelled to pending permission & elicitation requests first so
+    // the agent never deadlocks waiting for user input while handling cancel.
     const cancelledPermissionCount = this.cancelPendingPermissions(targetSessionId);
+    const cancelledElicitationCount = this.cancelPendingElicitations(targetSessionId);
 
     if (!targetSessionId || !this.child || this.processClosed) {
       return {
         sessionId: targetSessionId,
         sent: false,
         cancelledPermissionCount,
+        cancelledElicitationCount,
         cancelSemantics,
         rewindsHistory: cancelSemantics === "rewind",
       };
@@ -1692,9 +1788,53 @@ export class AcpSessionClient {
       sessionId: targetSessionId,
       sent,
       cancelledPermissionCount,
+      cancelledElicitationCount,
       cancelSemantics,
       rewindsHistory: cancelSemantics === "rewind",
     };
+  }
+
+  public claimPendingPermission(requestId: string): boolean {
+    const entry = this.pendingPermissions.get(requestId);
+    if (entry?.state !== "pending" || entry.deferredCancel) {
+      return false;
+    }
+    entry.state = "claimed";
+    return true;
+  }
+
+  public releaseClaimedPermission(requestId: string): void {
+    const entry = this.pendingPermissions.get(requestId);
+    if (entry?.state !== "claimed") {
+      return;
+    }
+    if (entry.deferredCancel) {
+      this.deletePendingPermissionEntry(entry);
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: entry.jsonRpcId,
+        error: {
+          code: JSON_RPC_REQUEST_CANCELLED,
+          message: "Request cancelled",
+        },
+      });
+      this.syncActivityTimers(entry.sessionId);
+      this.emitEvent({
+        type: "PermissionCancelled",
+        requestId: entry.requestId,
+        sessionId: entry.sessionId,
+        reason: "agent_cancelled",
+      });
+      return;
+    }
+    entry.state = "pending";
+  }
+
+  private deletePendingPermissionEntry(entry: PendingPermissionEntry): void {
+    this.pendingPermissions.delete(entry.requestId);
+    if (this.pendingPermissionByRpcKey.get(entry.jsonRpcKey) === entry.requestId) {
+      this.pendingPermissionByRpcKey.delete(entry.jsonRpcKey);
+    }
   }
 
   public resolvePermission(requestId: string, resolution: PermissionResolution): boolean {
@@ -1702,7 +1842,19 @@ export class AcpSessionClient {
     if (!entry) {
       return false;
     }
-    this.pendingPermissions.delete(requestId);
+    this.deletePendingPermissionEntry(entry);
+    if (entry.deferredCancel) {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: entry.jsonRpcId,
+        error: {
+          code: JSON_RPC_REQUEST_CANCELLED,
+          message: "Request cancelled",
+        },
+      });
+      this.syncActivityTimers(entry.sessionId);
+      return false;
+    }
 
     let outcome:
       | { readonly outcome: "cancelled" }
@@ -1749,22 +1901,22 @@ export class AcpSessionClient {
       }
     }
 
-    this.writeJson({
+    const wrote = this.writeJson({
       jsonrpc: "2.0",
       id: entry.jsonRpcId,
       result: { outcome },
     });
     this.syncActivityTimers(entry.sessionId);
-    return true;
+    return wrote;
   }
 
   public cancelPendingPermissions(sessionId?: string): number {
     let cancelled = 0;
-    for (const [requestId, entry] of [...this.pendingPermissions.entries()]) {
+    for (const [, entry] of [...this.pendingPermissions.entries()]) {
       if (sessionId !== undefined && entry.sessionId !== sessionId) {
         continue;
       }
-      this.pendingPermissions.delete(requestId);
+      this.deletePendingPermissionEntry(entry);
       this.writeJson({
         jsonrpc: "2.0",
         id: entry.jsonRpcId,
@@ -1776,6 +1928,190 @@ export class AcpSessionClient {
       this.syncActivityTimers(sessionId);
     }
     return cancelled;
+  }
+
+  private deletePendingElicitationEntry(entry: PendingElicitationEntry): void {
+    this.pendingElicitations.delete(entry.requestId);
+    if (this.pendingElicitationByRpcKey.get(entry.jsonRpcKey) === entry.requestId) {
+      this.pendingElicitationByRpcKey.delete(entry.jsonRpcKey);
+    }
+  }
+
+  public claimPendingElicitation(requestId: string): boolean {
+    const entry = this.pendingElicitations.get(requestId);
+    if (entry?.state !== "pending" || entry.deferredCancel || entry.turnClosed) {
+      return false;
+    }
+    entry.state = "claimed";
+    return true;
+  }
+
+  public releaseClaimedElicitation(requestId: string): void {
+    const entry = this.pendingElicitations.get(requestId);
+    if (entry?.state !== "claimed") {
+      return;
+    }
+    if (entry.deferredCancel || entry.turnClosed) {
+      this.deletePendingElicitationEntry(entry);
+      const origin = entry.deferredCancelOrigin;
+      if (origin === "agent_cancelled") {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: entry.jsonRpcId,
+          error: {
+            code: JSON_RPC_REQUEST_CANCELLED,
+            message: "Request cancelled",
+          },
+        });
+      } else {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: entry.jsonRpcId,
+          result: { action: "cancel" },
+        });
+      }
+      this.syncActivityTimers(entry.sessionId);
+      if (origin === "agent_cancelled" || origin === "turn_ended") {
+        this.emitEvent({
+          type: "ElicitationCancelled",
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+          reason: origin,
+        });
+      }
+      return;
+    }
+    entry.state = "pending";
+  }
+
+  public resolveElicitation(
+    requestId: string,
+    resolution: ElicitationResolution,
+    onFlushed?: (ok: boolean) => void,
+  ): boolean {
+    const entry = this.pendingElicitations.get(requestId);
+    if (!entry) {
+      onFlushed?.(false);
+      return false;
+    }
+    this.deletePendingElicitationEntry(entry);
+
+    if (entry.deferredCancel || entry.turnClosed) {
+      if (entry.deferredCancelOrigin === "agent_cancelled") {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: entry.jsonRpcId,
+          error: {
+            code: JSON_RPC_REQUEST_CANCELLED,
+            message: "Request cancelled",
+          },
+        });
+      } else {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: entry.jsonRpcId,
+          result: { action: "cancel" },
+        });
+      }
+      this.syncActivityTimers(entry.sessionId);
+      onFlushed?.(false);
+      return false;
+    }
+
+    const resultPayload =
+      resolution.action === "accept"
+        ? { action: "accept", content: resolution.content }
+        : { action: resolution.action };
+
+    const wrote = this.writeJson(
+      {
+        jsonrpc: "2.0",
+        id: entry.jsonRpcId,
+        result: resultPayload,
+      },
+      onFlushed,
+    );
+    this.syncActivityTimers(entry.sessionId);
+    return wrote;
+  }
+
+  public rejectElicitation(
+    requestId: string,
+    error: { readonly code: number; readonly message: string },
+  ): boolean {
+    const entry = this.pendingElicitations.get(requestId);
+    if (!entry) {
+      return false;
+    }
+    this.deletePendingElicitationEntry(entry);
+    const wrote = this.writeJson({
+      jsonrpc: "2.0",
+      id: entry.jsonRpcId,
+      error: {
+        code: error.code,
+        message: error.message,
+      },
+    });
+    this.syncActivityTimers(entry.sessionId);
+    return wrote;
+  }
+
+  public cancelPendingElicitations(sessionId?: string): number {
+    let cancelled = 0;
+    for (const [, entry] of [...this.pendingElicitations.entries()]) {
+      if (sessionId !== undefined && entry.sessionId !== sessionId) {
+        continue;
+      }
+      if (entry.state === "claimed") {
+        entry.deferredCancel = true;
+        entry.deferredCancelOrigin ??= "client_cancelled";
+        continue;
+      }
+      this.deletePendingElicitationEntry(entry);
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: entry.jsonRpcId,
+        result: { action: "cancel" },
+      });
+      cancelled += 1;
+    }
+    if (cancelled > 0) {
+      this.syncActivityTimers(sessionId);
+    }
+    return cancelled;
+  }
+
+  private closePendingElicitationsForPrompt(promptGeneration: number): void {
+    let closedCount = 0;
+    let affectedSessionId: string | undefined;
+    for (const [, entry] of [...this.pendingElicitations.entries()]) {
+      if (entry.promptGeneration !== promptGeneration) {
+        continue;
+      }
+      affectedSessionId ??= entry.sessionId;
+      if (entry.state === "claimed") {
+        entry.turnClosed = true;
+        entry.deferredCancel = true;
+        entry.deferredCancelOrigin ??= "turn_ended";
+        continue;
+      }
+      this.deletePendingElicitationEntry(entry);
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: entry.jsonRpcId,
+        result: { action: "cancel" },
+      });
+      closedCount += 1;
+      this.emitEvent({
+        type: "ElicitationCancelled",
+        requestId: entry.requestId,
+        sessionId: entry.sessionId,
+        reason: "turn_ended",
+      });
+    }
+    if (closedCount > 0) {
+      this.syncActivityTimers(affectedSessionId);
+    }
   }
 
   public async shutdown(options?: {
@@ -1797,8 +2133,16 @@ export class AcpSessionClient {
     const timeoutMs = options?.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
     const escalateSigkill = options?.escalateSigkill ?? true;
 
-    // 1. Reply cancelled to every pending permission so the agent cannot hang.
+    // 1. Reply cancelled to every pending permission and elicitation so the agent cannot hang.
     this.cancelPendingPermissions();
+    for (const [, entry] of [...this.pendingElicitations.entries()]) {
+      this.deletePendingElicitationEntry(entry);
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: entry.jsonRpcId,
+        result: { action: "cancel" },
+      });
+    }
 
     // 2. If a turn is active, notify session/cancel before terminating.
     if (this.sessionId && this.activePromptCount > 0 && this.child && !this.processClosed) {
@@ -1889,12 +2233,25 @@ export class AcpSessionClient {
     return this.closePromise;
   }
 
-  private hasPendingPermissionForSession(sessionId?: string): boolean {
+  private hasPendingUserInteractionForSession(sessionId?: string): boolean {
     if (sessionId === undefined) {
-      return this.pendingPermissions.size > 0;
+      if (this.pendingPermissions.size > 0) {
+        return true;
+      }
+      for (const entry of this.pendingElicitations.values()) {
+        if (entry.delivery === "sync") {
+          return true;
+        }
+      }
+      return false;
     }
     for (const entry of this.pendingPermissions.values()) {
       if (entry.sessionId === sessionId || entry.sessionId === "") {
+        return true;
+      }
+    }
+    for (const entry of this.pendingElicitations.values()) {
+      if (entry.delivery === "sync" && (entry.sessionId === sessionId || entry.sessionId === "")) {
         return true;
       }
     }
@@ -1909,7 +2266,7 @@ export class AcpSessionClient {
     if (pending.timeoutMs === undefined || pending.timeoutMs <= 0 || !pending.onTimeout) {
       return;
     }
-    if (pending.resetOnActivity && this.hasPendingPermissionForSession(pending.sessionId)) {
+    if (pending.resetOnActivity && this.hasPendingUserInteractionForSession(pending.sessionId)) {
       return;
     }
     pending.timer = setTimeout(pending.onTimeout, pending.timeoutMs);
@@ -2020,15 +2377,27 @@ export class AcpSessionClient {
     });
   }
 
-  private writeJson(payload: Record<string, unknown> | object): boolean {
+  private writeJson(
+    payload: Record<string, unknown> | object,
+    onFlushed?: (ok: boolean) => void,
+  ): boolean {
     const stdin = this.child?.stdin;
     if (!stdin || stdin.destroyed || !stdin.writable) {
+      onFlushed?.(false);
       return false;
     }
     try {
-      stdin.write(`${JSON.stringify(payload)}\n`);
+      const line = `${JSON.stringify(payload)}\n`;
+      if (onFlushed) {
+        stdin.write(line, (err) => {
+          onFlushed(!err);
+        });
+      } else {
+        stdin.write(line);
+      }
       return true;
     } catch {
+      onFlushed?.(false);
       return false;
     }
   }
@@ -2111,6 +2480,8 @@ export class AcpSessionClient {
       } else if (msg["method"] === "quota/status_update") {
         const pools = parseAcpQuotaPools(msg["params"]);
         this.emitEvent({ type: "QuotaStatusUpdated", engine: this.engine, pools });
+      } else if (msg["method"] === "$/cancel_request") {
+        this.handleCancelRequestNotification(msg["params"]);
       }
       return;
     }
@@ -2161,6 +2532,11 @@ export class AcpSessionClient {
 
     if (method === "session/request_permission" && jsonRpcId !== null) {
       this.handlePermissionRequest(jsonRpcId, msg["params"]);
+      return;
+    }
+
+    if (method === "elicitation/create" && jsonRpcId !== null) {
+      this.handleElicitationCreateRequest(jsonRpcId, msg["params"]);
       return;
     }
 
@@ -2235,12 +2611,17 @@ export class AcpSessionClient {
       requestId = `${requestId}#${suffix}`;
     }
 
+    const jsonRpcKey = toJsonRpcIdKey(jsonRpcId);
     this.pendingPermissions.set(requestId, {
       requestId,
       jsonRpcId,
+      jsonRpcKey,
       sessionId,
       options,
+      state: "pending",
+      deferredCancel: false,
     });
+    this.pendingPermissionByRpcKey.set(jsonRpcKey, requestId);
     this.syncActivityTimers(sessionId);
 
     this.emitEvent({
@@ -2256,6 +2637,202 @@ export class AcpSessionClient {
       hasExplicitToolName,
       options,
     });
+  }
+
+  private handleElicitationCreateRequest(jsonRpcId: string | number, rawParams: unknown): void {
+    if (!hasFormElicitationCap(this.initializedClientCapabilities)) {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        error: {
+          code: JSON_RPC_METHOD_NOT_FOUND,
+          message: "Form elicitation capability was not advertised for this session",
+        },
+      });
+      return;
+    }
+
+    const params = asRecord(rawParams);
+    const mode = typeof params["mode"] === "string" ? params["mode"] : "form";
+    if (mode !== "form") {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        error: {
+          code: JSON_RPC_INVALID_PARAMS,
+          message: `Unsupported elicitation mode: ${mode}`,
+        },
+      });
+      return;
+    }
+
+    const sessionId = typeof params["sessionId"] === "string" ? params["sessionId"].trim() : "";
+    if (!sessionId || this.activePromptCount <= 0) {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        result: { action: "cancel" },
+      });
+      return;
+    }
+
+    const rawMeta = isRecord(params["_meta"]) ? params["_meta"] : undefined;
+    const normalized = normalizeElicitationFormSchema(params["requestedSchema"], rawMeta);
+    if (!normalized.ok) {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        error: {
+          code: JSON_RPC_INVALID_PARAMS,
+          message: normalized.reason,
+        },
+      });
+      return;
+    }
+
+    const codexMeta = rawMeta && isRecord(rawMeta["codex"]) ? rawMeta["codex"] : null;
+    const delivery: ElicitationDeliveryMode =
+      codexMeta?.["delivery"] === "async" ? "async" : "sync";
+
+    let autoResolutionMs: number | null = null;
+    const rawAutoRes = codexMeta?.["autoResolutionMs"];
+    if (rawAutoRes !== undefined && rawAutoRes !== null) {
+      if (typeof rawAutoRes !== "number" || !Number.isFinite(rawAutoRes)) {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: jsonRpcId,
+          error: {
+            code: JSON_RPC_INVALID_PARAMS,
+            message: "Invalid autoResolutionMs in elicitation metadata",
+          },
+        });
+        return;
+      }
+      if (rawAutoRes <= 0) {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: jsonRpcId,
+          result: { action: "cancel" },
+        });
+        return;
+      }
+      autoResolutionMs = Math.floor(rawAutoRes);
+    }
+
+    const toolCallId =
+      typeof params["toolCallId"] === "string" && params["toolCallId"].trim().length > 0
+        ? params["toolCallId"].trim()
+        : undefined;
+    const cachedTool = toolCallId ? this.toolMetadata.get(toolCallId) : undefined;
+    const message = sanitizeElicitationMessage(params["message"]);
+
+    let requestId = `elicit:${String(jsonRpcId)}`;
+    if (this.pendingElicitations.has(requestId)) {
+      let suffix = 1;
+      while (this.pendingElicitations.has(`${requestId}#${suffix}`)) {
+        suffix += 1;
+      }
+      requestId = `${requestId}#${suffix}`;
+    }
+
+    const jsonRpcKey = toJsonRpcIdKey(jsonRpcId);
+    const promptGeneration = this.currentPromptGeneration;
+    this.pendingElicitations.set(requestId, {
+      requestId,
+      jsonRpcId,
+      jsonRpcKey,
+      sessionId,
+      promptGeneration,
+      delivery,
+      state: "pending",
+      deferredCancel: false,
+      deferredCancelOrigin: null,
+      turnClosed: false,
+    });
+    this.pendingElicitationByRpcKey.set(jsonRpcKey, requestId);
+    this.syncActivityTimers(sessionId);
+
+    this.emitEvent({
+      type: "ElicitationRequested",
+      requestId,
+      sessionId,
+      promptGeneration,
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+      ...(cachedTool?.toolName !== undefined ? { toolName: cachedTool.toolName } : {}),
+      ...(cachedTool?.mcpServer !== undefined ? { mcpServer: cachedTool.mcpServer } : {}),
+      message,
+      requestedSchema: normalized.schema,
+      hasSecretField: normalized.hasSecretField,
+      hasFreeformField: normalized.hasFreeformField,
+      delivery,
+      autoResolutionMs,
+      ...(rawMeta !== undefined ? { meta: rawMeta } : {}),
+    });
+  }
+
+  private handleCancelRequestNotification(rawParams: unknown): void {
+    const params = asRecord(rawParams);
+    const rawReqId = params["requestId"];
+    if (typeof rawReqId !== "string" && typeof rawReqId !== "number") {
+      return;
+    }
+    const key = toJsonRpcIdKey(rawReqId);
+
+    const elicitRequestId = this.pendingElicitationByRpcKey.get(key);
+    if (elicitRequestId !== undefined) {
+      const entry = this.pendingElicitations.get(elicitRequestId);
+      if (entry) {
+        if (entry.state === "claimed") {
+          entry.deferredCancel = true;
+          entry.deferredCancelOrigin = "agent_cancelled";
+          return;
+        }
+        this.deletePendingElicitationEntry(entry);
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: entry.jsonRpcId,
+          error: {
+            code: JSON_RPC_REQUEST_CANCELLED,
+            message: "Request cancelled",
+          },
+        });
+        this.syncActivityTimers(entry.sessionId);
+        this.emitEvent({
+          type: "ElicitationCancelled",
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+          reason: "agent_cancelled",
+        });
+        return;
+      }
+    }
+
+    const permRequestId = this.pendingPermissionByRpcKey.get(key);
+    if (permRequestId !== undefined) {
+      const entry = this.pendingPermissions.get(permRequestId);
+      if (entry) {
+        if (entry.state === "claimed") {
+          entry.deferredCancel = true;
+          return;
+        }
+        this.deletePendingPermissionEntry(entry);
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: entry.jsonRpcId,
+          error: {
+            code: JSON_RPC_REQUEST_CANCELLED,
+            message: "Request cancelled",
+          },
+        });
+        this.syncActivityTimers(entry.sessionId);
+        this.emitEvent({
+          type: "PermissionCancelled",
+          requestId: entry.requestId,
+          sessionId: entry.sessionId,
+          reason: "agent_cancelled",
+        });
+      }
+    }
   }
 
   private handleSessionUpdate(rawParams: unknown): void {
@@ -2748,6 +3325,9 @@ export class AcpSessionClient {
     this.detachStdout?.();
     this.detachStdout = undefined;
     this.pendingPermissions.clear();
+    this.pendingPermissionByRpcKey.clear();
+    this.pendingElicitations.clear();
+    this.pendingElicitationByRpcKey.clear();
 
     const error =
       explicitError ??
@@ -2780,6 +3360,9 @@ export class AcpSessionClient {
     this.detachStdout?.();
     this.detachStdout = undefined;
     this.pendingPermissions.clear();
+    this.pendingPermissionByRpcKey.clear();
+    this.pendingElicitations.clear();
+    this.pendingElicitationByRpcKey.clear();
 
     const unexpected = !this.closing;
     const stderr = this.getStderr();

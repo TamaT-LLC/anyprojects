@@ -4,6 +4,7 @@ import type {
   Command,
   CoordinatorInboxItem,
   DomainEvent,
+  Elicitation,
   OutboxEffect,
   ProjectionOp,
   ProjectRepository,
@@ -90,6 +91,8 @@ function getReservedCommandTargetKey(command: Command): string | null {
     }
     case "DiscardArena":
       return `${command.projectId}:${command.arenaGroupId}`;
+    case "CommitElicitationResolution":
+      return `${command.projectId}:${command.elicitationId}:${command.action}`;
     default:
       return null;
   }
@@ -122,7 +125,17 @@ function doesReceiptMatchReservedCommand(
       arena.status === "discarded"
     );
   }
-  if (receipt.commandType === "FinalizeArenaAdoption" || receipt.commandType === "DiscardArena") {
+  if (command.type === "CommitElicitationResolution") {
+    return (
+      receipt.commandType === "CommitElicitationResolution" &&
+      receipt.targetKey === expectedTargetKey
+    );
+  }
+  if (
+    receipt.commandType === "FinalizeArenaAdoption" ||
+    receipt.commandType === "DiscardArena" ||
+    receipt.commandType === "CommitElicitationResolution"
+  ) {
     return false;
   }
   return receipt.commandType === command.type;
@@ -735,6 +748,13 @@ export function normalizeClientCommand(
       };
     }
 
+    case "ResolveElicitation": {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Direct ResolveElicitation enqueue is forbidden; route through WsGateway raw validation & redaction handler",
+      );
+    }
+
     case "TriggerSubscriptionPoll":
     case "IssueDeviceToken":
     case "RevokeDeviceToken":
@@ -776,6 +796,9 @@ export class CommandQueue {
     string,
     { readonly commandType: ReservableCommandType; readonly targetKey: string }
   >();
+  private beforeCommitValidator:
+    | ((events: readonly DomainEvent[]) => (() => void) | undefined)
+    | undefined;
 
   // Incrementally maintained runtime indexes over `this.state` for O(1) lookups.
   private readonly activeTurnsById = new Map<string, Turn>();
@@ -783,6 +806,8 @@ export class CommandQueue {
   private readonly pendingInboxByThread = new Map<string, Map<string, CoordinatorInboxItem>>();
   private readonly deliveredInboxByTurn = new Map<string, Map<string, CoordinatorInboxItem>>();
   private readonly pendingPermissionIds = new Set<string>();
+  private readonly pendingElicitationIds = new Set<string>();
+  private readonly pendingElicitationsByThread = new Map<string, Set<string>>();
   private readonly activeWorkerIds = new Set<string>();
   private readonly remindedThreadIds = new Set<string>();
   private readonly primaryRepoByProject = new Map<string, ProjectRepository>();
@@ -806,6 +831,12 @@ export class CommandQueue {
 
   setInflightMessagesProvider(provider: InflightMessagesProvider): void {
     this.getInflightMessagesForTurn = provider;
+  }
+
+  setBeforeCommitValidator(
+    validator: ((events: readonly DomainEvent[]) => (() => void) | undefined) | undefined,
+  ): void {
+    this.beforeCommitValidator = validator;
   }
 
   getState(): OrchestratorState {
@@ -911,6 +942,39 @@ export class CommandQueue {
 
   getPendingPermissionCount(): number {
     return this.pendingPermissionIds.size;
+  }
+
+  getPendingElicitationCount(): number {
+    return this.pendingElicitationIds.size;
+  }
+
+  hasPendingSyncElicitationForThread(threadId: string): boolean {
+    const ids = this.pendingElicitationsByThread.get(threadId);
+    if (!ids || ids.size === 0) {
+      return false;
+    }
+    for (const id of ids) {
+      const elicitation = this.state.elicitations[id];
+      if (elicitation?.status === "pending" && elicitation.delivery === "sync") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getPendingElicitationsForThread(threadId: string): Elicitation[] {
+    const ids = this.pendingElicitationsByThread.get(threadId);
+    if (!ids || ids.size === 0) {
+      return [];
+    }
+    const out: Elicitation[] = [];
+    for (const id of ids) {
+      const elicitation = this.state.elicitations[id];
+      if (elicitation?.status === "pending") {
+        out.push(elicitation);
+      }
+    }
+    return out;
   }
 
   getActiveWorkerCount(): number {
@@ -1219,12 +1283,37 @@ export class CommandQueue {
     }
   }
 
+  private addPendingElicitationIndex(threadId: string, elicitationId: string): void {
+    this.pendingElicitationIds.add(elicitationId);
+    let set = this.pendingElicitationsByThread.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.pendingElicitationsByThread.set(threadId, set);
+    }
+    set.add(elicitationId);
+  }
+
+  private removePendingElicitationIndex(threadId: string | undefined, elicitationId: string): void {
+    this.pendingElicitationIds.delete(elicitationId);
+    if (threadId !== undefined) {
+      const set = this.pendingElicitationsByThread.get(threadId);
+      if (set) {
+        set.delete(elicitationId);
+        if (set.size === 0) {
+          this.pendingElicitationsByThread.delete(threadId);
+        }
+      }
+    }
+  }
+
   private rebuildIndexes(): void {
     this.activeTurnsById.clear();
     this.activeTurnIdsByThread.clear();
     this.pendingInboxByThread.clear();
     this.deliveredInboxByTurn.clear();
     this.pendingPermissionIds.clear();
+    this.pendingElicitationIds.clear();
+    this.pendingElicitationsByThread.clear();
     this.activeWorkerIds.clear();
     this.remindedThreadIds.clear();
     this.primaryRepoByProject.clear();
@@ -1254,6 +1343,11 @@ export class CommandQueue {
     for (const perm of Object.values(state.permissions)) {
       if (perm.status === "pending") {
         this.pendingPermissionIds.add(perm.id);
+      }
+    }
+    for (const elicitation of Object.values(state.elicitations)) {
+      if (elicitation.status === "pending") {
+        this.addPendingElicitationIndex(elicitation.threadId, elicitation.id);
       }
     }
     for (const item of Object.values(state.inboxItems)) {
@@ -1445,6 +1539,28 @@ export class CommandQueue {
         case "PermissionCancelled":
         case "PermissionExpired": {
           this.pendingPermissionIds.delete(event.payload.permissionId);
+          break;
+        }
+        case "ElicitationRequested": {
+          const elicitation = nextState.elicitations[event.payload.elicitation.id];
+          if (elicitation?.status === "pending") {
+            this.addPendingElicitationIndex(elicitation.threadId, elicitation.id);
+          } else {
+            this.removePendingElicitationIndex(
+              event.payload.elicitation.threadId,
+              event.payload.elicitation.id,
+            );
+          }
+          break;
+        }
+        case "ElicitationResolved":
+        case "ElicitationCancelled":
+        case "ElicitationExpired": {
+          this.removePendingElicitationIndex(event.payload.threadId, event.payload.elicitationId);
+          break;
+        }
+        case "ElicitationDelivered":
+        case "ElicitationDeliveryFailed": {
           break;
         }
         case "InboxItemEnqueued": {
@@ -2053,22 +2169,13 @@ export class CommandQueue {
         nextId: this.nextId,
       });
 
-      const effectiveBeforeCommitHook =
-        input.beforeCommitHook !== undefined
-          ? () => input.beforeCommitHook?.(decision.nextState, decision.events)
-          : decisionCommand.type === "StartArena" || decisionCommand.type === "BtwRequested"
-            ? () => this.persistPendingWorkerLaunchForCommand(decisionCommand, decision, ts)
-            : undefined;
-
-      const commitRes: EventSinkCommitResult = this.eventSink.commit({
+      const commitRes = this.commitDecisionWithHooks(
         commandId,
-        commandType: decisionCommand.type,
-        projectId: decisionCommand.projectId,
-        events: decision.events,
-        outboxEffects: decision.outboxEffects,
-        now: ts,
-        ...(effectiveBeforeCommitHook ? { beforeCommitHook: effectiveBeforeCommitHook } : {}),
-      });
+        decisionCommand,
+        decision,
+        ts,
+        input.beforeCommitHook,
+      );
 
       const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {
@@ -2106,6 +2213,45 @@ export class CommandQueue {
       () => undefined,
     );
     return nextPromise;
+  }
+
+  private commitDecisionWithHooks(
+    commandId: string,
+    decisionCommand: Command,
+    decision: ReturnType<typeof decide>,
+    ts: number,
+    customBeforeCommitHook?: (nextState: OrchestratorState, events: readonly DomainEvent[]) => void,
+  ): EventSinkCommitResult {
+    let rollbackValidator: (() => void) | undefined;
+    const hasValidator = this.beforeCommitValidator !== undefined;
+    const needsWorkerPersistence =
+      decisionCommand.type === "StartArena" || decisionCommand.type === "BtwRequested";
+    const effectiveBeforeCommitHook =
+      hasValidator || customBeforeCommitHook !== undefined || needsWorkerPersistence
+        ? () => {
+            rollbackValidator = this.beforeCommitValidator?.(decision.events);
+            if (customBeforeCommitHook !== undefined) {
+              customBeforeCommitHook(decision.nextState, decision.events);
+            } else if (needsWorkerPersistence) {
+              this.persistPendingWorkerLaunchForCommand(decisionCommand, decision, ts);
+            }
+          }
+        : undefined;
+
+    try {
+      return this.eventSink.commit({
+        commandId,
+        commandType: decisionCommand.type,
+        projectId: decisionCommand.projectId,
+        events: decision.events,
+        outboxEffects: decision.outboxEffects,
+        now: ts,
+        ...(effectiveBeforeCommitHook ? { beforeCommitHook: effectiveBeforeCommitHook } : {}),
+      });
+    } catch (err) {
+      rollbackValidator?.();
+      throw err;
+    }
   }
 
   enqueueClientCommand(
@@ -2191,20 +2337,7 @@ export class CommandQueue {
         nextId: this.nextId,
       });
 
-      const beforeCommitHook =
-        decisionCommand.type === "StartArena" || decisionCommand.type === "BtwRequested"
-          ? () => this.persistPendingWorkerLaunchForCommand(decisionCommand, decision, ts)
-          : undefined;
-
-      const commitRes = this.eventSink.commit({
-        commandId,
-        commandType: decisionCommand.type,
-        projectId: decisionCommand.projectId,
-        events: decision.events,
-        outboxEffects: decision.outboxEffects,
-        now: ts,
-        ...(beforeCommitHook ? { beforeCommitHook } : {}),
-      });
+      const commitRes = this.commitDecisionWithHooks(commandId, decisionCommand, decision, ts);
 
       const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {

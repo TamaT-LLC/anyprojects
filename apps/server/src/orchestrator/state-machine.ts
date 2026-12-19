@@ -15,6 +15,7 @@ import {
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   type Decision,
   type DomainEvent,
+  type Elicitation,
   type EngineCircuitStatus,
   type EngineId,
   type ExecutionPlan,
@@ -28,6 +29,7 @@ import {
   type IntegrationTrainMember,
   inferModelFamily,
   isAvailabilityErrorKind,
+  isElicitationAllowedForTurn,
   isHidden,
   isTrashExpired,
   isValidCronExpression,
@@ -57,6 +59,7 @@ import {
   resolveSubscriptionTrustLevel,
   resolveThreadEvidenceFields,
   resolveWorkerRoute,
+  responseContainsFreeformInput,
   type SharedContextDoc,
   type SharedContextDocName,
   type SharedContextEntry,
@@ -76,6 +79,7 @@ import {
   type TurnStatus,
   type VerificationRequestedScope,
   type VerificationRun,
+  validateElicitationResponse,
   type WorkerIntentRole,
   type WorkerWorkClass,
   type WorkspaceVerificationRun,
@@ -85,6 +89,7 @@ import {
   buildBlockingScope,
   buildCrossRepoAdoptDecision,
   buildDecisionAnswerPromptText,
+  buildElicitationDecision,
   buildEscalateQuestionDecision,
   buildIntegrationTrainAdoptDecision,
   buildIntegrationTrainPermissionDecision,
@@ -170,6 +175,7 @@ export interface OrchestratorState {
   readonly messages: Readonly<Record<string, MessageItem>>;
   readonly toolCalls: Readonly<Record<string, ToolCallItem>>;
   readonly permissions: Readonly<Record<string, Permission>>;
+  readonly elicitations: Readonly<Record<string, Elicitation>>;
   readonly worktrees: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly conflicts: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prs: Readonly<Record<string, readonly PullRequestInfo[]>>;
@@ -338,6 +344,8 @@ interface StateIndex {
   readonly primaryRepoIdByProject: ReadonlyMap<string, string>;
   readonly pendingPermissionsByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingPermissionsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly pendingElicitationsByThread: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly pendingElicitationsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly streamingMessagesByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingInboxByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly deliveredInboxByTurn: ReadonlyMap<string, ReadonlySet<string>>;
@@ -373,6 +381,8 @@ function createEmptyStateIndex(): StateIndex {
     primaryRepoIdByProject: new Map(),
     pendingPermissionsByThread: new Map(),
     pendingPermissionsByTurn: new Map(),
+    pendingElicitationsByThread: new Map(),
+    pendingElicitationsByTurn: new Map(),
     streamingMessagesByTurn: new Map(),
     pendingInboxByThread: new Map(),
     deliveredInboxByTurn: new Map(),
@@ -397,6 +407,8 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
   const primaryRepoIdByProject = new Map<string, string>();
   const pendingPermissionsByThread = new Map<string, Set<string>>();
   const pendingPermissionsByTurn = new Map<string, Set<string>>();
+  const pendingElicitationsByThread = new Map<string, Set<string>>();
+  const pendingElicitationsByTurn = new Map<string, Set<string>>();
   const streamingMessagesByTurn = new Map<string, Set<string>>();
   const pendingInboxByThread = new Map<string, Set<string>>();
   const deliveredInboxByTurn = new Map<string, Set<string>>();
@@ -475,6 +487,14 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     }
   }
 
+  for (const elicitId in state.elicitations) {
+    const elicit = state.elicitations[elicitId];
+    if (elicit?.status === "pending") {
+      addToSetMap(pendingElicitationsByThread, elicit.threadId, elicit.id);
+      addToSetMap(pendingElicitationsByTurn, elicit.turnId, elicit.id);
+    }
+  }
+
   for (const itemId in state.inboxItems) {
     const item = state.inboxItems[itemId];
     if (!item) {
@@ -535,6 +555,8 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     primaryRepoIdByProject,
     pendingPermissionsByThread,
     pendingPermissionsByTurn,
+    pendingElicitationsByThread,
+    pendingElicitationsByTurn,
     streamingMessagesByTurn,
     pendingInboxByThread,
     deliveredInboxByTurn,
@@ -772,6 +794,7 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     messages: {},
     toolCalls: {},
     permissions: {},
+    elicitations: {},
     worktrees: {},
     conflicts: {},
     prs: {},
@@ -1269,6 +1292,74 @@ function hasOtherPendingPermissions(
   return false;
 }
 
+function deriveRestoredThreadStatusAfterPermission(
+  state: OrchestratorState,
+  threadId: string,
+  excludePermissionIds: ReadonlySet<string>,
+): ThreadStatus | null {
+  if (hasOtherPendingPermissions(state, threadId, excludePermissionIds)) {
+    return null;
+  }
+  const thread = state.threads[threadId];
+  if (
+    !thread ||
+    thread.status === "archived" ||
+    thread.status === "completed" ||
+    thread.status === "failed" ||
+    thread.status === "blocked" ||
+    thread.status === "needs_input"
+  ) {
+    return null;
+  }
+  if (findActiveTurnForThread(state, threadId)) {
+    return "running";
+  }
+  if (thread.status === "awaiting_permission") {
+    return "idle";
+  }
+  return null;
+}
+
+function cancelPendingElicitationsForTurn(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  turnId: string,
+  reason: string,
+  events: DomainEvent[],
+): void {
+  const pendingElicitIds = getStateIndex(state).pendingElicitationsByTurn.get(turnId);
+  if (!pendingElicitIds || pendingElicitIds.size === 0) {
+    return;
+  }
+  for (const elicitId of orderedCandidateIds(state.elicitations, pendingElicitIds)) {
+    const elicitation = state.elicitations[elicitId];
+    if (elicitation && elicitation.turnId === turnId && elicitation.status === "pending") {
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turnId,
+        eventType: "ElicitationCancelled",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          elicitationId: elicitation.id,
+          threadId: elicitation.threadId,
+          turnId: elicitation.turnId,
+          resolvedAt: ctx.now,
+        },
+      });
+      const pendingDec = findPendingDecisionBySourceRef(state, "question", elicitation.id);
+      if (pendingDec && pendingDec.reason === "elicitation") {
+        emitInvalidateDecision(ctx, pendingDec, "expired", reason, events);
+      }
+    }
+  }
+}
+
 class IndexDraft {
   private _activeTurnIdsByThread: SetMapDraft | null = null;
   private _runningStatusWorkersByProject: SetMapDraft | null = null;
@@ -1278,6 +1369,8 @@ class IndexDraft {
   private _detachedRepoIdsByProject: SetMapDraft | null = null;
   private _pendingPermissionsByThread: SetMapDraft | null = null;
   private _pendingPermissionsByTurn: SetMapDraft | null = null;
+  private _pendingElicitationsByThread: SetMapDraft | null = null;
+  private _pendingElicitationsByTurn: SetMapDraft | null = null;
   private _streamingMessagesByTurn: SetMapDraft | null = null;
   private _pendingInboxByThread: SetMapDraft | null = null;
   private _deliveredInboxByTurn: SetMapDraft | null = null;
@@ -1374,6 +1467,22 @@ class IndexDraft {
       this._pendingPermissionsByTurn = new SetMapDraft(this.prev.pendingPermissionsByTurn);
     }
     return this._pendingPermissionsByTurn;
+  }
+
+  get pendingElicitationsByThread(): SetMapDraft {
+    this.dirty = true;
+    if (!this._pendingElicitationsByThread) {
+      this._pendingElicitationsByThread = new SetMapDraft(this.prev.pendingElicitationsByThread);
+    }
+    return this._pendingElicitationsByThread;
+  }
+
+  get pendingElicitationsByTurn(): SetMapDraft {
+    this.dirty = true;
+    if (!this._pendingElicitationsByTurn) {
+      this._pendingElicitationsByTurn = new SetMapDraft(this.prev.pendingElicitationsByTurn);
+    }
+    return this._pendingElicitationsByTurn;
   }
 
   get streamingMessagesByTurn(): SetMapDraft {
@@ -1615,6 +1724,12 @@ class IndexDraft {
       pendingPermissionsByTurn: this._pendingPermissionsByTurn
         ? this._pendingPermissionsByTurn.finish()
         : this.prev.pendingPermissionsByTurn,
+      pendingElicitationsByThread: this._pendingElicitationsByThread
+        ? this._pendingElicitationsByThread.finish()
+        : this.prev.pendingElicitationsByThread,
+      pendingElicitationsByTurn: this._pendingElicitationsByTurn
+        ? this._pendingElicitationsByTurn.finish()
+        : this.prev.pendingElicitationsByTurn,
       streamingMessagesByTurn: this._streamingMessagesByTurn
         ? this._streamingMessagesByTurn.finish()
         : this.prev.streamingMessagesByTurn,
@@ -1670,6 +1785,8 @@ function applyEventsToState(
   let toolCallsCloned = false;
   let permissions = state.permissions;
   let permissionsCloned = false;
+  let elicitations = state.elicitations;
+  let elicitationsCloned = false;
   let worktrees = state.worktrees;
   let worktreesCloned = false;
   let conflicts = state.conflicts;
@@ -1793,6 +1910,14 @@ function applyEventsToState(
       changed = true;
     }
     return permissions as Record<string, Permission>;
+  };
+  const mutElicitations = (): Record<string, Elicitation> => {
+    if (!elicitationsCloned) {
+      elicitations = { ...elicitations };
+      elicitationsCloned = true;
+      changed = true;
+    }
+    return elicitations as Record<string, Elicitation>;
   };
   const mutWorktrees = (): Record<string, ThreadWorktreeInfo> => {
     if (!worktreesCloned) {
@@ -2797,6 +2922,101 @@ function applyEventsToState(
         break;
       }
 
+      case "ElicitationRequested": {
+        const { elicitation } = event.payload;
+        mutElicitations()[elicitation.id] = elicitation;
+        if (idx && elicitation.status === "pending") {
+          idx.pendingElicitationsByThread.add(elicitation.threadId, elicitation.id);
+          idx.pendingElicitationsByTurn.add(elicitation.turnId, elicitation.id);
+        }
+        break;
+      }
+
+      case "ElicitationResolved": {
+        const existing = elicitations[event.payload.elicitationId];
+        if (!existing) {
+          break;
+        }
+        const nextStatus =
+          event.payload.action === "accept"
+            ? "accepted"
+            : event.payload.action === "decline"
+              ? "declined"
+              : "cancelled";
+        mutElicitations()[existing.id] = {
+          ...existing,
+          status: nextStatus,
+          deliveryStatus: "pending",
+          responseAction: event.payload.action,
+          responseContent: event.payload.responseContent,
+          resolvedAt: event.payload.resolvedAt,
+        };
+        if (idx && existing.status === "pending") {
+          idx.pendingElicitationsByThread.delete(existing.threadId, existing.id);
+          idx.pendingElicitationsByTurn.delete(existing.turnId, existing.id);
+        }
+        break;
+      }
+
+      case "ElicitationDelivered": {
+        const existing = elicitations[event.payload.elicitationId];
+        if (!existing || existing.deliveryStatus === "delivered") {
+          break;
+        }
+        mutElicitations()[existing.id] = {
+          ...existing,
+          deliveryStatus: "delivered",
+        };
+        break;
+      }
+
+      case "ElicitationDeliveryFailed": {
+        const existing = elicitations[event.payload.elicitationId];
+        const nextDeliveryStatus = event.payload.deliveryStatus ?? "failed";
+        if (!existing || existing.deliveryStatus === nextDeliveryStatus) {
+          break;
+        }
+        mutElicitations()[existing.id] = {
+          ...existing,
+          deliveryStatus: nextDeliveryStatus,
+        };
+        break;
+      }
+
+      case "ElicitationCancelled": {
+        const existing = elicitations[event.payload.elicitationId];
+        if (!existing) {
+          break;
+        }
+        mutElicitations()[existing.id] = {
+          ...existing,
+          status: "cancelled",
+          resolvedAt: event.payload.resolvedAt,
+        };
+        if (idx && existing.status === "pending") {
+          idx.pendingElicitationsByThread.delete(existing.threadId, existing.id);
+          idx.pendingElicitationsByTurn.delete(existing.turnId, existing.id);
+        }
+        break;
+      }
+
+      case "ElicitationExpired": {
+        const existing = elicitations[event.payload.elicitationId];
+        if (!existing) {
+          break;
+        }
+        mutElicitations()[existing.id] = {
+          ...existing,
+          status: "expired",
+          resolvedAt: event.payload.resolvedAt,
+        };
+        if (idx && existing.status === "pending") {
+          idx.pendingElicitationsByThread.delete(existing.threadId, existing.id);
+          idx.pendingElicitationsByTurn.delete(existing.turnId, existing.id);
+        }
+        break;
+      }
+
       case "WorktreeCreated": {
         const { worktree } = event.payload;
         const existing = worktrees[worktree.threadId];
@@ -3557,6 +3777,7 @@ function applyEventsToState(
     messages,
     toolCalls,
     permissions,
+    elicitations,
     worktrees,
     conflicts,
     prs,
@@ -5992,6 +6213,7 @@ function isThreadUnfinished(state: OrchestratorState, index: StateIndex, thread:
     Boolean(state.pendingHandoverByThread[thread.id]) ||
     (index.activeTurnIdsByThread.get(thread.id)?.size ?? 0) > 0 ||
     (index.pendingPermissionsByThread.get(thread.id)?.size ?? 0) > 0 ||
+    (index.pendingElicitationsByThread.get(thread.id)?.size ?? 0) > 0 ||
     (index.pendingFailoversByThread.get(thread.id)?.size ?? 0) > 0
   );
 }
@@ -7282,13 +7504,334 @@ export function decide(
           events,
         );
       }
-      const turn = state.turns[permission.turnId];
+      const restoredStatus = deriveRestoredThreadStatusAfterPermission(
+        state,
+        permission.threadId,
+        new Set([permission.id]),
+      );
+      if (restoredStatus !== null) {
+        events.push(
+          makeThreadStatusEvent(ctx, command.projectId, permission.threadId, restoredStatus),
+        );
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CancelPermission": {
+      const permission = state.permissions[command.permissionId];
+      if (!permission || state.threads[permission.threadId]?.projectId !== command.projectId) {
+        throw new OrchestratorError("NOT_FOUND", `Permission ${command.permissionId} not found`);
+      }
+      if (permission.status !== "pending") {
+        return finalizeDecision(state, events, outboxEffects);
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: permission.turnId,
+        eventType: "PermissionCancelled",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          permissionId: permission.id,
+          threadId: permission.threadId,
+          turnId: permission.turnId,
+          resolvedAt: ctx.now,
+        },
+      });
+      const pendingPermDec = findPendingDecisionBySourceRef(state, "permission", permission.id);
+      if (pendingPermDec) {
+        emitInvalidateDecision(
+          ctx,
+          pendingPermDec,
+          "expired",
+          command.reason ?? "permission_cancelled",
+          events,
+        );
+      }
+      const restoredStatus = deriveRestoredThreadStatusAfterPermission(
+        state,
+        permission.threadId,
+        new Set([permission.id]),
+      );
+      if (restoredStatus !== null) {
+        events.push(
+          makeThreadStatusEvent(ctx, command.projectId, permission.threadId, restoredStatus),
+        );
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RequestElicitation": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError("NOT_FOUND", `Thread ${command.threadId} not found`);
+      }
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      if (!isTurnActive(turn.status)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot request elicitation on inactive turn ${turn.id} (${turn.status})`,
+        );
+      }
+      if (state.elicitations[command.elicitationId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Elicitation ${command.elicitationId} already exists`,
+        );
+      }
+      if (!isElicitationAllowedForTurn(thread, turn)) {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          `Interactive form elicitation is unavailable for ${thread.role} (${thread.origin}, trigger=${turn.triggerKind})`,
+        );
+      }
+      const effectiveTrustLevel: TrustLevel =
+        command.trustLevel === "untrusted" ||
+        resolveThreadTrustLevel(state, thread.id, turn.id) === "untrusted"
+          ? "untrusted"
+          : "trusted";
       if (
-        turn &&
-        isTurnActive(turn.status) &&
-        !hasOtherPendingPermissions(state, permission.threadId, new Set([permission.id]))
+        effectiveTrustLevel === "untrusted" &&
+        (command.hasFreeformField || command.hasSecretField || command.sourceKind === "dialog")
       ) {
-        events.push(makeThreadStatusEvent(ctx, command.projectId, permission.threadId, "running"));
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Untrusted threads cannot request freeform, secret, or dialog elicitations",
+        );
+      }
+      const subscriptionId =
+        command.subscriptionId ??
+        (effectiveTrustLevel === "untrusted" ? findTurnSubscriptionId(state, turn.id) : null);
+      const elicitation: Elicitation = {
+        id: command.elicitationId,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        engineGeneration: command.engineGeneration,
+        acpRequestId: command.acpRequestId,
+        toolCallId: command.toolCallId ?? null,
+        sourceKind: command.sourceKind,
+        delivery: command.delivery,
+        trustLevel: effectiveTrustLevel,
+        ...(subscriptionId ? { subscriptionId } : {}),
+        message: command.message,
+        requestedSchema: command.requestedSchema,
+        hasSecretField: command.hasSecretField,
+        hasFreeformField: command.hasFreeformField,
+        autoResolutionAt: command.autoResolutionAt ?? null,
+        status: "pending",
+        deliveryStatus: "pending",
+        responseAction: null,
+        responseContent: null,
+        createdAt: ctx.now,
+        resolvedAt: null,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "ElicitationRequested",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { elicitation },
+      });
+      emitUpsertDecisionEvent(
+        ctx,
+        buildElicitationDecision(state, ctx, command.projectId, elicitation),
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CommitElicitationResolution": {
+      const elicitation = state.elicitations[command.elicitationId];
+      if (!elicitation || state.threads[elicitation.threadId]?.projectId !== command.projectId) {
+        throw new OrchestratorError("NOT_FOUND", `Elicitation ${command.elicitationId} not found`);
+      }
+      if (elicitation.status !== "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Elicitation ${elicitation.id} is already ${elicitation.status}`,
+        );
+      }
+      const turn = state.turns[elicitation.turnId];
+      if (!turn || !isTurnActive(turn.status)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot resolve elicitation ${elicitation.id} on inactive turn ${elicitation.turnId}`,
+        );
+      }
+      const validated = validateElicitationResponse(
+        elicitation.requestedSchema,
+        command.action,
+        command.redactedContent ?? undefined,
+        { skipSecretFieldValues: true },
+      );
+      if (!validated.ok) {
+        throw new OrchestratorError("INVALID_STATE", validated.reason);
+      }
+      if (
+        elicitation.trustLevel === "untrusted" &&
+        validated.action === "accept" &&
+        (elicitation.hasFreeformField ||
+          elicitation.hasSecretField ||
+          elicitation.sourceKind === "dialog" ||
+          responseContainsFreeformInput(
+            elicitation.requestedSchema,
+            validated.content ?? undefined,
+          ))
+      ) {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Freeform, secret, or dialog elicitation answers are forbidden on untrusted threads",
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: elicitation.turnId,
+        eventType: "ElicitationResolved",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          elicitationId: elicitation.id,
+          threadId: elicitation.threadId,
+          turnId: elicitation.turnId,
+          action: validated.action,
+          responseContent: validated.action === "accept" ? validated.content : null,
+          resolvedAt: ctx.now,
+        },
+      });
+      const pendingDec = findPendingDecisionBySourceRef(state, "question", elicitation.id);
+      if (pendingDec && pendingDec.reason === "elicitation") {
+        if (validated.action === "cancel") {
+          emitInvalidateDecision(ctx, pendingDec, "expired", "elicitation_cancelled", events);
+        } else {
+          emitResolveDecisionEvent(
+            ctx,
+            pendingDec,
+            validated.action === "decline" ? "decline" : "open_thread",
+            null,
+            false,
+            events,
+          );
+        }
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordElicitationDelivered": {
+      const elicitation = state.elicitations[command.elicitationId];
+      if (!elicitation || state.threads[elicitation.threadId]?.projectId !== command.projectId) {
+        throw new OrchestratorError("NOT_FOUND", `Elicitation ${command.elicitationId} not found`);
+      }
+      if (elicitation.status === "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot mark pending elicitation ${elicitation.id} as delivered`,
+        );
+      }
+      if (elicitation.deliveryStatus !== "delivered") {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: elicitation.turnId,
+          eventType: "ElicitationDelivered",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            elicitationId: elicitation.id,
+            threadId: elicitation.threadId,
+            turnId: elicitation.turnId,
+          },
+        });
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordElicitationDeliveryFailed": {
+      const elicitation = state.elicitations[command.elicitationId];
+      if (!elicitation || state.threads[elicitation.threadId]?.projectId !== command.projectId) {
+        throw new OrchestratorError("NOT_FOUND", `Elicitation ${command.elicitationId} not found`);
+      }
+      if (elicitation.status === "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot mark pending elicitation ${elicitation.id} as delivery failed`,
+        );
+      }
+      const nextDeliveryStatus = command.deliveryStatus ?? "failed";
+      if (elicitation.deliveryStatus !== nextDeliveryStatus) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: elicitation.turnId,
+          eventType: "ElicitationDeliveryFailed",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            elicitationId: elicitation.id,
+            threadId: elicitation.threadId,
+            turnId: elicitation.turnId,
+            deliveryStatus: nextDeliveryStatus,
+          },
+        });
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CancelElicitation": {
+      const elicitation = state.elicitations[command.elicitationId];
+      if (!elicitation || state.threads[elicitation.threadId]?.projectId !== command.projectId) {
+        throw new OrchestratorError("NOT_FOUND", `Elicitation ${command.elicitationId} not found`);
+      }
+      if (elicitation.status !== "pending") {
+        return finalizeDecision(state, events, outboxEffects);
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: elicitation.turnId,
+        eventType: "ElicitationCancelled",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          elicitationId: elicitation.id,
+          threadId: elicitation.threadId,
+          turnId: elicitation.turnId,
+          resolvedAt: ctx.now,
+        },
+      });
+      const pendingDec = findPendingDecisionBySourceRef(state, "question", elicitation.id);
+      if (pendingDec && pendingDec.reason === "elicitation") {
+        emitInvalidateDecision(
+          ctx,
+          pendingDec,
+          "expired",
+          command.reason ?? "elicitation_cancelled",
+          events,
+        );
       }
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -7389,9 +7932,12 @@ export function decide(
         );
       }
 
-      // On explicit CancelTurn, cancel pending permissions belonging to this turn.
-      // (On daemon restart InterruptTurn, Step 5 expires pending permissions explicitly.)
-      if (command.type === "CancelTurn") {
+      // On explicit CancelTurn or live runtime InterruptTurn (non-recovery), cancel pending permissions
+      // and elicitations belonging to this turn immediately.
+      // (On daemon restart InterruptTurn with reason === "daemon_restarted", Step 5 expires them explicitly.)
+      const isRecoveryRestartInterrupt =
+        command.type === "InterruptTurn" && command.reason === "daemon_restarted";
+      if (!isRecoveryRestartInterrupt) {
         const pendingPermIds = stateIndex.pendingPermissionsByTurn.get(turn.id);
         if (pendingPermIds) {
           for (const permId of orderedCandidateIds(state.permissions, pendingPermIds)) {
@@ -7431,6 +7977,14 @@ export function decide(
             }
           }
         }
+        cancelPendingElicitationsForTurn(
+          state,
+          ctx,
+          command.projectId,
+          turn.id,
+          command.type === "CancelTurn" ? "turn_cancelled" : "turn_interrupted",
+          events,
+        );
       }
 
       const isExplicitCancel = command.type === "CancelTurn";
@@ -7574,6 +8128,14 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "completed");
+      cancelPendingElicitationsForTurn(
+        state,
+        ctx,
+        command.projectId,
+        turn.id,
+        "turn_completed",
+        events,
+      );
       const thread = state.threads[turn.threadId];
       const resolvedRepoId = turnRepositoryId(state, command);
       events.push({
@@ -7852,6 +8414,14 @@ export function decide(
           }
         }
       }
+      cancelPendingElicitationsForTurn(
+        state,
+        ctx,
+        command.projectId,
+        turn.id,
+        "turn_failed",
+        events,
+      );
       const currentThreadStatus = state.threads[turn.threadId]?.status;
       const nextThreadStatus: ThreadStatus =
         currentThreadStatus === "archived" ? "archived" : "failed";
@@ -7979,11 +8549,68 @@ export function decide(
           },
         });
       }
+      const expiredElicitationIds = new Set<string>();
+      for (const elicitationId of command.elicitationIds ?? []) {
+        const elicitation = state.elicitations[elicitationId];
+        if (elicitation?.status !== "pending") {
+          continue;
+        }
+        expiredElicitationIds.add(elicitation.id);
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: elicitation.turnId,
+          eventType: "ElicitationExpired",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            elicitationId: elicitation.id,
+            threadId: elicitation.threadId,
+            turnId: elicitation.turnId,
+            resolvedAt: ctx.now,
+          },
+        });
+      }
+      for (const elicitationId of command.unconfirmedElicitationIds ?? []) {
+        const elicitation = state.elicitations[elicitationId];
+        if (
+          elicitation &&
+          (elicitation.status === "accepted" ||
+            elicitation.status === "declined" ||
+            (elicitation.status === "cancelled" && elicitation.responseAction === "cancel")) &&
+          elicitation.deliveryStatus === "pending"
+        ) {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: elicitation.turnId,
+            eventType: "ElicitationDeliveryFailed",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              elicitationId: elicitation.id,
+              threadId: elicitation.threadId,
+              turnId: elicitation.turnId,
+              deliveryStatus: "unconfirmed",
+            },
+          });
+        }
+      }
       const expireReason = command.reason ?? "daemon_restart";
       const invalidatedDecisionIds = new Set<string>();
       for (const decisionId of command.decisionIds ?? []) {
         const dec = state.decisions[decisionId];
-        if (dec && dec.status === "pending" && dec.kind === "permission") {
+        if (
+          dec &&
+          dec.status === "pending" &&
+          (dec.kind === "permission" || (dec.kind === "question" && dec.reason === "elicitation"))
+        ) {
           invalidatedDecisionIds.add(dec.id);
           emitInvalidateDecision(ctx, dec, "expired", expireReason, events);
         }
@@ -7995,14 +8622,21 @@ export function decide(
           emitInvalidateDecision(ctx, dec, "expired", expireReason, events);
         }
       }
+      for (const elicitId of expiredElicitationIds) {
+        const dec = findPendingDecisionBySourceRef(state, "question", elicitId);
+        if (dec && dec.reason === "elicitation" && !invalidatedDecisionIds.has(dec.id)) {
+          invalidatedDecisionIds.add(dec.id);
+          emitInvalidateDecision(ctx, dec, "expired", expireReason, events);
+        }
+      }
       for (const threadId of affectedThreadIds) {
-        const thread = state.threads[threadId];
-        if (
-          thread &&
-          thread.status === "awaiting_permission" &&
-          !hasOtherPendingPermissions(state, threadId, expiredIds)
-        ) {
-          events.push(makeThreadStatusEvent(ctx, command.projectId, threadId, "idle"));
+        const restoredStatus = deriveRestoredThreadStatusAfterPermission(
+          state,
+          threadId,
+          expiredIds,
+        );
+        if (restoredStatus !== null) {
+          events.push(makeThreadStatusEvent(ctx, command.projectId, threadId, restoredStatus));
         }
       }
       return finalizeDecision(state, events, outboxEffects);
@@ -11243,16 +11877,18 @@ export function decide(
         }
       }
       for (const permission of resolvable) {
-        const turn = state.turns[permission.turnId];
-        if (
-          turn &&
-          isTurnActive(turn.status) &&
-          !resumedThreads.has(permission.threadId) &&
-          !hasOtherPendingPermissions(state, permission.threadId, batchIds)
-        ) {
+        if (resumedThreads.has(permission.threadId)) {
+          continue;
+        }
+        const restoredStatus = deriveRestoredThreadStatusAfterPermission(
+          state,
+          permission.threadId,
+          batchIds,
+        );
+        if (restoredStatus !== null) {
           resumedThreads.add(permission.threadId);
           events.push(
-            makeThreadStatusEvent(ctx, command.projectId, permission.threadId, "running"),
+            makeThreadStatusEvent(ctx, command.projectId, permission.threadId, restoredStatus),
           );
         }
       }
@@ -11908,6 +12544,13 @@ export function decide(
         );
       }
 
+      if (decision.kind === "question" && decision.reason === "elicitation") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "ELICITATION_FORM_REQUIRED: Resolve form elicitations via ResolveElicitation so the active ACP session receives the structured response.",
+        );
+      }
+
       emitResolveDecisionEvent(
         ctx,
         decision,
@@ -11940,13 +12583,15 @@ export function decide(
                 resolvedAt: ctx.now,
               },
             });
-            const permTurn = state.turns[perm.turnId];
-            if (
-              permTurn &&
-              isTurnActive(permTurn.status) &&
-              !hasOtherPendingPermissions(state, perm.threadId, new Set([perm.id]))
-            ) {
-              events.push(makeThreadStatusEvent(ctx, command.projectId, perm.threadId, "running"));
+            const restoredStatus = deriveRestoredThreadStatusAfterPermission(
+              state,
+              perm.threadId,
+              new Set([perm.id]),
+            );
+            if (restoredStatus !== null) {
+              events.push(
+                makeThreadStatusEvent(ctx, command.projectId, perm.threadId, restoredStatus),
+              );
             }
             break;
           }

@@ -125,6 +125,7 @@ describe("remote scope gating", () => {
   const supervisorAllowed: readonly ClientCommandType[] = [
     "ResolvePermission",
     "BatchResolvePermissions",
+    "ResolveElicitation",
     "ResumeAutonomousLoop",
     "RegisterPushSubscription",
     "UnregisterPushSubscription",

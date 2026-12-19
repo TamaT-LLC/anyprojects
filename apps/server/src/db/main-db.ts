@@ -9,6 +9,7 @@ import type {
   Decision,
   DecisionKind,
   DecisionStatus,
+  Elicitation,
   EngineCircuitStatus,
   EngineConsumptionSummary,
   EngineId,
@@ -114,6 +115,7 @@ import {
 import { migratePhase7Schema } from "./phase7-migration.js";
 import {
   mapDecisionRow,
+  mapElicitationRow,
   mapExecutionPlanNodeRow,
   mapExecutionPlanRow,
   mapIntegrationTrainRow,
@@ -124,6 +126,7 @@ import {
   mapVerificationSpecRow,
   mapWorkspaceVerificationRunRow,
   type RawDecisionRow,
+  type RawElicitationRow,
   type RawExecutionPlanNodeRow,
   type RawExecutionPlanRow,
   type RawIntegrationTrainRow,
@@ -136,7 +139,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 11;
+const MAIN_DB_SCHEMA_VERSION = 12;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -373,6 +376,11 @@ export interface InflightTurnRecord {
 
 export interface PendingPermissionRecord {
   readonly permission: Permission;
+  readonly projectId: string;
+}
+
+export interface PendingElicitationRecord {
+  readonly elicitation: Elicitation;
   readonly projectId: string;
 }
 
@@ -1262,15 +1270,19 @@ export class MainDb {
                     'device_push_subscriptions', 'push_token_claims', 'companion_settings',
                     'repository_verification_specs', 'verification_runs', 'review_verdicts',
                     'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
-                    'integration_trains', 'workspace_verification_runs', 'media_artifacts'
+                    'integration_trains', 'workspace_verification_runs', 'media_artifacts',
+                    'elicitations'
                   )) +
                  (SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
+                  ) THEN 1 ELSE 0 END) +
+                 (SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions' AND sql LIKE '%kind IN (''permission'', ''question'') AND thread_id IS NOT NULL%'
                   ) THEN 1 ELSE 0 END) AS cnt`,
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 44;
+      ) === 46;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1507,6 +1519,27 @@ export class MainDb {
           if (arenaId.length > 0) {
             targetKey = `${evRow.project_id}:${arenaId}`;
           }
+        }
+      }
+    } else if (row.command_type === "CommitElicitationResolution") {
+      const evRow = this.prepareRead(
+        `SELECT project_id, aggregate_id, payload_json
+         FROM event_log
+         WHERE command_id = ? AND event_type = 'ElicitationResolved'
+         LIMIT 1`,
+      ).get(commandId) as
+        | { project_id: string; aggregate_id: string; payload_json: string }
+        | undefined;
+      if (evRow) {
+        const parsed = parseJsonRecord(evRow.payload_json) as {
+          elicitationId?: unknown;
+          action?: unknown;
+        } | null;
+        const elicitationId =
+          typeof parsed?.elicitationId === "string" ? parsed.elicitationId : evRow.aggregate_id;
+        const action = typeof parsed?.action === "string" ? parsed.action : "";
+        if (elicitationId.length > 0 && action.length > 0) {
+          targetKey = `${evRow.project_id}:${elicitationId}:${action}`;
         }
       }
     }
@@ -1946,6 +1979,14 @@ export class MainDb {
       permissions[perm.id] = perm;
     }
 
+    const elicitations: Record<string, Elicitation> = {};
+    for (const row of this.prepareRead(
+      `SELECT * FROM elicitations ORDER BY created_at ASC, id ASC`,
+    ).all() as RawElicitationRow[]) {
+      const elicitation = mapElicitationRow(row);
+      elicitations[elicitation.id] = elicitation;
+    }
+
     const worktrees = selectPreferredWorktrees(
       this.prepareRead(
         `SELECT tw.*, COALESCE(pr.is_primary, 0) AS _is_primary
@@ -2228,6 +2269,7 @@ export class MainDb {
       messages,
       toolCalls,
       permissions,
+      elicitations,
       worktrees,
       conflicts,
       prs,
@@ -2412,6 +2454,7 @@ export class MainDb {
 
     const turns: Record<string, Turn> = {};
     const permissions: Record<string, Permission> = {};
+    const elicitations: Record<string, Elicitation> = {};
     const items: Record<string, TimelineItem> = {};
     let worktrees: Record<string, ThreadWorktreeInfo> = {};
 
@@ -2459,6 +2502,30 @@ export class MainDb {
       for (const row of permRows) {
         const perm = mapPermission(row);
         permissions[perm.id] = perm;
+      }
+
+      const elicitRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT e.*
+               FROM elicitations e
+               INNER JOIN threads th ON th.id = e.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT e.*
+               FROM elicitations e
+               INNER JOIN threads th ON th.id = e.thread_id
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE}`,
+            ).all()
+      ) as RawElicitationRow[];
+      if (elicitRows.length > 1) {
+        elicitRows.sort((a, b) => a.created_at - b.created_at);
+      }
+      for (const row of elicitRows) {
+        const elicitation = mapElicitationRow(row);
+        elicitations[elicitation.id] = elicitation;
       }
 
       const msgRows = (
@@ -2680,6 +2747,7 @@ export class MainDb {
       threadSummaries,
       turns,
       permissions,
+      elicitations,
       timeline,
       items,
       worktrees,
@@ -2712,6 +2780,7 @@ export class MainDb {
   private mapRawThreadSummaries(
     rows: readonly RawThreadSummaryRow[],
     pendingCounts: ReadonlyMap<string, number>,
+    pendingElicitationCounts: ReadonlyMap<string, number>,
     worktreeBranches: ReadonlyMap<string, string | null>,
   ): ProjectThreadSummary[] {
     const out: ProjectThreadSummary[] = [];
@@ -2730,6 +2799,7 @@ export class MainDb {
         remindAt: row.remind_at,
         worktreeBranch: branch,
         pendingPermissionCount: pendingCounts.get(row.id) ?? 0,
+        pendingElicitationCount: pendingElicitationCounts.get(row.id) ?? 0,
         conflictCount: countConflictIds(row.conflict_thread_ids_json),
         updatedAt: row.updated_at,
       });
@@ -2770,6 +2840,9 @@ export class MainDb {
     const permRows = this.prepareRead(
       `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE status = 'pending' GROUP BY thread_id`,
     ).all() as Array<{ thread_id: string; cnt: number }>;
+    const elicitRows = this.prepareRead(
+      `SELECT thread_id, COUNT(*) AS cnt FROM elicitations WHERE status = 'pending' GROUP BY thread_id`,
+    ).all() as Array<{ thread_id: string; cnt: number }>;
     const wtRows = this.prepareRead(
       `SELECT tw.thread_id, tw.repo_id, tw.branch_name, COALESCE(pr.is_primary, 0) AS is_primary
        FROM thread_worktrees tw
@@ -2785,9 +2858,18 @@ export class MainDb {
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
     }
+    const pendingElicitationCounts = new Map<string, number>();
+    for (const row of elicitRows) {
+      pendingElicitationCounts.set(row.thread_id, row.cnt);
+    }
     const worktreeBranches = selectPreferredWorktreeBranches(wtRows);
     const out: Record<string, ProjectThreadSummary> = {};
-    for (const summary of this.mapRawThreadSummaries(threadRows, pendingCounts, worktreeBranches)) {
+    for (const summary of this.mapRawThreadSummaries(
+      threadRows,
+      pendingCounts,
+      pendingElicitationCounts,
+      worktreeBranches,
+    )) {
       out[summary.id] = summary;
     }
     return out;
@@ -2804,6 +2886,7 @@ export class MainDb {
   private readThreadSummariesByIdsImpl(uniqueIds: readonly string[]): ProjectThreadSummary[] {
     let threadRows: RawThreadSummaryRow[];
     let permRows: Array<{ thread_id: string; cnt: number }>;
+    let elicitRows: Array<{ thread_id: string; cnt: number }>;
     let wtRows: Array<{
       thread_id: string;
       repo_id: string;
@@ -2829,6 +2912,10 @@ export class MainDb {
         `SELECT COUNT(*) AS cnt FROM permissions WHERE thread_id = ? AND status = 'pending'`,
       ).get(id) as { cnt: number } | undefined;
       permRows = permRow && permRow.cnt > 0 ? [{ thread_id: id, cnt: permRow.cnt }] : [];
+      const elicitRow = this.prepareRead(
+        `SELECT COUNT(*) AS cnt FROM elicitations WHERE thread_id = ? AND status = 'pending'`,
+      ).get(id) as { cnt: number } | undefined;
+      elicitRows = elicitRow && elicitRow.cnt > 0 ? [{ thread_id: id, cnt: elicitRow.cnt }] : [];
       wtRows = this.prepareRead(
         `SELECT tw.thread_id, tw.repo_id, tw.branch_name, COALESCE(pr.is_primary, 0) AS is_primary
          FROM thread_worktrees tw
@@ -2861,6 +2948,12 @@ export class MainDb {
          WHERE thread_id IN (SELECT value FROM json_each(?)) AND status = 'pending'
          GROUP BY thread_id`,
       ).all(idsJson) as Array<{ thread_id: string; cnt: number }>;
+      elicitRows = this.prepareRead(
+        `SELECT thread_id, COUNT(*) AS cnt
+         FROM elicitations
+         WHERE thread_id IN (SELECT value FROM json_each(?)) AND status = 'pending'
+         GROUP BY thread_id`,
+      ).all(idsJson) as Array<{ thread_id: string; cnt: number }>;
       wtRows = this.prepareRead(
         `SELECT tw.thread_id, tw.repo_id, tw.branch_name, COALESCE(pr.is_primary, 0) AS is_primary
          FROM thread_worktrees tw
@@ -2879,8 +2972,17 @@ export class MainDb {
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
     }
+    const pendingElicitationCounts = new Map<string, number>();
+    for (const row of elicitRows) {
+      pendingElicitationCounts.set(row.thread_id, row.cnt);
+    }
     const worktreeBranches = selectPreferredWorktreeBranches(wtRows);
-    return this.mapRawThreadSummaries(threadRows, pendingCounts, worktreeBranches);
+    return this.mapRawThreadSummaries(
+      threadRows,
+      pendingCounts,
+      pendingElicitationCounts,
+      worktreeBranches,
+    );
   }
 
   putBlob(
@@ -2937,6 +3039,38 @@ export class MainDb {
     ).all() as Array<RawPermissionRow & { _project_id: string | null }>;
     return rows.map((row) => ({
       permission: mapPermission(row),
+      projectId: row._project_id ?? CHAT_SCOPE,
+    }));
+  }
+
+  listPendingElicitations(): PendingElicitationRecord[] {
+    const rows = this.prepareRead(
+      `SELECT elicitations.*, threads.project_id AS _project_id
+       FROM elicitations
+       INNER JOIN threads ON threads.id = elicitations.thread_id
+       WHERE elicitations.status = 'pending'
+       ORDER BY elicitations.created_at ASC`,
+    ).all() as Array<RawElicitationRow & { _project_id: string | null }>;
+    return rows.map((row) => ({
+      elicitation: mapElicitationRow(row),
+      projectId: row._project_id ?? CHAT_SCOPE,
+    }));
+  }
+
+  listUnconfirmedResolvedElicitations(): PendingElicitationRecord[] {
+    const rows = this.prepareRead(
+      `SELECT elicitations.*, threads.project_id AS _project_id
+       FROM elicitations
+       INNER JOIN threads ON threads.id = elicitations.thread_id
+       WHERE (
+         elicitations.status IN ('accepted', 'declined')
+         OR (elicitations.status = 'cancelled' AND elicitations.response_action = 'cancel')
+       )
+         AND elicitations.delivery_status = 'pending'
+       ORDER BY elicitations.created_at ASC`,
+    ).all() as Array<RawElicitationRow & { _project_id: string | null }>;
+    return rows.map((row) => ({
+      elicitation: mapElicitationRow(row),
       projectId: row._project_id ?? CHAT_SCOPE,
     }));
   }
@@ -4836,6 +4970,16 @@ export class MainDb {
       `SELECT *
        FROM decisions
        WHERE kind = 'permission' AND status = 'pending'
+       ORDER BY created_at ASC`,
+    ).all() as RawDecisionRow[];
+    return rows.map(mapDecisionRow);
+  }
+
+  listPendingElicitationDecisions(): Decision[] {
+    const rows = this.prepareRead(
+      `SELECT *
+       FROM decisions
+       WHERE kind = 'question' AND reason = 'elicitation' AND status = 'pending'
        ORDER BY created_at ASC`,
     ).all() as RawDecisionRow[];
     return rows.map(mapDecisionRow);

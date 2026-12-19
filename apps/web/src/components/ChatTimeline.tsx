@@ -1,6 +1,7 @@
 import type {
   BtwChipItem,
   CoordinatorViolation,
+  Elicitation,
   EngineCircuitStatus,
   EngineCommandOption,
   EngineId,
@@ -9,6 +10,7 @@ import type {
   MediaDeliveryMode,
   MessageItem,
   ProjectRepository,
+  RemoteAuthContext,
   SafeModeState,
   Thread,
   ThreadStatus,
@@ -54,6 +56,10 @@ import {
   extractLeadingTriggerQuery,
   filterComposerCommandOptions,
 } from "../command-options.js";
+import {
+  createElicitationDraftManager,
+  formatSettledElicitationSummary,
+} from "../elicitation-form.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
 import type { ModelHistory } from "../model-options.js";
@@ -67,6 +73,10 @@ import {
 } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
+import {
+  ElicitationPromptDock,
+  type ResolveElicitationDockInput,
+} from "./ElicitationPromptDock.js";
 import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
@@ -297,6 +307,11 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly mediaArtifacts?: Readonly<Record<string, MediaArtifact>> | undefined;
   readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
   readonly mediaSession?: MediaSessionManager | undefined;
+  /** ACP Form Elicitations (AskUserQuestion / request_user_input / MCP form elicitations). */
+  readonly elicitations?: readonly Elicitation[] | undefined;
+  readonly authContext?: RemoteAuthContext | undefined;
+  readonly isSubmittingElicitation?: boolean | undefined;
+  readonly onResolveElicitation?: ((input: ResolveElicitationDockInput) => void) | undefined;
 }
 
 function MessageCard(props: {
@@ -433,36 +448,125 @@ function CoordinatorViolationCard(props: {
   );
 }
 
-function ToolCallCard(props: { item: ToolCallItem; group: readonly ToolCallItem[] | undefined }) {
-  const entries = createMemo(() => props.group ?? [props.item]);
+function SettledElicitationCard(props: { readonly elicitation: Elicitation }) {
+  const summary = createMemo(() => formatSettledElicitationSummary(props.elicitation));
+  const badgeClass = () => {
+    switch (summary().statusTone) {
+      case "emerald":
+        return "border-emerald-500/35 bg-emerald-500/15 text-emerald-200";
+      case "amber":
+        return "border-amber-500/35 bg-amber-500/15 text-amber-200";
+      case "rose":
+        return "border-rose-500/35 bg-rose-500/15 text-rose-200";
+      case "zinc":
+        return "border-zinc-700 bg-zinc-800/80 text-zinc-300";
+    }
+  };
   return (
-    <details class="ap-tool" open={props.item.status === "failed"}>
-      <summary>
-        <Icon name={Terminal} size={15} />
-        <Show
-          when={props.group}
-          fallback={
-            <>
-              <span class="truncate">{props.item.toolName}</span>
-              <ToolCallStatusBadge status={props.item.status} />
-            </>
-          }
+    <div
+      data-settled-elicitation={props.elicitation.id}
+      data-elicitation-status={props.elicitation.status}
+      data-elicitation-delivery-status={props.elicitation.deliveryStatus}
+      class="my-1.5 rounded-lg border border-zinc-800/90 bg-zinc-900/50 px-3 py-2 text-xs space-y-1.5"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="truncate font-medium text-zinc-200">
+          {props.elicitation.message || "Agent question"}
+        </span>
+        <span
+          class={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${badgeClass()}`}
         >
-          {(group) => <span>{group().length} steps completed</span>}
-        </Show>
-        <Icon name={ChevronDown} class="ml-auto" size={15} />
-      </summary>
-      <ol class="ap-scroll max-h-60 overflow-auto">
-        <For each={entries()}>
-          {(call) => (
-            <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
-              <strong>{call.toolName}</strong> · {call.toolKind}
-              <div class="break-all mt-1 text-zinc-400">{call.inputSummary}</div>
-            </li>
-          )}
-        </For>
-      </ol>
-    </details>
+          {summary().statusLabel}
+        </span>
+      </div>
+      <Show when={summary().rows.length > 0}>
+        <dl class="space-y-1 border-t border-zinc-800/80 pt-1.5 text-[11.5px]">
+          <For each={summary().rows}>
+            {(row) => (
+              <div class="flex flex-wrap items-baseline gap-1.5">
+                <dt class="text-zinc-400">{row.label}:</dt>
+                <dd
+                  data-elicitation-answer={row.key}
+                  data-redacted={row.isRedacted ? "true" : undefined}
+                  class={
+                    row.isRedacted
+                      ? "font-mono text-[10.5px] text-amber-300"
+                      : "font-medium text-zinc-100 break-words"
+                  }
+                >
+                  {row.valueText}
+                </dd>
+              </div>
+            )}
+          </For>
+        </dl>
+      </Show>
+      <Show when={summary().deliveryNotice}>
+        {(notice) => (
+          <p
+            role="note"
+            data-elicitation-delivery-notice="true"
+            class="rounded border border-amber-500/30 bg-amber-950/35 px-2 py-1 text-[11px] text-amber-200"
+          >
+            {notice()}
+          </p>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+function ToolCallCard(props: {
+  item: ToolCallItem;
+  group: readonly ToolCallItem[] | undefined;
+  settledByToolCallId?: ReadonlyMap<string, readonly Elicitation[]> | undefined;
+}) {
+  const entries = createMemo(() => props.group ?? [props.item]);
+  const linkedElicitations = createMemo(() => {
+    const map = props.settledByToolCallId;
+    if (!map) return [];
+    const out: Elicitation[] = [];
+    for (const call of entries()) {
+      const list = map.get(call.id);
+      if (list) {
+        out.push(...list);
+      }
+    }
+    return out;
+  });
+  return (
+    <>
+      <details class="ap-tool" open={props.item.status === "failed"}>
+        <summary>
+          <Icon name={Terminal} size={15} />
+          <Show
+            when={props.group}
+            fallback={
+              <>
+                <span class="truncate">{props.item.toolName}</span>
+                <ToolCallStatusBadge status={props.item.status} />
+              </>
+            }
+          >
+            {(group) => <span>{group().length} steps completed</span>}
+          </Show>
+          <Icon name={ChevronDown} class="ml-auto" size={15} />
+        </summary>
+        <ol class="ap-scroll max-h-60 overflow-auto">
+          <For each={entries()}>
+            {(call) => (
+              <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
+                <strong>{call.toolName}</strong> · {call.toolKind}
+                <div class="break-all mt-1 text-zinc-400">{call.inputSummary}</div>
+              </li>
+            )}
+          </For>
+        </ol>
+      </details>
+      <For each={linkedElicitations()}>
+        {(elicit) => <SettledElicitationCard elicitation={elicit} />}
+      </For>
+    </>
   );
 }
 
@@ -579,6 +683,8 @@ export function resolveDraftRepository(
 }
 
 export function ChatTimeline(props: ChatTimelineProps) {
+  const elicitationDraftManager = createElicitationDraftManager();
+  onCleanup(() => elicitationDraftManager.clearAll());
   const mediaCtx = useMediaContext();
   const allMediaArtifacts = createMemo(
     () => props.mediaArtifacts ?? mediaCtx?.mediaArtifacts() ?? {},
@@ -651,6 +757,59 @@ export function ChatTimeline(props: ChatTimelineProps) {
       lastVisibleItemIdByTurn(),
     ),
   );
+  const threadElicitations = createMemo(() => {
+    const tid = props.thread?.id;
+    if (!tid || props.newChat) {
+      return [];
+    }
+    const list = (props.elicitations ?? []).filter((e) => e.threadId === tid);
+    if (list.length <= 1) {
+      return list;
+    }
+    return [...list].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  });
+  const pendingThreadElicitations = createMemo(() =>
+    threadElicitations().filter((e) => e.status === "pending"),
+  );
+  const hasPendingSyncElicitation = createMemo(() =>
+    pendingThreadElicitations().some((e) => e.delivery === "sync"),
+  );
+  const partitionedSettledElicitations = createMemo(() => {
+    const byToolCallId = new Map<string, Elicitation[]>();
+    const byTurnId = new Map<string, Elicitation[]>();
+    const orphan: Elicitation[] = [];
+    const canonicalToolCallIdByRef = new Map<string, string>();
+    for (const id of props.itemIds) {
+      const item = props.items[id];
+      if (item?.kind === "toolCall") {
+        canonicalToolCallIdByRef.set(item.id, item.id);
+        if (item.acpToolCallId) {
+          canonicalToolCallIdByRef.set(item.acpToolCallId, item.id);
+        }
+      }
+    }
+    const lastByTurn = lastVisibleItemIdByTurn();
+    for (const elicit of threadElicitations()) {
+      if (elicit.status === "pending") {
+        continue;
+      }
+      const canonicalToolCallId = elicit.toolCallId
+        ? canonicalToolCallIdByRef.get(elicit.toolCallId)
+        : undefined;
+      if (canonicalToolCallId) {
+        const existing = byToolCallId.get(canonicalToolCallId);
+        if (existing) existing.push(elicit);
+        else byToolCallId.set(canonicalToolCallId, [elicit]);
+      } else if (lastByTurn.has(elicit.turnId)) {
+        const existing = byTurnId.get(elicit.turnId);
+        if (existing) existing.push(elicit);
+        else byTurnId.set(elicit.turnId, [elicit]);
+      } else {
+        orphan.push(elicit);
+      }
+    }
+    return { byToolCallId, byTurnId, orphan };
+  });
   const isChat = () => props.thread?.role === "chat";
   const contextBoundary = createMemo(() => {
     const start = props.thread?.chatContextStart;
@@ -987,9 +1146,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const isComposerBlocked = () => props.composerBlockedReason != null;
   const submissionBlockedReason = () =>
     props.composerBlockedReason ??
-    (draftRepository().needsReconnect
-      ? "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task."
-      : null);
+    (hasPendingSyncElicitation()
+      ? "Answer or skip the pending question above before sending a new message."
+      : draftRepository().needsReconnect
+        ? "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task."
+        : null);
 
   const isPendingMessage = createSelector<ReadonlySet<string>, string>(
     () => props.pendingMessageIds,
@@ -1452,7 +1613,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                     { equals: areToolCallGroupsEqual },
                                   );
                                   return (
-                                    <ToolCallCard item={tc() as ToolCallItem} group={toolGroup()} />
+                                    <ToolCallCard
+                                      item={tc() as ToolCallItem}
+                                      group={toolGroup()}
+                                      settledByToolCallId={
+                                        partitionedSettledElicitations().byToolCallId
+                                      }
+                                    />
                                   );
                                 }}
                               </Match>
@@ -1508,6 +1675,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             if (lastVisibleItemIdByTurn().get(r.turnId) !== itemId) {
                               return undefined;
                             }
+                            const list = partitionedSettledElicitations().byTurnId.get(r.turnId);
+                            return list && list.length > 0 ? list : undefined;
+                          })()}
+                        >
+                          {(settledList) => (
+                            <For each={settledList()}>
+                              {(elicit) => <SettledElicitationCard elicitation={elicit} />}
+                            </For>
+                          )}
+                        </Show>
+                        <Show
+                          when={(() => {
+                            const r = item();
+                            if (!r || (r.kind !== "message" && r.kind !== "toolCall")) {
+                              return undefined;
+                            }
+                            if (lastVisibleItemIdByTurn().get(r.turnId) !== itemId) {
+                              return undefined;
+                            }
                             const list = threadViolations().byTurnId.get(r.turnId);
                             return list && list.length > 0 ? list : undefined;
                           })()}
@@ -1551,6 +1737,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       />
                     </section>
                   )}
+                </For>
+              </div>
+            </Show>
+            <Show when={partitionedSettledElicitations().orphan.length > 0}>
+              <div class="ap-messages mt-2">
+                <For each={partitionedSettledElicitations().orphan}>
+                  {(elicit) => <SettledElicitationCard elicitation={elicit} />}
                 </For>
               </div>
             </Show>
@@ -1665,6 +1858,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
             onSelectThread={props.onSelectThread}
             onOpenDiff={props.onOpenDiff}
           />
+          <Show when={pendingThreadElicitations().length > 0 && props.onResolveElicitation}>
+            {(onResolve) => (
+              <ElicitationPromptDock
+                elicitations={pendingThreadElicitations()}
+                draftManager={elicitationDraftManager}
+                authContext={props.authContext}
+                isConnected={props.isConnected}
+                isSubmitting={props.isSubmittingElicitation}
+                nowMs={props.circuitNowMs}
+                onResolve={(input) => onResolve()(input)}
+              />
+            )}
+          </Show>
           <Show when={canControlThread() && showCommands()}>
             {/* Quick Slash Command & Skill Popover / Syntax Bar */}
             <section aria-label="Slash Command Hints" class="mx-auto mb-2 max-w-3xl">

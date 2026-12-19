@@ -6,6 +6,7 @@ import {
   type CoordinatorViolation,
   type DaemonStatusSnapshot,
   type Decision,
+  type Elicitation,
   type EngineCircuitStatus,
   type EngineId,
   type EngineUsageSnapshot,
@@ -116,6 +117,7 @@ export interface WorkspaceStoreState {
   turns: Record<string, Turn>;
   latestTurnIdByThread: Record<string, string>;
   permissions: Record<string, Permission>;
+  elicitations: Record<string, Elicitation>;
   timeline: Record<string, string[]>;
   items: Record<string, TimelineItem>;
   worktrees: Record<string, ThreadWorktreeInfo>;
@@ -702,6 +704,35 @@ function cloneMediaArtifactsRecord(
   return out;
 }
 
+function cloneElicitation(elicitation: Elicitation): Elicitation {
+  return {
+    ...elicitation,
+    requestedSchema: {
+      ...elicitation.requestedSchema,
+      properties: { ...elicitation.requestedSchema.properties },
+      ...(elicitation.requestedSchema.required !== undefined
+        ? {
+            required: elicitation.requestedSchema.required
+              ? [...elicitation.requestedSchema.required]
+              : null,
+          }
+        : {}),
+    },
+    ...(elicitation.responseContent ? { responseContent: { ...elicitation.responseContent } } : {}),
+  };
+}
+
+function cloneElicitationsRecord(
+  record: Readonly<Record<string, Elicitation>> | undefined,
+): Record<string, Elicitation> {
+  const out: Record<string, Elicitation> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneElicitation(v);
+  }
+  return out;
+}
+
 const MAX_RETAINED_VIOLATIONS = 20;
 
 function setOwnRecordEntry<T>(target: Record<string, T>, key: string, value: T): void {
@@ -779,6 +810,7 @@ function createInitialState(): WorkspaceStoreState {
     turns: {},
     latestTurnIdByThread: {},
     permissions: {},
+    elicitations: {},
     timeline: {},
     items: {},
     worktrees: {},
@@ -929,6 +961,7 @@ export function createWorkspaceStore(
 
   function scheduleCircuitCooldownTick(
     circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
+    elicitations: Readonly<Record<string, Elicitation>> = state.elicitations,
   ): void {
     clearCircuitCooldownTimer();
     const currentMs = now();
@@ -943,11 +976,23 @@ export function createWorkspaceStore(
         }
       }
     }
+    for (const elicitation of Object.values(elicitations)) {
+      if (elicitation.status === "pending" && elicitation.autoResolutionAt !== null) {
+        const remainingMs = elicitation.autoResolutionAt - currentMs;
+        if (remainingMs > 0) {
+          const nextSecondTick = Math.min(remainingMs, 1_000);
+          earliestRemainingMs =
+            earliestRemainingMs === null
+              ? nextSecondTick
+              : Math.min(earliestRemainingMs, nextSecondTick);
+        }
+      }
+    }
     if (earliestRemainingMs !== null) {
       const delayMs = Math.min(earliestRemainingMs + 25, 2_147_483_647);
       const timer = globalThis.setTimeout(() => {
         circuitCooldownTimer = null;
-        scheduleCircuitCooldownTick(state.engineCircuits);
+        scheduleCircuitCooldownTick(state.engineCircuits, state.elicitations);
       }, delayMs);
       if (
         typeof timer === "object" &&
@@ -977,6 +1022,7 @@ export function createWorkspaceStore(
   function buildThreadSummaryFromState(
     thread: Thread,
     pendingPermissionCount: number,
+    pendingElicitationCount: number,
     conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>,
   ): ProjectThreadSummary {
     const conflictCount =
@@ -995,6 +1041,7 @@ export function createWorkspaceStore(
       ...(thread.readOnly ? { readOnly: true } : {}),
       remindAt: thread.remindAt,
       pendingPermissionCount,
+      ...(pendingElicitationCount > 0 ? { pendingElicitationCount } : {}),
       conflictCount,
       updatedAt: thread.updatedAt,
     };
@@ -1015,6 +1062,21 @@ export function createWorkspaceStore(
     return count;
   }
 
+  function countPendingElicitationsForThread(
+    threadId: string,
+    elicitations: Readonly<Record<string, Elicitation>>,
+  ): number {
+    let count = 0;
+    for (const id in elicitations) {
+      if (!Object.hasOwn(elicitations, id)) continue;
+      const elicit = elicitations[id];
+      if (elicit && elicit.threadId === threadId && elicit.status === "pending") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   function syncActiveThreadSummary(threadId: string): void {
     const thread = state.threads[threadId];
     if (!thread) {
@@ -1023,6 +1085,7 @@ export function createWorkspaceStore(
     const nextSummary = buildThreadSummaryFromState(
       thread,
       countPendingPermissionsForThread(threadId, state.permissions),
+      countPendingElicitationsForThread(threadId, state.elicitations),
       state.conflicts,
     );
     setState("threadSummaries", threadId, reconcile(nextSummary, { merge: true }));
@@ -1340,6 +1403,13 @@ export function createWorkspaceStore(
       case "permission.upserted": {
         setState("permissions", op.permission.id, { ...op.permission });
         syncActiveThreadSummary(op.permission.threadId);
+        break;
+      }
+
+      case "elicitation.upserted": {
+        setState("elicitations", op.elicitation.id, cloneElicitation(op.elicitation));
+        syncActiveThreadSummary(op.elicitation.threadId);
+        scheduleCircuitCooldownTick(state.engineCircuits, state.elicitations);
         break;
       }
 
@@ -1684,6 +1754,7 @@ export function createWorkspaceStore(
       }
     }
     const nextPermissions = cloneRecordValues(snap.permissions);
+    const nextElicitations = cloneElicitationsRecord(snap.elicitations);
     const nextTimeline = cloneTimeline(snap.timeline);
     const nextItems = cloneRecordValues(snap.items);
     const nextWorktrees = snap.worktrees ? cloneRecordValues(snap.worktrees) : {};
@@ -1716,10 +1787,20 @@ export function createWorkspaceStore(
         );
       }
     }
+    const pendingElicitCountsByThread = new Map<string, number>();
+    for (const elicit of Object.values(nextElicitations)) {
+      if (elicit.status === "pending") {
+        pendingElicitCountsByThread.set(
+          elicit.threadId,
+          (pendingElicitCountsByThread.get(elicit.threadId) ?? 0) + 1,
+        );
+      }
+    }
     for (const thread of Object.values(nextThreads)) {
       nextThreadSummaries[thread.id] = buildThreadSummaryFromState(
         thread,
         pendingPermCountsByThread.get(thread.id) ?? 0,
+        pendingElicitCountsByThread.get(thread.id) ?? 0,
         nextConflicts,
       );
     }
@@ -1847,6 +1928,7 @@ export function createWorkspaceStore(
         | "turns"
         | "latestTurnIdByThread"
         | "permissions"
+        | "elicitations"
         | "timeline"
         | "items"
         | "worktrees"
@@ -1900,6 +1982,7 @@ export function createWorkspaceStore(
       applyRecord("turns", nextTurns);
       applyRecord("latestTurnIdByThread", nextLatestTurnIdByThread);
       applyRecord("permissions", nextPermissions);
+      applyRecord("elicitations", nextElicitations);
       applyRecord("timeline", nextTimeline);
       applyRecord("items", nextItems);
       applyRecord("worktrees", nextWorktrees);
@@ -1981,7 +2064,7 @@ export function createWorkspaceStore(
         setState("lastError", null);
       }
     });
-    scheduleCircuitCooldownTick(nextEngineCircuits);
+    scheduleCircuitCooldownTick(nextEngineCircuits, nextElicitations);
 
     return { reset: isEpochReset };
   }

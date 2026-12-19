@@ -4,6 +4,8 @@ import {
   type ClientFrame,
   type CloudflaredMode,
   type CommandCatalog,
+  type ElicitationAction,
+  type ElicitationResponseContent,
   type EngineId,
   type ExtraAllowedCommandRule,
   isClientFrameAllowedForAuthContext,
@@ -1651,6 +1653,26 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
 
+  function resolveElicitation(input: {
+    readonly projectId: string;
+    readonly elicitationId: string;
+    readonly action: ElicitationAction;
+    readonly content?: ElicitationResponseContent;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "ResolveElicitation" });
+    return sendCommand(
+      {
+        type: "ResolveElicitation",
+        projectId: input.projectId,
+        elicitationId: input.elicitationId,
+        action: input.action,
+        ...(input.content !== undefined ? { content: input.content } : {}),
+      },
+      commandId,
+    );
+  }
+
   function cancelTurn(input: {
     readonly projectId: string;
     readonly threadId: string;
@@ -2558,6 +2580,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     createThread,
     sendPrompt,
     resolvePermission,
+    resolveElicitation,
     cancelTurn,
     switchEngine,
     createPullRequest,

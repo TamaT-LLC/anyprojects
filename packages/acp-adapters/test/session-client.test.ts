@@ -1681,6 +1681,7 @@ describe("AcpSessionClient", () => {
         sessionId: "sess-1",
         sent: true,
         cancelledPermissionCount: 0,
+        cancelledElicitationCount: 0,
         cancelSemantics: "rewind",
         rewindsHistory: true,
       });

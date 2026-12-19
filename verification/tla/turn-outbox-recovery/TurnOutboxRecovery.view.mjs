@@ -1,4 +1,5 @@
-export const title = "ターン実行 / At-Most-Once Outbox / 権限確認 / 起動時7ステップリカバリ";
+export const title =
+  "ターン実行 / At-Most-Once Outbox / 権限確認・質問応答 / 起動時7ステップリカバリ";
 
 export const colors = {
   受付と配信: "blue",
@@ -35,9 +36,17 @@ export function state(v) {
     case "requested":
       return v.outboxStatus === "pending" ? "ターン受付済 (配信待ち)" : "起動準備中 (Outbox処理中)";
     case "dispatched":
-      return v.permStatus === "pending" ? "権限承認待ち" : "プロンプト送信済";
+      if (v.promptSettled) return "チェックポイント作成中";
+      if (v.permStatus === "pending") return "権限承認待ち";
+      if (v.elicitStatus === "pending_sync") return "質問回答待ち (同期)";
+      if (v.elicitStatus === "pending_async") return "質問回答可能 (非同期)";
+      return "プロンプト送信済";
     case "streaming":
-      return v.permStatus === "pending" ? "権限承認待ち" : "応答ストリーミング中";
+      if (v.promptSettled) return "チェックポイント作成中";
+      if (v.permStatus === "pending") return "権限承認待ち";
+      if (v.elicitStatus === "pending_sync") return "質問回答待ち (同期)";
+      if (v.elicitStatus === "pending_async") return "質問回答可能 (非同期)";
+      return "応答ストリーミング中";
     case "completed":
       return "正常完了";
     case "failed":
@@ -65,18 +74,32 @@ export function step(action) {
       return "権限承認";
     case "DenyPermission":
       return "権限拒否";
+    case "RequestSyncElicitation":
+      return "質問要求 (同期)";
+    case "RequestAsyncElicitation":
+      return "質問要求 (非同期)";
+    case "AcceptElicitation":
+      return "質問回答送信";
+    case "DeclineElicitation":
+      return "質問スキップ";
+    case "CancelPendingElicitation":
+      return "質問キャンセル";
+    case "SettlePromptRpc":
+      return "ACP応答完了/非同期質問即時閉鎖";
     case "CompleteTurn":
       return "ターン完了";
     case "FailTurn":
       return "実行失敗";
     case "CancelTurn":
       return "キャンセル";
+    case "RuntimeInterruptTurn":
+      return "稼働中ターン中断";
     case "DaemonCrash":
       return "デーモン異常終了";
     case "RecoveryStep4InterruptAndAbandon":
       return "Step 1-4: 中断確定/Outbox破棄";
     case "RecoveryStep5to7ExpireAndListen":
-      return "Step 5-7: 権限失効/待受再開";
+      return "Step 5-7: 権限・質問失効/待受再開";
     case "Done":
       return "終端維持";
     default:

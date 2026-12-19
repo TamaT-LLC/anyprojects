@@ -1007,6 +1007,11 @@ export async function startAnyProjectsServer(
             sessionManager.adoptWorktreeFromDecision(commandId, payload, decision),
           ),
         );
+        wsGateway.setResolveElicitationHandler((commandId, payload, authContext) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.resolveElicitationFromClient(commandId, payload, authContext),
+          ),
+        );
         wsGateway.setSyncAndRepairDecisionHandler((commandId, payload, decision) =>
           commandQueue.withProjectOperation(payload.projectId, () =>
             sessionManager.syncAndRepairFromDecision(commandId, payload, decision),

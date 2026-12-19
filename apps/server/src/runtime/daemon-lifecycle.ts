@@ -6,6 +6,7 @@ import {
   type DaemonStatusSnapshot,
   type DomainEvent,
   type DrainBeginParams,
+  elicitationRequiresInteractiveReview,
   type ForceInterruptParams,
   isDaemonDrainReady,
   resolvePermissionNotificationKind,
@@ -118,6 +119,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       safeMode: this.options.isSafeMode(),
       activeTurnCount: queue.getActiveTurnCount(),
       pendingPermissionCount: queue.getPendingPermissionCount(),
+      pendingElicitationCount: queue.getPendingElicitationCount(),
       activeWorkerCount: queue.getActiveWorkerCount(),
       ...(this.drainReason !== undefined ? { drainReason: this.drainReason } : {}),
       ...(this.drainStartedAt !== undefined ? { drainStartedAt: this.drainStartedAt } : {}),
@@ -346,11 +348,18 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
             ? state.verificationRuns[decision.sourceRefId]?.id
             : undefined);
         const linkedRun = verificationRunId ? state.verificationRuns[verificationRunId] : undefined;
+        const linkedElicitation =
+          decision.kind === "question" && decision.reason === "elicitation"
+            ? state.elicitations[decision.sourceRefId]
+            : undefined;
         const requiresInteractiveReview =
           decision.trustLevel === "untrusted" ||
           decision.riskLevel === "high" ||
           decision.riskLevel === "critical" ||
-          linkedRun?.sandboxMode === "human_approved_unsandboxed";
+          linkedRun?.sandboxMode === "human_approved_unsandboxed" ||
+          (decision.kind === "question" &&
+            decision.reason === "elicitation" &&
+            elicitationRequiresInteractiveReview(linkedElicitation));
         this.options.notifications.publish({
           kind: "decision_requested",
           projectId: decision.projectId,

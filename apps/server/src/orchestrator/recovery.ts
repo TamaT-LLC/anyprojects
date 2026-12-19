@@ -196,6 +196,8 @@ export interface StartupRecoveryReport {
   readonly promotedMessageIds: readonly string[];
   readonly abandonedAtMostOnceOutboxCount: number;
   readonly expiredPermissionIds: readonly string[];
+  readonly expiredElicitationIds?: readonly string[];
+  readonly unconfirmedElicitationIds?: readonly string[];
   readonly expiredDecisionIds: readonly string[];
   readonly safeMode: SafeModeState;
   readonly recentCrashCount: number;
@@ -247,6 +249,8 @@ export async function runStartupRecovery(
       promotedMessageIds: [],
       abandonedAtMostOnceOutboxCount: 0,
       expiredPermissionIds: [],
+      expiredElicitationIds: [],
+      unconfirmedElicitationIds: [],
       expiredDecisionIds: [],
       safeMode: { active: false },
       recentCrashCount: 0,
@@ -460,19 +464,43 @@ export async function runStartupRecovery(
   // Empty journal.db once all inflight messages have been promoted to main.db
   deps.journalDb.clearAll();
 
-  // Step 5: Expire all pending permissions & pending permission decisions atomically per project (including CHAT_SCOPE)
+  // Step 5: Expire all pending permissions, elicitations & pending decisions atomically per project (including CHAT_SCOPE)
   stepsExecuted.push("5_expire_pending_permissions");
   const pendingPermissions = deps.mainDb.listPendingPermissions();
   const pendingPermissionDecisions = deps.mainDb.listPendingPermissionDecisions();
+  const pendingElicitations = deps.mainDb.listPendingElicitations();
+  const pendingElicitationDecisions = deps.mainDb.listPendingElicitationDecisions();
+  const unconfirmedResolvedElicitations = deps.mainDb.listUnconfirmedResolvedElicitations();
   const expiredPermissionIds: string[] = [];
+  const expiredElicitationIds: string[] = [];
+  const unconfirmedElicitationIds: string[] = [];
   const expiredDecisionIds: string[] = [];
 
-  if (pendingPermissions.length > 0 || pendingPermissionDecisions.length > 0) {
-    const pendingByProject = new Map<string, { permissionIds: string[]; decisionIds: string[] }>();
+  if (
+    pendingPermissions.length > 0 ||
+    pendingPermissionDecisions.length > 0 ||
+    pendingElicitations.length > 0 ||
+    pendingElicitationDecisions.length > 0 ||
+    unconfirmedResolvedElicitations.length > 0
+  ) {
+    const pendingByProject = new Map<
+      string,
+      {
+        permissionIds: string[];
+        elicitationIds: string[];
+        unconfirmedElicitationIds: string[];
+        decisionIds: string[];
+      }
+    >();
     const ensureBucket = (projectId: string) => {
       let bucket = pendingByProject.get(projectId);
       if (!bucket) {
-        bucket = { permissionIds: [], decisionIds: [] };
+        bucket = {
+          permissionIds: [],
+          elicitationIds: [],
+          unconfirmedElicitationIds: [],
+          decisionIds: [],
+        };
         pendingByProject.set(projectId, bucket);
       }
       return bucket;
@@ -482,6 +510,15 @@ export async function runStartupRecovery(
     }
     for (const dec of pendingPermissionDecisions) {
       ensureBucket(dec.projectId ?? CHAT_SCOPE).decisionIds.push(dec.id);
+    }
+    for (const record of pendingElicitations) {
+      ensureBucket(record.projectId).elicitationIds.push(record.elicitation.id);
+    }
+    for (const dec of pendingElicitationDecisions) {
+      ensureBucket(dec.projectId ?? CHAT_SCOPE).decisionIds.push(dec.id);
+    }
+    for (const record of unconfirmedResolvedElicitations) {
+      ensureBucket(record.projectId).unconfirmedElicitationIds.push(record.elicitation.id);
     }
 
     if (orchState === null) {
@@ -495,6 +532,8 @@ export async function runStartupRecovery(
           type: "ExpirePendingPermissions",
           projectId,
           permissionIds: bucket.permissionIds,
+          elicitationIds: bucket.elicitationIds,
+          unconfirmedElicitationIds: bucket.unconfirmedElicitationIds,
           decisionIds: bucket.decisionIds,
           reason: "daemon_restart",
         },
@@ -512,6 +551,13 @@ export async function runStartupRecovery(
       for (const ev of decision.events) {
         if (ev.eventType === "PermissionExpired") {
           expiredPermissionIds.push(ev.payload.permissionId);
+        } else if (ev.eventType === "ElicitationExpired") {
+          expiredElicitationIds.push(ev.payload.elicitationId);
+        } else if (
+          ev.eventType === "ElicitationDeliveryFailed" &&
+          ev.payload.deliveryStatus === "unconfirmed"
+        ) {
+          unconfirmedElicitationIds.push(ev.payload.elicitationId);
         } else if (ev.eventType === "DecisionInvalidated") {
           expiredDecisionIds.push(ev.payload.decisionId);
         }
@@ -558,6 +604,8 @@ export async function runStartupRecovery(
     promotedMessageIds,
     abandonedAtMostOnceOutboxCount,
     expiredPermissionIds,
+    expiredElicitationIds,
+    unconfirmedElicitationIds,
     expiredDecisionIds,
     safeMode: crashEval.safeMode,
     recentCrashCount: crashEval.recentCrashCount,

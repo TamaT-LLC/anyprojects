@@ -225,6 +225,7 @@ export function computePendingPermissionCountsForLoadedProject(
   permissions: Readonly<Record<string, { readonly threadId: string; readonly status: string }>>,
   threadsById: Readonly<Record<string, Thread>>,
   loadedProjectId: string | null,
+  elicitations?: Readonly<Record<string, { readonly threadId: string; readonly status: string }>>,
 ): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const perm of Object.values(permissions)) {
@@ -236,6 +237,18 @@ export function computePendingPermissionCountsForLoadedProject(
       continue;
     }
     counts[perm.threadId] = (counts[perm.threadId] ?? 0) + 1;
+  }
+  if (elicitations) {
+    for (const elicit of Object.values(elicitations)) {
+      if (elicit.status !== "pending") {
+        continue;
+      }
+      const thread = threadsById[elicit.threadId];
+      if (loadedProjectId && thread && thread.projectId !== loadedProjectId) {
+        continue;
+      }
+      counts[elicit.threadId] = (counts[elicit.threadId] ?? 0) + 1;
+    }
   }
   return counts;
 }
@@ -337,7 +350,8 @@ export function groupProjectTreeThreads(params: {
       readOnly: summary.readOnly === true,
       remindAt: summary.remindAt,
       ...(summary.worktreeBranch !== undefined ? { worktreeBranch: summary.worktreeBranch } : {}),
-      pendingPermissionCount: summary.pendingPermissionCount,
+      pendingPermissionCount:
+        summary.pendingPermissionCount + (summary.pendingElicitationCount ?? 0),
       conflictCount: summary.conflictCount,
       createdAt: summary.updatedAt,
     };
@@ -955,7 +969,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
       props.isConnected &&
       props.canEdit &&
       !props.movingChat &&
-      !chatMoveBlockedReason(status());
+      !chatMoveBlockedReason(status()) &&
+      !item()?.pendingPermissionCount;
     const source = (): MovableChat | undefined => {
       const t = item();
       if (t?.role !== "chat") return;

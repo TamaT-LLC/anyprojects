@@ -28,6 +28,13 @@ import type {
   TurnTriggerKind,
   WorkerFinishStatus,
 } from "./domain.js";
+import type {
+  ElicitationAction,
+  ElicitationDeliveryMode,
+  ElicitationFormSchema,
+  ElicitationResponseContent,
+  ElicitationSourceKind,
+} from "./elicitation.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
 import type {
   DecisionOption,
@@ -254,6 +261,69 @@ export interface ResolvePermissionCommand {
   readonly decision: PermissionDecision;
 }
 
+export interface CancelPermissionCommand {
+  readonly type: "CancelPermission";
+  readonly projectId: string;
+  readonly permissionId: string;
+  readonly reason?: string;
+}
+
+export interface RequestElicitationCommand {
+  readonly type: "RequestElicitation";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly elicitationId: string;
+  readonly engineGeneration: number;
+  readonly acpRequestId: string;
+  readonly toolCallId?: string | null;
+  readonly sourceKind: ElicitationSourceKind;
+  readonly delivery: ElicitationDeliveryMode;
+  readonly trustLevel: TrustLevel;
+  readonly subscriptionId?: string | null;
+  readonly message: string;
+  readonly requestedSchema: ElicitationFormSchema;
+  readonly hasSecretField: boolean;
+  readonly hasFreeformField: boolean;
+  readonly autoResolutionAt?: number | null;
+}
+
+export interface CommitElicitationResolutionCommand {
+  readonly type: "CommitElicitationResolution";
+  readonly projectId: string;
+  readonly elicitationId: string;
+  readonly action: ElicitationAction;
+  readonly redactedContent: ElicitationResponseContent | null;
+}
+
+export interface RecordElicitationDeliveredCommand {
+  readonly type: "RecordElicitationDelivered";
+  readonly projectId: string;
+  readonly elicitationId: string;
+}
+
+export interface RecordElicitationDeliveryFailedCommand {
+  readonly type: "RecordElicitationDeliveryFailed";
+  readonly projectId: string;
+  readonly elicitationId: string;
+  readonly deliveryStatus?: "failed" | "unconfirmed";
+}
+
+export interface CancelElicitationCommand {
+  readonly type: "CancelElicitation";
+  readonly projectId: string;
+  readonly elicitationId: string;
+  readonly reason?: string;
+}
+
+export interface ResolveElicitationClientCommand {
+  readonly type: "ResolveElicitation";
+  readonly projectId: string;
+  readonly elicitationId: string;
+  readonly action: ElicitationAction;
+  readonly content?: ElicitationResponseContent;
+}
+
 export interface CancelTurnCommand {
   readonly type: "CancelTurn";
   readonly projectId: string;
@@ -304,6 +374,8 @@ export interface ExpirePendingPermissionsCommand {
   readonly type: "ExpirePendingPermissions";
   readonly projectId: string;
   readonly permissionIds: readonly string[];
+  readonly elicitationIds?: readonly string[];
+  readonly unconfirmedElicitationIds?: readonly string[];
   readonly decisionIds?: readonly string[];
   readonly reason?: string;
 }
@@ -1088,6 +1160,12 @@ export type Command =
   | RecordToolCallCompletedCommand
   | RequestPermissionCommand
   | ResolvePermissionCommand
+  | CancelPermissionCommand
+  | RequestElicitationCommand
+  | CommitElicitationResolutionCommand
+  | RecordElicitationDeliveredCommand
+  | RecordElicitationDeliveryFailedCommand
+  | CancelElicitationCommand
   | CancelTurnCommand
   | CompleteTurnCommand
   | FailTurnCommand
@@ -1496,6 +1574,7 @@ export type ClientCommandPayload =
       readonly recordToDecisionsDoc?: boolean;
       readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
     }
+  | ResolveElicitationClientCommand
   | {
       /** System (daemon-wide): cancel every in-flight turn, then continue draining. */
       readonly type: "ForceInterruptAndDrain";

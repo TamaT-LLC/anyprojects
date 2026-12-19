@@ -26,6 +26,7 @@ import type {
   ToolCallItem,
   Turn,
 } from "./domain.js";
+import type { Elicitation } from "./elicitation.js";
 import type { CommandCatalog, EngineId, ModelCatalog } from "./engines.js";
 import type { SystemEvent } from "./events.js";
 import type {
@@ -69,6 +70,7 @@ export type ProjectionOp =
   | { readonly op: "turn.upserted"; readonly turn: Turn }
   | { readonly op: "toolCall.upserted"; readonly item: ToolCallItem }
   | { readonly op: "permission.upserted"; readonly permission: Permission }
+  | { readonly op: "elicitation.upserted"; readonly elicitation: Elicitation }
   | {
       readonly op: "safeMode.changed";
       readonly active: boolean;
@@ -193,6 +195,7 @@ export interface WorkspaceProjectionSnapshot {
   readonly libraryItems?: readonly LibraryItem[];
   readonly turns: Readonly<Record<string, Turn>>;
   readonly permissions: Readonly<Record<string, Permission>>;
+  readonly elicitations?: Readonly<Record<string, Elicitation>>;
   readonly timeline: Readonly<Record<string, readonly string[]>>;
   readonly items: Readonly<Record<string, TimelineItem>>;
   readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;

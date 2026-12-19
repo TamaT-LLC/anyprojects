@@ -138,6 +138,7 @@ export interface DaemonStatusSnapshot {
   readonly safeMode: boolean;
   readonly activeTurnCount: number;
   readonly pendingPermissionCount: number;
+  readonly pendingElicitationCount?: number;
   readonly activeWorkerCount: number;
   readonly drainReason?: string;
   readonly drainStartedAt?: number;

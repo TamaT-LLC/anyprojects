@@ -52,6 +52,13 @@ flowchart LR
 * **`INV-MED-002`（検証メディアの実行中生成証明）**: 検証サンドボックスから自動回収する `MediaArtifact` は、検証コマンド実行前の事前マニフェストと比較して**実行中に新規生成または内容更新されたファイルのみ**に限定し、Worker があらかじめ Git ツリーにコミットした画像・動画を検証実行の証拠として混入させない。回収処理の警告・容量超過は検証の合否や `adoptable` 判定を一切変更しない。
 * **`INV-MED-003`（Untrusted メディアのゼロ・プリフェッチ）**: `trustLevel` は常にサーバー側の Thread / VerificationRun から導出し、`trustLevel === "untrusted"` のメディアはユーザーの明示操作前にチケット発行・チャンク転送・デコード・変換を起動しない。
 
+#### Form Elicitation 不変条件（`INV-ELC`）
+* **`INV-ELC-001`（Alignment と Delegation の責務分離）**: ACP `elicitation/create`（`mode: "form"`）は人間との直接対話ターン（`chat`、`planId == null` の `/btw`・`/fork` Worker、および `turn.triggerKind === "user"` の `coordinator` ターン）でのみ受け付ける。`coordinator` のバックグラウンドターン（`triggerKind !== "user"`）では JSON-RPC `-32000` で即時拒否し、自律委譲 Worker（`spawned` / `arena` / `ExecutionPlan` ノード）では capability 自体を広告しない。
+* **`INV-ELC-002`（Secret ゼロ永続化・ゼロ再送）**: `isSecret === true` の回答平文値は `event_log`・SQLite（`main.db` / `journal.db`）・WebSocket フレーム・ブラウザ Web Storage に一切書き込んではならない（永続層・配信層は `"[REDACTED]"` 固定）。デーモン再起動時に ACP `stdin` への書込完了未確認（`deliveryStatus === "pending"`）だった解決済み Elicitation は `deliveryStatus = "unconfirmed"` へ遷移させ、絶対に自動再送しない。
+* **`INV-ELC-003`（Sticky Untrusted スレッド防御）**: 当該ターンまたは過去ターンで一度でも `untrusted` 入力を受けたスレッドでは、`hasSecretField` または `hasFreeformField` を含む `elicitation/create` をサーバー側で即座に JSON-RPC `-32000` で拒否し、プロンプトインジェクションによる認証情報・自由入力フィッシングを遮断する。
+* **`INV-ELC-004`（Turn 終端・Checkpoint 前の未決ゼロ保証）**: `CompleteTurn`（不可視 Git Checkpoint 確定前）・`FailTurn`・`CancelTurn`・稼働中 `InterruptTurn` は同一コマンド決定内で当該ターンの全未決 Elicitation を `cancelled` へ閉じ、クラッシュリカバリ Step 5 は全未決 Elicitation と紐づく `Decision(reason: "elicitation")` を `expired` へ失効させる。
+* **`INV-ELC-005`（Remote Supervisor 自由入力遮断と Decision 委譲整合）**: リモート `supervisor` スコープは `trusted` かつ非 `dialog`・非 `secret` の純粋選択（`enum` / `oneOf` / `anyOf` / `boolean`）または `decline` / `cancel` のみ解決可能とし、自由文字列・数値入力を含む `ResolveElicitation` は `REMOTE_SCOPE_FORBIDDEN` で拒否する。また `Decision(kind: "question", reason: "elicitation")` は `ResolveElicitation` を正規経路とし、`ResolveDecision` は `optionId === "decline"`（質問スキップ委譲）以外を `ELICITATION_FORM_REQUIRED` で fail-closed 拒否する。
+
 ### 1.3 明示的 Anti-goals（採用しない方向性）
 
 人間のメタ認知負荷（オーケストレーター自体の挙動を監視・デバッグする負荷）を増やさないため、以下は明確に却下する。
@@ -270,7 +277,7 @@ Inbox・Permission Tray・Failover バナー・Arena 選択・Context Proposal �
 | :--- | :--- | :--- | :--- |
 | `plan_approval` | Coordinator `submit_plan` / `propose_plan_patch` | `Approve plan & envelope` / `Reject` | 標準エンベロープは `supervisor` 可。`extraAllowedCommands` 付きは **`full` / `local` 限定** |
 | `permission` | ACP 権限要求 / `untrusted` spawn・検証実行承認 | `Approve once` / `Deny` | `supervisor` 可（ただし `human_approved_unsandboxed` 検証承認は **`full` / `local` 限定**。**集約・自動拡張禁止**。`untrusted` / `verificationSurfaceTouched` / `networkMode === "full"` / `!osSandboxAvailable` はロック画面クイック承認不可） |
-| `question` | Worker `finish(needs_input)` / Coordinator `escalate_decision` | 構造化選択肢 A / B（＋任意補足メモ） | `supervisor` は **事前定義 `optionId` の選択のみ可**（自由記述 `responseNote` 付きや `SharedContext` 自動追記を伴う解決は **`full` / `local` 限定**） |
+| `question` | Worker `finish(needs_input)` / Coordinator `escalate_decision` / ACP `elicitation/create` (`reason: "elicitation"`) | 構造化選択肢 A / B（＋任意補足メモ）、または `reason === "elicitation"` 時はスレッド内 `ElicitationPromptDock` 誘導＋`Skip question` (`decline`) | `supervisor` は **事前定義 `optionId` の選択のみ可**（自由記述 `responseNote` 付き、`SharedContext` 自動追記、および `hasSecretField` / `untrusted` / `dialog` Elicitation は **`full` / `local` 限定**。`reason === "elicitation"` のフォーム回答は `ResolveElicitation` で処理し、`ResolveDecision` は `optionId: "decline"` のみ委譲許可） |
 | `adopt` | `adoptable === true` 合格完了（後続 `audit` がある場合は `ReviewVerdictRecorded` 到達時） / Arena 比較準備完了 | `Merge into <base>` / `Create PR` / `Steer` / `Discard` | **`full` / `local` 限定**（[remote.ts](../packages/contracts/src/remote.ts#L99-L109) の `CreatePullRequest` / `AdoptArenaWinner` と一致） |
 | `repair_exhausted` | 自己修復ループ停止 | `Steer worker` / `Escalate` / `Dismiss` | **`full` / `local` 限定** |
 | `failover` | `QuotaExceededError` Circuit Breaker 作動 | `Continue with <Fallback>` / `Dismiss` | **`full` / `local` 限定**（`AcceptFailover` と一致） |

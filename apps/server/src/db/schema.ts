@@ -68,6 +68,31 @@ export const TURNS_COLUMNS_SQL = `
   started_at INTEGER NOT NULL,
   ended_at INTEGER`;
 
+export const DECISIONS_COLUMNS_SQL = `
+  id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id),
+  thread_id TEXT REFERENCES threads(id),
+  kind TEXT NOT NULL CHECK (kind IN (
+    'plan_approval', 'permission', 'question', 'adopt',
+    'repair_exhausted', 'failover', 'context_proposal'
+  )),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'resolved', 'superseded', 'expired')),
+  trust_level TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_level IN ('trusted', 'untrusted')),
+  source_ref_id TEXT NOT NULL,
+  risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN ('low', 'medium', 'high', 'critical')),
+  reason TEXT,
+  question TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  recommended_option_id TEXT,
+  evidence_json TEXT,
+  blocking_scope_json TEXT NOT NULL,
+  default_on_idle TEXT NOT NULL DEFAULT 'hold_blocked_continue_others',
+  chosen_option_id TEXT,
+  response_note TEXT,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  CHECK (project_id IS NOT NULL OR (kind IN ('permission', 'question') AND thread_id IS NOT NULL))`;
+
 export const PHASE7_TABLES_SQL = `
 -- 9. Phase 7: Repository Verification Specs & Immutable Evidence Ledger
 CREATE TABLE IF NOT EXISTS repository_verification_specs (
@@ -144,30 +169,7 @@ CREATE TABLE IF NOT EXISTS review_verdicts (
 );
 
 -- 10. Phase 7 / 7.5: Unified Decision Queue (@chats NULL project_id supported) & Static Execution Plans
-CREATE TABLE IF NOT EXISTS decisions (
-  id TEXT PRIMARY KEY,
-  project_id TEXT REFERENCES projects(id),
-  thread_id TEXT REFERENCES threads(id),
-  kind TEXT NOT NULL CHECK (kind IN (
-    'plan_approval', 'permission', 'question', 'adopt',
-    'repair_exhausted', 'failover', 'context_proposal'
-  )),
-  status TEXT NOT NULL CHECK (status IN ('pending', 'resolved', 'superseded', 'expired')),
-  trust_level TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_level IN ('trusted', 'untrusted')),
-  source_ref_id TEXT NOT NULL,
-  risk_level TEXT CHECK (risk_level IS NULL OR risk_level IN ('low', 'medium', 'high', 'critical')),
-  reason TEXT,
-  question TEXT NOT NULL,
-  options_json TEXT NOT NULL,
-  recommended_option_id TEXT,
-  evidence_json TEXT,
-  blocking_scope_json TEXT NOT NULL,
-  default_on_idle TEXT NOT NULL DEFAULT 'hold_blocked_continue_others',
-  chosen_option_id TEXT,
-  response_note TEXT,
-  created_at INTEGER NOT NULL,
-  resolved_at INTEGER,
-  CHECK (project_id IS NOT NULL OR (kind = 'permission' AND thread_id IS NOT NULL))
+CREATE TABLE IF NOT EXISTS decisions (${DECISIONS_COLUMNS_SQL}
 );
 
 CREATE TABLE IF NOT EXISTS execution_plans (
@@ -298,6 +300,33 @@ CREATE TABLE IF NOT EXISTS media_artifacts (
   trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
   availability TEXT NOT NULL DEFAULT 'available' CHECK (availability IN ('available', 'evicted')),
   created_at INTEGER NOT NULL
+);
+
+-- 13. ACP Form Elicitations (AskUserQuestion / request_user_input / MCP form elicitation)
+CREATE TABLE IF NOT EXISTS elicitations (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  engine_generation INTEGER NOT NULL,
+  acp_request_id TEXT NOT NULL,
+  tool_call_id TEXT,
+  source_kind TEXT NOT NULL CHECK (source_kind IN (
+    'ask_user_question', 'user_input', 'mcp_elicitation', 'dialog', 'other'
+  )),
+  delivery TEXT NOT NULL CHECK (delivery IN ('sync', 'async')),
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  subscription_id TEXT,
+  message TEXT NOT NULL,
+  requested_schema_json TEXT NOT NULL,
+  has_secret_field INTEGER NOT NULL DEFAULT 0 CHECK (has_secret_field IN (0, 1)),
+  has_freeform_field INTEGER NOT NULL DEFAULT 0 CHECK (has_freeform_field IN (0, 1)),
+  auto_resolution_at INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined', 'cancelled', 'expired')),
+  delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'delivered', 'unconfirmed', 'failed')),
+  response_action TEXT CHECK (response_action IS NULL OR response_action IN ('accept', 'decline', 'cancel')),
+  response_content_json TEXT,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
 );`;
 
 export const PHASE7_INDEXES_SQL = `
@@ -326,7 +355,11 @@ CREATE INDEX IF NOT EXISTS idx_media_artifacts_thread_created
 CREATE INDEX IF NOT EXISTS idx_media_artifacts_source
   ON media_artifacts(source_kind, source_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_media_artifacts_sha256_avail
-  ON media_artifacts(sha256, availability);`;
+  ON media_artifacts(sha256, availability);
+CREATE INDEX IF NOT EXISTS idx_elicitations_thread_created
+  ON elicitations(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_elicitations_pending_thread
+  ON elicitations(thread_id, created_at) WHERE status = 'pending';`;
 
 export const MAIN_DB_SCHEMA_SQL = `
 -- 1. Event Sourcing & Outbox Core

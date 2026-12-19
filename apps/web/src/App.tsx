@@ -34,6 +34,7 @@ import {
   type PullRequestDraftState,
   shouldClearPrDraftOnAck,
 } from "./components/diff-draft.js";
+import type { ResolveElicitationDockInput } from "./components/ElicitationPromptDock.js";
 import { EngineUsagePopover } from "./components/EngineUsagePopover.js";
 import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
 import { LazyPanelBoundary } from "./components/LazyBoundary.js";
@@ -1611,6 +1612,18 @@ export function App() {
     );
   });
 
+  const allElicitations = createMemo(() => {
+    const pid = store.state.projectId;
+    if (!pid || pid !== store.state.loadedProjectId) return [];
+    return Object.values(store.state.elicitations).filter(
+      (elicit) => store.state.threads[elicit.threadId]?.projectId === pid,
+    );
+  });
+
+  const isSubmittingElicitation = createMemo(() =>
+    Object.values(store.state.pendingCommands).some((entry) => entry.type === "ResolveElicitation"),
+  );
+
   const projectDecisions = createMemo(() => {
     const pid = store.state.projectId;
     if (!pid || pid !== store.state.loadedProjectId) return [];
@@ -1632,6 +1645,7 @@ export function App() {
       tasks: projectTasks(),
       arenas: projectArenas(),
       permissions: allPermissions(),
+      elicitations: allElicitations(),
       proposals: projectContext().proposals,
       failovers: pendingFailovers(),
       decisions: projectDecisions(),
@@ -1643,6 +1657,7 @@ export function App() {
       store.state.permissions,
       store.state.threads,
       store.state.loadedProjectId,
+      store.state.elicitations,
     ),
   );
 
@@ -2085,6 +2100,19 @@ export function App() {
       return;
     }
     wsClient?.resolvePermission({ projectId, permissionId, decision });
+  };
+
+  const handleResolveElicitation = (input: ResolveElicitationDockInput) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.resolveElicitation({
+      projectId,
+      elicitationId: input.elicitationId,
+      action: input.action,
+      ...(input.content !== undefined ? { content: input.content } : {}),
+    });
   };
 
   const handleRequestDiff = () => {
@@ -2877,6 +2905,10 @@ export function App() {
                   mediaArtifacts={store.state.mediaArtifacts}
                   mediaDeliveryMode={store.state.mediaDeliveryMode}
                   mediaSession={mediaSession}
+                  elicitations={allElicitations()}
+                  authContext={authContext()}
+                  isSubmittingElicitation={isSubmittingElicitation()}
+                  onResolveElicitation={handleResolveElicitation}
                 />
               }
             >
@@ -3048,6 +3080,7 @@ export function App() {
             verificationRuns={store.state.verificationRuns}
             reviewVerdicts={store.state.reviewVerdicts}
             decisions={projectDecisions()}
+            elicitations={store.state.elicitations}
             executionPlans={store.state.executionPlans}
             executionPlanNodes={store.state.executionPlanNodes}
             integrationTrains={store.state.integrationTrains}

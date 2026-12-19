@@ -4,6 +4,7 @@ import {
   type CompanionTransportStatus,
   type DaemonStatusSnapshot,
   type Decision,
+  type Elicitation,
   type EngineCircuitStatus,
   type EngineId,
   type ExecutionPlan,
@@ -311,6 +312,7 @@ export interface RightInspectorProps {
   readonly verificationRuns?: Readonly<Record<string, VerificationRun>> | undefined;
   readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>> | undefined;
   readonly decisions?: readonly Decision[] | undefined;
+  readonly elicitations?: Readonly<Record<string, Elicitation>> | undefined;
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>> | undefined;
   readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined;
   readonly integrationTrains?: Readonly<Record<string, IntegrationTrain>> | undefined;
@@ -971,6 +973,7 @@ export function RightInspector(props: RightInspectorProps) {
                   subscriptionsById={props.subscriptionsById}
                   authContext={authContext()}
                   decisions={props.decisions}
+                  elicitations={props.elicitations}
                   verificationSpecs={props.verificationSpecs}
                   verificationRuns={props.verificationRuns}
                   reviewVerdicts={props.reviewVerdicts}

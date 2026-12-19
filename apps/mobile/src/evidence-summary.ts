@@ -5,9 +5,11 @@ import {
   type DecisionRiskLevel,
   type DecisionStatus,
   deriveExecutionPlanFourPointSummary,
+  type Elicitation,
   type ExecutionPlan,
   type ExecutionPlanFourPointSummary,
   type ExecutionPlanNode,
+  elicitationRequiresInteractiveReview,
   type ReviewIndependence,
   type ReviewVerdict,
   type ReviewVerdictKind,
@@ -302,12 +304,13 @@ function highestOptionRisk(options: readonly DecisionOption[]): DecisionRiskLeve
 /** Maps a `Decision` + optional `VerificationRun`/`ReviewVerdict` into the 1-screen Mobile card model. */
 export function mapMobileDecisionSummaryCard(input: {
   readonly decision: Decision;
+  readonly elicitation?: Elicitation | null | undefined;
   readonly run?: VerificationRun | null | undefined;
   readonly workspaceRun?: WorkspaceVerificationRun | null | undefined;
   readonly reviewVerdict?: ReviewVerdict | null | undefined;
   readonly context?: EvidenceSummaryContext | undefined;
 }): MobileDecisionSummaryCard {
-  const { decision, run, workspaceRun, reviewVerdict, context } = input;
+  const { decision, elicitation, run, workspaceRun, reviewVerdict, context } = input;
   const effectiveWorkspaceRun = workspaceRun ?? context?.workspaceRun ?? null;
   const riskLevel: DecisionRiskLevel = decision.riskLevel ?? highestOptionRisk(decision.options);
   const surfaceTouched = run?.testDelta.verificationSurfaceTouched === true;
@@ -319,7 +322,10 @@ export function mapMobileDecisionSummaryCard(input: {
     riskLevel === "high" ||
     riskLevel === "critical" ||
     surfaceTouched ||
-    unsandboxed;
+    unsandboxed ||
+    (decision.kind === "question" &&
+      decision.reason === "elicitation" &&
+      elicitationRequiresInteractiveReview(elicitation));
 
   return {
     decisionId: decision.id,
