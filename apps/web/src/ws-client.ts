@@ -151,6 +151,7 @@ function getDesktopDirectoryPicker():
 }
 
 export interface WorkspaceWsClientOptions {
+  readonly requireFreshMobileSnapshot?: boolean;
   readonly store: WorkspaceStore;
   readonly url?: string;
   readonly initialProjectId?: string;
@@ -424,6 +425,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   const [status, setStatus] = createSignal<ConnectionStatus>("disconnected");
   const [reconnectAttempt, setReconnectAttempt] = createSignal(0);
+  const [awaitingMobileSnapshot, setAwaitingMobileSnapshot] = createSignal(true);
+  const [mobileLastConfirmedAt, setMobileLastConfirmedAt] = createSignal<number | null>(null);
+  const requireFreshMobileSnapshot = options.requireFreshMobileSnapshot === true;
+  const isMobileWorkspaceCurrent = () =>
+    !requireFreshMobileSnapshot ||
+    (status() === "connected" &&
+      !awaitingMobileSnapshot() &&
+      (typeof document === "undefined" || !document.hidden));
   const [authState, setAuthState] = createSignal<RemoteAuthState>("ok");
   // Memory-only pairing token; never persisted to localStorage/sessionStorage and never held for untrusted WS targets.
   const consumedToken =
@@ -588,7 +597,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     forceFullSnapshot = false,
   ): void {
     const previous = activeProjectId || store.state.loadedProjectId;
-    if (previous !== projectId) forgetPreview(true);
+    if (previous !== projectId) {
+      forgetPreview(true);
+      if (requireFreshMobileSnapshot) {
+        setAwaitingMobileSnapshot(true);
+        setMobileLastConfirmedAt(null);
+      }
+    }
     activeProjectId = projectId;
     activeLiveThreads = [...liveThreads];
     sendSubscribe(forceFullSnapshot || previous !== projectId);
@@ -921,7 +936,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function resubscribe(): boolean {
-    return sendSubscribe(false);
+    if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
+    return sendSubscribe(requireFreshMobileSnapshot);
   }
 
   function scheduleReconnect(): void {
@@ -979,6 +995,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (disposed) {
       return;
     }
+    if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
     const gen = ++connectGeneration;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
@@ -1067,7 +1084,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         hasDisconnectedOnce = false;
         store.dismissPairingTicket();
       }
-      sendSubscribe(false);
+      // Delta catch-up has no scoped completion frame, including when there are zero deltas.
+      // On mobile use the existing snapshot path as a positive synchronization barrier.
+      sendSubscribe(requireFreshMobileSnapshot);
       batch(() => {
         setStatus("connected");
         setReconnectAttempt(0);
@@ -1193,7 +1212,23 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         }
         clearDiffTimer(tid);
       }
-      store.applyFrame(parsed);
+      const previousSeq = store.state.seq;
+      batch(() => {
+        store.applyFrame(parsed);
+        if (!requireFreshMobileSnapshot || (typeof document !== "undefined" && document.hidden)) {
+          return;
+        }
+        if (parsed.t === "snapshot") {
+          setMobileLastConfirmedAt(Date.now());
+          setAwaitingMobileSnapshot(false);
+        } else if (
+          parsed.t === "delta" &&
+          !awaitingMobileSnapshot() &&
+          store.state.seq !== previousSeq
+        ) {
+          setMobileLastConfirmedAt(Date.now());
+        }
+      });
     };
 
     ws.onerror = () => {
@@ -1389,6 +1424,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         activeProjectId = next.initialProjectId ?? CHAT_SCOPE;
         activeLiveThreads = [];
         skipStoreFallbackOnNextSubscribe = true;
+        setMobileLastConfirmedAt(null);
       }
       hasDisconnectedOnce = false;
       clearPendingStreams();
@@ -1459,10 +1495,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   const onVisibilityChange = () => {
-    if (typeof document !== "undefined" && !document.hidden) {
-      flushPendingStreams();
-      store.flushHiddenBuffer();
+    if (typeof document === "undefined") return;
+    if (document.hidden) {
+      if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
+      return;
     }
+    flushPendingStreams();
+    store.flushHiddenBuffer();
+    // WebViews can suspend a socket without delivering close. A new socket also
+    // prevents any response from the previous connection lifting the barrier.
+    if (requireFreshMobileSnapshot && status() === "connected") reconnectNow();
   };
 
   if (typeof document !== "undefined") {
@@ -1474,6 +1516,23 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     explicitCommandId?: string,
   ): { readonly commandId: string; readonly sent: boolean } {
     const commandId = explicitCommandId ?? ulid();
+    if (
+      !isMobileWorkspaceCurrent() &&
+      (payload.type === "SendPrompt" ||
+        payload.type === "StartChat" ||
+        payload.type === "ResolvePermission" ||
+        payload.type === "BatchResolvePermissions" ||
+        payload.type === "ResolveDecision" ||
+        payload.type === "CancelTurn")
+    ) {
+      store.onCommandError({
+        t: "command.error",
+        commandId,
+        code: "WORKSPACE_NOT_SYNCED",
+        message: "Waiting for the latest workspace state. Nothing was sent.",
+      });
+      return { commandId, sent: false };
+    }
     const frame: ClientFrame = {
       t: "command",
       commandId,
@@ -2546,6 +2605,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     },
     status,
     reconnectAttempt,
+    isMobileWorkspaceCurrent,
+    mobileLastConfirmedAt,
     authState,
     hasPairingToken,
     authenticateWithPairingToken,

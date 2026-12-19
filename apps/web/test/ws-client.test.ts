@@ -47,6 +47,106 @@ describe("WorkspaceWsClient", () => {
     vi.useRealTimers();
   });
 
+  it("holds mobile writes until a new snapshot after socket open and foreground resume", () => {
+    const visibility = new EventTarget();
+    const doc = Object.assign(visibility, { hidden: false });
+    vi.stubGlobal("document", doc);
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const sockets: MockWebSocket[] = [];
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: CHAT_SCOPE,
+      requireFreshMobileSnapshot: true,
+      createSocket: (url) => {
+        const socket = new MockWebSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const snapshot = (projectId: string, seq: number): ServerFrame => ({
+      t: "snapshot",
+      epoch: "ep",
+      seq,
+      state: {
+        projectId,
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+      },
+    });
+    const permission = {
+      projectId: CHAT_SCOPE,
+      permissionId: "approval-1",
+      decision: "approved" as const,
+    };
+    try {
+      const first = sockets[0];
+      if (!first) throw new Error("Expected the initial connection");
+      first.simulateOpen();
+      expect(client.status()).toBe("connected");
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      expect(client.resolvePermission(permission).sent).toBe(false);
+      expect(
+        client.batchResolvePermissions({
+          projectId: CHAT_SCOPE,
+          permissionIds: ["approval-1"],
+          decision: "approved",
+        }).sent,
+      ).toBe(false);
+      expect(
+        client.resolveDecision({
+          projectId: CHAT_SCOPE,
+          decisionId: "decision-1",
+          optionId: "approve",
+        }).sent,
+      ).toBe(false);
+      expect(first.sent).toEqual([{ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] }]);
+      first.simulateMessage(snapshot(CHAT_SCOPE, 1));
+      expect(client.isMobileWorkspaceCurrent()).toBe(true);
+      expect(client.mobileLastConfirmedAt()).toBeTypeOf("number");
+      expect(client.resolvePermission(permission).sent).toBe(true);
+      expect(
+        client.sendPrompt({ projectId: CHAT_SCOPE, threadId: "chat-1", text: "once" }).sent,
+      ).toBe(true);
+
+      doc.hidden = true;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      first.simulateMessage(snapshot(CHAT_SCOPE, 2));
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      doc.hidden = false;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      const next = sockets[1];
+      if (!next) throw new Error("Expected the foreground reconnection");
+      next.simulateOpen();
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      next.simulateMessage(snapshot("other", 3));
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      expect(
+        client.sendPrompt({ projectId: CHAT_SCOPE, threadId: "chat-1", text: "not sent" }).sent,
+      ).toBe(false);
+      expect(store.state.seq).toBe(2);
+      expect(next.sent).toEqual([{ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] }]);
+      next.simulateMessage(snapshot(CHAT_SCOPE, 3));
+      expect(client.isMobileWorkspaceCurrent()).toBe(true);
+      expect(next.sent.some((frame) => frame.t === "command")).toBe(false);
+
+      client.setSubscription("different", []);
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      expect(client.mobileLastConfirmedAt()).toBeNull();
+      next.simulateMessage(snapshot(CHAT_SCOPE, 4));
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      next.simulateMessage(snapshot("different", 4));
+      expect(client.isMobileWorkspaceCurrent()).toBe(true);
+    } finally {
+      client.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("同一エンジンのモデル取得を要求ごとに処理し、切断時に待機を終える", async () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const socket = new MockWebSocket("ws://localhost/ws");
