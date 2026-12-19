@@ -2,8 +2,8 @@
 
 ## Permission Mode の切り替え
 
-1. Project Settings の `select[aria-label="Permission Mode"]` または Coordinator の Composer でプロジェクト既定を変更する。Coordinator 自体は読み取り専用のまま。
-2. Worker / Chat の `select[aria-label="Permission mode"]` に既定値が Inherit として反映される。Standard、Auto in worktree、Auto (trusted) で上書きし、Inherit で解除する。未所属 Chat に Inherit はない。
+1. Project Settings の `select[aria-label="Default tool execution permissions"]` または Coordinator の Composer でプロジェクト既定を変更する。Coordinator 自体は読み取り専用のまま。
+2. Worker / Chat の `select[aria-label="Tool execution permissions"]` で、通常の承認・作業フォルダ内のコマンド自動承認・許可されたツール全般の自動承認を区別する。Use project default で上書きを解除し、モバイル幅では有効な既定値と説明を選択欄直下に表示する。未所属 Chat にこの選択肢はない。
 3. 未接続、supervisor、新規 Chat の作成前は変更できない。readOnly のスレッドでは非表示。外部 Subscription などの untrusted ターンには自動承認の拡大を適用しない。
 
 ## Sub-features

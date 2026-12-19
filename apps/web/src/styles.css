@@ -609,9 +609,18 @@
   align-items: center;
   padding: 6px 11px 11px;
 }
-.ap-permission-mode {
+.ap-permission-field {
   min-width: 0;
   max-width: 13rem;
+}
+.ap-permission-label,
+.ap-permission-hint,
+.ap-permission-chevron {
+  display: none;
+}
+.ap-permission-mode {
+  min-width: 0;
+  width: 100%;
   padding: 5px 4px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -624,17 +633,56 @@
   border-color: var(--muted);
 }
 @container workspace (max-width: 530px) {
-  .ap-controls:has(.ap-permission-mode) {
+  .ap-controls:has(.ap-permission-field) {
     flex-wrap: wrap;
   }
-  .ap-controls:has(.ap-permission-mode) .ap-model-picker {
+  .ap-controls:has(.ap-permission-field) .ap-model-picker {
     flex: 1 1 0;
   }
-  .ap-controls .ap-permission-mode {
+  .ap-controls .ap-permission-field {
     order: 1;
+    display: grid;
+    gap: 8px;
     flex-basis: 100%;
     max-width: 100%;
-    border-color: #ffffff1a;
+    padding-block: 8px 6px;
+    padding-inline: 12px;
+  }
+  .ap-permission-label,
+  .ap-permission-hint {
+    display: block;
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .ap-permission-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+  }
+  .ap-permission-select {
+    position: relative;
+    min-width: 0;
+  }
+  .ap-permission-mode {
+    display: block;
+    appearance: none;
+    min-height: 44px;
+    padding-inline: 12px 36px;
+    border-color: #ffffff2a;
+  }
+  .ap-permission-chevron {
+    display: block;
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-end: 12px;
+    transform: translateY(-50%);
+    color: var(--muted);
+    pointer-events: none;
+  }
+  .ap-permission-hint {
+    color: var(--muted);
+    line-height: 1.5;
   }
 }
 .ap-permission-mode:disabled {

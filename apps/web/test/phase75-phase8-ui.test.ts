@@ -1177,7 +1177,9 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     };
     const locked = harness.mountSettingsFields({ ...settingsProps, canEditProjectSettings: false });
     try {
-      const mode = findOne(locked.root, (n) => hasProp(n, "aria-label", "Permission Mode"));
+      const mode = findOne(locked.root, (n) =>
+        hasProp(n, "aria-label", "Default tool execution permissions"),
+      );
       expect(mode.props["disabled"]).toBe(true);
       (mode.props["onChange"] as (e: unknown) => void)({
         currentTarget: { value: "auto_trusted" },
@@ -1188,8 +1190,12 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     }
     const settingsMount = harness.mountSettingsFields(settingsProps);
     try {
-      const mode = findOne(settingsMount.root, (n) => hasProp(n, "aria-label", "Permission Mode"));
-      expect(getText(mode)).toContain("Auto in worktree");
+      const mode = findOne(settingsMount.root, (n) =>
+        hasProp(n, "aria-label", "Default tool execution permissions"),
+      );
+      expect(getText(mode)).toContain("Auto: local commands");
+      expect(getText(mode)).toContain("Auto: all permitted tools");
+      expect(mode.props["aria-describedby"]).toBe("project-permission-mode-help");
       expect(getText(settingsMount.root)).toContain("Coordinator stays read-only");
       (mode.props["onChange"] as (e: unknown) => void)({
         currentTarget: { value: "auto_worktree" },

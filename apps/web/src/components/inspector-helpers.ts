@@ -215,17 +215,17 @@ export function shouldClearSetupScriptDraftOnAck(
 }
 
 export const permissionModeLabels: Record<PermissionMode, string> = {
-  standard: "Standard",
-  auto_worktree: "Auto in worktree",
-  auto_trusted: "Auto (trusted)",
+  standard: "Standard: ask as needed",
+  auto_worktree: "Auto: local commands",
+  auto_trusted: "Auto: all permitted tools",
 };
 
 export const permissionModeDescriptions: Record<PermissionMode, string> = {
-  standard: "Ask before running commands unless the active plan allows them.",
+  standard: "Uses the usual approval rules; commands may need your approval.",
   auto_worktree:
-    "Also allow recognized local commands inside the worktree or workspace. Project scripts can run code.",
+    "For trusted requests, automatically allows recognized local commands within the worktree or workspace. Project scripts can run code.",
   auto_trusted:
-    "Allow all permitted tools on trusted turns, including network access and changes outside the worktree.",
+    "For trusted requests, automatically allows all permitted tools, including network access and changes outside the worktree.",
 };
 
 export interface ProjectSettingsUpdateInput {
