@@ -48,11 +48,17 @@ describe("buildTrayPresentation", () => {
     expect(labels).toContain("Stop Daemon & Quit");
   });
 
-  it("badges pending permissions with attention severity", () => {
-    const presentation = buildTrayPresentation(online({ pendingPermissionCount: 3 }));
+  it("badges pending permissions and elicitations with attention severity", () => {
+    const presentation = buildTrayPresentation(
+      online({ pendingPermissionCount: 2, pendingElicitationCount: 1 }),
+    );
     expect(presentation.badge).toBe("3");
     expect(presentation.severity).toBe("attention");
-    expect(presentation.tooltip).toContain("3 permissions pending");
+    expect(presentation.tooltip).toContain("2 permissions pending");
+    expect(presentation.tooltip).toContain("1 question pending");
+    expect(statusLabels(presentation.menu)).toContain(
+      "Active Workers: 0 · Turns: 0 · Permissions: 2 · Questions: 1",
+    );
   });
 
   it("shows Offline with a Start action when the daemon is unreachable", () => {

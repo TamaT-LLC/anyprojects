@@ -1,5 +1,10 @@
 import type Database from "better-sqlite3";
-import { PHASE7_INDEXES_SQL, PHASE7_TABLES_SQL, TURNS_COLUMNS_SQL } from "./schema.js";
+import {
+  DECISIONS_COLUMNS_SQL,
+  PHASE7_INDEXES_SQL,
+  PHASE7_TABLES_SQL,
+  TURNS_COLUMNS_SQL,
+} from "./schema.js";
 
 function ensureColumnsIdempotent(
   db: Database.Database,
@@ -74,6 +79,65 @@ export function migratePhase7Schema(db: Database.Database): void {
         if (fkViolations.length > 0) {
           throw new Error(
             `Phase 7 migration foreign_key_check failed with ${fkViolations.length} violation(s)`,
+          );
+        }
+      })();
+    } finally {
+      db.pragma("foreign_keys = ON");
+    }
+  }
+
+  const decisionsSchemaRow = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'decisions'")
+    .get() as { sql: string } | undefined;
+
+  const needsDecisionsRebuild =
+    decisionsSchemaRow !== undefined &&
+    !decisionsSchemaRow.sql.includes(
+      "kind IN ('permission', 'question') AND thread_id IS NOT NULL",
+    );
+
+  if (needsDecisionsRebuild) {
+    db.pragma("foreign_keys = OFF");
+    try {
+      db.transaction(() => {
+        ensureColumnsIdempotent(db, "decisions", [
+          [
+            "risk_level",
+            "TEXT CHECK (risk_level IS NULL OR risk_level IN ('low', 'medium', 'high', 'critical'))",
+          ],
+          ["reason", "TEXT"],
+        ]);
+        const existingObjects = db
+          .prepare(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name = 'decisions' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+          )
+          .all() as Array<{ sql: string }>;
+        const existingColumns = new Set(
+          (db.pragma("table_info(decisions)") as Array<{ name: string }>).map((c) => c.name),
+        );
+
+        db.exec(`CREATE TABLE decisions_v12 (${DECISIONS_COLUMNS_SQL})`);
+        const nextColumns = (db.pragma("table_info(decisions_v12)") as Array<{ name: string }>).map(
+          (c) => c.name,
+        );
+        const copyColumns = nextColumns.filter((name) => existingColumns.has(name)).join(",");
+        if (copyColumns.length > 0) {
+          db.exec(
+            `INSERT INTO decisions_v12 (${copyColumns}) SELECT ${copyColumns} FROM decisions;`,
+          );
+        }
+        db.exec(`DROP TABLE decisions;
+          ALTER TABLE decisions_v12 RENAME TO decisions;`);
+
+        for (const obj of existingObjects) {
+          db.exec(obj.sql);
+        }
+
+        const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
+        if (fkViolations.length > 0) {
+          throw new Error(
+            `v12 decisions migration foreign_key_check failed with ${fkViolations.length} violation(s)`,
           );
         }
       })();

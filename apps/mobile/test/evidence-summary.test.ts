@@ -1,6 +1,7 @@
 import {
   DEFAULT_DECISION_ON_IDLE,
   type Decision,
+  type Elicitation,
   EMPTY_TEST_DELTA_SUMMARY,
   type ReviewVerdict,
   type VerificationRun,
@@ -217,5 +218,50 @@ describe("Mobile 1-screen Decision & Evidence summary mapping", () => {
       "Tests Deleted",
       "Skip Added",
     ]);
+  });
+
+  it("enforces fail-closed interactive review on elicitation decisions when elicitation is omitted or has freeform/secret fields", () => {
+    const decision = makeDecision({
+      kind: "question",
+      reason: "elicitation",
+      sourceRefId: "elicit-1",
+    });
+    const pureEnumElicitation: Elicitation = {
+      id: "elicit-1",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      acpRequestId: "elicit:1",
+      engineGeneration: 1,
+      toolCallId: "tc-1",
+      sourceKind: "ask_user_question",
+      delivery: "sync",
+      trustLevel: "trusted",
+      message: "Pick strategy",
+      requestedSchema: {
+        type: "object",
+        properties: { strategy: { type: "string", enum: ["fast", "safe"] } },
+      },
+      hasSecretField: false,
+      hasFreeformField: false,
+      autoResolutionAt: null,
+      status: "pending",
+      deliveryStatus: "pending",
+      responseAction: null,
+      responseContent: null,
+      createdAt: 100,
+      resolvedAt: null,
+    };
+
+    expect(mapMobileDecisionSummaryCard({ decision }).requiresInteractiveReview).toBe(true);
+    expect(
+      mapMobileDecisionSummaryCard({ decision, elicitation: pureEnumElicitation })
+        .requiresInteractiveReview,
+    ).toBe(false);
+    expect(
+      mapMobileDecisionSummaryCard({
+        decision,
+        elicitation: { ...pureEnumElicitation, hasSecretField: true },
+      }).requiresInteractiveReview,
+    ).toBe(true);
   });
 });

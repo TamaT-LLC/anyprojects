@@ -2,6 +2,7 @@ import {
   type ArenaGroup,
   CHAT_SCOPE,
   type Decision,
+  type Elicitation,
   type FailoverSuggestion,
   isUntrustedPermission,
   type Permission,
@@ -20,6 +21,7 @@ interface ActivityInput {
   arenas: readonly ArenaGroup[];
   proposals: readonly SharedContextProposal[];
   permissions: readonly Permission[];
+  elicitations?: readonly Elicitation[];
   failovers: readonly FailoverSuggestion[];
   decisions?: readonly Decision[];
 }
@@ -94,6 +96,19 @@ export function projectActivity(input: ActivityInput) {
     }
   }
 
+  const elicitations: Elicitation[] = [];
+  let externalElicitations = 0;
+  for (const e of input.elicitations ?? []) {
+    if (e.status === "pending" && byId.has(e.threadId)) {
+      elicitations.push(e);
+      actionThreads.add(e.threadId);
+      if (e.trustLevel === "untrusted") externalElicitations += 1;
+    }
+  }
+  if (elicitations.length > 1) {
+    elicitations.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
   const failovers: FailoverSuggestion[] = [];
   for (const f of input.failovers) {
     if (f.projectId === projectId && f.status === "pending") {
@@ -128,6 +143,7 @@ export function projectActivity(input: ActivityInput) {
   }
 
   const permissionIds = new Set(permissions.map((p) => p.id));
+  const elicitationIds = new Set(elicitations.map((e) => e.id));
   const failoverIds = new Set(failovers.map((f) => f.id));
   const proposalIds = new Set(proposals.map((p) => p.id));
   const decisions: Decision[] = [];
@@ -141,6 +157,7 @@ export function projectActivity(input: ActivityInput) {
     decisions.push(d);
     const alreadyCounted =
       (d.kind === "permission" && permissionIds.has(d.sourceRefId)) ||
+      (d.kind === "question" && d.reason === "elicitation" && elicitationIds.has(d.sourceRefId)) ||
       (d.kind === "failover" && failoverIds.has(d.sourceRefId)) ||
       (d.kind === "context_proposal" && proposalIds.has(d.sourceRefId)) ||
       (d.kind === "adopt" && readyArenaIds.has(d.sourceRefId));
@@ -217,11 +234,14 @@ export function projectActivity(input: ActivityInput) {
     waiting,
     proposals,
     permissions,
+    elicitations,
     external,
+    externalElicitations,
     failovers,
     decisions,
     attention:
       permissions.length +
+      elicitations.length +
       failovers.length +
       proposals.length +
       ready.length +
@@ -261,6 +281,37 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       label: `${permCount} ${permCount === 1 ? "request needs" : "requests need"} approval${externalCount ? ` · ${externalCount} external` : ""}`,
       action: "Review",
     };
+
+  let elicitCount = 0;
+  let externalElicitCount = 0;
+  let firstExternalElicit: Elicitation | undefined;
+  let firstElicit: Elicitation | undefined;
+  for (const e of work.elicitations) {
+    if (scopedId && e.threadId !== scopedId) continue;
+    // Active thread already renders ElicitationPromptDock directly above the composer.
+    if (currentThreadId && e.threadId === currentThreadId) continue;
+    elicitCount += 1;
+    if (!firstElicit) firstElicit = e;
+    if (e.trustLevel === "untrusted") {
+      externalElicitCount += 1;
+      if (!firstExternalElicit) firstExternalElicit = e;
+    }
+  }
+  const chosenElicit = firstExternalElicit ?? firstElicit;
+  if (chosenElicit) {
+    const targetTitle = work.byId.get(chosenElicit.threadId)?.title;
+    return {
+      kind: "question" as const,
+      id: chosenElicit.id,
+      threadId: chosenElicit.threadId,
+      external: externalElicitCount,
+      label:
+        elicitCount === 1 && targetTitle
+          ? `Question waiting · ${targetTitle}${externalElicitCount ? " · external" : ""}`
+          : `${elicitCount} ${elicitCount === 1 ? "question needs" : "questions need"} an answer${externalElicitCount ? ` · ${externalElicitCount} external` : ""}`,
+      action: "Answer",
+    };
+  }
 
   let limit: FailoverSuggestion | undefined;
   for (const f of work.failovers) {

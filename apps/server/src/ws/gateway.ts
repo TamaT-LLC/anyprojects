@@ -30,6 +30,7 @@ import {
   type IntegrationTrain,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
+  isElicitationAction,
   isHidden,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
@@ -539,6 +540,33 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
       break;
     }
 
+    case "ResolveElicitation": {
+      if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.elicitationId)) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "ResolveElicitation requires projectId and elicitationId",
+        );
+      }
+      if (!isElicitationAction(payload.action)) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "ResolveElicitation action must be accept, decline, or cancel",
+        );
+      }
+      if (
+        payload.content !== undefined &&
+        (typeof payload.content !== "object" ||
+          payload.content === null ||
+          Array.isArray(payload.content))
+      ) {
+        throw new CommandQueueError(
+          "INVALID_COMMAND",
+          "ResolveElicitation content must be a plain object when provided",
+        );
+      }
+      break;
+    }
+
     default:
       break;
   }
@@ -836,6 +864,12 @@ export type SubscriptionPollHandler = (
   payload: Extract<ClientCommandPayload, { type: "TriggerSubscriptionPoll" }>,
 ) => Promise<void>;
 
+export type ResolveElicitationHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "ResolveElicitation" }>,
+  authContext: RemoteAuthContext,
+) => Promise<ExecutedCommandResult>;
+
 /** Throws (e.g. `CommandQueueError("daemon_draining")`) to reject a client command up front. */
 export type CommandAdmissionGuard = (payload: ClientCommandPayload) => void;
 
@@ -904,6 +938,8 @@ export interface WsGatewayOptions {
   readonly createIntegrationTrainPullRequest?: AdoptWorktreeDecisionHandler;
   /** Optional handler creating linked PRs across repositories for a cross-repo `ExecutionPlan`. */
   readonly createLinkedPullRequests?: AdoptWorktreeDecisionHandler;
+  /** Optional handler validating, redacting, and flushing structured ACP form elicitation responses. */
+  readonly resolveElicitation?: ResolveElicitationHandler;
   /** Interval in ms between periodic device-token expiry sweeps (default: 15_000ms). */
   readonly authSweepIntervalMs?: number;
   /** Interval in ms for remote WebSocket ping/pong heartbeat probes (default: 30_000ms; 0 disables). */
@@ -1123,6 +1159,7 @@ export class WsGateway {
   private rerunDecisionHandler: SyncAndRepairDecisionHandler | undefined;
   private createIntegrationTrainPullRequestHandler: AdoptWorktreeDecisionHandler | undefined;
   private createLinkedPullRequestsHandler: AdoptWorktreeDecisionHandler | undefined;
+  private resolveElicitationHandler: ResolveElicitationHandler | undefined;
   private readonly activeDecisionOps = new Set<string>();
   private remoteAuthenticator: RemoteAuthenticator | null;
   private systemCommandHandler: SystemCommandHandler | undefined;
@@ -1202,6 +1239,7 @@ export class WsGateway {
     this.syncAndRepairDecisionHandler = options.syncAndRepairDecision;
     this.createIntegrationTrainPullRequestHandler = options.createIntegrationTrainPullRequest;
     this.createLinkedPullRequestsHandler = options.createLinkedPullRequests;
+    this.resolveElicitationHandler = options.resolveElicitation;
     if (options.localWsToken !== undefined && !isValidLocalWsToken(options.localWsToken)) {
       throw new Error("Invalid localWsToken: expected apl_ prefix token");
     }
@@ -1305,6 +1343,10 @@ export class WsGateway {
 
   setCreateLinkedPullRequestsHandler(handler: AdoptWorktreeDecisionHandler): void {
     this.createLinkedPullRequestsHandler = handler;
+  }
+
+  setResolveElicitationHandler(handler: ResolveElicitationHandler): void {
+    this.resolveElicitationHandler = handler;
   }
 
   setRemoteAuthenticator(authenticator: RemoteAuthenticator | null): void {
@@ -2170,6 +2212,8 @@ export class WsGateway {
           return result.state.threads[op.item.threadId]?.projectId ?? defaultProjectId;
         case "permission.upserted":
           return result.state.threads[op.permission.threadId]?.projectId ?? defaultProjectId;
+        case "elicitation.upserted":
+          return result.state.threads[op.elicitation.threadId]?.projectId ?? defaultProjectId;
         case "btw.spawned":
         case "btw.updated":
           return (
@@ -2378,6 +2422,8 @@ export class WsGateway {
         summaryThreadIds.add(op.thread.id);
       } else if (op.op === "permission.upserted") {
         summaryThreadIds.add(op.permission.threadId);
+      } else if (op.op === "elicitation.upserted") {
+        summaryThreadIds.add(op.elicitation.threadId);
       } else if (op.op === "conflicts.updated") {
         summaryThreadIds.add(op.threadId);
       } else if (op.op === "worktree.created") {
@@ -3101,6 +3147,14 @@ export class WsGateway {
           : await this.commandQueue.enqueueClientCommand(commandId, payload);
       } else if (payload.type === "ResolveDecision") {
         result = await this.executeResolveDecision(client, commandId, payload);
+      } else if (payload.type === "ResolveElicitation") {
+        if (!this.resolveElicitationHandler) {
+          throw new CommandQueueError(
+            "UNSUPPORTED",
+            "ResolveElicitation handler is not configured on this server",
+          );
+        }
+        result = await this.resolveElicitationHandler(commandId, payload, client.authContext);
       } else if (
         payload.type === "SendPrompt" &&
         this.coordinatorPromptHandler &&
@@ -3295,6 +3349,28 @@ export class WsGateway {
       }
       const decision = this.lookupDecision(payload.decisionId);
       const decisionProjectId = decision ? (decision.projectId ?? CHAT_SCOPE) : null;
+      if (
+        existingReceipt.commandType === "CommitElicitationResolution" &&
+        decision &&
+        decisionProjectId === payload.projectId &&
+        decision.kind === "question" &&
+        decision.reason === "elicitation"
+      ) {
+        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
+        const chosenAction = chosenOption?.action ?? payload.optionId;
+        if (chosenAction === "decline" && this.resolveElicitationHandler) {
+          return this.resolveElicitationHandler(
+            commandId,
+            {
+              type: "ResolveElicitation",
+              projectId: payload.projectId,
+              elicitationId: decision.sourceRefId,
+              action: "decline",
+            },
+            client.authContext,
+          );
+        }
+      }
       if (decision && decisionProjectId === payload.projectId && decision.kind === "adopt") {
         const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
         const chosenAction = chosenOption?.action ?? payload.optionId;
@@ -3611,6 +3687,29 @@ export class WsGateway {
           if (chosenAction === "rerun" && this.rerunDecisionHandler) {
             return await this.rerunDecisionHandler(commandId, payload, decision);
           }
+        } else if (decision.kind === "question" && decision.reason === "elicitation") {
+          if (chosenAction === "decline") {
+            if (!this.resolveElicitationHandler) {
+              throw new CommandQueueError(
+                "UNSUPPORTED",
+                "ResolveElicitation handler is not configured on this server",
+              );
+            }
+            return await this.resolveElicitationHandler(
+              commandId,
+              {
+                type: "ResolveElicitation",
+                projectId: payload.projectId,
+                elicitationId: decision.sourceRefId,
+                action: "decline",
+              },
+              client.authContext,
+            );
+          }
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            "ELICITATION_FORM_REQUIRED: Open the thread form and submit via ResolveElicitation.",
+          );
         }
       }
 

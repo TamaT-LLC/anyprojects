@@ -29,6 +29,19 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 * 同一エンジンの複数 Worker を同時起動する際は、OAuth リフレッシュトークンのローテーション競合を避けるため spawn を 250〜500ms ずつスタッガリングする。
 * エラー分類は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `UnknownEngineError` の4種に正規化する。`AuthExpiredError` 発生時はそのエンジンの新規起動を一時ポーズしてユーザーに再ログイン（例: `agy acp --login` 等）を案内する。
 
+### 1.3 ACP Form Elicitation（`elicitation/create`, `mode: "form"`）と Alignment vs Delegation 境界
+Claude Code `AskUserQuestion`（`@agentclientprotocol/claude-agent-acp`）、OpenAI Codex `request_user_input` / `request_user_input_async`（`@agentclientprotocol/codex-acp`）、および MCP サーバーのフォーム入力要求は、すべて標準 ACP v1 クライアント要求 **`elicitation/create`（`mode: "form"`）** として正規化する。
+1. **Capability 広告とロール・ターン境界（Alignment vs Delegation）**:
+   * **有効（`clientCapabilities: { elicitation: { form: {} } }` を広告）**: `chat` スレッド、`ExecutionPlan` に属さない直接対話 `/btw`・`/fork` Worker（`planId == null`）、および **`coordinator` スレッドの人間対話ターン（`turn.triggerKind === "user"`）**。
+   * **バックグラウンド `coordinator` ターンの即時非ブロック拒否**: `coordinator` は同一 ACP セッション上で `user` ターンと `inbox` / `subscription` 等の自動集約ターンを実行するため、`turn.triggerKind !== "user"` のターン中に到着した `elicitation/create` は UI に滞留させず即座に JSON-RPC Error **`-32000`**（`"Interactive form elicitation is unavailable in background turns; use escalate_decision instead."`）を返送し、`coordinator_inbox` の集約ループ停止を防ぐ。
+   * **自律委譲 Worker の無効化**: `origin IN ("spawned", "arena")` または `planId !== null` の自律 Worker は `clientCapabilities: {}` で起動し（万一 `elicitation/create` を送出した場合も `AcpSessionClient` が `-32601` で即時拒否）、非同期の `finish({ status: "needs_input" })` → `escalate_decision` 経路へ統一する。
+   * **`url` モード**: OAuth・外部ブラウザ誘導を伴う `mode: "url"` は広告せず、要求時は JSON-RPC Error `-32602`（Unsupported elicitation mode）で fail-closed 拒否する。
+2. **双方向キャンセル排他とタイマー連動**:
+   * エージェントからの JSON-RPC `$/cancel_request`（`params.requestId`）を `session/request_permission` と `elicitation/create` の双方で処理し、ユーザー応答との競合は `claimPendingPermission` / `claimPendingElicitation` で単一確定させる。
+   * `delivery === "sync"` の未決 Elicitation（および未決 Permission）待機中は、`AcpSessionClient` のプロンプト無通信タイムアウトと Coordinator の 90秒 Wall-Clock 予算タイマー（`PausableBudgetTimer`）を一時停止する。`delivery === "async"` の未決 Elicitation は `session/prompt` 完了と同時に `ElicitationCancelled(reason: "turn_ended")` で同期クローズする。
+3. **Secret ゼロ永続化**:
+   * `isSecret: true` フィールドの平文値は、認証済みクライアント→デーモン送信コマンド `ResolveElicitation`（ローカル `apl_` トークン接続・TLS・または `ap-e2ee-v1` 暗号化トランスポート。クライアント側 `pendingCommands` や Web Storage には保持しない）で1回送信された後、`SessionManager` のプロセス内 RAM Vault にのみ一時保持し、ACP 子プロセス `stdin` へ1回書き出した直後にゼロクリアする。`event_log`・SQLite `elicitations` テーブル・サーバーから配信される全 WebSocket フレーム（`snapshot` / `delta`）・Web Storage には `"[REDACTED]"` プレースホルダのみを記録する。
+
 ---
 
 ## 2. ロール別内蔵 MCP ブリッジ仕様（`stdio <-> UDS 0600`）

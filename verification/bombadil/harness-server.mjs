@@ -409,6 +409,57 @@ function createInitialState(origin) {
     resolvedAt: null,
   };
 
+  const seedElicitation = {
+    id: "elicit-seed-01",
+    threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    turnId: seedTurn.id,
+    engineGeneration: 1,
+    acpRequestId: "acp-elicit-seed-01",
+    toolCallId: seedToolCall.acpToolCallId,
+    sourceKind: "ask_user_question",
+    delivery: "async",
+    trustLevel: "trusted",
+    message: "Choose target verification profile",
+    requestedSchema: {
+      type: "object",
+      properties: {
+        question_0: {
+          type: "string",
+          title: "Verification profile",
+          oneOf: [
+            {
+              const: "strict",
+              title: "Strict (Full Gate)",
+              description: "Runs typecheck, unit tests, TLA+, Lean 4, and UI checks",
+              preview: "pnpm check && pnpm verify:ui",
+            },
+            {
+              const: "fast",
+              title: "Fast (Incremental)",
+              description: "Runs targeted package typecheck and unit tests",
+            },
+          ],
+        },
+        question_0_custom: {
+          type: "string",
+          title: "Other",
+          description: "Custom verification profile",
+          companionOf: "question_0",
+          companionRole: "custom_answer",
+        },
+      },
+    },
+    hasSecretField: false,
+    hasFreeformField: true,
+    autoResolutionAt: null,
+    status: "pending",
+    deliveryStatus: "pending",
+    responseAction: null,
+    responseContent: null,
+    createdAt: now - 41_500,
+    resolvedAt: null,
+  };
+
   const seedTaskPrimary = {
     id: DEFAULT_FIXTURE.seedTaskId,
     projectId: DEFAULT_FIXTURE.projectId,
@@ -1317,6 +1368,39 @@ function createInitialState(origin) {
       createdAt: now - 20_500,
       resolvedAt: null,
     },
+    "decision:elicit:elicit-seed-01": {
+      id: "decision:elicit:elicit-seed-01",
+      projectId: DEFAULT_FIXTURE.projectId,
+      threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+      kind: "question",
+      reason: "elicitation",
+      status: "pending",
+      trustLevel: "trusted",
+      sourceRefId: "elicit-seed-01",
+      riskLevel: "low",
+      question: "Choose target verification profile",
+      options: [
+        {
+          id: "decline",
+          label: "Skip question",
+          consequenceSummary: "Decline form input and continue turn.",
+          riskLevel: "low",
+        },
+      ],
+      recommendedOptionId: null,
+      evidence: null,
+      blockingScope: {
+        blockedThreadIds: [],
+        blockedNodeIds: [],
+        continuingCount: 1,
+        impactSummary: "Non-blocking question waiting in Coordinator thread.",
+      },
+      defaultOnIdle: "hold_blocked_continue_others",
+      chosenOptionId: null,
+      responseNote: null,
+      createdAt: now - 20_000,
+      resolvedAt: null,
+    },
   };
 
   return {
@@ -1353,6 +1437,9 @@ function createInitialState(origin) {
     permissions: {
       [seedPermission.id]: seedPermission,
       [seedUntrustedPermission.id]: seedUntrustedPermission,
+    },
+    elicitations: {
+      [seedElicitation.id]: seedElicitation,
     },
     timeline: {
       [coordThread.id]: [welcomeMessage.id, seedToolCall.id],
@@ -2095,6 +2182,9 @@ export async function startHarnessServer(options = {}) {
       ...state.daemonStatus,
       activeTurnCount: activeTurns.size,
       pendingPermissionCount: countPendingPermissions(),
+      pendingElicitationCount: Object.values(state.elicitations ?? {}).filter(
+        (e) => e.status === "pending",
+      ).length,
       activeWorkerCount,
     };
     return state.daemonStatus;
@@ -2123,6 +2213,9 @@ export async function startHarnessServer(options = {}) {
       conflictCount: state.conflicts[thread.id]?.length ?? 0,
       pendingPermissionCount: Object.values(state.permissions).filter(
         (p) => p.threadId === thread.id && p.status === "pending",
+      ).length,
+      pendingElicitationCount: Object.values(state.elicitations ?? {}).filter(
+        (e) => e.threadId === thread.id && e.status === "pending",
       ).length,
     };
   }
@@ -2191,6 +2284,7 @@ export async function startHarnessServer(options = {}) {
         threadSummaries,
         turns: scoped(state.turns, inThread),
         permissions: scoped(state.permissions, inThread),
+        elicitations: scoped(state.elicitations ?? {}, inThread),
         timeline: scoped(state.timeline, byThread),
         items: scoped(state.items, inThread),
         worktrees: scoped(state.worktrees, byThread),
@@ -2362,6 +2456,8 @@ export async function startHarnessServer(options = {}) {
         return state.threads[state.items[op.id]?.threadId]?.projectId;
       case "permission.upserted":
         return state.threads[op.permission.threadId]?.projectId;
+      case "elicitation.upserted":
+        return state.threads[op.elicitation.threadId]?.projectId;
       case "worktree.created":
         return state.threads[op.worktree.threadId]?.projectId;
       case "worktree.removed":
@@ -3309,6 +3405,58 @@ export async function startHarnessServer(options = {}) {
         }
 
         const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "ResolveElicitation": {
+        const elicit = state.elicitations?.[payload.elicitationId];
+        const validActions = new Set(["accept", "decline", "cancel"]);
+        if (!elicit || !validActions.has(payload.action)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_ELICITATION",
+            message: "Unknown elicitationId or invalid action.",
+          });
+          return;
+        }
+        if (elicit.status !== "pending") {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+        const statusByAction = {
+          accept: "accepted",
+          decline: "declined",
+          cancel: "cancelled",
+        };
+        const resolvedElicit = {
+          ...elicit,
+          status: statusByAction[payload.action],
+          deliveryStatus: "delivered",
+          responseAction: payload.action,
+          responseContent:
+            payload.action === "accept" && payload.content && typeof payload.content === "object"
+              ? { ...payload.content }
+              : null,
+          resolvedAt: now,
+        };
+        state.elicitations[elicit.id] = resolvedElicit;
+        const ops = [{ op: "elicitation.upserted", elicitation: resolvedElicit }];
+        const companionDec = state.decisions[`decision:elicit:${elicit.id}`];
+        if (companionDec && companionDec.status === "pending") {
+          const nextDec = {
+            ...companionDec,
+            status: payload.action === "decline" ? "resolved" : "superseded",
+            chosenOptionId: payload.action === "decline" ? "decline" : null,
+            resolvedAt: now,
+          };
+          state.decisions[companionDec.id] = nextDec;
+          ops.push({ op: "decision.upserted", decision: nextDec });
+        }
+        const thread = state.threads[elicit.threadId];
+        const targetProjectId = thread?.projectId ?? payload.projectId ?? CHAT_SCOPE;
+        const seq = broadcastDelta(ops, targetProjectId);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
@@ -5336,6 +5484,10 @@ export async function startHarnessServer(options = {}) {
           return;
         }
         if (decision.status !== "pending") {
+          if (decision.reason === "elicitation") {
+            safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+            return;
+          }
           safeSend(ws, {
             t: "command.error",
             commandId,
@@ -5423,10 +5575,23 @@ export async function startHarnessServer(options = {}) {
         };
         state.decisions[decision.id] = resolved;
         counters.decisions_resolved += 1;
-        const seq = broadcastDelta(
-          [{ op: "decision.upserted", decision: resolved }],
-          decision.projectId ?? CHAT_SCOPE,
-        );
+        const decOps = [{ op: "decision.upserted", decision: resolved }];
+        if (decision.reason === "elicitation") {
+          const linkedElicit = state.elicitations?.[decision.sourceRefId];
+          if (linkedElicit && linkedElicit.status === "pending") {
+            const declinedElicit = {
+              ...linkedElicit,
+              status: "declined",
+              deliveryStatus: "delivered",
+              responseAction: "decline",
+              responseContent: null,
+              resolvedAt: now,
+            };
+            state.elicitations[linkedElicit.id] = declinedElicit;
+            decOps.push({ op: "elicitation.upserted", elicitation: declinedElicit });
+          }
+        }
+        const seq = broadcastDelta(decOps, decision.projectId ?? CHAT_SCOPE);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }

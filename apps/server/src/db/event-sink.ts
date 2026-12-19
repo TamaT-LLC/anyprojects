@@ -28,10 +28,12 @@ import { libraryFields, type MainDb, type StoredEventRow } from "./main-db.js";
 import { mapPermissionPhase5Fields } from "./phase5-rows.js";
 import {
   mapDecisionRow,
+  mapElicitationRow,
   mapExecutionPlanNodeRow,
   mapExecutionPlanRow,
   mapVerificationRunRow,
   type RawDecisionRow,
+  type RawElicitationRow,
   type RawExecutionPlanNodeRow,
   type RawExecutionPlanRow,
   type RawVerificationRunRow,
@@ -198,6 +200,10 @@ export class EventSink {
 
   private readonly stmtInsertPermission: Database.Statement;
   private readonly stmtUpdatePermissionStatus: Database.Statement;
+  private readonly stmtInsertElicitation: Database.Statement;
+  private readonly stmtUpdateElicitationResolved: Database.Statement;
+  private readonly stmtUpdateElicitationDeliveryStatus: Database.Statement;
+  private readonly stmtUpdateElicitationStatus: Database.Statement;
 
   private readonly stmtUpdateProjectSettings: Database.Statement;
   private readonly stmtUpdateThreadRouting: Database.Statement;
@@ -510,6 +516,38 @@ export class EventSink {
     );
     this.stmtUpdatePermissionStatus = w.prepare(
       `UPDATE permissions SET status = ?, resolved_at = ? WHERE id = ? RETURNING *`,
+    );
+    this.stmtInsertElicitation = w.prepare(
+      `INSERT INTO elicitations
+         (id, thread_id, turn_id, engine_generation, acp_request_id, tool_call_id,
+          source_kind, delivery, trust_level, subscription_id, message,
+          requested_schema_json, has_secret_field, has_freeform_field, auto_resolution_at,
+          status, delivery_status, response_action, response_content_json,
+          created_at, resolved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateElicitationResolved = w.prepare(
+      `UPDATE elicitations
+       SET status = ?,
+           delivery_status = 'pending',
+           response_action = ?,
+           response_content_json = ?,
+           resolved_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpdateElicitationDeliveryStatus = w.prepare(
+      `UPDATE elicitations
+       SET delivery_status = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpdateElicitationStatus = w.prepare(
+      `UPDATE elicitations
+       SET status = ?,
+           resolved_at = ?
+       WHERE id = ?
+       RETURNING *`,
     );
 
     this.stmtUpdateProjectSettings = w.prepare(
@@ -1665,6 +1703,101 @@ export class EventSink {
         const updated = this.mapPermissionRow(updatedRow);
         if (updated) {
           ops.push({ op: "permission.upserted", permission: updated });
+        }
+        break;
+      }
+
+      case "ElicitationRequested": {
+        const { elicitation } = event.payload;
+        this.stmtInsertElicitation.run(
+          elicitation.id,
+          elicitation.threadId,
+          elicitation.turnId,
+          elicitation.engineGeneration,
+          elicitation.acpRequestId,
+          elicitation.toolCallId,
+          elicitation.sourceKind,
+          elicitation.delivery,
+          elicitation.trustLevel,
+          elicitation.subscriptionId ?? null,
+          elicitation.message,
+          JSON.stringify(elicitation.requestedSchema),
+          elicitation.hasSecretField ? 1 : 0,
+          elicitation.hasFreeformField ? 1 : 0,
+          elicitation.autoResolutionAt,
+          elicitation.status,
+          elicitation.deliveryStatus,
+          elicitation.responseAction,
+          elicitation.responseContent ? JSON.stringify(elicitation.responseContent) : null,
+          elicitation.createdAt,
+          elicitation.resolvedAt,
+        );
+        ops.push({ op: "elicitation.upserted", elicitation });
+        break;
+      }
+
+      case "ElicitationResolved": {
+        const nextStatus =
+          event.payload.action === "accept"
+            ? "accepted"
+            : event.payload.action === "decline"
+              ? "declined"
+              : "cancelled";
+        const updatedRow = this.stmtUpdateElicitationResolved.get(
+          nextStatus,
+          event.payload.action,
+          event.payload.responseContent ? JSON.stringify(event.payload.responseContent) : null,
+          event.payload.resolvedAt,
+          event.payload.elicitationId,
+        ) as RawElicitationRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "elicitation.upserted", elicitation: mapElicitationRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "ElicitationDelivered": {
+        const updatedRow = this.stmtUpdateElicitationDeliveryStatus.get(
+          "delivered",
+          event.payload.elicitationId,
+        ) as RawElicitationRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "elicitation.upserted", elicitation: mapElicitationRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "ElicitationDeliveryFailed": {
+        const updatedRow = this.stmtUpdateElicitationDeliveryStatus.get(
+          event.payload.deliveryStatus ?? "failed",
+          event.payload.elicitationId,
+        ) as RawElicitationRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "elicitation.upserted", elicitation: mapElicitationRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "ElicitationCancelled": {
+        const updatedRow = this.stmtUpdateElicitationStatus.get(
+          "cancelled",
+          event.payload.resolvedAt,
+          event.payload.elicitationId,
+        ) as RawElicitationRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "elicitation.upserted", elicitation: mapElicitationRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "ElicitationExpired": {
+        const updatedRow = this.stmtUpdateElicitationStatus.get(
+          "expired",
+          event.payload.resolvedAt,
+          event.payload.elicitationId,
+        ) as RawElicitationRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "elicitation.upserted", elicitation: mapElicitationRow(updatedRow) });
         }
         break;
       }

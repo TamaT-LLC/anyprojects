@@ -1,9 +1,12 @@
 import {
   authorizeDecisionResolution,
+  authorizeElicitationResolution,
   type Decision,
   type DecisionResolutionAuthResult,
+  type Elicitation,
   type ExecutionPlan,
   type ProjectRepository,
+  REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RedGreenProof,
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
@@ -594,10 +597,36 @@ export function authorizeDecisionForClient(input: {
   readonly decision: Decision;
   readonly verificationRuns: Readonly<Record<string, VerificationRun>>;
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>>;
+  readonly elicitations?: Readonly<Record<string, Elicitation>>;
   readonly hasCustomNote?: boolean;
   readonly recordToDecisionsDoc?: boolean;
 }): DecisionResolutionAuthResult {
   const scope = input.authContext.mode === "local" ? "local" : input.authContext.scope;
+  if (
+    scope === "supervisor" &&
+    input.decision.kind === "question" &&
+    input.decision.reason === "elicitation"
+  ) {
+    const linked = input.elicitations?.[input.decision.sourceRefId];
+    if (!linked) {
+      return {
+        allowed: false,
+        code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+        reason: "Open this question in the thread with full or local access to review it.",
+      };
+    }
+    const elicitAuth = authorizeElicitationResolution({
+      scope: "supervisor",
+      trustLevel: linked.trustLevel,
+      hasSecretField: linked.hasSecretField,
+      sourceKind: linked.sourceKind,
+      action: "decline",
+      containsFreeformInput: false,
+    });
+    if (!elicitAuth.allowed) {
+      return elicitAuth;
+    }
+  }
   const serverDerivedSandboxMode = resolveDecisionSandboxMode(
     input.decision,
     input.verificationRuns,

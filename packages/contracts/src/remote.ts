@@ -137,6 +137,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   RunIntegrationTrain: "full",
   RunWorkspaceVerification: "full",
   ResolveDecision: "supervisor",
+  ResolveElicitation: "supervisor",
 };
 
 export type DecisionAuthorizationScope = RemoteScope | "local";

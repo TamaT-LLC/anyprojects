@@ -26,6 +26,7 @@ import type {
   Turn,
   WorkerFinishStatus,
 } from "./domain.js";
+import type { Elicitation, ElicitationAction, ElicitationResponseContent } from "./elicitation.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
 import type {
   Decision,
@@ -282,6 +283,64 @@ export type PermissionExpiredEvent = DomainEventBase<
   "PermissionExpired",
   {
     readonly permissionId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly resolvedAt: number;
+  }
+>;
+
+export type ElicitationRequestedEvent = DomainEventBase<
+  "ElicitationRequested",
+  {
+    readonly elicitation: Elicitation;
+  }
+>;
+
+export type ElicitationResolvedEvent = DomainEventBase<
+  "ElicitationResolved",
+  {
+    readonly elicitationId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly action: ElicitationAction;
+    readonly responseContent: ElicitationResponseContent | null;
+    readonly resolvedAt: number;
+  }
+>;
+
+export type ElicitationDeliveredEvent = DomainEventBase<
+  "ElicitationDelivered",
+  {
+    readonly elicitationId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+  }
+>;
+
+export type ElicitationDeliveryFailedEvent = DomainEventBase<
+  "ElicitationDeliveryFailed",
+  {
+    readonly elicitationId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly deliveryStatus?: "failed" | "unconfirmed";
+  }
+>;
+
+export type ElicitationCancelledEvent = DomainEventBase<
+  "ElicitationCancelled",
+  {
+    readonly elicitationId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly resolvedAt: number;
+  }
+>;
+
+export type ElicitationExpiredEvent = DomainEventBase<
+  "ElicitationExpired",
+  {
+    readonly elicitationId: string;
     readonly threadId: string;
     readonly turnId: string;
     readonly resolvedAt: number;
@@ -870,6 +929,12 @@ export type DomainEvent =
   | PermissionResolvedEvent
   | PermissionCancelledEvent
   | PermissionExpiredEvent
+  | ElicitationRequestedEvent
+  | ElicitationResolvedEvent
+  | ElicitationDeliveredEvent
+  | ElicitationDeliveryFailedEvent
+  | ElicitationCancelledEvent
+  | ElicitationExpiredEvent
   | WorktreeCreatedEvent
   | WorktreeRemovedEvent
   | ConflictsUpdatedEvent

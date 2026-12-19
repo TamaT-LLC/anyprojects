@@ -117,6 +117,9 @@ type PageSnapshot = {
   readonly untrustedMediaGatesValid: boolean;
   readonly capturedMediaCount: number;
   readonly capturedMediaValid: boolean;
+  readonly hasElicitationDock: boolean;
+  readonly elicitationDockValid: boolean;
+  readonly hasSettledElicitation: boolean;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -648,6 +651,20 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     return imgsClean && videosClean && noErrorAlert;
   });
 
+  const elicitationDocks = Array.from(doc.querySelectorAll("[data-elicitation-dock]"));
+  const hasElicitationDock = elicitationDocks.length > 0;
+  const elicitationDockValid = elicitationDocks.every((dock) => {
+    const hasAccept = Boolean(dock.querySelector('button[data-elicitation-action="accept"]'));
+    const hasDecline = Boolean(dock.querySelector('button[data-elicitation-action="decline"]'));
+    const hasCancel = Boolean(dock.querySelector('button[data-elicitation-action="cancel"]'));
+    const trust = dock.getAttribute("data-elicitation-trust");
+    const untrustedOk =
+      trust !== "untrusted" ||
+      Boolean(dock.querySelector('[data-elicitation-untrusted-warning="true"]'));
+    return hasAccept && hasDecline && hasCancel && untrustedOk;
+  });
+  const hasSettledElicitation = Boolean(doc.querySelector("[data-settled-elicitation]"));
+
   return {
     hasMountedRoot,
     hasThreePanes,
@@ -750,6 +767,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     untrustedMediaGatesValid,
     capturedMediaCount,
     capturedMediaValid,
+    hasElicitationDock,
+    elicitationDockValid,
+    hasSettledElicitation,
   };
 });
 
@@ -1443,6 +1463,21 @@ const permissionActions = actions(() => [
   resolvePermission("denied"),
 ]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.approveButtonCount > 0);
 
+const answerElicitationDock = registerCustomAction("answerElicitationDock", async (doc) => {
+  const dock = doc.querySelector("[data-elicitation-dock]");
+  if (!dock) return;
+  const optBtn = dock.querySelector<HTMLButtonElement>("button[data-elicitation-option]:enabled");
+  optBtn?.click();
+  const acceptBtn = dock.querySelector<HTMLButtonElement>(
+    'button[data-elicitation-action="accept"]:enabled',
+  );
+  acceptBtn?.click();
+});
+
+const elicitationActions = actions(() => [answerElicitationDock()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.hasElicitationDock,
+);
+
 const engineSwitchActions = actions(() => [
   switchEngine("codex"),
   switchEngine("claude"),
@@ -1649,6 +1684,7 @@ const explorationActions = weighted([
   [44, promptActions],
   [36, btwSlashActions],
   [38, permissionActions],
+  [44, elicitationActions],
   [38, decisionQueueActions],
   [26, inspectPlanActions],
   [38, failoverActions],
@@ -1940,3 +1976,9 @@ export const untrustedMediaNeverLoadsBeforeReveal = always(
 );
 
 export const capturedMediaRendersCleanly = always(() => pageSnapshot.current.capturedMediaValid);
+
+export const elicitationDockControlsValid = always(() => pageSnapshot.current.elicitationDockValid);
+
+export const exercisesElicitationResolution = eventually(
+  () => pageSnapshot.current.hasSettledElicitation,
+);

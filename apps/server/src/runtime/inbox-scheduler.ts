@@ -7,6 +7,7 @@ import type {
 import { isHidden } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
+import { OrchestratorError } from "../orchestrator/state-machine.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 
 export const DEFAULT_INBOX_DEBOUNCE_MS = 500;
@@ -267,7 +268,18 @@ export class InboxScheduler {
       );
     }
 
-    // Case 3: Running user turn -> queue behind active user turn and launch immediately upon completion
+    // Case 3: Running user turn -> reject immediately if blocked on synchronous user interaction;
+    // otherwise queue behind active user turn and launch immediately upon completion.
+    const currentThread = this.commandQueue.getState().threads[threadId];
+    if (
+      currentThread?.status === "awaiting_permission" ||
+      this.commandQueue.hasPendingSyncElicitationForThread(threadId)
+    ) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        `Coordinator thread ${threadId} is awaiting user interaction before accepting a new prompt`,
+      );
+    }
     return new Promise<ExecutedCommandResult>((resolve, reject) => {
       const queue = this.queuedUserPrompts.get(threadId) ?? [];
       queue.push({ commandId, payload, priorityDirective: null, resolve, reject });

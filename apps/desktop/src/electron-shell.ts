@@ -445,8 +445,8 @@ export class AnyProjectsDesktopShell {
     this.status = status;
     this.online = true;
     this.tray?.setStatus(status);
-    const nextBadge =
-      status.pendingPermissionCount > 0 ? String(status.pendingPermissionCount) : "";
+    const pendingAttention = status.pendingPermissionCount + (status.pendingElicitationCount ?? 0);
+    const nextBadge = pendingAttention > 0 ? String(pendingAttention) : "";
     if (this.lastDockBadge !== nextBadge) {
       this.lastDockBadge = nextBadge;
       this.options.host.app.dock?.setBadge(nextBadge);

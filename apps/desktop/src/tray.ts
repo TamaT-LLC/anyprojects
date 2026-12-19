@@ -88,6 +88,10 @@ function describeTitle(state: TrayState): string {
   return status.activeWorkerCount > 0 ? `${status.activeWorkerCount}` : "";
 }
 
+function pendingAttentionCount(status: DaemonStatusSnapshot): number {
+  return status.pendingPermissionCount + (status.pendingElicitationCount ?? 0);
+}
+
 function describeSeverity(state: TrayState): TraySeverity {
   const { connection } = state;
   if (connection.kind !== "online") {
@@ -96,7 +100,7 @@ function describeSeverity(state: TrayState): TraySeverity {
   if (connection.status.safeMode || connection.status.phase !== "running") {
     return "warning";
   }
-  return connection.status.pendingPermissionCount > 0 ? "attention" : "normal";
+  return pendingAttentionCount(connection.status) > 0 ? "attention" : "normal";
 }
 
 function describePhase(status: DaemonStatusSnapshot): string {
@@ -130,6 +134,10 @@ function describeTooltip(state: TrayState): string {
   if (status.pendingPermissionCount > 0) {
     parts.push(`${plural(status.pendingPermissionCount, "permission")} pending`);
   }
+  const elicitCount = status.pendingElicitationCount ?? 0;
+  if (elicitCount > 0) {
+    parts.push(`${plural(elicitCount, "question")} pending`);
+  }
   return `${APP_NAME} — ${parts.join(" · ")}`;
 }
 
@@ -141,12 +149,17 @@ function statusItems(connection: TrayConnection): TrayMenuItem[] {
     return [{ kind: "status", id: "status.connection", label: "Daemon Offline" }];
   }
   const { status } = connection;
+  const elicitCount = status.pendingElicitationCount ?? 0;
+  const countsLabel =
+    elicitCount > 0
+      ? `Active Workers: ${status.activeWorkerCount} · Turns: ${status.activeTurnCount} · Permissions: ${status.pendingPermissionCount} · Questions: ${elicitCount}`
+      : `Active Workers: ${status.activeWorkerCount} · Turns: ${status.activeTurnCount} · Permissions: ${status.pendingPermissionCount}`;
   const items: TrayMenuItem[] = [
     { kind: "status", id: "status.phase", label: describePhase(status) },
     {
       kind: "status",
       id: "status.counts",
-      label: `Active Workers: ${status.activeWorkerCount} · Turns: ${status.activeTurnCount} · Permissions: ${status.pendingPermissionCount}`,
+      label: countsLabel,
     },
   ];
   if (status.safeMode) {
@@ -211,7 +224,7 @@ export function buildTrayMenu(state: TrayState): TrayMenuItem[] {
 
 export function buildTrayPresentation(state: TrayState): TrayPresentation {
   const pending =
-    state.connection.kind === "online" ? state.connection.status.pendingPermissionCount : 0;
+    state.connection.kind === "online" ? pendingAttentionCount(state.connection.status) : 0;
   return {
     title: describeTitle(state),
     tooltip: describeTooltip(state),
@@ -239,6 +252,7 @@ function isSameDaemonStatus(a: DaemonStatusSnapshot, b: DaemonStatusSnapshot): b
       a.safeMode === b.safeMode &&
       a.activeTurnCount === b.activeTurnCount &&
       a.pendingPermissionCount === b.pendingPermissionCount &&
+      (a.pendingElicitationCount ?? 0) === (b.pendingElicitationCount ?? 0) &&
       a.activeWorkerCount === b.activeWorkerCount &&
       a.drainReason === b.drainReason &&
       a.drainStartedAt === b.drainStartedAt &&

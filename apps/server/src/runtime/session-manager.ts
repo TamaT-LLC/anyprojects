@@ -21,6 +21,10 @@ import {
 import type {
   ClientCommandPayload,
   Decision,
+  DomainEvent,
+  ElicitationAction,
+  ElicitationDeliveryMode,
+  ElicitationResponseContent,
   EngineCaps,
   EngineId,
   EngineQuotaPool,
@@ -30,6 +34,7 @@ import type {
   MediaArtifact,
   OutboxEffect,
   ProjectRepository,
+  RemoteAuthContext,
   RepositoryVerificationSpec,
   Thread,
   ThreadConflictInfo,
@@ -42,12 +47,20 @@ import type {
 } from "@anyprojects/contracts";
 import {
   ALL_ENGINE_IDS,
+  authorizeElicitationResolution,
   buildPresetPolicy,
   CHAT_SCOPE,
+  inferElicitationSourceKind,
+  isElicitationAction,
+  isElicitationAllowedForTurn,
   isHidden,
   matchesExtraAllowedCommands,
+  redactSecretElicitationContent,
   resolveProjectRepairSettings,
+  responseContainsFreeformInput,
+  shouldAdvertiseFormElicitation,
   tokenizeSingleShellFreeCommand,
+  validateElicitationResponse,
 } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
@@ -112,6 +125,7 @@ import type { WsGateway } from "../ws/gateway.js";
 import { scanEngineCommands } from "./command-catalog.js";
 import {
   type CommandQueue,
+  CommandQueueError,
   type ExecutedCommandResult,
   resolveArenaTarget,
 } from "./command-queue.js";
@@ -182,6 +196,71 @@ function getActiveMessageText(buf: ActiveMessageBuffer): string {
   return text;
 }
 
+class PausableBudgetTimer {
+  private remainingMs: number;
+  private startedAt: number | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private paused = false;
+  private firedOrDisposed = false;
+
+  constructor(
+    budgetMs: number,
+    private readonly now: () => number,
+    private readonly onExpire: () => void,
+  ) {
+    this.remainingMs = budgetMs;
+    this.arm();
+  }
+
+  pause(): void {
+    if (this.firedOrDisposed || this.paused) {
+      return;
+    }
+    this.paused = true;
+    if (this.startedAt !== null) {
+      const elapsed = Math.max(0, this.now() - this.startedAt);
+      this.remainingMs = Math.max(1, this.remainingMs - elapsed);
+    }
+    this.clearTimer();
+  }
+
+  resume(): void {
+    if (this.firedOrDisposed || !this.paused) {
+      return;
+    }
+    this.paused = false;
+    this.arm();
+  }
+
+  dispose(): void {
+    this.firedOrDisposed = true;
+    this.clearTimer();
+  }
+
+  private arm(): void {
+    this.clearTimer();
+    this.startedAt = this.now();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.startedAt = null;
+      if (this.firedOrDisposed || this.paused) {
+        return;
+      }
+      this.firedOrDisposed = true;
+      this.onExpire();
+    }, this.remainingMs);
+    this.timer.unref();
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.startedAt = null;
+  }
+}
+
 interface ActiveTurnContext {
   readonly projectId: string;
   readonly threadId: string;
@@ -192,6 +271,9 @@ interface ActiveTurnContext {
   sessionHandle: SessionHandle | null;
   activeMessage: ActiveMessageBuffer | null;
   readonly toolCallIdMap: Map<string, string>;
+  readonly pendingPermissionIds: Set<string>;
+  readonly pendingSyncElicitationIds: Set<string>;
+  budgetTimer: PausableBudgetTimer | null;
   eventChain: Promise<void>;
   completionPromise: Promise<void> | null;
 }
@@ -202,6 +284,22 @@ interface PendingPermissionRoute {
   readonly turnId: string;
   readonly acpRequestId: string;
   readonly sessionHandle: SessionHandle;
+}
+
+interface PendingElicitationRoute {
+  readonly elicitationId: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly delivery: ElicitationDeliveryMode;
+  readonly acpRequestId: string;
+  readonly sessionHandle: SessionHandle;
+  autoResolutionTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface PendingElicitationVaultEntry {
+  readonly action: ElicitationAction;
+  readonly rawContent?: ElicitationResponseContent;
 }
 
 interface BtwLaunchMeta {
@@ -743,6 +841,8 @@ export class SessionManager {
   private readonly conflictDetectionGen = new Map<string, number>();
   private readonly inFlightConflictDetections = new Set<string>();
   private readonly pendingPermissions = new Map<string, PendingPermissionRoute>();
+  private readonly pendingElicitations = new Map<string, PendingElicitationRoute>();
+  private readonly elicitationVault = new Map<string, PendingElicitationVaultEntry>();
   private readonly pendingWorktrees = new Map<string, Promise<ThreadWorktreeInfo | null>>();
   private readonly pendingWorktreeRemovals = new Map<string, Promise<void>>();
   private readonly verificationQueueByRepo = new Map<string, Promise<void>>();
@@ -909,6 +1009,9 @@ export class SessionManager {
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
     });
+    this.commandQueue.setBeforeCommitValidator((events) =>
+      this.claimPermissionsBeforeCommit(events),
+    );
   }
 
   getMediaCasStore(): MediaCasStore {
@@ -2334,6 +2437,8 @@ export class SessionManager {
 
     for (const turnCtx of [...this.activeTurns.values()]) {
       turnCtx.cancelled = true;
+      turnCtx.budgetTimer?.dispose();
+      turnCtx.budgetTimer = null;
       const inflight = journalByTurn.get(turnCtx.turnId) ?? [];
       if (
         turnCtx.activeMessage &&
@@ -2373,6 +2478,8 @@ export class SessionManager {
     }
     this.activeTurns.clear();
     this.pendingPermissions.clear();
+    this.clearAllPendingElicitationsAndVault();
+    this.commandQueue.setBeforeCommitValidator(undefined);
     for (const controller of this.activeVerificationControllers.values()) {
       controller.abort();
     }
@@ -2424,11 +2531,15 @@ export class SessionManager {
     this.shuttingDown = true;
     this.abortedForCrashTest = true;
     this.unsubscribeQueue();
+    this.commandQueue.setBeforeCommitValidator(undefined);
     for (const turnCtx of this.activeTurns.values()) {
       turnCtx.cancelled = true;
+      turnCtx.budgetTimer?.dispose();
+      turnCtx.budgetTimer = null;
     }
     this.activeTurns.clear();
     this.pendingPermissions.clear();
+    this.clearAllPendingElicitationsAndVault();
     for (const controller of this.activeVerificationControllers.values()) {
       controller.abort();
     }
@@ -2676,8 +2787,11 @@ export class SessionManager {
         const turnCtx = this.activeTurns.get(event.payload.threadId);
         if (turnCtx && turnCtx.turnId === event.payload.turnId) {
           turnCtx.cancelled = true;
+          turnCtx.budgetTimer?.dispose();
+          turnCtx.budgetTimer = null;
           this.safeDeleteJournalByTurn(turnCtx.turnId);
           this.clearPendingPermissionsForTurn(turnCtx.turnId, true);
+          this.clearPendingElicitationsForTurn(turnCtx.turnId, true);
           const cancelTarget =
             turnCtx.sessionHandle ??
             this.deferredSessionDisposals.get(turnCtx.turnId)?.at(-1) ??
@@ -2721,13 +2835,30 @@ export class SessionManager {
       { readonly projectId: string; readonly repoId: string }
     > | null = null;
     for (const event of result.events) {
-      if (event.eventType === "PermissionResolved") {
+      if (event.eventType === "PermissionRequested") {
+        const { id: permId, threadId: permThreadId, turnId: permTurnId } = event.payload.permission;
+        const turnCtx = this.activeTurns.get(permThreadId);
+        if (turnCtx && permTurnId && turnCtx.turnId === permTurnId) {
+          turnCtx.pendingPermissionIds.add(permId);
+          this.syncTurnBudgetTimer(turnCtx);
+        }
+      } else if (event.eventType === "PermissionResolved") {
+        const perm = result.state.permissions[event.payload.permissionId];
         const route = this.pendingPermissions.get(event.payload.permissionId);
         if (route) {
           this.pendingPermissions.delete(event.payload.permissionId);
           route.sessionHandle.client.resolvePermission(route.acpRequestId, {
             decision: event.payload.decision,
           });
+        }
+        const targetThreadId = perm?.threadId ?? route?.threadId;
+        const targetTurnId = perm?.turnId ?? route?.turnId;
+        if (targetThreadId && targetTurnId) {
+          const turnCtx = this.activeTurns.get(targetThreadId);
+          if (turnCtx && turnCtx.turnId === targetTurnId) {
+            turnCtx.pendingPermissionIds.delete(event.payload.permissionId);
+            this.syncTurnBudgetTimer(turnCtx);
+          }
         }
         const pendingUntrusted = this.untrustedWorkersByPermissionId.get(
           event.payload.permissionId,
@@ -2740,12 +2871,93 @@ export class SessionManager {
         event.eventType === "PermissionCancelled" ||
         event.eventType === "PermissionExpired"
       ) {
+        const perm = result.state.permissions[event.payload.permissionId];
+        const route = this.pendingPermissions.get(event.payload.permissionId);
+        if (route) {
+          this.pendingPermissions.delete(event.payload.permissionId);
+          route.sessionHandle.client.resolvePermission(route.acpRequestId, {
+            outcome: "cancelled",
+          });
+        }
+        const targetThreadId = perm?.threadId ?? route?.threadId;
+        const targetTurnId = perm?.turnId ?? route?.turnId;
+        if (targetThreadId && targetTurnId) {
+          const turnCtx = this.activeTurns.get(targetThreadId);
+          if (turnCtx && turnCtx.turnId === targetTurnId) {
+            turnCtx.pendingPermissionIds.delete(event.payload.permissionId);
+            this.syncTurnBudgetTimer(turnCtx);
+          }
+        }
         const pendingUntrusted = this.untrustedWorkersByPermissionId.get(
           event.payload.permissionId,
         );
         if (pendingUntrusted && pendingUntrusted.length > 0) {
           this.untrustedWorkersByPermissionId.delete(event.payload.permissionId);
           void this.handleUntrustedWorkerApproval(pendingUntrusted, "denied");
+        }
+      } else if (event.eventType === "ElicitationResolved") {
+        const { elicitationId } = event.payload;
+        const vaultEntry = this.elicitationVault.get(elicitationId);
+        this.elicitationVault.delete(elicitationId);
+        const route = this.cleanupElicitationRoute(elicitationId);
+        if (!route || !vaultEntry) {
+          if (route) {
+            route.sessionHandle.client.resolveElicitation(route.acpRequestId, {
+              action: "cancel",
+            });
+          }
+          if (!this.shuttingDown) {
+            void this.commandQueue
+              .enqueue({
+                source: "runtime",
+                command: {
+                  type: "RecordElicitationDeliveryFailed",
+                  projectId: event.projectId,
+                  elicitationId,
+                },
+              })
+              .catch(() => undefined);
+          }
+        } else {
+          route.sessionHandle.client.resolveElicitation(
+            route.acpRequestId,
+            vaultEntry.action === "accept"
+              ? { action: "accept", content: vaultEntry.rawContent ?? {} }
+              : { action: vaultEntry.action },
+            (flushedOk) => {
+              if (this.shuttingDown) {
+                return;
+              }
+              void this.commandQueue
+                .enqueue({
+                  source: "runtime",
+                  command: flushedOk
+                    ? {
+                        type: "RecordElicitationDelivered",
+                        projectId: event.projectId,
+                        elicitationId,
+                      }
+                    : {
+                        type: "RecordElicitationDeliveryFailed",
+                        projectId: event.projectId,
+                        elicitationId,
+                      },
+                })
+                .catch(() => undefined);
+            },
+          );
+        }
+      } else if (
+        event.eventType === "ElicitationCancelled" ||
+        event.eventType === "ElicitationExpired"
+      ) {
+        const { elicitationId } = event.payload;
+        this.elicitationVault.delete(elicitationId);
+        const route = this.cleanupElicitationRoute(elicitationId);
+        if (route) {
+          route.sessionHandle.client.resolveElicitation(route.acpRequestId, {
+            action: "cancel",
+          });
         }
       } else if (event.eventType === "ThreadStatusChanged") {
         const st = event.payload.status;
@@ -3758,6 +3970,272 @@ export class SessionManager {
     }
   }
 
+  private syncTurnBudgetTimer(turnCtx: ActiveTurnContext): void {
+    if (!turnCtx.budgetTimer) {
+      return;
+    }
+    if (turnCtx.pendingPermissionIds.size > 0 || turnCtx.pendingSyncElicitationIds.size > 0) {
+      turnCtx.budgetTimer.pause();
+    } else {
+      turnCtx.budgetTimer.resume();
+    }
+  }
+
+  private cleanupElicitationRoute(elicitationId: string): PendingElicitationRoute | undefined {
+    const route = this.pendingElicitations.get(elicitationId);
+    if (!route) {
+      return undefined;
+    }
+    this.pendingElicitations.delete(elicitationId);
+    if (route.autoResolutionTimer !== null) {
+      clearTimeout(route.autoResolutionTimer);
+      route.autoResolutionTimer = null;
+    }
+    if (route.delivery === "sync") {
+      const turnCtx = this.activeTurns.get(route.threadId);
+      if (turnCtx && turnCtx.turnId === route.turnId) {
+        turnCtx.pendingSyncElicitationIds.delete(elicitationId);
+        this.syncTurnBudgetTimer(turnCtx);
+      }
+    }
+    return route;
+  }
+
+  private clearPendingElicitationsForTurn(turnId: string, cancelPending = false): void {
+    for (const [elicitationId, route] of [...this.pendingElicitations.entries()]) {
+      if (route.turnId === turnId) {
+        this.elicitationVault.delete(elicitationId);
+        this.cleanupElicitationRoute(elicitationId);
+        if (cancelPending) {
+          route.sessionHandle.client.resolveElicitation(route.acpRequestId, {
+            action: "cancel",
+          });
+        }
+      }
+    }
+  }
+
+  private clearAllPendingElicitationsAndVault(): void {
+    for (const route of this.pendingElicitations.values()) {
+      if (route.autoResolutionTimer !== null) {
+        clearTimeout(route.autoResolutionTimer);
+        route.autoResolutionTimer = null;
+      }
+    }
+    this.pendingElicitations.clear();
+    this.elicitationVault.clear();
+  }
+
+  private claimPermissionsBeforeCommit(events: readonly DomainEvent[]): (() => void) | undefined {
+    const claimed: PendingPermissionRoute[] = [];
+    for (const event of events) {
+      if (event.eventType !== "PermissionResolved") {
+        continue;
+      }
+      const route = this.pendingPermissions.get(event.payload.permissionId);
+      if (!route) {
+        continue;
+      }
+      if (!route.sessionHandle.client.claimPendingPermission(route.acpRequestId)) {
+        for (const prev of claimed) {
+          prev.sessionHandle.client.releaseClaimedPermission(prev.acpRequestId);
+        }
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Permission ${event.payload.permissionId} is no longer pending on the active ACP session`,
+        );
+      }
+      claimed.push(route);
+    }
+    if (claimed.length === 0) {
+      return undefined;
+    }
+    return () => {
+      for (const route of claimed) {
+        route.sessionHandle.client.releaseClaimedPermission(route.acpRequestId);
+      }
+    };
+  }
+
+  async resolveElicitationFromClient(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveElicitation" }>,
+    authContext: RemoteAuthContext,
+  ): Promise<ExecutedCommandResult> {
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      typeof payload.projectId !== "string" ||
+      payload.projectId.trim().length === 0 ||
+      typeof payload.elicitationId !== "string" ||
+      payload.elicitationId.trim().length === 0 ||
+      !isElicitationAction(payload.action)
+    ) {
+      throw new CommandQueueError("INVALID_COMMAND", "Invalid ResolveElicitation payload");
+    }
+    if (
+      payload.content !== undefined &&
+      (typeof payload.content !== "object" ||
+        payload.content === null ||
+        Array.isArray(payload.content))
+    ) {
+      throw new CommandQueueError(
+        "INVALID_COMMAND",
+        "ResolveElicitation content must be a plain object when provided",
+      );
+    }
+
+    const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+    if (existingReceipt) {
+      const expectedKey = `${payload.projectId}:${payload.elicitationId}:${payload.action}`;
+      if (
+        existingReceipt.commandType !== "CommitElicitationResolution" ||
+        existingReceipt.targetKey !== expectedKey
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Command ID ${commandId} was already used by ${existingReceipt.commandType}`,
+        );
+      }
+      return this.commandQueue.enqueue({
+        commandId,
+        source: "external",
+        command: {
+          type: "CommitElicitationResolution",
+          projectId: payload.projectId,
+          elicitationId: payload.elicitationId,
+          action: payload.action,
+          redactedContent: null,
+        },
+      });
+    }
+
+    const state = this.commandQueue.getState();
+    const elicitation = state.elicitations[payload.elicitationId];
+    const thread = elicitation ? state.threads[elicitation.threadId] : undefined;
+    if (!elicitation || !thread || thread.projectId !== payload.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Elicitation ${payload.elicitationId} not found in project ${payload.projectId}`,
+      );
+    }
+    if (elicitation.status !== "pending") {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Elicitation ${elicitation.id} is already ${elicitation.status}`,
+      );
+    }
+    const turn = state.turns[elicitation.turnId];
+    if (!turn || !isTurnActive(turn.status)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot resolve elicitation ${elicitation.id} on inactive turn ${elicitation.turnId}`,
+      );
+    }
+
+    const validated = validateElicitationResponse(
+      elicitation.requestedSchema,
+      payload.action,
+      payload.content,
+      { skipSecretFieldValues: false },
+    );
+    if (!validated.ok) {
+      throw new CommandQueueError("INVALID_ELICITATION_RESPONSE", validated.reason);
+    }
+
+    const scope = authContext.mode === "local" ? "local" : authContext.scope;
+    const containsFreeformInput =
+      validated.action === "accept" &&
+      responseContainsFreeformInput(elicitation.requestedSchema, validated.content ?? undefined);
+    const authRes = authorizeElicitationResolution({
+      scope,
+      action: validated.action,
+      trustLevel: elicitation.trustLevel,
+      hasSecretField: elicitation.hasSecretField,
+      sourceKind: elicitation.sourceKind,
+      containsFreeformInput,
+    });
+    if (!authRes.allowed) {
+      throw new CommandQueueError(authRes.code, authRes.reason);
+    }
+    if (
+      elicitation.trustLevel === "untrusted" &&
+      validated.action === "accept" &&
+      (elicitation.hasFreeformField ||
+        elicitation.hasSecretField ||
+        elicitation.sourceKind === "dialog" ||
+        containsFreeformInput)
+    ) {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        "Freeform, secret, or dialog elicitation answers are forbidden on untrusted threads",
+      );
+    }
+
+    const route = this.pendingElicitations.get(elicitation.id);
+    if (!route?.sessionHandle.client.claimPendingElicitation(route.acpRequestId)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `ELICITATION_NOT_PENDING: Elicitation ${elicitation.id} is no longer awaiting input on the active ACP session`,
+      );
+    }
+
+    const redactedContent =
+      validated.action === "accept"
+        ? redactSecretElicitationContent(
+            elicitation.requestedSchema,
+            validated.content ?? undefined,
+          )
+        : null;
+    this.elicitationVault.set(elicitation.id, {
+      action: validated.action,
+      ...(validated.action === "accept" && validated.content
+        ? { rawContent: validated.content }
+        : {}),
+    });
+
+    try {
+      return await this.commandQueue.enqueue({
+        commandId,
+        source: "external",
+        command: {
+          type: "CommitElicitationResolution",
+          projectId: payload.projectId,
+          elicitationId: elicitation.id,
+          action: validated.action,
+          redactedContent,
+        },
+      });
+    } catch (err) {
+      this.elicitationVault.delete(elicitation.id);
+      route.sessionHandle.client.releaseClaimedElicitation(route.acpRequestId);
+      if (
+        !this.shuttingDown &&
+        elicitation.autoResolutionAt !== null &&
+        this.now() >= elicitation.autoResolutionAt &&
+        this.pendingElicitations.get(elicitation.id) === route &&
+        route.sessionHandle.client.claimPendingElicitation(route.acpRequestId)
+      ) {
+        route.sessionHandle.client.resolveElicitation(route.acpRequestId, {
+          action: "cancel",
+        });
+        this.cleanupElicitationRoute(elicitation.id);
+        void this.commandQueue
+          .enqueue({
+            source: "runtime",
+            command: {
+              type: "CancelElicitation",
+              projectId: payload.projectId,
+              elicitationId: elicitation.id,
+              reason: "auto_resolution_timeout",
+            },
+          })
+          .catch(() => undefined);
+      }
+      throw err;
+    }
+  }
+
   private trackSessionDisposal(handle: SessionHandle): Promise<void> {
     const promise = this.disposeSessionHandle(handle)
       .catch(() => undefined)
@@ -3824,6 +4302,9 @@ export class SessionManager {
       sessionHandle: null,
       activeMessage: null,
       toolCallIdMap: new Map(),
+      pendingPermissionIds: new Set(),
+      pendingSyncElicitationIds: new Set(),
+      budgetTimer: null,
       eventChain: Promise.resolve(),
       completionPromise: null,
     };
@@ -3831,10 +4312,13 @@ export class SessionManager {
     this.activeTurns.set(threadId, turnCtx);
     turnCtx.completionPromise = this.runTurn(turnCtx, text).finally(() => {
       turnCtx.finished = true;
+      turnCtx.budgetTimer?.dispose();
+      turnCtx.budgetTimer = null;
       if (this.activeTurns.get(threadId) === turnCtx) {
         this.activeTurns.delete(threadId);
       }
       this.clearPendingPermissionsForTurn(turnId);
+      this.clearPendingElicitationsForTurn(turnId);
       if (this.deferredWorkerNudges.get(threadId)?.turnId !== turnId) {
         this.workerFinishCalledTurns.delete(turnId);
       }
@@ -4167,29 +4651,32 @@ export class SessionManager {
         },
       });
 
-      // Coordinator Layer 4: Wall-clock turn budget monitor (default 90s)
-      let wallClockTimer: ReturnType<typeof setTimeout> | null = null;
+      // Coordinator Layer 4: Wall-clock turn budget monitor (default 90s; paused while sync form elicitations await user answers)
       if (thread.role === "coordinator" && this.coordinatorTurnBudgetMs > 0) {
-        wallClockTimer = setTimeout(() => {
-          if (turnCtx.cancelled || turnCtx.finished || this.shuttingDown) {
-            return;
-          }
-          void this.commandQueue
-            .enqueue({
-              source: "runtime",
-              command: {
-                type: "RecordCoordinatorViolation",
-                projectId,
-                violationId: this.nextId(),
-                threadId,
-                turnId,
-                kind: "wall_clock_exceeded",
-                detail: `Coordinator turn ${turnId} exceeded wall-clock budget of ${this.coordinatorTurnBudgetMs}ms; delegate heavy work to Workers.`,
-              },
-            })
-            .catch(() => undefined);
-        }, this.coordinatorTurnBudgetMs);
-        wallClockTimer.unref();
+        turnCtx.budgetTimer = new PausableBudgetTimer(
+          this.coordinatorTurnBudgetMs,
+          this.now,
+          () => {
+            if (turnCtx.cancelled || turnCtx.finished || this.shuttingDown) {
+              return;
+            }
+            void this.commandQueue
+              .enqueue({
+                source: "runtime",
+                command: {
+                  type: "RecordCoordinatorViolation",
+                  projectId,
+                  violationId: this.nextId(),
+                  threadId,
+                  turnId,
+                  kind: "wall_clock_exceeded",
+                  detail: `Coordinator turn ${turnId} exceeded wall-clock budget of ${this.coordinatorTurnBudgetMs}ms; delegate heavy work to Workers.`,
+                },
+              })
+              .catch(() => undefined);
+          },
+        );
+        this.syncTurnBudgetTimer(turnCtx);
       }
 
       // Re-verify Circuit Breaker for actual `session.engine` immediately before ACP dispatch
@@ -4231,10 +4718,8 @@ export class SessionManager {
           timeoutMs: this.promptTimeoutMs,
         });
       } finally {
-        if (wallClockTimer !== null) {
-          clearTimeout(wallClockTimer);
-          wallClockTimer = null;
-        }
+        turnCtx.budgetTimer?.dispose();
+        turnCtx.budgetTimer = null;
       }
 
       // Wait for all queued stream / tool / permission event commits to settle
@@ -4501,6 +4986,7 @@ export class SessionManager {
       if (timedOut && turnCtx.sessionHandle) {
         const staleSession = turnCtx.sessionHandle;
         this.clearPendingPermissionsForTurn(turnId, true);
+        this.clearPendingElicitationsForTurn(turnId, true);
         await staleSession.client.cancel().catch(() => undefined);
         if (this.sessions.get(threadId) === staleSession) {
           this.sessions.delete(threadId);
@@ -5520,7 +6006,13 @@ export class SessionManager {
     let shimmedRef: ShimmedProcess | null = null;
 
     try {
-      const initRes = await client.initialize({ timeoutMs: this.initTimeoutMs });
+      const clientCapabilities = shouldAdvertiseFormElicitation(thread)
+        ? { elicitation: { form: {} } }
+        : {};
+      const initRes = await client.initialize({
+        timeoutMs: this.initTimeoutMs,
+        clientCapabilities,
+      });
       shimmedRef = getShimmed();
       const caps = initRes.caps;
       const systemPromptAppend = caps.systemPrompt === "append" ? roleContractAppend : null;
@@ -5998,8 +6490,28 @@ export class SessionManager {
     };
 
     handle.unsubscribeEvents = client.onEvent((event) => {
+      if (event.type === "ElicitationCancelled" || event.type === "PermissionCancelled") {
+        const turnCtx = this.activeTurns.get(threadId);
+        if (turnCtx && turnCtx.sessionHandle === handle) {
+          turnCtx.eventChain = turnCtx.eventChain
+            .then(() => this.handleAcpCancellationEvent(handle, event))
+            .catch(() => undefined);
+        } else {
+          void this.handleAcpCancellationEvent(handle, event).catch(() => undefined);
+        }
+        return;
+      }
       const turnCtx = this.activeTurns.get(threadId);
-      if (!turnCtx || turnCtx.cancelled || turnCtx.finished || turnCtx.sessionHandle !== handle) {
+      if (
+        !turnCtx ||
+        turnCtx.cancelled ||
+        turnCtx.finished ||
+        turnCtx.sessionHandle !== handle ||
+        this.shuttingDown
+      ) {
+        if (event.type === "ElicitationRequested") {
+          handle.client.resolveElicitation(event.requestId, { action: "cancel" });
+        }
         return;
       }
       turnCtx.eventChain = turnCtx.eventChain
@@ -6038,6 +6550,9 @@ export class SessionManager {
       turnCtx.sessionHandle !== session ||
       this.shuttingDown
     ) {
+      if (event.type === "ElicitationRequested") {
+        session.client.resolveElicitation(event.requestId, { action: "cancel" });
+      }
       return;
     }
 
@@ -6261,6 +6776,157 @@ export class SessionManager {
         break;
       }
 
+      case "ElicitationRequested": {
+        const state = this.commandQueue.getState();
+        const thread = state.threads[threadId];
+        const turn = state.turns[turnId];
+        if (!thread || !turn || !isTurnActive(turn.status)) {
+          session.client.resolveElicitation(event.requestId, { action: "cancel" });
+          break;
+        }
+        if (!isElicitationAllowedForTurn(thread, turn)) {
+          const message =
+            thread.role === "coordinator"
+              ? "Interactive form elicitation is unavailable in background turns; use escalate_decision instead."
+              : "Interactive form elicitation is unavailable for autonomous worker threads; use finish(needs_input) instead.";
+          session.client.rejectElicitation(event.requestId, {
+            code: -32000,
+            message,
+          });
+          break;
+        }
+        const trustLevel = resolveThreadTrustLevel(state, threadId, turnId);
+        const resolvedToolCallId = event.toolCallId
+          ? (turnCtx.toolCallIdMap.get(event.toolCallId) ?? null)
+          : null;
+        const sourceKind = inferElicitationSourceKind({
+          toolName: event.toolName ?? undefined,
+          toolCallId: event.toolCallId,
+          schema: event.requestedSchema,
+          meta: event.meta,
+        });
+        if (
+          trustLevel === "untrusted" &&
+          (event.hasFreeformField || event.hasSecretField || sourceKind === "dialog")
+        ) {
+          session.client.rejectElicitation(event.requestId, {
+            code: -32000,
+            message: "Freeform, secret, and dialog elicitations are blocked on untrusted threads.",
+          });
+          break;
+        }
+
+        const elicitationId = this.nextId();
+        const autoResolutionMs =
+          event.autoResolutionMs !== null ? Math.max(1, Math.round(event.autoResolutionMs)) : null;
+        const autoResolutionAt = autoResolutionMs !== null ? this.now() + autoResolutionMs : null;
+
+        const route: PendingElicitationRoute = {
+          elicitationId,
+          projectId,
+          threadId,
+          turnId,
+          delivery: event.delivery,
+          acpRequestId: event.requestId,
+          sessionHandle: session,
+          autoResolutionTimer: null,
+        };
+        this.pendingElicitations.set(elicitationId, route);
+        if (event.delivery === "sync") {
+          turnCtx.pendingSyncElicitationIds.add(elicitationId);
+          this.syncTurnBudgetTimer(turnCtx);
+        }
+
+        try {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RequestElicitation",
+              projectId,
+              threadId,
+              turnId,
+              elicitationId,
+              engineGeneration: session.generation,
+              acpRequestId: event.requestId,
+              toolCallId: resolvedToolCallId,
+              sourceKind,
+              delivery: event.delivery,
+              trustLevel,
+              message: event.message,
+              requestedSchema: event.requestedSchema,
+              hasSecretField: event.hasSecretField,
+              hasFreeformField: event.hasFreeformField,
+              autoResolutionAt,
+            },
+          });
+        } catch (err) {
+          this.elicitationVault.delete(elicitationId);
+          this.cleanupElicitationRoute(elicitationId);
+          session.client.rejectElicitation(event.requestId, {
+            code: -32000,
+            message: "Failed to persist elicitation request.",
+          });
+          throw err;
+        }
+
+        // Arm autoResolutionTimer AFTER RequestElicitation is durably committed so
+        // CancelElicitation(auto_resolution_timeout) can never race ahead of RequestElicitation.
+        if (
+          autoResolutionAt !== null &&
+          !this.shuttingDown &&
+          this.pendingElicitations.get(elicitationId) === route
+        ) {
+          const expireOnTimeout = () => {
+            route.autoResolutionTimer = null;
+            if (this.shuttingDown || this.pendingElicitations.get(elicitationId) !== route) {
+              return;
+            }
+            if (!route.sessionHandle.client.claimPendingElicitation(route.acpRequestId)) {
+              return;
+            }
+            route.sessionHandle.client.resolveElicitation(route.acpRequestId, {
+              action: "cancel",
+            });
+            this.elicitationVault.delete(elicitationId);
+            this.cleanupElicitationRoute(elicitationId);
+            void this.commandQueue
+              .enqueue({
+                source: "runtime",
+                command: {
+                  type: "CancelElicitation",
+                  projectId,
+                  elicitationId,
+                  reason: "auto_resolution_timeout",
+                },
+              })
+              .catch(() => undefined);
+          };
+          const MAX_SAFE_TIMEOUT_MS = 2_147_483_647;
+          const scheduleAutoResolution = () => {
+            if (!this.pendingElicitations.has(elicitationId) || this.shuttingDown) {
+              return;
+            }
+            const remainingMs = autoResolutionAt - this.now();
+            if (remainingMs <= 0) {
+              expireOnTimeout();
+              return;
+            }
+            route.autoResolutionTimer = setTimeout(
+              remainingMs > MAX_SAFE_TIMEOUT_MS ? scheduleAutoResolution : expireOnTimeout,
+              Math.min(remainingMs, MAX_SAFE_TIMEOUT_MS),
+            );
+            route.autoResolutionTimer.unref();
+          };
+          scheduleAutoResolution();
+        }
+        break;
+      }
+
+      case "PermissionCancelled":
+      case "ElicitationCancelled":
+        await this.handleAcpCancellationEvent(session, event);
+        break;
+
       case "QuotaStatusUpdated":
       case "PlanTierDetected":
         // Handled directly at connection scope in createAcpClient() so events emitted during
@@ -6300,6 +6966,76 @@ export class SessionManager {
       case "UsageUpdated":
       case "ExtNotification":
         break;
+    }
+  }
+
+  private async handleAcpCancellationEvent(
+    session: SessionHandle,
+    event: Extract<AcpSessionEvent, { type: "PermissionCancelled" | "ElicitationCancelled" }>,
+  ): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
+    if (event.type === "PermissionCancelled") {
+      let matchedPermId: string | null = null;
+      for (const [permId, route] of this.pendingPermissions.entries()) {
+        if (route.sessionHandle === session && route.acpRequestId === event.requestId) {
+          matchedPermId = permId;
+          break;
+        }
+      }
+      if (!matchedPermId) {
+        return;
+      }
+      this.pendingPermissions.delete(matchedPermId);
+      const state = this.commandQueue.getState();
+      const perm = state.permissions[matchedPermId];
+      const thread = perm ? state.threads[perm.threadId] : undefined;
+      if (perm?.status === "pending" && thread) {
+        await this.commandQueue
+          .enqueue({
+            source: "runtime",
+            command: {
+              type: "CancelPermission",
+              projectId: thread.projectId,
+              permissionId: matchedPermId,
+              reason: event.reason,
+            },
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    let matchedElicitationId: string | null = null;
+    for (const [elicitationId, route] of this.pendingElicitations.entries()) {
+      if (route.sessionHandle === session && route.acpRequestId === event.requestId) {
+        matchedElicitationId = elicitationId;
+        break;
+      }
+    }
+    if (!matchedElicitationId) {
+      return;
+    }
+    this.elicitationVault.delete(matchedElicitationId);
+    const route = this.cleanupElicitationRoute(matchedElicitationId);
+    const state = this.commandQueue.getState();
+    const elicitation = state.elicitations[matchedElicitationId];
+    const projectId =
+      (elicitation ? state.threads[elicitation.threadId]?.projectId : undefined) ??
+      route?.projectId;
+    if (elicitation?.status === "pending" && projectId) {
+      await this.commandQueue
+        .enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelElicitation",
+            projectId,
+            elicitationId: matchedElicitationId,
+            reason: event.reason,
+          },
+        })
+        .catch(() => undefined);
     }
   }
 

@@ -336,6 +336,7 @@ export interface ProjectThreadSummary {
   readonly remindAt: number | null;
   readonly worktreeBranch?: string | null;
   readonly pendingPermissionCount: number;
+  readonly pendingElicitationCount?: number;
   readonly conflictCount: number;
   readonly updatedAt: number;
 }

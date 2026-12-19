@@ -3,6 +3,7 @@ import {
   type DecisionOption,
   type DecisionRiskLevel,
   deriveExecutionPlanFourPointSummary,
+  type Elicitation,
   type EngineCircuitStatus,
   type EngineId,
   type ExecutionPlan,
@@ -66,6 +67,7 @@ export interface InspectorInboxPanelProps {
   readonly subscriptionsById?: Readonly<Record<string, SubscriptionRecord>> | undefined;
   readonly authContext?: RemoteAuthContext | undefined;
   readonly decisions?: readonly Decision[] | undefined;
+  readonly elicitations?: Readonly<Record<string, Elicitation>> | undefined;
   readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
   readonly verificationRuns?: Readonly<Record<string, VerificationRun>> | undefined;
   readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>> | undefined;
@@ -660,6 +662,9 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     ...(props.executionPlans !== undefined
                       ? { executionPlans: props.executionPlans }
                       : {}),
+                    ...(props.elicitations !== undefined
+                      ? { elicitations: props.elicitations }
+                      : {}),
                     hasCustomNote: noteText().trim().length > 0,
                     recordToDecisionsDoc: recordToDoc(),
                   });
@@ -824,7 +829,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     </Show>
 
                     <Show
-                      when={(decision.kind === "question" || hasSteerOption()) && !isSupervisor()}
+                      when={
+                        decision.reason !== "elicitation" &&
+                        (decision.kind === "question" || hasSteerOption()) &&
+                        !isSupervisor()
+                      }
                     >
                       <div class="space-y-1.5">
                         <input
@@ -882,6 +891,34 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     </Show>
 
                     <div class="space-y-1.5">
+                      <Show
+                        when={
+                          decision.kind === "question" &&
+                          decision.reason === "elicitation" &&
+                          decision.threadId
+                        }
+                      >
+                        {(tid) => (
+                          <button
+                            type="button"
+                            data-elicitation-jump={decision.sourceRefId}
+                            onClick={() => {
+                              props.onSelectThread(tid());
+                              queueMicrotask(() => {
+                                if (typeof document === "undefined") return;
+                                const dock =
+                                  document.querySelector<HTMLElement>("[data-elicitation-dock]");
+                                dock?.focus({ preventScroll: true });
+                                dock?.scrollIntoView({ block: "nearest" });
+                              });
+                            }}
+                            class="flex w-full items-center justify-between gap-2 rounded-lg border border-sky-500/50 bg-sky-500/15 px-3 py-1.5 text-left text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25"
+                          >
+                            <span>Answer in thread</span>
+                            <Icon name={ArrowUpRight} size={14} />
+                          </button>
+                        )}
+                      </Show>
                       <For each={decision.options}>
                         {(option) => {
                           const isRecommended = () => decision.recommendedOptionId === option.id;

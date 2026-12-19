@@ -9,6 +9,7 @@ import {
   type DecisionOption,
   type DecisionRiskLevel,
   type DomainEvent,
+  type Elicitation,
   EMPTY_TEST_DELTA_SUMMARY,
   type ExecutionPlan,
   type ExecutionPlanNode,
@@ -1534,6 +1535,102 @@ export function buildIntegrationTrainPermissionDecision(input: {
     chosenOptionId: null,
     responseNote: null,
     createdAt: input.ctx.now,
+    resolvedAt: null,
+  };
+}
+
+function truncateSingleLine(text: string, maxChars: number): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxChars) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+export function buildElicitationDecision(
+  state: Pick<EvidenceStateView, "threads">,
+  ctx: EvidenceDecisionContext,
+  projectId: string,
+  elicitation: Elicitation,
+): Decision {
+  const thread = state.threads[elicitation.threadId];
+  const nodeIds = thread?.planNodeId ? [thread.planNodeId] : [];
+  const propEntries = Object.entries(elicitation.requestedSchema.properties).filter(
+    ([, prop]) => !(prop.type === "string" && prop.companionOf),
+  );
+  const firstPropTitle = propEntries[0]?.[1].title ?? propEntries[0]?.[1].description ?? null;
+  const rawQuestion =
+    elicitation.message.trim() ||
+    elicitation.requestedSchema.title?.trim() ||
+    firstPropTitle?.trim() ||
+    "Agent requested form input";
+  const question = truncateSingleLine(rawQuestion, 240);
+
+  const fieldSummaries = propEntries.slice(0, 6).map(([key, prop]) => {
+    const label = prop.title?.trim() || key;
+    return prop.isSecret ? `${label} (secret)` : `${label} (${prop.type})`;
+  });
+  const moreSuffix = propEntries.length > 6 ? `, +${propEntries.length - 6} more` : "";
+  const summaryText = truncateSingleLine(
+    `${propEntries.length} field(s) [${elicitation.delivery}]: ${fieldSummaries.join(", ")}${moreSuffix}`,
+    500,
+  );
+
+  const riskLevel: DecisionRiskLevel =
+    elicitation.trustLevel === "untrusted" ||
+    elicitation.hasSecretField ||
+    elicitation.sourceKind === "dialog"
+      ? "high"
+      : "low";
+
+  const threadLabel = thread?.title ?? elicitation.threadId;
+  const impactSummary =
+    elicitation.delivery === "sync"
+      ? `Thread "${threadLabel}" waiting for form response`
+      : `Async question pending on "${threadLabel}"`;
+
+  return {
+    id: `decision:elicit:${elicitation.id}`,
+    projectId: projectId === CHAT_SCOPE ? null : projectId,
+    threadId: elicitation.threadId,
+    kind: "question",
+    status: "pending",
+    trustLevel: elicitation.trustLevel,
+    sourceRefId: elicitation.id,
+    riskLevel,
+    reason: "elicitation",
+    question,
+    options: [
+      {
+        id: "open_thread",
+        label: "Answer in thread",
+        consequenceSummary: "Open the thread form to review and submit answers",
+        riskLevel: "low",
+        action: "open_thread",
+      },
+      {
+        id: "decline",
+        label: "Skip question",
+        consequenceSummary: "Decline the form question and let the agent continue",
+        riskLevel: "low",
+        action: "decline",
+      },
+    ],
+    recommendedOptionId: elicitation.trustLevel === "untrusted" ? null : "open_thread",
+    evidence: {
+      summary: summaryText,
+    },
+    blockingScope: buildBlockingScope(
+      state,
+      projectId === CHAT_SCOPE ? null : projectId,
+      [],
+      nodeIds,
+      impactSummary,
+    ),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: ctx.now,
     resolvedAt: null,
   };
 }
