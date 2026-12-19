@@ -27,9 +27,11 @@ import {
   type VerificationCommandStage,
   type VerificationNetworkMode,
 } from "@anyprojects/contracts";
+import { Shield } from "lucide";
 import { createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
+import { Icon } from "./Icon.js";
 import {
   circuitPillClass,
   formatCircuitStateLabel,
@@ -571,7 +573,11 @@ export function ProjectSettingsExtraFields(props: {
   return (
     <>
       <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
-        <label for="project-permission-mode" class="block text-[10.5px] font-medium text-zinc-300">
+        <label
+          for="project-permission-mode"
+          class="flex items-center gap-1.5 text-[10.5px] font-medium text-zinc-300"
+        >
+          <Icon name={Shield} size={14} />
           Default tool execution permissions
         </label>
         <select

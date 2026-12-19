@@ -38,6 +38,7 @@ import {
   ListTodo,
   PenLine,
   ScanSearch,
+  Shield,
   Square,
   Terminal,
 } from "lucide";
@@ -2198,6 +2199,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <Show when={props.thread && !props.thread.readOnly}>
                 <div class="ap-permission-field">
                   <label class="ap-permission-label" for={permissionFieldId}>
+                    <Icon name={Shield} size={14} />
                     {isMain() ? "Default tool execution permissions" : "Tool execution permissions"}
                   </label>
                   <select
