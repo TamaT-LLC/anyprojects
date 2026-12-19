@@ -1,3 +1,6 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   classifyAcpError,
@@ -6,6 +9,7 @@ import {
   parseAcpQuotaPools,
   parseAgyUsageJson,
   parseGrokUsageJson,
+  probeEngineQuota,
   QuotaExceededError,
 } from "../src/index.js";
 
@@ -255,4 +259,151 @@ describe("ACP quota & usage parsing", () => {
     expect(gcpQuota).toBeInstanceOf(QuotaExceededError);
     expect((gcpQuota as QuotaExceededError).limitKind).toBe("quota");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "escalates agy usage --json to SIGKILL when it ignores SIGTERM on timeout",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "anyprojects-quota-probe-"));
+      const pidFile = join(dir, "stub.pid");
+      const sigFile = join(dir, "stub.sig");
+      const stubPath = join(dir, "agy");
+      writeFileSync(
+        stubPath,
+        [
+          "#!/bin/sh",
+          `trap 'printf SIGTERM > ${JSON.stringify(sigFile)}' TERM`,
+          `printf '%s' "$$" > ${JSON.stringify(pidFile)}`,
+          "while :; do sleep 0.05; done",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(stubPath, 0o755);
+
+      const originalPath = process.env["PATH"] ?? "";
+      process.env["PATH"] = `${dir}:${originalPath}`;
+      try {
+        const result = await probeEngineQuota("antigravity", {
+          timeoutMs: 600,
+          sigkillGraceMs: 150,
+          spec: {
+            engine: "antigravity",
+            command: process.execPath,
+            args: ["-e", "process.exit(1)"],
+          },
+        });
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain("timed out after 600ms");
+
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(Number.isInteger(pid) && pid > 0).toBe(true);
+
+        const isGone = (): boolean => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (err) {
+            return (err as NodeJS.ErrnoException).code === "ESRCH";
+          }
+        };
+        await expect.poll(isGone, { timeout: 3_000, interval: 20 }).toBe(true);
+        expect(readFileSync(sigFile, "utf8").trim()).toBe("SIGTERM");
+      } finally {
+        process.env["PATH"] = originalPath;
+        try {
+          const pid = Number(readFileSync(pidFile, "utf8").trim());
+          if (Number.isInteger(pid) && pid > 0) {
+            process.kill(pid, "SIGKILL");
+          }
+        } catch {
+          // Process already terminated.
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "still SIGKILLs a SIGTERM-ignoring grandchild after the agy wrapper leader exits on SIGTERM",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "anyprojects-quota-probe-pg-"));
+      const childPidFile = join(dir, "grandchild.pid");
+      const childSigFile = join(dir, "grandchild.sig");
+      const wrapperPath = join(dir, "agy");
+      const childScriptPath = join(dir, "grandchild.sh");
+      writeFileSync(
+        childScriptPath,
+        [
+          "#!/bin/sh",
+          `trap 'printf SIGTERM > ${JSON.stringify(childSigFile)}' TERM`,
+          `printf '%s' "$$" > ${JSON.stringify(childPidFile)}`,
+          "while :; do sleep 0.05; done",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(childScriptPath, 0o755);
+      const wrapperPidFile = join(dir, "wrapper.pid");
+      writeFileSync(
+        wrapperPath,
+        [
+          "#!/bin/sh",
+          `printf '%s' "$$" > ${JSON.stringify(wrapperPidFile)}`,
+          `/bin/sh ${JSON.stringify(childScriptPath)} >/dev/null 2>&1 &`,
+          "trap 'exit 143' TERM",
+          "while :; do sleep 0.05; done",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(wrapperPath, 0o755);
+
+      const originalPath = process.env["PATH"] ?? "";
+      process.env["PATH"] = `${dir}:${originalPath}`;
+      try {
+        const result = await probeEngineQuota("antigravity", {
+          timeoutMs: 800,
+          sigkillGraceMs: 200,
+          spec: {
+            engine: "antigravity",
+            command: process.execPath,
+            args: ["-e", "process.exit(1)"],
+          },
+        });
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain("timed out after 800ms");
+
+        const wrapperPid = Number(readFileSync(wrapperPidFile, "utf8").trim());
+        const grandchildPid = Number(readFileSync(childPidFile, "utf8").trim());
+        expect(Number.isInteger(wrapperPid) && wrapperPid > 0).toBe(true);
+        expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+        expect(grandchildPid).not.toBe(wrapperPid);
+
+        const isGone = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (err) {
+            return (err as NodeJS.ErrnoException).code === "ESRCH";
+          }
+        };
+        await expect.poll(() => isGone(wrapperPid), { timeout: 3_000, interval: 20 }).toBe(true);
+        await expect.poll(() => isGone(grandchildPid), { timeout: 3_000, interval: 20 }).toBe(true);
+        expect(readFileSync(childSigFile, "utf8").trim()).toBe("SIGTERM");
+      } finally {
+        process.env["PATH"] = originalPath;
+        for (const file of [wrapperPidFile, childPidFile]) {
+          try {
+            const pid = Number(readFileSync(file, "utf8").trim());
+            if (Number.isInteger(pid) && pid > 0) {
+              process.kill(pid, "SIGKILL");
+            }
+          } catch {
+            // Process already terminated.
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

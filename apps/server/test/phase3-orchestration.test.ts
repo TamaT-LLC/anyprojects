@@ -302,6 +302,20 @@ rl.on("line", async (line) => {
     activePromptRpcId = msg.id;
     log({ event: "session_prompt", promptText });
 
+    if (
+      promptText.includes("SCENARIO:HANG_UNTIL_KILLED_WITH_PERM") &&
+      !promptText.includes("follow up after timeout")
+    ) {
+      activePromptRpcId = null;
+      void requestPermission(sessionId, {
+        name: "bash",
+        title: "Run hung shell command",
+        kind: "execute",
+        rawInput: { cmd: "sleep 60" },
+      });
+      return;
+    }
+
     if (promptText.includes("SCENARIO:DIRTY_COORDINATOR")) {
       writeFileSync(join(process.cwd(), "README.md"), "illegal coordinator edit\\n", "utf8");
       writeFileSync(join(process.cwd(), "stray.txt"), "untracked illegal file\\n", "utf8");
@@ -1962,4 +1976,210 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       await client.close();
     }
   });
+
+  it("pauses timeout while awaiting human permission, then recycles a silently hung ACP session", async () => {
+    const dir = makeTempDir("anyprojects-p3-timeout-recycle-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-timeout.log");
+    const mockScript = writePhase3MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      promptTimeoutMs: 250,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "c-p-to",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-to",
+          repoId: "repo-to",
+          primaryThreadId: "th-coord-to",
+          name: "TimeoutProj",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-p-to");
+
+      client.send({
+        t: "command",
+        commandId: "c-w-to",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-to",
+          threadId: "th-worker-to",
+          title: "Timeout Worker",
+          role: "worker",
+          preferredEngine: "codex",
+          createWorktree: true,
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) => op.op === "worktree.created" && op.worktree.threadId === "th-worker-to",
+          ),
+      );
+
+      client.send({
+        t: "command",
+        commandId: "c-hang",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-to",
+          threadId: "th-worker-to",
+          turnId: "t-hang",
+          userMessageId: "u-hang",
+          text: "SCENARIO:HANG_UNTIL_KILLED_WITH_PERM",
+        },
+      });
+
+      const permFrame = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "permission.upserted" &&
+              op.permission.turnId === "t-hang" &&
+              op.permission.status === "pending",
+          ),
+      );
+      const pendingPermOp =
+        permFrame.t === "delta"
+          ? permFrame.ops.find(
+              (op) =>
+                op.op === "permission.upserted" &&
+                op.permission.turnId === "t-hang" &&
+                op.permission.status === "pending",
+            )
+          : undefined;
+      const pendingPermId =
+        pendingPermOp?.op === "permission.upserted" ? pendingPermOp.permission.id : "";
+      expect(pendingPermId.length).toBeGreaterThan(0);
+
+      // Waiting for human approval longer than promptTimeoutMs must NOT time out or kill the session.
+      await new Promise((r) => setTimeout(r, 380));
+      expect(server.commandQueue.getState().turns["t-hang"]?.status).not.toBe("failed");
+      expect(server.commandQueue.getState().permissions[pendingPermId]?.status).toBe("pending");
+
+      // Approve permission; the mock stays completely silent afterward, triggering inactivity timeout.
+      client.send({
+        t: "command",
+        commandId: "c-approve-hang",
+        payload: {
+          type: "ResolvePermission",
+          projectId: "proj-to",
+          permissionId: pendingPermId,
+          decision: "approved",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-approve-hang");
+
+      const failedFrame = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === "t-hang" && op.turn.status === "failed",
+          ),
+        8_000,
+      );
+      expect(failedFrame.t).toBe("delta");
+      const failedTurn = server.commandQueue.getState().turns["t-hang"];
+      expect(failedTurn?.errorDetail).toContain("timed out after 250ms");
+      const firstEngineSessionId = failedTurn?.engineSessionId;
+      expect(typeof firstEngineSessionId).toBe("string");
+      const timedOutDbSession = server.mainDb.getLatestEngineSession("th-worker-to");
+      expect(timedOutDbSession?.id).toBe(firstEngineSessionId);
+      expect(timedOutDbSession?.status).toBe("crashed");
+
+      const firstPrompt = readJsonlLog(logPath).find(
+        (e) =>
+          e["event"] === "session_prompt" &&
+          String(e["promptText"] ?? "").includes("SCENARIO:HANG_UNTIL_KILLED_WITH_PERM"),
+      );
+      const firstPid = Number(firstPrompt?.["pid"]);
+      expect(Number.isInteger(firstPid) && firstPid > 0).toBe(true);
+
+      await expect
+        .poll(
+          () => {
+            try {
+              process.kill(firstPid, 0);
+              return false;
+            } catch (err) {
+              return (err as NodeJS.ErrnoException).code === "ESRCH";
+            }
+          },
+          { timeout: 5_000, interval: 25 },
+        )
+        .toBe(true);
+
+      const logsAfterTimeout = readJsonlLog(logPath);
+      expect(
+        logsAfterTimeout.some((e) => e["pid"] === firstPid && e["event"] === "session_cancel"),
+      ).toBe(true);
+
+      // Next turn must spawn a fresh ACP subprocess and complete cleanly.
+      client.send({
+        t: "command",
+        commandId: "c-recover",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-to",
+          threadId: "th-worker-to",
+          turnId: "t-recover",
+          userMessageId: "u-recover",
+          text: "follow up after timeout",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "t-recover" &&
+              op.turn.status === "completed",
+          ),
+        8_000,
+      );
+
+      const logsAfterRecover = readJsonlLog(logPath);
+      const secondPrompt = logsAfterRecover.find(
+        (e) =>
+          e["event"] === "session_prompt" &&
+          String(e["promptText"] ?? "").includes("follow up after timeout"),
+      );
+      const secondPid = Number(secondPrompt?.["pid"]);
+      expect(Number.isInteger(secondPid) && secondPid > 0).toBe(true);
+      expect(secondPid).not.toBe(firstPid);
+      expect(
+        logsAfterRecover.some((e) => e["pid"] === secondPid && e["event"] === "session_new"),
+      ).toBe(true);
+      expect(
+        logsAfterRecover.some((e) => e["pid"] === secondPid && e["event"] === "session_load"),
+      ).toBe(false);
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
 });

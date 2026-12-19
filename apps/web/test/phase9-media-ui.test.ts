@@ -1092,7 +1092,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       createdAt: 1,
       updatedAt: 1,
     };
-    const timeline = harness.mountChatTimeline({
+    const baseTimelineProps: Record<string, unknown> = {
       activity: {
         tasks: [],
         independent: [],
@@ -1159,14 +1159,75 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       },
       mediaDeliveryMode: "direct_http",
       mediaSession: session,
-    });
+    };
+    const timeline = harness.mountChatTimeline(baseTimelineProps);
     await flushMicrotasks(6);
     const strips = collectNodes(
       timeline.root,
       (n) => n.tag === "section" && n.props["aria-label"] === "Turn Media Strip",
     );
     expect(strips).toHaveLength(1);
+    expect(
+      collectNodes(timeline.root, (n) => n.props["data-turn-failure-alert"] === "true"),
+    ).toHaveLength(0);
+
     timeline.dispose();
+
+    // Coordinator and worker threads also render the failed-turn alert with errorDetail.
+    const failedTurn = {
+      id: "turn-failed",
+      threadId: "th-1",
+      engineSessionId: null,
+      triggerKind: "user",
+      trustLevel: "trusted",
+      status: "failed",
+      ordinal: 2,
+      startCheckpointRef: null,
+      endCheckpointRef: null,
+      errorKind: "UnknownEngineError",
+      errorDetail: 'ACP request "session/prompt" timed out after 120000ms',
+      startedAt: 2,
+      endedAt: 3,
+    } as const;
+    const coordTimeline = harness.mountChatTimeline({
+      ...baseTimelineProps,
+      thread: { ...thread, role: "coordinator" },
+      activeTurn: failedTurn,
+      newChat: false,
+    });
+    await flushMicrotasks(4);
+    const coordAlerts = collectNodes(
+      coordTimeline.root,
+      (n) => n.props["data-turn-failure-alert"] === "true",
+    );
+    expect(coordAlerts).toHaveLength(1);
+    expect(coordAlerts[0]?.props["role"]).toBe("alert");
+    expect(collectText(coordAlerts[0] as TestNode)).toContain("timed out after 120000ms");
+    coordTimeline.dispose();
+
+    const workerTimeline = harness.mountChatTimeline({
+      ...baseTimelineProps,
+      thread: { ...thread, role: "worker" },
+      activeTurn: failedTurn,
+      newChat: false,
+    });
+    await flushMicrotasks(4);
+    expect(
+      collectNodes(workerTimeline.root, (n) => n.props["data-turn-failure-alert"] === "true"),
+    ).toHaveLength(1);
+    workerTimeline.dispose();
+
+    const newChatTimeline = harness.mountChatTimeline({
+      ...baseTimelineProps,
+      thread: { ...thread, role: "coordinator" },
+      activeTurn: failedTurn,
+      newChat: true,
+    });
+    await flushMicrotasks(4);
+    expect(
+      collectNodes(newChatTimeline.root, (n) => n.props["data-turn-failure-alert"] === "true"),
+    ).toHaveLength(0);
+    newChatTimeline.dispose();
 
     // 4. EvidenceCard: renders <section aria-label="Captured Media"> above log digest
     const failedRun: VerificationRun = {

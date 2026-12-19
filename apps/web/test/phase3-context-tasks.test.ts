@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   formatCoordinatorViolationHeading,
   partitionThreadCoordinatorViolations,
+  shouldShowTurnFailureAlert,
 } from "../src/components/ChatTimeline.js";
 import {
   getContextEntriesByDoc,
@@ -609,4 +610,27 @@ it("finds published notes and sections across scripts without exposing pending p
   ]);
   expect(searchProjectContext(context, "未承認")).toEqual([]);
   expect(searchProjectContext(context, "  ")).toEqual([]);
+});
+
+it("shows the turn failure alert for failed turns on chat, coordinator, and worker threads", () => {
+  expect(
+    shouldShowTurnFailureAlert({ id: "th-1" }, { threadId: "th-1", status: "failed" }, false),
+  ).toBe(true);
+  expect(shouldShowTurnFailureAlert({ id: "th-1" }, { threadId: "th-1", status: "failed" })).toBe(
+    true,
+  );
+  expect(
+    shouldShowTurnFailureAlert({ id: "th-1" }, { threadId: "th-1", status: "failed" }, true),
+  ).toBe(false);
+  expect(
+    shouldShowTurnFailureAlert({ id: "th-1" }, { threadId: "th-other", status: "failed" }),
+  ).toBe(false);
+  expect(
+    shouldShowTurnFailureAlert({ id: "th-1" }, { threadId: "th-1", status: "completed" }),
+  ).toBe(false);
+  expect(
+    shouldShowTurnFailureAlert({ id: "th-1" }, { threadId: "th-1", status: "streaming" }),
+  ).toBe(false);
+  expect(shouldShowTurnFailureAlert(undefined, { threadId: "th-1", status: "failed" })).toBe(false);
+  expect(shouldShowTurnFailureAlert({ id: "th-1" }, undefined)).toBe(false);
 });
