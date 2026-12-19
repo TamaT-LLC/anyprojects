@@ -2,8 +2,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { resolveShikiLang } from "../src/diff-parser.js";
+import type { LocalFileReference } from "../src/file-references.js";
 import {
   getAllMarkdownBlocks,
   parseInlineMarkdown,
@@ -51,6 +52,7 @@ async function mountMarkdownRendererInSolid(
   initialText: string,
   initialStreaming = true,
   highlightClient?: ShikiHighlightClient,
+  resolveFileReferenceUrl?: (file: LocalFileReference) => string | null,
 ): Promise<MarkdownTestHarness> {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const webRoot = resolve(testDir, "..");
@@ -133,7 +135,7 @@ async function mountMarkdownRendererInSolid(
     import { createComponent, createElement, insert } from ${JSON.stringify(universalModuleId)};
     import { MarkdownRenderer } from ${JSON.stringify(rendererPath)};
 
-    export function mount(initialText, initialStreaming, highlightClient) {
+    export function mount(initialText, initialStreaming, highlightClient, resolveFileReferenceUrl) {
       let dispose = () => {};
       const root = createElement("div");
       const [text, setText] = createSignal(initialText);
@@ -150,6 +152,7 @@ async function mountMarkdownRendererInSolid(
               return streaming();
             },
             highlightClient,
+            resolveFileReferenceUrl,
           }),
         );
       });
@@ -228,9 +231,10 @@ async function mountMarkdownRendererInSolid(
       text: string,
       streaming: boolean,
       highlightClient?: ShikiHighlightClient,
+      resolveFileReferenceUrl?: (file: LocalFileReference) => string | null,
     ) => MarkdownTestHarness;
   };
-  return mod.mount(initialText, initialStreaming, highlightClient);
+  return mod.mount(initialText, initialStreaming, highlightClient, resolveFileReferenceUrl);
 }
 
 describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
@@ -298,6 +302,49 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
       { type: "link", label: "docs", href: "https://example.com" },
       { type: "text", value: " not [xss](javascript:alert(1))." },
     ]);
+  });
+
+  it("renders a streamed local file reference as a GitHub copy or a host-path action, never a file navigation", async () => {
+    const seed = "確認: [`画面.ts`](file:///host/repo/ui.ts#L12-L19";
+    const harness = await mountMarkdownRendererInSolid(seed, true, undefined, (file) =>
+      file.path === "/host/repo/ui.ts"
+        ? "https://github.com/acme/demo/blob/HEAD/ui.ts#L12-L19"
+        : null,
+    );
+    try {
+      expect(collectElementsByTag(harness.root, "a")).toHaveLength(0);
+      harness.setText(
+        `${seed})、[設定](file:///host/settings.txt)、[その他](data:text/html,plain)。`,
+      );
+      const links = collectElementsByTag(harness.root, "a");
+      expect(links.map((node) => node.props["href"])).toEqual([
+        "https://github.com/acme/demo/blob/HEAD/ui.ts#L12-L19",
+      ]);
+      expect(getTextContent(links[0] ?? harness.root)).toContain("画面.ts#L12-L19");
+      expect(getTextContent(harness.root)).not.toContain("file://");
+      expect(getTextContent(harness.root)).toContain("[その他](data:text/html,plain)");
+      const toggle = collectElementsByTag(harness.root, "button").find(
+        (node) => node.props["aria-label"] === "Show host path for 設定",
+      );
+      if (!toggle) throw new Error("Host path action not rendered");
+      expect(getTextContent(harness.root)).not.toContain("/host/settings.txt");
+      (toggle.props["onClick"] as () => void)();
+      expect(getTextContent(harness.root)).toContain("/host/settings.txt");
+      expect(collectElementsByTag(harness.root, "a")).toHaveLength(1);
+      const copy = collectElementsByTag(harness.root, "button").find(
+        (node) => getTextContent(node) === "Copy path",
+      );
+      if (!copy) throw new Error("Copy-path action not rendered");
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal("navigator", { clipboard: { writeText } });
+      (copy.props["onClick"] as () => void)();
+      await Promise.resolve();
+      expect(writeText).toHaveBeenCalledWith("/host/settings.txt");
+      expect(getTextContent(harness.root)).toContain("Path copied");
+    } finally {
+      vi.unstubAllGlobals();
+      harness.dispose();
+    }
   });
 
   it("handles tail rewrites, sealed-prefix edits, plain-text fast path, and CRLF cleanly", () => {

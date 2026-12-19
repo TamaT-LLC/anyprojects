@@ -444,3 +444,20 @@
     font-size: 12px;
   }
 }
+
+.ap-md-file-reference {
+  overflow-wrap: anywhere;
+}
+.ap-md-file-path-toggle {
+  margin-inline: 0.25em;
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+.ap-md-file-path {
+  display: block;
+  margin-block: 0.35em;
+}
+.ap-md-file-path .ap-md-inline-code {
+  user-select: text;
+}
