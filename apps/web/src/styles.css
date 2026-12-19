@@ -640,8 +640,11 @@
   }
   .ap-controls .ap-permission-field {
     order: 1;
+    display: grid;
+    gap: 8px;
     flex-basis: 100%;
     max-width: 100%;
+    padding-block: 8px 6px;
   }
   .ap-permission-label,
   .ap-permission-hint {
@@ -654,16 +657,15 @@
     align-items: center;
     gap: 6px;
     color: var(--muted);
-    margin: 2px 0 4px;
   }
   .ap-permission-mode {
-    min-height: 40px;
-    padding-inline: 8px;
+    min-height: 44px;
+    padding-inline: 12px;
     border-color: #ffffff2a;
   }
   .ap-permission-hint {
     color: var(--muted);
-    margin: 4px 0 0;
+    line-height: 1.5;
   }
 }
 .ap-permission-mode:disabled {
