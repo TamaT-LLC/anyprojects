@@ -1277,7 +1277,60 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     expect(coordAlerts).toHaveLength(1);
     expect(coordAlerts[0]?.props["role"]).toBe("alert");
     expect(collectText(coordAlerts[0] as TestNode)).toContain("timed out after 120000ms");
+    expect(collectText(coordAlerts[0] as TestNode)).toContain("Couldn’t get a response.");
     coordTimeline.dispose();
+
+    const onRetry = vi.fn();
+    const userMessage = {
+      kind: "message",
+      id: "u1",
+      threadId: thread.id,
+      turnId: failedTurn.id,
+      role: "user",
+      status: "complete",
+      text: "Check the build",
+    };
+    const timeoutTimeline = harness.mountChatTimeline({
+      ...baseTimelineProps,
+      thread: { ...thread, role: "coordinator" },
+      activeTurn: {
+        ...failedTurn,
+        errorKind: "TimeoutError",
+        errorDetail: "No response from claude for 180 seconds.",
+      },
+      itemIds: ["u1", "u2"],
+      items: {
+        u1: userMessage,
+        u2: { ...userMessage, id: "u2", turnId: "other", text: "Unrelated" },
+      },
+      onSendPrompt: onRetry,
+    });
+    await flushMicrotasks(4);
+    const alerts = collectNodes(timeoutTimeline.root, (n) =>
+      Boolean(
+        n.props["data-turn-failure-alert"] ||
+          n.props["data-empty-turn-alert"] ||
+          n.props["data-turn-interrupted-alert"],
+      ),
+    );
+    expect(alerts).toHaveLength(1);
+    const alertText = collectText(alerts[0] as TestNode);
+    expect(alertText).toContain("Timed out waiting for response.");
+    expect(alertText).toContain("No response from claude for 180 seconds.");
+    expect(alertText).not.toContain("Couldn’t get a response.");
+    const retries = collectNodes(
+      timeoutTimeline.root,
+      (n) => n.props["data-turn-retry-button"] === "true",
+    );
+    expect(retries).toHaveLength(1);
+    const retry = retries[0];
+    if (!retry) throw new Error("Expected Retry button");
+    expect(retry.props["disabled"]).toBeFalsy();
+    expect(onRetry).not.toHaveBeenCalled();
+    invokePropOrEvent(retry, "onClick");
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith(userMessage.text);
+    timeoutTimeline.dispose();
 
     const workerTimeline = harness.mountChatTimeline({
       ...baseTimelineProps,

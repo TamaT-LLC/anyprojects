@@ -12,6 +12,7 @@ import {
   extractMcpServerName,
   ProcessCrashedError,
   QuotaExceededError,
+  TimeoutError,
   UnknownEngineError,
 } from "../src/index.js";
 
@@ -1456,7 +1457,18 @@ describe("AcpSessionClient", () => {
     }
   });
 
-  it("unit-tests classifyAcpError directly across all four error kinds", () => {
+  it("prioritizes explicit timeouts over quota and authentication diagnostics", () => {
+    const timeout = classifyAcpError({
+      engine: "codex",
+      timedOut: true,
+      rpcCode: 429,
+      stderr: "401 Unauthorized: refresh token expired",
+    });
+    expect(timeout).toBeInstanceOf(TimeoutError);
+    expect(timeout).toMatchObject({ kind: "TimeoutError", timedOut: true });
+  });
+
+  it("classifies quota, authentication, process and unknown failures", () => {
     const quota = classifyAcpError({
       engine: "claude",
       stderr: "HTTP 429 rate_limit_error: please try again later",
@@ -2426,11 +2438,12 @@ describe("AcpSessionClient", () => {
       const rejection = promptPromise.catch((err: unknown) => err);
       await vi.advanceTimersByTimeAsync(500);
       const err = await rejection;
-      expect(err).toBeInstanceOf(UnknownEngineError);
-      expect((err as UnknownEngineError).timedOut).toBe(true);
-      expect((err as UnknownEngineError).message).toContain(
-        'ACP request "session/prompt" timed out after 500ms',
-      );
+      expect(err).toBeInstanceOf(TimeoutError);
+      expect(err).toMatchObject({
+        kind: "TimeoutError",
+        timedOut: true,
+        message: "No response from antigravity for 0.5 seconds.",
+      });
     } finally {
       vi.useRealTimers();
     }
@@ -2613,8 +2626,8 @@ describe("AcpSessionClient", () => {
 
       await vi.advanceTimersByTimeAsync(1);
       const err = await promptPromise;
-      expect(err).toBeInstanceOf(UnknownEngineError);
-      expect((err as UnknownEngineError).timedOut).toBe(true);
+      expect(err).toBeInstanceOf(TimeoutError);
+      expect(err).toMatchObject({ timedOut: true });
     } finally {
       vi.useRealTimers();
     }

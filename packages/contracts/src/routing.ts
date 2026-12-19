@@ -320,6 +320,7 @@ export function isAvailabilityErrorKind(errorKind: string | null | undefined): b
     case "QuotaExceededError":
     case "AuthExpiredError":
     case "ProcessCrashedError":
+    case "TimeoutError":
     case "quota_exceeded":
     case "rate_limited":
     case "auth_required":

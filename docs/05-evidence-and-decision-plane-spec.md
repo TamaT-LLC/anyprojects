@@ -259,7 +259,7 @@ sequenceDiagram
 2. `result.verificationSurfaceTouched === true`、`result.upstreamLockedTestsTouched === true`、またはスレッド／直近ターンの `trustLevel === "untrusted"`
 3. 同一スレッドの直前の失敗 `VerificationRun` と `result.logDigest` が一致（同一エラーの反復）
 4. 直前ターンが `TurnInterrupted` で終わっている（デーモン再起動・クラッシュ・手動停止時は絶対に自動再開しない）
-5. 担当エンジンの Circuit Breaker が `open`、または直近で可用性エラー（`QuotaExceededError` / `AuthExpiredError`）が発生している
+5. 担当エンジンの Circuit Breaker が `open`、または検証対象のターンか最新ターンに可用性エラー（`QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError`）がある
 6. **Base 進行起因の意味的競合失敗**: 同一 `headTreeHash` が旧 `baseSha` では既に `passed` しており、`baseSha` 更新後の自動再検証で `failed` になった場合（Worker の worktree は旧 `baseCommit` のままで新 `baseSha` 側の変更を持たず、エラーを再現できないため）。この場合は `Decision(kind: "repair_exhausted", reason: "base_advanced_failure")` を発行し、人間が「新 `baseSha` を Worker worktree へマージ同期して修復実行」を選択したときにのみ、`Semaphore(1)` 下で §2.2 `unmergeable` と同様に `newBaseSha` を第2親に含むマージ同期と `thread_worktrees.base_commit` 更新を行った上で修復ターンを開始する。
 
 * **人間限定のリセット規則（Coordinator `steer_worker` による上限迂回の防止）**:
