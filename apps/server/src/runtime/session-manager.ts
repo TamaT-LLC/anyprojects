@@ -64,6 +64,7 @@ import {
   resolveProjectRepairSettings,
   responseContainsFreeformInput,
   shouldAdvertiseFormElicitation,
+  summarizeToolOutput,
   tokenizeSingleShellFreeCommand,
   validateElicitationResponse,
 } from "@anyprojects/contracts";
@@ -313,6 +314,8 @@ interface ToolCallMetaEntry {
   rawInput?: unknown;
   normalizedToolName: string;
   normalizedSummary: string;
+  lastRawOutput?: unknown;
+  lastContent?: readonly unknown[];
   updatedCount: number;
 }
 
@@ -6858,6 +6861,9 @@ export class SessionManager {
           normalized.toolName !== prevMeta.normalizedToolName ||
           mergedToolKind !== prevMeta.persistedToolKind ||
           normalized.inputSummary !== prevMeta.normalizedSummary;
+        // ACP は両項目を別々に送るため、それぞれ最新の参照だけを保持し終端で要約する。
+        if (event.rawOutput !== undefined) prevMeta.lastRawOutput = event.rawOutput;
+        if (event.content !== undefined) prevMeta.lastContent = event.content;
         prevMeta.toolName = mergedToolName;
         prevMeta.toolKind = mergedToolKind;
         prevMeta.title = mergedTitle;
@@ -6895,6 +6901,7 @@ export class SessionManager {
         const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         let toolCallId = turnCtx.toolCallIdMap.get(event.toolCallId);
         let prevMeta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        turnCtx.toolCallMetaMap.delete(event.toolCallId);
         if (!toolCallId) {
           toolCallId = this.nextId();
           turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
@@ -6915,7 +6922,6 @@ export class SessionManager {
             normalizedSummary: normStart.inputSummary,
             updatedCount: 0,
           };
-          turnCtx.toolCallMetaMap.set(event.toolCallId, prevMeta);
           await this.commandQueue.enqueue({
             source: "runtime",
             command: {
@@ -6960,12 +6966,14 @@ export class SessionManager {
               toolKind: mergedToolKind,
               inputSummary: normalized.inputSummary,
             };
-            prevMeta.persistedToolKind = mergedToolKind;
-            prevMeta.normalizedToolName = normalized.toolName;
-            prevMeta.normalizedSummary = normalized.inputSummary;
           }
         }
 
+        const outputSummary = summarizeToolOutput(
+          event.rawOutput ?? prevMeta?.lastRawOutput,
+          event.content ?? prevMeta?.lastContent,
+          event.status,
+        );
         let outputBlobSha256: string | null = null;
         const outputPayload = event.rawOutput ?? event.content;
         if (outputPayload !== undefined) {
@@ -6992,6 +7000,7 @@ export class SessionManager {
             turnId,
             toolCallId,
             status: event.status,
+            outputSummary,
             outputBlobSha256,
             ...metadataUpdates,
           },

@@ -696,6 +696,19 @@ function ToolCallCard(props: {
               <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
                 <strong>{call.toolName}</strong> · {call.toolKind}
                 <div class="break-all mt-1 text-zinc-400">{call.inputSummary}</div>
+                <Show when={call.outputSummary}>
+                  {(output) => (
+                    <pre
+                      class={`mt-2 rounded border p-2 whitespace-pre-wrap break-all ${
+                        call.status === "failed"
+                          ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                          : "border-zinc-700 bg-zinc-950/50 text-zinc-300"
+                      }`}
+                    >
+                      {output()}
+                    </pre>
+                  )}
+                </Show>
               </li>
             )}
           </For>

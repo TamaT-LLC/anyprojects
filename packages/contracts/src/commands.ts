@@ -241,6 +241,7 @@ export interface RecordToolCallCompletedCommand {
   readonly turnId: string;
   readonly toolCallId: string;
   readonly status: "completed" | "failed" | "cancelled";
+  readonly outputSummary?: string | null;
   readonly outputBlobSha256?: string | null;
   readonly toolName?: string;
   readonly toolKind?: string;

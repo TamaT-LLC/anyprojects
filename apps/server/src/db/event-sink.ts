@@ -503,8 +503,8 @@ export class EventSink {
     this.stmtInsertToolCall = w.prepare(
       `INSERT INTO tool_calls
          (id, thread_id, turn_id, acp_tool_call_id, tool_name, tool_kind,
-          status, input_summary, output_blob_sha256, ordinal, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          status, input_summary, output_summary, output_blob_sha256, ordinal, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateToolCallMetadata = w.prepare(
       `UPDATE tool_calls
@@ -516,6 +516,7 @@ export class EventSink {
     this.stmtUpdateToolCallCompleted = w.prepare(
       `UPDATE tool_calls
        SET status = ?,
+           output_summary = ?,
            output_blob_sha256 = ?,
            tool_name = COALESCE(?, tool_name),
            tool_kind = COALESCE(?, tool_kind),
@@ -1182,6 +1183,7 @@ export class EventSink {
       toolKind: String(row.tool_kind),
       status: row.status as ToolCallItem["status"],
       inputSummary: String(row.input_summary),
+      outputSummary: (row.output_summary as string | null) ?? null,
       outputBlobSha256: (row.output_blob_sha256 as string | null) ?? null,
       ordinal: Number(row.ordinal),
       createdAt: Number(row.created_at),
@@ -1657,6 +1659,7 @@ export class EventSink {
           item.toolKind,
           item.status,
           item.inputSummary,
+          item.outputSummary ?? null,
           item.outputBlobSha256,
           ordinal,
           item.createdAt ?? event.createdAt,
@@ -1682,6 +1685,7 @@ export class EventSink {
       case "ToolCallCompleted": {
         const updatedRow = this.stmtUpdateToolCallCompleted.get(
           event.payload.status,
+          event.payload.outputSummary ?? null,
           event.payload.outputBlobSha256,
           event.payload.toolName ?? null,
           event.payload.toolKind ?? null,

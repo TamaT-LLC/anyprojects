@@ -500,6 +500,7 @@ export interface ToolCallItem {
   readonly toolKind: string;
   readonly status: ToolCallStatus;
   readonly inputSummary: string;
+  readonly outputSummary?: string | null;
   readonly outputBlobSha256: string | null;
   readonly ordinal?: number;
   readonly createdAt?: number;

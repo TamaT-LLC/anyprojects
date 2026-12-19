@@ -287,6 +287,7 @@ CREATE TABLE tool_calls (
   tool_kind TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
   input_summary TEXT NOT NULL,
+  output_summary TEXT,
   output_blob_sha256 TEXT REFERENCES blobs(sha256),
   ordinal INTEGER NOT NULL,
   created_at INTEGER NOT NULL
