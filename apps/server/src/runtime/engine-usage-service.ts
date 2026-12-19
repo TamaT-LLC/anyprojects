@@ -17,6 +17,7 @@ const DEFAULT_CONSUMPTION_CACHE_MS = 5_000;
 export interface EngineUsageServiceOptions {
   readonly mainDb: MainDb;
   readonly requestLiveQuota?: (engine: EngineId) => Promise<readonly EngineQuotaPool[] | null>;
+  readonly isEngineBusy?: (engine: EngineId) => boolean;
   readonly probeQuota?: (engine: EngineId) => Promise<EngineQuotaProbeResult>;
   readonly onUpdated?: (snapshot: EngineUsageSnapshot) => void;
   readonly now?: () => number;
@@ -33,6 +34,7 @@ export interface RefreshEngineUsageOptions {
 export class EngineUsageService {
   private readonly mainDb: MainDb;
   private readonly requestLiveQuota: EngineUsageServiceOptions["requestLiveQuota"];
+  private readonly isEngineBusy: EngineUsageServiceOptions["isEngineBusy"];
   private readonly probeQuota: (engine: EngineId) => Promise<EngineQuotaProbeResult>;
   private readonly onUpdated: EngineUsageServiceOptions["onUpdated"];
   private readonly now: () => number;
@@ -41,13 +43,20 @@ export class EngineUsageService {
   private readonly entries = new Map<EngineId, EngineUsageEntry>();
   private readonly inFlight = new Map<EngineId, Promise<void>>();
   private readonly lastProbeAttemptAt = new Map<EngineId, number>();
+  private readonly lastLiveOnlyAttemptAt = new Map<EngineId, number>();
   private consumptionCachedAt = 0;
   private updatedAt = 0;
 
   constructor(options: EngineUsageServiceOptions) {
     this.mainDb = options.mainDb;
     this.requestLiveQuota = options.requestLiveQuota;
-    this.probeQuota = options.probeQuota ?? ((engine) => probeEngineQuota(engine));
+    this.isEngineBusy = options.isEngineBusy;
+    this.probeQuota =
+      options.probeQuota ??
+      ((engine) =>
+        probeEngineQuota(engine, {
+          shouldAbortFallback: () => Boolean(this.isEngineBusy?.(engine)),
+        }));
     this.onUpdated = options.onUpdated;
     this.now = options.now ?? (() => Date.now());
     this.refreshCooldownMs = options.refreshCooldownMs ?? DEFAULT_REFRESH_COOLDOWN_MS;
@@ -138,6 +147,13 @@ export class EngineUsageService {
         // Protect CLIs from rapid-fire double clicks while still allowing responsive manual refresh.
         continue;
       }
+      const liveOnly = !allowSubprocessProbe || Boolean(this.isEngineBusy?.(engine));
+      if (liveOnly) {
+        const lastLiveOnly = this.lastLiveOnlyAttemptAt.get(engine) ?? 0;
+        if (lastLiveOnly > 0 && this.now() - lastLiveOnly < 3_000) {
+          continue;
+        }
+      }
       const task = Promise.resolve().then(() =>
         this.refreshSingleEngine(engine, allowSubprocessProbe),
       );
@@ -157,13 +173,13 @@ export class EngineUsageService {
     engine: EngineId,
     allowSubprocessProbe: boolean,
   ): Promise<void> {
-    this.lastProbeAttemptAt.set(engine, this.now());
     try {
       // 1. Prefer live ACP session when available (zero subprocess spawn).
       if (this.requestLiveQuota) {
         const livePools = await this.requestLiveQuota(engine).catch(() => null);
         if (livePools && livePools.length > 0) {
           const ts = this.now();
+          this.lastProbeAttemptAt.set(engine, ts);
           const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
           this.entries.set(engine, {
             ...prev,
@@ -177,11 +193,13 @@ export class EngineUsageService {
         }
       }
 
-      if (!allowSubprocessProbe) {
+      if (!allowSubprocessProbe || this.isEngineBusy?.(engine)) {
+        this.lastLiveOnlyAttemptAt.set(engine, this.now());
         return;
       }
 
-      // 2. Fallback to 0-token CLI/ACP probe when no live session answered.
+      this.lastProbeAttemptAt.set(engine, this.now());
+      // 2. Fallback to 0-token CLI/ACP probe when no live session answered and engine has no active turn.
       const probed = await this.probeQuota(engine);
       const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
       const ts = probed.fetchedAt || this.now();

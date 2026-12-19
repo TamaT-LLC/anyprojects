@@ -1,11 +1,9 @@
-import { execFile } from "node:child_process";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { execCliUsageCommand } from "@anyprojects/acp-adapters";
 import type { EngineId, ModelCatalog, ModelOption } from "@anyprojects/contracts";
 
-const run = promisify(execFile);
 const LIMIT = 128;
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i;
 const CONTROL_CHAR_RE = /\p{C}/u;
@@ -278,25 +276,32 @@ async function readCodexCacheFile(cachePath: string): Promise<ModelOption[]> {
   }
 }
 
-async function readModels(engine: "codex" | "antigravity" | "grok") {
+class BusyCliDeferredError extends Error {
+  constructor() {
+    super("CLI model probe deferred while engine is busy");
+  }
+}
+
+async function readCliModels(
+  engine: "codex" | "antigravity" | "grok",
+  runCli: typeof execCliUsageCommand = execCliUsageCommand,
+) {
   try {
     if (engine === "codex") {
-      const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
-      const cached = await readCodexCacheFile(join(home, "models_cache.json"));
-      if (cached.length) return cached;
-      const { stdout } = await run("codex", ["debug", "models", "--bundled"], {
+      const { stdout } = await runCli("codex", ["debug", "models", "--bundled"], {
         cwd: homedir(),
-        timeout: 4000,
+        timeoutMs: 4_000,
         maxBuffer: 4 * 1024 * 1024,
-        encoding: "utf8",
+        sigkillGraceMs: 500,
       });
       return codexModels(JSON.parse(stdout));
     }
-    const { stdout } = await run(engine === "antigravity" ? "agy" : "grok", ["models"], {
+    const { stdout } = await runCli(engine === "antigravity" ? "agy" : "grok", ["models"], {
       cwd: homedir(),
-      timeout: 6500,
+      // Keep strictly below apps/web ws-client loadModels 8,000ms deadline.
+      timeoutMs: 6_500,
       maxBuffer: 128 * 1024,
-      encoding: "utf8",
+      sigkillGraceMs: 500,
     });
     return cliModels(engine, stdout);
   } catch {
@@ -305,24 +310,59 @@ async function readModels(engine: "codex" | "antigravity" | "grok") {
   }
 }
 
+export interface CreateModelCatalogOptions {
+  readonly isEngineBusy?: (engine: EngineId) => boolean;
+  readonly ttlMs?: number;
+  readonly runCli?: typeof execCliUsageCommand;
+}
+
 /** 一覧を開いたときだけ取得する。同時要求をまとめ、会話ごとの候補はキャッシュしない。 */
-export function createModelCatalog(load = readModels) {
+export function createModelCatalog(
+  load?: (engine: "codex" | "antigravity" | "grok") => Promise<ModelOption[]>,
+  options?: CreateModelCatalogOptions,
+) {
+  const ttlMs = options?.ttlMs ?? 60_000;
+  const isEngineBusy = options?.isEngineBusy;
+  const runCli = options?.runCli ?? execCliUsageCommand;
   const cache = new Map<EngineId, { expires: number; pending: Promise<ModelCatalog> }>();
+  const lastNonEmpty = new Map<EngineId, ModelCatalog>();
   return (engine: EngineId): Promise<ModelCatalog> => {
     if (engine === "claude") return EMPTY_CATALOG_PROMISE;
     const now = Date.now();
     const cached = cache.get(engine);
     if (cached && cached.expires > now) return cached.pending;
-    const pending = load(engine).then(
-      (models) => ({ [engine]: { models } }),
+
+    const pending = (async (): Promise<ModelOption[]> => {
+      if (load === undefined && engine === "codex") {
+        const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
+        const cachedModels = await readCodexCacheFile(join(home, "models_cache.json"));
+        if (cachedModels.length > 0) {
+          return cachedModels;
+        }
+      }
+      if (isEngineBusy?.(engine)) {
+        throw new BusyCliDeferredError();
+      }
+      return load ? load(engine) : readCliModels(engine, runCli);
+    })().then(
+      (models) => {
+        const result: ModelCatalog = { [engine]: { models } };
+        if (models.length > 0) {
+          lastNonEmpty.set(engine, result);
+        }
+        return result;
+      },
       (err) => {
         if (cache.get(engine)?.pending === pending) {
           cache.delete(engine);
         }
+        if (err instanceof BusyCliDeferredError) {
+          return lastNonEmpty.get(engine) ?? { [engine]: { models: [] } };
+        }
         throw err;
       },
     );
-    cache.set(engine, { expires: now + 60_000, pending });
+    cache.set(engine, { expires: now + ttlMs, pending });
     return pending;
   };
 }

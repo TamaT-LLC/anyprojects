@@ -1324,6 +1324,26 @@ export class SessionManager {
     return out;
   }
 
+  hasActiveTurnForEngine(engine: EngineId): boolean {
+    const state = this.commandQueue.getState();
+    for (const [threadId, turnCtx] of this.activeTurns.entries()) {
+      if (turnCtx.finished) {
+        continue;
+      }
+      const handleEngine = turnCtx.sessionHandle?.engine ?? this.sessions.get(threadId)?.engine;
+      if ((handleEngine ?? state.threads[threadId]?.preferredEngine) === engine) {
+        return true;
+      }
+    }
+    for (const turn of this.commandQueue.getActiveTurns()) {
+      const handleEngine = this.sessions.get(turn.threadId)?.engine;
+      if ((handleEngine ?? state.threads[turn.threadId]?.preferredEngine) === engine) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async requestLiveQuotaForEngine(engine: EngineId): Promise<readonly EngineQuotaPool[] | null> {
     for (const handle of this.sessions.values()) {
       if (handle.engine !== engine || handle.client.isClosed()) {
@@ -1346,6 +1366,23 @@ export class SessionManager {
       ...options,
       currentModel: session.model ?? options.currentModel,
     };
+  }
+
+  getAnySessionModelOptionsForEngine(engine: EngineId) {
+    for (const session of this.sessions.values()) {
+      if (session.engine !== engine || session.client.isClosed()) {
+        continue;
+      }
+      const options = session.client.getModelOptions();
+      if (Array.isArray(options.models) && options.models.length > 0) {
+        return {
+          engine: session.engine,
+          ...options,
+          currentModel: session.model ?? options.currentModel,
+        };
+      }
+    }
+    return undefined;
   }
 
   getSessionAvailableCommands(threadId: string) {

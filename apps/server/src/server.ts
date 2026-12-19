@@ -565,15 +565,18 @@ export async function startAnyProjectsServer(
       diffBlobRegistry,
       startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
-        const catalog = createModelCatalog();
-        const commandCatalog = createCommandCatalog();
-        const localWsToken = await loadOrCreateLocalWsToken(dataDir);
         let wsGatewayRef: WsGateway | null = null;
         let sessionManagerRef: SessionManager | null = null;
+        const isEngineBusy = (engine: EngineId): boolean =>
+          sessionManagerRef?.hasActiveTurnForEngine(engine) ?? false;
+        const catalog = createModelCatalog(undefined, { isEngineBusy });
+        const commandCatalog = createCommandCatalog();
+        const localWsToken = await loadOrCreateLocalWsToken(dataDir);
         const engineUsageService = new EngineUsageService({
           mainDb,
           requestLiveQuota: (engine) =>
             sessionManagerRef?.requestLiveQuotaForEngine(engine) ?? Promise.resolve(null),
+          isEngineBusy,
           onUpdated: (usage) => {
             wsGatewayRef?.broadcastSystemEvent({
               type: "EngineUsageUpdated",
@@ -592,8 +595,22 @@ export async function startAnyProjectsServer(
             }),
           getModelCatalog: async (engine, threadId) => {
             const base = await catalog(engine);
-            const live = threadId ? sessionManager.getSessionModelOptions(threadId) : undefined;
-            return live?.engine === engine ? withSessionModels(base, live) : base;
+            const ownLive = threadId ? sessionManager.getSessionModelOptions(threadId) : undefined;
+            if (ownLive?.engine === engine) {
+              return withSessionModels(base, ownLive);
+            }
+            if ((base[engine]?.models.length ?? 0) === 0 && isEngineBusy(engine)) {
+              const fallbackLive = sessionManager.getAnySessionModelOptionsForEngine(engine);
+              if (fallbackLive?.engine === engine) {
+                return withSessionModels(base, {
+                  engine: fallbackLive.engine,
+                  models: fallbackLive.models,
+                  efforts: undefined,
+                  currentModel: null,
+                });
+              }
+            }
+            return base;
           },
           getCommandCatalog: async (engine, projectId, threadId) => {
             const repoRoots: string[] = [];
