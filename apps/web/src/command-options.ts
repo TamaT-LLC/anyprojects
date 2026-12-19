@@ -322,3 +322,20 @@ export function applyComposerCommandToDraft(
   }
   return `${option.template}${trimmedStart}`;
 }
+
+// Only reorder entries already visible in this catalog. Never revive stale commands.
+export function prioritizeRecentCommands(
+  options: readonly ComposerCommandOption[],
+  ids: readonly string[],
+): readonly ComposerCommandOption[] {
+  const remaining = new Map(options.map((option) => [option.id, option]));
+  const recent: ComposerCommandOption[] = [];
+  for (const id of ids) {
+    const option = remaining.get(id);
+    if (option) {
+      recent.push(option);
+      remaining.delete(id);
+    }
+  }
+  return [...recent, ...remaining.values()];
+}

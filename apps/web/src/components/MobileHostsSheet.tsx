@@ -4,7 +4,15 @@ import {
   type PushSubscriptionFilter,
 } from "@anyprojects/contracts";
 import { Fingerprint, QrCode, RefreshCw, Route, Server, ShieldCheck, Trash2, X } from "lucide";
-import { createEffect, createMemo, createSelector, For, onCleanup, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSelector,
+  createSignal,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
 import type {
   MobileHostSummary,
   MobilePushSettings,
@@ -208,6 +216,7 @@ export interface MobileHostsSheetProps {
     | ((hostId: string, transport: MobileRouteTransport | "auto") => void)
     | undefined;
   readonly onToggleBiometrics: (hostId: string, enabled: boolean) => void;
+  readonly onOpenNotificationSettings?: (() => Promise<void>) | undefined;
   readonly onUpdatePushSettings: (
     hostId: string,
     patch: {
@@ -228,6 +237,7 @@ function areStringArraysEqual(a: readonly string[], b: readonly string[]): boole
 }
 
 export function MobileHostsSheet(props: MobileHostsSheetProps) {
+  const [settingsFailed, setSettingsFailed] = createSignal(false);
   const hostById = createMemo(() => {
     const map = new Map<string, MobileHostSummary>();
     for (const host of props.hosts) {
@@ -634,6 +644,23 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                           >
                             Notifications are disabled in OS Settings. Enable notifications for
                             AnyProjects in system settings to receive alerts.
+                            <Show when={props.onOpenNotificationSettings}>
+                              {(open) => (
+                                <button
+                                  type="button"
+                                  class="block text-sm font-semibold underline"
+                                  onClick={() => {
+                                    setSettingsFailed(false);
+                                    void open()().catch(() => setSettingsFailed(true));
+                                  }}
+                                >
+                                  Open notification settings
+                                </button>
+                              )}
+                            </Show>
+                            <Show when={settingsFailed()}>
+                              Open Settings → Apps → AnyProjects → Notifications.
+                            </Show>
                           </p>
                         </Show>
 

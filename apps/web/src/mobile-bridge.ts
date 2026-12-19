@@ -113,6 +113,7 @@ export interface MobilePlatformBridge {
   onReconnectRequested?:
     | ((cb: (sourceSnapshotSeq?: number) => void) => MobileUnsubscribe)
     | undefined;
+  openNotificationSettings?(): Promise<void>;
   getPushSettings(hostId: string): Promise<MobilePushSettings> | MobilePushSettings;
   updatePushSettings(
     hostId: string,

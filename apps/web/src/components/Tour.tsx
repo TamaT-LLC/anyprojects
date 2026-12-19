@@ -178,7 +178,7 @@ export function TourButton(props: { sidebar?: boolean; onOpen: () => void }) {
       aria-haspopup="dialog"
       onClick={props.onOpen}
     >
-      <Icon name={Compass} size={16} /> 使い方ツアー
+      <Icon name={Compass} size={16} /> Product tour
     </button>
   );
 }
@@ -201,7 +201,7 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
   }
   const last = () => index() === steps().length - 1;
   return (
-    <ConfirmationDialog title="使い方ツアー" onClose={props.onClose}>
+    <ConfirmationDialog title="Product tour" onClose={props.onClose}>
       <Show
         when={!story()}
         fallback={

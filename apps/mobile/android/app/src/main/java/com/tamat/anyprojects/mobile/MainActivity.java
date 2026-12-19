@@ -1,6 +1,11 @@
 package com.tamat.anyprojects.mobile;
 
 import android.content.Context;
+import android.content.Intent;
+import android.provider.Settings;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.Logger;
 import com.getcapacitor.Plugin;
@@ -14,8 +19,24 @@ public class MainActivity extends BridgeActivity {
     static final String PUSH_NOTIFICATIONS_PLUGIN_CLASS =
         "com.capacitorjs.plugins.pushnotifications.PushNotificationsPlugin";
 
+    @CapacitorPlugin(name = "NotificationSettings")
+    public static class NotificationSettingsPlugin extends Plugin {
+        @PluginMethod
+        public void open(PluginCall call) {
+            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+            try {
+                getActivity().startActivity(intent);
+                call.resolve();
+            } catch (RuntimeException ex) {
+                call.reject("Unable to open notification settings", ex);
+            }
+        }
+    }
+
     @Override
     protected void load() {
+        initialPlugins.add(NotificationSettingsPlugin.class);
         if (!isFirebaseConfigured()) {
             Logger.info(
                 "Firebase is not configured (missing google-services.json); replacing PushNotificationsPlugin with safe no-op plugin."
