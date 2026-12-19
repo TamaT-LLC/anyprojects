@@ -751,6 +751,7 @@ export function App() {
     ...(mobileBridge?.createSocket ? { createSocket: mobileBridge.createSocket } : {}),
     initialProjectId: initialScope,
     autoConnect: shouldAutoConnectWs,
+    requireFreshMobileSnapshot: mobileBridge !== null,
   });
 
   const mediaRestoreListeners = new Set<() => void>();
@@ -1665,6 +1666,19 @@ export function App() {
   };
 
   const isConnected = () => wsClient?.status() === "connected";
+  const isWorkspaceCurrent = () => isConnected() && (wsClient?.isMobileWorkspaceCurrent() ?? false);
+  const mobileSyncNotice = () =>
+    mobileBridge !== null && !isWorkspaceCurrent()
+      ? {
+          transportConnected: isConnected(),
+          lastConfirmedAt: wsClient?.mobileLastConfirmedAt() ?? null,
+        }
+      : undefined;
+
+  const reconnectWorkspace = () => {
+    if (!disconnectedForMissingUrl) wsClient?.reconnectNow();
+    else if (mobileBridge) setMobileHostsOpen(true);
+  };
 
   // --- Phase 5: remote auth / supervisor scope / subscriptions / daemon drain ---
   const authState = (): RemoteAuthState => wsClient?.authState() ?? "ok";
@@ -2015,7 +2029,7 @@ export function App() {
     const projectId = store.state.projectId;
     if (store.state.composingChat) {
       const thread = composerThread();
-      if (!thread || !text.trim() || startingChat()) return;
+      if (!thread || !text.trim() || startingChat()) return false;
       const threadId = ulid();
       const result = wsClient?.sendChatCommand({
         type: "StartChat",
@@ -2037,13 +2051,13 @@ export function App() {
           submitted: currentThreadDraft(),
         });
       }
-      return;
+      return result?.sent ?? false;
     }
     const threadId = store.state.selectedThreadId;
     if (!projectId || !threadId) {
-      return;
+      return false;
     }
-    wsClient?.sendPrompt({ projectId, threadId, text });
+    return wsClient?.sendPrompt({ projectId, threadId, text }).sent ?? false;
   };
 
   const handleCancelTurn = (turnId: string) => {
@@ -2804,12 +2818,8 @@ export function App() {
                   onSelectArena={handleSelectArena}
                   onOpenDiff={openThreadDiff}
                   startingComparison={startingComparison()}
-                  showApprovalNotice={!panels.right()}
-                  onReconnect={() => {
-                    if (!disconnectedForMissingUrl) {
-                      wsClient?.connect();
-                    }
-                  }}
+                  showApprovalNotice={(!mobileBridge || isWorkspaceCurrent()) && !panels.right()}
+                  onReconnect={reconnectWorkspace}
                   projectCount={projectsList().length}
                   worktreeBranch={selectedWorktree()?.branchName ?? undefined}
                   thread={composerThread()}
@@ -2830,7 +2840,8 @@ export function App() {
                   coordinatorViolations={store.state.coordinatorViolations}
                   onDismissCoordinatorViolation={(id) => store.dismissCoordinatorViolation(id)}
                   lastError={store.state.lastError}
-                  isConnected={isConnected()}
+                  isConnected={isWorkspaceCurrent()}
+                  mobileSyncNotice={mobileSyncNotice()}
                   focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
                   onComposerFocused={() => setFocusThreadId(undefined)}
                   hasProjectGoal={!!projectContext().docs.goal?.sections.length}
@@ -2970,7 +2981,9 @@ export function App() {
             prs={selectedPrs()}
             prsByThread={store.state.prs}
             defaultBaseBranch={reviewRepository()?.defaultBaseBranch ?? "main"}
-            isConnected={isConnected()}
+            isConnected={isWorkspaceCurrent()}
+            mobileSyncNotice={mobileSyncNotice()}
+            onReconnectWorkspace={reconnectWorkspace}
             isCreatingPr={isCreatingPr()}
             reviewProposals={reviewProposals()}
             onToggleProposals={() => openPanel("context", !reviewProposals())}

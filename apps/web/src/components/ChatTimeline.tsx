@@ -73,6 +73,7 @@ import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 import { LazyPanelBoundary } from "./LazyBoundary.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MediaGallery, useMediaContext } from "./MediaGallery.js";
+import { MobileSyncNotice, type MobileSyncNoticeState } from "./MobileSyncNotice.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
@@ -262,6 +263,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onDismissCoordinatorViolation?: ((violationId: string) => void) | undefined;
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
+  readonly mobileSyncNotice?: MobileSyncNoticeState | undefined;
   readonly focusComposer: boolean;
   readonly onComposerFocused: () => void;
   readonly hasProjectGoal: boolean;
@@ -269,7 +271,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onOpenTour: () => void;
   readonly onRequestCreateProject?: (connect: boolean) => void;
   readonly repositories: readonly ProjectRepository[];
-  readonly onSendPrompt: (text: string) => void;
+  readonly onSendPrompt: (text: string) => boolean;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
   readonly onStartArena: (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => void;
@@ -1042,7 +1044,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
     if (isChat()) {
       if (props.newChat && props.startingChat) return;
-      props.onSendPrompt(text);
+      if (!props.onSendPrompt(text)) return;
       // 初回送信時は作成の応答を受け取るまで下書きを残す。
       if (!props.newChat) setDraft("");
       setShowCommands(undefined);
@@ -1094,7 +1096,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         return;
       }
       case "prompt":
-        props.onSendPrompt(text);
+        if (!props.onSendPrompt(text)) return;
         break;
     }
 
@@ -1172,7 +1174,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   return (
     <div class="ap-chat" data-welcome={welcome()}>
-      <Show when={!props.isConnected}>
+      <Show when={props.mobileSyncNotice}>
+        {(notice) => <MobileSyncNotice state={notice()} onReconnect={props.onReconnect} />}
+      </Show>
+      <Show when={!props.isConnected && !props.mobileSyncNotice}>
         <div
           role="status"
           class="flex items-center justify-center gap-4 bg-amber-500/10 p-2 text-sm text-amber-100"
@@ -1577,7 +1582,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <Show when={props.thread?.finishNextSteps}>{(steps) => <p>{steps()}</p>}</Show>
               </div>
             </Show>
-            <Show when={shouldShowTurnFailureAlert(props.thread, props.activeTurn, props.newChat)}>
+            <Show
+              when={
+                !props.mobileSyncNotice &&
+                shouldShowTurnFailureAlert(props.thread, props.activeTurn, props.newChat)
+              }
+            >
               <div
                 role="alert"
                 data-turn-failure-alert="true"
@@ -1591,7 +1601,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 </Show>
               </div>
             </Show>
-            <Show when={isTurnActive()}>
+            <Show when={isTurnActive() && !props.mobileSyncNotice}>
               <div class="ap-working" role="status">
                 <span class="animate-pulse" />
                 Working…
