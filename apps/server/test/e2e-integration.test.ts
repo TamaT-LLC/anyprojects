@@ -400,6 +400,77 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
     }
   });
 
+  it("未所属 Chat のモード変更を WS で保存し、次の ACP 実行要求を自動承認する", async () => {
+    const dir = makeTempDir("anyprojects-e2e-permission-");
+    const logPath = join(dir, "permission.log");
+    const mock = writeMockAcpScript(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: { codex: { engine: "codex", command: process.execPath, args: [mock] } },
+    });
+    activeServers.push(server);
+    const client = await TestWsClient.connect(server.wsUrl);
+    const send = async (commandId: string, payload: ClientCommandPayload) => {
+      client.send({ t: "command", commandId, payload });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === commandId && f.ok);
+    };
+    const completed = (id: string) =>
+      client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === id && op.turn.status === "completed",
+          ),
+      );
+    try {
+      client.send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: ["c"] });
+      await client.waitFor((f) => f.t === "snapshot");
+      await send("new", {
+        type: "StartChat",
+        threadId: "c",
+        turnId: "t1",
+        userMessageId: "u1",
+        text: "hello",
+        engine: "codex",
+      });
+      await completed("t1");
+      await send("mode", {
+        type: "UpdateThreadPermissionMode",
+        projectId: CHAT_SCOPE,
+        threadId: "c",
+        permissionMode: "auto_worktree",
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "thread.upserted" &&
+              op.thread.id === "c" &&
+              op.thread.permissionMode === "auto_worktree",
+          ),
+      );
+      await send("prompt", {
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "c",
+        turnId: "t2",
+        userMessageId: "u2",
+        text: "SCENARIO:PERM_APPROVE",
+      });
+      await completed("t2");
+      expect(readFileSync(logPath, "utf8")).toContain("allow_once");
+      expect(
+        Object.keys(server.mainDb.readWorkspaceSnapshot(CHAT_SCOPE).state.permissions),
+      ).toHaveLength(0);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("複数の購読先を更新し、移動時は履歴と作業場所を保って権限とプロンプトを切り替える", async () => {
     const dir = makeTempDir("anyprojects-e2e-chat-");
     const logPath = join(dir, "chats.log");

@@ -11,6 +11,7 @@ import type {
   MessageItem,
   Permission,
   PermissionDecision,
+  PermissionMode,
   Project,
   ProjectRepository,
   PullRequestInfo,
@@ -122,6 +123,14 @@ export type MainChatMigratedEvent = DomainEventBase<
     readonly coordinator: Thread;
     readonly nextChipOrdinal: number;
     readonly historyThroughSeq: number;
+  }
+>;
+
+export type ThreadPermissionModeUpdatedEvent = DomainEventBase<
+  "ThreadPermissionModeUpdated",
+  {
+    readonly threadId: string;
+    readonly permissionMode: PermissionMode | null;
   }
 >;
 
@@ -912,6 +921,7 @@ export type DomainEvent =
   | ChatMovedEvent
   | LibraryItemChangedEvent
   | MainChatMigratedEvent
+  | ThreadPermissionModeUpdatedEvent
   | ThreadEngineSwitchedEvent
   | ThreadStatusChangedEvent
   | TurnRequestedEvent

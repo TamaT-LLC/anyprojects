@@ -9,6 +9,7 @@ import {
   type ExecutionPlanNode,
   type IntegrationTrain,
   inferModelFamily,
+  isPermissionMode,
   type MediaArtifact,
   type ModelFamily,
   type OutboxEffect,
@@ -205,6 +206,7 @@ export class EventSink {
   private readonly stmtUpdateElicitationDeliveryStatus: Database.Statement;
   private readonly stmtUpdateElicitationStatus: Database.Statement;
 
+  private readonly stmtUpdateThreadPermissionMode: Database.Statement;
   private readonly stmtUpdateProjectSettings: Database.Statement;
   private readonly stmtUpdateThreadRouting: Database.Statement;
   private readonly stmtUpdateThreadReminderScheduled: Database.Statement;
@@ -291,9 +293,9 @@ export class EventSink {
          (id, name, default_coordinator_engine, default_worker_engine,
           auto_failover_enabled, max_concurrent_workers, max_autonomous_turns,
           worktree_setup_script, routing_preset, require_independent_review,
-          slot_profile_overrides_json, auto_repair_enabled, max_repair_attempts,
+          slot_profile_overrides_json, auto_repair_enabled, max_repair_attempts, permission_mode,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
@@ -349,11 +351,11 @@ export class EventSink {
       `INSERT INTO threads
          (id, project_id, repo_id, role, origin, arena_group_id, parent_thread_id,
           fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
-          status, read_only, requires_worktree, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
+          status, read_only, permission_mode, requires_worktree, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
           latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
           repair_attempts_since_user, pending_verification_turn_id, plan_id, plan_node_id,
           revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
@@ -550,13 +552,16 @@ export class EventSink {
        RETURNING *`,
     );
 
+    this.stmtUpdateThreadPermissionMode = w.prepare(
+      "UPDATE threads SET permission_mode = ?, revision = revision + 1, updated_at = ? WHERE id = ? RETURNING *",
+    );
     this.stmtUpdateProjectSettings = w.prepare(
       `UPDATE projects
        SET auto_failover_enabled = ?, worktree_setup_script = ?,
            max_concurrent_workers = ?, max_autonomous_turns = ?,
            routing_preset = ?, require_independent_review = ?,
            slot_profile_overrides_json = ?,
-           auto_repair_enabled = ?, max_repair_attempts = ?,
+           auto_repair_enabled = ?, max_repair_attempts = ?, permission_mode = ?,
            updated_at = ?
        WHERE id = ?`,
     );
@@ -1095,6 +1100,7 @@ export class EventSink {
       preferredModel: (row.preferred_model as string | null) ?? null,
       preferredEffort: (row.preferred_effort as string | null) ?? null,
       status: row.status as Thread["status"],
+      permissionMode: isPermissionMode(row.permission_mode) ? row.permission_mode : null,
       ...(Number(row.read_only ?? 0) !== 0 ? { readOnly: true } : {}),
       ...(row.requires_worktree ? { requiresWorktree: true } : {}),
       ...(Number(row.requires_detached_worktree ?? 0) !== 0
@@ -1236,6 +1242,7 @@ export class EventSink {
           project.slotProfileOverrides ? JSON.stringify(project.slotProfileOverrides) : null,
           project.autoRepairEnabled ? 1 : 0,
           project.maxRepairAttempts ?? 2,
+          project.permissionMode ?? "standard",
           project.createdAt,
           project.updatedAt,
         );
@@ -1397,6 +1404,17 @@ export class EventSink {
         break;
       }
 
+      case "ThreadPermissionModeUpdated": {
+        const updated = this.mapThreadRow(
+          this.stmtUpdateThreadPermissionMode.get(
+            event.payload.permissionMode,
+            event.createdAt,
+            event.payload.threadId,
+          ) as Record<string, unknown> | undefined,
+        );
+        if (updated) ops.push({ op: "thread.upserted", thread: updated });
+        break;
+      }
       case "ThreadEngineSwitched": {
         const prev = this.readThreadProjection(event.payload.threadId);
         let nextFamiliesJson: string | null = null;
@@ -2061,6 +2079,7 @@ export class EventSink {
           project.slotProfileOverrides ? JSON.stringify(project.slotProfileOverrides) : null,
           project.autoRepairEnabled ? 1 : 0,
           project.maxRepairAttempts ?? 2,
+          project.permissionMode ?? "standard",
           project.updatedAt,
           project.id,
         );
@@ -2578,6 +2597,7 @@ export class EventSink {
       thread.preferredEffort,
       thread.status,
       thread.readOnly ? 1 : 0,
+      thread.permissionMode ?? null,
       thread.requiresWorktree ? 1 : 0,
       thread.requiresDetachedWorktree ? 1 : 0,
       thread.routing ? JSON.stringify(thread.routing) : null,

@@ -80,6 +80,7 @@ import {
   ALL_ROUTING_SLOTS,
   CHAT_SCOPE,
   isHidden,
+  isPermissionMode,
   isTrashExpired,
   MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
 } from "@anyprojects/contracts";
@@ -139,7 +140,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 12;
+const MAIN_DB_SCHEMA_VERSION = 13;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -427,6 +428,7 @@ interface RawProjectRow extends LibraryRow {
   require_independent_review?: number | null;
   slot_profile_overrides_json?: string | null;
   auto_repair_enabled?: number | null;
+  permission_mode?: string;
   max_repair_attempts?: number | null;
   created_at: number;
   updated_at: number;
@@ -457,6 +459,7 @@ interface RawThreadRow extends LibraryRow {
   preferred_model: string | null;
   preferred_effort: string | null;
   status: Thread["status"];
+  permission_mode?: string | null;
   read_only?: number;
   requires_worktree: number;
   requires_detached_worktree?: number;
@@ -807,6 +810,7 @@ function mapProject(row: RawProjectRow): Project {
       row.auto_repair_enabled !== undefined && row.auto_repair_enabled !== null
         ? row.auto_repair_enabled !== 0
         : false,
+    permissionMode: isPermissionMode(row.permission_mode) ? row.permission_mode : "standard",
     maxRepairAttempts: (row.max_repair_attempts === 1 ||
     row.max_repair_attempts === 2 ||
     row.max_repair_attempts === 3
@@ -890,6 +894,7 @@ function mapThread(row: RawThreadRow): Thread {
     preferredEffort: row.preferred_effort,
     status: row.status,
     ...(row.role === "worker" ? { repoId: row.repo_id } : {}),
+    permissionMode: isPermissionMode(row.permission_mode) ? row.permission_mode : null,
     ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
     ...(row.requires_worktree ? { requiresWorktree: true } : {}),
     ...(row.requires_detached_worktree !== undefined && row.requires_detached_worktree !== 0
@@ -1246,9 +1251,9 @@ export class MainDb {
             .prepare(
               `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
-                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
-                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity')) +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
@@ -1282,7 +1287,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 46;
+      ) === 48;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);

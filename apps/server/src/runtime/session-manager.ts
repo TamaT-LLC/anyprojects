@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -51,11 +51,14 @@ import {
   buildPresetPolicy,
   CHAT_SCOPE,
   inferElicitationSourceKind,
+  inspectCommandForAutoWorktree,
   isElicitationAction,
   isElicitationAllowedForTurn,
   isHidden,
   matchesExtraAllowedCommands,
+  type PermissionMode,
   redactSecretElicitationContent,
+  resolveEffectivePermissionMode,
   resolveProjectRepairSettings,
   responseContainsFreeformInput,
   shouldAdvertiseFormElicitation,
@@ -613,7 +616,44 @@ function areCommandRawInputPathsWithinWorktree(rawInput: unknown, worktreePath: 
 
 export type PermissionPolicyOutcome = "auto_allow" | "deny_coordinator" | "escalate";
 
+function isLocalWorktreeCommand(rawInput: unknown, worktree: string): boolean {
+  const inspection = inspectCommandForAutoWorktree(rawInput);
+  if (!inspection.safe) return false;
+  try {
+    const root = realpathSync(worktree);
+    const cwd = resolve(root, inspection.cwd ?? ".");
+    // 作業領域の外にあるリンク自体の削除・移動も禁止する。
+    const inside = (target: string) =>
+      [root, resolve(worktree)].some((base) => {
+        const rel = relative(base, target);
+        return !isAbsolute(rel) && !rel.startsWith("..");
+      });
+    if (!inside(cwd)) return false;
+    if (!statSync(cwd).isDirectory() || !areAllPathsInsideDirectory([cwd], root)) return false;
+    const paths = [...inspection.candidatePaths, ...extractCandidatePathsFromRawInput(rawInput)];
+    const targets: string[] = [];
+    for (const path of paths) {
+      if (path.startsWith("~") || path.split("/").includes("..")) return false;
+      const target = resolve(cwd, path);
+      if (!inside(target)) return false;
+      // 新規ファイルは許可するが、リンク切れや権限エラーを未作成扱いしない。
+      let ancestor = target;
+      while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
+        const parent = dirname(ancestor);
+        if (parent === ancestor) return false;
+        ancestor = parent;
+      }
+      realpathSync(ancestor);
+      targets.push(target);
+    }
+    return areAllPathsInsideDirectory(targets, root);
+  } catch {
+    return false;
+  }
+}
+
 export function evaluatePermissionPolicy(params: {
+  readonly permissionMode?: PermissionMode;
   readonly role: ThreadRole;
   readonly toolName: string;
   readonly toolKind: string;
@@ -658,11 +698,26 @@ export function evaluatePermissionPolicy(params: {
     return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
   }
 
+  if (
+    params.trustLevel === "trusted" &&
+    !params.readOnly &&
+    (params.role === "worker" || params.role === "chat")
+  ) {
+    if (params.permissionMode === "auto_trusted") return "auto_allow";
+    if (
+      params.permissionMode === "auto_worktree" &&
+      params.toolKind === "execute" &&
+      params.worktreePath &&
+      isLocalWorktreeCommand(params.rawInput, params.worktreePath)
+    )
+      return "auto_allow";
+  }
+
   // Worker policy (docs/03 §3.2):
   // - Auto-allow reads/writes strictly inside the assigned worktreePath
   // - Escalate writes outside worktreePath, execute (git push / destructive cmds), fetch, or unknown
   if (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind)) {
-    if (!params.worktreePath || params.trustLevel === "untrusted") {
+    if (!params.worktreePath || params.trustLevel !== "trusted") {
       // Untrusted turns (Lean `evaluateToolPolicy .worker .untrusted .write`) require a human.
       return "escalate";
     }
@@ -686,7 +741,7 @@ export function evaluatePermissionPolicy(params: {
 
   if (
     params.toolKind === "execute" &&
-    params.trustLevel !== "untrusted" &&
+    params.trustLevel === "trusted" &&
     params.worktreePath &&
     params.extraAllowedCommands &&
     params.extraAllowedCommands.length > 0 &&
@@ -6696,7 +6751,13 @@ export class SessionManager {
         const thread = state.threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
         const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId);
-        const activeTurnTrust = resolveThreadTrustLevel(state, threadId, turnId);
+        const turn = state.turns[turnId];
+        const activeTurnTrust =
+          thread?.projectId === projectId &&
+          turn?.threadId === threadId &&
+          turn.trustLevel === "trusted"
+            ? resolveThreadTrustLevel(state, threadId, turnId)
+            : "untrusted";
         const activePlan = thread?.planId ? state.executionPlans[thread.planId] : undefined;
         const extraAllowedCommands =
           activePlan && activePlan.status === "running" && activeTurnTrust !== "untrusted"
@@ -6710,6 +6771,7 @@ export class SessionManager {
           hasExplicitToolName,
         });
         const policy = evaluatePermissionPolicy({
+          permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
           role,
           toolName: event.toolName,
           toolKind: event.toolKind,

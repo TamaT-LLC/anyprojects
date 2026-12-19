@@ -15,6 +15,7 @@ import {
   type MediaTicketTarget,
   type ModelCatalog,
   type PermissionDecision,
+  type PermissionMode,
   type PushPlatform,
   type PushPrivacyMode,
   type PushSubscriptionFilter,
@@ -2120,7 +2121,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
 
+  function updateThreadPermissionMode(input: {
+    projectId: string;
+    threadId: string;
+    permissionMode: PermissionMode | null;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "UpdateThreadPermissionMode",
+      threadId: input.threadId,
+    });
+    return sendCommand({ type: "UpdateThreadPermissionMode", ...input }, commandId);
+  }
+
   function updateProjectSettings(input: {
+    readonly permissionMode?: PermissionMode;
     readonly projectId: string;
     readonly autoFailoverEnabled?: boolean;
     readonly worktreeSetupScript?: string | null;
@@ -2141,6 +2157,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       {
         type: "UpdateProjectSettings",
         projectId: input.projectId,
+        ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
         ...(input.autoFailoverEnabled !== undefined
           ? { autoFailoverEnabled: input.autoFailoverEnabled }
           : {}),
@@ -2600,6 +2617,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     acceptFailover,
     dismissFailover,
     updateProjectSettings,
+    updateThreadPermissionMode,
     updateRepositoryVerificationSpec,
     runVerification,
     resolveDecision,

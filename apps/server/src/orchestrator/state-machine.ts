@@ -31,6 +31,7 @@ import {
   isAvailabilityErrorKind,
   isElicitationAllowedForTurn,
   isHidden,
+  isPermissionMode,
   isTrashExpired,
   isValidCronExpression,
   LIBRARY_NAME_MAX_LENGTH,
@@ -217,6 +218,7 @@ export interface DecisionResult {
 }
 
 export type OrchestratorErrorCode =
+  | "INVALID_INPUT"
   | "NOT_FOUND"
   | "ALREADY_EXISTS"
   | "INVALID_TURN_TRANSITION"
@@ -2553,6 +2555,18 @@ function applyEventsToState(
             }
           }
         }
+        break;
+      }
+
+      case "ThreadPermissionModeUpdated": {
+        const existing = threads[event.payload.threadId];
+        if (existing)
+          mutThreads()[existing.id] = {
+            ...existing,
+            permissionMode: event.payload.permissionMode,
+            revision: existing.revision + 1,
+            updatedAt: event.createdAt,
+          };
         break;
       }
 
@@ -6864,6 +6878,32 @@ export function decide(
           },
         });
       }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "UpdateThreadPermissionMode": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError("NOT_FOUND", "Thread not found in project");
+      }
+      if (thread.role === "coordinator" || thread.readOnly) {
+        throw new OrchestratorError("INVALID_STATE", "Thread cannot override permissions");
+      }
+      if (command.permissionMode !== null && !isPermissionMode(command.permissionMode)) {
+        throw new OrchestratorError("INVALID_INPUT", "Invalid permissionMode");
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "ThreadPermissionModeUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { threadId: thread.id, permissionMode: command.permissionMode },
+      });
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -11680,6 +11720,9 @@ export function decide(
     }
 
     case "UpdateProjectSettings": {
+      if (command.permissionMode !== undefined && !isPermissionMode(command.permissionMode)) {
+        throw new OrchestratorError("INVALID_INPUT", "Invalid permissionMode");
+      }
       const project = state.projects[command.projectId];
       if (!project) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
@@ -11758,6 +11801,7 @@ export function decide(
       const { slotProfileOverrides: _prevOverrides, ...projectBase } = project;
       const updatedProject: Project = {
         ...projectBase,
+        ...(command.permissionMode !== undefined ? { permissionMode: command.permissionMode } : {}),
         autoFailoverEnabled:
           command.autoFailoverEnabled !== undefined
             ? command.autoFailoverEnabled

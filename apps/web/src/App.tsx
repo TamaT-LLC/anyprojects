@@ -2282,6 +2282,7 @@ export function App() {
       return;
     }
     const res = wsClient?.updateProjectSettings({
+      ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
       projectId,
       ...(input.autoFailoverEnabled !== undefined
         ? { autoFailoverEnabled: input.autoFailoverEnabled }
@@ -2897,6 +2898,17 @@ export function App() {
                   onStartArena={handleStartArena}
                   onCancelTurn={handleCancelTurn}
                   onSwitchEngine={handleSwitchEngine}
+                  project={activeProject()}
+                  canUpdateProjectSettings={store.isCommandAllowed("UpdateProjectSettings")}
+                  canUpdateThreadPermissionMode={store.isCommandAllowed(
+                    "UpdateThreadPermissionMode",
+                  )}
+                  onUpdateProjectSettings={handleUpdateProjectSettings}
+                  onUpdateThreadPermissionMode={(threadId, permissionMode) => {
+                    const projectId = store.state.projectId;
+                    if (projectId && threadId === store.state.selectedThreadId)
+                      wsClient?.updateThreadPermissionMode({ projectId, threadId, permissionMode });
+                  }}
                   onSelectThread={handleSelectThread}
                   onResumeAutonomousLoop={handleResumeAutonomousLoop}
                   onDismissError={() => store.clearError()}

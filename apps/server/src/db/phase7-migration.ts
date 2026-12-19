@@ -3,6 +3,8 @@ import {
   DECISIONS_COLUMNS_SQL,
   PHASE7_INDEXES_SQL,
   PHASE7_TABLES_SQL,
+  PROJECT_PERMISSION_SQL,
+  THREAD_PERMISSION_SQL,
   TURNS_COLUMNS_SQL,
 } from "./schema.js";
 
@@ -148,6 +150,7 @@ export function migratePhase7Schema(db: Database.Database): void {
 
   db.transaction(() => {
     ensureColumnsIdempotent(db, "projects", [
+      ["permission_mode", PROJECT_PERMISSION_SQL],
       ["slot_profile_overrides_json", "TEXT"],
       ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
       [
@@ -156,6 +159,7 @@ export function migratePhase7Schema(db: Database.Database): void {
       ],
     ]);
     ensureColumnsIdempotent(db, "threads", [
+      ["permission_mode", THREAD_PERMISSION_SQL],
       ["repair_attempts_since_user", "INTEGER NOT NULL DEFAULT 0"],
       ["pending_verification_turn_id", "TEXT"],
       ["plan_id", "TEXT"],

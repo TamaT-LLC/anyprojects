@@ -1375,6 +1375,7 @@ describe("Git fast paths, identity parser, and permission boundary cache", () =>
         role: "worker",
         toolName: "edit",
         toolKind: "edit",
+        trustLevel: "trusted",
         worktreePath: wtDir,
         rawInput: {
           paths: ["src/a.ts", "src/new-1.ts", "src/new-2.ts", "src/nested/new-3.ts"],
@@ -1387,6 +1388,7 @@ describe("Git fast paths, identity parser, and permission boundary cache", () =>
         role: "worker",
         toolName: "edit",
         toolKind: "edit",
+        trustLevel: "trusted",
         worktreePath: wtDir,
         rawInput: {
           paths: ["src/a.ts", "../outside.ts"],

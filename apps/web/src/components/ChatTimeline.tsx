@@ -19,6 +19,14 @@ import type {
   Turn,
 } from "@anyprojects/contracts";
 import {
+  ALL_PERMISSION_MODES,
+  CHAT_SCOPE,
+  isPermissionMode,
+  type PermissionMode,
+  type Project,
+  resolveProjectPermissionMode,
+} from "@anyprojects/contracts";
+import {
   ArrowUp,
   Blocks,
   ChevronDown,
@@ -79,7 +87,12 @@ import {
 } from "./ElicitationPromptDock.js";
 import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
-import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
+import {
+  type ProjectSettingsUpdateInput,
+  permissionModeDescriptions,
+  permissionModeLabels,
+  resolveEffectiveCircuitState,
+} from "./inspector-helpers.js";
 import { LazyPanelBoundary } from "./LazyBoundary.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MediaGallery, useMediaContext } from "./MediaGallery.js";
@@ -246,6 +259,11 @@ export function partitionThreadCoordinatorViolations(
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  readonly project?: Project | undefined;
+  readonly canUpdateProjectSettings?: boolean;
+  readonly canUpdateThreadPermissionMode?: boolean;
+  readonly onUpdateProjectSettings?: (input: ProjectSettingsUpdateInput) => void;
+  readonly onUpdateThreadPermissionMode?: (threadId: string, mode: PermissionMode | null) => void;
   readonly newChat?: boolean;
   readonly startingChat?: boolean;
   readonly projectName?: string | undefined;
@@ -850,6 +868,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const [commandMenu, setShowCommands] = createSignal<boolean | undefined>();
   const [awayFromBottom, setAwayFromBottom] = createSignal(false);
   const isMain = () => props.thread?.role === "coordinator";
+  const projectMode = () => resolveProjectPermissionMode(props.project);
+  const inherits = () => !isMain() && props.thread?.projectId !== CHAT_SCOPE;
+  const selectedPermission = () =>
+    isMain() ? projectMode() : (props.thread?.permissionMode ?? (inherits() ? "" : "standard"));
+  const modeDisabled = () =>
+    !props.isConnected ||
+    !!props.newChat ||
+    !!props.thread?.readOnly ||
+    (isMain()
+      ? !(props.canUpdateProjectSettings && props.onUpdateProjectSettings)
+      : !(props.canUpdateThreadPermissionMode && props.onUpdateThreadPermissionMode));
   const next = createMemo(() =>
     !props.newChat && props.showApprovalNotice && props.thread
       ? nextProjectAction(props.activity, props.thread.id)
@@ -2151,6 +2180,37 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     }}
                   />
                 )}
+              </Show>
+              <Show when={props.thread && !props.thread.readOnly}>
+                <select
+                  class="ap-permission-mode"
+                  aria-label="Permission mode"
+                  data-permission-mode-select={isMain() ? "project" : "thread"}
+                  title={
+                    (isMain()
+                      ? "Project default for workers and chats. Coordinator stays read-only. "
+                      : "") + permissionModeDescriptions[selectedPermission() || projectMode()]
+                  }
+                  disabled={modeDisabled()}
+                  value={selectedPermission()}
+                  onChange={(ev) => {
+                    const next = ev.currentTarget.value;
+                    ev.currentTarget.value = selectedPermission();
+                    if (modeDisabled() || !props.thread || next === selectedPermission()) return;
+                    if (isPermissionMode(next)) {
+                      if (isMain()) props.onUpdateProjectSettings?.({ permissionMode: next });
+                      else props.onUpdateThreadPermissionMode?.(props.thread.id, next);
+                    } else if (next === "" && inherits())
+                      props.onUpdateThreadPermissionMode?.(props.thread.id, null);
+                  }}
+                >
+                  <Show when={inherits()}>
+                    <option value="">Inherit ({permissionModeLabels[projectMode()]})</option>
+                  </Show>
+                  <For each={ALL_PERMISSION_MODES}>
+                    {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
+                  </For>
+                </select>
               </Show>
               <div class="ap-actions ml-auto flex min-w-0 items-center gap-2">
                 <Show when={composerModeSummary()}>

@@ -472,6 +472,53 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     });
     h.clients.push(supClient, fullClient);
 
+    await h.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateThread",
+        projectId,
+        threadId: "mode-worker",
+        role: "worker",
+        origin: "spawned",
+        preferredEngine: "codex",
+        title: "Mode worker",
+        createWorktree: false,
+      },
+    });
+    for (const payload of [
+      { type: "UpdateProjectSettings", projectId, permissionMode: "auto_worktree" },
+      {
+        type: "UpdateThreadPermissionMode",
+        projectId,
+        threadId: "mode-worker",
+        permissionMode: "auto_trusted",
+      },
+    ] as const) {
+      const commandId = payload.type;
+      supClient.send({ t: "command", commandId, payload });
+      expect(
+        await supClient.waitFor((f) => f.t === "command.error" && f.commandId === commandId),
+      ).toMatchObject({ code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE });
+      fullClient.send({
+        t: "command",
+        commandId: `${commandId}-invalid`,
+        payload: { ...payload, permissionMode: "invalid" as never },
+      });
+      expect(
+        await fullClient.waitFor(
+          (f) => f.t === "command.error" && f.commandId === `${commandId}-invalid`,
+        ),
+      ).toMatchObject({ code: "INVALID_COMMAND" });
+      fullClient.send({ t: "command", commandId: `${commandId}-full`, payload });
+      expect(
+        await fullClient.waitFor(
+          (f) => f.t === "command.ack" && f.commandId === `${commandId}-full`,
+        ),
+      ).toMatchObject({ ok: true });
+    }
+    expect(h.commandQueue.getState().projects[projectId]?.permissionMode).toBe("auto_worktree");
+    expect(h.commandQueue.getState().threads["mode-worker"]?.permissionMode).toBe("auto_trusted");
+
     supClient.send({
       t: "command",
       commandId: "cmd-sup-perm",

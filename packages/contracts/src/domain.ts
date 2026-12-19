@@ -165,7 +165,38 @@ export const DEFAULT_PROJECT_MAX_REPAIR_ATTEMPTS: MaxRepairAttempts = 2;
 
 export type EngineSessionStatus = "active" | "superseded" | "expired" | "crashed";
 
+export type PermissionMode = "standard" | "auto_worktree" | "auto_trusted";
+export const ALL_PERMISSION_MODES: readonly PermissionMode[] = [
+  "standard",
+  "auto_worktree",
+  "auto_trusted",
+] as const;
+export const DEFAULT_PERMISSION_MODE: PermissionMode = "standard";
+
+export function isPermissionMode(value: unknown): value is PermissionMode {
+  return ALL_PERMISSION_MODES.some((mode) => mode === value);
+}
+
+export function resolveProjectPermissionMode(
+  project: Pick<Project, "permissionMode"> | null | undefined,
+): PermissionMode {
+  return isPermissionMode(project?.permissionMode)
+    ? project.permissionMode
+    : DEFAULT_PERMISSION_MODE;
+}
+
+export function resolveEffectivePermissionMode(
+  project: Pick<Project, "permissionMode"> | null | undefined,
+  thread: (Pick<Thread, "permissionMode"> & Partial<Pick<Thread, "projectId">>) | null | undefined,
+): PermissionMode {
+  if (isPermissionMode(thread?.permissionMode)) return thread.permissionMode;
+  return thread?.projectId === CHAT_SCOPE
+    ? DEFAULT_PERMISSION_MODE
+    : resolveProjectPermissionMode(project);
+}
+
 export interface Project {
+  readonly permissionMode?: PermissionMode;
   readonly library?: LibraryState;
   readonly id: string;
   readonly name: string;
@@ -217,6 +248,7 @@ export interface ProjectRepository {
 }
 
 export interface Thread {
+  readonly permissionMode?: PermissionMode | null;
   readonly library?: LibraryState;
   /** チャットを他の Project に移したとき、ここより前の履歴は画面にのみ残す。 */
   readonly chatContextStart?: number;
