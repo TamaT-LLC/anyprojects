@@ -34,6 +34,7 @@ import {
   resolveThreadRepositoryForEvidence,
   shortEvidenceHash,
 } from "../evidence.js";
+import { t as tr } from "../i18n/index.js";
 import { revealInline } from "../motion.js";
 import { type ProjectActivity, waitingThreadLabel } from "../project-activity.js";
 import { isRemoteSupervisorContext } from "../remote-auth.js";
@@ -313,14 +314,16 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         }
       >
         <div class="py-7 text-center">
-          <h2 class="text-sm font-semibold">Nothing needs your attention</h2>
-          <p class="mt-1 text-xs text-zinc-400">Approvals and review requests will appear here.</p>
+          <h2 class="text-sm font-semibold">{tr("Nothing needs your attention")}</h2>
+          <p class="mt-1 text-xs text-zinc-400">
+            {tr("Approvals and review requests will appear here.")}
+          </p>
         </div>
       </Show>
 
       {/* 4-Point Static Execution Plan Summary (Goal / Progress / Blockers / Next Decision) */}
       <Show when={activePlans().length > 0}>
-        <section aria-label="Execution Plans" class="space-y-2">
+        <section aria-label={tr("Execution Plans")} class="space-y-2">
           <For each={activePlans()}>
             {(plan) => {
               let details: HTMLDivElement | undefined;
@@ -349,7 +352,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   <div class="flex items-start justify-between gap-2">
                     <div class="min-w-0">
                       <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
-                        Goal
+                        {tr("Goal")}
                       </span>
                       <strong
                         data-plan-goal={plan.id}
@@ -362,7 +365,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       data-plan-progress={plan.id}
                       class="shrink-0 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200"
                     >
-                      {summary().progressLabel}
+                      {planProgress(summary())}
                     </span>
                   </div>
 
@@ -371,9 +374,9 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     class={`text-[11px] ${summary().isBlocked ? "text-rose-200" : "text-zinc-400"}`}
                   >
                     <span class="mr-1 text-[9.5px] font-semibold uppercase text-zinc-500">
-                      Blockers:
+                      {tr("Blockers:")}
                     </span>
-                    <span>{summary().blockersLabel}</span>
+                    <span>{planBlockers(summary())}</span>
                   </div>
 
                   <div
@@ -383,9 +386,9 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     }`}
                   >
                     <span class="mr-1 text-[9.5px] font-semibold uppercase text-zinc-500">
-                      Next Decision:
+                      {tr("Next Decision:")}
                     </span>
-                    <span>{summary().nextDecisionQuestion ?? "None"}</span>
+                    <span>{summary().nextDecisionQuestion ?? tr("None")}</span>
                   </div>
 
                   <Show when={planTrains().length > 0}>
@@ -399,11 +402,14 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               train.status,
                             )}`}
                           >
-                            Train {train.status}
-                            {train.adoptable ? " · adoptable" : ""}
-                            {train.conflictingFiles.length > 0
-                              ? ` · ${train.conflictingFiles.length} conflicts`
-                              : ""}
+                            {tr("Train {p0} {p1} {p2}", {
+                              p0: tr(train.status),
+                              p1: train.adoptable ? tr(" · adoptable") : "",
+                              p2:
+                                train.conflictingFiles.length > 0
+                                  ? tr(" · {p0} conflicts", { p0: train.conflictingFiles.length })
+                                  : "",
+                            })}
                           </span>
                         )}
                       </For>
@@ -433,12 +439,16 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       }}
                       class="rounded border border-zinc-700/80 bg-zinc-950/70 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
                     >
-                      Inspect plan
+                      {tr("Inspect plan")}
                     </button>
                     <Show when={linkedPrEntries().length > 0}>
                       <span class="font-mono text-[10px] text-sky-300">
-                        {linkedPrEntries().length} linked{" "}
-                        {linkedPrEntries().length === 1 ? "PR" : "PRs"}
+                        {tr(
+                          linkedPrEntries().length === 1
+                            ? "{count} linked PR"
+                            : "{count} linked PRs",
+                          { count: linkedPrEntries().length },
+                        )}
                       </span>
                     </Show>
                   </div>
@@ -459,7 +469,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               <div class="flex items-center justify-between gap-2">
                                 <div class="min-w-0 flex items-center gap-1.5">
                                   <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-zinc-300">
-                                    {node.stage}
+                                    {tr(node.stage)}
                                   </span>
                                   <span class="truncate font-medium text-zinc-200">
                                     {node.title}
@@ -470,13 +480,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                     node.status,
                                   )}`}
                                 >
-                                  {node.status}
+                                  {tr(node.status)}
                                 </span>
                               </div>
                               <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
-                                <span>repo: {repoLabel(node.repoId)}</span>
+                                <span>{tr("repo: {p0}", { p0: repoLabel(node.repoId) })}</span>
                                 <Show when={node.dependsOn.length > 0}>
-                                  <span>deps: {node.dependsOn.join(", ")}</span>
+                                  <span>{tr("deps: {p0}", { p0: node.dependsOn.join(", ") })}</span>
                                 </Show>
                                 <Show when={node.proofMode === "red_green"}>
                                   <span class="text-sky-300">red→green</span>
@@ -488,7 +498,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                       onClick={() => props.onSelectThread(tid())}
                                       class="text-sky-300 hover:underline"
                                     >
-                                      thread:{tid().slice(-6)}
+                                      {tr("thread:{p0}", { p0: tid().slice(-6) })}
                                     </button>
                                   )}
                                 </Show>
@@ -501,7 +511,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       <Show when={linkedPrEntries().length > 0}>
                         <div data-plan-linked-prs={plan.id} class="space-y-1">
                           <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
-                            Linked Pull Requests
+                            {tr("Linked Pull Requests")}
                           </span>
                           <div class="flex flex-wrap gap-1.5">
                             <For each={linkedPrEntries()}>
@@ -524,27 +534,33 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       <Show when={planTrains().length > 0}>
                         <div data-plan-integration-trains={plan.id} class="space-y-1">
                           <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
-                            Integration Trains
+                            {tr("Integration Trains")}
                           </span>
                           <For each={planTrains()}>
                             {(train) => (
                               <div class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5 font-mono text-[10px] text-zinc-300 space-y-1">
                                 <div class="flex items-center justify-between gap-2">
                                   <span>
-                                    {train.id} · {train.members.length} members
+                                    {tr("{p0} · {p1} members", {
+                                      p0: train.id,
+                                      p1: train.members.length,
+                                    })}
                                   </span>
                                   <span
                                     class={`rounded-full border px-1.5 py-0.5 text-[9.5px] ${trainStatusBadgeClasses(
                                       train.status,
                                     )}`}
                                   >
-                                    {train.status}
+                                    {tr(train.status)}
                                   </span>
                                 </div>
                                 <Show when={train.combinedTreeHash}>
                                   <div class="text-zinc-400">
-                                    combined {shortEvidenceHash(train.combinedTreeHash)} · base{" "}
-                                    {shortEvidenceHash(train.baseSha)}
+                                    {tr("combined {combined} · base {base}", {
+                                      combined: shortEvidenceHash(train.combinedTreeHash),
+
+                                      base: shortEvidenceHash(train.baseSha),
+                                    })}
                                   </div>
                                 </Show>
                                 <Show when={isSafeExternalUrl(train.prUrl)}>
@@ -554,12 +570,15 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                     rel="noopener noreferrer"
                                     class="inline-flex items-center gap-1 text-sky-300 hover:underline"
                                   >
-                                    Integrated PR <Icon name={ArrowUpRight} size={11} />
+                                    {tr("Integrated PR")}
+                                    <Icon name={ArrowUpRight} size={11} />
                                   </a>
                                 </Show>
                                 <Show when={train.conflictingFiles.length > 0}>
                                   <div class="text-rose-300">
-                                    conflicts: {train.conflictingFiles.join(", ")}
+                                    {tr("conflicts: {p0}", {
+                                      p0: train.conflictingFiles.join(", "),
+                                    })}
                                   </div>
                                 </Show>
                               </div>
@@ -577,7 +596,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       </Show>
 
       <Show when={standaloneTrains().length > 0}>
-        <section aria-label="Integration Trains" data-integration-trains="true" class="space-y-1.5">
+        <section
+          aria-label={tr("Integration Trains")}
+          data-integration-trains="true"
+          class="space-y-1.5"
+        >
           <For each={standaloneTrains()}>
             {(train) => (
               <div
@@ -587,7 +610,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               >
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-mono text-[10.5px] text-zinc-200">
-                    Integration Train · {train.members.length} members
+                    {tr("Integration Train · {p0} members", { p0: train.members.length })}
                   </span>
                   <span
                     data-integration-train-badge={train.id}
@@ -596,7 +619,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       train.status,
                     )}`}
                   >
-                    {train.status}
+                    {tr(train.status)}
                   </span>
                 </div>
                 <Show when={train.conflictingFiles.length > 0}>
@@ -618,10 +641,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
       {/* Unified Decision Queue Cards */}
       <Show when={pendingDecisions().length > 0}>
-        <section aria-label="Decision Queue" class="space-y-2.5">
+        <section aria-label={tr("Decision Queue")} class="space-y-2.5">
           <div class="flex items-center justify-between px-0.5">
-            <h2 class="text-sm font-semibold text-zinc-100">Decision Queue</h2>
-            <span class="text-xs text-amber-200">{pendingDecisions().length} pending</span>
+            <h2 class="text-sm font-semibold text-zinc-100">{tr("Decision Queue")}</h2>
+            <span class="text-xs text-amber-200">
+              {tr("{p0} pending", { p0: pendingDecisions().length })}
+            </span>
           </div>
           <div class="space-y-2.5">
             <For each={pendingDecisions()}>
@@ -726,11 +751,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   >
                     <div class="flex flex-wrap items-center justify-between gap-1.5">
                       <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-200">
-                        {decision.kind}
+                        {tr(decision.kind)}
                       </span>
                       <div class="flex items-center gap-1.5">
                         <Show when={decision.trustLevel === "untrusted"}>
-                          <UntrustedBadge title="Untrusted external trigger" />
+                          <UntrustedBadge title={tr("Untrusted external trigger")} />
                         </Show>
                         <Show when={decision.riskLevel}>
                           {(level) => (
@@ -739,7 +764,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                 level(),
                               )}`}
                             >
-                              {level()}
+                              {tr(level())}
                             </span>
                           )}
                         </Show>
@@ -757,10 +782,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                         class="rounded-lg border border-rose-500/50 bg-rose-950/50 px-2.5 py-2 text-[11px] leading-snug text-rose-100"
                       >
                         <strong class="block font-semibold text-rose-200">
-                          Critical: Unsandboxed Execution (human_approved_unsandboxed)
+                          {tr("Critical: Unsandboxed Execution (human_approved_unsandboxed)")}
                         </strong>
-                        OS sandbox is unavailable or bypassed. Approving executes verification
-                        directly on the host without filesystem or network isolation.
+                        {tr(
+                          "OS sandbox is unavailable or bypassed. Approving executes verification directly on the host without filesystem or network isolation.",
+                        )}
                       </div>
                     </Show>
 
@@ -768,7 +794,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       <span>{decision.blockingScope.impactSummary}</span>
                       <Show when={decision.blockingScope.continuingCount > 0}>
                         <span class="ml-1.5 font-mono text-[10px] text-emerald-300">
-                          ({decision.blockingScope.continuingCount} continuing)
+                          {tr("({p0} continuing)", { p0: decision.blockingScope.continuingCount })}
                         </span>
                       </Show>
                     </div>
@@ -777,15 +803,21 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       {(ev) => (
                         <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
                           <Show when={ev().baseSha}>
-                            <span>base {shortEvidenceHash(ev().baseSha)}</span>
+                            <span>{tr("base {p0}", { p0: shortEvidenceHash(ev().baseSha) })}</span>
                           </Show>
                           <Show when={ev().mergedTreeHash}>
-                            <span>merged {shortEvidenceHash(ev().mergedTreeHash)}</span>
+                            <span>
+                              {tr("merged {p0}", { p0: shortEvidenceHash(ev().mergedTreeHash) })}
+                            </span>
                           </Show>
                           <Show
                             when={ev().filesChanged !== undefined && ev().filesChanged !== null}
                           >
-                            <span>{ev().filesChanged} files</span>
+                            <span>
+                              {tr(ev().filesChanged === 1 ? "{count} file" : "{count} files", {
+                                count: ev().filesChanged,
+                              })}
+                            </span>
                           </Show>
                           <Show when={ev().summary}>
                             <span class="text-zinc-300">{ev().summary}</span>
@@ -797,10 +829,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             }
                           >
                             <span data-adopted-repos={decision.id} class="text-emerald-300">
-                              Adopted:{" "}
-                              {Object.entries(ev().adoptedCommitsByRepoId ?? {})
-                                .map(([rId, sha]) => `${rId}@${shortEvidenceHash(sha)}`)
-                                .join(", ")}
+                              {tr("Adopted: {commits}", {
+                                commits: Object.entries(ev().adoptedCommitsByRepoId ?? {})
+                                  .map(([rId, sha]) => `${rId}@${shortEvidenceHash(sha)}`)
+                                  .join(", "),
+                              })}
                             </span>
                           </Show>
                         </div>
@@ -817,13 +850,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       <div class="space-y-1.5">
                         <input
                           type="text"
-                          aria-label="Decision response note"
+                          aria-label={tr("Decision response note")}
                           placeholder={
                             hasSteerOption() && decision.kind !== "question"
-                              ? "Steering instructions (required to steer)…"
+                              ? tr("Steering instructions (required to steer)…")
                               : decision.kind === "question"
-                                ? "Reply instructions for worker (required to respond)…"
-                                : "Optional note for workers…"
+                                ? tr("Reply instructions for worker (required to respond)…")
+                                : tr("Optional note for workers…")
                           }
                           value={noteText()}
                           disabled={!props.isConnected}
@@ -839,7 +872,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                           <label class="inline-flex items-center gap-1.5 text-[10.5px] text-zinc-300 select-none">
                             <input
                               type="checkbox"
-                              aria-label="Record to SharedContext decisions"
+                              aria-label={tr("Record to SharedContext decisions")}
                               checked={recordToDoc()}
                               disabled={!props.isConnected}
                               onChange={(ev) =>
@@ -850,7 +883,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               }
                               class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                             />
-                            <span>Record answer in Shared Context decisions</span>
+                            <span>{tr("Record answer in Shared Context decisions")}</span>
                           </label>
                         </Show>
                       </div>
@@ -866,8 +899,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       <p role="note" class="text-[10.5px] text-amber-300">
                         {decisionEvidence()?.adoptDisabledReason ??
                           (decision.options.some((opt) => opt.id.startsWith("adopt:"))
-                            ? "One or more candidate adopt options are disabled until full fresh verification passes."
-                            : "Adoption disabled until full fresh verification passes.")}
+                            ? tr(
+                                "One or more candidate adopt options are disabled until full fresh verification passes.",
+                              )
+                            : tr("Adoption disabled until full fresh verification passes."))}
                       </p>
                     </Show>
 
@@ -895,7 +930,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             }}
                             class="flex w-full items-center justify-between gap-2 rounded-lg border border-sky-500/50 bg-sky-500/15 px-3 py-1.5 text-left text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25"
                           >
-                            <span>Answer in thread</span>
+                            <span>{tr("Answer in thread")}</span>
                             <Icon name={ArrowUpRight} size={14} />
                           </button>
                         )}
@@ -942,7 +977,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                   <span>{option.label}</span>
                                   <Show when={isRecommended()}>
                                     <span class="rounded bg-emerald-500/25 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-emerald-200">
-                                      Recommended
+                                      {tr("Recommended")}
                                     </span>
                                   </Show>
                                 </div>
@@ -957,7 +992,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                   option.riskLevel,
                                 )}`}
                               >
-                                {option.riskLevel}
+                                {tr(option.riskLevel)}
                               </span>
                             </button>
                           );
@@ -974,10 +1009,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
       {/* Keep approvals first, with external requests outside batch approval. */}
       <Show when={pendingPermissions().length > 0}>
-        <section aria-label="Permission Approval Tray" class="space-y-2.5">
+        <section aria-label={tr("Permission Approval Tray")} class="space-y-2.5">
           <div class="flex items-center justify-between px-0.5">
-            <h2 class="text-sm font-semibold text-zinc-100">Approvals</h2>
-            <span class="text-xs text-amber-200">{pendingPermissions().length} pending</span>
+            <h2 class="text-sm font-semibold text-zinc-100">{tr("Approvals")}</h2>
+            <span class="text-xs text-amber-200">
+              {tr("{p0} pending", { p0: pendingPermissions().length })}
+            </span>
           </div>
           <div class="space-y-2.5">
             <For each={pendingByTrust().untrusted}>{(perm) => renderPermissionCard(perm)}</For>
@@ -985,12 +1022,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
           </div>
           <Show when={pendingPermissions().length >= 2}>
             <details class="ap-batch">
-              <summary>Bulk actions</summary>
+              <summary>{tr("Bulk actions")}</summary>
               <Show when={pendingByTrust().untrusted.length}>
-                <p>External requests must be approved individually.</p>
+                <p>{tr("External requests must be approved individually.")}</p>
               </Show>
               <fieldset
-                aria-label="Batch Permission Controls"
+                aria-label={tr("Batch Permission Controls")}
                 class="m-0 grid min-w-0 grid-cols-2 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2"
               >
                 <button
@@ -1003,10 +1040,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       "approved",
                     )
                   }
-                  title="Each external request needs its own approval."
+                  title={tr("Each external request needs its own approval.")}
                   class="rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50"
                 >
-                  Approve All Trusted ({pendingByTrust().trusted.length})
+                  {tr("Approve All Trusted ({p0})", { p0: pendingByTrust().trusted.length })}
                 </button>
                 <button
                   type="button"
@@ -1020,7 +1057,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   }
                   class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
                 >
-                  Deny All ({pendingPermissions().length})
+                  {tr("Deny All ({p0})", { p0: pendingPermissions().length })}
                 </button>
               </fieldset>
             </details>
@@ -1031,11 +1068,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       <Show when={chatWorkspacePath()}>
         {(path) => (
           <section
-            aria-label="Chat files"
+            aria-label={tr("Chat files")}
             class="space-y-1 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 text-xs leading-relaxed"
           >
-            <h2 class="text-sm font-semibold text-zinc-100">Chat files</h2>
-            <p class="text-zinc-400">This folder stays with the chat when you move it.</p>
+            <h2 class="text-sm font-semibold text-zinc-100">{tr("Chat files")}</h2>
+            <p class="text-zinc-400">{tr("This folder stays with the chat when you move it.")}</p>
             <code class="block select-all break-all text-zinc-200">{path()}</code>
           </section>
         )}
@@ -1043,7 +1080,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
       {/* Usage limit Suggestion Banners */}
       <Show when={props.activity.failovers.length > 0}>
-        <section aria-label="Failover Suggestions" class="space-y-2">
+        <section aria-label={tr("Failover Suggestions")} class="space-y-2">
           <For each={props.activity.failovers}>
             {(suggestion) => {
               const failedLabel = () => ENGINE_META[suggestion.failedEngine].label;
@@ -1070,15 +1107,22 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                 >
                   <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                     <span class="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
-                      Usage limit
+                      {tr("Usage limit")}
                     </span>
                     <span class="break-words text-zinc-200" title={suggestion.reason}>
                       <Show
                         when={targetLabel()}
-                        fallback={`${failedLabel()} paused “${threadTitle()}”. Wait for the limit to reset or choose another engine.`}
+                        fallback={tr(
+                          "{p0} paused “{p1}”. Wait for the limit to reset or choose another engine.",
+                          { p0: failedLabel(), p1: threadTitle() },
+                        )}
                       >
                         {(nextEngineLabel) =>
-                          `${failedLabel()} paused “${threadTitle()}”. ${nextEngineLabel()} can continue from the last saved state.`
+                          tr("{p0} paused “{p1}”. {p2} can continue from the last saved state.", {
+                            p0: failedLabel(),
+                            p1: threadTitle(),
+                            p2: nextEngineLabel(),
+                          })
                         }
                       </Show>
                     </span>
@@ -1096,7 +1140,9 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                           <button
                             type="button"
                             data-failover-action="accept"
-                            aria-label={`Switch to ${ENGINE_META[target()].label} & Continue`}
+                            aria-label={tr("Switch to {p0} & Continue", {
+                              p0: ENGINE_META[target()].label,
+                            })}
                             disabled={
                               !props.isConnected ||
                               !props.canAcceptFailover ||
@@ -1107,7 +1153,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             onClick={() => props.onAcceptFailover(suggestion.id, target())}
                             class="rounded-md border border-emerald-400/40 bg-sky-700 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-600 disabled:opacity-50"
                           >
-                            Switch to {ENGINE_META[target()].label} &amp; Continue
+                            {tr("Switch to {p0} & Continue", { p0: ENGINE_META[target()].label })}
                           </button>
                         );
                       }}
@@ -1115,12 +1161,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     <button
                       type="button"
                       data-failover-action="dismiss"
-                      aria-label="Dismiss Failover"
+                      aria-label={tr("Dismiss Failover")}
                       disabled={!props.isConnected || !props.canDismissFailover}
                       onClick={() => props.onDismissFailover(suggestion.id)}
                       class="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
                     >
-                      Dismiss
+                      {tr("Dismiss")}
                     </button>
                   </div>
                 </div>
@@ -1152,7 +1198,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         <For each={props.activity.ready}>
           {(arena) => (
             <button type="button" onClick={() => props.onSelectArena(arena.id)}>
-              <span>Compare {arena.workerThreadIds.length} versions</span>
+              <span>{tr("Compare {p0} versions", { p0: arena.workerThreadIds.length })}</span>
               {arena.title}
               <Icon name={ArrowUpRight} size={16} />
             </button>
@@ -1168,7 +1214,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   : props.onOpenTasksTab()
               }
             >
-              <span>Ready for review</span>
+              <span>{tr("Ready for review")}</span>
               {task.title}
               <Icon name={ArrowUpRight} size={16} />
             </button>
@@ -1177,8 +1223,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         <Show when={props.activity.proposals.length}>
           {(count) => (
             <button type="button" onClick={props.onToggleProposals}>
-              <span>Shared context</span>Review {count()} proposed{" "}
-              {count() === 1 ? "update" : "updates"}
+              <span>{tr("Shared context")}</span>
+              {tr(
+                count() === 1
+                  ? "Review {count} proposed update"
+                  : "Review {count} proposed updates",
+                { count: count() },
+              )}
               <Icon name={ArrowUpRight} size={16} />
             </button>
           )}
@@ -1225,7 +1276,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               onClick={() => props.onOpenThreadDiff(t().id)}
               class="shrink-0 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/25"
             >
-              View Diff
+              {tr("View Diff")}
             </button>
           </div>
         )}
@@ -1241,12 +1292,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       >
         {(worker) => (
           <section
-            aria-label="Remind Later"
+            aria-label={tr("Remind Later")}
             class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                Remind Later
+                {tr("Remind Later")}
               </span>
               <Show when={worker().remindAt !== null}>
                 <span class="rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] text-violet-300">
@@ -1260,12 +1311,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               fallback={
                 <button
                   type="button"
-                  aria-label="Wake Worker Now"
+                  aria-label={tr("Wake Worker Now")}
                   disabled={!props.isConnected || !props.canScheduleReminder}
                   onClick={() => props.onCancelReminder(worker().id)}
                   class="w-full rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 py-1.5 text-[11.5px] font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-50"
                 >
-                  Wake Now
+                  {tr("Wake Now")}
                 </button>
               }
             >
@@ -1273,7 +1324,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                 <button
                   type="button"
                   data-remind-preset="15m"
-                  aria-label="Remind in +15m"
+                  aria-label={tr("Remind in +15m")}
                   disabled={!props.isConnected || !props.canScheduleReminder}
                   onClick={() =>
                     props.onScheduleReminder(
@@ -1284,12 +1335,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   }
                   class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
                 >
-                  +15m
+                  {tr("+15m")}
                 </button>
                 <button
                   type="button"
                   data-remind-preset="1h"
-                  aria-label="Remind in +1h"
+                  aria-label={tr("Remind in +1h")}
                   disabled={!props.isConnected || !props.canScheduleReminder}
                   onClick={() =>
                     props.onScheduleReminder(
@@ -1300,12 +1351,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   }
                   class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
                 >
-                  +1h
+                  {tr("+1h")}
                 </button>
                 <button
                   type="button"
                   data-remind-preset="tomorrow_9am"
-                  aria-label="Remind Tomorrow 9:00"
+                  aria-label={tr("Remind Tomorrow 9:00")}
                   disabled={!props.isConnected || !props.canScheduleReminder}
                   onClick={() =>
                     props.onScheduleReminder(
@@ -1316,7 +1367,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   }
                   class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
                 >
-                  Tomorrow 9:00
+                  {tr("Tomorrow 9:00")}
                 </button>
               </div>
             </Show>
@@ -1328,7 +1379,9 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       <Show when={resolvedPermissions().length > 0 || resolvedDecisions().length > 0}>
         <details class="ap-batch space-y-2">
           <summary>
-            Recent Decisions ({resolvedPermissions().length + resolvedDecisions().length})
+            {tr("Recent Decisions ({p0})", {
+              p0: resolvedPermissions().length + resolvedDecisions().length,
+            })}
           </summary>
           <div class="space-y-1.5">
             <For each={resolvedDecisions()}>
@@ -1340,12 +1393,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   <div class="flex items-center justify-between gap-2">
                     <span class="truncate text-[11.5px] text-zinc-200">{decision.question}</span>
                     <span class="shrink-0 rounded-full border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
-                      {decision.status}
+                      {tr(decision.status)}
                     </span>
                   </div>
                   <Show when={decision.chosenOptionId}>
                     <div class="mt-1 truncate font-mono text-[10.5px] text-zinc-400">
-                      chosen: {decision.chosenOptionId}
+                      {tr("chosen: {p0}", { p0: decision.chosenOptionId })}
                     </div>
                   </Show>
                 </div>
@@ -1371,4 +1424,31 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       </Show>
     </>
   );
+}
+
+function planProgress(summary: ReturnType<typeof deriveExecutionPlanFourPointSummary>) {
+  const stage = summary.activeStages.length
+    ? summary.activeStages.map((stage) => tr(stage)).join(" + ")
+    : summary.status === "completed"
+      ? tr("Completed")
+      : summary.status === "cancelled"
+        ? tr("Cancelled")
+        : summary.status === "awaiting_approval"
+          ? tr("Awaiting approval")
+          : "";
+  const counts = { verified: summary.verifiedCount, total: summary.totalCount };
+  return stage
+    ? tr("{stage} · Verified {verified} / {total}", { ...counts, stage })
+    : tr("Verified {verified} / {total}", counts);
+}
+function planBlockers(summary: ReturnType<typeof deriveExecutionPlanFourPointSummary>) {
+  if (summary.nextDecisionId && summary.status !== "completed" && summary.status !== "cancelled")
+    return summary.blockersLabel;
+  if (summary.status === "awaiting_approval") return tr("Awaiting plan approval");
+  if (summary.blockedNodeIds.length)
+    return tr("Blocked nodes: {nodes}", { nodes: summary.blockedNodeIds.join(", ") });
+  if (summary.status === "blocked") return tr("Blocked awaiting intervention");
+  if (summary.status === "completed") return tr("Completed");
+  if (summary.status === "cancelled") return tr("Cancelled");
+  return tr("Running autonomously (no blockers)");
 }

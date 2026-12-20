@@ -14,6 +14,7 @@ import {
   type TaskItem,
   type Thread,
 } from "@anyprojects/contracts";
+import { t as tr } from "./i18n/index.js";
 
 interface ActivityInput {
   projectId: string;
@@ -81,15 +82,15 @@ export function workerAttentionLabel(
   if (thread?.role !== "worker") return null;
   switch (thread.status) {
     case "failed":
-      return "Failed — open worker";
+      return tr("Failed — open worker");
     case "blocked":
-      return "Blocked — open worker";
+      return tr("Blocked — open worker");
     case "needs_input":
-      return "Needs input";
+      return tr("Needs input");
     case "awaiting_permission":
-      return "Waiting for approval";
+      return tr("Waiting for approval");
     case "idle":
-      return summaries?.[thread.id]?.interruptedByRestart ? "Interrupted — resume" : null;
+      return summaries?.[thread.id]?.interruptedByRestart ? tr("Interrupted — resume") : null;
     default:
       return null;
   }
@@ -309,8 +310,16 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       kind: "permission" as const,
       id: first.id,
       external: externalCount,
-      label: `${permCount} ${permCount === 1 ? "request needs" : "requests need"} approval${externalCount ? ` · ${externalCount} external` : ""}`,
-      action: "Review",
+      label: tr(
+        permCount === 1
+          ? "{count} request needs approval{external}"
+          : "{count} requests need approval{external}",
+        {
+          count: permCount,
+          external: externalCount ? tr(" · {p0} external", { p0: externalCount }) : "",
+        },
+      ),
+      action: tr("Review"),
     };
 
   let elicitCount = 0;
@@ -338,9 +347,22 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       external: externalElicitCount,
       label:
         elicitCount === 1 && targetTitle
-          ? `Question waiting · ${targetTitle}${externalElicitCount ? " · external" : ""}`
-          : `${elicitCount} ${elicitCount === 1 ? "question needs" : "questions need"} an answer${externalElicitCount ? ` · ${externalElicitCount} external` : ""}`,
-      action: "Answer",
+          ? tr("Question waiting · {p0}{p1}", {
+              p0: targetTitle,
+              p1: externalElicitCount ? tr(" · external") : "",
+            })
+          : tr(
+              elicitCount === 1
+                ? "{count} question needs an answer{external}"
+                : "{count} questions need an answer{external}",
+              {
+                count: elicitCount,
+                external: externalElicitCount
+                  ? tr(" · {p0} external", { p0: externalElicitCount })
+                  : "",
+              },
+            ),
+      action: tr("Answer"),
     };
   }
 
@@ -355,8 +377,8 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
     return {
       kind: "limit" as const,
       id: limit.id,
-      label: "An engine reached its usage limit",
-      action: "Review options",
+      label: tr("An engine reached its usage limit"),
+      action: tr("Review options"),
     };
   if (scopedId) return null;
   const waiting = work.waiting.find((t) => t.id !== currentThreadId);
@@ -365,7 +387,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       kind: "input" as const,
       id: waiting.id,
       label: `${waitingThreadLabel(waiting)} · ${waiting.title}`,
-      action: "Open chat",
+      action: tr("Open chat"),
     };
   const comparison = work.ready[0];
   if (comparison)
@@ -373,7 +395,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       kind: "comparison" as const,
       id: comparison.id,
       label: comparison.title,
-      action: `Compare ${comparison.workerThreadIds.length} versions`,
+      action: tr("Compare {p0} versions", { p0: comparison.workerThreadIds.length }),
     };
   const task = work.review[0];
   if (task)
@@ -383,14 +405,19 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
         task.assignedThreadId && work.byId.has(task.assignedThreadId)
           ? task.assignedThreadId
           : null,
-      label: `Ready for review · ${task.title}`,
-      action: "Review",
+      label: tr("Ready for review · {p0}", { p0: task.title }),
+      action: tr("Review"),
     };
   if (work.proposals.length)
     return {
       kind: "context" as const,
-      label: `${work.proposals.length} proposed ${work.proposals.length === 1 ? "update" : "updates"} to project context`,
-      action: "Review",
+      label: tr(
+        work.proposals.length === 1
+          ? "{count} proposed update to project context"
+          : "{count} proposed updates to project context",
+        { count: work.proposals.length },
+      ),
+      action: tr("Review"),
     };
   return null;
 }
@@ -410,18 +437,38 @@ export function chatComparisons(work: ProjectActivity, next: ProjectAction) {
 }
 
 export const THREAD_LABEL = {
-  idle: "Idle",
-  running: "Running",
-  queued: "Queued",
-  needs_input: "Needs input",
-  blocked: "Blocked",
-  failed: "Failed",
-  awaiting_permission: "Needs approval",
-  completed: "Completed",
-  reminded: "Reminded",
-  archived: "Archived",
+  get idle() {
+    return tr("Idle");
+  },
+  get running() {
+    return tr("Running");
+  },
+  get queued() {
+    return tr("Queued");
+  },
+  get needs_input() {
+    return tr("Needs input");
+  },
+  get blocked() {
+    return tr("Blocked");
+  },
+  get failed() {
+    return tr("Failed");
+  },
+  get awaiting_permission() {
+    return tr("Needs approval");
+  },
+  get completed() {
+    return tr("Completed");
+  },
+  get reminded() {
+    return tr("Reminded");
+  },
+  get archived() {
+    return tr("Archived");
+  },
 } as const;
 
 export function waitingThreadLabel(thread: Thread) {
-  return thread.status === "idle" ? "Interrupted" : THREAD_LABEL[thread.status];
+  return thread.status === "idle" ? tr("Interrupted") : THREAD_LABEL[thread.status];
 }

@@ -8,6 +8,7 @@ import {
   previewUnavailableMessage,
   scrollRatio,
 } from "../arena-preview.js";
+import { tParts, t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
 
 export function createPreviewBridge(sync: () => boolean) {
@@ -119,18 +120,18 @@ function PreviewFrame(props: FrameProps) {
       />
       <Show when={status() === "loading" && props.managed}>
         <div class="ap-preview-progress" role="status">
-          Opening preview…
+          {tr("Opening preview…")}
         </div>
       </Show>
       <Show when={status() === "error" || status() === "timeout"}>
         <div class="ap-preview-warning" role="status">
           <span>
             {status() === "error"
-              ? "Some scripts or styles failed to load."
-              : "This page didn’t respond."}
+              ? tr("Some scripts or styles failed to load.")
+              : tr("This page didn’t respond.")}
           </span>
           <button type="button" onClick={props.onRetry}>
-            Retry
+            {tr("Retry")}
           </button>
         </div>
       </Show>
@@ -146,16 +147,16 @@ function PreviewImage(props: { url: string; label: string; onRetry: () => void }
         when={!failed()}
         fallback={
           <div role="status" class="ap-preview-warning">
-            <span>Couldn’t display this screenshot.</span>
+            <span>{tr("Couldn’t display this screenshot.")}</span>
             <button type="button" onClick={props.onRetry}>
-              Retry
+              {tr("Retry")}
             </button>
           </div>
         }
       >
         <img
           src={props.url}
-          alt={`Screenshot of ${props.label}`}
+          alt={tr("Screenshot of {p0}", { p0: props.label })}
           referrerpolicy="no-referrer"
           onError={() => setFailed(true)}
         />
@@ -203,21 +204,24 @@ export function ArenaPreview(props: {
             <Icon name={AppWindow} size={26} />
             <Show
               when={!props.loading}
-              fallback={<span role="status">Looking for a preview…</span>}
+              fallback={<span role="status">{tr("Looking for a preview…")}</span>}
             >
               <strong>
                 {!props.connected
-                  ? "Reconnect to open this preview."
+                  ? tr("Reconnect to open this preview.")
                   : previewUnavailableMessage(props.result)}
               </strong>
               <Show when={props.connected}>
                 <p>
-                  Use a static build, a standalone <code>preview.html</code> or a{" "}
-                  <code>preview.png</code> screenshot in this version’s workspace.
+                  {tParts(
+                    "Use a static build, a standalone {html} or a {image} screenshot in this version’s workspace.",
+                    { html: <code>preview.html</code>, image: <code>preview.png</code> },
+                  )}
                 </p>
                 <Show when={props.canPrepare}>
                   <button type="button" class="ap-compare-button" onClick={props.onPrepare}>
-                    <Icon name={MessageSquarePlus} size={14} /> Draft a preview request
+                    <Icon name={MessageSquarePlus} size={14} />
+                    {tr("Draft a preview request")}
                   </button>
                 </Show>
               </Show>
@@ -236,7 +240,7 @@ export function ArenaPreview(props: {
             <PreviewFrame
               url={item.url}
               srcdoc={item.kind === "site" ? item.srcdoc : undefined}
-              title={`Preview of ${props.label}`}
+              title={tr("Preview of {p0}", { p0: props.label })}
               mode={props.mode}
               bridge={props.bridge}
               managed={item.kind === "site"}
@@ -252,10 +256,10 @@ export function ArenaPreview(props: {
             <div class="ap-preview-caption">
               <span classList={{ "ap-caution": old() }} title={props.attached ?? source()?.entry}>
                 {props.attached
-                  ? `Attached · ${props.attached}`
+                  ? tr("Attached · {p0}", { p0: props.attached })
                   : source()
-                    ? `${old() ? "Predates this run · " : ""}${source()?.kind === "image" ? "Screenshot" : "Interactive"} · ${source()?.entry}`
-                    : "Already running an app?"}
+                    ? `${old() ? tr("Predates this run · ") : ""}${source()?.kind === "image" ? tr("Screenshot") : tr("Interactive")} · ${source()?.entry}`
+                    : tr("Already running an app?")}
               </span>
               <Show
                 when={props.attached}
@@ -266,15 +270,17 @@ export function ArenaPreview(props: {
                       setEditing(true);
                       setInvalid(false);
                     }}
-                    aria-label={`Attach local app for ${props.label}`}
-                    title="Attach a local app"
+                    aria-label={tr("Attach local app for {p0}", { p0: props.label })}
+                    title={tr("Attach a local app")}
                   >
-                    <Icon name={Link2} size={14} /> Local app
+                    <Icon name={Link2} size={14} />
+                    {tr("Local app")}
                   </button>
                 }
               >
                 <button type="button" onClick={() => props.onAttach(undefined)}>
-                  <Icon name={Unlink} size={14} /> Detach
+                  <Icon name={Unlink} size={14} />
+                  {tr("Detach")}
                 </button>
               </Show>
             </div>
@@ -295,27 +301,29 @@ export function ArenaPreview(props: {
             }}
           >
             <p>
-              Use a trusted server for {props.label}. It runs separately and may require browser
-              features blocked here.
+              {tr(
+                "Use a trusted server for {p0}. It runs separately and may require browser features blocked here.",
+                { p0: props.label },
+              )}
             </p>
             <input
               name="url"
               type="url"
               autocomplete="off"
               required
-              aria-label="Local app URL"
+              aria-label={tr("Local app URL")}
               placeholder="http://localhost:3000"
               aria-invalid={invalid()}
               onInput={() => setInvalid(false)}
               ref={(input) => queueMicrotask(() => input.focus())}
             />
-            <button type="submit">Attach</button>
+            <button type="submit">{tr("Attach")}</button>
             <button type="button" onClick={() => setEditing(false)}>
-              Cancel
+              {tr("Cancel")}
             </button>
             <Show when={invalid()}>
               <p role="alert">
-                Use a different loopback port without credentials, query or fragment.
+                {tr("Use a different loopback port without credentials, query or fragment.")}
               </p>
             </Show>
           </form>

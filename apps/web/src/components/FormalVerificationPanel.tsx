@@ -14,6 +14,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { decodeLabel, parseDiagram } from "../mermaid-diagram.js";
 import { buildUiMap, mapIndex } from "../ui-map.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
@@ -23,7 +24,16 @@ import { UiMap } from "./UiMap.js";
 import "./formal-verification.css";
 
 export type VerificationRequest = WorkspaceWsClient["requestVerification"];
-const layers = { tla: "TLA+", lean: "Lean 4", ui: "UI & Feature Map", boundaries: "Boundaries" };
+const layers = {
+  tla: "TLA+",
+  lean: "Lean 4",
+  get ui() {
+    return tr("UI & Feature Map");
+  },
+  get boundaries() {
+    return tr("Boundaries");
+  },
+};
 const keys = Object.keys(layers) as (keyof typeof layers)[];
 function views(item: VerificationItem | undefined, lemma: boolean) {
   const chart = lemma
@@ -110,8 +120,9 @@ export function FormalVerificationPanel(props: {
         when={cat.hasHarness}
         fallback={
           <p>
-            No verification harness configured. Add verification/ or boundary rules to this
-            repository.
+            {tr(
+              "No verification harness configured. Add verification/ or boundary rules to this repository.",
+            )}
           </p>
         }
       >
@@ -131,7 +142,7 @@ export function FormalVerificationPanel(props: {
                   select("");
                 }}
               >
-                {k === "ui" ? "UI Map" : layers[k]} <span>{cat[k].length}</span>
+                {k === "ui" ? tr("UI Map") : layers[k]} <span>{cat[k].length}</span>
               </button>
             )}
           </For>
@@ -146,10 +157,10 @@ export function FormalVerificationPanel(props: {
                 setDocuments(false);
               }}
             >
-              Map
+              {tr("Map")}
             </button>
             <button type="button" aria-pressed={documents()} onClick={() => setDocuments(true)}>
-              Documents
+              {tr("Documents")}
             </button>
           </div>
         </Show>
@@ -169,7 +180,7 @@ export function FormalVerificationPanel(props: {
               <div class="fv-detail">
                 <select
                   class="fv-list"
-                  aria-label="Verification model"
+                  aria-label={tr("Verification model")}
                   value={item()?.id}
                   onChange={(e) => select(e.currentTarget.value)}
                 >
@@ -186,17 +197,25 @@ export function FormalVerificationPanel(props: {
                     <>
                       <div class="fv-row fv-info">
                         <Show when={m().states !== undefined}>
-                          {m().states} states · {m().steps} steps
+                          {tr("{p0} states · {p1} steps", { p0: m().states, p1: m().steps })}
                         </Show>
-                        <Show when={m().ruleCount !== undefined}>{m().ruleCount} rules</Show>
+                        <Show when={m().ruleCount !== undefined}>
+                          {tr("{p0} rules", { p0: m().ruleCount })}
+                        </Show>
                         <Show when={m().clean !== undefined}>
                           <span title={m().axioms?.join(", ")}>
-                            {m().clean ? "Clean · Standard axioms" : "Review proof"} ·{" "}
-                            {m().lemmaCount} lemmas · {m().proofBlockCount} blocks
+                            {tr("{result} · {lemmas} lemmas · {blocks} blocks", {
+                              result: m().clean
+                                ? tr("Clean · Standard axioms")
+                                : tr("Review proof"),
+
+                              lemmas: m().lemmaCount,
+                              blocks: m().proofBlockCount,
+                            })}
                           </span>
                         </Show>
                         <Show when={m().proofChartPath && m().lemmasChartPath}>
-                          <For each={["Proof Tree", "Lemma Graph"]}>
+                          <For each={[tr("Proof Tree"), tr("Lemma Graph")]}>
                             {(name, i) => (
                               <button
                                 type="button"
@@ -221,16 +240,23 @@ export function FormalVerificationPanel(props: {
                                 aria-pressed={view() === name}
                                 onClick={() => setMode(name)}
                               >
-                                {name === "Raw .mmd" ? "Raw" : name}
+                                {name === "Raw .mmd"
+                                  ? tr("Raw")
+                                  : name === "Diagram" ||
+                                      name === "Report" ||
+                                      name === "Source" ||
+                                      name === "Config"
+                                    ? tr(name)
+                                    : name}
                               </button>
                             )}
                           </For>
                         </div>
                       </Show>
-                      <Show when={!content.loading} fallback={<p>Loading…</p>}>
+                      <Show when={!content.loading} fallback={<p>{tr("Loading…")}</p>}>
                         <Show
                           when={content() != null}
-                          fallback={<p>File unavailable or over 512 KiB.</p>}
+                          fallback={<p>{tr("File unavailable or over 512 KiB.")}</p>}
                         >
                           <Show
                             when={view() === "Diagram"}
@@ -246,7 +272,7 @@ export function FormalVerificationPanel(props: {
                                       aria-pressed={wrap()}
                                       onClick={() => setWrap(!wrap())}
                                     >
-                                      Wrap lines
+                                      {tr("Wrap lines")}
                                     </button>
                                   </div>
                                 </Show>
@@ -269,7 +295,7 @@ export function FormalVerificationPanel(props: {
                         </Show>
                       </Show>
                       <Show when={m().invariants?.length || m().properties?.length}>
-                        <h4>{m().invariants ? "Rules that hold" : "UI properties"}</h4>
+                        <h4>{m().invariants ? tr("Rules that hold") : tr("UI properties")}</h4>
                         <div class="fv-row fv-tags">
                           <For each={m().invariants ?? m().properties}>
                             {(label) => <span>{label}</span>}
@@ -283,14 +309,14 @@ export function FormalVerificationPanel(props: {
             </div>
           }
         >
-          <Show when={!content.loading} fallback={<p>Loading…</p>}>
+          <Show when={!content.loading} fallback={<p>{tr("Loading…")}</p>}>
             <Show
               when={map()?.screens.size ? map() : undefined}
               fallback={
                 <p>
-                  No screen map in this revision.{" "}
+                  {tr("No screen map in this revision.")}{" "}
                   <button type="button" onClick={() => setDocuments(true)}>
-                    Browse documents
+                    {tr("Browse documents")}
                   </button>
                 </p>
               }
@@ -314,11 +340,12 @@ export function FormalVerificationPanel(props: {
   }
   function panel() {
     return (
-      <section aria-label="Formal verification" class="fv">
+      <section aria-label={tr("Formal verification")} class="fv">
         <div class="fv-row fv-tools">
           <Show when={props.repositories.length > 1}>
             <select
-              aria-label="Repository"
+              data-verification-repository=""
+              aria-label={tr("Repository")}
               value={repoId()}
               onChange={(e) => {
                 setRepo(e.currentTarget.value);
@@ -331,23 +358,23 @@ export function FormalVerificationPanel(props: {
             </select>
           </Show>
           <select
-            aria-label="Verification source"
+            aria-label={tr("Verification source")}
             value={threadId() ?? ""}
             onChange={(e) => setWorker(e.currentTarget.value)}
           >
-            <option value="">Repository (main)</option>
+            <option value="">{tr("Repository (main)")}</option>
             <For each={workers()}>
               {(w) => (
                 <option value={w.threadId} selected={threadId() === w.threadId}>
-                  Worker: {w.title}
+                  {tr("Worker: {p0}", { p0: w.title })}
                 </option>
               )}
             </For>
           </select>
           <button
             type="button"
-            aria-label="Refresh"
-            title="Refresh"
+            aria-label={tr("Refresh")}
+            title={tr("Refresh")}
             disabled={!target() || catalog.loading}
             onClick={() => void refetch()}
           >
@@ -355,8 +382,8 @@ export function FormalVerificationPanel(props: {
           </button>
           <button
             type="button"
-            aria-label={expanded() ? "Close" : "Expand"}
-            title={expanded() ? "Close" : "Expand"}
+            aria-label={expanded() ? tr("Close") : tr("Expand")}
+            title={expanded() ? tr("Close") : tr("Expand")}
             onClick={(e) => {
               if (expanded()) e.currentTarget.closest("dialog")?.close();
               else setExpanded(true);
@@ -373,10 +400,10 @@ export function FormalVerificationPanel(props: {
           fallback={
             <p>
               {catalog.loading
-                ? "Loading…"
+                ? tr("Loading…")
                 : !repoId()
-                  ? "No repository connected."
-                  : "Verification unavailable."}
+                  ? tr("No repository connected.")
+                  : tr("Verification unavailable.")}
             </p>
           }
         >
@@ -392,7 +419,7 @@ export function FormalVerificationPanel(props: {
       <dialog
         ref={dialog}
         class="fv-dialog"
-        aria-label="Formal verification viewer"
+        aria-label={tr("Formal verification viewer")}
         onClose={() => setExpanded(false)}
       >
         {panel()}
@@ -456,13 +483,13 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
         </For>
       </div>
       <div class="fv-row fv-zoom">
-        <button type="button" aria-label="Zoom out" onClick={() => zoom(0.75)}>
+        <button type="button" aria-label={tr("Zoom out")} onClick={() => zoom(0.75)}>
           −
         </button>
         <button type="button" aria-pressed={scale() === 0} onClick={() => setScale(0)}>
-          Fit
+          {tr("Fit")}
         </button>
-        <button type="button" aria-label="Zoom in" onClick={() => zoom(1.4)}>
+        <button type="button" aria-label={tr("Zoom in")} onClick={() => zoom(1.4)}>
           +
         </button>
         <button
@@ -478,8 +505,8 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
         <Show when={props.expand}>
           <button
             type="button"
-            aria-label="Expand diagram"
-            title="Expand diagram"
+            aria-label={tr("Expand diagram")}
+            title={tr("Expand diagram")}
             onClick={() => props.expand?.()}
           >
             <Icon name={Maximize2} size={17} />
@@ -489,7 +516,7 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
       <div
         class="fv-canvas"
         role="tree"
-        aria-label="Diagram nodes"
+        aria-label={tr("Diagram nodes")}
         ref={canvas}
         onPointerDown={(e) => {
           if (
@@ -509,7 +536,7 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
         }}
       >
         <svg
-          aria-label={graph().title || "Verification diagram"}
+          aria-label={graph().title || tr("Verification diagram")}
           viewBox={`0 0 ${graph().width} ${graph().height}`}
           width={scale() ? graph().width * scale() : "100%"}
           height={scale() ? graph().height * scale() : "100%"}
@@ -612,14 +639,14 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
         </svg>
       </div>
       <select
-        aria-label="Inspect transitions"
+        aria-label={tr("Inspect transitions")}
         value={selected()}
         onChange={(e) => {
           setSelected(e.currentTarget.value);
           focusNode(e.currentTarget.value);
         }}
       >
-        <option value="">Inspect transitions…</option>
+        <option value="">{tr("Inspect transitions…")}</option>
         <For each={graph().nodes}>{(n) => <option value={n.id}>{n.label}</option>}</For>
       </select>
       <Show when={selected()}>

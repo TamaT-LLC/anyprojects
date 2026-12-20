@@ -17,6 +17,7 @@ import {
   type VerificationSandboxMode,
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
+import { t as tr } from "./i18n/index.js";
 
 export type EvidenceStatus =
   | "verified_full"
@@ -32,17 +33,39 @@ export type EvidenceStatus =
   | "unconfigured";
 
 export const EVIDENCE_STATUS_LABELS: Readonly<Record<EvidenceStatus, string>> = {
-  verified_full: "Verified (Full)",
-  contract_partial: "Contract Verified (Partial — Not Adoptable)",
-  stale: "Stale",
-  failed: "Failed",
-  unmergeable: "Unmergeable",
-  awaiting_approval: "Awaiting Approval",
-  running: "Running",
-  workspace_manifest_verified: "Manifest Verified (Non-Git — No Git Adopt)",
-  workspace_manifest_stale: "Manifest Stale (Non-Git)",
-  unverifiable: "Unverifiable",
-  unconfigured: "Unconfigured",
+  get verified_full() {
+    return tr("Verified (Full)");
+  },
+  get contract_partial() {
+    return tr("Contract Verified (Partial — Not Adoptable)");
+  },
+  get stale() {
+    return tr("Stale");
+  },
+  get failed() {
+    return tr("Failed");
+  },
+  get unmergeable() {
+    return tr("Unmergeable");
+  },
+  get awaiting_approval() {
+    return tr("Awaiting Approval");
+  },
+  get running() {
+    return tr("Running");
+  },
+  get workspace_manifest_verified() {
+    return tr("Manifest Verified (Non-Git — No Git Adopt)");
+  },
+  get workspace_manifest_stale() {
+    return tr("Manifest Stale (Non-Git)");
+  },
+  get unverifiable() {
+    return tr("Unverifiable");
+  },
+  get unconfigured() {
+    return tr("Unconfigured");
+  },
 };
 
 export interface RedGreenProofSummary {
@@ -144,8 +167,8 @@ export function computeFlakySummaryForRun(
   }
   const isFlaky = passedCount < totalCount;
   const label = isFlaky
-    ? `Pass (${passedCount}/${totalCount} runs — flaky warning)`
-    : `Pass (${passedCount}/${totalCount} runs)`;
+    ? tr("Pass ({p0}/{p1} runs — flaky warning)", { p0: passedCount, p1: totalCount })
+    : tr("Pass ({p0}/{p1} runs)", { p0: passedCount, p1: totalCount });
   return {
     passedCount,
     totalCount,
@@ -203,10 +226,10 @@ export function deriveRedGreenProofSummary(
   }
   const status = proof.satisfied ? "verified" : proof.required ? "red_did_not_fail" : "failed";
   const label = proof.satisfied
-    ? "Verified (Red → Green)"
+    ? tr("Verified (Red → Green)")
     : proof.required
-      ? "Red Did Not Fail"
-      : "Red → Green Failed";
+      ? tr("Red Did Not Fail")
+      : tr("Red → Green Failed");
   return {
     status,
     label,
@@ -264,14 +287,14 @@ function collectStaleReasons(
 ): string[] {
   const reasons: string[] = [];
   if (latestRun.specHash !== spec.specHash) {
-    reasons.push("Verification specification changed since this run.");
+    reasons.push(tr("Verification specification changed since this run."));
   }
   const currentRef = thread.latestCheckpointRef ?? latestTurn?.endCheckpointRef;
   if (currentRef && latestRun.checkpointRef !== currentRef) {
-    reasons.push("A newer checkpoint was captured after this verification run.");
+    reasons.push(tr("A newer checkpoint was captured after this verification run."));
   }
   if (thread.pendingVerificationTurnId) {
-    reasons.push("A new completed turn is awaiting verification.");
+    reasons.push(tr("A new completed turn is awaiting verification."));
   }
   if (
     latestTurn &&
@@ -279,10 +302,10 @@ function collectStaleReasons(
       latestTurn.status === "dispatched" ||
       latestTurn.status === "streaming")
   ) {
-    reasons.push("An active turn is in progress.");
+    reasons.push(tr("An active turn is in progress."));
   }
   if (observedBaseSha && latestRun.baseSha && observedBaseSha !== latestRun.baseSha) {
-    reasons.push("Target base branch SHA advanced since this verification run.");
+    reasons.push(tr("Target base branch SHA advanced since this verification run."));
   }
   return reasons;
 }
@@ -327,25 +350,31 @@ function resolveAdoptDisabledReason(
 ): string {
   switch (status) {
     case "unverifiable":
-      return "Non-Git workspaces are unverifiable and cannot be merged or opened as a PR.";
+      return tr("Non-Git workspaces are unverifiable and cannot be merged or opened as a PR.");
     case "workspace_manifest_verified":
     case "workspace_manifest_stale":
-      return "Non-Git workspaces use manifest verification only and cannot be merged or opened as a PR.";
+      return tr(
+        "Non-Git workspaces use manifest verification only and cannot be merged or opened as a PR.",
+      );
     case "contract_partial":
-      return "Contract verification only covers contract-stage checks; full verification is required to adopt or create a PR.";
+      return tr(
+        "Contract verification only covers contract-stage checks; full verification is required to adopt or create a PR.",
+      );
     case "stale":
       return (
         staleReasons[0] ??
-        "Verification evidence is stale or missing. Run verification before adopting."
+        tr("Verification evidence is stale or missing. Run verification before adopting.")
       );
     case "failed":
-      return "Verification failed. Resolve the failure and re-verify before adopting.";
+      return tr("Verification failed. Resolve the failure and re-verify before adopting.");
     case "unmergeable":
-      return "Changes conflict with the target base branch. Resolve merge conflicts before adopting.";
+      return tr(
+        "Changes conflict with the target base branch. Resolve merge conflicts before adopting.",
+      );
     case "awaiting_approval":
-      return "Verification is awaiting explicit human approval.";
+      return tr("Verification is awaiting explicit human approval.");
     case "running":
-      return "Verification is currently running.";
+      return tr("Verification is currently running.");
     case "verified_full":
     case "unconfigured":
       return "";
@@ -418,12 +447,16 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
           wsStatus = "workspace_manifest_stale";
           wsStale = true;
           wsStaleReasons = [
-            "Live workspace manifest freshness is unverified since the last manifest verification run.",
+            tr(
+              "Live workspace manifest freshness is unverified since the last manifest verification run.",
+            ),
           ];
         } else if (latestWorkspaceRun.manifestSha256 !== liveManifestSha256) {
           wsStatus = "workspace_manifest_stale";
           wsStale = true;
-          wsStaleReasons = ["Workspace files changed since the last manifest verification run."];
+          wsStaleReasons = [
+            tr("Workspace files changed since the last manifest verification run."),
+          ];
         } else {
           wsStatus = "workspace_manifest_verified";
         }
@@ -486,7 +519,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
     const status: EvidenceStatus =
       isTurnActive || thread.pendingVerificationTurnId ? "running" : "stale";
     const staleReasons =
-      status === "stale" ? ["No verification run has been recorded for this thread yet."] : [];
+      status === "stale" ? [tr("No verification run has been recorded for this thread yet.")] : [];
     return {
       status,
       badgeLabel: EVIDENCE_STATUS_LABELS[status],
@@ -612,7 +645,7 @@ export function authorizeDecisionForClient(input: {
       return {
         allowed: false,
         code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
-        reason: "Open this question in the thread with full or local access to review it.",
+        reason: tr("Open this question in the thread with full or local access to review it."),
       };
     }
     const elicitAuth = authorizeElicitationResolution({

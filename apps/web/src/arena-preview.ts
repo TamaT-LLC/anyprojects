@@ -1,4 +1,5 @@
 import type { ArenaPreviewResult, TimelineItem, ToolCallItem } from "@anyprojects/contracts";
+import { t as tr } from "./i18n/index.js";
 import { isLoopbackHostname } from "./remote-auth.js";
 
 export type PreviewSource = Exclude<ArenaPreviewResult, { kind: "unavailable" }>;
@@ -176,17 +177,17 @@ export function recordedChecks(
 }
 
 export function previewUnavailableMessage(result: ArenaPreviewResult | undefined): string {
-  if (result?.kind !== "unavailable") return "Couldn’t open this preview.";
+  if (result?.kind !== "unavailable") return tr("Couldn’t open this preview.");
   switch (result.reason) {
     case "build":
-      return "This app needs a web build.";
+      return tr("This app needs a web build.");
     case "missing":
-      return "No preview file found.";
+      return tr("No preview file found.");
     case "no-worktree":
-      return "No separate workspace is available.";
+      return tr("No separate workspace is available.");
     case "too-large":
-      return "This preview is too large to stream over a remote connection.";
+      return tr("This preview is too large to stream over a remote connection.");
     case "unreadable":
-      return "Couldn’t read the preview files.";
+      return tr("Couldn’t read the preview files.");
   }
 }

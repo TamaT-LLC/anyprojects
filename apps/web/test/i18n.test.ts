@@ -1,8 +1,13 @@
 import { isUiLocalePreference, resolveUiLocale } from "@anyprojects/contracts";
 import { createRoot } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
+import { previewUnavailableMessage } from "../src/arena-preview.js";
+import { permissionPrompt } from "../src/components/inspector-helpers.js";
 import { buildMobileNavItems } from "../src/components/MobileBottomNav.js";
+import { TASK_STATUS_META } from "../src/components/task-meta.js";
+import { EVIDENCE_STATUS_LABELS } from "../src/evidence.js";
 import {
+  createMessageSignal,
   en,
   initializeLocale,
   ja,
@@ -12,7 +17,10 @@ import {
   setLocalePreference,
   type TranslationKey,
   t,
+  tParts,
 } from "../src/i18n/index.js";
+import { THREAD_LABEL } from "../src/project-activity.js";
+import { buildUiMap } from "../src/ui-map.js";
 
 afterEach(() => {
   resetLocaleForTests();
@@ -127,4 +135,80 @@ it("遅れて届いたデスクトップ設定より手動の選択を優先す�
   } finally {
     dispose();
   }
+});
+
+it("右ペインと Compare は同じメタデータを使いながら言語を切り替えられる", () => {
+  const queued = TASK_STATUS_META.queued;
+  const panels = () => [
+    permissionPrompt({ origin: "mcp_spawn_worker", toolName: "spawn_worker", toolKind: "execute" }),
+    queued.label,
+    THREAD_LABEL.queued,
+    t("Refresh Diff"),
+    EVIDENCE_STATUS_LABELS.verified_full,
+    t("Compare approaches"),
+    previewUnavailableMessage(undefined),
+    t("Formal verification"),
+    t("Subscriptions"),
+    t("Remote Access"),
+    t("Captured Media"),
+    t("Save note"),
+  ];
+  const english = panels();
+  for (const language of ["ja", "en", "ja"] as const) {
+    setLocalePreference(language);
+    expect(panels()).toEqual(
+      language === "en"
+        ? english
+        : [
+            "新しい Worker を起動しますか？",
+            "順番待ち",
+            "順番待ち",
+            "差分を更新",
+            "検証済み（完全）",
+            "方法を比較",
+            "プレビューを開けませんでした。",
+            "形式検証",
+            "自動トリガー",
+            "リモート接続",
+            "記録したメディア",
+            "メモを保存",
+          ],
+    );
+  }
+});
+it("日本語表示でも UI Map の文書見出しと画面 ID をそのまま解釈する", () => {
+  setLocalePreference("ja");
+  const map = buildUiMap(
+    "### UI screens\n|a|b|c|d|e|f|\n|-|-|-|-|-|-|\n|Work|Tasks|Open|#tab-tasks|tasks.md|test|\n### UI transitions\n|a|b|c|\n|-|-|-|\n|Tasks|Refresh|Tasks|",
+    [],
+  );
+  expect(map.screens.has("Tasks")).toBe(true);
+  expect(map.transitions).toEqual([{ from: "Tasks", action: "Refresh", to: "Tasks" }]);
+});
+
+it("表示中のメッセージを再翻訳し、外部の文言や埋め込んだ要素を維持する", () => {
+  const [message, setMessage] = createMessageSignal();
+  setMessage(() => t("Unable to play media."));
+  expect(message()).toBe("Unable to play media.");
+  setLocalePreference("ja");
+  expect(message()).toBe("メディアを再生できません。");
+  expect(
+    tParts("This pushes the branch and opens a pull request on GitHub against {branch}.", {
+      branch: "feature/{branch}",
+    }),
+  ).toEqual(["ブランチをプッシュし、GitHub で ", "feature/{branch}", " 向けの PR を作成します。"]);
+  setMessage("Failed");
+  expect(message()).toBe("Failed");
+});
+
+it("日本語で表示操作と待機・検証・接続の状態を区別する", () => {
+  setLocalePreference("ja");
+  expect([t("Expand"), t("Zoom in")]).toEqual(["大きく表示", "拡大"]);
+  expect([THREAD_LABEL.idle, THREAD_LABEL.queued]).toEqual(["待機中", "順番待ち"]);
+  expect([EVIDENCE_STATUS_LABELS.stale, t("Expired")]).toEqual(["古い版", "期限切れ"]);
+  expect([t("Closed"), t("Half-Open"), t("Open (Cooldown)")]).toEqual([
+    "正常",
+    "復旧確認中",
+    "遮断中（再試行待ち）",
+  ]);
 });

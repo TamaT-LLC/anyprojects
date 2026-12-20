@@ -8,6 +8,7 @@ import {
   type SubscriptionSource,
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { tParts, t as tr } from "../i18n/index.js";
 import { revealInline } from "../motion.js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
 import {
@@ -34,9 +35,24 @@ export const GITHUB_PR_EVENT_OPTIONS: readonly {
   readonly value: GithubPrSubscriptionEvent;
   readonly label: string;
 }[] = [
-  { value: "opened", label: "PR opened" },
-  { value: "review_comment", label: "Review comment" },
-  { value: "issue_comment", label: "Issue comment" },
+  {
+    value: "opened",
+    get label() {
+      return tr("PR opened");
+    },
+  },
+  {
+    value: "review_comment",
+    get label() {
+      return tr("Review comment");
+    },
+  },
+  {
+    value: "issue_comment",
+    get label() {
+      return tr("Issue comment");
+    },
+  },
 ];
 
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
@@ -104,37 +120,68 @@ export function describeCronSchedule(schedule: string): string {
     const minute = String(match[1]).padStart(2, "0");
     const hour = match[2];
     const day = match[3];
-    if (hour === "*" && day === "*") return `Every hour at :${minute}`;
+    if (hour === "*" && day === "*") return tr("Every hour at :{p0}", { p0: minute });
     if (hour !== "*") {
-      const days = day === "*" ? "Every day" : day === "1" ? "Every Monday" : "Weekdays (Mon–Fri)";
-      return `${days} at ${String(hour).padStart(2, "0")}:${minute} local time`;
+      const days =
+        day === "*" ? tr("Every day") : day === "1" ? tr("Every Monday") : tr("Weekdays (Mon–Fri)");
+      return tr("{p0} at {p1}:{p2} local time", {
+        p0: days,
+        p1: String(hour).padStart(2, "0"),
+        p2: minute,
+      });
     }
   }
-  return "Custom 5-field schedule (local time)";
+  return tr("Custom 5-field schedule (local time)");
 }
 
 export const STARTER_RECIPES = [
-  { label: "Watch PR reviews", draft: { ...DEFAULT_SUBSCRIPTION_DRAFT, name: "PR Review Watch" } },
   {
-    label: "Investigate CI failures",
-    draft: { ...DEFAULT_SUBSCRIPTION_DRAFT, source: "github_ci", name: "CI Failure Watch" },
+    get label() {
+      return tr("Watch PR reviews");
+    },
+    draft: {
+      ...DEFAULT_SUBSCRIPTION_DRAFT,
+      get name() {
+        return tr("PR Review Watch");
+      },
+    },
   },
   {
-    label: "Weekday morning check-in",
+    get label() {
+      return tr("Investigate CI failures");
+    },
+    draft: {
+      ...DEFAULT_SUBSCRIPTION_DRAFT,
+      source: "github_ci",
+      get name() {
+        return tr("CI Failure Watch");
+      },
+    },
+  },
+  {
+    get label() {
+      return tr("Weekday morning check-in");
+    },
     draft: {
       ...DEFAULT_SUBSCRIPTION_DRAFT,
       source: "cron",
-      name: "Weekday Morning Digest",
+      get name() {
+        return tr("Weekday Morning Digest");
+      },
       prompt:
         "Review current Tasks, open PRs/CI status, and Shared Context, then summarize today's top priorities and any blocked items.",
     },
   },
   {
-    label: "Hourly progress check",
+    get label() {
+      return tr("Hourly progress check");
+    },
     draft: {
       ...DEFAULT_SUBSCRIPTION_DRAFT,
       source: "cron",
-      name: "Hourly Status Check",
+      get name() {
+        return tr("Hourly Status Check");
+      },
       schedule: "0 * * * *",
       prompt: "Check active Workers and pending reviews, and summarize anything needing attention.",
     },
@@ -170,17 +217,17 @@ export function buildSubscriptionConfigFromDraft(
   switch (draft.source) {
     case "github_pr": {
       if (!REPO_PATTERN.test(repo)) {
-        return { ok: false, error: "Repository must look like owner/name." };
+        return { ok: false, error: tr("Repository must look like owner/name.") };
       }
       if (draft.prEvents.length === 0) {
-        return { ok: false, error: "Select at least one PR event." };
+        return { ok: false, error: tr("Select at least one PR event.") };
       }
       config = { source: "github_pr", repo, events: [...draft.prEvents] };
       break;
     }
     case "github_ci": {
       if (!REPO_PATTERN.test(repo)) {
-        return { ok: false, error: "Repository must look like owner/name." };
+        return { ok: false, error: tr("Repository must look like owner/name.") };
       }
       const branch = draft.branch.trim();
       config = { source: "github_ci", repo, ...(branch.length > 0 ? { branch } : {}) };
@@ -191,7 +238,7 @@ export function buildSubscriptionConfigFromDraft(
       if (!SLACK_CHANNEL_PATTERN.test(channelId)) {
         return {
           ok: false,
-          error: "Slack channel ID must be uppercase letters/digits (e.g. C0123456789).",
+          error: tr("Slack channel ID must be uppercase letters/digits (e.g. C0123456789)."),
         };
       }
       config = { source: "slack", channelId, mentionOnly: draft.mentionOnly };
@@ -202,12 +249,12 @@ export function buildSubscriptionConfigFromDraft(
       if (!isValidCronExpression(schedule)) {
         return {
           ok: false,
-          error: "Cron schedule must be 5 numeric fields (min hour dom mon dow).",
+          error: tr("Cron schedule must be 5 numeric fields (min hour dom mon dow)."),
         };
       }
       const prompt = draft.prompt.trim();
       if (prompt.length === 0) {
-        return { ok: false, error: "Cron prompt is required." };
+        return { ok: false, error: tr("Cron prompt is required.") };
       }
       config = { source: "cron", schedule, prompt };
       break;
@@ -220,11 +267,11 @@ export function buildSubscriptionConfigFromDraft(
 export function summarizeSubscriptionConfig(config: SubscriptionConfig): string {
   switch (config.source) {
     case "github_pr":
-      return `${config.repo} · ${config.events.join(", ")}`;
+      return `${config.repo} · ${config.events.map((event) => tr(event)).join(", ")}`;
     case "github_ci":
       return `${config.repo}${config.branch ? ` @ ${config.branch}` : ""}`;
     case "slack":
-      return `${config.channelId}${config.mentionOnly ? " · mentions only" : " · all messages"}`;
+      return `${config.channelId}${config.mentionOnly ? tr(" · mentions only") : tr(" · all messages")}`;
     case "cron":
       return `${config.schedule} · ${config.prompt}`;
   }
@@ -232,7 +279,7 @@ export function summarizeSubscriptionConfig(config: SubscriptionConfig): string 
 
 export function formatSubscriptionTimestamp(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) {
-    return "never";
+    return tr("never");
   }
   return new Date(ms).toLocaleString();
 }
@@ -279,9 +326,13 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
   const [showForm, setShowForm] = createSignal(false);
   let recipeHeading: HTMLParagraphElement | undefined;
   let subscriptionFrame: HTMLSpanElement | undefined;
-  const [submitError, setSubmitError] = createSignal<string | null>(null);
+  const [showError, setShowError] = createSignal(false);
 
   const draftResult = createMemo(() => buildSubscriptionConfigFromDraft(draft()));
+  const submitError = () => {
+    const result = draftResult();
+    return showError() && !result.ok ? result.error : null;
+  };
   const cronValid = createMemo(() => isValidCronExpression(draft().schedule));
   const draftIsExternal = createMemo(() => isExternalSubscriptionSource(draft().source));
   const enabledCount = createMemo(() => countEnabledSubscriptions(props.subscriptions));
@@ -289,7 +340,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
 
   const patchDraft = (patch: Partial<SubscriptionDraft>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
-    setSubmitError(null);
+    setShowError(false);
   };
 
   const selectSource = (source: SubscriptionSource) => {
@@ -315,7 +366,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
     }
     const result = draftResult();
     if (!result.ok) {
-      setSubmitError(result.error);
+      setShowError(true);
       return;
     }
     const sent = props.onCreate({ name: result.name, config: result.config, enabled: true });
@@ -329,17 +380,19 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
     "w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50";
 
   return (
-    <section aria-label="Subscriptions Panel" class="space-y-3">
+    <section aria-label={tr("Subscriptions Panel")} class="space-y-3">
       <div class="flex items-center justify-between px-0.5">
         <div class="min-w-0">
-          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">Subscriptions</span>
+          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">
+            {tr("Subscriptions")}
+          </span>
           <span class="ml-1.5 font-mono text-[10.5px] text-zinc-400">
-            {enabledCount()}/{props.subscriptions.length} enabled
+            {tr("{p0}/{p1} enabled", { p0: enabledCount(), p1: props.subscriptions.length })}
           </span>
         </div>
         <button
           type="button"
-          aria-label="Toggle Create Subscription Form"
+          aria-label={tr("Toggle Create Subscription Form")}
           aria-expanded={showForm()}
           disabled={!canEdit()}
           onClick={(ev) => {
@@ -352,26 +405,26 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           }}
           class="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
         >
-          {showForm() ? "Cancel" : "+ Subscription"}
+          {showForm() ? tr("Cancel") : tr("+ Subscription")}
         </button>
       </div>
 
       <p class="ap-help">
-        Wake this project’s <strong>Coordinator</strong> automatically. Local Cron schedules are
-        trusted by default and can start Workers automatically. GitHub PR, GitHub CI and Slack
-        events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before
-        starting Workers.
+        {tParts(
+          "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default and can start Workers automatically. GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.",
+          { coordinator: <strong>Coordinator</strong> },
+        )}
       </p>
       <Show when={!props.canManage}>
         <p class="rounded-lg border border-zinc-800 bg-zinc-900/50 px-2.5 py-1.5 text-[11px] text-zinc-400">
-          You can manage subscriptions from the host or a device with full access.
+          {tr("You can manage subscriptions from the host or a device with full access.")}
         </p>
       </Show>
 
       <Show when={canEdit() && (showForm() || props.subscriptions.length === 0)}>
         <div class="space-y-1.5">
           <p ref={recipeHeading} class="text-[11px] font-medium text-zinc-300">
-            Starter recipes · Select one to review before creating
+            {tr("Starter recipes · Select one to review before creating")}
           </p>
           <div class="flex flex-wrap gap-1.5">
             <For each={STARTER_RECIPES}>
@@ -381,7 +434,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                   class={chipClass}
                   onClick={(ev) => {
                     setDraft({ ...recipe.draft, repo: repos()[0] ?? "" });
-                    setSubmitError(null);
+                    setShowError(false);
                     if (!showForm()) {
                       setShowForm(true);
                       revealInline(ev, subscriptionFrame);
@@ -398,7 +451,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
 
       <Show when={showForm() && canEdit()}>
         <form
-          aria-label="Create Subscription"
+          aria-label={tr("Create Subscription")}
           onSubmit={handleSubmit}
           class="relative isolate space-y-2 rounded-xl border border-transparent p-3"
         >
@@ -409,9 +462,9 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           />
           <div class="grid grid-cols-2 gap-2">
             <label class="space-y-0.5 text-[10.5px] text-zinc-400">
-              <span>Source</span>
+              <span>{tr("Source")}</span>
               <select
-                aria-label="Subscription Source"
+                aria-label={tr("Subscription Source")}
                 value={draft().source}
                 onChange={(ev) => selectSource(ev.currentTarget.value as SubscriptionSource)}
                 class={fieldClass}
@@ -424,11 +477,11 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
               </select>
             </label>
             <label class="space-y-0.5 text-[10.5px] text-zinc-400">
-              <span>Name (optional)</span>
+              <span>{tr("Name (optional)")}</span>
               <input
                 type="text"
-                aria-label="Subscription Name"
-                placeholder="Auto-named"
+                aria-label={tr("Subscription Name")}
+                placeholder={tr("Auto-named")}
                 value={draft().name}
                 onInput={(ev) => patchDraft({ name: ev.currentTarget.value })}
                 class={fieldClass}
@@ -440,8 +493,9 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             <div class="flex items-start gap-1.5 rounded-md border border-rose-500/30 bg-rose-950/30 px-2 py-1.5 text-[10.5px] text-rose-200">
               <UntrustedBadge />
               <span>
-                Text from this source is authored outside this machine. Worker spawns and arena
-                forks it triggers always wait for explicit human approval.
+                {tr(
+                  "Text from this source is authored outside this machine. Worker spawns and arena forks it triggers always wait for explicit human approval.",
+                )}
               </span>
             </div>
           </Show>
@@ -465,25 +519,25 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             </Show>
             <input
               type="text"
-              aria-label="GitHub Repository"
+              aria-label={tr("GitHub Repository")}
               placeholder="owner/name"
               value={draft().repo}
               onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
               class={fieldClass}
             />
             <p class="ap-help">
-              Polls via local gh CLI every 60s · Only new events after creation trigger.
+              {tr("Polls via local gh CLI every 60s · Only new events after creation trigger.")}
             </p>
           </Show>
           <Switch>
             <Match when={draft().source === "github_pr"}>
-              <fieldset aria-label="GitHub PR Events" class="flex flex-wrap gap-2.5">
+              <fieldset aria-label={tr("GitHub PR Events")} class="flex flex-wrap gap-2.5">
                 <For each={GITHUB_PR_EVENT_OPTIONS}>
                   {(option) => (
                     <label class="flex items-center gap-1 text-[11px] text-zinc-300 select-none">
                       <input
                         type="checkbox"
-                        aria-label={`PR Event: ${option.label}`}
+                        aria-label={tr("PR Event: {p0}", { p0: option.label })}
                         checked={draft().prEvents.includes(option.value)}
                         onChange={(ev) => togglePrEvent(option.value, ev.currentTarget.checked)}
                         class="accent-sky-500"
@@ -497,8 +551,8 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             <Match when={draft().source === "github_ci"}>
               <input
                 type="text"
-                aria-label="CI Branch"
-                placeholder="Branch (optional, default branch)"
+                aria-label={tr("CI Branch")}
+                placeholder={tr("Branch (optional, default branch)")}
                 value={draft().branch}
                 onInput={(ev) => patchDraft({ branch: ev.currentTarget.value })}
                 class={fieldClass}
@@ -506,13 +560,13 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             </Match>
             <Match when={draft().source === "slack"}>
               <p class="ap-help break-words">
-                For Slack Socket Mode, start the AnyProjects daemon with ANYPROJECTS_SLACK_APP_TOKEN
-                (xapp-…) and ANYPROJECTS_SLACK_BOT_TOKEN (xoxb-…). Find the Channel ID (C…) at the
-                bottom of Slack channel details.
+                {tr(
+                  "For Slack Socket Mode, start the AnyProjects daemon with ANYPROJECTS_SLACK_APP_TOKEN (xapp-…) and ANYPROJECTS_SLACK_BOT_TOKEN (xoxb-…). Find the Channel ID (C…) at the bottom of Slack channel details.",
+                )}
               </p>
               <input
                 type="text"
-                aria-label="Slack Channel ID"
+                aria-label={tr("Slack Channel ID")}
                 placeholder="C0123456789"
                 value={draft().channelId}
                 onInput={(ev) => patchDraft({ channelId: ev.currentTarget.value })}
@@ -521,12 +575,12 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
               <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
                 <input
                   type="checkbox"
-                  aria-label="Slack Mentions Only"
+                  aria-label={tr("Slack Mentions Only")}
                   checked={draft().mentionOnly}
                   onChange={(ev) => patchDraft({ mentionOnly: ev.currentTarget.checked })}
                   class="accent-sky-500"
                 />
-                Only messages that mention the bot
+                {tr("Only messages that mention the bot")}
               </label>
             </Match>
             <Match when={draft().source === "cron"}>
@@ -539,16 +593,16 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                       aria-pressed={draft().schedule === schedule}
                       onClick={() => patchDraft({ schedule })}
                     >
-                      {label}
+                      {tr(label)}
                     </button>
                   )}
                 </For>
               </div>
               <input
                 type="text"
-                aria-label="Cron Schedule"
+                aria-label={tr("Cron Schedule")}
                 aria-invalid={!cronValid()}
-                placeholder="min hour day-of-month month day-of-week"
+                placeholder={tr("min hour day-of-month month day-of-week")}
                 value={draft().schedule}
                 onInput={(ev) => patchDraft({ schedule: ev.currentTarget.value })}
                 class={`${fieldClass} font-mono`}
@@ -559,12 +613,12 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
               >
                 {cronValid()
                   ? describeCronSchedule(draft().schedule)
-                  : "Invalid: use 5 numeric fields"}
+                  : tr("Invalid: use 5 numeric fields")}
               </span>
               <textarea
                 rows={2}
-                aria-label="Cron Prompt"
-                placeholder="Prompt delivered to the Coordinator when the schedule fires"
+                aria-label={tr("Cron Prompt")}
+                placeholder={tr("Prompt delivered to the Coordinator when the schedule fires")}
                 value={draft().prompt}
                 onInput={(ev) => patchDraft({ prompt: ev.currentTarget.value })}
                 class={`${fieldClass} resize-y`}
@@ -585,7 +639,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             disabled={!canEdit() || !draftResult().ok}
             class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
           >
-            Create Subscription
+            {tr("Create Subscription")}
           </button>
         </form>
       </Show>
@@ -594,14 +648,14 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
         when={props.subscriptions.length > 0}
         fallback={
           <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-4 text-center text-[12px] text-zinc-500">
-            No subscriptions for {props.projectName ?? "this project"} yet
+            {tr("No subscriptions for {p0} yet", { p0: props.projectName ?? tr("this project") })}
           </div>
         }
       >
         <ul class="space-y-2">
           <For each={props.subscriptions}>
             {(sub) => {
-              const label = sub.source === "cron" ? "Run now" : "Check now";
+              const label = () => (sub.source === "cron" ? tr("Run now") : tr("Check now"));
               const [pending, setPending] =
                 createSignal<Pick<SubscriptionRecord, "lastTriggeredAt" | "lastError">>();
               const requested = () =>
@@ -631,7 +685,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                     <label class="flex shrink-0 items-center gap-1 text-[10.5px] text-zinc-400 select-none">
                       <input
                         type="checkbox"
-                        aria-label={`Enable subscription ${sub.name}`}
+                        aria-label={tr("Enable subscription {p0}", { p0: sub.name })}
                         checked={sub.enabled}
                         disabled={!canEdit()}
                         onChange={(ev) => {
@@ -641,7 +695,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                         }}
                         class="accent-emerald-500"
                       />
-                      {sub.enabled ? "On" : "Off"}
+                      {sub.enabled ? tr("On") : tr("Off")}
                     </label>
                   </div>
                   <div class="flex flex-wrap items-center gap-1.5">
@@ -654,15 +708,17 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                   <div class="flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-500">
                     <span class="ap-help">
                       {sub.lastTriggeredAt
-                        ? `Last triggered ${formatSubscriptionTimestamp(sub.lastTriggeredAt)}`
-                        : "No events yet"}
+                        ? tr("Last triggered {p0}", {
+                            p0: formatSubscriptionTimestamp(sub.lastTriggeredAt),
+                          })
+                        : tr("No events yet")}
                     </span>
                   </div>
                   <div role="status" class="text-[11px] text-sky-200 empty:hidden">
                     {requested() &&
                       (sub.source === "cron"
-                        ? "Requested run — check Coordinator"
-                        : "Polling requested…")}
+                        ? tr("Requested run — check Coordinator")
+                        : tr("Polling requested…"))}
                   </div>
                   <Show when={sub.lastError}>
                     {(err) => (
@@ -678,29 +734,31 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                     <button
                       type="button"
                       data-subscription-poll={sub.id}
-                      aria-label={`${label}: ${sub.name}`}
+                      aria-label={`${label()}: ${sub.name}`}
                       disabled={!canEdit() || !sub.enabled || requested()}
                       onClick={request}
                       class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                     >
-                      {label}
+                      {label()}
                     </button>
                     <button
                       type="button"
                       data-subscription-delete={sub.id}
-                      aria-label={`Delete subscription ${sub.name}`}
+                      aria-label={tr("Delete subscription {p0}", { p0: sub.name })}
                       disabled={!canEdit()}
                       onClick={() => setDeleting(sub.id)}
                       class="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
                     >
-                      Delete
+                      {tr("Delete")}
                     </button>
                   </div>
                   <Show when={deleting() === sub.id}>
                     <ConfirmAction
-                      title={`Delete “${sub.name}”?`}
-                      description="This removes the subscription. You can switch it off instead to keep its settings."
-                      action="Delete subscription"
+                      title={tr("Delete “{p0}”?", { p0: sub.name })}
+                      description={tr(
+                        "This removes the subscription. You can switch it off instead to keep its settings.",
+                      )}
+                      action={tr("Delete subscription")}
                       disabled={!canEdit()}
                       onClose={() => setDeleting(undefined)}
                       onConfirm={() => props.onDelete(sub.id)}

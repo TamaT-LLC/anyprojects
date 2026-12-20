@@ -26,6 +26,7 @@ import {
   parseUnifiedPatch,
 } from "../diff-parser.js";
 import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidence.js";
+import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
 import { clearMediaElementSrc, type MediaSessionManager } from "../media-session.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import {
@@ -186,7 +187,7 @@ function DiffBlobPane(props: {
 }) {
   const [url, setUrl] = createSignal<string | null>(null);
   const [lfsNotice, setLfsNotice] = createSignal<string | null>(null);
-  const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [errorMsg, setErrorMsg] = createMessageSignal();
   const [tapToLoad, setTapToLoad] = createSignal(false);
   const [revealed, setRevealed] = createSignal(false);
   const [disposed, setDisposed] = createSignal(false);
@@ -294,7 +295,7 @@ function DiffBlobPane(props: {
         } else if (outcome.status === "error" || outcome.status === "transcode_unavailable") {
           setErrorMsg(outcome.message);
         } else {
-          setErrorMsg("Preview unavailable.");
+          setErrorMsg(() => tr("Preview unavailable."));
         }
       });
   });
@@ -323,7 +324,7 @@ function DiffBlobPane(props: {
       class="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/50 p-2"
     >
       <div class="flex items-center justify-between gap-2 text-[10.5px] font-mono">
-        <span class="font-semibold uppercase tracking-wider text-zinc-400">{props.label}</span>
+        <span class="font-semibold uppercase tracking-wider text-zinc-400">{tr(props.label)}</span>
         <span class="truncate text-zinc-300" title={props.path}>
           {props.path}
         </span>
@@ -336,10 +337,10 @@ function DiffBlobPane(props: {
           class="flex w-full items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-950/30 px-2.5 py-2 text-left text-[11px] text-amber-200 transition-colors hover:bg-amber-950/50"
         >
           <span class="truncate">
-            Untrusted {props.kind}: {props.path}
+            {tr("Untrusted {p0}: {p1}", { p0: tr(props.kind), p1: props.path })}
           </span>
           <span class="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
-            Load media
+            {tr("Load media")}
           </span>
         </button>
       </Show>
@@ -350,9 +351,11 @@ function DiffBlobPane(props: {
           onClick={handleReload}
           class="flex w-full items-center justify-between gap-2 rounded border border-sky-500/35 bg-sky-950/25 px-2.5 py-2 text-left text-[11px] text-sky-200 transition-colors hover:bg-sky-950/45"
         >
-          <span class="truncate">Disposed — tap to reload {props.label.toLowerCase()} preview</span>
+          <span class="truncate">
+            {tr("Disposed — tap to reload {p0} preview", { p0: tr(props.label).toLowerCase() })}
+          </span>
           <span class="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
-            Tap to load
+            {tr("Tap to load")}
           </span>
         </button>
       </Show>
@@ -364,10 +367,10 @@ function DiffBlobPane(props: {
           class="flex w-full items-center justify-between gap-2 rounded border border-sky-500/35 bg-sky-950/25 px-2.5 py-2 text-left text-[11px] text-sky-200 transition-colors hover:bg-sky-950/45"
         >
           <span class="truncate">
-            Server busy — tap to reload {props.label.toLowerCase()} preview
+            {tr("Server busy — tap to reload {p0} preview", { p0: tr(props.label).toLowerCase() })}
           </span>
           <span class="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
-            Tap to load
+            {tr("Tap to load")}
           </span>
         </button>
       </Show>
@@ -387,7 +390,9 @@ function DiffBlobPane(props: {
       <Show
         when={!isGated() && !disposed() && !tapToLoad() && !lfsNotice() && !errorMsg() && !url()}
       >
-        <div class="text-[11px] text-zinc-500">Loading {props.label.toLowerCase()} preview…</div>
+        <div class="text-[11px] text-zinc-500">
+          {tr("Loading {p0} preview…", { p0: tr(props.label).toLowerCase() })}
+        </div>
       </Show>
       <Show when={url()}>
         {(resolvedUrl) => (
@@ -396,7 +401,7 @@ function DiffBlobPane(props: {
               <img
                 ref={imgEl}
                 src={resolvedUrl()}
-                alt={`${props.label}: ${props.path}`}
+                alt={`${tr(props.label)}: ${props.path}`}
                 class="max-h-64 w-full rounded bg-zinc-950 object-contain"
               />
             </Show>
@@ -444,8 +449,9 @@ function BinaryMediaDiff(props: {
           data-diff-lfs-notice="true"
           class="m-2 rounded border border-amber-500/35 bg-amber-950/30 px-3 py-2 text-[11.5px] text-amber-200"
         >
-          Git LFS pointer file — binary content is stored externally in Git LFS and cannot be
-          previewed inline.
+          {tr(
+            "Git LFS pointer file — binary content is stored externally in Git LFS and cannot be previewed inline.",
+          )}
         </div>
       }
     >
@@ -775,7 +781,7 @@ export function UnifiedFilePatch(props: {
           when={binaryMediaContext()}
           fallback={
             <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-400">
-              Binary file changed — patch preview omitted.
+              {tr("Binary file changed — patch preview omitted.")}
             </div>
           }
         >
@@ -795,14 +801,21 @@ export function UnifiedFilePatch(props: {
       <Show
         when={parsedLines().length > 0}
         fallback={
-          <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-400">No text hunk content.</div>
+          <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-400">
+            {tr("No text hunk content.")}
+          </div>
         }
       >
         <Show when={exceedsVirtualizeThreshold()}>
           <div class="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1 text-[11px] text-zinc-400">
             <span class="font-mono">
-              {parsedLines().length} lines{" "}
-              {showAllLines() ? "(all rendered)" : "(virtualized — show all for Find)"}
+              {tr("{count} lines {mode}", {
+                count: parsedLines().length,
+
+                mode: showAllLines()
+                  ? tr("(all rendered)")
+                  : tr("(virtualized — show all for Find)"),
+              })}
             </span>
             <div class="flex items-center gap-1.5">
               <button
@@ -811,7 +824,7 @@ export function UnifiedFilePatch(props: {
                 onClick={handleCopyFullPatch}
                 class="rounded border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-200 hover:border-zinc-500 hover:text-white"
               >
-                {copiedPatch() ? "Copied" : "Copy patch"}
+                {copiedPatch() ? tr("Copied") : tr("Copy patch")}
               </button>
               <button
                 type="button"
@@ -820,7 +833,7 @@ export function UnifiedFilePatch(props: {
                 onClick={toggleShowAllLines}
                 class="rounded border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-200 hover:border-zinc-500 hover:text-white"
               >
-                {showAllLines() ? "Virtualize" : "Show all lines"}
+                {showAllLines() ? tr("Virtualize") : tr("Show all lines")}
               </button>
             </div>
           </div>
@@ -828,7 +841,7 @@ export function UnifiedFilePatch(props: {
         <section
           ref={bindScrollRef}
           class="ap-patch ap-scroll overflow-auto bg-zinc-950/90 py-1"
-          aria-label={`Changes in ${props.file.path}`}
+          aria-label={tr("Changes in {p0}", { p0: props.file.path })}
           // biome-ignore lint/a11y/noNoninteractiveTabindex: A two-axis scroll area needs focus for keyboard scrolling.
           tabindex="0"
           onScroll={handlePatchScroll}
@@ -1017,7 +1030,7 @@ export function DiffViewer(props: DiffViewerProps) {
   return (
     <section
       data-review-thread-id={props.thread?.id}
-      aria-label="Diff and Pull Request"
+      aria-label={tr("Diff and Pull Request")}
       class="space-y-3.5"
     >
       <Show when={props.evidence}>
@@ -1041,9 +1054,13 @@ export function DiffViewer(props: DiffViewerProps) {
           role="status"
           class="rounded-xl border border-rose-500/40 bg-rose-950/35 p-3 space-y-1.5"
         >
-          <h3 class="text-sm font-semibold text-rose-200">Resolve conflicts before merging</h3>
+          <h3 class="text-sm font-semibold text-rose-200">
+            {tr("Resolve conflicts before merging")}
+          </h3>
           <p class="text-[13px] leading-relaxed text-rose-100/90">
-            Another thread changed the same files. Review them before opening a pull request.
+            {tr(
+              "Another thread changed the same files. Review them before opening a pull request.",
+            )}
           </p>
           <Show when={!conflictingFiles().length}>
             <ConflictBadge
@@ -1072,21 +1089,21 @@ export function DiffViewer(props: DiffViewerProps) {
         <div class="flex items-center justify-between gap-2">
           <div class="min-w-0">
             <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Branch
+              {tr("Branch")}
             </div>
             <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-300">
               {props.worktree?.branchName ??
-                (props.diff?.headRef ? "Latest saved changes" : "No branch attached")}
+                (props.diff?.headRef ? tr("Latest saved changes") : tr("No branch attached"))}
             </div>
           </div>
           <button
             type="button"
-            aria-label="Refresh Diff"
+            aria-label={tr("Refresh Diff")}
             disabled={!props.isConnected || !props.thread || props.diffLoading}
             onClick={props.onRequestDiff}
             class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-zinc-700 disabled:opacity-50"
           >
-            {props.diffLoading ? "Loading…" : "Refresh"}
+            {props.diffLoading ? tr("Loading…") : tr("Refresh")}
           </button>
         </div>
 
@@ -1094,7 +1111,9 @@ export function DiffViewer(props: DiffViewerProps) {
           {(diff) => (
             <div class="flex items-center justify-between border-t border-zinc-800/80 pt-2 font-mono text-[11px]">
               <span class="text-zinc-400">
-                {diff().files.length} {diff().files.length === 1 ? "file" : "files"}
+                {tr(diff().files.length === 1 ? "{count} file" : "{count} files", {
+                  count: diff().files.length,
+                })}
               </span>
               <div class="flex items-center gap-2">
                 <span class="text-emerald-400">+{totals().additions}</span>
@@ -1106,7 +1125,7 @@ export function DiffViewer(props: DiffViewerProps) {
 
         <Show when={props.diff?.truncated}>
           <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
-            Diff output truncated for size safety. Inspect full diff locally if needed.
+            {tr("Diff output truncated for size safety. Inspect full diff locally if needed.")}
           </div>
         </Show>
       </div>
@@ -1117,18 +1136,18 @@ export function DiffViewer(props: DiffViewerProps) {
         fallback={
           <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center text-[12px] text-zinc-500">
             {props.diffLoading
-              ? "Looking for changes…"
+              ? tr("Looking for changes…")
               : confirmedEmpty()
-                ? "No changed files in this thread"
+                ? tr("No changed files in this thread")
                 : props.diff?.truncated && !props.diffError
-                  ? "The diff was truncated before any files could be shown."
-                  : "Refresh to check for changes."}
+                  ? tr("The diff was truncated before any files could be shown.")
+                  : tr("Refresh to check for changes.")}
           </div>
         }
       >
         <div class="space-y-1.5">
           <div class="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Select a file to see its changes
+            {tr("Select a file to see its changes")}
           </div>
           <div class="space-y-1">
             <For each={files()}>
@@ -1160,7 +1179,10 @@ export function DiffViewer(props: DiffViewerProps) {
                         </span>
                       </div>
                       <div class="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
-                        <Show when={!file.binary} fallback={<span class="text-zinc-500">bin</span>}>
+                        <Show
+                          when={!file.binary}
+                          fallback={<span class="text-zinc-500">{tr("bin")}</span>}
+                        >
                           <span class="text-emerald-400">+{file.additions}</span>
                           <span class="text-rose-400">-{file.deletions}</span>
                         </Show>
@@ -1190,11 +1212,11 @@ export function DiffViewer(props: DiffViewerProps) {
       <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
         <div class="flex items-center justify-between">
           <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Pull Request
+            {tr("Pull Request")}
           </span>
           <Show when={props.prs.length > 0}>
             <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-              {props.prs.length} created
+              {tr("{p0} created", { p0: props.prs.length })}
             </span>
           </Show>
         </div>
@@ -1220,7 +1242,7 @@ export function DiffViewer(props: DiffViewerProps) {
                             rel="noopener noreferrer"
                             class="shrink-0 text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
                           >
-                            Open PR ↗
+                            {tr("Open PR ↗")}
                           </a>
                         )}
                       </Show>
@@ -1237,8 +1259,8 @@ export function DiffViewer(props: DiffViewerProps) {
           fallback={
             <p class="text-sm text-zinc-400">
               {props.writableCheckout === false
-                ? "Choose a Worker with a writable checkout to prepare a pull request."
-                : "Pull requests require full access."}
+                ? tr("Choose a Worker with a writable checkout to prepare a pull request.")
+                : tr("Pull requests require full access.")}
             </p>
           }
         >
@@ -1246,7 +1268,7 @@ export function DiffViewer(props: DiffViewerProps) {
             data-pr-form="true"
             open={Boolean(props.prDraft || localPrDraftsByKey()[activeDraftKey()])}
           >
-            <summary class="ap-pr-summary">Prepare a pull request</summary>
+            <summary class="ap-pr-summary">{tr("Prepare a pull request")}</summary>
             <form onSubmit={handleSubmitPr} class="space-y-2">
               <Show when={props.thread}>
                 {(t) => (
@@ -1256,15 +1278,17 @@ export function DiffViewer(props: DiffViewerProps) {
                       {t().title}
                     </span>
                     <Show when={confirmedEmpty()}>
-                      <span class="shrink-0 text-[10px] text-zinc-500">No local changes</span>
+                      <span class="shrink-0 text-[10px] text-zinc-500">
+                        {tr("No local changes")}
+                      </span>
                     </Show>
                   </div>
                 )}
               </Show>
               <input
                 type="text"
-                aria-label="PR Title"
-                placeholder="Pull request title"
+                aria-label={tr("PR Title")}
+                placeholder={tr("Pull request title")}
                 value={prTitle()}
                 onInput={(ev) => updatePrDraft({ title: ev.currentTarget.value })}
                 disabled={!props.isConnected || !props.thread}
@@ -1273,8 +1297,8 @@ export function DiffViewer(props: DiffViewerProps) {
               />
               <textarea
                 rows={2}
-                aria-label="PR Body"
-                placeholder="Describe changes (optional)…"
+                aria-label={tr("PR Body")}
+                placeholder={tr("Describe changes (optional)…")}
                 value={prBody()}
                 onInput={(ev) => updatePrDraft({ body: ev.currentTarget.value })}
                 disabled={!props.isConnected || !props.thread}
@@ -1283,8 +1307,8 @@ export function DiffViewer(props: DiffViewerProps) {
               <div class="flex items-center gap-2">
                 <input
                   type="text"
-                  aria-label="Base Branch"
-                  placeholder="Base branch (main)"
+                  aria-label={tr("Base Branch")}
+                  placeholder={tr("Base branch (main)")}
                   value={prBaseBranch()}
                   onInput={(ev) => updatePrDraft({ baseBranch: ev.currentTarget.value })}
                   disabled={!props.isConnected || !props.thread}
@@ -1293,18 +1317,20 @@ export function DiffViewer(props: DiffViewerProps) {
                 <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
                   <input
                     type="checkbox"
-                    aria-label="Draft PR"
+                    aria-label={tr("Draft PR")}
                     checked={prDraft()}
                     onChange={(ev) => updatePrDraft({ draft: ev.currentTarget.checked })}
                     disabled={!props.isConnected || !props.thread}
                     class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                   />
-                  Draft
+                  {tr("Draft")}
                 </label>
               </div>
               <p class="text-xs text-zinc-400">
-                This pushes the branch and opens a pull request on GitHub against{" "}
-                <strong>{prBaseBranch() || resolvedDefaultBase()}</strong>.
+                {tParts(
+                  "This pushes the branch and opens a pull request on GitHub against {branch}.",
+                  { branch: <strong>{prBaseBranch() || resolvedDefaultBase()}</strong> },
+                )}
               </p>
               <Show when={!adoptAllowedByEvidence() && props.evidence?.adoptDisabledReason}>
                 {(reason) => (
@@ -1329,7 +1355,7 @@ export function DiffViewer(props: DiffViewerProps) {
                 }
                 class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
               >
-                {props.isCreatingPr ? "Creating PR…" : "Create PR"}
+                {props.isCreatingPr ? tr("Creating PR…") : tr("Create PR")}
               </button>
             </form>
           </details>
