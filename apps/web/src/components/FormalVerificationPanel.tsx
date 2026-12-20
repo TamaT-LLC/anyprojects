@@ -3,6 +3,7 @@ import type {
   ProjectRepository,
   VerificationItem,
 } from "@anyprojects/contracts";
+import { Maximize2, RefreshCw, X } from "lucide";
 import {
   createMemo,
   createResource,
@@ -14,8 +15,11 @@ import {
   Show,
 } from "solid-js";
 import { decodeLabel, parseDiagram } from "../mermaid-diagram.js";
+import { buildUiMap, mapIndex } from "../ui-map.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
+import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { UiMap } from "./UiMap.js";
 import "./formal-verification.css";
 
 export type VerificationRequest = WorkspaceWsClient["requestVerification"];
@@ -46,9 +50,12 @@ export function FormalVerificationPanel(props: {
   const [repo, setRepo] = createSignal("");
   const [worker, setWorker] = createSignal("");
   const [layer, setLayer] = createSignal<keyof typeof layers>("tla");
+  const [screen, setScreen] = createSignal("");
+  const [documents, setDocuments] = createSignal(false);
   const [model, setModel] = createSignal("");
   const [mode, setMode] = createSignal("");
   const [lemma, setLemma] = createSignal(false);
+  const [wrap, setWrap] = createSignal(true);
   const [expanded, setExpanded] = createSignal(false);
   const repoId = createMemo(
     () => props.repositories.find((r) => r.id === repo())?.id ?? props.repositories[0]?.id,
@@ -69,7 +76,10 @@ export function FormalVerificationPanel(props: {
   const active = () =>
     current()?.[layer()].length ? layer() : (keys.find((k) => current()?.[k].length) ?? "tla");
   const items = () => current()?.[active()] ?? [];
-  const item = createMemo(() => items().find((m) => m.id === model()) ?? items()[0]);
+  const index = createMemo(() =>
+    active() === "ui" ? items().find((i) => i.reportPath === mapIndex) : undefined,
+  );
+  const item = createMemo(() => items().find((m) => m.id === model()) ?? index() ?? items()[0]);
   const tabs = createMemo(() => views(item(), lemma() && !!item()?.lemmasChartPath));
   const view = () => (tabs().has(mode()) ? mode() : (tabs().keys().next().value ?? ""));
   const [content] = createResource(
@@ -82,6 +92,11 @@ export function FormalVerificationPanel(props: {
       const reply = await props.request?.(t, path);
       return reply?.t === "verificationArtifact" && reply.path === path ? reply.content : null;
     },
+  );
+  const map = createMemo(() =>
+    index() === item() && index() && !content.loading && content()
+      ? buildUiMap(content() ?? "", items())
+      : undefined,
   );
   function select(id: string) {
     setModel(id);
@@ -100,134 +115,207 @@ export function FormalVerificationPanel(props: {
           </p>
         }
       >
-        <div class="fv-row">
+        <div class="fv-layers">
           <For each={keys}>
             {(k) => (
               <button
                 type="button"
+                title={layers[k]}
+                aria-label={`${layers[k]} (${cat[k].length})`}
                 disabled={!cat[k].length}
                 aria-pressed={active() === k}
                 onClick={() => {
+                  setScreen("");
+                  setDocuments(false);
                   setLayer(k);
                   select("");
                 }}
               >
-                {layers[k]} ({cat[k].length})
+                {k === "ui" ? "UI Map" : layers[k]} <span>{cat[k].length}</span>
               </button>
             )}
           </For>
         </div>
-        <div class="fv-layout">
-          <div class="fv-models">
-            <For each={items()}>
-              {(m) => (
-                <button type="button" aria-pressed={item() === m} onClick={() => select(m.id)}>
-                  {decodeLabel(m.title)}
-                </button>
-              )}
-            </For>
-          </div>
-          <div class="fv-detail">
-            <select
-              class="fv-list"
-              aria-label="Verification model"
-              value={item()?.id}
-              onChange={(e) => select(e.currentTarget.value)}
+        <Show when={index()}>
+          <div class="fv-row fv-views">
+            <button
+              type="button"
+              aria-pressed={!documents()}
+              onClick={() => {
+                select("");
+                setDocuments(false);
+              }}
             >
-              <For each={items()}>
-                {(m) => (
-                  <option value={m.id} selected={item() === m}>
-                    {decodeLabel(m.title)}
-                  </option>
-                )}
-              </For>
-            </select>
-            <Show when={item()}>
-              {(m) => (
-                <>
-                  <div class="fv-row fv-info">
-                    <Show when={m().states !== undefined}>
-                      {m().states} states · {m().steps} steps
-                    </Show>
-                    <Show when={m().ruleCount !== undefined}>{m().ruleCount} rules</Show>
-                    <Show when={m().clean !== undefined}>
-                      <span title={m().axioms?.join(", ")}>
-                        {m().clean ? "Clean · Standard axioms" : "Review proof"} · {m().lemmaCount}{" "}
-                        lemmas · {m().proofBlockCount} blocks
-                      </span>
-                    </Show>
-                    <Show when={m().proofChartPath && m().lemmasChartPath}>
-                      <For each={["Proof Tree", "Lemma Graph"]}>
-                        {(name, i) => (
-                          <button
-                            type="button"
-                            aria-pressed={lemma() === !!i()}
-                            onClick={() => {
-                              setLemma(!!i());
-                              setMode("Diagram");
-                            }}
-                          >
-                            {name}
-                          </button>
-                        )}
-                      </For>
-                    </Show>
-                  </div>
-                  <div class="fv-row">
-                    <For each={[...tabs().keys()]}>
-                      {(name) => (
-                        <button
-                          type="button"
-                          aria-pressed={view() === name}
-                          onClick={() => setMode(name)}
-                        >
-                          {name}
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                  <Show when={!content.loading} fallback={<p>Loading…</p>}>
-                    <Show
-                      when={content() != null}
-                      fallback={<p>File unavailable or over 512 KiB.</p>}
-                    >
-                      <Show
-                        when={view() === "Diagram"}
-                        fallback={
-                          <div class="fv-document">
-                            <Show when={view() === "Report"} fallback={<pre>{content()}</pre>}>
-                              <MarkdownRenderer text={content() ?? ""} />
-                            </Show>
-                          </div>
-                        }
-                      >
-                        <Diagram
-                          text={content() ?? ""}
-                          expand={expanded() ? undefined : () => setExpanded(true)}
-                        />
+              Map
+            </button>
+            <button type="button" aria-pressed={documents()} onClick={() => setDocuments(true)}>
+              Documents
+            </button>
+          </div>
+        </Show>
+        <Show
+          when={index() && !documents()}
+          fallback={
+            <div class="fv-layout">
+              <div class="fv-models">
+                <For each={items()}>
+                  {(m) => (
+                    <button type="button" aria-pressed={item() === m} onClick={() => select(m.id)}>
+                      {decodeLabel(m.title)}
+                    </button>
+                  )}
+                </For>
+              </div>
+              <div class="fv-detail">
+                <select
+                  class="fv-list"
+                  aria-label="Verification model"
+                  value={item()?.id}
+                  onChange={(e) => select(e.currentTarget.value)}
+                >
+                  <For each={items()}>
+                    {(m) => (
+                      <option value={m.id} selected={item() === m}>
+                        {decodeLabel(m.title)}
+                      </option>
+                    )}
+                  </For>
+                </select>
+                <Show when={item()}>
+                  {(m) => (
+                    <>
+                      <div class="fv-row fv-info">
+                        <Show when={m().states !== undefined}>
+                          {m().states} states · {m().steps} steps
+                        </Show>
+                        <Show when={m().ruleCount !== undefined}>{m().ruleCount} rules</Show>
+                        <Show when={m().clean !== undefined}>
+                          <span title={m().axioms?.join(", ")}>
+                            {m().clean ? "Clean · Standard axioms" : "Review proof"} ·{" "}
+                            {m().lemmaCount} lemmas · {m().proofBlockCount} blocks
+                          </span>
+                        </Show>
+                        <Show when={m().proofChartPath && m().lemmasChartPath}>
+                          <For each={["Proof Tree", "Lemma Graph"]}>
+                            {(name, i) => (
+                              <button
+                                type="button"
+                                aria-pressed={lemma() === !!i()}
+                                onClick={() => {
+                                  setLemma(!!i());
+                                  setMode("Diagram");
+                                }}
+                              >
+                                {name}
+                              </button>
+                            )}
+                          </For>
+                        </Show>
+                      </div>
+                      <Show when={tabs().size > 1}>
+                        <div class="fv-row fv-views">
+                          <For each={[...tabs().keys()]}>
+                            {(name) => (
+                              <button
+                                type="button"
+                                aria-pressed={view() === name}
+                                onClick={() => setMode(name)}
+                              >
+                                {name === "Raw .mmd" ? "Raw" : name}
+                              </button>
+                            )}
+                          </For>
+                        </div>
                       </Show>
-                    </Show>
-                  </Show>
-                  <Show when={m().invariants?.length || m().properties?.length}>
-                    <h4>{m().invariants ? "Rules that hold" : "UI properties"}</h4>
-                    <div class="fv-row fv-tags">
-                      <For each={m().invariants ?? m().properties}>
-                        {(label) => <span>{label}</span>}
-                      </For>
-                    </div>
-                  </Show>
-                </>
+                      <Show when={!content.loading} fallback={<p>Loading…</p>}>
+                        <Show
+                          when={content() != null}
+                          fallback={<p>File unavailable or over 512 KiB.</p>}
+                        >
+                          <Show
+                            when={view() === "Diagram"}
+                            fallback={
+                              <>
+                                <Show when={view() !== "Report"}>
+                                  <div class="fv-row fv-file">
+                                    <span dir="rtl" title={tabs().get(view())}>
+                                      <bdi>{tabs().get(view())?.split("/").pop()}</bdi>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-pressed={wrap()}
+                                      onClick={() => setWrap(!wrap())}
+                                    >
+                                      Wrap lines
+                                    </button>
+                                  </div>
+                                </Show>
+                                <div class="fv-document" classList={{ "fv-wrap": wrap() }}>
+                                  <Show
+                                    when={view() === "Report"}
+                                    fallback={<pre>{content()}</pre>}
+                                  >
+                                    <MarkdownRenderer text={content() ?? ""} />
+                                  </Show>
+                                </div>
+                              </>
+                            }
+                          >
+                            <Diagram
+                              text={content() ?? ""}
+                              expand={expanded() ? undefined : () => setExpanded(true)}
+                            />
+                          </Show>
+                        </Show>
+                      </Show>
+                      <Show when={m().invariants?.length || m().properties?.length}>
+                        <h4>{m().invariants ? "Rules that hold" : "UI properties"}</h4>
+                        <div class="fv-row fv-tags">
+                          <For each={m().invariants ?? m().properties}>
+                            {(label) => <span>{label}</span>}
+                          </For>
+                        </div>
+                      </Show>
+                    </>
+                  )}
+                </Show>
+              </div>
+            </div>
+          }
+        >
+          <Show when={!content.loading} fallback={<p>Loading…</p>}>
+            <Show
+              when={map()?.screens.size ? map() : undefined}
+              fallback={
+                <p>
+                  No screen map in this revision.{" "}
+                  <button type="button" onClick={() => setDocuments(true)}>
+                    Browse documents
+                  </button>
+                </p>
+              }
+            >
+              {(data) => (
+                <UiMap
+                  map={data()}
+                  selected={screen()}
+                  choose={setScreen}
+                  openDocument={(id) => {
+                    select(id);
+                    setDocuments(true);
+                  }}
+                />
               )}
             </Show>
-          </div>
-        </div>
+          </Show>
+        </Show>
       </Show>
     );
   }
   function panel() {
     return (
       <section aria-label="Formal verification" class="fv">
-        <div class="fv-row">
+        <div class="fv-row fv-tools">
           <Show when={props.repositories.length > 1}>
             <select
               aria-label="Repository"
@@ -258,19 +346,25 @@ export function FormalVerificationPanel(props: {
           </select>
           <button
             type="button"
+            aria-label="Refresh"
+            title="Refresh"
             disabled={!target() || catalog.loading}
             onClick={() => void refetch()}
           >
-            Refresh
+            <Icon name={RefreshCw} size={17} />
           </button>
           <button
             type="button"
+            aria-label={expanded() ? "Close" : "Expand"}
+            title={expanded() ? "Close" : "Expand"}
             onClick={(e) => {
               if (expanded()) e.currentTarget.closest("dialog")?.close();
               else setExpanded(true);
             }}
           >
-            {expanded() ? "Close" : "Expand"}
+            <Show when={expanded()} fallback={<Icon name={Maximize2} size={17} />}>
+              <Icon name={X} size={18} />
+            </Show>
           </button>
         </div>
         <Show
@@ -331,13 +425,26 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
     canvas.addEventListener("wheel", handleWheel, { passive: false });
     onCleanup(() => canvas.removeEventListener("wheel", handleWheel));
   });
+  function focusNode(id: string) {
+    const node = graph().nodes.find((n) => n.id === id);
+    if (!node) return;
+    const ratio = Math.max(1, scale());
+    setScale(ratio);
+    canvas.scrollTo(
+      node.x * ratio - canvas.clientWidth / 2,
+      node.y * ratio - canvas.clientHeight / 2,
+    );
+  }
   function zoom(factor: number) {
     if (!canvas.clientWidth || !canvas.clientHeight) return;
     const base =
       scale() || Math.min(canvas.clientWidth / graph().width, canvas.clientHeight / graph().height);
     const next = Math.max(0.001, Math.min(6, base * factor));
-    const x = ((canvas.scrollLeft + canvas.clientWidth / 2) * next) / base;
-    const y = ((canvas.scrollTop + canvas.clientHeight / 2) * next) / base;
+    // In Fit mode the SVG may have empty space on either axis.
+    const x =
+      ((canvas.scrollLeft + Math.min(graph().width * base, canvas.clientWidth) / 2) * next) / base;
+    const y =
+      ((canvas.scrollTop + Math.min(graph().height * base, canvas.clientHeight) / 2) * next) / base;
     setScale(next);
     canvas.scrollTo(x - canvas.clientWidth / 2, y - canvas.clientHeight / 2);
   }
@@ -347,18 +454,35 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
         <For each={graph().legend}>
           {(n) => <span style={{ color: n.color }}>● {n.label}</span>}
         </For>
+      </div>
+      <div class="fv-row fv-zoom">
         <button type="button" aria-label="Zoom out" onClick={() => zoom(0.75)}>
           −
         </button>
-        <button type="button" onClick={() => setScale(0)}>
+        <button type="button" aria-pressed={scale() === 0} onClick={() => setScale(0)}>
           Fit
         </button>
         <button type="button" aria-label="Zoom in" onClick={() => zoom(1.4)}>
           +
         </button>
+        <button
+          type="button"
+          aria-pressed={scale() === 1}
+          onClick={() => {
+            setScale(1);
+            focusNode(selected() || graph().nodes[0]?.id || "");
+          }}
+        >
+          100%
+        </button>
         <Show when={props.expand}>
-          <button type="button" onClick={() => props.expand?.()}>
-            Expand diagram
+          <button
+            type="button"
+            aria-label="Expand diagram"
+            title="Expand diagram"
+            onClick={() => props.expand?.()}
+          >
+            <Icon name={Maximize2} size={17} />
           </button>
         </Show>
       </div>
@@ -490,7 +614,10 @@ function Diagram(props: { text: string; expand: (() => void) | undefined }) {
       <select
         aria-label="Inspect transitions"
         value={selected()}
-        onChange={(e) => setSelected(e.currentTarget.value)}
+        onChange={(e) => {
+          setSelected(e.currentTarget.value);
+          focusNode(e.currentTarget.value);
+        }}
       >
         <option value="">Inspect transitions…</option>
         <For each={graph().nodes}>{(n) => <option value={n.id}>{n.label}</option>}</For>

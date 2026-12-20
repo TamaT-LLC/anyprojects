@@ -97,3 +97,52 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 - プロジェクトの右ペイン（モバイルは Work）で `[role="tab"][aria-label="Verify"]` を開く。検出済みの場合はヘッダーの `button[aria-label="Verify"]`、Changes の Evidence からは「Formal specs」でも開ける。
 - `section[aria-label="Formal verification"]` 内の `select[aria-label="Verification source"]` で対象を切り替え、TLA+、Lean 4、UI & Feature Map、Boundaries を選択する。
 - Expand で `dialog[aria-label="Formal verification viewer"][open]` を開く。図の `button[aria-label="Zoom in"]` と `select[aria-label="Inspect transitions"]` で拡大・遷移確認を行い、Close または Escape で閉じる。
+
+## UI Map
+
+Verify の UI Map は次の2表から画面構成と移動先を描画する。画面名は一意にし、移動元と移動先には同じ表記を使う。仕様書はこのディレクトリ内のファイル名を指定する。テスト名は Bombadil のエクスポート名で、実行結果は表さない。対応が未登録の場合は `-` を使う。
+
+### UI screens
+
+| Group | Screen | How to open | Selector | Document | Property |
+| --- | --- | --- | --- | --- | --- |
+| Navigation | Projects | ヘッダーの Toggle projects で一覧を開く | #ap-left | README.md | threePaneShellIntegrity |
+| Navigation | Workers | プロジェクトを展開して Workers を確認する | [aria-label="Workers"] | workspace-chat.md | workerCountsMatchSidebar |
+| Navigation | Reminders | 延期した Worker をサイドバーから探す | [data-reminder-thread] | btw-and-reminders.md | exercisesReminders |
+| Navigation | Subscriptions | 設定の Subscriptions を選ぶ | [aria-label="Subscriptions Panel"] | subscriptions-and-remote.md | exercisesSubscriptionsPanel |
+| Navigation | Remote access | 設定からリモート接続を開く | [aria-label="Remote Access Panel"] | subscriptions-and-remote.md | exercisesRemotePairingAndDrain |
+| Workspace | Chat | プロジェクトから会話を選ぶ | main[data-thread-id] | workspace-chat.md | exercisesPromptAndStreaming |
+| Workspace | Composer | 会話の下部にある入力欄を選ぶ | [aria-label="Message composer"] | workspace-chat.md | exercisesPromptAndStreaming |
+| Workspace | Choose model | 入力欄のモデル名を押す | dialog[aria-label="Choose model"] | engine-switching.md | exercisesEngineOrThreadInteraction |
+| Workspace | Arena | 比較を開始し、進捗から比較を開く | [aria-label="Arena Split Comparison"] | arena-and-failover.md | exercisesArenaSplitView |
+| Workspace | Agent question | エージェントの質問が届くと入力欄の上に表示される | [data-elicitation-dock] | elicitation.md | exercisesElicitationResolution |
+| Project details | Inbox | プロジェクト詳細で Inbox を選ぶ | [role="tab"][aria-label="Inbox"] | permission-tray.md | exercisesDecisionQueueAndEvidenceCard |
+| Project details | Tasks | Tasks でタスク一覧を開く | [aria-label="Shared Task Board"] | task-board.md | exercisesTaskBoardTab |
+| Project details | Context | Context で共有資料を開く | [role="tab"][aria-label="Context"] | shared-context.md | exercisesSharedContextProposals |
+| Project details | Changes | Changes で差分を確認する | [role="tab"][aria-label="Changes"] | diff-and-pr.md | exercisesDiffAndPrTab |
+| Project details | Verify | 検証設定のあるプロジェクトで Verify を選ぶ | [aria-label="Formal verification"] | README.md | - |
+| Project details | Settings | Settings & status を開く | [aria-label="Project settings"] | README.md | - |
+
+### UI transitions
+
+| From | Action | To |
+| --- | --- | --- |
+| Projects | プロジェクトを展開 | Workers |
+| Projects | 会話を選択 | Chat |
+| Chat | Project details → Settings & status | Settings |
+| Workers | Worker を選択 | Chat |
+| Reminders | 延期した会話を選択 | Chat |
+| Settings | Subscriptions | Subscriptions |
+| Settings | Remote access | Remote access |
+| Chat | メッセージを入力 | Composer |
+| Chat | Project details → Inbox | Inbox |
+| Chat | Project details → Tasks | Tasks |
+| Chat | Project details → Context | Context |
+| Chat | Project details → Changes | Changes |
+| Chat | Project details → Verify | Verify |
+| Composer | モデル名を選択 | Choose model |
+| Composer | Compare → 比較を開始 | Arena |
+| Inbox | 比較を開く | Arena |
+| Tasks | Compare versions | Arena |
+| Tasks | Conversation | Chat |
+| Changes | Evidence → Formal specs | Verify |
