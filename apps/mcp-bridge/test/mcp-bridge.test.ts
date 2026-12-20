@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -457,34 +457,65 @@ describe("MCP tool catalog", () => {
     ).toThrow(/capabilityToken/);
   });
 
-  it("includes ELECTRON_RUN_AS_NODE=1 in launch spec env when daemon runs under Electron-as-Node", () => {
-    const prev = process.env["ELECTRON_RUN_AS_NODE"];
-    process.env["ELECTRON_RUN_AS_NODE"] = "1";
+  it("Electron ではエントリに適合する Node を優先し、探索結果を再利用する", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "bridge-node-"));
+    const node = path.join(dir, "node");
+    const js = path.join(dir, "bridge.js");
+    const ts = path.join(dir, "bridge.ts");
+    const spec = (cliPath: string, nodeExecPath?: string) =>
+      resolveMcpBridgeLaunchSpec({
+        controlSockPath: "/tmp/s.sock",
+        capabilityToken: "tok",
+        cliPath,
+        ...(nodeExecPath ? { nodeExecPath } : {}),
+      });
     try {
-      const electronSpec = resolveMcpBridgeLaunchSpec({
-        controlSockPath: "/tmp/control.sock",
-        capabilityToken: "tok_electron",
-      });
-      expect(electronSpec.env["ELECTRON_RUN_AS_NODE"]).toBe("1");
-
-      // Explicit custom nodeExecPath does not force ELECTRON_RUN_AS_NODE
-      const customNodeSpec = resolveMcpBridgeLaunchSpec({
-        controlSockPath: "/tmp/control.sock",
-        capabilityToken: "tok_node",
-        nodeExecPath: "/usr/local/bin/node",
-      });
-      expect(customNodeSpec.env["ELECTRON_RUN_AS_NODE"]).toBeUndefined();
+      vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+      vi.stubEnv("PATH", dir);
+      writeFileSync(js, "");
+      writeFileSync(ts, "");
+      writeFileSync(node, "#!/bin/sh\necho v22.0.0\n", { mode: 0o755 });
+      expect(spec(js).command).toBe(node);
+      expect(spec(js).env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+      expect(spec(ts).command).toBe(process.execPath);
+      expect(spec(ts).env.ELECTRON_RUN_AS_NODE).toBe("1");
+      writeFileSync(node, "#!/bin/sh\necho v24.0.0\n");
+      expect(spec(ts).command).toBe(process.execPath);
+      vi.stubEnv("PATH", dir + path.delimiter);
+      expect(spec(ts).command).toBe(node);
+      writeFileSync(node, "#!/bin/sh\necho v24.0.0\necho /opt/node24/bin/node\n");
+      vi.stubEnv("PATH", dir + path.delimiter + dir);
+      expect(spec(ts).command).toBe("/opt/node24/bin/node");
+      writeFileSync(node, "#!/bin/sh\nexit 1\n");
+      expect(spec(ts).command).toBe("/opt/node24/bin/node");
+      expect(spec(ts, "/custom/node").command).toBe("/custom/node");
+      expect(spec(ts, "/custom/node").env.ELECTRON_RUN_AS_NODE).toBeUndefined();
     } finally {
-      if (prev === undefined) {
-        delete process.env["ELECTRON_RUN_AS_NODE"];
-      } else {
-        process.env["ELECTRON_RUN_AS_NODE"] = prev;
-      }
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
 describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
+  it("親が stdout を閉じたら stdin の EOF を待たずに終了する", async () => {
+    const spec = resolveMcpBridgeLaunchSpec({
+      controlSockPath: "/tmp/unused.sock",
+      capabilityToken: "test",
+    });
+    const child = spawn(spec.command, [...spec.args], {
+      env: { ...process.env, ...spec.env },
+      timeout: 3000,
+    });
+    const exited = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", resolve);
+    });
+    child.stdout.destroy();
+    child.stdin.write("invalid json\n");
+    expect(await exited).toBe(0);
+  });
+
   it("handles initialize, notifications/initialized, role-scoped tools/list, tools/call <2s, unknown methods (-32601), and clean EOF exit", async () => {
     const coordToken = randomBytes(32).toString("hex");
     const workerToken = randomBytes(32).toString("hex");

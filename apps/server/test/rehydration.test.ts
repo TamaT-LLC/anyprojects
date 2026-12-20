@@ -122,7 +122,7 @@ rl.on("line", async (line) => {
     } else if (engine === "grok") {
       topMeta.cancelRewind = true;
     }
-    log({ event: "initialize" });
+    log({ event: "initialize", scope: process.env.ANYPROJECTS_PROCESS_SCOPE });
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -339,6 +339,169 @@ afterEach(async () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+describe("ACP セッション回収", () => {
+  async function setup(options: {
+    workerIdleSessionTtlMs?: number;
+    interactiveIdleSessionTtlMs?: number;
+    maxIdleSessions?: number;
+  }) {
+    const dir = makeTempDir("anyp-idle-");
+    const log = join(dir, "mock.log");
+    const script = writeMultiEngineMockAcp(dir, log);
+    const server = await startAnyProjectsServer({
+      ...options,
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      enableWorkerFinishNudge: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [script] } },
+    });
+    activeServers.push(server);
+    const projectId = "p";
+    const queue = server.commandQueue;
+    await queue.enqueueClientCommand("project", {
+      type: "CreateProject",
+      projectId,
+      primaryThreadId: "coord",
+      name: "Idle",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "claude",
+    });
+    const prompt = async (threadId: string, turnId = threadId, wait = false) => {
+      if (!queue.getState().threads[threadId])
+        await queue.enqueueClientCommand(`create-${threadId}`, {
+          type: "CreateThread",
+          threadId,
+          projectId,
+          role: "worker",
+          origin: "spawned",
+          title: threadId,
+          preferredEngine: "claude",
+          createWorktree: false,
+        });
+      await queue.enqueueClientCommand(`send-${turnId}`, {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId,
+        userMessageId: `m-${turnId}`,
+        text: wait ? "SCENARIO:CANCEL_WAIT" : "続き",
+      });
+      if (wait) {
+        await vi.waitFor(
+          () =>
+            expect(
+              Object.values(queue.getState().permissions).some(
+                (p) => p.threadId === threadId && p.status === "pending",
+              ),
+            ).toBe(true),
+          5000,
+        );
+      } else {
+        await vi.waitFor(
+          () => expect(queue.getState().turns[turnId]?.status).toBe("completed"),
+          5000,
+        );
+        await server.sessionManager.waitForTurnSettled(threadId);
+      }
+    };
+    const generation = (id: string) => server.sessionManager.getActiveSessionGeneration(id);
+    return { server, queue, prompt, generation, log };
+  }
+
+  it("Worktree のない Worker をアーカイブするとトークンを失効させ ACP を閉じる", async () => {
+    const { server, queue, prompt, generation, log } = await setup({});
+    await prompt("worker");
+    expect(readJsonlLog(log).find((e) => e.event === "initialize")?.scope).toMatch(
+      /^[a-f0-9]{64}$/,
+    );
+    expect(server.mainDb.getThreadWorktree("worker")).toBeFalsy();
+    expect(generation("worker")).toBe(1);
+    if (!server.udsMcpServer) throw new Error("MCP 未起動");
+    const revoke = vi.spyOn(server.udsMcpServer, "revokeThreadTokens");
+    const close = vi.spyOn(AcpSessionClient.prototype, "close");
+    try {
+      await queue.enqueueClientCommand("archive", {
+        type: "ArchiveWorkers",
+        projectId: "p",
+        threadIds: ["worker"],
+      });
+      expect(generation("worker")).toBeNull();
+      expect(revoke).toHaveBeenCalledWith("worker");
+      expect(close).toHaveBeenCalled();
+    } finally {
+      close.mockRestore();
+      revoke.mockRestore();
+    }
+  });
+
+  it("承認待ちのターンを保持し、直近で再利用した Worker を LRU で優先する", async () => {
+    const { queue, prompt, generation } = await setup({ maxIdleSessions: 2 });
+    await prompt("pending", "pending", true);
+    await prompt("a");
+    await prompt("b");
+    await prompt("a", "again");
+    await prompt("c");
+    expect(["pending", "a", "b", "c"].map(generation)).toEqual([1, 1, null, 1]);
+    await queue.enqueueClientCommand("cancel", {
+      type: "CancelTurn",
+      projectId: "p",
+      threadId: "pending",
+      turnId: "pending",
+    });
+  }, 15000);
+
+  it("LRU 回収中の同一 Worker は旧クライアントの終了後に再開する", async () => {
+    const { prompt, log } = await setup({ maxIdleSessions: 0 });
+    const close = AcpSessionClient.prototype.close;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const spy = vi
+      .spyOn(AcpSessionClient.prototype, "close")
+      .mockImplementationOnce(async function (this: AcpSessionClient, options) {
+        await gate;
+        await close.call(this, options);
+      });
+    try {
+      await prompt("worker");
+      expect(spy).toHaveBeenCalledTimes(1);
+      const next = prompt("worker", "again");
+      try {
+        // 別スレッドのターンは同じ待機に巻き込まれない。
+        await prompt("other");
+        expect(readJsonlLog(log).some((e) => e.event === "session_load")).toBe(false);
+      } finally {
+        release();
+        await next;
+      }
+      expect(readJsonlLog(log).some((e) => e.event === "session_load")).toBe(true);
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+  }, 15000);
+
+  it.each(["coord", "worker"])(
+    "%s の TTL 後も同じ世代を session/load で再開する",
+    async (id) => {
+      const { server, prompt, generation, log } = await setup(
+        id === "coord" ? { interactiveIdleSessionTtlMs: 100 } : { workerIdleSessionTtlMs: 100 },
+      );
+      await prompt(id);
+      expect(generation(id)).toBe(1);
+      await vi.waitFor(() => expect(generation(id)).toBeNull(), 3000);
+      expect(server.mainDb.getLatestEngineSession(id)?.status).toBe("active");
+      await prompt(id, "second");
+      expect(readJsonlLog(log).some((e) => e.event === "session_load")).toBe(true);
+      expect(server.mainDb.listEngineSessions(id)).toHaveLength(1);
+    },
+    10000,
+  );
 });
 
 describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR", () => {

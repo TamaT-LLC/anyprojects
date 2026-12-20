@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,6 +54,46 @@ export function resolveMcpBridgeCliPath(overridePath?: string): string {
   );
 }
 
+// PATH が変わったら探索し直す。TS と JS では最低バージョンが異なる。
+let cachedPath: string | undefined;
+const nodes = new Map<number, string | null>();
+
+function findSystemNode(cliPath: string): string | null {
+  const searchPath = process.env.PATH ?? "";
+  if (cachedPath !== searchPath) {
+    nodes.clear();
+    cachedPath = searchPath;
+  }
+  const minimum = cliPath.endsWith(".ts") ? 24 : 22;
+  const cached = nodes.get(minimum);
+  if (cached !== undefined) return cached;
+  for (const dir of new Set(searchPath.split(path.delimiter))) {
+    if (!path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, process.platform === "win32" ? "node.exe" : "node");
+    if (!existsSync(candidate)) continue;
+    const result = spawnSync(
+      candidate,
+      ["-e", 'process.stdout.write(process.version + "\\n" + process.execPath)'],
+      {
+        encoding: "utf8",
+        timeout: 1500,
+        killSignal: "SIGKILL",
+      },
+    );
+    if (result.status !== 0) continue;
+    const [version, binary] = result.stdout.trim().split(/\r?\n/);
+    const major = Number(/^v?(\d+)\./.exec(version ?? "")?.[1]);
+    if (major >= minimum) {
+      // Worktree のバージョン指定で shim の選択が変わらないよう実体を固定する。
+      const command = binary && path.isAbsolute(binary) ? binary : candidate;
+      nodes.set(minimum, command);
+      return command;
+    }
+  }
+  nodes.set(minimum, null);
+  return null;
+}
+
 /**
  * Produces an ACP-compatible stdio MCP server launch specification for `"anyprojects"`.
  * Authentication is bound strictly via environment variables (`ANYPROJECTS_CONTROL_SOCK`
@@ -72,19 +113,20 @@ export function resolveMcpBridgeLaunchSpec(
   }
 
   const cliPath = resolveMcpBridgeCliPath(options.cliPath);
-  const usesElectronAsNode =
+  const electron =
     options.nodeExecPath === undefined &&
     (typeof process.versions.electron === "string" ||
       process.env[ELECTRON_RUN_AS_NODE_ENV] === "1");
 
+  const systemNode = electron ? findSystemNode(cliPath) : null;
   return {
     name: ANYPROJECTS_MCP_SERVER_NAME,
-    command: options.nodeExecPath ?? process.execPath,
+    command: options.nodeExecPath ?? systemNode ?? process.execPath,
     args: [cliPath],
     env: {
       [CONTROL_SOCKET_ENV]: controlSockPath,
       [CAPABILITY_TOKEN_ENV]: capabilityToken,
-      ...(usesElectronAsNode ? { [ELECTRON_RUN_AS_NODE_ENV]: "1" } : {}),
+      ...(electron && !systemNode ? { [ELECTRON_RUN_AS_NODE_ENV]: "1" } : {}),
     },
   };
 }

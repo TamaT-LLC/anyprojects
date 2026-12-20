@@ -71,6 +71,7 @@ import {
 } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
+  PROCESS_SCOPE_ENV,
   resolveMcpBridgeLaunchSpec,
   type ShimmedProcess,
   spawnWithShim,
@@ -152,6 +153,7 @@ const WORKER_FINISH_NUDGE_PROMPT =
   "You ended your turn without calling the required `finish` MCP tool. Please call `finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? })` now to report your outcome to the Coordinator.";
 
 interface SessionHandle {
+  lastActiveAt: number;
   automaticModel: boolean;
   readonly threadId: string;
   readonly engine: EngineId;
@@ -447,6 +449,9 @@ export interface SessionManagerOptions {
   /** Phase 7: sandboxed VerificationRunner instance and scope configuration. */
   readonly verificationRunner?: VerificationRunner;
   readonly verifyRoot?: string;
+  readonly workerIdleSessionTtlMs?: number;
+  readonly interactiveIdleSessionTtlMs?: number;
+  readonly maxIdleSessions?: number;
   readonly processScope?: string;
   readonly getDaemonPorts?: () => readonly number[];
   readonly getBlockedSocketPaths?: () => readonly string[];
@@ -1006,7 +1011,7 @@ export class SessionManager {
       readonly promise: Promise<ExecutedCommandResult>;
     }
   >();
-  private readonly pendingSessionDisposals = new Set<Promise<void>>();
+  private readonly disposingSessionByThread = new Map<string, Promise<void>>();
   private readonly activeLocalArenaPromises = new Set<Promise<unknown>>();
   private readonly activeExternalArenaPromises = new Set<Promise<unknown>>();
   private readonly queuedPromotionRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1030,10 +1035,17 @@ export class SessionManager {
   private readonly liveManifestSha256ByThread = new Map<string, string>();
   private readonly unsubscribeQueue: () => void;
   private readonly shutdownAbortController = new AbortController();
+  private idleTimer: NodeJS.Timeout | undefined;
+  private readonly workerIdleSessionTtlMs: number;
+  private readonly interactiveIdleSessionTtlMs: number;
+  private readonly maxIdleSessions: number;
   private shuttingDown = false;
   private abortedForCrashTest = false;
 
   constructor(options: SessionManagerOptions) {
+    this.workerIdleSessionTtlMs = options.workerIdleSessionTtlMs ?? 3 * 60_000;
+    this.interactiveIdleSessionTtlMs = options.interactiveIdleSessionTtlMs ?? 15 * 60_000;
+    this.maxIdleSessions = Math.max(0, Math.floor(options.maxIdleSessions ?? 4));
     this.mainDb = options.mainDb;
     this.journalDb = options.journalDb;
     this.commandQueue = options.commandQueue;
@@ -1281,6 +1293,7 @@ export class SessionManager {
           nudge.trustLevel,
         );
       }
+      this.refreshIdleSessions();
     }
     const projectIds = new Set<string>();
     for (const worker of this.queuedWorkers) {
@@ -2512,6 +2525,7 @@ export class SessionManager {
       return;
     }
     this.shuttingDown = true;
+    this.clearIdleTimer();
 
     for (const timer of this.queuedPromotionRetryTimers.values()) {
       clearTimeout(timer);
@@ -2652,7 +2666,7 @@ export class SessionManager {
       ...inFlightRemovals,
       ...inFlightVerifications,
       ...inFlightTurnPromises,
-      ...this.pendingSessionDisposals,
+      ...this.disposingSessionByThread.values(),
     ];
     if (settleTargets.length > 0) {
       await Promise.race([
@@ -2663,9 +2677,9 @@ export class SessionManager {
         }),
       ]);
     }
-    if (this.pendingSessionDisposals.size > 0) {
+    if (this.disposingSessionByThread.size > 0) {
       await Promise.race([
-        Promise.allSettled([...this.pendingSessionDisposals]),
+        Promise.allSettled([...this.disposingSessionByThread.values()]),
         new Promise<void>((resolveTimer) => {
           const timer = setTimeout(resolveTimer, 2_000);
           timer.unref();
@@ -2684,6 +2698,7 @@ export class SessionManager {
    */
   async abortAllSessionsForTest(): Promise<void> {
     this.shuttingDown = true;
+    this.clearIdleTimer();
     this.abortedForCrashTest = true;
     this.unsubscribeQueue();
     this.commandQueue.setBeforeCommitValidator(undefined);
@@ -2735,7 +2750,58 @@ export class SessionManager {
     }
   }
 
+  private clearIdleTimer(): void {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private refreshIdleSessions(): void {
+    this.clearIdleTimer();
+    if (this.shuttingDown || !this.sessions.size) return;
+    const now = this.now();
+    const state = this.commandQueue.getState();
+    const pendingThreads = new Set<string>();
+    for (const route of this.pendingPermissions.values()) {
+      pendingThreads.add(route.threadId);
+      pendingThreads.add(route.sessionHandle.threadId);
+    }
+    const idle: SessionHandle[] = [];
+    for (const [id, handle] of this.sessions) {
+      if (
+        this.activeTurns.has(id) ||
+        this.commandQueue.hasActiveTurnForThread(id) ||
+        pendingThreads.has(id) ||
+        this.deferredWorkerNudges.has(id)
+      )
+        continue;
+      idle.push(handle);
+    }
+    idle.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+    let next = Infinity;
+    for (const [index, handle] of idle.entries()) {
+      const id = handle.threadId;
+      const ttl =
+        state.threads[id]?.role === "worker"
+          ? this.workerIdleSessionTtlMs
+          : this.interactiveIdleSessionTtlMs;
+      const remaining = ttl - (now - handle.lastActiveAt);
+      if (index < idle.length - this.maxIdleSessions || remaining <= 0) {
+        this.sessions.delete(id);
+        void this.trackSessionDisposal(handle);
+      } else {
+        next = Math.min(next, remaining);
+      }
+    }
+    if (Number.isFinite(next)) {
+      this.idleTimer = setTimeout(
+        () => this.refreshIdleSessions(),
+        Math.min(next, 2147483647),
+      ).unref();
+    }
+  }
+
   private async closeAllSessions(): Promise<void> {
+    this.clearIdleTimer();
     const handles = [...this.sessions.values()];
     this.sessions.clear();
     for (const deferred of this.deferredSessionDisposals.values()) {
@@ -2745,7 +2811,7 @@ export class SessionManager {
 
     await Promise.allSettled([
       ...handles.map((handle) => this.trackSessionDisposal(handle)),
-      ...this.pendingSessionDisposals,
+      ...this.disposingSessionByThread.values(),
     ]);
   }
 
@@ -2936,22 +3002,22 @@ export class SessionManager {
     }
 
     // Cancel active turns and deny pending permissions BEFORE dispatching any handover START_TURN
-    const queuedWorktreeRemovalIds = new Set<string>();
-    for (const fx of result.outboxEffects) {
-      if (fx.effectType === "REMOVE_WORKTREE") {
-        queuedWorktreeRemovalIds.add(fx.payload.threadId);
-      }
-    }
+    let archivedSession = false;
     for (const event of result.events) {
-      if (
-        event.eventType === "ThreadStatusChanged" &&
-        event.payload.status === "archived" &&
-        !queuedWorktreeRemovalIds.has(event.payload.threadId)
-      ) {
-        const cachedSession = this.sessions.get(event.payload.threadId);
-        if (cachedSession) {
-          this.sessions.delete(event.payload.threadId);
-          void this.trackSessionDisposal(cachedSession);
+      if (event.eventType === "ThreadStatusChanged" && event.payload.status === "archived") {
+        const tid = event.payload.threadId;
+        this.udsMcpServer?.revokeThreadTokens(tid);
+        const active = this.activeTurns.get(tid);
+        const session = this.sessions.get(tid);
+        if (active) {
+          active.cancelled = true;
+          this.clearPendingPermissionsForTurn(active.turnId, true);
+          void (active.sessionHandle ?? session)?.client.cancel().catch(() => undefined);
+        }
+        if (session) {
+          this.sessions.delete(tid);
+          void this.trackSessionDisposal(session);
+          archivedSession = true;
         }
       }
       if (
@@ -2976,6 +3042,8 @@ export class SessionManager {
         }
       }
     }
+
+    if (archivedSession) this.refreshIdleSessions();
 
     // Dispatch outbox effects (CREATE_WORKTREE / REMOVE_WORKTREE are idempotent; START_TURN / RUN_VERIFICATION are strictly at-most-once)
     for (const effect of result.outboxEffects) {
@@ -3021,6 +3089,7 @@ export class SessionManager {
         const route = this.pendingPermissions.get(event.payload.permissionId);
         if (route) {
           this.pendingPermissions.delete(event.payload.permissionId);
+          route.sessionHandle.lastActiveAt = this.now();
           route.sessionHandle.client.resolvePermission(route.acpRequestId, {
             decision: event.payload.decision,
           });
@@ -3049,6 +3118,7 @@ export class SessionManager {
         const route = this.pendingPermissions.get(event.payload.permissionId);
         if (route) {
           this.pendingPermissions.delete(event.payload.permissionId);
+          route.sessionHandle.lastActiveAt = this.now();
           route.sessionHandle.client.resolvePermission(route.acpRequestId, {
             outcome: "cancelled",
           });
@@ -3985,11 +4055,12 @@ export class SessionManager {
           await pendingCreate.catch(() => undefined);
         }
 
+        await this.waitForSessionDisposal(threadId);
         // Dispose any active ACP session bound to the archived thread before deleting its worktree
         const activeSession = this.sessions.get(threadId);
         if (activeSession) {
           this.sessions.delete(threadId);
-          await this.disposeSessionHandle(activeSession);
+          await this.trackSessionDisposal(activeSession);
         }
 
         // Interrupt any active turn record for the thread before returning or removing its worktree
@@ -4154,6 +4225,7 @@ export class SessionManager {
     for (const [permId, route] of this.pendingPermissions.entries()) {
       if (route.turnId === turnId) {
         if (cancelPending) {
+          route.sessionHandle.lastActiveAt = this.now();
           route.sessionHandle.client.resolvePermission(route.acpRequestId, {
             outcome: "cancelled",
           });
@@ -4429,14 +4501,23 @@ export class SessionManager {
     }
   }
 
+  private async waitForSessionDisposal(threadId: string): Promise<void> {
+    // 待機中に別の世代の破棄が始まった場合も、最後の終了まで待つ。
+    while (this.disposingSessionByThread.has(threadId)) {
+      await this.disposingSessionByThread.get(threadId);
+    }
+  }
+
   private trackSessionDisposal(handle: SessionHandle): Promise<void> {
-    const promise = this.disposeSessionHandle(handle)
-      .catch(() => undefined)
-      .finally(() => {
-        this.pendingSessionDisposals.delete(promise);
-      });
-    this.pendingSessionDisposals.add(promise);
-    return promise;
+    const { threadId } = handle;
+    const previous = this.disposingSessionByThread.get(threadId);
+    const disposal = Promise.allSettled([previous, this.disposeSessionHandle(handle)]).then(() => {
+      if (this.disposingSessionByThread.get(threadId) === disposal) {
+        this.disposingSessionByThread.delete(threadId);
+      }
+    });
+    this.disposingSessionByThread.set(threadId, disposal);
+    return disposal;
   }
 
   private async disposeSessionHandle(handle: SessionHandle): Promise<void> {
@@ -4504,6 +4585,11 @@ export class SessionManager {
     };
 
     this.activeTurns.set(threadId, turnCtx);
+    const current = this.sessions.get(threadId);
+    if (current) {
+      current.lastActiveAt = this.now();
+      this.refreshIdleSessions();
+    }
     turnCtx.completionPromise = this.runTurn(turnCtx, text, userMessageId).finally(() => {
       turnCtx.finished = true;
       turnCtx.budgetTimer?.dispose();
@@ -4523,6 +4609,8 @@ export class SessionManager {
           void this.trackSessionDisposal(handle);
         }
       }
+      if (turnCtx.sessionHandle) turnCtx.sessionHandle.lastActiveAt = this.now();
+      this.refreshIdleSessions();
     });
   }
 
@@ -6079,6 +6167,7 @@ export class SessionManager {
   }
 
   private async ensureSession(thread: Thread, cwd: string, turnId: string): Promise<SessionHandle> {
+    await this.waitForSessionDisposal(thread.id);
     // 取消後、初期化中に所属が変わった古いセッションを登録し直さない。
     const assertCurrentTurn = () => {
       const state = this.commandQueue.getState();
@@ -6103,6 +6192,7 @@ export class SessionManager {
 
     const existing = this.sessions.get(threadId);
     if (existing && !existing.client.isClosed()) {
+      existing.lastActiveAt = this.now();
       if (existing.engine === engine && existing.cwd === cwd) {
         const configChanged =
           (existing.automaticModel ? null : existing.model) !== desiredModel ||
@@ -6156,17 +6246,17 @@ export class SessionManager {
         explicitPreviousEngine = existing.engine;
         this.sessions.delete(threadId);
         this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
-        await this.disposeSessionHandle(existing);
+        await this.trackSessionDisposal(existing);
       } else {
         explicitRehydrationReason = existing.engine === engine ? "model_respawn" : "engine_switch";
         explicitPreviousEngine = existing.engine;
         this.sessions.delete(threadId);
         this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
-        await this.disposeSessionHandle(existing);
+        await this.trackSessionDisposal(existing);
       }
     } else if (existing) {
       this.sessions.delete(threadId);
-      await this.disposeSessionHandle(existing);
+      await this.trackSessionDisposal(existing);
     }
 
     const latestDbSession = this.mainDb.getLatestEngineSession(threadId);
@@ -6597,6 +6687,7 @@ export class SessionManager {
     // Layer 1 role profile env hints (Coordinator and read-only `/btw` are strictly read-only)
     const roleEnv: NodeJS.ProcessEnv = {
       ...(this.extraEnv ?? {}),
+      [PROCESS_SCOPE_ENV]: this.processScope,
       ANYPROJECTS_ROLE: role,
       ...(role === "coordinator" || readOnly ? { ANYPROJECTS_READ_ONLY: "1" } : {}),
     };
@@ -6662,6 +6753,7 @@ export class SessionManager {
     const priorTurnsOnSession = this.mainDb.countTurnsForEngineSession(dbRow.id);
 
     const handle: SessionHandle = {
+      lastActiveAt: this.now(),
       automaticModel: params.automaticModel,
       threadId,
       engine,
@@ -6690,6 +6782,7 @@ export class SessionManager {
     };
 
     handle.unsubscribeEvents = client.onEvent((event) => {
+      handle.lastActiveAt = this.now();
       if (event.type === "ElicitationCancelled" || event.type === "PermissionCancelled") {
         const turnCtx = this.activeTurns.get(threadId);
         if (turnCtx && turnCtx.sessionHandle === handle) {
@@ -6725,6 +6818,7 @@ export class SessionManager {
       }
       if (this.sessions.get(threadId) === handle) {
         this.sessions.delete(threadId);
+        this.refreshIdleSessions();
       }
       if (!this.shuttingDown) {
         try {
