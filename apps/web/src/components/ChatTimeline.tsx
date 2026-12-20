@@ -43,8 +43,10 @@ import {
   PenLine,
   ScanSearch,
   Shield,
+  ShieldAlert,
   SlidersHorizontal,
   Square,
+  SquareTerminal,
   Terminal,
 } from "lucide";
 import {
@@ -1067,9 +1069,32 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const inherits = () => !isMain() && props.thread?.projectId !== CHAT_SCOPE;
   const selectedPermission = () =>
     isMain() ? projectMode() : (props.thread?.permissionMode ?? (inherits() ? "" : "standard"));
+  const permissionIcons = {
+    standard: Shield,
+    auto_worktree: SquareTerminal,
+    auto_trusted: ShieldAlert,
+  };
   const permissionFieldId = createUniqueId();
   const permissionHelpId = `${permissionFieldId}-help`;
   const effectivePermission = () => selectedPermission() || projectMode();
+  const permissionTitle = () =>
+    (isMain()
+      ? "Project default · Coordinator stays read-only. "
+      : selectedPermission() === ""
+        ? "Use project default · "
+        : "") +
+    permissionModeLabels[effectivePermission()] +
+    " — " +
+    permissionModeDescriptions[effectivePermission()];
+  const PermissionIcon = () => (
+    <Show keyed when={effectivePermission()}>
+      {(mode) => (
+        <span class="ap-permission-icon" data-mode={mode}>
+          <Icon name={permissionIcons[mode]} size={17} />
+        </span>
+      )}
+    </Show>
+  );
   const modeDisabled = () =>
     !props.isConnected ||
     !!props.newChat ||
@@ -2636,10 +2661,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 type="button"
                 class="ap-settings-toggle"
                 aria-label="Composer settings"
+                title={
+                  props.thread && !props.thread.readOnly ? permissionTitle() : "Composer settings"
+                }
                 aria-expanded={settingsOpen()}
-                onClick={() => setSettingsOpen(!settingsOpen())}
+                onClick={(event) => {
+                  setSettingsOpen(!settingsOpen());
+                  if (settingsOpen()) {
+                    event.currentTarget
+                      .closest(".ap-controls")
+                      ?.scrollIntoView({ block: "nearest" });
+                  }
+                }}
               >
-                <Icon name={SlidersHorizontal} size={18} />
+                <Show
+                  when={props.thread && !props.thread.readOnly}
+                  fallback={<Icon name={SlidersHorizontal} size={18} />}
+                >
+                  <PermissionIcon />
+                </Show>
               </button>
               <button
                 type="button"
@@ -2732,21 +2772,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <Show when={props.thread && !props.thread.readOnly}>
                 <div class="ap-permission-field">
                   <label class="ap-permission-label" for={permissionFieldId}>
-                    <Icon name={Shield} size={14} />
-                    {isMain() ? "Default tool execution permissions" : "Tool execution permissions"}
+                    {isMain() ? "Project permissions" : "Permissions"}
                   </label>
                   <div class="ap-permission-select">
+                    <PermissionIcon />
                     <select
                       class="ap-permission-mode"
                       id={permissionFieldId}
                       aria-label="Tool execution permissions"
                       aria-describedby={permissionHelpId}
                       data-permission-mode-select={isMain() ? "project" : "thread"}
-                      title={
-                        (isMain()
-                          ? "Project default for workers and chats. Coordinator stays read-only. "
-                          : "") + permissionModeDescriptions[effectivePermission()]
-                      }
+                      title={permissionTitle()}
                       disabled={modeDisabled()}
                       value={selectedPermission()}
                       onChange={(ev) => {
