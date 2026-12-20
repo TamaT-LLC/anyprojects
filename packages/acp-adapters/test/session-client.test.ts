@@ -411,7 +411,8 @@ rl.on("line", (line) => {
           ? msg.params.prompt[0].text
           : "";
 
-      if (text === "STREAM_ALL") {
+      if(text==="ATTACH"){send({jsonrpc:"2.0",id:msg.id,result:{stopReason:"end_turn",blocks:msg.params.prompt}});break;}
+if (text === "STREAM_ALL") {
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -917,6 +918,12 @@ describe("AcpSessionClient", () => {
     expect(meta["extReplyCode"]).toBe(-32601);
 
     await client.newSession();
+    const prompt = [
+      { type: "text", text: "ATTACH" },
+      { type: "image", mimeType: "image/png", data: "YWJj" },
+      { type: "resource", resource: { uri: "file:///a", mimeType: "text/plain", text: "a" } },
+    ] as const;
+    expect((await client.prompt({ prompt })).rawResult["blocks"]).toEqual(prompt);
     const promptRes = await client.prompt({ prompt: "UNKNOWN_CLIENT_REQUEST" });
     expect(promptRes.stopReason).toBe("end_turn");
     expect((promptRes.rawResult["_meta"] as Record<string, unknown>)["unknownReqErrorCode"]).toBe(

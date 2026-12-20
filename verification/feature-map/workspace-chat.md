@@ -65,3 +65,10 @@
 - **Shared Mac text snapshots**: On the Mac, select a UTF-8 file (up to 12 KiB) for a chat file reference in a registered project and explicitly choose one paired Full device. A phone can open that saved copy at the cited line over its authenticated E2EE connection. Snapshot contents and grants are RAM-only, expire after one hour or daemon restart, and support explicit revocation. There is no path-based file read or HTTP download. An open preview expires after at most five minutes; an interruption preserves only that already-visible preview for up to 30 seconds, without opening/reopening files offline. Backgrounding, closing, revocation, expiry, or unsuccessful authorization after a reconnect removes the preview.
 - **XSS link guard**: `parseInlineMarkdown` only permits `https://`, `http://`, and `mailto:`. Any `javascript:`, `vbscript:`, or `data:text/html` link stays plain text.
 - **Reload / mount window**: Right after initial navigation or `Reload`, WebSocket status transitions from `connecting` to `connected`. Actions keep `[1, "Wait"]` in `weighted([...])` and connection convergence uses `always(now(...).implies(eventually(...).within(5, "seconds")))`.
+
+## 画像とファイルの送信
+
+1. 新規チャットと既存の Coordinator・Worker で `button[aria-label="Attach files"]` から複数ファイルを選択する。390px 幅でチップと削除ボタンが画面内に収まることを確認する。
+2. PC で履歴にファイルをドロップし、入力欄に画像を貼り付ける。文字列の貼り付けは本文に入る。SVG には画像プレビューが付かない。
+3. `button[aria-label^="Remove "]` で個別削除し、転送完了後に本文を空にして Enter または Send で送信する。再読み込み後も `[data-message-role="user"]` 内に画像と一般ファイルのチップが表示される。
+4. 11 件または合計 50 MiB 超の選択で入力欄にエラーが表示される。supervisor では操作できない。

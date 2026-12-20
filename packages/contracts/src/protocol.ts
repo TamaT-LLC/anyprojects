@@ -268,6 +268,7 @@ export interface RepositoryDirectory {
 }
 
 export type ServerFrame =
+  | import("./attachments.js").AttachmentReply
   | {
       readonly t: "filePreview.result";
       readonly requestId: string;
@@ -409,6 +410,7 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | import("./attachments.js").AttachmentRequest
   | {
       readonly t: "filePreview.request";
       readonly requestId: string;

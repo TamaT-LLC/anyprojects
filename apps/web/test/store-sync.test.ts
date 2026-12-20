@@ -399,6 +399,16 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       state: makeSnapshot(),
     });
 
+    const attachments = [
+      {
+        id: "a",
+        kind: "file",
+        name: "x",
+        byteLength: 1,
+        sha256: "a".repeat(64),
+        mimeType: "text/plain",
+      },
+    ] as const;
     // 1. Optimistic user prompt merged cleanly by server delta with same ULID
     store.addOptimisticUserMessage({
       commandId: "cmd-1",
@@ -427,12 +437,16 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
             role: "user",
             status: "complete",
             text: "Refactor auth middleware",
+            attachments,
             ordinal: 1,
           },
         },
       ],
     });
 
+    expect((store.state.items["01ARZ3NDEKTSV4RRFFQ69G5FAV"] as MessageItem).attachments).toEqual(
+      attachments,
+    );
     // Zero duplicate timeline entry, pending command cleared
     expect(store.state.timeline["thread-coord"]).toEqual(["01ARZ3NDEKTSV4RRFFQ69G5FAV"]);
     expect((store.state.items["01ARZ3NDEKTSV4RRFFQ69G5FAV"] as MessageItem).ordinal).toBe(1);

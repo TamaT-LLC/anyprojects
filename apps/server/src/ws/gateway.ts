@@ -65,6 +65,7 @@ import {
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { WebSocket, WebSocketServer } from "ws";
+import type { AttachmentStore } from "../attachments.js";
 import type { MainDb } from "../db/main-db.js";
 import { runWithConcurrency } from "../git/checkpoint.js";
 import { assertSafeSegment, resolveRepositoryRoot } from "../git/worktree.js";
@@ -919,6 +920,7 @@ export interface SnapshotExtras {
 export type SnapshotExtrasProvider = () => SnapshotExtras;
 
 export interface WsGatewayOptions {
+  readonly dataDir?: string;
   readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
   readonly getCommandCatalog?: (
     engine: EngineId,
@@ -1060,6 +1062,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
       (multiple === undefined || typeof multiple === "boolean")
     );
   }
+  if (obj.t === "attachment") return isValidMediaRequestId(obj.requestId);
   if (obj.t === "requestModelCatalog" || obj.t === "requestCommandCatalog") {
     const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
     return (
@@ -1246,7 +1249,22 @@ export class WsGateway {
   private readonly lastSeqByProject = new Map<string, number>();
   private unsubscribeQueue: (() => void) | null = null;
 
+  readonly attachments?: AttachmentStore;
+  private readonly attachmentTimer?: ReturnType<typeof setInterval>;
   constructor(options: WsGatewayOptions) {
+    if (options.dataDir) {
+      const store = options.commandQueue.getAttachmentStore(options.dataDir);
+      this.attachments = store;
+      store.collect();
+      this.attachmentTimer = setInterval(() => {
+        try {
+          store.collect();
+        } catch (error) {
+          console.error("添付の回収に失敗しました", error);
+        }
+      }, 300000);
+      this.attachmentTimer.unref();
+    }
     this.getModelCatalog = options.getModelCatalog;
     this.getCommandCatalog = options.getCommandCatalog;
     this.getEngineUsageSnapshot = options.getEngineUsageSnapshot;
@@ -1671,6 +1689,14 @@ export class WsGateway {
         res.end(JSON.stringify({ ok: false, error: WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON }));
         return;
       }
+      if (url.pathname === "/api/attachments" && this.attachments) {
+        if (auth.context.mode !== "local" && auth.context.scope !== "full") {
+          res.writeHead(403).end();
+          return;
+        }
+        void this.attachments.http(req, res, url);
+        return;
+      }
       if (url.pathname === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
@@ -1856,6 +1882,7 @@ export class WsGateway {
   }
 
   async close(): Promise<void> {
+    clearInterval(this.attachmentTimer);
     this.sharedFiles.clear();
     if (this.closed) {
       return;
@@ -1954,6 +1981,7 @@ export class WsGateway {
     this.closeAllClientMediaTransfers(client);
     this.releasePreview(client);
     this.unindexClientSubscription(client);
+    this.attachments?.release(client);
     this.clients.delete(client.ws);
     if (client.authContext.mode === "remote") {
       const deviceSet = this.clientsByDeviceId.get(client.authContext.deviceId);
@@ -2655,6 +2683,12 @@ export class WsGateway {
           code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
           message: `Command ${parsed.payload.type} is not allowed for remote scope "${client.authContext.scope}"`,
         });
+      } else if (parsed.t === "attachment") {
+        this.sendFrame(client.ws, {
+          t: "attachment.result",
+          requestId: parsed.requestId,
+          error: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+        });
       } else if (parsed.t === "filePreview.request") {
         this.sendFrame(client.ws, {
           t: "filePreview.result",
@@ -2674,6 +2708,12 @@ export class WsGateway {
     }
 
     switch (parsed.t) {
+      case "attachment":
+        if (this.attachments)
+          void this.attachments.request(client, parsed).then((reply) => {
+            if (this.isClientStillAuthorized(client)) this.sendFrame(client.ws, reply);
+          });
+        break;
       case "filePreview.request":
         this.handleFilePreview(client, parsed);
         break;
@@ -3185,6 +3225,21 @@ export class WsGateway {
     try {
       this.commandAdmissionGuard?.(payload);
       validateClientCommandPayloadFields(payload);
+      if (
+        payload.type === "SendPrompt" &&
+        payload.attachments !== undefined &&
+        this.commandQueue.getState().threads[payload.threadId]?.role === "coordinator"
+      ) {
+        if (!this.attachments) throw new Error("添付は利用できません");
+        payload = {
+          ...payload,
+          attachments: this.attachments.verify(
+            payload.projectId ?? CHAT_SCOPE,
+            payload.threadId,
+            payload.attachments,
+          ),
+        };
+      }
       // Git 操作や購読の手動実行など、キューに入る前に副作用を伴う経路も拒否する。
       if (
         payload.type !== "ManageLibraryItem" &&

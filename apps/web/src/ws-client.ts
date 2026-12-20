@@ -230,6 +230,7 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
+  if (t === "attachment.result") return typeof obj.requestId === "string";
   if (t === "filePreview.result") {
     return (
       typeof obj.requestId === "string" &&
@@ -888,7 +889,28 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
     });
   }
+  type Reply = import("@anyprojects/contracts").AttachmentReply;
+  const transfers = new Map<string, (reply?: Reply) => void>();
+  function transferAttachment(request: import("@anyprojects/contracts").AttachmentRequest) {
+    if (
+      !isClientFrameAllowedForAuthContext(request, store.state.authContext) ||
+      !isMobileWorkspaceCurrent()
+    )
+      return Promise.reject(new Error("この接続では添付を利用できません"));
+    return new Promise<Reply>((resolve, reject) => {
+      const finish = (reply?: Reply) => {
+        clearTimeout(timer);
+        transfers.delete(request.requestId);
+        if (!reply || reply.error) reject(new Error(reply?.error ?? "転送が中断されました"));
+        else resolve(reply);
+      };
+      const timer = setTimeout(() => finish(), 30000);
+      transfers.set(request.requestId, finish);
+      if (!sendFrame(request)) finish();
+    });
+  }
   function clearPendingQueries() {
+    for (const finish of transfers.values()) finish();
     for (const finish of directoryRequests.values()) finish(null);
     for (const finish of directoryPickRequests.values()) {
       finish({ supported: false, cancelled: true, paths: [] });
@@ -1150,6 +1172,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         }
       }
       if (!isServerFrame(parsed)) {
+        return;
+      }
+      if (parsed.t === "attachment.result") {
+        transfers.get(parsed.requestId)?.(parsed);
         return;
       }
       if (parsed.t === "stream") {
@@ -1708,6 +1734,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function sendPrompt(input: {
+    readonly attachments?: readonly import("@anyprojects/contracts").PromptAttachment[];
     readonly projectId: string;
     readonly threadId: string;
     readonly text: string;
@@ -1722,6 +1749,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       turnId,
       userMessageId,
       text: input.text,
+      ...(input.attachments ? { attachments: input.attachments } : {}),
     });
 
     const res = sendCommand(
@@ -1732,6 +1760,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         userMessageId,
         turnId,
         text: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
       },
       commandId,
     );
@@ -2717,6 +2746,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     sendChatCommand,
     changeRepository,
     createThread,
+    transferAttachment,
     sendPrompt,
     resolvePermission,
     resolveElicitation,

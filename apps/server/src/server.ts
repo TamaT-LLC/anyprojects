@@ -588,6 +588,7 @@ export async function startAnyProjectsServer(
           },
         });
         const wsGateway = new WsGateway({
+          dataDir,
           getEngineUsageSnapshot: () => engineUsageService.getSnapshot(),
           refreshEngineUsage: ({ force, engine, allowSubprocessProbe }) =>
             engineUsageService.refresh({

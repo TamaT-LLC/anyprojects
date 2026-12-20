@@ -137,3 +137,7 @@
 - [ ] `apps/server` の P-256 ECDH/ECDSA + AES-256-GCM E2EE ゲートウェイ、mDNS (`dns-sd`)、`CloudflaredService`、`CaffeinateService`、Push 配信統合
 - [ ] `apps/web` の QR 生成・`MobilePlatformBridge` DI・`MobileBottomNav` / `MobileHostsSheet`・`switchEndpoint`・3経路設定 & QR ペアリング UI・RAM-only 保護
 - [ ] `apps/mobile`（Capacitor iOS/Android 薄型シェル、WebCrypto + Keychain/Keystore 鍵管理、バイナリ・アイコン生成）およびステートレス `services/push-relay`
+
+## 添付付き下書き
+
+新規チャットはアップロード前にスレッド ID を確保し、StartChat でも同じ ID を使う。送信先変更時は待機中の添付を破棄する。プレビュー URL は削除、送信、アンマウント時に解放する。テキストと画像の両方がクリップボードにあればテキストを貼り付ける。転送に失敗したファイルはエラーを表示して待機リストから取り除き、残りを送信できる。送信済み画像の読み込みは表示領域に近づいたときに開始する。送信済みの添付は MessageItem の attachments から描画し、本文の差分ストリームには含めない。

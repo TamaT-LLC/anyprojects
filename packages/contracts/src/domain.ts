@@ -479,6 +479,7 @@ export function isUntrustedPermission(permission: Pick<Permission, "trustLevel">
 }
 
 export interface MessageItem {
+  readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
   readonly kind: "message";
   readonly id: string;
   readonly threadId: string;

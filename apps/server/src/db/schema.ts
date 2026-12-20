@@ -479,6 +479,11 @@ CREATE TABLE IF NOT EXISTS turns (${TURNS_COLUMNS_SQL}
 );
 
 -- 4. Timeline Items & Permissions
+CREATE TABLE IF NOT EXISTS prompt_attachments (
+ id TEXT PRIMARY KEY, project TEXT NOT NULL, thread TEXT NOT NULL, meta TEXT NOT NULL,
+ hash TEXT NOT NULL, size INTEGER NOT NULL, updated INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachment_hash ON prompt_attachments(hash);
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL REFERENCES threads(id),

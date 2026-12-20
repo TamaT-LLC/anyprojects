@@ -625,3 +625,11 @@ Worker の生成メディアおよび独立検証（Playwright 等）のスク�
 4. **OS サンドボックス隔離 `ffmpeg` オンデマンド変換（iOS WebM 互換）**:
    * iOS `WKWebView` クライアントが `video/webm` に対して `preferMp4: true` を要求した場合のみ、ホストのログインシェル PATH 上の `ffmpeg` を専用最小 `sandbox-exec` プロファイル（`(deny network*)`、読み取りは入力 CAS 1ファイルと実行に必要なシステムライブラリのみ、`<dataDir>` とユーザー `$HOME` 拒否、書き込みは専用一時出力先のみ）＋ `process-shim` で起動する。
    * 引数は `-nostdin -protocol_whitelist file,pipe -f matroska -map 0:v:0 -map 0:a:0? -dn -sn` に固定し、同一 `sha256` の single-flight・`Semaphore(1)`・待機キュー上限 2 件・60 秒タイムアウト・最大再生時間 10 分・出力上限 48 MiB を強制し、正常終了後に `<dataDir>/media-cache/<sha256>.h264.mp4` へ原子的 `rename` する。`sandbox-exec` または `ffmpeg` 不在時はエラーにせず `transcode_unavailable` を返す。
+
+## 発話の添付と回収
+
+DB v15 で `messages.attachments_json` と `prompt_attachments` を追加する。後者はアップロードごとの ID、プロジェクト、スレッド、メタデータ、ハッシュ、サイズ、更新時刻を保持する。チャットを移動すると送信済み添付の所属も移る。既存発話は添付なしとして復元する。`TurnRequested.userMessage` と `MessageStarted.item` でメタデータだけを記録し、履歴再構築でも保持する。
+
+本体は `<dataDir>/attachments/blobs/<先頭2桁>/<sha256>` に 0600 で原子的に保存し、読み取り時にハッシュを検査する。検査後にファイル識別子、時刻、サイズが変化した場合は再検査する。登録上限は 1 万件、論理サイズ合計 2 GiB。起動時と 5 分ごとに、24 時間以上経過した未参照の登録を回収する。同じハッシュの登録が残っている本体は保持する。読み取り専用コピーは登録ごとに 1 個、合計最大 2 GiB とし、登録消失時または作成から 24 時間経過後に回収する。進行中のターンがあるスレッドでは期限による回収を延期する。
+
+`POST /api/attachments?projectId=…&threadId=…&filename=…&mimeType=…` は生のファイルを受信し、確定したメタデータを返す。同じパスの GET は projectId、threadId、id で取得する。既存のローカルトークンまたは full 端末の認証が必要。配信時は nosniff と sandbox CSP を適用し、一般ファイルには attachment を指定する。

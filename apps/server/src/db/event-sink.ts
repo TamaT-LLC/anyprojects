@@ -490,8 +490,8 @@ export class EventSink {
 
     this.stmtInsertMessage = w.prepare(
       `INSERT INTO messages
-         (id, thread_id, turn_id, role, status, text, ordinal, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, thread_id, turn_id, role, status, text, ordinal, created_at, attachments_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateMessageComplete = w.prepare(
       `UPDATE messages SET status = 'complete', text = ? WHERE id = ?`,
@@ -1404,6 +1404,16 @@ export class EventSink {
             event.payload.previousProjectId,
           ) as Record<string, unknown> | undefined;
           if (!updatedRow) throw new Error("Chat membership has changed");
+          this.db.writer
+            .prepare(
+              "UPDATE prompt_attachments SET project=? WHERE thread=? AND project=? AND id IN (SELECT json_extract(j.value,'$.id') FROM messages m,json_each(m.attachments_json) j WHERE m.thread_id=?)",
+            )
+            .run(
+              event.projectId,
+              threadId,
+              event.payload.previousProjectId ?? CHAT_SCOPE,
+              threadId,
+            );
           this.stmtMoveMediaArtifactsProject.run(
             event.projectId === CHAT_SCOPE ? null : event.projectId,
             threadId,
@@ -1623,6 +1633,7 @@ export class EventSink {
           item.text,
           ordinal,
           item.createdAt ?? event.createdAt,
+          item.attachments ? JSON.stringify(item.attachments) : null,
         );
         ops.push({ op: "message.started", item: { ...item, ordinal } });
         break;

@@ -6669,7 +6669,7 @@ export function decide(
         !isChatId(userMessageId) ||
         !ENGINE_PRIORITY_ORDER.includes(engine) ||
         typeof command.text !== "string" ||
-        !command.text.trim() ||
+        (!command.text.trim() && !command.attachments?.length) ||
         (command.model !== undefined && typeof command.model !== "string") ||
         (command.effort !== undefined && typeof command.effort !== "string")
       )
@@ -6686,7 +6686,7 @@ export function decide(
             id: threadId,
             projectId,
             role: "chat",
-            title: chatTitle(text),
+            title: chatTitle(text || command.attachments?.[0]?.name || ""),
             preferredEngine: engine,
           },
           ctx.now,
@@ -6738,6 +6738,7 @@ export function decide(
         endedAt: null,
       };
       const userMessage: MessageItem = {
+        ...(command.attachments?.length ? { attachments: command.attachments } : {}),
         kind: "message",
         id: userMessageId,
         threadId,
@@ -7157,6 +7158,11 @@ export function decide(
     }
 
     case "SendPrompt": {
+      if (
+        typeof command.text !== "string" ||
+        (!command.text.trim() && !command.attachments?.length)
+      )
+        throw new OrchestratorError("INVALID_STATE", "Empty prompt");
       const thread = state.threads[command.threadId];
       if (!thread || thread.projectId !== command.projectId) {
         throw new OrchestratorError(
@@ -7296,6 +7302,7 @@ export function decide(
         endedAt: null,
       };
       const userMessage: MessageItem = {
+        ...(command.attachments?.length ? { attachments: command.attachments } : {}),
         kind: "message",
         id: command.userMessageId,
         threadId: command.threadId,

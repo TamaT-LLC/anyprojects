@@ -11,6 +11,10 @@ import type { MainDb } from "../db/main-db.js";
 import { ingestVerifiedMediaToStaging } from "./verified-open.js";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+export function casBlobPath(root: string, sha256: string): string {
+  if (!SHA256_HEX_RE.test(sha256)) throw new Error(`Invalid sha256 for CAS path: ${sha256}`);
+  return join(root, sha256.slice(0, 2), sha256);
+}
 const DEFAULT_MEDIA_CACHE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface MediaCasStoreOptions {
@@ -122,10 +126,7 @@ export class MediaCasStore {
   }
 
   getCasPath(sha256: string): string {
-    if (!SHA256_HEX_RE.test(sha256)) {
-      throw new Error(`Invalid sha256 for CAS path: ${sha256}`);
-    }
-    return join(this.mediaRoot, sha256.slice(0, 2), sha256);
+    return casBlobPath(this.mediaRoot, sha256);
   }
 
   getMediaCachePath(sha256: string): string {
