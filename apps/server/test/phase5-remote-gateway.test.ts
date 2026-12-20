@@ -955,7 +955,7 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
 });
 
 describe("WS Arena preview lifecycle", () => {
-  it("limits preview capabilities to the local subscriber, project and lifetime of the comparison", async () => {
+  it("limits preview capabilities to the subscriber, project and lifetime of the comparison", async () => {
     const h = await createHarness();
     const { projectId, coordThreadId } = await seedProjectWithPendingPermission(h.commandQueue);
     const temp = mkdtempSync(join(tmpdir(), "ap-arena-gateway-"));
@@ -999,20 +999,54 @@ describe("WS Arena preview lifecycle", () => {
     });
     const local = await TestWsClient.connect(h.wsUrl);
     h.clients.push(local);
-    const issued = h.pairing.issueToken({ deviceName: "Remote", scope: "full" });
-    const remote = await TestWsClient.connect(`${h.baseWsUrl}?token=${issued.token}`, {
-      headers: { "Tailscale-User-Login": "tester" },
-    });
-    h.clients.push(remote);
     const subscribe: ClientFrame = { t: "subscribe", projectId, liveThreads: [] };
     const preview: ClientFrame = { t: "requestArenaPreview", arenaId, requestId: "first" };
-    remote.send(subscribe);
-    remote.send(preview);
-    remote.send(subscribe);
-    await remote.waitFor(
-      (f, all) => f.t === "snapshot" && all.filter((frame) => frame.t === "snapshot").length === 2,
-    );
-    expect(remote.frames.some((f) => f.t === "arenaPreview")).toBe(false);
+    const secondPath = join(temp, projectId, "b");
+    mkdirSync(secondPath, { recursive: true });
+    writeFileSync(join(secondPath, "preview.png"), "png");
+    await h.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordWorktreeCreated",
+        projectId,
+        worktree: {
+          threadId: "b",
+          repoId: "repo-1",
+          worktreePath: secondPath,
+          branchName: "b",
+          baseBranch: "main",
+          baseCommit: "abc",
+        },
+      },
+    });
+    for (const scope of ["full", "supervisor"] as const) {
+      const issued = h.pairing.issueToken({ deviceName: scope, scope });
+      const remote = await TestWsClient.connect(`${h.baseWsUrl}?token=${issued.token}`, {
+        headers: { "Tailscale-User-Login": "tester" },
+      });
+      h.clients.push(remote);
+      remote.send(preview);
+      remote.send({ ...subscribe, projectId: "different" });
+      remote.send({ ...preview, requestId: "wrong" });
+      expect(
+        await remote.waitFor((f) => f.t === "arenaPreview" && f.requestId === "wrong"),
+      ).toMatchObject({ previews: [] });
+      remote.send(subscribe);
+      remote.send({ ...preview, requestId: "right" });
+      const response = await remote.waitFor(
+        (f) => f.t === "arenaPreview" && f.requestId === "right",
+      );
+      expect(response).toMatchObject({
+        previews: [
+          { kind: "site", srcdoc: expect.stringContaining("Candidate A") },
+          { kind: "image", dataUrl: "data:image/png;base64,cG5n" },
+        ],
+      });
+      expect(JSON.stringify(response)).not.toMatch(/localhost|127[.]0[.]0[.]1|"url"/);
+      expect(remote.frames.some((f) => f.t === "arenaPreview" && f.requestId === "first")).toBe(
+        false,
+      );
+    }
     const request = async (requestId: string) => {
       local.send({ ...preview, requestId });
       const result = await local.waitFor(
@@ -1020,7 +1054,7 @@ describe("WS Arena preview lifecycle", () => {
       );
       if (result.t !== "arenaPreview") throw new Error("Missing response");
       const first = result.previews[0];
-      if (!first || first.kind === "unavailable") return null;
+      if (!first || first.kind === "unavailable" || !first.url) return null;
       const { port, host } = new URL(first.url);
       return () => httpGet(Number(port), "/", { host, Connection: "close" });
     };
@@ -1057,6 +1091,7 @@ describe("WS Arena preview lifecycle", () => {
     });
     await expect(four()).rejects.toThrow();
     expect(await request("discarded")).toBeNull();
-    expect(JSON.stringify(remote.frames)).not.toContain(".localhost:");
+    for (const client of h.clients)
+      if (client !== local) expect(JSON.stringify(client.frames)).not.toContain(".localhost:");
   });
 });

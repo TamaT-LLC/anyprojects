@@ -5,6 +5,7 @@ import {
   isPreviewResult,
   localAppUrl,
   previewGeometry,
+  previewUnavailableMessage,
   recordedChecks,
   scrollRatio,
 } from "../src/arena-preview.js";
@@ -41,6 +42,22 @@ describe("Arena preview boundaries", () => {
       modifiedAt: 23,
       url: `http://${host}.localhost:43225/`,
     };
+    const inline = { ...sample, url: undefined, srcdoc: "<p>ok</p>" };
+    expect(isPreviewResult(inline)).toBe(true);
+    for (const srcdoc of ["", undefined, "あ".repeat(1500000)])
+      expect(isPreviewResult({ ...inline, srcdoc })).toBe(false);
+    expect(isPreviewResult({ ...sample, srcdoc: "bad" })).toBe(false);
+    const image = {
+      ...sample,
+      url: undefined,
+      kind: "image",
+      dataUrl: "data:image/png;base64,YQ==",
+    };
+    expect(isPreviewResult(image)).toBe(true);
+    expect(isPreviewResult({ ...image, dataUrl: "data:text/html;base64,YQ==" })).toBe(false);
+    const large = { threadId: "a", kind: "unavailable", reason: "too-large" } as const;
+    expect(isPreviewResult(large)).toBe(true);
+    expect(previewUnavailableMessage(large)).toContain("too large");
     expect(isPreviewResult(sample)).toBe(true);
     expect(isPreviewResult({ ...sample, kind: "image" })).toBe(true);
     expect(isPreviewResult({ threadId: "one", kind: "unavailable", reason: "build" })).toBe(true);

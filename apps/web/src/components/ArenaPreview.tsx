@@ -52,7 +52,8 @@ export function createPreviewBridge(sync: () => boolean) {
 }
 
 interface FrameProps {
-  url: string;
+  url: string | undefined;
+  srcdoc: string | undefined;
   title: string;
   mode: PreviewMode;
   managed: boolean;
@@ -90,7 +91,8 @@ function PreviewFrame(props: FrameProps) {
         deadline = AbortSignal.timeout(9000);
         deadline.addEventListener("abort", check, { once: true });
       }
-      frame.src = props.url;
+      if (props.srcdoc) frame.srcdoc = props.srcdoc;
+      else if (props.url) frame.src = props.url;
     });
     resize.observe(holder);
     onCleanup(() => {
@@ -186,7 +188,7 @@ export function ArenaPreview(props: {
     return result && result.kind !== "unavailable" ? result : undefined;
   });
   const display = createMemo(() =>
-    props.attached
+    props.local && props.attached
       ? { url: props.attached, version: props.version, kind: "attached" as const }
       : source(),
   );
@@ -204,13 +206,11 @@ export function ArenaPreview(props: {
               fallback={<span role="status">Looking for a preview…</span>}
             >
               <strong>
-                {!props.local
-                  ? "Preview on the host computer"
-                  : !props.connected
-                    ? "Reconnect to open this preview."
-                    : previewUnavailableMessage(props.result)}
+                {!props.connected
+                  ? "Reconnect to open this preview."
+                  : previewUnavailableMessage(props.result)}
               </strong>
-              <Show when={props.local && props.connected}>
+              <Show when={props.connected}>
                 <p>
                   Use a static build, a standalone <code>preview.html</code> or a{" "}
                   <code>preview.png</code> screenshot in this version’s workspace.
@@ -225,21 +225,25 @@ export function ArenaPreview(props: {
           </div>
         }
       >
-        {(item) => (
-          <Show
-            when={item.kind !== "image"}
-            fallback={<PreviewImage url={item.url} label={props.label} onRetry={props.onReload} />}
-          >
+        {(item) =>
+          item.kind === "image" ? (
+            <PreviewImage
+              url={item.dataUrl ?? item.url}
+              label={props.label}
+              onRetry={props.onReload}
+            />
+          ) : (
             <PreviewFrame
               url={item.url}
+              srcdoc={item.kind === "site" ? item.srcdoc : undefined}
               title={`Preview of ${props.label}`}
               mode={props.mode}
               bridge={props.bridge}
               managed={item.kind === "site"}
               onRetry={props.onReload}
             />
-          </Show>
-        )}
+          )
+        }
       </Show>
       <Show when={props.local && props.connected && !props.loading}>
         <Show

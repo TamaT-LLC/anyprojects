@@ -11,7 +11,7 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ArenaPreviewSession } from "../src/ws/arena-preview.js";
+import { ArenaPreviewSession, buildInlineArenaPreviews } from "../src/ws/arena-preview.js";
 
 function fetchAsset(url: string, path = "/", method = "GET", wrongHost = false) {
   const { port, host } = new URL(url);
@@ -71,6 +71,82 @@ describe("local Arena artifacts", () => {
     rmSync(temp, { force: true, recursive: true });
   });
 
+  it("inlines verified assets, neutralizes closing tags and isolates remote previews", async () => {
+    write(
+      join(a, "preview.html"),
+      '<!doctype html><base href="https://invalid/"><link href="./style.css" rel="stylesheet"><script type="module" src="app.js"></script><img src="a.png"><script src="../secret.js"></script><script src="main.js"></script>',
+    );
+    write(join(a, "style.css"), "body{color:red}/* </style> */");
+    write(join(a, "app.js"), 'window.test="</script>"');
+    write(join(a, "a.png"), "png");
+    write(join(a, "../secret.js"), "SECRET");
+    symlinkSync(join(a, "../secret.js"), join(a, "main.js"));
+    write(join(b, "preview.png"), "png");
+    const [site, image] = await buildInlineArenaPreviews(session.candidates);
+    if (site?.kind !== "site") throw new Error("missing site");
+    for (const part of [
+      "<!doctype html><meta",
+      "connect-src 'none'",
+      "anyprojects.preview.",
+      "<style>body",
+      "<\\/style>",
+      '<script type="module">window.test=',
+      "<\\/script>",
+      "data:image/png;base64,cG5n",
+    ])
+      expect(site.srcdoc).toContain(part);
+    expect(site.srcdoc).not.toMatch(/<base|SECRET/);
+    expect(image).toMatchObject({ kind: "image", dataUrl: "data:image/png;base64,cG5n" });
+  });
+  it("replaces whole scripts and preserves dollar sequences and subsequent scripts", async () => {
+    write(
+      join(a, "preview.html"),
+      '<script src="app.js" type="module">fallback()</script><script src="main.js" /><script src="script.js">ignored()</script><script>keep()</script>',
+    );
+    write(join(a, "app.js"), 'const text="$& $1 $$";');
+    write(join(a, "main.js"), "second()");
+    write(join(a, "script.js"), "third()");
+    const [site] = await buildInlineArenaPreviews(session.candidates);
+    if (site?.kind !== "site") throw new Error("missing site");
+    expect(site.srcdoc).toContain(
+      '<script type="module">const text="$& $1 $$";</script><script>second()</script><script>third()</script><script>keep()</script>',
+    );
+  });
+
+  it("rejects oversized inline assets and images without limiting local serving", async () => {
+    write(join(a, "preview.html"), '<script src="app.js"></script>');
+    for (const file of [join(a, "app.js"), join(b, "preview.png")]) {
+      write(file, "x");
+      truncateSync(file, 2 * 1024 * 1024 + 1);
+    }
+    const large = { kind: "unavailable", reason: "too-large" };
+    expect(await buildInlineArenaPreviews(session.candidates)).toMatchObject([large, large]);
+    expect(await session.start()).toMatchObject([{ kind: "site" }, { kind: "image" }]);
+  });
+
+  it("bounds concurrent inline builds and releases capacity after completion", async () => {
+    write(join(a, "preview.html"), "<p>Hello</p>");
+    const candidates = session.candidates.slice(0, 1);
+    const builds = Array.from({ length: 12 }, () => buildInlineArenaPreviews(candidates));
+    expect(await buildInlineArenaPreviews(candidates)).toEqual([
+      { threadId: "a", kind: "unavailable", reason: "unreadable" },
+    ]);
+    for (const result of await Promise.all(builds)) expect(result[0]?.kind).toBe("site");
+    expect((await buildInlineArenaPreviews(candidates))[0]?.kind).toBe("site");
+  });
+
+  it("limits encoded candidates and the whole comparison", async () => {
+    write(join(a, "preview.html"), "x".repeat(2 * 1024 * 1024 + 1));
+    write(join(b, "preview.png"), "x".repeat(1600000));
+    const large = { kind: "unavailable", reason: "too-large" };
+    expect(await buildInlineArenaPreviews(session.candidates)).toMatchObject([large, large]);
+    write(join(a, "preview.html"), "x".repeat(1700000));
+    const results = await buildInlineArenaPreviews(
+      Array.from({ length: 4 }, (_, i) => ({ threadId: String(i), worktreePath: a })),
+    );
+    expect(results.map((r) => r.kind)).toEqual(["site", "site", "site", "unavailable"]);
+    expect(results[3]).toMatchObject(large);
+  });
   it("serves isolated builds with absolute asset paths, a constrained bridge and revocable host tokens", async () => {
     write(
       join(a, "dist/index.html"),

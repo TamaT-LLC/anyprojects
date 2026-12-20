@@ -247,17 +247,34 @@ export interface WorkspaceProjectionSnapshot {
 
 /** Ephemeral, connection-scoped capabilities. Never part of the workspace projection. */
 export type ArenaPreviewResult =
-  | {
+  | ({
       readonly threadId: string;
-      readonly kind: "site" | "image";
-      readonly url: string;
       readonly entry: string;
       readonly modifiedAt: number;
-    }
+    } & (
+      | {
+          readonly kind: "site" | "image";
+          readonly url: string;
+          readonly srcdoc?: never;
+          readonly dataUrl?: never;
+        }
+      | {
+          readonly kind: "site";
+          readonly url?: never;
+          readonly srcdoc: string;
+          readonly dataUrl?: never;
+        }
+      | {
+          readonly kind: "image";
+          readonly url?: never;
+          readonly srcdoc?: never;
+          readonly dataUrl: string;
+        }
+    ))
   | {
       readonly threadId: string;
       readonly kind: "unavailable";
-      readonly reason: "no-worktree" | "build" | "missing" | "unreadable";
+      readonly reason: "no-worktree" | "build" | "missing" | "unreadable" | "too-large";
     };
 
 export interface RepositoryDirectory {

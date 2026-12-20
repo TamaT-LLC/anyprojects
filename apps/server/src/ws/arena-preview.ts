@@ -120,26 +120,29 @@ function allowedPath(path: string): boolean {
   );
 }
 
-async function openVerifiedArtifact(root: string, path: string) {
+async function openVerifiedArtifact(root: string, path: string, maxBytes = MAX_BYTES) {
   if (!allowedPath(path)) return { ok: false as const, missing: false };
-  const max = path.endsWith(".html") ? MAX_HTML_BYTES : MAX_BYTES;
   const res = await openVerifiedFile({
     rootDir: root,
     relativePath: path,
-    maxBytes: max,
+    maxBytes: path.endsWith(".html") ? Math.min(maxBytes, MAX_HTML_BYTES) : maxBytes,
     minBytes: 1,
     requireCanonicalRoot: true,
   });
   if (!res.ok) {
-    return { ok: false as const, missing: res.reason === "not_found" };
+    return {
+      ok: false as const,
+      missing: res.reason === "not_found",
+      tooLarge: res.reason === "too_large",
+    };
   }
   return { ok: true as const, handle: res.handle, stat: res.stat };
 }
 
-async function readArtifact(root: string, path: string) {
-  const opened = await openVerifiedArtifact(root, path);
+async function readArtifact(root: string, path: string, maxBytes = MAX_BYTES) {
+  const opened = await openVerifiedArtifact(root, path, maxBytes);
   if (!opened.ok) {
-    return { ok: false as const, missing: opened.missing };
+    return opened;
   }
   const { handle, stat } = opened;
   try {
@@ -165,7 +168,10 @@ async function statArtifact(root: string, path: string) {
 }
 
 type Unavailable = Extract<ArenaPreviewResult, { kind: "unavailable" }>;
-async function discover({ threadId, worktreePath }: Candidate): Promise<Site | Unavailable> {
+async function discover(
+  { threadId, worktreePath }: Candidate,
+  inline = false,
+): Promise<(Site & { body: Buffer }) | Unavailable> {
   const unavailable = (reason: Unavailable["reason"]): Unavailable => ({
     threadId,
     kind: "unavailable",
@@ -184,8 +190,9 @@ async function discover({ threadId, worktreePath }: Candidate): Promise<Site | U
     for (const entry of ENTRY_POINTS) {
       try {
         const kind = entry.endsWith(".html") ? "site" : "image";
-        const artifact = await readArtifact(root, entry);
+        const artifact = await readArtifact(root, entry, inline ? INLINE_LIMIT : MAX_BYTES);
         if (!artifact.ok) {
+          if (inline && artifact.tooLarge) return unavailable("too-large");
           if (!artifact.missing) {
             reason = "unreadable";
           }
@@ -195,7 +202,7 @@ async function discover({ threadId, worktreePath }: Candidate): Promise<Site | U
           reason = "build";
           continue;
         }
-        return { kind, root, entry, modifiedAt: artifact.modifiedAt };
+        return { kind, root, entry, modifiedAt: artifact.modifiedAt, body: artifact.body };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") reason = "unreadable";
       }
@@ -339,12 +346,12 @@ export class ArenaPreviewSession {
     );
   }
 
-  async start(): Promise<ArenaPreviewResult[]> {
-    const results = await Promise.all(this.candidates.map(discover));
+  async start(): Promise<(Unavailable | Extract<ArenaPreviewResult, { url: string }>)[]> {
+    const results = await Promise.all(this.candidates.map((candidate) => discover(candidate)));
     if (this.closed) return [];
     if (results.every((entry): entry is Unavailable => entry.kind === "unavailable"))
       return results;
-    const failed = (): ArenaPreviewResult[] =>
+    const failed = (): Unavailable[] =>
       this.candidates.map(({ threadId }) => ({
         threadId,
         kind: "unavailable",
@@ -391,7 +398,12 @@ export class ArenaPreviewSession {
     return results.map((site, index) => {
       if (site.kind === "unavailable") return site;
       const host = `${randomBytes(16).toString("hex")}.localhost:${address.port}`;
-      this.sites.set(host, site);
+      this.sites.set(host, {
+        kind: site.kind,
+        root: site.root,
+        entry: site.entry,
+        modifiedAt: site.modifiedAt,
+      });
       return {
         threadId: this.candidates[index]?.threadId ?? "",
         kind: site.kind,
@@ -412,4 +424,159 @@ export class ArenaPreviewSession {
       listening--;
     }
   }
+}
+
+const INLINE_LIMIT = 2 * 1024 * 1024;
+const INLINE_POLICY =
+  "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'\">";
+const TAG_RE = /<(base|link|script|img|meta)(?=[\s/>])(?:[^'"<>]|"[^"<]*"|'[^'<]*')*>/gi;
+const ATTR_RE = /(?<!\s)\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+const SELF_CLOSING_RE = /(?<!\s)\s*\/>$/;
+const SCRIPT_END_RE = /<\/script\s*>/gi;
+const LOCAL_PATH_RE = /^(?!\/\/)(?:\.\/|\/)?([^/:\\?#]+(?:\/[^/:\\?#]+)*)(?:[?#].*)?$/;
+function dataUrl(type: string, body: Buffer) {
+  return `data:${type};base64,${body.toString("base64")}`;
+}
+
+async function inlineTag(site: Site, tag: string, name: string): Promise<string | null> {
+  const attrs = new Map<string, { value: string; raw: string }>();
+  const start = name === "script" ? tag.replace(SELF_CLOSING_RE, () => ">") : tag;
+  for (const match of start.matchAll(ATTR_RE)) {
+    attrs.set(match[1]?.toLowerCase() ?? "", {
+      value: match[2] ?? match[3] ?? match[4] ?? "",
+      raw: match[0],
+    });
+  }
+  if (name === "meta") return attrs.get("http-equiv")?.value.toLowerCase() === "refresh" ? "" : tag;
+  if (name === "base") return "";
+  if (name === "link" && attrs.get("rel")?.value.toLowerCase() !== "stylesheet") return tag;
+  const attr = attrs.get(name === "link" ? "href" : "src");
+  if (!attr) return tag;
+  const path = LOCAL_PATH_RE.exec(attr.value.trim())?.[1];
+  if (!path) return tag;
+  let file: string | null;
+  try {
+    file = resolveAsset(site, `/${path}`);
+  } catch {
+    return tag;
+  }
+  if (!file) return tag;
+  const type = CONTENT_TYPES.get(extname(file).toLowerCase());
+  const expected = name === "img" ? "image/" : name === "link" ? "text/css" : "text/javascript";
+  if (!type?.startsWith(expected)) return tag;
+  const read = await readArtifact(site.root, file, INLINE_LIMIT);
+  if (!read.ok) return read.tooLarge ? null : tag;
+  if (name === "img") return tag.replace(attr.raw, () => ` src="${dataUrl(type, read.body)}"`);
+  const code = read.body.toString("utf8");
+  if (name === "link")
+    return `<style>${code.replace(/<\/style/gi, (m) => `<\\/${m.slice(2)}`)}</style>`;
+  const opening = start.replace(attr.raw, () => "");
+  const escaped = code.replace(/<\/script/gi, (m) => `<\\/${m.slice(2)}`);
+  return `${opening}${escaped}</script>`;
+}
+
+async function inlineDocument(
+  site: Site,
+  html: string,
+  cancelled: () => boolean,
+): Promise<string | null> {
+  const prefix = html.match(/^\s*<!doctype\s+html\s*>/i)?.[0] ?? "";
+  const parts = [prefix, INLINE_POLICY, BRIDGE];
+  let bytes = Buffer.byteLength(parts.join(""));
+  let cursor = prefix.length;
+  let count = 0;
+  const tags = new RegExp(TAG_RE);
+  for (let match = tags.exec(html); match; match = tags.exec(html)) {
+    if (cancelled()) return null;
+    if (++count > 2048) return null;
+    const name = match[1]?.toLowerCase() ?? "";
+    const replacement = await inlineTag(site, match[0], name);
+    if (replacement === null) return null;
+    const before = html.slice(cursor, match.index);
+    bytes += Buffer.byteLength(before) + Buffer.byteLength(replacement);
+    if (bytes > INLINE_LIMIT) return null;
+    parts.push(before, replacement);
+    cursor = tags.lastIndex;
+    if (name === "script" && !SELF_CLOSING_RE.test(match[0])) {
+      const end = new RegExp(SCRIPT_END_RE);
+      end.lastIndex = cursor;
+      const close = end.exec(html);
+      // Only replaced scripts discard the original body. Preserve inline scripts verbatim.
+      if (replacement !== match[0]) cursor = close ? end.lastIndex : html.length;
+      if (!close) break;
+      tags.lastIndex = end.lastIndex;
+    }
+  }
+  parts.push(html.slice(cursor));
+  return parts.join("");
+}
+
+let inlineInFlight = 0;
+export async function buildInlineArenaPreviews(
+  candidates: readonly Candidate[],
+  cancelled: () => boolean = () => false,
+): Promise<ArenaPreviewResult[]> {
+  if (inlineInFlight >= MAX_SESSIONS)
+    return candidates.map(({ threadId }) => ({
+      threadId,
+      kind: "unavailable",
+      reason: "unreadable",
+    }));
+  inlineInFlight++;
+  try {
+    return await collectInlinePreviews(candidates, cancelled);
+  } finally {
+    inlineInFlight--;
+  }
+}
+
+async function collectInlinePreviews(
+  candidates: readonly Candidate[],
+  cancelled: () => boolean,
+): Promise<ArenaPreviewResult[]> {
+  const results: ArenaPreviewResult[] = [];
+  // Reserve JSON framing and a fallback record for every remaining candidate.
+  const fallback = candidates.map(({ threadId }) => ({
+    threadId,
+    kind: "unavailable",
+    reason: "no-worktree",
+  }));
+  let remaining = 6 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(fallback));
+  for (const candidate of candidates) {
+    if (cancelled()) return [];
+    const { threadId } = candidate;
+    const large = { threadId, kind: "unavailable", reason: "too-large" } as const;
+    try {
+      const site = await discover(candidate, true);
+      if (site.kind === "unavailable") {
+        results.push(site);
+        continue;
+      }
+      const { entry, modifiedAt, body } = site;
+      const meta = { threadId, entry, modifiedAt };
+      const payload =
+        site.kind === "image"
+          ? dataUrl(CONTENT_TYPES.get(extname(entry)) ?? "image/png", body)
+          : await inlineDocument(site, body.toString("utf8"), cancelled);
+      if (payload === null) {
+        results.push(large);
+        continue;
+      }
+      const result: ArenaPreviewResult =
+        site.kind === "site"
+          ? { ...meta, kind: "site", srcdoc: payload }
+          : { ...meta, kind: "image", dataUrl: payload };
+      const size = Buffer.byteLength(JSON.stringify(result));
+      const extra = size - Buffer.byteLength(JSON.stringify(fallback[results.length]));
+      if (size > INLINE_LIMIT || extra > remaining) {
+        results.push(large);
+        continue;
+      }
+      remaining -= extra;
+      results.push(result);
+    } catch {
+      results.push({ threadId, kind: "unavailable", reason: "unreadable" });
+    }
+  }
+  return results;
 }

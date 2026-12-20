@@ -1224,6 +1224,53 @@ describe("Ephemeral Arena previews", () => {
     vi.advanceTimersByTime(9000);
     expect(receive).not.toHaveBeenCalled();
   });
+  it("observes only inline results after remote authentication", () => {
+    const { client, socket } = setup("wss://work.example.org/ws");
+    socket.simulateMessage({
+      t: "snapshot",
+      epoch: "ep",
+      seq: 1,
+      state: {
+        projectId: "project",
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+        authContext: { mode: "remote", scope: "supervisor", deviceId: "d", deviceName: "mobile" },
+      },
+    });
+    expect(client.canPreview()).toBe(true);
+    const receive = vi.fn();
+    const stop = client.observePreviews("arena", receive);
+    const frame = latest(socket);
+    socket.simulateMessage(frame);
+    vi.advanceTimersByTime(19_999);
+    expect(receive).not.toHaveBeenCalled();
+    const previews = [
+      {
+        threadId: "a",
+        kind: "site" as const,
+        entry: "preview.html",
+        modifiedAt: 1,
+        srcdoc: "<b>Hello</b>",
+      },
+    ];
+    socket.simulateMessage({ ...frame, previews });
+    expect(receive).toHaveBeenCalledExactlyOnceWith(previews);
+    stop();
+    const timeout = vi.fn();
+    client.observePreviews("arena", timeout);
+    const pending = latest(socket);
+    vi.advanceTimersByTime(19_999);
+    expect(timeout).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(timeout).toHaveBeenCalledExactlyOnceWith([]);
+    expect(socket.sent.at(-1)).toEqual({ t: "releaseArenaPreview", requestId: pending.requestId });
+    client.disconnect();
+  });
   it("sends nothing to a remote host even without pairing metadata", () => {
     const { client, socket } = setup("wss://work.example.org/ws");
     expect(client.canPreview()).toBe(false);

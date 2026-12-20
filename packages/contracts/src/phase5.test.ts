@@ -163,6 +163,31 @@ describe("remote scope gating", () => {
     expect(isCommandAllowedForRemoteScope("toString" as ClientCommandType, "full")).toBe(false);
   });
 
+  it("allows Arena previews in all scopes but keeps the directory picker local", () => {
+    const contexts: RemoteAuthContext[] = [
+      LOCAL_AUTH_CONTEXT,
+      { mode: "remote", scope: "full", deviceId: "d", deviceName: "mobile" },
+      { mode: "remote", scope: "supervisor", deviceId: "s", deviceName: "mobile" },
+    ];
+    for (const context of contexts) {
+      expect(
+        isClientFrameAllowedForAuthContext(
+          { t: "requestArenaPreview", arenaId: "a", requestId: "r" },
+          context,
+        ),
+      ).toBe(true);
+      expect(
+        isClientFrameAllowedForAuthContext({ t: "releaseArenaPreview", requestId: "r" }, context),
+      ).toBe(true);
+      expect(
+        isClientFrameAllowedForAuthContext(
+          { t: "requestPickRepositoryDirectories", requestId: "r" },
+          context,
+        ),
+      ).toBe(context.mode === "local");
+    }
+  });
+
   it("always allows read/subscribe frames and gates command frames", () => {
     const remote: RemoteAuthContext = {
       mode: "remote",
