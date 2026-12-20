@@ -8,6 +8,7 @@ import {
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { ulid } from "ulid";
+import { t as tr } from "../i18n/index.js";
 
 export type Transfer = (request: AttachmentRequest) => Promise<AttachmentReply>;
 export interface Target {
@@ -46,7 +47,7 @@ export async function upload(file: File, target: Target, transfer: Transfer) {
     await send("chunk", offset, btoa(String.fromCharCode(...bytes)));
   }
   const { item } = await send("finish", file.size);
-  if (!item) throw new Error("アップロードに失敗しました");
+  if (!item) throw new Error(tr("Upload failed"));
   return item;
 }
 export function createAttachments(
@@ -104,7 +105,7 @@ export function createAttachments(
         } catch (e) {
           if (entries().includes(entry)) {
             remove(entry);
-            setError(`${entry.file.name} の転送に失敗しました。${String(e)}`);
+            setError(tr("Failed to transfer {p0}. {p1}", { p0: entry.file.name, p1: String(e) }));
           }
           return;
         }
@@ -173,8 +174,8 @@ export function createAttachments(
         type="button"
         class="ap-icon shrink-0"
         style={{ "min-width": "40px", "min-height": "40px" }}
-        aria-label="Attach files"
-        title="Attach images or files"
+        aria-label={tr("Attach files")}
+        title={tr("Attach images or files")}
         disabled={!enabled()}
         onClick={() => input?.click()}
       >
@@ -209,11 +210,11 @@ export function createAttachments(
               <span class="truncate">{e.file.name}</span>
               <span class="shrink-0">{size(e.file.size)}</span>
               <Show when={!entries().find((x) => x === e)?.item}>
-                <span role="status">転送中…</span>
+                <span role="status">{tr("Transferring…")}</span>
               </Show>
               <button
                 type="button"
-                aria-label={`Remove ${e.file.name}`}
+                aria-label={tr("Remove {p0}", { p0: e.file.name })}
                 class="size-9 shrink-0"
                 onClick={() => remove(e)}
               >
@@ -311,7 +312,7 @@ export function SentAttachment(props: {
       type="button"
       ref={observe}
       class="my-1 flex max-w-full cursor-pointer items-center gap-2 rounded-lg border border-zinc-600 p-2 text-xs"
-      aria-label={`${props.item.name} をダウンロード`}
+      aria-label={tr("Download {p0}", { p0: props.item.name })}
       onClick={() => void load(true)}
     >
       <Show when={url() && props.item.kind === "image"}>
@@ -324,7 +325,7 @@ export function SentAttachment(props: {
       </Show>
       <span class="truncate">{props.item.name}</span>
       <span class="shrink-0">
-        {size(props.item.byteLength)} {loading() ? "…" : failed() ? "再試行" : "↓"}
+        {size(props.item.byteLength)} {loading() ? "…" : failed() ? tr("Retry") : "↓"}
       </span>
     </button>
   );

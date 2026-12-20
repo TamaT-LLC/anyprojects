@@ -39,6 +39,7 @@ import {
 } from "lucide";
 import { createEffect, createMemo, createSelector, createSignal, For, lazy, Show } from "solid-js";
 import { buildEngineUsageFooterSummary } from "../engine-usage.js";
+import { locale, t as tr } from "../i18n/index.js";
 import type { ModelHistory } from "../model-options.js";
 import { revealInline } from "../motion.js";
 import { THREAD_LABEL } from "../project-activity.js";
@@ -385,11 +386,11 @@ export function groupProjectTreeThreads(params: {
 
 export function formatReminderTime(remindAt: number | null): string {
   if (remindAt === null || !Number.isFinite(remindAt)) {
-    return "Scheduled";
+    return tr("Scheduled");
   }
   const date = new Date(remindAt);
   if (Number.isNaN(date.getTime())) {
-    return "Scheduled";
+    return tr("Scheduled");
   }
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
@@ -638,10 +639,18 @@ export interface LeftSidebarProps {
 }
 
 const ARENA_STATUS = {
-  running: "Running",
-  ready: "Ready",
-  adopted: "Adopted",
-  discarded: "Discarded",
+  get running() {
+    return tr("Running");
+  },
+  get ready() {
+    return tr("Ready");
+  },
+  get adopted() {
+    return tr("Adopted");
+  },
+  get discarded() {
+    return tr("Discarded");
+  },
 } as const;
 
 export function LeftSidebar(props: LeftSidebarProps) {
@@ -964,14 +973,14 @@ export function LeftSidebar(props: LeftSidebarProps) {
       data-arena-status={arena.status}
       aria-current={isArenaSelected(arena.id) ? "page" : undefined}
       title={`${arena.title} · ${arena.engines.join(" / ")}`}
-      aria-label={`Open Arena: ${arena.title}`}
+      aria-label={tr("Open Arena: {p0}", { p0: arena.title })}
       onClick={() => props.onSelectArena(arena.id)}
     >
       <Icon name={GitCompare} size={15} />
       <span class="min-w-0 flex-1">
         <span class="block truncate">{arena.title}</span>
         <span class="block truncate text-xs text-zinc-400">
-          {arena.workerThreadIds.length} versions · {ARENA_STATUS[arena.status]}
+          {arena.workerThreadIds.length} {tr("versions ·")} {ARENA_STATUS[arena.status]}
           <Show when={arena.repoId ? repoById().get(arena.repoId) : undefined}>
             {(repo) => ` · ${repositoryName(repo(), props.repositories)}`}
           </Show>
@@ -1037,10 +1046,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
     const statusLabel = () => {
       const time = reminder();
       if (time) return formatReminderTime(time);
-      if (isRestartInterrupted()) return "Interrupted";
+      if (isRestartInterrupted()) return tr("Interrupted");
       if (status() === "running")
         return runningLabel(props.latestTurnsByThread?.[id], props.runningNowMs);
-      return THREAD_LABEL[status()];
+      return locale() === "ja" ? tr(status()) : THREAD_LABEL[status()];
     };
     const canArchiveThisWorker = () =>
       !coordinator() &&
@@ -1117,7 +1126,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               <Show when={!coordinator() && item()?.pendingPermissionCount}>
                 {(n) => (
                   <span class="shrink-0 text-xs text-amber-300">
-                    {n()} approval{n() === 1 ? "" : "s"}
+                    {tr(n() === 1 ? "{count} approval" : "{count} approvals", { count: n() })}
                   </span>
                 )}
               </Show>
@@ -1130,7 +1139,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 <span class="truncate">{provider()?.label}</span>
                 <span class="max-w-full shrink-0 truncate">&nbsp;· {statusLabel()}</span>
                 <span class="flex-1 truncate">
-                  {item()?.readOnly ? "\u00a0· Read only" : ""}
+                  {item()?.readOnly ? tr(" · Read only") : ""}
                   <Show when={targetLabel()} keyed>
                     {(target) => `\u00a0· ${target}`}
                   </Show>
@@ -1138,7 +1147,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
               </span>
             </Show>
             <Show when={item()?.conflictCount}>
-              <span class="ap-worker-conflict">Worktree conflicts · {item()?.conflictCount}</span>
+              <span class="ap-worker-conflict">
+                {tr("Worktree conflicts ·")} {item()?.conflictCount}
+              </span>
             </Show>
           </span>
           <Show when={item()?.conflictCount}>
@@ -1146,7 +1157,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               name={TriangleAlert}
               size={15}
               class="text-rose-300"
-              aria-label="Worktree conflicts"
+              aria-label={tr("Worktree conflicts")}
             />
           </Show>
         </button>
@@ -1154,13 +1165,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <button
             type="button"
             class="ap-icon ap-chat-menu"
-            aria-label={`Chat actions for ${title()}`}
+            aria-label={tr("Chat actions for {p0}", { p0: title() })}
             aria-haspopup="menu"
             aria-expanded={(() => {
               const pid = item()?.projectId;
               return pid !== undefined && isLibraryMenuOpen(buildLibraryMenuKey(pid, id));
             })()}
-            title="Chat actions"
+            title={tr("Chat actions")}
             disabled={!props.isConnected || props.movingChat}
             onClick={(event) => {
               const t = source();
@@ -1194,11 +1205,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 type="button"
                 class="ap-icon"
                 data-archive-worker={id}
-                aria-label={`Archive worker ${title()}`}
+                aria-label={tr("Archive worker {p0}", { p0: title() })}
                 title={
                   isSafeToQuickArchive(id)
-                    ? "Archive worker"
-                    : "Archive unmerged worker (requires confirmation; Git branch preserved)"
+                    ? tr("Archive worker")
+                    : tr("Archive unmerged worker (requires confirmation; Git branch preserved)")
                 }
                 onClick={() => {
                   if (isSafeToQuickArchive(id)) {
@@ -1217,22 +1228,22 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 type="button"
                 class="ap-small"
                 data-confirm-archive-worker={id}
-                title="Archive unmerged worker (worktree removed, Git branch preserved)"
+                title={tr("Archive unmerged worker (worktree removed, Git branch preserved)")}
                 onClick={() => {
                   setConfirmArchiveThreadId(null);
                   props.onArchiveWorkers?.(item()?.projectId ?? props.activeProjectId, [id]);
                 }}
               >
-                Archive?
+                {tr("Archive?")}
               </button>
               <button
                 type="button"
                 class="ap-small"
                 data-cancel-archive-worker={id}
-                aria-label="Cancel archive"
+                aria-label={tr("Cancel archive")}
                 onClick={() => setConfirmArchiveThreadId(null)}
               >
-                Cancel
+                {tr("Cancel")}
               </button>
             </div>
           </Show>
@@ -1241,12 +1252,12 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <button
             type="button"
             data-reminder-wake={id}
-            aria-label={`Wake Now: ${title()}`}
+            aria-label={tr("Wake Now: {p0}", { p0: title() })}
             class="ap-link"
             disabled={!props.isConnected || !props.canEdit}
             onClick={() => props.onCancelReminder(id)}
           >
-            Wake
+            {tr("Wake")}
           </button>
         </Show>
       </div>
@@ -1260,7 +1271,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
         tabindex="-1"
         hidden={!props.visible}
         class="ap-sidebar"
-        aria-label="Project navigation"
+        aria-label={tr("Project navigation")}
       >
         <div class="ap-pane-head">
           <img
@@ -1276,7 +1287,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <button
             type="button"
             class="ap-icon ml-auto"
-            aria-label="Close projects"
+            aria-label={tr("Close projects")}
             onClick={props.onClose}
           >
             <Icon name={PanelLeft} size={16} />
@@ -1284,7 +1295,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
         </div>
         <div class="ap-scroll min-h-0 flex-1 overflow-y-auto p-3">
           <section
-            aria-label="Chats"
+            aria-label={tr("Chats")}
             class="ap-unfiled"
             data-drop-target={isDropTarget(CHAT_SCOPE)}
             {...dropZone(CHAT_SCOPE)}
@@ -1295,33 +1306,33 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 class="ap-nav-row ap-new-chat"
                 onClick={() => props.onNewChat()}
               >
-                <Icon name={SquarePen} size={16} /> New chat
+                <Icon name={SquarePen} size={16} /> {tr("New chat")}
               </button>
             </Show>
             <Show when={unfiled().length || dragging()}>
               <div class="ap-heading">
-                <h2>Chats</h2>
+                <h2>{tr("Chats")}</h2>
               </div>
               <For each={unfiled()}>{threadRow}</For>
               <Show when={dragging() && dragging()?.projectId !== CHAT_SCOPE}>
                 <span class="block px-2 py-3 text-xs text-sky-300">
-                  Drop here to remove from project
+                  {tr("Drop here to remove from project")}
                 </span>
               </Show>
             </Show>
           </section>
           <div class="ap-heading">
-            <h2>Projects</h2>
+            <h2>{tr("Projects")}</h2>
             <button
               type="button"
               class="ap-small"
-              aria-label="New project"
+              aria-label={tr("New project")}
               aria-haspopup="dialog"
               disabled={!props.canEdit}
               onClick={() => openProjectDialog()}
             >
               <Icon name={Plus} size={14} />
-              New
+              {tr("New")}
             </button>
           </div>
 
@@ -1401,16 +1412,18 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       <For each={coordinatorIds()}>{threadRow}</For>
                       <Show when={props.canEdit || chatIds().length}>
                         <div class="ap-heading">
-                          <span>Chats</span>
+                          <span>{tr("Chats")}</span>
                           <Show when={props.canEdit}>
                             <button
                               type="button"
                               class="ap-small"
-                              aria-label={`New chat in ${project()?.name ?? projectId}`}
+                              aria-label={tr("New chat in {p0}", {
+                                p0: project()?.name ?? projectId,
+                              })}
                               onClick={() => props.onNewChat(projectId)}
                             >
                               <Icon name={Plus} size={14} />
-                              Chat
+                              {tr("Chat")}
                             </button>
                           </Show>
                         </div>
@@ -1418,7 +1431,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       </Show>
                       <div class="ap-heading">
                         <span>
-                          Workers
+                          {tr("Workers")}
                           <Show when={activeWorkerIds().length > 0}>
                             {" · "}
                             <span data-worker-count="true">{activeWorkerIds().length}</span>
@@ -1451,10 +1464,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                 type="button"
                                 class="ap-small"
                                 data-cleanup-completed-workers={projectId}
-                                aria-label="Archive completed workers"
+                                aria-label={tr("Archive completed workers")}
                                 onClick={() => props.onArchiveWorkers?.(projectId, completedIds())}
                               >
-                                Clean up ({completedIds().length})
+                                {tr("Clean up (")}
+                                {completedIds().length})
                               </button>
                             )}
                           </Show>
@@ -1463,14 +1477,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               type="button"
                               class="ap-small"
                               aria-expanded={threadDraft().open}
-                              aria-label={threadDraft().open ? "Cancel new worker" : "New worker"}
+                              aria-label={
+                                threadDraft().open ? tr("Cancel new worker") : tr("New worker")
+                              }
                               onClick={(ev) => {
                                 updateNewThreadDraft(projectId, { open: !threadDraft().open });
                                 document.getElementById("new-worker-title")?.focus();
                                 if (threadDraft().open) revealInline(ev, workerFrame);
                               }}
                             >
-                              {threadDraft().open ? "Cancel" : "+ Thread"}
+                              {threadDraft().open ? tr("Cancel") : tr("+ Thread")}
                             </button>
                           </Show>
                         </div>
@@ -1488,8 +1504,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <input
                             type="text"
                             id="new-worker-title"
-                            aria-label="Worker task title"
-                            placeholder="Worker task title"
+                            aria-label={tr("Worker task title")}
+                            placeholder={tr("Worker task title")}
                             value={threadDraft().title}
                             onInput={(ev) =>
                               updateNewThreadDraft(projectId, { title: ev.currentTarget.value })
@@ -1528,12 +1544,14 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             }
                             fallback={
                               <p class="text-xs text-zinc-400">
-                                {loaded() ? "Private workspace · No Git" : "Loading repositories…"}
+                                {loaded()
+                                  ? tr("Private workspace · No Git")
+                                  : tr("Loading repositories…")}
                               </p>
                             }
                           >
                             <RepositorySelect
-                              label="Worker target"
+                              label={tr("Worker target")}
                               repositories={props.repositories}
                               value={threadDraft().repoId}
                               onChange={(repoId) => updateNewThreadDraft(projectId, { repoId })}
@@ -1549,7 +1567,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
                               <input
                                 type="checkbox"
-                                aria-label="Create Isolated Worktree"
+                                aria-label={tr("Create Isolated Worktree")}
                                 checked={threadDraft().createWorktree}
                                 onChange={(ev) =>
                                   updateNewThreadDraft(projectId, {
@@ -1558,28 +1576,30 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                 }
                                 class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
                               />
-                              Isolated Git Worktree
+                              {tr("Isolated Git Worktree")}
                             </label>
                           </Show>
                           <p class="text-[10.5px] leading-snug text-zinc-400">
-                            This creates a separate conversation without adding a task to the board.
+                            {tr(
+                              "This creates a separate conversation without adding a task to the board.",
+                            )}
                           </p>
                           <button
                             type="submit"
                             disabled={!workerInput(projectId)}
                             class="w-full rounded bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                           >
-                            Add
+                            {tr("Add")}
                           </button>
                         </form>
                       </Show>
 
-                      <section aria-label="Workers">
+                      <section aria-label={tr("Workers")}>
                         <For each={activeWorkerIds()}>{threadRow}</For>
                       </section>
                       <Show when={isActive() && props.arenas.length}>
-                        <section aria-label="Arenas">
-                          <div class="ap-heading">Comparisons</div>
+                        <section aria-label={tr("Arenas")}>
+                          <div class="ap-heading">{tr("Comparisons")}</div>
                           <For each={openArenas()}>{arenaRow}</For>
                           <Show when={pastArenas().length}>
                             <details
@@ -1588,7 +1608,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               )}
                             >
                               <summary class="ap-heading">
-                                Past comparisons ({pastArenas().length})
+                                {tr("Past comparisons (")}
+                                {pastArenas().length})
                               </summary>
                               <For each={pastArenas()}>{arenaRow}</For>
                             </details>
@@ -1596,8 +1617,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         </section>
                       </Show>
                       <Show when={remindedWorkerIds().length}>
-                        <section aria-label="Reminders">
-                          <div class="ap-heading">Reminders</div>
+                        <section aria-label={tr("Reminders")}>
+                          <div class="ap-heading">{tr("Reminders")}</div>
                           <For each={remindedWorkerIds()}>{threadRow}</For>
                         </section>
                       </Show>
@@ -1614,7 +1635,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           }
                         >
                           <Icon name={ChevronDown} size={14} />
-                          Archived ({archivedWorkerIds().length})
+                          {tr("Archived (")}
+                          {archivedWorkerIds().length})
                         </button>
                         <Show when={archivedOpen()}>
                           <For each={archivedWorkerIds()}>{threadRow}</For>
@@ -1637,7 +1659,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           type="button"
                           class="ap-icon"
                           aria-expanded={expanded()}
-                          aria-label={`Toggle project ${project()?.name ?? projectId}`}
+                          aria-label={tr("Toggle project {p0}", {
+                            p0: project()?.name ?? projectId,
+                          })}
                           onClick={() => toggleProjectExpanded(projectId)}
                         >
                           <Show when={expanded()} fallback={<Icon name={Folder} size={16} />}>
@@ -1647,7 +1671,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         <button
                           type="button"
                           class="min-w-0 flex-1 truncate py-2 text-left font-medium"
-                          aria-label={`Select project ${project()?.name ?? projectId}`}
+                          aria-label={tr("Select project {p0}", {
+                            p0: project()?.name ?? projectId,
+                          })}
                           title={project()?.name}
                           onClick={() => handleSelectProjectRow(projectId)}
                         >
@@ -1657,7 +1683,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       <div class="flex shrink-0 items-center gap-1">
                         <Show when={stats().runningCount > 0}>
                           <span
-                            title={`${stats().runningCount} running`}
+                            title={tr("{count} running", { count: stats().runningCount })}
                             class="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300"
                           >
                             <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
@@ -1669,8 +1695,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         >
                           <button
                             type="button"
-                            title={`${stats().pendingPermissionCount} awaiting permission — click to review`}
-                            aria-label={`Review ${stats().pendingPermissionCount} pending permissions in ${project()?.name ?? projectId}`}
+                            title={tr("{p0} awaiting permission — click to review", {
+                              p0: stats().pendingPermissionCount,
+                            })}
+                            aria-label={tr("Review {p0} pending permissions in {p1}", {
+                              p0: stats().pendingPermissionCount,
+                              p1: project()?.name ?? projectId,
+                            })}
                             onClick={(ev) => {
                               ev.stopPropagation();
                               const awaitingItem = projectItems().find(
@@ -1693,7 +1724,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         </Show>
                         <Show when={(!isActive() || !expanded()) && stats().conflictCount > 0}>
                           <span
-                            title={`${stats().conflictCount} conflicts`}
+                            title={tr("{count} conflicts", { count: stats().conflictCount })}
                             class="rounded-full bg-rose-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-300"
                           >
                             !
@@ -1703,8 +1734,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <button
                             type="button"
                             class="ap-icon ap-project-menu"
-                            aria-label={`Project actions for ${project()?.name ?? projectId}`}
-                            title="Project actions"
+                            aria-label={tr("Project actions for {p0}", {
+                              p0: project()?.name ?? projectId,
+                            })}
+                            title={tr("Project actions")}
                             aria-haspopup="menu"
                             aria-expanded={isLibraryMenuOpen(buildLibraryMenuKey(projectId))}
                             disabled={!props.isConnected || props.movingChat}
@@ -1740,15 +1773,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
             </For>
           </div>
           <Show when={props.activeProjectId && props.activeProjectId !== CHAT_SCOPE}>
-            <section aria-label="Subscriptions" class="ap-subscriptions">
+            <section aria-label={tr("Subscriptions")} class="ap-subscriptions">
               <button
                 type="button"
-                aria-label="Manage Subscriptions"
+                aria-label={tr("Manage Subscriptions")}
                 class="ap-nav-row"
                 onClick={() => props.onOpenSubscriptions?.()}
               >
                 <Icon name={Radio} size={16} />
-                Subscriptions
+                {tr("Subscriptions")}
                 <span
                   class="ml-auto text-xs text-zinc-400"
                   data-subscription-summary={`${enabledSubscriptionCount()}/${subscriptionList().length}`}
@@ -1758,13 +1791,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
               </button>
               <Show when={subscriptionList().length}>
                 <details>
-                  <summary class="px-3 py-1 text-xs text-zinc-400">Sources</summary>
+                  <summary class="px-3 py-1 text-xs text-zinc-400">{tr("Sources")}</summary>
                   <For each={subscriptionList()}>
                     {(sub) => (
                       <button
                         type="button"
                         data-sidebar-subscription={sub.id}
-                        aria-label={`Subscription: ${sub.name}`}
+                        aria-label={tr("Subscription: {p0}", { p0: sub.name })}
                         onClick={() => props.onOpenSubscriptions?.()}
                         class={`flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-zinc-900/90 ${
                           sub.enabled ? "text-zinc-300" : "text-zinc-500"
@@ -1783,10 +1816,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         <span class="min-w-0 flex-1 truncate text-[11.5px]">{sub.name}</span>
                         <Show when={isUntrustedSubscription(sub)}>
                           <span
-                            title="Untrusted external source"
+                            title={tr("Untrusted external source")}
                             class="shrink-0 font-mono text-[9px] font-bold text-rose-300"
                           >
-                            UNTRUSTED
+                            {tr("UNTRUSTED")}
                           </span>
                         </Show>
                       </button>
@@ -1807,7 +1840,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 onClick={() => setLibraryView({ kind: "list", status: "archived" })}
               >
                 <Icon name={Archive} size={16} />
-                Archive
+                {tr("Archive")}
               </button>
               <button
                 type="button"
@@ -1816,7 +1849,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 onClick={() => setLibraryView({ kind: "list", status: "trashed" })}
               >
                 <Icon name={Trash2} size={16} />
-                Trash
+                {tr("Trash")}
               </button>
             </div>
           </Show>
@@ -1836,15 +1869,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   class="ap-nav-row ap-usage-trigger"
                   aria-label={
                     summary().alertHeadline
-                      ? `Engine usage (${summary().alertHeadline})`
-                      : "Engine usage"
+                      ? tr("Engine usage ({p0})", { p0: summary().alertHeadline })
+                      : tr("Engine usage")
                   }
                   aria-haspopup="dialog"
                   data-usage-attention={summary().hasAttention ? "true" : "false"}
                   onClick={(ev) => openUsage()(ev.currentTarget)}
                 >
                   <Icon name={Gauge} size={16} />
-                  <span>Usage</span>
+                  <span>{tr("Usage")}</span>
                   <span class="ap-usage-trigger-right">
                     <Show when={summary().alertHeadline}>
                       {(headline) => (
@@ -1872,9 +1905,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </Show>
           <button type="button" class="ap-nav-row" onClick={() => props.onOpenPanel("settings")}>
             <Icon name={Settings2} size={16} />
-            Settings &amp; status
+            {tr("Settings & status")}
             <Show when={props.unsavedSettings}>
-              <span class="ap-unsaved" title="Unsaved project settings draft" />
+              <span class="ap-unsaved" title={tr("Unsaved project settings draft")} />
             </Show>
           </button>
           <Show when={props.desktopHostsSnapshot}>
@@ -1893,8 +1926,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   data-desktop-host-switcher="true"
                   title={
                     endpoint().errorMessage
-                      ? `Host: ${endpoint().hostName} (${endpoint().errorMessage})`
-                      : `Switch host (current: ${endpoint().hostName})`
+                      ? tr("Host: {p0} ({p1})", {
+                          p0: endpoint().hostName,
+                          p1: endpoint().errorMessage,
+                        })
+                      : tr("Switch host (current: {p0})", { p0: endpoint().hostName })
                   }
                   onClick={() => props.onOpenDesktopHosts?.()}
                 >
@@ -1905,8 +1941,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       {endpoint().tunnelState === "starting"
                         ? "SSH…"
                         : endpoint().tunnelState === "error"
-                          ? "Err"
-                          : "Remote"}
+                          ? tr("Err")
+                          : tr("Remote")}
                     </span>
                   </Show>
                   <span class={`h-2 w-2 shrink-0 rounded-full ${tunnelDot()}`} />
@@ -1917,21 +1953,26 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <button
             type="button"
             class="ap-nav-row"
-            title="Remote access and pairing"
+            title={tr("Remote access and pairing")}
             onClick={() => props.onOpenPanel("remote")}
           >
             <Icon name={Monitor} size={16} />
-            <span role="status" aria-label="Connection Mode" data-connection-mode={modeLabel()}>
-              {modeLabel()}
+            <span
+              role="status"
+              aria-label={tr("Connection Mode")}
+              data-connection-mode={modeLabel()}
+            >
+              {tr(modeLabel())}
             </span>
             <Show when={props.isDraining}>
-              <span data-draining-badge="true">Draining</span>
+              <span data-draining-badge="true">{tr("Draining")}</span>
             </Show>
             <span
               class={`ml-auto h-2 w-2 rounded-full ${connDotClass()}`}
-              title={`WebSocket: ${props.connectionStatus}`}
+              data-connection-status={props.connectionStatus}
+              title={`WebSocket: ${tr(props.connectionStatus)}`}
             />
-            <span class="sr-only">{props.connectionStatus}</span>
+            <span class="sr-only">{tr(props.connectionStatus)}</span>
           </button>
         </footer>
       </aside>
@@ -1939,7 +1980,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
         {(initial) => (
           <LazyPanelBoundary
             modal
-            title="Couldn't load Library."
+            title={tr("Couldn't load Library.")}
             onDismiss={() => setLibraryView(undefined)}
           >
             <LibraryDialog
@@ -1958,7 +1999,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
         {(dialogState) => (
           <LazyPanelBoundary
             modal
-            title="Couldn't load New Project dialog."
+            title={tr("Couldn't load New Project dialog.")}
             onDismiss={() => setNewProjectDialog(null)}
           >
             <NewProjectDialog

@@ -1,4 +1,5 @@
 import { ErrorBoundary, type JSX, Show, Suspense } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 
 export function PanelLoadingFallback(props: { readonly label: string }) {
   return (
@@ -15,7 +16,7 @@ function describePanelLoadError(err: unknown): string {
   if (typeof err === "string" && err.trim().length > 0) {
     return err;
   }
-  return "The panel bundle failed to load. Retry or reload the page.";
+  return tr("The panel bundle failed to load. Retry or reload the page.");
 }
 
 export function PanelErrorBoundary(props: {
@@ -36,19 +37,19 @@ export function PanelErrorBoundary(props: {
                 : "space-y-2 rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-200"
             }
           >
-            <p class="font-medium">{props.title ?? "Couldn't load this panel."}</p>
+            <p class="font-medium">{props.title ?? tr("Couldn't load this panel.")}</p>
             <p class="break-words text-rose-300/90">{describePanelLoadError(err)}</p>
             <div class="flex flex-wrap gap-2">
               <button type="button" class="ap-small" onClick={reset}>
-                Retry
+                {tr("Retry")}
               </button>
               <button type="button" class="ap-small" onClick={() => globalThis.location?.reload()}>
-                Reload page
+                {tr("Reload page")}
               </button>
               <Show when={props.onDismiss}>
                 {(dismiss) => (
                   <button type="button" class="ap-small" onClick={() => dismiss()()}>
-                    Close
+                    {tr("Close")}
                   </button>
                 )}
               </Show>

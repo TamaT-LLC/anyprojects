@@ -1,5 +1,6 @@
 import type { ClientCommandPayload, ProjectRepository, Thread } from "@anyprojects/contracts";
 import { For, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 
 export type RepositoryAction =
   | Omit<Extract<ClientCommandPayload, { type: "AttachRepository" }>, "projectId">
@@ -15,7 +16,7 @@ export function repositoryName(repo: ProjectRepository, all: readonly ProjectRep
 }
 
 export function threadTarget(thread: Thread, repos: readonly ProjectRepository[]) {
-  if (thread.repoId === null) return "Workspace";
+  if (thread.repoId === null) return tr("Workspace");
   const repo =
     thread.repoId === undefined
       ? repos.find((r) => r.isPrimary)
@@ -23,8 +24,8 @@ export function threadTarget(thread: Thread, repos: readonly ProjectRepository[]
   return repo
     ? repositoryName(repo, repos)
     : thread.repoId
-      ? "Disconnected repository"
-      : "Workspace";
+      ? tr("Disconnected repository")
+      : tr("Workspace");
 }
 
 export function RepositorySelect(props: {
@@ -56,12 +57,12 @@ export function RepositorySelect(props: {
         </For>
         <Show when={!props.gitOnly}>
           <option value="" selected={!selected()}>
-            Workspace · No Git
+            {tr("Workspace · No Git")}
           </option>
         </Show>
         <Show when={selected() && !props.repositories.some((r) => r.id === selected())}>
           <option disabled selected>
-            Disconnected repository
+            {tr("Disconnected repository")}
           </option>
         </Show>
       </select>

@@ -3,6 +3,7 @@ import {
   type DesktopTunnelState,
   LOCAL_DESKTOP_HOST_ID,
   type DesktopUpdateStatus as TrayUpdateState,
+  type UiLocale,
 } from "@anyprojects/contracts";
 
 /**
@@ -103,33 +104,33 @@ function action(id: TrayActionId, label: string, enabled = true): TrayMenuItem {
   return { kind: "action", id, label, enabled };
 }
 
-function describeTitle(state: TrayState): string {
+function describeTitle(state: TrayState, locale: UiLocale = "en"): string {
   const switcher = state.hostSwitcher;
   if (switcher?.isRemote) {
     if (switcher.tunnelState === "starting") {
       return "SSH…";
     }
     if (switcher.tunnelState === "error") {
-      return "Remote!";
+      return locale === "ja" ? "リモート！" : "Remote!";
     }
-    return "Remote";
+    return locale === "ja" ? "リモート" : "Remote";
   }
   const { connection } = state;
   if (connection.kind === "connecting") {
     return "…";
   }
   if (connection.kind === "offline") {
-    return "Offline";
+    return locale === "ja" ? "オフライン" : "Offline";
   }
   const { status } = connection;
   if (status.phase === "draining") {
-    return "Draining…";
+    return locale === "ja" ? "処理完了待ち…" : "Draining…";
   }
   if (status.phase === "shutting_down") {
-    return "Stopping…";
+    return locale === "ja" ? "停止中…" : "Stopping…";
   }
   if (status.safeMode) {
-    return "Safe Mode";
+    return locale === "ja" ? "セーフモード" : "Safe Mode";
   }
   return status.activeWorkerCount > 0 ? `${status.activeWorkerCount}` : "";
 }
@@ -153,42 +154,64 @@ function describeSeverity(state: TrayState): TraySeverity {
   return pendingAttentionCount(connection.status) > 0 ? "attention" : "normal";
 }
 
-function describePhase(status: DaemonStatusSnapshot): string {
+function describePhase(status: DaemonStatusSnapshot, locale: UiLocale = "en"): string {
   switch (status.phase) {
     case "running":
-      return status.safeMode ? "Safe Mode" : "Running";
+      return status.safeMode
+        ? locale === "ja"
+          ? "セーフモード"
+          : "Safe Mode"
+        : locale === "ja"
+          ? "実行中"
+          : "Running";
     case "draining":
       return status.activeTurnCount === 0
-        ? "Drain complete"
-        : `Draining (waiting for ${plural(status.activeTurnCount, "turn")})`;
+        ? locale === "ja"
+          ? "処理完了"
+          : "Drain complete"
+        : locale === "ja"
+          ? `処理完了待ち（残り ${status.activeTurnCount} ターン）`
+          : `Draining (waiting for ${plural(status.activeTurnCount, "turn")})`;
     case "shutting_down":
-      return "Shutting down";
+      return locale === "ja" ? "終了中" : "Shutting down";
   }
 }
 
-function describeTooltip(state: TrayState): string {
+function describeTooltip(state: TrayState, locale: UiLocale = "en"): string {
   const switcher = state.hostSwitcher;
   if (switcher?.isRemote) {
     if (switcher.tunnelState === "starting") {
-      return `${APP_NAME} — connecting to remote host ${switcher.activeHostName}…`;
+      return locale === "ja"
+        ? `${APP_NAME} — ${switcher.activeHostName} に接続中…`
+        : `${APP_NAME} — connecting to remote host ${switcher.activeHostName}…`;
     }
     if (switcher.tunnelState === "error") {
       const reason = switcher.errorMessage ? ` (${switcher.errorMessage})` : "";
-      return `${APP_NAME} — remote host ${switcher.activeHostName} error${reason}`;
+      return locale === "ja"
+        ? `${APP_NAME} — ${switcher.activeHostName} の接続エラー${reason}`
+        : `${APP_NAME} — remote host ${switcher.activeHostName} error${reason}`;
     }
-    return `${APP_NAME} — Remote: ${switcher.activeHostName}`;
+    return locale === "ja"
+      ? `${APP_NAME} — リモート：${switcher.activeHostName}`
+      : `${APP_NAME} — Remote: ${switcher.activeHostName}`;
   }
   const { connection } = state;
   if (connection.kind === "connecting") {
-    return `${APP_NAME} — connecting to daemon…`;
+    return locale === "ja"
+      ? `${APP_NAME} — デーモンに接続中…`
+      : `${APP_NAME} — connecting to daemon…`;
   }
   if (connection.kind === "offline") {
     const reason = connection.reason ? ` (${connection.reason})` : "";
-    return `${APP_NAME} — daemon offline${reason}`;
+    return locale === "ja"
+      ? `${APP_NAME} — デーモンはオフラインです${reason}`
+      : `${APP_NAME} — daemon offline${reason}`;
   }
   const { status } = connection;
+  if (locale === "ja")
+    return `${APP_NAME} — ${describePhase(status, locale)} v${status.version} · ${japaneseCounts(status)}`;
   const parts = [
-    `${describePhase(status)} v${status.version}`,
+    `${describePhase(status, locale)} v${status.version}`,
     plural(status.activeWorkerCount, "active worker"),
     plural(status.activeTurnCount, "turn"),
   ];
@@ -202,46 +225,78 @@ function describeTooltip(state: TrayState): string {
   return `${APP_NAME} — ${parts.join(" · ")}`;
 }
 
-function statusItems(state: TrayState): TrayMenuItem[] {
+function japaneseCounts(status: DaemonStatusSnapshot) {
+  return `稼働中の Worker ${status.activeWorkerCount} · ターン ${status.activeTurnCount} · 承認待ち ${status.pendingPermissionCount} · 質問 ${status.pendingElicitationCount ?? 0}`;
+}
+function statusItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] {
   const switcher = state.hostSwitcher;
   if (switcher?.isRemote) {
     const items: TrayMenuItem[] = [
       {
         kind: "status",
         id: "status.remote_host",
-        label: `Remote Host: ${switcher.activeHostName}`,
+        label:
+          locale === "ja"
+            ? `リモートホスト：${switcher.activeHostName}`
+            : `Remote Host: ${switcher.activeHostName}`,
       },
     ];
     if (switcher.tunnelState === "starting") {
-      items.push({ kind: "status", id: "status.remote_tunnel", label: "Starting SSH tunnel…" });
+      items.push({
+        kind: "status",
+        id: "status.remote_tunnel",
+        label: locale === "ja" ? "SSH トンネルを開始中…" : "Starting SSH tunnel…",
+      });
     } else if (switcher.tunnelState === "connected") {
-      items.push({ kind: "status", id: "status.remote_tunnel", label: "SSH tunnel connected" });
+      items.push({
+        kind: "status",
+        id: "status.remote_tunnel",
+        label: locale === "ja" ? "SSH トンネル接続済み" : "SSH tunnel connected",
+      });
     } else if (switcher.tunnelState === "error") {
       items.push({
         kind: "status",
         id: "status.remote_tunnel",
         label: switcher.errorMessage
-          ? `Connection error: ${switcher.errorMessage}`
-          : "Connection error",
+          ? locale === "ja"
+            ? `接続エラー：${switcher.errorMessage}`
+            : `Connection error: ${switcher.errorMessage}`
+          : locale === "ja"
+            ? "接続エラー"
+            : "Connection error",
       });
     }
     return items;
   }
   const { connection } = state;
   if (connection.kind === "connecting") {
-    return [{ kind: "status", id: "status.connection", label: "Connecting to daemon…" }];
+    return [
+      {
+        kind: "status",
+        id: "status.connection",
+        label: locale === "ja" ? "デーモンに接続中…" : "Connecting to daemon…",
+      },
+    ];
   }
   if (connection.kind === "offline") {
-    return [{ kind: "status", id: "status.connection", label: "Daemon Offline" }];
+    return [
+      {
+        kind: "status",
+        id: "status.connection",
+        label: locale === "ja" ? "デーモンはオフラインです" : "Daemon Offline",
+      },
+    ];
   }
   const { status } = connection;
   const elicitCount = status.pendingElicitationCount ?? 0;
   const countsLabel =
-    elicitCount > 0
-      ? `Active Workers: ${status.activeWorkerCount} · Turns: ${status.activeTurnCount} · Permissions: ${status.pendingPermissionCount} · Questions: ${elicitCount}`
-      : `Active Workers: ${status.activeWorkerCount} · Turns: ${status.activeTurnCount} · Permissions: ${status.pendingPermissionCount}`;
+    locale === "ja"
+      ? japaneseCounts(status)
+      : elicitCount > 0
+        ? `Active Workers: ${status.activeWorkerCount} · Turns: ${status.activeTurnCount} · Permissions: ${status.pendingPermissionCount} · Questions: ${elicitCount}`
+        : `Active Workers: ${status.activeWorkerCount} · Turns: ${status.activeTurnCount} · Permissions: ${status.pendingPermissionCount}`;
   const items: TrayMenuItem[] = [
-    { kind: "status", id: "status.phase", label: describePhase(status) },
+    { kind: "status", id: "status.phase", label: describePhase(status, locale) },
     {
       kind: "status",
       id: "status.counts",
@@ -252,17 +307,26 @@ function statusItems(state: TrayState): TrayMenuItem[] {
     items.push({
       kind: "status",
       id: "status.safe_mode",
-      label: "Safe Mode: automation paused after repeated crashes",
+      label:
+        locale === "ja"
+          ? "セーフモード：クラッシュが続いたため自動実行を停止しました"
+          : "Safe Mode: automation paused after repeated crashes",
     });
   }
   return items;
 }
 
-function hostSwitcherItems(switcher: TrayHostSwitcherState | undefined): TrayMenuItem[] {
+function hostSwitcherItems(
+  switcher: TrayHostSwitcherState | undefined,
+  locale: UiLocale = "en",
+): TrayMenuItem[] {
   if (!switcher) {
     return [];
   }
-  const items: TrayMenuItem[] = [SEPARATOR, { kind: "status", id: "hosts.header", label: "Hosts" }];
+  const items: TrayMenuItem[] = [
+    SEPARATOR,
+    { kind: "status", id: "hosts.header", label: locale === "ja" ? "ホスト" : "Hosts" },
+  ];
   for (const host of switcher.hosts) {
     const active = host.id === switcher.activeHostId;
     const prefix = active ? "✓ " : "   ";
@@ -271,33 +335,64 @@ function hostSwitcherItems(switcher: TrayHostSwitcherState | undefined): TrayMen
       action(formatSelectHostTrayAction(host.id), `${prefix}${host.name}${suffix}`, !active),
     );
   }
-  items.push(action("open_hosts", "Manage Remote Hosts…"));
+  items.push(
+    action("open_hosts", locale === "ja" ? "リモートホストを管理…" : "Manage Remote Hosts…"),
+  );
   return items;
 }
 
-function daemonItems(state: TrayState): TrayMenuItem[] {
+const updateStageNames: Readonly<Record<string, string>> = {
+  idle: "待機中",
+  validating: "事前確認中",
+  draining: "処理完了待ち",
+  shutting_down: "終了中",
+  applying: "適用中",
+  restarting: "再起動中",
+  verifying: "検証中",
+  rolling_back: "以前のバージョンに復元中",
+  recovering: "復旧中",
+};
+function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] {
   const switcher = state.hostSwitcher;
   if (switcher?.isRemote) {
     return [
-      action("reconnect_host", "Reconnect Remote Host"),
-      action(formatSelectHostTrayAction(LOCAL_DESKTOP_HOST_ID), "Switch to This Mac (Local)"),
+      action(
+        "reconnect_host",
+        locale === "ja" ? "リモートホストに再接続" : "Reconnect Remote Host",
+      ),
+      action(
+        formatSelectHostTrayAction(LOCAL_DESKTOP_HOST_ID),
+        locale === "ja" ? "この Mac（ローカル）に切り替え" : "Switch to This Mac (Local)",
+      ),
     ];
   }
   const { connection, update } = state;
   const updating = update.kind === "in_progress";
   if (connection.kind !== "online") {
-    return [action("start_daemon", "Start Server Daemon", !updating)];
+    return [
+      action("start_daemon", locale === "ja" ? "デーモンを起動" : "Start Server Daemon", !updating),
+    ];
   }
   const { status } = connection;
   if (updating) {
-    return [action("drain_and_update", `Updating to v${update.version}… (${update.stage})`, false)];
+    return [
+      action(
+        "drain_and_update",
+        locale === "ja"
+          ? `v${update.version} に更新中（${updateStageNames[update.stage] ?? update.stage}）`
+          : `Updating to v${update.version}… (${update.stage})`,
+        false,
+      ),
+    ];
   }
   if (status.phase === "draining") {
     return [
-      action("cancel_drain", "Cancel Drain"),
+      action("cancel_drain", locale === "ja" ? "待機を解除" : "Cancel Drain"),
       action(
         "force_interrupt_drain",
-        `Interrupt ${plural(status.activeTurnCount, "Active Turn")} & Finish Drain`,
+        locale === "ja"
+          ? `実行中の ${status.activeTurnCount} ターンを中断して待機を終了`
+          : `Interrupt ${plural(status.activeTurnCount, "Active Turn")} & Finish Drain`,
         status.activeTurnCount > 0,
       ),
     ];
@@ -308,25 +403,43 @@ function daemonItems(state: TrayState): TrayMenuItem[] {
   const drainLabel =
     update.kind === "available"
       ? update.source === "local_bundle"
-        ? "Apply New Local Build (Drain & Restart)"
-        : `Update to v${update.version} (Drain & Restart)`
-      : "Drain & Install Update";
+        ? locale === "ja"
+          ? "処理完了後に新しいローカルビルドを適用して再起動"
+          : "Apply New Local Build (Drain & Restart)"
+        : locale === "ja"
+          ? `処理完了後に v${update.version} に更新して再起動`
+          : `Update to v${update.version} (Drain & Restart)`
+      : locale === "ja"
+        ? "処理完了後に更新をインストール"
+        : "Drain & Install Update";
   return [
     action(
       "restart_daemon",
-      restartable ? "Restart Server Daemon" : "Restart Server Daemon (busy)",
+      restartable
+        ? locale === "ja"
+          ? "デーモンを再起動"
+          : "Restart Server Daemon"
+        : locale === "ja"
+          ? "デーモンを再起動（処理中）"
+          : "Restart Server Daemon (busy)",
       restartable,
     ),
     ...(update.bootVersion
       ? [
           action(
             "check_updates",
-            update.checking ? "Checking…" : "Check for Updates…",
+            update.checking
+              ? locale === "ja"
+                ? "確認中…"
+                : "Checking…"
+              : locale === "ja"
+                ? "更新を確認…"
+                : "Check for Updates…",
             !update.checking,
           ),
           action(
             "toggle_auto",
-            `${update.autoApplyLocalBuilds ? "✓ " : ""}Auto-apply local builds when idle`,
+            `${update.autoApplyLocalBuilds ? "✓ " : ""}${locale === "ja" ? "アイドル時にローカルビルドを自動適用" : "Auto-apply local builds when idle"}`,
           ),
           {
             kind: "status" as const,
@@ -346,37 +459,44 @@ function daemonItems(state: TrayState): TrayMenuItem[] {
   ];
 }
 
-export function buildTrayMenu(state: TrayState): TrayMenuItem[] {
+export function buildTrayMenu(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] {
   const isRemote = state.hostSwitcher?.isRemote === true;
   const quitItems: TrayMenuItem[] = isRemote
-    ? [action("quit_ui", "Quit AnyProjects")]
+    ? [action("quit_ui", locale === "ja" ? "AnyProjects を終了" : "Quit AnyProjects")]
     : [
-        action("quit_ui", "Quit UI (Keep Daemon Running)"),
-        action("stop_daemon_and_quit", "Stop Daemon & Quit", state.update.kind !== "in_progress"),
+        action(
+          "quit_ui",
+          locale === "ja" ? "画面を閉じる（デーモンは継続）" : "Quit UI (Keep Daemon Running)",
+        ),
+        action(
+          "stop_daemon_and_quit",
+          locale === "ja" ? "デーモンを停止して終了" : "Stop Daemon & Quit",
+          state.update.kind !== "in_progress",
+        ),
       ];
   return [
-    action("open_window", "Open AnyProjects Window"),
+    action("open_window", locale === "ja" ? "AnyProjects を開く" : "Open AnyProjects Window"),
     SEPARATOR,
-    ...statusItems(state),
-    ...hostSwitcherItems(state.hostSwitcher),
+    ...statusItems(state, locale),
+    ...hostSwitcherItems(state.hostSwitcher, locale),
     SEPARATOR,
-    ...daemonItems(state),
+    ...daemonItems(state, locale),
     SEPARATOR,
     ...quitItems,
   ];
 }
 
-export function buildTrayPresentation(state: TrayState): TrayPresentation {
+export function buildTrayPresentation(state: TrayState, locale: UiLocale = "en"): TrayPresentation {
   const pending =
     !state.hostSwitcher?.isRemote && state.connection.kind === "online"
       ? pendingAttentionCount(state.connection.status)
       : 0;
   return {
-    title: describeTitle(state),
-    tooltip: describeTooltip(state),
+    title: describeTitle(state, locale),
+    tooltip: describeTooltip(state, locale),
     badge: pending > 0 ? String(pending) : null,
     severity: describeSeverity(state),
-    menu: buildTrayMenu(state),
+    menu: buildTrayMenu(state, locale),
   };
 }
 
@@ -497,6 +617,7 @@ export class TrayController {
   constructor(
     private readonly host: TrayHost,
     private readonly onAction: (id: TrayActionId) => void,
+    private locale: UiLocale = "en",
   ) {
     this.handleAction = (id) => {
       if (!this.disposed) {
@@ -514,6 +635,12 @@ export class TrayController {
     return this.presentation;
   }
 
+  setLocale(locale: UiLocale) {
+    if (!this.disposed && this.locale !== locale) {
+      this.locale = locale;
+      this.render();
+    }
+  }
   setStatus(status: DaemonStatusSnapshot): void {
     this.update({ connection: { kind: "online", status } });
   }
@@ -553,7 +680,7 @@ export class TrayController {
   }
 
   private render(): void {
-    this.presentation = buildTrayPresentation(this.state);
+    this.presentation = buildTrayPresentation(this.state, this.locale);
     this.host.render(this.presentation, this.handleAction);
   }
 

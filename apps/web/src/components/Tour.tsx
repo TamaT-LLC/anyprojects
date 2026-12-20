@@ -9,32 +9,63 @@ import {
   SquarePen,
 } from "lucide";
 import { createSignal, For, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import { Icon } from "./Icon.js";
 import { TourScene } from "./TourScene.js";
 
 const project = {
   icon: FolderGit2,
-  title: "プロジェクトに名前を付ける",
-  body: "サイドバーの Projects の横で「+ New」を押し、Project name に名前を入力します。スマホでは画面下の Projects から開けます。すでにプロジェクトがあれば、それを開いて次へ進みます。",
-  label: "Projects  /  + New",
-  example: "オンラインストアの検索改善",
+  get title() {
+    return tr("Name your project");
+  },
+  get body() {
+    return tr(
+      "Choose + New beside Projects and enter the project name. On mobile, open Projects at the bottom. If you already have a project, open it and continue.",
+    );
+  },
+  get label() {
+    return tr("Projects  /  + New");
+  },
+  get example() {
+    return tr("Improve online store search");
+  },
 };
 
 const chat = [
   {
     icon: SquarePen,
-    title: "まずはチャットで相談する",
-    body: "「What’s on your mind?」が見えていれば、そのまま入力欄に質問を書いて送信します。別の会話を開いているときは、サイドバーの New chat で新しく始めます。",
-    label: "New chat",
-    example: "検索結果が空のとき、どんな案内を出すと親切？",
+    get title() {
+      return tr("Start with a chat");
+    },
+    get body() {
+      return tr(
+        "Type your question under “What’s on your mind?” and send it. In another conversation, choose New chat in the sidebar.",
+      );
+    },
+    get label() {
+      return tr("New chat");
+    },
+    get example() {
+      return tr("How can we help people when search returns no results?");
+    },
   },
   {
     icon: Send,
-    title: "返ってきた案を絞り込む",
-    body: "回答を読んで、同じ入力欄から条件を追加します。相談をプロジェクトに残したくなったら、会話上部の Add to project から移動先を選べます。",
-    label: "追加の質問",
-    example: "2番目の案を、スマホで1行に収まるように短くして。",
+    get title() {
+      return tr("Refine an idea");
+    },
+    get body() {
+      return tr(
+        "Add a constraint in the same chat. To save the discussion in a project, choose Add to project at the top.",
+      );
+    },
+    get label() {
+      return tr("Follow-up");
+    },
+    get example() {
+      return tr("Shorten the second idea to fit on one line on mobile.");
+    },
   },
 ];
 
@@ -42,25 +73,54 @@ const plan = [
   project,
   {
     icon: FolderGit2,
-    title: "名前だけで始める",
-    body: "まだコードがなくても、フォルダを追加せずに Create Project を押せます。作成済みならこの手順は不要です。専用の作業場所では、相談や作業をプロジェクトごとにまとめられます。",
-    label: "Create Project",
-    example: "検索改善についての相談と調査を、ほかの仕事と分けて管理",
+    get title() {
+      return tr("Start with just a name");
+    },
+    get body() {
+      return tr(
+        "Choose Create Project without adding a folder. Skip this step for existing projects. A private workspace keeps each project’s discussions and tasks together.",
+      );
+    },
+    get label() {
+      return tr("Create Project");
+    },
+    get example() {
+      return tr("Keep search research separate from other work");
+    },
   },
   {
     icon: MessageSquare,
-    title: "全体の目標を伝える",
-    body: "Projects でプロジェクトを展開し、進行役の Coordinator を開きます。入力欄に目標と任せたい範囲を書いて送信します。作業を分けて担当のAIに依頼し、結果をまとめてもらえます。",
+    get title() {
+      return tr("Describe your goal");
+    },
+    get body() {
+      return tr(
+        "Expand the project and open Coordinator. Describe your goal and what to delegate. The Coordinator can split up the work and summarize results.",
+      );
+    },
     label: "Coordinator",
-    example:
-      "検索結果が0件のときの案内を改善したい。文言の提案と画面構成の検討に分けて、結果をまとめて。",
+    get example() {
+      return tr(
+        "Improve the empty search screen. Explore wording and layout separately, then summarize the options.",
+      );
+    },
   },
   {
     icon: GitCompare,
-    title: "作業の進み具合を確認する",
-    body: "右側のパネルで Tasks を開くと、登録されたタスクの状態を確認できます。各担当の詳しいやりとりは、サイドバーの Workers から開きます。",
-    label: "Tasks",
-    example: "文言の提案が終わったら、画面構成と合わせて確認",
+    get title() {
+      return tr("Check progress");
+    },
+    get body() {
+      return tr(
+        "Open Tasks on the right for task status. Open individual conversations under Workers in the sidebar.",
+      );
+    },
+    get label() {
+      return tr("Tasks");
+    },
+    get example() {
+      return tr("Review the copy and layout together");
+    },
   },
 ];
 
@@ -68,103 +128,217 @@ const code = [
   project,
   {
     icon: FolderGit2,
-    title: "作業するリポジトリを開く",
-    body: "新規なら「+ Add repository」で Git フォルダを選び、Add this folder → Create Project と進みます。既存なら Settings & status → General → Repositories で Connect repository を押し、パスを入力して Connect を押します。接続済みなら次へ進みます。",
-    label: "Local repository path",
+    get title() {
+      return tr("Open your repository");
+    },
+    get body() {
+      return tr(
+        "For a new project, choose + Add repository, select a Git folder, then Add this folder → Create Project. For an existing project, open Settings & status → General → Repositories, choose Connect repository, enter the path and connect. Skip this if connected.",
+      );
+    },
+    get label() {
+      return tr("Local repository path");
+    },
     example: "/Users/me/projects/shop",
   },
   {
     icon: MessageSquare,
-    title: "作業ごとに会話を分ける",
-    body: "プロジェクトを展開し、Workers の + Thread を選びます。作業名を入力し、モデルを選んで Add を押すと、専用の会話ができます。",
-    label: "Workers  /  + Thread",
-    example: "検索結果が空のときの案内を改善",
+    get title() {
+      return tr("Separate conversations by task");
+    },
+    get body() {
+      return tr(
+        "Expand the project and choose + Thread under Workers. Enter a title, pick a model and choose Add.",
+      );
+    },
+    get label() {
+      return tr("Workers  /  + Thread");
+    },
+    get example() {
+      return tr("Improve the empty search screen");
+    },
   },
   {
     icon: Send,
-    title: "ゴールと確認方法を伝える",
-    body: "作成した会話を開き、入力欄に依頼を書いて送信します。権限の確認が表示されたら、実行内容を読んで許可するか決めます。",
-    label: "Send",
-    example: "検索結果が0件なら「条件を変えて検索してください」と表示して、テストも追加して。",
+    get title() {
+      return tr("Specify the goal and how to check it");
+    },
+    get body() {
+      return tr(
+        "Open the conversation and send your instructions. Review any permission requests before approving.",
+      );
+    },
+    get label() {
+      return tr("Send");
+    },
+    get example() {
+      return tr("Show “Try changing your filters” for empty results and add a test.");
+    },
   },
   {
     icon: GitCompare,
-    title: "変更内容を確認する",
-    body: "ワーカーの会話上部にある View changes で、変更したファイルと差分を確認します。修正が必要なら、同じ会話で続けて依頼できます。",
-    label: "View changes",
-    example: "−  結果なし\n+  条件を変えて検索してください",
+    get title() {
+      return tr("Review changes");
+    },
+    get body() {
+      return tr(
+        "Choose View changes above the Worker conversation to inspect files and diffs. Request adjustments in the same conversation.",
+      );
+    },
+    get label() {
+      return tr("View changes");
+    },
+    get example() {
+      return tr("− No results\n+ Try changing your filters");
+    },
   },
 ];
 
 const features = [
   {
     icon: MessageSquare,
-    title: "ひとつの依頼を、複数のAIで進める",
-    body: "進行役のAI（Coordinator）に目標を伝えると、作業を分けて担当AI（Worker）に任せられます。進行役は担当から完了報告を受け取ると、結果の確認や次の指示に進めます。",
+    get title() {
+      return tr("Split a request across agents");
+    },
+    get body() {
+      return tr(
+        "Tell the Coordinator your goal. It can assign tasks to Workers, review their results and send follow-up instructions.",
+      );
+    },
     label: "Coordinator",
-    example: "検索画面を改善したい。まず現状を調べて、調査結果をもとに修正案とテスト案を作って。",
+    get example() {
+      return tr("Investigate search, then propose changes and tests.");
+    },
   },
   {
     icon: BookOpen,
-    title: "仕事で得た知識をプロジェクトに残す",
-    body: "担当AIは作業中に気づいたことを、プロジェクトの共有メモ（Context）に追加するよう提案できます。ここでいう学習は、発見や判断を記録して次の作業に活かす仕組みです。AIモデル自体の再訓練は行いません。",
-    label: "Discoveries · 発見",
-    example: "検索結果が0件のとき、スマホでは条件を解除するボタンが画面外に隠れる。",
+    get title() {
+      return tr("Keep knowledge in the project");
+    },
+    get body() {
+      return tr(
+        "Workers can suggest discoveries for the shared Context. Learning here means recording decisions and findings for future tasks. It does not retrain the models.",
+      );
+    },
+    get label() {
+      return tr("Discoveries");
+    },
+    get example() {
+      return tr("The reset button is offscreen on mobile when there are no results.");
+    },
   },
   {
     icon: BookOpen,
-    title: "何を引き継ぐか確認する",
-    body: "進行役は提案を確認し、採用するか判断できます。あなたもプロジェクトの Context で Suggested updates を開き、保留中の提案を Accept で採用、Reject で却下できます。",
-    label: "Context",
-    example:
-      "Goal に目標、Architecture に設計、Decisions に決定事項、Discoveries に発見を記録します。",
+    get title() {
+      return tr("Review what carries forward");
+    },
+    get body() {
+      return tr(
+        "The Coordinator can review proposals. In Context → Suggested updates, choose Accept or Reject for pending proposals.",
+      );
+    },
+    get label() {
+      return tr("Context");
+    },
+    get example() {
+      return tr(
+        "Use Goal for objectives, Architecture for design, Decisions for choices and Discoveries for findings.",
+      );
+    },
   },
   {
     icon: Send,
-    title: "次の担当にも決定事項が伝わる",
-    body: "同じプロジェクトのAIには、初回の依頼時に共有メモが自動で渡ります。会話の途中で更新されると、次の依頼時に変更が伝わります。担当が替わっても、合意した方針を毎回説明する手間が減ります。",
-    label: "Decisions · 決定事項",
-    example:
-      "決めたこと：条件解除ボタンは結果のすぐ下に置く。\n次の依頼：「同じ方針で商品一覧も直して」",
+    get title() {
+      return tr("Pass decisions on to the next agent");
+    },
+    get body() {
+      return tr(
+        "Agents receive shared notes with the first request and any changes with subsequent requests. This saves repeating decisions when switching agents.",
+      );
+    },
+    get label() {
+      return tr("Decisions");
+    },
+    get example() {
+      return tr(
+        "Decision — Put reset below the results.\nNext — Apply this to the product list too.",
+      );
+    },
   },
   {
     icon: GitCompare,
-    title: "同じ課題で複数の実装を比べる",
-    body: "リポジトリを接続したら、進行役の入力欄にある Compare を開きます。使うAIを選んで Start comparison を押すと、それぞれ別の作業場所で実装が進みます。結果を見比べて採用する案を選べます。",
-    label: "Compare approaches",
-    example: "「条件解除ボタンを片手で押しやすくして」と同じ依頼を出し、配置や操作感を比べる。",
+    get title() {
+      return tr("Compare implementations");
+    },
+    get body() {
+      return tr(
+        "Connect a repository and open Compare in the Coordinator composer. Select agents and choose Start comparison. Each uses a separate workspace so you can compare results and choose one.",
+      );
+    },
+    get label() {
+      return tr("Compare approaches");
+    },
+    get example() {
+      return tr("Ask each agent to make reset easy to reach with one hand and compare layouts.");
+    },
   },
   {
     icon: Clock3,
-    title: "定期的な確認を自動で始める",
-    body: "プロジェクトを開き、Settings & status の Subscriptions で Cron を選ぶと、時刻と依頼内容を設定できます。定期的な点検を進行役に任せるには、実行時にホストを起動しておきます。",
-    label: "Subscriptions",
-    example: "毎週月曜の朝に「先週の変更を調べて、検索画面で再確認したい点をまとめて」と依頼する。",
+    get title() {
+      return tr("Schedule recurring checks");
+    },
+    get body() {
+      return tr(
+        "Open Settings & status → Subscriptions and choose Cron. Set a time and prompt. Keep the host running for scheduled checks.",
+      );
+    },
+    get label() {
+      return tr("Subscriptions");
+    },
+    get example() {
+      return tr("Every Monday morning, review last week’s changes and list search checks.");
+    },
   },
 ];
 
 const guides = [
   {
-    title: "AIが仕事を進め、学ぶ仕組みを知りたい",
-    hint: "作業の分担、知識の引き継ぎ、実装の比較、定期実行",
+    get title() {
+      return tr("Learn how agents work and learn");
+    },
+    get hint() {
+      return tr("Delegation, shared knowledge, comparisons and schedules");
+    },
     icon: BookOpen,
     steps: features,
   },
   {
-    title: "まずはAIに相談したい",
-    hint: "プロジェクトを作らずに質問、文章作成、アイデア出し",
+    get title() {
+      return tr("Ask an agent");
+    },
+    get hint() {
+      return tr("Ask questions, write or brainstorm without a project");
+    },
     icon: SquarePen,
     steps: chat,
   },
   {
-    title: "複数のAIに仕事を分けたい",
-    hint: "目標を伝えて、担当ごとの進捗と結果を確認",
+    get title() {
+      return tr("Split work across agents");
+    },
+    get hint() {
+      return tr("Set a goal and check each agent’s progress and results");
+    },
     icon: MessageSquare,
     steps: plan,
   },
   {
-    title: "手元のコードを変更したい",
-    hint: "Git フォルダを開き、修正を依頼して差分を確認",
+    get title() {
+      return tr("Change local code");
+    },
+    get hint() {
+      return tr("Open a Git folder, request changes and review the diff");
+    },
     icon: FolderGit2,
     steps: code,
   },
@@ -178,7 +352,7 @@ export function TourButton(props: { sidebar?: boolean; onOpen: () => void }) {
       aria-haspopup="dialog"
       onClick={props.onOpen}
     >
-      <Icon name={Compass} size={16} /> Product tour
+      <Icon name={Compass} size={16} /> {tr("Product tour")}
     </button>
   );
 }
@@ -201,7 +375,7 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
   }
   const last = () => index() === steps().length - 1;
   return (
-    <ConfirmationDialog title="Product tour" onClose={props.onClose}>
+    <ConfirmationDialog title={tr("Product tour")} onClose={props.onClose}>
       <Show
         when={!story()}
         fallback={
@@ -215,16 +389,18 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
           />
         }
       >
-        <div lang="ja" class="text-left">
+        <div class="text-left">
           <h3 ref={heading} tabIndex={-1} class="text-base font-semibold outline-none">
-            {guide() ? step().title : "何から始めますか？"}
+            {guide() ? step().title : tr("What would you like to do?")}
           </h3>
           <Show
             when={guide()}
             fallback={
               <>
                 <p>
-                  AnyProjects では、複数のAIに作業を任せ、そこで得た知識を次の依頼に活かせます。
+                  {tr(
+                    "Delegate work to multiple agents and reuse what they learn in future requests.",
+                  )}
                 </p>
                 <div class="grid gap-2">
                   <For each={guides}>
@@ -246,7 +422,7 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
                   </For>
                 </div>
                 <button type="button" class="ap-link mt-4" onClick={() => setStory(true)}>
-                  ツアーを最初から見る
+                  {tr("Replay the tour")}
                 </button>
               </>
             }
@@ -269,7 +445,7 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
                     {(current) => <Icon name={current.icon} size={16} />}
                   </Show>
                   {step().label}
-                  <span class="ml-auto text-zinc-400">例</span>
+                  <span class="ml-auto text-zinc-400">{tr("Example")}</span>
                 </div>
                 <div class="whitespace-pre-line rounded-lg bg-white/5 p-3 text-sm">
                   {step().example}
@@ -281,7 +457,7 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
         <Show when={guide()}>
           <footer>
             <button type="button" class="ap-link mr-auto" onClick={() => navigate(undefined)}>
-              目的を選ぶ
+              {tr("Choose a goal")}
             </button>
             <button
               type="button"
@@ -289,14 +465,14 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
               disabled={index() === 0}
               onClick={() => navigate(guide(), index() - 1)}
             >
-              戻る
+              {tr("Back")}
             </button>
             <button
               type="button"
               class="ap-choose"
               onClick={() => (last() ? props.onClose() : navigate(guide(), index() + 1))}
             >
-              {last() ? "完了" : "次へ"}
+              {last() ? tr("Done") : tr("Next")}
             </button>
           </footer>
         </Show>

@@ -1,9 +1,11 @@
 import type { ThreadStatus } from "@anyprojects/contracts";
+import { t as tr } from "../i18n/index.js";
 
 export function chatMoveBlockedReason(status: ThreadStatus | undefined) {
   if (status === "running" || status === "queued")
-    return "Wait for this chat to finish before moving it.";
-  if (status === "awaiting_permission") return "Resolve pending requests before moving this chat.";
+    return tr("Wait for this chat to finish before moving it.");
+  if (status === "awaiting_permission")
+    return tr("Resolve pending requests before moving this chat.");
   return undefined;
 }
 

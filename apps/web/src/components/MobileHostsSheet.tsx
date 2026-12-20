@@ -13,6 +13,7 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import type {
   MobileHostSummary,
   MobilePushSettings,
@@ -25,13 +26,48 @@ export const PUSH_FILTER_ITEMS: readonly {
   readonly key: keyof PushSubscriptionFilter;
   readonly label: string;
 }[] = [
-  { key: "untrustedApproval", label: "Untrusted approvals" },
-  { key: "permissionRequested", label: "Permission requests" },
-  { key: "workerFinished", label: "Task finished" },
-  { key: "workerFailed", label: "Task failed" },
-  { key: "quotaFailover", label: "Quota & failover" },
-  { key: "reminderTriggered", label: "Reminders" },
-  { key: "conflictDetected", label: "Merge conflicts" },
+  {
+    key: "untrustedApproval",
+    get label() {
+      return tr("Untrusted approvals");
+    },
+  },
+  {
+    key: "permissionRequested",
+    get label() {
+      return tr("Permission requests");
+    },
+  },
+  {
+    key: "workerFinished",
+    get label() {
+      return tr("Task finished");
+    },
+  },
+  {
+    key: "workerFailed",
+    get label() {
+      return tr("Task failed");
+    },
+  },
+  {
+    key: "quotaFailover",
+    get label() {
+      return tr("Quota & failover");
+    },
+  },
+  {
+    key: "reminderTriggered",
+    get label() {
+      return tr("Reminders");
+    },
+  },
+  {
+    key: "conflictDetected",
+    get label() {
+      return tr("Merge conflicts");
+    },
+  },
 ];
 
 /**
@@ -57,7 +93,7 @@ export function formatRouteE2eeBadge(
     const trimmed = host.activeRouteLabel.trim();
     return trimmed.endsWith("E2EE") ? trimmed : `${trimmed} E2EE`;
   }
-  return "Offline";
+  return tr("Offline");
 }
 
 export interface HostRouteDisplayEntry {
@@ -73,12 +109,16 @@ export interface PreferredTransportOption {
 }
 
 const TRANSPORT_OPTION_LABELS: Readonly<Record<MobileRouteTransport | "auto", string>> = {
-  auto: "Auto",
+  get auto() {
+    return tr("Auto");
+  },
   local_mdns: "LAN",
   local_lan: "LAN",
   tailscale: "Tailscale",
   cloudflare: "Cloudflare",
-  relay: "Custom",
+  get relay() {
+    return tr("Custom");
+  },
 };
 
 /**
@@ -129,7 +169,7 @@ export function buildHostRouteEntries(
   }
   push("tailscale", "Tailscale", host.tailscaleUrl);
   push("cloudflare", "Cloudflare", host.cloudflareUrl);
-  push("relay", "Custom", host.customRouteUrl);
+  push("relay", tr("Custom"), host.customRouteUrl);
   // Ensure an active secondary route of the same kind (e.g. a preserved LAN URL after resume)
   // is still visible and marked active even when the summary holds only the first URL per kind.
   if (
@@ -171,7 +211,14 @@ export function buildPreferredTransportOptions(
     | "preferredTransport"
   >,
 ): readonly PreferredTransportOption[] {
-  const options: PreferredTransportOption[] = [{ value: "auto", label: "Auto" }];
+  const options: PreferredTransportOption[] = [
+    {
+      value: "auto",
+      get label() {
+        return tr("Auto");
+      },
+    },
+  ];
   const add = (value: MobileRouteTransport) => {
     if (!options.some((opt) => opt.value === value)) {
       options.push({ value, label: TRANSPORT_OPTION_LABELS[value] });
@@ -303,7 +350,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
             ref={(el) => {
               dialogRef = el;
             }}
-            aria-label="Paired Mac Hosts"
+            aria-label={tr("Paired Mac Hosts")}
             aria-modal="true"
             class="ap-mobile-hosts-sheet"
             data-mobile-hosts-sheet="true"
@@ -318,7 +365,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                 <div class="flex items-center gap-2">
                   <Icon name={Server} size={18} class="text-sky-300" />
                   <div>
-                    <h2 class="text-sm font-semibold text-zinc-100">Paired Macs</h2>
+                    <h2 class="text-sm font-semibold text-zinc-100">{tr("Paired Macs")}</h2>
                     <Show when={props.activeRouteLabel}>
                       {(label) => (
                         <p
@@ -335,10 +382,10 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                   <Show when={props.onReconnectNow}>
                     <button
                       type="button"
-                      aria-label="Reconnect now"
+                      aria-label={tr("Reconnect now")}
                       onClick={() => props.onReconnectNow?.()}
                       class="ap-icon"
-                      title="Reconnect now"
+                      title={tr("Reconnect now")}
                     >
                       <Icon name={RefreshCw} size={16} />
                     </button>
@@ -348,7 +395,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                       closeBtnRef = el;
                     }}
                     type="button"
-                    aria-label="Close Paired Macs"
+                    aria-label={tr("Close Paired Macs")}
                     onClick={dismiss}
                     class="ap-icon"
                   >
@@ -360,13 +407,13 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
               <div class="mt-3 space-y-3">
                 <button
                   type="button"
-                  aria-label="Scan Pairing QR"
+                  aria-label={tr("Scan Pairing QR")}
                   disabled={props.scanningQr === true}
                   onClick={() => props.onScanPairingQr()}
                   class="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                 >
                   <Icon name={QrCode} size={17} />
-                  <span>{props.scanningQr ? "Opening camera…" : "Scan Pairing QR"}</span>
+                  <span>{props.scanningQr ? tr("Opening camera…") : tr("Scan Pairing QR")}</span>
                 </button>
 
                 <Show when={props.scanError}>
@@ -385,20 +432,20 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                   when={props.hosts.length > 0}
                   fallback={
                     <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 px-4 py-5 text-center text-xs text-zinc-400">
-                      No Macs paired yet. Open Remote Access on your desktop, enable LAN Direct,
-                      Tailscale, or Cloudflare Tunnel, click “Pair Mobile App (QR)”, and scan it
-                      using “Scan Pairing QR” above.
+                      {tr(
+                        "No Macs paired yet. Open Remote Access on your desktop, enable LAN Direct, Tailscale, or Cloudflare Tunnel, click “Pair Mobile App (QR)”, and scan it using “Scan Pairing QR” above.",
+                      )}
                     </div>
                   }
                 >
-                  <ul class="space-y-2" aria-label="Paired Hosts List">
+                  <ul class="space-y-2" aria-label={tr("Paired Hosts List")}>
                     <For each={hostIds()}>
                       {(hostId) => {
                         const host = () => hostById().get(hostId);
                         const isActive = () => isActiveHost(hostId);
                         const routeBadge = () => {
                           const h = host();
-                          return h ? formatRouteE2eeBadge(h) : "Offline";
+                          return h ? formatRouteE2eeBadge(h) : tr("Offline");
                         };
                         return (
                           <Show when={host()}>
@@ -449,16 +496,16 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                       </Show>
                                     </div>
                                     <p class="mt-1 truncate font-mono text-[10px] text-zinc-400">
-                                      Key: {current().hostKeyFingerprint}
+                                      {tr("Key:")} {current().hostKeyFingerprint}
                                     </p>
                                   </button>
 
                                   <button
                                     type="button"
-                                    aria-label={`Remove host ${current().hostName}`}
+                                    aria-label={tr("Remove host {p0}", { p0: current().hostName })}
                                     onClick={() => props.onRemoveHost(hostId)}
                                     class="ap-icon text-zinc-400 hover:text-rose-300"
-                                    title="Remove host"
+                                    title={tr("Remove host")}
                                   >
                                     <Icon name={Trash2} size={15} />
                                   </button>
@@ -476,20 +523,22 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                 <Show when={activeHost()}>
                   {(host) => (
                     <div class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
-                      <section aria-label="Connection Routes" class="space-y-2">
+                      <section aria-label={tr("Connection Routes")} class="space-y-2">
                         <div class="flex items-center gap-2">
                           <Icon name={Route} size={16} class="text-sky-300" />
                           <div>
-                            <div class="text-xs font-medium text-zinc-100">Connection Routes</div>
+                            <div class="text-xs font-medium text-zinc-100">
+                              {tr("Connection Routes")}
+                            </div>
                             <div class="text-[11px] text-zinc-400">
-                              Auto prefers LAN on Wi-Fi and Tailscale on cellular
+                              {tr("Auto prefers LAN on Wi-Fi and Tailscale on cellular")}
                             </div>
                           </div>
                         </div>
 
                         <Show when={props.onSelectPreferredTransport}>
                           <fieldset class="m-0 flex flex-wrap gap-1.5 border-0 p-0">
-                            <legend class="sr-only">Preferred Route</legend>
+                            <legend class="sr-only">{tr("Preferred Route")}</legend>
                             <For each={activeTransportOptions()}>
                               {(opt) => (
                                 <button
@@ -519,12 +568,13 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                           when={activeRouteEntries().length > 0}
                           fallback={
                             <p class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-2.5 py-2 text-[11px] text-zinc-400">
-                              No routes saved yet. Enable a route on your Mac and scan a new QR
-                              code.
+                              {tr(
+                                "No routes saved yet. Enable a route on your Mac and scan a new QR code.",
+                              )}
                             </p>
                           }
                         >
-                          <ul class="space-y-1" aria-label="Saved Routes">
+                          <ul class="space-y-1" aria-label={tr("Saved Routes")}>
                             <For each={activeRouteEntries()}>
                               {(entry) => (
                                 <li
@@ -545,7 +595,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                               : "border-amber-500/40 bg-amber-500/15 text-amber-200"
                                           }`}
                                         >
-                                          {host().connected ? "Active" : "Selected"}
+                                          {host().connected ? tr("Active") : tr("Selected")}
                                         </span>
                                       </Show>
                                     </div>
@@ -564,16 +614,18 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                         <div class="flex items-center gap-2">
                           <Icon name={Fingerprint} size={16} class="text-sky-300" />
                           <div>
-                            <div class="text-xs font-medium text-zinc-100">Biometric Lock</div>
+                            <div class="text-xs font-medium text-zinc-100">
+                              {tr("Biometric Lock")}
+                            </div>
                             <div class="text-[11px] text-zinc-400">
-                              Require Face ID / Touch ID / Biometrics on unlock
+                              {tr("Require Face ID / Touch ID / Biometrics on unlock")}
                             </div>
                           </div>
                         </div>
                         <button
                           type="button"
                           role="switch"
-                          aria-label="Toggle Biometric Lock"
+                          aria-label={tr("Toggle Biometric Lock")}
                           aria-checked={host().biometricsEnabled === true}
                           onClick={() =>
                             props.onToggleBiometrics(
@@ -587,27 +639,27 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                               : "border-zinc-700 bg-zinc-800 text-zinc-300"
                           }`}
                         >
-                          {host().biometricsEnabled === true ? "On" : "Off"}
+                          {host().biometricsEnabled === true ? tr("On") : tr("Off")}
                         </button>
                       </div>
 
                       <div class="border-t border-zinc-800 pt-3 space-y-2.5">
                         <Show when={pushLoading()}>
                           <p class="text-[11px] text-zinc-400" data-push-settings-loading="true">
-                            Loading notification preferences…
+                            {tr("Loading notification preferences…")}
                           </p>
                         </Show>
                         <div class="flex items-center justify-between gap-2">
                           <div class="flex items-center gap-2">
                             <Icon name={ShieldCheck} size={16} class="text-emerald-300" />
                             <span class="text-xs font-medium text-zinc-100">
-                              Push Notifications
+                              {tr("Push Notifications")}
                             </span>
                           </div>
                           <button
                             type="button"
                             role="switch"
-                            aria-label="Toggle Push Notifications"
+                            aria-label={tr("Toggle Push Notifications")}
                             aria-checked={props.pushSettings?.enabled === true}
                             disabled={pushLoading()}
                             onClick={() =>
@@ -622,10 +674,10 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                             }`}
                           >
                             {pushLoading()
-                              ? "Loading…"
+                              ? tr("Loading…")
                               : props.pushSettings?.enabled === true
-                                ? "On"
-                                : "Off"}
+                                ? tr("On")
+                                : tr("Off")}
                           </button>
                         </div>
 
@@ -641,8 +693,9 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                             data-push-os-permission={props.pushSettings?.osPermission}
                             class="rounded-md border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200"
                           >
-                            Notifications are disabled in OS Settings. Enable notifications for
-                            AnyProjects in system settings to receive alerts.
+                            {tr(
+                              "Notifications are disabled in OS Settings. Enable notifications for AnyProjects in system settings to receive alerts.",
+                            )}
                             <Show when={props.onOpenNotificationSettings}>
                               {(open) => (
                                 <button
@@ -653,19 +706,19 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                     void open()().catch(() => setSettingsFailed(true));
                                   }}
                                 >
-                                  Open notification settings
+                                  {tr("Open notification settings")}
                                 </button>
                               )}
                             </Show>
                             <Show when={settingsFailed()}>
-                              Open Settings → Apps → AnyProjects → Notifications.
+                              {tr("Open Settings → Apps → AnyProjects → Notifications.")}
                             </Show>
                           </p>
                         </Show>
 
                         <div class="space-y-1">
                           <span class="block text-[11px] font-medium text-zinc-300">
-                            Notification Privacy Mode
+                            {tr("Notification Privacy Mode")}
                           </span>
                           <div class="grid grid-cols-2 gap-1.5">
                             <button
@@ -683,7 +736,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                   : "border-zinc-700 bg-zinc-950 text-zinc-400"
                               }`}
                             >
-                              Summary
+                              {tr("Summary")}
                             </button>
                             <button
                               type="button"
@@ -700,14 +753,14 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                   : "border-zinc-700 bg-zinc-950 text-zinc-400"
                               }`}
                             >
-                              Redacted
+                              {tr("Redacted")}
                             </button>
                           </div>
                         </div>
 
                         <div class="space-y-1.5">
                           <span class="block text-[11px] font-medium text-zinc-300">
-                            Notification Events
+                            {tr("Notification Events")}
                           </span>
                           <div class="space-y-1">
                             <For each={PUSH_FILTER_ITEMS}>

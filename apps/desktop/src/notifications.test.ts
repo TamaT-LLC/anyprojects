@@ -165,3 +165,11 @@ describe("NotificationRouter", () => {
     expect(shown).toHaveLength(1);
   });
 });
+it("日本語の通知でも依頼の内容を保持する", () => {
+  const event = makeEvent({ id: "ja", kind: "permission_requested", title: "git status" });
+  expect(buildNativeNotificationSpec(event, "ja")).toMatchObject({
+    title: "承認が必要です",
+    subtitle: event.title,
+    body: event.body,
+  });
+});

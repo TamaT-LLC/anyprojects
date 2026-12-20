@@ -1,5 +1,6 @@
 import { X } from "lucide";
 import { createUniqueId, type JSX, onCleanup, onMount } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import "../confirm-dialog.css";
 import { Icon } from "./Icon.js";
 
@@ -28,7 +29,12 @@ export function ConfirmationDialog(props: {
     >
       <header>
         <h2 id={titleId}>{props.title}</h2>
-        <button type="button" class="ap-icon" aria-label="Close dialog" onClick={props.onClose}>
+        <button
+          type="button"
+          class="ap-icon"
+          aria-label={tr("Close dialog")}
+          onClick={props.onClose}
+        >
           <Icon name={X} size={17} />
         </button>
       </header>
@@ -50,7 +56,7 @@ export function ConfirmAction(props: {
       <p>{props.description}</p>
       <footer>
         <button type="button" class="ap-compare-button" onClick={props.onClose}>
-          Cancel
+          {tr("Cancel")}
         </button>
         <button
           type="button"

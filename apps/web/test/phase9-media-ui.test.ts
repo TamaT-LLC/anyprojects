@@ -347,6 +347,7 @@ async function buildPhase9UiHarness() {
     import { createComponent, createElement, render } from ${JSON.stringify(universalModuleId)};
     import { MediaGallery } from ${JSON.stringify(mediaGalleryPath)};
     import { MarkdownRenderer } from ${JSON.stringify(markdownRendererPath)};
+    export {setLocalePreference} from ${JSON.stringify(resolve(webRoot, "src/i18n/index.ts"))};
     import { ChatTimeline } from ${JSON.stringify(chatTimelinePath)};
     import { EvidenceCard } from ${JSON.stringify(evidenceCardPath)};
     import { DiffViewer } from ${JSON.stringify(diffViewerPath)};
@@ -462,6 +463,7 @@ async function buildPhase9UiHarness() {
   }
   const modUrl = `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`;
   return (await import(modUrl)) as {
+    readonly setLocalePreference: (value: "ja" | "en") => void;
     readonly mountMediaGallery: (props: Record<string, unknown>) => {
       root: TestNode;
       setState: (p: Record<string, unknown>) => void;
@@ -1199,7 +1201,14 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       )[0];
       if (!root || !textarea) throw new Error("入力欄なし");
       expect(collectText(attached.root)).toContain("safe.svg");
+      expect(find("Download safe.svg")?.tag).toBe("button");
+      harness.setLocalePreference("ja");
       expect(find("safe.svg をダウンロード")?.tag).toBe("button");
+      expect(find("メッセージ")).toBe(textarea);
+      expect(find("送信")?.tag).toBe("button");
+      harness.setLocalePreference("en");
+      expect(find("Message")).toBe(textarea);
+      expect(find("Send")?.tag).toBe("button");
       const file = new File(["abc"], item.name, { type: item.mimeType });
       const preventDefault = vi.fn();
       invokePropOrEvent(textarea, "onPaste", {

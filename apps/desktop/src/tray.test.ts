@@ -246,3 +246,8 @@ describe("TrayController", () => {
     expect(action(presentation.menu, "stop_daemon_and_quit")).toBeUndefined();
   });
 });
+it("日本語でトレイの状態と操作を表示する", () => {
+  const tray = buildTrayPresentation(online(), "ja");
+  expect(action(tray.menu, "open_window")?.label).toBe("AnyProjects を開く");
+  expect(tray.tooltip).toContain("承認待ち");
+});

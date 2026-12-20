@@ -1,6 +1,7 @@
 import type { ProjectRepository, RepositoryDirectory } from "@anyprojects/contracts";
 import { FolderOpen } from "lucide";
 import { batch, createSignal, For, onCleanup, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { folderLabel, parentDirOf } from "../path-utils.js";
 import type {
   PickRepositoryDirectoriesOptions,
@@ -83,7 +84,9 @@ export function RepositorySettings(props: {
       result = await props.pickDirectory({
         ...(defaultPath ? { defaultPath } : {}),
         multiple: false,
-        title: "Select Git repository",
+        get title() {
+          return tr("Select Git repository");
+        },
       });
     } catch {
       result = { supported: false, cancelled: true, paths: [] };
@@ -92,11 +95,11 @@ export function RepositorySettings(props: {
     setPickingFolder(false);
     if (!result.supported) {
       if (result.reason === "busy") {
-        setError("Another folder picker is already open.");
+        setError(tr("Another folder picker is already open."));
       } else if (props.listDirectory) {
         void browseDirectory(defaultPath ?? "");
       } else {
-        setError("Folder picker is unavailable in this environment. Enter the path manually.");
+        setError(tr("Folder picker is unavailable in this environment. Enter the path manually."));
       }
       return;
     }
@@ -123,11 +126,11 @@ export function RepositorySettings(props: {
   return (
     <section
       data-project-id={props.projectId}
-      aria-label="Repositories"
+      aria-label={tr("Repositories")}
       class="space-y-3 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
     >
       <div class="flex items-center justify-between gap-2">
-        <h3 class="text-sm font-semibold">Repositories</h3>
+        <h3 class="text-sm font-semibold">{tr("Repositories")}</h3>
         <Show when={!adding()}>
           <button
             class="ap-small"
@@ -135,14 +138,18 @@ export function RepositorySettings(props: {
             disabled={disabled()}
             onClick={() => setAdding(true)}
           >
-            Connect repository
+            {tr("Connect repository")}
           </button>
         </Show>
       </div>
       <p class="text-xs leading-relaxed text-zinc-400">
         {props.repositories.length
-          ? "Main chat and new Workers use the primary repository by default. Existing Workers keep their target."
-          : "This project uses a private workspace. Connect a local repository to use Git and compare changes."}
+          ? tr(
+              "Main chat and new Workers use the primary repository by default. Existing Workers keep their target.",
+            )
+          : tr(
+              "This project uses a private workspace. Connect a local repository to use Git and compare changes.",
+            )}
       </p>
       <For each={props.repositories}>
         {(repo) => (
@@ -156,7 +163,7 @@ export function RepositorySettings(props: {
                 {repositoryName(repo, props.repositories)}
               </strong>
               <Show when={repo.isPrimary}>
-                <span class="text-xs text-sky-300">Primary</span>
+                <span class="text-xs text-sky-300">{tr("Primary")}</span>
               </Show>
             </div>
             <p class="break-all font-mono text-[11px] text-zinc-400">
@@ -170,7 +177,7 @@ export function RepositorySettings(props: {
                   disabled={disabled()}
                   onClick={() => change({ type: "SetPrimaryRepository", repoId: repo.id })}
                 >
-                  Make primary
+                  {tr("Make primary")}
                 </button>
               </Show>
               <button
@@ -179,7 +186,7 @@ export function RepositorySettings(props: {
                 disabled={disabled()}
                 onClick={() => setDisconnectId(repo.id)}
               >
-                Disconnect
+                {tr("Disconnect")}
               </button>
             </div>
           </div>
@@ -199,7 +206,7 @@ export function RepositorySettings(props: {
           }}
         >
           <label class="block text-xs text-zinc-300">
-            Local repository path
+            {tr("Local repository path")}
             <div class="mt-1 flex items-center gap-2">
               <input
                 required
@@ -218,7 +225,7 @@ export function RepositorySettings(props: {
                   onClick={() => void handleChooseFolder()}
                 >
                   <Icon name={FolderOpen} size={14} />
-                  <span>{pickingFolder() ? "Choosing…" : "Choose folder…"}</span>
+                  <span>{pickingFolder() ? tr("Choosing…") : tr("Choose folder…")}</span>
                 </button>
               </Show>
             </div>
@@ -226,19 +233,19 @@ export function RepositorySettings(props: {
           <Show when={browsing()}>
             <div class="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs">
               <div class="flex items-center justify-between gap-2">
-                <span class="font-medium text-zinc-200">Folder on daemon host</span>
+                <span class="font-medium text-zinc-200">{tr("Folder on daemon host")}</span>
                 <button type="button" class="ap-small" onClick={closeBrowser}>
-                  Close
+                  {tr("Close")}
                 </button>
               </div>
               <Show when={loadingDirectory()}>
                 <p role="status" class="text-zinc-400">
-                  Loading folders…
+                  {tr("Loading folders…")}
                 </p>
               </Show>
               <Show when={browseFailed()}>
                 <p role="alert" class="text-rose-300">
-                  Cannot list folders. Check the path or enter it manually.
+                  {tr("Cannot list folders. Check the path or enter it manually.")}
                 </p>
               </Show>
               <Show when={directory()}>
@@ -252,7 +259,7 @@ export function RepositorySettings(props: {
                         {folderLabel(dir().path)}
                       </span>
                       <span class="shrink-0 text-[11px] text-zinc-400">
-                        {dir().isRepository ? "Git repository" : "Choose a Git repository"}
+                        {dir().isRepository ? tr("Git repository") : tr("Choose a Git repository")}
                       </span>
                     </div>
                     <div class="ap-scroll max-h-40 overflow-y-auto">
@@ -263,7 +270,7 @@ export function RepositorySettings(props: {
                             class="block w-full rounded p-1.5 text-left text-zinc-400 hover:bg-white/10"
                             onClick={() => void browseDirectory(parent())}
                           >
-                            ↑ Parent folder
+                            {tr("↑ Parent folder")}
                           </button>
                         )}
                       </Show>
@@ -290,7 +297,7 @@ export function RepositorySettings(props: {
                           closeBrowser();
                         }}
                       >
-                        Use this folder
+                        {tr("Use this folder")}
                       </button>
                     </div>
                   </>
@@ -299,7 +306,7 @@ export function RepositorySettings(props: {
             </div>
           </Show>
           <label class="block text-xs text-zinc-300">
-            Base branch
+            {tr("Base branch")}
             <input
               disabled={disabled()}
               class="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 p-2"
@@ -319,10 +326,10 @@ export function RepositorySettings(props: {
                 closeBrowser();
               }}
             >
-              Cancel
+              {tr("Cancel")}
             </button>
             <button type="submit" class="ap-primary" disabled={disabled() || !path().trim()}>
-              Connect
+              {tr("Connect")}
             </button>
           </div>
         </form>
@@ -337,15 +344,17 @@ export function RepositorySettings(props: {
       <Show when={props.repositories.find((r) => r.id === disconnectId())}>
         {(repo) => (
           <ConfirmationDialog
-            title="Disconnect repository?"
+            title={tr("Disconnect repository?")}
             onClose={() => setDisconnectId(undefined)}
           >
             <p class="break-all">{repo().rootPath}</p>
             <p>
-              Files and history stay on disk.{" "}
+              {tr("Files and history stay on disk.")}{" "}
               {repo().checkoutIdentity
-                ? "Workers can resume when you reconnect the same checkout at the same path."
-                : "This older connection has no checkout identity. Its Workers cannot resume after you disconnect it."}
+                ? tr("Workers can resume when you reconnect the same checkout at the same path.")
+                : tr(
+                    "This older connection has no checkout identity. Its Workers cannot resume after you disconnect it.",
+                  )}
             </p>
             <footer>
               <button
@@ -353,7 +362,7 @@ export function RepositorySettings(props: {
                 class="ap-compare-button"
                 onClick={() => setDisconnectId(undefined)}
               >
-                Cancel
+                {tr("Cancel")}
               </button>
               <button
                 type="button"
@@ -364,7 +373,7 @@ export function RepositorySettings(props: {
                   setDisconnectId(undefined);
                 }}
               >
-                Disconnect repository
+                {tr("Disconnect repository")}
               </button>
             </footer>
           </ConfirmationDialog>

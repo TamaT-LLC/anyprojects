@@ -5,6 +5,7 @@ import {
   type ModelOption,
 } from "@anyprojects/contracts";
 import { ENGINE_META } from "./components/EngineBadge.js";
+import { t as tr } from "./i18n/index.js";
 
 export type LoadModels = (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
 export interface ModelChoice {
@@ -162,8 +163,13 @@ export function choicesFor(catalog: ModelCatalog, engine: EngineId) {
 }
 
 export function effortName(id: string | null) {
-  if (!id) return "Default";
-  if (id === "xhigh") return "Extra high";
+  if (!id) return tr("Default");
+  if (id === "xhigh") return tr("Extra high");
+  if (id === "low") return tr("Low");
+  if (id === "medium") return tr("Medium");
+  if (id === "high") return tr("High");
+  if (id === "minimal") return tr("Minimal");
+  if (id === "max") return tr("Max");
   return id.charAt(0).toUpperCase() + id.slice(1);
 }
 

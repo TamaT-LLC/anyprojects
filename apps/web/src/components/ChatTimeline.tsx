@@ -81,6 +81,7 @@ import {
   formatSettledElicitationSummary,
 } from "../elicitation-form.js";
 import type { LocalFileReference } from "../file-references.js";
+import { t as tr } from "../i18n/index.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
 import type { ModelHistory } from "../model-options.js";
@@ -145,17 +146,33 @@ function areToolCallGroupsEqual(
 }
 
 const commandSourceLabels: Record<ComposerCommandOption["source"], string> = {
-  workspace: "Workspace",
-  project: "Project",
-  user: "User",
-  session: "Session",
-  builtin: "Built-in",
+  get workspace() {
+    return tr("Workspace");
+  },
+  get project() {
+    return tr("Project");
+  },
+  get user() {
+    return tr("User");
+  },
+  get session() {
+    return tr("Session");
+  },
+  get builtin() {
+    return tr("Built-in");
+  },
 };
 
 const commandCategoryLabels: Record<ComposerCommandOption["category"], string> = {
-  workspace: "Workspace",
-  skill: "Skill",
-  command: "Command",
+  get workspace() {
+    return tr("Workspace");
+  },
+  get skill() {
+    return tr("Skill");
+  },
+  get command() {
+    return tr("Command");
+  },
 };
 
 export interface EngineModelDraft {
@@ -321,14 +338,14 @@ export function formatCoordinatorViolationHeading(
   switch (violation.kind) {
     case "disallowed_tool":
       return threadRole === "worker"
-        ? "Read-only worker policy blocked tool"
-        : "Tool blocked by Coordinator policy";
+        ? tr("Read-only worker policy blocked tool")
+        : tr("Tool blocked by Coordinator policy");
     case "dirty_worktree":
       return violation.revertedFiles && violation.revertedFiles.length > 0
-        ? "Coordinator edits reverted"
-        : "Coordinator read-only worktree modified";
+        ? tr("Coordinator edits reverted")
+        : tr("Coordinator read-only worktree modified");
     case "wall_clock_exceeded":
-      return "Coordinator turn time budget exceeded";
+      return tr("Coordinator turn time budget exceeded");
   }
 }
 
@@ -481,7 +498,7 @@ function MessageCard(props: {
             class="my-1.5 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3.5 py-2.5"
           >
             <div class="mb-1 flex items-center gap-2 text-[11px] font-mono text-zinc-500">
-              <span>Thought</span>
+              <span>{tr("Thought")}</span>
               <Show when={props.item.status === "streaming"}>
                 <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
               </Show>
@@ -499,7 +516,7 @@ function MessageCard(props: {
           class={isUser() ? "ap-bubble" : "ap-reply"}
         >
           <div class="flex items-center gap-2">
-            <Show when={!isUser()} fallback={<span class="sr-only">You</span>}>
+            <Show when={!isUser()} fallback={<span class="sr-only">{tr("You")}</span>}>
               <span class="ap-author">
                 <Icon name={Blocks} size={17} class="text-sky-300" />
                 AnyProjects
@@ -507,18 +524,18 @@ function MessageCard(props: {
             </Show>
             <Show when={props.isPendingAck}>
               <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                sending…
+                {tr("sending…")}
               </span>
             </Show>
             <Show when={props.item.status === "streaming"}>
               <span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
                 <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-                streaming
+                {tr("streaming")}
               </span>
             </Show>
             <Show when={props.item.status === "interrupted"}>
               <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                interrupted
+                {tr("interrupted")}
               </span>
             </Show>
           </div>
@@ -589,8 +606,12 @@ function CoordinatorViolationCard(props: {
           <Show when={isBlocked()}>
             <p class="mt-1 text-[11px] opacity-80">
               {isWorkerReadOnly()
-                ? "Read-only workers cannot edit files or run shell commands. Use built-in read/diff MCP tools (git_diff, git_summary, list_files, search_files)."
-                : "Coordinator threads cannot edit files or run shell commands. Delegate them to a worker or use an approved MCP tool."}
+                ? tr(
+                    "Read-only workers cannot edit files or run shell commands. Use built-in read/diff MCP tools (git_diff, git_summary, list_files, search_files).",
+                  )
+                : tr(
+                    "Coordinator threads cannot edit files or run shell commands. Delegate them to a worker or use an approved MCP tool.",
+                  )}
             </p>
           </Show>
         </div>
@@ -598,7 +619,7 @@ function CoordinatorViolationCard(props: {
           {(onDismiss) => (
             <button
               type="button"
-              aria-label="Dismiss policy notice"
+              aria-label={tr("Dismiss policy notice")}
               onClick={() => onDismiss()(props.violation.id)}
               class={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${
                 isBlocked()
@@ -606,7 +627,7 @@ function CoordinatorViolationCard(props: {
                   : "text-amber-200 hover:bg-amber-900/50"
               }`}
             >
-              Dismiss
+              {tr("Dismiss")}
             </button>
           )}
         </Show>
@@ -638,7 +659,7 @@ function SettledElicitationCard(props: { readonly elicitation: Elicitation }) {
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="truncate font-medium text-zinc-200">
-          {props.elicitation.message || "Agent question"}
+          {props.elicitation.message || tr("Agent question")}
         </span>
         <span
           class={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${badgeClass()}`}
@@ -715,7 +736,11 @@ function ToolCallCard(props: {
               </>
             }
           >
-            {(group) => <span>{group().length} steps completed</span>}
+            {(group) => (
+              <span>
+                {group().length} {tr("steps completed")}
+              </span>
+            )}
           </Show>
           <Icon name={ChevronDown} class="ml-auto" size={15} />
         </summary>
@@ -784,7 +809,7 @@ function BtwChipCard(props: {
       data-btw-chip-id={props.chip.id}
       data-btw-worker-id={props.chip.workerThreadId}
       data-btw-readonly={readOnly() ? "true" : "false"}
-      aria-label={`Open /btw thread: ${props.chip.title}`}
+      aria-label={tr("Open /btw thread: {p0}", { p0: props.chip.title })}
       onClick={() => props.onSelectThread(props.chip.workerThreadId)}
       class="group flex w-fit max-w-full flex-wrap items-center gap-2 rounded-xl border border-indigo-500/35 bg-indigo-950/30 px-3 py-1.5 text-left text-[12px] text-indigo-100 transition-colors hover:border-indigo-400/60 hover:bg-indigo-950/55"
     >
@@ -794,7 +819,7 @@ function BtwChipCard(props: {
       <Show when={engine()}>{(eng) => <EngineBadge engine={eng()} compact />}</Show>
       <Show when={readOnly()}>
         <span class="rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-cyan-300">
-          read-only
+          {tr("read-only")}
         </span>
       </Show>
       <span class="max-w-[320px] truncate font-medium text-zinc-100">{props.chip.title}</span>
@@ -804,7 +829,7 @@ function BtwChipCard(props: {
         )}`}
       >
         <ThreadStatusDot status={status()} />
-        {status()}
+        {tr(status())}
       </span>
       <span class="text-indigo-400 transition-transform group-hover:translate-x-0.5">→</span>
     </button>
@@ -813,19 +838,23 @@ function BtwChipCard(props: {
 
 const starters = (hasProjectGoal: boolean) => [
   {
-    title: "Explore code",
+    get title() {
+      return tr("Explore code");
+    },
     icon: CodeXml,
     draft: "Explain how this project works and point me to the most important files.",
   },
   {
-    title: hasProjectGoal ? "Plan this goal" : "Plan a change",
+    title: hasProjectGoal ? tr("Plan this goal") : tr("Plan a change"),
     icon: ListTodo,
     draft: hasProjectGoal
       ? "Read the shared project goal and break it into tasks. Show which tasks can run in parallel and wait for my review before editing files."
       : "Help me plan the following change before editing any files: ",
   },
   {
-    title: "Review code",
+    get title() {
+      return tr("Review code");
+    },
     icon: ScanSearch,
     draft: "Review the latest commit for regressions and suggest tests for anything at risk.",
   },
@@ -874,7 +903,7 @@ function CommandSurface(props: { sheet: boolean; close: () => void; children: JS
       <dialog
         ref={dialog}
         class="ap-command-sheet"
-        aria-label="Commands and skills"
+        aria-label={tr("Commands and skills")}
         onCancel={props.close}
         onPointerDown={(event) => {
           if (event.target === dialog && event.clientY < dialog.getBoundingClientRect().top)
@@ -882,7 +911,7 @@ function CommandSurface(props: { sheet: boolean; close: () => void; children: JS
         }}
       >
         <button type="button" class="ap-sheet-close" onClick={props.close}>
-          Close
+          {tr("Close")}
         </button>
         {props.children}
       </dialog>
@@ -1038,25 +1067,49 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const suggestions = createMemo(() =>
     props.newChat
       ? [
-          { title: "Brainstorm ideas", icon: Lightbulb, draft: "Help me brainstorm ideas for " },
-          { title: "Write a draft", icon: PenLine, draft: "Help me write a first draft of " },
-          { title: "Make a plan", icon: ListTodo, draft: "Help me put together a plan for " },
+          {
+            get title() {
+              return tr("Brainstorm ideas");
+            },
+            icon: Lightbulb,
+            draft: "Help me brainstorm ideas for ",
+          },
+          {
+            get title() {
+              return tr("Write a draft");
+            },
+            icon: PenLine,
+            draft: "Help me write a first draft of ",
+          },
+          {
+            get title() {
+              return tr("Make a plan");
+            },
+            icon: ListTodo,
+            draft: "Help me put together a plan for ",
+          },
         ]
       : props.repositories.length
         ? starters(props.hasProjectGoal)
         : [
             {
-              title: "Define a goal",
+              get title() {
+                return tr("Define a goal");
+              },
               icon: Blocks,
               draft: "Help me define a clear goal and success criteria for this project: ",
             },
             {
-              title: "Make a plan",
+              get title() {
+                return tr("Make a plan");
+              },
               icon: ListTodo,
               draft: "Break the project into tasks and identify which can run in parallel. ",
             },
             {
-              title: "Research a topic",
+              get title() {
+                return tr("Research a topic");
+              },
               icon: ScanSearch,
               draft: "Research the following question and summarize the evidence: ",
             },
@@ -1079,9 +1132,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const effectivePermission = () => selectedPermission() || projectMode();
   const permissionTitle = () =>
     (isMain()
-      ? "Project default · Coordinator stays read-only. "
+      ? tr("Project default · Coordinator stays read-only. ")
       : selectedPermission() === ""
-        ? "Use project default · "
+        ? tr("Use project default · ")
         : "") +
     permissionModeLabels[effectivePermission()] +
     " — " +
@@ -1289,29 +1342,37 @@ export function ChatTimeline(props: ChatTimelineProps) {
     if (exact) {
       if (liveSlashValidationError()) {
         return {
-          label: `Invalid ${exact.command} args`,
+          label: tr("Invalid {p0} args", { p0: exact.command }),
           badgeClass: "border-amber-500/50 bg-amber-500/20 text-amber-200",
         };
       }
       switch (exact.command) {
         case "/ask":
           return {
-            label: "Read-only /ask",
+            get label() {
+              return tr("Read-only /ask");
+            },
             badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
           };
         case "/btw":
           return {
-            label: "Side Worker /btw",
+            get label() {
+              return tr("Side Worker /btw");
+            },
             badgeClass: "border-indigo-500/40 bg-indigo-500/15 text-indigo-200",
           };
         case "/fork":
           return {
-            label: "Fork Worker /fork",
+            get label() {
+              return tr("Fork Worker /fork");
+            },
             badgeClass: "border-violet-500/40 bg-violet-500/15 text-violet-200",
           };
         case "/arena":
           return {
-            label: "Parallel /arena",
+            get label() {
+              return tr("Parallel /arena");
+            },
             badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-200",
           };
       }
@@ -1319,7 +1380,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const partial = partialSlashHint();
     if (partial) {
       return {
-        label: `Plain prompt (Tab → ${partial.command})`,
+        label: tr("Plain prompt (Tab → {p0})", { p0: partial.command }),
         badgeClass: "border-zinc-700 bg-zinc-900 text-zinc-300",
       };
     }
@@ -1434,9 +1495,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const submissionBlockedReason = () =>
     props.composerBlockedReason ??
     (hasPendingSyncElicitation()
-      ? "Answer or skip the pending question above before sending a new message."
+      ? tr("Answer or skip the pending question above before sending a new message.")
       : draftRepository().needsReconnect
-        ? "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task."
+        ? tr(
+            "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task.",
+          )
         : null);
 
   const isPendingMessage = createSelector<ReadonlySet<string>, string>(
@@ -1573,7 +1636,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
     const { parsed, repoId } = draftRepository();
     if (attachments.items().length && parsed.kind !== "prompt") {
-      setSlashError("添付は通常のメッセージで送信してください");
+      setSlashError(tr("Send attachments in a regular message"));
       return;
     }
     if (parsed.kind === "error") {
@@ -1585,7 +1648,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     switch (parsed.kind) {
       case "btw":
         if (!parsed.fromThreadId && repoId && !props.repositories.some((r) => r.id === repoId)) {
-          setSlashError("Choose a connected repository or Workspace.");
+          setSlashError(tr("Choose a connected repository or Workspace."));
           return;
         }
         props.onBtwRequested({
@@ -1606,7 +1669,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         if (props.startingComparison) return;
         const repoId = draftRepository().arenaRepoId;
         if (!repoId || !props.repositories.some((r) => r.id === repoId)) {
-          setSlashError("Connect a repository in Settings to compare changes.");
+          setSlashError(tr("Connect a repository in Settings to compare changes."));
           return;
         }
         props.onStartArena({
@@ -1698,7 +1761,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     <div class="ap-chat relative" data-welcome={welcome()} {...attachments.drag}>
       <Show when={attachments.over()}>
         <div class="pointer-events-none absolute inset-2 z-50 grid place-items-center rounded-xl border-2 border-dashed border-sky-400 bg-sky-950/80 text-white">
-          ここにドロップして添付
+          {tr("Drop here to attach")}
         </div>
       </Show>
       <Show when={props.mobileSyncNotice}>
@@ -1709,9 +1772,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
           role="status"
           class="flex items-center justify-center gap-4 bg-amber-500/10 p-2 text-sm text-amber-100"
         >
-          Waiting for connection…
+          {tr("Waiting for connection…")}
           <button type="button" class="ap-link" onClick={props.onReconnect}>
-            Reconnect Now
+            {tr("Reconnect Now")}
           </button>
         </div>
       </Show>
@@ -1720,11 +1783,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
         <div class="flex items-center justify-between border-b border-amber-500/30 bg-amber-950/50 px-4 py-2 text-[12px] text-amber-200">
           <div class="flex items-center gap-2">
             <span class="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
-              Safe Mode
+              {tr("Safe Mode")}
             </span>
             <span>
               {props.safeMode.reason ??
-                "Crash-loop detected; autonomous outbox workers and subscriptions are paused."}
+                tr("Crash-loop detected; autonomous outbox workers and subscriptions are paused.")}
             </span>
           </div>
         </div>
@@ -1734,16 +1797,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
       <Show when={!isChat() && props.autonomousPaused}>
         <div
           role="status"
-          aria-label="Autonomous Loop Paused"
+          aria-label={tr("Autonomous Loop Paused")}
           class="flex items-center justify-between gap-3 border-b border-amber-500/35 bg-amber-950/40 px-4 py-2 text-[12px] text-amber-100"
         >
           <div class="flex min-w-0 items-center gap-2">
             <span class="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
-              Autonomous Loop Paused
+              {tr("Autonomous Loop Paused")}
             </span>
             <span class="truncate text-amber-200/90">
               {props.autonomousPauseReason ??
-                `Consecutive autonomous turns reached limit (${props.autonomousTurnsSinceUser}). Review progress before resuming.`}
+                tr(
+                  "Consecutive autonomous turns reached limit ({p0}). Review progress before resuming.",
+                  { p0: props.autonomousTurnsSinceUser },
+                )}
             </span>
           </div>
           <button
@@ -1752,7 +1818,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             onClick={props.onResumeAutonomousLoop}
             class="shrink-0 rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11.5px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 disabled:opacity-50"
           >
-            Resume Autonomous Loop
+            {tr("Resume Autonomous Loop")}
           </button>
         </div>
       </Show>
@@ -1776,7 +1842,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               onClick={props.onDismissError}
               class="ml-3 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-900/50"
             >
-              Dismiss
+              {tr("Dismiss")}
             </button>
           </div>
         )}
@@ -1797,12 +1863,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
               class="min-w-0 truncate hover:text-sky-300"
               onClick={() => props.onOpenPanel("settings")}
               hidden={isChat()}
-              title="Manage repositories"
+              title={tr("Manage repositories")}
             >
               {isMain()
                 ? props.repositories.length
-                  ? `${props.repositories.length} repositories · ${threadTarget(t(), props.repositories)} primary`
-                  : "Workspace · Connect repository"
+                  ? tr("{count} repositories · {name} primary", {
+                      count: props.repositories.length,
+                      name: threadTarget(t(), props.repositories),
+                    })
+                  : tr("Workspace · Connect repository")
                 : threadTarget(t(), props.repositories)}
             </button>
             <Show when={props.worktreeBranch}>
@@ -1814,7 +1883,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               )}
             </Show>
             <Show when={t().readOnly}>
-              <span class="text-sky-300">Read only</span>
+              <span class="text-sky-300">{tr("Read only")}</span>
             </Show>
             <Show when={currentEngineCircuitState() !== "closed"}>
               <button
@@ -1828,9 +1897,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
               >
                 {currentEngineCircuitState() === "open"
                   ? props.engineCircuits[t().preferredEngine]?.limitKind === "overloaded"
-                    ? "Engine overloaded"
-                    : "Usage limit reached"
-                  : "Ready to retry"}
+                    ? tr("Engine overloaded")
+                    : tr("Usage limit reached")
+                  : tr("Ready to retry")}
               </button>
             </Show>
             <Show
@@ -1842,13 +1911,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
             >
               {(id) => (
                 <button type="button" class="ap-link" onClick={() => props.onSelectArena(id())}>
-                  <Icon name={GitCompare} size={14} /> Back to comparison
+                  <Icon name={GitCompare} size={14} /> {tr("Back to comparison")}
                 </button>
               )}
             </Show>
             <Show when={t().role === "worker"}>
               <button type="button" class="ap-link" onClick={() => props.onOpenDiff(t().id)}>
-                View changes
+                {tr("View changes")}
               </button>
             </Show>
             <Show when={t().routing}>
@@ -1897,7 +1966,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             : "border-amber-500/35 bg-amber-500/15 text-amber-300"
                         }`}
                       >
-                        {routing().independence === "independent" ? "独立 ✓" : "⚠ 非独立"}
+                        {routing().independence === "independent"
+                          ? tr("Independent ✓")
+                          : tr("⚠ Not independent")}
                       </span>
                     </Show>
                   </>
@@ -1916,13 +1987,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <div class="ap-welcome">
                 <Show
                   when={!props.loadingProject}
-                  fallback={<span role="status">Opening project…</span>}
+                  fallback={<span role="status">{tr("Opening project…")}</span>}
                 >
                   <Icon name={FolderGit2} size={34} class="text-sky-300" />
-                  <h2>{(props.projectCount ?? 0) > 0 ? "Open a project" : "Start a project"}</h2>
+                  <h2>
+                    {(props.projectCount ?? 0) > 0 ? tr("Open a project") : tr("Start a project")}
+                  </h2>
                   <p>
-                    Start with a goal or open a local Git repository. You can connect more
-                    repositories as you go.
+                    {tr(
+                      "Start with a goal or open a local Git repository. You can connect more repositories as you go.",
+                    )}
                   </p>
                   <Show when={props.onRequestCreateProject && canControlThread()}>
                     <div class="flex flex-wrap items-center justify-center gap-3">
@@ -1932,7 +2006,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         class="ap-primary"
                         onClick={() => props.onRequestCreateProject?.(false)}
                       >
-                        New project
+                        {tr("New project")}
                       </button>
                       <button
                         type="button"
@@ -1940,7 +2014,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         class="ap-small"
                         onClick={() => props.onRequestCreateProject?.(true)}
                       >
-                        Open local repository
+                        {tr("Open local repository")}
                       </button>
                     </div>
                   </Show>
@@ -2028,7 +2102,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         >
                           {(strip) => (
                             <section
-                              aria-label="Turn Media Strip"
+                              aria-label={tr("Turn Media Strip")}
                               data-turn-media-strip={strip().turnId}
                               class="mt-1"
                             >
@@ -2036,7 +2110,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                 artifacts={strip().list}
                                 mediaSession={effectiveMediaSession()}
                                 mediaDeliveryMode={effectiveDeliveryMode()}
-                                label="Turn media attachments"
+                                label={tr("Turn media attachments")}
                               />
                             </section>
                           )}
@@ -2090,8 +2164,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             role="note"
                             class="my-5 border-t border-zinc-700/70 pt-3 text-center text-xs leading-relaxed text-zinc-400"
                           >
-                            Messages above are saved in your history. The assistant starts fresh
-                            here.
+                            {tr(
+                              "Messages above are saved in your history. The assistant starts fresh here.",
+                            )}
                           </p>
                         </Show>
                       </>
@@ -2104,12 +2179,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <div class="ap-messages mt-3">
                 <For each={orphanTurnMediaEntries()}>
                   {([turnId, artifacts]) => (
-                    <section aria-label="Turn Media Strip" data-turn-media-strip={turnId}>
+                    <section aria-label={tr("Turn Media Strip")} data-turn-media-strip={turnId}>
                       <MediaGallery
                         artifacts={artifacts}
                         mediaSession={effectiveMediaSession()}
                         mediaDeliveryMode={effectiveDeliveryMode()}
-                        label="Turn media attachments"
+                        label={tr("Turn media attachments")}
                       />
                     </section>
                   )}
@@ -2142,7 +2217,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <p>
                   {props.thread?.finishSummary ||
                     props.thread?.latestCheckpointSummary ||
-                    "Send an instruction to this worker to get started."}
+                    tr("Send an instruction to this worker to get started.")}
                 </p>
                 <Show when={props.thread?.finishNextSteps}>{(steps) => <p>{steps()}</p>}</Show>
               </div>
@@ -2162,8 +2237,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   <div class="min-w-0">
                     <p class="font-medium">
                       {props.activeTurn?.errorKind === "TimeoutError"
-                        ? "Timed out waiting for response."
-                        : "Couldn’t get a response. Try again or switch engines."}
+                        ? tr("Timed out waiting for response.")
+                        : tr("Couldn’t get a response. Try again or switch engines.")}
                     </p>
                     <Show when={props.activeTurn?.errorDetail}>
                       {(detail) => (
@@ -2190,7 +2265,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         onClick={() => props.onSendPrompt(retryPrompt())}
                         class="shrink-0 rounded-md border border-rose-400/40 bg-rose-500/20 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
                       >
-                        Retry
+                        {tr("Retry")}
                       </button>
                     )}
                   </Show>
@@ -2212,11 +2287,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   <div class="min-w-0">
                     <p class="font-medium">
                       {isRestartInterruptReason(props.activeTurn?.errorDetail)
-                        ? "Turn was interrupted by server restart."
-                        : "Turn was interrupted."}
+                        ? tr("Turn was interrupted by server restart.")
+                        : tr("Turn was interrupted.")}
                     </p>
                     <p class="mt-0.5 text-xs text-amber-200/80">
-                      Resume from the saved worktree and latest progress.
+                      {tr("Resume from the saved worktree and latest progress.")}
                     </p>
                   </div>
                   <button
@@ -2230,7 +2305,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     onClick={() => props.onSendPrompt(RESUME_INTERRUPTED_TURN_PROMPT)}
                     class="shrink-0 rounded-md border border-amber-400/45 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
                   >
-                    Resume
+                    {tr("Resume")}
                   </button>
                 </div>
               </div>
@@ -2256,7 +2331,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 class="mx-auto my-4 max-w-3xl rounded-lg border border-zinc-700/80 bg-zinc-900/50 px-4 py-3 text-sm text-zinc-200"
               >
                 <div class="flex flex-wrap items-center justify-between gap-3">
-                  <p class="font-medium">Turn completed with no assistant response.</p>
+                  <p class="font-medium">{tr("Turn completed with no assistant response.")}</p>
                   <Show
                     when={findLastUserPromptForTurn(
                       props.activeTurn?.id,
@@ -2276,7 +2351,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         onClick={() => props.onSendPrompt(retryPrompt())}
                         class="shrink-0 rounded-md border border-zinc-600 bg-zinc-800 px-3 py-1 text-xs font-semibold text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
                       >
-                        Retry
+                        {tr("Retry")}
                       </button>
                     )}
                   </Show>
@@ -2315,7 +2390,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <div class="truncate" aria-live="off">
                   {props.thread?.status === "running"
                     ? runningLabel(props.activeTurn, props.circuitNowMs, runningTool())
-                    : "Working…"}
+                    : tr("Working…")}
                 </div>
               </div>
             </Show>
@@ -2339,7 +2414,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           class="ap-composer-wrap ap-scroll min-w-0"
           data-reading={awayFromBottom()}
           data-command-entry={showCommands() && !commandSheet()}
-          aria-label="Message composer"
+          aria-label={tr("Message composer")}
           disabled={props.newChat && props.startingChat}
           onKeyDown={dismissComposerOptions}
         >
@@ -2353,30 +2428,33 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
               }}
             >
-              <Icon name={ChevronDown} size={15} /> Latest
+              <Icon name={ChevronDown} size={15} /> {tr("Latest")}
             </button>
           </Show>
           <Show when={welcome()}>
             <div class="ap-greeting">
               <Icon name={Blocks} size={32} class="text-sky-300" />
-              <Show when={canControlThread()} fallback={<h2>No messages yet</h2>}>
+              <Show when={canControlThread()} fallback={<h2>{tr("No messages yet")}</h2>}>
                 <Show
                   when={props.newChat}
                   fallback={
                     <>
-                      <h2>What would you like to work on?</h2>
+                      <h2>{tr("What would you like to work on?")}</h2>
                       <p>
-                        Describe a goal. Your coordinator can split it into tasks and bring the
-                        results back here.
+                        {tr(
+                          "Describe a goal. Your coordinator can split it into tasks and bring the results back here.",
+                        )}
                       </p>
                     </>
                   }
                 >
-                  <h2>What’s on your mind?</h2>
+                  <h2>{tr("What’s on your mind?")}</h2>
                   <p>
                     {props.projectName
-                      ? `This chat can use the shared context of ${props.projectName}.`
-                      : "You can add this chat to a project anytime."}
+                      ? tr("This chat can use the shared context of {p0}.", {
+                          p0: props.projectName,
+                        })
+                      : tr("You can add this chat to a project anytime.")}
                   </p>
                   <TourButton onOpen={props.onOpenTour} />
                 </Show>
@@ -2405,7 +2483,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           </Show>
           <Show when={canControlThread() && showCommands()}>
             {/* Quick Slash Command & Skill Popover / Syntax Bar */}
-            <section aria-label="Slash Command Hints" class="mx-auto mb-2 max-w-3xl">
+            <section aria-label={tr("Slash Command Hints")} class="mx-auto mb-2 max-w-3xl">
               <Show
                 when={showCommandPopover()}
                 fallback={
@@ -2414,7 +2492,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       <div class="ap-slash-meta flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/75 px-3 py-1.5">
                         <div class="flex items-center gap-2">
                           <details class="ap-slash-help">
-                            <summary aria-label={`Help for ${hint().command}`}>
+                            <summary aria-label={tr("Help for {p0}", { p0: hint().command })}>
                               {hint().command} ⓘ
                             </summary>
                             <p>
@@ -2428,7 +2506,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         </div>
                         <button
                           type="button"
-                          aria-label="Clear slash command"
+                          aria-label={tr("Clear slash command")}
                           onClick={() => {
                             setDraft(stripLeadingSlashCommand(draft()));
                             setShowCommands(undefined);
@@ -2438,7 +2516,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                           }}
                           class="rounded-md border border-zinc-700/80 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
                         >
-                          Clear
+                          {tr("Clear")}
                         </button>
                       </div>
                     )}
@@ -2448,7 +2526,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <CommandSurface sheet={commandSheet()} close={closeCommands}>
                   <div class="ap-command-popover" data-expanded={fullDescriptions()}>
                     <div class="ap-command-popover-header">
-                      <span class="ap-command-popover-title">Commands &amp; Skills</span>
+                      <span class="ap-command-popover-title">{tr("Commands & Skills")}</span>
                       <Show when={commandSheet()}>
                         <button
                           type="button"
@@ -2456,15 +2534,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
                           aria-pressed={fullDescriptions()}
                           onClick={() => setFullDescriptions(!fullDescriptions())}
                         >
-                          {fullDescriptions() ? "Compact" : "Full text"}
+                          {fullDescriptions() ? tr("Compact") : tr("Full text")}
                         </button>
                       </Show>
                       <Show when={triggerQuery() === null}>
                         <input
                           type="search"
                           class="ap-command-search"
-                          aria-label="Filter commands and skills"
-                          placeholder="Filter commands or skills…"
+                          aria-label={tr("Filter commands and skills")}
+                          placeholder={tr("Filter commands or skills…")}
                           value={manualFilter()}
                           onInput={(ev) => setManualFilter(ev.currentTarget.value)}
                           onKeyDown={(ev) => {
@@ -2473,9 +2551,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         />
                       </Show>
                       <Show when={commandsLoading()}>
-                        <span class="ap-command-loading">Loading…</span>
+                        <span class="ap-command-loading">{tr("Loading…")}</span>
                       </Show>
-                      <span class="ap-command-keys">↑↓ · Tab/Enter · Esc</span>
+                      <span class="ap-command-keys">{tr("↑↓ · Tab/Enter · Esc")}</span>
                     </div>
                     <Show when={commandSheet()}>
                       <div class="ap-command-tabs">
@@ -2486,7 +2564,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                               aria-pressed={category() === kind}
                               onClick={() => setCategory(kind)}
                             >
-                              {kind === "all" ? "All" : commandCategoryLabels[kind]}
+                              {kind === "all" ? tr("All") : commandCategoryLabels[kind]}
                             </button>
                           )}
                         </For>
@@ -2495,7 +2573,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     <div
                       ref={commandListbox}
                       role="listbox"
-                      aria-label="Commands and skills"
+                      aria-label={tr("Commands and skills")}
                       class="ap-command-list ap-scroll"
                     >
                       <Show
@@ -2503,8 +2581,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         fallback={
                           <div class="ap-command-empty">
                             {commandsLoading()
-                              ? "Loading commands and skills…"
-                              : "No matching commands or skills"}
+                              ? tr("Loading commands and skills…")
+                              : tr("No matching commands or skills")}
                           </div>
                         }
                       >
@@ -2544,7 +2622,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                         recentCommands().includes(opt.id)
                                       }
                                     >
-                                      <span class="ap-command-badge">Recent</span>
+                                      <span class="ap-command-badge">{tr("Recent")}</span>
                                     </Show>
                                     <Show when={category() === "all"}>
                                       <span class="ap-command-badge" data-kind={opt.category}>
@@ -2600,7 +2678,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <Show when={canControlThread() && draftRepository().showTarget}>
             <div class="ap-command-target mb-2">
               <RepositorySelect
-                label="Task target"
+                label={tr("Task target")}
                 repositories={props.repositories}
                 value={
                   draftRepository().isArena
@@ -2621,7 +2699,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               onPaste={attachments.paste}
               ref={composerTextarea}
               rows={1}
-              aria-label="Message"
+              aria-label={tr("Message")}
               disabled={!props.thread || !props.isConnected || isComposerBlocked()}
               value={draft()}
               onInput={(ev) => {
@@ -2643,14 +2721,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
               onKeyDown={handleKeyDown}
               placeholder={
                 !props.isConnected
-                  ? "Waiting for daemon connection…"
+                  ? tr("Waiting for daemon connection…")
                   : isComposerBlocked()
-                    ? "Messages unavailable"
+                    ? tr("Messages unavailable")
                     : isChat()
-                      ? "Ask anything…"
+                      ? tr("Ask anything…")
                       : isMain()
-                        ? "Ask a question or describe a task…"
-                        : "Message this worker…"
+                        ? tr("Ask a question or describe a task…")
+                        : tr("Message this worker…")
               }
             />
             <div class="ap-controls" data-settings={settingsOpen()}>
@@ -2660,9 +2738,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <button
                 type="button"
                 class="ap-settings-toggle"
-                aria-label="Composer settings"
+                aria-label={tr("Composer settings")}
                 title={
-                  props.thread && !props.thread.readOnly ? permissionTitle() : "Composer settings"
+                  props.thread && !props.thread.readOnly
+                    ? permissionTitle()
+                    : tr("Composer settings")
                 }
                 aria-expanded={settingsOpen()}
                 onClick={(event) => {
@@ -2684,8 +2764,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <button
                 type="button"
                 class="ap-icon ap-command-toggle"
-                aria-label="Commands"
-                title="Commands & Skills"
+                aria-label={tr("Commands")}
+                title={tr("Commands & Skills")}
                 aria-expanded={showCommandPopover() || showCommands()}
                 disabled={!props.isConnected || isComposerBlocked()}
                 onClick={() => {
@@ -2706,14 +2786,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 }}
               >
                 <Icon name={Terminal} size={17} />
-                <span class="ap-command-label">Commands</span>
+                <span class="ap-command-label">{tr("Commands")}</span>
               </button>
               <Show when={!isChat() && canControlThread() && props.repositories.length > 0}>
                 <button
                   type="button"
                   class="ap-icon ap-command-toggle ap-open-compare"
-                  aria-label="Compare approaches"
-                  title="Compare approaches in Arena"
+                  aria-label={tr("Compare approaches")}
+                  title={tr("Compare approaches in Arena")}
                   aria-haspopup="dialog"
                   disabled={!props.isConnected || isComposerBlocked() || props.startingComparison}
                   onClick={() => {
@@ -2723,7 +2803,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 >
                   <Icon name={GitCompare} size={16} />
                   <span class="ap-command-label">
-                    {props.startingComparison ? "Starting…" : "Compare"}
+                    {props.startingComparison ? tr("Starting…") : "Compare"}
                   </span>
                 </button>
               </Show>
@@ -2772,14 +2852,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <Show when={props.thread && !props.thread.readOnly}>
                 <div class="ap-permission-field">
                   <label class="ap-permission-label" for={permissionFieldId}>
-                    {isMain() ? "Project permissions" : "Permissions"}
+                    {isMain() ? tr("Project permissions") : tr("Permissions")}
                   </label>
                   <div class="ap-permission-select">
                     <PermissionIcon />
                     <select
                       class="ap-permission-mode"
                       id={permissionFieldId}
-                      aria-label="Tool execution permissions"
+                      aria-label={tr("Tool execution permissions")}
                       aria-describedby={permissionHelpId}
                       data-permission-mode-select={isMain() ? "project" : "thread"}
                       title={permissionTitle()}
@@ -2798,7 +2878,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       }}
                     >
                       <Show when={inherits()}>
-                        <option value="">Use project default</option>
+                        <option value="">{tr("Use project default")}</option>
                       </Show>
                       <For each={ALL_PERMISSION_MODES}>
                         {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
@@ -2811,7 +2891,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       {permissionModeLabels[projectMode()]}.{" "}
                     </Show>
                     <Show when={isMain()}>
-                      For workers and chats. The Coordinator stays read-only.{" "}
+                      {tr("For workers and chats. The Coordinator stays read-only.")}{" "}
                     </Show>
                     {permissionModeDescriptions[effectivePermission()]}
                   </p>
@@ -2833,21 +2913,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     <button
                       type="button"
                       class="ap-stop"
-                      aria-label="Stop Turn"
-                      title="Stop turn"
+                      aria-label={tr("Stop Turn")}
+                      title={tr("Stop turn")}
                       disabled={!props.isConnected}
                       onClick={() => props.onCancelTurn(turn().id)}
                     >
                       <Icon name={Square} size={13} fill="currentColor" />
-                      <span class="sr-only">Stop Turn</span>
+                      <span class="sr-only">{tr("Stop Turn")}</span>
                     </button>
                   )}
                 </Show>
                 <button
                   type="button"
                   class="ap-send"
-                  aria-label="Send"
-                  title="Send (Enter) · New line (Shift + Enter)"
+                  aria-label={tr("Send")}
+                  title={tr("Send (Enter) · New line (Shift + Enter)")}
                   disabled={
                     !props.thread ||
                     !props.isConnected ||
@@ -2859,7 +2939,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   onClick={submitPrompt}
                 >
                   <Icon name={ArrowUp} size={19} />
-                  <span class="sr-only">Send</span>
+                  <span class="sr-only">{tr("Send")}</span>
                 </button>
               </div>
             </div>
@@ -2867,7 +2947,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <Show when={comparing()}>
             <LazyPanelBoundary
               modal
-              title="Couldn't load Compare dialog."
+              title={tr("Couldn't load Compare dialog.")}
               onDismiss={() => setComparing(false)}
             >
               <CompareDialog

@@ -14,6 +14,7 @@ import {
   type IntegrationTrain,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
+  isUiLocalePreference,
   LOCAL_AUTH_CONTEXT,
   type MobilePairingTicketQrPayload,
   type PairedDeviceRecord,
@@ -62,6 +63,7 @@ import {
   resolveThreadRepositoryForEvidence,
   type ThreadEvidenceState,
 } from "../evidence.js";
+import { localePreference, setLocalePreference, t as tr } from "../i18n/index.js";
 import { animateNavigation } from "../motion.js";
 import type { ProjectActivity } from "../project-activity.js";
 import type {
@@ -149,19 +151,83 @@ const EMPTY_ARENAS: readonly ArenaGroup[] = [];
 const EMPTY_THREADS: readonly Thread[] = [];
 
 const PROJECT_TABS = [
-  { id: "inspector", label: "Inbox", name: "Inspector & Permissions" },
-  { id: "tasks", label: "Tasks", name: "Task Board" },
-  { id: "context", label: "Context", name: "Shared Context" },
-  { id: "diff", label: "Changes", name: "Diff & PR" },
-  { id: "verify", label: "Verify", name: "Formal verification" },
+  {
+    id: "inspector",
+    get label() {
+      return tr("Inbox");
+    },
+    get name() {
+      return tr("Inspector & Permissions");
+    },
+  },
+  {
+    id: "tasks",
+    get label() {
+      return tr("Tasks");
+    },
+    get name() {
+      return tr("Task Board");
+    },
+  },
+  {
+    id: "context",
+    get label() {
+      return tr("Context");
+    },
+    get name() {
+      return tr("Shared Context");
+    },
+  },
+  {
+    id: "diff",
+    get label() {
+      return tr("Changes");
+    },
+    get name() {
+      return tr("Diff & PR");
+    },
+  },
+  {
+    id: "verify",
+    get label() {
+      return tr("Verify");
+    },
+    get name() {
+      return tr("Formal verification");
+    },
+  },
 ] as const;
 
 const CHAT_ONLY_TABS = [PROJECT_TABS[0]] as const;
 
 const SETTINGS_TABS = [
-  { id: "settings", label: "General", name: "General settings" },
-  { id: "subs", label: "Subscriptions", name: "Subscriptions" },
-  { id: "remote", label: "Remote access", name: "Remote Access" },
+  {
+    id: "settings",
+    get label() {
+      return tr("General");
+    },
+    get name() {
+      return tr("General settings");
+    },
+  },
+  {
+    id: "subs",
+    get label() {
+      return tr("Subscriptions");
+    },
+    get name() {
+      return tr("Subscriptions");
+    },
+  },
+  {
+    id: "remote",
+    get label() {
+      return tr("Remote access");
+    },
+    get name() {
+      return tr("Remote Access");
+    },
+  },
 ] as const;
 
 const CHAT_SETTINGS_TABS = [SETTINGS_TABS[0], SETTINGS_TABS[2]] as const;
@@ -633,18 +699,18 @@ export function RightInspector(props: RightInspectorProps) {
       id="ap-right"
       tabindex="-1"
       hidden={!props.visible}
-      aria-label="Project details"
+      aria-label={tr("Project details")}
       data-panel={activeTab()}
       class="ap-inspector"
     >
       <div class="ap-pane-head">
         <span class="truncate font-semibold">
           {inSettings()
-            ? "Settings & status"
+            ? tr("Settings & status")
             : activeTab() === "inspector"
               ? props.activeProject
-                ? "Project inbox"
-                : "Chat inbox"
+                ? tr("Project inbox")
+                : tr("Chat inbox")
               : tabs().find((t) => t.id === activeTab())?.name}
         </span>
         <Show when={activeTab() !== "inspector" && props.activity.permissions.length}>
@@ -652,31 +718,33 @@ export function RightInspector(props: RightInspectorProps) {
             type="button"
             class="ap-review-link"
             onClick={() => setActiveTab("inspector")}
-            title="Review requests in inbox"
+            title={tr("Review requests in inbox")}
           >
-            {props.activity.permissions.length} approval
-            {props.activity.permissions.length === 1 ? "" : "s"}
+            {tr(
+              props.activity.permissions.length === 1 ? "{count} approval" : "{count} approvals",
+              { count: props.activity.permissions.length },
+            )}
           </button>
         </Show>
         <button
           type="button"
           class="ap-icon ml-auto"
-          aria-label={inSettings() ? "Back to project details" : "Project settings"}
-          title={inSettings() ? "Back to project details" : "Settings & status"}
+          aria-label={inSettings() ? tr("Back to project details") : tr("Project settings")}
+          title={inSettings() ? tr("Back to project details") : tr("Settings & status")}
           onClick={toggleSettings}
         >
           <Show when={inSettings()} fallback={<Icon name={Settings2} size={17} />}>
             <Icon name={ArrowLeft} size={17} />
           </Show>
           <Show when={hasUnsavedSetupScript()}>
-            <span class="ap-unsaved" title="Unsaved project settings draft" />
+            <span class="ap-unsaved" title={tr("Unsaved project settings draft")} />
           </Show>
         </button>
         <button
           type="button"
           class="ap-icon"
-          aria-label="Close details"
-          title="Close details (Esc)"
+          aria-label={tr("Close details")}
+          title={tr("Close details (Esc)")}
           onClick={props.onClose}
         >
           <Icon name={X} size={18} />
@@ -687,7 +755,7 @@ export function RightInspector(props: RightInspectorProps) {
       </Show>
       <div
         role="tablist"
-        aria-label="Right Inspector Tabs"
+        aria-label={tr("Right Inspector Tabs")}
         class="ap-panel-tabs"
         data-settings={inSettings()}
       >
@@ -709,10 +777,10 @@ export function RightInspector(props: RightInspectorProps) {
                 <span>{props.activity.attention}</span>
               </Show>
               <Show when={tab.id === "context" && props.hasUnsavedContextDraft}>
-                <span class="ap-unsaved" title="Unsaved Shared Context draft" />
+                <span class="ap-unsaved" title={tr("Unsaved Shared Context draft")} />
               </Show>
               <Show when={tab.id === "diff" && props.hasUnsavedPrDraft}>
-                <span class="ap-unsaved" title="Unsaved Pull Request draft" />
+                <span class="ap-unsaved" title={tr("Unsaved Pull Request draft")} />
               </Show>
               <Show
                 when={
@@ -720,7 +788,7 @@ export function RightInspector(props: RightInspectorProps) {
                   (reviewConflicts().length || props.reviewThread?.conflictThreadIds.length)
                 }
               >
-                <span class="ap-unsaved bg-rose-400" title="Worktree conflicts detected" />
+                <span class="ap-unsaved bg-rose-400" title={tr("Worktree conflicts detected")} />
               </Show>
               <Show
                 when={
@@ -730,7 +798,9 @@ export function RightInspector(props: RightInspectorProps) {
               >
                 <span
                   class="ap-unsaved bg-sky-400"
-                  title={isDaemonDraining() ? "Daemon draining" : "Pairing token ready to copy"}
+                  title={
+                    isDaemonDraining() ? tr("Daemon draining") : tr("Pairing token ready to copy")
+                  }
                 />
               </Show>
             </button>
@@ -747,7 +817,7 @@ export function RightInspector(props: RightInspectorProps) {
         <Show when={hasBeenOpened()}>
           <Switch>
             <Match when={activeTab() === "tasks"}>
-              <LazyPanelBoundary label="Loading tasks…">
+              <LazyPanelBoundary label={tr("Loading tasks…")}>
                 <TaskBoard
                   repositories={props.repositories}
                   tasks={props.tasks}
@@ -785,7 +855,7 @@ export function RightInspector(props: RightInspectorProps) {
             </Match>
 
             <Match when={activeTab() === "context"}>
-              <LazyPanelBoundary label="Loading context…">
+              <LazyPanelBoundary label={tr("Loading context…")}>
                 <SharedContextPanel
                   visible={props.visible}
                   projectId={props.activeProject?.id}
@@ -832,7 +902,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match
               when={activeTab() === "verify" && props.activeProject && props.requestVerification}
             >
-              <LazyPanelBoundary label="Loading verification…">
+              <LazyPanelBoundary label={tr("Loading verification…")}>
                 <FormalVerificationPanel
                   request={props.requestVerification}
                   connected={props.isConnected}
@@ -850,9 +920,9 @@ export function RightInspector(props: RightInspectorProps) {
             </Match>
             <Match when={activeTab() === "diff"}>
               <label class="ap-review-target">
-                <span>Review changes in</span>
+                <span>{tr("Review changes in")}</span>
                 <select
-                  aria-label="Review changes in"
+                  aria-label={tr("Review changes in")}
                   value={props.reviewThread?.id ?? ""}
                   onChange={(ev) => props.onOpenThreadDiff(ev.currentTarget.value)}
                 >
@@ -875,16 +945,16 @@ export function RightInspector(props: RightInspectorProps) {
               >
                 {(id) => (
                   <button type="button" class="ap-link" onClick={() => props.onSelectArena(id())}>
-                    Compare all versions <Icon name={ArrowUpRight} size={14} />
+                    {tr("Compare all versions")} <Icon name={ArrowUpRight} size={14} />
                   </button>
                 )}
               </Show>
               <Show when={outcome() || props.reviewThread?.finishNextSteps}>
-                <section class="ap-review-summary" aria-label="Result summary">
+                <section class="ap-review-summary" aria-label={tr("Result summary")}>
                   <Show when={outcome()}>
                     {(summary) => (
                       <>
-                        <h3>What changed</h3>
+                        <h3>{tr("What changed")}</h3>
                         <p>{summary()}</p>
                       </>
                     )}
@@ -892,7 +962,7 @@ export function RightInspector(props: RightInspectorProps) {
                   <Show when={props.reviewThread?.finishNextSteps}>
                     {(steps) => (
                       <>
-                        <h3>Next step</h3>
+                        <h3>{tr("Next step")}</h3>
                         <p>{steps()}</p>
                       </>
                     )}
@@ -923,13 +993,13 @@ export function RightInspector(props: RightInspectorProps) {
                     </Show>
                     <p>
                       {props.reviewThread?.repoId
-                        ? "Reconnect this repository to review changes."
-                        : "Workspace files have no Git diff or pull requests."}
+                        ? tr("Reconnect this repository to review changes.")
+                        : tr("Workspace files have no Git diff or pull requests.")}
                     </p>
                     <Show when={reviewWorkspacePath()}>
                       {(path) => (
                         <div>
-                          <p>Local folder · Created on first use</p>
+                          <p>{tr("Local folder · Created on first use")}</p>
                           <code class="block select-all break-all text-zinc-200">{path()}</code>
                         </div>
                       )}
@@ -937,7 +1007,7 @@ export function RightInspector(props: RightInspectorProps) {
                   </div>
                 }
               >
-                <LazyPanelBoundary label="Loading changes…">
+                <LazyPanelBoundary label={tr("Loading changes…")}>
                   <DiffViewer
                     onOpenFormalVerification={() => setActiveTab("verify")}
                     projectId={props.activeProject?.id}
@@ -987,7 +1057,7 @@ export function RightInspector(props: RightInspectorProps) {
             </Match>
 
             <Match when={activeTab() === "subs"}>
-              <LazyPanelBoundary label="Loading subscriptions…">
+              <LazyPanelBoundary label={tr("Loading subscriptions…")}>
                 <SubscriptionsPanel
                   repositories={props.repositories}
                   projectId={props.activeProject?.id}
@@ -1004,7 +1074,7 @@ export function RightInspector(props: RightInspectorProps) {
             </Match>
 
             <Match when={activeTab() === "remote"}>
-              <LazyPanelBoundary label="Loading remote access…">
+              <LazyPanelBoundary label={tr("Loading remote access…")}>
                 <RemoteAccessPanel
                   authContext={authContext()}
                   tailscaleStatus={props.tailscaleStatus ?? null}
@@ -1044,7 +1114,7 @@ export function RightInspector(props: RightInspectorProps) {
             </Match>
 
             <Match when={activeTab() === "inspector"}>
-              <LazyPanelBoundary label="Loading inbox…">
+              <LazyPanelBoundary label={tr("Loading inbox…")}>
                 <InspectorInboxPanel
                   activity={props.activity}
                   selectedThread={selectedThread()}
@@ -1099,10 +1169,31 @@ export function RightInspector(props: RightInspectorProps) {
             </Match>
 
             <Match when={activeTab() === "settings"}>
+              <section class="space-y-2 p-3" aria-label={tr("Appearance")}>
+                <label class="flex items-center justify-between gap-2">
+                  {tr("Language")}
+                  <select
+                    class="rounded border border-zinc-700 bg-zinc-950 p-1"
+                    data-ui-locale=""
+                    aria-label={tr("Language")}
+                    value={localePreference()}
+                    onChange={(event) => {
+                      const value = event.currentTarget.value;
+                      if (isUiLocalePreference(value)) setLocalePreference(value);
+                    }}
+                  >
+                    <option value="system">{tr("Auto (System)")}</option>
+                    <option value="ja">日本語</option>
+                    <option value="en">English</option>
+                  </select>
+                </label>
+              </section>
               <PanelErrorBoundary>
                 <Show when={props.activeProject?.id} keyed>
                   {(projectId) => (
-                    <Suspense fallback={<PanelLoadingFallback label="Loading repositories…" />}>
+                    <Suspense
+                      fallback={<PanelLoadingFallback label={tr("Loading repositories…")} />}
+                    >
                       <RepositorySettings
                         projectId={projectId}
                         repositories={props.repositories}
@@ -1120,19 +1211,19 @@ export function RightInspector(props: RightInspectorProps) {
                 <Show when={props.activeProject}>
                   {(project) => (
                     <section
-                      aria-label="Project Settings"
+                      aria-label={tr("Project Settings")}
                       class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
                     >
                       <div class="flex items-center justify-between gap-2">
                         <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                          Project Settings · {project().name}
+                          {tr("Project Settings ·")} {project().name}
                         </span>
                       </div>
                       <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
-                        <span>Switch engines automatically at usage limits</span>
+                        <span>{tr("Switch engines automatically at usage limits")}</span>
                         <input
                           type="checkbox"
-                          aria-label="Auto-failover"
+                          aria-label={tr("Auto-failover")}
                           checked={project().autoFailoverEnabled}
                           disabled={!canEditProjectSettings()}
                           onChange={(ev) => {
@@ -1145,7 +1236,7 @@ export function RightInspector(props: RightInspectorProps) {
                           class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                         />
                       </label>
-                      <Suspense fallback={<PanelLoadingFallback label="Loading settings…" />}>
+                      <Suspense fallback={<PanelLoadingFallback label={tr("Loading settings…")} />}>
                         <ProjectSettingsExtraFields
                           project={project()}
                           repositories={props.repositories}
@@ -1168,7 +1259,7 @@ export function RightInspector(props: RightInspectorProps) {
                     </section>
                   )}
                 </Show>
-                <Suspense fallback={<PanelLoadingFallback label="Loading status…" />}>
+                <Suspense fallback={<PanelLoadingFallback label={tr("Loading status…")} />}>
                   <SettingsTelemetrySections
                     desktopUpdate={props.desktopUpdate ?? null}
                     connectionStatus={props.connectionStatus}
