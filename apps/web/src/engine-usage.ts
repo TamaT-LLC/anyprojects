@@ -13,6 +13,7 @@ import {
 } from "@anyprojects/contracts";
 import { ENGINE_META } from "./components/EngineBadge.js";
 import { resolveEffectiveCircuitState } from "./components/inspector-helpers.js";
+import { t as tr } from "./i18n/index.js";
 import { SHORT_NAMES } from "./model-options.js";
 
 export type EngineIndicatorTone = "neutral" | "warning" | "limited";
@@ -54,17 +55,17 @@ export function formatCompactTokens(tokens: number | null): string | null {
 export function formatWindowShortLabel(meter: Pick<EngineQuotaMeter, "window" | "label">): string {
   switch (meter.window) {
     case "PT5H":
-      return "5h";
+      return tr("5h");
     case "P7D":
-      return "Weekly";
+      return tr("Weekly");
     case "P1M":
-      return "Monthly";
+      return tr("Monthly");
     case "P1D":
-      return "Daily";
+      return tr("Daily");
     case "PT1H":
-      return "1h";
+      return tr("1h");
     default:
-      return meter.label ?? "Limit";
+      return meter.label ?? tr("Limit");
   }
 }
 
@@ -72,7 +73,7 @@ export function formatPercentLeft(usedPercent: number): string {
   const left = computeRemainingPercent(usedPercent);
   const rounded =
     left < 10 && left > 0 ? left.toFixed(1).replace(/\.0$/, "") : String(Math.round(left));
-  return `${rounded}% left`;
+  return tr("{percent}% left", { percent: rounded });
 }
 
 export function formatPercentUsed(usedPercent: number): string {
@@ -81,7 +82,7 @@ export function formatPercentUsed(usedPercent: number): string {
     clamped < 10 && clamped > 0
       ? clamped.toFixed(1).replace(/\.0$/, "")
       : String(Math.round(clamped));
-  return `${text}% used`;
+  return tr("{percent}% used", { percent: text });
 }
 
 export function formatResetTimestamp(resetsAt: number | null, nowMs: number): string | null {
@@ -89,7 +90,7 @@ export function formatResetTimestamp(resetsAt: number | null, nowMs: number): st
     return null;
   }
   if (resetsAt <= nowMs) {
-    return "Reset elapsed";
+    return tr("Reset elapsed");
   }
   const diffMs = resetsAt - nowMs;
   const target = new Date(resetsAt);
@@ -104,19 +105,19 @@ export function formatResetTimestamp(resetsAt: number | null, nowMs: number): st
     target.getMonth() === nowDate.getMonth() &&
     target.getDate() === nowDate.getDate();
   if (sameDay) {
-    return `Resets ${timeStr}`;
+    return tr("Resets {date}", { date: `${timeStr}` });
   }
   if (diffMs < 7 * 24 * 60 * 60 * 1_000) {
     const weekday = target.toLocaleDateString([], { weekday: "short" });
-    return `Resets ${weekday} ${timeStr}`;
+    return tr("Resets {date}", { date: `${weekday} ${timeStr}` });
   }
   const dateStr = target.toLocaleDateString([], { month: "short", day: "numeric" });
-  return `Resets ${dateStr}`;
+  return tr("Resets {date}", { date: `${dateStr}` });
 }
 
 export function formatUpdatedTime(fetchedAt: number | null): string {
   if (fetchedAt === null || !Number.isFinite(fetchedAt) || fetchedAt <= 0) {
-    return "Not synced";
+    return tr("Not synced");
   }
   return new Date(fetchedAt).toLocaleTimeString([], {
     hour: "2-digit",
@@ -130,7 +131,7 @@ export function formatCurrencyAmount(amount: number, unit: string): string {
     return `$${amount.toFixed(2)}`;
   }
   if (unit === "credits") {
-    return `${Math.round(amount).toLocaleString()} credits`;
+    return tr("{amount} credits", { amount: Math.round(amount).toLocaleString() });
   }
   return `${amount.toLocaleString()} ${unit}`;
 }
@@ -217,11 +218,11 @@ export function resolveEngineTone(
 } {
   const effectiveCircuit = resolveEffectiveCircuitState(circuit, nowMs);
   if (effectiveCircuit === "open") {
-    const label = circuit?.limitKind === "overloaded" ? "Overloaded" : "Limited";
+    const label = circuit?.limitKind === "overloaded" ? tr("Overloaded") : tr("Limited");
     return { tone: "limited", shortReason: label, severity: 3 };
   }
   if (effectiveCircuit === "half_open") {
-    return { tone: "warning", shortReason: "Retry", severity: 2 };
+    return { tone: "warning", shortReason: tr("Retry"), severity: 2 };
   }
   const constrained = findMostConstrainedMeter(entry, nowMs);
   if (constrained && !constrained.expired) {
@@ -230,7 +231,7 @@ export function resolveEngineTone(
       constrained.meter.status === "exceeded" ||
       constrained.remainingPercent <= 0
     ) {
-      return { tone: "limited", shortReason: "0% left", severity: 3 };
+      return { tone: "limited", shortReason: tr("{percent}% left", { percent: 0 }), severity: 3 };
     }
     if (
       constrained.meter.status === "warning" ||
@@ -306,20 +307,20 @@ export function formatModelPickerEngineSummary(
     const limitKind = circuit?.limitKind ?? "quota";
     const kindLabel =
       limitKind === "overloaded"
-        ? "Temporarily overloaded"
+        ? tr("Temporarily overloaded")
         : limitKind === "rate_limit"
-          ? "Rate limited"
-          : "Usage limit reached";
+          ? tr("Rate limited")
+          : tr("Usage limit reached");
     const reset = formatResetTimestamp(circuit?.providerResetsAt ?? null, nowMs);
     const fallbackNote =
-      limitKind === "quota" ? "Reset time unavailable" : "Retry in a few minutes";
+      limitKind === "quota" ? tr("Reset time unavailable") : tr("Retry in a few minutes");
     return {
       tone: "limited",
       text: `${kindLabel} · ${reset ?? fallbackNote}`,
     };
   }
   if (effectiveCircuit === "half_open") {
-    return { tone: "warning", text: "Ready to retry" };
+    return { tone: "warning", text: tr("Ready to retry") };
   }
 
   if (entry) {
@@ -333,7 +334,7 @@ export function formatModelPickerEngineSummary(
         const expired = isMeterResetExpired(meter, nowMs);
         const win = formatWindowShortLabel(meter);
         if (expired) {
-          sharedMeters.push(`${win} unconfirmed`);
+          sharedMeters.push(tr("{window} unconfirmed", { window: win }));
         } else {
           sharedMeters.push(`${win} ${formatPercentLeft(meter.usedPercent)}`);
           if (meter.usedPercent >= 100 || meter.status === "exceeded") {
@@ -369,16 +370,19 @@ export function formatModelPickerEngineSummary(
       const tok = formatCompactTokens(entry.consumption.totalTokensLast24h);
       parts.push(
         tok
-          ? `${entry.consumption.turnsLast24h} turns · ${tok} tok today`
-          : `${entry.consumption.turnsLast24h} turns today`,
+          ? tr("{count} turns · {tokens} tok today", {
+              count: entry.consumption.turnsLast24h,
+              tokens: tok,
+            })
+          : tr("{count} turns today", { count: entry.consumption.turnsLast24h }),
       );
     } else if (entry.quotaSource === "unavailable") {
-      parts.push("Quota not reported by CLI");
+      parts.push(tr("Quota not reported by CLI"));
     }
     if (parts.length > 0) {
       return { tone: "neutral", text: parts.join(" · ") };
     }
   }
 
-  return { tone: "neutral", text: "Available" };
+  return { tone: "neutral", text: tr("Available") };
 }

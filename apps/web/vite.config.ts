@@ -204,6 +204,13 @@ export default defineConfig({
     sourcemap: true,
     assetsInlineLimit: 0,
     rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.endsWith("/i18n/messages.ts")) return "translations";
+          if (id.endsWith("/src/components/ChatTimeline.tsx")) return "chat";
+          return undefined;
+        },
+      },
       treeshake: {
         // `@anyprojects/contracts` is a pure types/constants/helpers barrel with no module side effects;
         // marking it pure lets Rollup keep routing-only exports (`routing.ts`) inside lazy Settings chunks.

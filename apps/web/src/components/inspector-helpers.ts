@@ -17,6 +17,7 @@ import {
   type Thread,
   type VerificationCommandSpec,
 } from "@anyprojects/contracts";
+import { t as tr } from "../i18n/index.js";
 
 export function permissionWait(createdAt: number, now: number) {
   const minutes = Math.max(0, Math.floor((now - createdAt) / 60_000));
@@ -278,17 +279,31 @@ export function shouldClearSetupScriptDraftOnAck(
 }
 
 export const permissionModeLabels: Record<PermissionMode, string> = {
-  standard: "Standard: ask as needed",
-  auto_worktree: "Auto: local commands",
-  auto_trusted: "Auto: all permitted tools",
+  get standard() {
+    return tr("Standard: ask as needed");
+  },
+  get auto_worktree() {
+    return tr("Auto: local commands");
+  },
+  get auto_trusted() {
+    return tr("Auto: all permitted tools");
+  },
 };
 
 export const permissionModeDescriptions: Record<PermissionMode, string> = {
-  standard: "Uses the usual approval rules; commands may need your approval.",
-  auto_worktree:
-    "For trusted requests, automatically allows recognized local commands within the worktree or workspace. Project scripts can run code.",
-  auto_trusted:
-    "For trusted requests, automatically allows all permitted tools, including network access and changes outside the worktree.",
+  get standard() {
+    return tr("Uses the usual approval rules; commands may need your approval.");
+  },
+  get auto_worktree() {
+    return tr(
+      "For trusted requests, automatically allows recognized local commands within the worktree or workspace. Project scripts can run code.",
+    );
+  },
+  get auto_trusted() {
+    return tr(
+      "For trusted requests, automatically allows all permitted tools, including network access and changes outside the worktree.",
+    );
+  },
 };
 
 export interface ProjectSettingsUpdateInput {

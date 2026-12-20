@@ -15,6 +15,7 @@ import {
 } from "lucide";
 import { batch, createSignal, For, onCleanup, Show } from "solid-js";
 import type { EngineUsageFooterSummary } from "../engine-usage.js";
+import { t as tr } from "../i18n/index.js";
 import { chatMoveBlockedReason } from "./chat-move.js";
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
@@ -104,10 +105,34 @@ export function createWorkspacePanels() {
 }
 
 const shortcuts = [
-  { id: "tasks", label: "Tasks", icon: ListChecks },
-  { id: "context", label: "Context", icon: BookOpen },
-  { id: "verify", label: "Verify", icon: ShieldCheck },
-  { id: "diff", label: "Changes", icon: GitPullRequest },
+  {
+    id: "tasks",
+    get label() {
+      return tr("Tasks");
+    },
+    icon: ListChecks,
+  },
+  {
+    id: "context",
+    get label() {
+      return tr("Context");
+    },
+    icon: BookOpen,
+  },
+  {
+    id: "verify",
+    get label() {
+      return tr("Verify");
+    },
+    icon: ShieldCheck,
+  },
+  {
+    id: "diff",
+    get label() {
+      return tr("Changes");
+    },
+    icon: GitPullRequest,
+  },
 ] as const;
 
 export function WorkspaceHeader(props: {
@@ -147,11 +172,11 @@ export function WorkspaceHeader(props: {
         type="button"
         class="ap-icon"
         hidden={props.panels.left()}
-        aria-label="Toggle projects"
+        aria-label={tr("Toggle projects")}
         aria-controls="ap-left"
         aria-expanded={props.panels.left()}
         onClick={props.panels.toggleLeft}
-        title="Toggle projects"
+        title={tr("Toggle projects")}
       >
         <Icon name={PanelLeft} size={17} />
       </button>
@@ -162,11 +187,11 @@ export function WorkspaceHeader(props: {
             class="ap-icon ap-header-usage-btn"
             aria-label={
               props.usageSummary?.alertHeadline
-                ? `Engine usage (${props.usageSummary.alertHeadline})`
-                : "Engine usage"
+                ? tr("Engine usage ({p0})", { p0: props.usageSummary.alertHeadline })
+                : tr("Engine usage")
             }
             aria-haspopup="dialog"
-            title={props.usageSummary?.alertHeadline ?? "Engine usage"}
+            title={props.usageSummary?.alertHeadline ?? tr("Engine usage")}
             onClick={(ev) => openUsage()(ev.currentTarget)}
           >
             <Icon name={Gauge} size={16} />
@@ -185,9 +210,9 @@ export function WorkspaceHeader(props: {
           <button
             type="button"
             class="ap-icon"
-            aria-label={chat() ? "Open Coordinator" : "Back to main chat"}
+            aria-label={chat() ? tr("Open Coordinator") : tr("Back to main chat")}
             onClick={() => props.onSelectThread(coord().id)}
-            title={chat() ? "Open Coordinator" : "Back to main chat"}
+            title={chat() ? tr("Open Coordinator") : tr("Back to main chat")}
           >
             <Icon name={ArrowLeft} size={17} />
           </button>
@@ -198,32 +223,32 @@ export function WorkspaceHeader(props: {
           <div class="truncate text-xs text-zinc-400">{props.projectName}</div>
         </Show>
         <h1 class="truncate text-sm font-semibold" title={label()}>
-          {label() ?? "Workspace"}
+          {label() ?? tr("Workspace")}
         </h1>
         <Show when={!worker() && !chat() && !props.arenaTitle && props.projectName}>
           <button
             type="button"
             class="ap-goal"
-            title={props.projectGoal?.body || "View the project goal in shared context"}
+            title={props.projectGoal?.body || tr("View the project goal in shared context")}
             onClick={props.onOpenGoal}
           >
             <Icon name={Target} size={12} />
-            <span class="truncate">{props.projectGoal?.heading || "Project goal"}</span>
+            <span class="truncate">{props.projectGoal?.heading || tr("Project goal")}</span>
           </button>
         </Show>
       </div>
       <Show when={!props.connected}>
         <span role="status" class="text-xs text-amber-300">
-          Offline
+          {tr("Offline")}
         </span>
       </Show>
-      <nav aria-label="Project tools">
+      <nav aria-label={tr("Project tools")}>
         <Show when={props.canEdit && !props.panels.left()}>
           <button
             class="ap-icon"
             type="button"
-            title="New chat"
-            aria-label="New chat"
+            title={tr("New chat")}
+            aria-label={tr("New chat")}
             onClick={() => props.onNewChat()}
           >
             <Icon name={SquarePen} size={17} />
@@ -240,12 +265,12 @@ export function WorkspaceHeader(props: {
             onClick={() => props.onMoveChat?.()}
             title={
               chatMoveBlockedReason(props.thread?.status) ??
-              (props.projectName ? "Move chat" : "Add to project")
+              (props.projectName ? tr("Move chat") : tr("Add to project"))
             }
-            aria-label={props.projectName ? "Move chat" : "Add to project"}
+            aria-label={props.projectName ? tr("Move chat") : tr("Add to project")}
           >
             <Icon name={FolderInput} size={16} />
-            <span>{props.projectName ? "Move" : "Add to project"}</span>
+            <span>{props.projectName ? tr("Move") : tr("Add to project")}</span>
           </button>
         </Show>
         <Show when={props.projectName}>
@@ -273,10 +298,10 @@ export function WorkspaceHeader(props: {
                     (tool.id === "diff" && props.unsavedPr)
                   }
                 >
-                  <span class="ap-unsaved" title="Unsaved draft" />
+                  <span class="ap-unsaved" title={tr("Unsaved draft")} />
                 </Show>
                 <Show when={tool.id === "diff" && props.conflicts}>
-                  <span class="ap-unsaved bg-rose-400" title="Worktree conflicts" />
+                  <span class="ap-unsaved bg-rose-400" title={tr("Worktree conflicts")} />
                 </Show>
               </button>
             )}
@@ -286,13 +311,13 @@ export function WorkspaceHeader(props: {
           type="button"
           data-open-inbox="true"
           class="ap-inbox"
-          aria-label={`Inbox, ${props.attention} pending`}
+          aria-label={tr("Inbox, {p0} pending", { p0: props.attention })}
           aria-pressed={selected("inspector")}
-          title="Inbox"
+          title={tr("Inbox")}
           onClick={() => toggle("inspector")}
         >
           <Icon name={Inbox} size={17} />
-          <span>Inbox</span>
+          <span>{tr("Inbox")}</span>
           <Show when={props.attention}>
             <strong aria-live="polite">{props.attention}</strong>
           </Show>
@@ -302,8 +327,8 @@ export function WorkspaceHeader(props: {
           class="ap-icon"
           aria-controls="ap-right"
           aria-expanded={props.panels.right()}
-          aria-label="Toggle project details"
-          title="Toggle project details"
+          aria-label={tr("Toggle project details")}
+          title={tr("Toggle project details")}
           data-open-details="true"
           onClick={() =>
             props.panels.right() ? props.panels.close() : props.onOpenPanel(props.tab)

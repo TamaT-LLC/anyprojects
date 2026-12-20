@@ -146,3 +146,7 @@ Verify の UI Map は次の2表から画面構成と移動先を描画する。�
 | Tasks | Compare versions | Arena |
 | Tasks | Conversation | Chat |
 | Changes | Evidence → Formal specs | Verify |
+
+### 表示言語
+
+設定 → 一般の `select[data-ui-locale]`（Language / 表示言語）はプロジェクト未選択時も利用可能。値は `system`、`ja`、`en`。Bombadil は表示言語に依存しない属性または日英両方のラベルで操作・判定する。

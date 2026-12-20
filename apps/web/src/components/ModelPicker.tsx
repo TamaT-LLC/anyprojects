@@ -26,6 +26,7 @@ import {
   formatPercentLeft,
   resolveEngineTone,
 } from "../engine-usage.js";
+import { t as tr } from "../i18n/index.js";
 import {
   choicesFor,
   effortName,
@@ -203,7 +204,7 @@ export function ModelPicker(props: PickerProps) {
     const labelText = selectedLabel();
     return embedded() ? labelText?.replace(EMBEDDED_EFFORT_LABEL_RE, "") : labelText;
   });
-  const label = () => `${ENGINE_META[current().engine].label} · ${name() ?? "Default"}`;
+  const label = () => `${ENGINE_META[current().engine].label} · ${name() ?? tr("Default")}`;
   const rows = createMemo<readonly ModelRow[]>(() => {
     if (menu() !== "model") return EMPTY_MODEL_ROWS;
     const activeEngine = engine();
@@ -365,7 +366,7 @@ export function ModelPicker(props: PickerProps) {
         type="button"
         ref={trigger}
         class="ap-model-trigger"
-        aria-label={`Choose model, ${label()}`}
+        aria-label={tr("Choose model, {p0}", { p0: label() })}
         data-engine={current().engine}
         data-model={current().model ?? ""}
         title={label()}
@@ -380,7 +381,7 @@ export function ModelPicker(props: PickerProps) {
           fallback={
             <>
               <span class="truncate">{ENGINE_META[current().engine].label}</span>
-              <span class="ap-model-detail">Default</span>
+              <span class="ap-model-detail">{tr("Default")}</span>
             </>
           }
         >
@@ -393,31 +394,38 @@ export function ModelPicker(props: PickerProps) {
         type="button"
         ref={effortButton}
         class="ap-effort-trigger"
-        aria-label={`Reasoning effort, ${effortName(effort())}`}
-        title={`Reasoning effort · ${effortName(effort())}`}
+        aria-label={tr("Reasoning effort, {p0}", { p0: effortName(effort()) })}
+        title={tr("Reasoning effort · {p0}", { p0: effortName(effort()) })}
         aria-haspopup="dialog"
         aria-expanded={menu() === "effort"}
         disabled={props.disabled || levels().length < 2}
         onClick={() => open("effort")}
       >
         <Icon name={Gauge} size={15} />
-        <span class="truncate">{effort() ? effortName(effort()) : "Effort"}</span>
+        <span class="truncate">{effort() ? effortName(effort()) : tr("Effort")}</span>
         <Icon name={ChevronDown} size={14} />
       </button>
       <Show when={menu() === "model"}>
-        <PickerDialog anchor={trigger} title="Choose model" close={close}>
+        <PickerDialog anchor={trigger} title={tr("Choose model")} close={close}>
           <Show
             when={custom() === null}
             fallback={
               <div class="ap-custom-model">
                 <header>
-                  <button type="button" class="ap-icon" aria-label="Back to models" onClick={back}>
+                  <button
+                    type="button"
+                    class="ap-icon"
+                    aria-label={tr("Back to models")}
+                    onClick={back}
+                  >
                     <Icon name={ArrowLeft} size={16} />
                   </button>
-                  <strong>{ENGINE_META[engine()].label} · Custom model</strong>
+                  <strong>
+                    {ENGINE_META[engine()].label} {tr("· Custom model")}
+                  </strong>
                 </header>
                 <label>
-                  Model ID
+                  {tr("Model ID")}
                   <input
                     ref={(el) =>
                       queueMicrotask(() => {
@@ -425,7 +433,7 @@ export function ModelPicker(props: PickerProps) {
                         el.select();
                       })
                     }
-                    placeholder="Enter a model ID"
+                    placeholder={tr("Enter a model ID")}
                     autocomplete="off"
                     spellcheck={false}
                     value={custom() ?? ""}
@@ -448,7 +456,7 @@ export function ModelPicker(props: PickerProps) {
                   disabled={!custom()?.trim()}
                   onClick={applyCustom}
                 >
-                  Use model
+                  {tr("Use model")}
                 </button>
               </div>
             }
@@ -460,12 +468,12 @@ export function ModelPicker(props: PickerProps) {
                 ref={search}
                 type="text"
                 role="combobox"
-                aria-label="Search models"
+                aria-label={tr("Search models")}
                 aria-autocomplete="list"
                 aria-expanded="true"
                 aria-controls={id}
                 aria-activedescendant={rows()[index()] ? `${id}-${index()}` : undefined}
-                placeholder="Search all models"
+                placeholder={tr("Search all models")}
                 autocomplete="off"
                 spellcheck={false}
                 value={query()}
@@ -475,7 +483,7 @@ export function ModelPicker(props: PickerProps) {
               <button
                 type="button"
                 class="ap-icon"
-                aria-label={query() ? "Clear search" : "Close model picker"}
+                aria-label={query() ? tr("Clear search") : tr("Close model picker")}
                 onClick={() => {
                   if (query()) {
                     updateSearch("");
@@ -525,7 +533,7 @@ export function ModelPicker(props: PickerProps) {
             <div
               class="ap-model-list ap-scroll"
               role="listbox"
-              aria-label="Models"
+              aria-label={tr("Models")}
               aria-busy={loading()}
               id={id}
             >
@@ -533,7 +541,7 @@ export function ModelPicker(props: PickerProps) {
                 each={rows()}
                 fallback={
                   <p class="ap-model-note">
-                    {loading() ? "Loading models…" : "No matching models"}
+                    {loading() ? tr("Loading models…") : tr("No matching models")}
                   </p>
                 }
               >
@@ -605,7 +613,7 @@ export function ModelPicker(props: PickerProps) {
                     <Show when={row.recent || hasQuery()}>
                       <small>
                         <Show when={row.recent}>
-                          <Icon name={Clock3} size={13} aria-label="Recent" />
+                          <Icon name={Clock3} size={13} aria-label={tr("Recent")} />
                         </Show>
                         {SHORT_NAMES[row.engine]}
                       </small>
@@ -625,8 +633,8 @@ export function ModelPicker(props: PickerProps) {
             >
               <p role="status" class="ap-model-note">
                 {loading()
-                  ? "Loading models…"
-                  : "No list available. Use the default or enter a model ID."}
+                  ? tr("Loading models…")
+                  : tr("No list available. Use the default or enter a model ID.")}
               </p>
             </Show>
             <button
@@ -641,15 +649,16 @@ export function ModelPicker(props: PickerProps) {
                 )
               }
             >
-              <Icon name={Pencil} size={14} /> Custom model…<small>{SHORT_NAMES[engine()]}</small>
+              <Icon name={Pencil} size={14} /> {tr("Custom model…")}
+              <small>{SHORT_NAMES[engine()]}</small>
             </button>
           </Show>
         </PickerDialog>
       </Show>
       <Show when={menu() === "effort"}>
-        <PickerDialog anchor={effortButton} title="Reasoning effort" close={close}>
+        <PickerDialog anchor={effortButton} title={tr("Reasoning effort")} close={close}>
           <div class="ap-effort-list ap-scroll">
-            <header>Reasoning effort</header>
+            <header>{tr("Reasoning effort")}</header>
             <For each={levels()}>
               {(level) => (
                 <button

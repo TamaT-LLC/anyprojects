@@ -1,6 +1,7 @@
 import { CHAT_SCOPE } from "@anyprojects/contracts";
 import { Archive, FolderInput, Pencil, Trash2 } from "lucide";
 import { onCleanup, onMount, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
 
 export function LibraryMenu(props: {
@@ -56,7 +57,7 @@ export function LibraryMenu(props: {
     <dialog
       ref={dialog}
       class="ap-library-menu ap-scroll"
-      aria-label={`Actions for ${props.name}`}
+      aria-label={tr("Actions for {p0}", { p0: props.name })}
       onCancel={(event) => {
         event.preventDefault();
         props.onClose();
@@ -76,7 +77,7 @@ export function LibraryMenu(props: {
         }
       }}
     >
-      <div role="menu" aria-label={props.chat ? "Chat actions" : "Project actions"}>
+      <div role="menu" aria-label={props.chat ? tr("Chat actions") : tr("Project actions")}>
         <button
           type="button"
           role="menuitem"
@@ -84,7 +85,7 @@ export function LibraryMenu(props: {
           onClick={() => props.onSelect("rename")}
         >
           <Icon name={Pencil} size={15} />
-          Rename
+          {tr("Rename")}
         </button>
         <Show when={props.chat}>
           <button
@@ -94,7 +95,7 @@ export function LibraryMenu(props: {
             onClick={() => props.onSelect("move")}
           >
             <Icon name={FolderInput} size={15} />
-            {props.projectId === CHAT_SCOPE ? "Add to project" : "Move chat"}
+            {props.projectId === CHAT_SCOPE ? tr("Add to project") : tr("Move chat")}
           </button>
         </Show>
         <button
@@ -104,7 +105,7 @@ export function LibraryMenu(props: {
           onClick={() => props.onSelect("archive")}
         >
           <Icon name={Archive} size={15} />
-          Archive
+          {tr("Archive")}
         </button>
         <button
           type="button"
@@ -114,11 +115,11 @@ export function LibraryMenu(props: {
           onClick={() => props.onSelect("trash")}
         >
           <Icon name={Trash2} size={15} />
-          Move to trash
+          {tr("Move to trash")}
         </button>
       </div>
       <Show when={props.blocked}>
-        <p>Finish running work and resolve pending requests first.</p>
+        <p>{tr("Finish running work and resolve pending requests first.")}</p>
       </Show>
       <Show when={props.error}>
         <p role="alert">{props.error}</p>

@@ -9,6 +9,7 @@ export * from "./engines.js";
 export * from "./events.js";
 export * from "./evidence.js";
 export * from "./file-preview.js";
+export * from "./i18n.js";
 export * from "./library.js";
 export * from "./media.js";
 export * from "./permission-envelope.js";

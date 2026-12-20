@@ -1,4 +1,8 @@
-import type { DesktopNotificationEvent, DesktopNotificationKind } from "@anyprojects/contracts";
+import type {
+  DesktopNotificationEvent,
+  DesktopNotificationKind,
+  UiLocale,
+} from "@anyprojects/contracts";
 
 /**
  * Routes daemon `DesktopNotificationEvent`s to OS-native notifications. Events can arrive twice
@@ -56,12 +60,26 @@ const KIND_PRESENTATION: Readonly<Record<DesktopNotificationKind, KindPresentati
   verification_ready: { heading: "Verification Complete", urgency: "low", silent: true },
 };
 
+const japaneseHeadings: Record<DesktopNotificationKind, string> = {
+  untrusted_approval: "未信頼の操作に承認が必要です",
+  permission_requested: "承認が必要です",
+  worker_failed: "Worker が失敗しました",
+  quota_failover: "利用上限に伴う切り替えの提案",
+  reminder_triggered: "リマインダー",
+  conflict_detected: "競合を検出しました",
+  worker_finished: "Worker が完了しました",
+  drain_ready: "更新をインストールできます",
+  decision_requested: "判断が必要です",
+  verification_ready: "検証が完了しました",
+};
 /** Pure mapping from a daemon event to the native notification we show. */
 export function buildNativeNotificationSpec(
   event: DesktopNotificationEvent,
+  locale: UiLocale = "en",
 ): NativeNotificationSpec {
   const presentation = KIND_PRESENTATION[event.kind];
-  const useHeading = presentation.heading !== null && presentation.heading !== event.title;
+  const heading = locale === "ja" ? japaneseHeadings[event.kind] : presentation.heading;
+  const useHeading = heading !== null && heading !== event.title;
   const urgency: NotificationUrgency =
     event.kind === "decision_requested" &&
     (event.riskLevel === "critical" || event.trustLevel === "untrusted")
@@ -70,8 +88,8 @@ export function buildNativeNotificationSpec(
   return {
     id: event.id,
     kind: event.kind,
-    title: useHeading && presentation.heading ? presentation.heading : event.title,
-    ...(useHeading ? { subtitle: event.title } : {}),
+    title: useHeading && heading ? heading : event.title,
+    ...(useHeading && presentation.heading !== event.title ? { subtitle: event.title } : {}),
     body: event.body,
     urgency,
     silent: presentation.silent,
@@ -114,6 +132,7 @@ export class BoundedIdSet {
 }
 
 export interface NotificationRouterOptions {
+  readonly locale?: () => UiLocale;
   readonly host: NotificationHost;
   /** Focus the main window and navigate the renderer to the event's project/thread. */
   readonly onNavigate: (target: NotificationNavigationTarget) => void;
@@ -154,7 +173,7 @@ export class NotificationRouter {
       projectId: event.projectId,
       threadId: event.threadId ?? null,
     };
-    this.options.host.show(buildNativeNotificationSpec(event), {
+    this.options.host.show(buildNativeNotificationSpec(event, this.options.locale?.()), {
       onClick: () => this.options.onNavigate(target),
     });
     return "shown";

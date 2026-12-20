@@ -145,16 +145,14 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const mainEl = doc.querySelector("main");
   const hasThreePanes = asides.length === 2 && mainEl !== null;
 
-  const connSpan = doc.querySelector('span[title^="WebSocket:"]');
-  const connTitle = connSpan?.getAttribute("title") ?? "";
-  const connectionStatus = connTitle.startsWith("WebSocket: ")
-    ? connTitle.slice("WebSocket: ".length).trim()
-    : "unknown";
+  const connectionStatus =
+    doc.querySelector("[data-connection-status]")?.getAttribute("data-connection-status") ??
+    "unknown";
   const isConnected = connectionStatus === "connected";
 
   const activeProjectNode = doc.querySelector('[data-project-node][data-active-project="true"]');
   const projectSelect = doc.querySelector(
-    'select[aria-label="Active Project"]',
+    'select:is([aria-label="Active Project"],[aria-label="アクティブなプロジェクト"])',
   ) as HTMLSelectElement | null;
   const activeProjectId = (
     activeProjectNode?.getAttribute("data-project-node") ??
@@ -166,29 +164,40 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const activeThreadId = mainEl?.getAttribute("data-thread-id") ?? "";
   const hasActiveThread = activeThreadId.length > 0;
   const composingChat =
-    !!mainEl?.querySelector('[data-welcome="true"] textarea[aria-label="Message"]') &&
-    !hasActiveThread;
-  const soloChat = !!mainEl?.querySelector('button[aria-label="Add to project"]');
-  const projectChat = !!mainEl?.querySelector('button[aria-label="Move chat"]');
+    !!mainEl?.querySelector(
+      '[data-welcome="true"] textarea:is([aria-label="Message"],[aria-label="メッセージ"])',
+    ) && !hasActiveThread;
+  const soloChat = !!mainEl?.querySelector(
+    'button:is([aria-label="Add to project"],[aria-label="プロジェクトに追加"])',
+  );
+  const projectChat = !!mainEl?.querySelector(
+    'button:is([aria-label="Move chat"],[aria-label="チャットを移動"])',
+  );
   const canFileChat = !!doc.querySelector('dialog[open] .ap-move-chat [type="submit"]:enabled');
   const chatIds = Array.from(doc.querySelectorAll('[data-chat-item="true"]'), (row) =>
     row.getAttribute("data-thread-id"),
   );
   const chatRowsUnique =
     new Set(chatIds).size === chatIds.length &&
-    !doc.querySelector('section[aria-label="Workers"] [data-chat-item]');
+    !doc.querySelector('section:is([aria-label="Workers"],[aria-label="Worker"]) [data-chat-item]');
 
   const libraryActionsValid =
-    !doc.querySelector('section[aria-label="Workers"] .ap-chat-menu') &&
+    !doc.querySelector('section:is([aria-label="Workers"],[aria-label="Worker"]) .ap-chat-menu') &&
     Array.from(doc.querySelectorAll("dialog[open]")).every((dialog) => {
-      if (dialog.querySelector("h2")?.textContent !== "Move project to trash?") return true;
+      if (
+        !["Move project to trash?", "プロジェクトをゴミ箱に移動しますか？"].includes(
+          dialog.querySelector("h2")?.textContent ?? "",
+        )
+      )
+        return true;
       const choices = 'input[type="radio"][name="chats"]';
       const description = dialog.querySelector(".ap-library-explainer")?.textContent ?? "";
       return (
         dialog.querySelectorAll(choices).length === 2 &&
         dialog.querySelectorAll(`${choices}:checked`).length === 1 &&
-        description.includes("30 days") &&
-        description.includes("Git repositories, worktrees and local files stay on disk.")
+        (description.includes("30 days") || description.includes("30 日")) &&
+        (description.includes("Git repositories, worktrees and local files stay on disk.") ||
+          description.includes("Git リポジトリ、Worktree、ローカルファイルはディスクに残ります。"))
       );
     });
 
@@ -202,7 +211,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
         ".ap-model-engines [data-provider]",
         ".ap-model-row[data-engine]:has(small)",
         "[data-chat-item]",
-        'section[aria-label="Workers"] [data-thread-item]',
+        'section:is([aria-label="Workers"],[aria-label="Worker"]) [data-thread-item]',
         "[data-reminded-worker]",
         "[data-archived-worker]",
       ].join(", "),
@@ -236,7 +245,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const accessiblePanels = Boolean(
     (rightAside || doc.querySelector('button[data-open-details][aria-expanded="false"]')) &&
       (!leftAside?.hasAttribute("hidden") ||
-        doc.querySelector('button[aria-label="Toggle projects"]:not([hidden])')) &&
+        doc.querySelector(
+          'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"]):not([hidden])',
+        )) &&
       (!mainEl?.hasAttribute("inert") || rightAside || !leftAside?.hasAttribute("hidden")) &&
       (!doc.querySelector(".ap-backdrop") || doc.querySelector(".ap-header")?.closest("[inert]")),
   );
@@ -246,7 +257,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     : [];
   const threadCount = threadButtons.length;
   const repositoriesConsistent = Array.from(
-    doc.querySelectorAll('section[aria-label="Repositories"]'),
+    doc.querySelectorAll('section:is([aria-label="Repositories"],[aria-label="リポジトリ"])'),
   ).every((panel) => {
     const rows = Array.from(panel.querySelectorAll("[data-repository-id]"));
     return (
@@ -260,7 +271,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
       const visibleCount = Number(node.querySelector("[data-worker-count]")?.textContent ?? 0);
       return (
         visibleCount ===
-        node.querySelectorAll('section[aria-label="Workers"] [data-thread-item]').length
+        node.querySelectorAll(
+          'section:is([aria-label="Workers"],[aria-label="Worker"]) [data-thread-item]',
+        ).length
       );
     },
   );
@@ -331,14 +344,14 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const hasRecentDecisions = rightText.includes("Recent Decisions");
 
   const mainButtons = mainEl ? Array.from(mainEl.querySelectorAll("button")) : [];
-  const hasStopTurnButton = mainButtons.some(
-    (btn) => (btn.textContent ?? "").trim() === "Stop Turn",
+  const hasStopTurnButton = mainButtons.some((btn) =>
+    ["Stop Turn", "ターン停止"].includes((btn.textContent ?? "").trim()),
   );
   const hasCommandError = Boolean(mainEl?.querySelector('[data-command-error="true"]'));
 
   const safeModeBannerVisible = mainEl
-    ? Array.from(mainEl.querySelectorAll("span")).some(
-        (span) => (span.textContent ?? "").trim() === "Safe Mode",
+    ? Array.from(mainEl.querySelectorAll("span")).some((span) =>
+        ["Safe Mode", "セーフモード"].includes((span.textContent ?? "").trim()),
       )
     : false;
 
@@ -382,7 +395,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const hasDiffViewer = Boolean(diffSection);
   const reviewTarget = diffSection?.getAttribute("data-review-thread-id") ?? "";
   const targetSelect = rightAside?.querySelector<HTMLSelectElement>(
-    'select[aria-label="Review changes in"]',
+    'select:is([aria-label="Review changes in"],[aria-label="変更の確認対象"])',
   );
   const reviewTargetMatches = !diffSection || (targetSelect?.value ?? "") === reviewTarget;
   const reviewingOtherThread = Boolean(
@@ -394,7 +407,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
         (a) => (a.textContent ?? "").trim() === "Open PR ↗",
       ).length
     : 0;
-  const hasConflictBadge = Boolean(doc.querySelector('[aria-label="Worktree conflicts"]'));
+  const hasConflictBadge = Boolean(
+    doc.querySelector(':is([aria-label="Worktree conflicts"],[aria-label="Worktree の競合"])'),
+  );
 
   const taskBoardSection = rightAside?.querySelector('section[aria-label="Shared Task Board"]');
   const hasTaskBoard = Boolean(taskBoardSection);
@@ -407,7 +422,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     return status === "review" || status === "merged";
   }).length;
 
-  const sharedContextSection = rightAside?.querySelector('section[aria-label="Shared Context"]');
+  const sharedContextSection = rightAside?.querySelector(
+    'section:is([aria-label="Shared Context"],[aria-label="共有コンテキスト"])',
+  );
   const hasSharedContext = Boolean(sharedContextSection);
   const proposalEls = sharedContextSection
     ? Array.from(sharedContextSection.querySelectorAll("[data-proposal-id]"))
@@ -424,7 +441,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     : 0;
 
   const autonomousPausedBannerVisible = Boolean(
-    mainEl?.querySelector('div[role="status"][aria-label="Autonomous Loop Paused"]'),
+    mainEl?.querySelector(
+      'div[role="status"]:is([aria-label="Autonomous Loop Paused"],[aria-label="自律実行を一時停止中"])',
+    ),
   );
 
   const hasArenaView = Boolean(mainEl?.getAttribute("data-arena-view"));
@@ -530,7 +549,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     rightAside?.querySelector('[data-permission-card="perm-untrusted-01"]'),
   );
   const drainBannerVisible = Boolean(
-    doc.querySelector('[aria-label="Daemon Drain Banner"][data-daemon-draining="true"]'),
+    doc.querySelector(
+      ':is([aria-label="Daemon Drain Banner"],[aria-label="デーモンの処理完了待ち"])[data-daemon-draining="true"]',
+    ),
   );
   const connectionMode =
     leftAside?.querySelector("[data-connection-mode]")?.getAttribute("data-connection-mode") ?? "";
@@ -585,11 +606,13 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     : 0;
   const hasAutoRepairToggle = Boolean(
     rightAside?.querySelector(
-      'section[aria-label="Bounded Self-Healing"] input[aria-label="Enable Bounded Auto-Repair"]',
+      'section:is([aria-label="Bounded Self-Healing"],[aria-label="制限付き自己修復"]) input:is([aria-label="Enable Bounded Auto-Repair"],[aria-label="制限付き自動修復を有効にする"])',
     ),
   );
   const hasVerificationCommandsEditor = Boolean(
-    rightAside?.querySelector('section[aria-label="Verification Commands"]'),
+    rightAside?.querySelector(
+      'section:is([aria-label="Verification Commands"],[aria-label="検証コマンド"])',
+    ),
   );
   const planCards = Array.from(doc.querySelectorAll("[data-execution-plan-card]"));
   const hasExecutionPlanCard = planCards.length > 0;
@@ -786,8 +809,8 @@ const sendPrompt = registerCustomAction("sendPrompt", async (doc, _win, promptTe
   }
   textarea.dispatchEvent(new Event("input", { bubbles: true }));
 
-  const sendBtn = Array.from(doc.querySelectorAll("main button")).find(
-    (btn) => (btn.textContent ?? "").trim() === "Send",
+  const sendBtn = Array.from(doc.querySelectorAll("main button")).find((btn) =>
+    ["Send", "送信"].includes((btn.textContent ?? "").trim()),
   ) as HTMLButtonElement | undefined;
   if (sendBtn && !sendBtn.disabled) {
     sendBtn.click();
@@ -814,7 +837,9 @@ const switchEngine = registerCustomAction("switchEngine", async (doc, _win, engi
   const trigger = doc.querySelector<HTMLButtonElement>("main .ap-model-trigger:enabled");
   if (!trigger || trigger.getAttribute("data-engine") === engine) return;
   if (!doc.querySelector("dialog[open]")) trigger.click();
-  const dialog = doc.querySelector('main dialog[open][aria-label="Choose model"]');
+  const dialog = doc.querySelector(
+    'main dialog[open]:is([aria-label="Choose model"],[aria-label="モデルを選択"])',
+  );
   dialog?.querySelector<HTMLButtonElement>(`[data-provider="${engine}"]`)?.click();
   dialog
     ?.querySelector<HTMLButtonElement>(`[role="option"][data-engine="${engine}"][data-model=""]`)
@@ -827,11 +852,15 @@ const selectThreadByIndex = registerCustomAction(
     if (doc.querySelector("main[inert]"))
       doc
         .querySelector<HTMLButtonElement>(
-          '#ap-right:not([hidden]) button[aria-label="Close details"]',
+          '#ap-right:not([hidden]) button:is([aria-label="Close details"],[aria-label="詳細を閉じる"])',
         )
         ?.click();
     if (doc.querySelector("#ap-left[hidden]")) {
-      doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
+      doc
+        .querySelector<HTMLButtonElement>(
+          'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
+        )
+        ?.click();
     }
     const leftAside = doc.querySelector("#ap-left:not([hidden])");
     if (!leftAside) {
@@ -854,27 +883,27 @@ const createWorkerThread = registerCustomAction(
     if (doc.querySelector("main[inert]"))
       doc
         .querySelector<HTMLButtonElement>(
-          '#ap-right:not([hidden]) button[aria-label="Close details"]',
+          '#ap-right:not([hidden]) button:is([aria-label="Close details"],[aria-label="詳細を閉じる"])',
         )
         ?.click();
     if (doc.querySelector("#ap-left[hidden]")) {
-      doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
+      doc
+        .querySelector<HTMLButtonElement>(
+          'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
+        )
+        ?.click();
     }
     const leftAside = doc.querySelector("#ap-left:not([hidden])");
     if (!leftAside) {
       return;
     }
-    let input = leftAside.querySelector(
-      'input[placeholder="Worker task title"]',
-    ) as HTMLInputElement | null;
+    let input = leftAside.querySelector("#new-worker-title") as HTMLInputElement | null;
     if (!input) {
-      const toggleBtn = Array.from(leftAside.querySelectorAll("button")).find(
-        (btn) => (btn.textContent ?? "").trim() === "+ Thread",
+      const toggleBtn = Array.from(leftAside.querySelectorAll("button")).find((btn) =>
+        ["+ Thread", "+ スレッド"].includes((btn.textContent ?? "").trim()),
       ) as HTMLButtonElement | undefined;
       toggleBtn?.click();
-      input = leftAside.querySelector(
-        'input[placeholder="Worker task title"]',
-      ) as HTMLInputElement | null;
+      input = leftAside.querySelector("#new-worker-title") as HTMLInputElement | null;
     }
     if (!input) {
       return;
@@ -887,28 +916,30 @@ const createWorkerThread = registerCustomAction(
     }
     input.dispatchEvent(new Event("input", { bubbles: true }));
 
-    const addBtn = Array.from(leftAside.querySelectorAll("button")).find(
-      (btn) => (btn.textContent ?? "").trim() === "Add",
+    const addBtn = Array.from(leftAside.querySelectorAll("button")).find((btn) =>
+      ["Add", "追加"].includes((btn.textContent ?? "").trim()),
     ) as HTMLButtonElement | undefined;
     addBtn?.click();
   },
 );
 
 const cancelActiveTurn = registerCustomAction("cancelActiveTurn", async (doc) => {
-  const stopBtn = Array.from(doc.querySelectorAll("main button")).find(
-    (btn) => (btn.textContent ?? "").trim() === "Stop Turn",
+  const stopBtn = Array.from(doc.querySelectorAll("main button")).find((btn) =>
+    ["Stop Turn", "ターン停止"].includes((btn.textContent ?? "").trim()),
   ) as HTMLButtonElement | undefined;
   stopBtn?.click();
 });
 
 const closeWorkspacePanel = registerCustomAction("closeWorkspacePanel", async (doc) => {
   const button =
-    doc.querySelector<HTMLButtonElement>('dialog[open] [aria-label="Close new project"]') ??
     doc.querySelector<HTMLButtonElement>(
-      '#ap-right:not([hidden]) button[aria-label="Close details"]',
+      'dialog[open] :is([aria-label="Close new project"],[aria-label="新規プロジェクトを閉じる"])',
     ) ??
     doc.querySelector<HTMLButtonElement>(
-      '#ap-left:not([hidden]) button[aria-label="Close projects"]',
+      '#ap-right:not([hidden]) button:is([aria-label="Close details"],[aria-label="詳細を閉じる"])',
+    ) ??
+    doc.querySelector<HTMLButtonElement>(
+      '#ap-left:not([hidden]) button:is([aria-label="Close projects"],[aria-label="プロジェクト一覧を閉じる"])',
     );
   button?.click();
 });
@@ -917,7 +948,7 @@ const switchRightTab = registerCustomAction("switchRightTab", async (doc, _win, 
   if (doc.querySelector("main[inert]"))
     doc
       .querySelector<HTMLButtonElement>(
-        '#ap-left:not([hidden]) button[aria-label="Close projects"]',
+        '#ap-left:not([hidden]) button:is([aria-label="Close projects"],[aria-label="プロジェクト一覧を閉じる"])',
       )
       ?.click();
   if (doc.querySelector("#ap-right[hidden]")) {
@@ -925,10 +956,10 @@ const switchRightTab = registerCustomAction("switchRightTab", async (doc, _win, 
   }
   const isSettings =
     doc.querySelector("#ap-right .ap-panel-tabs")?.getAttribute("data-settings") === "true";
-  if (isSettings !== (tab === "subs" || tab === "remote")) {
+  if (isSettings !== (tab === "settings" || tab === "subs" || tab === "remote")) {
     doc
       .querySelector<HTMLButtonElement>(
-        '#ap-right button[aria-label="Project settings"],#ap-right button[aria-label="Back to project details"]',
+        '#ap-right button:is([aria-label="Project settings"],[aria-label="プロジェクト設定"]),#ap-right button:is([aria-label="Back to project details"],[aria-label="プロジェクト詳細に戻る"])',
       )
       ?.click();
   }
@@ -966,7 +997,7 @@ const reviewFirstProposal = registerCustomAction(
   async (doc, _win, decision: string) => {
     doc
       .querySelector<HTMLButtonElement>(
-        'section[aria-label="Shared Context"] button[aria-expanded="false"]',
+        'section:is([aria-label="Shared Context"],[aria-label="共有コンテキスト"]) button[aria-expanded="false"]',
       )
       ?.click();
     const queue = doc.querySelector('section[aria-label="Worker Proposals Queue"]');
@@ -998,7 +1029,9 @@ const selectContextDoc = registerCustomAction(
 const appendContextEntry = registerCustomAction(
   "appendContextEntry",
   async (doc, _win, title: string) => {
-    const section = doc.querySelector('section[aria-label="Shared Context"]');
+    const section = doc.querySelector(
+      'section:is([aria-label="Shared Context"],[aria-label="共有コンテキスト"])',
+    );
     if (!section) {
       return;
     }
@@ -1037,7 +1070,9 @@ const appendContextEntry = registerCustomAction(
 );
 
 const reviewAnotherThread = registerCustomAction("reviewAnotherThread", async (doc) => {
-  const select = doc.querySelector<HTMLSelectElement>('select[aria-label="Review changes in"]');
+  const select = doc.querySelector<HTMLSelectElement>(
+    'select:is([aria-label="Review changes in"],[aria-label="変更の確認対象"])',
+  );
   if (!select || select.options.length < 2) return;
   select.selectedIndex = (select.selectedIndex + 1) % select.options.length;
   select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1096,11 +1131,15 @@ const openFirstArena = registerCustomAction("openFirstArena", async (doc) => {
   if (doc.querySelector("main[inert]"))
     doc
       .querySelector<HTMLButtonElement>(
-        '#ap-right:not([hidden]) button[aria-label="Close details"]',
+        '#ap-right:not([hidden]) button:is([aria-label="Close details"],[aria-label="詳細を閉じる"])',
       )
       ?.click();
   if (doc.querySelector("#ap-left[hidden]"))
-    doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
+    doc
+      .querySelector<HTMLButtonElement>(
+        'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
+      )
+      ?.click();
   const btn =
     doc.querySelector<HTMLButtonElement>(
       'aside button[data-arena-item="arena-seed-01"][data-arena-status="ready"]',
@@ -1151,7 +1190,9 @@ const confirmArenaWinner = registerCustomAction("confirmArenaWinner", async (doc
 
 const cancelArenaDecision = registerCustomAction("cancelArenaDecision", async (doc) => {
   doc
-    .querySelector<HTMLButtonElement>('main dialog[open] button[aria-label="Close dialog"]')
+    .querySelector<HTMLButtonElement>(
+      'main dialog[open] button:is([aria-label="Close dialog"],[aria-label="ダイアログを閉じる"])',
+    )
     ?.click();
 });
 
@@ -1166,11 +1207,15 @@ const wakeFirstReminder = registerCustomAction("wakeFirstReminder", async (doc) 
   if (doc.querySelector("main[inert]"))
     doc
       .querySelector<HTMLButtonElement>(
-        '#ap-right:not([hidden]) button[aria-label="Close details"]',
+        '#ap-right:not([hidden]) button:is([aria-label="Close details"],[aria-label="詳細を閉じる"])',
       )
       ?.click();
   if (doc.querySelector("#ap-left[hidden]"))
-    doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
+    doc
+      .querySelector<HTMLButtonElement>(
+        'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
+      )
+      ?.click();
   const btn = doc.querySelector("aside button[data-reminder-wake]") as HTMLButtonElement | null;
   if (btn && !btn.disabled) {
     btn.click();
@@ -1201,9 +1246,13 @@ const resolveFailoverBanner = registerCustomAction(
 );
 
 const toggleAutoFailoverSetting = registerCustomAction("toggleAutoFailoverSetting", async (doc) => {
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')?.click();
+  doc
+    .querySelector<HTMLButtonElement>(
+      'button:is([aria-label="Project settings"],[aria-label="プロジェクト設定"])',
+    )
+    ?.click();
   const checkbox = doc.querySelector(
-    'section[aria-label="Project Settings"] input[aria-label="Auto-failover"]',
+    'section:is([aria-label="Project Settings"],[aria-label="プロジェクト設定"]) input:is([aria-label="Auto-failover"],[aria-label="自動フェイルオーバー"])',
   ) as HTMLInputElement | null;
   if (checkbox && !checkbox.disabled) {
     checkbox.click();
@@ -1374,7 +1423,7 @@ const beginDaemonDrain = registerCustomAction("beginDaemonDrain", async (doc) =>
 
 const cancelDaemonDrain = registerCustomAction("cancelDaemonDrain", async (doc) => {
   const btn = doc.querySelector(
-    '[aria-label="Daemon Drain Banner"] button[aria-label="Cancel Drain"]:enabled',
+    ':is([aria-label="Daemon Drain Banner"],[aria-label="デーモンの処理完了待ち"]) button:is([aria-label="Cancel Drain"],[aria-label="待機を解除"]):enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
 });
@@ -1383,7 +1432,9 @@ const fileChat = registerCustomAction("fileChat", async (doc) => {
   const dialog = doc.querySelector("dialog[open] .ap-move-chat");
   if (!dialog) {
     doc
-      .querySelector<HTMLButtonElement>('main button[aria-label="Add to project"]:enabled')
+      .querySelector<HTMLButtonElement>(
+        'main button:is([aria-label="Add to project"],[aria-label="プロジェクトに追加"]):enabled',
+      )
       ?.click();
     return;
   }
@@ -1399,7 +1450,11 @@ const fileChat = registerCustomAction("fileChat", async (doc) => {
   const targets = Array.from(doc.querySelectorAll("[data-project-node]")).filter(
     (node) =>
       title &&
-      node.querySelector('button[aria-label^="Select project "]')?.getAttribute("title") === title,
+      node
+        .querySelector(
+          'button:is([aria-label^="Select project "],[aria-label^="プロジェクトを選択 "])',
+        )
+        ?.getAttribute("title") === title,
   );
   const projectId = targets.length === 1 ? targets[0]?.getAttribute("data-project-node") : null;
   if (
@@ -1407,7 +1462,9 @@ const fileChat = registerCustomAction("fileChat", async (doc) => {
     threadId &&
     userId &&
     assistantId &&
-    main?.querySelector('button[aria-label="Add to project"]')
+    main?.querySelector(
+      'button:is([aria-label="Add to project"],[aria-label="プロジェクトに追加"])',
+    )
   )
     filedChats.set(doc, { threadId, projectId, userId, assistantId });
   submit.click();
@@ -1539,6 +1596,15 @@ const failoverActions = actions(() => [
   resolveFailoverBanner("dismiss"),
 ]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.pendingFailoverCount > 0);
 
+const switchLocale = registerCustomAction("switchLocale", async (doc) => {
+  const select = doc.querySelector<HTMLSelectElement>("select[data-ui-locale]");
+  if (!select) return;
+  select.value = doc.documentElement.lang === "ja" ? "en" : "ja";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+});
+const languageActions = actions(() => [
+  pageSnapshot.current.activeRightTab === "settings" ? switchLocale() : switchRightTab("settings"),
+]).when(() => pageSnapshot.current.isConnected);
 const projectSettingsActions = actions(() => [toggleAutoFailoverSetting()]).when(
   () => pageSnapshot.current.isConnected && pageSnapshot.current.activeRightTab === "inspector",
 );
@@ -1699,6 +1765,7 @@ const explorationActions = weighted([
   [32, reminderActions],
   [10, scheduleReminderActions],
   [12, projectSettingsActions],
+  [28, languageActions],
   [28, engineSwitchActions],
   [22, threadSwitchActions],
   [28, openTaskBoardTabActions],

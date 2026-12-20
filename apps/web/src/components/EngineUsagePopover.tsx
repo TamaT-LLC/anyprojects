@@ -21,6 +21,7 @@ import {
   formatUpdatedTime,
   formatWindowShortLabel,
 } from "../engine-usage.js";
+import { t as tr } from "../i18n/index.js";
 import { dismissSheet } from "../motion.js";
 import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
@@ -28,20 +29,22 @@ import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 
 export function formatConsumptionSummary(c: EngineUsageEntry["consumption"] | undefined) {
   if (!c || (c.turnsLast24h === 0 && c.turnsLast7d === 0)) {
-    return "No turns via AnyProjects in 7d";
+    return tr("No turns via AnyProjects in 7d");
   }
   const tok24 = formatCompactTokens(c.totalTokensLast24h);
   const parts: string[] = [];
   if (c.turnsLast24h > 0) {
     parts.push(
-      tok24 ? `${c.turnsLast24h} turns · ${tok24} tok (24h)` : `${c.turnsLast24h} turns (24h)`,
+      tok24
+        ? tr("{count} turns · {tokens} tok (24h)", { count: c.turnsLast24h, tokens: tok24 })
+        : tr("{count} turns (24h)", { count: c.turnsLast24h }),
     );
   }
   if (c.turnsLast7d > c.turnsLast24h) {
-    parts.push(`${c.turnsLast7d} turns (7d)`);
+    parts.push(tr("{count} turns (7d)", { count: c.turnsLast7d }));
   }
-  if (c.totalTokensLast7d === null) parts.push("tokens unreported");
-  return `Via AnyProjects: ${parts.join(" · ")}`;
+  if (c.totalTokensLast7d === null) parts.push(tr("tokens unreported"));
+  return tr("Via AnyProjects: {p0}", { p0: parts.join(" · ") });
 }
 
 export interface EngineUsagePopoverProps {
@@ -109,7 +112,7 @@ function MeterBarRow(props: {
             {(pct) => (
               <Show
                 when={!expired()}
-                fallback={<span class="ap-usage-unconfirmed">Unconfirmed</span>}
+                fallback={<span class="ap-usage-unconfirmed">{tr("Unconfirmed")}</span>}
               >
                 <strong class="ap-usage-meter-pct">{formatPercentLeft(pct().value)}</strong>
               </Show>
@@ -145,14 +148,14 @@ function BalanceMeterRow(props: {
   readonly pool: EngineQuotaPool;
   readonly meter: EngineQuotaMeter;
 }) {
-  const label = () => props.pool.label ?? props.meter.label ?? "Credits";
+  const label = () => props.pool.label ?? props.meter.label ?? tr("Credits");
   const valueText = () => {
     const unit = props.meter.unit;
     if (props.meter.used !== null && props.meter.limit !== null && unit) {
       return `${formatCurrencyAmount(props.meter.used, unit)} / ${formatCurrencyAmount(props.meter.limit, unit)}`;
     }
     if (props.meter.remaining !== null && unit) {
-      return `${formatCurrencyAmount(props.meter.remaining, unit)} left`;
+      return tr("{amount} left", { amount: formatCurrencyAmount(props.meter.remaining, unit) });
     }
     return null;
   };
@@ -213,12 +216,12 @@ function EngineUsageCard(props: {
     const st = circuitState();
     if (st === "open") {
       const limitKind = props.circuit?.limitKind ?? "quota";
-      if (limitKind === "overloaded") return "Overloaded";
-      if (limitKind === "rate_limit") return "Rate limited";
-      return "Usage limit reached";
+      if (limitKind === "overloaded") return tr("Overloaded");
+      if (limitKind === "rate_limit") return tr("Rate limited");
+      return tr("Usage limit reached");
     }
     if (st === "half_open") {
-      return "Ready to retry";
+      return tr("Ready to retry");
     }
     return null;
   };
@@ -237,7 +240,7 @@ function EngineUsageCard(props: {
         minute: "2-digit",
         hour12: false,
       });
-      return `Retry after ${timeStr}`;
+      return tr("Retry after {p0}", { p0: timeStr });
     }
     return null;
   };
@@ -263,7 +266,7 @@ function EngineUsageCard(props: {
         </div>
         <div class="ap-usage-card-status">
           <Show when={props.refreshing}>
-            <span class="ap-usage-syncing">Syncing…</span>
+            <span class="ap-usage-syncing">{tr("Syncing…")}</span>
           </Show>
           <Show when={circuitStatusLabel()}>
             {(label) => (
@@ -288,10 +291,10 @@ function EngineUsageCard(props: {
         fallback={
           <p class="ap-usage-no-quota">
             {props.refreshing
-              ? "Checking provider quota…"
+              ? tr("Checking provider quota…")
               : props.entry?.quotaError
-                ? "Quota check failed — showing local activity"
-                : "Quota not reported by CLI"}
+                ? tr("Quota check failed — showing local activity")
+                : tr("Quota not reported by CLI")}
           </p>
         }
       >
@@ -339,8 +342,8 @@ function EngineUsageCard(props: {
                   const tok7 = formatCompactTokens(row.totalTokensLast7d);
                   return (
                     <div class="ap-usage-model-row">
-                      <span class="truncate" title={row.model ?? "Default"}>
-                        {row.model ?? "Default"}
+                      <span class="truncate" title={row.model ?? tr("Default")}>
+                        {row.model ?? tr("Default")}
                       </span>
                       <span class="font-mono shrink-0 text-zinc-400">
                         {row.turnsLast24h > 0
@@ -419,7 +422,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
     <dialog
       ref={dialog}
       class="ap-usage-dialog"
-      aria-label="Engine usage"
+      aria-label={tr("Engine usage")}
       onCancel={(ev) => {
         ev.preventDefault();
         props.onClose();
@@ -440,13 +443,13 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
     >
       <header class="ap-usage-header">
         <div class="ap-usage-title-group">
-          <h2 class="ap-usage-title">Engine usage</h2>
+          <h2 class="ap-usage-title">{tr("Engine usage")}</h2>
           <span class="ap-usage-updated">
             {isRefreshing()
-              ? "Updating…"
+              ? tr("Updating…")
               : latestFetchedAt()
-                ? `Updated ${formatUpdatedTime(latestFetchedAt())}`
-                : "Local activity"}
+                ? tr("Updated {p0}", { p0: formatUpdatedTime(latestFetchedAt()) })
+                : tr("Local activity")}
           </span>
         </div>
         <div class="ap-usage-header-actions">
@@ -454,8 +457,8 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
             <button
               type="button"
               class="ap-icon"
-              aria-label="Refresh engine usage"
-              title="Refresh provider quotas"
+              aria-label={tr("Refresh engine usage")}
+              title={tr("Refresh provider quotas")}
               disabled={!props.isConnected || isRefreshing()}
               onClick={() => props.onRefresh()}
             >
@@ -465,8 +468,8 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
           <button
             type="button"
             class="ap-icon"
-            aria-label="Close engine usage"
-            title="Close"
+            aria-label={tr("Close engine usage")}
+            title={tr("Close")}
             onClick={(ev) => (ev.detail ? dismissSheet(dialog, props.onClose) : props.onClose())}
           >
             <Icon name={X} size={15} />

@@ -234,7 +234,7 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
         type: "warning",
         message: request.message,
         detail: request.detail,
-        buttons: [request.confirmLabel, "Cancel"],
+        buttons: [request.confirmLabel, request.cancelLabel ?? "Cancel"],
         defaultId: 1,
         cancelId: 1,
       });

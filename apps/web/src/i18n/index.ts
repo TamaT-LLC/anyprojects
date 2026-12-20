@@ -1,0 +1,118 @@
+import {
+  isUiLocalePreference,
+  resolveUiLocale,
+  type UiLocalePreference,
+} from "@anyprojects/contracts";
+import { createSignal, onCleanup } from "solid-js";
+import { en, ja, type TranslationKey } from "./messages.js";
+
+export { en, ja, type TranslationKey };
+
+const storageKey = "anyprojects.ui.locale";
+function readPreference(): UiLocalePreference {
+  try {
+    const value = localStorage.getItem(storageKey);
+    if (isUiLocalePreference(value)) return value;
+  } catch {
+    /* ストレージが無効でも切り替え可能 */
+  }
+  return "system";
+}
+function detectLanguage() {
+  if (
+    (import.meta as { env?: { VITEST?: unknown } }).env?.VITEST ||
+    (typeof process !== "undefined" && Boolean(process.env["VITEST"])) ||
+    typeof navigator === "undefined"
+  )
+    return "en-US";
+  return navigator.languages?.[0] ?? navigator.language;
+}
+const [systemLanguage, setSystemLanguage] = createSignal(detectLanguage());
+const [localePreference, updatePreferenceInternal] = createSignal(readPreference());
+
+export { localePreference };
+export const locale = () => resolveUiLocale(localePreference(), systemLanguage());
+function syncDocument() {
+  if (typeof document !== "undefined") document.documentElement.lang = locale();
+}
+interface LocaleBridge {
+  getStatus?(): Promise<{ readonly localePreference?: unknown }>;
+  setLocalePreference?(value: UiLocalePreference): Promise<unknown>;
+}
+function desktopBridge() {
+  return typeof window === "undefined"
+    ? undefined
+    : (window as { anyprojectsDesktop?: LocaleBridge }).anyprojectsDesktop;
+}
+// ホスト切替後の保存値はデスクトップから読む。応答待ちの間に行われた選択を優先する。
+let revision = 0;
+export function initializeLocale() {
+  const current = ++revision;
+  const refresh = () => {
+    setSystemLanguage(detectLanguage());
+    syncDocument();
+  };
+  refresh();
+  void desktopBridge()
+    ?.getStatus?.()
+    .then((status) => {
+      if (current !== revision || !isUiLocalePreference(status?.localePreference)) return;
+      updatePreferenceInternal(status.localePreference);
+      syncDocument();
+    })
+    .catch(() => {
+      /* 旧版や切断時はブラウザの設定を使う */
+    });
+  window.addEventListener("languagechange", refresh);
+  onCleanup(() => {
+    if (current === revision) revision++;
+    window.removeEventListener("languagechange", refresh);
+  });
+}
+export function setLocalePreference(value: UiLocalePreference) {
+  revision++;
+  updatePreferenceInternal(value);
+  try {
+    localStorage.setItem(storageKey, value);
+  } catch {
+    /* セッション内のみ */
+  }
+  syncDocument();
+  void desktopBridge()
+    ?.setLocalePreference?.(value)
+    .catch(() => {
+      /* Web 側の選択は保持する */
+    });
+}
+export function resetLocaleForTests(language = "en-US") {
+  revision++;
+  setSystemLanguage(language);
+  updatePreferenceInternal("system");
+  if (typeof localStorage !== "undefined") localStorage.removeItem(storageKey);
+  syncDocument();
+}
+type Tokens<S extends string> = S extends `${string}{${infer Name}}${infer Tail}`
+  ? Name | Tokens<Tail>
+  : never;
+type MismatchedKeys = {
+  [K in TranslationKey]: [Tokens<(typeof en)[K]>, Tokens<(typeof ja)[K]>] extends [
+    Tokens<(typeof ja)[K]>,
+    Tokens<(typeof en)[K]>,
+  ]
+    ? never
+    : K;
+}[TranslationKey];
+type AssertNoMismatch<T extends never> = T;
+export type PlaceholderMismatch = AssertNoMismatch<MismatchedKeys>;
+export function t<K extends TranslationKey>(
+  key: K,
+  ...args: [Tokens<K>] extends [never] ? [] : [params: Readonly<Record<Tokens<K>, unknown>>]
+): string;
+export function t(key: TranslationKey, params?: Readonly<Record<string, unknown>>): string {
+  const value = (locale() === "ja" ? ja : en)[key];
+  return params
+    ? value.replace(/\{(\w+)\}/g, (token, name: string) =>
+        Object.hasOwn(params, name) ? String(params[name]) : token,
+      )
+    : value;
+}

@@ -63,6 +63,7 @@ interface FakeWindow extends BrowserWindowLike {
 
 function createHarness(
   options: {
+    readonly localeFile?: string;
     readonly auto?: AutoUpdater;
     readonly singleInstance?: boolean;
     readonly confirmResult?: boolean;
@@ -272,6 +273,7 @@ function createHarness(
   });
 
   const shell = new AnyProjectsDesktopShell({
+    ...(options.localeFile ? { localeFile: options.localeFile } : {}),
     ...(options.auto ? { auto: options.auto, disablePolling: true } : {}),
     host,
     control,
@@ -1342,4 +1344,31 @@ describe("createElectronHost", () => {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+});
+
+it("言語変更を検証し、次回起動時の最初のトレイに反映する", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ap-locale-"));
+  const localeFile = path.join(dir, "desktop-locale");
+  const first = createHarness({ localeFile });
+  try {
+    await first.shell.start();
+    const set = first.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setLocalePreference);
+    expect(await set?.({}, "ja")).toEqual({ ok: true });
+    expect(first.trayRenders.at(-1)?.tooltip).toContain("承認待ち");
+    expect(await set?.({}, "invalid")).toMatchObject({ ok: false });
+    await first.shell.dispose();
+    const next = createHarness({ localeFile });
+    try {
+      await next.shell.start();
+      expect(await next.ipcHandlers.get(DESKTOP_IPC_CHANNELS.getStatus)?.({})).toMatchObject({
+        localePreference: "ja",
+      });
+      expect(next.trayRenders[0]?.tooltip).toContain("デーモンに接続中");
+    } finally {
+      await next.shell.dispose();
+    }
+  } finally {
+    await first.shell.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

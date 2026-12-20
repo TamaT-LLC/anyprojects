@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   type DaemonStatusSnapshot,
@@ -7,10 +7,14 @@ import {
   type DesktopHostsSnapshot,
   type DesktopNotificationEvent,
   describeDesktopHostTransport,
+  isUiLocalePreference,
   LOCAL_DESKTOP_HOST_ID,
   LOCAL_DESKTOP_HOST_NAME,
   LOCAL_WS_TOKEN_PREFIX,
   LOCAL_WS_TOKEN_QUERY_PARAM,
+  resolveUiLocale,
+  type UiLocale,
+  type UiLocalePreference,
   type UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 import type { AutoUpdater } from "./auto-updater.js";
@@ -112,6 +116,7 @@ export interface BrowserWindowLike {
 }
 
 export interface ElectronAppLike {
+  getLocale?(): string;
   whenReady(): Promise<unknown>;
   on(event: "before-quit" | "activate" | "window-all-closed", listener: () => void): void;
   relaunch?(options?: { args?: readonly string[]; execPath?: string }): void;
@@ -128,6 +133,7 @@ export interface IpcMainLike {
 export interface ConfirmRequest {
   readonly message: string;
   readonly detail: string;
+  readonly cancelLabel?: string;
   readonly confirmLabel: string;
 }
 
@@ -170,6 +176,7 @@ export interface DesktopDaemonService {
 }
 
 export interface AnyProjectsDesktopShellOptions {
+  readonly localeFile?: string;
   readonly host: ElectronHost;
   readonly control: DaemonControl & { close?(): Promise<void> };
   readonly daemon: DesktopDaemonService;
@@ -232,6 +239,16 @@ function extractOrigin(wsUrl: string): string[] {
 
 export class AnyProjectsDesktopShell {
   private window: BrowserWindowLike | null = null;
+  private localePreference: UiLocalePreference = "system";
+  private locale: UiLocale = "en";
+  private resolveLanguage(value: UiLocalePreference) {
+    return resolveUiLocale(
+      value,
+      process.env["VITEST"]
+        ? "en-US"
+        : (this.options.host.app.getLocale?.() ?? Intl.DateTimeFormat().resolvedOptions().locale),
+    );
+  }
   private tray: TrayController | null = null;
   private status: DaemonStatusSnapshot | null = null;
   private online = false;
@@ -268,6 +285,7 @@ export class AnyProjectsDesktopShell {
         }))
       : null;
     this.router = new NotificationRouter({
+      locale: () => this.locale,
       host: options.host.notifications,
       onNavigate: (target) => this.navigateTo(target),
     });
@@ -282,7 +300,12 @@ export class AnyProjectsDesktopShell {
   }
 
   get statusPayload(): DesktopStatusPayload {
-    return { daemon: this.status, online: this.online, update: this.update };
+    return {
+      daemon: this.status,
+      online: this.online,
+      update: this.update,
+      localePreference: this.localePreference,
+    };
   }
 
   /** Boots the UI shell. Returns `false` when another UI instance already owns the lock. */
@@ -295,15 +318,30 @@ export class AnyProjectsDesktopShell {
     // 更新処理中の別インスタンスが保持する退避版を消さないよう、ロック取得後に初期化する。
     await this.options.auto?.initialize();
     await app.whenReady();
+
+    if (this.options.localeFile) {
+      try {
+        const saved = readFileSync(this.options.localeFile, "utf8").trim();
+        if (isUiLocalePreference(saved)) this.localePreference = saved;
+      } catch {
+        /* 初回起動時はシステム言語を使う */
+      }
+    }
+    this.locale = this.resolveLanguage(this.localePreference);
+
     app.on("before-quit", () => {
       this.quitting = true;
     });
     app.on("activate", () => this.openWindow());
     // Hiding to the tray means windows are rarely closed, but never auto-quit when they are.
     app.on("window-all-closed", () => undefined);
-    this.tray = new TrayController(this.options.host.createTray(), (id) => {
-      void this.handleTrayAction(id);
-    });
+    this.tray = new TrayController(
+      this.options.host.createTray(),
+      (id) => {
+        void this.handleTrayAction(id);
+      },
+      this.locale,
+    );
     this.registerIpc();
     if (this.options.auto) {
       this.setAvailableUpdate(null);
@@ -475,9 +513,14 @@ export class AnyProjectsDesktopShell {
   /** Explicit user action only: interrupts in-flight turns so a pending drain can finish. */
   async forceInterruptAndDrain(reason = "user_force_interrupt"): Promise<DesktopActionResult> {
     const confirmed = await this.confirm({
-      message: "Interrupt active agent turns?",
-      detail: "In-flight turns are cancelled so the daemon can finish draining.",
-      confirmLabel: "Interrupt Turns",
+      message:
+        this.locale === "ja" ? "実行中のターンを中断しますか？" : "Interrupt active agent turns?",
+      detail:
+        this.locale === "ja"
+          ? "処理完了待ちを終了するため、実行中のターンをキャンセルします。"
+          : "In-flight turns are cancelled so the daemon can finish draining.",
+      ...(this.locale === "ja" ? { cancelLabel: "キャンセル" } : {}),
+      confirmLabel: this.locale === "ja" ? "ターンを中断" : "Interrupt Turns",
     });
     if (!confirmed) {
       return { ok: false, message: "cancelled by user" };
@@ -771,6 +814,7 @@ export class AnyProjectsDesktopShell {
     await this.sshTunnel?.dispose().catch(() => undefined);
     for (const channel of [
       DESKTOP_IPC_CHANNELS.checkForUpdates,
+      DESKTOP_IPC_CHANNELS.setLocalePreference,
       DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds,
       DESKTOP_IPC_CHANNELS.getStatus,
       DESKTOP_IPC_CHANNELS.getLocalWsToken,
@@ -1073,6 +1117,21 @@ export class AnyProjectsDesktopShell {
   private registerIpc(): void {
     const { ipcMain } = this.options.host;
     ipcMain.handle(DESKTOP_IPC_CHANNELS.checkForUpdates, () => this.checkUpdates(true, true));
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.setLocalePreference, (_, value): DesktopActionResult => {
+      if (!isUiLocalePreference(value)) return { ok: false, message: "Invalid locale" };
+      this.localePreference = value;
+      this.locale = this.resolveLanguage(value);
+      this.tray?.setLocale(this.locale);
+      if (this.options.localeFile) {
+        try {
+          mkdirSync(path.dirname(this.options.localeFile), { recursive: true, mode: 0o700 });
+          writeFileSync(this.options.localeFile, value, { mode: 0o600 });
+        } catch {
+          return { ok: false, message: "Could not save locale" };
+        }
+      }
+      return { ok: true };
+    });
     ipcMain.handle(DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds, (_, enabled) =>
       this.setAuto(enabled),
     );
@@ -1302,6 +1361,7 @@ export function createAnyProjectsDesktopShell(
     onProgress: (progress) => shell?.handleUpdateProgress(progress),
   });
   shell = new AnyProjectsDesktopShell({
+    localeFile: path.join(dataDir, "desktop-locale"),
     host: options.host,
     control,
     daemon: launchd,

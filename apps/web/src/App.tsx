@@ -104,6 +104,7 @@ import {
 } from "./desktop-bridge.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
 import { createGithubFileResolver, type LocalFileReference } from "./file-references.js";
+import { initializeLocale, t as tr } from "./i18n/index.js";
 import {
   createMediaSessionManager,
   isIosWkWebView,
@@ -208,10 +209,10 @@ export function resolveComposerBlockedReason(input: {
   readonly daemonAcceptsTurns: boolean;
 }): string | null {
   if (!input.canSendPrompt) {
-    return SUPERVISOR_COMPOSER_BLOCKED_REASON;
+    return tr(SUPERVISOR_COMPOSER_BLOCKED_REASON);
   }
   if (!input.daemonAcceptsTurns) {
-    return DRAINING_COMPOSER_BLOCKED_REASON;
+    return tr(DRAINING_COMPOSER_BLOCKED_REASON);
   }
   return null;
 }
@@ -384,6 +385,7 @@ export function createResumeActions(
 }
 
 export function App() {
+  initializeLocale();
   let wsClient: WorkspaceWsClient | null = null;
   const mobileBridge = getMobileBridge();
   const desktopModelPreferences = loadDesktopModelPreferences();
@@ -612,7 +614,7 @@ export function App() {
         setMovingChat(false);
         if (!ok) {
           if (moveSource()) {
-            setMoveError(store.state.lastError?.message ?? "Unable to move this chat.");
+            setMoveError(store.state.lastError?.message ?? tr("Unable to move this chat."));
             if (store.state.lastError?.commandId === commandId) store.clearError();
           }
           return;
@@ -626,13 +628,13 @@ export function App() {
       }
       if (settlement.kind === "library") {
         const error = store.state.lastError;
-        settlement.settle(ok ? undefined : (error?.message ?? "Could not update this item."));
+        settlement.settle(ok ? undefined : (error?.message ?? tr("Could not update this item.")));
         if (!ok && error?.commandId === commandId) store.clearError();
         return;
       }
       if (settlement.kind === "repository") {
         settlement.settle(
-          ok ? undefined : (store.state.lastError?.message ?? "Could not update repositories"),
+          ok ? undefined : (store.state.lastError?.message ?? tr("Could not update repositories")),
         );
         if (
           !ok &&
@@ -676,7 +678,9 @@ export function App() {
       if (settlement.kind === "project") {
         setCreatingProject(false);
         if (!ok) {
-          setProjectCreateError(store.state.lastError?.message ?? "Unable to create the project.");
+          setProjectCreateError(
+            store.state.lastError?.message ?? tr("Unable to create the project."),
+          );
           if (store.state.lastError?.commandId === commandId) store.clearError();
         }
       }
@@ -859,19 +863,19 @@ export function App() {
     preferMp4: () => mobileBridge?.platform === "ios" || isIosWkWebView(),
     requestMediaTicket: (target) => {
       if (!wsClient) {
-        return Promise.reject(new Error("WebSocket client unavailable."));
+        return Promise.reject(new Error(tr("WebSocket client unavailable.")));
       }
       return wsClient.requestMediaTicket(target);
     },
     openMediaTransfer: (artifactId, openOptions) => {
       if (!wsClient) {
-        return Promise.reject(new Error("WebSocket client unavailable."));
+        return Promise.reject(new Error(tr("WebSocket client unavailable.")));
       }
       return wsClient.openMediaTransfer(artifactId, openOptions);
     },
     readMediaChunk: (transferId, offset, length) => {
       if (!wsClient) {
-        return Promise.reject(new Error("WebSocket client unavailable."));
+        return Promise.reject(new Error(tr("WebSocket client unavailable.")));
       }
       return wsClient.readMediaChunk(transferId, offset, length);
     },
@@ -995,7 +999,7 @@ export function App() {
             if (settlement.kind === "chat" || settlement.kind === "move") {
               pendingDraftSettlements.delete(cmdId);
             } else if (settlement.kind === "library") {
-              settlement.settle("Switched hosts before update completed.");
+              settlement.settle(tr("Switched hosts before update completed."));
               pendingDraftSettlements.delete(cmdId);
             }
           }
@@ -1077,7 +1081,7 @@ export function App() {
         if (settlement.kind === "chat" || settlement.kind === "move") {
           pendingDraftSettlements.delete(cmdId);
         } else if (settlement.kind === "library") {
-          settlement.settle("Switched hosts before update completed.");
+          settlement.settle(tr("Switched hosts before update completed."));
           pendingDraftSettlements.delete(cmdId);
         }
       }
@@ -1210,7 +1214,7 @@ export function App() {
     if (status === "disconnected" || status === "reconnecting" || status === "connecting") {
       for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
         if (settlement.kind === "repository") {
-          settlement.settle("Connection lost. Check repositories after reconnecting.");
+          settlement.settle(tr("Connection lost. Check repositories after reconnecting."));
           pendingDraftSettlements.delete(cmdId);
         }
         if (settlement.kind === "comparison") {
@@ -1220,7 +1224,7 @@ export function App() {
         }
         if (settlement.kind === "project") {
           setCreatingProject(false);
-          setProjectCreateError("Connection lost. Check the project list after reconnecting.");
+          setProjectCreateError(tr("Connection lost. Check the project list after reconnecting."));
           pendingDraftSettlements.delete(cmdId);
         }
         if (settlement.kind === "contextEntry" || settlement.kind === "setupScript") {
@@ -1723,7 +1727,9 @@ export function App() {
           id: chatDraftKey(projectId),
           projectId,
           role: "chat",
-          title: "New chat",
+          get title() {
+            return tr("New chat");
+          },
           preferredEngine: options?.engine ?? activeProject()?.defaultCoordinatorEngine ?? "claude",
         },
         0,
@@ -2209,7 +2215,7 @@ export function App() {
       ...(source.revision !== undefined ? { expectedRevision: source.revision } : {}),
     });
     if (!result?.sent) {
-      setMoveError("Unable to send. Check your connection and try again.");
+      setMoveError(tr("Unable to send. Check your connection and try again."));
       return;
     }
     setMoveError(undefined);
@@ -2390,9 +2396,9 @@ export function App() {
   const handleRepositoryChange: ChangeRepository = (action, settle) => {
     const projectId = store.state.projectId;
     if (!projectId || projectId !== store.state.loadedProjectId)
-      return settle("Wait for the project to open.");
+      return settle(tr("Wait for the project to open."));
     const result = wsClient?.changeRepository({ ...action, projectId });
-    if (!result?.sent) return settle("Unable to send. Check your connection.");
+    if (!result?.sent) return settle(tr("Unable to send. Check your connection."));
     pendingDraftSettlements.set(result.commandId, { kind: "repository", settle });
   };
 
@@ -2421,7 +2427,7 @@ export function App() {
         submittedPath: input.rootPath,
       });
     } else {
-      setProjectCreateError("Unable to send. Check your connection and try again.");
+      setProjectCreateError(tr("Unable to send. Check your connection and try again."));
     }
     return created;
   };
@@ -3046,7 +3052,7 @@ export function App() {
       })
       .catch((err) => {
         triggerMobileHaptic("warning");
-        setMobileScanError(err instanceof Error ? err.message : "Unable to scan QR code.");
+        setMobileScanError(err instanceof Error ? err.message : tr("Unable to scan QR code."));
       })
       .finally(() => {
         setMobileScanningQr(false);
@@ -3141,7 +3147,7 @@ export function App() {
           <Show when={panels.overlay()}>
             <button
               type="button"
-              aria-label="Close overlay"
+              aria-label={tr("Close overlay")}
               class="ap-backdrop"
               tabindex="-1"
               onClick={panels.close}
@@ -3151,7 +3157,7 @@ export function App() {
             {(source) => (
               <LazyPanelBoundary
                 modal
-                title="Couldn't load Move Chat dialog."
+                title={tr("Couldn't load Move Chat dialog.")}
                 onDismiss={() => {
                   if (!movingChat()) setMoveSource(undefined);
                 }}
@@ -3183,7 +3189,7 @@ export function App() {
             onManage={(command, settle) => {
               const result = wsClient?.sendChatCommand(command);
               if (!result?.sent) {
-                settle("Unable to send. Check your connection and try again.");
+                settle(tr("Unable to send. Check your connection and try again."));
                 return;
               }
               pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
@@ -3252,7 +3258,11 @@ export function App() {
             class="ap-main"
             inert={panels.overlay()}
             aria-label={
-              selectedArena() ? "Arena Split Comparison" : activeProject() ? "Project chat" : "Chat"
+              selectedArena()
+                ? tr("Arena Split Comparison")
+                : activeProject()
+                  ? tr("Project chat")
+                  : tr("Chat")
             }
             data-thread-id={selectedThread()?.id}
             data-arena-view={selectedArena()?.id}
@@ -3418,8 +3428,8 @@ export function App() {
             >
               {(arena) => (
                 <LazyPanelBoundary
-                  label="Loading comparison view…"
-                  title="Couldn't load comparison view."
+                  label={tr("Loading comparison view…")}
+                  title={tr("Couldn't load comparison view.")}
                 >
                   <ArenaSplitView
                     pendingPermissions={allPermissions().filter(
@@ -3658,7 +3668,7 @@ export function App() {
         <Show when={mobileBridge !== null && mobileHostsOpen()}>
           <LazyPanelBoundary
             modal
-            title="Couldn't load Hosts sheet."
+            title={tr("Couldn't load Hosts sheet.")}
             onDismiss={() => setMobileHostsOpen(false)}
           >
             <MobileHostsSheet
@@ -3693,7 +3703,7 @@ export function App() {
                   setMobileScanError(
                     err instanceof Error && err.message
                       ? err.message
-                      : "Failed to update preferred route.",
+                      : tr("Failed to update preferred route."),
                   );
                 });
               }}
@@ -3705,7 +3715,9 @@ export function App() {
                   setMobileScanError(
                     err instanceof Error && err.message
                       ? err.message
-                      : "Biometric verification required. Remove and re-pair this host if biometrics are unavailable.",
+                      : tr(
+                          "Biometric verification required. Remove and re-pair this host if biometrics are unavailable.",
+                        ),
                   );
                 });
               }}
@@ -3734,7 +3746,7 @@ export function App() {
           {(snapshot) => (
             <LazyPanelBoundary
               modal
-              title="Couldn't load Hosts dialog."
+              title={tr("Couldn't load Hosts dialog.")}
               onDismiss={() => setDesktopHostsOpen(false)}
             >
               <DesktopHostsDialog
@@ -3745,22 +3757,42 @@ export function App() {
                 onSelectHost={(hostId) =>
                   desktopHostsBridge
                     ? desktopHostsBridge.selectHost(hostId)
-                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                    : Promise.resolve({
+                        ok: false,
+                        get message() {
+                          return tr("Desktop bridge unavailable.");
+                        },
+                      })
                 }
                 onUpsertHost={(input) =>
                   desktopHostsBridge
                     ? desktopHostsBridge.upsertHost(input)
-                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                    : Promise.resolve({
+                        ok: false,
+                        get message() {
+                          return tr("Desktop bridge unavailable.");
+                        },
+                      })
                 }
                 onRemoveHost={(hostId) =>
                   desktopHostsBridge
                     ? desktopHostsBridge.removeHost(hostId)
-                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                    : Promise.resolve({
+                        ok: false,
+                        get message() {
+                          return tr("Desktop bridge unavailable.");
+                        },
+                      })
                 }
                 onReconnectHost={() =>
                   desktopHostsBridge
                     ? desktopHostsBridge.reconnectHost()
-                    : Promise.resolve({ ok: false, message: "Desktop bridge unavailable." })
+                    : Promise.resolve({
+                        ok: false,
+                        get message() {
+                          return tr("Desktop bridge unavailable.");
+                        },
+                      })
                 }
               />
             </LazyPanelBoundary>
@@ -3769,7 +3801,7 @@ export function App() {
 
         <Show when={pendingAuthGate()}>
           {(state) => (
-            <LazyPanelBoundary modal title="Couldn't load pairing screen.">
+            <LazyPanelBoundary modal title={tr("Couldn't load pairing screen.")}>
               <RemotePairingGate
                 authState={state()}
                 hadToken={wsClient?.hasPairingToken() ?? false}

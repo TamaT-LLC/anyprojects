@@ -3,6 +3,7 @@ import type {
   DesktopHostMutationResult,
   DesktopHostsSnapshot,
   DesktopUpdateStatus,
+  UiLocalePreference,
   UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 
@@ -26,6 +27,7 @@ export const DESKTOP_IPC_CHANNELS = {
   reconnectHost: "anyprojects:desktop:reconnect-host",
   pickRepositoryDirectories: "anyprojects:desktop:pick-repository-directories",
   checkForUpdates: "anyprojects:desktop:check-for-updates",
+  setLocalePreference: "anyprojects:desktop:locale",
   setAutoApplyLocalBuilds: "anyprojects:desktop:auto-apply-local-builds",
   drainAndInstallUpdate: "anyprojects:desktop:drain-and-install-update",
   cancelDrain: "anyprojects:desktop:cancel-drain",
@@ -41,6 +43,7 @@ export const DESKTOP_IPC_CHANNELS = {
 } as const;
 
 export interface DesktopStatusPayload {
+  readonly localePreference?: UiLocalePreference;
   readonly daemon: DaemonStatusSnapshot | null;
   readonly online: boolean;
   readonly update: DesktopUpdateStatus;
@@ -82,6 +85,7 @@ export interface AnyProjectsDesktopBridge {
     options?: DesktopDirectoryPickerOptions,
   ): Promise<DesktopDirectoryPickerResult>;
   checkForUpdates(): Promise<DesktopActionResult>;
+  setLocalePreference?(preference: UiLocalePreference): Promise<DesktopActionResult>;
   setAutoApplyLocalBuilds(enabled: boolean): Promise<DesktopActionResult>;
   drainAndInstallUpdate(): Promise<DesktopActionResult>;
   cancelDrain(): Promise<DesktopActionResult>;
@@ -137,6 +141,8 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
       ) as Promise<DesktopDirectoryPickerResult>,
     checkForUpdates: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.checkForUpdates) as Promise<DesktopActionResult>,
+    setLocalePreference: (value: UiLocalePreference) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.setLocalePreference, value) as Promise<DesktopActionResult>,
     setAutoApplyLocalBuilds: (enabled: boolean) =>
       ipc.invoke(
         DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds,

@@ -6,6 +6,7 @@ import {
   LOCAL_WS_TOKEN_QUERY_PARAM,
   type RemoteAuthContext,
 } from "@anyprojects/contracts";
+import { t as tr } from "./i18n/index.js";
 
 /**
  * Phase 5 remote pairing & Phase 7 local WS token helpers
@@ -323,8 +324,13 @@ export function isRemoteSupervisorContext(context: RemoteAuthContext): boolean {
 
 export function formatDrainBannerText(status: DaemonStatusSnapshot): string {
   if (isDaemonDrainReady(status)) {
-    return "Ready to restart (0 active turns)";
+    return tr("Ready to restart (0 active turns)");
   }
   const count = status.activeTurnCount;
-  return `Draining for update... (${count} active turn${count === 1 ? "" : "s"} remaining)`;
+  return tr(
+    count === 1
+      ? "Draining for update... ({count} active turn remaining)"
+      : "Draining for update... ({count} active turns remaining)",
+    { count },
+  );
 }

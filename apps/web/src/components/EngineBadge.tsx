@@ -12,6 +12,7 @@ import antigravityIcon from "../assets/providers/antigravity.png";
 import claudeIcon from "../assets/providers/claude.png";
 import grokIcon from "../assets/providers/grok.png";
 import openaiIcon from "../assets/providers/openai.png";
+import { t as tr } from "../i18n/index.js";
 
 export interface EngineMeta {
   readonly id: EngineId;
@@ -110,7 +111,10 @@ export function ThreadStatusDot(props: { status: ThreadStatus }) {
   };
 
   return (
-    <span title={props.status} class={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass()}`} />
+    <span
+      title={tr(props.status)}
+      class={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass()}`}
+    />
   );
 }
 
@@ -134,7 +138,7 @@ export function TurnStatusPill(props: { status: TurnStatus }) {
     <span
       class={`inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider ${style()}`}
     >
-      {props.status}
+      {tr(props.status)}
     </span>
   );
 }
@@ -156,7 +160,7 @@ export function ToolCallStatusBadge(props: { status: ToolCallStatus }) {
     <span
       class={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${style()}`}
     >
-      {props.status}
+      {tr(props.status)}
     </span>
   );
 }
@@ -179,7 +183,7 @@ export function PermissionStatusBadge(props: { status: PermissionStatus }) {
     <span
       class={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${style()}`}
     >
-      {props.status}
+      {tr(props.status)}
     </span>
   );
 }
@@ -210,7 +214,7 @@ export function formatConflictSummary(
   if (files.length > 0) {
     const shown = files.slice(0, 2).join(", ");
     const rest = files.length > 2 ? ` +${files.length - 2}` : "";
-    return `! Conflicts: ${shown}${rest}`;
+    return `${tr("! Conflicts:")} ${shown}${rest}`;
   }
   const ids =
     conflictThreadIds.length > 0
@@ -221,7 +225,7 @@ export function formatConflictSummary(
   }
   const labels = ids.slice(0, 2).map((id) => threads?.[id]?.title ?? id.slice(-6));
   const rest = ids.length > 2 ? ` +${ids.length - 2}` : "";
-  return `! Conflicts: ${labels.join(", ")}${rest}`;
+  return `${tr("! Conflicts:")} ${labels.join(", ")}${rest}`;
 }
 
 export function ConflictBadge(props: {

@@ -1,5 +1,6 @@
 import { Folder, type IconNode, Inbox, ListChecks, MessageSquare, Server } from "lucide";
 import { createMemo, createSelector, For, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
 
 export type MobileNavTab = "chat" | "projects" | "inbox" | "work" | "hosts";
@@ -28,11 +29,21 @@ const MOBILE_TAB_ICONS: Readonly<Record<MobileNavTab, IconNode>> = {
 };
 
 const MOBILE_TAB_LABELS: Readonly<Record<MobileNavTab, string>> = {
-  chat: "Chat",
-  projects: "Projects",
-  inbox: "Inbox",
-  work: "Work",
-  hosts: "Hosts",
+  get chat() {
+    return tr("Chat");
+  },
+  get projects() {
+    return tr("Projects");
+  },
+  get inbox() {
+    return tr("Inbox");
+  },
+  get work() {
+    return tr("Work");
+  },
+  get hosts() {
+    return tr("Hosts");
+  },
 };
 
 const BASE_MOBILE_TABS: readonly MobileNavTab[] = ["chat", "projects", "inbox", "work"];
@@ -68,17 +79,40 @@ export function buildMobileNavItems(input: {
       ? Math.floor(input.attentionCount)
       : 0;
   const items: MobileNavItem[] = [
-    { id: "chat", label: "Chat" },
-    { id: "projects", label: "Projects" },
+    {
+      id: "chat",
+      get label() {
+        return tr("Chat");
+      },
+    },
+    {
+      id: "projects",
+      get label() {
+        return tr("Projects");
+      },
+    },
     {
       id: "inbox",
-      label: "Inbox",
+      get label() {
+        return tr("Inbox");
+      },
       ...(normalizedAttention > 0 ? { badgeCount: normalizedAttention } : {}),
     },
-    { id: "work", label: "Work", ...(input.workDisabled ? { disabled: true } : {}) },
+    {
+      id: "work",
+      get label() {
+        return tr("Work");
+      },
+      ...(input.workDisabled ? { disabled: true } : {}),
+    },
   ];
   if (input.showHostsTab) {
-    items.push({ id: "hosts", label: "Hosts" });
+    items.push({
+      id: "hosts",
+      get label() {
+        return tr("Hosts");
+      },
+    });
   }
   return items;
 }
@@ -99,16 +133,19 @@ export function MobileBottomNav(props: MobileBottomNavProps) {
 
   return (
     <nav
-      aria-label="Mobile workspace navigation"
+      aria-label={tr("Mobile workspace navigation")}
       class="ap-mobile-nav"
       style={{ "--nav-index": Math.max(0, tabIds().indexOf(props.activeTab)) }}
     >
       <For each={tabIds()}>
         {(tabId) => {
-          const label = MOBILE_TAB_LABELS[tabId];
+          const label = () => MOBILE_TAB_LABELS[tabId];
           const badgeCount = () => (tabId === "inbox" ? normalizedAttention() : 0);
           const isDisabled = () => tabId === "work" && props.workDisabled === true;
-          const ariaLabel = () => (badgeCount() > 0 ? `${label} (${badgeCount()} pending)` : label);
+          const ariaLabel = () =>
+            badgeCount() > 0
+              ? tr("{name} ({count} pending)", { name: label(), count: badgeCount() })
+              : label();
           return (
             <button
               type="button"
@@ -120,7 +157,7 @@ export function MobileBottomNav(props: MobileBottomNavProps) {
               onClick={() => props.onSelectTab(tabId)}
             >
               <Icon name={MOBILE_TAB_ICONS[tabId]} size={18} />
-              <span>{label}</span>
+              <span>{label()}</span>
               <Show when={badgeCount() > 0}>
                 <span class="ap-mobile-nav-badge" data-attention-badge="true">
                   {formatAttentionBadgeCount(badgeCount())}
