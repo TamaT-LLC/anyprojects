@@ -230,6 +230,9 @@ export interface StartServerOptions {
   readonly inboxDebounceMs?: number;
   /** Wall-clock ReminderScheduler evaluation interval in ms (default 10,000ms). */
   readonly reminderPollIntervalMs?: number;
+  readonly workerIdleSessionTtlMs?: number;
+  readonly interactiveIdleSessionTtlMs?: number;
+  readonly maxIdleSessions?: number;
   /** Coordinator Layer 4 turn wall-clock budget in ms (default 90,000ms). */
   readonly coordinatorTurnBudgetMs?: number;
   /** Enable Worker automatic single finish nudge on end_turn without finish (default true). */
@@ -926,6 +929,15 @@ export async function startAnyProjectsServer(
             ? { promptTimeoutMs: options.promptTimeoutMs }
             : {}),
           ...(options.initTimeoutMs !== undefined ? { initTimeoutMs: options.initTimeoutMs } : {}),
+          ...(options.workerIdleSessionTtlMs !== undefined
+            ? { workerIdleSessionTtlMs: options.workerIdleSessionTtlMs }
+            : {}),
+          ...(options.interactiveIdleSessionTtlMs !== undefined
+            ? { interactiveIdleSessionTtlMs: options.interactiveIdleSessionTtlMs }
+            : {}),
+          ...(options.maxIdleSessions !== undefined
+            ? { maxIdleSessions: options.maxIdleSessions }
+            : {}),
           ...(options.coordinatorTurnBudgetMs !== undefined
             ? { coordinatorTurnBudgetMs: options.coordinatorTurnBudgetMs }
             : {}),

@@ -1011,15 +1011,18 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    process.exit(error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED" ? 0 : 1);
+  });
   void runBridgeCli().then(
     () => {
-      process.exitCode = 0;
+      process.stdout.end(() => process.exit(0));
     },
     (err) => {
       process.stderr.write(
         `[anyprojects-mcp-bridge] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
       );
-      process.exitCode = 1;
+      process.exit(1);
     },
   );
 }
