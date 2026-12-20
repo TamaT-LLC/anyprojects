@@ -2,11 +2,12 @@ import {
   ALL_SUBSCRIPTION_SOURCES,
   type GithubPrSubscriptionEvent,
   isValidCronExpression,
+  type ProjectRepository,
   type SubscriptionConfig,
   type SubscriptionRecord,
   type SubscriptionSource,
 } from "@anyprojects/contracts";
-import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
 import {
   type CreateSubscriptionInput,
@@ -64,6 +65,83 @@ export const DEFAULT_SUBSCRIPTION_DRAFT: SubscriptionDraft = {
   schedule: "0 9 * * 1-5",
   prompt: "",
 };
+
+const GITHUB_PATH = /(?:^|[/@])github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?(?:\/|$)/i;
+
+export function inferGithubRepoSlugs(
+  repositories: readonly ProjectRepository[] | undefined,
+): readonly string[] {
+  const slugs = new Map<string, string>();
+  for (const repo of [...(repositories ?? [])].sort(
+    (a, b) => Number(b.isPrimary) - Number(a.isPrimary),
+  )) {
+    const slug = GITHUB_PATH.exec(repo.rootPath)?.[1];
+    if (
+      slug &&
+      REPO_PATTERN.test(slug) &&
+      !slug.split("/").some((part) => part === "." || part === "..") &&
+      !slugs.has(slug.toLowerCase())
+    )
+      slugs.set(slug.toLowerCase(), slug);
+  }
+  return [...slugs.values()];
+}
+
+const presets = [
+  ["Every hour", "0 * * * *"],
+  ["Daily 9:00", "0 9 * * *"],
+  ["Weekdays 9:00", "0 9 * * 1-5"],
+  ["Weekdays 18:00", "0 18 * * 1-5"],
+  ["Mon 9:00", "0 9 * * 1"],
+] as const;
+
+const SIMPLE_CRON = /^(\d{1,2}) (\*|\d{1,2}) \* \* (\*|1-5|1)$/;
+export function describeCronSchedule(schedule: string): string {
+  const normalized = schedule.trim().split(CRON_WHITESPACE_RE).join(" ");
+  const match = SIMPLE_CRON.exec(normalized);
+  if (match && isValidCronExpression(normalized)) {
+    const minute = String(match[1]).padStart(2, "0");
+    const hour = match[2];
+    const day = match[3];
+    if (hour === "*" && day === "*") return `Every hour at :${minute}`;
+    if (hour !== "*") {
+      const days = day === "*" ? "Every day" : day === "1" ? "Every Monday" : "Weekdays (Mon–Fri)";
+      return `${days} at ${String(hour).padStart(2, "0")}:${minute} local time`;
+    }
+  }
+  return "Custom 5-field schedule (local time)";
+}
+
+export const STARTER_RECIPES = [
+  { label: "Watch PR reviews", draft: { ...DEFAULT_SUBSCRIPTION_DRAFT, name: "PR Review Watch" } },
+  {
+    label: "Investigate CI failures",
+    draft: { ...DEFAULT_SUBSCRIPTION_DRAFT, source: "github_ci", name: "CI Failure Watch" },
+  },
+  {
+    label: "Weekday morning check-in",
+    draft: {
+      ...DEFAULT_SUBSCRIPTION_DRAFT,
+      source: "cron",
+      name: "Weekday Morning Digest",
+      prompt:
+        "Review current Tasks, open PRs/CI status, and Shared Context, then summarize today's top priorities and any blocked items.",
+    },
+  },
+  {
+    label: "Hourly progress check",
+    draft: {
+      ...DEFAULT_SUBSCRIPTION_DRAFT,
+      source: "cron",
+      name: "Hourly Status Check",
+      schedule: "0 * * * *",
+      prompt: "Check active Workers and pending reviews, and summarize anything needing attention.",
+    },
+  },
+] as const;
+
+const chipClass =
+  "max-w-full break-all rounded-full border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:border-sky-500 aria-pressed:border-sky-500 aria-pressed:text-sky-200";
 
 export type SubscriptionDraftResult =
   | { readonly ok: true; readonly name: string; readonly config: SubscriptionConfig }
@@ -159,6 +237,7 @@ export function formatSubscriptionTimestamp(ms: number | null): string {
 }
 
 export interface SubscriptionsPanelProps {
+  readonly repositories?: readonly ProjectRepository[];
   readonly projectId: string | undefined;
   readonly projectName: string | undefined;
   readonly subscriptions: readonly SubscriptionRecord[];
@@ -171,7 +250,29 @@ export interface SubscriptionsPanelProps {
   readonly onDelete: (subscriptionId: string) => void;
 }
 
+const POLL_FEEDBACK_MS = 5000;
+
+function scheduleFeedbackReset(reset: () => void): () => void {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    const signal = AbortSignal.timeout(POLL_FEEDBACK_MS);
+    signal.addEventListener("abort", reset, { once: true });
+    return () => signal.removeEventListener("abort", reset);
+  }
+  if (typeof requestAnimationFrame !== "function") {
+    queueMicrotask(reset);
+    return () => {};
+  }
+  const deadline = performance.now() + POLL_FEEDBACK_MS;
+  const check = (now: number) => {
+    if (now >= deadline) reset();
+    else frame = requestAnimationFrame(check);
+  };
+  let frame = requestAnimationFrame(check);
+  return () => cancelAnimationFrame(frame);
+}
+
 export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
+  const repos = createMemo(() => inferGithubRepoSlugs(props.repositories));
   const [draft, setDraft] = createSignal<SubscriptionDraft>(DEFAULT_SUBSCRIPTION_DRAFT);
   const [deleting, setDeleting] = createSignal<string>();
   const [showForm, setShowForm] = createSignal(false);
@@ -186,6 +287,14 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
   const patchDraft = (patch: Partial<SubscriptionDraft>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
     setSubmitError(null);
+  };
+
+  const selectSource = (source: SubscriptionSource) => {
+    const github = source === "github_pr" || source === "github_ci";
+    patchDraft({
+      source,
+      repo: github && !draft().repo.trim() ? (repos()[0] ?? "") : draft().repo,
+    });
   };
 
   const togglePrEvent = (event: GithubPrSubscriptionEvent, checked: boolean) => {
@@ -230,7 +339,10 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           aria-label="Toggle Create Subscription Form"
           aria-expanded={showForm()}
           disabled={!canEdit()}
-          onClick={() => setShowForm((v) => !v)}
+          onClick={() => {
+            if (!showForm()) selectSource(draft().source);
+            setShowForm(!showForm());
+          }}
           class="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
         >
           {showForm() ? "Cancel" : "+ Subscription"}
@@ -238,12 +350,40 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
       </div>
 
       <p class="ap-help">
-        Send new events to this project. Requests from external sources require individual approval.
+        Wake this project’s <strong>Coordinator</strong> automatically. Local Cron schedules are
+        trusted by default and can start Workers automatically. GitHub PR, GitHub CI and Slack
+        events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before
+        starting Workers.
       </p>
       <Show when={!props.canManage}>
         <p class="rounded-lg border border-zinc-800 bg-zinc-900/50 px-2.5 py-1.5 text-[11px] text-zinc-400">
           You can manage subscriptions from the host or a device with full access.
         </p>
+      </Show>
+
+      <Show when={canEdit() && (showForm() || props.subscriptions.length === 0)}>
+        <div class="space-y-1.5">
+          <p class="text-[11px] font-medium text-zinc-300">
+            Starter recipes · Select one to review before creating
+          </p>
+          <div class="flex flex-wrap gap-1.5">
+            <For each={STARTER_RECIPES}>
+              {(recipe) => (
+                <button
+                  type="button"
+                  class={chipClass}
+                  onClick={() => {
+                    setDraft({ ...recipe.draft, repo: repos()[0] ?? "" });
+                    setSubmitError(null);
+                    setShowForm(true);
+                  }}
+                >
+                  {recipe.label}
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
       </Show>
 
       <Show when={showForm() && canEdit()}>
@@ -258,9 +398,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
               <select
                 aria-label="Subscription Source"
                 value={draft().source}
-                onChange={(ev) =>
-                  patchDraft({ source: ev.currentTarget.value as SubscriptionSource })
-                }
+                onChange={(ev) => selectSource(ev.currentTarget.value as SubscriptionSource)}
                 class={fieldClass}
               >
                 <For each={ALL_SUBSCRIPTION_SOURCES}>
@@ -293,16 +431,37 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             </div>
           </Show>
 
+          <Show when={draft().source === "github_pr" || draft().source === "github_ci"}>
+            <Show when={repos().length > 1}>
+              <div class="flex flex-wrap gap-1">
+                <For each={repos()}>
+                  {(repo) => (
+                    <button
+                      type="button"
+                      class={chipClass}
+                      aria-pressed={draft().repo === repo}
+                      onClick={() => patchDraft({ repo })}
+                    >
+                      {repo}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
+            <input
+              type="text"
+              aria-label="GitHub Repository"
+              placeholder="owner/name"
+              value={draft().repo}
+              onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
+              class={fieldClass}
+            />
+            <p class="ap-help">
+              Polls via local gh CLI every 60s · Only new events after creation trigger.
+            </p>
+          </Show>
           <Switch>
             <Match when={draft().source === "github_pr"}>
-              <input
-                type="text"
-                aria-label="GitHub Repository"
-                placeholder="owner/name"
-                value={draft().repo}
-                onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
-                class={fieldClass}
-              />
               <fieldset aria-label="GitHub PR Events" class="flex flex-wrap gap-2.5">
                 <For each={GITHUB_PR_EVENT_OPTIONS}>
                   {(option) => (
@@ -323,14 +482,6 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             <Match when={draft().source === "github_ci"}>
               <input
                 type="text"
-                aria-label="GitHub Repository"
-                placeholder="owner/name"
-                value={draft().repo}
-                onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
-                class={fieldClass}
-              />
-              <input
-                type="text"
                 aria-label="CI Branch"
                 placeholder="Branch (optional, default branch)"
                 value={draft().branch}
@@ -339,6 +490,11 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
               />
             </Match>
             <Match when={draft().source === "slack"}>
+              <p class="ap-help break-words">
+                For Slack Socket Mode, start the AnyProjects daemon with ANYPROJECTS_SLACK_APP_TOKEN
+                (xapp-…) and ANYPROJECTS_SLACK_BOT_TOKEN (xoxb-…). Find the Channel ID (C…) at the
+                bottom of Slack channel details.
+              </p>
               <input
                 type="text"
                 aria-label="Slack Channel ID"
@@ -359,6 +515,20 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
               </label>
             </Match>
             <Match when={draft().source === "cron"}>
+              <div class="flex flex-wrap gap-1">
+                <For each={presets}>
+                  {([label, schedule]) => (
+                    <button
+                      type="button"
+                      class={chipClass}
+                      aria-pressed={draft().schedule === schedule}
+                      onClick={() => patchDraft({ schedule })}
+                    >
+                      {label}
+                    </button>
+                  )}
+                </For>
+              </div>
               <input
                 type="text"
                 aria-label="Cron Schedule"
@@ -372,7 +542,9 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                 data-cron-valid={cronValid() ? "true" : "false"}
                 class={`block font-mono text-[10.5px] ${cronValid() ? "text-emerald-300" : "text-amber-300"}`}
               >
-                {cronValid() ? "Valid 5-field schedule" : "Invalid: use 5 numeric fields"}
+                {cronValid()
+                  ? describeCronSchedule(draft().schedule)
+                  : "Invalid: use 5 numeric fields"}
               </span>
               <textarea
                 rows={2}
@@ -413,92 +585,115 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
       >
         <ul class="space-y-2">
           <For each={props.subscriptions}>
-            {(sub) => (
-              <li
-                data-subscription-id={sub.id}
-                data-subscription-enabled={sub.enabled ? "true" : "false"}
-                class={`space-y-1.5 rounded-xl border p-2.5 ${
-                  sub.enabled
-                    ? "border-zinc-800/90 bg-zinc-900/60"
-                    : "border-zinc-800/60 bg-zinc-950/60 opacity-75"
-                }`}
-              >
-                <div class="flex items-center justify-between gap-2">
-                  <strong class="min-w-0 text-sm font-medium text-zinc-100">{sub.name}</strong>
-                  <label class="flex shrink-0 items-center gap-1 text-[10.5px] text-zinc-400 select-none">
-                    <input
-                      type="checkbox"
-                      aria-label={`Enable subscription ${sub.name}`}
-                      checked={sub.enabled}
-                      disabled={!canEdit()}
-                      onChange={(ev) => {
-                        const next = ev.currentTarget.checked;
-                        ev.currentTarget.checked = sub.enabled;
-                        props.onToggleEnabled(sub.id, next);
-                      }}
-                      class="accent-emerald-500"
-                    />
-                    {sub.enabled ? "On" : "Off"}
-                  </label>
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <SubscriptionSourceBadge source={sub.source} />
-                  <Show when={isUntrustedSubscription(sub)}>
-                    <UntrustedBadge />
+            {(sub) => {
+              const label = sub.source === "cron" ? "Run now" : "Check now";
+              const [pending, setPending] =
+                createSignal<Pick<SubscriptionRecord, "lastTriggeredAt" | "lastError">>();
+              const requested = () =>
+                pending()?.lastTriggeredAt === sub.lastTriggeredAt &&
+                pending()?.lastError === sub.lastError;
+              let cancel: (() => void) | undefined;
+              onCleanup(() => cancel?.());
+              const request = () => {
+                if (requested()) return;
+                cancel?.();
+                setPending({ lastTriggeredAt: sub.lastTriggeredAt, lastError: sub.lastError });
+                cancel = scheduleFeedbackReset(() => setPending(undefined));
+                props.onPollNow(sub.id);
+              };
+              return (
+                <li
+                  data-subscription-id={sub.id}
+                  data-subscription-enabled={sub.enabled ? "true" : "false"}
+                  class={`space-y-1.5 rounded-xl border p-2.5 ${
+                    sub.enabled
+                      ? "border-zinc-800/90 bg-zinc-900/60"
+                      : "border-zinc-800/60 bg-zinc-950/60 opacity-75"
+                  }`}
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <strong class="min-w-0 text-sm font-medium text-zinc-100">{sub.name}</strong>
+                    <label class="flex shrink-0 items-center gap-1 text-[10.5px] text-zinc-400 select-none">
+                      <input
+                        type="checkbox"
+                        aria-label={`Enable subscription ${sub.name}`}
+                        checked={sub.enabled}
+                        disabled={!canEdit()}
+                        onChange={(ev) => {
+                          const next = ev.currentTarget.checked;
+                          ev.currentTarget.checked = sub.enabled;
+                          props.onToggleEnabled(sub.id, next);
+                        }}
+                        class="accent-emerald-500"
+                      />
+                      {sub.enabled ? "On" : "Off"}
+                    </label>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <SubscriptionSourceBadge source={sub.source} />
+                    <Show when={isUntrustedSubscription(sub)}>
+                      <UntrustedBadge />
+                    </Show>
+                  </div>
+                  <div class="ap-help">{summarizeSubscriptionConfig(sub.config)}</div>
+                  <div class="flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-500">
+                    <span class="ap-help">
+                      {sub.lastTriggeredAt
+                        ? `Last triggered ${formatSubscriptionTimestamp(sub.lastTriggeredAt)}`
+                        : "No events yet"}
+                    </span>
+                  </div>
+                  <div role="status" class="text-[11px] text-sky-200 empty:hidden">
+                    {requested() &&
+                      (sub.source === "cron"
+                        ? "Requested run — check Coordinator"
+                        : "Polling requested…")}
+                  </div>
+                  <Show when={sub.lastError}>
+                    {(err) => (
+                      <div
+                        data-subscription-error="true"
+                        class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words"
+                      >
+                        {err()}
+                      </div>
+                    )}
                   </Show>
-                </div>
-                <div class="ap-help">{summarizeSubscriptionConfig(sub.config)}</div>
-                <div class="flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-500">
-                  <span class="ap-help">
-                    {sub.lastTriggeredAt
-                      ? `Last triggered ${formatSubscriptionTimestamp(sub.lastTriggeredAt)}`
-                      : "No events yet"}
-                  </span>
-                </div>
-                <Show when={sub.lastError}>
-                  {(err) => (
-                    <div
-                      data-subscription-error="true"
-                      class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words"
+                  <div class="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      data-subscription-poll={sub.id}
+                      aria-label={`${label}: ${sub.name}`}
+                      disabled={!canEdit() || !sub.enabled || requested()}
+                      onClick={request}
+                      class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                     >
-                      {err()}
-                    </div>
-                  )}
-                </Show>
-                <div class="flex items-center justify-end gap-1.5">
-                  <button
-                    type="button"
-                    data-subscription-poll={sub.id}
-                    aria-label={`Check now: ${sub.name}`}
-                    disabled={!canEdit() || !sub.enabled}
-                    onClick={() => props.onPollNow(sub.id)}
-                    class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-                  >
-                    Check now
-                  </button>
-                  <button
-                    type="button"
-                    data-subscription-delete={sub.id}
-                    aria-label={`Delete subscription ${sub.name}`}
-                    disabled={!canEdit()}
-                    onClick={() => setDeleting(sub.id)}
-                    class="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
-                  >
-                    Delete
-                  </button>
-                </div>
-                <Show when={deleting() === sub.id}>
-                  <ConfirmAction
-                    title={`Delete “${sub.name}”?`}
-                    description="This removes the subscription. You can switch it off instead to keep its settings."
-                    action="Delete subscription"
-                    disabled={!canEdit()}
-                    onClose={() => setDeleting(undefined)}
-                    onConfirm={() => props.onDelete(sub.id)}
-                  />
-                </Show>
-              </li>
-            )}
+                      {label}
+                    </button>
+                    <button
+                      type="button"
+                      data-subscription-delete={sub.id}
+                      aria-label={`Delete subscription ${sub.name}`}
+                      disabled={!canEdit()}
+                      onClick={() => setDeleting(sub.id)}
+                      class="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                  <Show when={deleting() === sub.id}>
+                    <ConfirmAction
+                      title={`Delete “${sub.name}”?`}
+                      description="This removes the subscription. You can switch it off instead to keep its settings."
+                      action="Delete subscription"
+                      disabled={!canEdit()}
+                      onClose={() => setDeleting(undefined)}
+                      onConfirm={() => props.onDelete(sub.id)}
+                    />
+                  </Show>
+                </li>
+              );
+            }}
           </For>
         </ul>
       </Show>
