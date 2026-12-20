@@ -46,6 +46,7 @@ import {
 } from "./inspector-helpers.js";
 import { formatReminderTime } from "./LeftSidebar.js";
 import { PermissionCard } from "./PermissionCard.js";
+import { ResumeButton } from "./ProjectActivity.js";
 import { UntrustedBadge } from "./subscription-meta.js";
 
 export interface ResolveDecisionFormInput {
@@ -1123,14 +1124,23 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         </section>
       </Show>
 
-      <div class="ap-queue">
+      <div class="ap-queue [&>div+*]:border-t [&>div+*]:border-(--line)">
         <For each={props.activity.waiting}>
           {(thread) => (
-            <button type="button" onClick={() => props.onSelectThread(thread.id)}>
-              <span>{waitingThreadLabel(thread)}</span>
-              {thread.title}
-              <Icon name={ArrowUpRight} size={16} />
-            </button>
+            <div class="flex items-center">
+              <button
+                type="button"
+                class="min-w-0 flex-1"
+                onClick={() => props.onSelectThread(thread.id)}
+              >
+                <span>{waitingThreadLabel(thread)}</span>
+                {thread.title}
+                <Icon name={ArrowUpRight} size={16} />
+              </button>
+              <div class="shrink-0 empty:hidden mr-3 [&>button]:w-auto! [&>button]:min-h-7! max-[650px]:[&>button]:min-h-10! [&>button]:rounded-full! [&>button]:bg-sky-400/10 [&>button]:px-2! [&>button]:py-0.5! [&>button]:text-xs!">
+                <ResumeButton threadId={thread.id} />
+              </div>
+            </div>
           )}
         </For>
         <For each={props.activity.ready}>

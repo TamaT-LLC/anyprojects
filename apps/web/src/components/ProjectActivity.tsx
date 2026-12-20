@@ -10,7 +10,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide";
-import { createMemo, For, Show } from "solid-js";
+import { createContext, createMemo, For, Show, useContext } from "solid-js";
 import {
   chatComparisons,
   type ProjectAction,
@@ -22,6 +22,58 @@ import {
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
 import { TASK_STATUS_META } from "./task-meta.js";
+
+export interface ResumeActions {
+  interrupted: (id: string) => boolean;
+  canResume: (id: string) => boolean;
+  onResumeInterruptedThread: (threadId: string) => void;
+  onResumeAllInterrupted: (threadIds: readonly string[]) => void;
+}
+
+export const ResumeContext = createContext<ResumeActions>();
+
+export function ResumeButton(props: { threadId: string | undefined }) {
+  const actions = useContext(ResumeContext);
+  if (!actions) return null;
+  return (
+    <Show when={props.threadId && actions.interrupted(props.threadId) && props.threadId}>
+      {(id) => (
+        <button
+          type="button"
+          class="ap-link shrink-0 disabled:opacity-50"
+          disabled={!actions.canResume(id())}
+          onClick={(event) => {
+            if (event.detail < 2) actions.onResumeInterruptedThread(id());
+          }}
+        >
+          Resume
+        </button>
+      )}
+    </Show>
+  );
+}
+
+export function ResumeAllButton(props: { threadIds: readonly (string | null | undefined)[] }) {
+  const actions = useContext(ResumeContext);
+  if (!actions) return null;
+  const ids = createMemo(() =>
+    [...new Set(props.threadIds)].filter((id): id is string => !!id && actions.canResume(id)),
+  );
+  return (
+    <Show when={ids().length >= 2}>
+      <button
+        type="button"
+        class="ap-link shrink-0 text-xs"
+        onClick={(event) => {
+          event.preventDefault();
+          if (event.detail < 2) actions.onResumeAllInterrupted(ids());
+        }}
+      >
+        Resume all ({ids().length})
+      </button>
+    </Show>
+  );
+}
 
 function countCompletedWorkers(
   workerThreadIds: readonly string[],
@@ -201,6 +253,9 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
               <Icon name={ListChecks} size={17} class="text-sky-300" />
               <span class="font-medium text-zinc-100">Progress</span>
               <span class="min-w-0 flex-1 truncate text-zinc-400">{rowsData().summary}</span>
+              <ResumeAllButton
+                threadIds={rowIds().map((id) => rowsData().byId.get(id)?.thread?.id)}
+              />
               <Icon name={ChevronDown} size={15} />
             </summary>
             <div class="ap-scroll max-h-52 overflow-y-auto">
@@ -243,6 +298,7 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
                             </span>
                             <span class="text-right text-xs text-zinc-400">{current().status}</span>
                           </button>
+                          <ResumeButton threadId={thread()?.id} />
                           <Show
                             when={(() => {
                               const t = thread();

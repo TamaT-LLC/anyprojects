@@ -11,6 +11,7 @@ import type {
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { groupComparisonTasks, workerAttentionLabel } from "../project-activity.js";
 import { ConflictBadge, collectConflictFiles, ENGINE_META } from "./EngineBadge.js";
+import { ResumeAllButton, ResumeButton } from "./ProjectActivity.js";
 import { repositoryName, threadTarget } from "./RepositoryControls.js";
 import {
   ALL_TASK_STATUSES,
@@ -201,6 +202,7 @@ function TaskCard(props: {
                     </button>
                   )}
                 </Show>
+                <ResumeButton threadId={thread().id} />
                 <span class="truncate text-xs text-zinc-400">
                   {ENGINE_META[thread().preferredEngine].label} ·{" "}
                   {threadTarget(thread(), props.repositories)}
@@ -382,7 +384,7 @@ export function TaskBoard(props: TaskBoardProps) {
   return (
     <section aria-label="Shared Task Board" class="space-y-3">
       {/* Header & Controls */}
-      <div class="flex items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
           <span class="text-[12px] font-semibold tracking-tight text-zinc-100">Tracked Tasks</span>
           <span class="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300">
@@ -390,6 +392,7 @@ export function TaskBoard(props: TaskBoardProps) {
           </span>
         </div>
 
+        <ResumeAllButton threadIds={board().normal.map((task) => task.assignedThreadId)} />
         <div class="flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 p-0.5">
           <button
             type="button"

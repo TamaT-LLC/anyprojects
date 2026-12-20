@@ -556,12 +556,12 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const [single, setSingle] = createSignal(0);
   const [pair, setPair] = createSignal([0, 1]);
   const [decision, setDecision] = createSignal<
-    { threadId: string; revision: string } | "discard"
+    { threadId: string; revision: string } | "discard" | "close"
   >();
   const [pendingId, setPendingId] = createSignal<string>();
   const selected = createMemo(() => {
     const target = decision();
-    return target && target !== "discard" ? entriesById()[target.threadId] : undefined;
+    return target && typeof target !== "string" ? entriesById()[target.threadId] : undefined;
   });
   const canSeePreview = () => props.isConnected && props.canPreview && !isFinalized();
   const sourceFor = (threadId: string) => sources()?.find((item) => item.threadId === threadId);
@@ -613,6 +613,21 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   };
   const stale = (entry: ArenaWorkerEntry) =>
     isArenaDiffStale(entry, fetchedKeys()[entry.threadId] ?? null);
+  const isAnswerOnlyComparison = createMemo(
+    () =>
+      props.arena.status === "ready" &&
+      entries().length > 0 &&
+      entries().every(
+        (entry) =>
+          !entry.hasActiveTurn &&
+          !!entry.thread &&
+          !entry.diffLoading &&
+          !entry.diffError &&
+          !entry.diff?.truncated &&
+          entry.diff?.files.length === 0 &&
+          !stale(entry),
+      ),
+  );
   const locked = (entry: ArenaWorkerEntry) => {
     const ev = evidenceFor(entry.threadId);
     return (
@@ -638,6 +653,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const validDecision = () => {
     const target = decision();
     const entry = selected();
+    if (target === "close") return reviewable() && isAnswerOnlyComparison();
     if (target === "discard") return reviewable();
     return Boolean(
       repository() && entry && target && !locked(entry) && target.revision === revision(entry),
@@ -944,6 +960,14 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           Shared context v{props.arena.contextVersion}
         </p>
       </details>
+      <Show when={reviewable() && isAnswerOnlyComparison()}>
+        <div class="flex flex-wrap items-center justify-between gap-2 bg-sky-950/30 px-4 py-2 text-sm text-zinc-300">
+          No file changes in this comparison — review the answers and close when done
+          <button type="button" class="ap-choose" onClick={() => setDecision("close")}>
+            Done · Close comparison
+          </button>
+        </div>
+      </Show>
       <Show when={!hasSite() && !isFinalized() && view() === "summary" && sources()}>
         <div class="ap-no-preview">
           {!props.canPreview
@@ -1271,7 +1295,8 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       <Show when={decision()}>
         <ArenaDecision
           entry={selected()}
-          discard={decision() === "discard"}
+          discard={decision() === "discard" || decision() === "close"}
+          close={decision() === "close"}
           count={entries().length}
           labelFor={labelFor}
           repositoryPath={repository()?.rootPath}
