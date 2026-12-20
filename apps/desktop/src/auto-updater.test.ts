@@ -1,0 +1,321 @@
+import { createHash } from "node:crypto";
+import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AutoUpdater, bundleRoot, compareSemver, readBuild, systemIO } from "./auto-updater.js";
+import { makeStatus } from "./test-fixtures.js";
+import { DrainSafeUpdateCoordinator } from "./updater.js";
+
+const dirs: string[] = [];
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+});
+const boot = { version: "1.0.0", buildId: "old" };
+const next = { version: "2.0.0", buildId: "new" };
+async function bundle(root: string, build = boot) {
+  const dir = path.join(root, "Contents/Resources/app");
+  for (const name of ["server/cli.js", "desktop/main.js"]) {
+    await fs.mkdir(path.dirname(path.join(dir, name)), { recursive: true });
+    await fs.writeFile(path.join(dir, name), "code");
+  }
+  await fs.writeFile(path.join(dir, "package.json"), JSON.stringify(build));
+}
+async function fixture(mode = "public") {
+  const dataDir = await fs.mkdtemp(path.join(tmpdir(), "ap-update-"));
+  dirs.push(dataDir);
+  const root = path.join(dataDir, "AnyProjects.app");
+  await bundle(root);
+  const zip = "AnyProjects-2.0.0-darwin-arm64.zip";
+  const sums = "SHA256SUMS.txt";
+  const metadata = JSON.stringify({
+    tag_name: "v2.0.0",
+    assets: [zip, sums].map((name) => ({ name })),
+  });
+  const checksum = `${createHash("sha256").update("zip").digest("hex")}  ${zip}\n`;
+  const fetch = vi.fn(async (input: Parameters<fetchGlobal>[0]) => {
+    const url = String(input);
+    if (mode === "private") return new Response(null, { status: 404 });
+    if (url.endsWith(sums)) return new Response(checksum);
+    return new Response(url.endsWith(zip) ? (mode === "tampered" ? "bad" : "zip") : metadata);
+  });
+  const run = vi.fn(async (file: string, args: string[]) => {
+    const last = args.at(-1) ?? "";
+    if (file === "gh" && args[0] === "release") {
+      const dir = args[args.indexOf("--dir") + 1] ?? "";
+      if (args.includes(zip)) await fs.writeFile(path.join(dir, zip), "zip");
+      if (args.includes(sums)) await fs.writeFile(path.join(dir, sums), checksum);
+    }
+    if (file === "/usr/bin/ditto") {
+      const app = path.join(last, "AnyProjects.app");
+      await bundle(app, next);
+      if (mode === "link") await fs.symlink("/tmp", path.join(app, "external"));
+    }
+    if (args[0] === "--verify" && mode === "unsigned") throw new Error("codesign");
+    const team = mode === "downgrade" && last !== root ? "not set" : "TEAM";
+    return {
+      stdout: metadata,
+      stderr: `Identifier=${mode === "wrongId" ? "other" : "com.tamat.anyprojects"}\nTeamIdentifier=${team}\n`,
+    };
+  });
+  const opts = { root, dataDir, boot, repo: "test/repo", arch: "arm64" };
+  const io = { ...systemIO, run, fetch };
+  const auto = new AutoUpdater(opts, io);
+  const check = (status = makeStatus({ buildId: boot.buildId })) =>
+    auto.check(
+      async () => status,
+      true,
+      true,
+      () => {},
+    );
+  return { root, auto, check, run, fetch, opts, io };
+}
+type fetchGlobal = typeof globalThis.fetch;
+describe("desktop updates", () => {
+  it("orders SemVer including numeric prerelease identifiers", () => {
+    for (const [a, b, expected] of [
+      ["v1.10.0", "1.9.0", 1],
+      ["1.0.0-alpha.2", "1.0.0-alpha.10", -1],
+      ["1.0.0", "1.0.0-rc", 1],
+      ["1.0.0+abc", "1.0.0", 0],
+      ["0.1.0", "1.0.0", -1],
+    ] as const)
+      expect(compareSemver(a, b)).toBe(expected);
+    expect(() => compareSemver("../../bad", "1.0.0")).toThrow();
+    expect(bundleRoot("/tmp/A.app/Contents/MacOS/A")).toBe("/tmp/A.app");
+    expect(bundleRoot("/bin/node")).toBeNull();
+  });
+  it("requires consecutive idle observations and persists opt out", async () => {
+    const { auto, root, check, opts, io, fetch } = await fixture();
+    await bundle(root, next);
+    for (const busy of [{ activeTurnCount: 1 }, { pendingPermissionCount: 1 }]) {
+      expect(await check()).toBe(false);
+      expect(await check(makeStatus(busy))).toBe(false);
+      expect(auto.details.source).toBe("local_bundle");
+    }
+    expect(await check()).toBe(false);
+    expect(await check()).toBe(true);
+    await auto.setEnabled(false);
+    expect(await check()).toBe(false);
+    expect(await check()).toBe(false);
+    const fresh = new AutoUpdater(opts, io);
+    await fresh.initialize();
+    expect(fresh.details.autoApplyLocalBuilds).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("detects a stale daemon alone", async () => {
+    const { auto, check } = await fixture();
+    await check(makeStatus({ buildId: "stale" }));
+    expect(auto.details).toMatchObject({ source: "local_bundle", buildId: "old" });
+  });
+  it.each(["public", "private"])("stages %s release without restarting", async (mode) => {
+    const { auto, check, root, run } = await fixture(mode);
+    expect(await check()).toBe(false);
+    expect(auto.details.source).toBe("github_release");
+    expect(run.mock.calls.filter(([file]) => file === "gh")).toHaveLength(
+      mode === "private" ? 2 : 0,
+    );
+    expect(await readBuild(root)).toEqual(boot);
+    await auto.apply(next.version);
+    expect(await readBuild(root)).toEqual(next);
+    expect(await readBuild(`${root}.rollback`)).toEqual(boot);
+    await auto.completed();
+    await expect(fs.stat(`${root}.rollback`)).rejects.toThrow();
+  });
+  it.each([
+    ["tampered", "SHA256"],
+    ["unsigned", "codesign"],
+    ["downgrade", "TeamIdentifier"],
+    ["wrongId", "identity"],
+    ["link", "symlink"],
+  ])("rejects %s", async (mode, message) => {
+    const { auto, check, root } = await fixture(mode);
+    await expect(check()).rejects.toThrow(message);
+    expect(auto.version).toBeNull();
+    expect(await readBuild(root)).toEqual(boot);
+  });
+  it("does not drain an invalid local app or stop when approval arrives during validation", async () => {
+    const { auto, root, check, run } = await fixture();
+    await bundle(root, next);
+    await check();
+    const shutdown = vi.fn(async () => ({ accepted: true as const }));
+    const beginDrain = vi.fn(async () =>
+      makeStatus({ phase: "draining", pendingPermissionCount: 1 }),
+    );
+    const cancelDrain = vi.fn(async () => makeStatus());
+    const coordinator = new DrainSafeUpdateCoordinator({
+      control: {
+        getStatus: async () => makeStatus(),
+        beginDrain,
+        cancelDrain,
+        forceInterruptAndDrain: async () => makeStatus(),
+        shutdown,
+      },
+      service: { waitForExit: async () => true, restart: async () => {} },
+      validateUpdate: (v) => auto.validate(v),
+      applyUpdate: (v) => auto.apply(v),
+    });
+    run.mockRejectedValueOnce(new Error("bad signature"));
+    expect(await coordinator.runUpdate(next.version, true)).toMatchObject({
+      outcome: "failed",
+      stage: "validating",
+    });
+    expect(beginDrain).not.toHaveBeenCalled();
+    expect(await coordinator.runUpdate(next.version, true)).toMatchObject({
+      outcome: "cancelled",
+      reason: "no_longer_idle",
+    });
+    expect(cancelDrain).toHaveBeenCalledOnce();
+    expect(shutdown).not.toHaveBeenCalled();
+  });
+  it("recognizes an unstamped daemon only when the installed app is stamped", async () => {
+    const { auto, check, opts, io, root } = await fixture();
+    await check(makeStatus());
+    expect(auto.details.source).toBe("local_bundle");
+    expect(auto.matchesBuild(makeStatus())).toBe(false);
+    await bundle(root, { ...boot, buildId: "" });
+    const legacy = new AutoUpdater({ ...opts, boot: await readBuild(root) }, io);
+    await legacy.check(
+      async () => makeStatus(),
+      false,
+      false,
+      () => {},
+    );
+    expect(legacy.version).toBeNull();
+  });
+  it("cleans a partially deleted rollback without reading its signature", async () => {
+    const { auto, root, run } = await fixture();
+    const backup = `${root}.rollback`;
+    await fs.mkdir(path.join(backup, "Contents"), { recursive: true });
+    await auto.initialize();
+    expect(auto.details.error).toBeNull();
+    expect(run.mock.calls.every(([, args]) => args.at(-1) === root)).toBe(true);
+    await expect(fs.lstat(backup)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+  it("removes a stale backup at startup and again before replacement", async () => {
+    const { auto, root, check } = await fixture();
+    const backup = `${root}.rollback`;
+    await bundle(backup);
+    await auto.initialize();
+    await expect(fs.lstat(backup)).rejects.toMatchObject({ code: "ENOENT" });
+    await check();
+    await auto.validate(next.version);
+    await bundle(backup, next);
+    await auto.apply(next.version);
+    expect(await readBuild(backup)).toEqual(boot);
+    await auto.rollback();
+    expect(await readBuild(root)).toEqual(boot);
+  });
+  it.each(["missing", "unsigned", "symlink"])(
+    "preserves recovery data when unsafe: %s",
+    async (mode) => {
+      const { auto, root, opts } = await fixture(mode);
+      const backup = `${root}.rollback`;
+      if (mode === "missing") await fs.rm(root, { recursive: true });
+      const target = mode === "symlink" ? path.join(opts.dataDir, "outside") : backup;
+      await bundle(target);
+      if (mode === "symlink") await fs.symlink(target, backup);
+      await auto.initialize();
+      expect(auto.details.error).toBeTruthy();
+      expect(await readBuild(backup)).toEqual(boot);
+    },
+  );
+  it.each(["public", "private"])(
+    "reuses the %s zip on polling and after restarting",
+    async (mode) => {
+      const { auto, check, opts, io, fetch, run } = await fixture(mode);
+      await check();
+      await check();
+      await auto.validate(next.version);
+      expect(run.mock.calls.filter(([file]) => file === "/usr/bin/ditto")).toHaveLength(1);
+      const fresh = new AutoUpdater(opts, io);
+      await fresh.initialize();
+      await fresh.check(
+        async () => makeStatus({ buildId: boot.buildId }),
+        true,
+        false,
+        () => {},
+      );
+      expect(fresh.version).toBe(next.version);
+      const downloads =
+        mode === "private"
+          ? run.mock.calls.filter(
+              ([file, args]) => file === "gh" && args.some((x) => x.endsWith(".zip")),
+            )
+          : fetch.mock.calls.filter(([url]) => String(url).endsWith(".zip"));
+      expect(downloads).toHaveLength(1);
+      expect(await fs.readdir(path.join(opts.dataDir, "updates", next.version))).toHaveLength(1);
+    },
+  );
+  it.each(["readonly", "local"])(
+    "handles %s failures on the correct side of shutdown",
+    async (mode) => {
+      const { root, opts, io, run } = await fixture();
+      const access = vi.fn(async () => {
+        throw new Error("EACCES");
+      });
+      const auto = new AutoUpdater(opts, { ...io, fs: { ...io.fs, access } });
+      if (mode === "local") await bundle(root, next);
+      await auto.check(
+        async () => makeStatus({ buildId: boot.buildId }),
+        true,
+        true,
+        () => {},
+      );
+      const restart = vi.fn(async () => {});
+      const beginDrain = vi.fn(async () => makeStatus({ phase: "draining" }));
+      const shutdown = vi.fn(async () => {
+        run.mockRejectedValueOnce(new Error("bundle changed after drain"));
+        return { accepted: true as const };
+      });
+      const coordinator = new DrainSafeUpdateCoordinator({
+        control: {
+          getStatus: async () => makeStatus(),
+          beginDrain,
+          cancelDrain: async () => makeStatus(),
+          forceInterruptAndDrain: async () => makeStatus(),
+          shutdown,
+        },
+        service: { waitForExit: async () => true, restart },
+        validateUpdate: (v) => auto.validate(v),
+        applyUpdate: (v) => auto.apply(v),
+        rollbackUpdate: () => auto.rollback(),
+        canRestartAfterFailure: () => auto.canRestartAfterFailure,
+      });
+      const result = await coordinator.runUpdate(next.version);
+      expect(result).toMatchObject({ outcome: "failed", daemonRecovered: true });
+      if (mode === "readonly") {
+        expect(access).toHaveBeenCalledWith(path.dirname(root), fs.constants.W_OK);
+        expect(beginDrain).not.toHaveBeenCalled();
+        expect(shutdown).not.toHaveBeenCalled();
+      } else {
+        expect(result).toMatchObject({ stage: "applying", rolledBack: false });
+        expect(shutdown).toHaveBeenCalledOnce();
+        expect(restart).toHaveBeenCalledOnce();
+      }
+    },
+  );
+  it("restores the old app after failed restart", async () => {
+    const { auto, root, check } = await fixture();
+    await check();
+    const restart = vi.fn(async () => {}).mockRejectedValueOnce(new Error("boot failure"));
+    const coordinator = new DrainSafeUpdateCoordinator({
+      control: {
+        getStatus: async () => makeStatus(),
+        beginDrain: async () => makeStatus({ phase: "draining" }),
+        cancelDrain: async () => makeStatus(),
+        forceInterruptAndDrain: async () => makeStatus(),
+        shutdown: async () => ({ accepted: true }),
+      },
+      service: { waitForExit: async () => true, restart },
+      applyUpdate: (version) => auto.apply(version),
+      rollbackUpdate: () => auto.rollback(),
+    });
+    expect(await coordinator.runUpdate(next.version)).toMatchObject({
+      outcome: "failed",
+      rolledBack: true,
+      daemonRecovered: true,
+    });
+    expect(await readBuild(root)).toEqual(boot);
+  });
+});

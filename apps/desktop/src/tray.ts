@@ -2,6 +2,7 @@ import {
   type DaemonStatusSnapshot,
   type DesktopTunnelState,
   LOCAL_DESKTOP_HOST_ID,
+  type DesktopUpdateStatus as TrayUpdateState,
 } from "@anyprojects/contracts";
 
 /**
@@ -19,6 +20,8 @@ export type TrayActionId =
   | "reconnect_host"
   | "start_daemon"
   | "restart_daemon"
+  | "check_updates"
+  | "toggle_auto"
   | "drain_and_update"
   | "cancel_drain"
   | "force_interrupt_drain"
@@ -49,10 +52,7 @@ export type TrayConnection =
   | { readonly kind: "online"; readonly status: DaemonStatusSnapshot }
   | { readonly kind: "offline"; readonly reason?: string };
 
-export type TrayUpdateState =
-  | { readonly kind: "none" }
-  | { readonly kind: "available"; readonly version: string }
-  | { readonly kind: "in_progress"; readonly version: string; readonly stage: string };
+export type { TrayUpdateState };
 
 export interface TrayHostOption {
   readonly id: string;
@@ -307,7 +307,9 @@ function daemonItems(state: TrayState): TrayMenuItem[] {
   const restartable = running && status.activeTurnCount === 0;
   const drainLabel =
     update.kind === "available"
-      ? `Drain & Install Update (v${update.version})`
+      ? update.source === "local_bundle"
+        ? "Apply New Local Build (Drain & Restart)"
+        : `Update to v${update.version} (Drain & Restart)`
       : "Drain & Install Update";
   return [
     action(
@@ -315,7 +317,32 @@ function daemonItems(state: TrayState): TrayMenuItem[] {
       restartable ? "Restart Server Daemon" : "Restart Server Daemon (busy)",
       restartable,
     ),
-    action("drain_and_update", drainLabel, running && update.kind === "available"),
+    ...(update.bootVersion
+      ? [
+          action(
+            "check_updates",
+            update.checking ? "Checking…" : "Check for Updates…",
+            !update.checking,
+          ),
+          action(
+            "toggle_auto",
+            `${update.autoApplyLocalBuilds ? "✓ " : ""}Auto-apply local builds when idle`,
+          ),
+          {
+            kind: "status" as const,
+            id: "update.version",
+            label: `v${update.bootVersion} · ${update.bootBuildId}`,
+          },
+          ...(update.error
+            ? [{ kind: "status" as const, id: "update.error", label: update.error.slice(0, 120) }]
+            : []),
+        ]
+      : []),
+    action(
+      "drain_and_update",
+      drainLabel,
+      running && !update.checking && update.kind === "available",
+    ),
   ];
 }
 
@@ -402,7 +429,14 @@ function isSameTrayUpdate(a: TrayUpdateState, b: TrayUpdateState): boolean {
   if (a === b) {
     return true;
   }
-  if (a.kind !== b.kind) {
+  if (
+    a.kind !== b.kind ||
+    a.source !== b.source ||
+    a.error !== b.error ||
+    a.checking !== b.checking ||
+    a.bootVersion !== b.bootVersion ||
+    a.autoApplyLocalBuilds !== b.autoApplyLocalBuilds
+  ) {
     return false;
   }
   if (a.kind === "none") {

@@ -11,6 +11,7 @@ import type {
   ShutdownParams,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { AutoUpdater, systemIO } from "./auto-updater.js";
 import type {
   ControlClientError,
   DaemonControl,
@@ -62,6 +63,7 @@ interface FakeWindow extends BrowserWindowLike {
 
 function createHarness(
   options: {
+    readonly auto?: AutoUpdater;
     readonly singleInstance?: boolean;
     readonly confirmResult?: boolean;
     readonly initialStatus?: DaemonStatusSnapshot;
@@ -83,6 +85,7 @@ function createHarness(
 
   const host: ElectronHost = {
     app: {
+      relaunch: vi.fn(),
       whenReady: async () => undefined,
       on(event, listener) {
         const list = appListeners.get(event) ?? [];
@@ -260,6 +263,7 @@ function createHarness(
       },
     },
     applyUpdate: async (version) => {
+      await options.auto?.apply(version);
       appliedUpdates.push(version);
     },
     pollIntervalMs: 5,
@@ -268,6 +272,7 @@ function createHarness(
   });
 
   const shell = new AnyProjectsDesktopShell({
+    ...(options.auto ? { auto: options.auto, disablePolling: true } : {}),
     host,
     control,
     daemon,
@@ -336,9 +341,61 @@ describe("buildRendererUrl", () => {
 });
 
 describe("AnyProjectsDesktopShell", () => {
+  it("drains and relaunches only after two idle checks", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "ap-shell-"));
+    const dir = path.join(root, "Contents/Resources/app");
+    for (const name of ["server/cli.js", "desktop/main.js"]) {
+      mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      writeFileSync(path.join(dir, name), "code");
+    }
+    writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ version: "2.0.0", buildId: "new" }),
+    );
+    const run = vi.fn(async () => ({ stdout: "", stderr: "" }));
+    const auto = new AutoUpdater(
+      {
+        root,
+        dataDir: root,
+        repo: "test/repo",
+        arch: "arm64",
+        boot: { version: "1.0.0", buildId: "old" },
+      },
+      { ...systemIO, run },
+    );
+    const h = createHarness({ auto });
+    try {
+      await h.shell.start();
+      await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.checkForUpdates)?.({});
+      expect(h.shell.statusPayload.update.kind).toBe("available");
+      expect(h.appliedUpdates).toEqual([]);
+      await h.shell.checkUpdates(false);
+      expect(h.controlCalls).toContain("drain.begin:update");
+      expect(run).toHaveBeenCalledWith("/usr/bin/codesign", [
+        "--verify",
+        "--deep",
+        "--strict",
+        root,
+      ]);
+      expect(h.host.app.relaunch).toHaveBeenCalledOnce();
+      expect(h.getQuitCount()).toBe(1);
+    } finally {
+      await h.shell.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("quits immediately if another instance already holds the lock", async () => {
-    const h = createHarness({ singleInstance: false });
+    const auto = new AutoUpdater({
+      root: "/unused",
+      dataDir: "/unused",
+      repo: "test/repo",
+      arch: "arm64",
+      boot: { version: "1.0.0", buildId: "a" },
+    });
+    const initialize = vi.spyOn(auto, "initialize").mockResolvedValue(undefined);
+    const h = createHarness({ singleInstance: false, auto });
     await expect(h.shell.start()).resolves.toBe(false);
+    expect(initialize).not.toHaveBeenCalled();
     expect(h.getQuitCount()).toBe(1);
     expect(h.daemonCalls).toEqual([]);
   });

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   accessSync,
@@ -224,10 +225,6 @@ try {
   }
   const { version: pkgVersion } = JSON.parse(readFileSync("apps/desktop/package.json", "utf8"));
   const version = process.env.RELEASE_VERSION?.trim() || pkgVersion;
-  writeFileSync(
-    path.join(dir, "package.json"),
-    JSON.stringify({ name: "anyprojects", version, type: "module", main: "desktop/main.js" }),
-  );
   const options = {
     bundle: true,
     platform: "node",
@@ -257,6 +254,26 @@ try {
     format: "cjs",
     outfile: path.join(dir, "desktop/preload.cjs"),
   });
+  const hash = createHash("sha256");
+  const webFiles = readdirSync(path.join(dir, "web"), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)))
+    .sort();
+  for (const file of ["server/cli.js", "desktop/main.js", "desktop/preload.cjs", ...webFiles]) {
+    hash.update(file).update("\0");
+    hash.update(createHash("sha256").update(readFileSync(path.join(dir, file))).digest());
+  }
+  let prefix = "";
+  try {
+    prefix = execFileSync("git", ["rev-parse", "--short=7", "HEAD"], { encoding: "utf8" }).trim() + "-";
+  } catch {
+    // ソースアーカイブからのビルドでは成果物だけを使う。
+  }
+  const buildId = prefix + hash.digest("hex").slice(0, 12);
+  writeFileSync(
+    path.join(dir, "package.json"),
+    JSON.stringify({ name: "anyprojects", version, buildId, type: "module", main: "desktop/main.js" }),
+  );
   const icons = path.join(tmp, "AnyProjects.iconset");
   mkdirSync(icons);
   for (const n of [16, 32, 128, 256, 512]) {

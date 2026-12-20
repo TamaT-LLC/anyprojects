@@ -1,3 +1,4 @@
+import type { DesktopUpdateStatus } from "@anyprojects/contracts";
 import {
   ALL_ENGINE_IDS,
   ALL_PERMISSION_MODES,
@@ -29,6 +30,7 @@ import {
 } from "@anyprojects/contracts";
 import { Shield } from "lucide";
 import { createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
+import { getUpdateBridge } from "../desktop-bridge.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
@@ -883,6 +885,7 @@ export function ProjectSettingsExtraFields(props: {
 }
 
 export function SettingsTelemetrySections(props: {
+  readonly desktopUpdate?: DesktopUpdateStatus | null;
   readonly connectionStatus: ConnectionStatus;
   readonly reconnectAttempt: number;
   readonly wsUrl: string;
@@ -920,6 +923,50 @@ export function SettingsTelemetrySections(props: {
 
   return (
     <>
+      <Show when={!!props.desktopUpdate?.bootVersion && props.desktopUpdate}>
+        {(update) => (
+          <section
+            aria-label="Desktop updates"
+            class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-200"
+          >
+            <div class="font-semibold">AnyProjects v{update().bootVersion}</div>
+            <div class="font-mono text-zinc-400">Build {update().bootBuildId}</div>
+            <div class="text-zinc-400">
+              Last checked ·{" "}
+              {update().lastCheckedAt
+                ? new Date(update().lastCheckedAt ?? 0).toLocaleString()
+                : "Never"}
+            </div>
+            <Show when={update().error}>
+              <p role="alert" class="wrap-anywhere text-rose-300">
+                {update().error}
+              </p>
+            </Show>
+            <button
+              type="button"
+              class="rounded-md border border-zinc-600 px-3 py-1.5 hover:bg-zinc-800 disabled:opacity-50"
+              disabled={update().checking || update().kind === "in_progress"}
+              onClick={() => void getUpdateBridge()?.checkForUpdates()}
+            >
+              {update().checking ? "Checking…" : "Check for updates"}
+            </button>
+            <label class="flex items-center gap-2">
+              <input
+                type="checkbox"
+                class="accent-sky-500"
+                checked={update().autoApplyLocalBuilds}
+                onChange={(event) => {
+                  const input = event.currentTarget;
+                  const enabled = input.checked;
+                  input.checked = !enabled;
+                  void getUpdateBridge()?.setAutoApplyLocalBuilds(enabled);
+                }}
+              />
+              Auto-apply new local .app builds when idle
+            </label>
+          </section>
+        )}
+      </Show>
       {/* Connection & Turn Telemetry (compact when connected & idle/completed, auto-expanded when active/abnormal) */}
       <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2">
         <details

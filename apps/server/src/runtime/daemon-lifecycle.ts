@@ -28,6 +28,7 @@ const NOTIFICATION_BODY_MAX_CHARS = 280;
 export interface DaemonLifecycleOptions {
   readonly commandQueue: CommandQueue;
   readonly notifications: DesktopNotificationHub;
+  readonly buildId?: string;
   readonly version: string;
   readonly startedAt: number;
   readonly getWsPort: () => number;
@@ -113,6 +114,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       phase: this.phase,
       pid: this.options.pid ?? process.pid,
       version: this.options.version,
+      ...(this.options.buildId ? { buildId: this.options.buildId } : {}),
       protocolVersion: CONTROL_SOCKET_PROTOCOL_VERSION,
       startedAt: this.options.startedAt,
       wsPort: this.options.getWsPort(),

@@ -1,8 +1,11 @@
+import type { DesktopUpdateStatus } from "@anyprojects/contracts";
 import { type DaemonStatusSnapshot, isDaemonDrainReady } from "@anyprojects/contracts";
 import { Show } from "solid-js";
+import { getUpdateBridge } from "../desktop-bridge.js";
 import { formatDrainBannerText } from "../remote-auth.js";
 
 export interface SystemStatusBarProps {
+  readonly desktopUpdate?: DesktopUpdateStatus | null;
   readonly isRemoteSupervisor: boolean;
   readonly remoteDeviceName: string | null;
   readonly daemonStatus: DaemonStatusSnapshot | null;
@@ -43,6 +46,32 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
         </div>
       </Show>
 
+      <Show when={!drainingStatus() && props.desktopUpdate?.kind !== "none" && props.desktopUpdate}>
+        {(update) => (
+          <div
+            role="status"
+            aria-label="Desktop update"
+            class="flex shrink-0 items-center justify-between gap-3 border-b border-sky-500/30 bg-sky-950/45 px-4 py-1.5 text-xs text-sky-100"
+          >
+            <Show when={update().kind === "available"} fallback={updateProgress(update())}>
+              <span>
+                {update().source === "local_bundle"
+                  ? "New local AnyProjects.app build detected on disk"
+                  : updateProgress(update())}
+              </span>
+              <button
+                type="button"
+                class="rounded-md bg-sky-200 px-3 py-1 font-medium text-sky-950 disabled:opacity-50"
+                disabled={update().checking}
+                title="Drains active turns before restarting"
+                onClick={() => void getUpdateBridge()?.drainAndInstallUpdate()}
+              >
+                {update().source === "local_bundle" ? "Apply & Restart" : "Update & Restart"}
+              </button>
+            </Show>
+          </div>
+        )}
+      </Show>
       <Show when={drainingStatus()}>
         {(status) => {
           const ready = () => isDaemonDrainReady(status());
@@ -105,4 +134,10 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
       </Show>
     </>
   );
+}
+
+function updateProgress(update: DesktopUpdateStatus) {
+  if (update.kind === "in_progress")
+    return `Updating AnyProjects · ${update.stage.replaceAll("_", " ")}…`;
+  return update.kind === "available" ? `AnyProjects v${update.version} is ready to install` : "";
 }

@@ -2,8 +2,11 @@ import type {
   DaemonStatusSnapshot,
   DesktopHostMutationResult,
   DesktopHostsSnapshot,
+  DesktopUpdateStatus,
   UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
+
+export type { DesktopUpdateStatus, UpdateDetails } from "@anyprojects/contracts";
 
 /**
  * Typed renderer bridge (Electron preload). This module must stay free of Node-only imports: it
@@ -22,6 +25,8 @@ export const DESKTOP_IPC_CHANNELS = {
   removeHost: "anyprojects:desktop:remove-host",
   reconnectHost: "anyprojects:desktop:reconnect-host",
   pickRepositoryDirectories: "anyprojects:desktop:pick-repository-directories",
+  checkForUpdates: "anyprojects:desktop:check-for-updates",
+  setAutoApplyLocalBuilds: "anyprojects:desktop:auto-apply-local-builds",
   drainAndInstallUpdate: "anyprojects:desktop:drain-and-install-update",
   cancelDrain: "anyprojects:desktop:cancel-drain",
   forceInterruptAndDrain: "anyprojects:desktop:force-interrupt-and-drain",
@@ -34,11 +39,6 @@ export const DESKTOP_IPC_CHANNELS = {
   /** main -> renderer: asks the renderer to open the desktop host manager dialog. */
   openHostsManager: "anyprojects:desktop:open-hosts-manager",
 } as const;
-
-export type DesktopUpdateStatus =
-  | { readonly kind: "none" }
-  | { readonly kind: "available"; readonly version: string }
-  | { readonly kind: "in_progress"; readonly version: string; readonly stage: string };
 
 export interface DesktopStatusPayload {
   readonly daemon: DaemonStatusSnapshot | null;
@@ -81,6 +81,8 @@ export interface AnyProjectsDesktopBridge {
   pickRepositoryDirectories(
     options?: DesktopDirectoryPickerOptions,
   ): Promise<DesktopDirectoryPickerResult>;
+  checkForUpdates(): Promise<DesktopActionResult>;
+  setAutoApplyLocalBuilds(enabled: boolean): Promise<DesktopActionResult>;
   drainAndInstallUpdate(): Promise<DesktopActionResult>;
   cancelDrain(): Promise<DesktopActionResult>;
   forceInterruptAndDrain(reason?: string): Promise<DesktopActionResult>;
@@ -133,6 +135,13 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
         DESKTOP_IPC_CHANNELS.pickRepositoryDirectories,
         options,
       ) as Promise<DesktopDirectoryPickerResult>,
+    checkForUpdates: () =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.checkForUpdates) as Promise<DesktopActionResult>,
+    setAutoApplyLocalBuilds: (enabled: boolean) =>
+      ipc.invoke(
+        DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds,
+        enabled,
+      ) as Promise<DesktopActionResult>,
     drainAndInstallUpdate: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate) as Promise<DesktopActionResult>,
     cancelDrain: () => ipc.invoke(DESKTOP_IPC_CHANNELS.cancelDrain) as Promise<DesktopActionResult>,

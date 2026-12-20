@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from "node:fs";
 import { hydrateLoginShellPath } from "./runtime/login-shell-path.js";
 import { ServerAlreadyRunningError, startAnyProjectsServer } from "./server.js";
 
@@ -41,6 +42,20 @@ function parseArgs(argv: readonly string[]): {
   };
 }
 
+function packagedVersion() {
+  try {
+    const { name, version, buildId } = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    );
+    if (name === "anyprojects" && typeof version === "string") {
+      return { version, ...(typeof buildId === "string" ? { buildId } : {}) };
+    }
+  } catch {
+    // 開発環境では既定値を使う。
+  }
+  return {};
+}
+
 async function main(): Promise<void> {
   hydrateLoginShellPath({ env: process.env });
   const args = parseArgs(process.argv.slice(2));
@@ -50,6 +65,7 @@ async function main(): Promise<void> {
   const startupKeepAlive = setInterval(() => {}, 60_000);
   try {
     const handle = await startAnyProjectsServer({
+      ...packagedVersion(),
       enableCaffeinate: true,
       enableTailscale: true,
       ...(args.host !== undefined ? { host: args.host } : {}),

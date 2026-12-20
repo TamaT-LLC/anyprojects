@@ -1,3 +1,4 @@
+import type { DesktopUpdateStatus } from "@anyprojects/contracts";
 import {
   CHAT_SCOPE,
   type ChatDestination,
@@ -96,7 +97,11 @@ import type { CreateSubscriptionInput } from "./components/subscription-meta.js"
 import { Tour } from "./components/Tour.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
-import { getDesktopHostsBridge, hasDesktopRemoteBootParam } from "./desktop-bridge.js";
+import {
+  getDesktopHostsBridge,
+  getUpdateBridge,
+  hasDesktopRemoteBootParam,
+} from "./desktop-bridge.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
 import { createGithubFileResolver, type LocalFileReference } from "./file-references.js";
 import {
@@ -799,6 +804,25 @@ export function App() {
   const [desktopHostsSnapshot, setDesktopHostsSnapshot] = createSignal<DesktopHostsSnapshot | null>(
     null,
   );
+  const updateApi = mobileBridge === null ? getUpdateBridge() : null;
+  const [updateStatus, setUpdateStatus] = createSignal<DesktopUpdateStatus | null>(null);
+  if (updateApi) {
+    let received = false;
+    onCleanup(
+      updateApi.onStatus(({ update }) => {
+        received = true;
+        setUpdateStatus(update);
+      }),
+    );
+    void updateApi
+      .getStatus()
+      .then(({ update }) => {
+        if (!received) setUpdateStatus(update);
+      })
+      .catch(() => setUpdateStatus(null));
+  }
+  const desktopUpdate = () =>
+    desktopHostsBridge && desktopHostsSnapshot()?.activeHostId !== "local" ? null : updateStatus();
   const [desktopHostsOpen, setDesktopHostsOpen] = createSignal(false);
   let appliedScopeLanding = false;
   let pendingHostWsReset = false;
@@ -3097,6 +3121,7 @@ export function App() {
           />
         </Show>
         <SystemStatusBar
+          desktopUpdate={desktopUpdate()}
           isRemoteSupervisor={isRemoteSupervisor()}
           remoteDeviceName={remoteDeviceName()}
           daemonStatus={store.state.daemonStatus}
@@ -3464,6 +3489,7 @@ export function App() {
             </Show>
           </main>
           <RightInspector
+            desktopUpdate={desktopUpdate()}
             requestVerification={wsClient.requestVerification}
             onHarnessDetected={() => setVerifiedProject(activeProject()?.id)}
             visible={panels.right()}

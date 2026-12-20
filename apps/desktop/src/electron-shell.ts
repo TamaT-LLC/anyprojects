@@ -13,6 +13,7 @@ import {
   LOCAL_WS_TOKEN_QUERY_PARAM,
   type UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
+import type { AutoUpdater } from "./auto-updater.js";
 import { DEFAULT_DAEMON_WS_PORT } from "./constants.js";
 import { ControlClient, type ControlClientError, type DaemonControl } from "./control-client.js";
 import {
@@ -113,6 +114,7 @@ export interface BrowserWindowLike {
 export interface ElectronAppLike {
   whenReady(): Promise<unknown>;
   on(event: "before-quit" | "activate" | "window-all-closed", listener: () => void): void;
+  relaunch?(options?: { args?: readonly string[]; execPath?: string }): void;
   quit(): void;
   requestSingleInstanceLock(): boolean;
   readonly dock?: { setBadge(text: string): void };
@@ -172,6 +174,8 @@ export interface AnyProjectsDesktopShellOptions {
   readonly control: DaemonControl & { close?(): Promise<void> };
   readonly daemon: DesktopDaemonService;
   readonly buildLaunchConfig: () => Promise<LaunchAgentConfig>;
+  readonly auto?: AutoUpdater;
+  readonly disablePolling?: boolean;
   readonly updater: DrainSafeUpdateCoordinator;
   readonly preloadPath: string;
   readonly resolveRendererUrl: (status: DaemonStatusSnapshot | null) => string;
@@ -234,6 +238,7 @@ export class AnyProjectsDesktopShell {
   private update: TrayUpdateState = { kind: "none" };
   private availableVersion: string | null = null;
   private quitting = false;
+  private updateTimer?: NodeJS.Timeout;
   private stopped = false;
   private connectedOnce = false;
   private readonly router: NotificationRouter;
@@ -287,6 +292,8 @@ export class AnyProjectsDesktopShell {
       app.quit();
       return false;
     }
+    // 更新処理中の別インスタンスが保持する退避版を消さないよう、ロック取得後に初期化する。
+    await this.options.auto?.initialize();
     await app.whenReady();
     app.on("before-quit", () => {
       this.quitting = true;
@@ -298,6 +305,17 @@ export class AnyProjectsDesktopShell {
       void this.handleTrayAction(id);
     });
     this.registerIpc();
+    if (this.options.auto) {
+      this.setAvailableUpdate(null);
+      if (!this.options.disablePolling) {
+        const firstReleaseCheck = Date.now() + 30_000;
+        this.updateTimer = setInterval(() => {
+          const last = this.options.auto?.details.lastCheckedAt;
+          const due = last == null ? firstReleaseCheck : last + 4 * 60 * 60 * 1000;
+          void this.checkUpdates(Date.now() >= due);
+        }, 15_000).unref();
+      }
+    }
     this.syncTrayHostSwitcher();
     if (this.isRemoteHostActive()) {
       await this.activateActiveRemoteHost();
@@ -336,6 +354,7 @@ export class AnyProjectsDesktopShell {
   }
 
   openWindow(): void {
+    if (this.options.auto && !this.options.disablePolling) void this.checkUpdates(false);
     const existing = this.window;
     if (existing && !existing.isDestroyed()) {
       existing.show();
@@ -365,6 +384,32 @@ export class AnyProjectsDesktopShell {
     window.focus();
   }
 
+  async checkUpdates(github: boolean, manual = false): Promise<DesktopActionResult> {
+    const auto = this.options.auto;
+    if (
+      !auto ||
+      this.stopped ||
+      this.isRemoteHostActive() ||
+      this.options.updater.busy ||
+      auto.details.checking
+    )
+      return { ok: false, message: "Update check unavailable" };
+    try {
+      const apply = await auto.check(
+        () => this.options.control.getStatus(),
+        github,
+        manual,
+        () => this.setAvailableUpdate(auto.version),
+      );
+      if (apply && !this.stopped && !this.isRemoteHostActive() && auto.details.autoApplyLocalBuilds)
+        await this.runUpdate(true);
+      return { ok: true };
+    } catch (error) {
+      this.logger.warn(`Update check failed: ${describeError(error)}`);
+      return { ok: false, message: describeError(error) };
+    }
+  }
+
   /** Called by the auto-update integration when a downloaded update is ready to install. */
   setAvailableUpdate(version: string | null): void {
     this.availableVersion = version;
@@ -373,17 +418,41 @@ export class AnyProjectsDesktopShell {
     }
   }
 
-  async runUpdate(): Promise<UpdateResult | null> {
+  async runUpdate(idleOnly = false): Promise<UpdateResult | null> {
     const version = this.availableVersion;
-    if (!version || this.options.updater.busy) {
+    if (
+      !version ||
+      this.options.updater.busy ||
+      this.options.auto?.details.checking ||
+      this.isRemoteHostActive() ||
+      this.stopped
+    ) {
       return null;
     }
-    const result = await this.options.updater.runUpdate(version);
+    const result = await this.options.updater.runUpdate(version, idleOnly);
     if (result.outcome === "completed") {
+      const auto = this.options.auto;
+      const relaunch =
+        auto &&
+        (auto.details.source === "github_release" ||
+          auto.details.bootBuildId !== auto.details.buildId);
+      await auto?.completed().catch((error) => this.logger.warn(String(error)));
       this.availableVersion = null;
       this.setUpdateState({ kind: "none" });
       this.logger.info(`updated daemon to v${version}`);
+      if (relaunch) {
+        this.options.host.app.relaunch?.();
+        await this.quitUi();
+      } else if (auto) {
+        this.loadedRendererUrl = null;
+        this.applyStatus(result.status);
+      }
     } else {
+      if (result.outcome === "cancelled" && result.reason === "no_longer_idle") {
+        this.options.auto?.resetIdle();
+      } else {
+        this.options.auto?.failed(result.outcome === "failed" ? result.message : undefined);
+      }
       this.setUpdateState({ kind: "available", version });
       this.logger.warn(`update to v${version} ${result.outcome}: ${JSON.stringify(result)}`);
     }
@@ -614,6 +683,12 @@ export class AnyProjectsDesktopShell {
       case "restart_daemon":
         await this.restartDaemon();
         return;
+      case "check_updates":
+        await this.checkUpdates(true, true);
+        break;
+      case "toggle_auto":
+        await this.setAuto(!this.options.auto?.details.autoApplyLocalBuilds);
+        break;
       case "drain_and_update":
         await this.runUpdate();
         return;
@@ -690,10 +765,13 @@ export class AnyProjectsDesktopShell {
       return;
     }
     this.stopped = true;
+    clearInterval(this.updateTimer);
     this.settleInitialStatusWait();
     await this.stopLocalConnectLoop();
     await this.sshTunnel?.dispose().catch(() => undefined);
     for (const channel of [
+      DESKTOP_IPC_CHANNELS.checkForUpdates,
+      DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds,
       DESKTOP_IPC_CHANNELS.getStatus,
       DESKTOP_IPC_CHANNELS.getLocalWsToken,
       DESKTOP_IPC_CHANNELS.getHosts,
@@ -963,8 +1041,8 @@ export class AnyProjectsDesktopShell {
   }
 
   private setUpdateState(update: TrayUpdateState): void {
-    this.update = update;
-    this.tray?.setUpdate(update);
+    this.update = { ...update, ...this.options.auto?.details };
+    this.tray?.setUpdate(this.update);
     this.broadcastStatus();
   }
 
@@ -985,8 +1063,19 @@ export class AnyProjectsDesktopShell {
     this.window?.webContents.send(DESKTOP_IPC_CHANNELS.navigate, request);
   }
 
+  private async setAuto(enabled: unknown): Promise<DesktopActionResult> {
+    if (typeof enabled !== "boolean" || !this.options.auto || this.isRemoteHostActive())
+      return { ok: false, message: "Invalid update setting" };
+    const result = await this.options.auto.setEnabled(enabled);
+    this.setAvailableUpdate(this.options.auto.version);
+    return result;
+  }
   private registerIpc(): void {
     const { ipcMain } = this.options.host;
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.checkForUpdates, () => this.checkUpdates(true, true));
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds, (_, enabled) =>
+      this.setAuto(enabled),
+    );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () => {
       if (this.isRemoteHostActive()) {
@@ -1018,7 +1107,11 @@ export class AnyProjectsDesktopShell {
       this.pickRepositoryDirectories(options),
     );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, (): DesktopActionResult => {
-      if (!this.availableVersion) {
+      if (
+        !this.availableVersion ||
+        this.options.auto?.details.checking ||
+        this.isRemoteHostActive()
+      ) {
         return { ok: false, message: "no update available" };
       }
       if (this.options.updater.busy) {
@@ -1135,6 +1228,8 @@ export interface CreateDesktopShellOptions {
   readonly preloadPath: string;
   /** Renderer entry (e.g. `file://…/web/index.html`); `?port=` is appended automatically. */
   readonly rendererBaseUrl: string;
+  readonly auto?: AutoUpdater;
+  readonly disablePolling?: boolean;
   readonly applyUpdate: (version: string) => Promise<void>;
   readonly rollbackUpdate?: (version: string) => Promise<void>;
   readonly dataDir?: string;
@@ -1195,6 +1290,14 @@ export function createAnyProjectsDesktopShell(
     control,
     service,
     applyUpdate: options.applyUpdate,
+    ...(options.auto
+      ? {
+          validateUpdate: options.auto.validate.bind(options.auto),
+          canRestartAfterFailure: () => options.auto?.canRestartAfterFailure ?? false,
+        }
+      : {}),
+    requireVersionMatch: !!options.auto,
+    matchesBuild: (status) => !options.auto || options.auto.matchesBuild(status),
     ...(options.rollbackUpdate ? { rollbackUpdate: options.rollbackUpdate } : {}),
     onProgress: (progress) => shell?.handleUpdateProgress(progress),
   });
@@ -1204,6 +1307,7 @@ export function createAnyProjectsDesktopShell(
     daemon: launchd,
     buildLaunchConfig,
     updater,
+    ...(options.auto ? { auto: options.auto, disablePolling: !!options.disablePolling } : {}),
     preloadPath: options.preloadPath,
     resolveRendererUrl: (status) =>
       buildRendererUrl(options.rendererBaseUrl, status?.wsPort ?? wsPort, getLocalWsToken()),
