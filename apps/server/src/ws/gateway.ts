@@ -75,6 +75,7 @@ import {
   CommandQueueError,
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
+import { readArtifact, scanCatalog, verificationRoot } from "../verification/catalog.js";
 import {
   ArenaPreviewSession,
   buildInlineArenaPreviews,
@@ -1031,6 +1032,16 @@ function isClientFrame(value: unknown): value is ClientFrame {
     return false;
   }
   const obj = value as { t?: unknown; requestId?: unknown; commandId?: unknown; arenaId?: unknown };
+  if (obj.t === "requestVerificationCatalog" || obj.t === "requestVerificationArtifact") {
+    const f = value as { repoId?: unknown; threadId?: unknown; path?: unknown };
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      (f.repoId === undefined || isValidMediaRequestId(f.repoId)) &&
+      (f.threadId === undefined || isValidMediaRequestId(f.threadId)) &&
+      (obj.t === "requestVerificationCatalog" ||
+        (typeof f.path === "string" && f.path.length <= 1024))
+    );
+  }
   if (obj.t === "filePreview.request") {
     return (
       isValidMediaRequestId(obj.requestId) &&
@@ -2744,6 +2755,10 @@ export class WsGateway {
       case "requestBody":
         this.handleRequestBody(client, parsed.mid);
         break;
+      case "requestVerificationCatalog":
+      case "requestVerificationArtifact":
+        void this.handleVerification(client, parsed);
+        break;
       case "requestArenaPreview":
         void this.handlePreview(client, parsed);
         break;
@@ -2956,6 +2971,47 @@ export class WsGateway {
     this.previewClients.delete(client);
     client.preview?.close();
     client.preview = null;
+  }
+
+  private async handleVerification(
+    client: ClientSubscriptionState,
+    frame: Extract<
+      ClientFrame,
+      { t: "requestVerificationCatalog" | "requestVerificationArtifact" }
+    >,
+  ) {
+    const { projectId } = client;
+    if (!client.subscribed || projectId === CHAT_SCOPE) return;
+    const resolve = () => verificationRoot(this.commandQueue.getState(), projectId, frame);
+    const target = await resolve();
+    const { requestId } = frame;
+    const respond = async (response: ServerFrame) => {
+      const current = await resolve();
+      if (
+        client.subscribed &&
+        client.projectId === projectId &&
+        client.ws.readyState === WebSocket.OPEN &&
+        current?.root === target?.root &&
+        current?.repoId === target?.repoId
+      )
+        this.sendFrame(client.ws, response);
+    };
+    if (frame.t === "requestVerificationCatalog" && target) {
+      const catalog = await scanCatalog(target).catch(() => null);
+      if (catalog) {
+        await respond({ t: "verificationCatalog", requestId, catalog });
+        return;
+      }
+    }
+    const path = frame.t === "requestVerificationArtifact" ? frame.path : "";
+    const content = target && path ? await readArtifact(target.root, path).catch(() => null) : null;
+    await respond({
+      t: "verificationArtifact",
+      requestId,
+      path,
+      content,
+      ...(content === null && { error: "Verification unavailable" }),
+    });
   }
 
   private async handlePreview(

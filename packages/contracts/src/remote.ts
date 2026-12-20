@@ -268,6 +268,8 @@ export function isClientFrameAllowedForAuthContext(
     case "requestEngineUsage":
     case "subscribe":
     case "requestBody":
+    case "requestVerificationCatalog":
+    case "requestVerificationArtifact":
     case "requestDiff":
     case "clientPresence":
     case "media.issueTicket":

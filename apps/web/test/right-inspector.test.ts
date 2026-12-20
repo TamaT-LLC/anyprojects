@@ -293,6 +293,7 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
             epoch: "e1",
             seq: 1,
             activeProject: project,
+            requestVerification: async () => null,
             localProjectsPath: null,
             localChatsPath: null,
             repositories: [repo],
@@ -439,7 +440,7 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
         transform(code, id) {
           if (id === rightInspectorPath) {
             const next = code.replace(
-              /import\("\.\/(InspectorInboxPanel|TaskBoard|SharedContextPanel|DiffViewer|SubscriptionsPanel|RemoteAccessPanel|SettingsPanels)\.js"\)/g,
+              /import\("\.\/(InspectorInboxPanel|TaskBoard|SharedContextPanel|DiffViewer|FormalVerificationPanel|SubscriptionsPanel|RemoteAccessPanel|SettingsPanels)\.js"\)/g,
               'globalThis.__rightInspectorLazyLoader("$1")',
             );
             return { code: next, map: null };
@@ -508,6 +509,7 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
         ["tasks", "TaskBoard", "Loading tasks…"],
         ["context", "SharedContextPanel", "Loading context…"],
         ["diff", "DiffViewer", "Loading changes…"],
+        ["verify", "FormalVerificationPanel", "Loading verification…"],
         ["subs", "SubscriptionsPanel", "Loading subscriptions…"],
         ["remote", "RemoteAccessPanel", "Loading remote access…"],
       ];

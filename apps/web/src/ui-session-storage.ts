@@ -44,6 +44,7 @@ const VALID_RIGHT_TABS = new Set<string>([
   "tasks",
   "context",
   "diff",
+  "verify",
   "subs",
   "remote",
   "settings",

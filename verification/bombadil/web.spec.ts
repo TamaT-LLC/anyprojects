@@ -1557,6 +1557,12 @@ const openTaskBoardTabActions = actions(() => [switchRightTab("tasks")]).when(
     pageSnapshot.current.activeRightTab !== "tasks",
 );
 
+const openVerificationTabActions = actions(() => [switchRightTab("verify")]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveProject &&
+    pageSnapshot.current.activeRightTab !== "verify",
+);
 const openSharedContextTabActions = actions(() => [switchRightTab("context")]).when(
   () =>
     pageSnapshot.current.isConnected &&
@@ -1698,6 +1704,7 @@ const explorationActions = weighted([
   [28, openTaskBoardTabActions],
   [30, taskBoardActions],
   [28, openSharedContextTabActions],
+  [28, openVerificationTabActions],
   [32, sharedContextActions],
   [26, openDiffTabActions],
   [26, diffAndPrActions],

@@ -245,7 +245,12 @@ export function resolveMobileNavTab(input: {
     return "projects";
   }
   if (input.rightOpen) {
-    if (input.rightTab === "tasks" || input.rightTab === "diff" || input.rightTab === "context") {
+    if (
+      input.rightTab === "tasks" ||
+      input.rightTab === "diff" ||
+      input.rightTab === "context" ||
+      input.rightTab === "verify"
+    ) {
       return "work";
     }
     return "inbox";
@@ -1985,6 +1990,34 @@ export function App() {
   };
 
   const isConnected = () => wsClient?.status() === "connected";
+  const [verifiedProject, setVerifiedProject] = createSignal<string>();
+  const verificationKey = createMemo(() =>
+    isConnected()
+      ? repositories()
+          .map((r) => r.id)
+          .join(",")
+      : "",
+  );
+  createEffect(() => {
+    const key = verificationKey();
+    setVerifiedProject(undefined);
+    if (!key) return;
+    const pid = store.state.projectId;
+    let disposed = false;
+    onCleanup(() => {
+      disposed = true;
+    });
+    void (async () => {
+      for (const repoId of key.split(",")) {
+        if (disposed) return;
+        const reply = await wsClient.requestVerification({ repoId });
+        if (reply?.t === "verificationCatalog" && reply.catalog.hasHarness) {
+          if (!disposed && pid) setVerifiedProject(pid);
+          break;
+        }
+      }
+    })();
+  });
   const isWorkspaceCurrent = () => isConnected() && (wsClient?.isMobileWorkspaceCurrent() ?? false);
   const mobileSyncNotice = () =>
     mobileBridge !== null && !isWorkspaceCurrent()
@@ -2968,7 +3001,9 @@ export function App() {
       }
       const current = rightTab();
       openPanel(
-        current === "tasks" || current === "diff" || current === "context" ? current : "tasks",
+        current === "tasks" || current === "diff" || current === "context" || current === "verify"
+          ? current
+          : "tasks",
       );
     }
   };
@@ -3199,6 +3234,9 @@ export function App() {
             data-arena-status={selectedArena()?.status}
           >
             <WorkspaceHeader
+              hasFormalVerification={
+                !!verifiedProject() && verifiedProject() === store.state.projectId
+              }
               panels={panels}
               usageSummary={usageFooterSummary()}
               onOpenUsage={openUsagePopover}
@@ -3426,6 +3464,8 @@ export function App() {
             </Show>
           </main>
           <RightInspector
+            requestVerification={wsClient.requestVerification}
+            onHarnessDetected={() => setVerifiedProject(activeProject()?.id)}
             visible={panels.right()}
             onClose={panels.close}
             onOpenUsage={openUsagePopover}

@@ -1,0 +1,159 @@
+.fv,
+.fv-detail,
+.fv-models {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.fv {
+  color: #ced9e7;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.fv-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.fv :is(button, select) {
+  min-height: 32px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 9px;
+  background: #19222e;
+  border: 1px solid #344252;
+  border-radius: 8px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.fv select {
+  flex: 1 1 130px;
+  text-overflow: ellipsis;
+}
+.fv-detail > select {
+  flex: none;
+  width: 100%;
+}
+.fv-models button {
+  flex: none;
+}
+.fv button:hover,
+.fv button[aria-pressed="true"] {
+  background: #183653;
+  border-color: #438bc5;
+  color: #ceebff;
+}
+.fv button:disabled {
+  opacity: 0.48;
+}
+.fv-info:where(:empty),
+.fv-models {
+  display: none;
+}
+.fv-info,
+.fv-tags {
+  color: #80d9bd;
+}
+.fv-tags span {
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: #122e2d;
+}
+.fv-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: 96vw;
+  height: 94dvh;
+  max-width: none;
+  max-height: none;
+  overflow: auto;
+  background: #10151d;
+  border: 1px solid #344252;
+  border-radius: 16px;
+  padding: 20px;
+  color: #e4edf9;
+}
+.fv-dialog::backdrop {
+  background: #02060bc9;
+}
+.fv-dialog .fv-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 22%) minmax(0, 1fr);
+  gap: 16px;
+}
+.fv-dialog .fv-models {
+  display: flex;
+  gap: 6px;
+  max-height: 75dvh;
+  overflow: auto;
+}
+
+.fv-dialog .fv-list {
+  display: none;
+}
+.fv-canvas,
+.fv-document {
+  overflow: auto;
+  background: #101722;
+  border-radius: 12px;
+  border: 1px solid #2b3a4e;
+  overscroll-behavior: contain;
+}
+.fv-document {
+  padding: 14px;
+  max-height: 62dvh;
+}
+.fv-document pre {
+  font-size: 12px;
+  white-space: pre;
+}
+.fv-canvas {
+  height: clamp(260px, 40dvh, 520px);
+  cursor: grab;
+  user-select: none;
+  background-image: radial-gradient(#263549 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+.fv-canvas svg {
+  display: block;
+  max-width: none;
+  max-height: none;
+  margin: auto;
+}
+.fv-canvas g[role="button"] {
+  cursor: pointer;
+}
+.fv-dialog .fv-canvas {
+  height: calc(94dvh - 268px);
+  min-height: 290px;
+}
+.fv li {
+  padding-block: 6px;
+  border-bottom: 1px solid #344252;
+}
+@media (max-width: 760px) {
+  .fv-dialog {
+    width: 100vw;
+    height: 100dvh;
+    border-radius: 0;
+    padding: max(12px, env(safe-area-inset-top)) 10px max(12px, env(safe-area-inset-bottom));
+  }
+  .fv-dialog .fv-layout,
+  .fv-dialog .fv-list {
+    display: block;
+  }
+  .fv-dialog .fv-models {
+    display: none;
+  }
+  .fv-dialog .fv-canvas {
+    height: 56dvh;
+  }
+  .fv :is(button, select) {
+    min-height: 36px;
+  }
+}

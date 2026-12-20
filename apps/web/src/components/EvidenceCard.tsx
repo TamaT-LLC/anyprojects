@@ -49,6 +49,7 @@ function formatVerdictLabel(verdict: ReviewVerdictKind): string {
 }
 
 export interface EvidenceCardProps {
+  readonly onOpenFormalVerification?: (() => void) | undefined;
   readonly threadId?: string | undefined;
   readonly evidence: ThreadEvidenceState;
   readonly isConnected: boolean;
@@ -126,6 +127,19 @@ export function EvidenceCard(props: EvidenceCardProps) {
           <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             Evidence
           </span>
+          <Show when={props.onOpenFormalVerification}>
+            <button
+              type="button"
+              class="ap-link"
+              classList={{
+                "rounded-md bg-sky-900 px-2 py-1 text-sky-100":
+                  !!run()?.testDelta?.verificationSurfaceTouched,
+              }}
+              onClick={() => props.onOpenFormalVerification?.()}
+            >
+              Formal specs
+            </button>
+          </Show>
           <span
             data-evidence-badge="true"
             data-evidence-status={props.evidence.status}

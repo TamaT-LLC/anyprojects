@@ -9,6 +9,7 @@ import {
   ListChecks,
   PanelLeft,
   PanelRight,
+  ShieldCheck,
   SquarePen,
   Target,
 } from "lucide";
@@ -105,12 +106,12 @@ export function createWorkspacePanels() {
 const shortcuts = [
   { id: "tasks", label: "Tasks", icon: ListChecks },
   { id: "context", label: "Context", icon: BookOpen },
+  { id: "verify", label: "Verify", icon: ShieldCheck },
   { id: "diff", label: "Changes", icon: GitPullRequest },
 ] as const;
 
-const NO_DIFF_SHORTCUTS = [shortcuts[0], shortcuts[1]] as const;
-
 export function WorkspaceHeader(props: {
+  hasFormalVerification?: boolean;
   canEdit: boolean;
   movingChat: boolean;
   onNewChat: () => void;
@@ -248,7 +249,13 @@ export function WorkspaceHeader(props: {
           </button>
         </Show>
         <Show when={props.projectName}>
-          <For each={!props.arenaTitle && !chat() ? shortcuts : NO_DIFF_SHORTCUTS}>
+          <For
+            each={shortcuts.filter((tool) =>
+              tool.id === "verify"
+                ? props.hasFormalVerification
+                : tool.id !== "diff" || (!props.arenaTitle && !chat()),
+            )}
+          >
             {(tool) => (
               <button
                 type="button"

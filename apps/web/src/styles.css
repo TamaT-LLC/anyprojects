@@ -144,7 +144,8 @@
   width: clamp(388px, 32vw, 540px);
   border-left: 1px solid var(--line);
 }
-.ap-inspector[data-panel="diff"] {
+.ap-inspector[data-panel="diff"],
+.ap-inspector[data-panel="verify"] {
   width: clamp(405px, 40vw, 780px);
 }
 .ap-main,
@@ -848,11 +849,13 @@
     width: min(300px, 90%);
   }
   .ap-inspector,
-  .ap-inspector[data-panel="diff"] {
+  .ap-inspector[data-panel="diff"],
+  .ap-inspector[data-panel="verify"] {
     right: 0;
     width: min(480px, 100%);
   }
-  .ap-inspector[data-panel="diff"] {
+  .ap-inspector[data-panel="diff"],
+  .ap-inspector[data-panel="verify"] {
     width: min(660px, 100%);
   }
 }
