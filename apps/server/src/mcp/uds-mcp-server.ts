@@ -166,7 +166,8 @@ const LIST_FILES_TIMEOUT_MS = 1500;
 const SEARCH_FILES_DEFAULT_MAX_RESULTS = 50;
 const SEARCH_FILES_MAX_RESULTS = 200;
 const SEARCH_FILES_MAX_QUERY_LENGTH = 512;
-const SEARCH_FILES_MAX_FILE_BYTES = 256 * 1024;
+const SEARCH_FILES_MAX_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_SKIPPED_FILE_DETAILS = 20;
 const SEARCH_FILES_BINARY_PROBE_BYTES = 8 * 1024;
 const SEARCH_FILES_MAX_LINE_CHARS = 240;
 const SEARCH_FILES_TRAVERSAL_TIMEOUT_MS = 1200;
@@ -1860,6 +1861,34 @@ export class UdsMcpServer {
     };
   }
 
+  private async resolveReviewTree(
+    state: ReturnType<CommandQueue["getState"]>,
+    threadId: string,
+    provided?: string,
+  ): Promise<string | null> {
+    const thread = state.threads[threadId];
+    const repo = thread?.repoId ? state.repositories[thread.repoId] : undefined;
+    if (!repo || repo.projectId !== thread?.projectId) return provided || null;
+    const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId, repo.id);
+    const path = worktree?.repoId === repo.id ? worktree.worktreePath : undefined;
+    if (provided) {
+      return (
+        (await this.gitWorktree.resolveTreeHash(
+          path && existsSync(path) ? path : repo.rootPath,
+          provided,
+        )) ?? provided
+      );
+    }
+    if (thread.latestCheckpointRef) {
+      const tree = await this.gitWorktree.resolveTreeHash(
+        repo.rootPath,
+        thread.latestCheckpointRef,
+      );
+      if (tree) return tree;
+    }
+    return path ? this.gitWorktree.resolveTreeHash(path, "HEAD") : null;
+  }
+
   private async handleInspectWorker(
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
@@ -1927,6 +1956,7 @@ export class UdsMcpServer {
       finishNextSteps: worker.finishNextSteps,
       latestCheckpointSummary: worker.latestCheckpointSummary,
       latestCheckpointRef: worker.latestCheckpointRef,
+      targetTreeHash: await this.resolveReviewTree(state, workerThreadId),
       conflictThreadIds: worker.conflictThreadIds,
       recentMessages,
       mediaArtifacts,
@@ -2271,6 +2301,7 @@ export class UdsMcpServer {
     return {
       baseSha: result.baseSha,
       targetSha: result.targetSha,
+      targetTreeHash: await this.gitWorktree.resolveTreeHash(diffRepoPath, result.targetSha),
       diff: result.diff,
       truncated: result.truncated,
       byteLength: result.byteLength,
@@ -2531,6 +2562,13 @@ export class UdsMcpServer {
       [];
     let searchedFiles = 0;
     let skippedFiles = 0;
+    type SkipReason = "too_large" | "binary" | "unreadable";
+    const skippedFileDetails: { file: string; reason: SkipReason }[] = [];
+    function recordSkip(file: string, reason: SkipReason) {
+      skippedFiles += 1;
+      if (skippedFileDetails.length < MAX_SKIPPED_FILE_DETAILS)
+        skippedFileDetails.push({ file, reason });
+    }
 
     for (const relPath of candidateRelPaths) {
       if (Date.now() > deadline) {
@@ -2549,14 +2587,14 @@ export class UdsMcpServer {
         requireCanonicalRoot: true,
       });
       if (!opened.ok) {
-        skippedFiles += 1;
+        recordSkip(relPath, opened.reason === "too_large" ? "too_large" : "unreadable");
         continue;
       }
       let buf: Buffer;
       try {
         buf = await opened.handle.readFile();
       } catch {
-        skippedFiles += 1;
+        recordSkip(relPath, "unreadable");
         continue;
       } finally {
         await opened.handle.close().catch(() => undefined);
@@ -2564,7 +2602,7 @@ export class UdsMcpServer {
 
       const probeLen = Math.min(buf.length, SEARCH_FILES_BINARY_PROBE_BYTES);
       if (buf.subarray(0, probeLen).includes(0)) {
-        skippedFiles += 1;
+        recordSkip(relPath, "binary");
         continue;
       }
 
@@ -2599,6 +2637,7 @@ export class UdsMcpServer {
       matches,
       searchedFiles,
       skippedFiles,
+      ...(skippedFiles > 0 ? { skippedFileDetails } : {}),
       truncated,
     };
   }
@@ -2858,7 +2897,6 @@ export class UdsMcpServer {
       );
     }
     const targetThreadId = requireNonEmptyString(args, "targetThreadId");
-    const targetTreeHash = requireNonEmptyString(args, "targetTreeHash");
     const rawVerdict = requireNonEmptyString(args, "verdict") as ReviewVerdictKind;
     if (!VALID_REVIEW_VERDICTS.has(rawVerdict)) {
       throw new Error(
@@ -2925,6 +2963,17 @@ export class UdsMcpServer {
       );
     }
 
+    const targetTreeHash = await this.resolveReviewTree(
+      state,
+      targetThreadId,
+      optionalString(args, "targetTreeHash")?.trim(),
+    );
+    if (!targetTreeHash) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot resolve targetTreeHash for ${targetThreadId} from latestCheckpointRef or worktree HEAD`,
+      );
+    }
     const reviewerFamily =
       reviewerThread.routing?.family ??
       inferModelFamily(reviewerThread.preferredEngine, reviewerThread.preferredModel);

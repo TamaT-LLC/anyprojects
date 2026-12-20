@@ -4012,12 +4012,10 @@ export class SessionManager {
           worktree?.worktreePath ??
           fallbackWorktreePath ??
           join(repo.rootPath, ".anyprojects-removed-worktree");
-        const targetBranchName =
-          effect.payload.preserveBranch === true
-            ? null
-            : (worktree?.branchName ?? fallbackBranchName);
+        const candidateBranchName = worktree?.branchName ?? fallbackBranchName;
+        const preserveBranch = effect.payload.preserveBranch === true;
         try {
-          if (effect.payload.preserveBranch === true && existsSync(targetWorktreePath)) {
+          if (preserveBranch && existsSync(targetWorktreePath)) {
             const cp = await this.gitCheckpoint.createCheckpointChecked({
               repoId: repo.id,
               threadId,
@@ -4038,7 +4036,8 @@ export class SessionManager {
             repoPath: repo.rootPath,
             repoId: repo.id,
             worktreePath: targetWorktreePath,
-            branchName: targetBranchName,
+            branchName: preserveBranch ? null : candidateBranchName,
+            pruneMergedBranchName: preserveBranch ? candidateBranchName : null,
             force: force ?? true,
           });
           await this.gitCheckpoint
