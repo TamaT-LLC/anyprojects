@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ALL_PERMISSION_MODES, CHAT_SCOPE, type Command } from "@anyprojects/contracts";
@@ -34,6 +34,90 @@ describe("Permission Mode", () => {
       worktreePath,
       rawInput,
     });
+  it("Coordinator は作業ツリーがなくても相対パスを読み取り・検索できる", () => {
+    for (const toolKind of ["read", "search"]) {
+      expect(
+        evaluatePermissionPolicy({
+          role: "coordinator",
+          trustLevel: "untrusted",
+          worktreePath: null,
+          toolName: toolKind,
+          toolKind,
+          rawInput: { path: "rehydration/transcript.txt" },
+        }),
+      ).toBe("auto_allow");
+    }
+  });
+  it("信頼済みの読み取りだけを同一プロジェクトの他の作業ツリーに広げる", () => {
+    const own = fixture();
+    const sibling = fixture();
+    const secondSibling = fixture();
+    const other = fixture();
+    for (const dir of [own, sibling, secondSibling, other])
+      writeFileSync(join(dir, "file"), "test");
+    symlinkSync(other, join(sibling, "outside"));
+    const reviewer = {
+      role: "worker",
+      readOnly: true,
+      trustLevel: "trusted",
+      worktreePath: own,
+      toolName: "Read",
+      toolKind: "read",
+      additionalReadableRoots: [sibling, secondSibling],
+      rawInput: { file_path: join(sibling, "file") },
+    } as const;
+    expect(evaluatePermissionPolicy(reviewer)).toBe("auto_allow");
+    for (const role of ["worker", "coordinator"] as const) {
+      const caller = { ...reviewer, role, readOnly: false };
+      for (const dir of [sibling, secondSibling]) {
+        expect(
+          evaluatePermissionPolicy({ ...caller, rawInput: { file_path: join(dir, "file") } }),
+        ).toBe("auto_allow");
+      }
+      expect(
+        evaluatePermissionPolicy({
+          ...caller,
+          toolKind: "search",
+          rawInput: { paths: ["file", join(sibling, "file"), join(secondSibling, "file")] },
+        }),
+      ).toBe("auto_allow");
+      expect(evaluatePermissionPolicy({ ...caller, trustLevel: "untrusted" })).toBe(
+        role === "coordinator" ? "auto_allow" : "escalate",
+      );
+    }
+    expect(evaluatePermissionPolicy({ ...reviewer, trustLevel: "untrusted" })).toBe("escalate");
+    expect(evaluatePermissionPolicy({ ...reviewer, role: "chat", readOnly: false })).toBe(
+      "escalate",
+    );
+    for (const path of [
+      join(other, "file"),
+      "/etc/hosts",
+      join(sibling, "outside", "file"),
+      "../file",
+    ]) {
+      expect(
+        evaluatePermissionPolicy({
+          ...reviewer,
+          rawInput: { paths: [join(secondSibling, "file"), path] },
+        }),
+      ).toBe("escalate");
+    }
+    for (const toolKind of ["write", "edit", "delete", "move", "execute"]) {
+      for (const dir of [own, sibling]) {
+        expect(
+          evaluatePermissionPolicy({
+            ...reviewer,
+            toolKind,
+            toolName: toolKind,
+            rawInput: { path: join(dir, "file") },
+          }),
+        ).toBe("deny_coordinator");
+      }
+      expect(
+        evaluatePermissionPolicy({ ...reviewer, readOnly: false, toolName: toolKind, toolKind }),
+      ).toBe("escalate");
+    }
+  });
   it("Antigravity の通常実行だけを許可する", () => {
     const input = {
       CommandLine: "git status && pnpm test",

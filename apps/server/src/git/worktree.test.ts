@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -46,3 +46,43 @@ it.each([
     }
   },
 );
+
+it("git_diff は baseRef と targetRef の両方で tree SHA を受け付ける", async () => {
+  const repoPath = mkdtempSync(join(tmpdir(), "ap-tree-"));
+  try {
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoPath,
+        encoding: "utf8",
+        env: createIsolatedGitEnv(),
+      }).trim();
+    git("init", "-b", "main");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.org",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "base",
+    );
+    const base = git("rev-parse", "HEAD");
+    writeFileSync(join(repoPath, "change"), "new line\n");
+    git("add", "change");
+    const tree = git("write-tree");
+    const service = new GitWorktreeService();
+    const forward = await service.getGitDiff({ repoPath, baseRef: "main", targetRef: tree });
+    expect(forward.baseSha).toBe(base);
+    expect(forward.targetSha).toBe(tree);
+    expect(forward.diff).toContain("+new line");
+    const reverse = await service.getGitDiff({ repoPath, baseRef: tree });
+    expect(reverse.baseSha).toBe(tree);
+    expect(reverse.diff).toContain("-new line");
+    await expect(
+      service.getGitDiff({ repoPath, baseRef: git("rev-parse", ":change") }),
+    ).rejects.toThrow("Invalid baseRef");
+  } finally {
+    rmSync(repoPath, { recursive: true, force: true });
+  }
+});

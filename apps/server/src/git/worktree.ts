@@ -3774,17 +3774,19 @@ export class GitWorktreeService {
       }
     }
 
+    const verifyRef = async (ref: string) => {
+      const verify = (type: "commit" | "tree") =>
+        this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", "--end-of-options", `${ref}^{${type}}`],
+          true,
+        );
+      const commit = await verify("commit");
+      return commit.exitCode === 0 ? commit : verify("tree");
+    };
     const [baseVerify, targetVerify] = await Promise.all([
-      this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`],
-        true,
-      ),
-      this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", "--end-of-options", `${targetRef}^{commit}`],
-        true,
-      ),
+      verifyRef(baseRef),
+      verifyRef(targetRef),
     ]);
     if (baseVerify.exitCode !== 0) {
       throw new Error(
