@@ -151,6 +151,7 @@ const WORKER_FINISH_NUDGE_PROMPT =
   "You ended your turn without calling the required `finish` MCP tool. Please call `finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? })` now to report your outcome to the Coordinator.";
 
 interface SessionHandle {
+  automaticModel: boolean;
   readonly threadId: string;
   readonly engine: EngineId;
   model: string | null;
@@ -858,6 +859,24 @@ function resetsRuntimeOverrides(
   effort: string | null,
 ) {
   return effort === null && (session.effort !== null || (model === null && session.model !== null));
+}
+
+export async function applyInitialSessionConfig(
+  client: Pick<AcpSessionClient, "resolveFallbackModelIfUnselected" | "setModelAndEffort">,
+  mode: EngineCaps["modelSwitch"],
+  desiredModel: string | null,
+  effort: string | null,
+  timeoutMs: number,
+  previousModel: string | null = null,
+) {
+  if (mode === "spawn-arg") return { model: desiredModel, effort };
+  const model =
+    mode === "runtime" ? (desiredModel ?? client.resolveFallbackModelIfUnselected()) : null;
+  if (mode !== "runtime" || (!model && !effort)) return { model: previousModel, effort: null };
+  const result = await client
+    .setModelAndEffort({ model, effort, timeoutMs })
+    .catch(() => ({ applied: false, requiresRespawn: false }));
+  return resolveAppliedRuntimeConfig(result, model, effort, previousModel, null);
 }
 
 export function resolveAppliedRuntimeConfig(
@@ -2843,7 +2862,9 @@ export class SessionManager {
         const existing = this.sessions.get(threadId);
         if (existing) {
           const engineChanged = existing.engine !== engine;
-          const configChanged = existing.model !== model || existing.effort !== effort;
+          const configChanged =
+            (existing.automaticModel ? null : existing.model) !== model ||
+            existing.effort !== effort;
           const requiresRespawn =
             configChanged &&
             (existing.client.getModelSwitchMode() === "spawn-arg" ||
@@ -6062,7 +6083,9 @@ export class SessionManager {
     const existing = this.sessions.get(threadId);
     if (existing && !existing.client.isClosed()) {
       if (existing.engine === engine && existing.cwd === cwd) {
-        const configChanged = existing.model !== desiredModel || existing.effort !== desiredEffort;
+        const configChanged =
+          (existing.automaticModel ? null : existing.model) !== desiredModel ||
+          existing.effort !== desiredEffort;
         const modelPersistencePending = existing.persistedModel !== existing.model;
         if (!configChanged) {
           if (modelPersistencePending) {
@@ -6093,6 +6116,8 @@ export class SessionManager {
               existing.model,
               existing.effort,
             );
+            if (desiredModel && appliedConfig.model === desiredModel)
+              existing.automaticModel = false;
             existing.model = appliedConfig.model;
             existing.effort = appliedConfig.effort;
             if (existing.persistedModel !== appliedConfig.model) {
@@ -6232,27 +6257,15 @@ export class SessionManager {
             persistedDbRow = { ...latestDbSession, acpSessionId: loadRes.sessionId };
           }
 
-          let appliedModel: string | null =
-            caps.modelSwitch === "spawn-arg" ? desiredModel : (persistedDbRow.model ?? null);
-          let appliedEffort: string | null =
-            caps.modelSwitch === "spawn-arg" ? desiredEffort : null;
-          if (caps.modelSwitch === "runtime" && (desiredModel || desiredEffort)) {
-            const switchRes = await client
-              .setModelAndEffort({
-                model: desiredModel,
-                effort: desiredEffort,
-                timeoutMs: this.initTimeoutMs,
-              })
-              .catch(() => ({ applied: false, requiresRespawn: false }));
-            const resolved = resolveAppliedRuntimeConfig(
-              switchRes,
-              desiredModel,
-              desiredEffort,
-              appliedModel,
-              appliedEffort,
-            );
-            appliedModel = resolved.model;
-            appliedEffort = resolved.effort;
+          const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+            client,
+            caps.modelSwitch,
+            desiredModel,
+            desiredEffort,
+            this.initTimeoutMs,
+            persistedDbRow.model ?? null,
+          );
+          if (caps.modelSwitch === "runtime") {
             if (appliedModel !== (persistedDbRow.model ?? null)) {
               try {
                 this.mainDb.updateEngineSessionSync(persistedDbRow.id, {
@@ -6284,6 +6297,8 @@ export class SessionManager {
                       m.turnId !== turnId && (m.ordinal ?? 0) >= (thread.chatContextStart ?? 0),
                   )));
           return this.registerSessionHandle({
+            automaticModel:
+              engine === "antigravity" && desiredModel === null && appliedModel !== null,
             threadId,
             engine,
             model: appliedModel,
@@ -6357,28 +6372,13 @@ export class SessionManager {
                 `Fast fork requires agent to return a child sessionId distinct from ${parentSession.acpSessionId}`,
               );
             }
-            let appliedModel: string | null =
-              caps.modelSwitch === "spawn-arg" ? desiredModel : null;
-            let appliedEffort: string | null =
-              caps.modelSwitch === "spawn-arg" ? desiredEffort : null;
-            if (caps.modelSwitch === "runtime" && (desiredModel || desiredEffort)) {
-              const switchRes = await client
-                .setModelAndEffort({
-                  model: desiredModel,
-                  effort: desiredEffort,
-                  timeoutMs: this.initTimeoutMs,
-                })
-                .catch(() => ({ applied: false, requiresRespawn: false }));
-              const resolved = resolveAppliedRuntimeConfig(
-                switchRes,
-                desiredModel,
-                desiredEffort,
-                appliedModel,
-                appliedEffort,
-              );
-              appliedModel = resolved.model;
-              appliedEffort = resolved.effort;
-            }
+            const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+              client,
+              caps.modelSwitch,
+              desiredModel,
+              desiredEffort,
+              this.initTimeoutMs,
+            );
             assertCurrentTurn();
             const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
             const engineSessionId = this.nextId();
@@ -6400,6 +6400,8 @@ export class SessionManager {
               createdAt: this.now(),
             });
             return this.registerSessionHandle({
+              automaticModel:
+                engine === "antigravity" && desiredModel === null && appliedModel !== null,
               threadId,
               engine,
               model: appliedModel,
@@ -6440,26 +6442,13 @@ export class SessionManager {
         timeoutMs: this.initTimeoutMs,
       });
 
-      let appliedModel: string | null = caps.modelSwitch === "spawn-arg" ? desiredModel : null;
-      let appliedEffort: string | null = caps.modelSwitch === "spawn-arg" ? desiredEffort : null;
-      if (caps.modelSwitch === "runtime" && (desiredModel || desiredEffort)) {
-        const switchRes = await client
-          .setModelAndEffort({
-            model: desiredModel,
-            effort: desiredEffort,
-            timeoutMs: this.initTimeoutMs,
-          })
-          .catch(() => ({ applied: false, requiresRespawn: false }));
-        const resolved = resolveAppliedRuntimeConfig(
-          switchRes,
-          desiredModel,
-          desiredEffort,
-          appliedModel,
-          appliedEffort,
-        );
-        appliedModel = resolved.model;
-        appliedEffort = resolved.effort;
-      }
+      const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+        client,
+        caps.modelSwitch,
+        desiredModel,
+        desiredEffort,
+        this.initTimeoutMs,
+      );
 
       assertCurrentTurn();
       const isUninjectedFork =
@@ -6509,6 +6498,7 @@ export class SessionManager {
       })();
 
       return this.registerSessionHandle({
+        automaticModel: engine === "antigravity" && desiredModel === null && appliedModel !== null,
         threadId,
         engine,
         model: appliedModel,
@@ -6615,6 +6605,7 @@ export class SessionManager {
   }
 
   private registerSessionHandle(params: {
+    readonly automaticModel: boolean;
     readonly threadId: string;
     readonly engine: EngineId;
     readonly model: string | null;
@@ -6650,6 +6641,7 @@ export class SessionManager {
     const priorTurnsOnSession = this.mainDb.countTurnsForEngineSession(dbRow.id);
 
     const handle: SessionHandle = {
+      automaticModel: params.automaticModel,
       threadId,
       engine,
       model,

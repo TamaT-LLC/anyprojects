@@ -177,6 +177,13 @@ export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfil
     effort: "max",
     family: "anthropic",
   },
+  "impl-codex-low": {
+    id: "impl-codex-low",
+    engine: "codex",
+    model: null,
+    effort: "low",
+    family: "openai",
+  },
   "impl-codex-high": {
     id: "impl-codex-high",
     engine: "codex",

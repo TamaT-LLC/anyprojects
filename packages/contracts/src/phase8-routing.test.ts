@@ -15,6 +15,33 @@ import {
 } from "./routing.js";
 
 describe("Phase 8 contracts: outcome-fed routing, slot overrides, and human-gated approval", () => {
+  it("実装の既定候補を保ち、Codex low を明示指定できる", () => {
+    expect(buildPresetPolicy("speed", "codex").slots.implement).toEqual([
+      "impl-codex-high",
+      "impl-grok-high",
+      "impl-agy-high",
+      "impl-claude-high",
+    ]);
+    expect(buildPresetPolicy("quality", "claude").slots.implement[0]).toBe("impl-claude-max");
+    for (const selection of [
+      { profileId: "impl-codex-low" },
+      { slotProfileOverrides: { implement: "impl-codex-low" } },
+    ]) {
+      expect(
+        resolveWorkerRoute({ role: "implement", defaultWorkerEngine: "codex", ...selection }),
+      ).toMatchObject({
+        ok: true,
+        routing: {
+          profileId: "impl-codex-low",
+          engine: "codex",
+          family: "openai",
+          model: null,
+          effort: "low",
+        },
+      });
+    }
+  });
+
   it("supports slotProfileOverrides across all slots with fallback when overridden engine is unavailable", () => {
     const policy = buildPresetPolicy("balanced", "codex");
     expect(ALL_ROUTING_SLOTS).toEqual([
