@@ -3,7 +3,7 @@ import {
   resolveUiLocale,
   type UiLocalePreference,
 } from "@anyprojects/contracts";
-import { createSignal, onCleanup } from "solid-js";
+import { createSignal, type JSX, onCleanup } from "solid-js";
 import { en, ja, type TranslationKey } from "./messages.js";
 
 export { en, ja, type TranslationKey };
@@ -115,4 +115,26 @@ export function t(key: TranslationKey, params?: Readonly<Record<string, unknown>
         Object.hasOwn(params, name) ? String(params[name]) : token,
       )
     : value;
+}
+
+// 強調やコード表記を保ち、語順は各言語の辞書に委ねる。
+export function tParts<K extends TranslationKey>(
+  key: K,
+  parts: Readonly<Record<Tokens<K>, JSX.Element>>,
+): JSX.Element {
+  const value = (locale() === "ja" ? ja : en)[key];
+  return value
+    .split(/(\{\w+\})/g)
+    .map((part, index) => (index % 2 === 0 ? part : parts[part.slice(1, -1) as Tokens<K>]));
+}
+
+// 外部のエラー文はそのまま保持し、画面側で用意した文言は表示時に評価する。
+export function createMessageSignal() {
+  type Message = string | (() => string) | null;
+  const [read, write] = createSignal<Message>(null);
+  const message = () => {
+    const value = read();
+    return typeof value === "function" ? value() : value;
+  };
+  return [message, (value: Message) => write(() => value)] as const;
 }

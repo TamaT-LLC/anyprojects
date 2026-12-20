@@ -153,13 +153,13 @@
   border: 1px solid var(--line);
   background: #ffffff05;
 }
-.ap-inspector [aria-label="Project Settings"] :is(label, span) {
+.ap-inspector [data-project-settings] :is(label, span) {
   font-size: 13px;
   text-transform: none;
   letter-spacing: normal;
 }
-.ap-inspector [aria-label="Project Settings"] p,
-.ap-inspector [aria-label="Engine Circuit Breakers"] span {
+.ap-inspector [data-project-settings] p,
+.ap-inspector [data-engine-circuit-breakers] span {
   font-size: 12px;
   text-transform: none;
   letter-spacing: normal;
@@ -192,19 +192,19 @@
   min-height: 32px;
   padding: 5px;
 }
-.ap-inspector [aria-label="Remote Access Panel"] :is(label, summary, .text-\[10\.5px\].uppercase) {
+.ap-inspector [data-remote-access-panel] :is(label, summary, .text-\[10\.5px\].uppercase) {
   letter-spacing: normal;
   font-size: 13px;
   text-transform: none;
 }
-.ap-inspector [aria-label="Remote Access Panel"] label select {
+.ap-inspector [data-remote-access-panel] label select {
   display: block;
   margin-top: 5px;
 }
-.ap-inspector [aria-label="Remote Access Panel"] .ap-diagnostics summary {
+.ap-inspector [data-remote-access-panel] .ap-diagnostics summary {
   padding-block: 5px;
 }
-.ap-inspector [aria-label="Remote Access Panel"] .ap-diagnostics dl {
+.ap-inspector [data-remote-access-panel] .ap-diagnostics dl {
   font-size: 12px;
 }
 .ap-context-hits button span:first-child {

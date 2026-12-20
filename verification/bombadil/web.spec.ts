@@ -333,15 +333,15 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   let denyButtonCount = 0;
   for (const btn of rightButtons) {
     const label = (btn.textContent ?? "").trim();
-    if (label === "Approve") {
+    if (["Approve", "承認"].includes(label)) {
       approveButtonCount += 1;
-    } else if (label === "Deny") {
+    } else if (["Deny", "拒否"].includes(label)) {
       denyButtonCount += 1;
     }
   }
 
   const rightText = rightAside?.textContent ?? "";
-  const hasRecentDecisions = rightText.includes("Recent Decisions");
+  const hasRecentDecisions = /Recent Decisions|最近の判断/.test(rightText);
 
   const mainButtons = mainEl ? Array.from(mainEl.querySelectorAll("button")) : [];
   const hasStopTurnButton = mainButtons.some((btn) =>
@@ -391,7 +391,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   );
 
   const activeRightTab = rightAside?.getAttribute("data-panel") ?? "closed";
-  const diffSection = rightAside?.querySelector('section[aria-label="Diff and Pull Request"]');
+  const diffSection = rightAside?.querySelector(
+    'section:is([aria-label="Diff and Pull Request"],[aria-label="差分と PR"])',
+  );
   const hasDiffViewer = Boolean(diffSection);
   const reviewTarget = diffSection?.getAttribute("data-review-thread-id") ?? "";
   const targetSelect = rightAside?.querySelector<HTMLSelectElement>(
@@ -403,15 +405,17 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   );
   const diffLineCount = diffSection ? diffSection.querySelectorAll(".ap-diff-line").length : 0;
   const prLinkCount = diffSection
-    ? Array.from(diffSection.querySelectorAll("a[href]")).filter(
-        (a) => (a.textContent ?? "").trim() === "Open PR ↗",
+    ? Array.from(diffSection.querySelectorAll("a[href]")).filter((a) =>
+        ["Open PR ↗", "PR を開く ↗"].includes((a.textContent ?? "").trim()),
       ).length
     : 0;
   const hasConflictBadge = Boolean(
     doc.querySelector(':is([aria-label="Worktree conflicts"],[aria-label="Worktree の競合"])'),
   );
 
-  const taskBoardSection = rightAside?.querySelector('section[aria-label="Shared Task Board"]');
+  const taskBoardSection = rightAside?.querySelector(
+    'section:is([aria-label="Shared Task Board"],[aria-label="共有 Task Board"])',
+  );
   const hasTaskBoard = Boolean(taskBoardSection);
   const taskCards = taskBoardSection
     ? Array.from(taskBoardSection.querySelectorAll("article[data-task-id]"))
@@ -486,7 +490,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     leftAside?.querySelector('[data-reminder-thread="thread-reminded-01"]'),
   );
   const hasRemindLaterControls = Boolean(
-    rightAside?.querySelector('section[aria-label="Remind Later"] button[data-remind-preset]'),
+    rightAside?.querySelector(
+      'section:is([aria-label="Remind Later"],[aria-label="後で通知"]) button[data-remind-preset]',
+    ),
   );
   const pendingFailoverCount = rightAside
     ? rightAside.querySelectorAll("[data-failover-id]").length
@@ -504,7 +510,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const openCircuitCount = rightAside
     ? rightAside.querySelectorAll('[data-circuit-state="open"]').length
     : 0;
-  const subsSection = rightAside?.querySelector('section[aria-label="Subscriptions Panel"]');
+  const subsSection = rightAside?.querySelector(
+    'section:is([aria-label="Subscriptions Panel"],[aria-label="自動トリガーパネル"])',
+  );
   const hasSubscriptionsPanel = Boolean(subsSection);
   const subscriptionCount = subsSection
     ? subsSection.querySelectorAll("li[data-subscription-id]").length
@@ -512,7 +520,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const sidebarSubscriptionCount = leftAside
     ? leftAside.querySelectorAll("button[data-sidebar-subscription]").length
     : 0;
-  const remoteSection = rightAside?.querySelector('section[aria-label="Remote Access Panel"]');
+  const remoteSection = rightAside?.querySelector("section[data-remote-access-panel]");
   const hasRemotePanel = Boolean(remoteSection);
   const pairedDeviceCount = remoteSection
     ? remoteSection.querySelectorAll("li[data-paired-device-id]").length
@@ -521,7 +529,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     ? remoteSection.querySelectorAll('li[data-paired-device-status="revoked"]').length
     : 0;
   const hasIssuedTokenCard = Boolean(
-    remoteSection?.querySelector('section[aria-label="Issued Pairing Token"]'),
+    remoteSection?.querySelector(
+      'section:is([aria-label="Issued Pairing Token"],[aria-label="発行済みペアリングトークン"])',
+    ),
   );
   const tailscaleServeActive =
     remoteSection
@@ -529,11 +539,13 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
       ?.getAttribute("data-tailscale-serve-active") === "true";
   const hasCompanionControls = Boolean(
     remoteSection?.querySelector(
-      '[data-pair-mobile-qr], [aria-label="Pair Mobile App (QR)"], button[role="switch"][aria-label^="Toggle "]',
+      '[data-pair-mobile-qr], :is([aria-label="Pair Mobile App (QR)"],[aria-label="モバイルアプリをペアリング（QR）"]), button[role="switch"]:is([aria-label^="Toggle "],[aria-label$="を切り替え"])',
     ),
   );
   const hasMobileQrTicket = Boolean(
-    remoteSection?.querySelector('[data-mobile-pairing-qr], [aria-label="Mobile Pairing QR"]'),
+    remoteSection?.querySelector(
+      '[data-mobile-pairing-qr], :is([aria-label="Mobile Pairing QR"],[aria-label="モバイルペアリング QR"])',
+    ),
   );
   const companionActiveRouteCount = remoteSection
     ? remoteSection.querySelectorAll("[data-active-route-kind]").length
@@ -577,7 +589,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     if (!NON_ADOPTABLE_STATUSES.has(status)) {
       continue;
     }
-    const diffParent = card.closest('section[aria-label="Diff and Pull Request"]');
+    const diffParent = card.closest(
+      'section:is([aria-label="Diff and Pull Request"],[aria-label="差分と PR"])',
+    );
     if (diffParent) {
       const prBtn = diffParent.querySelector<HTMLButtonElement>("button[data-create-pr-button]");
       if (prBtn && !prBtn.disabled) {
@@ -623,9 +637,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     const nextDecisionText = (
       card.querySelector("[data-plan-next-decision]")?.textContent ?? ""
     ).trim();
-    const inspectBtn = Array.from(
-      card.querySelectorAll<HTMLButtonElement>("button[aria-expanded]"),
-    ).find((btn) => (btn.textContent ?? "").trim().toLowerCase().includes("inspect"));
+    const inspectBtn = card.querySelector("button[data-inspect-plan]");
     const expanded = inspectBtn?.getAttribute("aria-expanded");
     return (
       goalText.length > 0 &&
@@ -636,13 +648,8 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     );
   });
   const hasExpandedExecutionPlanGraph = planCards.some((card) =>
-    Array.from(card.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")).some(
-      (btn) =>
-        (btn.textContent ?? "").trim().toLowerCase().includes("inspect") &&
-        btn.getAttribute("aria-expanded") === "true",
-    ),
+    card.querySelector('button[data-inspect-plan][aria-expanded="true"]'),
   );
-
   const untrustedMediaGates = Array.from(
     doc.querySelectorAll('[data-untrusted-media-gate="true"]'),
   );
@@ -662,7 +669,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   });
 
   const capturedMediaSections = Array.from(
-    doc.querySelectorAll('section[aria-label="Captured Media"]'),
+    doc.querySelectorAll(
+      'section:is([aria-label="Captured Media"],[aria-label="記録したメディア"])',
+    ),
   );
   const capturedMediaCount = capturedMediaSections.length;
   const capturedMediaValid = capturedMediaSections.every((section) => {
@@ -827,7 +836,10 @@ const resolvePermission = registerCustomAction(
     }
     const targetLabel = decision === "approved" ? "Approve" : "Deny";
     const button = Array.from(rightAside.querySelectorAll("button")).find(
-      (btn) => (btn.textContent ?? "").trim() === targetLabel && !btn.disabled,
+      (btn) =>
+        [targetLabel, decision === "approved" ? "承認" : "拒否"].includes(
+          (btn.textContent ?? "").trim(),
+        ) && !btn.disabled,
     ) as HTMLButtonElement | undefined;
     button?.click();
   },
@@ -971,7 +983,7 @@ const updateFirstTaskStatus = registerCustomAction(
   "updateFirstTaskStatus",
   async (doc, _win, nextStatus: string) => {
     const select = doc.querySelector(
-      'section[aria-label="Shared Task Board"] select[aria-label^="Task Status:"]',
+      'section:is([aria-label="Shared Task Board"],[aria-label="共有 Task Board"]) select:is([aria-label^="Task Status:"],[aria-label^="Tasks の状態："])',
     ) as HTMLSelectElement | null;
     if (!select || select.disabled || select.value === nextStatus) {
       return;
@@ -986,7 +998,7 @@ const toggleTaskBoardView = registerCustomAction(
   async (doc, _win, mode: string) => {
     const ariaLabel = mode === "list" ? "List View" : "Kanban View";
     const btn = doc.querySelector(
-      `section[aria-label="Shared Task Board"] button[aria-label="${ariaLabel}"]`,
+      `section:is([aria-label="Shared Task Board"],[aria-label="共有 Task Board"]) button:is([aria-label="${ariaLabel}"],[aria-label="${mode === "list" ? "リスト表示" : "カンバン表示"}"])`,
     ) as HTMLButtonElement | null;
     btn?.click();
   },
@@ -1000,13 +1012,17 @@ const reviewFirstProposal = registerCustomAction(
         'section:is([aria-label="Shared Context"],[aria-label="共有コンテキスト"]) button[aria-expanded="false"]',
       )
       ?.click();
-    const queue = doc.querySelector('section[aria-label="Worker Proposals Queue"]');
+    const queue = doc.querySelector(
+      'section:is([aria-label="Worker Proposals Queue"],[aria-label="Worker の提案一覧"])',
+    );
     if (!queue) {
       return;
     }
     const label = decision === "accept" ? "Accept" : "Reject";
     const btn = Array.from(queue.querySelectorAll("button")).find(
-      (b) => (b.textContent ?? "").trim() === label && !b.disabled,
+      (b) =>
+        [label, decision === "accept" ? "採用" : "却下"].includes((b.textContent ?? "").trim()) &&
+        !b.disabled,
     ) as HTMLButtonElement | undefined;
     btn?.click();
   },
@@ -1015,13 +1031,15 @@ const reviewFirstProposal = registerCustomAction(
 const selectContextDoc = registerCustomAction(
   "selectContextDoc",
   async (doc, _win, docLabel: string) => {
-    const group = doc.querySelector('fieldset[aria-label="Context Document Selector"]');
+    const group = doc.querySelector(
+      'fieldset:is([aria-label="Context Document Selector"],[aria-label="Context の文書を選択"])',
+    );
     if (!group) {
       return;
     }
-    const btn = Array.from(group.querySelectorAll("button")).find((b) =>
-      (b.textContent ?? "").includes(docLabel),
-    ) as HTMLButtonElement | undefined;
+    const btn = group.querySelector<HTMLButtonElement>(
+      `button[data-context-doc="${docLabel.toLowerCase()}"]`,
+    );
     btn?.click();
   },
 );
@@ -1036,10 +1054,10 @@ const appendContextEntry = registerCustomAction(
       return;
     }
     const titleInput = section.querySelector(
-      'input[aria-label="Context Entry Title"]',
+      'input:is([aria-label="Context Entry Title"],[aria-label="Context のタイトル"])',
     ) as HTMLInputElement | null;
     const bodyInput = section.querySelector(
-      'textarea[aria-label="Context Entry Body"]',
+      'textarea:is([aria-label="Context Entry Body"],[aria-label="Context の本文"])',
     ) as HTMLTextAreaElement | null;
     if (!titleInput || !bodyInput || titleInput.disabled || bodyInput.disabled) {
       return;
@@ -1060,8 +1078,8 @@ const appendContextEntry = registerCustomAction(
     }
     bodyInput.dispatchEvent(new Event("input", { bubbles: true }));
 
-    const submitBtn = Array.from(section.querySelectorAll('button[type="submit"]')).find(
-      (b) => (b.textContent ?? "").trim() === "Save note",
+    const submitBtn = Array.from(section.querySelectorAll('button[type="submit"]')).find((b) =>
+      ["Save note", "メモを保存"].includes((b.textContent ?? "").trim()),
     ) as HTMLButtonElement | undefined;
     if (submitBtn && !submitBtn.disabled) {
       submitBtn.click();
@@ -1079,7 +1097,9 @@ const reviewAnotherThread = registerCustomAction("reviewAnotherThread", async (d
 });
 
 const refreshDiff = registerCustomAction("refreshDiff", async (doc) => {
-  const btn = doc.querySelector('button[aria-label="Refresh Diff"]') as HTMLButtonElement | null;
+  const btn = doc.querySelector(
+    'button:is([aria-label="Refresh Diff"],[aria-label="差分を更新"])',
+  ) as HTMLButtonElement | null;
   if (btn && !btn.disabled) {
     btn.click();
   }
@@ -1093,7 +1113,9 @@ const createPullRequest = registerCustomAction(
     doc
       .querySelector<HTMLButtonElement>('button[data-review-file][aria-expanded="false"]')
       ?.click();
-    const titleInput = doc.querySelector('input[aria-label="PR Title"]') as HTMLInputElement | null;
+    const titleInput = doc.querySelector(
+      'input:is([aria-label="PR Title"],[aria-label="PR タイトル"])',
+    ) as HTMLInputElement | null;
     if (!titleInput || titleInput.disabled) {
       return;
     }
@@ -1106,7 +1128,7 @@ const createPullRequest = registerCustomAction(
     titleInput.dispatchEvent(new Event("input", { bubbles: true }));
 
     const bodyInput = doc.querySelector(
-      'textarea[aria-label="PR Body"]',
+      'textarea:is([aria-label="PR Body"],[aria-label="PR 本文"])',
     ) as HTMLTextAreaElement | null;
     if (bodyInput && !bodyInput.disabled) {
       const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
@@ -1119,7 +1141,9 @@ const createPullRequest = registerCustomAction(
     }
 
     const submitBtn = Array.from(
-      doc.querySelectorAll('section[aria-label="Diff and Pull Request"] button[type="submit"]'),
+      doc.querySelectorAll(
+        'section:is([aria-label="Diff and Pull Request"],[aria-label="差分と PR"]) button[type="submit"]',
+      ),
     )[0] as HTMLButtonElement | undefined;
     if (submitBtn && !submitBtn.disabled) {
       submitBtn.click();
@@ -1151,7 +1175,9 @@ const openFirstArena = registerCustomAction("openFirstArena", async (doc) => {
 });
 
 const switchComparisonMode = registerCustomAction("switchComparisonMode", async (doc) => {
-  const group = doc.querySelector('main fieldset[aria-label="Compare by"]');
+  const group = doc.querySelector(
+    'main fieldset:is([aria-label="Compare by"],[aria-label="比較方法"])',
+  );
   if (!group) return;
   const choices = Array.from(group.querySelectorAll<HTMLButtonElement>("button"));
   const current = choices.findIndex((btn) => btn.getAttribute("aria-pressed") === "true");
@@ -1161,12 +1187,12 @@ const switchComparisonMode = registerCustomAction("switchComparisonMode", async 
 const changePreviewWidth = registerCustomAction("changePreviewWidth", async (doc) => {
   doc
     .querySelector<HTMLButtonElement>(
-      'main fieldset[aria-label="Preview width"] button[aria-pressed="false"]',
+      'main fieldset:is([aria-label="Preview width"],[aria-label="プレビュー幅"]) button[aria-pressed="false"]',
     )
     ?.click();
   doc
     .querySelector<HTMLButtonElement>(
-      'main fieldset[aria-label="Switch version"] button[aria-pressed="false"]',
+      'main fieldset:is([aria-label="Switch version"],[aria-label="候補を切り替え"]) button[aria-pressed="false"]',
     )
     ?.click();
 });
@@ -1198,7 +1224,7 @@ const cancelArenaDecision = registerCustomAction("cancelArenaDecision", async (d
 
 const backFromArena = registerCustomAction("backFromArena", async (doc) => {
   const btn = doc.querySelector(
-    'main button[aria-label="Back to Chat"]',
+    'main button:is([aria-label="Back to Chat"],[aria-label="チャットに戻る"])',
   ) as HTMLButtonElement | null;
   btn?.click();
 });
@@ -1224,7 +1250,7 @@ const wakeFirstReminder = registerCustomAction("wakeFirstReminder", async (doc) 
 
 const scheduleWorkerReminder = registerCustomAction("scheduleWorkerReminder", async (doc) => {
   const btn = doc.querySelector(
-    'section[aria-label="Remind Later"] button[data-remind-preset="15m"]',
+    'section:is([aria-label="Remind Later"],[aria-label="後で通知"]) button[data-remind-preset="15m"]',
   ) as HTMLButtonElement | null;
   if (btn && !btn.disabled) {
     btn.click();
@@ -1262,23 +1288,29 @@ const toggleAutoFailoverSetting = registerCustomAction("toggleAutoFailoverSettin
 const createCronSubscription = registerCustomAction(
   "createCronSubscription",
   async (doc, _win, name: string) => {
-    const panel = doc.querySelector('section[aria-label="Subscriptions Panel"]');
+    const panel = doc.querySelector(
+      'section:is([aria-label="Subscriptions Panel"],[aria-label="自動トリガーパネル"])',
+    );
     if (!panel) {
       return;
     }
-    let form = panel.querySelector('form[aria-label="Create Subscription"]');
+    let form = panel.querySelector(
+      'form:is([aria-label="Create Subscription"],[aria-label="自動トリガーを作成"])',
+    );
     if (!form) {
       const toggleBtn = panel.querySelector(
-        'button[aria-label="Toggle Create Subscription Form"]',
+        'button:is([aria-label="Toggle Create Subscription Form"],[aria-label="自動トリガー作成フォームを切り替え"])',
       ) as HTMLButtonElement | null;
       toggleBtn?.click();
-      form = panel.querySelector('form[aria-label="Create Subscription"]');
+      form = panel.querySelector(
+        'form:is([aria-label="Create Subscription"],[aria-label="自動トリガーを作成"])',
+      );
     }
     if (!form) {
       return;
     }
     const sourceSelect = form.querySelector(
-      'select[aria-label="Subscription Source"]',
+      'select:is([aria-label="Subscription Source"],[aria-label="トリガーの種類"])',
     ) as HTMLSelectElement | null;
     if (sourceSelect && sourceSelect.value !== "cron") {
       sourceSelect.value = "cron";
@@ -1288,7 +1320,7 @@ const createCronSubscription = registerCustomAction(
     const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
 
     const nameInput = form.querySelector(
-      'input[aria-label="Subscription Name"]',
+      'input:is([aria-label="Subscription Name"],[aria-label="自動トリガー名"])',
     ) as HTMLInputElement | null;
     if (nameInput) {
       if (inputSetter) {
@@ -1300,7 +1332,7 @@ const createCronSubscription = registerCustomAction(
     }
 
     const scheduleInput = form.querySelector(
-      'input[aria-label="Cron Schedule"]',
+      'input:is([aria-label="Cron Schedule"],[aria-label="Cron スケジュール"])',
     ) as HTMLInputElement | null;
     if (scheduleInput) {
       if (inputSetter) {
@@ -1312,7 +1344,7 @@ const createCronSubscription = registerCustomAction(
     }
 
     const promptInput = form.querySelector(
-      'textarea[aria-label="Cron Prompt"]',
+      'textarea:is([aria-label="Cron Prompt"],[aria-label="Cron プロンプト"])',
     ) as HTMLTextAreaElement | null;
     if (promptInput) {
       if (taSetter) {
@@ -1332,7 +1364,7 @@ const createCronSubscription = registerCustomAction(
 
 const toggleFirstSubscription = registerCustomAction("toggleFirstSubscription", async (doc) => {
   const checkbox = doc.querySelector(
-    'section[aria-label="Subscriptions Panel"] li[data-subscription-id] input[type="checkbox"]',
+    'section:is([aria-label="Subscriptions Panel"],[aria-label="自動トリガーパネル"]) li[data-subscription-id] input[type="checkbox"]',
   ) as HTMLInputElement | null;
   if (checkbox && !checkbox.disabled) {
     checkbox.click();
@@ -1341,7 +1373,7 @@ const toggleFirstSubscription = registerCustomAction("toggleFirstSubscription", 
 
 const pollFirstSubscription = registerCustomAction("pollFirstSubscription", async (doc) => {
   const btn = doc.querySelector(
-    'section[aria-label="Subscriptions Panel"] button[data-subscription-poll]:enabled',
+    'section:is([aria-label="Subscriptions Panel"],[aria-label="自動トリガーパネル"]) button[data-subscription-poll]:enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
 });
@@ -1351,13 +1383,13 @@ const issueDeviceToken = registerCustomAction(
   async (doc, _win, deviceName: string) => {
     doc.querySelector<HTMLElement>("details.ap-pair:not([open]) summary")?.click();
     const form = doc.querySelector(
-      'section[aria-label="Remote Access Panel"] form[aria-label="Pair New Device"]',
+      'section[data-remote-access-panel] form:is([aria-label="Pair New Device"],[aria-label="新しい端末をペアリング"])',
     );
     if (!form) {
       return;
     }
     const nameInput = form.querySelector(
-      'input[aria-label="Device Name"]',
+      'input:is([aria-label="Device Name"],[aria-label="端末名"])',
     ) as HTMLInputElement | null;
     if (!nameInput || nameInput.disabled) {
       return;
@@ -1379,14 +1411,14 @@ const issueDeviceToken = registerCustomAction(
 
 const dismissIssuedToken = registerCustomAction("dismissIssuedToken", async (doc) => {
   const btn = doc.querySelector(
-    'section[aria-label="Issued Pairing Token"] button[aria-label="Dismiss Token"]',
+    'section:is([aria-label="Issued Pairing Token"],[aria-label="発行済みペアリングトークン"]) button:is([aria-label="Dismiss Token"],[aria-label="トークンを閉じる"])',
   ) as HTMLButtonElement | null;
   btn?.click();
 });
 
 const revokeExtraDevice = registerCustomAction("revokeExtraDevice", async (doc) => {
   const btn = doc.querySelector(
-    'section[aria-label="Paired Devices"] button[data-revoke-device]:not([data-revoke-device="device-seed-01"]):enabled',
+    'section:is([aria-label="Paired Devices"],[aria-label="ペアリング済み端末"]) button[data-revoke-device]:not([data-revoke-device="device-seed-01"]):enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
   doc.querySelector<HTMLButtonElement>("dialog[open] button[data-confirm-action]:enabled")?.click();
@@ -1394,28 +1426,28 @@ const revokeExtraDevice = registerCustomAction("revokeExtraDevice", async (doc) 
 
 const toggleTailscaleServe = registerCustomAction("toggleTailscaleServe", async (doc) => {
   const btn = doc.querySelector(
-    'section[aria-label="Tailscale Status"] button:enabled',
+    'section:is([aria-label="Tailscale Status"],[aria-label="Tailscale の状態"]) button:enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
 });
 
 const issueMobilePairingQr = registerCustomAction("issueMobilePairingQr", async (doc) => {
   const btn = doc.querySelector(
-    'section[aria-label="Remote Access Panel"] button[data-pair-mobile-qr]:enabled, section[aria-label="Remote Access Panel"] button[aria-label="Pair Mobile App (QR)"]:enabled',
+    'section[data-remote-access-panel] button[data-pair-mobile-qr]:enabled, section[data-remote-access-panel] button:is([aria-label="Pair Mobile App (QR)"],[aria-label="モバイルアプリをペアリング（QR）"]):enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
 });
 
 const toggleCompanionRoute = registerCustomAction("toggleCompanionRoute", async (doc) => {
   const control = doc.querySelector(
-    'section[aria-label="Remote Access Panel"] button[role="switch"][aria-label^="Toggle "]:enabled',
+    'section[data-remote-access-panel] button[role="switch"]:is([aria-label^="Toggle "],[aria-label$="を切り替え"]):enabled',
   ) as HTMLButtonElement | null;
   control?.click();
 });
 
 const beginDaemonDrain = registerCustomAction("beginDaemonDrain", async (doc) => {
   const btn = doc.querySelector(
-    'section[aria-label="Daemon Lifecycle"] button[aria-label="Begin Daemon Drain"]:enabled',
+    'section:is([aria-label="Daemon Lifecycle"],[aria-label="デーモンの管理"]) button:is([aria-label="Begin Daemon Drain"],[aria-label="デーモンの新規受付を停止"]):enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
   doc.querySelector<HTMLButtonElement>("dialog[open] button[data-confirm-action]:enabled")?.click();
@@ -1727,9 +1759,7 @@ const decisionQueueActions = actions(() => [resolveFirstDecision()]).when(
 const toggleInspectPlan = registerCustomAction("toggleInspectPlan", async (doc) => {
   const card = doc.querySelector("#ap-right:not([hidden]) [data-execution-plan-card]");
   if (!card) return;
-  const btn = Array.from(card.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")).find(
-    (b) => (b.textContent ?? "").trim().toLowerCase().includes("inspect") && !b.disabled,
-  );
+  const btn = card.querySelector<HTMLButtonElement>("button[data-inspect-plan]:enabled");
   btn?.click();
 });
 

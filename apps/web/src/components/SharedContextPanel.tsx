@@ -18,6 +18,7 @@ import {
   Switch,
   untrack,
 } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { revealInline } from "../motion.js";
 import {
   type AppendContextEntryInput,
@@ -69,10 +70,18 @@ export const SHARED_CONTEXT_DOC_NAMES: readonly SharedContextDocName[] = [
 ];
 
 export const SHARED_CONTEXT_DOC_LABELS: Record<SharedContextDocName, string> = {
-  goal: "Goal",
-  architecture: "Architecture",
-  decisions: "Decisions",
-  discoveries: "Discoveries",
+  get goal() {
+    return tr("Goal");
+  },
+  get architecture() {
+    return tr("Architecture");
+  },
+  get decisions() {
+    return tr("Context decisions");
+  },
+  get discoveries() {
+    return tr("Context discoveries");
+  },
 };
 
 interface ContextMatch {
@@ -412,7 +421,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     const primarySectionId = existingSections[0]?.sectionId ?? "goal-primary";
     const updatedPrimary: SharedContextSection = {
       sectionId: primarySectionId,
-      heading: goalHeading().trim() || "Project Goal",
+      heading: goalHeading().trim() || tr("Project Goal"),
       body: goalBody().trim(),
     };
     const nextSections: SharedContextSection[] =
@@ -525,13 +534,15 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     });
   };
   return (
-    <section aria-label="Shared Context" class="space-y-3.5" ref={panel}>
+    <section aria-label={tr("Shared Context")} class="space-y-3.5" ref={panel}>
       <div class="ap-context-search">
-        <p title={props.projectName}>Goals and notes shared across project conversations.</p>
+        <p title={props.projectName}>
+          {tr("Goals and notes shared across project conversations.")}
+        </p>
         <input
           type="search"
-          aria-label="Search project context"
-          placeholder="Search all project notes…"
+          aria-label={tr("Search project context")}
+          placeholder={tr("Search all project notes…")}
           value={query()}
           onInput={(ev) => setQuery(ev.currentTarget.value)}
           onKeyDown={(ev) => {
@@ -546,8 +557,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
         <div class="ap-context-hits">
           <p role="status">
             {matches().length
-              ? `${matches().length} ${matches().length === 1 ? "result" : "results"}`
-              : "No matching notes"}
+              ? tr(matches().length === 1 ? "{count} result" : "{count} results", {
+                  count: matches().length,
+                })
+              : tr("No matching notes")}
           </p>
           <For each={matches()}>
             {(hit) => (
@@ -571,19 +584,19 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
               if (props.reviewProposals) revealInline(ev, proposals, ".ap-proposal-copy");
             }}
           >
-            <span>Suggested updates</span>
+            <span>{tr("Suggested updates")}</span>
             <span class="ml-auto text-amber-200">
-              {partitionedProposals().pending.length} pending
+              {tr("{p0} pending", { p0: partitionedProposals().pending.length })}
             </span>
-            <span>{props.reviewProposals ? "Hide" : "Review"}</span>
+            <span>{props.reviewProposals ? tr("Hide") : tr("Review")}</span>
           </button>
           <Show when={props.reviewProposals}>
-            <section ref={proposals} aria-label="Worker Proposals Queue" class="space-y-2">
+            <section ref={proposals} aria-label={tr("Worker Proposals Queue")} class="space-y-2">
               <Show
                 when={partitionedProposals().pending.length > 0}
                 fallback={
                   <div class="ap-proposal-copy rounded-lg border border-dashed border-zinc-800 bg-zinc-900/30 px-3 py-2.5 text-center text-[11px] text-zinc-500">
-                    No pending worker context proposals
+                    {tr("No pending worker context proposals")}
                   </div>
                 }
               >
@@ -603,20 +616,20 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                             <div class="min-w-0">
                               <div class="flex items-center gap-1.5">
                                 <span class="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-sky-300">
-                                  {proposal.targetDoc}
+                                  {SHARED_CONTEXT_DOC_LABELS[proposal.targetDoc]}
                                 </span>
                                 <span class="truncate text-[11.5px] font-semibold text-zinc-100">
                                   {proposal.title}
                                 </span>
                               </div>
                               <div class="mt-0.5 text-[10.5px] text-zinc-500">
-                                From: {workerTitle()}
+                                {tr("From: {p0}", { p0: workerTitle() })}
                               </div>
                             </div>
                             <span
                               class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${proposalStatusClass(proposal.status)}`}
                             >
-                              {proposal.status}
+                              {tr(proposal.status)}
                             </span>
                           </div>
 
@@ -627,21 +640,21 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                           <div class="grid grid-cols-2 gap-1.5">
                             <button
                               type="button"
-                              aria-label={`Accept proposal ${proposal.title}`}
+                              aria-label={tr("Accept proposal {p0}", { p0: proposal.title })}
                               disabled={!props.isConnected}
                               onClick={() => props.onReviewContextProposal(proposal.id, "accept")}
                               class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
                             >
-                              Accept
+                              {tr("Accept")}
                             </button>
                             <button
                               type="button"
-                              aria-label={`Reject proposal ${proposal.title}`}
+                              aria-label={tr("Reject proposal {p0}", { p0: proposal.title })}
                               disabled={!props.isConnected}
                               onClick={() => props.onReviewContextProposal(proposal.id, "reject")}
                               class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
                             >
-                              Reject
+                              {tr("Reject")}
                             </button>
                           </div>
                         </article>
@@ -654,7 +667,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
               <Show when={partitionedProposals().resolved.length > 0}>
                 <div class="ap-proposal-copy space-y-1">
                   <div class="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-600">
-                    Reviewed Proposals
+                    {tr("Reviewed Proposals")}
                   </div>
                   <For each={partitionedProposals().resolved.slice(0, 6)}>
                     {(proposal) => (
@@ -665,14 +678,14 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       >
                         <div class="min-w-0">
                           <span class="mr-1.5 font-mono text-[9.5px] uppercase text-zinc-500">
-                            {proposal.targetDoc}
+                            {SHARED_CONTEXT_DOC_LABELS[proposal.targetDoc]}
                           </span>
                           <span class="truncate text-[11px] text-zinc-300">{proposal.title}</span>
                         </div>
                         <span
                           class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${proposalStatusClass(proposal.status)}`}
                         >
-                          {proposal.status}
+                          {tr(proposal.status)}
                         </span>
                       </div>
                     )}
@@ -685,7 +698,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
 
         {/* 4 Canonical Context Docs Selector */}
         <fieldset
-          aria-label="Context Document Selector"
+          aria-label={tr("Context Document Selector")}
           class="ap-switch-track grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1"
           style={{
             "--column": SHARED_CONTEXT_DOC_NAMES.indexOf(selectedDoc()) % 2,
@@ -699,7 +712,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 <button
                   type="button"
                   aria-pressed={active()}
-                  title={`${SHARED_CONTEXT_DOC_LABELS[docName]} · revision ${props.sharedContext.docs[docName]?.version ?? 0}`}
+                  data-context-doc={docName}
+                  title={tr("{p0} · revision {p1}", {
+                    p0: SHARED_CONTEXT_DOC_LABELS[docName],
+                    p1: props.sharedContext.docs[docName]?.version ?? 0,
+                  })}
                   onClick={() => setSelectedDoc(docName)}
                   class={`flex items-center justify-between rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
                     active()
@@ -710,7 +727,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   <span class="flex items-center gap-1.5">
                     <span>{SHARED_CONTEXT_DOC_LABELS[docName]}</span>
                     <Show when={hasUnsavedDraftForDoc(docName)}>
-                      <span title="Unsaved draft" class="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                      <span
+                        title={tr("Unsaved draft")}
+                        class="h-1.5 w-1.5 rounded-full bg-amber-400"
+                      />
                     </Show>
                   </span>
                 </button>
@@ -730,7 +750,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             >
               <div class="flex items-center justify-between gap-2">
                 <div>
-                  <div class="text-sm font-semibold text-zinc-100">Project goal</div>
+                  <div class="text-sm font-semibold text-zinc-100">{tr("Project goal")}</div>
                 </div>
                 <button
                   type="button"
@@ -749,7 +769,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   }}
                   class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                 >
-                  {editingGoal() ? "Cancel" : "Edit Goal"}
+                  {editingGoal() ? tr("Cancel") : tr("Edit Goal")}
                 </button>
               </div>
 
@@ -760,7 +780,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     when={(goalDoc()?.sections.length ?? 0) > 0}
                     fallback={
                       <div class="py-2 text-[13px] leading-relaxed text-zinc-400">
-                        Set a goal to give the coordinator and workers a shared objective.
+                        {tr("Set a goal to give the coordinator and workers a shared objective.")}
                       </div>
                     }
                   >
@@ -786,8 +806,8 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 <form onSubmit={handleSaveGoal} class="space-y-2">
                   <input
                     type="text"
-                    aria-label="Goal Heading"
-                    placeholder="Goal heading"
+                    aria-label={tr("Goal Heading")}
+                    placeholder={tr("Goal heading")}
                     value={goalHeading()}
                     onInput={(ev) =>
                       updateGoalDraft({
@@ -801,8 +821,8 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   />
                   <textarea
                     rows={4}
-                    aria-label="Goal Document Body"
-                    placeholder="Describe the canonical project goal and constraints…"
+                    aria-label={tr("Goal Document Body")}
+                    placeholder={tr("Describe the canonical project goal and constraints…")}
                     value={goalBody()}
                     onInput={(ev) =>
                       updateGoalDraft({
@@ -819,7 +839,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     disabled={!props.isConnected}
                     class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                   >
-                    Save Goal
+                    {tr("Save Goal")}
                   </button>
                 </form>
               </Show>
@@ -831,7 +851,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div>
-                  <div class="text-sm font-semibold text-zinc-100">Architecture Sections</div>
+                  <div class="text-sm font-semibold text-zinc-100">
+                    {tr("Architecture Sections")}
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -850,7 +872,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   }}
                   class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                 >
-                  {addingArchSection() ? "Cancel" : "+ Section"}
+                  {addingArchSection() ? tr("Cancel") : tr("+ Section")}
                 </button>
               </div>
 
@@ -861,8 +883,8 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 >
                   <input
                     type="text"
-                    aria-label="New Section Heading"
-                    placeholder="Section heading"
+                    aria-label={tr("New Section Heading")}
+                    placeholder={tr("Section heading")}
                     value={newSectionHeadingDraft()}
                     onInput={(ev) =>
                       updateArchNewDraft({
@@ -882,11 +904,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       details.open = Boolean(untrack(newSectionIdDraft));
                     }}
                   >
-                    <summary>Custom section ID (optional)</summary>
+                    <summary>{tr("Custom section ID (optional)")}</summary>
                     <input
                       type="text"
-                      aria-label="New Section ID"
-                      placeholder="section-id (optional)"
+                      aria-label={tr("New Section ID")}
+                      placeholder={tr("section-id (optional)")}
                       value={newSectionIdDraft()}
                       onInput={(ev) =>
                         updateArchNewDraft({
@@ -901,8 +923,8 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   </details>
                   <textarea
                     rows={3}
-                    aria-label="New Section Body"
-                    placeholder="Architecture details…"
+                    aria-label={tr("New Section Body")}
+                    placeholder={tr("Architecture details…")}
                     value={newSectionBodyDraft()}
                     onInput={(ev) =>
                       updateArchNewDraft({
@@ -919,7 +941,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     disabled={!props.isConnected || newSectionHeadingDraft().trim().length === 0}
                     class="w-full rounded-lg bg-sky-600 px-3 py-1 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                   >
-                    Save section
+                    {tr("Save section")}
                   </button>
                 </form>
               </Show>
@@ -928,7 +950,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 when={(archDoc()?.sections.length ?? 0) > 0}
                 fallback={
                   <div class="py-2 text-[13px] leading-relaxed text-zinc-400">
-                    No architecture sections recorded yet.
+                    {tr("No architecture sections recorded yet.")}
                   </div>
                 }
               >
@@ -958,12 +980,12 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                   </div>
                                   <button
                                     type="button"
-                                    aria-label={`Edit Section ${section.heading}`}
+                                    aria-label={tr("Edit Section {p0}", { p0: section.heading })}
                                     disabled={!props.isConnected}
                                     onClick={() => startEditArchSection(section)}
                                     class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                                   >
-                                    Edit
+                                    {tr("Edit")}
                                   </button>
                                 </div>
                                 <p class="text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
@@ -978,11 +1000,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                             >
                               <div class="flex items-center justify-between font-mono text-[10px] text-zinc-500">
                                 <span>#{section.sectionId}</span>
-                                <span>Editing revision {archDoc()?.version ?? 0}</span>
+                                <span>
+                                  {tr("Editing revision {p0}", { p0: archDoc()?.version ?? 0 })}
+                                </span>
                               </div>
                               <input
                                 type="text"
-                                aria-label="Architecture Section Heading"
+                                aria-label={tr("Architecture Section Heading")}
                                 value={sectionHeadingDraft()}
                                 onInput={(ev) =>
                                   updateArchEditDraft({
@@ -997,7 +1021,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                               />
                               <textarea
                                 rows={3}
-                                aria-label="Architecture Section Body"
+                                aria-label={tr("Architecture Section Body")}
                                 value={sectionBodyDraft()}
                                 onInput={(ev) =>
                                   updateArchEditDraft({
@@ -1017,14 +1041,14 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                   }
                                   class="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                                 >
-                                  Save Section
+                                  {tr("Save Section")}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => updateArchEditDraft(null)}
                                   class="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
                                 >
-                                  Cancel
+                                  {tr("Cancel")}
                                 </button>
                               </div>
                             </form>
@@ -1053,7 +1077,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       {SHARED_CONTEXT_DOC_LABELS[activeEntryDoc()]}
                     </span>
                     <span class="font-mono text-[10px] text-zinc-500">
-                      {activeEntries().length} entries
+                      {tr(activeEntries().length === 1 ? "{count} entry" : "{count} entries", {
+                        count: activeEntries().length,
+                      })}
                     </span>
                   </div>
 
@@ -1061,7 +1087,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     when={activeEntries().length > 0}
                     fallback={
                       <div class="py-2 text-[13px] leading-relaxed text-zinc-400">
-                        No entries recorded in {activeEntryDoc()} yet.
+                        {tr("No entries recorded in {p0} yet.", {
+                          p0: SHARED_CONTEXT_DOC_LABELS[activeEntryDoc()],
+                        })}
                       </div>
                     }
                   >
@@ -1092,7 +1120,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                 <span
                                   class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${authorRoleBadgeClass(entry.authorRole)}`}
                                 >
-                                  {entry.authorRole}
+                                  {tr(entry.authorRole)}
                                 </span>
                                 <Show when={sourceThreadTitle()}>
                                   {(title) => (
@@ -1118,15 +1146,15 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     class="border-t border-zinc-800/80 pt-2.5 space-y-2"
                   >
                     <div class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                      Add a note · Saved notes stay in the project history
+                      {tr("Add a note · Saved notes stay in the project history")}
                     </div>
                     <input
                       type="text"
-                      aria-label="Context Entry Title"
+                      aria-label={tr("Context Entry Title")}
                       placeholder={
                         activeEntryDoc() === "discoveries"
-                          ? "New discovery title"
-                          : "New decision title"
+                          ? tr("New discovery title")
+                          : tr("New decision title")
                       }
                       value={getEntryDraft(activeEntryDoc()).title}
                       onInput={(ev) =>
@@ -1141,8 +1169,8 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     />
                     <textarea
                       rows={2}
-                      aria-label="Context Entry Body"
-                      placeholder="Record decision rationale or discovery notes…"
+                      aria-label={tr("Context Entry Body")}
+                      placeholder={tr("Record decision rationale or discovery notes…")}
                       value={getEntryDraft(activeEntryDoc()).body}
                       onInput={(ev) =>
                         updateEntryDraft(activeEntryDoc(), {
@@ -1164,7 +1192,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       }
                       class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
                     >
-                      {props.pendingEntryDocs?.[activeEntryDoc()] ? "Saving…" : "Save note"}
+                      {props.pendingEntryDocs?.[activeEntryDoc()] ? tr("Saving…") : tr("Save note")}
                     </button>
                   </form>
                 </div>

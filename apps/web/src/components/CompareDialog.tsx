@@ -1,6 +1,7 @@
 import type { EngineCircuitStatus, EngineId, ProjectRepository } from "@anyprojects/contracts";
 import { isPermissionMode, type PermissionMode } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { parseSlashCommand } from "../slash-commands.js";
 import type { ArenaSlashSubmitInput } from "./ChatTimeline.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
@@ -46,7 +47,7 @@ export function CompareDialog(props: {
       selected().length < 2,
   );
   return (
-    <ConfirmationDialog title="Compare approaches" onClose={props.onClose}>
+    <ConfirmationDialog title={tr("Compare approaches")} onClose={props.onClose}>
       <form
         onSubmit={(ev) => {
           ev.preventDefault();
@@ -68,47 +69,48 @@ export function CompareDialog(props: {
         }}
       >
         <p>
-          Each engine works on the same task in a separate workspace. Try the results before
-          choosing one.
+          {tr(
+            "Each engine works on the same task in a separate workspace. Try the results before choosing one.",
+          )}
         </p>
         <RepositorySelect
           repositories={props.repositories}
           value={repoId()}
-          label="Comparison repository"
+          label={tr("Comparison repository")}
           gitOnly
           disabled={props.pending}
           onChange={(id) => setRepoId(id ?? "")}
         />
         <label>
-          Permission mode
+          {tr("Permission mode")}
           <select
             disabled={props.pending}
-            aria-label="Permission mode"
+            aria-label={tr("Permission mode")}
             value={mode() ?? ""}
             onChange={(e) => {
               const next = e.currentTarget.value;
               setMode(isPermissionMode(next) ? next : null);
             }}
           >
-            <option value="auto_trusted">Auto: all permitted tools (Recommended)</option>
-            <option value="auto_worktree">Auto: local commands</option>
-            <option value="standard">Standard: ask as needed</option>
-            <option value="">Project default</option>
+            <option value="auto_trusted">{tr("Auto: all permitted tools (Recommended)")}</option>
+            <option value="auto_worktree">{tr("Auto: local commands")}</option>
+            <option value="standard">{tr("Standard: ask as needed")}</option>
+            <option value="">{tr("Project default")}</option>
           </select>
           <small>
             {mode()
               ? permissionModeDescriptions[mode() ?? "standard"]
-              : "Use the project’s permission mode."}
+              : tr("Use the project’s permission mode.")}
           </small>
         </label>
         <label>
-          What should they work on?
+          {tr("What should they work on?")}
           <textarea
             disabled={props.pending}
             name="comparison-prompt"
             rows={3}
             required
-            placeholder="Describe the result you want…"
+            placeholder={tr("Describe the result you want…")}
             value={prompt()}
             onInput={(ev) => setPrompt(ev.currentTarget.value)}
             ref={(field) => queueMicrotask(() => field.focus())}
@@ -116,7 +118,8 @@ export function CompareDialog(props: {
         </label>
         <fieldset class="ap-compare-engines" disabled={props.pending}>
           <legend>
-            Engines <span>Choose 2 to 4</span>
+            {tr("Engines")}
+            <span>{tr("Choose 2 to 4")}</span>
           </legend>
           <For each={engines}>
             {(id) => (
@@ -134,7 +137,7 @@ export function CompareDialog(props: {
                 <span>
                   {ENGINE_META[id].label}
                   <Show when={state(id) !== "closed"}>
-                    <small>{state(id) === "open" ? "Usage limit" : "Ready to retry"}</small>
+                    <small>{state(id) === "open" ? tr("Usage limit") : tr("Ready to retry")}</small>
                   </Show>
                 </span>
               </label>
@@ -149,21 +152,22 @@ export function CompareDialog(props: {
             onChange={(ev) => setPreview(ev.currentTarget.checked)}
           />
           <span>
-            Request a preview for web changes
-            <small>Ask for a static build or screenshot and a summary of checks.</small>
+            {tr("Request a preview for web changes")}
+            <small>{tr("Ask for a static build or screenshot and a summary of checks.")}</small>
           </span>
         </label>
         <Show when={failed()}>
           <p role="alert">
-            {props.error || "Couldn’t confirm the comparison. Check the list before trying again."}
+            {props.error ||
+              tr("Couldn’t confirm the comparison. Check the list before trying again.")}
           </p>
         </Show>
         <footer>
           <button type="button" class="ap-compare-button" onClick={props.onClose}>
-            {props.pending ? "Close" : "Cancel"}
+            {props.pending ? tr("Close") : tr("Cancel")}
           </button>
           <button type="submit" class="ap-choose" disabled={disabled()}>
-            {props.pending ? "Starting…" : "Start comparison"}
+            {props.pending ? tr("Starting…") : tr("Start comparison")}
           </button>
         </footer>
       </form>

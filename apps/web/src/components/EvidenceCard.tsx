@@ -1,6 +1,7 @@
 import type { MediaArtifact, MediaDeliveryMode, ReviewVerdictKind } from "@anyprojects/contracts";
 import { createMemo, For, Show } from "solid-js";
 import { type EvidenceStatus, shortEvidenceHash, type ThreadEvidenceState } from "../evidence.js";
+import { t as tr } from "../i18n/index.js";
 import type { MediaSessionManager } from "../media-session.js";
 import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 
@@ -40,11 +41,11 @@ function verdictBadgeClasses(verdict: ReviewVerdictKind): string {
 function formatVerdictLabel(verdict: ReviewVerdictKind): string {
   switch (verdict) {
     case "approve":
-      return "Approve";
+      return tr("Approve");
     case "request_changes":
-      return "Request Changes";
+      return tr("Request Changes");
     case "comment":
-      return "Comment";
+      return tr("Comment");
   }
 }
 
@@ -116,7 +117,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
 
   return (
     <section
-      aria-label="Verification Evidence"
+      aria-label={tr("Verification Evidence")}
       data-evidence-card={props.threadId ?? ""}
       data-evidence-status={props.evidence.status}
       data-evidence-adoptable={String(props.evidence.adoptAllowed)}
@@ -125,7 +126,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-            Evidence
+            {tr("Evidence")}
           </span>
           <Show when={props.onOpenFormalVerification}>
             <button
@@ -137,7 +138,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
               }}
               onClick={() => props.onOpenFormalVerification?.()}
             >
-              Formal specs
+              {tr("Formal specs")}
             </button>
           </Show>
           <span
@@ -154,7 +155,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
           <button
             type="button"
             data-run-verification="true"
-            aria-label="Run Verification"
+            aria-label={tr("Run Verification")}
             disabled={
               !props.isConnected ||
               props.canRunVerification === false ||
@@ -164,7 +165,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
             onClick={() => props.onRunVerification?.("local")}
             class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-100 transition-colors hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {props.evidence.status === "running" ? "Verifying…" : "Run Verification"}
+            {props.evidence.status === "running" ? tr("Verifying…") : tr("Run Verification")}
           </button>
         </Show>
       </div>
@@ -172,8 +173,9 @@ export function EvidenceCard(props: EvidenceCardProps) {
       <Show when={props.evidence.isNonGit}>
         <div class="space-y-1.5">
           <p class="text-[11.5px] leading-relaxed text-zinc-400">
-            Non-Git workspaces have no verifiable commit tree and cannot be merged or opened as a
-            pull request.
+            {tr(
+              "Non-Git workspaces have no verifiable commit tree and cannot be merged or opened as a pull request.",
+            )}
           </p>
           <Show when={workspaceRun()}>
             {(wsRun) => (
@@ -183,7 +185,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
               >
                 <div class="flex flex-wrap items-center justify-between gap-2 text-zinc-300">
                   <span>
-                    Manifest SHA-256{" "}
+                    {tr("Manifest SHA-256")}{" "}
                     <strong
                       data-workspace-manifest-hash="true"
                       title={wsRun().manifestSha256}
@@ -193,14 +195,16 @@ export function EvidenceCard(props: EvidenceCardProps) {
                     </strong>
                   </span>
                   <span class="text-zinc-400">
-                    {wsRun().fileCount} {wsRun().fileCount === 1 ? "file" : "files"} ·{" "}
-                    {wsRun().totalBytes} B
+                    {tr(wsRun().fileCount === 1 ? "{count} file" : "{count} files", {
+                      count: wsRun().fileCount,
+                    })}{" "}
+                    · {wsRun().totalBytes} B
                   </span>
                 </div>
                 <Show when={wsRun().sandboxMode}>
                   {(mode) => (
                     <div class="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
-                      <span>manifest-only (no Git adopt)</span>
+                      <span>{tr("manifest-only (no Git adopt)")}</span>
                       <span
                         class={
                           mode() === "human_approved_unsandboxed"
@@ -209,8 +213,8 @@ export function EvidenceCard(props: EvidenceCardProps) {
                         }
                       >
                         {mode() === "human_approved_unsandboxed"
-                          ? "unsandboxed (approved)"
-                          : "os_sandbox"}
+                          ? tr("unsandboxed (approved)")
+                          : tr("os_sandbox")}
                       </span>
                     </div>
                   )}
@@ -223,8 +227,9 @@ export function EvidenceCard(props: EvidenceCardProps) {
 
       <Show when={!props.evidence.isNonGit && !props.evidence.hasConfiguredSpec}>
         <p class="text-[11.5px] leading-relaxed text-zinc-400">
-          No verification commands configured for this repository. Add commands in Settings to
-          enforce tree-bound evidence checks.
+          {tr(
+            "No verification commands configured for this repository. Add commands in Settings to enforce tree-bound evidence checks.",
+          )}
         </p>
       </Show>
 
@@ -233,19 +238,19 @@ export function EvidenceCard(props: EvidenceCardProps) {
           <div class="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-2 font-mono text-[10.5px]">
             <div class="flex flex-wrap items-center justify-between gap-2 text-zinc-300">
               <span>
-                base{" "}
+                {tr("base")}{" "}
                 <strong title={latestRun().baseSha ?? undefined} class="text-zinc-100">
                   {shortEvidenceHash(latestRun().baseSha)}
                 </strong>
               </span>
               <span>
-                merged{" "}
+                {tr("merged")}{" "}
                 <strong title={latestRun().mergedTreeHash ?? undefined} class="text-sky-300">
                   {shortEvidenceHash(latestRun().mergedTreeHash)}
                 </strong>
               </span>
               <span>
-                head{" "}
+                {tr("head")}{" "}
                 <strong title={latestRun().headTreeHash ?? undefined} class="text-zinc-200">
                   {shortEvidenceHash(latestRun().headTreeHash)}
                 </strong>
@@ -255,10 +260,12 @@ export function EvidenceCard(props: EvidenceCardProps) {
               {(mode) => (
                 <div class="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
                   <span>
-                    scope:{" "}
-                    {latestRun().requestedScope === "contract_partial"
-                      ? "contract_partial"
-                      : "full_adoptable"}
+                    {tr("scope: {scope}", {
+                      scope:
+                        latestRun().requestedScope === "contract_partial"
+                          ? tr("contract_partial")
+                          : tr("full_adoptable"),
+                    })}
                   </span>
                   <span
                     class={
@@ -268,8 +275,8 @@ export function EvidenceCard(props: EvidenceCardProps) {
                     }
                   >
                     {mode() === "human_approved_unsandboxed"
-                      ? "unsandboxed (approved)"
-                      : "os_sandbox"}
+                      ? tr("unsandboxed (approved)")
+                      : tr("os_sandbox")}
                   </span>
                 </div>
               )}
@@ -290,7 +297,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
-                Red → Green Proof
+                {tr("Red → Green Proof")}
               </span>
               <span
                 data-red-green-pill="true"
@@ -305,13 +312,13 @@ export function EvidenceCard(props: EvidenceCardProps) {
             </div>
             <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-300">
               <Show when={rg().redTreeHash}>
-                <span>red tree {shortEvidenceHash(rg().redTreeHash)}</span>
+                <span>{tr("red tree {p0}", { p0: shortEvidenceHash(rg().redTreeHash) })}</span>
               </Show>
               <Show when={rg().redExitCode !== null}>
-                <span>red exit:{rg().redExitCode}</span>
+                <span>{tr("red exit:{p0}", { p0: rg().redExitCode })}</span>
               </Show>
               <Show when={rg().greenExitCode !== null}>
-                <span>green exit:{rg().greenExitCode}</span>
+                <span>{tr("green exit:{p0}", { p0: rg().greenExitCode })}</span>
               </Show>
               <Show when={rg().failureReason}>
                 <span class="text-rose-200">{rg().failureReason}</span>
@@ -351,14 +358,14 @@ export function EvidenceCard(props: EvidenceCardProps) {
       </Show>
 
       <Show when={hasTestDeltaWarnings()}>
-        <section class="flex flex-wrap gap-1.5" aria-label="Test Delta Warnings">
+        <section class="flex flex-wrap gap-1.5" aria-label={tr("Test Delta Warnings")}>
           <Show when={delta()?.verificationSurfaceTouched}>
             <span
               data-evidence-warning="surface"
               title={delta()?.touchedSurfacePaths.join(", ") || undefined}
               class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200"
             >
-              Surface Modified
+              {tr("Surface Modified")}
             </span>
           </Show>
           <Show when={delta()?.upstreamLockedTestsTouched}>
@@ -366,7 +373,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
               data-evidence-warning="locked-test"
               class="rounded-full border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-200"
             >
-              Locked Test Touched
+              {tr("Locked Test Touched")}
             </span>
           </Show>
           <Show when={(delta()?.testFilesDeleted ?? 0) > 0}>
@@ -374,7 +381,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
               data-evidence-warning="tests-deleted"
               class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-200"
             >
-              Tests Deleted ({delta()?.testFilesDeleted ?? 0})
+              {tr("Tests Deleted ({p0})", { p0: delta()?.testFilesDeleted ?? 0 })}
             </span>
           </Show>
           <Show when={(delta()?.skipMarkersAdded ?? 0) > 0}>
@@ -382,7 +389,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
               data-evidence-warning="skip-added"
               class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200"
             >
-              Skip Added ({delta()?.skipMarkersAdded ?? 0})
+              {tr("Skip Added ({p0})", { p0: delta()?.skipMarkersAdded ?? 0 })}
             </span>
           </Show>
         </section>
@@ -402,19 +409,19 @@ export function EvidenceCard(props: EvidenceCardProps) {
 
       <Show when={capturedMedia().length > 0 || harvestWarnings().length > 0}>
         <section
-          aria-label="Captured Media"
+          aria-label={tr("Captured Media")}
           data-evidence-captured-media={run()?.id ?? workspaceRun()?.id ?? ""}
           class="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5"
         >
           <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-            Captured Media
+            {tr("Captured Media")}
           </div>
           <Show when={capturedMedia().length > 0}>
             <MediaGallery
               artifacts={capturedMedia()}
               mediaSession={effectiveMediaSession()}
               mediaDeliveryMode={effectiveDeliveryMode()}
-              label="Captured verification media"
+              label={tr("Captured verification media")}
             />
           </Show>
           <Show when={harvestWarnings().length > 0}>
@@ -432,28 +439,28 @@ export function EvidenceCard(props: EvidenceCardProps) {
             if (r) {
               return (
                 [
-                  r.failureKind,
-                  r.failedCommandId ? `cmd:${r.failedCommandId}` : null,
-                  r.exitCode !== null ? `exit:${r.exitCode}` : null,
+                  r.failureKind ? tr(r.failureKind) : null,
+                  r.failedCommandId ? tr("cmd:{id}", { id: r.failedCommandId }) : null,
+                  r.exitCode !== null ? tr("exit:{code}", { code: r.exitCode }) : null,
                   r.errorKind,
                 ]
                   .filter(Boolean)
-                  .join(" · ") || "Verification run did not pass."
+                  .join(" · ") || tr("Verification run did not pass.")
               );
             }
             const ws = workspaceRun();
             if (ws) {
               return (
                 [
-                  ws.status,
-                  ws.failedCommandId ? `cmd:${ws.failedCommandId}` : null,
-                  ws.exitCode !== null ? `exit:${ws.exitCode}` : null,
+                  tr(ws.status),
+                  ws.failedCommandId ? tr("cmd:{id}", { id: ws.failedCommandId }) : null,
+                  ws.exitCode !== null ? tr("exit:{code}", { code: ws.exitCode }) : null,
                 ]
                   .filter(Boolean)
-                  .join(" · ") || "Workspace manifest verification did not pass."
+                  .join(" · ") || tr("Workspace manifest verification did not pass.")
               );
             }
-            return "Verification run did not pass.";
+            return tr("Verification run did not pass.");
           })()}
         </div>
       </Show>
@@ -480,7 +487,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
             <div class="flex flex-wrap items-center justify-between gap-1.5">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Review Verdict
+                  {tr("Review Verdict")}
                 </span>
                 <span
                   class={`rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${verdictBadgeClasses(
@@ -496,17 +503,19 @@ export function EvidenceCard(props: EvidenceCardProps) {
                       : "border-amber-500/30 bg-amber-500/10 text-amber-200"
                   }`}
                 >
-                  {v().independence} · {v().reviewerFamily}
+                  {tr(v().independence)} · {v().reviewerFamily}
                 </span>
               </div>
               <Show when={!props.evidence.verdictMatchesLatestTree}>
-                <span class="font-mono text-[10px] text-amber-300">older tree</span>
+                <span class="font-mono text-[10px] text-amber-300">{tr("older tree")}</span>
               </Show>
             </div>
             <p class="text-[11.5px] leading-snug text-zinc-300">{v().summary}</p>
             <Show when={v().findings.length > 0}>
               <p class="font-mono text-[10px] text-zinc-400">
-                {v().findings.length} {v().findings.length === 1 ? "finding" : "findings"}
+                {tr(v().findings.length === 1 ? "{count} finding" : "{count} findings", {
+                  count: v().findings.length,
+                })}
               </p>
             </Show>
           </div>

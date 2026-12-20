@@ -7,6 +7,7 @@ import {
   reviewCautions,
 } from "../arena-review.js";
 import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidence.js";
+import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import { EvidenceCard } from "./EvidenceCard.js";
 
@@ -42,30 +43,33 @@ export function ArenaDecision(props: {
     );
   };
   const title = () => {
-    if (props.close) return "Close this comparison?";
-    if (props.discard) return "Discard this comparison?";
+    if (props.close) return tr("Close this comparison?");
+    if (props.discard) return tr("Discard this comparison?");
     const entry = props.entry;
-    return entry ? `Choose ${props.labelFor(entry)}?` : "Version unavailable";
+    return entry ? tr("Choose {p0}?", { p0: props.labelFor(entry) }) : tr("Version unavailable");
   };
   return (
     <ConfirmationDialog title={title()} onClose={props.onClose}>
       <Show when={props.repositoryPath}>
         {(path) => (
           <p class="break-all text-sm text-zinc-300">
-            Repository · <code>{path()}</code>
+            {tr("Repository ·")} <code>{path()}</code>
           </p>
         )}
       </Show>
       <Show when={props.close}>
         <p>
-          All candidate versions will be archived and their temporary workspaces removed. No
-          repository branch will be modified.
+          {tr(
+            "All candidate versions will be archived and their temporary workspaces removed. No repository branch will be modified.",
+          )}
         </p>
       </Show>
       <Show when={props.discard && !props.close}>
         <p>
-          All {props.count} versions will be archived. Their separate workspaces will be removed. No
-          version will be merged.
+          {tr(
+            "All {p0} versions will be archived. Their separate workspaces will be removed. No version will be merged.",
+            { p0: props.count },
+          )}
         </p>
       </Show>
       <Show when={props.entry}>
@@ -89,40 +93,47 @@ export function ArenaDecision(props: {
             </Show>
             <Show when={props.attached}>
               <p class="ap-caution">
-                You attached your own preview. Check that it matches this version’s branch.
+                {tr("You attached your own preview. Check that it matches this version’s branch.")}
               </p>
             </Show>
             <Show when={predatesRun()}>
               <p class="ap-caution">
-                The preview was created before this run. Check the latest changes before proceeding.
+                {tr(
+                  "The preview was created before this run. Check the latest changes before proceeding.",
+                )}
               </p>
             </Show>
             <label>
-              How should this version be applied?
+              {tr("How should this version be applied?")}
               <select
-                aria-label="Adoption Strategy"
+                aria-label={tr("Adoption Strategy")}
                 value={strategy()}
                 onChange={(ev) => setStrategy(ev.currentTarget.value === "pr" ? "pr" : "merge")}
               >
-                <option value="merge">Merge into {props.branch || "the base branch"}</option>
-                <option value="pr">Create or update a pull request</option>
+                <option value="merge">
+                  {tr("Merge into {p0}", { p0: props.branch || tr("the base branch") })}
+                </option>
+                <option value="pr">{tr("Create or update a pull request")}</option>
               </select>
             </label>
             <p>
               {strategy() === "merge"
-                ? "This applies the changes to the local base branch."
-                : "This can push the branch and publish a pull request on GitHub."}{" "}
-              The other versions will be archived and their workspaces removed.
+                ? tr(
+                    "This applies the changes to the local base branch. The other versions will be archived and their workspaces removed.",
+                  )
+                : tr(
+                    "This can push the branch and publish a pull request on GitHub. The other versions will be archived and their workspaces removed.",
+                  )}
             </p>
           </>
         )}
       </Show>
       <Show when={!props.valid}>
-        <p role="alert">This comparison changed. Cancel and review it again.</p>
+        <p role="alert">{tr("This comparison changed. Cancel and review it again.")}</p>
       </Show>
       <footer>
         <button type="button" class="ap-compare-button" onClick={props.onClose}>
-          Cancel
+          {tr("Cancel")}
         </button>
         <button
           type="button"
@@ -132,12 +143,12 @@ export function ArenaDecision(props: {
           onClick={() => props.onConfirm(strategy())}
         >
           {props.close
-            ? "Close comparison"
+            ? tr("Close comparison")
             : props.discard
-              ? "Discard all versions"
+              ? tr("Discard all versions")
               : strategy() === "merge"
-                ? "Confirm merge"
-                : "Confirm pull request"}
+                ? tr("Confirm merge")
+                : tr("Confirm pull request")}
         </button>
       </footer>
     </ConfirmationDialog>

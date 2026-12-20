@@ -1,4 +1,5 @@
 import type { TaskItem, TaskStatus } from "@anyprojects/contracts";
+import { t as tr } from "../i18n/index.js";
 
 export type TaskBoardViewMode = "kanban" | "list";
 
@@ -27,31 +28,41 @@ export interface TaskStatusMeta {
 export const TASK_STATUS_META: Record<TaskStatus, TaskStatusMeta> = {
   queued: {
     status: "queued",
-    label: "Queued",
+    get label() {
+      return tr("Queued");
+    },
     badgeClass: "border-indigo-500/35 bg-indigo-500/15 text-indigo-300",
     dotClass: "bg-indigo-400",
   },
   in_progress: {
     status: "in_progress",
-    label: "In Progress",
+    get label() {
+      return tr("In Progress");
+    },
     badgeClass: "border-sky-500/35 bg-sky-500/15 text-sky-300",
     dotClass: "bg-sky-400",
   },
   review: {
     status: "review",
-    label: "Review",
+    get label() {
+      return tr("Review");
+    },
     badgeClass: "border-amber-500/35 bg-amber-500/15 text-amber-300",
     dotClass: "bg-amber-400",
   },
   merged: {
     status: "merged",
-    label: "Merged",
+    get label() {
+      return tr("Merged");
+    },
     badgeClass: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300",
     dotClass: "bg-emerald-400",
   },
   cancelled: {
     status: "cancelled",
-    label: "Cancelled",
+    get label() {
+      return tr("Cancelled");
+    },
     badgeClass: "border-zinc-700 bg-zinc-800/80 text-zinc-400",
     dotClass: "bg-zinc-500",
   },

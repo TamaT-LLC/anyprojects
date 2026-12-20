@@ -7,6 +7,7 @@ import type {
   ToolCallItem,
   Turn,
 } from "@anyprojects/contracts";
+import { t as tr } from "./i18n/index.js";
 import { parseSlashCommand } from "./slash-commands.js";
 
 /** Only consume the draft that the user actually sent, regardless of checkbox order. */
@@ -188,7 +189,7 @@ export function outcome(entry: ArenaWorkerEntry) {
     entry.thread?.finishSummary?.trim() ||
     entry.thread?.latestCheckpointSummary?.trim() ||
     entry.latestTurn?.errorDetail ||
-    (entry.hasActiveTurn ? "Work is in progress." : "No summary was recorded.")
+    (entry.hasActiveTurn ? tr("Work is in progress.") : tr("No summary was recorded."))
   );
 }
 
@@ -197,27 +198,28 @@ export function reviewCautions(entry: ArenaWorkerEntry, checks: readonly ToolCal
   const findings: { label: string; detail: string }[] = [];
   if (entry.thread?.conflictThreadIds.length) {
     findings.push({
-      label: "Conflicts detected",
-      detail: "Another thread changed the same files. Review the overlap before merging.",
+      label: tr("Conflicts detected"),
+      detail: tr("Another thread changed the same files. Review the overlap before merging."),
     });
   }
   if (entry.latestTurn?.status === "failed" || entry.latestTurn?.status === "interrupted") {
     findings.push({
-      label: `Run ${entry.latestTurn.status}`,
-      detail: "The latest run did not finish. Some changes may be incomplete.",
+      label: entry.latestTurn.status === "failed" ? tr("Run failed") : tr("Run interrupted"),
+      detail: tr("The latest run did not finish. Some changes may be incomplete."),
     });
   }
   if (checks.some((check) => check.status === "failed")) {
     findings.push({
-      label: "A check failed",
-      detail: "A check command failed in this run. Review its output in the conversation.",
+      label: tr("A check failed"),
+      detail: tr("A check command failed in this run. Review its output in the conversation."),
     });
   }
   if (entry.diff?.truncated) {
     findings.push({
-      label: "Partial diff",
-      detail:
+      label: tr("Partial diff"),
+      detail: tr(
         "The diff is too large to display in full. Review the remaining changes in the workspace.",
+      ),
     });
   } else if (
     entry.diff?.files.length === 0 &&
@@ -226,8 +228,8 @@ export function reviewCautions(entry: ArenaWorkerEntry, checks: readonly ToolCal
     entry.latestTurn
   ) {
     findings.push({
-      label: "No file changes",
-      detail: "No files appear in this diff. A generated preview may be excluded from Git.",
+      label: tr("No file changes"),
+      detail: tr("No files appear in this diff. A generated preview may be excluded from Git."),
     });
   }
   return findings;

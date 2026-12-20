@@ -19,6 +19,7 @@ import {
   Switch,
   useContext,
 } from "solid-js";
+import { createMessageSignal, t as tr } from "../i18n/index.js";
 import {
   clearMediaElementSrc,
   isIosWkWebView,
@@ -94,7 +95,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   const [visualState, setVisualState] = createSignal<ItemVisualState>("idle");
   const [mediaUrl, setMediaUrl] = createSignal<string | null>(null);
   const [progress, setProgress] = createSignal<MediaLoadProgress | null>(null);
-  const [statusMessage, setStatusMessage] = createSignal<string | null>(null);
+  const [statusMessage, setStatusMessage] = createMessageSignal();
   const [userRevealed, setUserRevealed] = createSignal(false);
   const [userTapped, setUserTapped] = createSignal(false);
   const [disposed, setDisposed] = createSignal(false);
@@ -138,7 +139,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
         lastFailedUrl = null;
         refreshInFlight = false;
         if (props.artifact.availability === "evicted") {
-          setStatusMessage("Evicted (storage limit)");
+          setStatusMessage(() => tr("Evicted (storage limit)"));
           setVisualState("evicted");
         } else if (!canAutoLoadMediaArtifact(props.artifact)) {
           setStatusMessage(null);
@@ -212,7 +213,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       clearDomMediaSrc();
       setMediaUrl(null);
       setProgress(null);
-      setStatusMessage("Evicted (storage limit)");
+      setStatusMessage(() => tr("Evicted (storage limit)"));
       setVisualState("evicted");
       return;
     }
@@ -239,7 +240,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     if (mode === "e2ee_chunk") {
       if (artifact.byteLength > MAX_MOBILE_VIDEO_BYTES) {
         setMediaUrl(null);
-        setStatusMessage("Exceeds 48 MiB mobile E2EE limit.");
+        setStatusMessage(() => tr("Exceeds 48 MiB mobile E2EE limit."));
         setVisualState("too_large");
         return;
       }
@@ -290,7 +291,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
             break;
           case "evicted":
             setMediaUrl(null);
-            setStatusMessage("Evicted (storage limit)");
+            setStatusMessage(() => tr("Evicted (storage limit)"));
             setVisualState("evicted");
             break;
           case "too_large":
@@ -305,7 +306,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
             break;
           case "interrupted":
             setMediaUrl(null);
-            setStatusMessage("Connection interrupted — tap to resume.");
+            setStatusMessage(() => tr("Connection interrupted — tap to resume."));
             setVisualState("tap_to_load");
             setUserTapped(false);
             break;
@@ -365,7 +366,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       batch(() => {
         clearDomMediaSrc();
         setMediaUrl(null);
-        setStatusMessage("Unable to decode media.");
+        setStatusMessage(() => tr("Unable to decode media."));
         setVisualState("error");
       });
       return;
@@ -380,7 +381,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       batch(() => {
         clearDomMediaSrc();
         setMediaUrl(null);
-        setStatusMessage("Unable to play media.");
+        setStatusMessage(() => tr("Unable to play media."));
         setVisualState("error");
       });
       return;
@@ -417,7 +418,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
           batch(() => {
             clearDomMediaSrc();
             setMediaUrl(null);
-            setStatusMessage("Unable to play media.");
+            setStatusMessage(() => tr("Unable to play media."));
             setVisualState("error");
           });
         }
@@ -435,12 +436,14 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
           setMediaUrl(null);
           if (code === "TRANSCODE_UNAVAILABLE") {
             setVisualState("transcode_unavailable");
-            setStatusMessage(
-              err instanceof Error ? err.message : "H.264 transcoding unavailable on host.",
+            setStatusMessage(() =>
+              err instanceof Error ? err.message : tr("H.264 transcoding unavailable on host."),
             );
           } else {
             setVisualState("error");
-            setStatusMessage(err instanceof Error ? err.message : "Unable to play media.");
+            setStatusMessage(() =>
+              err instanceof Error ? err.message : tr("Unable to play media."),
+            );
           }
         });
       })
@@ -478,9 +481,9 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
             class="flex items-center gap-2 px-3 py-2.5 text-[11.5px] text-zinc-400"
           >
             <span class="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-              Evicted
+              {tr("Evicted")}
             </span>
-            <span class="truncate">Evicted (storage limit) · {name()}</span>
+            <span class="truncate">{tr("Evicted (storage limit) · {p0}", { p0: name() })}</span>
           </div>
         </Match>
 
@@ -488,24 +491,30 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
           <button
             type="button"
             data-untrusted-media-gate="true"
-            aria-label={`Load untrusted ${props.artifact.kind}: ${name()}`}
+            aria-label={tr("Load untrusted {p0}: {p1}", {
+              p0: tr(props.artifact.kind),
+              p1: name(),
+            })}
             onClick={handleRevealUntrusted}
             class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[11.5px] text-amber-200 transition-colors hover:bg-amber-950/35"
           >
             <Icon name={Lock} size={14} class="shrink-0 text-amber-300" />
             <span class="min-w-0 flex-1 truncate">
-              Untrusted {props.artifact.kind}: {name()} (
-              {formatBytesCompact(props.artifact.byteLength)})
+              {tr("Untrusted {p0}: {p1} ({p2})", {
+                p0: tr(props.artifact.kind),
+                p1: name(),
+                p2: formatBytesCompact(props.artifact.byteLength),
+              })}
             </span>
             <span class="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
-              Load media
+              {tr("Load media")}
             </span>
           </button>
         </Match>
 
         <Match when={visualState() === "too_large"}>
           <div data-media-too-large="true" class="px-3 py-2.5 text-[11.5px] text-amber-200">
-            {statusMessage() ?? "File exceeds 48 MiB mobile E2EE limit."}
+            {statusMessage() ?? tr("File exceeds 48 MiB mobile E2EE limit.")}
           </div>
         </Match>
 
@@ -514,10 +523,12 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
             data-media-transcode-unavailable="true"
             class="space-y-1 px-3 py-2.5 text-[11.5px] text-amber-200"
           >
-            <div class="font-semibold">WebM playback unavailable on iOS</div>
+            <div class="font-semibold">{tr("WebM playback unavailable on iOS")}</div>
             <p class="text-[11px] text-zinc-400">
               {statusMessage() ??
-                "ffmpeg is unavailable on the host Mac. Open on desktop or install ffmpeg for H.264 playback."}
+                tr(
+                  "ffmpeg is unavailable on the host Mac. Open on desktop or install ffmpeg for H.264 playback.",
+                )}
             </p>
           </div>
         </Match>
@@ -544,7 +555,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
               {statusMessage() ?? `${name()} (${formatBytesCompact(props.artifact.byteLength)})`}
             </span>
             <span class="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
-              Tap to load
+              {tr("Tap to load")}
             </span>
           </button>
         </Match>
@@ -560,7 +571,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
             }
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="truncate">Loading {name()}…</span>
+              <span class="truncate">{tr("Loading {p0}…", { p0: name() })}</span>
               <Show when={progress()}>
                 {(p) => (
                   <span class="font-mono text-[10px] text-sky-300">
@@ -582,7 +593,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
 
         <Match when={visualState() === "error"}>
           <div class="px-3 py-2 text-[11px] text-rose-300">
-            {statusMessage() ?? `Unable to load ${name()}.`}
+            {statusMessage() ?? tr("Unable to load {p0}.", { p0: name() })}
           </div>
         </Match>
 
@@ -615,7 +626,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                   <button
                     type="button"
                     data-media-preview-trigger={props.artifact.id}
-                    aria-label={`Preview image: ${name()}`}
+                    aria-label={tr("Preview image: {p0}", { p0: name() })}
                     onClick={() => props.onOpenPreview?.(props.artifact)}
                     class="block w-full overflow-hidden bg-zinc-950 text-left transition-opacity hover:opacity-95"
                     style={{ "aspect-ratio": buildAspectRatioStyle(props.artifact) }}
@@ -772,7 +783,7 @@ export function MediaGallery(props: MediaGalleryProps) {
     <Show when={props.artifacts.length > 0}>
       <section
         data-media-gallery="true"
-        aria-label={props.label ?? "Media attachments"}
+        aria-label={props.label ?? tr("Media attachments")}
         class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
       >
         <For each={props.artifacts}>
@@ -793,7 +804,7 @@ export function MediaGallery(props: MediaGalleryProps) {
 
       <dialog
         ref={dialogEl}
-        aria-label="Media preview"
+        aria-label={tr("Media preview")}
         data-media-lightbox-open={previewIndex() >= 0 ? "true" : "false"}
         onCancel={(ev) => {
           ev.preventDefault();
@@ -813,7 +824,7 @@ export function MediaGallery(props: MediaGalleryProps) {
                   <Show when={imageArtifacts().length > 1}>
                     <button
                       type="button"
-                      aria-label="Previous image"
+                      aria-label={tr("Previous image")}
                       onClick={() => stepPreview(-1)}
                       class="rounded border border-zinc-700 bg-zinc-900 p-1 text-zinc-200 hover:bg-zinc-800"
                     >
@@ -821,7 +832,7 @@ export function MediaGallery(props: MediaGalleryProps) {
                     </button>
                     <button
                       type="button"
-                      aria-label="Next image"
+                      aria-label={tr("Next image")}
                       onClick={() => stepPreview(1)}
                       class="rounded border border-zinc-700 bg-zinc-900 p-1 text-zinc-200 hover:bg-zinc-800"
                     >
@@ -830,7 +841,7 @@ export function MediaGallery(props: MediaGalleryProps) {
                   </Show>
                   <button
                     type="button"
-                    aria-label="Close media preview"
+                    aria-label={tr("Close media preview")}
                     onClick={() => setPreviewArtifactId(null)}
                     class="rounded border border-zinc-700 bg-zinc-900 p-1 text-zinc-200 hover:bg-zinc-800"
                   >

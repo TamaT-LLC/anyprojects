@@ -5,6 +5,7 @@ import {
   type SubscriptionRecord,
   type SubscriptionSource,
 } from "@anyprojects/contracts";
+import { t as tr } from "../i18n/index.js";
 
 export interface CreateSubscriptionInput {
   readonly name: string;
@@ -75,10 +76,10 @@ export function UntrustedBadge(props: { readonly title?: string }) {
   return (
     <span
       data-untrusted-badge="true"
-      title={props.title ?? "External source: every triggered action requires human approval"}
+      title={props.title ?? tr("External source: every triggered action requires human approval")}
       class="shrink-0 rounded border border-rose-500/50 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-bold uppercase tracking-wide text-rose-200"
     >
-      UNTRUSTED
+      {tr("UNTRUSTED")}
     </span>
   );
 }

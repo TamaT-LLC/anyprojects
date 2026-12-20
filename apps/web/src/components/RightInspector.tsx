@@ -1211,6 +1211,7 @@ export function RightInspector(props: RightInspectorProps) {
                 <Show when={props.activeProject}>
                   {(project) => (
                     <section
+                      data-project-settings=""
                       aria-label={tr("Project Settings")}
                       class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
                     >

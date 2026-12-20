@@ -1,4 +1,5 @@
 import { createMemo, For, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import type { buildUiMap } from "../ui-map.js";
 
 export function UiMap(props: {
@@ -19,7 +20,7 @@ export function UiMap(props: {
     const links = props.map.transitions.filter((t) => t[side] === name);
     return (
       <Show when={links.length}>
-        <h4>{side === "from" ? "Next screens" : "Previous screens"}</h4>
+        <h4>{side === "from" ? tr("Next screens") : tr("Previous screens")}</h4>
         <For each={links}>
           {(t) => (
             <button
@@ -40,10 +41,11 @@ export function UiMap(props: {
     <div ref={root} class="um" classList={{ "um-selected": !!current() }}>
       <div class="um-tree">
         <div class="um-key">
-          <span>● Test defined</span> ○ Unlinked
+          <span>{tr("● Test defined")}</span>
+          {tr("○ Unlinked")}
         </div>
         <div tabindex="-1" class="um-root">
-          UI overview · {props.map.screens.size}
+          {tr("UI overview · {p0}", { p0: props.map.screens.size })}
         </div>
         <For each={props.map.groups}>
           {(group) => (
@@ -60,7 +62,7 @@ export function UiMap(props: {
                       <span
                         classList={{ "um-tested": !!s.property }}
                         role="img"
-                        aria-label={s.property ? "Test defined" : "Unlinked"}
+                        aria-label={s.property ? tr("Test defined") : tr("Unlinked")}
                       >
                         {s.property ? "●" : "○"}
                       </span>
@@ -86,7 +88,7 @@ export function UiMap(props: {
         {(s) => (
           <div class="um-detail" aria-live="polite">
             <button type="button" class="um-back" onClick={() => choose("")}>
-              ← Overview
+              {tr("← Overview")}
             </button>
             <div class="um-key">{s.group}</div>
             <h3 tabindex="-1">{s.name}</h3>
@@ -98,7 +100,7 @@ export function UiMap(props: {
             <Show when={s.document}>
               {(doc) => (
                 <button type="button" onClick={() => props.openDocument(doc().id)}>
-                  Open specification ↗
+                  {tr("Open specification ↗")}
                 </button>
               )}
             </Show>

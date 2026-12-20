@@ -9,6 +9,7 @@ import {
 } from "@anyprojects/contracts";
 import { ArrowUpRight } from "lucide";
 import { createMemo, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
 import {
   canApproveAndEnableAutoTrusted,
@@ -22,9 +23,15 @@ import { UntrustedBadge } from "./subscription-meta.js";
 const PERMISSION_CATEGORY_LABEL: Readonly<
   Record<ReturnType<typeof formatCompactPermissionCommand>["category"], string>
 > = {
-  read_only: "Read-only",
-  edit: "Edit",
-  network: "Network",
+  get read_only() {
+    return tr("Read-only");
+  },
+  get edit() {
+    return tr("Edit");
+  },
+  get network() {
+    return tr("Network");
+  },
   execute: "Shell",
   mcp: "MCP",
 };
@@ -92,7 +99,7 @@ export function PermissionCard(props: {
           {PERMISSION_CATEGORY_LABEL[compact().category]}
         </span>
         <Show when={untrusted}>
-          <UntrustedBadge title="External request. Approve individually." />
+          <UntrustedBadge title={tr("External request. Approve individually.")} />
         </Show>
       </header>
       <Show when={untrusted}>
@@ -113,7 +120,7 @@ export function PermissionCard(props: {
       </Show>
       <pre class="ap-scroll">{compact().primaryCommand}</pre>
       <details>
-        <summary>Tool details</summary>
+        <summary>{tr("Tool details")}</summary>
         <code>{[perm.toolName, perm.toolKind, perm.origin].filter(Boolean).join(" · ")}</code>
         <Show when={compact().hadPrefixStripped}>
           <pre class="ap-scroll mt-1">{compact().fullSummary}</pre>
@@ -124,22 +131,28 @@ export function PermissionCard(props: {
           <button
             type="button"
             aria-label={
-              untrusted ? `Approve untrusted ${perm.toolName}` : `Approve ${perm.toolName}`
+              untrusted
+                ? tr("Approve untrusted {p0}", { p0: perm.toolName })
+                : tr("Approve {p0}", { p0: perm.toolName })
             }
             disabled={!props.canResolvePermissions}
             onClick={singleClick(() => props.onResolvePermission(perm.id, "approved"))}
             class="flex-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:opacity-50"
           >
-            Approve
+            {tr("Approve")}
           </button>
           <button
             type="button"
-            aria-label={untrusted ? `Deny untrusted ${perm.toolName}` : `Deny ${perm.toolName}`}
+            aria-label={
+              untrusted
+                ? tr("Deny untrusted {p0}", { p0: perm.toolName })
+                : tr("Deny {p0}", { p0: perm.toolName })
+            }
             disabled={!props.canResolvePermissions}
             onClick={singleClick(() => props.onResolvePermission(perm.id, "denied"))}
             class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
           >
-            Deny
+            {tr("Deny")}
           </button>
         </div>
         <Show when={canSwitch()}>
@@ -152,7 +165,7 @@ export function PermissionCard(props: {
             )}
             class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
           >
-            Approve &amp; switch this thread to Auto (Worktree)
+            {tr("Approve & switch this thread to Auto (Worktree)")}
           </button>
         </Show>
         <Show
@@ -171,7 +184,7 @@ export function PermissionCard(props: {
             )}
             class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
           >
-            Approve &amp; switch this thread to Auto (Trusted)
+            {tr("Approve & switch this thread to Auto (Trusted)")}
           </button>
         </Show>
       </div>

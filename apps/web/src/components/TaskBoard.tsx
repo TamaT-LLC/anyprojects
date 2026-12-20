@@ -9,6 +9,7 @@ import type {
   ThreadConflictInfo,
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { groupComparisonTasks, workerAttentionLabel } from "../project-activity.js";
 import { ConflictBadge, collectConflictFiles, ENGINE_META } from "./EngineBadge.js";
 import { ResumeAllButton, ResumeButton } from "./ProjectActivity.js";
@@ -92,7 +93,7 @@ function TaskSummary(props: { text: string }) {
       </p>
       <Show when={clipped()}>
         <button type="button" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
-          {expanded() ? "Show less" : "Full summary"}
+          {expanded() ? tr("Show less") : tr("Full summary")}
         </button>
       </Show>
     </div>
@@ -213,7 +214,7 @@ function TaskCard(props: {
           </Show>
         </div>
         <select
-          aria-label={`Task Status: ${props.task.title}`}
+          aria-label={tr("Task Status: {p0}", { p0: props.task.title })}
           value={props.task.status}
           disabled={!props.isConnected}
           onChange={(ev) =>
@@ -233,8 +234,19 @@ function TaskCard(props: {
         <div class="ap-task-conflicts">
           <details>
             <summary>
-              Conflicts · {conflictList().entries.length} {conflictList().unit}
-              {conflictList().entries.length === 1 ? "" : "s"}
+              {conflictList().unit === "file"
+                ? tr(
+                    conflictList().entries.length === 1
+                      ? "Conflicts · {count} file"
+                      : "Conflicts · {count} files",
+                    { count: conflictList().entries.length },
+                  )
+                : tr(
+                    conflictList().entries.length === 1
+                      ? "Conflicts · {count} thread"
+                      : "Conflicts · {count} threads",
+                    { count: conflictList().entries.length },
+                  )}
             </summary>
             <ul>
               <For each={conflictList().entries}>{(entry) => <li>{entry}</li>}</For>
@@ -257,11 +269,11 @@ function TaskCard(props: {
                 <>
                   <button
                     type="button"
-                    aria-label={`Jump to thread for ${props.task.title}`}
+                    aria-label={tr("Jump to thread for {p0}", { p0: props.task.title })}
                     onClick={() => props.onSelectThread(threadId())}
                     class="rounded border border-zinc-700/80 bg-zinc-800/90 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-700"
                   >
-                    Conversation
+                    {tr("Conversation")}
                   </button>
                   <Show
                     when={
@@ -273,11 +285,11 @@ function TaskCard(props: {
                     {(openDiff) => (
                       <button
                         type="button"
-                        aria-label={`View diff for ${props.task.title}`}
+                        aria-label={tr("View diff for {p0}", { p0: props.task.title })}
                         onClick={() => openDiff()(threadId())}
                         class="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20"
                       >
-                        Changes
+                        {tr("Changes")}
                       </button>
                     )}
                   </Show>
@@ -293,7 +305,7 @@ function TaskCard(props: {
                   rel="noopener noreferrer"
                   class="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10.5px] text-emerald-300 underline decoration-emerald-400/50 underline-offset-2 hover:bg-emerald-500/20"
                 >
-                  Open PR ↗
+                  {tr("Open PR ↗")}
                 </a>
               )}
             </Show>
@@ -382,11 +394,13 @@ export function TaskBoard(props: TaskBoardProps) {
   });
 
   return (
-    <section aria-label="Shared Task Board" class="space-y-3">
+    <section aria-label={tr("Shared Task Board")} class="space-y-3">
       {/* Header & Controls */}
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
-          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">Tracked Tasks</span>
+          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">
+            {tr("Tracked Tasks")}
+          </span>
           <span class="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300">
             {board().count}
           </span>
@@ -399,7 +413,7 @@ export function TaskBoard(props: TaskBoardProps) {
         >
           <button
             type="button"
-            aria-label="Kanban View"
+            aria-label={tr("Kanban View")}
             aria-pressed={viewMode() === "kanban"}
             onClick={() => setViewMode("kanban")}
             class={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
@@ -408,11 +422,11 @@ export function TaskBoard(props: TaskBoardProps) {
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            Kanban
+            {tr("Kanban")}
           </button>
           <button
             type="button"
-            aria-label="List View"
+            aria-label={tr("List View")}
             aria-pressed={viewMode() === "list"}
             onClick={() => setViewMode("list")}
             class={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
@@ -421,7 +435,7 @@ export function TaskBoard(props: TaskBoardProps) {
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            List
+            {tr("List")}
           </button>
         </div>
       </div>
@@ -433,9 +447,9 @@ export function TaskBoard(props: TaskBoardProps) {
             disabled={!props.isConnected}
             onClick={() => openCoord()()}
             class="ap-link"
-            title="Prepare a task request in the main chat"
+            title={tr("Prepare a task request in the main chat")}
           >
-            + Request a task
+            {tr("+ Request a task")}
           </button>
         )}
       </Show>
@@ -445,12 +459,12 @@ export function TaskBoard(props: TaskBoardProps) {
           <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 select-none">
             <input
               type="checkbox"
-              aria-label="Show Cancelled Tasks"
+              aria-label={tr("Show Cancelled Tasks")}
               checked={showCancelled()}
               onChange={(ev) => setShowCancelled(ev.currentTarget.checked)}
               class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
             />
-            Show cancelled ({cancelledCount()})
+            {tr("Show cancelled ({p0})", { p0: cancelledCount() })}
           </label>
         </div>
       </Show>
@@ -462,9 +476,12 @@ export function TaskBoard(props: TaskBoardProps) {
             fallback={
               <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
                 <p class="text-[12px] leading-relaxed text-zinc-400">
-                  All {props.tasks.length} tracked task{props.tasks.length === 1 ? "" : "s"} are
-                  hidden because cancelled tasks are filtered out. Enable{" "}
-                  <span class="font-medium text-zinc-200">Show cancelled</span> to view them.
+                  {tr(
+                    props.tasks.length === 1
+                      ? "{count} tracked task is hidden because cancelled tasks are filtered out. Enable Show cancelled to view it."
+                      : "All {count} tracked tasks are hidden because cancelled tasks are filtered out. Enable Show cancelled to view them.",
+                    { count: props.tasks.length },
+                  )}
                 </p>
                 <Show when={!showCancelled() && cancelledCount() > 0}>
                   <button
@@ -472,7 +489,7 @@ export function TaskBoard(props: TaskBoardProps) {
                     onClick={() => setShowCancelled(true)}
                     class="rounded-md border border-zinc-700 bg-zinc-800/90 px-3 py-1.5 text-[11.5px] font-medium text-zinc-100 transition-colors hover:bg-zinc-700"
                   >
-                    Show cancelled ({cancelledCount()})
+                    {tr("Show cancelled ({p0})", { p0: cancelledCount() })}
                   </button>
                 </Show>
               </div>
@@ -480,13 +497,18 @@ export function TaskBoard(props: TaskBoardProps) {
           >
             <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
               <p class="text-[12px] leading-relaxed text-zinc-300">
-                Ask the coordinator to assign a task in the main chat. You can track its progress
-                and review changes here.
+                {tr(
+                  "Ask the coordinator to assign a task in the main chat. You can track its progress and review changes here.",
+                )}
               </p>
               <Show when={(props.manualWorkerCount ?? 0) > 0}>
                 <p class="text-[11px] text-zinc-400">
-                  {props.manualWorkerCount} manual worker
-                  {props.manualWorkerCount === 1 ? "" : "s"} active in the left sidebar.
+                  {tr(
+                    props.manualWorkerCount === 1
+                      ? "{count} manual worker active in the left sidebar."
+                      : "{count} manual workers active in the left sidebar.",
+                    { count: props.manualWorkerCount },
+                  )}
                 </p>
               </Show>
               <Show when={props.onOpenCoordinatorForTask}>
@@ -497,7 +519,7 @@ export function TaskBoard(props: TaskBoardProps) {
                     onClick={() => openCoord()()}
                     class="rounded-md bg-sky-600/90 px-3 py-1.5 text-[11.5px] font-medium text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
                   >
-                    Request a task in main chat
+                    {tr("Request a task in main chat")}
                   </button>
                 )}
               </Show>
@@ -513,8 +535,9 @@ export function TaskBoard(props: TaskBoardProps) {
                 <button type="button" onClick={() => props.onSelectArena(arena.id)}>
                   <strong>{arena.title}</strong>
                   <span>
-                    {arena.status === "ready" ? "Compare" : "Follow"} {arena.workerThreadIds.length}{" "}
-                    versions
+                    {arena.status === "ready"
+                      ? tr("Compare {p0} versions", { p0: arena.workerThreadIds.length })
+                      : tr("Follow {count} versions", { count: arena.workerThreadIds.length })}
                     <Show when={props.repositories.find((r) => r.id === arena.repoId)}>
                       {(repo) => ` · ${repositoryName(repo(), props.repositories)}`}
                     </Show>{" "}
@@ -523,7 +546,7 @@ export function TaskBoard(props: TaskBoardProps) {
                 </button>
                 <Show when={assignments().length}>
                   <details>
-                    <summary>Individual tasks ({assignments().length})</summary>
+                    <summary>{tr("Individual tasks ({p0})", { p0: assignments().length })}</summary>
                     <For each={assignments()}>{renderCard}</For>
                   </details>
                 </Show>
@@ -541,7 +564,7 @@ export function TaskBoard(props: TaskBoardProps) {
             }
           >
             <div class="space-y-3" data-task-board-view="kanban">
-              <fieldset class="ap-task-filters" aria-label="Filter tasks by status">
+              <fieldset class="ap-task-filters" aria-label={tr("Filter tasks by status")}>
                 <For each={occupied()}>
                   {(status) => (
                     <button
@@ -580,7 +603,7 @@ export function TaskBoard(props: TaskBoardProps) {
                         when={columnTasks().length > 0}
                         fallback={
                           <div class="rounded-lg border border-dashed border-zinc-800/70 px-2.5 py-2 text-center text-[11px] text-zinc-600">
-                            Empty
+                            {tr("Empty")}
                           </div>
                         }
                       >

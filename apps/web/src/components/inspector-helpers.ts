@@ -23,11 +23,11 @@ export function permissionWait(createdAt: number, now: number) {
   const minutes = Math.max(0, Math.floor((now - createdAt) / 60_000));
   const duration =
     minutes === 0
-      ? "<1m"
+      ? tr("<1m")
       : minutes < 60
-        ? `${minutes}m`
-        : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-  return { label: `Waiting ${duration}`, overdue: minutes >= 10 };
+        ? tr("{count}m", { count: minutes })
+        : tr("{hours}h {minutes}m", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
+  return { label: tr("Waiting {p0}", { p0: duration }), overdue: minutes >= 10 };
 }
 
 function canUpgradePermission(
@@ -106,38 +106,45 @@ export function describeUntrustedPermission(
   const source = subscriptionName
     ? `"${subscriptionName}"`
     : perm.subscriptionId
-      ? "An external subscription"
-      : "An untrusted turn";
+      ? tr("An external subscription")
+      : tr("An untrusted turn");
   switch (perm.origin) {
     case "mcp_spawn_worker":
-      return `${source} requested a new worker. It starts only after a person explicitly approves.`;
+      return tr("{p0} requested a new worker. It starts only after a person explicitly approves.", {
+        p0: source,
+      });
     case "mcp_fork_arena":
-      return `${source} requested a comparison. It starts only after a person explicitly approves.`;
+      return tr("{p0} requested a comparison. It starts only after a person explicitly approves.", {
+        p0: source,
+      });
     default:
-      return `${source} requested ${perm.toolName}. Check the full request before approving.`;
+      return tr("{p0} requested {p1}. Check the full request before approving.", {
+        p0: source,
+        p1: perm.toolName,
+      });
   }
 }
 
 export function permissionPrompt(
   perm: Pick<Permission, "origin" | "toolKind" | "toolName">,
 ): string {
-  if (perm.origin === "mcp_spawn_worker") return "Start a new worker?";
-  if (perm.origin === "mcp_fork_arena") return "Start a comparison?";
+  if (perm.origin === "mcp_spawn_worker") return tr("Start a new worker?");
+  if (perm.origin === "mcp_fork_arena") return tr("Start a comparison?");
   switch (perm.toolKind.toLowerCase()) {
     case "exec":
     case "execute":
-      return "Run this command?";
+      return tr("Run this command?");
     case "read":
-      return "Allow this read?";
+      return tr("Allow this read?");
     case "edit":
     case "write":
-      return "Allow these file changes?";
+      return tr("Allow these file changes?");
     case "delete":
-      return "Allow this deletion?";
+      return tr("Allow this deletion?");
     case "fetch":
-      return "Allow this network request?";
+      return tr("Allow this network request?");
     default:
-      return `Allow ${perm.toolName}?`;
+      return tr("Allow {p0}?", { p0: perm.toolName });
   }
 }
 
@@ -191,11 +198,11 @@ export function computeReminderTimestamp(preset: ReminderPreset, nowMs = Date.no
 export function formatCircuitStateLabel(state: CircuitBreakerState): string {
   switch (state) {
     case "open":
-      return "Open (Cooldown)";
+      return tr("Open (Cooldown)");
     case "half_open":
-      return "Half-Open";
+      return tr("Half-Open");
     default:
-      return "Closed";
+      return tr("Closed");
   }
 }
 

@@ -1097,6 +1097,7 @@ export function SettingsTelemetrySections(props: {
 
       {/* Engine Circuit Breakers (compact when all closed, auto-expanded when unhealthy) */}
       <section
+        data-engine-circuit-breakers=""
         aria-label={tr("Engine Circuit Breakers")}
         class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
       >

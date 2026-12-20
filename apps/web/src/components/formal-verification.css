@@ -159,7 +159,7 @@
 .fv-zoom button {
   flex: 1;
 }
-.fv-tools select[aria-label="Repository"] {
+.fv-tools select[data-verification-repository] {
   flex-basis: 100%;
 }
 .fv-dialog .fv-tools {

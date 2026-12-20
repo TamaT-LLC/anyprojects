@@ -49,6 +49,7 @@ import {
   Show,
   untrack,
 } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import { partitionPendingPermissionsByTrust } from "./inspector-helpers.js";
 import { PermissionCard, singleClick } from "./PermissionCard.js";
 import "../arena.css";
@@ -187,7 +188,9 @@ function CandidateCode(props: {
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 font-mono text-[11px]">
           <span class="text-zinc-400">
-            {totals().fileCount} {totals().fileCount === 1 ? "file" : "files"}
+            {tr(totals().fileCount === 1 ? "{count} file" : "{count} files", {
+              count: totals().fileCount,
+            })}
           </span>
           <span class="text-emerald-400">+{totals().additions}</span>
           <span class="text-rose-400">-{totals().deletions}</span>
@@ -198,7 +201,7 @@ function CandidateCode(props: {
           onClick={() => props.onRequestDiff(props.entry.threadId)}
           class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
         >
-          {props.entry.diffLoading ? "Loading…" : "Refresh Diff"}
+          {props.entry.diffLoading ? tr("Loading…") : tr("Refresh Diff")}
         </button>
       </div>
 
@@ -215,7 +218,7 @@ function CandidateCode(props: {
               onClick={() => props.onRequestDiff(props.entry.threadId)}
               class="shrink-0 rounded border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10.5px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
             >
-              Retry Diff
+              {tr("Retry Diff")}
             </button>
           </div>
         )}
@@ -227,14 +230,15 @@ function CandidateCode(props: {
           data-arena-diff-stale={props.entry.threadId}
           class="rounded border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-200"
         >
-          Diff is from an earlier turn/checkpoint — refresh or wait for the latest turn diff before
-          adopting.
+          {tr(
+            "Diff is from an earlier turn/checkpoint — refresh or wait for the latest turn diff before adopting.",
+          )}
         </div>
       </Show>
 
       <Show when={props.entry.diff?.truncated}>
         <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
-          Diff output truncated for size safety. Inspect full diff locally before adopting.
+          {tr("Diff output truncated for size safety. Inspect full diff locally before adopting.")}
         </div>
       </Show>
 
@@ -243,10 +247,10 @@ function CandidateCode(props: {
         fallback={
           <div class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-3 py-4 text-center text-[11.5px] text-zinc-400">
             {props.entry.diffLoading
-              ? "Loading checkpoint diff…"
+              ? tr("Loading checkpoint diff…")
               : props.entry.diff
-                ? "No file changes yet"
-                : "Click Refresh Diff to inspect candidate patch"}
+                ? tr("No file changes yet")
+                : tr("Click Refresh Diff to inspect candidate patch")}
           </div>
         }
       >
@@ -298,14 +302,50 @@ function CandidateCode(props: {
 
 type View = "preview" | "summary" | "code";
 const views = [
-  { id: "preview", label: "Preview", icon: PanelTop },
-  { id: "summary", label: "Summary", icon: FileText },
-  { id: "code", label: "Code", icon: Code2 },
+  {
+    id: "preview",
+    get label() {
+      return tr("Preview");
+    },
+    icon: PanelTop,
+  },
+  {
+    id: "summary",
+    get label() {
+      return tr("Summary");
+    },
+    icon: FileText,
+  },
+  {
+    id: "code",
+    get label() {
+      return tr("Code");
+    },
+    icon: Code2,
+  },
 ] as const;
 const modes = [
-  { id: "fit", label: "Fit to pane", icon: Columns2 },
-  { id: "desktop", label: "Desktop · 1280 px", icon: Monitor },
-  { id: "mobile", label: "Mobile · 390 px", icon: Smartphone },
+  {
+    id: "fit",
+    get label() {
+      return tr("Fit to pane");
+    },
+    icon: Columns2,
+  },
+  {
+    id: "desktop",
+    get label() {
+      return tr("Desktop · 1280 px");
+    },
+    icon: Monitor,
+  },
+  {
+    id: "mobile",
+    get label() {
+      return tr("Mobile · 390 px");
+    },
+    icon: Smartphone,
+  },
 ] as const;
 
 function CandidateSummary(props: {
@@ -334,37 +374,41 @@ function CandidateSummary(props: {
           </div>
         )}
       </Show>
-      <h3>What changed</h3>
+      <h3>{tr("What changed")}</h3>
       <p>{outcome(props.entry)}</p>
       <For each={reviewCautions(props.entry, props.checks)}>
         {(item) => <p class="ap-caution mt-2 text-[13px]">{item.detail}</p>}
       </For>
       <Show when={props.entry.thread?.finishNextSteps}>
-        <h3>Next step</h3>
+        <h3>{tr("Next step")}</h3>
         <p>{props.entry.thread?.finishNextSteps}</p>
       </Show>
-      <h3>Checks in this run</h3>
+      <h3>{tr("Checks in this run")}</h3>
       <Show
         when={props.checks.length}
-        fallback={<p class="ap-secondary">No check commands recorded.</p>}
+        fallback={<p class="ap-secondary">{tr("No check commands recorded.")}</p>}
       >
         <For each={props.checks}>
           {(check) => (
             <div class="ap-check-line">
               <code>{check.inputSummary}</code>
               <span classList={{ "ap-caution": check.status === "failed" }}>
-                {check.status === "completed" ? "Ran" : check.status}
+                {check.status === "completed" ? tr("Ran") : tr(check.status)}
               </span>
             </div>
           )}
         </For>
-        <p class="ap-secondary">Open the conversation to verify the output.</p>
+        <p class="ap-secondary">{tr("Open the conversation to verify the output.")}</p>
       </Show>
       <Show when={props.entry.diff}>
-        <h3>Scope</h3>
+        <h3>{tr("Scope")}</h3>
         <button type="button" class="ap-link" onClick={props.onCode}>
-          {totals().fileCount} {totals().fileCount === 1 ? "file" : "files"} · +{totals().additions}{" "}
-          −{totals().deletions} · View code
+          {tr(
+            totals().fileCount === 1
+              ? "{count} file · +{added} −{removed} · View code"
+              : "{count} files · +{added} −{removed} · View code",
+            { count: totals().fileCount, added: totals().additions, removed: totals().deletions },
+          )}
         </button>
       </Show>
     </div>
@@ -377,16 +421,16 @@ function adoptionReason(
   props: ArenaSplitViewProps,
   evidence: ThreadEvidenceState | undefined,
 ): string | null {
-  if (!props.canManage) return "Full access is required to choose a version.";
-  if (!props.isConnected) return "Reconnect to choose a version.";
-  if (entry.thread?.status === "awaiting_permission") return "Waiting for approval.";
-  if (entry.hasActiveTurn) return "Still working.";
-  if (!entry.latestTurn || entry.thread?.status === "queued") return "Waiting to start.";
-  if (!entry.hasAdoptableWorktree) return "No branch available to adopt.";
-  if (entry.diffLoading) return "Checking changes…";
-  if (!entry.diff || entry.diffError || stale) return "Changes need refreshing.";
+  if (!props.canManage) return tr("Full access is required to choose a version.");
+  if (!props.isConnected) return tr("Reconnect to choose a version.");
+  if (entry.thread?.status === "awaiting_permission") return tr("Waiting for approval.");
+  if (entry.hasActiveTurn) return tr("Still working.");
+  if (!entry.latestTurn || entry.thread?.status === "queued") return tr("Waiting to start.");
+  if (!entry.hasAdoptableWorktree) return tr("No branch available to adopt.");
+  if (entry.diffLoading) return tr("Checking changes…");
+  if (!entry.diff || entry.diffError || stale) return tr("Changes need refreshing.");
   if (evidence && !isAdoptionAllowedForThread(evidence)) {
-    return evidence.adoptDisabledReason ?? "Verification required before adopting.";
+    return evidence.adoptDisabledReason ?? tr("Verification required before adopting.");
   }
   return null;
 }
@@ -395,7 +439,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const repository = () => props.repositories.find((r) => r.id === props.arena.repoId);
   const target = () => {
     const repo = repository();
-    return repo ? repositoryName(repo, props.repositories) : "Disconnected repository";
+    return repo ? repositoryName(repo, props.repositories) : tr("Disconnected repository");
   };
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
@@ -589,7 +633,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const letter = (index: number) => String.fromCharCode(65 + index);
   const label = (entry: ArenaWorkerEntry) => ENGINE_META[entry.engine].label;
   const stateLabel = (entry: ArenaWorkerEntry) =>
-    entry.isWinner ? "Adopted" : THREAD_LABEL[entry.thread?.status ?? "queued"];
+    entry.isWinner ? tr("Adopted") : THREAD_LABEL[entry.thread?.status ?? "queued"];
   const labelFor = (entry: ArenaWorkerEntry) =>
     `${letter(workerIndexById().get(entry.threadId) ?? -1)} · ${label(entry)}`;
   const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
@@ -787,10 +831,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         <div class="flex items-center justify-between border-b border-amber-500/30 bg-amber-950/50 px-4 py-2 text-[12px] text-amber-200">
           <div class="flex items-center gap-2">
             <span class="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
-              Safe Mode
+              {tr("Safe Mode")}
             </span>
             <span>
-              {props.safeMode.reason ?? "Automatic work is paused. Check Settings for details."}
+              {props.safeMode.reason ?? tr("Automatic work is paused. Check Settings for details.")}
             </span>
           </div>
         </div>
@@ -815,7 +859,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
               onClick={props.onDismissError}
               class="ml-3 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-900/50"
             >
-              Dismiss
+              {tr("Dismiss")}
             </button>
           </div>
         )}
@@ -825,14 +869,14 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         <button
           type="button"
           class="ap-icon"
-          aria-label="Back to Chat"
-          title="Back to chat"
+          aria-label={tr("Back to Chat")}
+          title={tr("Back to chat")}
           onClick={props.onBackToChat}
         >
           <Icon name={ArrowLeft} size={16} />
-          <span class="ap-wide-label">Chat</span>
+          <span class="ap-wide-label">{tr("Chat")}</span>
         </button>
-        <fieldset class="ap-segment" aria-label="Compare by">
+        <fieldset class="ap-segment" aria-label={tr("Compare by")}>
           <For each={availableViews()}>
             {(item) => (
               <button
@@ -849,7 +893,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         <Show when={view() === "preview" && canSeePreview()}>
           <div class="ap-preview-tools">
             <Show when={interactive()}>
-              <fieldset class="ap-segment" aria-label="Preview width">
+              <fieldset class="ap-segment" aria-label={tr("Preview width")}>
                 <For each={modes}>
                   {(size) => (
                     <button
@@ -868,24 +912,24 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                 type="button"
                 class="ap-icon"
                 disabled={!syncable()}
-                aria-label="Sync scroll"
+                aria-label={tr("Sync scroll")}
                 aria-pressed={syncable() && synced()}
                 title={
                   syncable()
-                    ? "Sync scroll position between previews"
-                    : "Requires two interactive builds"
+                    ? tr("Sync scroll position between previews")
+                    : tr("Requires two interactive builds")
                 }
                 onClick={() => setSynced((value) => !value)}
               >
                 <Icon name={UnfoldVertical} size={15} />
-                <span class="ap-wide-label">Sync scroll</span>
+                <span class="ap-wide-label">{tr("Sync scroll")}</span>
               </button>
             </Show>
             <button
               type="button"
               class="ap-icon"
-              aria-label="Reload previews"
-              title="Look for updated previews"
+              aria-label={tr("Reload previews")}
+              title={tr("Look for updated previews")}
               onClick={() => refresh((n) => n + 1)}
             >
               <Icon name={RefreshCw} size={15} />
@@ -896,8 +940,8 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           <button
             type="button"
             class="ap-icon ap-discard"
-            aria-label="Discard Arena"
-            title="Discard comparison…"
+            aria-label={tr("Discard Arena")}
+            title={tr("Discard comparison…")}
             disabled={!reviewable()}
             onClick={() => setDecision("discard")}
           >
@@ -908,13 +952,19 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       <Show when={pending().length}>
         <div class="mx-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
           <span class="mr-auto">
-            {pending().length} approval {pending().length === 1 ? "request" : "requests"} waiting in
-            this comparison
+            {tr(
+              pending().length === 1
+                ? "{count} approval request waiting in this comparison"
+                : "{count} approval requests waiting in this comparison",
+              { count: pending().length },
+            )}
             <Show when={pendingByTrust().untrusted.length > 0}>
-              {" · "}
-              {pendingByTrust().untrusted.length} external{" "}
-              {pendingByTrust().untrusted.length === 1 ? "request needs" : "requests need"}{" "}
-              individual approval
+              {tr(
+                pendingByTrust().untrusted.length === 1
+                  ? " · {count} external request needs individual approval"
+                  : " · {count} external requests need individual approval",
+                { count: pendingByTrust().untrusted.length },
+              )}
             </Show>
           </span>
           <Show when={canResolve() && trustedIds().length > 0}>
@@ -923,7 +973,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
               class="rounded-lg border px-3 py-1.5"
               onClick={singleClick(() => props.onBatchResolve?.(trustedIds(), "approved"))}
             >
-              Approve all ({trustedIds().length})
+              {tr("Approve all ({p0})", { p0: trustedIds().length })}
             </button>
             <Show when={canUpgrade()}>
               <button
@@ -936,7 +986,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                   ),
                 )}
               >
-                Approve all &amp; Auto (Trusted)
+                {tr("Approve all & Auto (Trusted)")}
               </button>
             </Show>
           </Show>
@@ -947,50 +997,51 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           <span>
             {isFinalized()
               ? props.arena.status === "adopted"
-                ? "Adopted"
-                : "Discarded"
-              : `${entries().length} versions`}
+                ? tr("Adopted")
+                : tr("Discarded")
+              : tr("{p0} versions", { p0: entries().length })}
           </span>
           <span title={repository()?.rootPath}>
             <strong>{target()}</strong> · {props.arena.prompt}
           </span>
         </summary>
         <p>
-          Same starting commit <code>{props.arena.baseCommit.slice(0, 8) || "unavailable"}</code> ·
-          Shared context v{props.arena.contextVersion}
+          {tr("Same starting commit")}{" "}
+          <code>{props.arena.baseCommit.slice(0, 8) || tr("unavailable")}</code>{" "}
+          {tr("· Shared context v{p0}", { p0: props.arena.contextVersion })}
         </p>
       </details>
       <Show when={reviewable() && isAnswerOnlyComparison()}>
         <div class="flex flex-wrap items-center justify-between gap-2 bg-sky-950/30 px-4 py-2 text-sm text-zinc-300">
-          No file changes in this comparison — review the answers and close when done
+          {tr("No file changes in this comparison — review the answers and close when done")}
           <button type="button" class="ap-choose" onClick={() => setDecision("close")}>
-            Done · Close comparison
+            {tr("Done · Close comparison")}
           </button>
         </div>
       </Show>
       <Show when={!hasSite() && !isFinalized() && view() === "summary" && sources()}>
         <div class="ap-no-preview">
           {!props.canPreview
-            ? "Previews are available on the host computer."
+            ? tr("Previews are available on the host computer.")
             : !props.isConnected
-              ? "Previews are offline."
-              : "No web preview available."}
+              ? tr("Previews are offline.")
+              : tr("No web preview available.")}
           <Show when={canSeePreview()}>
             <button type="button" class="ap-link" onClick={() => setView("preview")}>
-              Set up a preview
+              {tr("Set up a preview")}
             </button>
           </Show>
         </div>
       </Show>
       <Show when={pendingId()}>
         <div role="status" class="ap-no-preview">
-          Applying your decision…
+          {tr("Applying your decision…")}
         </div>
       </Show>
       <div class="ap-single-bar">
         <fieldset
           class="ap-single-picker ap-segment ap-switch-track"
-          aria-label="Switch version"
+          aria-label={tr("Switch version")}
           style={{ "--column": single() }}
         >
           <For each={props.arena.workerThreadIds}>
@@ -1006,7 +1057,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                     setSingle(index());
                   }
                 }}
-                aria-label={`View ${letter(index())} · ${ENGINE_META[entriesById()[id]?.engine ?? "claude"].label}`}
+                aria-label={tr("View {p0} · {p1}", {
+                  p0: letter(index()),
+                  p1: ENGINE_META[entriesById()[id]?.engine ?? "claude"].label,
+                })}
               >
                 {letter(index())}
               </button>
@@ -1023,8 +1077,8 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
               <button
                 type="button"
                 class="ap-icon"
-                aria-label={`Open conversation for ${labelFor(entry())}`}
-                title="Open conversation"
+                aria-label={tr("Open conversation for {p0}", { p0: labelFor(entry()) })}
+                title={tr("Open conversation")}
                 onClick={() => props.onSelectThread(entry().threadId)}
               >
                 <Icon name={MessageSquare} size={15} />
@@ -1081,13 +1135,15 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                       >
                         <select
                           class="ap-engine-select"
-                          aria-label={pair()[0] === index() ? "Left version" : "Right version"}
+                          aria-label={
+                            pair()[0] === index() ? tr("Left version") : tr("Right version")
+                          }
                           onChange={(ev) => {
                             const target = Number(ev.currentTarget.value);
                             ev.currentTarget.value = String(index());
                             const side = pair().indexOf(index());
                             selectPair(side, target);
-                            const name = side === 0 ? "Left version" : "Right version";
+                            const name = side === 0 ? tr("Left version") : tr("Right version");
                             queueMicrotask(() =>
                               document
                                 .querySelector<HTMLSelectElement>(
@@ -1111,8 +1167,8 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                       <button
                         type="button"
                         class="ap-icon"
-                        aria-label={`Open conversation for ${labelFor(entry())}`}
-                        title="Open conversation"
+                        aria-label={tr("Open conversation for {p0}", { p0: labelFor(entry()) })}
+                        title={tr("Open conversation")}
                         onClick={() => props.onSelectThread(workerId)}
                       >
                         <Icon name={MessageSquare} size={15} />
@@ -1121,9 +1177,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                         type="button"
                         class="ap-icon ap-expand-version"
                         aria-label={
-                          large() ? "Compare side by side" : `Expand ${labelFor(entry())}`
+                          large()
+                            ? tr("Compare side by side")
+                            : tr("Expand {p0}", { p0: labelFor(entry()) })
                         }
-                        title={large() ? "Compare side by side" : "Expand version"}
+                        title={large() ? tr("Compare side by side") : tr("Expand version")}
                         onClick={toggleFocus}
                       >
                         <Show when={large()} fallback={<Icon name={Maximize2} size={15} />}>
@@ -1237,7 +1295,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           <button
                             type="button"
                             class="ap-brief"
-                            title="Read full summary"
+                            title={tr("Read full summary")}
                             onClick={() => setView("summary")}
                           >
                             {outcome(entry())}
@@ -1249,7 +1307,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                             class="ap-link"
                             onClick={() => props.onSelectThread(workerId)}
                           >
-                            Open conversation
+                            {tr("Open conversation")}
                           </button>
                         </Show>
                         <Show when={!isFinalized() && reason()}>
@@ -1257,7 +1315,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                             {reason()}
                             <Show when={entry().thread?.status === "awaiting_permission"}>
                               <button type="button" class="ap-link" onClick={props.onOpenInbox}>
-                                Open inbox
+                                {tr("Open inbox")}
                               </button>
                             </Show>
                             <Show
@@ -1272,7 +1330,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                                 class="ap-link"
                                 onClick={() => handleRequestDiff(workerId)}
                               >
-                                Retry
+                                {tr("Retry")}
                               </button>
                             </Show>
                           </div>
@@ -1284,13 +1342,13 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           data-arena-adopt={workerId}
                           class="ap-choose"
                           disabled={locked(entry())}
-                          aria-label={`Choose ${labelFor(entry())}`}
+                          aria-label={tr("Choose {p0}", { p0: labelFor(entry()) })}
                           aria-haspopup="dialog"
                           onClick={() => {
                             setDecision({ threadId: workerId, revision: revision(entry()) });
                           }}
                         >
-                          Choose {letter(index())}
+                          {tr("Choose {p0}", { p0: letter(index()) })}
                         </button>
                       </Show>
                     </footer>

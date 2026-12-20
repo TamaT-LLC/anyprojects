@@ -11,6 +11,7 @@ import {
   ShieldCheck,
 } from "lucide";
 import { createContext, createMemo, For, Show, useContext } from "solid-js";
+import { t as tr } from "../i18n/index.js";
 import {
   chatComparisons,
   type ProjectAction,
@@ -46,7 +47,7 @@ export function ResumeButton(props: { threadId: string | undefined }) {
             if (event.detail < 2) actions.onResumeInterruptedThread(id());
           }}
         >
-          Resume
+          {tr("Resume")}
         </button>
       )}
     </Show>
@@ -69,7 +70,7 @@ export function ResumeAllButton(props: { threadIds: readonly (string | null | un
           if (event.detail < 2) actions.onResumeAllInterrupted(ids());
         }}
       >
-        Resume all ({ids().length})
+        {tr("Resume all ({p0})", { p0: ids().length })}
       </button>
     </Show>
   );
@@ -224,9 +225,9 @@ export function WorkSummary(
     }
     const attention = list.length - running - queued;
     const summary = [
-      running && `${running} in progress`,
-      queued && `${queued} queued`,
-      attention && `${attention} needs attention`,
+      running && tr("{p0} in progress", { p0: running }),
+      queued && tr("{p0} queued", { p0: queued }),
+      attention && tr("{p0} needs attention", { p0: attention }),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -244,7 +245,7 @@ export function WorkSummary(
   const rowIds = createMemo(() => rowsData().ids, undefined, { equals: areStringArraysEqual });
   return (
     <Show when={rowIds().length || comparisons().visible.length}>
-      <section class="ap-work" aria-label="Project progress">
+      <section class="ap-work" aria-label={tr("Project progress")}>
         <Show when={rowIds().length}>
           <details
             open={
@@ -268,7 +269,7 @@ export function WorkSummary(
               }}
             >
               <Icon name={ListChecks} size={17} class="text-sky-300" />
-              <span class="font-medium text-zinc-100">Progress</span>
+              <span class="font-medium text-zinc-100">{tr("Progress")}</span>
               <span class="min-w-0 flex-1 truncate text-zinc-400">{rowsData().summary}</span>
               <ResumeAllButton
                 threadIds={rowIds().map((id) => rowsData().byId.get(id)?.thread?.id)}
@@ -331,10 +332,10 @@ export function WorkSummary(
                               <button
                                 type="button"
                                 class="ap-link"
-                                aria-label={`Review changes for ${current().title}`}
+                                aria-label={tr("Review changes for {p0}", { p0: current().title })}
                                 onClick={() => props.onOpenDiff(t().id)}
                               >
-                                Changes
+                                {tr("Changes")}
                               </button>
                             )}
                           </Show>
@@ -353,8 +354,11 @@ export function WorkSummary(
               <Icon name={GitCompare} size={16} />
               <span class="min-w-0 flex-1 truncate text-left">{arena.title}</span>
               {arena.status === "running"
-                ? `${countCompletedWorkers(arena.workerThreadIds, work().byId)} of ${arena.workerThreadIds.length} ready`
-                : `Compare ${arena.workerThreadIds.length} versions`}
+                ? tr("{p0} of {p1} ready", {
+                    p0: countCompletedWorkers(arena.workerThreadIds, work().byId),
+                    p1: arena.workerThreadIds.length,
+                  })
+                : tr("Compare {p0} versions", { p0: arena.workerThreadIds.length })}
               <Icon name={ArrowUpRight} size={14} />
             </button>
           )}
@@ -362,7 +366,7 @@ export function WorkSummary(
         <Show when={comparisons().hasMore}>
           <button type="button" class="ap-compare" onClick={() => props.onOpenPanel("tasks")}>
             <Icon name={ListChecks} size={16} />
-            View all {comparisons().total} comparisons in Tasks
+            {tr("View all {p0} comparisons in Tasks", { p0: comparisons().total })}
             <Icon name={ArrowUpRight} size={14} />
           </button>
         </Show>
