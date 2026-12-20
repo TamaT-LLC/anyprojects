@@ -378,7 +378,7 @@ export class SubscriptionRunner {
         }
         outcome = await this.launch(subscriptionId, () =>
           freshSubscription.config.source === "cron"
-            ? this.evaluateCron(freshSubscription, pollNow)
+            ? this.runCronNow(freshSubscription, pollNow)
             : this.pollGithub(freshSubscription),
         );
       }
@@ -566,6 +566,37 @@ export class SubscriptionRunner {
     return parsed;
   }
 
+  /** 手動実行は定期実行の lastSlot を更新しない。 */
+  private async runCronNow(initial: SubscriptionRecord, now: number): Promise<PollOutcome> {
+    const subscription = this.deps.getSubscription(initial.id);
+    if (
+      !subscription?.enabled ||
+      subscription.config.source !== "cron" ||
+      hasSubscriptionConfigChanged(initial, subscription)
+    ) {
+      return EMPTY_OUTCOME;
+    }
+    const config = subscription.config;
+    try {
+      this.parseCron(config.schedule);
+      getZonedMinuteParts(now, config.timezone ?? null);
+    } catch (err) {
+      const error = `invalid cron subscription: ${errorMessage(err)}`;
+      await this.reportState(subscription, error);
+      return { triggered: 0, error };
+    }
+    if (!this.canFire()) return EMPTY_OUTCOME;
+    return this.recordCronTrigger(
+      subscription,
+      buildTrigger(subscription, {
+        dedupeKey: `cron:${subscription.id}:manual:${now}`,
+        summary: `Manual run "${subscription.name}" (${config.schedule})`,
+        body: config.prompt,
+      }),
+      subscription.cursorStateJson,
+    );
+  }
+
   /** Fires once per matching wall-clock minute slot; missed slots are never caught up. */
   private async evaluateCron(initial: SubscriptionRecord, now: number): Promise<PollOutcome> {
     const subscription = this.deps.getSubscription(initial.id);
@@ -600,16 +631,24 @@ export class SubscriptionRunner {
       }
       return EMPTY_OUTCOME;
     }
+    return this.recordCronTrigger(
+      subscription,
+      buildTrigger(subscription, {
+        dedupeKey: `cron:${subscription.id}:${slot}`,
+        summary: `Scheduled run "${subscription.name}" (${config.schedule}) at ${slot}`,
+        body: config.prompt,
+      }),
+      JSON.stringify({ lastSlot: slot }),
+    );
+  }
+
+  private async recordCronTrigger(
+    initial: SubscriptionRecord,
+    trigger: SubscriptionTriggerPayload,
+    cursorStateJson: string | null,
+  ): Promise<PollOutcome> {
     try {
-      await this.deps.recordTrigger({
-        subscription,
-        trigger: buildTrigger(subscription, {
-          dedupeKey: `cron:${subscription.id}:${slot}`,
-          summary: `Scheduled run "${subscription.name}" (${config.schedule}) at ${slot}`,
-          body: config.prompt,
-        }),
-        cursorStateJson: JSON.stringify({ lastSlot: slot }),
-      });
+      await this.deps.recordTrigger({ subscription: initial, trigger, cursorStateJson });
     } catch (err) {
       const latest = this.deps.getSubscription(initial.id);
       if (!latest?.enabled || hasSubscriptionConfigChanged(initial, latest)) {

@@ -932,6 +932,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "subs"}>
               <LazyPanelBoundary label="Loading subscriptions…">
                 <SubscriptionsPanel
+                  repositories={props.repositories}
                   projectId={props.activeProject?.id}
                   projectName={props.activeProject?.name}
                   subscriptions={subscriptionsList()}

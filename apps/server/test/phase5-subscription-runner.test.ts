@@ -1371,6 +1371,63 @@ describe("SubscriptionRunner cron", () => {
     timezone: "Asia/Tokyo",
   };
 
+  it("runs off schedule without advancing the scheduled watermark", async () => {
+    const cursorStateJson = '{"lastSlot":"2026-12-13T09:00"}';
+    const h = createHarness([
+      record(
+        "cron",
+        { ...cronConfig, schedule: "*/10 * * * *" },
+        { cursorStateJson, lastError: "old" },
+      ),
+    ]);
+    await expect(h.runner.triggerPoll("cron")).resolves.toEqual({ triggered: 1 });
+    expect(h.triggers[0]).toMatchObject({
+      cursorStateJson,
+      trigger: {
+        dedupeKey: `cron:cron:manual:${NOW}`,
+        summary: 'Manual run "cron" (*/10 * * * *)',
+        body: cronConfig.prompt,
+        trustLevel: "trusted",
+      },
+    });
+    expect(h.store.get("cron")).toMatchObject({ cursorStateJson, lastError: null });
+    await h.runner.tick(NOW + 5 * 60_000);
+    expect(h.triggers[1]?.trigger.dedupeKey).toBe("cron:cron:2026-12-13T09:10");
+  });
+
+  it("keeps manual and scheduled runs independent in the same minute", async () => {
+    const h = createHarness([record("cron", cronConfig)]);
+    await h.runner.triggerPoll("cron");
+    expect(h.store.get("cron")?.cursorStateJson).toBeNull();
+    await h.runner.tick(NOW);
+    await h.runner.tick(NOW);
+    expect(h.triggers).toHaveLength(2);
+  });
+
+  it("reports invalid timezones without firing a manual cron run", async () => {
+    const h = createHarness([record("badzone", { ...cronConfig, timezone: "Nowhere/City" })]);
+    await expectRunnerError(h.runner.triggerPoll("badzone"), "poll_failed");
+    expect(h.store.get("badzone")?.lastError).toContain("invalid cron subscription");
+    expect(h.triggers).toEqual([]);
+  });
+
+  it("rejects invalid, disabled, safe mode and draining manual runs", async () => {
+    const h = createHarness([
+      record("bad", { ...cronConfig, schedule: "61 * * * *" }),
+      record("off", cronConfig, { enabled: false }),
+      record("cron", cronConfig),
+    ]);
+    await expectRunnerError(h.runner.triggerPoll("bad"), "poll_failed");
+    expect(h.store.get("bad")?.lastError).toContain("invalid cron subscription");
+    await expectRunnerError(h.runner.triggerPoll("off"), "disabled");
+    h.state.safeMode = true;
+    await expectRunnerError(h.runner.triggerPoll("cron"), "safe_mode");
+    h.state.safeMode = false;
+    h.state.phase = "draining";
+    await expectRunnerError(h.runner.triggerPoll("cron"), "daemon_draining");
+    expect(h.triggers).toEqual([]);
+  });
+
   it("fires once per matching slot without catch-up", async () => {
     const h = createHarness([record("cron", cronConfig)]);
     await h.runner.tick(NOW); // 09:05:10 JST
