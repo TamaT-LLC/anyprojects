@@ -960,6 +960,13 @@ export function createWorkspaceStore(
     }
   }
 
+  let trackRunningTurns = false;
+  function setTrackRunningTurns(enabled: boolean) {
+    if (trackRunningTurns === enabled) return;
+    trackRunningTurns = enabled;
+    scheduleCircuitCooldownTick(state.engineCircuits);
+  }
+
   function scheduleCircuitCooldownTick(
     circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
     elicitations: Readonly<Record<string, Elicitation>> = state.elicitations,
@@ -967,7 +974,7 @@ export function createWorkspaceStore(
     clearCircuitCooldownTimer();
     const currentMs = now();
     setCircuitNowMs(currentMs);
-    let earliestRemainingMs: number | null = null;
+    let earliestRemainingMs: number | null = trackRunningTurns ? 1_000 : null;
     for (const circuit of Object.values(circuits)) {
       if (circuit?.state === "open" && circuit.cooldownUntil !== null) {
         const remainingMs = circuit.cooldownUntil - currentMs;
@@ -2528,6 +2535,7 @@ export function createWorkspaceStore(
   return {
     state,
     circuitNowMs,
+    setTrackRunningTurns,
     applyFrame,
     onSnapshot,
     onDelta,

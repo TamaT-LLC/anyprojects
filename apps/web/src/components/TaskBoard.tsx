@@ -9,7 +9,7 @@ import type {
   ThreadConflictInfo,
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { groupComparisonTasks } from "../project-activity.js";
+import { groupComparisonTasks, workerAttentionLabel } from "../project-activity.js";
 import { ConflictBadge, collectConflictFiles, ENGINE_META } from "./EngineBadge.js";
 import { repositoryName, threadTarget } from "./RepositoryControls.js";
 import {
@@ -154,15 +154,11 @@ function TaskCard(props: {
     return pr ? sanitizeSafeHttpUrl(pr.prUrl) : null;
   });
 
-  const workerAttention = createMemo(() => {
-    const thread = assignedThread();
-    if (props.task.status !== "in_progress" || thread?.role !== "worker") return null;
-    if (thread.status === "awaiting_permission") return "Waiting for approval";
-    if (thread.status === "idle" && props.threadSummaries?.[thread.id]?.interruptedByRestart) {
-      return "Interrupted — resume";
-    }
-    return null;
-  });
+  const workerAttention = createMemo(() =>
+    props.task.status === "in_progress"
+      ? workerAttentionLabel(assignedThread(), props.threadSummaries)
+      : null,
+  );
 
   const checkpointSummary = createMemo(() => {
     const thread = assignedThread();

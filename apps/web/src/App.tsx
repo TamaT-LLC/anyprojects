@@ -115,6 +115,7 @@ import {
   isRemoteSupervisorContext,
   type RemoteAuthState,
 } from "./remote-auth.js";
+import { isLiveTurn } from "./running-turn.js";
 import { createWorkspaceStore } from "./store.js";
 import {
   loadDesktopModelPreferences,
@@ -1754,6 +1755,14 @@ export function App() {
     }
     return out;
   });
+  const trackingTurns = createMemo(() =>
+    Object.values(latestTurnsByThread()).some(
+      (turn) =>
+        turn && store.state.threads[turn.threadId]?.status === "running" && isLiveTurn(turn),
+    ),
+  );
+  createEffect(() => store.setTrackRunningTurns(trackingTurns()));
+  onCleanup(() => store.setTrackRunningTurns(false));
 
   const adoptedWorkerIds = createMemo<ReadonlySet<string>>(() => {
     const projectId = store.state.projectId;
@@ -1896,6 +1905,7 @@ export function App() {
     projectActivity({
       projectId: store.state.projectId,
       threads: projectThreads(),
+      threadSummaries: store.state.threadSummaries,
       tasks: projectTasks(),
       arenas: projectArenas(),
       permissions: allPermissions(),
@@ -3113,6 +3123,7 @@ export function App() {
             }}
             onCreateProject={handleCreateProject}
             onCreateThread={handleCreateThread}
+            runningNowMs={store.circuitNowMs()}
             latestTurnsByThread={latestTurnsByThread()}
             adoptedWorkerIds={adoptedWorkerIds()}
             canArchiveWorkers={store.isCommandAllowed("ArchiveWorkers")}
