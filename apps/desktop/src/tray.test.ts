@@ -31,6 +31,22 @@ function online(overrides: Parameters<typeof makeStatus>[0] = {}): TrayState {
 }
 
 describe("buildTrayPresentation", () => {
+  it("offers local build actions and shows the idle preference", () => {
+    const { menu } = buildTrayPresentation({
+      ...online(),
+      update: {
+        kind: "available",
+        version: "1.0.0",
+        bootVersion: "1.0.0",
+        bootBuildId: "old",
+        source: "local_bundle",
+        autoApplyLocalBuilds: true,
+      },
+    });
+    expect(action(menu, "drain_and_update")?.label).toContain("Apply New Local Build");
+    expect(action(menu, "check_updates")?.enabled).toBe(true);
+    expect(action(menu, "toggle_auto")?.label).toContain("✓");
+  });
   it("shows active worker count, status line and the fixed menu skeleton", () => {
     const presentation = buildTrayPresentation(
       online({ activeWorkerCount: 2, activeTurnCount: 1, pendingPermissionCount: 0 }),
@@ -93,7 +109,7 @@ describe("buildTrayPresentation", () => {
       update: { kind: "available", version: "2.0.0" },
     });
     expect(action(available.menu, "drain_and_update")).toMatchObject({
-      label: "Drain & Install Update (v2.0.0)",
+      label: "Update to v2.0.0 (Drain & Restart)",
       enabled: true,
     });
   });

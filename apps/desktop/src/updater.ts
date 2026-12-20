@@ -30,6 +30,7 @@ export interface DaemonServiceController {
 
 export type UpdateStage =
   | "idle"
+  | "validating"
   | "draining"
   | "shutting_down"
   | "applying"
@@ -44,7 +45,11 @@ export interface UpdateProgress {
   readonly status?: DaemonStatusSnapshot;
 }
 
-export type DrainCancelReason = "user_cancelled" | "drain_timeout" | "drain_cancelled_externally";
+export type DrainCancelReason =
+  | "no_longer_idle"
+  | "user_cancelled"
+  | "drain_timeout"
+  | "drain_cancelled_externally";
 
 export type UpdateResult =
   | {
@@ -84,6 +89,9 @@ export interface DrainSafeUpdaterOptions {
   readonly healthTimeoutMs?: number;
   /** Listen to `status` pushes on top of polling (default `true` when supported). */
   readonly useStatusSubscription?: boolean;
+  readonly validateUpdate?: (version: string) => Promise<void>;
+  readonly canRestartAfterFailure?: () => boolean;
+  readonly matchesBuild?: (status: DaemonStatusSnapshot) => boolean;
   /** Require the restarted daemon to report the new version (default `false`). */
   readonly requireVersionMatch?: boolean;
   readonly onProgress?: (progress: UpdateProgress) => void;
@@ -166,13 +174,24 @@ export class DrainSafeUpdateCoordinator {
     return true;
   }
 
-  async runUpdate(version: string): Promise<UpdateResult> {
+  async runUpdate(version: string, idleOnly = false): Promise<UpdateResult> {
     this.begin(version);
     try {
-      const stopped = await this.drainAndShutdown({
-        reason: "update",
-        pendingUpdateVersion: version,
-      });
+      if (this.options.validateUpdate) {
+        this.setStage("validating");
+        try {
+          await this.options.validateUpdate(version);
+        } catch (error) {
+          return this.failed("validating", describeError(error), false, true);
+        }
+      }
+      const stopped = await this.drainAndShutdown(
+        {
+          reason: "update",
+          pendingUpdateVersion: version,
+        },
+        idleOnly,
+      );
       if (stopped.outcome !== "stopped") {
         return stopped;
       }
@@ -217,10 +236,13 @@ export class DrainSafeUpdateCoordinator {
     });
   }
 
-  private async drainAndShutdown(params: {
-    readonly reason: string;
-    readonly pendingUpdateVersion?: string;
-  }): Promise<StopResult> {
+  private async drainAndShutdown(
+    params: {
+      readonly reason: string;
+      readonly pendingUpdateVersion?: string;
+    },
+    idleOnly = false,
+  ): Promise<StopResult> {
     const { control } = this.options;
     this.setStage("draining");
     let initial: DaemonStatusSnapshot;
@@ -228,6 +250,10 @@ export class DrainSafeUpdateCoordinator {
       initial = await control.beginDrain(params);
     } catch (error) {
       return this.failed("draining", `drain.begin failed: ${describeError(error)}`, false, true);
+    }
+    if (idleOnly && (initial.activeTurnCount !== 0 || initial.pendingPermissionCount !== 0)) {
+      const status = await this.tryCancelDrainStatus();
+      return { outcome: "cancelled", reason: "no_longer_idle", status };
     }
     this.setStage("draining", initial);
     const waited = await this.waitForDrainReady(initial);
@@ -440,6 +466,9 @@ export class DrainSafeUpdateCoordinator {
     } catch (error) {
       const rolledBack = await this.tryRollback(version);
       this.setStage("recovering");
+      if (this.options.canRestartAfterFailure?.() === false) {
+        return this.failed("applying", describeError(error), rolledBack, false);
+      }
       const recovered = await this.restartAndVerify(null);
       return this.failed(
         "applying",
@@ -508,7 +537,7 @@ export class DrainSafeUpdateCoordinator {
         const versionOk =
           !this.options.requireVersionMatch ||
           expectedVersion === null ||
-          status.version === expectedVersion;
+          (status.version === expectedVersion && (this.options.matchesBuild?.(status) ?? true));
         if (status.phase === "running" && versionOk) {
           return { kind: "healthy", status };
         }

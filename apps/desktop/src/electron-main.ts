@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { AutoUpdater, bundleRoot, readBuild } from "./auto-updater.js";
 import {
   type BrowserWindowLike,
   type ConfirmRequest,
@@ -13,6 +14,7 @@ import {
   type WebContentsLike,
 } from "./electron-shell.js";
 import type { SafeStorageLike } from "./host-store.js";
+import { defaultAppDataDir } from "./launchd.js";
 import type { NativeNotificationSpec, NotificationHost } from "./notifications.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
 
@@ -285,6 +287,26 @@ export async function main(): Promise<void> {
   const electron = await loadElectron();
   const appPath = electron.app.getAppPath();
   const env = process.env;
+  const root = bundleRoot(process.execPath);
+  let auto: AutoUpdater | undefined;
+  if (
+    root &&
+    appPath === path.join(root, "Contents/Resources/app") &&
+    !env["ANYPROJECTS_SERVER_ENTRY"] &&
+    !env["ANYPROJECTS_RENDERER_URL"]
+  ) {
+    try {
+      auto = new AutoUpdater({
+        root,
+        dataDir: defaultAppDataDir(homedir()),
+        boot: await readBuild(root),
+        repo: env["ANYPROJECTS_UPDATE_REPO"] ?? "TamaT-LLC/anyprojects",
+        arch: process.arch,
+      });
+    } catch (error) {
+      consoleLogger.warn(String(error));
+    }
+  }
   const { shell } = createAnyProjectsDesktopShell({
     host: createElectronHost(electron),
     homeDir: homedir(),
@@ -295,8 +317,16 @@ export async function main(): Promise<void> {
     rendererBaseUrl:
       env["ANYPROJECTS_RENDERER_URL"] ??
       pathToFileURL(path.join(appPath, "web", "index.html")).toString(),
+    ...(auto
+      ? {
+          auto,
+          disablePolling: env["ANYPROJECTS_DISABLE_AUTO_UPDATE"] === "1",
+          rollbackUpdate: auto.rollback.bind(auto),
+        }
+      : {}),
     applyUpdate: async (version) => {
-      throw new Error(`no update installer configured for v${version}`);
+      if (!auto) throw new Error("Updates unavailable outside packaged builds");
+      await auto.apply(version);
     },
     env,
     safeStorage: electron.safeStorage ?? null,

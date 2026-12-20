@@ -131,6 +131,7 @@ export type DaemonPhase = "running" | "draining" | "shutting_down";
 export interface DaemonStatusSnapshot {
   readonly phase: DaemonPhase;
   readonly pid: number;
+  readonly buildId?: string;
   readonly version: string;
   readonly protocolVersion: number;
   readonly startedAt: number;
@@ -391,3 +392,20 @@ export function parseControlSocketServerMessage(line: string): ControlSocketServ
   }
   return null;
 }
+
+export interface UpdateDetails {
+  readonly source?: "local_bundle" | "github_release";
+  readonly buildId?: string;
+  readonly bootBuildId?: string;
+  readonly bootVersion?: string;
+  readonly checking?: boolean;
+  readonly lastCheckedAt?: number | null;
+  readonly error?: string | null;
+  readonly autoApplyLocalBuilds?: boolean;
+}
+export type DesktopUpdateStatus = UpdateDetails &
+  (
+    | { readonly kind: "none" }
+    | { readonly kind: "available"; readonly version: string }
+    | { readonly kind: "in_progress"; readonly version: string; readonly stage: string }
+  );

@@ -1,6 +1,7 @@
 import type {
   DesktopHostMutationResult,
   DesktopHostsSnapshot,
+  DesktopUpdateStatus,
   UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 
@@ -49,4 +50,26 @@ export function hasDesktopRemoteBootParam(search?: string): boolean {
     return false;
   }
   return new URLSearchParams(rawSearch).get(DESKTOP_REMOTE_BOOT_QUERY_PARAM) === "1";
+}
+
+interface UpdateBridge {
+  getStatus(): Promise<{ update: DesktopUpdateStatus }>;
+  onStatus(handler: (value: { update: DesktopUpdateStatus }) => void): () => void;
+  checkForUpdates(): Promise<unknown>;
+  setAutoApplyLocalBuilds(enabled: boolean): Promise<unknown>;
+  drainAndInstallUpdate(): Promise<unknown>;
+}
+export function getUpdateBridge() {
+  const api =
+    typeof window === "undefined"
+      ? null
+      : (window as { anyprojectsDesktop?: UpdateBridge }).anyprojectsDesktop;
+  return api &&
+    typeof api.getStatus === "function" &&
+    typeof api.onStatus === "function" &&
+    typeof api.checkForUpdates === "function" &&
+    typeof api.setAutoApplyLocalBuilds === "function" &&
+    typeof api.drainAndInstallUpdate === "function"
+    ? api
+    : null;
 }

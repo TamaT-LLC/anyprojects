@@ -1,3 +1,4 @@
+import type { DesktopUpdateStatus } from "@anyprojects/contracts";
 import {
   type ArenaGroup,
   type ClientCommandType,
@@ -174,6 +175,7 @@ export type RightPaneTab =
   | "settings";
 
 export interface RightInspectorProps {
+  readonly desktopUpdate?: DesktopUpdateStatus | null;
   readonly requestVerification?: VerificationRequest;
   readonly onHarnessDetected?: () => void;
   readonly visible: boolean;
@@ -1142,6 +1144,7 @@ export function RightInspector(props: RightInspectorProps) {
                 </Show>
                 <Suspense fallback={<PanelLoadingFallback label="Loading status…" />}>
                   <SettingsTelemetrySections
+                    desktopUpdate={props.desktopUpdate ?? null}
                     connectionStatus={props.connectionStatus}
                     reconnectAttempt={props.reconnectAttempt}
                     wsUrl={props.wsUrl}

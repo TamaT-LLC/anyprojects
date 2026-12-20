@@ -249,6 +249,7 @@ export interface StartServerOptions {
   readonly enableTailscale?: boolean;
   /** Phase 5: daemon version reported on `control.sock` status (default "0.1.0"). */
   readonly version?: string;
+  readonly buildId?: string;
   /** Phase 5 test hook: invoked once `DaemonLifecycle` is created during startup. */
   readonly onDaemonLifecycleReady?: (lifecycle: DaemonLifecycle) => void;
   /** Phase 6: display name for host identity in QR pairing / mobile UI. */
@@ -808,6 +809,7 @@ export async function startAnyProjectsServer(
         const daemonLifecycle: DaemonLifecycle = new DaemonLifecycle({
           commandQueue,
           notifications: notificationHub,
+          ...(options.buildId ? { buildId: options.buildId } : {}),
           version: options.version ?? "0.1.0",
           startedAt,
           getWsPort: () => wsGateway.port,
