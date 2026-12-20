@@ -838,6 +838,64 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function modelId(value: unknown): string | null {
+  const id = typeof value === "string" ? value.trim() : "";
+  return id && !/^(none|null)$/i.test(id) ? id : null;
+}
+
+function firstModel(options: unknown): string | null {
+  if (!Array.isArray(options)) return null;
+  for (const item of options) {
+    const option = asRecord(item);
+    if (Array.isArray(option["options"])) {
+      const nested = firstModel(option["options"]);
+      if (nested) return nested;
+      continue;
+    }
+    const id =
+      modelId(item) ??
+      modelId(option["value"]) ??
+      modelId(option["modelId"]) ??
+      modelId(option["id"]);
+    if (id) return id;
+  }
+  return null;
+}
+
+function turnUsageFrom(raw: Record<string, unknown>): readonly AcpTurnModelUsage[] {
+  if (!raw["_meta"] && !raw["usageMetadata"] && !raw["usage"] && !raw["tokenUsage"]) return [];
+  const native = extractTurnUsageMeta(raw);
+  if (native.length) return native;
+  for (const source of [raw, asRecord(raw["_meta"])]) {
+    for (const key of ["usageMetadata", "usage", "tokenUsage"]) {
+      const usage = source[key];
+      if (!isRecord(usage)) continue;
+      const count = (field: string) => {
+        const n = usage[field];
+        return typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+      };
+      const input = count("promptTokenCount");
+      const output = count("candidatesTokenCount") + count("thoughtsTokenCount");
+      const cached = count("cachedContentTokenCount");
+      // Gemini のキャッシュ分は入力に含まれるため、合計には加算しない。
+      const total = count("totalTokenCount") || input + output;
+      if (total || cached)
+        return [
+          {
+            model: null,
+            inputTokens: input,
+            outputTokens: output,
+            cachedTokens: cached,
+            totalTokens: total,
+          },
+        ];
+      const rows = extractTurnUsageMeta({ _meta: { quota: { token_count: usage } } });
+      if (rows.length) return rows;
+    }
+  }
+  return [];
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : (EMPTY_RECORD as Record<string, unknown>);
 }
@@ -1114,6 +1172,10 @@ export class AcpSessionClient {
   private initializedClientCapabilities: Record<string, unknown> = {};
   private caps: EngineCaps | undefined;
   private sessionId: string | undefined;
+  private readonly promptUsage = new Map<
+    string,
+    { generation: number; rows: readonly AcpTurnModelUsage[] }
+  >();
   private sessionModels: unknown;
   private sessionConfigOptions: readonly Record<string, unknown>[] = [];
   private sessionAvailableCommands: readonly AcpAvailableCommand[] = [];
@@ -1515,6 +1577,19 @@ export class AcpSessionClient {
     }
   }
 
+  public resolveFallbackModelIfUnselected(): string | null {
+    if (this.engine !== "antigravity") return null;
+    const option = this.cachedModelConfigOption;
+    const models = asRecord(this.sessionModels);
+    if (modelId(option?.["currentValue"]) || modelId(models["currentModelId"])) return null;
+    return (
+      modelId(option?.["defaultValue"]) ??
+      modelId(models["defaultModelId"]) ??
+      firstModel(option?.["options"]) ??
+      firstModel(models["availableModels"])
+    );
+  }
+
   public async setModel(
     model: string,
     options?: {
@@ -1728,6 +1803,7 @@ export class AcpSessionClient {
     this.nextPromptGeneration += 1;
     const promptGeneration = this.nextPromptGeneration;
     this.currentPromptGeneration = promptGeneration;
+    this.promptUsage.set(targetSessionId, { generation: promptGeneration, rows: [] });
     this.activePromptCount += 1;
     try {
       const raw = await this.sendRequest("session/prompt", payload, {
@@ -1748,7 +1824,14 @@ export class AcpSessionClient {
       const cancelSemantics: CancelSemantics =
         resultMeta["cancelRewind"] === true ? "rewind" : this.getCancelSemantics();
       const rewound = stopReason === "cancelled" && cancelSemantics === "rewind";
-      const turnUsage = extractTurnUsageMeta(rawResult);
+      // 通知と応答は同じターンの累積値。応答を優先して一度だけ記録する。
+      const resultUsage = turnUsageFrom(rawResult);
+      const pending = this.promptUsage.get(targetSessionId);
+      const turnUsage = resultUsage.length
+        ? resultUsage
+        : pending?.generation === promptGeneration
+          ? pending.rows
+          : [];
 
       this.emitEvent({
         type: "TurnEnded",
@@ -1768,6 +1851,8 @@ export class AcpSessionClient {
       };
     } finally {
       this.closePendingElicitationsForPrompt(promptGeneration);
+      if (this.promptUsage.get(targetSessionId)?.generation === promptGeneration)
+        this.promptUsage.delete(targetSessionId);
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
     }
   }
@@ -2882,6 +2967,12 @@ export class AcpSessionClient {
     const sessionId =
       typeof params["sessionId"] === "string" ? params["sessionId"] : (this.sessionId ?? "");
     const update = asRecord(params["update"]);
+    const pending = this.promptUsage.get(sessionId);
+    if (pending) {
+      const rows = turnUsageFrom(update);
+      const snapshot = rows.length ? rows : turnUsageFrom(params);
+      if (snapshot.length) pending.rows = snapshot;
+    }
     const kind = update["sessionUpdate"];
     if (typeof kind !== "string") {
       return;
