@@ -11,6 +11,7 @@ import { ArrowUpRight } from "lucide";
 import { createMemo, Show } from "solid-js";
 import { Icon } from "./Icon.js";
 import {
+  canApproveAndEnableAutoTrusted,
   canApproveAndEnableAutoWorktree,
   describeUntrustedPermission,
   permissionPrompt,
@@ -29,7 +30,7 @@ const PERMISSION_CATEGORY_LABEL: Readonly<
 };
 
 // キーボード操作（detail = 0）は許可し、ダブルクリックの2回目以降だけを除く。
-function singleClick(action: () => void) {
+export function singleClick(action: () => void) {
   return (event: MouseEvent) => {
     if (event.detail <= 1) action();
   };
@@ -47,6 +48,9 @@ export function PermissionCard(props: {
   readonly canUpdateThreadPermissionMode: boolean | undefined;
   readonly onSelectThread?: (threadId: string) => void;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onApproveAndEnableAutoTrusted?:
+    | ((permissionId: string, threadId: string) => void)
+    | undefined;
   readonly onApproveAndEnableAutoWorktree:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -149,6 +153,25 @@ export function PermissionCard(props: {
             class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
           >
             Approve &amp; switch this thread to Auto (Worktree)
+          </button>
+        </Show>
+        <Show
+          when={
+            props.canUpdateThreadPermissionMode &&
+            props.onApproveAndEnableAutoTrusted &&
+            canApproveAndEnableAutoTrusted(perm, props.thread, props.project, props.authContext)
+          }
+        >
+          <button
+            type="button"
+            data-approve-auto-trusted={perm.id}
+            disabled={!props.canResolvePermissions}
+            onClick={singleClick(() =>
+              props.onApproveAndEnableAutoTrusted?.(perm.id, perm.threadId),
+            )}
+            class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
+          >
+            Approve &amp; switch this thread to Auto (Trusted)
           </button>
         </Show>
       </div>

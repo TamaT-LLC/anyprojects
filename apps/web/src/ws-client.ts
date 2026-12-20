@@ -2096,6 +2096,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function startArena(input: {
+    readonly permissionMode?: PermissionMode | null;
     readonly repoId?: string | null;
     readonly projectId: string;
     readonly sourceThreadId: string;
@@ -2115,6 +2116,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       {
         type: "StartArena",
         projectId: input.projectId,
+        permissionMode: input.permissionMode ?? null,
         ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
         sourceThreadId: input.sourceThreadId,
         title: input.title,

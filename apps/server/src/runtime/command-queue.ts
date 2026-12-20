@@ -501,6 +501,8 @@ export function normalizeClientCommand(
     }
 
     case "StartArena": {
+      if (payload.permissionMode != null && !isPermissionMode(payload.permissionMode))
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid arena permission mode");
       const target = options?.skipHistoricalValidation
         ? undefined
         : resolveArenaTarget(state, payload);
@@ -542,6 +544,7 @@ export function normalizeClientCommand(
       const taskIds = payload.engines.map(() => nextId());
       return {
         type: "StartArena",
+        permissionMode: payload.permissionMode ?? null,
         ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
         projectId: payload.projectId,
         arenaGroupId: nextId(),

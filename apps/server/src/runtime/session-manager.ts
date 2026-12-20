@@ -55,6 +55,7 @@ import {
   isElicitationAction,
   isElicitationAllowedForTurn,
   isHidden,
+  isPermissionMode,
   isPlaceholderToolSummary,
   matchesExtraAllowedCommands,
   normalizeToolCallDisplay,
@@ -1807,6 +1808,8 @@ export class SessionManager {
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "StartArena" }>,
   ): Promise<ExecutedCommandResult> {
+    if (payload.permissionMode != null && !isPermissionMode(payload.permissionMode))
+      throw new OrchestratorError("INVALID_STATE", "Invalid arena permission mode");
     const existingReceipt = this.mainDb.getCommandReceipt(commandId);
     if (existingReceipt) {
       if (existingReceipt.commandType !== "StartArena") {
@@ -1915,6 +1918,7 @@ export class SessionManager {
       source: "external",
       command: {
         type: "StartArena",
+        permissionMode: payload.permissionMode ?? null,
         projectId: payload.projectId,
         repoId: repo.id,
         arenaGroupId,

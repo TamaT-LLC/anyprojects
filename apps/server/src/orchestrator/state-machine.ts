@@ -33,6 +33,7 @@ import {
   isHidden,
   isPermissionMode,
   isTrashExpired,
+  isUntrustedPermission,
   isValidCronExpression,
   LIBRARY_NAME_MAX_LENGTH,
   type LibraryState,
@@ -10992,6 +10993,10 @@ export function decide(
           projectId: command.projectId,
           role: "worker",
           origin: "arena",
+          permissionMode:
+            !isUntrusted && isPermissionMode(command.permissionMode)
+              ? command.permissionMode
+              : null,
           arenaGroupId: arena.id,
           parentThreadId: command.sourceThreadId,
           forkFromSeq: command.sourceSeq,
@@ -12297,7 +12302,10 @@ export function decide(
           );
         }
         // Concurrent resolution from another client is tolerated (skipped).
-        if (permission.status === "pending") {
+        if (
+          permission.status === "pending" &&
+          (command.decision !== "approved" || !isUntrustedPermission(permission))
+        ) {
           resolvable.push(permission);
         }
       }

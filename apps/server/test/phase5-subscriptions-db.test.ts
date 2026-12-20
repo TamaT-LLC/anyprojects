@@ -645,8 +645,7 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
     });
     expect(single.events.some((e) => e.eventType === "ThreadStatusChanged")).toBe(false);
 
-    // BatchResolvePermissions skips already-resolved perm-1, resolves perm-2 & perm-3,
-    // and resumes both coord-proj and worker-1.
+    // 一括承認では信頼済みの要求だけを解決し、未信頼の要求は個別判断に残す。
     const batch = await reopened.queue.enqueue({
       source: "external",
       command: {
@@ -660,17 +659,24 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
       batch.events
         .filter((e) => e.eventType === "PermissionResolved")
         .map((e) => (e.eventType === "PermissionResolved" ? e.payload.permissionId : null)),
-    ).toEqual(["perm-2", "perm-3"]);
+    ).toEqual(["perm-3"]);
     expect(
       batch.events
         .filter((e) => e.eventType === "ThreadStatusChanged")
         .map((e) =>
           e.eventType === "ThreadStatusChanged" ? [e.payload.threadId, e.payload.status] : null,
         ),
-    ).toEqual([
-      ["coord-proj", "running"],
-      ["worker-1", "running"],
-    ]);
+    ).toEqual([["worker-1", "running"]]);
+    expect(batch.state.permissions["perm-2"]?.status).toBe("pending");
+    await reopened.queue.enqueue({
+      source: "external",
+      command: {
+        type: "ResolvePermission",
+        projectId: "proj",
+        permissionId: "perm-2",
+        decision: "approved",
+      },
+    });
 
     // A second batch with only already-resolved permissions fails with INVALID_STATE.
     await expectOrchestratorError(

@@ -95,6 +95,9 @@ export interface InspectorInboxPanelProps {
   readonly onOpenTasksTab: () => void;
   readonly onToggleProposals: () => void;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onApproveAndEnableAutoTrusted?:
+    | ((permissionId: string, threadId: string) => void)
+    | undefined;
   readonly onApproveAndEnableAutoWorktree?:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -292,6 +295,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       canResolvePermissions={props.canResolvePermissions}
       canUpdateThreadPermissionMode={props.canUpdateThreadPermissionMode}
       onResolvePermission={props.onResolvePermission}
+      onApproveAndEnableAutoTrusted={props.onApproveAndEnableAutoTrusted}
       onApproveAndEnableAutoWorktree={props.onApproveAndEnableAutoWorktree}
       onSelectThread={props.onSelectThread}
     />

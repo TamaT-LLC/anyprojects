@@ -1042,6 +1042,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             type: "StartArena",
             projectId: "proj-cr",
             arenaGroupId: "arena-untrusted",
+            permissionMode: "auto_trusted",
             sourceThreadId: "coord-cr",
             sourceSeq: 5,
             title: "Untrusted Arena",
@@ -1058,6 +1059,8 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             sourceTurnId: "turn-coord-cr",
           },
         });
+        for (const id of ["au-1", "au-2"])
+          expect(untrustedArenaRes.state.threads[id]?.permissionMode).toBeNull();
         expect(untrustedArenaRes.outboxEffects).toHaveLength(0);
         expect(untrustedArenaRes.state.threads["au-1"]?.status).toBe("awaiting_permission");
         expect(untrustedArenaRes.state.threads["au-2"]?.status).toBe("awaiting_permission");
@@ -1648,6 +1651,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             type: "StartArena",
             projectId: "proj-cr",
             arenaGroupId: "arena-tx-persist",
+            permissionMode: "auto_trusted",
             sourceThreadId: "coord-cr",
             sourceSeq: 5,
             title: "TX Persist Arena",
@@ -1685,6 +1689,26 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             }
           },
         });
+        const snapshot = h.db.readWorkspaceSnapshot("proj-cr").state;
+        for (const id of ["aw-tx-1", "aw-tx-2"]) {
+          const permissionMode = snapshot.threads[id]?.permissionMode;
+          expect(permissionMode).toBe("auto_trusted");
+          const input = {
+            role: "worker",
+            trustLevel: "trusted",
+            permissionMode: permissionMode ?? "standard",
+            toolKind: "execute",
+            toolName: "bash",
+            worktreePath: tmpdir(),
+            rawInput: "node --version",
+          } as const;
+          expect(evaluatePermissionPolicy(input)).toBe("auto_allow");
+          expect(evaluatePermissionPolicy({ ...input, trustLevel: "untrusted" })).toBe("escalate");
+          expect(evaluatePermissionPolicy({ ...input, role: "coordinator" })).toBe(
+            "deny_coordinator",
+          );
+          expect(evaluatePermissionPolicy({ ...input, readOnly: true })).toBe("deny_coordinator");
+        }
         const txRows = h.db.listPendingWorkerLaunches();
         expect(txRows).toHaveLength(1);
         expect(txRows[0]?.workerThreadId).toBe("aw-tx-2");

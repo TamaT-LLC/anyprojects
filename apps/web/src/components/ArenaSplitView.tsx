@@ -2,7 +2,11 @@ import type {
   ArenaGroup,
   ArenaPreviewResult,
   DiffFileEntry,
+  Permission,
+  PermissionDecision,
+  Project,
   ProjectRepository,
+  RemoteAuthContext,
   RepositoryVerificationSpec,
   ReviewVerdict,
   SafeModeState,
@@ -13,6 +17,11 @@ import type {
   ToolCallItem,
   Turn,
   VerificationRun,
+} from "@anyprojects/contracts";
+import {
+  isCommandAllowedForAuthContext,
+  isHidden,
+  resolveEffectivePermissionMode,
 } from "@anyprojects/contracts";
 import {
   ArrowLeft,
@@ -40,6 +49,8 @@ import {
   Show,
   untrack,
 } from "solid-js";
+import { partitionPendingPermissionsByTrust } from "./inspector-helpers.js";
+import { PermissionCard, singleClick } from "./PermissionCard.js";
 import "../arena.css";
 import type { ObservePreviews, PreviewMode } from "../arena-preview.js";
 import { recordedChecks } from "../arena-preview.js";
@@ -91,6 +102,18 @@ export {
 type DecisionRequest = { readonly sent: boolean; readonly commandId: string };
 
 export interface ArenaSplitViewProps {
+  readonly pendingPermissions?: readonly Permission[];
+  readonly project?: Project | undefined;
+  readonly authContext?: RemoteAuthContext;
+  readonly nowMs?: number;
+  readonly canResolvePermissions?: boolean;
+  readonly canUpdateThreadPermissionMode?: boolean;
+  readonly onResolvePermission?: (id: string, decision: PermissionDecision) => void;
+  readonly onBatchResolve?: (ids: readonly string[], decision: PermissionDecision) => void;
+  readonly onApproveArenaAndEnableAutoTrusted?: (
+    workerIds: readonly string[],
+    ids: readonly string[],
+  ) => void;
   readonly repositories: readonly ProjectRepository[];
   readonly arena: ArenaGroup;
   readonly threads: Readonly<Record<string, Thread>>;
@@ -399,6 +422,44 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     () => props.arena.status === "adopted" || props.arena.status === "discarded",
   );
 
+  const pending = createMemo(() =>
+    isFinalized()
+      ? []
+      : (props.pendingPermissions ?? []).filter(
+          (p) => p.status === "pending" && props.arena.workerThreadIds.includes(p.threadId),
+        ),
+  );
+  const pendingByTrust = createMemo(() => partitionPendingPermissionsByTrust(pending()));
+  const trustedIds = createMemo(() => pendingByTrust().trusted.map((p) => p.id));
+  const canResolve = () =>
+    !!(
+      props.isConnected &&
+      props.canResolvePermissions &&
+      props.authContext &&
+      isCommandAllowedForAuthContext("ResolvePermission", props.authContext)
+    );
+  const eligibleWorkers = createMemo(() =>
+    entries().flatMap(({ thread, latestTurn }) => {
+      if (
+        thread?.role !== "worker" ||
+        thread.projectId !== props.arena.projectId ||
+        thread.readOnly ||
+        thread.status === "archived" ||
+        isHidden(thread) ||
+        latestTurn?.trustLevel === "untrusted" ||
+        pending().some((p) => p.threadId === thread.id && p.trustLevel !== "trusted")
+      )
+        return [];
+      return [thread];
+    }),
+  );
+  const canUpgrade = () =>
+    props.canUpdateThreadPermissionMode &&
+    props.authContext &&
+    isCommandAllowedForAuthContext("UpdateThreadPermissionMode", props.authContext) &&
+    eligibleWorkers().some(
+      (t) => resolveEffectivePermissionMode(props.project, t) !== "auto_trusted",
+    );
   const inFlightFetchByWorker = new Map<
     string,
     { readonly key: string; readonly baselineCount: number }
@@ -828,6 +889,43 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           </button>
         </Show>
       </header>
+      <Show when={pending().length}>
+        <div class="mx-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
+          <span class="mr-auto">
+            {pending().length} approval {pending().length === 1 ? "request" : "requests"} waiting in
+            this comparison
+            <Show when={pendingByTrust().untrusted.length > 0}>
+              {" · "}
+              {pendingByTrust().untrusted.length} external{" "}
+              {pendingByTrust().untrusted.length === 1 ? "request needs" : "requests need"}{" "}
+              individual approval
+            </Show>
+          </span>
+          <Show when={canResolve() && trustedIds().length > 0}>
+            <button
+              type="button"
+              class="rounded-lg border px-3 py-1.5"
+              onClick={singleClick(() => props.onBatchResolve?.(trustedIds(), "approved"))}
+            >
+              Approve all ({trustedIds().length})
+            </button>
+            <Show when={canUpgrade()}>
+              <button
+                type="button"
+                class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5"
+                onClick={singleClick(() =>
+                  props.onApproveArenaAndEnableAutoTrusted?.(
+                    eligibleWorkers().map((t) => t.id),
+                    trustedIds(),
+                  ),
+                )}
+              >
+                Approve all &amp; Auto (Trusted)
+              </button>
+            </Show>
+          </Show>
+        </div>
+      </Show>
       <details class="ap-compare-prompt ap-scroll">
         <summary>
           <span>
@@ -1005,6 +1103,32 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                         </Show>
                       </button>
                     </header>
+                    <Show
+                      when={
+                        props.onResolvePermission && pending().some((p) => p.threadId === workerId)
+                      }
+                    >
+                      <div class="ap-scroll max-h-[45%] shrink-0 overflow-y-auto">
+                        <For each={pending().filter((p) => p.threadId === workerId)}>
+                          {(permission) => (
+                            <PermissionCard
+                              permission={permission}
+                              thread={entry().thread}
+                              project={props.project}
+                              authContext={props.authContext}
+                              nowMs={props.nowMs}
+                              worktreePath={props.worktrees?.[workerId]?.worktreePath}
+                              canResolvePermissions={canResolve()}
+                              canUpdateThreadPermissionMode={false}
+                              onApproveAndEnableAutoWorktree={undefined}
+                              onResolvePermission={(id, decision) =>
+                                props.onResolvePermission?.(id, decision)
+                              }
+                            />
+                          )}
+                        </For>
+                      </div>
+                    </Show>
                     <div class="ap-version-view" hidden={view() !== "preview"}>
                       <Show when={!isFinalized()}>
                         <ArenaPreview
