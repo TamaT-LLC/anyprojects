@@ -25,6 +25,24 @@ import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 
+export function formatConsumptionSummary(c: EngineUsageEntry["consumption"] | undefined) {
+  if (!c || (c.turnsLast24h === 0 && c.turnsLast7d === 0)) {
+    return "No turns via AnyProjects in 7d";
+  }
+  const tok24 = formatCompactTokens(c.totalTokensLast24h);
+  const parts: string[] = [];
+  if (c.turnsLast24h > 0) {
+    parts.push(
+      tok24 ? `${c.turnsLast24h} turns · ${tok24} tok (24h)` : `${c.turnsLast24h} turns (24h)`,
+    );
+  }
+  if (c.turnsLast7d > c.turnsLast24h) {
+    parts.push(`${c.turnsLast7d} turns (7d)`);
+  }
+  if (c.totalTokensLast7d === null) parts.push("tokens unreported");
+  return `Via AnyProjects: ${parts.join(" · ")}`;
+}
+
 export interface EngineUsagePopoverProps {
   readonly anchor: HTMLElement | null;
   readonly usage: EngineUsageSnapshot | null;
@@ -224,23 +242,7 @@ function EngineUsageCard(props: {
   };
 
   const consumption = () => props.entry?.consumption;
-  const consumptionSummary = () => {
-    const c = consumption();
-    if (!c || (c.turnsLast24h === 0 && c.turnsLast7d === 0)) {
-      return "No turns via AnyProjects in 7d";
-    }
-    const tok24 = formatCompactTokens(c.totalTokensLast24h);
-    const parts: string[] = [];
-    if (c.turnsLast24h > 0) {
-      parts.push(
-        tok24 ? `${c.turnsLast24h} turns · ${tok24} tok (24h)` : `${c.turnsLast24h} turns (24h)`,
-      );
-    }
-    if (c.turnsLast7d > c.turnsLast24h) {
-      parts.push(`${c.turnsLast7d} turns (7d)`);
-    }
-    return `Via AnyProjects: ${parts.join(" · ")}`;
-  };
+  const consumptionSummary = () => formatConsumptionSummary(consumption());
 
   const modelRows = () => consumption()?.byModel ?? [];
 

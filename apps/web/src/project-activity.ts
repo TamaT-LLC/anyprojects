@@ -6,6 +6,7 @@ import {
   type FailoverSuggestion,
   isUntrustedPermission,
   type Permission,
+  type ProjectThreadSummary,
   type SharedContextDoc,
   type SharedContextDocName,
   type SharedContextProposal,
@@ -17,6 +18,7 @@ import {
 interface ActivityInput {
   projectId: string;
   threads: readonly Thread[];
+  threadSummaries?: Readonly<Record<string, ProjectThreadSummary>> | undefined;
   tasks: readonly TaskItem[];
   arenas: readonly ArenaGroup[];
   proposals: readonly SharedContextProposal[];
@@ -70,6 +72,27 @@ export function groupComparisonTasks(tasks: readonly TaskItem[], arenas: readonl
     else normal.push(task);
   }
   return { normal, groups, count: normal.length + groups.size };
+}
+
+export function workerAttentionLabel(
+  thread: Thread | undefined,
+  summaries?: ActivityInput["threadSummaries"],
+) {
+  if (thread?.role !== "worker") return null;
+  switch (thread.status) {
+    case "failed":
+      return "Failed — open worker";
+    case "blocked":
+      return "Blocked — open worker";
+    case "needs_input":
+      return "Needs input";
+    case "awaiting_permission":
+      return "Waiting for approval";
+    case "idle":
+      return summaries?.[thread.id]?.interruptedByRestart ? "Interrupted — resume" : null;
+    default:
+      return null;
+  }
 }
 
 // A user's inbox contains decisions. The coordinator's inbox is a separate queue of
@@ -188,8 +211,9 @@ export function projectActivity(input: ActivityInput) {
     if (task.status === "review") {
       if (assignedThread?.readOnly) taskDone += 1;
       else review.push(task);
-    } else if (task.status === "in_progress") taskInProgress += 1;
-    else if (task.status === "queued") taskQueued += 1;
+    } else if (task.status === "in_progress") {
+      if (!workerAttentionLabel(assignedThread, input.threadSummaries)) taskInProgress += 1;
+    } else if (task.status === "queued") taskQueued += 1;
     else if (task.status === "merged") taskDone += 1;
   }
 
@@ -201,7 +225,9 @@ export function projectActivity(input: ActivityInput) {
   let independentDone = 0;
   for (const t of threads) {
     if (
-      (t.status === "needs_input" || t.status === "blocked" || t.status === "failed") &&
+      (t.role === "worker"
+        ? workerAttentionLabel(t, input.threadSummaries)
+        : t.status === "needs_input" || t.status === "blocked" || t.status === "failed") &&
       !actionThreads.has(t.id)
     ) {
       waiting.push(t);
@@ -228,6 +254,7 @@ export function projectActivity(input: ActivityInput) {
 
   return {
     byId,
+    threadSummaries: input.threadSummaries,
     manualWorkerCount,
     arenaIds,
     tasks,
@@ -337,7 +364,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
     return {
       kind: "input" as const,
       id: waiting.id,
-      label: `${THREAD_LABEL[waiting.status]} · ${waiting.title}`,
+      label: `${waitingThreadLabel(waiting)} · ${waiting.title}`,
       action: "Open chat",
     };
   const comparison = work.ready[0];
@@ -394,3 +421,7 @@ export const THREAD_LABEL = {
   reminded: "Reminded",
   archived: "Archived",
 } as const;
+
+export function waitingThreadLabel(thread: Thread) {
+  return thread.status === "idle" ? "Interrupted" : THREAD_LABEL[thread.status];
+}

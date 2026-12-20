@@ -16,6 +16,8 @@ import {
   type ProjectAction,
   type ProjectActivity,
   THREAD_LABEL,
+  waitingThreadLabel,
+  workerAttentionLabel,
 } from "../project-activity.js";
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
@@ -139,23 +141,17 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
       const thread = task.assignedThreadId ? work().byId.get(task.assignedThreadId) : undefined;
       if (thread?.status === "completed" || thread?.status === "archived") continue;
       const meta = TASK_STATUS_META[task.status];
-      const attentionStatus =
-        task.status === "in_progress" &&
-        (thread?.status === "awaiting_permission" ||
-          thread?.status === "needs_input" ||
-          thread?.status === "blocked" ||
-          thread?.status === "failed")
-          ? thread.status
-          : undefined;
+      const needsAttention =
+        task.status === "in_progress" && workerAttentionLabel(thread, work().threadSummaries);
       list.push({
         id: `task:${task.id}`,
         title: task.title,
         thread,
-        status: attentionStatus ? THREAD_LABEL[attentionStatus] : meta.label,
+        status: needsAttention && thread ? waitingThreadLabel(thread) : meta.label,
         dot: meta.dotClass,
       });
       if (task.status === "queued") queued += 1;
-      else if (!attentionStatus) running += 1;
+      else if (!needsAttention) running += 1;
     }
     for (const thread of work().independent) {
       if (thread.status === "completed" || thread.status === "archived") continue;

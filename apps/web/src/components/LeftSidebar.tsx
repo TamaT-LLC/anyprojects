@@ -42,6 +42,7 @@ import { buildEngineUsageFooterSummary } from "../engine-usage.js";
 import type { ModelHistory } from "../model-options.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionModeLabel } from "../remote-auth.js";
+import { runningLabel } from "../running-turn.js";
 import type {
   ConnectionStatus,
   PickRepositoryDirectoriesOptions,
@@ -619,6 +620,7 @@ export interface LeftSidebarProps {
     readonly defaultWorkerEngine: EngineId;
   }) => { readonly sent?: boolean } | undefined;
   readonly onCreateThread: (input: CreateWorkerThreadInput) => void;
+  readonly runningNowMs?: number;
   readonly latestTurnsByThread?: Readonly<Record<string, Turn | undefined>> | undefined;
   readonly adoptedWorkerIds?: ReadonlySet<string> | undefined;
   readonly canArchiveWorkers?: boolean | undefined;
@@ -1035,6 +1037,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
       const time = reminder();
       if (time) return formatReminderTime(time);
       if (isRestartInterrupted()) return "Interrupted";
+      if (status() === "running")
+        return runningLabel(props.latestTurnsByThread?.[id], props.runningNowMs);
       return THREAD_LABEL[status()];
     };
     const canArchiveThisWorker = () =>

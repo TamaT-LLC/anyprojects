@@ -83,6 +83,7 @@ import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
 import type { ModelHistory } from "../model-options.js";
 import { nextProjectAction } from "../project-activity.js";
+import { isLiveTurn, runningLabel } from "../running-turn.js";
 import {
   getLiveSlashValidationError,
   matchLeadingSlashCommand,
@@ -1293,10 +1294,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
     return null;
   });
 
-  const isTurnActive = () => {
-    const status = props.activeTurn?.status;
-    return status === "requested" || status === "dispatched" || status === "streaming";
-  };
+  const isTurnActive = () => isLiveTurn(props.activeTurn);
+  const runningTool = createMemo(() => {
+    if (!isTurnActive() || props.thread?.status !== "running") return;
+    for (let i = props.itemIds.length - 1; i >= 0; i--) {
+      const item = props.items[props.itemIds[i] ?? ""];
+      if (
+        item?.kind === "toolCall" &&
+        item.turnId === props.activeTurn?.id &&
+        item.status === "running"
+      )
+        return item.toolName;
+    }
+  });
 
   let wasTurnActive = false;
   createEffect(() => {
@@ -2234,7 +2244,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
             <Show when={isTurnActive() && !props.mobileSyncNotice}>
               <div class="ap-working" role="status">
                 <span class="animate-pulse" />
-                Working…
+                <div class="truncate" aria-live="off">
+                  {props.thread?.status === "running"
+                    ? runningLabel(props.activeTurn, props.circuitNowMs, runningTool())
+                    : "Working…"}
+                </div>
               </div>
             </Show>
             <Show when={isMain()}>

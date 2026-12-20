@@ -34,7 +34,7 @@ import {
   resolveThreadRepositoryForEvidence,
   shortEvidenceHash,
 } from "../evidence.js";
-import { type ProjectActivity, THREAD_LABEL } from "../project-activity.js";
+import { type ProjectActivity, waitingThreadLabel } from "../project-activity.js";
 import { isRemoteSupervisorContext } from "../remote-auth.js";
 import { ConflictBadge, ENGINE_META, PermissionStatusBadge } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
@@ -1123,7 +1123,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         <For each={props.activity.waiting}>
           {(thread) => (
             <button type="button" onClick={() => props.onSelectThread(thread.id)}>
-              <span>{THREAD_LABEL[thread.status]}</span>
+              <span>{waitingThreadLabel(thread)}</span>
               {thread.title}
               <Icon name={ArrowUpRight} size={16} />
             </button>
