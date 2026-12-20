@@ -4,6 +4,7 @@ import {
   type EngineCircuitStatus,
   type EngineId,
   isCommandAllowedForAuthContext,
+  isHidden,
   isUntrustedPermission,
   type MaxRepairAttempts,
   type Permission,
@@ -28,7 +29,7 @@ export function permissionWait(createdAt: number, now: number) {
   return { label: `Waiting ${duration}`, overdue: minutes >= 10 };
 }
 
-export function canApproveAndEnableAutoWorktree(
+function canUpgradePermission(
   permission: Permission,
   thread: Thread | undefined,
   project: Project | undefined,
@@ -37,17 +38,40 @@ export function canApproveAndEnableAutoWorktree(
   return (
     permission.status === "pending" &&
     permission.trustLevel === "trusted" &&
-    permission.toolKind === "execute" &&
     thread !== undefined &&
+    thread.status !== "archived" &&
+    !isHidden(thread) &&
     thread.id === permission.threadId &&
     (thread.role === "worker" || thread.role === "chat") &&
     thread.readOnly !== true &&
     (thread.projectId === CHAT_SCOPE || thread.projectId === project?.id) &&
-    resolveEffectivePermissionMode(project, thread) === "standard" &&
     auth !== undefined &&
     isCommandAllowedForAuthContext("UpdateThreadPermissionMode", auth) &&
     isCommandAllowedForAuthContext("ResolvePermission", auth)
   );
+}
+
+export function canApproveAndEnableAutoWorktree(
+  permission: Permission,
+  thread: Thread | undefined,
+  project: Project | undefined,
+  auth: RemoteAuthContext | undefined,
+) {
+  return (
+    canUpgradePermission(permission, thread, project, auth) &&
+    permission.toolKind === "execute" &&
+    resolveEffectivePermissionMode(project, thread) === "standard"
+  );
+}
+export function canApproveAndEnableAutoTrusted(
+  permission: Permission,
+  thread: Thread | undefined,
+  project: Project | undefined,
+  auth: RemoteAuthContext | undefined,
+) {
+  if (!canUpgradePermission(permission, thread, project, auth)) return false;
+  const mode = resolveEffectivePermissionMode(project, thread);
+  return mode === "auto_worktree" || (mode === "standard" && permission.toolKind !== "execute");
 }
 
 export interface PendingPermissionsByTrust {

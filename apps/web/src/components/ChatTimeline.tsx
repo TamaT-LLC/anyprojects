@@ -207,6 +207,7 @@ export interface ForkSlashSubmitInput {
 }
 
 export interface ArenaSlashSubmitInput {
+  readonly permissionMode?: PermissionMode | null;
   readonly repoId?: string;
   readonly requestPreview?: boolean;
   readonly engines: readonly EngineId[];
@@ -376,6 +377,9 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly subscriptionsById?: Readonly<Record<string, SubscriptionRecord>>;
   readonly canResolvePermissions: boolean;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onApproveAndEnableAutoTrusted?:
+    | ((permissionId: string, threadId: string) => void)
+    | undefined;
   readonly onApproveAndEnableAutoWorktree: (permissionId: string, threadId: string) => void;
   readonly worktreeBranch?: string | undefined;
   readonly thread: Thread | undefined;
@@ -2235,6 +2239,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       canResolvePermissions={props.isConnected && props.canResolvePermissions}
                       canUpdateThreadPermissionMode={props.canUpdateThreadPermissionMode}
                       onResolvePermission={props.onResolvePermission}
+                      onApproveAndEnableAutoTrusted={props.onApproveAndEnableAutoTrusted}
                       onApproveAndEnableAutoWorktree={props.onApproveAndEnableAutoWorktree}
                     />
                   )}

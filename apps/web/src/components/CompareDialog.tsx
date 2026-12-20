@@ -1,9 +1,11 @@
 import type { EngineCircuitStatus, EngineId, ProjectRepository } from "@anyprojects/contracts";
+import { isPermissionMode, type PermissionMode } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { parseSlashCommand } from "../slash-commands.js";
 import type { ArenaSlashSubmitInput } from "./ChatTimeline.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import { ENGINE_META } from "./EngineBadge.js";
+import { permissionModeDescriptions } from "./inspector-helpers.js";
 import { RepositorySelect } from "./RepositoryControls.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
 
@@ -22,6 +24,7 @@ export function CompareDialog(props: {
   onStart: (input: ArenaSlashSubmitInput, onSettled: (ok: boolean) => void) => void;
 }) {
   const parsed = parseSlashCommand(props.draft.trim());
+  const [mode, setMode] = createSignal<PermissionMode | null>("auto_trusted");
   const [prompt, setPrompt] = createSignal(
     parsed.kind === "arena" ? parsed.prompt : parsed.kind === "prompt" ? props.draft : "",
   );
@@ -53,6 +56,7 @@ export function CompareDialog(props: {
             {
               repoId: repoId(),
               engines: selected(),
+              permissionMode: mode(),
               prompt: prompt().trim(),
               requestPreview: preview(),
             },
@@ -75,6 +79,28 @@ export function CompareDialog(props: {
           disabled={props.pending}
           onChange={(id) => setRepoId(id ?? "")}
         />
+        <label>
+          Permission mode
+          <select
+            disabled={props.pending}
+            aria-label="Permission mode"
+            value={mode() ?? ""}
+            onChange={(e) => {
+              const next = e.currentTarget.value;
+              setMode(isPermissionMode(next) ? next : null);
+            }}
+          >
+            <option value="auto_trusted">Auto: all permitted tools (Recommended)</option>
+            <option value="auto_worktree">Auto: local commands</option>
+            <option value="standard">Standard: ask as needed</option>
+            <option value="">Project default</option>
+          </select>
+          <small>
+            {mode()
+              ? permissionModeDescriptions[mode() ?? "standard"]
+              : "Use the project’s permission mode."}
+          </small>
+        </label>
         <label>
           What should they work on?
           <textarea

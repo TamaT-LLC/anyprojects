@@ -48,7 +48,10 @@ import {
 import type { ResolveElicitationDockInput } from "./components/ElicitationPromptDock.js";
 import { EngineUsagePopover } from "./components/EngineUsagePopover.js";
 import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
-import { canApproveAndEnableAutoWorktree } from "./components/inspector-helpers.js";
+import {
+  canApproveAndEnableAutoTrusted,
+  canApproveAndEnableAutoWorktree,
+} from "./components/inspector-helpers.js";
 import { LazyPanelBoundary } from "./components/LazyBoundary.js";
 import {
   type CreateWorkerThreadInput,
@@ -2439,22 +2442,28 @@ export function App() {
     wsClient?.resolvePermission({ projectId, permissionId, decision });
   };
 
-  const handleApproveAndEnableAutoWorktree = (permissionId: string, threadId: string) => {
-    const { projectId, loadedProjectId, permissions, threads } = store.state;
-    const permission = permissions[permissionId];
-    const thread = threads[threadId];
-    if (
-      !isWorkspaceCurrent() ||
-      !projectId ||
-      projectId !== loadedProjectId ||
-      !permission ||
-      thread?.projectId !== projectId ||
-      !canApproveAndEnableAutoWorktree(permission, thread, activeProject(), authContext())
-    )
-      return;
-    wsClient?.updateThreadPermissionMode({ projectId, threadId, permissionMode: "auto_worktree" });
-    handleResolvePermission(permissionId, "approved");
-  };
+  const approveAndUpgrade =
+    (permissionMode: "auto_worktree" | "auto_trusted") =>
+    (permissionId: string, threadId: string) => {
+      const allowed =
+        permissionMode === "auto_trusted"
+          ? canApproveAndEnableAutoTrusted
+          : canApproveAndEnableAutoWorktree;
+      const { projectId, loadedProjectId, permissions, threads } = store.state;
+      const permission = permissions[permissionId];
+      const thread = threads[threadId];
+      if (
+        !isWorkspaceCurrent() ||
+        !projectId ||
+        projectId !== loadedProjectId ||
+        !permission ||
+        thread?.projectId !== projectId ||
+        !allowed(permission, thread, activeProject(), authContext())
+      )
+        return;
+      wsClient?.updateThreadPermissionMode({ projectId, threadId, permissionMode });
+      handleResolvePermission(permissionId, "approved");
+    };
 
   const handleResolveElicitation = (input: ResolveElicitationDockInput) => {
     const projectId = store.state.projectId;
@@ -2529,6 +2538,7 @@ export function App() {
       : input.prompt;
     const draft = currentThreadDraft();
     const res = wsClient?.startArena({
+      permissionMode: input.permissionMode ?? null,
       projectId,
       ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
       sourceThreadId,
@@ -3210,7 +3220,8 @@ export function App() {
                   subscriptionsById={store.state.subscriptions}
                   canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
                   onResolvePermission={handleResolvePermission}
-                  onApproveAndEnableAutoWorktree={handleApproveAndEnableAutoWorktree}
+                  onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+                  onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
                   worktreeBranch={selectedWorktree()?.branchName ?? undefined}
                   thread={composerThread()}
                   newChat={store.state.composingChat}
@@ -3306,6 +3317,34 @@ export function App() {
                   title="Couldn't load comparison view."
                 >
                   <ArenaSplitView
+                    pendingPermissions={allPermissions().filter(
+                      (p) => p.status === "pending" && arena().workerThreadIds.includes(p.threadId),
+                    )}
+                    project={activeProject()}
+                    authContext={authContext()}
+                    nowMs={store.circuitNowMs()}
+                    canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
+                    canUpdateThreadPermissionMode={store.isCommandAllowed(
+                      "UpdateThreadPermissionMode",
+                    )}
+                    onResolvePermission={handleResolvePermission}
+                    onBatchResolve={handleBatchResolvePermissions}
+                    onApproveArenaAndEnableAutoTrusted={(workers, ids) => {
+                      if (
+                        !isWorkspaceCurrent() ||
+                        !store.isCommandAllowed("UpdateThreadPermissionMode") ||
+                        !store.isCommandAllowed("ResolvePermission") ||
+                        arena().projectId !== store.state.loadedProjectId
+                      )
+                        return;
+                      for (const threadId of workers)
+                        wsClient?.updateThreadPermissionMode({
+                          projectId: arena().projectId,
+                          threadId,
+                          permissionMode: "auto_trusted",
+                        });
+                      handleBatchResolvePermissions(ids, "approved");
+                    }}
                     repositories={repositories()}
                     arena={arena()}
                     threads={store.state.threads}
@@ -3430,7 +3469,8 @@ export function App() {
             onSelectThread={handleSelectThread}
             onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
             onResolvePermission={handleResolvePermission}
-            onApproveAndEnableAutoWorktree={handleApproveAndEnableAutoWorktree}
+            onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+            onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
             canUpdateThreadPermissionMode={store.isCommandAllowed("UpdateThreadPermissionMode")}
             worktreesByThread={store.state.worktrees}
             onReconnect={() => {

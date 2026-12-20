@@ -471,6 +471,22 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       headers: { Authorization: `Bearer ${fullToken.token}`, "x-anyprojects-remote": "1" },
     });
     h.clients.push(supClient, fullClient);
+    supClient.send({
+      t: "command",
+      commandId: "sup-arena",
+      payload: {
+        type: "StartArena",
+        projectId,
+        sourceThreadId: coordThreadId,
+        title: "Compare",
+        prompt: "Compare",
+        engines: ["claude", "codex"],
+        permissionMode: "auto_trusted",
+      },
+    });
+    expect(
+      await supClient.waitFor((f) => f.t === "command.error" && f.commandId === "sup-arena"),
+    ).toMatchObject({ code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE });
 
     await h.commandQueue.enqueue({
       source: "external",

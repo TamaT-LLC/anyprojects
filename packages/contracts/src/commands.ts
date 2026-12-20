@@ -655,6 +655,7 @@ export interface ForkThreadCommand {
 
 export interface StartArenaCommand {
   readonly type: "StartArena";
+  readonly permissionMode?: PermissionMode | null;
   readonly repoId?: string | null;
   readonly projectId: string;
   readonly arenaGroupId: string;
@@ -1423,6 +1424,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "StartArena";
+      readonly permissionMode?: PermissionMode | null;
       readonly repoId?: string | null;
       readonly projectId: string;
       readonly sourceThreadId: string;

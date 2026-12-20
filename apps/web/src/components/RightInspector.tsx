@@ -266,6 +266,9 @@ export interface RightInspectorProps {
   readonly onSelectThread: (threadId: string) => void;
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onApproveAndEnableAutoTrusted?:
+    | ((permissionId: string, threadId: string) => void)
+    | undefined;
   readonly onApproveAndEnableAutoWorktree?:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -1024,6 +1027,7 @@ export function RightInspector(props: RightInspectorProps) {
                   onOpenTasksTab={() => setActiveTab("tasks")}
                   onToggleProposals={props.onToggleProposals}
                   onResolvePermission={props.onResolvePermission}
+                  onApproveAndEnableAutoTrusted={props.onApproveAndEnableAutoTrusted}
                   onApproveAndEnableAutoWorktree={props.onApproveAndEnableAutoWorktree}
                   onBatchResolve={handleBatchResolve}
                   onResolveDecision={props.onResolveDecision}
