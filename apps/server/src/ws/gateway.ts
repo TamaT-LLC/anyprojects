@@ -75,7 +75,11 @@ import {
   CommandQueueError,
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
-import { ArenaPreviewSession, previewCandidates } from "./arena-preview.js";
+import {
+  ArenaPreviewSession,
+  buildInlineArenaPreviews,
+  previewCandidates,
+} from "./arena-preview.js";
 import { generateEphemeralLocalWsToken, isValidLocalWsToken } from "./local-token.js";
 import {
   getMediaTicketTargetId,
@@ -2958,13 +2962,16 @@ export class WsGateway {
     client: ClientSubscriptionState,
     { arenaId, requestId }: Extract<ClientFrame, { t: "requestArenaPreview" }>,
   ): Promise<void> {
-    if (client.authContext.mode !== "local" || !client.subscribed) return;
+    if (!client.subscribed) return;
     this.releasePreview(client);
     const candidates = previewCandidates(this.commandQueue.getState(), client.projectId, arenaId);
     const session = new ArenaPreviewSession(requestId, arenaId, candidates);
     client.preview = session;
     this.previewClients.add(client);
-    const previews = await session.start().catch(() => {
+    const previews = await (client.authContext.mode === "remote"
+      ? buildInlineArenaPreviews(candidates, () => client.preview !== session)
+      : session.start()
+    ).catch(() => {
       session.close();
       return [];
     });

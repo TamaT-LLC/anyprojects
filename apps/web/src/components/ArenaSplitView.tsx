@@ -53,7 +53,7 @@ import { partitionPendingPermissionsByTrust } from "./inspector-helpers.js";
 import { PermissionCard, singleClick } from "./PermissionCard.js";
 import "../arena.css";
 import type { ObservePreviews, PreviewMode } from "../arena-preview.js";
-import { recordedChecks } from "../arena-preview.js";
+import { isLocalPreviewConnection, recordedChecks } from "../arena-preview.js";
 import {
   type ArenaAdoptionStrategy,
   type ArenaWorkerEntry,
@@ -1160,7 +1160,13 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           result={sourceFor(workerId)}
                           loading={canSeePreview() && !sources()}
                           connected={props.isConnected}
-                          local={props.canPreview}
+                          local={
+                            props.authContext?.mode !== "remote" &&
+                            isLocalPreviewConnection(
+                              props.wsUrl,
+                              typeof window === "undefined" ? undefined : window.location,
+                            )
+                          }
                           canPrepare={
                             props.canManage &&
                             !!entry().thread &&

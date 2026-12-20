@@ -245,7 +245,7 @@ export function isCommandAllowedForAuthContext(
   return context.mode === "local" || isCommandAllowedForRemoteScope(commandType, context.scope);
 }
 
-/** Worktree previews are local capabilities. Commands defer to the command table. */
+/** Arena プレビューは全スコープで購読先に限定し、リモートにはインラインで配信する。ディレクトリ選択はローカル専用。コマンドは認可表に従う。 */
 export function isClientFrameAllowedForAuthContext(
   frame: ClientFrame,
   context: RemoteAuthContext,
@@ -275,9 +275,9 @@ export function isClientFrameAllowedForAuthContext(
     case "media.readChunk":
     case "media.close":
     case "media.listHistory":
-      return true;
     case "requestArenaPreview":
     case "releaseArenaPreview":
+      return true;
     case "requestPickRepositoryDirectories":
       return context.mode === "local";
     case "command":

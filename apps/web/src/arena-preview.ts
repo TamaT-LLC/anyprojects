@@ -39,6 +39,28 @@ const ENV_PREFIX_RE = /^(?:\w+=[^\s]+\s+)*/;
 const TEST_CMD_RE =
   /^(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|-F|--workspace|-w)\s+\S+\s+)?(?:run\s+)?(?:test|check|typecheck|lint)|(?:(?:npx|pnpm(?: exec)?|yarn|bunx)\s+)?(?:vitest|jest|playwright test|tsc --noEmit)|(?:python3? -m )?pytest|go test|cargo test|node --test)(?=$|[\s"';&:])/i;
 
+const IMAGE_DATA_RE = /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$/i;
+function validSource(entry: Record<string, unknown>) {
+  if (entry.url !== undefined)
+    return (
+      entry.srcdoc === undefined &&
+      entry.dataUrl === undefined &&
+      typeof entry.url === "string" &&
+      PREVIEW_URL_RE.test(entry.url) &&
+      Number(entry.url.split(":")[2]?.slice(0, -1)) <= 65535
+    );
+  const site = entry.kind === "site";
+  const value = site ? entry.srcdoc : entry.dataUrl;
+  const limit = 4 * 1024 * 1024;
+  return (
+    (site ? entry.dataUrl : entry.srcdoc) === undefined &&
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= limit &&
+    (site ? new TextEncoder().encode(value).length <= limit : IMAGE_DATA_RE.test(value))
+  );
+}
+
 /** Keep untrusted WS values out of iframe src, even on a local connection. */
 export function isPreviewResult(value: unknown): value is ArenaPreviewResult {
   if (!value || typeof value !== "object") return false;
@@ -46,6 +68,7 @@ export function isPreviewResult(value: unknown): value is ArenaPreviewResult {
   if (typeof entry.threadId !== "string") return false;
   if (entry.kind === "unavailable") {
     return (
+      entry.reason === "too-large" ||
       entry.reason === "build" ||
       entry.reason === "missing" ||
       entry.reason === "unreadable" ||
@@ -54,9 +77,7 @@ export function isPreviewResult(value: unknown): value is ArenaPreviewResult {
   }
   return (
     (entry.kind === "site" || entry.kind === "image") &&
-    typeof entry.url === "string" &&
-    PREVIEW_URL_RE.test(entry.url) &&
-    Number(entry.url.split(":")[2]?.slice(0, -1)) <= 65535 &&
+    validSource(entry) &&
     typeof entry.modifiedAt === "number" &&
     Number.isFinite(entry.modifiedAt) &&
     typeof entry.entry === "string" &&
@@ -163,6 +184,8 @@ export function previewUnavailableMessage(result: ArenaPreviewResult | undefined
       return "No preview file found.";
     case "no-worktree":
       return "No separate workspace is available.";
+    case "too-large":
+      return "This preview is too large to stream over a remote connection.";
     case "unreadable":
       return "Couldn’t read the preview files.";
   }

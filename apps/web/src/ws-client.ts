@@ -632,7 +632,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     activeWsUrl,
     typeof window === "undefined" ? undefined : window.location,
   );
-  const canPreview = () => localEndpoint && store.state.authContext.mode === "local";
+  const canPreview = (arenaId = "", requestId = "") => {
+    const context = store.state.authContext;
+    return (
+      (context.mode === "remote" || (context.mode === "local" && localEndpoint)) &&
+      isClientFrameAllowedForAuthContext({ t: "requestArenaPreview", arenaId, requestId }, context)
+    );
+  };
   let preview: {
     requestId: string;
     arenaId: string;
@@ -650,15 +656,21 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const observePreviews: ObservePreviews = (arenaId, receive) => {
     forgetPreview(true);
     const requestId = ulid();
-    if (!canPreview() || !sendFrame({ t: "requestArenaPreview", arenaId, requestId })) {
+    if (
+      !canPreview(arenaId, requestId) ||
+      !sendFrame({ t: "requestArenaPreview", arenaId, requestId })
+    ) {
       receive([]);
       return () => {};
     }
-    const timer = setTimeout(() => {
-      if (preview?.requestId !== requestId) return;
-      forgetPreview(true);
-      receive([]);
-    }, 8000);
+    const timer = setTimeout(
+      () => {
+        if (preview?.requestId !== requestId) return;
+        forgetPreview(true);
+        receive([]);
+      },
+      store.state.authContext.mode === "remote" ? 20_000 : 8_000,
+    );
     preview = { requestId, arenaId, receive, timer };
     return () => {
       if (preview?.requestId === requestId) forgetPreview(true);
@@ -1268,7 +1280,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         if (
           preview?.requestId === parsed.requestId &&
           preview.arenaId === parsed.arenaId &&
-          canPreview()
+          parsed.previews.every(
+            (item) =>
+              item.kind === "unavailable" ||
+              (item.url === undefined) === (store.state.authContext.mode === "remote"),
+          ) &&
+          canPreview(parsed.arenaId, parsed.requestId)
         ) {
           clearTimeout(preview.timer);
           preview.receive(parsed.previews);
