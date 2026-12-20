@@ -393,7 +393,10 @@ export function TaskBoard(props: TaskBoardProps) {
         </div>
 
         <ResumeAllButton threadIds={board().normal.map((task) => task.assignedThreadId)} />
-        <div class="flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 p-0.5">
+        <div
+          class="ap-switch-track grid grid-cols-2 gap-1 rounded-md border border-zinc-800 bg-zinc-900 p-0.5"
+          style={{ "--column": viewMode() === "kanban" ? 0 : 1 }}
+        >
           <button
             type="button"
             aria-label="Kanban View"

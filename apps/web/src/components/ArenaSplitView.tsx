@@ -988,7 +988,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         </div>
       </Show>
       <div class="ap-single-bar">
-        <fieldset class="ap-single-picker ap-segment" aria-label="Switch version">
+        <fieldset
+          class="ap-single-picker ap-segment ap-switch-track"
+          aria-label="Switch version"
+          style={{ "--column": single() }}
+        >
           <For each={props.arena.workerThreadIds}>
             {(id, index) => (
               <button
@@ -1030,7 +1034,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         </Show>
       </div>
 
-      <div class="ap-comparison ap-scroll">
+      <div class="ap-comparison ap-scroll" data-view={view()}>
         <For each={props.arena.workerThreadIds}>
           {(workerId, index) => (
             <Show when={entriesById()[workerId]}>

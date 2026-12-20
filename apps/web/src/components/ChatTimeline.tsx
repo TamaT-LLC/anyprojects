@@ -82,6 +82,7 @@ import type { LocalFileReference } from "../file-references.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
 import type { ModelHistory } from "../model-options.js";
+import { animateNavigation } from "../motion.js";
 import { nextProjectAction } from "../project-activity.js";
 import { isLiveTurn, runningLabel } from "../running-turn.js";
 import {
@@ -1215,6 +1216,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
         setAwayFromBottom(false);
         if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
         setSlashError(null);
+        const cancel = animateNavigation(scrollContainer);
+        if (cancel) onCleanup(cancel);
       },
       { defer: true },
     ),
@@ -1417,6 +1420,41 @@ export function ChatTimeline(props: ChatTimelineProps) {
   );
 
   let expectedAutoScrollTop: number | null = null;
+  const toggleProgress = (details: HTMLDetailsElement) => {
+    const viewport = scrollContainer;
+    if (!viewport) return;
+    // Pause before the native disclosure resizes the history. Otherwise the bottom
+    // observer scrolls the summary off screen on short viewports.
+    stickToBottom = false;
+    expectedAutoScrollTop = null;
+    // Chrome can also anchor the history to the previous bottom on re-open.
+    // Limit the opt-out to this layout change so streamed messages stay anchored.
+    viewport.style.overflowAnchor = "none";
+    details.addEventListener(
+      "toggle",
+      () => {
+        const bounds = viewport.getBoundingClientRect();
+        viewport.style.removeProperty("overflow-anchor");
+        if (!viewport.contains(details)) return;
+        if (!details.open) {
+          handleScroll();
+          return;
+        }
+        // Only shift a low summary enough to expose the first row. Inserting the
+        // Latest button here would resize the composer under the user's finger.
+        const first = details.querySelector(".ap-work-row");
+        if (!first) return;
+        const room = details.getBoundingClientRect().top - bounds.top;
+        const hidden = first.getBoundingClientRect().bottom - bounds.bottom;
+        if (room > 0 && hidden > 0) {
+          viewport.scrollTop += Math.min(room, hidden);
+          expectedAutoScrollTop = viewport.scrollTop;
+        }
+        stickToBottom = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 1;
+      },
+      { once: true },
+    );
+  };
   const handleScroll = () => {
     if (!scrollContainer) {
       return;
@@ -2259,6 +2297,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             <Show when={isMain()}>
               <WorkSummary
                 next={next()}
+                onToggleProgress={toggleProgress}
                 activity={props.activity}
                 onOpenDiff={props.onOpenDiff}
                 onOpenPanel={props.onOpenPanel}

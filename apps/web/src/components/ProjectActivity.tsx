@@ -181,7 +181,12 @@ function areStringArraysEqual(a: readonly string[], b: readonly string[]): boole
   return true;
 }
 
-export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
+export function WorkSummary(
+  props: ProjectActions & {
+    next: ProjectAction;
+    onToggleProgress?: (details: HTMLDetailsElement) => void;
+  },
+) {
   const comparisons = createMemo(() => chatComparisons(props.activity, props.next));
   const work = () => props.activity;
   const rowsData = createMemo(() => {
@@ -249,7 +254,19 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
               )
             }
           >
-            <summary class="flex items-center gap-2">
+            <summary
+              class="flex items-center gap-2"
+              on:click={(event) => {
+                // A nested Resume all button handles its own activation.
+                if (
+                  event.defaultPrevented ||
+                  (event.target instanceof Element && event.target.closest("button"))
+                )
+                  return;
+                const details = event.currentTarget.closest("details");
+                if (details) props.onToggleProgress?.(details);
+              }}
+            >
               <Icon name={ListChecks} size={17} class="text-sky-300" />
               <span class="font-medium text-zinc-100">Progress</span>
               <span class="min-w-0 flex-1 truncate text-zinc-400">{rowsData().summary}</span>

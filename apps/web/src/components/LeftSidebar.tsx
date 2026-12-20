@@ -40,6 +40,7 @@ import {
 import { createEffect, createMemo, createSelector, createSignal, For, lazy, Show } from "solid-js";
 import { buildEngineUsageFooterSummary } from "../engine-usage.js";
 import type { ModelHistory } from "../model-options.js";
+import { revealInline } from "../motion.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionModeLabel } from "../remote-auth.js";
 import { runningLabel } from "../running-turn.js";
@@ -1339,6 +1340,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   },
                 );
                 const ExpandedProjectThreads = () => {
+                  let workerFrame: HTMLSpanElement | undefined;
                   const partitioned = createMemo(() => partitionProjectTreeThreads(projectItems()));
                   const coordinatorIds = createMemo(
                     () => partitioned().coordinators.map((i) => i.id),
@@ -1462,9 +1464,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               class="ap-small"
                               aria-expanded={threadDraft().open}
                               aria-label={threadDraft().open ? "Cancel new worker" : "New worker"}
-                              onClick={() => {
+                              onClick={(ev) => {
                                 updateNewThreadDraft(projectId, { open: !threadDraft().open });
                                 document.getElementById("new-worker-title")?.focus();
+                                if (threadDraft().open) revealInline(ev, workerFrame);
                               }}
                             >
                               {threadDraft().open ? "Cancel" : "+ Thread"}
@@ -1475,8 +1478,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       <Show when={isActive() && threadDraft().open}>
                         <form
                           onSubmit={(ev) => handleCreateThread(projectId, ev)}
-                          class="mb-2 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2"
+                          class="relative isolate mb-2 space-y-2 rounded-lg border border-transparent p-2"
                         >
+                          <span
+                            aria-hidden="true"
+                            ref={workerFrame}
+                            class="ap-form-frame border border-zinc-800 bg-zinc-900/80"
+                          />
                           <input
                             type="text"
                             id="new-worker-title"

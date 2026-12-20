@@ -98,7 +98,11 @@ export function MobileBottomNav(props: MobileBottomNavProps) {
   );
 
   return (
-    <nav aria-label="Mobile workspace navigation" class="ap-mobile-nav">
+    <nav
+      aria-label="Mobile workspace navigation"
+      class="ap-mobile-nav"
+      style={{ "--nav-index": Math.max(0, tabIds().indexOf(props.activeTab)) }}
+    >
       <For each={tabIds()}>
         {(tabId) => {
           const label = MOBILE_TAB_LABELS[tabId];

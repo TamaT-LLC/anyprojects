@@ -1,0 +1,195 @@
+/* Form chrome can move independently of focus, fields and the caret. */
+.ap-form-frame {
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  margin: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+/* Start immediately. Controls settle first (120ms), then panes and sheets (180–220ms). */
+@media (prefers-reduced-motion: no-preference) {
+  .ap-root,
+  dialog {
+    --ap-enter: cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .ap-sidebar:not([hidden]) {
+    --pane-offset: -16px;
+    animation: ap-pane-in 180ms var(--ap-enter);
+  }
+  .ap-inspector:not([hidden]) {
+    --pane-offset: 16px;
+    animation: ap-pane-in 180ms var(--ap-enter);
+  }
+  @media (max-width: 1059px) {
+    .ap-workspace .ap-sidebar {
+      --pane-offset: -10%;
+    }
+    .ap-workspace .ap-inspector {
+      --pane-offset: 10%;
+    }
+  }
+
+  .ap-backdrop,
+  .ap-mobile-hosts-backdrop,
+  dialog[open]::backdrop {
+    animation: ap-fade-in 150ms ease-out;
+  }
+  dialog[open]:not(.ap-mobile-hosts-sheet),
+  [data-desktop-hosts-dialog] > div {
+    animation: ap-dialog-in 165ms var(--ap-enter);
+  }
+  dialog.ap-command-sheet[open],
+  .ap-mobile-hosts-panel {
+    animation: ap-sheet-in 220ms var(--ap-enter);
+  }
+  @media (max-width: 540px), (max-height: 425px) {
+    dialog.ap-model-dialog[open] {
+      animation: ap-sheet-in 220ms var(--ap-enter);
+    }
+  }
+  @media (max-width: 767px) {
+    dialog.ap-usage-dialog[open] {
+      animation: ap-sheet-in 220ms var(--ap-enter);
+    }
+    dialog.ap-usage-dialog[open][data-closing] {
+      animation: ap-sheet-out 200ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+    }
+  }
+  .ap-mobile-hosts-sheet[data-closing] .ap-mobile-hosts-panel {
+    animation: ap-sheet-out 200ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  }
+  .ap-mobile-hosts-sheet[data-closing] .ap-mobile-hosts-backdrop,
+  dialog.ap-usage-dialog[open][data-closing]::backdrop {
+    animation: ap-fade-out 200ms ease-out forwards;
+  }
+
+  /* Only the paint behind each label moves. The buttons retain their hit areas. */
+  .ap-switch-track {
+    position: relative;
+    --switch-gap: 0.25rem;
+  }
+  .ap-switch-track.ap-single-picker {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    --switch-gap: 2px;
+  }
+  .ap-switch-track::before {
+    content: "";
+    position: absolute;
+    grid-area: 1 / 1 / 2 / 2;
+    inset: 0;
+    pointer-events: none;
+    border-radius: 5px;
+    background: var(--color-zinc-800);
+    translate: calc(var(--column) * (100% + var(--switch-gap)))
+      calc(var(--row, 0) * (100% + var(--switch-gap)));
+    transition: translate 120ms var(--ap-enter);
+  }
+  .ap-switch-track.ap-single-picker::before {
+    background: #2c2e33;
+    border-radius: 7px;
+    box-shadow: inset 0 0 0 1px #ffffff09;
+  }
+  .ap-switch-track:has(:focus-visible)::before {
+    transition: none;
+  }
+  .ap-switch-track > button {
+    position: relative;
+    transition-property: color;
+  }
+  .ap-root .ap-switch-track > button[aria-pressed="true"] {
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .ap-arena,
+  .ap-comparison[data-view="summary"],
+  .ap-version-code,
+  .ap-version-view:not([hidden]),
+  .fv-document,
+  .fv-canvas,
+  .um-detail,
+  .um-tree {
+    animation: ap-reveal 145ms var(--ap-enter);
+  }
+  .ap-panel-tabs button,
+  .ap-thread-row button,
+  .fv button,
+  .ap-mobile-nav-tab {
+    transition:
+      background-color 120ms ease-out,
+      border-color 120ms ease-out,
+      color 120ms ease-out;
+  }
+  /* The grid supplies the indicator width for both four and five destinations. */
+  .ap-mobile-nav {
+    position: relative;
+  }
+  .ap-mobile-nav::before {
+    content: "";
+    position: absolute;
+    grid-area: 1 / 1 / 2 / 2;
+    inset: 0;
+    pointer-events: none;
+    border-radius: 10px;
+    background: #89baff1a;
+    translate: calc(var(--nav-index) * (100% + 2px)) 0;
+    transition: translate 210ms var(--ap-enter);
+  }
+  .ap-mobile-nav .ap-mobile-nav-tab[aria-current="page"] {
+    background: transparent;
+  }
+  .ap-mobile-nav-tab svg {
+    transition: translate 180ms var(--ap-enter);
+  }
+  .ap-mobile-nav-tab[aria-current="page"] svg {
+    translate: 0 -2px;
+  }
+  .ap-work summary:not(:focus-visible) svg:last-child {
+    transition: transform 125ms var(--ap-enter);
+  }
+}
+@keyframes ap-pane-in {
+  from {
+    opacity: 0.35;
+    translate: var(--pane-offset) 0;
+  }
+}
+@keyframes ap-dialog-in {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+    scale: 0.98;
+  }
+}
+@keyframes ap-sheet-in {
+  from {
+    opacity: 0.3;
+    translate: 0 32px;
+  }
+}
+@keyframes ap-sheet-out {
+  to {
+    opacity: 0;
+    translate: 0 100%;
+  }
+}
+@keyframes ap-reveal {
+  from {
+    opacity: 0.55;
+  }
+}
+@keyframes ap-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes ap-fade-out {
+  to {
+    opacity: 0;
+  }
+}

@@ -21,6 +21,7 @@ import {
   formatUpdatedTime,
   formatWindowShortLabel,
 } from "../engine-usage.js";
+import { dismissSheet } from "../motion.js";
 import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
@@ -433,7 +434,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
           ev.clientY > rect.bottom
         ) {
           ev.preventDefault();
-          props.onClose();
+          dismissSheet(dialog, props.onClose);
         }
       }}
     >
@@ -466,7 +467,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
             class="ap-icon"
             aria-label="Close engine usage"
             title="Close"
-            onClick={() => props.onClose()}
+            onClick={(ev) => (ev.detail ? dismissSheet(dialog, props.onClose) : props.onClose())}
           >
             <Icon name={X} size={15} />
           </button>
