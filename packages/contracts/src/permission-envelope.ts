@@ -332,17 +332,57 @@ function parseSegments(input: string): Segment[] | null {
   return [...segments, segment];
 }
 
+const WORKTREE_COMMAND_KEYS = ["command", "CommandLine", "cmd", "argv", "executable"];
+const WORKTREE_CWD_KEYS = [
+  "cwd",
+  "Cwd",
+  "workdir",
+  "workDir",
+  "WorkDir",
+  "workingDirectory",
+  "WorkingDirectory",
+  "working_directory",
+  "dir",
+  "Dir",
+];
+// 未知の実行設定を無視すると、検査した環境と実際の実行環境が異なるおそれがある。
+const WORKTREE_INPUT_KEYS = new Set([
+  ...WORKTREE_COMMAND_KEYS,
+  ...WORKTREE_CWD_KEYS,
+  "args",
+  "description",
+  "timeout",
+  "run_in_background",
+  "timeout_ms",
+  "timeoutMs",
+  "justification",
+  "prefix_rule",
+  "WaitMsBeforeAsync",
+  "NotificationTimeoutSeconds",
+  "IsDaemon",
+  "Blocking",
+  "SafeToAutoRun",
+  "toolSummary",
+]);
+
 function parseWorktreeInput(raw: unknown): Segment[] | null {
   if (typeof raw === "string") return parseSegments(raw);
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
   let argv: unknown = raw;
   if (!Array.isArray(raw)) {
-    const keys = ["command", "cmd", "argv", "executable"].filter((k) => rec[k] !== undefined);
-    if (keys.length !== 1 || rec["shell"] || rec["env"] !== undefined) return null;
+    if (Object.keys(rec).some((key) => !WORKTREE_INPUT_KEYS.has(key))) return null;
+    if (rec["Blocking"] !== undefined && rec["Blocking"] !== true) return null;
+    for (const key of ["IsDaemon", "run_in_background"]) {
+      if (rec[key] !== undefined && rec[key] !== false) return null;
+    }
+    const keys = WORKTREE_COMMAND_KEYS.filter((k) => rec[k] !== undefined);
+    if (keys.length !== 1) return null;
     const key = keys[0] ?? "";
     const value = rec[key];
     const args = rec["args"];
+    if (key === "CommandLine")
+      return typeof value === "string" && args === undefined ? parseSegments(value) : null;
     if ((key === "command" || key === "cmd") && typeof value === "string" && args === undefined)
       return parseSegments(value);
     if (Array.isArray(value) && args === undefined && key !== "executable") argv = value;
@@ -452,7 +492,7 @@ function localArgumentsAllowed(name: string, args: string[]): boolean {
         args.slice(2).every((a) => !a.startsWith("-"))
       );
     case "sort":
-      return !args.some((a) => a.startsWith("--compress"));
+      return !args.some((a) => /^--co/.test(a));
     case "node":
     case "python":
     case "python3":
@@ -722,6 +762,11 @@ function inspectGit(args: string[], dir: string, paths: string[], hasNext: boole
         continue;
       }
     }
+    if (!pathsOnly && (sub === "log" || sub === "show") && /^-[SG]/.test(arg)) {
+      const pattern = arg.length === 2 ? args[i++] : arg.slice(2);
+      if (!pattern || pattern.startsWith("-")) return false;
+      continue;
+    }
     if (!pathsOnly && (sub === "log" || sub === "rev-list" || sub === "show")) {
       if (arg === "-n") {
         if (!/^\d+$/.test(args[i++] ?? "")) return false;
@@ -782,6 +827,9 @@ const READ_ONLY_PREFIXES = new Set([
   "grep",
   "rg",
   "sed",
+  "find",
+  "sort",
+  "uniq",
 ]);
 
 function collectArguments(args: string[], dir: string, paths: string[]): boolean {
@@ -833,6 +881,7 @@ function isOutputFilter(segment: Segment): boolean {
     !segment.operator &&
     (command === "head" || command === "tail") &&
     (segment.words.length === 1 ||
+      (segment.words.length === 2 && /^(?:-|-n|--lines=)\d+$/.test(option ?? "")) ||
       (segment.words.length === 3 && option === "-n" && /^\d+$/.test(count ?? "")))
   );
 }
@@ -880,13 +929,21 @@ function inspectSegment(
     const args = words.slice(i);
     if (word === "cd") {
       const path = args[0];
-      if (!path || args.length !== 1 || /^[-~/]/.test(path) || path.split("/").includes(".."))
+      if (!path || args.length !== 1 || /^[-~]/.test(path) || path.split("/").includes(".."))
         return null;
       const destination = relativeTo(dir, path);
       paths.push(destination);
       return destination;
     }
     if (word === "git") return inspectGit(args, dir, paths, !!next) ? dir : null;
+    // sort の出力指定（短縮・複合指定を含む）と uniq の第2オペランドはファイルを書き換える。
+    if (next && word === "sort" && args.some((a) => /^-(?!-).*o|^--o/.test(a))) return null;
+    if (next && word === "uniq") {
+      let first = 0;
+      while (/^-[cdiuzD]+$/.test(args[first] ?? "")) first++;
+      if (args[first] === "--") first++;
+      if (args.length - first > 1) return null;
+    }
     if (next && !READ_ONLY_PREFIXES.has(word)) {
       // 検証タスクの連結と、パイプ末尾で標準入力だけを読む head / tail に限定する。
       if (
@@ -909,14 +966,7 @@ export function inspectCommandForAutoWorktree(rawInput: unknown): WorktreeInspec
   let cwd: string | undefined;
   if (rawInput && typeof rawInput === "object") {
     const rec = rawInput as Record<string, unknown>;
-    for (const key of [
-      "cwd",
-      "workdir",
-      "workDir",
-      "workingDirectory",
-      "working_directory",
-      "dir",
-    ]) {
+    for (const key of WORKTREE_CWD_KEYS) {
       const path = rec[key];
       if (path === undefined) continue;
       if (
