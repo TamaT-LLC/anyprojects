@@ -82,7 +82,7 @@ const GIT_SUMMARY_TOOL: McpToolDefinition = {
 export const GIT_DIFF_TOOL: McpToolDefinition = {
   name: "git_diff",
   description:
-    "Read-only Git diff between two refs, commits, or checkpoint refs (with optional path filter and --stat mode). Returns targetTreeHash for the resolved target commit. Use this instead of shell git diff commands.",
+    "Read-only Git diff between refs, commits, or tree SHAs (with optional path filter and --stat mode). Returns targetTreeHash for the resolved target. Use this instead of shell git diff commands.",
   inputSchema: {
     type: "object",
     properties: {
@@ -92,12 +92,12 @@ export const GIT_DIFF_TOOL: McpToolDefinition = {
       },
       baseRef: {
         type: "string",
-        description: "Base Git ref or commit SHA (e.g., origin/main or commit hash).",
+        description: "Base Git ref, commit SHA, or tree SHA (e.g., origin/main or commit hash).",
       },
       targetRef: {
         type: "string",
         description:
-          "Target Git ref, commit SHA, or checkpoint ref (e.g., refs/anyprojects/checkpoints/<threadId>/<turnId>). Defaults to HEAD.",
+          "Git ref, commit SHA, or tree SHA (targetTreeHash). Defaults to the review target’s latest checkpoint or branch for reviewers, HEAD for coordinators.",
       },
       path: {
         type: "string",
@@ -824,7 +824,7 @@ const WORKER_INSTRUCTIONS = [
 
 const REVIEW_WORKER_INSTRUCTIONS = [
   BASE_WORKER_INSTRUCTIONS,
-  "6. REVIEW CONTRACT: You are a read-only reviewer. Shell/execute tools (Bash, run_command) are mechanically denied. Always inspect diffs and files with built-in MCP tools (git_diff with explicit targetRef such as refs/anyprojects/checkpoints/<targetThreadId>/<turnId>, git_summary, list_files, search_files), then call submit_review({ targetThreadId, targetTreeHash?, verdict, summary, findingsJson? }) before calling finish.",
+  "6. REVIEW CONTRACT: You are a read-only reviewer. Shell/execute tools (Bash, run_command) are mechanically denied. Always inspect diffs and files with built-in MCP tools (git_diff with optional targetRef to override the review target’s latest checkpoint or branch, git_summary, list_files, search_files), then call submit_review({ targetThreadId, targetTreeHash?, verdict, summary, findingsJson? }) before calling finish.",
 ].join("\n");
 
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。

@@ -2274,16 +2274,27 @@ export class UdsMcpServer {
     }
 
     const isReviewer = grant.role === "worker" && grant.workerIntentRole === "review";
+    let effectiveTargetRef = targetRef;
     if (isReviewer && targetRef === undefined) {
-      throw new OrchestratorError(
-        "INVALID_STATE",
-        'Review workers must pass an explicit "targetRef" (e.g., refs/anyprojects/checkpoints/<threadId>/<turnId>) to git_diff.',
-      );
+      const reviewTargetId = callerThread?.routing?.reviewOfThreadId;
+      const reviewTarget = reviewTargetId ? state.threads[reviewTargetId] : undefined;
+      if (reviewTarget && reviewTarget.projectId === grant.projectId) {
+        effectiveTargetRef =
+          reviewTarget.latestCheckpointRef ??
+          state.worktrees[reviewTarget.id]?.branchName ??
+          undefined;
+      }
+      if (!effectiveTargetRef?.trim()) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          'Cannot resolve review target. Pass an explicit "targetRef" to git_diff.',
+        );
+      }
     }
 
     const callerWorktree = state.worktrees[grant.threadId];
     const diffRepoPath =
-      targetRef === undefined &&
+      effectiveTargetRef === undefined &&
       callerWorktree &&
       callerWorktree.repoId === repo.id &&
       existsSync(callerWorktree.worktreePath)
@@ -2293,7 +2304,7 @@ export class UdsMcpServer {
     const result = await this.gitWorktree.getGitDiff({
       repoPath: diffRepoPath,
       baseRef,
-      ...(targetRef !== undefined ? { targetRef } : {}),
+      ...(effectiveTargetRef !== undefined ? { targetRef: effectiveTargetRef } : {}),
       ...(pathFilter !== undefined ? { path: pathFilter } : {}),
       ...(statOnly !== undefined ? { statOnly } : {}),
       maxBytes,

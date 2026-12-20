@@ -719,6 +719,7 @@ export function evaluatePermissionPolicy(params: {
   readonly mcpServer?: string;
   readonly hasExplicitToolName?: boolean;
   readonly worktreePath: string | null;
+  readonly additionalReadableRoots?: readonly string[];
   readonly readOnly?: boolean;
   /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
   readonly trustLevel?: TrustLevel;
@@ -772,7 +773,7 @@ export function evaluatePermissionPolicy(params: {
   }
 
   // Worker policy (docs/03 §3.2):
-  // - Auto-allow reads/writes strictly inside the assigned worktreePath
+  // - 書き込みの自動許可は自身の作業ツリー内に限定する
   // - Escalate writes outside worktreePath, execute (git push / destructive cmds), fetch, or unknown
   if (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind)) {
     if (!params.worktreePath || params.trustLevel !== "trusted") {
@@ -793,6 +794,23 @@ export function evaluatePermissionPolicy(params: {
     }
     if (params.worktreePath && areAllPathsInsideDirectory(paths, params.worktreePath)) {
       return "auto_allow";
+    }
+    if (
+      params.role === "worker" &&
+      params.trustLevel === "trusted" &&
+      params.additionalReadableRoots?.length &&
+      params.toolKind !== "think"
+    ) {
+      const own = params.worktreePath;
+      const roots = own ? [own, ...params.additionalReadableRoots] : params.additionalReadableRoots;
+      if (
+        paths.every((path) => {
+          if (!own && !isAbsolute(path)) return false;
+          const target = own ? resolve(own, path) : path;
+          return roots.some((root) => areAllPathsInsideDirectory([target], root));
+        })
+      )
+        return "auto_allow";
     }
     return "escalate";
   }
@@ -7073,6 +7091,21 @@ export class SessionManager {
             break;
           }
         }
+        const additionalReadableRoots: string[] = [];
+        if (
+          activeTurnTrust === "trusted" &&
+          thread?.role === "worker" &&
+          thread.projectId !== CHAT_SCOPE &&
+          (event.toolKind === "read" || event.toolKind === "search")
+        ) {
+          // メインチェックアウトの未追跡ファイルを自動許可の対象に含めない。
+          for (const [tid, candidate] of Object.entries(state.worktrees)) {
+            const owner = state.threads[tid];
+            if (tid !== threadId && owner?.projectId === projectId && owner.status !== "archived") {
+              additionalReadableRoots.push(candidate.worktreePath);
+            }
+          }
+        }
         const policy = attachmentViolation
           ? "deny_coordinator"
           : evaluatePermissionPolicy({
@@ -7083,6 +7116,7 @@ export class SessionManager {
               rawInput: event.rawInput,
               ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
               hasExplicitToolName,
+              additionalReadableRoots,
               worktreePath:
                 worktree?.worktreePath ?? (thread?.repoId === null ? session.cwd : null),
               ...(thread?.readOnly === true ? { readOnly: true } : {}),

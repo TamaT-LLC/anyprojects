@@ -8,7 +8,7 @@ import {
   resolveMcpBridgeLaunchSpec,
   WORKER_TOOL_NAMES,
 } from "@anyprojects/mcp-bridge";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -35,14 +35,27 @@ function createTempGitRepo(baseDir: string): string {
 function writeSilentMockAcp(dir: string): string {
   const scriptPath = join(dir, "mock-silent-acp.mjs");
   const script = `
+import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let activePromptId = null;
+let reviewSession;
+const approvals = [];
 
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (!msg.method && reviewSession && [901,902].includes(msg.id)) {
+    approvals[msg.id - 901] = msg.result?.outcome?.optionId;
+    if (approvals[0] && approvals[1]) {
+      send({jsonrpc:"2.0",method:"session/update",params:{sessionId:reviewSession,
+        update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:approvals.join(",")}}}});
+      send({jsonrpc:"2.0",id:activePromptId,result:{stopReason:"end_turn"}});
+      activePromptId = null;
+    }
+    return;
+  }
   if (msg.method === "initialize") {
     send({
       jsonrpc: "2.0",
@@ -69,6 +82,21 @@ rl.on("line", (line) => {
   }
   if (msg.method === "session/prompt") {
     const text = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("");
+    if (text.includes("MAKE_REVIEW_CHANGE")) writeFileSync("review-change.txt", "checkpoint content");
+    const review = text.match(/READ_REVIEW_FILES (\\[.*?\\])/);
+    if (review) {
+      activePromptId = msg.id;
+      reviewSession = msg.params.sessionId;
+      JSON.parse(review[1]).forEach((file_path, i) => {
+        send({jsonrpc:"2.0",id:901+i,method:"session/request_permission",params:{
+          sessionId:reviewSession,
+          toolCall:{toolCallId:"read-"+i,title:"Read",kind:"read",rawInput:{file_path}},
+          options:[{optionId:"allow_once",name:"Allow",kind:"allow_once"},
+                   {optionId:"reject_once",name:"Reject",kind:"reject_once"}],
+        }});
+      });
+      return;
+    }
     if (text.includes("STAY_RUNNING")) {
       activePromptId = msg.id;
       send({
@@ -90,6 +118,10 @@ rl.on("line", (line) => {
       },
     });
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (msg.method && msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
   }
 });
 `;
@@ -231,7 +263,7 @@ afterEach(async () => {
 });
 
 describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
-  it("exercises all 11 Coordinator tools + 4 Worker tools over real control.sock (0600) + bridge-cli with capability auth and <2s latency", async () => {
+  async function setupProject() {
     const dir = makeTempDir("anyprojects-p3-mcp-e2e-");
     const repoPath = createTempGitRepo(dir);
     const dataDir = join(dir, "data");
@@ -292,12 +324,6 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       },
     });
 
-    // 2. Invalid capability token is rejected with -32003 Unauthorized
-    const invalidBridge = McpStdioClient.spawn(sockPath, "0".repeat(64));
-    const invalidInit = await invalidBridge.request("initialize");
-    expect(invalidInit.error?.code).toBe(-32003);
-    expect(invalidInit.error?.message).toMatch(/unauthorized/i);
-
     // 3. Issue server-side 256-bit capability token for Coordinator
     const coordGrant = udsMcpServer.issueCapabilityToken({
       projectId: "proj-mcp",
@@ -309,6 +335,99 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect(coordGrant.token).toMatch(/^[0-9a-f]{64}$/);
 
     const coordBridge = McpStdioClient.spawn(sockPath, coordGrant.token);
+
+    return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
+  }
+
+  it("レビュー対象の最新チェックポイントを暗黙に選び、tree SHA で同じ差分を再取得できる", async () => {
+    const { repoPath, server, sockPath, udsMcpServer, coordBridge } = await setupProject();
+    const author = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "Checkpoint author",
+      prompt: "MAKE_REVIEW_CHANGE",
+      role: "implement",
+    });
+    expect(author.isError).toBe(false);
+    const authorId = String(author.payload["workerThreadId"]);
+    const checkpoint = await vi.waitFor(
+      () => {
+        const ref = server.commandQueue.getState().threads[authorId]?.latestCheckpointRef;
+        if (!ref) throw new Error("チェックポイント作成待ち");
+        return ref;
+      },
+      { timeout: 10000 },
+    );
+    const sibling = server.commandQueue.getState().worktrees[authorId]?.worktreePath;
+    if (!sibling) throw new Error("レビュー対象の作業ツリーがありません");
+    const mainEnv = join(repoPath, ".env");
+    writeFileSync(mainEnv, "TEST_ONLY=1");
+    const files = [join(sibling, "review-change.txt"), mainEnv];
+    const review = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "Review checkpoint",
+      prompt: `READ_REVIEW_FILES ${JSON.stringify(files)}`,
+      role: "review",
+      reviewOf: authorId,
+    });
+    expect(review.isError).toBe(false);
+    const reviewer = udsMcpServer.issueCapabilityToken({
+      projectId: "proj-mcp",
+      threadId: String(review.payload["workerThreadId"]),
+      role: "worker",
+      workerIntentRole: "review",
+      trustLevel: "trusted",
+    });
+    const reviewBridge = McpStdioClient.spawn(sockPath, reviewer.token);
+    const diff = await reviewBridge.callTool("git_diff", { baseRef: "main" });
+    expect(diff.isError).toBe(false);
+    expect(diff.payload["targetSha"]).toBe(
+      execFileSync("git", ["-C", repoPath, "rev-parse", checkpoint], { encoding: "utf8" }).trim(),
+    );
+    expect(diff.payload["diff"]).toContain("+checkpoint content");
+    const pinned = await reviewBridge.callTool("git_diff", {
+      baseRef: "main",
+      targetRef: diff.payload["targetTreeHash"],
+    });
+    expect(pinned.payload["diff"]).toBe(diff.payload["diff"]);
+    const pending = await vi.waitFor(
+      () => {
+        const permission = Object.values(server.commandQueue.getState().permissions).find(
+          (item) => item.threadId === review.payload["workerThreadId"] && item.status === "pending",
+        );
+        if (!permission) throw new Error("メインチェックアウトの読み取り承認待ち");
+        return permission;
+      },
+      { timeout: 10000 },
+    );
+    expect(pending.inputSummary).toContain(".env");
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ResolvePermission",
+        projectId: "proj-mcp",
+        permissionId: pending.id,
+        decision: "denied",
+      },
+    });
+    await vi.waitFor(
+      () => {
+        const replies = Object.values(server.commandQueue.getState().messages)
+          .filter(
+            (message) =>
+              message.threadId === review.payload["workerThreadId"] && message.role === "assistant",
+          )
+          .map((message) => message.text);
+        expect(replies).toContain("allow_once,reject_once");
+      },
+      { timeout: 10000 },
+    );
+  });
+
+  it("exercises all 11 Coordinator tools + 4 Worker tools over real control.sock (0600) + bridge-cli with capability auth and <2s latency", async () => {
+    const { dir, repoPath, server, sockPath, udsMcpServer, coordBridge } = await setupProject();
+    // 2. Invalid capability token is rejected with -32003 Unauthorized
+    const invalidBridge = McpStdioClient.spawn(sockPath, "0".repeat(64));
+    const invalidInit = await invalidBridge.request("initialize");
+    expect(invalidInit.error?.code).toBe(-32003);
+    expect(invalidInit.error?.message).toMatch(/unauthorized/i);
 
     // Initialize + tools/list -> must expose ALL 11 Coordinator tools & instructions
     const coordInit = await coordBridge.request("initialize");
