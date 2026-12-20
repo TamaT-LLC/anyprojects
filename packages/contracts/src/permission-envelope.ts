@@ -243,6 +243,7 @@ type WorktreeInspection =
   | { readonly safe: false; readonly reason: string };
 
 interface Segment {
+  operator?: string;
   words: string[];
   redirects: string[];
 }
@@ -283,7 +284,6 @@ function parseSegments(input: string): Segment[] | null {
     } else if (isAsciiWhitespace(ch)) {
       flush();
     } else if (ch === ">" || ch === "<") {
-      if (ch === ">") hasOutput = true;
       // 直前の引用されていない数字は FD 番号。通常の引数に残すと -C 等の解釈がずれる。
       if (word !== null && /^\d+$/.test(word)) {
         const start = i - word.length;
@@ -310,13 +310,15 @@ function parseSegments(input: string): Segment[] | null {
       }
       flush();
       if (redirect || next === "&") return null;
+      if (ch === ">") hasOutput = true;
       if (ch === ">" && next === ">") i++;
       redirect = true;
     } else if (ch === "&" || ch === "|" || ch === ";") {
       flush();
       if (hasOutput || redirect || !segment.words.length || (ch === "&" && next !== "&"))
         return null;
-      if (ch !== ";" && next === ch) i++;
+      segment.operator = ch !== ";" && next === ch ? ch + next : ch;
+      if (segment.operator.length === 2) i++;
       if (segments.length >= 63) return null;
       segments.push(segment);
       segment = { words: [], redirects: [] };
@@ -478,7 +480,7 @@ function localArgumentsAllowed(name: string, args: string[]): boolean {
 }
 
 // パッケージ管理 CLI はサブコマンドの省略形や別名が多いため、ローカルタスクだけを認める。
-function isLocalPackageTask(args: string[]): boolean {
+function packageTaskIndex(args: string[]): number {
   let i = 0;
   while (i < args.length) {
     const arg = args[i] ?? "";
@@ -490,7 +492,11 @@ function isLocalPackageTask(args: string[]): boolean {
     else if (arg.startsWith("--filter=") || arg.startsWith("--workspace=")) i++;
     else break;
   }
-  const task = args[i];
+  return i;
+}
+
+function isLocalPackageTask(args: string[]): boolean {
+  const task = args[packageTaskIndex(args)];
   if (
     !task ||
     !/^(?:run|test|t|build|check|typecheck|lint|format|verify|vitest|tsc|biome|eslint|prettier|dev|start|ls|list|--version|-v)(?::[\w.-]+)*$/.test(
@@ -699,18 +705,29 @@ function inspectGit(args: string[], dir: string, paths: string[], hasNext: boole
       continue;
     }
     if (!pathsOnly && sub === "commit") {
-      if (arg === "-m" || arg === "--message") {
-        if (!args[i++]) return false;
+      if (arg === "-F" || arg.startsWith("--file=")) {
+        const file = arg === "-F" ? args[i++] : arg.slice("--file=".length);
+        if (!file || /^[-~]/.test(file)) return false;
+        operands.push(file);
         continue;
       }
       if (arg.startsWith("--message=") && arg.length > "--message=".length) continue;
+      if (arg === "--message" || /^-[a-z]+$/.test(arg)) {
+        if (arg !== "--message") {
+          const letters = arg.slice(1).replace(/m$/, "");
+          if (![...letters].every((letter) => flags.includes(`-${letter}`))) return false;
+          if (!arg.endsWith("m")) continue;
+        }
+        if (!args[i++]) return false;
+        continue;
+      }
     }
-    if (!pathsOnly && (sub === "log" || sub === "rev-list")) {
+    if (!pathsOnly && (sub === "log" || sub === "rev-list" || sub === "show")) {
       if (arg === "-n") {
         if (!/^\d+$/.test(args[i++] ?? "")) return false;
         continue;
       }
-      if (/^--max-count=\d+$/.test(arg)) continue;
+      if (/^-\d+$/.test(arg) || /^--max-count=\d+$/.test(arg)) continue;
     }
     if (arg.startsWith("-")) return false;
     operands.push(arg);
@@ -775,6 +792,8 @@ function collectArguments(args: string[], dir: string, paths: string[]): boolean
     if (arg.startsWith("-") && !arg.includes("=")) {
       if (arg.includes("/")) return false;
       // 短いオプションに連結したファイル名や -- 後のハイフン付きファイルも検査する。
+      // -ft.git や -uo.git のような複合オプションに続く出力先も検査する。
+      if (/^-[a-z]+[to]\.git$/i.test(arg)) return false;
       if (/^-[a-zA-Z].+/.test(arg)) paths.push(relativeTo(dir, arg.slice(2)));
       paths.push(relativeTo(dir, arg));
       continue;
@@ -785,12 +804,41 @@ function collectArguments(args: string[], dir: string, paths: string[]): boolean
   return true;
 }
 
+// 各区間の引数とパスは inspectSegment で別途検証する。
 function isCheckTask(command: string, args: string[]): boolean {
-  return (
-    ["pnpm", "npm", "yarn"].includes(command) &&
-    args.length === 1 &&
-    ["test", "typecheck", "check", "lint"].includes(args[0] ?? "")
+  if (args.some((arg) => /^--watch(?:All)?(?:=|$)/.test(arg) || arg === "watch")) return false;
+  if (command === "vitest" && args.includes("dev")) return false;
+  if ((command === "tsc" || command === "vitest") && args.includes("-w")) return false;
+  if (command === "cargo")
+    return ["check", "test", "build", "fmt", "clippy"].includes(args[0] ?? "");
+  if (["tsc", "vitest", "biome", "eslint", "prettier"].includes(command)) return true;
+  if (!["pnpm", "npm", "yarn"].includes(command)) return false;
+  const i = packageTaskIndex(args);
+  // タスク名より前の -w はワークスペース指定として扱う。
+  if (args.includes("-w", i + 1)) return false;
+  if (args[i] === "vitest" && args.includes("dev", i + 1)) return false;
+  if (args[i] === "run" && /[:-]watch/i.test(args[i + 1] ?? "")) return false;
+  if (args[i] === "run")
+    return /^(?:test|build|check|typecheck|lint|format|verify)(?::[\w.-]+)*$/.test(
+      args[i + 1] ?? "",
+    );
+  return /^(?:test|t|build|check|typecheck|lint|format|verify|vitest|tsc|biome|eslint|prettier|--version|-v)$/.test(
+    args[i] ?? "",
   );
+}
+
+function isOutputFilter(segment: Segment): boolean {
+  const [command, option, count] = segment.words;
+  return (
+    !segment.operator &&
+    (command === "head" || command === "tail") &&
+    (segment.words.length === 1 ||
+      (segment.words.length === 3 && option === "-n" && /^\d+$/.test(count ?? "")))
+  );
+}
+
+function touchesGitMetadata(path: string): boolean {
+  return /(?:^|\/)\.git(?:\/|$)/i.test(path);
 }
 
 function inspectSegment(
@@ -840,11 +888,12 @@ function inspectSegment(
     }
     if (word === "git") return inspectGit(args, dir, paths, !!next) ? dir : null;
     if (next && !READ_ONLY_PREFIXES.has(word)) {
-      // プロジェクトタスク同士の連結に限定し、実行後のファイル参照やリダイレクトを許さない。
+      // 検証タスクの連結と、パイプ末尾で標準入力だけを読む head / tail に限定する。
       if (
         !isCheckTask(word, args) ||
         next.redirects.length ||
-        !isCheckTask(next.words[0] ?? "", next.words.slice(1))
+        (!isCheckTask(next.words[0] ?? "", next.words.slice(1)) &&
+          !(segment.operator === "|" && isOutputFilter(next)))
       )
         return null;
     }
@@ -876,6 +925,7 @@ export function inspectCommandForAutoWorktree(rawInput: unknown): WorktreeInspec
         !path.trim() ||
         path.startsWith("~") ||
         hasExpansion(path) ||
+        touchesGitMetadata(path) ||
         path.split("/").includes("..")
       )
         return { safe: false, reason: "Invalid cwd" };
@@ -894,7 +944,15 @@ export function inspectCommandForAutoWorktree(rawInput: unknown): WorktreeInspec
         return { safe: false, reason: "Too many path candidates" };
     }
   }
-  if (paths.some((p) => p.startsWith("~") || p.split("/").includes("..") || p.includes("\\")))
+  if (
+    paths.some(
+      (p) =>
+        touchesGitMetadata(p) ||
+        p.startsWith("~") ||
+        p.split("/").includes("..") ||
+        p.includes("\\"),
+    )
+  )
     return { safe: false, reason: "Invalid path" };
   return { safe: true, candidatePaths: [...new Set(paths)], ...(cwd ? { cwd } : {}) };
 }
