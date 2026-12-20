@@ -69,6 +69,7 @@ import type {
 import type { CreatePullRequestFormInput, PullRequestDraftState } from "./diff-draft.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
+import type { VerificationRequest } from "./FormalVerificationPanel.js";
 import { Icon } from "./Icon.js";
 import type { ResolveDecisionFormInput } from "./InspectorInboxPanel.js";
 import {
@@ -121,6 +122,9 @@ const TaskBoard = lazy(() => import("./TaskBoard.js").then((m) => ({ default: m.
 const SharedContextPanel = lazy(() =>
   import("./SharedContextPanel.js").then((m) => ({ default: m.SharedContextPanel })),
 );
+const FormalVerificationPanel = lazy(() =>
+  import("./FormalVerificationPanel.js").then((m) => ({ default: m.FormalVerificationPanel })),
+);
 const DiffViewer = lazy(() => import("./DiffViewer.js").then((m) => ({ default: m.DiffViewer })));
 const SubscriptionsPanel = lazy(() =>
   import("./SubscriptionsPanel.js").then((m) => ({ default: m.SubscriptionsPanel })),
@@ -146,6 +150,7 @@ const PROJECT_TABS = [
   { id: "tasks", label: "Tasks", name: "Task Board" },
   { id: "context", label: "Context", name: "Shared Context" },
   { id: "diff", label: "Changes", name: "Diff & PR" },
+  { id: "verify", label: "Verify", name: "Formal verification" },
 ] as const;
 
 const CHAT_ONLY_TABS = [PROJECT_TABS[0]] as const;
@@ -163,11 +168,14 @@ export type RightPaneTab =
   | "tasks"
   | "context"
   | "diff"
+  | "verify"
   | "subs"
   | "remote"
   | "settings";
 
 export interface RightInspectorProps {
+  readonly requestVerification?: VerificationRequest;
+  readonly onHarnessDetected?: () => void;
   readonly visible: boolean;
   readonly onClose: () => void;
   readonly activity: ProjectActivity;
@@ -793,6 +801,25 @@ export function RightInspector(props: RightInspectorProps) {
               </LazyPanelBoundary>
             </Match>
 
+            <Match
+              when={activeTab() === "verify" && props.activeProject && props.requestVerification}
+            >
+              <LazyPanelBoundary label="Loading verification…">
+                <FormalVerificationPanel
+                  request={props.requestVerification}
+                  connected={props.isConnected}
+                  repositories={props.repositories}
+                  onDetected={props.onHarnessDetected}
+                  workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
+                    if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId)) return [];
+                    const thread = props.threads[tree.threadId] ?? props.reviewThread;
+                    return thread?.role === "worker" && thread.id === tree.threadId
+                      ? [{ ...tree, title: thread.title }]
+                      : [];
+                  })}
+                />
+              </LazyPanelBoundary>
+            </Match>
             <Match when={activeTab() === "diff"}>
               <label class="ap-review-target">
                 <span>Review changes in</span>
@@ -858,6 +885,7 @@ export function RightInspector(props: RightInspectorProps) {
                     <Show when={reviewThreadEvidence()}>
                       {(ev) => (
                         <EvidenceCard
+                          onOpenFormalVerification={() => setActiveTab("verify")}
                           threadId={props.reviewThread?.id}
                           evidence={ev()}
                           isConnected={props.isConnected}
@@ -883,6 +911,7 @@ export function RightInspector(props: RightInspectorProps) {
               >
                 <LazyPanelBoundary label="Loading changes…">
                   <DiffViewer
+                    onOpenFormalVerification={() => setActiveTab("verify")}
                     projectId={props.activeProject?.id}
                     projectName={props.activeProject?.name}
                     thread={props.reviewThread}

@@ -284,7 +284,56 @@ export interface RepositoryDirectory {
   readonly isRepository: boolean;
 }
 
+export interface VerificationItem {
+  readonly id: string;
+  readonly title: string;
+  readonly sourcePath?: string;
+  readonly reportPath?: string;
+  readonly chartPath?: string;
+  readonly cfgPath?: string;
+  readonly specPath?: string;
+  readonly proofChartPath?: string;
+  readonly lemmasChartPath?: string;
+  readonly states?: number;
+  readonly steps?: number;
+  readonly invariants?: readonly string[];
+  readonly clean?: boolean;
+  readonly axioms?: readonly string[];
+  readonly lemmaCount?: number;
+  readonly proofBlockCount?: number;
+  readonly ruleCount?: number;
+  readonly properties?: readonly string[];
+}
+export interface FormalVerificationCatalog {
+  readonly repoId: string;
+  readonly threadId?: string;
+  readonly source: "main" | "worker";
+  readonly hasHarness: boolean;
+  readonly boundaries: readonly VerificationItem[];
+  readonly tla: readonly VerificationItem[];
+  readonly lean: readonly VerificationItem[];
+  readonly ui: readonly VerificationItem[];
+}
+export interface VerificationTarget {
+  readonly repoId?: string;
+  readonly threadId?: string;
+}
+export type VerificationReply =
+  | {
+      readonly t: "verificationCatalog";
+      readonly requestId: string;
+      readonly catalog: FormalVerificationCatalog;
+    }
+  | {
+      readonly t: "verificationArtifact";
+      readonly requestId: string;
+      readonly path: string;
+      readonly content: string | null;
+      readonly truncated?: boolean;
+      readonly error?: string;
+    };
 export type ServerFrame =
+  | VerificationReply
   | import("./attachments.js").AttachmentReply
   | {
       readonly t: "filePreview.result";
@@ -427,6 +476,12 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | (VerificationTarget & { readonly t: "requestVerificationCatalog"; readonly requestId: string })
+  | (VerificationTarget & {
+      readonly t: "requestVerificationArtifact";
+      readonly requestId: string;
+      readonly path: string;
+    })
   | import("./attachments.js").AttachmentRequest
   | {
       readonly t: "filePreview.request";

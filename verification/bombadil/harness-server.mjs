@@ -5872,6 +5872,46 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        if (frame.t === "requestVerificationCatalog") {
+          const { requestId, threadId } = frame;
+          safeSend(ws, {
+            t: "verificationCatalog",
+            requestId,
+            catalog: {
+              repoId: frame.repoId ?? DEFAULT_FIXTURE.repoId,
+              threadId,
+              source: threadId ? "worker" : "main",
+              hasHarness: true,
+              tla: [
+                {
+                  id: "sample",
+                  title: "Turn lifecycle",
+                  states: 2,
+                  steps: 1,
+                  invariants: ["AtMostOnce"],
+                  chartPath: "verification/tla/sample/out/chart.mmd",
+                  reportPath: "verification/tla/sample/out/report.md",
+                },
+              ],
+              lean: [],
+              ui: [],
+              boundaries: [],
+            },
+          });
+          return;
+        }
+        if (frame.t === "requestVerificationArtifact") {
+          const { requestId, path } = frame;
+          safeSend(ws, {
+            t: "verificationArtifact",
+            requestId,
+            path,
+            content: path.endsWith("chart.mmd")
+              ? '---\ntitle: "Turn lifecycle"\n---\nstateDiagram-v2\ns0: Ready\ns1: Complete\n[*] --> s0\ns0 --> s1: Finish\nclass s1 teal'
+              : "# Turn lifecycle\n\n## Rules that hold\nAtMostOnce",
+          });
+          return;
+        }
         if (frame.t === "requestDiff") {
           counters.ws_diff_requests += 1;
           const targetThreadId =

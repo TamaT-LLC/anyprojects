@@ -91,3 +91,9 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 - [Subscriptions, Untrusted Approval Gate, Remote Pairing & Daemon Drain](./subscriptions-and-remote.md)
 - [Mobile Companion (Android & iOS E2EE Shell)](./mobile-companion.md)
 - [Agent Form Elicitations (`AskUserQuestion` / `request_user_input` / MCP Form)](./elicitation.md)
+
+## 形式検証の閲覧
+
+- プロジェクトの右ペイン（モバイルは Work）で `[role="tab"][aria-label="Verify"]` を開く。検出済みの場合はヘッダーの `button[aria-label="Verify"]`、Changes の Evidence からは「Formal specs」でも開ける。
+- `section[aria-label="Formal verification"]` 内の `select[aria-label="Verification source"]` で対象を切り替え、TLA+、Lean 4、UI & Feature Map、Boundaries を選択する。
+- Expand で `dialog[aria-label="Formal verification viewer"][open]` を開く。図の `button[aria-label="Zoom in"]` と `select[aria-label="Inspect transitions"]` で拡大・遷移確認を行い、Close または Escape で閉じる。

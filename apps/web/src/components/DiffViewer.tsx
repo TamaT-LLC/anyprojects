@@ -88,6 +88,7 @@ function isLfsPointerPatch(patch: string): boolean {
 }
 
 export interface DiffViewerProps {
+  readonly onOpenFormalVerification?: (() => void) | undefined;
   readonly projectId?: string | undefined;
   readonly projectName?: string | undefined;
   readonly thread: Thread | undefined;
@@ -1022,6 +1023,7 @@ export function DiffViewer(props: DiffViewerProps) {
       <Show when={props.evidence}>
         {(ev) => (
           <EvidenceCard
+            onOpenFormalVerification={props.onOpenFormalVerification}
             threadId={props.thread?.id}
             evidence={ev()}
             isConnected={props.isConnected}

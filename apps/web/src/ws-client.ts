@@ -10,6 +10,7 @@ import {
   type ExtraAllowedCommandRule,
   type FilePreviewAction,
   type FilePreviewResult,
+  type FormalVerificationCatalog,
   isClientFrameAllowedForAuthContext,
   isFilePreviewResult,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
@@ -37,6 +38,8 @@ import {
   type ThreadOrigin,
   type ThreadRole,
   type VerificationCommandSpec,
+  type VerificationReply,
+  type VerificationTarget,
 } from "@anyprojects/contracts";
 import { batch, createSignal } from "solid-js";
 import { ulid } from "ulid";
@@ -231,6 +234,23 @@ function isServerFrame(value: unknown): value is ServerFrame {
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
   if (t === "attachment.result") return typeof obj.requestId === "string";
+  if (t === "verificationCatalog" || t === "verificationArtifact") {
+    const f = value as {
+      catalog?: Partial<FormalVerificationCatalog>;
+      content?: unknown;
+      path?: unknown;
+    };
+    return (
+      typeof obj.requestId === "string" &&
+      (t === "verificationCatalog"
+        ? typeof f.catalog?.hasHarness === "boolean" &&
+          Array.isArray(f.catalog.tla) &&
+          Array.isArray(f.catalog.lean) &&
+          Array.isArray(f.catalog.ui) &&
+          Array.isArray(f.catalog.boundaries)
+        : typeof f.path === "string" && (typeof f.content === "string" || f.content === null))
+    );
+  }
   if (t === "filePreview.result") {
     return (
       typeof obj.requestId === "string" &&
@@ -713,6 +733,32 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
   const directoryPickRequests = new Map<string, (value: PickRepositoryDirectoriesResult) => void>();
   const [revokedSharedFileId, setRevokedSharedFileId] = createSignal<string>();
+  const verificationRequests = new Map<string, (reply: VerificationReply | null) => void>();
+  function requestVerification(
+    target: VerificationTarget,
+    path?: string,
+  ): Promise<VerificationReply | null> {
+    const requestId = ulid();
+    return new Promise((resolve) => {
+      const timeout = AbortSignal.timeout(15000);
+      const cancel = () => finish(null);
+      function finish(reply: VerificationReply | null) {
+        timeout.removeEventListener("abort", cancel);
+        verificationRequests.delete(requestId);
+        resolve(reply);
+      }
+      timeout.addEventListener("abort", cancel);
+      verificationRequests.set(requestId, finish);
+      if (
+        !sendFrame(
+          path === undefined
+            ? { ...target, t: "requestVerificationCatalog", requestId }
+            : { ...target, t: "requestVerificationArtifact", requestId, path },
+        )
+      )
+        cancel();
+    });
+  }
   const filePreviewRequests = new Map<string, (value: FilePreviewResult | null) => void>();
   function requestFilePreview(action: FilePreviewAction): Promise<FilePreviewResult> {
     const frame: Extract<ClientFrame, { t: "filePreview.request" }> = {
@@ -930,6 +976,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     for (const id of catalogRequests.keys()) finishModels(id);
     for (const id of commandCatalogRequests.keys()) finishCommands(id);
     rejectPendingMediaRequests("WebSocket connection closed.");
+    for (const finish of verificationRequests.values()) finish(null);
     for (const finish of filePreviewRequests.values()) finish(null);
   }
 
@@ -1226,6 +1273,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           paths: parsed.paths,
           ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
         });
+        return;
+      }
+      if (parsed.t === "verificationCatalog" || parsed.t === "verificationArtifact") {
+        verificationRequests.get(parsed.requestId)?.(parsed);
         return;
       }
       if (parsed.t === "filePreview.result") {
@@ -2745,6 +2796,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    requestVerification,
     requestFilePreview,
     revokedSharedFileId,
     requestMediaTicket,
