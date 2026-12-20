@@ -8,6 +8,7 @@ import {
   type SubscriptionSource,
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { revealInline } from "../motion.js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
 import {
   type CreateSubscriptionInput,
@@ -276,6 +277,8 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
   const [draft, setDraft] = createSignal<SubscriptionDraft>(DEFAULT_SUBSCRIPTION_DRAFT);
   const [deleting, setDeleting] = createSignal<string>();
   const [showForm, setShowForm] = createSignal(false);
+  let recipeHeading: HTMLParagraphElement | undefined;
+  let subscriptionFrame: HTMLSpanElement | undefined;
   const [submitError, setSubmitError] = createSignal<string | null>(null);
 
   const draftResult = createMemo(() => buildSubscriptionConfigFromDraft(draft()));
@@ -339,9 +342,13 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           aria-label="Toggle Create Subscription Form"
           aria-expanded={showForm()}
           disabled={!canEdit()}
-          onClick={() => {
+          onClick={(ev) => {
             if (!showForm()) selectSource(draft().source);
             setShowForm(!showForm());
+            if (showForm()) {
+              if (props.subscriptions.length) revealInline(ev, recipeHeading);
+              revealInline(ev, subscriptionFrame);
+            }
           }}
           class="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
         >
@@ -363,7 +370,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
 
       <Show when={canEdit() && (showForm() || props.subscriptions.length === 0)}>
         <div class="space-y-1.5">
-          <p class="text-[11px] font-medium text-zinc-300">
+          <p ref={recipeHeading} class="text-[11px] font-medium text-zinc-300">
             Starter recipes · Select one to review before creating
           </p>
           <div class="flex flex-wrap gap-1.5">
@@ -372,10 +379,13 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                 <button
                   type="button"
                   class={chipClass}
-                  onClick={() => {
+                  onClick={(ev) => {
                     setDraft({ ...recipe.draft, repo: repos()[0] ?? "" });
                     setSubmitError(null);
-                    setShowForm(true);
+                    if (!showForm()) {
+                      setShowForm(true);
+                      revealInline(ev, subscriptionFrame);
+                    }
                   }}
                 >
                   {recipe.label}
@@ -390,8 +400,13 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
         <form
           aria-label="Create Subscription"
           onSubmit={handleSubmit}
-          class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3"
+          class="relative isolate space-y-2 rounded-xl border border-transparent p-3"
         >
+          <span
+            aria-hidden="true"
+            ref={subscriptionFrame}
+            class="ap-form-frame border border-zinc-800/90 bg-zinc-900/60"
+          />
           <div class="grid grid-cols-2 gap-2">
             <label class="space-y-0.5 text-[10.5px] text-zinc-400">
               <span>Source</span>

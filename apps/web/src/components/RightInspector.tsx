@@ -51,6 +51,7 @@ import {
   For,
   lazy,
   Match,
+  onCleanup,
   Show,
   Suspense,
   Switch,
@@ -61,6 +62,7 @@ import {
   resolveThreadRepositoryForEvidence,
   type ThreadEvidenceState,
 } from "../evidence.js";
+import { animateNavigation } from "../motion.js";
 import type { ProjectActivity } from "../project-activity.js";
 import type {
   ConnectionStatus,
@@ -358,7 +360,9 @@ export interface RightInspectorProps {
 export function RightInspector(props: RightInspectorProps) {
   const [localActiveTab, setLocalActiveTab] = createSignal<RightPaneTab>("inspector");
   const activeTab = () => props.activeTab ?? localActiveTab();
-  const setActiveTab = (tab: RightPaneTab) => {
+  let keyboardTab: RightPaneTab | undefined;
+  const setActiveTab = (tab: RightPaneTab, keyboard = false) => {
+    keyboardTab = keyboard && tab !== activeTab() ? tab : undefined;
     if (props.onActiveTabChange) {
       props.onActiveTabChange(tab);
     } else {
@@ -549,12 +553,13 @@ export function RightInspector(props: RightInspectorProps) {
   });
 
   let scrollPane: HTMLDivElement | undefined;
+  let togglingProposals = false;
   createEffect(() => {
     // A different tab or project should never inherit the last panel's scroll position.
     if (activeTab() === "diff") void props.reviewThread?.id;
     if (activeTab() === "context") void props.reviewProposals;
     void props.activeProject?.id;
-    if (props.visible && scrollPane) scrollPane.scrollTop = 0;
+    if (props.visible && scrollPane && !togglingProposals) scrollPane.scrollTop = 0;
   });
 
   const activeComparisons = createMemo<readonly ArenaGroup[]>(() => {
@@ -576,6 +581,18 @@ export function RightInspector(props: RightInspectorProps) {
       : props.activeProject
         ? PROJECT_TABS
         : CHAT_ONLY_TABS;
+  // A newly opened inspector already has a panel entrance. Only slide between visible tabs.
+  createEffect((previous: RightPaneTab | undefined) => {
+    const next = props.visible ? activeTab() : undefined;
+    if (previous && next && previous !== next && next !== keyboardTab) {
+      const order = [...PROJECT_TABS, ...SETTINGS_TABS];
+      const position = (tab: RightPaneTab) => order.findIndex((item) => item.id === tab);
+      const cancel = animateNavigation(scrollPane, position(next) - position(previous));
+      if (cancel) onCleanup(cancel);
+    }
+    keyboardTab = undefined;
+    return next;
+  }, undefined);
   // One-way latch: defer mounting & fetching lazy inspector panel chunks until first open,
   // while keeping mounted panel state alive across subsequent close/reopen toggles.
   const [hasBeenOpened, setHasBeenOpened] = createSignal(untrack(() => props.visible));
@@ -607,7 +624,7 @@ export function RightInspector(props: RightInspectorProps) {
     ev.preventDefault();
     const tab = tabs()[(next + tabs().length) % tabs().length];
     if (tab) {
-      setActiveTab(tab.id);
+      setActiveTab(tab.id, true);
       document.getElementById(`tab-${tab.id}`)?.focus();
     }
   };
@@ -685,7 +702,7 @@ export function RightInspector(props: RightInspectorProps) {
               aria-label={tab.label}
               aria-controls="ap-panel-content"
               onKeyDown={(ev) => tabKey(ev, index())}
-              onClick={() => setActiveTab(tab.id)}
+              onClick={(event) => setActiveTab(tab.id, event?.detail === 0)}
             >
               {tab.label}
               <Show when={tab.id === "inspector" && props.activity.attention}>
@@ -775,7 +792,16 @@ export function RightInspector(props: RightInspectorProps) {
                   projectName={props.activeProject?.name}
                   sharedContext={props.sharedContext}
                   reviewProposals={props.reviewProposals}
-                  onToggleProposals={props.onToggleProposals}
+                  onToggleProposals={() => {
+                    // Preserve the inline disclosure's position. Opening proposals
+                    // from another view still navigates to the top of Context.
+                    togglingProposals = true;
+                    try {
+                      props.onToggleProposals();
+                    } finally {
+                      togglingProposals = false;
+                    }
+                  }}
                   threads={props.threads}
                   isConnected={props.isConnected && isAllowed("ReviewContextProposal")}
                   selectedDoc={props.selectedContextDoc ?? localSelectedContextDoc()}

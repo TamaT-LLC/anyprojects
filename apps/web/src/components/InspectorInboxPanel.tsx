@@ -34,6 +34,7 @@ import {
   resolveThreadRepositoryForEvidence,
   shortEvidenceHash,
 } from "../evidence.js";
+import { revealInline } from "../motion.js";
 import { type ProjectActivity, waitingThreadLabel } from "../project-activity.js";
 import { isRemoteSupervisorContext } from "../remote-auth.js";
 import { ConflictBadge, ENGINE_META, PermissionStatusBadge } from "./EngineBadge.js";
@@ -322,6 +323,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         <section aria-label="Execution Plans" class="space-y-2">
           <For each={activePlans()}>
             {(plan) => {
+              let details: HTMLDivElement | undefined;
               const nodes = () => props.executionPlanNodes?.[plan.id] ?? [];
               const summary = () =>
                 deriveExecutionPlanFourPointSummary(plan, nodes(), pendingDecisions());
@@ -425,7 +427,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       type="button"
                       data-inspect-plan={plan.id}
                       aria-expanded={isExpanded()}
-                      onClick={() => togglePlanExpanded(plan.id)}
+                      onClick={(ev) => {
+                        togglePlanExpanded(plan.id);
+                        if (isExpanded()) revealInline(ev, details);
+                      }}
                       class="rounded border border-zinc-700/80 bg-zinc-950/70 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
                     >
                       Inspect plan
@@ -440,6 +445,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
                   <Show when={isExpanded()}>
                     <div
+                      ref={details}
                       data-plan-details={plan.id}
                       class="space-y-2 border-t border-zinc-800/80 pt-2"
                     >

@@ -18,6 +18,7 @@ import {
   Switch,
   untrack,
 } from "solid-js";
+import { revealInline } from "../motion.js";
 import {
   type AppendContextEntryInput,
   type ArchEditSectionDraftState,
@@ -500,6 +501,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   };
 
   let panel!: HTMLElement;
+  let proposals: HTMLElement | undefined;
   const [query, setQuery] = createSignal("");
   createEffect(
     on([() => props.projectId, () => props.reviewProposals, selectedDoc, () => props.visible], () =>
@@ -564,7 +566,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             type="button"
             class="ap-proposals"
             aria-expanded={props.reviewProposals}
-            onClick={props.onToggleProposals}
+            onClick={(ev) => {
+              props.onToggleProposals();
+              if (props.reviewProposals) revealInline(ev, proposals, ".ap-proposal-copy");
+            }}
           >
             <span>Suggested updates</span>
             <span class="ml-auto text-amber-200">
@@ -573,11 +578,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             <span>{props.reviewProposals ? "Hide" : "Review"}</span>
           </button>
           <Show when={props.reviewProposals}>
-            <section aria-label="Worker Proposals Queue" class="space-y-2">
+            <section ref={proposals} aria-label="Worker Proposals Queue" class="space-y-2">
               <Show
                 when={partitionedProposals().pending.length > 0}
                 fallback={
-                  <div class="rounded-lg border border-dashed border-zinc-800 bg-zinc-900/30 px-3 py-2.5 text-center text-[11px] text-zinc-500">
+                  <div class="ap-proposal-copy rounded-lg border border-dashed border-zinc-800 bg-zinc-900/30 px-3 py-2.5 text-center text-[11px] text-zinc-500">
                     No pending worker context proposals
                   </div>
                 }
@@ -594,7 +599,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                           data-proposal-status={proposal.status}
                           class="rounded-xl border border-amber-500/35 bg-amber-950/15 p-2.5 space-y-2"
                         >
-                          <div class="flex items-start justify-between gap-2">
+                          <div class="ap-proposal-copy flex items-start justify-between gap-2">
                             <div class="min-w-0">
                               <div class="flex items-center gap-1.5">
                                 <span class="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-sky-300">
@@ -615,7 +620,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                             </span>
                           </div>
 
-                          <p class="rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2 py-1.5 text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                          <p class="ap-proposal-copy rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2 py-1.5 text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
                             {proposal.body}
                           </p>
 
@@ -647,7 +652,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
               </Show>
 
               <Show when={partitionedProposals().resolved.length > 0}>
-                <div class="space-y-1">
+                <div class="ap-proposal-copy space-y-1">
                   <div class="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-600">
                     Reviewed Proposals
                   </div>
@@ -681,7 +686,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
         {/* 4 Canonical Context Docs Selector */}
         <fieldset
           aria-label="Context Document Selector"
-          class="grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1"
+          class="ap-switch-track grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1"
+          style={{
+            "--column": SHARED_CONTEXT_DOC_NAMES.indexOf(selectedDoc()) % 2,
+            "--row": Math.floor(SHARED_CONTEXT_DOC_NAMES.indexOf(selectedDoc()) / 2),
+          }}
         >
           <For each={SHARED_CONTEXT_DOC_NAMES}>
             {(docName) => {

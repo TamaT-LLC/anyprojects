@@ -3,6 +3,7 @@
 @import "./markdown.css";
 @import "./model-picker.css";
 @import "./engine-usage.css";
+@import "./motion.css";
 @source "../index.html";
 
 @layer base {

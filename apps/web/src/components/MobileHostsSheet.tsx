@@ -18,6 +18,7 @@ import type {
   MobilePushSettings,
   MobileRouteTransport,
 } from "../mobile-bridge.js";
+import { dismissSheet } from "../motion.js";
 import { Icon } from "./Icon.js";
 
 export const PUSH_FILTER_ITEMS: readonly {
@@ -272,6 +273,8 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
       {(() => {
         let dialogRef: HTMLDialogElement | undefined;
         let closeBtnRef: HTMLButtonElement | undefined;
+        const dismiss = (event: MouseEvent) =>
+          event.detail ? dismissSheet(dialogRef, props.onClose) : props.onClose();
         const previousFocused =
           typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
 
@@ -309,11 +312,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
               props.onClose();
             }}
           >
-            <div
-              class="ap-mobile-hosts-backdrop"
-              onClick={() => props.onClose()}
-              aria-hidden="true"
-            />
+            <div class="ap-mobile-hosts-backdrop" onClick={dismiss} aria-hidden="true" />
             <div class="ap-mobile-hosts-panel ap-scroll">
               <header class="flex items-center justify-between gap-2 border-b border-zinc-800 pb-3">
                 <div class="flex items-center gap-2">
@@ -350,7 +349,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                     }}
                     type="button"
                     aria-label="Close Paired Macs"
-                    onClick={() => props.onClose()}
+                    onClick={dismiss}
                     class="ap-icon"
                   >
                     <Icon name={X} size={17} />
