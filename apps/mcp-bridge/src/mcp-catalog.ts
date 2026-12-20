@@ -82,7 +82,7 @@ const GIT_SUMMARY_TOOL: McpToolDefinition = {
 export const GIT_DIFF_TOOL: McpToolDefinition = {
   name: "git_diff",
   description:
-    "Read-only Git diff between two refs, commits, or checkpoint refs (with optional path filter and --stat mode). Use this instead of shell git diff commands.",
+    "Read-only Git diff between two refs, commits, or checkpoint refs (with optional path filter and --stat mode). Returns targetTreeHash for the resolved target commit. Use this instead of shell git diff commands.",
   inputSchema: {
     type: "object",
     properties: {
@@ -159,7 +159,7 @@ const LIST_FILES_TOOL: McpToolDefinition = {
 const SEARCH_FILES_TOOL: McpToolDefinition = {
   name: "search_files",
   description:
-    "Read-only bounded literal text search across files in a connected repository (or the project workspace). Use this instead of rg or grep shell commands.",
+    "Read-only bounded literal text search across files in a connected repository (or the project workspace). Searches files up to 4 MiB and reports up to 20 skipped paths and reasons in skippedFileDetails. Use this instead of rg or grep shell commands.",
   inputSchema: {
     type: "object",
     properties: {
@@ -363,7 +363,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "inspect_worker",
     description:
-      "Inspect a specific Worker's finish report, latest checkpoint, recent message excerpt, and optional git diff --stat summary.",
+      "Inspect a specific Worker's finish report, latest checkpoint, targetTreeHash, recent message excerpt, and optional git diff --stat summary.",
     inputSchema: {
       type: "object",
       properties: {
@@ -745,7 +745,7 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
 export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
   name: "submit_review",
   description:
-    "Record an independent structured review verdict bound to a target Worker thread and tree hash. Required for review workers before calling finish.",
+    "Record an independent structured review verdict bound to a target Worker thread and tree hash. Pass targetTreeHash from git_diff to pin the reviewed tree. If omitted, the latest checkpoint or worktree HEAD tree is used. Required for review workers before calling finish.",
   inputSchema: {
     type: "object",
     properties: {
@@ -755,7 +755,8 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
       },
       targetTreeHash: {
         type: "string",
-        description: "Target Git tree hash (mergedTreeHash or headTreeHash) being reviewed.",
+        description:
+          "Optional reviewed tree hash. Commit SHAs and refs are normalized to ^{tree}. If omitted, the server resolves the target Worker’s latest checkpoint tree or worktree HEAD tree.",
       },
       verdict: {
         type: "string",
@@ -772,7 +773,7 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
           "Optional JSON-encoded array of structured findings ({ severity: 'info' | 'warning' | 'error' | 'critical', file?, line?, message, suggestion? }).",
       },
     },
-    required: ["targetThreadId", "targetTreeHash", "verdict", "summary"],
+    required: ["targetThreadId", "verdict", "summary"],
     additionalProperties: false,
   },
 };
@@ -823,7 +824,7 @@ const WORKER_INSTRUCTIONS = [
 
 const REVIEW_WORKER_INSTRUCTIONS = [
   BASE_WORKER_INSTRUCTIONS,
-  "6. REVIEW CONTRACT: You are a read-only reviewer. Shell/execute tools (Bash, run_command) are mechanically denied. Always inspect diffs and files with built-in MCP tools (git_diff with explicit targetRef such as refs/anyprojects/checkpoints/<targetThreadId>/<turnId>, git_summary, list_files, search_files), then call submit_review({ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }) before calling finish.",
+  "6. REVIEW CONTRACT: You are a read-only reviewer. Shell/execute tools (Bash, run_command) are mechanically denied. Always inspect diffs and files with built-in MCP tools (git_diff with explicit targetRef such as refs/anyprojects/checkpoints/<targetThreadId>/<turnId>, git_summary, list_files, search_files), then call submit_review({ targetThreadId, targetTreeHash?, verdict, summary, findingsJson? }) before calling finish.",
 ].join("\n");
 
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。

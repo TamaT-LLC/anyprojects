@@ -422,10 +422,10 @@ describe("MCP tool catalog", () => {
     expect(SUBMIT_REVIEW_TOOL.inputSchema.additionalProperties).toBe(false);
     expect(SUBMIT_REVIEW_TOOL.inputSchema.required).toEqual([
       "targetThreadId",
-      "targetTreeHash",
       "verdict",
       "summary",
     ]);
+    expect(SUBMIT_REVIEW_TOOL.inputSchema.properties["targetTreeHash"]?.type).toBe("string");
     expect(SUBMIT_REVIEW_TOOL.inputSchema.properties["verdict"]?.enum).toEqual([
       "approve",
       "request_changes",

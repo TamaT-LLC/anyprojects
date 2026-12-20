@@ -389,6 +389,21 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       { file: "docs/nested/deep/notes.md", line: 1, text: "deep priority note" },
     ]);
 
+    mkdirSync(join(repoPath, "large"));
+    writeFileSync(join(repoPath, "large/source.ts"), `${"x".repeat(600 * 1024)}\nneedle`);
+    writeFileSync(join(repoPath, "large/oversized"), Buffer.alloc(4 * 1024 * 1024 + 1));
+    writeFileSync(join(repoPath, "large/binary"), Buffer.from([1, 0]));
+    const large = await coordBridge.callTool("search_files", { path: "large", query: "needle" });
+    expect(large.payload).toMatchObject({
+      matches: [{ file: "large/source.ts", line: 2, text: "needle" }],
+      searchedFiles: 1,
+      skippedFiles: 2,
+      skippedFileDetails: [
+        { file: "large/binary", reason: "binary" },
+        { file: "large/oversized", reason: "too_large" },
+      ],
+    });
+
     const searchedCase = await coordBridge.callTool("search_files", {
       path: "docs/guide.md",
       query: "priority",

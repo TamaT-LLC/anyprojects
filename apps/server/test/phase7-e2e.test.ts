@@ -18,6 +18,7 @@ import {
   type CommandRunnerResult,
   defaultExecFileRunner,
 } from "../src/git/pr.js";
+import { hasInflightVerificationForThread } from "../src/orchestrator/evidence.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 import { buildVerifyScopeRoot, isOsSandboxAvailable } from "../src/verification/sandbox.js";
 
@@ -774,6 +775,89 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         expect(reviewCall.isError).toBe(false);
         expect(reviewCall.payload["independence"]).toBe("independent");
         expect(server.mainDb.listReviewVerdicts("proj-701")).toHaveLength(1);
+        const checkpoint = server.commandQueue.getState().threads["w-701"]?.latestCheckpointRef;
+        const commit = runGit(repoPath, ["rev-parse", `${checkpoint}^{commit}`]);
+        const tree = runGit(repoPath, ["rev-parse", `${commit}^{tree}`]);
+        const coordinator = server.udsMcpServer.issueCapabilityToken({
+          projectId: "proj-701",
+          threadId: "coord-701",
+          role: "coordinator",
+        });
+        const inspection = await callUdsMcpTool(mcpSock, coordinator.token, "inspect_worker", {
+          workerThreadId: "w-701",
+        });
+        expect(inspection.payload["targetTreeHash"]).toBe(tree);
+        const diff = await callUdsMcpTool(mcpSock, revGrant.token, "git_diff", {
+          baseRef: "HEAD",
+          targetRef: checkpoint,
+        });
+        expect(diff.payload["targetTreeHash"]).toBe(tree);
+        for (const args of [{}, { targetTreeHash: commit }]) {
+          const submitted = await callUdsMcpTool(mcpSock, revGrant.token, "submit_review", {
+            targetThreadId: "w-701",
+            verdict: "comment",
+            summary: "確認済み",
+            ...args,
+          });
+          expect(submitted.payload["targetTreeHash"]).toBe(tree);
+        }
+        await waitFor(
+          () =>
+            hasInflightVerificationForThread(server.commandQueue.getState(), "w-701")
+              ? undefined
+              : true,
+          10000,
+          "w-701 verification settled before archive",
+        );
+        const archived = await callUdsMcpTool(mcpSock, coordinator.token, "archive_worker", {
+          workerThreadId: "w-701",
+        });
+        expect(archived.payload).toMatchObject({
+          archivedThreadIds: ["w-701"],
+          preservedBranchThreadIds: ["w-701"],
+        });
+        await waitFor(
+          () => server.mainDb.getThreadWorktree("w-701") === null,
+          10000,
+          "w-701 worktree removed",
+        );
+        expect(wt?.branchName).toMatch(/^ap\//);
+        expect(runGit(repoPath, ["branch", "--list", wt?.branchName ?? ""])).toBe("");
+
+        // UI と同じコマンド経由でも、独自コミットがあるブランチは先端ごと保持する。
+        const threadId = "w-701-unmerged";
+        await client.sendCommand("cmd-unmerged-701", {
+          type: "CreateThread",
+          projectId: "proj-701",
+          threadId,
+          repoId: "repo-701",
+          role: "worker",
+          origin: "spawned",
+          title: "未マージの Worker",
+          preferredEngine: "codex",
+          createWorktree: true,
+        });
+        const unique = await waitFor(
+          () => server.mainDb.getThreadWorktree(threadId),
+          10000,
+          "unmerged worktree created",
+        );
+        expect(unique.branchName).toMatch(/^ap\//);
+        runGit(unique.worktreePath, ["commit", "--allow-empty", "-m", "未マージのコミット"]);
+        const tip = runGit(unique.worktreePath, ["rev-parse", "HEAD"]);
+        await client.sendCommand("cmd-archive-701", {
+          type: "ArchiveWorkers",
+          projectId: "proj-701",
+          threadIds: [threadId],
+        });
+        await waitFor(
+          () => server.mainDb.getThreadWorktree(threadId) === null,
+          10000,
+          "unmerged worktree removed",
+        );
+        expect(runGit(repoPath, ["rev-parse", "--verify", `refs/heads/${unique.branchName}`])).toBe(
+          tip,
+        );
       }
     } finally {
       stopAutoApprove();

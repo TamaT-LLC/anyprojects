@@ -242,6 +242,7 @@ export interface DiffStatResult {
 }
 
 export interface RemoveWorktreeOptions {
+  readonly pruneMergedBranchName?: string | null;
   readonly repoPath: string;
   readonly repoId?: string;
   readonly worktreePath: string;
@@ -3998,6 +3999,27 @@ export class GitWorktreeService {
     };
   }
 
+  async resolveTreeHash(repoPath: string, ref: string): Promise<string | null> {
+    const result = await this.runGit(
+      repoPath,
+      ["rev-parse", "--verify", "--end-of-options", `${ref}^{tree}`],
+      true,
+    );
+    return result.exitCode === 0 && /^[0-9a-f]{40}$/.test(result.stdout) ? result.stdout : null;
+  }
+
+  private async pruneMergedApBranchLocked(repoPath: string, branchName: string): Promise<boolean> {
+    if (!branchName.startsWith("ap/")) return false;
+    assertSafeGitRefArg("pruneMergedBranchName", branchName);
+    const merged = await this.runGit(
+      repoPath,
+      ["merge-base", "--is-ancestor", `refs/heads/${branchName}`, "HEAD"],
+      true,
+    );
+    if (merged.exitCode !== 0) return false;
+    return (await this.runGit(repoPath, ["branch", "-d", branchName], true)).exitCode === 0;
+  }
+
   /**
    * Safely removes a managed worktree, prunes stale worktree entries, and optionally deletes
    * a managed `ap/*` branch if `branchName` is supplied.
@@ -4052,6 +4074,11 @@ export class GitWorktreeService {
           }
           deletedBranch = true;
         }
+      } else if (options.branchName == null && options.pruneMergedBranchName) {
+        deletedBranch = await this.pruneMergedApBranchLocked(
+          repoPath,
+          options.pruneMergedBranchName,
+        );
       }
 
       return {
