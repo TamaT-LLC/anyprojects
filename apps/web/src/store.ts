@@ -202,6 +202,7 @@ export interface WorkspaceStoreEnv {
 }
 
 export interface OptimisticUserMessageInput {
+  readonly attachments?: readonly import("@anyprojects/contracts").PromptAttachment[];
   readonly commandId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -1102,7 +1103,7 @@ export function createWorkspaceStore(
     setState("threadSummaries", threadId, reconcile(nextSummary, { merge: true }));
   }
 
-  type MutableMessageField = "turnId" | "status" | "text" | "ordinal" | "createdAt";
+  type MutableMessageField = "attachments" | "turnId" | "status" | "text" | "ordinal" | "createdAt";
 
   function setMessageField<K extends MutableMessageField>(
     mid: string,
@@ -1287,6 +1288,8 @@ export function createWorkspaceStore(
         const existing = state.items[op.item.id];
         if (existing && existing.kind === "message") {
           // Atomic merge with optimistic client ULID user message (zero duplicate / zero flicker)
+          if (op.item.attachments && !existing.attachments)
+            setMessageField(op.item.id, "attachments", op.item.attachments);
           if (existing.turnId !== op.item.turnId) {
             setMessageField(op.item.id, "turnId", op.item.turnId);
           }
@@ -2369,6 +2372,7 @@ export function createWorkspaceStore(
         role: "user",
         status: "complete",
         text: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
         createdAt: now(),
       };
       setState("items", input.userMessageId, optimisticItem);

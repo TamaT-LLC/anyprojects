@@ -24,6 +24,7 @@ import {
 } from "@anyprojects/contracts";
 import type { ShimmedProcess } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it } from "vitest";
+import { AttachmentStore } from "../src/attachments.js";
 import { EventSink, EventUpcasterRegistry } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { createIsolatedGitEnv, GitCheckpointService } from "../src/git/checkpoint.js";
@@ -178,6 +179,25 @@ function makeGitRepo(prefix = "p9-git-"): string {
 }
 
 describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, and Verification Harvesting", () => {
+  it("発話添付でも AVIF の実寸法と画素上限を検証する", async () => {
+    const dir = makeTempDir("attachment-avif-");
+    const db = new MainDb(join(dir, "main.db"));
+    try {
+      const store = new AttachmentStore(dir, db);
+      const save = (bytes: Buffer) =>
+        store.save("p", "t", "photo.avif", "application/octet-stream", bytes);
+      expect(await save(makeAvifBytes(100, 50))).toMatchObject({
+        kind: "image",
+        mimeType: "image/avif",
+        width: 100,
+        height: 50,
+      });
+      await expect(save(makeAvifBytes(9000, 9000))).rejects.toThrow("MAX_IMAGE_PIXELS");
+      await expect(save(makeAvifBytes(100, 50).subarray(0, 20))).rejects.toThrow();
+    } finally {
+      db.close();
+    }
+  });
   it("magic-mime.ts sniffs allowed formats, rejects SVG & mismatches, and verified-open.ts rejects symlinks, hardlinks, and >64MP images", async () => {
     expect(detectVerifiedMediaMime(makePngBytes(), "shot.png")?.mimeType).toBe("image/png");
     expect(detectVerifiedMediaMime(makeJpegHeaderBytes(64, 32), "photo.jpg")?.mimeType).toBe(

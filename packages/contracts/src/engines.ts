@@ -52,6 +52,11 @@ export type EngineErrorKind =
   | "UnknownEngineError";
 
 export interface EngineCaps {
+  readonly promptCapabilities?: {
+    readonly image: boolean;
+    readonly embeddedContext: boolean;
+    readonly audio: boolean;
+  };
   readonly engine: EngineId;
   readonly protocolVersion: number;
   readonly agentName: string;

@@ -93,8 +93,17 @@ export function deriveEngineCaps(engine: EngineId, initResultRaw: unknown): Engi
   const modelSwitch: ModelSwitchMode = engine === "grok" ? "spawn-arg" : "runtime";
   const supportsQuotaStatus = hasKey(agentCaps, "quota");
 
+  const prompt = mergeCamelOverSnake(
+    agentCaps["prompt_capabilities"],
+    agentCaps["promptCapabilities"],
+  );
   return {
     engine,
+    promptCapabilities: {
+      image: prompt["image"] === true,
+      embeddedContext: (prompt["embeddedContext"] ?? prompt["embedded_context"]) === true,
+      audio: prompt["audio"] === true,
+    },
     protocolVersion,
     agentName,
     agentVersion,

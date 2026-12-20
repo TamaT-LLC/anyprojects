@@ -140,7 +140,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 14;
+const MAIN_DB_SCHEMA_VERSION = 15;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -530,6 +530,7 @@ interface RawTurnRow {
 }
 
 interface RawMessageRow {
+  attachments_json: string | null;
   id: string;
   thread_id: string;
   turn_id: string;
@@ -963,6 +964,7 @@ function mapMessage(row: RawMessageRow): MessageItem {
     threadId: row.thread_id,
     turnId: row.turn_id,
     role: row.role,
+    ...(row.attachments_json ? { attachments: JSON.parse(row.attachments_json) } : {}),
     status: row.status,
     text: row.text,
     ordinal: row.ordinal,
@@ -1269,6 +1271,7 @@ export class MainDb {
           this.writer
             .prepare(
               `SELECT
+                 (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='attachments_json' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
@@ -1307,12 +1310,13 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 49;
+      ) === 50;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
       const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
       this.writer.transaction(() => {
+        ensureColumns(this.writer, "messages", [["attachments_json", "TEXT"]]);
         ensureColumns(this.writer, "projects", [
           ...libraryEntries,
           ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],

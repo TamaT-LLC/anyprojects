@@ -262,6 +262,7 @@ export function isClientFrameAllowedForAuthContext(
       return isCommandAllowedForAuthContext("CreateProject", context);
     case "requestModelCatalog":
       return isCommandAllowedForAuthContext("SwitchEngine", context);
+    case "attachment":
     case "requestCommandCatalog":
       return isCommandAllowedForAuthContext("SendPrompt", context);
     case "requestEngineUsage":

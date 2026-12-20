@@ -356,6 +356,7 @@ export class InboxScheduler {
           threadId: payload.threadId,
           turnId,
           userMessageId: payload.userMessageId,
+          ...(payload.attachments ? { attachments: payload.attachments } : {}),
           text: payload.text,
           triggerKind: "user",
           trustLevel: "trusted",

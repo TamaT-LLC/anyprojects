@@ -328,10 +328,11 @@ function isJpegSofMarker(marker: number): boolean {
 }
 
 async function readExactFromHandle(
-  handle: FileHandle,
+  handle: FileHandle | null,
   offset: number,
   length: number,
 ): Promise<Buffer> {
+  if (!handle) throw new Error("画像バッファの範囲外です");
   const buf = Buffer.allocUnsafe(length);
   let filled = 0;
   while (filled < length) {
@@ -345,7 +346,7 @@ async function readExactFromHandle(
 }
 
 async function parseJpegDimensionsFromHandle(
-  handle: FileHandle,
+  handle: FileHandle | null,
   fileSize: number,
   headBuf: Buffer,
 ): Promise<ImageDimensions | null> {
@@ -449,7 +450,7 @@ function findIspeDimensionsInMetaBox(
 }
 
 async function parseAvifDimensionsFromHandle(
-  handle: FileHandle,
+  handle: FileHandle | null,
   fileSize: number,
   headBuf: Buffer,
 ): Promise<ImageDimensions | null> {
@@ -515,8 +516,21 @@ async function parseAvifDimensionsFromHandle(
  * Extracts image width & height exclusively from the already-opened `FileHandle`
  * (never re-opening by path) and validates pixel count against `MAX_IMAGE_PIXELS` (64 MP).
  */
-export async function extractImageDimensionsFromHandle(
+export function extractImageDimensionsFromHandle(
   handle: FileHandle,
+  fileSize: number,
+  mimeType: string,
+  headBuf: Buffer,
+) {
+  return extractImageDimensions(handle, fileSize, mimeType, headBuf);
+}
+
+export function extractImageDimensionsFromBuffer(bytes: Buffer, mimeType: string) {
+  return extractImageDimensions(null, bytes.length, mimeType, bytes);
+}
+
+async function extractImageDimensions(
+  handle: FileHandle | null,
   fileSize: number,
   mimeType: string,
   headBuf: Buffer,

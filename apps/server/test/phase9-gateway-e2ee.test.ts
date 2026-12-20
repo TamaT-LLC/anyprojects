@@ -514,6 +514,7 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     });
 
     const gateway = new WsGateway({
+      dataDir: dir,
       epoch: "epoch-p9",
       mainDb,
       commandQueue,
@@ -635,6 +636,90 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       connect("full"),
       connect("supervisor"),
     ]);
+    const scope = { projectId: "preview-project", threadId: "preview-coordinator" };
+    const begin = {
+      ...scope,
+      t: "attachment",
+      requestId: "attach",
+      id: "up",
+      op: "begin",
+      name: "file.txt",
+      mimeType: "text/plain",
+    } as const;
+    supervisor.sendFrame(begin);
+    expect(await supervisor.waitForFrame((f) => f.t === "attachment.result")).toMatchObject({
+      error: "REMOTE_SCOPE_FORBIDDEN",
+    });
+    const transfer = async (r: import("@anyprojects/contracts").AttachmentRequest) => {
+      phone.sendFrame(r);
+      const reply = await phone.waitForFrame(
+        (f) => f.t === "attachment.result" && f.requestId === r.requestId,
+      );
+      if (reply.t !== "attachment.result" || reply.error) throw new Error("添付転送失敗");
+      return reply;
+    };
+    await transfer(begin);
+    // 同じ接続で履歴画像の取得に失敗しても、送信中のファイルを失わない。
+    phone.sendFrame({ ...begin, op: "read", id: "missing", requestId: "missing-read", offset: 0 });
+    expect(
+      await phone.waitForFrame(
+        (f) => f.t === "attachment.result" && f.requestId === "missing-read",
+      ),
+    ).toMatchObject({ error: expect.any(String) });
+    await transfer({ ...begin, op: "chunk", offset: 0, data: "YWJj", requestId: "chunk" });
+    const uploaded = await transfer({ ...begin, op: "finish", offset: 3, requestId: "finish" });
+    if (!uploaded.item) throw new Error("添付なし");
+    expect(
+      await transfer({ ...begin, op: "read", id: uploaded.item.id, offset: 0, requestId: "read" }),
+    ).toMatchObject({ data: "YWJj" });
+    const endpoint = new URL(`http://127.0.0.1:${harness.gateway.port}/api/attachments`);
+    endpoint.search = new URLSearchParams({
+      ...scope,
+      filename: "図 (1)\u0027.svg",
+      mimeType: "image/svg+xml",
+    }).toString();
+    const headers = { [LOCAL_WS_TOKEN_HEADER]: harness.gateway.localWsToken };
+    expect((await fetch(endpoint)).status).toBe(401);
+    for (const scope of ["full", "supervisor"] as const) {
+      const remote = harness.pairing.issueToken({ deviceName: "Attachment", scope });
+      const result = await fetch(endpoint, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${remote.token}` },
+        body: "<svg/>",
+      });
+      expect(result.status).toBe(scope === "full" ? 201 : 403);
+    }
+    for (const declared of [true, false]) {
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        const request = httpRequest(
+          endpoint,
+          {
+            method: "POST",
+            headers: { ...headers, ...(declared ? { "Content-Length": 21 * 1024 * 1024 } : {}) },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          },
+        );
+        request.on("error", reject);
+        if (declared) request.flushHeaders();
+        else request.write(Buffer.alloc(20 * 1024 * 1024 + 1));
+      });
+      expect(status).toBe(413);
+    }
+    const res = await fetch(endpoint, { method: "POST", headers, body: "<svg/>" });
+    expect(res.status).toBe(201);
+    const svg = (await res.json()) as { id: string; kind: string };
+    expect(svg.kind).toBe("file");
+    endpoint.searchParams.set("id", svg.id);
+    const download = await fetch(endpoint, { headers });
+    expect(download.headers.get("content-disposition")).toBe(
+      "attachment; filename=\"_ (1)'.svg\"; filename*=UTF-8''%E5%9B%B3%20%281%29%27.svg",
+    );
+    expect(download.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(download.headers.get("content-security-policy")).toContain("sandbox");
+    expect(await download.text()).toBe("<svg/>");
     local.send({ t: "subscribe", projectId: "preview-project", liveThreads: [] });
     await local.waitFor((f) => f.t === "snapshot");
     const result =

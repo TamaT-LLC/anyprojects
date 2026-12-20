@@ -4438,7 +4438,7 @@ export class SessionManager {
   }
 
   private startTurnExecution(effect: Extract<OutboxEffect, { effectType: "START_TURN" }>): void {
-    const { threadId, turnId, text } = effect.payload;
+    const { threadId, turnId, text, userMessageId } = effect.payload;
     const projectId = effect.projectId;
 
     this.mainDb.updateOutboxStatus(effect.id, "processing", null, this.now());
@@ -4462,7 +4462,7 @@ export class SessionManager {
     };
 
     this.activeTurns.set(threadId, turnCtx);
-    turnCtx.completionPromise = this.runTurn(turnCtx, text).finally(() => {
+    turnCtx.completionPromise = this.runTurn(turnCtx, text, userMessageId).finally(() => {
       turnCtx.finished = true;
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
@@ -4484,7 +4484,11 @@ export class SessionManager {
     });
   }
 
-  private async runTurn(turnCtx: ActiveTurnContext, promptText: string): Promise<void> {
+  private async runTurn(
+    turnCtx: ActiveTurnContext,
+    promptText: string,
+    userMessageId: string,
+  ): Promise<void> {
     const { projectId, threadId, turnId, outboxId } = turnCtx;
     let dispatchedEngine: EngineId | null = null;
 
@@ -4870,8 +4874,19 @@ export class SessionManager {
       // Execute ACP session/prompt (streaming events are handled via handleAcpEvent)
       let promptRes: Awaited<ReturnType<AcpSessionClient["prompt"]>>;
       try {
+        const items = latestBeforePrompt.messages[userMessageId]?.attachments;
+        const extra = items?.length
+          ? this.wsGateway.attachments?.blocks(items, session.caps?.promptCapabilities)
+          : [];
+        if (!extra) throw new Error("添付を配信できません");
         promptRes = await session.client.prompt({
-          prompt: composed.promptBlocks ?? composed.body,
+          prompt: extra.length
+            ? [
+                ...(composed.promptBlocks ??
+                  (composed.body ? [{ type: "text" as const, text: composed.body }] : [])),
+                ...extra,
+              ]
+            : (composed.promptBlocks ?? composed.body),
           timeoutMs: this.promptTimeoutMs,
         });
       } finally {
@@ -7032,19 +7047,53 @@ export class SessionManager {
           ...(event.mcpServer !== undefined ? { mcpServer: event.mcpServer } : {}),
           hasExplicitToolName,
         });
-        const policy = evaluatePermissionPolicy({
-          permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
-          role,
-          toolName: event.toolName,
-          toolKind: event.toolKind,
-          rawInput: event.rawInput,
-          ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
-          hasExplicitToolName,
-          worktreePath: worktree?.worktreePath ?? (thread?.repoId === null ? session.cwd : null),
-          ...(thread?.readOnly === true ? { readOnly: true } : {}),
-          trustLevel: activeTurnTrust,
-          ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
-        });
+        let attachmentViolation = false;
+        const store = this.wsGateway.attachments;
+        const paths = extractCandidatePathsFromRawInput(event.rawInput).map((p) =>
+          canonicalizeForBoundaryCheck(resolve(session.cwd, p)),
+        );
+        if (
+          store &&
+          (paths.some((p) => p === store.root || p.startsWith(`${store.root}/`)) ||
+            (event.toolKind === "execute" && JSON.stringify(event.rawInput)?.includes(store.root)))
+        ) {
+          const allowed =
+            event.toolKind === "read" &&
+            thread?.projectId === projectId &&
+            activeTurnTrust === "trusted" &&
+            !resolvedMcpServer &&
+            paths.every((p) =>
+              Object.values(state.messages).some(
+                (m) =>
+                  m.threadId === threadId && m.attachments?.some((a) => store.stagePath(a) === p),
+              ),
+            );
+          attachmentViolation =
+            (role === "coordinator" || thread?.readOnly === true) &&
+            !COORDINATOR_ALLOWED_TOOL_KINDS.has(event.toolKind);
+          if (!attachmentViolation) {
+            session.client.resolvePermission(event.requestId, {
+              decision: allowed ? "approved" : "denied",
+            });
+            break;
+          }
+        }
+        const policy = attachmentViolation
+          ? "deny_coordinator"
+          : evaluatePermissionPolicy({
+              permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
+              role,
+              toolName: event.toolName,
+              toolKind: event.toolKind,
+              rawInput: event.rawInput,
+              ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
+              hasExplicitToolName,
+              worktreePath:
+                worktree?.worktreePath ?? (thread?.repoId === null ? session.cwd : null),
+              ...(thread?.readOnly === true ? { readOnly: true } : {}),
+              trustLevel: activeTurnTrust,
+              ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
+            });
 
         if (policy === "auto_allow") {
           session.client.resolvePermission(event.requestId, { decision: "approved" });

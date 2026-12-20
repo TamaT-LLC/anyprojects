@@ -75,6 +75,7 @@ export interface StartChatCommand {
   readonly threadId: string;
   readonly userMessageId: string;
   readonly turnId: string;
+  readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
   readonly text: string;
   readonly engine: EngineId;
   readonly model?: string;
@@ -159,6 +160,7 @@ export interface CreateThreadCommand {
 
 export interface SendPromptCommand {
   readonly type: "SendPrompt";
+  readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -1316,6 +1318,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "SendPrompt";
+      readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
       readonly projectId: string;
       readonly threadId: string;
       readonly userMessageId: string;

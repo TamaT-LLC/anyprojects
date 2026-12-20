@@ -1161,6 +1161,110 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       mediaDeliveryMode: "direct_http",
       mediaSession: session,
     };
+    const sent = vi.fn(() => true);
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+    const item = {
+      name: "paste.png",
+      mimeType: "image/png",
+      id: "att",
+      byteLength: 3,
+      sha256: "a".repeat(64),
+      kind: "image",
+    };
+    const transfer = vi.fn(async () => ({ item }));
+    const attached = harness.mountChatTimeline({
+      ...baseTimelineProps,
+      thread: { ...thread, role: "chat" },
+      onSendPrompt: sent,
+      transfer,
+      items: {
+        m1: {
+          kind: "message",
+          id: "m1",
+          threadId: "th-1",
+          turnId: "turn-9",
+          role: "user",
+          text: "",
+          status: "complete",
+          attachments: [{ ...item, kind: "file", name: "safe.svg", mimeType: "image/svg+xml" }],
+        },
+      },
+    });
+    try {
+      const find = (label: string) =>
+        collectNodes(attached.root, (n) => n.props["aria-label"] === label)[0];
+      const textarea = collectNodes(attached.root, (n) => n.tag === "textarea")[0];
+      const root = collectNodes(attached.root, (n) =>
+        String(n.props["class"]).includes("ap-chat"),
+      )[0];
+      if (!root || !textarea) throw new Error("入力欄なし");
+      expect(collectText(attached.root)).toContain("safe.svg");
+      expect(find("safe.svg をダウンロード")?.tag).toBe("button");
+      const file = new File(["abc"], item.name, { type: item.mimeType });
+      const preventDefault = vi.fn();
+      invokePropOrEvent(textarea, "onPaste", {
+        clipboardData: { files: [], items: [], getData: () => "" },
+        preventDefault,
+      });
+      expect(preventDefault).not.toHaveBeenCalled();
+      const paste = (text: string) => ({
+        clipboardData: {
+          files: [file],
+          getData: (type: string) => (type === "text/plain" ? text : ""),
+        },
+        preventDefault,
+      });
+      invokePropOrEvent(textarea, "onPaste", paste("A1\tB1"));
+      for (const blocked of [
+        { isConnected: false },
+        { canControlThread: false },
+        { composerBlockedReason: "blocked" },
+      ]) {
+        const disabled = harness.mountChatTimeline({ ...baseTimelineProps, transfer, ...blocked });
+        try {
+          const input = collectNodes(disabled.root, (n) => n.tag === "textarea")[0];
+          if (!input) throw new Error("入力欄なし");
+          invokePropOrEvent(input, "onPaste", paste(""));
+        } finally {
+          disabled.dispose();
+        }
+      }
+      await flushMicrotasks();
+      expect(preventDefault).not.toHaveBeenCalled();
+      expect(transfer).not.toHaveBeenCalled();
+      invokePropOrEvent(textarea, "onPaste", paste(""));
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      await flushMicrotasks(30);
+      const remove = find("Remove paste.png");
+      if (!remove) throw new Error("削除ボタンなし");
+      invokePropOrEvent(remove, "onClick");
+      expect(revoke).toHaveBeenCalled();
+      invokePropOrEvent(root, "onDrop", {
+        dataTransfer: { types: ["Files"], files: Array(11).fill(file) },
+        preventDefault,
+      });
+      expect(collectText(attached.root)).toContain("10件");
+      invokePropOrEvent(root, "onDrop", {
+        dataTransfer: { types: ["Files"], files: [file] },
+        preventDefault,
+      });
+      await flushMicrotasks(30);
+      transfer.mockRejectedValueOnce(new Error("送信失敗"));
+      invokePropOrEvent(textarea, "onPaste", paste(""));
+      await flushMicrotasks(30);
+      expect(collectText(attached.root)).toContain("送信失敗");
+      expect(
+        collectNodes(attached.root, (n) => n.props["aria-label"] === "Remove paste.png"),
+      ).toHaveLength(1);
+      const submit = find("Send");
+      if (!submit) throw new Error("送信ボタンなし");
+      invokePropOrEvent(submit, "onClick");
+      expect(sent).toHaveBeenCalledWith("", [item]);
+      expect(find("Remove paste.png")).toBeUndefined();
+    } finally {
+      attached.dispose();
+      revoke.mockRestore();
+    }
     for (const [role, projectId, disabled] of [
       ["coordinator", "p", false],
       ["worker", "p", false],

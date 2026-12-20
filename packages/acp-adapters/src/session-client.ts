@@ -75,6 +75,17 @@ export interface McpServerStdioConfig {
 }
 
 export type AcpContentBlock =
+  | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | {
+      readonly type: "resource";
+      readonly resource: { readonly uri: string; readonly mimeType: string; readonly text: string };
+    }
+  | {
+      readonly type: "resource_link";
+      readonly uri: string;
+      readonly name: string;
+      readonly mimeType?: string;
+    }
   | { readonly type: "text"; readonly text: string }
   | { readonly type: string; readonly [key: string]: unknown };
 

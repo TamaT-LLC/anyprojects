@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import type {
   ArenaGroup,
   ClientCommandPayload,
@@ -14,6 +15,7 @@ import type {
 } from "@anyprojects/contracts";
 import { CHAT_SCOPE, isHidden, isPermissionMode } from "@anyprojects/contracts";
 import { ulid } from "ulid";
+import { AttachmentStore } from "../attachments.js";
 import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
 import type { MainDb } from "../db/main-db.js";
@@ -233,6 +235,7 @@ export function normalizeClientCommand(
         userMessageId: payload.userMessageId,
         turnId: payload.turnId ?? nextId(),
         engine: payload.engine ?? state.projects[projectId]?.defaultCoordinatorEngine ?? "claude",
+        ...(payload.attachments ? { attachments: payload.attachments } : {}),
         text: payload.text,
         ...(payload.model ? { model: payload.model } : {}),
         ...(payload.effort ? { effort: payload.effort } : {}),
@@ -312,6 +315,7 @@ export function normalizeClientCommand(
         threadId: payload.threadId,
         turnId: payload.turnId ?? nextId(),
         userMessageId: payload.userMessageId,
+        ...(payload.attachments ? { attachments: payload.attachments } : {}),
         text: payload.text,
       };
     }
@@ -1856,6 +1860,26 @@ export class CommandQueue {
     return false;
   }
 
+  private attachmentStore?: AttachmentStore;
+  getAttachmentStore(dataDir = dirname(this.mainDb.dbPath)) {
+    this.attachmentStore ??= new AttachmentStore(dataDir, this.mainDb);
+    return this.attachmentStore;
+  }
+  private validatePrompt(command: Command): Command {
+    if (
+      (command.type !== "StartChat" && command.type !== "SendPrompt") ||
+      command.attachments === undefined
+    )
+      return command;
+    return {
+      ...command,
+      attachments: this.getAttachmentStore().verify(
+        command.projectId,
+        command.threadId,
+        command.attachments,
+      ),
+    };
+  }
   private assertNoConflictingOperations(command: Command, state: OrchestratorState): void {
     if (
       command.type === "ManageLibraryItem" &&
@@ -2204,7 +2228,7 @@ export class CommandQueue {
               }
             : input.command;
 
-      const decision = decide(this.state, decisionCommand, {
+      const decision = decide(this.state, this.validatePrompt(decisionCommand), {
         now: ts,
         commandId,
         nextId: this.nextId,
@@ -2372,7 +2396,7 @@ export class CommandQueue {
             }
           : command;
 
-      const decision = decide(this.state, decisionCommand, {
+      const decision = decide(this.state, this.validatePrompt(decisionCommand), {
         now: ts,
         commandId,
         nextId: this.nextId,

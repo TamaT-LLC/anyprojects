@@ -92,6 +92,7 @@ import {
 } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
+import { createAttachments, SentAttachment, type Target, type Transfer } from "./Attachments.js";
 import {
   ElicitationPromptDock,
   type ResolveElicitationDockInput,
@@ -404,7 +405,12 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly repositories: readonly ProjectRepository[];
   readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
-  readonly onSendPrompt: (text: string) => boolean;
+  readonly transfer?: Transfer | undefined;
+  readonly uploadThreadId?: string | undefined;
+  readonly onSendPrompt: (
+    text: string,
+    attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
+  ) => boolean;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
   readonly onStartArena: (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => void;
@@ -440,6 +446,8 @@ export interface ChatTimelineProps extends ProjectActions {
 }
 
 function MessageCard(props: {
+  transfer: Transfer | undefined;
+  target: Target | undefined;
   readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   item: MessageItem;
@@ -507,6 +515,19 @@ function MessageCard(props: {
             </Show>
           </div>
 
+          <For each={props.item.attachments}>
+            {(item) => (
+              <Show when={props.transfer && props.target}>
+                {(target) => (
+                  <SentAttachment
+                    target={target()}
+                    transfer={props.transfer as Transfer}
+                    item={item}
+                  />
+                )}
+              </Show>
+            )}
+          </For>
           {/* Single text field rendered identically during streaming & after completion */}
           <MarkdownRenderer
             text={props.item.text}
@@ -1420,14 +1441,51 @@ export function ChatTimeline(props: ChatTimelineProps) {
     onCleanup(() => observer.disconnect());
   });
 
+  const attachmentTarget = () =>
+    props.thread
+      ? { projectId: props.thread.projectId, threadId: props.uploadThreadId ?? props.thread.id }
+      : undefined;
+  const attachments = createAttachments(
+    attachmentTarget,
+    () => props.transfer,
+    () =>
+      !!props.thread &&
+      !!props.transfer &&
+      canControlThread() &&
+      props.isConnected &&
+      !submissionBlockedReason() &&
+      !props.startingChat,
+  );
+  createEffect(
+    on(
+      () => props.newChat,
+      (current, previous) => {
+        if (previous && !current) attachments.clear();
+      },
+    ),
+  );
+  const sendWithAttachments = (text: string) => {
+    const items = attachments.items();
+    if (!items.length) return props.onSendPrompt(text);
+    if (!props.onSendPrompt(text, items)) return false;
+    if (!props.newChat) attachments.clear();
+    return true;
+  };
   const submitPrompt = () => {
     const text = draft().trim();
-    if (!text || !props.thread || !props.isConnected || submissionBlockedReason()) {
+    if (
+      (!text && !attachments.items().length) ||
+      attachments.busy() ||
+      !canControlThread() ||
+      !props.thread ||
+      !props.isConnected ||
+      submissionBlockedReason()
+    ) {
       return;
     }
     if (isChat()) {
       if (props.newChat && props.startingChat) return;
-      if (!props.onSendPrompt(text)) return;
+      if (!sendWithAttachments(text)) return;
       // 初回送信時は作成の応答を受け取るまで下書きを残す。
       if (!props.newChat) setDraft("");
       setShowCommands(undefined);
@@ -1437,6 +1495,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
       return;
     }
     const { parsed, repoId } = draftRepository();
+    if (attachments.items().length && parsed.kind !== "prompt") {
+      setSlashError("添付は通常のメッセージで送信してください");
+      return;
+    }
     if (parsed.kind === "error") {
       setSlashError(parsed.message);
       return;
@@ -1479,7 +1541,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         return;
       }
       case "prompt":
-        if (!props.onSendPrompt(text)) return;
+        if (!sendWithAttachments(text)) return;
         break;
     }
 
@@ -1556,7 +1618,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
 
   return (
-    <div class="ap-chat" data-welcome={welcome()}>
+    <div class="ap-chat relative" data-welcome={welcome()} {...attachments.drag}>
+      <Show when={attachments.over()}>
+        <div class="pointer-events-none absolute inset-2 z-50 grid place-items-center rounded-xl border-2 border-dashed border-sky-400 bg-sky-950/80 text-white">
+          ここにドロップして添付
+        </div>
+      </Show>
       <Show when={props.mobileSyncNotice}>
         {(notice) => <MobileSyncNotice state={notice()} onReconnect={props.onReconnect} />}
       </Show>
@@ -1818,6 +1885,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                               <Match when={resolved().kind === "message" && resolved()}>
                                 {(msg) => (
                                   <MessageCard
+                                    transfer={props.transfer}
+                                    target={attachmentTarget()}
                                     item={msg() as MessageItem}
                                     isPendingAck={isPendingMessage(itemId)}
                                     resolveFileReferenceUrl={props.resolveFileReferenceUrl}
@@ -2464,7 +2533,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
           </Show>
           <div class="ap-composer" hidden={!canControlThread()}>
+            <attachments.Tray />
             <textarea
+              onPaste={attachments.paste}
               ref={composerTextarea}
               rows={1}
               aria-label="Message"
@@ -2500,6 +2571,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
               }
             />
             <div class="ap-controls" data-settings={settingsOpen()}>
+              <Show when={props.transfer}>
+                <attachments.Picker />
+              </Show>
               <button
                 type="button"
                 class="ap-settings-toggle"
@@ -2684,7 +2758,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     !props.thread ||
                     !props.isConnected ||
                     !!submissionBlockedReason() ||
-                    !hasDraftText()
+                    !!props.startingChat ||
+                    attachments.busy() ||
+                    (!hasDraftText() && !attachments.items().length)
                   }
                   onClick={submitPrompt}
                 >

@@ -2341,14 +2341,23 @@ export function App() {
     }
   };
 
-  const handleSendPrompt = (text: string) => {
+  const composerId = createMemo(() => composerThread()?.id);
+  const uploadThreadId = createMemo(() => {
+    const thread = composerId();
+    return store.state.composingChat && thread ? ulid() : thread;
+  });
+  const handleSendPrompt = (
+    text: string,
+    attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
+  ) => {
     const projectId = store.state.projectId;
     if (store.state.composingChat) {
       const thread = composerThread();
-      if (!thread || !text.trim() || startingChat()) return false;
-      const threadId = ulid();
+      if (!thread || (!text.trim() && !attachments?.length) || startingChat()) return false;
+      const threadId = uploadThreadId() ?? ulid();
       const result = wsClient?.sendChatCommand({
         type: "StartChat",
+        ...(attachments ? { attachments } : {}),
         threadId,
         userMessageId: ulid(),
         projectId: projectId === CHAT_SCOPE ? null : projectId,
@@ -2373,7 +2382,10 @@ export function App() {
     if (!projectId || !threadId) {
       return false;
     }
-    return wsClient?.sendPrompt({ projectId, threadId, text }).sent ?? false;
+    return (
+      wsClient?.sendPrompt({ projectId, threadId, text, ...(attachments ? { attachments } : {}) })
+        .sent ?? false
+    );
   };
 
   const handleCancelTurn = (turnId: string) => {
@@ -3244,6 +3256,8 @@ export function App() {
                       setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
                   }}
                   onSendPrompt={handleSendPrompt}
+                  transfer={wsClient?.transferAttachment}
+                  uploadThreadId={uploadThreadId()}
                   onBtwRequested={handleBtwRequested}
                   onForkThread={handleForkThread}
                   onStartArena={handleStartArena}

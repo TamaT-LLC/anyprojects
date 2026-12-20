@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as contracts from "@anyprojects/contracts";
@@ -55,6 +55,7 @@ function writeSplitToolMockAcpScript(dir: string): string {
   const scriptPath = join(dir, "mock-ux-acp.mjs");
   const script = `
 import { createInterface } from "node:readline";
+import {writeFileSync} from "node:fs";
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 function sendUpdate(sessionId, update) {
@@ -64,7 +65,7 @@ rl.on("line", (line) => {
   if (!line.trim()) return;
   const req = JSON.parse(line);
   if (req.method === "initialize") {
-    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true,promptCapabilities:{image:true,embeddedContext:true} } } });
     return;
   }
   if (req.method === "session/new") {
@@ -73,6 +74,15 @@ rl.on("line", (line) => {
   }
   if (req.method === "session/prompt") {
     const text = req.params?.prompt?.[0]?.text ?? "";
+    if(req.params.prompt.some(b=>b.type==="image")){
+      writeFileSync(new URL("./received.json",import.meta.url),JSON.stringify(req.params.prompt));
+      const path=decodeURIComponent(new URL(req.params.prompt.find(b=>b.type==="resource").resource.uri).pathname);
+      send({jsonrpc:"2.0",id:778,method:"session/request_permission",params:{
+        sessionId:"sess-ux-1",
+        toolCall:{toolCallId:"tc-staged",name:"Edit",title:"Edit attachment",kind:"edit",rawInput:{path}},
+        options:[{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}]
+      }});
+    }
     if (text.includes("FAIL_STREAM")) {
       sendUpdate("sess-ux-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial before fail" } });
       setTimeout(() => {
@@ -767,7 +777,7 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
   });
 
-  it("v13 の既存行と旧イベントは v14 で要約が null になり、再移行しても行を維持する", () => {
+  it("v13 の既存行と旧イベントは v15 で要約が null になり、再移行しても行を維持する", () => {
     const { db, path } = seedCompletedTool();
     db.writer.exec(`
       ALTER TABLE tool_calls DROP COLUMN output_summary;
@@ -778,7 +788,7 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
     const upgraded = new MainDb(path);
     try {
-      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(14);
+      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(15);
       expect(upgraded.listToolCallsForThread("coord")[0]).toMatchObject({
         id: "tc1",
         outputSummary: null,
@@ -1212,10 +1222,25 @@ describe("UX log-driven improvements (server)", () => {
         defaultWorkerEngine: "claude",
       },
     });
+    const store = server.wsGateway.attachments;
+    if (!store) throw new Error("添付ストアなし");
+    const bytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const image = await store.save("p-e2e", "coord-e2e", "example.png", "image/png", bytes);
+    const file = await store.save(
+      "p-e2e",
+      "coord-e2e",
+      "example.txt",
+      "text/plain",
+      Buffer.from("添付テスト"),
+    );
     await server.commandQueue.enqueue({
       source: "runtime",
       command: {
         type: "SendPrompt",
+        attachments: [image, file],
         projectId: "p-e2e",
         threadId: "coord-e2e",
         turnId: "turn-e2e-1",
@@ -1233,6 +1258,26 @@ describe("UX log-driven improvements (server)", () => {
 
     const st = server.commandQueue.getState();
     expect(st.turns["turn-e2e-1"]?.status).toBe("completed");
+    expect(st.violations["p-e2e"]).toContainEqual(
+      expect.objectContaining({
+        threadId: "coord-e2e",
+        kind: "disallowed_tool",
+        detail: expect.stringContaining("Mechanically denied Coordinator"),
+      }),
+    );
+    const received = JSON.parse(readFileSync(join(dir, "received.json"), "utf8"));
+    expect(received).toContainEqual({
+      type: "image",
+      mimeType: "image/png",
+      data: bytes.toString("base64"),
+    });
+    expect(received).toContainEqual(
+      expect.objectContaining({
+        type: "resource",
+        resource: expect.objectContaining({ text: "添付テスト" }),
+      }),
+    );
+    expect(readFileSync(store.stagePath(file), "utf8")).toBe("添付テスト");
     const msgs = Object.values(st.messages)
       .filter((m) => m.turnId === "turn-e2e-1" && m.role === "assistant")
       .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));

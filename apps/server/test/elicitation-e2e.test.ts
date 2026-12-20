@@ -511,7 +511,7 @@ describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
     },
   );
 
-  it("v11 から v14 へ移行し、権限設定と未所属 Chat の質問用 decisions 制約・elicitations を追加する", () => {
+  it("v11 から v15 へ移行し、権限設定と未所属 Chat の質問用 decisions 制約・elicitations を追加する", () => {
     const dir = makeTempDir("anyprojects-v11-upgrade-");
     const dbPath = join(dir, "main.db");
 
@@ -531,7 +531,7 @@ describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
     const sink = new EventSink(upgraded);
     try {
       const version = Number(upgraded.writer.pragma("user_version", { simple: true }));
-      expect(version).toBe(14);
+      expect(version).toBe(15);
 
       // Start an unaffiliated @chats thread & turn and commit RequestElicitation (NULL project_id decision of kind='question')
       let state = createEmptyOrchestratorState();

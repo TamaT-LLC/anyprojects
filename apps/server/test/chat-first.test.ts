@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,7 +20,9 @@ import {
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { getToolsForRole } from "@anyprojects/mcp-bridge";
+
 import { afterEach, describe, expect, it } from "vitest";
+import { AttachmentStore } from "../src/attachments.js";
 import { EventSink, MainDb } from "../src/db/index.js";
 import { THREAD_COLUMNS_SQL } from "../src/db/schema.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
@@ -709,4 +719,93 @@ describe("所属が任意のチャット", () => {
     expect(Object.values(reopened.queue.getState().threads)).toHaveLength(5);
     expect(reopened.db.writer.pragma("foreign_key_check")).toEqual([]);
   });
+});
+
+it.each([13, 14])("v%i から添付列を冪等に移行する", (version) => {
+  const { db, dir } = open();
+  db.writer.exec(
+    "ALTER TABLE messages DROP COLUMN attachments_json; DROP TABLE prompt_attachments",
+  );
+  db.writer.pragma(`user_version = ${version}`);
+  db.close();
+  for (let i = 0; i < 2; i++) {
+    const next = open(dir).db;
+    expect(next.writer.pragma("user_version", { simple: true })).toBe(15);
+    expect(next.writer.prepare("SELECT attachments_json FROM messages").all()).toEqual([]);
+    next.close();
+  }
+});
+
+it("添付のみの発話を投影し、履歴と再起動で保持して未参照分だけ回収する", async () => {
+  const { db, dir, send } = open();
+  const store = new AttachmentStore(dir, db);
+  const file = await store.save(
+    CHAT_SCOPE,
+    "chat",
+    "../file.txt",
+    "text/plain",
+    Buffer.from("hello"),
+  );
+  const orphan = await store.save(
+    CHAT_SCOPE,
+    "chat",
+    "unused",
+    "text/plain",
+    Buffer.from("unused"),
+  );
+  expect(() => store.verify("other", "chat", [file])).toThrow();
+  expect(() => store.verify(CHAT_SCOPE, "wrong", [file])).toThrow();
+  expect(() => store.verify(CHAT_SCOPE, "chat", [{ ...file, sha256: "wrong" }])).toThrow();
+  expect(store.verify(CHAT_SCOPE, "chat", [{ ...file, name: "../x" }])).toEqual([file]);
+  await expect(
+    send({ ...begin, text: "", attachments: [{ ...file, id: "missing" }] }),
+  ).rejects.toThrow();
+  await send({ ...begin, text: "", attachments: [file] });
+  expect(db.listMessagesForThread("chat")[0]?.attachments).toEqual([file]);
+  expect(
+    db.reconstructThreadHistoryUpToSeq(CHAT_SCOPE, "chat", db.readLatestSeq()).messages[0]
+      ?.attachments,
+  ).toEqual([file]);
+  await send({ type: "CancelTurn", projectId: CHAT_SCOPE, threadId: "chat" });
+  await send(create);
+  await send(move);
+  expect(store.lookup("a", "chat", file.id)).toEqual(file);
+  expect(() => store.lookup(CHAT_SCOPE, "chat", file.id)).toThrow();
+  store.blocks([file, orphan], undefined);
+  const staged = store.stagePath(file);
+  expect(existsSync(staged)).toBe(true);
+  utimesSync(join(staged, ".."), new Date(0), new Date(0));
+  store.collect();
+  expect(existsSync(staged)).toBe(false);
+  expect(existsSync(store.stagePath(orphan))).toBe(true);
+  store.collect(Date.now() + 90000000);
+  expect(existsSync(store.stagePath(orphan))).toBe(false);
+  expect(() => store.lookup(CHAT_SCOPE, "chat", orphan.id)).toThrow();
+  expect(store.read(file).toString()).toBe("hello");
+  db.close();
+  expect(open(dir).queue.getState().messages["msg"]?.attachments).toEqual([file]);
+});
+it("画像を検証し、非対応なら読み取り専用コピーを渡す", async () => {
+  const { db, dir } = open();
+  const store = new AttachmentStore(dir, db);
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVR4nGP4z8DwnwGMERQARNAF+7BYSawAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await expect(store.save("p", "t", "x", "image/jpeg", png)).rejects.toThrow();
+  await expect(store.save("p", "t", "x", "image/png", Buffer.from("<svg/>"))).rejects.toThrow();
+  const item = await store.save("p", "t", "x.png", "image/png", png);
+  expect(item).toMatchObject({ width: 2, height: 3 });
+  expect(store.blocks([item], { image: true, audio: false, embeddedContext: false })[1]).toEqual({
+    type: "image",
+    data: png.toString("base64"),
+    mimeType: "image/png",
+  });
+  store.blocks([item], undefined);
+  expect(statSync(store.stagePath(item)).mode & 0o777).toBe(0o444);
+  expect(readFileSync(store.stagePath(item))).toEqual(png);
+  const path = join(store.root, "blobs", item.sha256.slice(0, 2), item.sha256);
+  expect(statSync(path).mode & 0o777).toBe(0o600);
+  writeFileSync(path, Buffer.alloc(png.length));
+  expect(() => store.read(item)).toThrow();
 });

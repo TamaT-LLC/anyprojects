@@ -482,3 +482,11 @@ describe("EngineSpawnStagger", () => {
     expect(await stagger.waitTurn("claude")).toBe(0);
   });
 });
+
+it.each(["promptCapabilities", "prompt_capabilities"])("%s の送信能力を読み取る", (key) => {
+  expect(
+    deriveEngineCaps("codex", {
+      agentCapabilities: { [key]: { image: true, audio: false, embedded_context: true } },
+    }).promptCapabilities,
+  ).toEqual({ image: true, audio: false, embeddedContext: true });
+});
