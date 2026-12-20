@@ -144,6 +144,32 @@ async function archiveDigest(io: IO, archive: string) {
   return hash.digest("hex");
 }
 
+const stageName = /^stage-[a-zA-Z0-9]{6}$/;
+
+// 再起動前のステージも対象にし、別用途のファイルやリンクはたどらない。
+async function pruneStages(io: IO, updates: string, keep: string) {
+  for (const version of await io.fs.readdir(updates, { withFileTypes: true })) {
+    if (!version.isDirectory()) continue;
+    try {
+      semver(version.name);
+    } catch {
+      continue;
+    }
+    const base = path.join(updates, version.name);
+    for (const entry of await io.fs.readdir(base, { withFileTypes: true })) {
+      const stage = path.join(base, entry.name);
+      if (stage !== keep && entry.isDirectory() && stageName.test(entry.name)) {
+        await io.fs.rm(stage, remove);
+      }
+    }
+    if (base !== path.dirname(keep)) {
+      await io.fs.rmdir(base).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOTEMPTY" && error.code !== "ENOENT") throw error;
+      });
+    }
+  }
+}
+
 async function stageRelease(
   opts: Options,
   io: IO,
@@ -219,7 +245,7 @@ async function stageRelease(
     };
     // 再起動後も、GitHub から新たに取得したチェックサムと照合してから ZIP を再利用する。
     const cached = (await io.fs.readdir(base, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory() && /^stage-[a-zA-Z0-9]{6}$/.test(entry.name))
+      .filter((entry) => entry.isDirectory() && stageName.test(entry.name))
       .map((entry) => path.join(base, entry.name))
       .filter((file) => file !== dir);
     await download(cached.length ? [sums] : assets);
@@ -230,7 +256,7 @@ async function stageRelease(
       .filter((m) => m?.[2] === zip);
     const expected = lines.length === 1 ? lines[0]?.[1]?.toLowerCase() : undefined;
     if (!expected) throw new Error("SHA256 mismatch");
-    let reused: string | undefined;
+    let reused = false;
     if (cached.length) {
       for (const stage of cached) {
         const prior = path.join(stage, zip);
@@ -238,7 +264,7 @@ async function stageRelease(
           if (!(await io.fs.lstat(prior)).isFile() || (await archiveDigest(io, prior)) !== expected)
             continue;
           await io.fs.copyFile(prior, archive, fs.constants.COPYFILE_EXCL);
-          reused = stage;
+          reused = true;
           break;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -255,8 +281,6 @@ async function stageRelease(
     const build = await readBuild(app, io);
     if (build.version !== version) throw new Error("Release version mismatch");
 
-    if (reused && !(previous?.source === "github_release" && previous.dir === reused))
-      await io.fs.rm(reused, remove);
     return { ...build, source: "github_release", dir, app };
   } catch (error) {
     await io.fs.rm(dir, remove);
@@ -384,9 +408,13 @@ export class AutoUpdater {
       if (github) {
         const next = await stageRelease(this.opts, this.io, this.candidate);
         if (next === this.candidate) return false;
-        if (this.candidate?.source === "github_release")
-          await this.io.fs.rm(this.candidate.dir, remove);
+        const previous = this.candidate;
         this.candidate = next;
+        if (next?.source === "github_release") {
+          await pruneStages(this.io, path.join(this.opts.dataDir, "updates"), next.dir);
+        } else if (previous?.source === "github_release") {
+          await this.io.fs.rm(previous.dir, remove);
+        }
       }
       return false;
     } catch (e) {

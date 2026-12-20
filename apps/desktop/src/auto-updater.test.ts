@@ -247,6 +247,24 @@ describe("desktop updates", () => {
       expect(await fs.readdir(path.join(opts.dataDir, "updates", next.version))).toHaveLength(1);
     },
   );
+  it("prunes obsolete and corrupt stages only after verification without following links", async () => {
+    const { auto, opts, check, run } = await fixture();
+    const updates = path.join(opts.dataDir, "updates");
+    const old = path.join(updates, "1.9.0", "stage-123456");
+    const bad = path.join(updates, next.version, "stage-abcdef");
+    const outside = path.join(opts.dataDir, "other", "stage-123456");
+    for (const dir of [old, bad, outside]) await fs.mkdir(dir, { recursive: true });
+    await fs.symlink(path.dirname(outside), path.join(updates, "1.8.0"));
+    await fs.writeFile(path.join(bad, "AnyProjects-2.0.0-darwin-arm64.zip"), "corrupt");
+    run.mockRejectedValueOnce(new Error("extraction failed"));
+    await expect(check()).rejects.toThrow("extraction failed");
+    expect((await fs.stat(old)).isDirectory()).toBe(true);
+    await check();
+    await auto.validate(next.version);
+    expect((await fs.stat(outside)).isDirectory()).toBe(true);
+    for (const dir of [path.dirname(old), bad])
+      await expect(fs.stat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
   it.each(["readonly", "local"])(
     "handles %s failures on the correct side of shutdown",
     async (mode) => {
