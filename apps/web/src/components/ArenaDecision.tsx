@@ -13,6 +13,7 @@ import { EvidenceCard } from "./EvidenceCard.js";
 export function ArenaDecision(props: {
   entry: ArenaWorkerEntry | undefined;
   discard: boolean;
+  close?: boolean;
   count: number;
   labelFor: (entry: ArenaWorkerEntry) => string;
   branch: string | null | undefined;
@@ -41,6 +42,7 @@ export function ArenaDecision(props: {
     );
   };
   const title = () => {
+    if (props.close) return "Close this comparison?";
     if (props.discard) return "Discard this comparison?";
     const entry = props.entry;
     return entry ? `Choose ${props.labelFor(entry)}?` : "Version unavailable";
@@ -54,7 +56,13 @@ export function ArenaDecision(props: {
           </p>
         )}
       </Show>
-      <Show when={props.discard}>
+      <Show when={props.close}>
+        <p>
+          All candidate versions will be archived and their temporary workspaces removed. No
+          repository branch will be modified.
+        </p>
+      </Show>
+      <Show when={props.discard && !props.close}>
         <p>
           All {props.count} versions will be archived. Their separate workspaces will be removed. No
           version will be merged.
@@ -118,16 +126,18 @@ export function ArenaDecision(props: {
         </button>
         <button
           type="button"
-          class={props.discard ? "ap-danger" : "ap-choose"}
+          class={props.discard && !props.close ? "ap-danger" : "ap-choose"}
           data-confirm-arena={props.discard ? "discard" : "adopt"}
           disabled={!props.valid || !adoptAllowedByEvidence()}
           onClick={() => props.onConfirm(strategy())}
         >
-          {props.discard
-            ? "Discard all versions"
-            : strategy() === "merge"
-              ? "Confirm merge"
-              : "Confirm pull request"}
+          {props.close
+            ? "Close comparison"
+            : props.discard
+              ? "Discard all versions"
+              : strategy() === "merge"
+                ? "Confirm merge"
+                : "Confirm pull request"}
         </button>
       </footer>
     </ConfirmationDialog>

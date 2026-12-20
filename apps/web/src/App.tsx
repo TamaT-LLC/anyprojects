@@ -35,6 +35,7 @@ import {
   ChatTimeline,
   type EngineModelDraft,
   type ForkSlashSubmitInput,
+  RESUME_INTERRUPTED_TURN_PROMPT,
   type SwitchEngineInput,
 } from "./components/ChatTimeline.js";
 import { chatDraftKey, type MovableChat } from "./components/chat-move.js";
@@ -62,6 +63,7 @@ import {
 import { MediaUiContext } from "./components/MediaGallery.js";
 import { MobileBottomNav, type MobileNavTab } from "./components/MobileBottomNav.js";
 import type { MobileHostsSheetProps } from "./components/MobileHostsSheet.js";
+import { type ResumeActions, ResumeContext } from "./components/ProjectActivity.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
 import type { ChangeRepository } from "./components/RepositoryControls.js";
 import {
@@ -332,6 +334,42 @@ export function resolveDeepLinkTarget(
   return {
     kind: "tab",
     tab: routeTab ?? "chat",
+  };
+}
+
+export function createResumeActions(
+  store: ReturnType<typeof createWorkspaceStore>,
+  current: () => boolean,
+  send: (input: { projectId: string; threadId: string; text: string }) => void,
+): ResumeActions {
+  const interrupted = (id: string) => {
+    const thread = store.state.threads[id];
+    return (
+      thread?.role === "worker" &&
+      thread.projectId === store.state.projectId &&
+      thread.status === "idle" &&
+      !!store.state.threadSummaries[id]?.interruptedByRestart
+    );
+  };
+  const canResume = (id: string) =>
+    interrupted(id) &&
+    current() &&
+    store.isCommandAllowed("SendPrompt") &&
+    !Object.values(store.state.pendingCommands).some(
+      (cmd) => cmd.threadId === id && cmd.type === "SendPrompt",
+    );
+  const onResumeInterruptedThread = (threadId: string) => {
+    const projectId = store.state.projectId;
+    if (projectId && canResume(threadId))
+      send({ projectId, threadId, text: RESUME_INTERRUPTED_TURN_PROMPT });
+  };
+  return {
+    interrupted,
+    canResume,
+    onResumeInterruptedThread,
+    onResumeAllInterrupted(ids) {
+      for (const id of new Set(ids)) onResumeInterruptedThread(id);
+    },
   };
 }
 
@@ -3003,7 +3041,7 @@ export function App() {
       });
   };
 
-  return (
+  const workspace = () => (
     <MediaUiContext.Provider
       value={{
         mediaArtifacts: () => store.state.mediaArtifacts,
@@ -3294,7 +3332,11 @@ export function App() {
                   onUpdateThreadPermissionMode={(threadId, permissionMode) => {
                     const projectId = store.state.projectId;
                     if (projectId && threadId === store.state.selectedThreadId)
-                      wsClient?.updateThreadPermissionMode({ projectId, threadId, permissionMode });
+                      wsClient?.updateThreadPermissionMode({
+                        projectId,
+                        threadId,
+                        permissionMode,
+                      });
                   }}
                   onSelectThread={handleSelectThread}
                   onResumeAutonomousLoop={handleResumeAutonomousLoop}
@@ -3672,5 +3714,12 @@ export function App() {
         </Show>
       </div>
     </MediaUiContext.Provider>
+  );
+  return (
+    <ResumeContext.Provider
+      value={createResumeActions(store, isWorkspaceCurrent, (input) => wsClient?.sendPrompt(input))}
+    >
+      {workspace()}
+    </ResumeContext.Provider>
   );
 }
