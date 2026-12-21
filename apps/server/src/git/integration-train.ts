@@ -18,7 +18,11 @@ import {
 } from "@anyprojects/contracts";
 import { MediaCasStore } from "../media/cas-store.js";
 import type { ApprovedVerificationSnapshot } from "../verification/runner.js";
-import { isOsSandboxAvailable, runCommandsInVerificationSandbox } from "../verification/sandbox.js";
+import {
+  resolveSandboxBackend,
+  runCommandsInVerificationSandbox,
+  sandboxApprovalReason,
+} from "../verification/sandbox.js";
 import { computeTestDeltaSummary } from "../verification/test-delta.js";
 import {
   buildPrHeadRefName,
@@ -920,7 +924,8 @@ export class IntegrationTrainService {
     }
 
     const { testDelta } = deltaRes;
-    const osSandboxAvailable = isOsSandboxAvailable(input.osSandboxAvailableOverride);
+    const backend = await resolveSandboxBackend(input.osSandboxAvailableOverride);
+    const osSandboxAvailable = backend !== "unsandboxed";
     const sandboxMode: VerificationSandboxMode = osSandboxAvailable
       ? "os_sandbox"
       : "human_approved_unsandboxed";
@@ -953,12 +958,11 @@ export class IntegrationTrainService {
         approvedSnapshot.baseSha === null ||
         approvedSnapshot.baseSha === baseSha);
 
-    const reason = approvalReasons.join(",");
+    const reason = sandboxApprovalReason(backend, approvalReasons);
     const approvalSatisfied =
       approvalMatchesSnapshot &&
-      (approvedSnapshot.reasons === undefined ||
-        approvedSnapshot.reasons === null ||
-        approvedSnapshot.reasons === reason);
+      (approvedSnapshot.reasons === reason ||
+        (backend === "unsandboxed" && approvedSnapshot.reasons == null));
 
     if (approvalReasons.length > 0 && !approvalSatisfied) {
       await input.onApprovalRequired?.({

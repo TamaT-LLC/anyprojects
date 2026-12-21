@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { connect as connectNet } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EngineId, ProjectionOp, ServerFrame } from "@anyprojects/contracts";
+import { forwardUdsRequest } from "@anyprojects/mcp-bridge/cli";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
@@ -25,6 +25,21 @@ import { CommandQueue } from "../src/runtime/command-queue.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
 import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import { WsGateway } from "../src/ws/gateway.js";
+
+async function forkArenaViaBridge(path: string, token: string, args: Record<string, unknown>) {
+  const response = await forwardUdsRequest(path, {
+    id: 1,
+    token,
+    method: "tools/call",
+    params: { name: "fork_arena", arguments: args },
+  });
+  const result = response.result as
+    | { structuredContent?: { arenaGroupId: string; deduplicated?: boolean }; isError?: boolean }
+    | undefined;
+  if (response.error || result?.isError || !result?.structuredContent)
+    throw new Error(JSON.stringify(response));
+  return result.structuredContent;
+}
 
 const tempDirs: string[] = [];
 
@@ -5838,45 +5853,10 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             role: "coordinator",
             trustLevel: "trusted",
           });
-          const mcpResult = await new Promise<{ arenaGroupId: string }>((resolve, reject) => {
-            const client = connectNet(sockPath);
-            let buf = "";
-            client.on("connect", () => {
-              client.write(
-                `${JSON.stringify({
-                  id: 1,
-                  token: grant.token,
-                  method: "tools/call",
-                  params: {
-                    name: "fork_arena",
-                    arguments: {
-                      taskTitle: "Verify stale ref fallback",
-                      prompt: "Compare approaches",
-                      engines: ["codex", "claude"],
-                    },
-                  },
-                })}\n`,
-              );
-            });
-            client.on("data", (chunk) => {
-              buf += chunk.toString("utf8");
-              const nl = buf.indexOf("\n");
-              if (nl >= 0) {
-                const parsed = JSON.parse(buf.slice(0, nl)) as {
-                  result?: { structuredContent?: { arenaGroupId: string }; isError?: boolean };
-                  error?: { message?: string };
-                };
-                client.destroy();
-                if (parsed.error) {
-                  reject(new Error(parsed.error.message ?? "MCP error"));
-                } else if (parsed.result?.isError || !parsed.result?.structuredContent) {
-                  reject(new Error(JSON.stringify(parsed)));
-                } else {
-                  resolve(parsed.result.structuredContent);
-                }
-              }
-            });
-            client.on("error", reject);
+          const mcpResult = await forkArenaViaBridge(sockPath, grant.token, {
+            taskTitle: "Verify stale ref fallback",
+            prompt: "Compare approaches",
+            engines: ["codex", "claude"],
           });
           const createdArena = h.queue.getState().arenas[mcpResult.arenaGroupId];
           expect(createdArena?.baseCommit).toBe(mcpHeadCommit);
@@ -6639,42 +6619,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             turnId: "t-r16-untrusted-src",
           });
           const callForkArena = (args: Record<string, unknown>) =>
-            new Promise<{ arenaGroupId: string; deduplicated?: boolean }>((resolve, reject) => {
-              const client = connectNet(mcpTrimSockPath);
-              let buf = "";
-              client.on("connect", () => {
-                client.write(
-                  `${JSON.stringify({
-                    id: 1,
-                    token: trimTok.token,
-                    method: "tools/call",
-                    params: { name: "fork_arena", arguments: args },
-                  })}\n`,
-                );
-              });
-              client.on("data", (chunk) => {
-                buf += chunk.toString("utf8");
-                const nl = buf.indexOf("\n");
-                if (nl >= 0) {
-                  const parsed = JSON.parse(buf.slice(0, nl)) as {
-                    result?: {
-                      structuredContent?: { arenaGroupId: string; deduplicated?: boolean };
-                      isError?: boolean;
-                    };
-                    error?: { message?: string };
-                  };
-                  client.destroy();
-                  if (parsed.error) {
-                    reject(new Error(parsed.error.message ?? "MCP error"));
-                  } else if (parsed.result?.isError || !parsed.result?.structuredContent) {
-                    reject(new Error(JSON.stringify(parsed)));
-                  } else {
-                    resolve(parsed.result.structuredContent);
-                  }
-                }
-              });
-              client.on("error", reject);
-            });
+            forkArenaViaBridge(mcpTrimSockPath, trimTok.token, args);
           const firstForkRes = await callForkArena({
             taskTitle: "Trimmed ref arena",
             prompt: "Compare",

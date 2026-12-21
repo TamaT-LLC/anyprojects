@@ -8,7 +8,12 @@ import type { DecisionRiskLevel } from "./evidence.js";
  * protocol over the `0600` Unix domain socket: one JSON object per `\n`-terminated line.
  */
 
-export const CONTROL_SOCKET_PROTOCOL_VERSION = 1;
+export const CONTROL_SOCKET_PROTOCOL_VERSION_V1 = 1;
+export const CONTROL_SOCKET_PROTOCOL_VERSION = 2;
+
+export function isWindowsNamedPipePath(path: string): boolean {
+  return path.startsWith("\\\\.\\pipe\\");
+}
 
 export const CONTROL_SOCKET_FILE_NAME = "control.sock";
 export const MCP_SOCKET_FILE_NAME = "mcp.sock";
@@ -326,6 +331,7 @@ export type ControlSocketRequest = {
 }[ControlSocketMethod];
 
 export type ControlSocketErrorCode =
+  | "UNAUTHORIZED"
   | "BAD_REQUEST"
   | "UNKNOWN_METHOD"
   | "INVALID_PHASE"

@@ -16,8 +16,9 @@ import {
 import { MediaCasStore } from "../media/cas-store.js";
 import {
   assertVerificationRootOutsideDataDir,
-  isOsSandboxAvailable,
+  resolveSandboxBackend,
   runCommandsInVerificationSandbox,
+  sandboxApprovalReason,
 } from "../verification/sandbox.js";
 
 function compareCodeUnits(a: string, b: string): number {
@@ -236,7 +237,8 @@ export async function runWorkspaceManifestVerification(
     };
   }
 
-  const osSandboxAvailable = isOsSandboxAvailable(options.osSandboxAvailableOverride);
+  const backend = await resolveSandboxBackend(options.osSandboxAvailableOverride);
+  const osSandboxAvailable = backend !== "unsandboxed";
   const sandboxMode: VerificationSandboxMode = osSandboxAvailable
     ? "os_sandbox"
     : "human_approved_unsandboxed";
@@ -264,12 +266,11 @@ export async function runWorkspaceManifestVerification(
       approvedSnapshot.specHash === effectiveSpecHash) &&
     approvedSnapshot.sandboxMode === sandboxMode;
 
-  const reason = approvalReasons.join(",");
+  const reason = sandboxApprovalReason(backend, approvalReasons);
   const approvalSatisfied =
     approvalMatchesSnapshot &&
-    (approvedSnapshot.reasons === undefined ||
-      approvedSnapshot.reasons === null ||
-      approvedSnapshot.reasons === reason);
+    (approvedSnapshot.reasons === reason ||
+      (backend === "unsandboxed" && approvedSnapshot.reasons == null));
 
   if (approvalReasons.length > 0 && !approvalSatisfied) {
     await options.onApprovalRequired?.({

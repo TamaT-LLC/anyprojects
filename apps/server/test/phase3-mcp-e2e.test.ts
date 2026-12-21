@@ -357,7 +357,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       trustLevel: "trusted",
       turnId: "coord-turn-1",
     });
-    expect(coordGrant.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(coordGrant.token).toMatch(/^[a-f0-9]{32}\.[a-f0-9]{64}$/);
 
     const coordBridge = McpStdioClient.spawn(sockPath, coordGrant.token);
 

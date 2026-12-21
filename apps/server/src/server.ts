@@ -17,6 +17,7 @@ import {
   CONTROL_SOCKET_FILE_NAME,
   type EngineId,
   isHidden,
+  isWindowsNamedPipePath,
   MCP_SOCKET_FILE_NAME,
   resolveDaemonSocketPath,
   type TailscaleStatus,
@@ -75,6 +76,7 @@ import type { ChildProcessSpawner } from "./runtime/managed-child.js";
 import { createModelCatalog, withSessionModels } from "./runtime/model-catalog.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
+import { loadOrCreateControlSecret } from "./security/control-secret.js";
 import { defaultVerifyRoot, ensurePrivateDir } from "./security/private-dir.js";
 import { SubscriptionRunner } from "./subscriptions/runner.js";
 import type { SlackConnector } from "./subscriptions/slack.js";
@@ -83,6 +85,7 @@ import {
   assertVerificationRootOutsideDataDir,
   buildVerifyScopeRoot,
   cleanupStaleVerificationSandboxes,
+  resolveSandboxBackend,
 } from "./verification/sandbox.js";
 import { WsGateway } from "./ws/gateway.js";
 import { loadOrCreateLocalWsToken } from "./ws/local-token.js";
@@ -362,6 +365,8 @@ export async function startAnyProjectsServer(
     }
   }
   const canonicalDataDir = await realpath(dataDir);
+  await resolveSandboxBackend(options.osSandboxAvailableOverride);
+  const controlSecret = await loadOrCreateControlSecret(canonicalDataDir);
   const processScope = createHash("sha256").update(canonicalDataDir).digest("hex");
   const verifyRoot = resolve(options.verifyRoot ?? defaultVerifyRoot(processScope, env));
   assertVerificationRootOutsideDataDir(canonicalDataDir, verifyRoot);
@@ -822,6 +827,7 @@ export async function startAnyProjectsServer(
           },
         });
         const controlSocketServer: ControlSocketServer = new ControlSocketServer({
+          secret: controlSecret,
           controller: daemonLifecycle,
           notifications: notificationHub,
         });
@@ -1205,10 +1211,14 @@ export async function startAnyProjectsServer(
           runtimeRefs.udsMcpServer = null;
           await srv.close();
         }
-        if (controlSockPath && existsSync(controlSockPath)) {
+        if (
+          controlSockPath &&
+          !isWindowsNamedPipePath(controlSockPath) &&
+          existsSync(controlSockPath)
+        ) {
           await rm(controlSockPath, { force: true });
         }
-        if (mcpSockPath && existsSync(mcpSockPath)) {
+        if (mcpSockPath && !isWindowsNamedPipePath(mcpSockPath) && existsSync(mcpSockPath)) {
           await rm(mcpSockPath, { force: true });
         }
         await finalWs.close();

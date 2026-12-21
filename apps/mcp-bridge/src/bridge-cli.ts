@@ -9,6 +9,7 @@ import type {
   McpUdsRequest,
   McpUdsResponse,
 } from "@anyprojects/contracts";
+import { authenticateClient, type IpcCredential } from "@anyprojects/contracts/ipc-auth";
 
 const CONTROL_SOCKET_ENV = "ANYPROJECTS_CONTROL_SOCK";
 const CAPABILITY_TOKEN_ENV = "ANYPROJECTS_CAP_TOKEN";
@@ -352,11 +353,31 @@ function parseUdsResponseLine(line: string): McpUdsResponse {
   };
 }
 
+function credentialFor(
+  token: string,
+  path: string,
+  platform: NodeJS.Platform,
+): IpcCredential | null {
+  const match = /^([a-f0-9]{32})\.([a-f0-9]{64})$/i.exec(token);
+  if (match?.[1] && match[2]) return { keyId: match[1], secret: Buffer.from(match[2], "hex") };
+  if (
+    !token ||
+    token.includes(".") ||
+    platform === "win32" ||
+    process.platform === "win32" ||
+    path.startsWith("\\\\.\\pipe\\")
+  )
+    throw new Error("UNAUTHORIZED");
+  return null;
+}
+
 export async function forwardUdsRequest(
   controlSockPath: string,
   request: McpUdsRequest,
   timeoutMs = DEFAULT_UDS_TIMEOUT_MS,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<McpUdsResponse> {
+  const credential = credentialFor(request.token, controlSockPath, platform);
   return await new Promise<McpUdsResponse>((resolve, reject) => {
     let settled = false;
 
@@ -408,11 +429,19 @@ export async function forwardUdsRequest(
     });
 
     socket.once("connect", () => {
-      socket.write(`${JSON.stringify(request)}\n`);
-    });
-
-    socket.on("data", (chunk: Buffer) => {
-      reader.push(chunk);
+      const send = () => {
+        if (settled) return;
+        socket.on("data", (chunk: Buffer) => reader.push(chunk));
+        socket.write(
+          `${JSON.stringify(
+            credential
+              ? { id: request.id, method: request.method, params: request.params }
+              : request,
+          )}\n`,
+        );
+      };
+      if (credential) void authenticateClient(socket, "mcp", credential).then(send, finishReject);
+      else send();
     });
 
     socket.once("error", (err) => {
@@ -470,6 +499,8 @@ interface PendingUdsCall {
 export class PersistentUdsTransport {
   private socket: net.Socket | null = null;
   private connected = false;
+  private socketToken: string | null = null;
+  private readonly platform: NodeJS.Platform;
   private waitingForDrain = false;
   private flushingWrites = false;
   private writeQueueHead: QueuedWrite | null = null;
@@ -488,11 +519,13 @@ export class PersistentUdsTransport {
       net.createConnection({ path: sockPath }),
     scheduleTimeout: TimeoutScheduler = defaultScheduleTimeout,
     now: () => number = () => performance.now(),
+    platform: NodeJS.Platform = process.platform,
   ) {
     this.controlSockPath = controlSockPath;
     this.createSocket = createSocket;
     this.scheduleTimeout = scheduleTimeout;
     this.now = now;
+    this.platform = platform;
   }
 
   /** Number of unsent writes currently waiting in the transport queue (for diagnostics/tests). */
@@ -500,14 +533,15 @@ export class PersistentUdsTransport {
     return this.writeQueueSize;
   }
 
-  request(req: McpUdsRequest, timeoutMs: number): Promise<McpUdsResponse> {
+  async request(req: McpUdsRequest, timeoutMs: number): Promise<McpUdsResponse> {
     const wireId = this.nextWireId;
     this.nextWireId += 1;
 
-    const socket = this.ensureSocket();
-    const wireRequest: McpUdsRequest = {
+    const credential = credentialFor(req.token, this.controlSockPath, this.platform);
+    const socket = this.ensureSocket(req.token, credential);
+    const wireRequest = {
       id: wireId,
-      token: req.token,
+      ...(credential ? {} : { token: req.token }),
       method: req.method,
       ...(req.params !== undefined ? { params: req.params } : {}),
     };
@@ -597,13 +631,14 @@ export class PersistentUdsTransport {
     }
   }
 
-  private ensureSocket(): net.Socket {
+  private ensureSocket(token: string, credential: IpcCredential | null): net.Socket {
     if (
       this.socket &&
       !this.socket.destroyed &&
       this.socket.writable &&
       !this.socket.readableEnded
     ) {
+      if (this.socketToken !== token) throw new Error("MCP token changed");
       return this.socket;
     }
 
@@ -613,6 +648,7 @@ export class PersistentUdsTransport {
 
     const socket = this.createSocket(this.controlSockPath);
     this.socket = socket;
+    this.socketToken = token;
     this.connected = false;
     this.waitingForDrain = false;
     this.cancelWriteQueue();
@@ -657,8 +693,17 @@ export class PersistentUdsTransport {
       if (this.socket !== socket) {
         return;
       }
-      this.connected = true;
-      this.flushWriteQueue(socket);
+      const ready = () => {
+        if (this.socket !== socket) return;
+        socket.on("data", (chunk: Buffer) => reader.push(chunk));
+        this.connected = true;
+        this.flushWriteQueue(socket);
+      };
+      if (credential)
+        void authenticateClient(socket, "mcp", credential).then(ready, (error: Error) =>
+          this.dropSocket(socket, error),
+        );
+      else ready();
     });
 
     socket.on("drain", () => {
@@ -669,10 +714,6 @@ export class PersistentUdsTransport {
       if (!this.flushingWrites) {
         this.flushWriteQueue(socket);
       }
-    });
-
-    socket.on("data", (chunk: Buffer) => {
-      reader.push(chunk);
     });
 
     socket.once("error", (err) => {
@@ -872,7 +913,8 @@ export async function runBridgeCli(options: RunBridgeCliOptions = {}): Promise<v
   const env = options.env ?? process.env;
 
   const controlSockPath = env[CONTROL_SOCKET_ENV]?.trim() ?? "";
-  const capabilityToken = env[CAPABILITY_TOKEN_ENV]?.trim() ?? "";
+  const capabilityToken =
+    env[CAPABILITY_TOKEN_ENV]?.trim() || env["ANYPROJECTS_MCP_TOKEN"]?.trim() || "";
   const timeoutMs = parseTimeoutMs(env[TIMEOUT_ENV]);
 
   const transport =

@@ -25,6 +25,7 @@ import {
   type TrustLevel,
   type VerificationCommandSpec,
   type VerificationNetworkMode,
+  type VerificationSandboxMode,
 } from "@anyprojects/contracts";
 import { spawnWithShim } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
@@ -34,6 +35,12 @@ import {
   hashVerifiedFileForManifest,
   traverseDirectoryNoSymlinks,
 } from "../media/verified-open.js";
+import {
+  BWRAP_PATH,
+  buildLinuxBwrapArgs,
+  probeLinuxBwrap,
+  SENSITIVE_HOME_REL_PATHS,
+} from "./linux-bwrap.js";
 import { normalizePosixRepoPath } from "./test-delta.js";
 
 const execFileAsync = promisify(execFile);
@@ -42,21 +49,6 @@ const MACOS_SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const LOG_DIGEST_TAIL_BYTES = 16 * 1024;
 const MAX_CAPTURE_LOG_BYTES = 1024 * 1024;
-
-const SENSITIVE_HOME_REL_PATHS = [
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".config/gh",
-  ".config/gcloud",
-  ".config/op",
-  ".kube",
-  ".docker",
-  ".netrc",
-  ".npmrc",
-  ".pypirc",
-  ".git-credentials",
-] as const;
 
 const SECRET_ENV_PREFIXES = [
   "ANYPROJECTS_",
@@ -149,6 +141,41 @@ export function isOsSandboxAvailable(override?: boolean): boolean {
     return override;
   }
   return process.platform === "darwin" && existsSync(MACOS_SANDBOX_EXEC_PATH);
+}
+
+export type SandboxBackend = "macos-seatbelt" | "linux-bwrap" | "unsandboxed";
+
+export async function resolveSandboxBackend(
+  override?: boolean,
+  platform: NodeJS.Platform = process.platform,
+  probe = probeLinuxBwrap,
+): Promise<SandboxBackend> {
+  if (platform === "linux" && (override ?? (await probe()))) return "linux-bwrap";
+  if (platform === "darwin" && (override ?? existsSync(MACOS_SANDBOX_EXEC_PATH)))
+    return "macos-seatbelt";
+  return "unsandboxed";
+}
+
+// 既存 DB の二値の sandbox_mode と、承認時に永続化する reason の組で実装を固定する。
+export function sandboxApprovalReason(backend: SandboxBackend, reasons: readonly string[]): string {
+  return backend === "unsandboxed" || reasons.length === 0
+    ? reasons.join(",")
+    : [...reasons, backend].join(",");
+}
+
+export function sandboxFingerprint(
+  backend: SandboxBackend,
+  commands: readonly VerificationCommandSpec[],
+): string {
+  return sha256Hex(
+    JSON.stringify({
+      platform: process.platform,
+      arch: process.arch,
+      node: process.version,
+      backend,
+      modes: commands.map((c) => c.networkMode ?? DEFAULT_VERIFICATION_NETWORK_MODE),
+    }),
+  );
 }
 
 export function isSecretEnvKey(key: string): boolean {
@@ -382,6 +409,8 @@ export function detectSandboxPolicyViolation(params: {
   }
   const text = params.output;
   return (
+    /\b(?:EROFS|Read-only file system|ENETUNREACH|Network is unreachable)\b/i.test(text) ||
+    /\bbwrap:.*(?:permission denied|not permitted|no permissions)/i.test(text) ||
     /\bsandbox-exec:/i.test(text) ||
     /\bSandbox:\s.*deny\(/i.test(text) ||
     /\bOperation not permitted\b/i.test(text) ||
@@ -529,7 +558,7 @@ export interface RunCommandInSandboxOptions {
   readonly daemonPorts?: readonly number[];
   readonly blockedSocketPaths?: readonly string[];
   readonly osSandboxAvailable?: boolean;
-  readonly sandboxMode: "os_sandbox" | "human_approved_unsandboxed";
+  readonly sandboxMode: VerificationSandboxMode;
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly shimPath?: string;
   readonly signal?: AbortSignal;
@@ -686,26 +715,18 @@ export async function runCommandsInVerificationSandbox(
   const homeDir = join(realSandboxDir, ".home");
   const tmpDir = join(realSandboxDir, ".tmp");
 
-  const sandboxAvailable = isOsSandboxAvailable(options.osSandboxAvailable);
-  if (options.sandboxMode === "os_sandbox" && !sandboxAvailable) {
+  const backend =
+    options.sandboxMode === "os_sandbox"
+      ? await resolveSandboxBackend(options.osSandboxAvailable)
+      : "unsandboxed";
+  if (options.sandboxMode === "os_sandbox" && backend === "unsandboxed") {
     await rm(sandboxDir, { recursive: true, force: true }).catch(() => undefined);
     throw new SandboxConfigurationError(
       "sandbox_unavailable",
-      "OS sandbox was required (sandboxMode=os_sandbox), but sandbox-exec is unavailable.",
+      "Required OS sandbox is unavailable.",
     );
   }
-  const useOsSandbox = options.sandboxMode === "os_sandbox";
-
-  const envFingerprint = sha256Hex(
-    JSON.stringify({
-      platform: process.platform,
-      arch: process.arch,
-      node: process.version,
-      sandboxMode: options.sandboxMode,
-      useOsSandbox,
-      modes: options.commands.map((c) => c.networkMode ?? DEFAULT_VERIFICATION_NETWORK_MODE),
-    }),
-  );
+  const envFingerprint = sandboxFingerprint(backend, options.commands);
 
   const fullLog = new HeadTailBuffer(MAX_LOG_HEAD_BYTES, MAX_LOG_TAIL_BYTES);
   const executedCommandIds: string[] = [];
@@ -738,6 +759,38 @@ export async function runCommandsInVerificationSandbox(
     const realHomeDir = realpathSync(homeDir);
     const realTmpDir = realpathSync(tmpDir);
 
+    const wrap = (
+      executable: string,
+      args: readonly string[],
+      networkMode: VerificationNetworkMode,
+    ) => {
+      const policy = {
+        realDataDir,
+        realSandboxDir,
+        networkMode,
+        ...(options.daemonPorts ? { daemonPorts: options.daemonPorts } : {}),
+        ...(options.blockedSocketPaths ? { blockedSocketPaths: options.blockedSocketPaths } : {}),
+      };
+      switch (backend) {
+        case "linux-bwrap":
+          return {
+            executable: BWRAP_PATH,
+            args: [
+              ...buildLinuxBwrapArgs({ ...policy, cwd: realWorkspaceDir }),
+              executable,
+              ...args,
+            ],
+          };
+        case "macos-seatbelt":
+          return {
+            executable: MACOS_SANDBOX_EXEC_PATH,
+            args: ["-p", buildMacOsSbplProfile(policy), executable, ...args],
+          };
+        case "unsandboxed":
+          return { executable, args: [...args] };
+      }
+    };
+
     // Validate ALL workspace symlinks immediately after materialization and BEFORE any package install
     // so a malicious symlink (e.g. `node_modules -> /host/dir`) can never be followed or written to.
     validateSandboxWorkspaceSymlinks(realWorkspaceDir, realSandboxDir);
@@ -763,24 +816,7 @@ export async function runCommandsInVerificationSandbox(
         "--ignore-scripts",
         "--ignore-pnpmfile",
       ];
-      const installExecutable = useOsSandbox ? MACOS_SANDBOX_EXEC_PATH : "pnpm";
-      const installArgs = useOsSandbox
-        ? [
-            "-p",
-            buildMacOsSbplProfile({
-              realDataDir,
-              realSandboxDir,
-              networkMode: "none",
-              ...(options.daemonPorts ? { daemonPorts: options.daemonPorts } : {}),
-              ...(options.blockedSocketPaths
-                ? { blockedSocketPaths: options.blockedSocketPaths }
-                : {}),
-            }),
-            "pnpm",
-            ...pnpmArgs,
-          ]
-        : pnpmArgs;
-
+      const { executable: installExecutable, args: installArgs } = wrap("pnpm", pnpmArgs, "none");
       try {
         await execFileAsync(installExecutable, installArgs, {
           cwd: realWorkspaceDir,
@@ -851,23 +887,7 @@ export async function runCommandsInVerificationSandbox(
         ...(options.hostEnv ? { hostEnv: options.hostEnv } : {}),
       });
 
-      const executable = useOsSandbox ? MACOS_SANDBOX_EXEC_PATH : cmd.executable;
-      const args = useOsSandbox
-        ? [
-            "-p",
-            buildMacOsSbplProfile({
-              realDataDir,
-              realSandboxDir,
-              networkMode,
-              ...(options.daemonPorts ? { daemonPorts: options.daemonPorts } : {}),
-              ...(options.blockedSocketPaths
-                ? { blockedSocketPaths: options.blockedSocketPaths }
-                : {}),
-            }),
-            cmd.executable,
-            ...cmd.args,
-          ]
-        : [...cmd.args];
+      const { executable, args } = wrap(cmd.executable, cmd.args, networkMode);
 
       executedCommandIds.push(cmd.id);
       const header = Buffer.from(`\n=== [${cmd.id}] ${cmd.label} ===\n`, "utf8");
@@ -974,7 +994,7 @@ export async function runCommandsInVerificationSandbox(
       }
 
       if (
-        useOsSandbox &&
+        backend !== "unsandboxed" &&
         detectSandboxPolicyViolation({
           exitCode: exitRes.code,
           signal: exitRes.signal,

@@ -126,6 +126,7 @@ export function resolveMcpBridgeLaunchSpec(
     env: {
       [CONTROL_SOCKET_ENV]: controlSockPath,
       [CAPABILITY_TOKEN_ENV]: capabilityToken,
+      ...(capabilityToken.includes(".") ? { ANYPROJECTS_MCP_TOKEN: capabilityToken } : {}),
       ...(electron && !systemNode ? { [ELECTRON_RUN_AS_NODE_ENV]: "1" } : {}),
     },
   };

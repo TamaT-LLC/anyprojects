@@ -116,7 +116,14 @@ export function normalizeVerifiedRelativePath(rawPath: string): string | null {
   }
   const segments = trimmed.split("/");
   if (
-    segments.some((seg) => seg.length === 0 || seg === "." || seg === ".." || seg.includes("\0"))
+    segments.some(
+      (seg) =>
+        seg.toLowerCase() === "control.key" ||
+        seg.length === 0 ||
+        seg === "." ||
+        seg === ".." ||
+        seg.includes("\0"),
+    )
   ) {
     return null;
   }

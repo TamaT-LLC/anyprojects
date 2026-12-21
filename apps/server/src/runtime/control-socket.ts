@@ -13,10 +13,12 @@ import {
   type ForceInterruptParams,
   isControlSocketMethod,
   isDaemonDrainReady,
+  isWindowsNamedPipePath,
   type NotificationsPollParams,
   type NotificationsPollResult,
   parseControlSocketRequest,
 } from "@anyprojects/contracts";
+import { AUTH_LINE_BYTES, ServerHandshake } from "@anyprojects/contracts/ipc-auth";
 import { monotonicFactory } from "ulid";
 import { validateUdsSocketPathLength } from "../mcp/uds-mcp-server.js";
 
@@ -190,6 +192,9 @@ export interface ControlSocketTransport {
 }
 
 export interface ControlSocketServerOptions {
+  readonly secret?: Buffer;
+  readonly allowPosixV1Fallback?: boolean;
+  readonly authTimeoutMs?: number;
   readonly controller: ControlSocketDaemonController;
   readonly notifications: DesktopNotificationHub;
   readonly platform?: NodeJS.Platform;
@@ -270,7 +275,7 @@ export class ControlSocketServer {
   private server: Server | null = null;
   private sockPath: string | null = null;
 
-  constructor(options: ControlSocketServerOptions) {
+  constructor(private readonly options: ControlSocketServerOptions) {
     this.controller = options.controller;
     this.notifications = options.notifications;
     this.platform = options.platform ?? process.platform;
@@ -377,7 +382,7 @@ export class ControlSocketServer {
       return;
     }
     validateUdsSocketPathLength(sockPath, this.platform);
-    if (existsSync(sockPath)) {
+    if (!isWindowsNamedPipePath(sockPath) && existsSync(sockPath)) {
       await rm(sockPath, { force: true });
     }
     const server = createNetServer((socket) => {
@@ -390,7 +395,7 @@ export class ControlSocketServer {
         resolve();
       });
     });
-    await chmod(sockPath, SOCKET_FILE_MODE);
+    if (!isWindowsNamedPipePath(sockPath)) await chmod(sockPath, SOCKET_FILE_MODE);
     this.server = server;
     this.sockPath = sockPath;
   }
@@ -417,7 +422,7 @@ export class ControlSocketServer {
     }
     const sockPath = this.sockPath;
     this.sockPath = null;
-    if (sockPath) {
+    if (sockPath && !isWindowsNamedPipePath(sockPath)) {
       await rm(sockPath, { force: true });
     }
   }
@@ -467,6 +472,22 @@ export class ControlSocketServer {
       this.transports.delete(socket);
       socket.destroy();
     });
+    const legacyAllowed =
+      process.platform !== "win32" &&
+      this.platform !== "win32" &&
+      !isWindowsNamedPipePath(this.sockPath ?? "") &&
+      this.options.allowPosixV1Fallback !== false;
+    let ready = legacyAllowed && !this.options.secret;
+    const auth = new ServerHandshake({
+      channel: "control",
+      lookup: (id) => (id === "control" ? this.options.secret : undefined),
+      write: (line) => state.sendRaw(line),
+      expire: () => session.close(),
+      timeoutMs: this.options.authTimeoutMs,
+    });
+    if (ready) auth.close();
+    state.onClose(() => auth.close());
+    const limit = () => (ready ? MAX_LINE_BYTES : AUTH_LINE_BYTES);
     let buffer = "";
     let pendingBytes = 0;
     let rejectingInput = false;
@@ -491,7 +512,7 @@ export class ControlSocketServer {
       pendingBytes += Buffer.byteLength(chunk, "utf8");
       let newline = buffer.indexOf("\n", searchFrom);
       if (newline === -1) {
-        if (pendingBytes > MAX_LINE_BYTES) {
+        if (pendingBytes > limit()) {
           closeAfterPendingLines();
         }
         return;
@@ -500,11 +521,34 @@ export class ControlSocketServer {
       while (newline >= 0) {
         const line = buffer.slice(start, newline);
         start = newline + 1;
-        if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
+        if (Buffer.byteLength(line, "utf8") > limit()) {
           closeAfterPendingLines();
           return;
         }
         if (line.trim().length > 0) {
+          if (!ready) {
+            const result = auth.receive(line);
+            if (result === "denied" || (result === "legacy" && !legacyAllowed)) {
+              state.send({
+                kind: "response",
+                id: "",
+                method: null,
+                ok: false,
+                error: { code: "UNAUTHORIZED", message: "Unauthorized" },
+              });
+              closeAfterPendingLines();
+              return;
+            }
+            if (result !== "legacy") {
+              ready = result !== "pending";
+              newline = buffer.indexOf("\n", start);
+              continue;
+            }
+            if (parseControlSocketRequest(line)) {
+              ready = true;
+              auth.close();
+            }
+          }
           chain = chain.then(() => session.handleLine(line)).catch(() => session.close());
         }
         newline = buffer.indexOf("\n", start);
@@ -515,7 +559,7 @@ export class ControlSocketServer {
       } else {
         buffer = buffer.slice(start);
         pendingBytes = Buffer.byteLength(buffer, "utf8");
-        if (pendingBytes > MAX_LINE_BYTES) {
+        if (pendingBytes > limit()) {
           closeAfterPendingLines();
         }
       }

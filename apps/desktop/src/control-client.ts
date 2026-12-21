@@ -1,4 +1,5 @@
 import { createConnection, type Socket } from "node:net";
+import { dirname, join } from "node:path";
 import {
   type ControlSocketErrorCode,
   type ControlSocketMethod,
@@ -11,11 +12,13 @@ import {
   type DrainBeginParams,
   encodeControlSocketLine,
   type ForceInterruptParams,
+  isWindowsNamedPipePath,
   type NotificationsPollParams,
   type NotificationsPollResult,
   parseControlSocketServerMessage,
   type ShutdownParams,
 } from "@anyprojects/contracts";
+import { authenticateClient, readControlSecret } from "@anyprojects/contracts/ipc-auth";
 
 /**
  * NDJSON client for the daemon `control.sock` (docs/02-backend-and-data-spec.md §1). This is the
@@ -49,6 +52,11 @@ export class ControlClientError extends Error {
 export type SocketFactory = (socketPath: string) => Socket | null;
 
 export interface ControlClientOptions {
+  readonly dataDir?: string;
+  readonly secretKeyPath?: string;
+  readonly loadSecret?: () => Promise<Buffer | null> | Buffer | null;
+  readonly platform?: NodeJS.Platform;
+  readonly allowPosixV1Fallback?: boolean;
   readonly socketPath: string;
   readonly requestTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
@@ -56,6 +64,17 @@ export interface ControlClientOptions {
   readonly createRequestId?: () => string;
 }
 
+type ConnectionOptions = Required<
+  Pick<
+    ControlClientOptions,
+    | "socketPath"
+    | "requestTimeoutMs"
+    | "connectTimeoutMs"
+    | "createRequestId"
+    | "loadSecret"
+    | "allowPosixV1Fallback"
+  >
+>;
 interface PendingRequest {
   readonly method: ControlSocketMethod;
   readonly resolve: (result: unknown) => void;
@@ -76,7 +95,7 @@ class ControlConnection {
 
   private constructor(
     private readonly socket: Socket,
-    private readonly options: Required<Omit<ControlClientOptions, "createSocket">>,
+    private readonly options: ConnectionOptions,
   ) {
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => this.handleData(chunk));
@@ -86,35 +105,57 @@ class ControlConnection {
     socket.on("close", () => this.finish(null));
   }
 
-  static open(
-    options: Required<Omit<ControlClientOptions, "createSocket">>,
+  static async open(
+    options: ConnectionOptions,
     createSocket: SocketFactory,
   ): Promise<ControlConnection> {
-    return new Promise((resolve, reject) => {
-      const socket = createSocket(options.socketPath);
-      if (!socket) {
-        reject(
-          new ControlClientError("CONNECT_FAILED", "ENOENT: daemon endpoint not published yet"),
+    let secret: Buffer | null;
+    try {
+      secret = await options.loadSecret();
+    } catch {
+      throw new ControlClientError("UNAUTHORIZED", "Invalid control key");
+    }
+    if (!secret && !options.allowPosixV1Fallback)
+      throw new ControlClientError("UNAUTHORIZED", "Missing control key");
+    const connect = () =>
+      new Promise<Socket>((resolve, reject) => {
+        const socket = createSocket(options.socketPath);
+        if (!socket) {
+          reject(
+            new ControlClientError("CONNECT_FAILED", "ENOENT: daemon endpoint not published yet"),
+          );
+          return;
+        }
+        const fail = (message: string) => {
+          clearTimeout(timer);
+          socket.removeAllListeners();
+          socket.destroy();
+          reject(new ControlClientError("CONNECT_FAILED", message));
+        };
+        const timer = setTimeout(
+          () => fail(`connect to ${options.socketPath} timed out`),
+          options.connectTimeoutMs,
         );
-        return;
-      }
-      const fail = (message: string) => {
-        clearTimeout(timer);
-        socket.removeAllListeners();
-        socket.destroy();
-        reject(new ControlClientError("CONNECT_FAILED", message));
-      };
-      const timer = setTimeout(
-        () => fail(`connect to ${options.socketPath} timed out`),
-        options.connectTimeoutMs,
-      );
-      socket.once("error", (error) => fail(`connect to ${options.socketPath}: ${error.message}`));
-      socket.once("connect", () => {
-        clearTimeout(timer);
-        socket.removeAllListeners("error");
-        resolve(new ControlConnection(socket, options));
+        socket.once("error", (error) => fail(`connect to ${options.socketPath}: ${error.message}`));
+        socket.once("connect", () => {
+          clearTimeout(timer);
+          socket.removeAllListeners("error");
+          resolve(socket);
+        });
       });
-    });
+    const socket = await connect();
+    if (secret) {
+      const result = await authenticateClient(
+        socket,
+        "control",
+        { keyId: "control", secret },
+        options.allowPosixV1Fallback,
+      ).catch(() => {
+        throw new ControlClientError("UNAUTHORIZED", "Control authentication failed");
+      });
+      if (result === "legacy") return new ControlConnection(await connect(), options);
+    }
+    return new ControlConnection(socket, options);
   }
 
   get isOpen(): boolean {
@@ -334,7 +375,7 @@ export interface DaemonControl {
  * connection because push lines are bound to the connection that subscribed.
  */
 export class ControlClient implements DaemonControl {
-  private readonly options: Required<Omit<ControlClientOptions, "createSocket">>;
+  private readonly options: ConnectionOptions;
   private readonly createSocket: SocketFactory;
   private connection: Promise<ControlConnection> | null = null;
   private readonly subscriptions = new Set<NotificationSubscription>();
@@ -343,6 +384,18 @@ export class ControlClient implements DaemonControl {
     let nextRequestSeq = 0;
     this.options = {
       socketPath: options.socketPath,
+      allowPosixV1Fallback:
+        process.platform !== "win32" &&
+        options.platform !== "win32" &&
+        !isWindowsNamedPipePath(options.socketPath) &&
+        options.allowPosixV1Fallback !== false,
+      loadSecret:
+        options.loadSecret ??
+        (() =>
+          readControlSecret(
+            options.secretKeyPath ??
+              join(options.dataDir ?? dirname(options.socketPath), "secrets", "control.key"),
+          )),
       requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_CONTROL_REQUEST_TIMEOUT_MS,
       connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONTROL_CONNECT_TIMEOUT_MS,
       createRequestId:

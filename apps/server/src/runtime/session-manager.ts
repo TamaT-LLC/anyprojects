@@ -698,7 +698,11 @@ function areCommandRawInputPathsWithinWorktree(rawInput: unknown, worktreePath: 
   return true;
 }
 
-export type PermissionPolicyOutcome = "auto_allow" | "deny_coordinator" | "escalate";
+export type PermissionPolicyOutcome =
+  | "deny_secret"
+  | "auto_allow"
+  | "deny_coordinator"
+  | "escalate";
 
 function isLocalWorktreeCommand(rawInput: unknown, worktree: string): boolean {
   const inspection = inspectCommandForAutoWorktree(rawInput);
@@ -796,6 +800,7 @@ export function evaluatePermissionPolicy(params: {
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
   readonly protectedFolderRoots?: readonly string[];
+  readonly secretsDir?: string;
   readonly readOnly?: boolean;
   /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
   readonly trustLevel?: TrustLevel;
@@ -809,6 +814,21 @@ export function evaluatePermissionPolicy(params: {
     ...(params.mcpServer !== undefined ? { mcpServer: params.mcpServer } : {}),
     hasExplicitToolName,
   });
+
+  const input = JSON.stringify(params.rawInput) ?? "";
+  if (
+    /\bcontrol\.key\b/i.test(input) ||
+    (params.secretsDir &&
+      (input.includes(params.secretsDir) ||
+        targetsProtectedFolder(
+          params.rawInput,
+          params.toolKind === "execute",
+          params.worktreePath,
+          [params.secretsDir],
+        )))
+  ) {
+    return "deny_secret";
+  }
 
   if (isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName)) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
@@ -7411,6 +7431,7 @@ export class SessionManager {
         const policy = attachmentViolation
           ? "deny_coordinator"
           : evaluatePermissionPolicy({
+              secretsDir: join(this.dataDir, "secrets"),
               permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
               role,
               toolName: event.toolName,
@@ -7438,6 +7459,10 @@ export class SessionManager {
           break;
         }
 
+        if (policy === "deny_secret") {
+          session.client.resolvePermission(event.requestId, { decision: "denied" });
+          break;
+        }
         if (policy === "deny_coordinator") {
           session.client.resolvePermission(event.requestId, { decision: "denied" });
           const subject = role === "coordinator" ? "Coordinator" : "read-only worker";

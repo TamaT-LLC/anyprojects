@@ -10,15 +10,16 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createConnection } from "node:net";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type ServerFrame,
 } from "@anyprojects/contracts";
-import { COORDINATOR_TOOLS } from "@anyprojects/mcp-bridge";
+import { COORDINATOR_TOOLS, resolveMcpBridgeCliPath } from "@anyprojects/mcp-bridge";
+import { forwardUdsRequest } from "@anyprojects/mcp-bridge/cli";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { createIsolatedGitEnv } from "../src/git/index.js";
@@ -95,7 +96,7 @@ function writePhase78MockAcpScript(dir: string): string {
   const scriptPath = join(dir, "mock-p78-acp.mjs");
   const script = `
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import {forwardUdsRequest} from ${JSON.stringify(pathToFileURL(resolveMcpBridgeCliPath()).href)};
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -110,34 +111,7 @@ function callMcpTool(name, args) {
   if (!mcpSock || !mcpToken) {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
-    const sock = createConnection(mcpSock);
-    let buf = "";
-    const id = rpcCounter++;
-    sock.setEncoding("utf8");
-    sock.on("connect", () => {
-      sock.write(JSON.stringify({
-        id,
-        token: mcpToken,
-        method: "tools/call",
-        params: { name, arguments: args },
-      }) + "\\n");
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf("\\n");
-      if (nl >= 0) {
-        const line = buf.slice(0, nl);
-        sock.end();
-        try {
-          resolve(JSON.parse(line));
-        } catch {
-          resolve(null);
-        }
-      }
-    });
-    sock.on("error", () => resolve(null));
-  });
+  return forwardUdsRequest(mcpSock,{id:rpcCounter++,token:mcpToken,method:"tools/call",params:{name,arguments:args}}).catch(()=>null);
 }
 
 async function waitForFile(filePath, timeoutMs = 8000) {
@@ -458,53 +432,22 @@ function attachUnsandboxedAutoApprover(
   };
 }
 
-function callUdsMcpTool(
+async function callUdsMcpTool(
   sockPath: string,
   token: string,
   name: string,
   args: Record<string, unknown>,
 ): Promise<{ readonly isError: boolean; readonly payload: Record<string, unknown> }> {
-  return new Promise((resolve, reject) => {
-    const sock = createConnection(sockPath);
-    let buf = "";
-    sock.setEncoding("utf8");
-    sock.on("connect", () => {
-      sock.write(
-        `${JSON.stringify({
-          id: 1,
-          token,
-          method: "tools/call",
-          params: { name, arguments: args },
-        })}\n`,
-      );
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf("\n");
-      if (nl >= 0) {
-        const parsed = JSON.parse(buf.slice(0, nl)) as {
-          readonly result?: {
-            readonly isError?: boolean;
-            readonly structuredContent?: Record<string, unknown>;
-          };
-          readonly error?: { readonly code: number; readonly message: string };
-        };
-        sock.end();
-        if (parsed.error) {
-          resolve({
-            isError: true,
-            payload: { error: String(parsed.error.code), message: parsed.error.message },
-          });
-          return;
-        }
-        resolve({
-          isError: parsed.result?.isError === true,
-          payload: parsed.result?.structuredContent ?? {},
-        });
-      }
-    });
-    sock.on("error", reject);
+  const { result, error } = await forwardUdsRequest(sockPath, {
+    id: 1,
+    token,
+    method: "tools/call",
+    params: { name, arguments: args },
   });
+  if (error)
+    return { isError: true, payload: { error: String(error.code), message: error.message } };
+  const response = result as { isError?: boolean; structuredContent?: Record<string, unknown> };
+  return { isError: response?.isError === true, payload: response?.structuredContent ?? {} };
 }
 
 function requireMcp(server: AnyProjectsServerHandle): {
