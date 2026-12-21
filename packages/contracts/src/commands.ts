@@ -127,6 +127,7 @@ export interface MoveChatCommand {
 export const MAX_INITIAL_REPOSITORIES = 64;
 
 export interface CreateProjectCommand {
+  readonly primaryKind?: ProjectRepositoryKind;
   readonly additionalRepositories?: readonly {
     rootPath: string;
     checkoutIdentity: string;

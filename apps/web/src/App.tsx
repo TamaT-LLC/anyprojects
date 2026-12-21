@@ -1686,9 +1686,7 @@ export function App() {
     }
     return matched;
   });
-  const repositories = createMemo(() =>
-    projectFolders().filter((repo) => repo.kind !== "reference"),
-  );
+  const repositories = createMemo(() => projectFolders().filter((repo) => repo.kind !== "folder"));
   const primaryRepository = createMemo(() => {
     const first = repositories()[0];
     return first?.isPrimary ? first : undefined;
@@ -2650,7 +2648,7 @@ export function App() {
 
   const handleRequestDiff = () => {
     const threadId = reviewThread()?.id;
-    if (!threadId) {
+    if (!threadId || !reviewRepository()) {
       return;
     }
     wsClient?.requestDiff(threadId);
@@ -3285,7 +3283,7 @@ export function App() {
             isConnected={isConnected()}
             openNewProjectTick={openNewProjectTick()}
             startWithRepository={startWithRepository()}
-            repositories={repositories()}
+            repositories={projectFolders()}
             projectCreateReset={projectCreateReset()}
             creatingProject={creatingProject()}
             projectCreateError={projectCreateError()}
@@ -3429,7 +3427,7 @@ export function App() {
                   loadingProject={
                     !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
                   }
-                  repositories={repositories()}
+                  repositories={projectFolders()}
                   resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
                   renderSharedFilePreview={renderSharedFilePreview}
                   onOpenTour={openTour}

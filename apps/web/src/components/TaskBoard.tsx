@@ -278,7 +278,9 @@ function TaskCard(props: {
                   <Show
                     when={
                       !assignedThread()?.readOnly &&
-                      props.repositories.some((r) => r.id === assignedThread()?.repoId) &&
+                      props.repositories.some(
+                        (r) => r.kind !== "folder" && r.id === assignedThread()?.repoId,
+                      ) &&
                       props.onOpenThreadDiff
                     }
                   >

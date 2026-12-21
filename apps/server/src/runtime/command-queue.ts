@@ -223,6 +223,7 @@ export function normalizeClientCommand(
   options?: {
     readonly skipHistoricalValidation?: boolean;
     readonly checkoutIdentity?: string | undefined;
+    readonly primaryKind?: "git" | "folder";
     readonly additionalRepositories?: NonNullable<CreateProjectCommand["additionalRepositories"]>;
     readonly findActiveTurnForThread?: (threadId: string) => Turn | undefined;
   },
@@ -251,6 +252,7 @@ export function normalizeClientCommand(
     case "CreateProject": {
       return {
         type: "CreateProject",
+        primaryKind: options?.primaryKind ?? "git",
         ...(options?.additionalRepositories?.length
           ? { additionalRepositories: options.additionalRepositories }
           : {}),
@@ -279,7 +281,7 @@ export function normalizeClientCommand(
         rootPath: payload.rootPath,
         ...(options?.checkoutIdentity ? { checkoutIdentity: options.checkoutIdentity } : {}),
         defaultBaseBranch:
-          payload.kind === "reference" ? "" : payload.defaultBaseBranch?.trim() || "main",
+          payload.kind === "folder" ? "" : payload.defaultBaseBranch?.trim() || "main",
       };
     case "DetachRepository":
     case "SetPrimaryRepository":
@@ -1055,7 +1057,6 @@ export class CommandQueue {
     return this.getRepositoriesForProject(projectId).map((repo) => ({
       ...repo,
       kind: repo.kind ?? "git",
-      ...(repo.kind === "reference" ? { readOnly: true } : {}),
     }));
   }
 
@@ -1397,11 +1398,7 @@ export class CommandQueue {
     const state = this.state;
     for (const repo of Object.values(state.repositories)) {
       this.setRepositoryIndex(repo);
-      if (
-        repo.kind !== "reference" &&
-        repo.isPrimary &&
-        !this.primaryRepoByProject.has(repo.projectId)
-      ) {
+      if (repo.isPrimary && !this.primaryRepoByProject.has(repo.projectId)) {
         this.primaryRepoByProject.set(repo.projectId, repo);
       }
     }
@@ -1455,7 +1452,7 @@ export class CommandQueue {
           if (repository) {
             const nextRepo = nextState.repositories[repository.id] ?? repository;
             this.setRepositoryIndex(nextRepo);
-            if (nextRepo.kind !== "reference" && nextRepo.isPrimary) {
+            if (nextRepo.isPrimary) {
               this.primaryRepoByProject.set(nextRepo.projectId, nextRepo);
             }
           }
@@ -1493,12 +1490,7 @@ export class CommandQueue {
             }
           }
           const primary = primaryRepoId ? nextState.repositories[primaryRepoId] : undefined;
-          if (
-            primary &&
-            primary.kind !== "reference" &&
-            primary.projectId === event.projectId &&
-            primary.isPrimary
-          ) {
+          if (primary && primary.projectId === event.projectId && primary.isPrimary) {
             this.primaryRepoByProject.set(event.projectId, primary);
           } else {
             this.primaryRepoByProject.delete(event.projectId);
@@ -2365,6 +2357,7 @@ export class CommandQueue {
     // ファイルシステムで検証した値だけを使い、クライアントの自己申告は受け取らない。
     checkoutIdentity?: string,
     additionalRepositories: NonNullable<CreateProjectCommand["additionalRepositories"]> = [],
+    primaryKind: "git" | "folder" = "git",
   ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (this.rejectingExternal) {
@@ -2419,6 +2412,7 @@ export class CommandQueue {
         {
           checkoutIdentity,
           additionalRepositories,
+          primaryKind,
           findActiveTurnForThread: (tid) => this.getActiveTurnForThread(tid),
         },
       );

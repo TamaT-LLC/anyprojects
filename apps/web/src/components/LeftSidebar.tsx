@@ -552,15 +552,11 @@ export function buildWorkerThreadInput(
   if (projectId !== loadedProjectId || !draft.title.trim()) return undefined;
   const repoId =
     draft.repoId === undefined
-      ? (repositories.find(
-          (repo) => repo.kind !== "reference" && repo.projectId === projectId && repo.isPrimary,
-        )?.id ?? null)
+      ? (repositories.find((repo) => repo.projectId === projectId && repo.isPrimary)?.id ?? null)
       : draft.repoId;
   if (
     repoId !== null &&
-    !repositories.some(
-      (repo) => repo.kind !== "reference" && repo.projectId === projectId && repo.id === repoId,
-    )
+    !repositories.some((repo) => repo.projectId === projectId && repo.id === repoId)
   )
     return undefined;
   const model = draft.model.trim();
@@ -569,7 +565,10 @@ export function buildWorkerThreadInput(
     repoId,
     title: draft.title.trim(),
     preferredEngine: draft.engine,
-    createWorktree: !!repoId && draft.createWorktree,
+    createWorktree:
+      !!repoId &&
+      repositories.find((r) => r.id === repoId)?.kind !== "folder" &&
+      draft.createWorktree,
     ...(model.length > 0 ? { model } : {}),
     ...(effort.length > 0 ? { effort } : {}),
   };
@@ -1647,8 +1646,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <Show
                             when={
                               loaded() &&
-                              props.repositories.length > 0 &&
-                              threadDraft().repoId !== null
+                              props.repositories.some(
+                                (r) =>
+                                  r.kind !== "folder" &&
+                                  (threadDraft().repoId === undefined
+                                    ? r.isPrimary
+                                    : r.id === threadDraft().repoId),
+                              )
                             }
                           >
                             <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">

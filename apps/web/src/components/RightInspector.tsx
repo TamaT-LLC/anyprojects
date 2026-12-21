@@ -451,8 +451,19 @@ export function RightInspector(props: RightInspectorProps) {
   );
 
   const gitRepositories = createMemo(() =>
-    props.repositories.filter((repo) => repo.kind !== "reference"),
+    props.repositories.filter((repo) => repo.kind !== "folder"),
   );
+  const reviewFolder = createMemo(() => {
+    const thread = props.reviewThread;
+    return (
+      thread?.role === "worker" &&
+      props.repositories.find(
+        (repo) =>
+          repo.kind === "folder" &&
+          (thread.repoId === undefined ? repo.isPrimary : thread.repoId === repo.id),
+      )
+    );
+  });
   const hasReviewRepository = createMemo(() =>
     gitRepositories().some((repo) =>
       props.reviewThread?.repoId === undefined
@@ -824,7 +835,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "tasks"}>
               <LazyPanelBoundary label={tr("Loading tasks…")}>
                 <TaskBoard
-                  repositories={gitRepositories()}
+                  repositories={props.repositories}
                   tasks={props.tasks}
                   comparisons={activeComparisons()}
                   onSelectArena={props.onSelectArena}
@@ -935,7 +946,7 @@ export function RightInspector(props: RightInspectorProps) {
                   <For each={reviewThreadsList()}>
                     {(thread) => (
                       <option value={thread.id} selected={thread.id === props.reviewThread?.id}>
-                        {thread.title} · {threadTarget(thread, gitRepositories())} ·{" "}
+                        {thread.title} · {threadTarget(thread, props.repositories)} ·{" "}
                         {ENGINE_META[thread.preferredEngine].label}
                       </option>
                     )}
@@ -998,16 +1009,31 @@ export function RightInspector(props: RightInspectorProps) {
                       )}
                     </Show>
                     <p>
-                      {props.reviewThread?.repoId
-                        ? tr("Reconnect this repository to review changes.")
-                        : tr("Workspace files have no Git diff or pull requests.")}
+                      {reviewFolder()
+                        ? tr(
+                            "Local folder — files are edited directly in place (no Git diff or pull requests).",
+                          )
+                        : props.reviewThread?.repoId
+                          ? tr("Reconnect this repository to review changes.")
+                          : tr("Workspace files have no Git diff or pull requests.")}
                     </p>
-                    <Show when={reviewWorkspacePath()}>
-                      {(path) => (
-                        <div>
-                          <p>{tr("Local folder · Created on first use")}</p>
-                          <code class="block select-all break-all text-zinc-200">{path()}</code>
-                        </div>
+                    <Show
+                      when={reviewFolder()}
+                      fallback={
+                        <Show when={reviewWorkspacePath()}>
+                          {(path) => (
+                            <div>
+                              <p>{tr("Local folder · Created on first use")}</p>
+                              <code class="block select-all break-all text-zinc-200">{path()}</code>
+                            </div>
+                          )}
+                        </Show>
+                      }
+                    >
+                      {(folder) => (
+                        <code class="block select-all break-all text-zinc-200">
+                          {folder().rootPath}
+                        </code>
                       )}
                     </Show>
                   </div>

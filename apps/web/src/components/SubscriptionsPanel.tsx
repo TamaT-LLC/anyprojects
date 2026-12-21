@@ -92,7 +92,7 @@ export function inferGithubRepoSlugs(
   for (const repo of [...(repositories ?? [])].sort(
     (a, b) => Number(b.isPrimary) - Number(a.isPrimary),
   )) {
-    if (repo.kind === "reference") continue;
+    if (repo.kind === "folder") continue;
     const slug = GITHUB_PATH.exec(repo.rootPath)?.[1];
     if (
       slug &&

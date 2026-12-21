@@ -1271,15 +1271,15 @@ export const en = {
   "Select repositories or folders": "Select repositories or folders",
   "Select repository or folder": "Select repository or folder",
   "Cannot open folder: {p0}": "Cannot open folder: {p0}",
-  "Reference folder (read-only)": "Reference folder (read-only)",
-  "Reference (read-only)": "Reference (read-only)",
-  "Reference · Read-only": "Reference · Read-only",
-  "Add as read-only reference folder (no Git required)":
-    "Add as read-only reference folder (no Git required)",
-  "Choose Git repositories or read-only reference folders, or start in a private workspace.":
-    "Choose Git repositories or read-only reference folders, or start in a private workspace.",
+  "Local folder": "Local folder",
+  "Local folder — files are edited directly in place (no Git diff or pull requests).":
+    "Local folder — files are edited directly in place (no Git diff or pull requests).",
+  "New Workers use the primary target by default. Workers edit local folders directly.":
+    "New Workers use the primary target by default. Workers edit local folders directly.",
+  "Choose Git repositories or local folders, or start in a private workspace.":
+    "Choose Git repositories or local folders, or start in a private workspace.",
   "Local repository or folder path": "Local repository or folder path",
-  "Repositories and reference folders": "Repositories and reference folders",
+  "Repositories and local folders": "Repositories and local folders",
   "Git repository": "Git repository",
   Guides: "Guides",
   "Help for {p0}": "Help for {p0}",
@@ -3210,15 +3210,15 @@ export const ja = {
   "Select repositories or folders": "リポジトリまたはフォルダを選択",
   "Select repository or folder": "リポジトリまたはフォルダを選択",
   "Cannot open folder: {p0}": "フォルダを開けません（{p0}）",
-  "Reference folder (read-only)": "参照フォルダ（読み取り専用）",
-  "Reference (read-only)": "参照専用",
-  "Reference · Read-only": "参照専用 · 読み取り専用",
-  "Add as read-only reference folder (no Git required)":
-    "参照専用フォルダとして追加（Git 不要・読み取り専用）",
-  "Choose Git repositories or read-only reference folders, or start in a private workspace.":
-    "Git リポジトリや読み取り専用の参照フォルダを選べます。何も選ばずに専用ワークスペースで始めることもできます。",
+  "Local folder": "ローカルフォルダ",
+  "Local folder — files are edited directly in place (no Git diff or pull requests).":
+    "ローカルフォルダ — フォルダ内のファイルを直接編集します（Git 差分やプルリクエストはありません）。",
+  "New Workers use the primary target by default. Workers edit local folders directly.":
+    "新しい Worker は既定でメインの作業先を使います。ローカルフォルダではファイルを直接編集します。",
+  "Choose Git repositories or local folders, or start in a private workspace.":
+    "Git リポジトリやローカルフォルダを選択できます。何も選ばずに専用ワークスペースで始めることもできます。",
   "Local repository or folder path": "ローカルリポジトリまたはフォルダのパス",
-  "Repositories and reference folders": "リポジトリと参照フォルダ",
+  "Repositories and local folders": "リポジトリとローカルフォルダ",
   "Git repository": "Git リポジトリ",
   Guides: "目的別ガイド",
   "Help for {p0}": "{p0} のヘルプ",

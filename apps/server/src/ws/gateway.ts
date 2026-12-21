@@ -427,7 +427,7 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
     case "AttachRepository":
       if (
         !isNonEmptyString(payload.rootPath) ||
-        (payload.kind !== undefined && payload.kind !== "git" && payload.kind !== "reference")
+        (payload.kind !== undefined && payload.kind !== "git" && payload.kind !== "folder")
       )
         throw new CommandQueueError("INVALID_COMMAND", "Invalid folder path or kind");
       break;
@@ -3412,6 +3412,7 @@ export class WsGateway {
             `Select a primary repository and up to ${MAX_INITIAL_REPOSITORIES - 1} additional repositories.`,
           );
       }
+      let primaryKind: "git" | "folder" = "git";
       let checkoutIdentity: string | undefined;
       if (
         (payload.type === "AttachRepository" ||
@@ -3427,10 +3428,12 @@ export class WsGateway {
         const base = payload.defaultBaseBranch?.trim() || "main";
         const options = { disallowedRoots: this.disallowedRoots };
         if (payload.type === "AttachRepository") {
-          const resolved = await resolveProjectFolderOrRepository(payload.rootPath, base, roots, {
-            ...options,
-            ...(payload.kind ? { forceKind: payload.kind } : {}),
-          });
+          const resolved = await resolveProjectFolderOrRepository(
+            payload.rootPath,
+            base,
+            roots,
+            options,
+          );
           payload = {
             ...payload,
             rootPath: resolved.rootPath,
@@ -3452,16 +3455,16 @@ export class WsGateway {
             }
           });
           const seen = new Set<string>();
-          const { rootPath, ...project } = payload;
-          payload = project;
+
           for (const outcome of outcomes) {
             if (outcome instanceof Error) throw outcome;
             if (seen.has(outcome.rootPath))
               throw new Error(`${outcome.rootPath} — This repository is already selected`);
             seen.add(outcome.rootPath);
-            if (outcome.kind === "git" && !checkoutIdentity) {
+            if (!checkoutIdentity) {
+              primaryKind = outcome.kind;
               checkoutIdentity = outcome.checkoutIdentity;
-              payload = { ...project, rootPath: outcome.rootPath };
+              payload = { ...payload, rootPath: outcome.rootPath };
             } else additionalRepositories.push(outcome);
           }
         }
@@ -3535,6 +3538,7 @@ export class WsGateway {
           undefined,
           checkoutIdentity,
           additionalRepositories,
+          primaryKind,
         );
       }
       this.sendFrame(client.ws, {

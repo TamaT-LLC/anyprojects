@@ -47,11 +47,12 @@ export function RepositorySelect(props: {
         disabled={props.disabled}
         onChange={(ev) => props.onChange(ev.currentTarget.value || null)}
       >
-        <For each={props.repositories.filter((repo) => repo.kind !== "reference")}>
+        <For each={props.repositories.filter((repo) => !props.gitOnly || repo.kind !== "folder")}>
           {(repo) => (
             <option value={repo.id} selected={selected() === repo.id} title={repo.rootPath}>
               {repositoryName(repo, props.repositories)}
-              {repo.isPrimary ? " · Primary" : ""}
+              {repo.kind === "folder" ? ` · ${tr("Local folder")}` : ""}
+              {repo.isPrimary ? ` · ${tr("Primary")}` : ""}
             </option>
           )}
         </For>

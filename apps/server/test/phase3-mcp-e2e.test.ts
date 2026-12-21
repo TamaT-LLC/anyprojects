@@ -1,5 +1,16 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,7 +20,7 @@ import {
   WORKER_TOOL_NAMES,
 } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resolveReferenceFolderRoot } from "../src/git/worktree.js";
+import { resolveLocalFolderRoot } from "../src/git/worktree.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -36,7 +47,7 @@ function createTempGitRepo(baseDir: string): string {
 function writeSilentMockAcp(dir: string): string {
   const scriptPath = join(dir, "mock-silent-acp.mjs");
   const script = `
-import { writeFileSync } from "node:fs";
+import { existsSync,writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -83,6 +94,16 @@ rl.on("line", (line) => {
   }
   if (msg.method === "session/prompt") {
     const text = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("");
+    if (text.includes("FIRST_FOLDER_WRITE")) {
+      writeFileSync("first.txt",process.cwd());
+      const interval=setInterval(()=>{
+        if(!existsSync("release.txt"))return;
+        clearInterval(interval);
+        send({jsonrpc:"2.0",id:msg.id,result:{stopReason:"end_turn"}});
+      },20);
+      return;
+    }
+    if (text.includes("SECOND_FOLDER_WRITE")) writeFileSync("second.txt",process.cwd());
     if (text.includes("MAKE_REVIEW_CHANGE")) writeFileSync("review-change.txt", "checkpoint content");
     const review = text.match(/READ_REVIEW_FILES (\\[.*?\\])/);
     if (review) {
@@ -115,7 +136,7 @@ rl.on("line", (line) => {
       method: "session/update",
       params: {
         sessionId: msg.params.sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } },
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: text.includes("SHOW_FOLDER_CWD") ? process.cwd() : "Done" } },
       },
     });
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
@@ -340,6 +361,120 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
   }
 
+  it("接続後に同名のフォルダへ差し替えても MCP 読み取り権限が移らない", async () => {
+    const { server, coordBridge } = await setupProject();
+    const parent = makeTempDir("ap-swap-");
+    const path = join(parent, "docs");
+    mkdirSync(path);
+    const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(path);
+    await server.commandQueue.enqueueClientCommand(
+      "attach",
+      {
+        type: "AttachRepository",
+        projectId: "proj-mcp",
+        repoId: "local",
+        rootPath,
+        kind: "folder",
+      },
+      undefined,
+      checkoutIdentity,
+    );
+    const list = () => coordBridge.callTool("list_files", { repoId: "local" });
+    expect((await list()).isError).toBe(false);
+    renameSync(path, join(parent, "previous"));
+    mkdirSync(path);
+    expect((await list()).isError).toBe(true);
+  });
+
+  it("ローカルフォルダで書き込みを直列化し、読み取りは並列に実行して Coordinator を隔離する", async () => {
+    const { dir, server, coordBridge } = await setupProject();
+    const queue = server.commandQueue,
+      projectId = "proj-mcp";
+    const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir("ap-local-"));
+    await queue.enqueueClientCommand(
+      "attach",
+      { type: "AttachRepository", projectId, repoId: "local", rootPath, kind: "folder" },
+      undefined,
+      checkoutIdentity,
+    );
+    await queue.enqueueClientCommand("primary", {
+      type: "SetPrimaryRepository",
+      projectId,
+      repoId: "local",
+    });
+    writeFileSync(join(rootPath, "keep.txt"), "keep");
+    expect((await coordBridge.callTool("list_files")).payload["files"]).toEqual(["keep.txt"]);
+    const showCwd = (threadId: string) =>
+      queue.enqueueClientCommand(`cwd-${threadId}`, {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        text: "SHOW_FOLDER_CWD",
+        userMessageId: `message-${threadId}`,
+      });
+    const waitForCwd = async (threadId: string, cwd: string) =>
+      vi.waitFor(
+        () => {
+          const messages = Object.values(queue.getState().messages).filter(
+            (m) => m.threadId === threadId && m.role === "assistant",
+          );
+          expect(messages.map((m) => m.text)).toContain(cwd);
+          expect(queue.getActiveTurnForThread(threadId)).toBeUndefined();
+        },
+        { timeout: 10000 },
+      );
+    await showCwd("th-coord");
+    await waitForCwd(
+      "th-coord",
+      join(realpathSync(dir), "data", "projects", projectId, "workspace"),
+    );
+    const spawn = async (prompt: string, role = "implement") => {
+      const result = await coordBridge.callTool("spawn_worker", {
+        taskTitle: prompt,
+        prompt,
+        role,
+      });
+      expect(result.isError, JSON.stringify(result.raw)).toBe(false);
+      return result.payload;
+    };
+    const first = await spawn("FIRST_FOLDER_WRITE");
+    expect(first).toMatchObject({ status: "running", repoId: "local" });
+    await vi.waitFor(
+      () => expect(readFileSync(join(rootPath, "first.txt"), "utf8")).toBe(rootPath),
+      { timeout: 10000 },
+    );
+    const second = await spawn("SECOND_FOLDER_WRITE");
+    expect(second).toMatchObject({ status: "queued", repoId: "local" });
+    expect(server.mainDb.listPendingWorkerLaunches()).toContainEqual(
+      expect.objectContaining({ workerThreadId: second.workerThreadId, reason: "queued" }),
+    );
+    const reader = await spawn("SHOW_FOLDER_CWD", "explore");
+    expect(reader).toMatchObject({ readOnly: true, status: "running" });
+    await waitForCwd(String(reader.workerThreadId), rootPath);
+    expect(existsSync(join(rootPath, "second.txt"))).toBe(false);
+    await queue.enqueueClientCommand("manual", {
+      type: "CreateThread",
+      projectId,
+      threadId: "manual",
+      title: "Manual",
+      createWorktree: true,
+    });
+    await expect(showCwd("manual")).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    writeFileSync(join(rootPath, "release.txt"), "ok");
+    await vi.waitFor(
+      () => expect(readFileSync(join(rootPath, "second.txt"), "utf8")).toBe(rootPath),
+      { timeout: 10000 },
+    );
+    expect(server.mainDb.listPendingWorkerLaunches()).toHaveLength(0);
+    expect(readFileSync(join(rootPath, "keep.txt"), "utf8")).toBe("keep");
+    expect(queue.getState().worktrees).toEqual({});
+    for (const thread of Object.values(queue.getState().threads)) {
+      expect(thread.requiresWorktree).toBeFalsy();
+      expect(thread.requiresDetachedWorktree).toBeFalsy();
+      expect(thread.latestCheckpointRef).toBeNull();
+    }
+  });
+
   it("Subscription 後の同じ Coordinator でユーザーターンの Context 操作を再開できる", async () => {
     const { server, coordBridge } = await setupProject();
     const queue = server.commandQueue;
@@ -450,13 +585,13 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     if (!sibling) throw new Error("レビュー対象の作業ツリーがありません");
     const mainEnv = join(repoPath, ".env");
     writeFileSync(mainEnv, "TEST_ONLY=1");
-    const { rootPath: ref } = await resolveReferenceFolderRoot(makeTempDir("ap-reference-"));
-    writeFileSync(join(ref, "notes.md"), "reference example");
+    const { rootPath: ref } = await resolveLocalFolderRoot(makeTempDir("ap-reference-"));
+    writeFileSync(join(ref, "notes.md"), "folder example");
     await server.commandQueue.enqueueClientCommand("attach-ref", {
       type: "AttachRepository",
       projectId: "proj-mcp",
       rootPath: ref,
-      kind: "reference",
+      kind: "folder",
       repoId: "ref",
     });
     const files = [join(sibling, "review-change.txt"), join(ref, "notes.md"), mainEnv];
@@ -479,7 +614,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       expect((await bridge.callTool("list_files", { repoId: "ref" })).payload["files"]).toEqual([
         "notes.md",
       ]);
-      const search = await bridge.callTool("search_files", { repoId: "ref", query: "reference" });
+      const search = await bridge.callTool("search_files", { repoId: "ref", query: "folder" });
       expect(search.isError).toBe(false);
       expect(JSON.stringify(search.payload)).toContain("notes.md");
       for (const tool of ["git_summary", "git_diff"])
@@ -487,16 +622,6 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
           true,
         );
     }
-    expect(
-      (
-        await coordBridge.callTool("spawn_worker", {
-          repoId: "ref",
-          role: "implement",
-          taskTitle: "No Git",
-          prompt: "read",
-        })
-      ).isError,
-    ).toBe(true);
     const diff = await reviewBridge.callTool("git_diff", { baseRef: "main" });
     expect(diff.isError).toBe(false);
     expect(diff.payload["targetSha"]).toBe(

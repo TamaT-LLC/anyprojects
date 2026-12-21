@@ -129,7 +129,7 @@ describe("WsGateway native directory picker", () => {
     return { port, dir, mainDb, commandQueue };
   }
 
-  it("参照のみ、混在、明示指定を保存し、重複・保護領域・無効なブランチを拒否する", async () => {
+  it("ローカルフォルダと Git の選択順を保存し、重複・保護領域・無効なブランチを拒否する", async () => {
     const { port, dir, mainDb, commandQueue } = await startGateway(async () => ({
       supported: false,
       cancelled: true,
@@ -164,15 +164,15 @@ describe("WsGateway native directory picker", () => {
       rootPath: alias,
     } as const;
     await send(project);
-    const reference = { kind: "reference", rootPath: ref, defaultBaseBranch: "", isPrimary: false };
-    expect(mainDb.listRepositories("refs")).toMatchObject([reference]);
-    expect(commandQueue.selectRepository("refs")).toBeUndefined();
+    const folder = { kind: "folder", rootPath: ref, defaultBaseBranch: "", isPrimary: true };
+    expect(mainDb.listRepositories("refs")).toMatchObject([folder]);
+    expect(commandQueue.selectRepository("refs")).toMatchObject(folder);
     const attach = { type: "AttachRepository", projectId: "refs", rootPath: git } as const;
     await send(attach, false);
-    await send({ ...attach, kind: "reference" });
+    await send({ ...attach, kind: "folder" }, false);
     await send({ ...attach, rootPath: ref }, false);
     for (const rootPath of ["/", dir, join(dir, "attachments")])
-      await send({ ...attach, rootPath, kind: "reference" }, false);
+      await send({ ...attach, rootPath, kind: "folder" }, false);
     execFileSync("git", [
       "-C",
       git,
@@ -186,15 +186,19 @@ describe("WsGateway native directory picker", () => {
       "initial",
     ]);
     await send({ ...project, projectId: "mixed", rootPath: ref, additionalRootPaths: [git] });
-    expect(commandQueue.selectRepository("mixed")).toMatchObject({
+    expect(commandQueue.selectRepository("mixed")).toMatchObject(folder);
+    await send({ ...project, projectId: "git-first", rootPath: git, additionalRootPaths: [ref] });
+    expect(commandQueue.selectRepository("git-first")).toMatchObject({
       kind: "git",
       rootPath: git,
       isPrimary: true,
     });
-    expect(mainDb.listRepositories("mixed")).toContainEqual(expect.objectContaining(reference));
+    expect(mainDb.listRepositories("mixed")).toContainEqual(
+      expect.objectContaining({ kind: "git", isPrimary: false, defaultBaseBranch: "main" }),
+    );
     await send({ ...attach, projectId: "mixed", rootPath: temp });
     expect(mainDb.listRepositories("mixed")).toContainEqual(
-      expect.objectContaining({ ...reference, rootPath: temp }),
+      expect.objectContaining({ ...folder, isPrimary: false, rootPath: temp }),
     );
     await send({ ...project, projectId: "bad", rootPath: git, defaultBaseBranch: "typo" }, false);
     await send({ ...project, projectId: "dup", additionalRootPaths: [ref] }, false);

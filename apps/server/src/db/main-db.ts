@@ -893,7 +893,7 @@ function mapRepo(row: RawRepoRow): ProjectRepository {
     id: row.id,
     projectId: row.project_id,
     rootPath: row.root_path,
-    kind: row.kind === "reference" ? "reference" : "git",
+    kind: row.kind === "folder" ? "folder" : "git",
     ...(row.checkout_identity ? { checkoutIdentity: row.checkout_identity } : {}),
     defaultBaseBranch: row.default_base_branch,
     isPrimary: row.is_primary !== 0,

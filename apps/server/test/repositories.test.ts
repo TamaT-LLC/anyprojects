@@ -82,7 +82,7 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     expect(isClientFrameAllowedForAuthContext(request, { ...device, scope: "full" })).toBe(true);
   });
 
-  it("参照先は再起動後も既定や Git 作業先にならない", async () => {
+  it("ローカルフォルダは既定にでき、再起動後も直接編集できる", async () => {
     const { send, attach, queue, db, dir } = open();
     await send(project);
     await send(
@@ -90,21 +90,21 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
         type: "AttachRepository",
         projectId: "p",
         repoId: "ref",
-        kind: "reference",
+        kind: "folder",
         rootPath: "/samples",
       },
       "checkout-ref",
     );
-    expect(queue.selectRepository("p")).toBeUndefined();
+    expect(queue.selectRepository("p")?.id).toBe("ref");
     expect(queue.selectRepository("p", "ref")).toMatchObject({
-      kind: "reference",
-      isPrimary: false,
+      kind: "folder",
+      isPrimary: true,
       defaultBaseBranch: "",
     });
-    await expect(
-      send({ type: "SetPrimaryRepository", projectId: "p", repoId: "ref" }),
-    ).rejects.toThrow(/read-only/);
-    await expect(send({ ...worker, repoId: "ref" })).rejects.toThrow(/read-only/);
+    const direct = await send({ ...worker, threadId: "direct" });
+    expect(direct.outboxEffects).toEqual([]);
+    expect(direct.state.threads.direct?.repoId).toBe("ref");
+    expect(direct.state.threads.direct?.requiresWorktree).toBeFalsy();
     await expect(
       send({
         type: "StartArena",
@@ -115,16 +115,17 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
         prompt: "compare",
         engines: ["claude", "codex"],
       }),
-    ).rejects.toThrow(/read-only/);
+    ).rejects.toThrow(/Local folders/);
     await attach("a");
+    await send({ type: "SetPrimaryRepository", projectId: "p", repoId: "a" });
     expect(queue.selectRepository("p")?.id).toBe("a");
     await send({ type: "DetachRepository", projectId: "p", repoId: "a" });
-    expect(queue.selectRepository("p")).toBeUndefined();
+    expect(queue.selectRepository("p")?.id).toBe("ref");
     const before = queue.getRepositoriesForProject("p");
     db.close();
     const reloaded = open(dir);
     expect(reloaded.queue.getRepositoriesForProject("p")).toEqual(before);
-    expect((await reloaded.send(worker)).state.threads.w?.repoId).toBeNull();
+    expect((await reloaded.send(worker)).state.threads.w?.repoId).toBe("ref");
   });
 
   it("一括作成は重複時に何も保存せず、成功時は先頭だけを既定にする", async () => {

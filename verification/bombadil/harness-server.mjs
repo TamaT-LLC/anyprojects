@@ -2389,7 +2389,8 @@ export async function startHarnessServer(options = {}) {
   function buildDeterministicDiff(threadId) {
     const thread = state.threads[threadId];
     const repo = thread && workerRepository(thread.projectId, thread.repoId);
-    if (!repo) return { threadId, baseCommit: "", headRef: "HEAD", truncated: false, files: [] };
+    if (!repo || repo.kind === "folder")
+      return { threadId, baseCommit: "", headRef: "HEAD", truncated: false, files: [] };
     const engine = thread?.preferredEngine ?? "claude";
     const headRef =
       thread?.latestCheckpointRef ?? `refs/anyprojects/checkpoints/${threadId}/head-01`;
@@ -2653,8 +2654,8 @@ export async function startHarnessServer(options = {}) {
   }
 
   const disconnected = new Map();
-  // ファイルシステムには触れず、参照専用と Git の選択を再現する。
-  const isReferencePath = (path) => path === "/fixtures/docs" || path === "/fixtures";
+  // ファイルシステムには触れず、ローカルフォルダと Git の選択を再現する。
+  const isLocalFolderPath = (path) => path === "/fixtures/docs" || path === "/fixtures";
   function projectRepositories(projectId) {
     return Object.values(state.repositories).filter((r) => r.projectId === projectId);
   }
@@ -2933,10 +2934,10 @@ export async function startHarnessServer(options = {}) {
         if (!state.projects[projectId]) return rejectRepository();
         const repos = projectRepositories(projectId);
         const primary = repos.find((r) => r.isPrimary);
-        const reference = payload.kind === "reference" || isReferencePath(payload.rootPath);
+        const localFolder = isLocalFolderPath(payload.rootPath);
         const changesPrimary =
           payload.type === "AttachRepository"
-            ? !reference && !primary
+            ? !primary
             : payload.type === "SetPrimaryRepository"
               ? primary?.id !== repoId
               : primary?.id === repoId;
@@ -2959,9 +2960,9 @@ export async function startHarnessServer(options = {}) {
             projectId,
             rootPath,
             checkoutIdentity: id,
-            kind: reference ? "reference" : "git",
-            defaultBaseBranch: reference ? "" : payload.defaultBaseBranch || "main",
-            isPrimary: !reference && !primary,
+            kind: localFolder ? "folder" : "git",
+            defaultBaseBranch: localFolder ? "" : payload.defaultBaseBranch || "main",
+            isPrimary: !primary,
           };
         } else {
           const repo = repos.find((r) => r.id === repoId);
@@ -2983,12 +2984,9 @@ export async function startHarnessServer(options = {}) {
               );
             disconnected.set(JSON.stringify([projectId, repo.rootPath]), repoId);
             delete state.repositories[repoId];
-            const next = projectRepositories(projectId)
-              .filter((r) => r.kind !== "reference")
-              .sort((a, b) => a.id.localeCompare(b.id))[0];
+            const next = projectRepositories(projectId).sort((a, b) => a.id.localeCompare(b.id))[0];
             if (repo.isPrimary && next) next.isPrimary = true;
           } else {
-            if (repo.kind === "reference") return rejectRepository();
             for (const item of repos) item.isPrimary = item.id === repoId;
           }
         }
@@ -3004,7 +3002,7 @@ export async function startHarnessServer(options = {}) {
           String(payload.rootPath ?? "").trimStart(),
           ...(payload.additionalRootPaths ?? []),
         ].filter(Boolean);
-        const rootPath = paths.find((p) => !isReferencePath(p));
+        const rootPath = paths[0];
         if (!name) {
           safeSend(ws, {
             t: "command.error",
@@ -3052,8 +3050,10 @@ export async function startHarnessServer(options = {}) {
           projectId,
           rootPath,
           checkoutIdentity: repoId,
-          defaultBaseBranch:
-            typeof payload.defaultBaseBranch === "string" && payload.defaultBaseBranch.trim()
+          kind: isLocalFolderPath(rootPath) ? "folder" : "git",
+          defaultBaseBranch: isLocalFolderPath(rootPath)
+            ? ""
+            : typeof payload.defaultBaseBranch === "string" && payload.defaultBaseBranch.trim()
               ? payload.defaultBaseBranch.trim()
               : "main",
           isPrimary: true,
@@ -3093,8 +3093,10 @@ export async function startHarnessServer(options = {}) {
             checkoutIdentity: id,
             rootPath: path,
             isPrimary: false,
-            kind: isReferencePath(path) ? "reference" : "git",
-            defaultBaseBranch: isReferencePath(path) ? "" : repository.defaultBaseBranch,
+            kind: isLocalFolderPath(path) ? "folder" : "git",
+            defaultBaseBranch: isLocalFolderPath(path)
+              ? ""
+              : payload.defaultBaseBranch?.trim() || "main",
           };
         }
         state.threads[primaryThreadId] = primaryThread;
@@ -3177,7 +3179,7 @@ export async function startHarnessServer(options = {}) {
         counters.threads_created += 1;
 
         const ops = [{ op: "thread.upserted", thread }];
-        if (payload.createWorktree && repo) {
+        if (payload.createWorktree && repo && repo.kind !== "folder") {
           const slug = title
             .toLowerCase()
             .replace(/[^a-z0-9]+/g, "-")
@@ -3787,7 +3789,7 @@ export async function startHarnessServer(options = {}) {
           return;
         }
         const target = workerRepository(thread.projectId, thread.repoId);
-        if (!target) return rejectRepository();
+        if (!target || target.kind === "folder") return rejectRepository();
         const gate = checkAdoptionEvidenceGate(thread, target);
         if (!gate.ok) {
           safeSend(ws, {
@@ -4249,7 +4251,7 @@ export async function startHarnessServer(options = {}) {
           fromThread ? fromThread.repoId : payload.repoId,
         );
         // docs/01 §2.2 の --from は Git の履歴から分岐する。通常の /btw では Workspace を選択できる。
-        if (fromThread && !targetRepo)
+        if (fromThread && (!targetRepo || targetRepo.kind === "folder"))
           return rejectRepository("Stacking requires a Git checkpoint");
         if (payload.repoId !== undefined && payload.repoId !== (targetRepo?.id ?? null))
           return rejectRepository();
@@ -4283,7 +4285,7 @@ export async function startHarnessServer(options = {}) {
           readOnly,
           remindAt: null,
           remindNote: null,
-          finishSummary: `Completed /btw side-task (${readOnly ? "read-only" : targetRepo ? "worktree" : "Workspace"}): ${title}`,
+          finishSummary: `Completed /btw side-task (${readOnly ? "read-only" : targetRepo?.kind === "folder" ? "Local folder" : targetRepo ? "worktree" : "Workspace"}): ${title}`,
           finishNextSteps: null,
           latestCheckpointSummary: `Completed /btw on ${engine}`,
           latestCheckpointRef: null,
@@ -4326,7 +4328,7 @@ export async function startHarnessServer(options = {}) {
           { op: "message.started", item: replyMsg },
           { op: "btw.spawned", chip },
         ];
-        if (!readOnly && targetRepo) {
+        if (!readOnly && targetRepo && targetRepo.kind !== "folder") {
           const { id: repoId, rootPath: repoRoot, defaultBaseBranch: repoBaseBranch } = targetRepo;
           const wt = {
             threadId: workerThreadId,
@@ -4408,7 +4410,7 @@ export async function startHarnessServer(options = {}) {
         state.threads[forkId] = forkedThread;
         state.timeline[forkId] = [];
         const ops = [{ op: "thread.upserted", thread: forkedThread }];
-        if (targetForkRepo) {
+        if (targetForkRepo && targetForkRepo.kind !== "folder") {
           const wt = {
             threadId: forkId,
             repoId: targetForkRepo.id,
@@ -4470,7 +4472,7 @@ export async function startHarnessServer(options = {}) {
           project.id,
           payload.repoId === undefined ? resolvedSourceThread.repoId : payload.repoId,
         );
-        if (!targetArenaRepo) return rejectRepository();
+        if (!targetArenaRepo || targetArenaRepo.kind === "folder") return rejectRepository();
         if (
           payload.fromSeq !== undefined &&
           workerRepository(project.id, resolvedSourceThread.repoId)?.id !== targetArenaRepo.id
@@ -5549,7 +5551,7 @@ export async function startHarnessServer(options = {}) {
           return rejectRepository("Unknown projectId for UpdateRepositoryVerificationSpec.");
         }
         const repo = workerRepository(project.id, payload.repoId);
-        if (!repo) {
+        if (!repo || repo.kind === "folder") {
           return rejectRepository("Repository not found in project.");
         }
         const commands = Array.isArray(payload.commands) ? payload.commands : [];
@@ -5586,7 +5588,7 @@ export async function startHarnessServer(options = {}) {
           return rejectRepository("Unknown threadId for RunVerification.", "NOT_FOUND");
         }
         const repo = workerRepository(thread.projectId, payload.repoId ?? thread.repoId);
-        if (!repo) {
+        if (!repo || repo.kind === "folder") {
           safeSend(ws, {
             t: "command.error",
             commandId,
@@ -5971,7 +5973,7 @@ export async function startHarnessServer(options = {}) {
               directory: {
                 path,
                 parent: path === "/fixtures" ? null : "/fixtures",
-                isRepository: !isReferencePath(path),
+                isRepository: !isLocalFolderPath(path),
                 folders:
                   path === "/fixtures"
                     ? ["docs", "app"].map((name) => ({ name, path: `/fixtures/${name}` }))

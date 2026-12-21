@@ -391,6 +391,17 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
       createWorktree: false,
     });
     expect(input({ ...draft, repoId: "disconnected" })).toBeUndefined();
+    const folder = { ...repo, id: "docs", kind: "folder" as const, defaultBaseBranch: "" };
+    expect(buildWorkerThreadInput("b", "b", draft, [folder])).toMatchObject({
+      repoId: "docs",
+      createWorktree: false,
+    });
+    expect(
+      buildWorkerThreadInput("b", "b", { ...draft, repoId: "docs" }, [
+        repo,
+        { ...folder, isPrimary: false },
+      ]),
+    ).toMatchObject({ repoId: "docs", createWorktree: false });
   });
 
   it("includes reminded workers in tree partitions and preserves summary rows until target project snapshot loads", () => {

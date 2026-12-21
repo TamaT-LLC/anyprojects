@@ -243,12 +243,10 @@ export function resolveProjectRepairSettings(
   };
 }
 
-export type ProjectRepositoryKind = "git" | "reference";
+export type ProjectRepositoryKind = "git" | "folder";
 
-export function isReferenceFolder(
-  repo: Pick<ProjectRepository, "kind"> | null | undefined,
-): boolean {
-  return repo?.kind === "reference";
+export function isLocalFolder(repo: Pick<ProjectRepository, "kind"> | null | undefined): boolean {
+  return repo?.kind === "folder";
 }
 
 export interface ProjectRepository {

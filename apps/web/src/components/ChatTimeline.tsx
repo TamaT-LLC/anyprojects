@@ -863,7 +863,7 @@ const starters = (hasProjectGoal: boolean) => [
 /** 切断した Worker 自体への送信と、独立した新しい作業の開始を区別する。 */
 export function resolveDraftRepository(
   thread: Pick<Thread, "id" | "repoId"> | undefined,
-  repositories: readonly Pick<ProjectRepository, "id" | "isPrimary">[],
+  repositories: readonly Pick<ProjectRepository, "id" | "isPrimary" | "kind">[],
   selected: string | null | undefined,
   text: string,
 ) {
@@ -885,10 +885,14 @@ export function resolveDraftRepository(
       : parsed.kind === "error" &&
         (parsed.command === "/btw" || parsed.command === "/ask") &&
         !/\s--from(?:=|\s|$)/.test(text);
+  const git = repositories.filter((r) => r.kind !== "folder");
+  const arenaRepoId = repositories.some((r) => r.id === repoId && r.kind === "folder")
+    ? git[0]?.id
+    : (repoId ?? git.find((r) => r.isPrimary)?.id ?? git[0]?.id);
   const showTarget = isArena
-    ? repositories.length > 0
+    ? git.length > 0
     : sideTask && (repositories.length > 0 || disconnected || !!repoId);
-  return { parsed, repoId, arenaRepoId: repoId ?? primary, isArena, showTarget, needsReconnect };
+  return { parsed, repoId, arenaRepoId, isArena, showTarget, needsReconnect };
 }
 
 function CommandSurface(props: { sheet: boolean; close: () => void; children: JSX.Element }) {
@@ -1668,7 +1672,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       case "arena": {
         if (props.startingComparison) return;
         const repoId = draftRepository().arenaRepoId;
-        if (!repoId || !props.repositories.some((r) => r.id === repoId)) {
+        if (!repoId || !props.repositories.some((r) => r.kind !== "folder" && r.id === repoId)) {
           setSlashError(tr("Connect a repository in Settings to compare changes."));
           return;
         }
@@ -2788,7 +2792,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <Icon name={Terminal} size={17} />
                 <span class="ap-command-label">{tr("Commands")}</span>
               </button>
-              <Show when={!isChat() && canControlThread() && props.repositories.length > 0}>
+              <Show
+                when={
+                  !isChat() &&
+                  canControlThread() &&
+                  props.repositories.some((r) => r.kind !== "folder")
+                }
+              >
                 <button
                   type="button"
                   class="ap-icon ap-command-toggle ap-open-compare"
@@ -2952,7 +2962,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             >
               <CompareDialog
                 draft={draft()}
-                repositories={props.repositories}
+                repositories={props.repositories.filter((r) => r.kind !== "folder")}
                 initialRepoId={draftRepository().arenaRepoId}
                 onClose={() => setComparing(false)}
                 circuits={props.engineCircuits}

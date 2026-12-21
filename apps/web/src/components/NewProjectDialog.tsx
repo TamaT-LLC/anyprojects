@@ -54,7 +54,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
   const [failed, setFailed] = createSignal(false);
   const [pickError, setPickError] = createSignal<string | undefined>(undefined);
   const atLimit = () => props.paths.length >= MAX_INITIAL_REPOSITORIES;
-  const primary = () => props.paths.find((p) => p.isRepository)?.path ?? "";
+  const hasGit = () => props.paths.some((p) => p.isRepository);
   let request = 0;
   let mounted = true;
   async function browse(target: string) {
@@ -258,7 +258,8 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
           />
           <section aria-label={tr("Repositories")} class="mt-5 grid min-w-0 gap-2 text-sm">
             <div>
-              {tr("Repositories")} <span class="text-zinc-400">{tr("(optional)")}</span>
+              {tr("Repositories and local folders")}{" "}
+              <span class="text-zinc-400">{tr("(optional)")}</span>
             </div>
             <For each={props.paths}>
               {(repo) => (
@@ -270,28 +271,24 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                       {repo.path}
                     </div>
                   </div>
+                  <Show when={!repo.isRepository}>
+                    <span class="text-xs text-zinc-400">{tr("Local folder")}</span>
+                  </Show>
                   <Show
-                    when={repo.isRepository}
+                    when={repo === props.paths[0]}
                     fallback={
-                      <span class="text-xs text-zinc-400">{tr("Reference (read-only)")}</span>
+                      <button
+                        type="button"
+                        class="ap-small"
+                        onClick={() =>
+                          props.onPathsChange([repo, ...props.paths.filter((p) => p !== repo)])
+                        }
+                      >
+                        {tr("Make primary")}
+                      </button>
                     }
                   >
-                    <Show
-                      when={repo.path === primary()}
-                      fallback={
-                        <button
-                          type="button"
-                          class="ap-small"
-                          onClick={() =>
-                            props.onPathsChange([repo, ...props.paths.filter((p) => p !== repo)])
-                          }
-                        >
-                          {tr("Make primary")}
-                        </button>
-                      }
-                    >
-                      <span class="text-xs text-sky-300">{tr("Primary")}</span>
-                    </Show>
+                    <span class="text-xs text-sky-300">{tr("Primary")}</span>
                   </Show>
                   <button
                     type="button"
@@ -381,9 +378,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                           {props.inferName(dir().path) || dir().path}
                         </span>
                         <span class="shrink-0">
-                          {dir().isRepository
-                            ? tr("Git repository")
-                            : tr("Reference folder (read-only)")}
+                          {dir().isRepository ? tr("Git repository") : tr("Local folder")}
                         </span>
                       </p>
                       <div class="ap-scroll mt-2 max-h-44 overflow-y-auto">
@@ -434,19 +429,17 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             </Show>
             <Show when={!props.paths.length && !picking()}>
               <p>
-                {tr(
-                  "Choose Git repositories or read-only reference folders, or start in a private workspace.",
-                )}
+                {tr("Choose Git repositories or local folders, or start in a private workspace.")}
               </p>
             </Show>
           </section>
           <details>
             <summary>
-              <span>{primary().trim() ? tr("Engines and base branch") : tr("Engines")}</span>
+              <span>{hasGit() ? tr("Engines and base branch") : tr("Engines")}</span>
               <span class="ml-auto min-w-0 truncate text-xs text-zinc-400">
                 {ENGINE_META[props.coordEngine].shortLabel} /{" "}
                 {ENGINE_META[props.workerEngine].shortLabel}{" "}
-                {primary().trim() && `· ${props.baseBranch || "main"}`}
+                {hasGit() && `· ${props.baseBranch || "main"}`}
               </span>
               <Icon name={ChevronDown} size={15} />
             </summary>
@@ -476,7 +469,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                 </select>
               </div>
             </div>
-            <Show when={primary().trim()}>
+            <Show when={hasGit()}>
               <label for="new-project-branch">
                 {props.paths.filter((p) => p.isRepository).length > 1
                   ? tr("Base branch for all repositories")

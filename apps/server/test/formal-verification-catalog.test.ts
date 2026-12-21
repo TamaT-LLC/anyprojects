@@ -38,7 +38,7 @@ it("購読中のリポジトリと管理下の Worker のみを解決する", as
       repositories: {
         r: { id: "r", projectId: "p", rootPath: root, isPrimary: true },
         other: { id: "other", projectId: "q" },
-        ref: { id: "ref", kind: "reference", projectId: "p", rootPath: root },
+        ref: { id: "ref", kind: "folder", projectId: "p", rootPath: root },
       },
       threads: {
         w: { projectId: "p", repoId: "r", role: "worker" },

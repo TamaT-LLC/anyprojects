@@ -26,9 +26,8 @@ export function RepositorySettings(props: {
   listDirectory?: (path: string) => Promise<RepositoryDirectory | null>;
 }) {
   const [path, setPath] = createSignal("");
-  const [detectedReference, setDetectedReference] = createSignal(false);
-  const [forceReference, setForceReference] = createSignal(false);
-  const asReference = () => forceReference() || detectedReference();
+  const [isFolder, setIsFolder] = createSignal(false);
+
   const [branch, setBranch] = createSignal("main");
   const [adding, setAdding] = createSignal(false);
   const [pending, setPending] = createSignal(false);
@@ -113,7 +112,7 @@ export function RepositorySettings(props: {
         setError(tr("Cannot open folder: {p0}", { p0: result.paths[0] }));
         return;
       }
-      if (dir) setDetectedReference(!dir.isRepository);
+      if (dir) setIsFolder(!dir.isRepository);
       setPath(dir?.path ?? result.paths[0]);
       closeBrowser();
     }
@@ -127,8 +126,8 @@ export function RepositorySettings(props: {
       setError(message);
       if (!message && action.type === "AttachRepository") {
         setPath("");
-        setDetectedReference(false);
-        setForceReference(false);
+        setIsFolder(false);
+
         setBranch("main");
         setAdding(false);
         closeBrowser();
@@ -142,7 +141,7 @@ export function RepositorySettings(props: {
       class="space-y-3 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
     >
       <div class="flex items-center justify-between gap-2">
-        <h3 class="text-sm font-semibold">{tr("Repositories and reference folders")}</h3>
+        <h3 class="text-sm font-semibold">{tr("Repositories and local folders")}</h3>
         <Show when={!adding()}>
           <button
             class="ap-small"
@@ -155,9 +154,9 @@ export function RepositorySettings(props: {
         </Show>
       </div>
       <p class="text-xs leading-relaxed text-zinc-400">
-        {props.repositories.some((repo) => repo.kind !== "reference")
+        {props.repositories.length
           ? tr(
-              "Main chat and new Workers use the primary repository by default. Existing Workers keep their target.",
+              "New Workers use the primary target by default. Workers edit local folders directly.",
             )
           : tr(
               "This project uses a private workspace. Connect a local repository to use Git and compare changes.",
@@ -180,10 +179,10 @@ export function RepositorySettings(props: {
             </div>
             <p class="break-all font-mono text-[11px] text-zinc-400">
               {repo.rootPath} ·{" "}
-              {repo.kind === "reference" ? tr("Reference · Read-only") : repo.defaultBaseBranch}
+              {repo.kind === "folder" ? tr("Local folder") : repo.defaultBaseBranch}
             </p>
             <div class="flex flex-wrap gap-3 text-xs">
-              <Show when={!repo.isPrimary && repo.kind !== "reference"}>
+              <Show when={!repo.isPrimary}>
                 <button
                   type="button"
                   class="text-sky-300 hover:underline"
@@ -214,8 +213,8 @@ export function RepositorySettings(props: {
               change({
                 type: "AttachRepository",
                 rootPath: path().trimStart(),
-                kind: asReference() ? "reference" : "git",
-                defaultBaseBranch: asReference() ? "" : branch().trim() || "main",
+
+                defaultBaseBranch: isFolder() ? "" : branch().trim() || "main",
               });
           }}
         >
@@ -230,7 +229,7 @@ export function RepositorySettings(props: {
                 spellcheck={false}
                 placeholder="/path/to/repository"
                 onInput={(ev) => {
-                  setDetectedReference(false);
+                  setIsFolder(false);
                   setPath(ev.currentTarget.value);
                 }}
               />
@@ -276,9 +275,7 @@ export function RepositorySettings(props: {
                         {folderLabel(dir().path)}
                       </span>
                       <span class="shrink-0 text-[11px] text-zinc-400">
-                        {dir().isRepository
-                          ? tr("Git repository")
-                          : tr("Reference folder (read-only)")}
+                        {dir().isRepository ? tr("Git repository") : tr("Local folder")}
                       </span>
                     </div>
                     <div class="ap-scroll max-h-40 overflow-y-auto">
@@ -312,7 +309,7 @@ export function RepositorySettings(props: {
                         class="ap-small"
                         disabled={disabled()}
                         onClick={() => {
-                          setDetectedReference(!dir().isRepository);
+                          setIsFolder(!dir().isRepository);
                           setPath(dir().path);
                           closeBrowser();
                         }}
@@ -325,19 +322,14 @@ export function RepositorySettings(props: {
               </Show>
             </div>
           </Show>
-          <label class="flex items-center gap-2 text-xs text-zinc-300">
-            <input
-              type="checkbox"
-              disabled={disabled()}
-              checked={asReference()}
-              onChange={(ev) => {
-                setDetectedReference(false);
-                setForceReference(ev.currentTarget.checked);
-              }}
-            />
-            {tr("Add as read-only reference folder (no Git required)")}
-          </label>
-          <Show when={!asReference()}>
+          <Show when={isFolder()}>
+            <p class="text-xs text-zinc-400">
+              {tr(
+                "Local folder — files are edited directly in place (no Git diff or pull requests).",
+              )}
+            </p>
+          </Show>
+          <Show when={!isFolder()}>
             <label class="block text-xs text-zinc-300">
               {tr("Base branch")}
               <input
@@ -384,7 +376,7 @@ export function RepositorySettings(props: {
             <p class="break-all">{repo().rootPath}</p>
             <p>
               {tr("Files and history stay on disk.")}{" "}
-              {repo().kind === "reference"
+              {repo().kind === "folder"
                 ? null
                 : repo().checkoutIdentity
                   ? tr("Workers can resume when you reconnect the same checkout at the same path.")

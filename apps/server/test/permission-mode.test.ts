@@ -34,7 +34,7 @@ describe("Permission Mode", () => {
       worktreePath,
       rawInput,
     });
-  it("参照フォルダでの自動許可は信頼済み Worker と Chat の読み取りと検索に限定する", () => {
+  it("担当外のローカルフォルダでの自動許可は信頼済み Worker と Chat の読み取りと検索に限定する", () => {
     const worktreePath = fixture(),
       reference = fixture();
     const path = join(reference, "file");
@@ -48,7 +48,7 @@ describe("Permission Mode", () => {
             toolName: toolKind,
             toolKind,
             worktreePath,
-            hasReferenceFolders: true,
+            hasLocalFolders: true,
             additionalReadableRoots: [reference],
             rawInput: toolKind === "execute" ? { command: `touch ${path}` } : { path },
           };
@@ -58,6 +58,27 @@ describe("Permission Mode", () => {
           expect(evaluatePermissionPolicy({ ...opts, trustLevel: "untrusted" })).toBe("escalate");
         }
       }
+  });
+  it("担当 Worker のみローカルフォルダ内の変更を自動許可する", () => {
+    const worktreePath = fixture();
+    for (const toolKind of ["write", "edit", "execute"]) {
+      const options = {
+        role: "worker",
+        worktreePath,
+        hasLocalFolders: true,
+        toolName: toolKind,
+        toolKind,
+        permissionMode: "auto_worktree",
+        trustLevel: "trusted",
+        rawInput:
+          toolKind === "execute"
+            ? { command: "touch draft.txt", cwd: worktreePath }
+            : { path: join(worktreePath, "draft.txt") },
+      } as const;
+      expect(evaluatePermissionPolicy(options)).toBe("auto_allow");
+      expect(evaluatePermissionPolicy({ ...options, readOnly: true })).toBe("deny_coordinator");
+      expect(evaluatePermissionPolicy({ ...options, trustLevel: "untrusted" })).toBe("escalate");
+    }
   });
   it("Coordinator は作業ツリーがなくても相対パスを読み取り・検索できる", () => {
     for (const toolKind of ["read", "search"]) {
