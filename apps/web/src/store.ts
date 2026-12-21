@@ -84,7 +84,10 @@ export interface PendingCommandEntry {
 // 切断時に必ず解放するため、ここに残るチャット操作は現在の接続で送信したもの。
 export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
   return (
-    entry.type === "StartChat" || entry.type === "MoveChat" || entry.type === "ManageLibraryItem"
+    entry.type === "StartChat" ||
+    entry.type === "MoveChat" ||
+    entry.type === "ManageLibraryItem" ||
+    entry.type === "TrashArchivedWorkers"
   );
 }
 
@@ -759,8 +762,8 @@ function areLibraryItemsEqual(a: readonly LibraryItem[], b: readonly LibraryItem
       ai.projectId !== bi.projectId ||
       ai.name !== bi.name ||
       ai.target.kind !== bi.target.kind ||
-      (ai.target.kind === "chat" &&
-        bi.target.kind === "chat" &&
+      (ai.target.kind !== "project" &&
+        bi.target.kind !== "project" &&
         ai.target.threadId !== bi.target.threadId) ||
       ai.library.status !== bi.library.status ||
       ai.library.changedAt !== bi.library.changedAt ||

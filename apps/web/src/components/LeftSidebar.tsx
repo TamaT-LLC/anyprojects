@@ -50,6 +50,7 @@ import type {
   PickRepositoryDirectoriesOptions,
   PickRepositoryDirectoriesResult,
 } from "../ws-client.js";
+import { ConfirmAction, ConfirmationDialog } from "./ConfirmationDialog.js";
 import { chatMoveBlockedReason, type MovableChat } from "./chat-move.js";
 import { ENGINE_META, ProviderIcon, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
@@ -732,6 +733,25 @@ export function LeftSidebar(props: LeftSidebarProps) {
     );
   };
 
+  const [trashingWorkers, setTrashingWorkers] = createSignal<ReadonlySet<string>>(new Set());
+  const [clearWorkers, setClearWorkers] = createSignal<{
+    projectId: string;
+    ids: readonly string[];
+  }>();
+  const [trashError, setTrashError] = createSignal<string>();
+  const canTrash = () => props.canEdit && props.isConnected;
+  const trashWorkers = (ids: readonly string[], command: Parameters<ManageLibrary>[0]) => {
+    if (!canTrash() || ids.some((id) => trashingWorkers().has(id))) return;
+    setTrashingWorkers((previous) => new Set([...previous, ...ids]));
+    props.onManage(command, (failure) => {
+      setTrashingWorkers((previous) => {
+        const next = new Set(previous);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+      if (failure) setTrashError(failure);
+    });
+  };
   const [archivedOpenByProject, setArchivedOpenByProject] = createSignal<Record<string, boolean>>(
     {},
   );
@@ -1197,6 +1217,30 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <Icon name={Ellipsis} size={16} />
           </button>
         </Show>
+        <Show when={canTrash() && item()?.role === "worker" && status() === "archived"}>
+          <button
+            type="button"
+            class="ap-icon"
+            data-trash-archived-worker={id}
+            disabled={trashingWorkers().has(id)}
+            aria-label={tr("Move worker to trash: {p0}", { p0: title() })}
+            title={tr("Move to trash")}
+            onClick={() =>
+              trashWorkers([id], {
+                type: "ManageLibraryItem",
+                target: { kind: "worker", threadId: id },
+                projectId: item()?.projectId ?? props.activeProjectId,
+                action: { kind: "trash" },
+                expectedVersion:
+                  item()?.thread?.library?.version ??
+                  props.threadSummaries[id]?.library?.version ??
+                  0,
+              })
+            }
+          >
+            <Icon name={Trash2} size={14} />
+          </button>
+        </Show>
         <Show when={canArchiveThisWorker()}>
           <Show
             when={confirmArchiveThreadId() === id}
@@ -1623,21 +1667,36 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         </section>
                       </Show>
                       <Show when={archivedWorkerIds().length}>
-                        <button
-                          type="button"
-                          class="ap-nav-row"
-                          aria-expanded={archivedOpen()}
-                          onClick={() =>
-                            setArchivedOpenByProject((prev) => ({
-                              ...prev,
-                              [projectId]: !archivedOpen(),
-                            }))
-                          }
-                        >
-                          <Icon name={ChevronDown} size={14} />
-                          {tr("Archived (")}
-                          {archivedWorkerIds().length})
-                        </button>
+                        <div class="flex items-center">
+                          <button
+                            type="button"
+                            class="ap-nav-row"
+                            aria-expanded={archivedOpen()}
+                            onClick={() =>
+                              setArchivedOpenByProject((prev) => ({
+                                ...prev,
+                                [projectId]: !archivedOpen(),
+                              }))
+                            }
+                          >
+                            <Icon name={ChevronDown} size={14} />
+                            {tr("Archived (")}
+                            {archivedWorkerIds().length})
+                          </button>
+                          <Show when={canTrash()}>
+                            <button
+                              class="ap-small shrink-0"
+                              type="button"
+                              data-clear-archived-workers={projectId}
+                              aria-label={tr("Move archived workers to trash")}
+                              onClick={() =>
+                                setClearWorkers({ projectId, ids: [...archivedWorkerIds()] })
+                              }
+                            >
+                              {tr("Clear all archived")}
+                            </button>
+                          </Show>
+                        </div>
                         <Show when={archivedOpen()}>
                           <For each={archivedWorkerIds()}>{threadRow}</For>
                         </Show>
@@ -1976,6 +2035,34 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </button>
         </footer>
       </aside>
+      <Show when={clearWorkers()} keyed>
+        {(selection) => (
+          <ConfirmAction
+            title={tr("Move archived workers to trash")}
+            description={tr(
+              "Move {p0} archived workers to trash? You can restore them for 30 days.",
+              { p0: selection.ids.length },
+            )}
+            action={tr("Move to trash")}
+            disabled={!canTrash() || selection.ids.some((id) => trashingWorkers().has(id))}
+            onClose={() => setClearWorkers(undefined)}
+            onConfirm={() =>
+              trashWorkers(selection.ids, {
+                type: "TrashArchivedWorkers",
+                projectId: selection.projectId,
+                workerThreadIds: selection.ids,
+              })
+            }
+          />
+        )}
+      </Show>
+      <Show when={trashError()}>
+        {(failure) => (
+          <ConfirmationDialog title={tr("Move to trash")} onClose={() => setTrashError(undefined)}>
+            <p role="alert">{failure()}</p>
+          </ConfirmationDialog>
+        )}
+      </Show>
       <Show when={libraryView()} keyed>
         {(initial) => (
           <LazyPanelBoundary

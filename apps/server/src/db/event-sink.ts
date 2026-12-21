@@ -153,7 +153,7 @@ export class EventSink {
   private readonly stmtSupersedeActiveSessions: Database.Statement;
   private readonly stmtDeleteWorktreesByThread: Database.Statement;
   private readonly stmtUpdateProjectLibrary: Database.Statement;
-  private readonly stmtUpdateChatLibrary: Database.Statement;
+  private readonly stmtUpdateThreadLibrary: Database.Statement;
   private stmtMoveChat: Database.Statement | null = null;
   private readonly stmtMigrateMainChatThread: Database.Statement;
   private stmtMigrateReassignInbox: Database.Statement | null = null;
@@ -333,11 +333,11 @@ export class EventSink {
        SET name = ?, library_status = ?, library_changed_at = ?, library_version = ?, updated_at = ?
        WHERE id = ? AND library_version = ?`,
     );
-    this.stmtUpdateChatLibrary = w.prepare(
+    this.stmtUpdateThreadLibrary = w.prepare(
       `UPDATE threads
        SET title = ?, library_status = ?, library_changed_at = ?, library_version = ?,
            updated_at = ?, revision = revision + 1
-       WHERE id = ? AND role = 'chat' AND project_id IS ? AND library_version = ?`,
+       WHERE id = ? AND role = ? AND project_id IS ? AND library_version = ?`,
     );
     this.stmtMigrateMainChatThread = w.prepare(
       `UPDATE threads
@@ -1331,13 +1331,14 @@ export class EventSink {
                 event.projectId,
                 library.version - 1,
               )
-            : this.stmtUpdateChatLibrary.run(
+            : this.stmtUpdateThreadLibrary.run(
                 name,
                 library.status,
                 library.changedAt,
                 library.version,
                 event.createdAt,
                 target.threadId,
+                target.kind,
                 event.projectId === CHAT_SCOPE ? null : event.projectId,
                 library.version - 1,
               );

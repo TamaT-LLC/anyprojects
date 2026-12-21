@@ -77,6 +77,7 @@ import {
   type ThreadStatus,
   type ThreadWorktreeInfo,
   type ToolCallItem,
+  TRASH_RETENTION_MS,
   type TrustLevel,
   type Turn,
   type TurnStatus,
@@ -6485,33 +6486,46 @@ function decideLibraryChange(
 ): DecisionResult {
   const { projectId, target, action, expectedVersion } = command;
   if (typeof projectId !== "string" || !projectId || !target || !action)
-    throw new OrchestratorError("INVALID_STATE", "Choose a chat or project and an action.");
+    throw new OrchestratorError("INVALID_STATE", "Choose a thread or project and an action.");
   const project = Object.hasOwn(state.projects, projectId) ? state.projects[projectId] : undefined;
-  const chat =
-    target.kind === "chat" && typeof target.threadId === "string"
+  const subject =
+    target.kind !== "project" && typeof target.threadId === "string"
       ? state.threads[target.threadId]
       : undefined;
   if (target.kind === "project") {
     if (!project) throw new OrchestratorError("NOT_FOUND", "Project not found.");
   } else if (
-    target.kind !== "chat" ||
-    chat?.role !== "chat" ||
-    chat.projectId !== projectId ||
-    (projectId !== CHAT_SCOPE && (!project || isHidden(project)))
+    (target.kind !== "chat" && target.kind !== "worker") ||
+    subject?.role !== target.kind ||
+    subject.projectId !== projectId ||
+    ((target.kind === "worker" || projectId !== CHAT_SCOPE) && (!project || isHidden(project)))
   ) {
-    throw new OrchestratorError("NOT_FOUND", "This chat is no longer here.");
+    throw new OrchestratorError("NOT_FOUND", "This thread is no longer here.");
   }
 
-  const current = chat ?? project;
+  const current = subject ?? project;
   if (!current || (current.library && isTrashExpired(current.library, ctx.now)))
     throw new OrchestratorError("NOT_FOUND", "This item is no longer available.");
   if (expectedVersion !== (current.library?.version ?? 0))
     throw new OrchestratorError("VERSION_CONFLICT", "This item changed. Reopen the menu.");
 
-  let name = chat?.title ?? project?.name ?? "";
+  if (
+    target.kind === "worker" &&
+    action.kind !== "trash" &&
+    action.kind !== "restore" &&
+    action.kind !== "delete"
+  )
+    throw new OrchestratorError("INVALID_STATE", "Unsupported worker library action.");
+  let name = subject?.title ?? project?.name ?? "";
   let status: LibraryState["status"] = "active";
   const events: DomainEvent[] = [];
-  if (action.kind === "restore") {
+  if (action.kind === "delete") {
+    if (current.library?.status !== "trashed")
+      throw new OrchestratorError("INVALID_STATE", "Move this item to trash first.");
+    status = "trashed";
+  } else if (action.kind === "restore") {
+    if (target.kind === "worker" && current.library?.status !== "trashed")
+      throw new OrchestratorError("INVALID_STATE", "Worker is not in trash.");
     if (!isHidden(current))
       throw new OrchestratorError("INVALID_STATE", "This item is already in the sidebar.");
   } else if (
@@ -6530,8 +6544,13 @@ function decideLibraryChange(
       throw new OrchestratorError("INVALID_STATE", "Enter a valid, single-line name.");
   } else if (action.kind === "archive" || action.kind === "trash") {
     const index = getStateIndex(state);
-    if (chat) {
-      if (isThreadUnfinished(state, index, chat)) {
+    if (subject) {
+      if (
+        target.kind === "worker" &&
+        (action.kind !== "trash" || subject.status !== "archived" || isHidden(subject))
+      )
+        throw new OrchestratorError("INVALID_STATE", "Archive this worker first.");
+      if (isThreadUnfinished(state, index, subject)) {
         throw new OrchestratorError(
           "THREAD_BUSY",
           "Finish running work and resolve pending requests first.",
@@ -6552,7 +6571,7 @@ function decideLibraryChange(
       }
     }
     status = action.kind === "archive" ? "archived" : "trashed";
-    if (action.kind === "trash" && !chat) {
+    if (action.kind === "trash" && !subject) {
       if (action.chats !== "keep" && action.chats !== "trash")
         throw new OrchestratorError("INVALID_STATE", "Choose what to do with the project's chats.");
       // プロジェクトごと隠せば、復元時に個別のアーカイブ状態や期限もそのまま戻る。
@@ -6590,7 +6609,7 @@ function decideLibraryChange(
     eventId: ctx.nextId(),
     projectId,
     repoId: null,
-    aggregateKind: chat ? "thread" : "project",
+    aggregateKind: subject ? "thread" : "project",
     aggregateId: current.id,
     eventType: "LibraryItemChanged",
     eventVersion: 1,
@@ -6598,9 +6617,16 @@ function decideLibraryChange(
     createdAt: ctx.now,
     payload: {
       operation: action.kind,
-      target: chat ? { kind: "chat", threadId: chat.id } : { kind: "project" },
+      target:
+        target.kind === "project"
+          ? { kind: "project" }
+          : { kind: target.kind, threadId: target.threadId },
       name,
-      library: { status, version: expectedVersion + 1, changedAt: ctx.now },
+      library: {
+        status,
+        version: expectedVersion + 1,
+        changedAt: action.kind === "delete" ? ctx.now - TRASH_RETENTION_MS : ctx.now,
+      },
     },
   });
   return finalizeDecision(state, events, []);
@@ -6647,6 +6673,14 @@ export function decide(
   const outboxEffects: OutboxEffect[] = [];
 
   if (command.type === "ManageLibraryItem") return decideLibraryChange(state, command, ctx);
+  if (command.type === "TrashArchivedWorkers") {
+    const project =
+      typeof command.projectId === "string" && Object.hasOwn(state.projects, command.projectId)
+        ? state.projects[command.projectId]
+        : undefined;
+    if (!project || isHidden(project))
+      throw new OrchestratorError("NOT_FOUND", "Project not found.");
+  }
   if (
     isHidden(state.projects[command.projectId]) ||
     ("threadId" in command && command.threadId && isHidden(state.threads[command.threadId])) ||
@@ -7639,6 +7673,58 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "TrashArchivedWorkers": {
+      const { projectId, workerThreadIds: ids } = command;
+      if (
+        ids !== undefined &&
+        (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id))
+      )
+        throw new OrchestratorError("INVALID_STATE", "Invalid worker IDs.");
+      const index = getStateIndex(state);
+      const workers = ids
+        ? [...new Set(ids)].map((id) => {
+            const worker = state.threads[id];
+            if (worker?.role !== "worker" || worker.projectId !== projectId)
+              throw new OrchestratorError("NOT_FOUND", "Worker not found.");
+            if (worker.status !== "archived")
+              throw new OrchestratorError("INVALID_STATE", "Archive this worker first.");
+            return worker;
+          })
+        : Object.values(state.threads)
+            .filter(
+              (t) => t.projectId === projectId && t.role === "worker" && t.status === "archived",
+            )
+            .sort((x, y) => x.createdAt - y.createdAt || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+      for (const worker of workers) {
+        if (isHidden(worker)) continue;
+        if (isThreadUnfinished(state, index, worker)) {
+          if (ids) throw new OrchestratorError("THREAD_BUSY", "Worker is busy.");
+          continue;
+        }
+        events.push({
+          eventId: ctx.nextId(),
+          projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: worker.id,
+          eventType: "LibraryItemChanged",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            operation: "trash",
+            target: { kind: "worker", threadId: worker.id },
+            name: worker.title,
+            library: {
+              status: "trashed",
+              changedAt: ctx.now,
+              version: (worker.library?.version ?? 0) + 1,
+            },
+          },
+        });
+      }
+      return finalizeDecision(state, events, []);
+    }
     case "ArchiveWorkers": {
       const uniqueIds: string[] = [];
       const seen = new Set<string>();

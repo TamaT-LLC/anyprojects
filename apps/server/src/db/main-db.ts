@@ -2363,13 +2363,13 @@ export class MainDb {
       }
     }
     for (const row of this.prepareRead(
-      "SELECT id, project_id, title, library_status, library_changed_at, library_version FROM threads WHERE role = 'chat' AND library_status <> 'active' ORDER BY library_changed_at DESC",
-    ).all() as Pick<RawThreadRow, "id" | "project_id" | "title" | keyof LibraryRow>[]) {
+      "SELECT id, project_id, role, title, library_status, library_changed_at, library_version FROM threads WHERE (role = 'chat' AND library_status <> 'active') OR (role = 'worker' AND library_status = 'trashed') ORDER BY library_changed_at DESC",
+    ).all() as Pick<RawThreadRow, "id" | "project_id" | "title" | "role" | keyof LibraryRow>[]) {
       const { library } = libraryFields(row);
       const projectId = row.project_id ?? CHAT_SCOPE;
       if (!library || hiddenProjects.has(projectId) || isTrashExpired(library, now)) continue;
       libraryItems.push({
-        target: { kind: "chat", threadId: row.id },
+        target: { kind: row.role === "worker" ? "worker" : "chat", threadId: row.id },
         projectId,
         name: row.title,
         library,

@@ -7,8 +7,9 @@ import {
   type ManageLibraryItemCommand,
   type Project,
   TRASH_RETENTION_MS,
+  type TrashArchivedWorkersCommand,
 } from "@anyprojects/contracts";
-import { Archive, Folder, MessageSquare, Trash2 } from "lucide";
+import { Archive, Blocks, Folder, MessageSquare, Trash2 } from "lucide";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import "../library.css";
@@ -34,9 +35,9 @@ export type LibraryView =
       blocked: () => boolean;
     };
 
-type Page = LibraryView | { kind: "rename" | "trash"; item: Selection };
+type Page = LibraryView | { kind: "delete" | "rename" | "trash"; item: Selection };
 export type ManageLibrary = (
-  command: ManageLibraryItemCommand,
+  command: ManageLibraryItemCommand | TrashArchivedWorkersCommand,
   settle: (error?: string) => void,
 ) => void;
 
@@ -77,7 +78,8 @@ export function LibraryDialog(props: {
   };
   const back = () => {
     if (busy()) return;
-    if (props.initial.kind === "list" && page().kind === "trash") go(props.initial);
+    if (props.initial.kind === "list" && (page().kind === "trash" || page().kind === "delete"))
+      go(props.initial);
     else props.onClose();
   };
   const submit = (item: Selection, action: LibraryAction) => {
@@ -146,6 +148,10 @@ export function LibraryDialog(props: {
           const context = (entry: LibraryItem) => {
             if (entry.target.kind === "project") return tr("Project");
             if (entry.projectId === CHAT_SCOPE) return tr("Chat");
+            if (entry.target.kind === "worker")
+              return tr("{p0} · Worker", {
+                p0: projectNameById().get(entry.projectId) ?? tr("Project"),
+              });
             return projectNameById().get(entry.projectId) ?? tr("Chat");
           };
           return (
@@ -169,7 +175,13 @@ export function LibraryDialog(props: {
                   {(entry) => (
                     <li class="ap-library-row">
                       <Icon
-                        name={entry.target.kind === "project" ? Folder : MessageSquare}
+                        name={
+                          entry.target.kind === "project"
+                            ? Folder
+                            : entry.target.kind === "worker"
+                              ? Blocks
+                              : MessageSquare
+                        }
                         size={17}
                       />
                       <div class="min-w-0 flex-1">
@@ -199,6 +211,18 @@ export function LibraryDialog(props: {
                       >
                         {tr("Restore")}
                       </button>
+                      <Show when={trash}>
+                        <button
+                          type="button"
+                          class="ap-icon ap-library-delete"
+                          title={tr("Delete permanently")}
+                          aria-label={tr("Delete {p0} permanently", { p0: entry.name })}
+                          disabled={disabled()}
+                          onClick={() => go({ kind: "delete", item: selection(entry) })}
+                        >
+                          <Icon name={Trash2} size={15} />
+                        </button>
+                      </Show>
                       <Show when={!trash}>
                         <button
                           type="button"
@@ -221,6 +245,26 @@ export function LibraryDialog(props: {
 
         const { item } = view;
         const project = item.target.kind === "project";
+        if (view.kind === "delete")
+          return (
+            <ConfirmationDialog title={tr("Delete permanently")} onClose={back}>
+              <p>{tr("Delete “{p0}” permanently? This cannot be undone.", { p0: item.name })}</p>
+              {notice()}
+              <footer>
+                <button type="button" class="ap-compare-button" disabled={busy()} onClick={back}>
+                  {tr("Cancel")}
+                </button>
+                <button
+                  type="button"
+                  class="ap-danger"
+                  disabled={disabled()}
+                  onClick={() => submit(item, { kind: "delete" })}
+                >
+                  {tr("Delete permanently")}
+                </button>
+              </footer>
+            </ConfirmationDialog>
+          );
         if (view.kind === "rename") {
           let input!: HTMLInputElement;
           const [name, setName] = createSignal(item.name);

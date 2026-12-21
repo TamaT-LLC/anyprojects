@@ -22,6 +22,7 @@ import {
   isHidden,
   isTrashExpired,
   LIBRARY_NAME_MAX_LENGTH,
+  TRASH_RETENTION_MS,
 } from "../../packages/contracts/src/library.ts";
 import { MEDIA_TICKET_TTL_MS } from "../../packages/contracts/src/media.ts";
 import {
@@ -2253,7 +2254,7 @@ export async function startHarnessServer(options = {}) {
         !isTrashExpired(chat.library, Date.now())
       ) {
         libraryItems.push({
-          target: { kind: "chat", threadId: chat.id },
+          target: { kind: chat.role, threadId: chat.id },
           projectId: chat.projectId,
           name: chat.title,
           library: chat.library,
@@ -2742,6 +2743,37 @@ export async function startHarnessServer(options = {}) {
     )
       return rejectRepository("Restore this item first.");
     switch (payload.type) {
+      case "TrashArchivedWorkers": {
+        const ids = payload.workerThreadIds;
+        if (!parent || isHidden(parent) || (ids !== undefined && !Array.isArray(ids)))
+          return rejectRepository();
+        const workers = ids
+          ? [...new Set(ids)].map((id) => state.threads[id])
+          : Object.values(state.threads).filter(
+              (t) =>
+                t.projectId === payload.projectId &&
+                t.role === "worker" &&
+                t.status === "archived" &&
+                !isBusy(t),
+            );
+        if (
+          workers.some(
+            (t) =>
+              t?.role !== "worker" ||
+              t.projectId !== payload.projectId ||
+              t.status !== "archived" ||
+              (!isHidden(t) && isBusy(t)),
+          )
+        )
+          return rejectRepository();
+        for (const t of workers) {
+          if (isHidden(t)) continue;
+          t.library = { status: "trashed", version: (t.library?.version ?? 0) + 1, changedAt: now };
+          t.revision += 1;
+          t.updatedAt = now;
+        }
+        return refreshWorkspace(ws, commandId);
+      }
       case "ManageLibraryItem": {
         const { projectId, target, action, expectedVersion } = payload;
         const project = target?.kind === "project";
@@ -2749,8 +2781,8 @@ export async function startHarnessServer(options = {}) {
         if (
           !item ||
           (!project &&
-            (target?.kind !== "chat" ||
-              item.role !== "chat" ||
+            (!["chat", "worker"].includes(target?.kind) ||
+              item.role !== target.kind ||
               item.projectId !== projectId ||
               isHidden(parent))) ||
           (item.library && isTrashExpired(item.library, now))
@@ -2758,7 +2790,15 @@ export async function startHarnessServer(options = {}) {
           return rejectRepository("Item unavailable", "NOT_FOUND");
         if (expectedVersion !== (item.library?.version ?? 0))
           return rejectRepository("Item changed", "VERSION_CONFLICT");
-        if (action?.kind === "restore") {
+        if (action?.kind === "delete") {
+          if (item.library?.status !== "trashed") return rejectRepository();
+        } else if (
+          target.kind === "worker" &&
+          (!["trash", "restore"].includes(action?.kind) ||
+            (action?.kind === "trash" && (item.status !== "archived" || isHidden(item))))
+        )
+          return rejectRepository();
+        else if (action?.kind === "restore") {
           if (!isHidden(item)) return rejectRepository("Already visible");
         } else if (
           isHidden(item) &&
@@ -2792,9 +2832,13 @@ export async function startHarnessServer(options = {}) {
         if (!project) item.revision += 1;
         item.library = {
           status:
-            action.kind === "archive" ? "archived" : action.kind === "trash" ? "trashed" : "active",
+            action.kind === "archive"
+              ? "archived"
+              : ["trash", "delete"].includes(action.kind)
+                ? "trashed"
+                : "active",
           version: expectedVersion + 1,
-          changedAt: now,
+          changedAt: action.kind === "delete" ? now - TRASH_RETENTION_MS : now,
         };
         return refreshWorkspace(ws, commandId);
       }
