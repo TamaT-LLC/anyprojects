@@ -345,7 +345,7 @@ export async function startAnyProjectsServer(
   let controlSockPath: string | null = null;
   let mcpSockPath: string | null = null;
   if (linux) {
-    await ensurePrivateDir(dataDir);
+    await ensurePrivateDir(dataDir, { allowTrustedSymlinkLeaf: true });
   } else {
     await mkdir(dataDir, { recursive: true });
     if (options.enableControlSocket !== false) {

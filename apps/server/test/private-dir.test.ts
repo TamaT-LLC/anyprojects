@@ -59,6 +59,72 @@ describe.skipIf(process.platform === "win32")("ensurePrivateDir", () => {
     symlinkSync(base, link);
     await expect(ensurePrivateDir(link)).rejects.toThrow("symlink");
   });
+  describe("dataDir の別名", () => {
+    const options = { allowTrustedSymlinkLeaf: true };
+    it("安全なリンクを辿り、実体の所有者を検査してから実体だけを 0700 にする", async () => {
+      const real = join(base, "real");
+      const alias = join(base, "alias");
+      mkdirSync(real, { mode: 0o700 });
+      symlinkSync("real", join(base, "middle"));
+      symlinkSync(join(base, "middle"), alias);
+      await ensurePrivateDir(alias, options);
+      chmodSync(real, 0o755);
+      events.calls.length = 0;
+      await ensurePrivateDir(alias, options);
+      expect(events.calls.slice(-3)).toEqual([`lstat ${real}`, `chmod ${real}`, `lstat ${real}`]);
+      expect(events.calls.filter((call) => call.startsWith("chmod"))).toEqual([`chmod ${real}`]);
+      expect(statSync(real).mode & 0o777).toBe(0o700);
+      await expect(ensurePrivateDir(alias)).rejects.toThrow("symlink");
+    });
+    it.each(["alias", "middle", "real"])(
+      "別 uid の %s を検出したら権限を変更しない",
+      async (name) => {
+        const real = join(base, "real");
+        const alias = join(base, "alias");
+        mkdirSync(real, { mode: 0o700 });
+        symlinkSync(real, join(base, "middle"));
+        symlinkSync("middle", alias);
+        events.wrongOwner = join(base, name);
+        await expect(ensurePrivateDir(alias, options)).rejects.toThrow("wrong uid");
+        expect(events.calls.some((call) => call.startsWith("chmod"))).toBe(false);
+      },
+    );
+    it("リンク切れを作成で補わず、循環も拒否する", async () => {
+      const alias = join(base, "alias");
+      symlinkSync("missing", alias);
+      await expect(ensurePrivateDir(alias, options)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(existsSync(join(base, "missing"))).toBe(false);
+      symlinkSync("alias", join(base, "missing"));
+      await expect(ensurePrivateDir(alias, options)).rejects.toThrow("symlink hops");
+    });
+    it("sticky 直下の他者の別名と、誰でも書き込める実体を拒否する", async () => {
+      const sticky = join(base, "sticky");
+      const real = join(base, "real");
+      const alias = join(sticky, "alias");
+      mkdirSync(sticky);
+      chmodSync(sticky, 0o1777);
+      mkdirSync(real, { mode: 0o700 });
+      symlinkSync(real, alias);
+      events.wrongOwner = alias;
+      await expect(ensurePrivateDir(alias, options)).rejects.toThrow("wrong uid");
+      events.wrongOwner = "";
+      chmodSync(real, 0o777);
+      await expect(ensurePrivateDir(alias, options)).rejects.toThrow("writable ancestor");
+      expect(events.calls.some((call) => call.startsWith("chmod"))).toBe(false);
+    });
+    it("リンク元とリンク先のいずれにも共有の書き込み可能な親を許可しない", async () => {
+      const shared = join(base, "shared");
+      mkdirSync(shared);
+      mkdirSync(join(shared, "target"), { mode: 0o700 });
+      symlinkSync(base, join(shared, "alias"));
+      symlinkSync(join(shared, "target"), join(base, "alias"));
+      chmodSync(shared, 0o777);
+      for (const alias of [join(shared, "alias"), join(base, "alias")]) {
+        await expect(ensurePrivateDir(alias, options)).rejects.toThrow("writable ancestor");
+      }
+      expect(events.calls.some((call) => call.startsWith("chmod"))).toBe(false);
+    });
+  });
   it("安全な親の下で相対・絶対リンクを経由しても実体側に専用ディレクトリを作る", async () => {
     const home = join(base, "var/home");
     mkdirSync(home, { recursive: true, mode: 0o700 });

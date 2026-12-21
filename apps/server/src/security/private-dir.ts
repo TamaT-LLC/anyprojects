@@ -23,10 +23,10 @@ export function defaultVerifyRoot(
   return join(base, scope.slice(0, 16));
 }
 
-/** 既存の祖先リンクはリンク元とリンク先の全経路を検査する。末尾と新規作成部分には許可しない。 */
+/** リンク元とリンク先の全経路を検査する。末尾のリンクは既存の dataDir の別名に限る。 */
 export async function ensurePrivateDir(
   dirPath: string,
-  options: { readonly checkOnly?: boolean } = {},
+  options: { readonly checkOnly?: boolean; readonly allowTrustedSymlinkLeaf?: boolean } = {},
 ): Promise<void> {
   if (process.platform === "win32") {
     if (!options.checkOnly) await mkdir(dirPath, { recursive: true, mode: 0o700 });
@@ -61,15 +61,21 @@ export async function ensurePrivateDir(
         });
         return lstat(path);
       });
-      if (info.uid !== uid && (leaf || creating || stickyParent || info.uid !== 0))
+      const alias = leaf && options.allowTrustedSymlinkLeaf === true && info.isSymbolicLink();
+      if (info.uid !== uid && ((leaf && !alias) || creating || stickyParent || info.uid !== 0))
         throw fail(path, "wrong uid");
       if (info.isSymbolicLink()) {
-        if (leaf || creating) throw fail(path, "symlink");
+        if ((leaf && !alias) || creating) throw fail(path, "symlink");
         if (++hops > 32) throw fail(path, "too many symlink hops");
         const link = await readlink(path);
         const dest = isAbsolute(link) ? link : `${parent}/${link}`;
         const checked = await walk(dest, false);
         if ((await realpath(path)) !== checked.path) throw fail(path, "symlink target changed");
+        if (alias) {
+          // リンク先の存在と経路を確認してから、実体を通常の末尾として再検査する。
+          await ensurePrivateDir(checked.path, { ...options, allowTrustedSymlinkLeaf: false });
+          return checked;
+        }
         path = checked.path;
         stickyParent = checked.sticky;
         continue;
