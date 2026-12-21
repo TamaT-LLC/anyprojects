@@ -463,15 +463,116 @@
 }
 
 .ap-md-file-chip {
-  display: inline-block;
-  max-width: 100%;
-  padding: 0.2em 0.55em;
-  text-align: start;
-  cursor: pointer;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
   vertical-align: baseline;
+  max-width: 100%;
+  min-height: 0;
+  height: auto;
+  margin: 0;
+  padding: 0.1em 0.48em 0.1em 0.38em;
+  border-radius: 6px;
+  border: 1px solid rgba(134, 198, 255, 0.28);
+  background: rgba(56, 189, 248, 0.11);
+  color: #d6ecff;
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
 }
+
+.ap-md-file-chip-icon {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  color: #7cc4ff;
+  opacity: 0.92;
+  transition:
+    color 120ms ease,
+    opacity 120ms ease;
+}
+
+.ap-md-file-chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ap-md-file-chip-line {
+  color: #8cc5ff;
+  opacity: 0.88;
+  font-weight: 400;
+}
+
+.ap-md-file-chip-ext {
+  color: #8cc5ff;
+  opacity: 0.8;
+}
+
 .ap-md-file-chip:hover,
 .ap-md-file-chip:focus-visible {
-  border-color: var(--blue);
-  background: rgba(96, 165, 250, 0.16);
+  background: rgba(56, 189, 248, 0.19);
+  border-color: rgba(162, 213, 255, 0.56);
+  color: #eef7ff;
+}
+
+.ap-md-file-chip:hover .ap-md-file-chip-icon,
+.ap-md-file-chip:focus-visible .ap-md-file-chip-icon {
+  color: #a8d8ff;
+  opacity: 1;
+}
+
+.ap-md-file-chip:active {
+  background: rgba(56, 189, 248, 0.27);
+  border-color: rgba(162, 213, 255, 0.72);
+}
+
+.ap-md-table .ap-md-file-chip {
+  font-size: 0.84em;
+  padding: 0.08em 0.42em 0.08em 0.34em;
+}
+
+.ap-bubble .ap-md-file-chip {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(134, 198, 255, 0.36);
+  color: #e4f3ff;
+}
+
+.ap-bubble .ap-md-file-chip:hover,
+.ap-bubble .ap-md-file-chip:focus-visible {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(162, 213, 255, 0.62);
+  color: #f3faff;
+}
+
+.ap-bubble .ap-md-file-chip:active {
+  background: rgba(56, 189, 248, 0.32);
+  border-color: rgba(162, 213, 255, 0.78);
+}
+
+@media (pointer: coarse) {
+  .ap-md-file-chip,
+  .ap-md-file-path-toggle {
+    min-height: 0;
+    height: auto;
+  }
+
+  .ap-md-copy-btn {
+    min-height: 0;
+    height: 24px;
+  }
+
+  .ap-md-file-chip::after {
+    content: "";
+    position: absolute;
+    inset: -6px -2px;
+  }
 }

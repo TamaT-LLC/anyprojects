@@ -79,6 +79,77 @@ function CheckIcon() {
   );
 }
 
+type FileChipKind = "video" | "image" | "audio" | "file";
+
+function classifyFileChipKind(path: string): FileChipKind {
+  const fileName = path.split("/").at(-1) ?? "";
+  const dotIdx = fileName.lastIndexOf(".");
+  if (dotIdx <= 0) {
+    return "file";
+  }
+  const ext = fileName.slice(dotIdx + 1).toLowerCase();
+  if (ext === "mp4" || ext === "webm" || ext === "mov") {
+    return "video";
+  }
+  if (
+    ext === "png" ||
+    ext === "jpg" ||
+    ext === "jpeg" ||
+    ext === "webp" ||
+    ext === "gif" ||
+    ext === "avif"
+  ) {
+    return "image";
+  }
+  if (ext === "mp3" || ext === "wav" || ext === "ogg" || ext === "m4a") {
+    return "audio";
+  }
+  return "file";
+}
+
+function FileChipIcon(props: { kind: FileChipKind }) {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class="ap-md-file-chip-icon"
+      data-file-chip-kind={props.kind}
+      aria-hidden="true"
+    >
+      <Switch>
+        <Match when={props.kind === "video"}>
+          <rect width="18" height="14" x="3" y="5" rx="2.5" />
+          <polygon points="10,9.5 15.5,12 10,14.5" fill="currentColor" stroke="none" />
+        </Match>
+        <Match when={props.kind === "image"}>
+          <rect width="18" height="18" x="3" y="3" rx="2.5" />
+          <circle cx="9" cy="9" r="1.5" />
+          <path d="m21 15-4.5-4.5a2 2 0 0 0-2.83 0L6 18" />
+        </Match>
+        <Match when={props.kind === "audio"}>
+          <path d="M4 10v4" />
+          <path d="M8 6v12" />
+          <path d="M12 3v18" />
+          <path d="M16 7v10" />
+          <path d="M20 10v4" />
+        </Match>
+        <Match when={props.kind === "file"}>
+          <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+          <path d="M14 2v5h5" />
+          <path d="M8 13h8" />
+          <path d="M8 17h5" />
+        </Match>
+      </Switch>
+    </svg>
+  );
+}
+
 function FileReferenceView(props: {
   reference: LocalFileReference;
   href: string | null;
@@ -89,8 +160,9 @@ function FileReferenceView(props: {
     null,
   );
   const target = () => props.reference.path;
-  const caption = () =>
-    target().split("/").at(-1) + (props.reference.line ? `#${props.reference.line}` : "");
+  const fileName = () => target().split("/").at(-1) || target();
+  const lineSuffix = () => (props.reference.line ? `#${props.reference.line}` : "");
+  const fileKind = () => classifyFileChipKind(target());
   createEffect(
     on(target, () => {
       setShowPath(false);
@@ -113,7 +185,7 @@ function FileReferenceView(props: {
         fallback={
           <button
             type="button"
-            class="ap-md-file-chip ap-md-inline-code"
+            class="ap-md-file-chip"
             aria-haspopup={props.onPreviewFile ? "dialog" : undefined}
             aria-expanded={props.onPreviewFile ? undefined : showPath()}
             onClick={() =>
@@ -122,18 +194,28 @@ function FileReferenceView(props: {
                 : setShowPath(!showPath())
             }
           >
-            {caption()}
+            <FileChipIcon kind={fileKind()} />
+            <span class="ap-md-file-chip-label">
+              <span class="ap-md-file-chip-name">{fileName()}</span>
+              <Show when={lineSuffix()}>
+                {(suffix) => <span class="ap-md-file-chip-line">{suffix()}</span>}
+              </Show>
+            </span>
           </button>
         }
       >
         {(href) => (
-          <a
-            href={href()}
-            target="_blank"
-            rel="noopener noreferrer"
-            class="ap-md-file-chip ap-md-inline-code"
-          >
-            {caption()} ↗
+          <a href={href()} target="_blank" rel="noopener noreferrer" class="ap-md-file-chip">
+            <FileChipIcon kind={fileKind()} />
+            <span class="ap-md-file-chip-label">
+              <span class="ap-md-file-chip-name">{fileName()}</span>
+              <Show when={lineSuffix()}>
+                {(suffix) => <span class="ap-md-file-chip-line">{suffix()}</span>}
+              </Show>
+              <span class="ap-md-file-chip-ext" aria-hidden="true">
+                {" ↗"}
+              </span>
+            </span>
           </a>
         )}
       </Show>
