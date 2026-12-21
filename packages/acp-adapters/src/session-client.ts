@@ -2386,6 +2386,10 @@ export class AcpSessionClient {
     pending.timer = setTimeout(pending.onTimeout, pending.timeoutMs);
   }
 
+  public recordExternalActivity(sessionId?: string): void {
+    this.syncActivityTimers(sessionId);
+  }
+
   private syncActivityTimers(sessionId?: string): void {
     for (const pending of this.pendingRequests.values()) {
       if (!pending.resetOnActivity) {
@@ -2566,6 +2570,7 @@ export class AcpSessionClient {
         this.diagnostics.push(classified.rawLine);
         return;
       case "ext_notification":
+        this.syncActivityTimers();
         this.emitEvent({
           type: "ExtNotification",
           engine: classified.notification.engine,
@@ -2574,6 +2579,7 @@ export class AcpSessionClient {
         });
         return;
       case "ext_request":
+        this.syncActivityTimers();
         this.writeJson(classified.reply);
         return;
       case "acp_message":
@@ -2595,6 +2601,7 @@ export class AcpSessionClient {
         this.syncActivityTimers(updateSessionId);
         this.handleSessionUpdate(msg["params"]);
       } else if (msg["method"] === "quota/status_update") {
+        this.syncActivityTimers();
         const pools = parseAcpQuotaPools(msg["params"]);
         this.emitEvent({ type: "QuotaStatusUpdated", engine: this.engine, pools });
       } else if (msg["method"] === "$/cancel_request") {

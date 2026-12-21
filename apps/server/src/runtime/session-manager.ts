@@ -147,7 +147,8 @@ import type { InboxScheduler } from "./inbox-scheduler.js";
 const execFileAsync = promisify(execFile);
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
-const DEFAULT_PROMPT_TIMEOUT_MS = 180_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
+const DEEP_THINKING_PROMPT_TIMEOUT_MS = 45 * 60_000;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_CONTRACT_VERSION = 2;
 const DEFAULT_COORDINATOR_TURN_BUDGET_MS = 90_000;
@@ -155,6 +156,17 @@ const COORDINATOR_ALLOWED_TOOL_KINDS = new Set(["read", "search", "think"]);
 const WORKER_FILE_WRITE_TOOL_KINDS = new Set(["write", "edit", "delete", "move"]);
 const WORKER_FINISH_NUDGE_PROMPT =
   "You ended your turn without calling the required `finish` MCP tool. Please call `finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? })` now to report your outcome to the Coordinator.";
+
+export function resolveDefaultPromptTimeoutMs(effort: string | null | undefined): number {
+  switch (effort?.trim().toLowerCase()) {
+    case "high":
+    case "xhigh":
+    case "max":
+      return DEEP_THINKING_PROMPT_TIMEOUT_MS;
+    default:
+      return DEFAULT_PROMPT_TIMEOUT_MS;
+  }
+}
 
 interface SessionHandle {
   lastContextHygieneHintVersion: number | null;
@@ -1043,7 +1055,7 @@ export class SessionManager {
     | ((threadId: string, engine: EngineId) => AcpProcessSpawner)
     | undefined;
   private readonly extraEnv: NodeJS.ProcessEnv | undefined;
-  private readonly promptTimeoutMs: number;
+  private readonly promptTimeoutMs: number | undefined;
   private readonly initTimeoutMs: number;
   private readonly coordinatorTurnBudgetMs: number;
   private readonly enableWorkerFinishNudge: boolean;
@@ -1163,12 +1175,11 @@ export class SessionManager {
     this.engineSpecFactory = options.engineSpecFactory;
     this.createSpawnerOverride = options.createSpawner;
     this.extraEnv = options.env;
-    this.promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
+    this.promptTimeoutMs = options.promptTimeoutMs;
     this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
     this.coordinatorTurnBudgetMs =
       options.coordinatorTurnBudgetMs ?? DEFAULT_COORDINATOR_TURN_BUDGET_MS;
     this.enableWorkerFinishNudge = options.enableWorkerFinishNudge ?? true;
-    this.udsMcpServer = options.udsMcpServer;
     this.inboxScheduler = options.inboxScheduler;
     this.canAcceptNewTurns = options.canAcceptNewTurns;
     this.verificationRunner =
@@ -1240,10 +1251,7 @@ export class SessionManager {
           : {}),
       });
 
-    if (this.udsMcpServer) {
-      this.udsMcpServer.setMediaCasStore(this.mediaCasStore);
-      this.udsMcpServer.setWorkspaceDirResolver((tid) => this.sessions.get(tid)?.cwd);
-    }
+    if (options.udsMcpServer) this.setUdsMcpServer(options.udsMcpServer);
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -1268,6 +1276,10 @@ export class SessionManager {
   setUdsMcpServer(server: UdsMcpServer): void {
     this.udsMcpServer = server;
     server.setMediaCasStore(this.mediaCasStore);
+    server.setToolActivityCallback((threadId) => {
+      const handle = this.sessions.get(threadId);
+      handle?.client.recordExternalActivity(handle.acpSessionId ?? undefined);
+    });
     server.setWorkspaceDirResolver((tid) => this.sessions.get(tid)?.cwd);
   }
 
@@ -5113,7 +5125,9 @@ export class SessionManager {
                 ...extra,
               ]
             : (composed.promptBlocks ?? composed.body),
-          timeoutMs: this.promptTimeoutMs,
+          timeoutMs:
+            this.promptTimeoutMs ??
+            resolveDefaultPromptTimeoutMs(session.effort ?? thread.preferredEffort),
         });
       } finally {
         turnCtx.budgetTimer?.dispose();

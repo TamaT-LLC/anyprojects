@@ -9,13 +9,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AcpSessionClient } from "@anyprojects/acp-adapters";
 import {
   type ClientCommandPayload,
   type ClientFrame,
   isAvailabilityErrorKind,
   type ServerFrame,
 } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
@@ -28,8 +29,19 @@ import { buildRoleContract } from "../src/prompt/composer.js";
 import {
   evaluatePermissionPolicy,
   formatPermissionInputSummary,
+  resolveDefaultPromptTimeoutMs,
 } from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
+
+describe("resolveDefaultPromptTimeoutMs", () => {
+  it.each([undefined, null, "low", "medium", "unknown"])("通常の effort %s では20分", (effort) => {
+    expect(resolveDefaultPromptTimeoutMs(effort)).toBe(1_200_000);
+  });
+
+  it.each(["high", "xhigh", "max", "  XHigh ", "MAX"])("高思考の effort %s では45分", (effort) => {
+    expect(resolveDefaultPromptTimeoutMs(effort)).toBe(2_700_000);
+  });
+});
 
 const tempDirs: string[] = [];
 const activeServers: AnyProjectsServerHandle[] = [];
@@ -1610,6 +1622,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       dataDir,
       port: 0,
       scanThreadMarkersOnStartup: false,
+      promptTimeoutMs: 0,
       inboxDebounceMs: 10_000, // keep coordinator idle so we inspect inbox cleanly
       engineSpecs: {
         claude: { engine: "claude", command: process.execPath, args: [mockScript] },
@@ -1619,6 +1632,8 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     activeServers.push(server);
 
     const client = await TestWsClient.connect(server.wsUrl);
+    const promptSpy = vi.spyOn(AcpSessionClient.prototype, "prompt");
+    const activitySpy = vi.spyOn(AcpSessionClient.prototype, "recordExternalActivity");
     try {
       client.send({ t: "subscribe", projectId: "", liveThreads: [] });
       await client.waitFor((f) => f.t === "snapshot");
@@ -1678,6 +1693,10 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
               op.thread.status === "completed",
           ),
       );
+      expect(promptSpy).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 0 }));
+      expect(activitySpy).toHaveBeenCalledWith(
+        server.mainDb.getLatestEngineSession("th-w-ok")?.acpSessionId,
+      );
       const turnsA = server.mainDb.listTurnsForThread("th-w-ok");
       expect(turnsA.map((t) => t.triggerKind)).toEqual(["user", "finish_nudge"]);
       expect(server.commandQueue.getState().threads["th-w-ok"]?.finishSummary).toBe(
@@ -1732,6 +1751,8 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
         inboxItems.some((item) => item.kind === "worker_question" && item.refId === "th-w-miss"),
       ).toBe(true);
     } finally {
+      promptSpy.mockRestore();
+      activitySpy.mockRestore();
       await client.close();
     }
   });

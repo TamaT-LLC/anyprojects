@@ -544,6 +544,7 @@ export class UdsMcpServer {
   private readonly installedEnginesProvider: (() => Partial<Record<EngineId, boolean>>) | undefined;
   private mediaCasStore: MediaCasStore | undefined;
   private readonly dataDir: string | undefined;
+  private onToolActivity: ((threadId: string) => void) | undefined;
   private resolveWorkspaceDir: ((threadId: string) => string | undefined) | undefined;
   private readonly inFlightTurnMedia = new Map<string, { count: number; bytes: number }>();
   private readonly nextId: () => string;
@@ -591,6 +592,10 @@ export class UdsMcpServer {
 
   setWorkspaceDirResolver(resolver: (threadId: string) => string | undefined): void {
     this.resolveWorkspaceDir = resolver;
+  }
+
+  setToolActivityCallback(cb: (threadId: string) => void): void {
+    this.onToolActivity = cb;
   }
 
   setWorkerFinishCallback(
@@ -837,6 +842,7 @@ export class UdsMcpServer {
             };
           }
 
+          this.onToolActivity?.(grant.threadId);
           const result = await this.dispatchToolCall(grant, toolName, rawArgs);
           return { id: req.id, result };
         }
