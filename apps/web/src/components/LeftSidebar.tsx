@@ -552,11 +552,15 @@ export function buildWorkerThreadInput(
   if (projectId !== loadedProjectId || !draft.title.trim()) return undefined;
   const repoId =
     draft.repoId === undefined
-      ? (repositories.find((repo) => repo.projectId === projectId && repo.isPrimary)?.id ?? null)
+      ? (repositories.find(
+          (repo) => repo.kind !== "reference" && repo.projectId === projectId && repo.isPrimary,
+        )?.id ?? null)
       : draft.repoId;
   if (
     repoId !== null &&
-    !repositories.some((repo) => repo.projectId === projectId && repo.id === repoId)
+    !repositories.some(
+      (repo) => repo.kind !== "reference" && repo.projectId === projectId && repo.id === repoId,
+    )
   )
     return undefined;
   const model = draft.model.trim();
@@ -670,8 +674,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
   } | null>(null);
   const [projectName, setProjectName] = createSignal("");
   const [projectNameEdited, setProjectNameEdited] = createSignal(false);
-  const [paths, setPaths] = createSignal<readonly string[]>([]);
-  const projectPath = () => paths()[0] ?? "";
+  const [paths, setPaths] = createSignal<readonly import("./NewProjectDialog.js").ProjectFolder[]>(
+    [],
+  );
+  const projectPath = () => paths()[0]?.path ?? "";
   const [baseBranch, setBaseBranch] = createSignal("main");
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
@@ -926,7 +932,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
       return;
     }
     const result = props.onCreateProject({
-      additionalRootPaths: paths().slice(1),
+      additionalRootPaths: paths()
+        .slice(1)
+        .map((p) => p.path),
       name,
       rootPath,
       defaultBaseBranch: baseBranch().trim() || "main",
@@ -2229,7 +2237,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               }}
               onPathsChange={(next) => {
                 setPaths(next);
-                const path = next[0] ?? "";
+                const path = next[0]?.path ?? "";
                 if (!projectNameEdited()) setProjectName(inferProjectNameFromPath(path));
               }}
               onBaseBranchInput={setBaseBranch}

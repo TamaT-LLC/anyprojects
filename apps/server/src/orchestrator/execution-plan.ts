@@ -140,6 +140,11 @@ export function validateExecutionPlanSpec(
     }
     for (const allowedRepoId of allowedRepoSetFromArg) {
       const repo = input.repositories[allowedRepoId];
+      if (repo?.kind === "reference" && repo.projectId === input.projectId)
+        return fail(
+          "PLAN_REQUIRES_VERIFIABLE_REPO",
+          "Reference folder is read-only and has no Git worktree. Choose a Git repository.",
+        );
       if (!repo || repo.projectId !== input.projectId) {
         return fail(
           "PLAN_REQUIRES_VERIFIABLE_REPO",
@@ -222,6 +227,11 @@ export function validateExecutionPlanSpec(
     }
 
     const repo = input.repositories[resolvedRepoId];
+    if (repo?.kind === "reference" && repo.projectId === input.projectId)
+      return fail(
+        "PLAN_REQUIRES_VERIFIABLE_REPO",
+        "Reference folder is read-only and has no Git worktree. Choose a Git repository.",
+      );
     if (!repo || repo.projectId !== input.projectId) {
       return fail(
         "PLAN_REQUIRES_VERIFIABLE_REPO",

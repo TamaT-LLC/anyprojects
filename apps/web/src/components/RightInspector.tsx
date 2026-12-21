@@ -450,8 +450,11 @@ export function RightInspector(props: RightInspectorProps) {
     props.selectedThreadId ? props.threads[props.selectedThreadId] : undefined,
   );
 
+  const gitRepositories = createMemo(() =>
+    props.repositories.filter((repo) => repo.kind !== "reference"),
+  );
   const hasReviewRepository = createMemo(() =>
-    props.repositories.some((repo) =>
+    gitRepositories().some((repo) =>
       props.reviewThread?.repoId === undefined
         ? repo.isPrimary
         : repo.id === props.reviewThread.repoId,
@@ -601,7 +604,7 @@ export function RightInspector(props: RightInspectorProps) {
     ) {
       return undefined;
     }
-    const repo = resolveThreadRepositoryForEvidence(thread, props.repositories);
+    const repo = resolveThreadRepositoryForEvidence(thread, gitRepositories());
     const spec = repo ? props.verificationSpecs?.[repo.id] : undefined;
     const latestTurn =
       props.activeTurn?.threadId === thread.id
@@ -821,7 +824,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "tasks"}>
               <LazyPanelBoundary label={tr("Loading tasks…")}>
                 <TaskBoard
-                  repositories={props.repositories}
+                  repositories={gitRepositories()}
                   tasks={props.tasks}
                   comparisons={activeComparisons()}
                   onSelectArena={props.onSelectArena}
@@ -909,7 +912,7 @@ export function RightInspector(props: RightInspectorProps) {
                 <FormalVerificationPanel
                   request={props.requestVerification}
                   connected={props.isConnected}
-                  repositories={props.repositories}
+                  repositories={gitRepositories()}
                   onDetected={props.onHarnessDetected}
                   workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
                     if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId)) return [];
@@ -932,7 +935,7 @@ export function RightInspector(props: RightInspectorProps) {
                   <For each={reviewThreadsList()}>
                     {(thread) => (
                       <option value={thread.id} selected={thread.id === props.reviewThread?.id}>
-                        {thread.title} · {threadTarget(thread, props.repositories)} ·{" "}
+                        {thread.title} · {threadTarget(thread, gitRepositories())} ·{" "}
                         {ENGINE_META[thread.preferredEngine].label}
                       </option>
                     )}
@@ -1062,7 +1065,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "subs"}>
               <LazyPanelBoundary label={tr("Loading subscriptions…")}>
                 <SubscriptionsPanel
-                  repositories={props.repositories}
+                  repositories={gitRepositories()}
                   projectId={props.activeProject?.id}
                   projectName={props.activeProject?.name}
                   subscriptions={subscriptionsList()}
@@ -1139,7 +1142,7 @@ export function RightInspector(props: RightInspectorProps) {
                   verificationSpecs={props.verificationSpecs}
                   verificationRuns={props.verificationRuns}
                   reviewVerdicts={props.reviewVerdicts}
-                  repositories={props.repositories}
+                  repositories={gitRepositories()}
                   executionPlans={props.executionPlans}
                   executionPlanNodes={props.executionPlanNodes}
                   integrationTrains={props.integrationTrains}
@@ -1243,7 +1246,7 @@ export function RightInspector(props: RightInspectorProps) {
                       <Suspense fallback={<PanelLoadingFallback label={tr("Loading settings…")} />}>
                         <ProjectSettingsExtraFields
                           project={project()}
-                          repositories={props.repositories}
+                          repositories={gitRepositories()}
                           verificationSpecs={props.verificationSpecs}
                           engineCircuits={props.engineCircuits}
                           circuitNowMs={props.circuitNowMs}

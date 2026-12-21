@@ -34,6 +34,31 @@ describe("Permission Mode", () => {
       worktreePath,
       rawInput,
     });
+  it("参照フォルダでの自動許可は信頼済み Worker と Chat の読み取りと検索に限定する", () => {
+    const worktreePath = fixture(),
+      reference = fixture();
+    const path = join(reference, "file");
+    writeFileSync(path, "example");
+    for (const role of ["worker", "chat"] as const)
+      for (const permissionMode of ALL_PERMISSION_MODES) {
+        for (const toolKind of ["read", "search", "write", "edit", "delete", "move", "execute"]) {
+          const opts = {
+            role,
+            permissionMode,
+            toolName: toolKind,
+            toolKind,
+            worktreePath,
+            hasReferenceFolders: true,
+            additionalReadableRoots: [reference],
+            rawInput: toolKind === "execute" ? { command: `touch ${path}` } : { path },
+          };
+          expect(evaluatePermissionPolicy({ ...opts, trustLevel: "trusted" })).toBe(
+            ["read", "search"].includes(toolKind) ? "auto_allow" : "escalate",
+          );
+          expect(evaluatePermissionPolicy({ ...opts, trustLevel: "untrusted" })).toBe("escalate");
+        }
+      }
+  });
   it("Coordinator は作業ツリーがなくても相対パスを読み取り・検索できる", () => {
     for (const toolKind of ["read", "search"]) {
       expect(
@@ -86,9 +111,14 @@ describe("Permission Mode", () => {
       );
     }
     expect(evaluatePermissionPolicy({ ...reviewer, trustLevel: "untrusted" })).toBe("escalate");
-    expect(evaluatePermissionPolicy({ ...reviewer, role: "chat", readOnly: false })).toBe(
-      "escalate",
-    );
+    expect(
+      evaluatePermissionPolicy({
+        ...reviewer,
+        role: "chat",
+        readOnly: false,
+        additionalReadableRoots: [],
+      }),
+    ).toBe("escalate");
     for (const path of [
       join(other, "file"),
       "/etc/hosts",

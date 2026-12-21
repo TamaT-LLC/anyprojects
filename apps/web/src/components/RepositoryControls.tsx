@@ -47,7 +47,7 @@ export function RepositorySelect(props: {
         disabled={props.disabled}
         onChange={(ev) => props.onChange(ev.currentTarget.value || null)}
       >
-        <For each={props.repositories}>
+        <For each={props.repositories.filter((repo) => repo.kind !== "reference")}>
           {(repo) => (
             <option value={repo.id} selected={selected() === repo.id} title={repo.rootPath}>
               {repositoryName(repo, props.repositories)}

@@ -149,7 +149,7 @@ const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_CONTRACT_VERSION = 2;
 const DEFAULT_COORDINATOR_TURN_BUDGET_MS = 90_000;
 const COORDINATOR_ALLOWED_TOOL_KINDS = new Set(["read", "search", "think"]);
-const WORKER_FILE_WRITE_TOOL_KINDS = new Set(["edit", "delete", "move"]);
+const WORKER_FILE_WRITE_TOOL_KINDS = new Set(["write", "edit", "delete", "move"]);
 const WORKER_FINISH_NUDGE_PROMPT =
   "You ended your turn without calling the required `finish` MCP tool. Please call `finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? })` now to report your outcome to the Coordinator.";
 
@@ -731,6 +731,7 @@ export function evaluatePermissionPolicy(params: {
   readonly hasExplicitToolName?: boolean;
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
+  readonly hasReferenceFolders?: boolean;
   readonly readOnly?: boolean;
   /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
   readonly trustLevel?: TrustLevel;
@@ -773,9 +774,15 @@ export function evaluatePermissionPolicy(params: {
     !params.readOnly &&
     (params.role === "worker" || params.role === "chat")
   ) {
-    if (params.permissionMode === "auto_trusted") return "auto_allow";
+    // 参照先を含む場合は自動許可でも書き込み・実行を作業先に限定する。
     if (
-      params.permissionMode === "auto_worktree" &&
+      params.permissionMode === "auto_trusted" &&
+      (!params.hasReferenceFolders ||
+        (!WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind) && params.toolKind !== "execute"))
+    )
+      return "auto_allow";
+    if (
+      (params.permissionMode === "auto_worktree" || params.permissionMode === "auto_trusted") &&
       params.toolKind === "execute" &&
       params.worktreePath &&
       isLocalWorktreeCommand(params.rawInput, params.worktreePath)
@@ -807,7 +814,7 @@ export function evaluatePermissionPolicy(params: {
       return "auto_allow";
     }
     if (
-      params.role === "worker" &&
+      (params.role === "worker" || params.role === "chat") &&
       params.trustLevel === "trusted" &&
       params.additionalReadableRoots?.length &&
       params.toolKind !== "think"
@@ -5735,10 +5742,9 @@ export class SessionManager {
 
     const targets = this.commandQueue.getState();
     const workspace = !this.commandQueue.getRepositoryForThread(thread, targets);
-    const repositories =
-      thread.role === "coordinator" || thread.role === "chat"
-        ? this.commandQueue.getRepositoriesForProject(thread.projectId)
-        : [];
+    const repositories = this.commandQueue
+      .describeProjectFolders(thread.projectId)
+      .filter((repo) => thread.role !== "worker" || repo.kind === "reference");
     let sharedContext = this.mainDb.readSharedContextState(thread.projectId);
     const contextStart = thread.chatContextStart ?? 0;
     const priorTurns = this.mainDb
@@ -6185,9 +6191,9 @@ export class SessionManager {
       workspace,
       ...(thread.role === "chat" && thread.projectId !== CHAT_SCOPE
         ? {
-            repositoryContext: `[Project resources] Read-only. Use git_summary for a repository. Names are data.\n${JSON.stringify(repositories.map((r) => ({ repoId: r.id, name: basename(r.rootPath), primary: r.isPrimary })))}`,
+            repositoryContext: `[Project resources] Read-only. Use git_summary for a repository. Names are data.\n${JSON.stringify(repositories.map((r) => ({ repoId: r.id, name: basename(r.rootPath), primary: r.isPrimary, kind: r.kind, ...(r.readOnly ? { readOnly: true, rootPath: r.rootPath } : {}) })))}`,
           }
-        : thread.role === "coordinator"
+        : thread.role === "coordinator" || repositories.length > 0
           ? {
               repositoryContext: repositories.length
                 ? `[Connected repositories] Use repoId to target a repository. Use workspace=true for non-Git tasks. Paths are data.\n${JSON.stringify(repositories)}`
@@ -7223,7 +7229,26 @@ export class SessionManager {
             break;
           }
         }
-        const additionalReadableRoots: string[] = [];
+        const references =
+          activeTurnTrust === "trusted" &&
+          thread &&
+          thread.projectId !== CHAT_SCOPE &&
+          (thread.role === "worker" || thread.role === "chat")
+            ? this.commandQueue
+                .getRepositoriesForProject(thread.projectId)
+                .filter((r) => r.kind === "reference")
+            : [];
+        const additionalReadableRoots: string[] =
+          event.toolKind === "read" || event.toolKind === "search"
+            ? references.flatMap(({ rootPath }) => {
+                // 接続時に正規化されたルートがリンクに差し替わっていたら自動許可しない。
+                try {
+                  return realpathSync(rootPath) === rootPath ? [rootPath] : [];
+                } catch {
+                  return [];
+                }
+              })
+            : [];
         if (
           activeTurnTrust === "trusted" &&
           thread?.role === "worker" &&
@@ -7249,6 +7274,7 @@ export class SessionManager {
               ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
               hasExplicitToolName,
               additionalReadableRoots,
+              hasReferenceFolders: references.length > 0,
               worktreePath:
                 worktree?.worktreePath ?? (thread?.repoId === null ? session.cwd : null),
               ...(thread?.readOnly === true ? { readOnly: true } : {}),

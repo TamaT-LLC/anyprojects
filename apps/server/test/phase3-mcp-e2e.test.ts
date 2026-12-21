@@ -9,6 +9,7 @@ import {
   WORKER_TOOL_NAMES,
 } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveReferenceFolderRoot } from "../src/git/worktree.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -46,9 +47,9 @@ const approvals = [];
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
-  if (!msg.method && reviewSession && [901,902].includes(msg.id)) {
+  if (!msg.method && reviewSession && [901,902,903].includes(msg.id)) {
     approvals[msg.id - 901] = msg.result?.outcome?.optionId;
-    if (approvals[0] && approvals[1]) {
+    if (approvals[0] && approvals[1] && approvals[2]) {
       send({jsonrpc:"2.0",method:"session/update",params:{sessionId:reviewSession,
         update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:approvals.join(",")}}}});
       send({jsonrpc:"2.0",id:activePromptId,result:{stopReason:"end_turn"}});
@@ -449,7 +450,16 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     if (!sibling) throw new Error("レビュー対象の作業ツリーがありません");
     const mainEnv = join(repoPath, ".env");
     writeFileSync(mainEnv, "TEST_ONLY=1");
-    const files = [join(sibling, "review-change.txt"), mainEnv];
+    const { rootPath: ref } = await resolveReferenceFolderRoot(makeTempDir("ap-reference-"));
+    writeFileSync(join(ref, "notes.md"), "reference example");
+    await server.commandQueue.enqueueClientCommand("attach-ref", {
+      type: "AttachRepository",
+      projectId: "proj-mcp",
+      rootPath: ref,
+      kind: "reference",
+      repoId: "ref",
+    });
+    const files = [join(sibling, "review-change.txt"), join(ref, "notes.md"), mainEnv];
     const review = await coordBridge.callTool("spawn_worker", {
       taskTitle: "Review checkpoint",
       prompt: `READ_REVIEW_FILES ${JSON.stringify(files)}`,
@@ -465,6 +475,28 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       trustLevel: "trusted",
     });
     const reviewBridge = McpStdioClient.spawn(sockPath, reviewer.token);
+    for (const bridge of [coordBridge, reviewBridge]) {
+      expect((await bridge.callTool("list_files", { repoId: "ref" })).payload["files"]).toEqual([
+        "notes.md",
+      ]);
+      const search = await bridge.callTool("search_files", { repoId: "ref", query: "reference" });
+      expect(search.isError).toBe(false);
+      expect(JSON.stringify(search.payload)).toContain("notes.md");
+      for (const tool of ["git_summary", "git_diff"])
+        expect((await bridge.callTool(tool, { repoId: "ref", baseRef: "main" })).isError).toBe(
+          true,
+        );
+    }
+    expect(
+      (
+        await coordBridge.callTool("spawn_worker", {
+          repoId: "ref",
+          role: "implement",
+          taskTitle: "No Git",
+          prompt: "read",
+        })
+      ).isError,
+    ).toBe(true);
     const diff = await reviewBridge.callTool("git_diff", { baseRef: "main" });
     expect(diff.isError).toBe(false);
     expect(diff.payload["targetSha"]).toBe(
@@ -504,7 +536,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
               message.threadId === review.payload["workerThreadId"] && message.role === "assistant",
           )
           .map((message) => message.text);
-        expect(replies).toContain("allow_once,reject_once");
+        expect(replies).toContain("allow_once,allow_once,reject_once");
       },
       { timeout: 10000 },
     );

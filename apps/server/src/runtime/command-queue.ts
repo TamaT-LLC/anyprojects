@@ -4,6 +4,7 @@ import type {
   ClientCommandPayload,
   Command,
   CoordinatorInboxItem,
+  CreateProjectCommand,
   DomainEvent,
   Elicitation,
   OutboxEffect,
@@ -26,6 +27,7 @@ import {
   isTurnActive,
   OrchestratorError,
   type OrchestratorState,
+  selectGitRepository,
   selectRepository,
   threadRepository,
 } from "../orchestrator/state-machine.js";
@@ -168,7 +170,7 @@ export function resolveArenaTarget(
       "INVALID_STATE",
       "Open a comparison from the coordinator or a worker",
     );
-  const repo = selectRepository(
+  const repo = selectGitRepository(
     state,
     payload.projectId,
     payload.repoId === undefined ? source.repoId : payload.repoId,
@@ -221,7 +223,7 @@ export function normalizeClientCommand(
   options?: {
     readonly skipHistoricalValidation?: boolean;
     readonly checkoutIdentity?: string | undefined;
-    readonly additionalRepositories?: readonly { rootPath: string; checkoutIdentity: string }[];
+    readonly additionalRepositories?: NonNullable<CreateProjectCommand["additionalRepositories"]>;
     readonly findActiveTurnForThread?: (threadId: string) => Turn | undefined;
   },
 ): Command {
@@ -271,11 +273,13 @@ export function normalizeClientCommand(
     case "AttachRepository":
       return {
         type: "AttachRepository",
+        kind: payload.kind ?? "git",
         projectId: payload.projectId,
         repoId: payload.repoId ?? nextId(),
         rootPath: payload.rootPath,
         ...(options?.checkoutIdentity ? { checkoutIdentity: options.checkoutIdentity } : {}),
-        defaultBaseBranch: payload.defaultBaseBranch?.trim() || "main",
+        defaultBaseBranch:
+          payload.kind === "reference" ? "" : payload.defaultBaseBranch?.trim() || "main",
       };
     case "DetachRepository":
     case "SetPrimaryRepository":
@@ -1047,6 +1051,14 @@ export class CommandQueue {
     return this.primaryRepoByProject.get(projectId);
   }
 
+  describeProjectFolders(projectId: string) {
+    return this.getRepositoriesForProject(projectId).map((repo) => ({
+      ...repo,
+      kind: repo.kind ?? "git",
+      ...(repo.kind === "reference" ? { readOnly: true } : {}),
+    }));
+  }
+
   getRepositoriesForProject(projectId: string): ProjectRepository[] {
     const map = this.repositoriesByProject.get(projectId);
     return map && map.size > 0 ? Array.from(map.values()) : [];
@@ -1385,7 +1397,11 @@ export class CommandQueue {
     const state = this.state;
     for (const repo of Object.values(state.repositories)) {
       this.setRepositoryIndex(repo);
-      if (repo.isPrimary && !this.primaryRepoByProject.has(repo.projectId)) {
+      if (
+        repo.kind !== "reference" &&
+        repo.isPrimary &&
+        !this.primaryRepoByProject.has(repo.projectId)
+      ) {
         this.primaryRepoByProject.set(repo.projectId, repo);
       }
     }
@@ -1439,7 +1455,7 @@ export class CommandQueue {
           if (repository) {
             const nextRepo = nextState.repositories[repository.id] ?? repository;
             this.setRepositoryIndex(nextRepo);
-            if (nextRepo.isPrimary) {
+            if (nextRepo.kind !== "reference" && nextRepo.isPrimary) {
               this.primaryRepoByProject.set(nextRepo.projectId, nextRepo);
             }
           }
@@ -1477,7 +1493,12 @@ export class CommandQueue {
             }
           }
           const primary = primaryRepoId ? nextState.repositories[primaryRepoId] : undefined;
-          if (primary && primary.projectId === event.projectId && primary.isPrimary) {
+          if (
+            primary &&
+            primary.kind !== "reference" &&
+            primary.projectId === event.projectId &&
+            primary.isPrimary
+          ) {
             this.primaryRepoByProject.set(event.projectId, primary);
           } else {
             this.primaryRepoByProject.delete(event.projectId);
@@ -2343,7 +2364,7 @@ export class CommandQueue {
     beforeNormalize?: (state: OrchestratorState) => void,
     // ファイルシステムで検証した値だけを使い、クライアントの自己申告は受け取らない。
     checkoutIdentity?: string,
-    additionalRepositories: readonly { rootPath: string; checkoutIdentity: string }[] = [],
+    additionalRepositories: NonNullable<CreateProjectCommand["additionalRepositories"]> = [],
   ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (this.rejectingExternal) {

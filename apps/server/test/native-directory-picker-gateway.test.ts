@@ -1,7 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ClientFrame, LOCAL_WS_TOKEN_HEADER, type ServerFrame } from "@anyprojects/contracts";
+import {
+  type ClientCommandPayload,
+  type ClientFrame,
+  LOCAL_WS_TOKEN_HEADER,
+  type ServerFrame,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ClientOptions, WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
@@ -90,6 +96,7 @@ describe("WsGateway native directory picker", () => {
     const sink = new EventSink(mainDb);
     const commandQueue = new CommandQueue({ mainDb, eventSink: sink });
     const gateway = new WsGateway({
+      dataDir: dir,
       epoch: "test-epoch",
       mainDb,
       commandQueue,
@@ -119,8 +126,80 @@ describe("WsGateway native directory picker", () => {
       mainDb.close();
       rmSync(dir, { recursive: true, force: true });
     });
-    return { port };
+    return { port, dir, mainDb, commandQueue };
   }
+
+  it("参照のみ、混在、明示指定を保存し、重複・保護領域・無効なブランチを拒否する", async () => {
+    const { port, dir, mainDb, commandQueue } = await startGateway(async () => ({
+      supported: false,
+      cancelled: true,
+      paths: [],
+    }));
+    const client = await TestWsClient.connect(`ws://127.0.0.1:${port}/ws`, {
+      headers: { [LOCAL_WS_TOKEN_HEADER]: "apl_test_local_token" },
+    });
+    cleanups.push(() => client.close());
+    let seq = 0;
+    const send = async (payload: ClientCommandPayload, ok = true) => {
+      const commandId = `folder-${++seq}`;
+      client.send({ t: "command", commandId, payload });
+      const frame = await client.waitFor(
+        (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+      );
+      expect(frame, JSON.stringify(frame)).toMatchObject({
+        t: ok ? "command.ack" : "command.error",
+      });
+    };
+    const temp = realpathSync(mkdtempSync(join(tmpdir(), "ap-folders-")));
+    cleanups.push(() => rmSync(temp, { recursive: true, force: true }));
+    const ref = mkdtempSync(join(temp, "docs-")),
+      git = mkdtempSync(join(temp, "repo-"));
+    const alias = join(temp, "link");
+    symlinkSync(ref, alias);
+    execFileSync("git", ["init", "-b", "main", git]);
+    const project = {
+      type: "CreateProject",
+      name: "Folders",
+      projectId: "refs",
+      rootPath: alias,
+    } as const;
+    await send(project);
+    const reference = { kind: "reference", rootPath: ref, defaultBaseBranch: "", isPrimary: false };
+    expect(mainDb.listRepositories("refs")).toMatchObject([reference]);
+    expect(commandQueue.selectRepository("refs")).toBeUndefined();
+    const attach = { type: "AttachRepository", projectId: "refs", rootPath: git } as const;
+    await send(attach, false);
+    await send({ ...attach, kind: "reference" });
+    await send({ ...attach, rootPath: ref }, false);
+    for (const rootPath of ["/", dir, join(dir, "attachments")])
+      await send({ ...attach, rootPath, kind: "reference" }, false);
+    execFileSync("git", [
+      "-C",
+      git,
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "user.name=Test",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "initial",
+    ]);
+    await send({ ...project, projectId: "mixed", rootPath: ref, additionalRootPaths: [git] });
+    expect(commandQueue.selectRepository("mixed")).toMatchObject({
+      kind: "git",
+      rootPath: git,
+      isPrimary: true,
+    });
+    expect(mainDb.listRepositories("mixed")).toContainEqual(expect.objectContaining(reference));
+    await send({ ...attach, projectId: "mixed", rootPath: temp });
+    expect(mainDb.listRepositories("mixed")).toContainEqual(
+      expect.objectContaining({ ...reference, rootPath: temp }),
+    );
+    await send({ ...project, projectId: "bad", rootPath: git, defaultBaseBranch: "typo" }, false);
+    await send({ ...project, projectId: "dup", additionalRootPaths: [ref] }, false);
+    expect(mainDb.listRepositories("dup")).toEqual([]);
+  });
 
   it("invokes pickNativeDirectories for local WS clients", async () => {
     const picker = vi.fn<NativeDirectoryPicker>(async (options) => ({

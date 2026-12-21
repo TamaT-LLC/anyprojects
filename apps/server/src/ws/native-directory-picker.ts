@@ -19,25 +19,36 @@ export type NativeDirectoryPicker = (
   options: NativeDirectoryPickerOptions,
 ) => Promise<NativeDirectoryPickerResult>;
 
+const chooseFolder = [
+  '  if defaultDir is not "" then',
+  "    set defaultAlias to POSIX file defaultDir",
+  "    if allowMultiple then",
+  '      set picked to choose folder with prompt "Select repository or reference folder(s)" default location defaultAlias with multiple selections allowed',
+  "    else",
+  '      set picked to choose folder with prompt "Select a repository or reference folder" default location defaultAlias',
+  "    end if",
+  "  else",
+  "    if allowMultiple then",
+  '      set picked to choose folder with prompt "Select repository or reference folder(s)" with multiple selections allowed',
+  "    else",
+  '      set picked to choose folder with prompt "Select a repository or reference folder"',
+  "    end if",
+  "  end if",
+];
+
 const DARWIN_CHOOSE_FOLDER_SCRIPT = [
   "on run argv",
   '  set allowMultiple to (item 1 of argv) is "1"',
   "  set defaultDir to item 2 of argv",
-  "  activate",
-  '  if defaultDir is not "" then',
-  "    set defaultAlias to POSIX file defaultDir",
-  "    if allowMultiple then",
-  '      set picked to choose folder with prompt "Select Git repository folder(s)" default location defaultAlias with multiple selections allowed',
-  "    else",
-  '      set picked to choose folder with prompt "Select a Git repository folder" default location defaultAlias',
-  "    end if",
-  "  else",
-  "    if allowMultiple then",
-  '      set picked to choose folder with prompt "Select Git repository folder(s)" with multiple selections allowed',
-  "    else",
-  '      set picked to choose folder with prompt "Select a Git repository folder"',
-  "    end if",
-  "  end if",
+  "  try",
+  '    tell application "SystemUIServer"',
+  "      activate",
+  ...chooseFolder,
+  "    end tell",
+  "  on error number errNum",
+  "    if errNum is -128 then error number -128",
+  ...chooseFolder,
+  "  end try",
   "  if class of picked is list then",
   '    set output to ""',
   "    repeat with itemRef in picked",
@@ -65,8 +76,9 @@ async function resolveExistingDirectory(candidate: string | undefined): Promise<
 }
 
 function isUserCancelledError(stderr: string, message: string): boolean {
-  const combined = `${stderr}\n${message}`;
-  return combined.includes("-128") || /user cancel/i.test(combined);
+  // execFile の message は -128 を含むスクリプト全文を含むことがある。
+  const diagnostic = stderr.trim() || message.replace(DARWIN_CHOOSE_FOLDER_SCRIPT, "");
+  return /\(-128\)|user cancel/i.test(diagnostic);
 }
 
 const NATIVE_PICKER_TIMEOUT_MS = 5 * 60_000;

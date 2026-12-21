@@ -69,7 +69,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { AttachmentStore } from "../attachments.js";
 import type { MainDb } from "../db/main-db.js";
 import { runWithConcurrency } from "../git/checkpoint.js";
-import { assertSafeSegment, resolveRepositoryRoot } from "../git/worktree.js";
+import { assertSafeSegment, resolveProjectFolderOrRepository } from "../git/worktree.js";
 import { OrchestratorError, type OrchestratorState } from "../orchestrator/state-machine.js";
 import {
   type CommandQueue,
@@ -424,6 +424,13 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
     );
   }
   switch (payload.type) {
+    case "AttachRepository":
+      if (
+        !isNonEmptyString(payload.rootPath) ||
+        (payload.kind !== undefined && payload.kind !== "git" && payload.kind !== "reference")
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid folder path or kind");
+      break;
     case "ReviewContextCuration":
     case "RevertContextCuration":
       if (
@@ -1324,7 +1331,9 @@ export class WsGateway {
 
   readonly attachments?: AttachmentStore;
   private readonly attachmentTimer?: ReturnType<typeof setInterval>;
+  private readonly disallowedRoots: readonly string[];
   constructor(options: WsGatewayOptions) {
+    this.disallowedRoots = options.dataDir ? [options.dataDir] : [];
     if (options.dataDir) {
       const store = options.commandQueue.getAttachmentStore(options.dataDir);
       this.attachments = store;
@@ -3389,7 +3398,8 @@ export class WsGateway {
       ) {
         throw new OrchestratorError("INVALID_STATE", "Restore this item before continuing.");
       }
-      const additionalRepositories: Awaited<ReturnType<typeof resolveRepositoryRoot>>[] = [];
+      const additionalRepositories: Awaited<ReturnType<typeof resolveProjectFolderOrRepository>>[] =
+        [];
       if (payload.type === "CreateProject" && payload.additionalRootPaths !== undefined) {
         const paths = payload.additionalRootPaths;
         if (
@@ -3414,49 +3424,45 @@ export class WsGateway {
           payload.type === "AttachRepository" && projectId !== undefined
             ? this.commandQueue.getRepositoriesForProject(projectId).map((r) => r.rootPath)
             : [];
-        const checkout = await resolveRepositoryRoot(
-          payload.rootPath ?? "",
-          payload.defaultBaseBranch?.trim() || "main",
-          roots,
-        );
-        payload = { ...payload, rootPath: checkout.rootPath };
-        checkoutIdentity = checkout.checkoutIdentity;
-        if (payload.type === "CreateProject") {
-          const extraPaths = payload.additionalRootPaths ?? [];
-          if (extraPaths.length > 0) {
-            const defaultBase = payload.defaultBaseBranch?.trim() || "main";
-            const resolvedExtras = new Array<
-              | {
-                  readonly ok: true;
-                  readonly checkout: Awaited<ReturnType<typeof resolveRepositoryRoot>>;
-                }
-              | { readonly ok: false; readonly error: unknown }
-            >(extraPaths.length);
-            await runWithConcurrency(extraPaths, 4, async (path, index) => {
-              try {
-                const extra = await resolveRepositoryRoot(path, defaultBase);
-                resolvedExtras[index] = { ok: true, checkout: extra };
-              } catch (error) {
-                resolvedExtras[index] = { ok: false, error };
-              }
-            });
-            const seen = new Set([checkout.rootPath]);
-            for (let i = 0; i < extraPaths.length; i += 1) {
-              const path = extraPaths[i];
-              if (path === undefined) continue;
-              const outcome = resolvedExtras[i];
-              if (!outcome?.ok) {
-                const error = outcome && !outcome.ok ? outcome.error : undefined;
-                throw new Error(
-                  `${path} — ${error instanceof Error ? error.message : "Invalid repository"}`,
-                );
-              }
-              if (seen.has(outcome.checkout.rootPath)) {
-                throw new Error(`${path} — This repository is already selected`);
-              }
-              seen.add(outcome.checkout.rootPath);
-              additionalRepositories.push(outcome.checkout);
+        const base = payload.defaultBaseBranch?.trim() || "main";
+        const options = { disallowedRoots: this.disallowedRoots };
+        if (payload.type === "AttachRepository") {
+          const resolved = await resolveProjectFolderOrRepository(payload.rootPath, base, roots, {
+            ...options,
+            ...(payload.kind ? { forceKind: payload.kind } : {}),
+          });
+          payload = {
+            ...payload,
+            rootPath: resolved.rootPath,
+            kind: resolved.kind,
+            defaultBaseBranch: resolved.defaultBaseBranch,
+          };
+          checkoutIdentity = resolved.checkoutIdentity;
+        } else {
+          const paths = [payload.rootPath ?? "", ...(payload.additionalRootPaths ?? [])];
+          const outcomes: (Awaited<ReturnType<typeof resolveProjectFolderOrRepository>> | Error)[] =
+            [];
+          await runWithConcurrency(paths, 4, async (path, index) => {
+            try {
+              outcomes[index] = await resolveProjectFolderOrRepository(path, base, [], options);
+            } catch (error) {
+              outcomes[index] = new Error(
+                `${path} — ${error instanceof Error ? error.message : "Invalid repository"}`,
+              );
             }
+          });
+          const seen = new Set<string>();
+          const { rootPath, ...project } = payload;
+          payload = project;
+          for (const outcome of outcomes) {
+            if (outcome instanceof Error) throw outcome;
+            if (seen.has(outcome.rootPath))
+              throw new Error(`${outcome.rootPath} — This repository is already selected`);
+            seen.add(outcome.rootPath);
+            if (outcome.kind === "git" && !checkoutIdentity) {
+              checkoutIdentity = outcome.checkoutIdentity;
+              payload = { ...project, rootPath: outcome.rootPath };
+            } else additionalRepositories.push(outcome);
           }
         }
       }

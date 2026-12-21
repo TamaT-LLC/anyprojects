@@ -1669,7 +1669,7 @@ export function App() {
       .join(","),
   );
 
-  const repositories = createMemo<readonly ProjectRepository[]>(() => {
+  const projectFolders = createMemo<readonly ProjectRepository[]>(() => {
     const pid = store.state.projectId;
     if (!pid || pid === CHAT_SCOPE) return EMPTY_REPOSITORIES;
     const matched: ProjectRepository[] = [];
@@ -1686,6 +1686,9 @@ export function App() {
     }
     return matched;
   });
+  const repositories = createMemo(() =>
+    projectFolders().filter((repo) => repo.kind !== "reference"),
+  );
   const primaryRepository = createMemo(() => {
     const first = repositories()[0];
     return first?.isPrimary ? first : undefined;
@@ -3581,7 +3584,7 @@ export function App() {
             epoch={store.state.epoch}
             seq={store.state.seq}
             activeProject={activeProject()}
-            repositories={repositories()}
+            repositories={projectFolders()}
             onRepositoryChange={handleRepositoryChange}
             pickRepositoryDirectory={(options) => {
               if (desktopHostsSnapshot()?.endpoint.isLocal === false) {

@@ -1268,6 +1268,18 @@ export const en = {
   "General settings": "General settings",
   "Git repositories, worktrees and local files stay on disk.":
     "Git repositories, worktrees and local files stay on disk.",
+  "Select repositories or folders": "Select repositories or folders",
+  "Select repository or folder": "Select repository or folder",
+  "Cannot open folder: {p0}": "Cannot open folder: {p0}",
+  "Reference folder (read-only)": "Reference folder (read-only)",
+  "Reference (read-only)": "Reference (read-only)",
+  "Reference · Read-only": "Reference · Read-only",
+  "Add as read-only reference folder (no Git required)":
+    "Add as read-only reference folder (no Git required)",
+  "Choose Git repositories or read-only reference folders, or start in a private workspace.":
+    "Choose Git repositories or read-only reference folders, or start in a private workspace.",
+  "Local repository or folder path": "Local repository or folder path",
+  "Repositories and reference folders": "Repositories and reference folders",
   "Git repository": "Git repository",
   Guides: "Guides",
   "Help for {p0}": "Help for {p0}",
@@ -3195,6 +3207,18 @@ export const ja = {
   "General settings": "一般設定",
   "Git repositories, worktrees and local files stay on disk.":
     "Git リポジトリ、Worktree、ローカルファイルはディスクに残ります。",
+  "Select repositories or folders": "リポジトリまたはフォルダを選択",
+  "Select repository or folder": "リポジトリまたはフォルダを選択",
+  "Cannot open folder: {p0}": "フォルダを開けません（{p0}）",
+  "Reference folder (read-only)": "参照フォルダ（読み取り専用）",
+  "Reference (read-only)": "参照専用",
+  "Reference · Read-only": "参照専用 · 読み取り専用",
+  "Add as read-only reference folder (no Git required)":
+    "参照専用フォルダとして追加（Git 不要・読み取り専用）",
+  "Choose Git repositories or read-only reference folders, or start in a private workspace.":
+    "Git リポジトリや読み取り専用の参照フォルダを選べます。何も選ばずに専用ワークスペースで始めることもできます。",
+  "Local repository or folder path": "ローカルリポジトリまたはフォルダのパス",
+  "Repositories and reference folders": "リポジトリと参照フォルダ",
   "Git repository": "Git リポジトリ",
   Guides: "目的別ガイド",
   "Help for {p0}": "{p0} のヘルプ",

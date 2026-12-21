@@ -45,6 +45,7 @@ export async function verificationRoot(
   if (!project || project.id !== projectId || isHidden(project)) return null;
   const repo = Object.values(state.repositories).find(
     (r) =>
+      r.kind !== "reference" &&
       r.projectId === projectId &&
       (target.repoId === undefined ? r.isPrimary : r.id === target.repoId),
   );

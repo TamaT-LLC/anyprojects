@@ -26,6 +26,9 @@ export function RepositorySettings(props: {
   listDirectory?: (path: string) => Promise<RepositoryDirectory | null>;
 }) {
   const [path, setPath] = createSignal("");
+  const [detectedReference, setDetectedReference] = createSignal(false);
+  const [forceReference, setForceReference] = createSignal(false);
+  const asReference = () => forceReference() || detectedReference();
   const [branch, setBranch] = createSignal("main");
   const [adding, setAdding] = createSignal(false);
   const [pending, setPending] = createSignal(false);
@@ -84,9 +87,7 @@ export function RepositorySettings(props: {
       result = await props.pickDirectory({
         ...(defaultPath ? { defaultPath } : {}),
         multiple: false,
-        get title() {
-          return tr("Select Git repository");
-        },
+        title: tr("Select repository or folder"),
       });
     } catch {
       result = { supported: false, cancelled: true, paths: [] };
@@ -104,7 +105,16 @@ export function RepositorySettings(props: {
       return;
     }
     if (!result.cancelled && result.paths[0]) {
-      setPath(result.paths[0]);
+      setPickingFolder(true);
+      const dir = await props.listDirectory?.(result.paths[0]).catch(() => null);
+      if (!mounted) return;
+      setPickingFolder(false);
+      if (dir === null) {
+        setError(tr("Cannot open folder: {p0}", { p0: result.paths[0] }));
+        return;
+      }
+      if (dir) setDetectedReference(!dir.isRepository);
+      setPath(dir?.path ?? result.paths[0]);
       closeBrowser();
     }
   };
@@ -117,6 +127,8 @@ export function RepositorySettings(props: {
       setError(message);
       if (!message && action.type === "AttachRepository") {
         setPath("");
+        setDetectedReference(false);
+        setForceReference(false);
         setBranch("main");
         setAdding(false);
         closeBrowser();
@@ -130,7 +142,7 @@ export function RepositorySettings(props: {
       class="space-y-3 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
     >
       <div class="flex items-center justify-between gap-2">
-        <h3 class="text-sm font-semibold">{tr("Repositories")}</h3>
+        <h3 class="text-sm font-semibold">{tr("Repositories and reference folders")}</h3>
         <Show when={!adding()}>
           <button
             class="ap-small"
@@ -143,7 +155,7 @@ export function RepositorySettings(props: {
         </Show>
       </div>
       <p class="text-xs leading-relaxed text-zinc-400">
-        {props.repositories.length
+        {props.repositories.some((repo) => repo.kind !== "reference")
           ? tr(
               "Main chat and new Workers use the primary repository by default. Existing Workers keep their target.",
             )
@@ -167,10 +179,11 @@ export function RepositorySettings(props: {
               </Show>
             </div>
             <p class="break-all font-mono text-[11px] text-zinc-400">
-              {repo.rootPath} · {repo.defaultBaseBranch}
+              {repo.rootPath} ·{" "}
+              {repo.kind === "reference" ? tr("Reference · Read-only") : repo.defaultBaseBranch}
             </p>
             <div class="flex flex-wrap gap-3 text-xs">
-              <Show when={!repo.isPrimary}>
+              <Show when={!repo.isPrimary && repo.kind !== "reference"}>
                 <button
                   type="button"
                   class="text-sky-300 hover:underline"
@@ -201,12 +214,13 @@ export function RepositorySettings(props: {
               change({
                 type: "AttachRepository",
                 rootPath: path().trimStart(),
-                defaultBaseBranch: branch().trim() || "main",
+                kind: asReference() ? "reference" : "git",
+                defaultBaseBranch: asReference() ? "" : branch().trim() || "main",
               });
           }}
         >
           <label class="block text-xs text-zinc-300">
-            {tr("Local repository path")}
+            {tr("Local repository or folder path")}
             <div class="mt-1 flex items-center gap-2">
               <input
                 required
@@ -215,7 +229,10 @@ export function RepositorySettings(props: {
                 value={path()}
                 spellcheck={false}
                 placeholder="/path/to/repository"
-                onInput={(ev) => setPath(ev.currentTarget.value)}
+                onInput={(ev) => {
+                  setDetectedReference(false);
+                  setPath(ev.currentTarget.value);
+                }}
               />
               <Show when={props.pickDirectory || props.listDirectory}>
                 <button
@@ -259,7 +276,9 @@ export function RepositorySettings(props: {
                         {folderLabel(dir().path)}
                       </span>
                       <span class="shrink-0 text-[11px] text-zinc-400">
-                        {dir().isRepository ? tr("Git repository") : tr("Choose a Git repository")}
+                        {dir().isRepository
+                          ? tr("Git repository")
+                          : tr("Reference folder (read-only)")}
                       </span>
                     </div>
                     <div class="ap-scroll max-h-40 overflow-y-auto">
@@ -291,8 +310,9 @@ export function RepositorySettings(props: {
                       <button
                         type="button"
                         class="ap-small"
-                        disabled={!dir().isRepository}
+                        disabled={disabled()}
                         onClick={() => {
+                          setDetectedReference(!dir().isRepository);
                           setPath(dir().path);
                           closeBrowser();
                         }}
@@ -305,16 +325,30 @@ export function RepositorySettings(props: {
               </Show>
             </div>
           </Show>
-          <label class="block text-xs text-zinc-300">
-            {tr("Base branch")}
+          <label class="flex items-center gap-2 text-xs text-zinc-300">
             <input
+              type="checkbox"
               disabled={disabled()}
-              class="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 p-2"
-              value={branch()}
-              placeholder="main"
-              onInput={(ev) => setBranch(ev.currentTarget.value)}
+              checked={asReference()}
+              onChange={(ev) => {
+                setDetectedReference(false);
+                setForceReference(ev.currentTarget.checked);
+              }}
             />
+            {tr("Add as read-only reference folder (no Git required)")}
           </label>
+          <Show when={!asReference()}>
+            <label class="block text-xs text-zinc-300">
+              {tr("Base branch")}
+              <input
+                disabled={disabled()}
+                class="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 p-2"
+                value={branch()}
+                placeholder="main"
+                onInput={(ev) => setBranch(ev.currentTarget.value)}
+              />
+            </label>
+          </Show>
           <div class="flex justify-end gap-2">
             <button
               type="button"
@@ -350,11 +384,13 @@ export function RepositorySettings(props: {
             <p class="break-all">{repo().rootPath}</p>
             <p>
               {tr("Files and history stay on disk.")}{" "}
-              {repo().checkoutIdentity
-                ? tr("Workers can resume when you reconnect the same checkout at the same path.")
-                : tr(
-                    "This older connection has no checkout identity. Its Workers cannot resume after you disconnect it.",
-                  )}
+              {repo().kind === "reference"
+                ? null
+                : repo().checkoutIdentity
+                  ? tr("Workers can resume when you reconnect the same checkout at the same path.")
+                  : tr(
+                      "This older connection has no checkout identity. Its Workers cannot resume after you disconnect it.",
+                    )}
             </p>
             <footer>
               <button

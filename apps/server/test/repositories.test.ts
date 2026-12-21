@@ -82,6 +82,51 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     expect(isClientFrameAllowedForAuthContext(request, { ...device, scope: "full" })).toBe(true);
   });
 
+  it("参照先は再起動後も既定や Git 作業先にならない", async () => {
+    const { send, attach, queue, db, dir } = open();
+    await send(project);
+    await send(
+      {
+        type: "AttachRepository",
+        projectId: "p",
+        repoId: "ref",
+        kind: "reference",
+        rootPath: "/samples",
+      },
+      "checkout-ref",
+    );
+    expect(queue.selectRepository("p")).toBeUndefined();
+    expect(queue.selectRepository("p", "ref")).toMatchObject({
+      kind: "reference",
+      isPrimary: false,
+      defaultBaseBranch: "",
+    });
+    await expect(
+      send({ type: "SetPrimaryRepository", projectId: "p", repoId: "ref" }),
+    ).rejects.toThrow(/read-only/);
+    await expect(send({ ...worker, repoId: "ref" })).rejects.toThrow(/read-only/);
+    await expect(
+      send({
+        type: "StartArena",
+        projectId: "p",
+        repoId: "ref",
+        sourceThreadId: "main",
+        title: "Test",
+        prompt: "compare",
+        engines: ["claude", "codex"],
+      }),
+    ).rejects.toThrow(/read-only/);
+    await attach("a");
+    expect(queue.selectRepository("p")?.id).toBe("a");
+    await send({ type: "DetachRepository", projectId: "p", repoId: "a" });
+    expect(queue.selectRepository("p")).toBeUndefined();
+    const before = queue.getRepositoriesForProject("p");
+    db.close();
+    const reloaded = open(dir);
+    expect(reloaded.queue.getRepositoriesForProject("p")).toEqual(before);
+    expect((await reloaded.send(worker)).state.threads.w?.repoId).toBeNull();
+  });
+
   it("一括作成は重複時に何も保存せず、成功時は先頭だけを既定にする", async () => {
     const { queue } = open();
     const create = (path: string) =>
@@ -201,10 +246,11 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
       engines: ["claude", "codex"],
     });
     db.writer.exec(
-      "ALTER TABLE arenas DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN requires_worktree; ALTER TABLE project_repositories DROP COLUMN attached; ALTER TABLE project_repositories DROP COLUMN checkout_identity",
+      "ALTER TABLE arenas DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN requires_worktree; ALTER TABLE project_repositories DROP COLUMN attached; ALTER TABLE project_repositories DROP COLUMN checkout_identity; ALTER TABLE project_repositories DROP COLUMN kind",
     );
     db.close();
     const migrated = open(dir);
+    expect(migrated.queue.getPrimaryRepositoryForProject("p")?.kind).toBe("git");
     expect(migrated.queue.getState().threads.w?.repoId).toBe("old");
     expect(migrated.queue.getState().threads.w?.requiresWorktree).toBeUndefined();
     expect(migrated.queue.getState().threads.isolated?.requiresWorktree).toBe(true);

@@ -277,8 +277,22 @@ export function selectRepository(
   return repo;
 }
 
+export function selectGitRepository(
+  state: OrchestratorState,
+  projectId: string,
+  repoId?: string | null,
+) {
+  const repo = selectRepository(state, projectId, repoId);
+  if (repo?.kind === "reference")
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Reference folder is read-only and has no Git worktree. Omit repoId or use workspace=true to edit files while reading the reference folder.",
+    );
+  return repo;
+}
+
 export function threadRepository(state: OrchestratorState, thread: Thread) {
-  return selectRepository(state, thread.projectId, thread.repoId);
+  return selectGitRepository(state, thread.projectId, thread.repoId);
 }
 
 function sameCheckout(
@@ -303,7 +317,12 @@ function validateRepository(state: OrchestratorState, repo: ProjectRepository) {
   ) {
     throw new OrchestratorError("ALREADY_EXISTS", "Repository ID is already in use");
   }
-  if (!repo.rootPath.trim() || !repo.defaultBaseBranch.trim()) {
+  if (
+    !repo.rootPath.trim() ||
+    (repo.kind === "reference"
+      ? repo.isPrimary || repo.defaultBaseBranch !== ""
+      : !repo.defaultBaseBranch.trim())
+  ) {
     throw new OrchestratorError("INVALID_STATE", "Repository path and base branch are required");
   }
 }
@@ -435,7 +454,11 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
       continue;
     }
     addToSetMap(repoIdsByProject, repo.projectId, repo.id);
-    if (repo.isPrimary && !primaryRepoIdByProject.has(repo.projectId)) {
+    if (
+      repo.kind !== "reference" &&
+      repo.isPrimary &&
+      !primaryRepoIdByProject.has(repo.projectId)
+    ) {
       primaryRepoIdByProject.set(repo.projectId, repo.id);
     }
   }
@@ -6470,6 +6493,7 @@ function buildCreateProjectEvent(
   }
   const repository: ProjectRepository | null = command.rootPath
     ? {
+        kind: "git",
         id: command.repoId ?? ctx.nextId(),
         projectId: command.projectId,
         rootPath: command.rootPath,
@@ -6983,11 +7007,12 @@ export function decide(
           projectId,
           rootPath: command.rootPath,
           ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
-          defaultBaseBranch: command.defaultBaseBranch,
-          isPrimary: previousId === null,
+          kind: command.kind ?? "git",
+          defaultBaseBranch: command.kind === "reference" ? "" : command.defaultBaseBranch,
+          isPrimary: command.kind !== "reference" && previousId === null,
         };
         validateRepository(state, repository);
-        primaryRepoId ??= repository.id;
+        if (repository.isPrimary) primaryRepoId = repository.id;
       } else {
         const selected =
           typeof command.repoId === "string" ? state.repositories[command.repoId] : undefined;
@@ -6996,6 +7021,11 @@ export function decide(
         }
         repository = selected;
         if (command.type === "SetPrimaryRepository") {
+          if (selected.kind === "reference")
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              "Reference folders are read-only and cannot be set as the primary Git repository",
+            );
           primaryRepoId = selected.id;
         } else {
           const projectThreadIds = index.threadIdsByProject.get(projectId);
@@ -7025,7 +7055,11 @@ export function decide(
             const projectRepoIds = index.repoIdsByProject.get(projectId);
             if (projectRepoIds) {
               for (const rid of projectRepoIds) {
-                if (rid !== selected.id && (nextPrimary === null || rid < nextPrimary)) {
+                if (
+                  rid !== selected.id &&
+                  state.repositories[rid]?.kind !== "reference" &&
+                  (nextPrimary === null || rid < nextPrimary)
+                ) {
                   nextPrimary = rid;
                 }
               }
@@ -7083,7 +7117,7 @@ export function decide(
           "Coordinator threads always use the primary repository",
         );
       }
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       const thread: Thread = {
         id: command.threadId,
         ...(command.role === "worker" ? { repoId: repo?.id ?? null } : {}),
@@ -10209,7 +10243,7 @@ export function decide(
             ? "queued"
             : "running";
 
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       const workerThread: Thread = {
         id: command.workerThreadId,
         repoId: repo?.id ?? null,
@@ -10877,7 +10911,7 @@ export function decide(
 
       const repo = fromThread
         ? threadRepository(state, fromThread)
-        : selectRepository(state, command.projectId, command.repoId);
+        : selectGitRepository(state, command.projectId, command.repoId);
       if (fromThread && command.repoId !== undefined && command.repoId !== (repo?.id ?? null)) {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -11324,7 +11358,7 @@ export function decide(
       const repo =
         command.repoId === undefined
           ? threadRepository(state, sourceThread)
-          : selectRepository(state, command.projectId, command.repoId);
+          : selectGitRepository(state, command.projectId, command.repoId);
       if (!repo)
         throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
       const arena: ArenaGroup = {
@@ -13013,7 +13047,7 @@ export function decide(
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       if (!repo) {
         throw new OrchestratorError(
           "NOT_FOUND",
@@ -13199,7 +13233,7 @@ export function decide(
           `Thread ${thread.id} has no Git repository (unverifiable)`,
         );
       }
-      const repo = selectRepository(state, command.projectId, effectiveRepoId);
+      const repo = selectGitRepository(state, command.projectId, effectiveRepoId);
       const repoSpec = repo ? getRepoVerificationSpec(state, repo.id) : undefined;
       if (!repo || !repoSpec) {
         throw new OrchestratorError(
@@ -15409,7 +15443,7 @@ export function decide(
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       if (!repo) {
         throw new OrchestratorError("NOT_FOUND", `Repository ${command.repoId} not found`);
       }
@@ -18406,7 +18440,7 @@ export function decide(
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       if (!repo) {
         throw new OrchestratorError(
           "INVALID_STATE",

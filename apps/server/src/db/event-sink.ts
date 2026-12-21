@@ -303,14 +303,14 @@ export class EventSink {
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
-         (id, project_id, root_path, checkout_identity, default_base_branch, is_primary)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (id, project_id, root_path, checkout_identity, kind, default_base_branch, is_primary)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtAttachRepo = w.prepare(
       `INSERT INTO project_repositories
-         (id, project_id, root_path, checkout_identity, default_base_branch, is_primary, attached)
-       VALUES (?, ?, ?, ?, ?, 0, 1)
-       ON CONFLICT(id) DO UPDATE SET attached = 1, default_base_branch = excluded.default_base_branch
+         (id, project_id, root_path, checkout_identity, kind, default_base_branch, is_primary, attached)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 1)
+       ON CONFLICT(id) DO UPDATE SET attached = 1, kind = excluded.kind, default_base_branch = excluded.default_base_branch
        WHERE attached = 0 AND project_id = excluded.project_id AND root_path = excluded.root_path
          AND checkout_identity = excluded.checkout_identity`,
     );
@@ -1287,6 +1287,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             repository.projectId,
             repository.rootPath,
             repository.checkoutIdentity ?? null,
+            repository.kind ?? "git",
             repository.defaultBaseBranch,
             repository.isPrimary ? 1 : 0,
           );
@@ -1308,6 +1309,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             repository.projectId,
             repository.rootPath,
             repository.checkoutIdentity ?? null,
+            repository.kind ?? "git",
             repository.defaultBaseBranch,
           );
           if (result.changes !== 1)

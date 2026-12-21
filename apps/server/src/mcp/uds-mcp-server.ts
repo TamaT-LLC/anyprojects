@@ -14,6 +14,7 @@ import {
   type InboxNotificationPointer,
   inferModelFamily,
   isAvailabilityErrorKind,
+  isReferenceFolder,
   MAX_ARTIFACTS_PER_SOURCE,
   MAX_SOURCE_TOTAL_ARTIFACT_BYTES,
   type McpUdsRequest,
@@ -1313,12 +1314,17 @@ export class UdsMcpServer {
       }
       inherited = target;
     }
-    const repoId =
-      this.commandQueue.selectRepository(
-        grant.projectId,
-        requestedId === undefined ? inherited : requestedId,
-        stateSnapshot,
-      )?.id ?? null;
+    const selectedRepo = this.commandQueue.selectRepository(
+      grant.projectId,
+      requestedId === undefined ? inherited : requestedId,
+      stateSnapshot,
+    );
+    if (selectedRepo?.kind === "reference")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Reference folder is read-only. Omit repoId or use workspace=true and instruct the Worker to read ${selectedRepo.rootPath}.`,
+      );
+    const repoId = selectedRepo?.id ?? null;
     if (repoId === null && baseBranch) throw new Error("A base branch requires a repository");
     const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
     const promptHash = sha256Hex(prompt);
@@ -1576,6 +1582,11 @@ export class UdsMcpServer {
       requestedRepoId === undefined
         ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
         : this.commandQueue.selectRepository(grant.projectId, requestedRepoId, state);
+    if (repo?.kind === "reference")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Reference folder is read-only. Choose a Git repoId for Compare and instruct Workers to read ${repo.rootPath}.`,
+      );
     if (!repo)
       throw new OrchestratorError("NOT_FOUND", "Connect a repository before starting an Arena");
     const sourceRepo = sourceThread
@@ -1892,7 +1903,7 @@ export class UdsMcpServer {
 
     return {
       workers,
-      repositories: this.commandQueue.getRepositoriesForProject(grant.projectId),
+      repositories: this.commandQueue.describeProjectFolders(grant.projectId),
     };
   }
 
@@ -2262,6 +2273,11 @@ export class UdsMcpServer {
       requestedRepoId === undefined
         ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
         : this.commandQueue.selectRepository(grant.projectId, requestedRepoId);
+    if (repo?.kind === "reference")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Folder "${repo.rootPath}" is attached as a non-Git reference folder; use list_files or search_files instead`,
+      );
     if (!repo || !existsSync(repo.rootPath)) {
       throw new OrchestratorError(
         "NOT_FOUND",
@@ -2301,6 +2317,11 @@ export class UdsMcpServer {
       effectiveRepoId === undefined
         ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
         : this.commandQueue.selectRepository(grant.projectId, effectiveRepoId);
+    if (repo?.kind === "reference")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Folder "${repo.rootPath}" is attached as a non-Git reference folder; use list_files or search_files instead`,
+      );
     if (!repo || !existsSync(repo.rootPath)) {
       throw new OrchestratorError(
         "NOT_FOUND",
@@ -2367,7 +2388,10 @@ export class UdsMcpServer {
   }> {
     const repo =
       requestedRepoId === undefined
-        ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
+        ? (this.commandQueue.getPrimaryRepositoryForProject(grant.projectId) ??
+          (grant.role === "coordinator"
+            ? this.commandQueue.getRepositoriesForProject(grant.projectId).find(isReferenceFolder)
+            : undefined))
         : this.commandQueue.selectRepository(grant.projectId, requestedRepoId);
 
     let rawRoot: string | undefined;

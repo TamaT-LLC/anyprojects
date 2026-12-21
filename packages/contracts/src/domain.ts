@@ -243,7 +243,16 @@ export function resolveProjectRepairSettings(
   };
 }
 
+export type ProjectRepositoryKind = "git" | "reference";
+
+export function isReferenceFolder(
+  repo: Pick<ProjectRepository, "kind"> | null | undefined,
+): boolean {
+  return repo?.kind === "reference";
+}
+
 export interface ProjectRepository {
+  readonly kind?: ProjectRepositoryKind;
   /** 登録時の実体の識別子。未記録の旧データは自動で再接続しない。 */
   readonly checkoutIdentity?: string;
   readonly id: string;

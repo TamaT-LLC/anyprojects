@@ -21,6 +21,7 @@ interface RightInspectorHarness {
   readonly resolveModule: (name: string) => void;
   readonly rejectModule: (name: string, err: unknown) => void;
   readonly getLoadCount: (name: string) => number;
+  readonly getPickerOptions: () => object;
   readonly getRepositoryActions: () => readonly unknown[];
   readonly getLastTaskComparisonsCount: () => number;
   readonly dispose: () => void;
@@ -142,6 +143,7 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
       const root = createElement("div");
       const [visible, setVisible] = createSignal(initialVisible);
       const [activeTab, setActiveTab] = createSignal("inspector");
+      let pickerOptions;
       const actions = [];
       let lastTaskComparisonsCount = -1;
 
@@ -301,11 +303,11 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
               // Keep the first request intentionally in-flight (never calling _settle)
               actions.push(action);
             },
-            pickRepositoryDirectory: async () => ({
+            pickRepositoryDirectory: async (options) => {pickerOptions=options;return ({
               supported: false,
               cancelled: true,
               paths: [],
-            }),
+            });},
             listDirectory: async (targetPath) =>
               targetPath === "/Users/dev/repos/app-b"
                 ? {
@@ -382,6 +384,7 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
           entry.reject(err);
         },
         getLoadCount: (name) => loadCounts.get(name) ?? 0,
+        getPickerOptions:()=>pickerOptions,
         getRepositoryActions: () => actions,
         getLastTaskComparisonsCount: () => lastTaskComparisonsCount,
         dispose: () => {
@@ -900,9 +903,22 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
       // the daemon host folder browser so the user can pick a PC folder.
       (findButton("Choose folder…")?.props["onClick"] as (() => void) | undefined)?.();
       await flushMicrotasks();
+      expect(Object.getOwnPropertyDescriptor(harness.getPickerOptions(), "title")).toMatchObject({
+        value: "Select repository or folder",
+      });
+      expect(
+        Object.getOwnPropertyDescriptor(harness.getPickerOptions(), "title")?.get,
+      ).toBeUndefined();
       expect(getText(harness.root)).toContain("Folder on daemon host");
-      expect(getText(harness.root)).toContain("Choose a Git repository");
-      expect(findButton("Use this folder")?.props["disabled"]).toBe(true);
+      expect(getText(harness.root)).toContain("Reference folder (read-only)");
+      expect(findButton("Use this folder")?.props["disabled"]).toBe(false);
+
+      (findButton("Use this folder")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
+      expect(getText(harness.root)).toContain("Add as read-only reference folder");
+      expect(collectNodes(harness.root, (n) => n.props["placeholder"] === "main")).toHaveLength(0);
+      (findButton("Choose folder…")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
 
       // Navigate into the Git repository folder on the PC host
       (findButton("app-b")?.props["onClick"] as (() => void) | undefined)?.();

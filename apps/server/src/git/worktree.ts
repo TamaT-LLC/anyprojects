@@ -17,6 +17,7 @@ import { promisify } from "node:util";
 import type {
   DiffFileEntry,
   DiffFileStatus,
+  ProjectRepositoryKind,
   RepositoryVerificationSpec,
   ThreadConflictInfo,
   ThreadDiffPayload,
@@ -318,6 +319,79 @@ export function assertSafeGitRefArg(label: string, value: string): void {
 }
 
 /** 同じチェックアウトをシンボリックリンク経由で二重登録しない。 */
+export async function resolveReferenceFolderRoot(
+  rawPath: string,
+  connectedRoots: readonly string[] = [],
+  disallowedRoots: readonly string[] = [],
+) {
+  if (!isAbsolute(rawPath)) throw new Error("Enter the absolute path to a local folder");
+  const rootPath = await realpath(rawPath);
+  const info = await stat(rootPath, { bigint: true });
+  if (!info.isDirectory() || dirname(rootPath) === rootPath)
+    throw new Error("Choose a folder other than the filesystem root");
+  for (const path of disallowedRoots) {
+    const reserved = await realpath(path);
+    if (
+      rootPath === reserved ||
+      rootPath.startsWith(`${reserved}/`) ||
+      reserved.startsWith(`${rootPath}/`)
+    )
+      throw new Error("Reference folders cannot overlap AnyProjects internal storage");
+  }
+  for (const path of connectedRoots) {
+    if (path === rootPath || (await realpath(path).catch(() => null)) === rootPath)
+      throw new Error("This folder is already connected");
+  }
+  return {
+    kind: "reference",
+    rootPath,
+    checkoutIdentity: createHash("sha256")
+      .update(`reference:${info.dev}:${info.ino}`)
+      .digest("hex"),
+    defaultBaseBranch: "",
+  } as const;
+}
+
+export async function resolveProjectFolderOrRepository(
+  rawPath: string,
+  baseBranch: string,
+  connectedRoots: readonly string[],
+  options: { forceKind?: ProjectRepositoryKind; disallowedRoots?: readonly string[] } = {},
+) {
+  if (!isAbsolute(rawPath))
+    throw new Error("Enter the absolute path to a local Git repository or folder");
+  if (options.forceKind !== "reference") {
+    const root = await realpath(rawPath).catch(() => {
+      throw new Error(
+        "The local Git repository or folder is unavailable. Check the path and permissions.",
+      );
+    });
+    // Git 管理下ならブランチ検証の失敗を参照フォルダに読み替えない。
+    const git = await lstat(join(root, ".git")).then(
+      () => true,
+      async () =>
+        execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+          cwd: root,
+          env: { ...createIsolatedGitEnv(), LC_ALL: "C" },
+          timeout: 5000,
+        }).then(
+          () => true,
+          (error) => {
+            if (error.code === 128 && /not a git repository/i.test(error.stderr)) return false;
+            throw error;
+          },
+        ),
+    );
+    if (git)
+      return {
+        kind: "git",
+        ...(await resolveRepositoryRoot(root, baseBranch, connectedRoots)),
+        defaultBaseBranch: baseBranch,
+      } as const;
+  }
+  return resolveReferenceFolderRoot(rawPath, connectedRoots, options.disallowedRoots);
+}
+
 export async function resolveRepositoryRoot(
   path: string,
   baseBranch: string,

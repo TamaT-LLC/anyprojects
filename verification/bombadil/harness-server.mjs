@@ -2653,6 +2653,8 @@ export async function startHarnessServer(options = {}) {
   }
 
   const disconnected = new Map();
+  // ファイルシステムには触れず、参照専用と Git の選択を再現する。
+  const isReferencePath = (path) => path === "/fixtures/docs" || path === "/fixtures";
   function projectRepositories(projectId) {
     return Object.values(state.repositories).filter((r) => r.projectId === projectId);
   }
@@ -2931,9 +2933,10 @@ export async function startHarnessServer(options = {}) {
         if (!state.projects[projectId]) return rejectRepository();
         const repos = projectRepositories(projectId);
         const primary = repos.find((r) => r.isPrimary);
+        const reference = payload.kind === "reference" || isReferencePath(payload.rootPath);
         const changesPrimary =
           payload.type === "AttachRepository"
-            ? !primary
+            ? !reference && !primary
             : payload.type === "SetPrimaryRepository"
               ? primary?.id !== repoId
               : primary?.id === repoId;
@@ -2956,8 +2959,9 @@ export async function startHarnessServer(options = {}) {
             projectId,
             rootPath,
             checkoutIdentity: id,
-            defaultBaseBranch: payload.defaultBaseBranch || "main",
-            isPrimary: !primary,
+            kind: reference ? "reference" : "git",
+            defaultBaseBranch: reference ? "" : payload.defaultBaseBranch || "main",
+            isPrimary: !reference && !primary,
           };
         } else {
           const repo = repos.find((r) => r.id === repoId);
@@ -2979,9 +2983,12 @@ export async function startHarnessServer(options = {}) {
               );
             disconnected.set(JSON.stringify([projectId, repo.rootPath]), repoId);
             delete state.repositories[repoId];
-            const next = projectRepositories(projectId).sort((a, b) => a.id.localeCompare(b.id))[0];
+            const next = projectRepositories(projectId)
+              .filter((r) => r.kind !== "reference")
+              .sort((a, b) => a.id.localeCompare(b.id))[0];
             if (repo.isPrimary && next) next.isPrimary = true;
           } else {
+            if (repo.kind === "reference") return rejectRepository();
             for (const item of repos) item.isPrimary = item.id === repoId;
           }
         }
@@ -2993,7 +3000,11 @@ export async function startHarnessServer(options = {}) {
       }
       case "CreateProject": {
         const name = String(payload.name ?? "").trim();
-        const rootPath = String(payload.rootPath ?? "").trimStart();
+        const paths = [
+          String(payload.rootPath ?? "").trimStart(),
+          ...(payload.additionalRootPaths ?? []),
+        ].filter(Boolean);
+        const rootPath = paths.find((p) => !isReferencePath(p));
         if (!name) {
           safeSend(ws, {
             t: "command.error",
@@ -3073,6 +3084,19 @@ export async function startHarnessServer(options = {}) {
 
         addProject(project);
         if (rootPath) state.repositories[repoId] = repository;
+        for (const path of paths) {
+          if (path === rootPath) continue;
+          const id = nextId("repo");
+          state.repositories[id] = {
+            ...repository,
+            id,
+            checkoutIdentity: id,
+            rootPath: path,
+            isPrimary: false,
+            kind: isReferencePath(path) ? "reference" : "git",
+            defaultBaseBranch: isReferencePath(path) ? "" : repository.defaultBaseBranch,
+          };
+        }
         state.threads[primaryThreadId] = primaryThread;
         state.timeline[primaryThreadId] = [];
         state.activeProjectId = projectId;
@@ -3080,6 +3104,7 @@ export async function startHarnessServer(options = {}) {
 
         const seq = broadcastDelta([
           { op: "project.upserted", project, ...(rootPath ? { repository } : {}) },
+          { op: "repositories.changed", projectId, repositories: projectRepositories(projectId) },
           { op: "thread.upserted", thread: primaryThread },
         ]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
@@ -5918,6 +5943,42 @@ export async function startHarnessServer(options = {}) {
           subscribedClients.add(ws);
           subscriptionsBySocket.set(ws, projectId);
           safeSend(ws, snapshot);
+          return;
+        }
+        if (
+          frame.t === "requestRepositoryDirectory" ||
+          frame.t === "requestPickRepositoryDirectories"
+        ) {
+          if (
+            !subscribedClients.has(ws) ||
+            (authContext.mode !== "local" && authContext.scope !== "full")
+          )
+            return;
+          const requestId = frame.requestId;
+          if (frame.t === "requestPickRepositoryDirectories") {
+            safeSend(ws, {
+              t: "repositoryDirectoryPickResult",
+              requestId,
+              supported: false,
+              cancelled: true,
+              paths: [],
+            });
+          } else {
+            const path = frame.path || "/fixtures";
+            safeSend(ws, {
+              t: "repositoryDirectory",
+              requestId,
+              directory: {
+                path,
+                parent: path === "/fixtures" ? null : "/fixtures",
+                isRepository: !isReferencePath(path),
+                folders:
+                  path === "/fixtures"
+                    ? ["docs", "app"].map((name) => ({ name, path: `/fixtures/${name}` }))
+                    : [],
+              },
+            });
+          }
           return;
         }
         if (frame.t === "requestModelCatalog") {

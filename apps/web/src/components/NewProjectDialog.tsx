@@ -15,10 +15,12 @@ import type {
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 
+export type ProjectFolder = Pick<RepositoryDirectory, "path" | "isRepository">;
+
 export interface NewProjectDialogProps {
   readonly focusPath: boolean;
   readonly projectName: string;
-  readonly paths: readonly string[];
+  readonly paths: readonly ProjectFolder[];
   readonly listDirectory: (path: string) => Promise<RepositoryDirectory | null>;
   readonly pickDirectories?: (
     options?: PickRepositoryDirectoriesOptions,
@@ -32,7 +34,7 @@ export interface NewProjectDialogProps {
   readonly canEdit: boolean;
   readonly inferName: (rootPath: string) => string;
   readonly onProjectNameInput: (value: string) => void;
-  readonly onPathsChange: (value: readonly string[]) => void;
+  readonly onPathsChange: (value: readonly ProjectFolder[]) => void;
   readonly onBaseBranchInput: (value: string) => void;
   readonly onCoordEngineChange: (engine: EngineId) => void;
   readonly onWorkerEngineChange: (engine: EngineId) => void;
@@ -52,7 +54,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
   const [failed, setFailed] = createSignal(false);
   const [pickError, setPickError] = createSignal<string | undefined>(undefined);
   const atLimit = () => props.paths.length >= MAX_INITIAL_REPOSITORIES;
-  const primary = () => props.paths[0] ?? "";
+  const primary = () => props.paths.find((p) => p.isRepository)?.path ?? "";
   let request = 0;
   let mounted = true;
   async function browse(target: string) {
@@ -66,13 +68,14 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
       setDirectory(null);
     });
     const result = await props.listDirectory(target);
-    if (id !== request) return;
+    if (id !== request) return null;
     batch(() => {
       setLoading(false);
       setDirectory(result);
       setFailed(!result);
       if (result) setPath(result.path);
     });
+    return result;
   }
   async function pickWithNativeDialog() {
     if (!props.pickDirectories) {
@@ -85,13 +88,16 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
     setNativePicking(true);
     let fallbackToBrowse = false;
     try {
-      const defaultPath = directory()?.parent ?? parentDirOf(props.paths[props.paths.length - 1]);
+      const defaultPath = directory()?.parent ?? parentDirOf(props.paths.at(-1)?.path);
       let result: PickRepositoryDirectoriesResult;
       try {
         result = await props.pickDirectories({
           ...(defaultPath ? { defaultPath } : {}),
           multiple: remaining > 1,
-          title: remaining > 1 ? tr("Select Git repositories") : tr("Select Git repository"),
+          title:
+            remaining > 1
+              ? tr("Select repositories or folders")
+              : tr("Select repository or folder"),
         });
       } catch {
         result = { supported: false, cancelled: true, paths: [] };
@@ -125,18 +131,18 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
         })),
       );
       if (!mounted) return;
-      const current = new Set(props.paths);
+      const current = new Set(props.paths.map((p) => p.path));
       const room = Math.max(0, MAX_INITIAL_REPOSITORIES - props.paths.length);
-      const accepted: string[] = [];
+      const accepted: ProjectFolder[] = [];
       const rejected: string[] = [];
       let skippedDuplicate = false;
       let truncatedByLimit = false;
       for (const { candidate, dir } of checked) {
-        if (!dir?.isRepository) {
+        if (!dir) {
           rejected.push(candidate);
           continue;
         }
-        if (current.has(dir.path) || accepted.includes(dir.path)) {
+        if (current.has(dir.path)) {
           skippedDuplicate = true;
           continue;
         }
@@ -144,7 +150,8 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
           truncatedByLimit = true;
           continue;
         }
-        accepted.push(dir.path);
+        current.add(dir.path);
+        accepted.push({ path: dir.path, isRepository: dir.isRepository });
       }
       if (accepted.length > 0) {
         props.onPathsChange([...props.paths, ...accepted]);
@@ -152,7 +159,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
       const messages: string[] = [];
       if (rejected.length > 0) {
         const names = rejected.map((p) => props.inferName(p) || p).join(", ");
-        messages.push(tr("Not a Git repository: {p0}", { p0: names }));
+        messages.push(tr("Cannot open folder: {p0}", { p0: names }));
       }
       if (truncatedByLimit) {
         messages.push(
@@ -186,13 +193,16 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
   }
   function closePicker() {
     request++;
+    setDirectory(null);
     setPicking(false);
   }
-  const duplicate = () => props.paths.includes(path().trimStart());
-  function add() {
+  const duplicate = () => props.paths.some((p) => p.path === path().trimStart());
+  async function add() {
     const value = path().trimStart();
     if (!value || atLimit() || duplicate()) return;
-    props.onPathsChange([...props.paths, value]);
+    const dir = directory() ?? (await browse(value));
+    if (!mounted || !dir || duplicate() || atLimit()) return;
+    props.onPathsChange([...props.paths, { path: dir.path, isRepository: dir.isRepository }]);
     closePicker();
   }
 
@@ -251,35 +261,42 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
               {tr("Repositories")} <span class="text-zinc-400">{tr("(optional)")}</span>
             </div>
             <For each={props.paths}>
-              {(repo, index) => (
+              {(repo) => (
                 <div class="flex min-w-0 items-center gap-2 rounded-lg border border-white/10 p-2">
                   <Icon name={FolderOpen} size={17} class="text-sky-300" />
                   <div class="min-w-0 flex-1">
-                    <div class="truncate">{props.inferName(repo)}</div>
-                    <div class="truncate text-xs text-zinc-400" title={repo}>
-                      {repo}
+                    <div class="truncate">{props.inferName(repo.path)}</div>
+                    <div class="truncate text-xs text-zinc-400" title={repo.path}>
+                      {repo.path}
                     </div>
                   </div>
                   <Show
-                    when={index() === 0}
+                    when={repo.isRepository}
                     fallback={
-                      <button
-                        type="button"
-                        class="ap-small"
-                        onClick={() =>
-                          props.onPathsChange([repo, ...props.paths.filter((p) => p !== repo)])
-                        }
-                      >
-                        {tr("Make primary")}
-                      </button>
+                      <span class="text-xs text-zinc-400">{tr("Reference (read-only)")}</span>
                     }
                   >
-                    <span class="text-xs text-sky-300">{tr("Primary")}</span>
+                    <Show
+                      when={repo.path === primary()}
+                      fallback={
+                        <button
+                          type="button"
+                          class="ap-small"
+                          onClick={() =>
+                            props.onPathsChange([repo, ...props.paths.filter((p) => p !== repo)])
+                          }
+                        >
+                          {tr("Make primary")}
+                        </button>
+                      }
+                    >
+                      <span class="text-xs text-sky-300">{tr("Primary")}</span>
+                    </Show>
                   </Show>
                   <button
                     type="button"
                     class="ap-icon"
-                    aria-label={tr("Remove {p0}", { p0: repo })}
+                    aria-label={tr("Remove {p0}", { p0: repo.path })}
                     onClick={() => props.onPathsChange(props.paths.filter((p) => p !== repo))}
                   >
                     <Icon name={X} size={15} />
@@ -366,7 +383,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                         <span class="shrink-0">
                           {dir().isRepository
                             ? tr("Git repository")
-                            : tr("Choose a Git repository")}
+                            : tr("Reference folder (read-only)")}
                         </span>
                       </p>
                       <div class="ap-scroll mt-2 max-h-44 overflow-y-auto">
@@ -407,13 +424,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                   <button
                     type="button"
                     class="ap-small"
-                    disabled={
-                      !path().trim() ||
-                      atLimit() ||
-                      loading() ||
-                      duplicate() ||
-                      directory()?.isRepository === false
-                    }
+                    disabled={!path().trim() || atLimit() || loading() || duplicate() || failed()}
                     onClick={add}
                   >
                     {tr("Add this folder")}
@@ -422,7 +433,11 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
               </div>
             </Show>
             <Show when={!props.paths.length && !picking()}>
-              <p>{tr("Choose one or more Git repositories, or start in a private workspace.")}</p>
+              <p>
+                {tr(
+                  "Choose Git repositories or read-only reference folders, or start in a private workspace.",
+                )}
+              </p>
             </Show>
           </section>
           <details>
@@ -463,7 +478,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             </div>
             <Show when={primary().trim()}>
               <label for="new-project-branch">
-                {props.paths.length > 1
+                {props.paths.filter((p) => p.isRepository).length > 1
                   ? tr("Base branch for all repositories")
                   : tr("Base branch")}
               </label>
@@ -494,7 +509,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
               props.creatingProject ||
               !props.isConnected ||
               !props.canEdit ||
-              !(props.projectName.trim() || props.inferName(primary()))
+              !(props.projectName.trim() || props.inferName(props.paths[0]?.path ?? ""))
             }
           >
             {props.creatingProject ? tr("Creating…") : tr("Create Project")}
