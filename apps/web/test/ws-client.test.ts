@@ -599,6 +599,32 @@ describe("WorkspaceWsClient", () => {
     }
   });
 
+  it("Worker の個別・一括移動と完全削除をそれぞれ一度送信し応答を待つ", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://127.0.0.1:43120/ws");
+    const client = createWorkspaceWsClient({ store, createSocket: () => socket });
+    try {
+      socket.simulateOpen();
+      const item = {
+        type: "ManageLibraryItem",
+        projectId: "a",
+        target: { kind: "worker", threadId: "w" },
+      } as const;
+      for (const payload of [
+        { ...item, action: { kind: "trash" }, expectedVersion: 0 },
+        { type: "TrashArchivedWorkers", projectId: "a", workerThreadIds: ["x", "y"] },
+        { ...item, action: { kind: "delete" }, expectedVersion: 1 },
+      ] as const) {
+        const { commandId } = client.sendChatCommand(payload);
+        expect(socket.sent.at(-1)).toMatchObject({ t: "command", commandId, payload });
+        expect(store.state.pendingCommands[commandId]?.type).toBe(payload.type);
+        socket.simulateMessage({ t: "command.ack", commandId, ok: true, seq: 1 });
+        expect(store.state.pendingCommands[commandId]).toBeUndefined();
+      }
+    } finally {
+      client.dispose();
+    }
+  });
   it("未接続の作成、接続の完了通知、対象の明示と切断を同期する", () => {
     const settled = vi.fn();
     const store = createWorkspaceStore({

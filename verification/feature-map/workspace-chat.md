@@ -33,6 +33,7 @@ English | [日本語](./ja/workspace-chat.md)
 3. Cancel **Move to trash** and verify nothing changes. Confirm with a test item, check the deadline in Trash and restore it.
 4. Try both project deletion options. Kept chats become unfiled. Chats trashed together return to the restored project. Both options preserve local repositories and files.
 5. `libraryActionsAreSafe` checks that Workers lack chat menus and that deletion offers two mutually exclusive choices, explains retention and preserves files.
+6. Move archived Workers to Trash individually with `button[data-trash-archived-worker]` or in bulk with `button[data-clear-archived-workers]`. Restore a Worker to the archived list or confirm **Delete permanently** in Trash.
 
 ## Repository connections
 

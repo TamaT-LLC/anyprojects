@@ -7,12 +7,14 @@ export interface LibraryState {
 
 export type LibraryTarget =
   | { readonly kind: "project" }
+  | { readonly kind: "worker"; readonly threadId: string }
   | { readonly kind: "chat"; readonly threadId: string };
 
 export type LibraryAction =
   | { readonly kind: "rename"; readonly name: string }
   | { readonly kind: "archive" }
   | { readonly kind: "trash"; readonly chats?: "keep" | "trash" }
+  | { readonly kind: "delete" }
   | { readonly kind: "restore" };
 
 export interface LibraryItem {

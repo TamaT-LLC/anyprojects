@@ -2908,7 +2908,7 @@ export class SessionManager {
         const ids =
           event.eventType === "ChatMoved"
             ? [event.payload.threadId]
-            : event.payload.target.kind === "chat"
+            : event.payload.target.kind !== "project"
               ? [event.payload.target.threadId]
               : this.commandQueue.getThreadIdsForProject(event.projectId);
         for (const id of ids) {

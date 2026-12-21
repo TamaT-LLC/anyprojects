@@ -96,6 +96,73 @@ function organize(
 }
 
 describe("チャットとプロジェクトの整理", () => {
+  it("アーカイブ済み Worker の一括移動・復元・完全削除を再生できる", async () => {
+    const { db, send } = open(undefined, () => 1000);
+    await send(create);
+    for (const threadId of ["w", "x"])
+      await send({
+        type: "CreateThread",
+        projectId: "a",
+        threadId,
+        role: "worker",
+        title: threadId,
+        preferredEngine: "codex",
+      });
+    const manage = (kind: "trash" | "restore" | "delete" | "archive", expectedVersion = 0) =>
+      send({
+        type: "ManageLibraryItem",
+        projectId: "a",
+        target: { kind: "worker", threadId: "w" },
+        action: { kind },
+        expectedVersion,
+      });
+    for (const kind of ["trash", "archive", "delete"] as const)
+      await expect(manage(kind)).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await send({ type: "ArchiveWorkers", projectId: "a", threadIds: ["w", "x"] });
+    await expect(
+      send({
+        type: "ManageLibraryItem",
+        projectId: "a",
+        target: { kind: "worker", threadId: "w" },
+        action: { kind: "rename", name: "別名" },
+        expectedVersion: 0,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await manage("trash");
+    expect(db.readSidebar(1000).libraryItems).toMatchObject([
+      { target: { kind: "worker", threadId: "w" } },
+    ]);
+    await manage("restore", 1);
+    expect(db.readOrchestratorState().threads.w?.status).toBe("archived");
+    const batch = { type: "TrashArchivedWorkers", projectId: "a" } as const;
+    await expect(send({ ...batch, workerThreadIds: ["w", "main"] })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    expect(db.readSidebar(1000).libraryItems).toHaveLength(0);
+    expect((await send({ ...batch, workerThreadIds: ["w", "w", "x"] })).events).toHaveLength(2);
+    expect(db.readSidebar(1000).libraryItems).toHaveLength(2);
+    await manage("delete", 3);
+    expect(db.readSidebar(1000).libraryItems).toMatchObject([{ name: "x" }]);
+    await expect(manage("restore", 4)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    const replay = new EventSink(db)
+      .readUpcastedEvents(null)
+      .reduce(
+        (state, event) => applyEventToState(state, event as DomainEvent),
+        createEmptyOrchestratorState(),
+      );
+    expect(replay.threads.w?.library).toEqual({
+      status: "trashed",
+      version: 4,
+      changedAt: 1000 - TRASH_RETENTION_MS,
+    });
+    expect(db.readOrchestratorState().threads.w?.library).toEqual(replay.threads.w?.library);
+    expect(isCommandAllowedForRemoteScope(batch.type, "supervisor")).toBe(false);
+    expect(isCommandAllowedForRemoteScope(batch.type, "full")).toBe(true);
+    await send(organize("a", null, { kind: "archive" }));
+    await expect(send(batch)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await send(organize("a", null, { kind: "trash", chats: "trash" }, 1));
+    await expect(send(batch)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
   it("整理機能のない既存 DB を開いても所属・未所属の本文とプロジェクトを維持する", async () => {
     const { send, db, dir, cancel } = open();
     await send(create);

@@ -1738,7 +1738,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function sendChatCommand(
     payload: Extract<
       ClientCommandPayload,
-      { type: "StartChat" | "MoveChat" | "ManageLibraryItem" }
+      { type: "StartChat" | "MoveChat" | "ManageLibraryItem" | "TrashArchivedWorkers" }
     >,
   ) {
     const commandId = ulid();

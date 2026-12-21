@@ -1352,6 +1352,16 @@ export const en = {
   "Move chats to trash too": "Move chats to trash too",
   "Move project to trash?": "Move project to trash?",
   "Move to trash": "Move to trash",
+  "{p0} · Worker": "{p0} · Worker",
+  "Delete “{p0}” permanently? This cannot be undone.":
+    "Delete “{p0}” permanently? This cannot be undone.",
+  "Delete {p0} permanently": "Delete {p0} permanently",
+  "Delete permanently": "Delete permanently",
+  "Move {p0} archived workers to trash? You can restore them for 30 days.":
+    "Move {p0} archived workers to trash? You can restore them for 30 days.",
+  "Clear all archived": "Clear all",
+  "Move archived workers to trash": "Move archived workers to trash",
+  "Move worker to trash: {p0}": "Move worker to trash: {p0}",
   "Move {p0} to trash": "Move {p0} to trash",
   "Moving…": "Moving…",
   "Name your project": "Name your project",
@@ -3183,6 +3193,16 @@ export const ja = {
   "Move chats to trash too": "チャットもゴミ箱に移動",
   "Move project to trash?": "プロジェクトをゴミ箱に移動しますか？",
   "Move to trash": "ゴミ箱に移動",
+  "{p0} · Worker": "{p0} · Worker",
+  "Delete “{p0}” permanently? This cannot be undone.":
+    "「{p0}」を完全に削除しますか？ この操作は取り消せません。",
+  "Delete {p0} permanently": "「{p0}」を完全に削除",
+  "Delete permanently": "完全に削除",
+  "Move {p0} archived workers to trash? You can restore them for 30 days.":
+    "アーカイブ済みの Worker を {p0} 件ゴミ箱に移動しますか？ 30 日間はゴミ箱から復元できます。",
+  "Clear all archived": "一括削除",
+  "Move archived workers to trash": "アーカイブ済みの Worker をゴミ箱に移動",
+  "Move worker to trash: {p0}": "Worker をゴミ箱に移動: {p0}",
   "Move {p0} to trash": "{p0} をゴミ箱に移動",
   "Moving…": "移動中…",
   "Name your project": "プロジェクトに名前を付ける",

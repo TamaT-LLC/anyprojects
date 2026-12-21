@@ -2232,7 +2232,11 @@ export class WsGateway {
 
   private handleCommittedCommand(result: ExecutedCommandResult): void {
     // 移動や非表示の差分だけでは履歴を再構成できない。関係する購読を同じコミットで更新する。
-    if (result.command.type === "ManageLibraryItem" || result.command.type === "MoveChat") {
+    if (
+      result.command.type === "TrashArchivedWorkers" ||
+      result.command.type === "ManageLibraryItem" ||
+      result.command.type === "MoveChat"
+    ) {
       this.refreshLibrary(result);
       return;
     }

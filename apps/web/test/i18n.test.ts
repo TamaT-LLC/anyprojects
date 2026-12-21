@@ -212,3 +212,13 @@ it("日本語で表示操作と待機・検証・接続の状態を区別する"
     "遮断中（再試行待ち）",
   ]);
 });
+
+it("Worker のゴミ箱操作を日英で切り替える", () => {
+  setLocalePreference("ja");
+  expect(t("Move worker to trash: {p0}", { p0: "A" })).toBe("Worker をゴミ箱に移動: A");
+  expect(t("Move archived workers to trash")).toBe("アーカイブ済みの Worker をゴミ箱に移動");
+  expect(t("Delete {p0} permanently", { p0: "A" })).toBe("「A」を完全に削除");
+  setLocalePreference("en");
+  expect(t("Move worker to trash: {p0}", { p0: "A" })).toBe("Move worker to trash: A");
+  expect(t("Delete {p0} permanently", { p0: "A" })).toBe("Delete A permanently");
+});

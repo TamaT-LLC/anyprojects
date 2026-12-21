@@ -92,6 +92,12 @@ export type ChatDestination =
       readonly name: string;
     };
 
+export interface TrashArchivedWorkersCommand {
+  readonly type: "TrashArchivedWorkers";
+  readonly projectId: string;
+  readonly workerThreadIds?: readonly string[];
+}
+
 export interface ManageLibraryItemCommand {
   readonly type: "ManageLibraryItem";
   readonly projectId: string;
@@ -1182,6 +1188,7 @@ export interface RequestWorkspaceVerificationApprovalCommand {
 export type Command =
   | StartChatCommand
   | MoveChatCommand
+  | TrashArchivedWorkersCommand
   | ManageLibraryItemCommand
   | CreateProjectCommand
   | AttachRepositoryCommand
@@ -1285,6 +1292,7 @@ export type ClientCommandPayload =
       readonly engine?: EngineId;
     })
   | MoveChatCommand
+  | TrashArchivedWorkersCommand
   | ManageLibraryItemCommand
   | (Omit<AttachRepositoryCommand, "repoId" | "defaultBaseBranch" | "checkoutIdentity"> & {
       readonly repoId?: string;
