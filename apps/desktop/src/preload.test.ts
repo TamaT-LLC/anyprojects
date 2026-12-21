@@ -10,6 +10,7 @@ import {
   type DesktopStatusPayload,
   exposeDesktopBridge,
   type IpcRendererLike,
+  rendererSandboxed,
 } from "./preload.js";
 import { makeStatus } from "./test-fixtures.js";
 
@@ -164,4 +165,13 @@ describe("preload desktop bridge", () => {
     expect(preloadSource).not.toMatch(/from\s+["']node:/);
     expect(preloadSource).not.toMatch(/\brequire\s*\(/);
   });
+});
+
+it("レンダラーのサンドボックス無効化を検出する", () => {
+  const runtime = { sandboxed: true, argv: [], env: {} };
+  expect(rendererSandboxed(runtime)).toBe(true);
+  expect(rendererSandboxed({ ...runtime, sandboxed: false })).toBe(false);
+  expect(rendererSandboxed({ ...runtime, argv: ["--no-sandbox"] })).toBe(false);
+  expect(rendererSandboxed({ ...runtime, argv: ["--anyprojects-unsafe-renderer"] })).toBe(false);
+  expect(rendererSandboxed({ ...runtime, env: { ELECTRON_DISABLE_SANDBOX: "1" } })).toBe(false);
 });

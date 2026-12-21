@@ -132,3 +132,12 @@ describe("DesktopHostStore", () => {
     }
   });
 });
+
+it.each(["basic_text", "unknown"])("Linux の %s は暗号化済みと表示しない", (backend) => {
+  const storage = { ...createXorSafeStorage(), getSelectedStorageBackend: () => backend };
+  const vault = createSafeStorageVault(storage, "linux");
+  const sealed = vault.seal("token");
+  expect(sealed.startsWith("plain:v1:")).toBe(true);
+  expect(vault.open(sealed)).toBe("token");
+  expect(createSafeStorageVault(storage, "darwin").seal("token")).toMatch(/^enc:v1:/);
+});

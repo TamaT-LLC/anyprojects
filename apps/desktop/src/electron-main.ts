@@ -29,6 +29,8 @@ import { type ElectronNativeImageFactoryLike, loadTrayNativeImage } from "./tray
 const ELECTRON_MODULE_ID = "electron";
 
 interface ElectronMenuTemplateItem {
+  readonly role?: string;
+  readonly submenu?: ElectronMenuTemplateItem[];
   readonly type?: "separator";
   readonly label?: string;
   readonly enabled?: boolean;
@@ -49,6 +51,7 @@ interface ElectronNotificationLike {
 
 interface ElectronModuleLike {
   readonly app: ElectronAppLike & {
+    readonly commandLine?: { hasSwitch(name: string): boolean };
     getAppPath(): string;
     readonly isPackaged: boolean;
     readonly dock?: { setIcon(icon: string): void };
@@ -56,7 +59,10 @@ interface ElectronModuleLike {
   readonly ipcMain: IpcMainLike;
   readonly BrowserWindow: new (options: Record<string, unknown>) => BrowserWindowLike;
   readonly Tray: new (image: unknown) => ElectronTrayLike;
-  readonly Menu: { buildFromTemplate(template: ElectronMenuTemplateItem[]): unknown };
+  readonly Menu: {
+    buildFromTemplate(template: ElectronMenuTemplateItem[]): unknown;
+    setApplicationMenu?(menu: unknown): void;
+  };
   readonly nativeImage: ElectronNativeImageFactoryLike;
   readonly Notification: (new (
     options: Record<string, unknown>,
@@ -221,6 +227,10 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
           contextIsolation: true,
           nodeIntegration: false,
           sandbox: true,
+          ...(electron.app.commandLine?.hasSwitch("no-sandbox") ||
+          process.env["ELECTRON_DISABLE_SANDBOX"] === "1"
+            ? { additionalArguments: ["--anyprojects-unsafe-renderer"] }
+            : {}),
         },
       });
       attachWindowNavigationGuards(win.webContents, allowedUrl, electron.shell);
@@ -308,21 +318,23 @@ async function hasLinuxTray() {
   }
 }
 export async function main(): Promise<void> {
-  if (process.argv.includes("--anyprojects-daemon")) {
-    const entry =
-      process.env["ANYPROJECTS_SERVER_ENTRY"] ??
-      path.resolve(import.meta.dirname, "../server/cli.js");
-    process.argv.splice(process.argv.indexOf("--anyprojects-daemon"), 1);
-    if (process.argv[1]?.startsWith("--") || !process.argv[1]) process.argv.splice(1, 0, entry);
-    await import(pathToFileURL(entry).href);
-    return;
-  }
   if (process.platform !== "darwin" && process.platform !== "linux") {
     consoleLogger.error("the AnyProjects desktop shell currently supports macOS and Linux");
     process.exitCode = 1;
     return;
   }
   const electron = await loadElectron();
+  if (process.platform === "linux") {
+    await electron.app.whenReady();
+    electron.Menu.setApplicationMenu?.(
+      electron.Menu.buildFromTemplate([
+        { label: "AnyProjects", submenu: [{ role: "quit" }] },
+        { role: "editMenu" },
+        { role: "viewMenu" },
+        { role: "windowMenu" },
+      ]),
+    );
+  }
   const appPath = electron.app.getAppPath();
   const env = process.env;
   const root = bundleRoot(process.execPath);
@@ -391,7 +403,7 @@ function isElectronMainProcess(): boolean {
   return (process as { readonly type?: string }).type === "browser";
 }
 
-if (isElectronMainProcess() || process.argv.includes("--anyprojects-daemon")) {
+if (isElectronMainProcess()) {
   main().catch((error: unknown) => {
     consoleLogger.error(`desktop shell failed to start: ${String(error)}`);
     process.exitCode = 1;

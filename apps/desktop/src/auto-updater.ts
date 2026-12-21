@@ -1,46 +1,16 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { DaemonStatusSnapshot } from "@anyprojects/contracts";
+import { currentRuntime, restoreRuntime, runtimeShim, stageRuntime } from "./linux-runtime.js";
 import { resolveLoginShellPath } from "./login-shell.js";
 import type { DesktopActionResult, UpdateDetails } from "./preload.js";
 
-function semver(value: string) {
-  const match =
-    /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w-]+(?:\.[\w-]+)*))?(?:\+[\w-]+(?:\.[\w-]+)*)?$/.exec(
-      value,
-    );
-  const pre = match?.[4]?.split(".");
-  if (!match || value.includes("_") || pre?.some((x) => /^0\d+$/.test(x)))
-    throw new Error("Invalid release version");
-  return { core: match.slice(1, 4), pre };
-}
-export function compareSemver(a: string, b: string) {
-  const left = semver(a),
-    right = semver(b);
-  function compare(x: string, y: string) {
-    if (x === y) return 0;
-    const n = /^\d+$/;
-    if (n.test(x) && n.test(y)) return BigInt(x) < BigInt(y) ? -1 : 1;
-    if (n.test(x) !== n.test(y)) return n.test(x) ? -1 : 1;
-    return x < y ? -1 : 1;
-  }
-  for (const [i, x] of left.core.entries()) {
-    const diff = compare(x, right.core[i] ?? "");
-    if (diff) return diff;
-  }
-  if (!left.pre || !right.pre) return left.pre ? -1 : right.pre ? 1 : 0;
-  for (const [i, x] of left.pre.entries()) {
-    const y = right.pre[i];
-    if (y === undefined) return 1;
-    const diff = compare(x, y);
-    if (diff) return diff;
-  }
-  return left.pre.length === right.pre.length ? 0 : -1;
-}
+import { compareSemver, semver } from "./version.js";
 
+export { compareSemver } from "./version.js";
 export function bundleRoot(executable: string, platform: NodeJS.Platform = process.platform) {
   if (platform === "linux") return path.dirname(executable);
   const root = path.resolve(executable, "../../..");
@@ -142,7 +112,14 @@ type Candidate = Build &
     | { source: "local_bundle" }
     | { source: "github_release"; dir: string; app: string; archive: string; expected: string }
   );
+type InstallKind = "mac-app" | "deb" | "tarball" | "appimage";
+// 公開鍵はリリース運用開始時にレビューを経て組み込む。ダウンロード元から取得しない。
+const pinnedPublicKeys: Readonly<Record<string, string>> = {};
+const revokedKeyIds: ReadonlySet<string> = new Set();
 interface Options {
+  installKind?: InstallKind;
+  pinnedPublicKeys?: Readonly<Record<string, string>>;
+  revokedKeyIds?: ReadonlySet<string>;
   platform?: "darwin" | "linux";
   appImagePath?: string;
   root: string;
@@ -150,6 +127,80 @@ interface Options {
   boot: Build;
   repo: string;
   arch: string;
+}
+const signatureError =
+  "Linux release signature unavailable or invalid. Download and verify the release manually.";
+const signatureName = "SHA256SUMS.txt.sig";
+export function verifyReleaseSignature(
+  bytes: Buffer,
+  envelope: string,
+  version: string,
+  keys: Readonly<Record<string, string>>,
+  revoked: ReadonlySet<string>,
+) {
+  try {
+    const { keyId, signature } = JSON.parse(envelope);
+    if (
+      typeof keyId !== "string" ||
+      typeof signature !== "string" ||
+      !Object.hasOwn(keys, keyId) ||
+      revoked.has(keyId)
+    )
+      throw new Error();
+    const pem = keys[keyId];
+    if (!pem) throw new Error();
+    const key = createPublicKey(pem);
+    const raw = Buffer.from(signature, "base64");
+    const tags = bytes
+      .toString("utf8")
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("# version"));
+    if (
+      key.asymmetricKeyType !== "ed25519" ||
+      raw.toString("base64") !== signature ||
+      tags.length !== 1 ||
+      tags[0] !== `# version ${version}` ||
+      !verify(null, bytes, key, raw)
+    )
+      throw new Error();
+  } catch {
+    throw new Error(signatureError);
+  }
+}
+async function checksum(opts: Options, io: IO, dir: string, asset: string, version: string) {
+  const bytes = await io.fs.readFile(path.join(dir, "SHA256SUMS.txt"));
+  if (opts.platform === "linux") {
+    const sig = await io.fs.readFile(path.join(dir, signatureName), "utf8").catch(() => "");
+    verifyReleaseSignature(
+      bytes,
+      sig,
+      version,
+      opts.pinnedPublicKeys ?? pinnedPublicKeys,
+      opts.revokedKeyIds ?? revokedKeyIds,
+    );
+  }
+  const lines = bytes
+    .toString("utf8")
+    .split(/\r?\n/)
+    .map((line) => /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line))
+    .filter((m) => m?.[2] === asset);
+  const expected = lines.length === 1 ? lines[0]?.[1]?.toLowerCase() : undefined;
+  if (!expected) throw new Error("SHA256 mismatch");
+  return expected;
+}
+async function selfUpdateAllowed(opts: Options, io: IO) {
+  if (opts.platform !== "linux") return;
+  if (opts.installKind === "deb")
+    throw new Error("Managed by apt. Use apt or install the latest .deb manually.");
+  const target = opts.appImagePath ?? opts.root;
+  try {
+    await io.fs.access(path.dirname(target), fs.constants.W_OK);
+    await io.fs.access(target, fs.constants.W_OK);
+  } catch {
+    throw new Error("Read-only installation. Update manually with apt or a downloaded package.");
+  }
+  if (!Object.keys(opts.pinnedPublicKeys ?? pinnedPublicKeys).length)
+    throw new Error(signatureError);
 }
 const remove = { recursive: true, force: true };
 const authFailure = (status: number) => [401, 403, 404].includes(status);
@@ -207,6 +258,7 @@ async function stageRelease(
   io: IO,
   previous: Candidate | null,
 ): Promise<Candidate | null> {
+  await selfUpdateAllowed(opts, io);
   const { repo, arch, boot } = opts;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((x) => x === "." || x === ".."))
     throw new Error("Invalid update repository");
@@ -227,14 +279,23 @@ async function stageRelease(
   const extension = platform === "linux" ? (opts.appImagePath ? "AppImage" : "tar.gz") : "zip";
   const asset = `AnyProjects-${version}-${platform}-${arch}.${extension}`;
   const sums = "SHA256SUMS.txt";
-  const assets = [asset, sums];
+  const manifests = platform === "linux" ? [sums, signatureName] : [sums];
+  const assets = [asset, ...manifests];
+  if (
+    platform === "linux" &&
+    !release.assets.some((a: { name: string }) => a.name === signatureName)
+  )
+    throw new Error(signatureError);
   if (!assets.every((name) => release.assets.some((a: { name: string }) => a.name === name)))
     throw new Error("Missing release assets");
-  if (previous?.source === "github_release" && previous.version === version) {
+  if (
+    platform === "darwin" &&
+    previous?.source === "github_release" &&
+    previous.version === version
+  ) {
     try {
       await verifyApp(io, previous.app, platform, opts.root);
-      if (platform === "linux" && (await archiveDigest(io, previous.archive)) !== previous.expected)
-        throw new Error("SHA256 mismatch");
+
       const build = await readBuild(previous.app, io, platform);
       if (build.version === version && build.buildId === previous.buildId) return previous;
     } catch {
@@ -284,16 +345,12 @@ async function stageRelease(
       .filter((entry) => entry.isDirectory() && stageName.test(entry.name))
       .map((entry) => path.join(base, entry.name))
       .filter((file) => file !== dir);
-    await download(cached.length ? [sums] : assets);
+    const manifestsFirst = platform === "linux" || cached.length > 0;
+    await download(manifestsFirst ? manifests : assets);
     const archive = path.join(dir, asset);
-    const lines = (await io.fs.readFile(path.join(dir, sums), "utf8"))
-      .split(/\r?\n/)
-      .map((line) => /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line))
-      .filter((m) => m?.[2] === asset);
-    const expected = lines.length === 1 ? lines[0]?.[1]?.toLowerCase() : undefined;
-    if (!expected) throw new Error("SHA256 mismatch");
+    const expected = await checksum(opts, io, dir, asset, version);
     let reused = false;
-    if (cached.length) {
+    if (manifestsFirst) {
       for (const stage of cached) {
         const prior = path.join(stage, asset);
         try {
@@ -347,6 +404,8 @@ export class AutoUpdater {
   private installed = false;
   private readonly settings: string;
   private readonly platform: "darwin" | "linux";
+  readonly installKind: InstallKind;
+  private previousRuntime: string | null = null;
   private swapDir: string | null = null;
   constructor(
     private readonly opts: Options,
@@ -357,7 +416,26 @@ export class AutoUpdater {
     this.platform = platform;
     const image = platform === "linux" ? (opts.appImagePath ?? process.env["APPIMAGE"]) : undefined;
     if (image && !path.isAbsolute(image)) throw new Error("Invalid AppImage path");
-    this.opts = { ...opts, platform, ...(image ? { appImagePath: image } : {}) };
+    this.installKind =
+      opts.installKind ??
+      (platform === "darwin"
+        ? "mac-app"
+        : image
+          ? "appimage"
+          : opts.root === "/opt/AnyProjects"
+            ? "deb"
+            : "tarball");
+    if (
+      (this.installKind === "appimage") !== Boolean(image) ||
+      (platform === "darwin") !== (this.installKind === "mac-app")
+    )
+      throw new Error("Invalid install kind");
+    this.opts = {
+      ...opts,
+      platform,
+      installKind: this.installKind,
+      ...(image ? { appImagePath: image } : {}),
+    };
     this.settings = path.join(opts.dataDir, "desktop-updater.json");
   }
   private async cleanStaleRollback() {
@@ -441,6 +519,14 @@ export class AutoUpdater {
         changed();
       }
       const disk = await readBuild(this.opts.root, this.io, this.platform);
+      if (this.installKind === "appimage") {
+        const active = await readBuild(currentRuntime(this.opts.dataDir), this.io, "linux");
+        if (active.buildId !== disk.buildId) {
+          this.error = `Newer runtime ${active.version} already installed. Open the current AppImage.`;
+          this.candidate = null;
+          return false;
+        }
+      }
       const status = await getStatus();
       if (
         disk.buildId !== this.opts.boot.buildId ||
@@ -480,7 +566,7 @@ export class AutoUpdater {
       return false;
     } catch (e) {
       this.idleBuild = null;
-      if (manual) this.error = String(e);
+      if (manual || this.platform === "linux") this.error = String(e);
       throw e;
     } finally {
       this.checking = false;
@@ -505,6 +591,7 @@ export class AutoUpdater {
       else await this.io.run(codesign, ["--verify", "--deep", "--strict", root]);
       return;
     }
+    await selfUpdateAllowed(this.opts, this.io);
     if (disk.buildId !== boot.buildId) throw new Error("Installed build changed");
     await verifyApp(this.io, c.app, this.platform, root);
     if ((await readBuild(c.app, this.io, this.platform)).buildId !== c.buildId)
@@ -521,13 +608,12 @@ export class AutoUpdater {
       if (this.opts.appImagePath ? !stat.isFile() : !stat.isDirectory())
         throw new Error("Unexpected installation path");
       if (
+        (await checksum(this.opts, this.io, c.dir, path.basename(c.archive), version)) !==
+          c.expected ||
         !(await this.io.fs.lstat(c.archive)).isFile() ||
         (await archiveDigest(this.io, c.archive)) !== c.expected
       )
         throw new Error("SHA256 mismatch");
-      await this.io.fs.access(path.dirname(target), fs.constants.W_OK).catch(() => {
-        throw new Error("Installation directory is read-only. Please update manually.");
-      });
     } else await this.io.fs.access(path.dirname(root), fs.constants.W_OK);
     await this.cleanStaleRollback();
   }
@@ -562,6 +648,17 @@ export class AutoUpdater {
         this.backup = true;
         await fs.rename(staged, target);
         this.installed = true;
+        if (image) {
+          // 再展開した署名済みの内容だけを次のデーモン世代として採用する。
+          await this.io.run(image, ["--appimage-extract"], dir);
+          const source = path.join(dir, "squashfs-root");
+          await verifyApp(this.io, source, "linux");
+          if ((await readBuild(source, this.io, "linux")).buildId !== c.buildId)
+            throw new Error("Staged build changed");
+          const result = await stageRuntime(this.opts.dataDir, source, runtimeShim(root));
+          if (!result.changed || !result.previous) throw new Error("Runtime changed during update");
+          this.previousRuntime = result.previous.buildId;
+        }
       } finally {
         if (!this.backup) {
           await fs.rm(dir, remove);
@@ -580,6 +677,10 @@ export class AutoUpdater {
     const { root } = this.opts;
     const c = this.candidate;
     if (!this.backup || c?.source !== "github_release") throw new Error("No backup available");
+    if (this.previousRuntime) {
+      await restoreRuntime(this.opts.dataDir, runtimeShim(root), c.buildId, this.previousRuntime);
+      this.previousRuntime = null;
+    }
     if (this.swapDir) {
       const target = this.opts.appImagePath ?? root;
       if (this.installed && !this.opts.appImagePath)
@@ -607,6 +708,7 @@ export class AutoUpdater {
     this.error = message ?? null;
   }
   async completed() {
+    this.previousRuntime = null;
     const c = this.candidate;
     this.candidate = null;
     this.error = null;

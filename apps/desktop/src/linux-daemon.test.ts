@@ -57,7 +57,14 @@ it("systemd ユニットは一時マウントを参照せず環境変数を分�
     stderr: "",
     timedOut: false,
   }));
-  const manager = new LinuxDaemonManager(home, control, '/opt/A "%$.AppImage', run, start);
+  const manager = new LinuxDaemonManager(
+    home,
+    control,
+    "/tmp/.mount_abc",
+    run,
+    start,
+    async () => ({ changed: true, active: { version: "1.0.0", buildId: "build" }, previous: null }),
+  );
   await manager.ensureRunning(config);
   await manager.restart();
   await manager.bootout();
@@ -70,10 +77,22 @@ it("systemd ユニットは一時マウントを参照せず環境変数を分�
   ]);
   const base = path.join(home, ".config/systemd/user/anyprojects-daemon");
   const unit = await readFile(`${base}.service`, "utf8");
-  expect(unit).toContain("--anyprojects-daemon");
-  expect(unit).toContain("%%$");
+  expect(unit).toContain("runtime/current/AnyProjects");
+  expect(unit).toContain("runtime/current/resources/app/server/cli.js");
+  for (const line of [
+    "KillMode=mixed",
+    "TimeoutStopSec=35",
+    "StartLimitIntervalSec=300",
+    "StartLimitBurst=10",
+    "UMask=0077",
+    "ConditionPathExists=",
+    "RestartSec=3",
+    "Restart=on-failure",
+  ])
+    expect(unit).toContain(line);
+  expect(linuxLaunch({ ...config, dataDir: '/test "%$' }).service).toContain("%%$");
   expect(unit).not.toMatch(/TOKEN|mount_abc/);
-  expect(await readFile(`${base}.env`, "utf8")).not.toContain("ELECTRON_RUN_AS_NODE");
+  expect(await readFile(`${base}.env`, "utf8")).toContain("ELECTRON_RUN_AS_NODE");
   expect((await stat(`${base}.env`)).mode & 0o777).toBe(0o600);
   expect(start).not.toHaveBeenCalled();
   expect(() => linuxLaunch({ ...config, dataDir: "/x\nExecStart=/bin/sh" })).toThrow();

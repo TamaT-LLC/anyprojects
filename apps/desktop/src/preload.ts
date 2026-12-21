@@ -75,6 +75,7 @@ export interface DesktopDirectoryPickerResult {
 
 /** API exposed to the renderer as `window.anyprojectsDesktop`. */
 export interface AnyProjectsDesktopBridge {
+  readonly rendererSandboxed: boolean;
   getStatus(): Promise<DesktopStatusPayload>;
   getLocalWsToken(): Promise<string | null>;
   getHosts(): Promise<DesktopHostsSnapshot>;
@@ -122,8 +123,20 @@ function subscribe<T>(
   };
 }
 
+export function rendererSandboxed(runtime: {
+  sandboxed?: boolean;
+  argv: readonly string[];
+  env: Readonly<Record<string, string | undefined>>;
+}) {
+  return (
+    runtime.sandboxed === true &&
+    runtime.env["ELECTRON_DISABLE_SANDBOX"] !== "1" &&
+    !runtime.argv.some((arg) => arg === "--no-sandbox" || arg === "--anyprojects-unsafe-renderer")
+  );
+}
 export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBridge {
   return {
+    rendererSandboxed: rendererSandboxed(process),
     getStatus: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getStatus) as Promise<DesktopStatusPayload>,
     getLocalWsToken: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken) as Promise<string | null>,

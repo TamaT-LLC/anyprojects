@@ -9,6 +9,7 @@ import {
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { ulid } from "ulid";
 import { t as tr } from "../i18n/index.js";
+import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
 export type Transfer = (request: AttachmentRequest) => Promise<AttachmentReply>;
 export interface Target {
@@ -147,7 +148,8 @@ export function createAttachments(
       const entry: Entry = {
         scopeKey,
         file,
-        ...((isAttachmentImage(file.type) || imageExtension.test(file.name)) &&
+        ...(!textOnlyPreview() &&
+        (isAttachmentImage(file.type) || imageExtension.test(file.name)) &&
         !file.name.toLowerCase().endsWith(".svg")
           ? { preview: URL.createObjectURL(file) }
           : {}),
@@ -285,6 +287,7 @@ export function SentAttachment(props: {
   target: Target;
   transfer: Transfer;
 }) {
+  if (textOnlyPreview()) return <TextOnlyPreview path={props.item.name} />;
   const [url, setUrl] = createSignal("");
   const [failed, setFailed] = createSignal(false);
   const [loading, setLoading] = createSignal(false);

@@ -1,9 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AutoUpdater, bundleRoot, compareSemver, readBuild, systemIO } from "./auto-updater.js";
+import {
+  AutoUpdater,
+  bundleRoot,
+  compareSemver,
+  readBuild,
+  systemIO,
+  verifyReleaseSignature,
+} from "./auto-updater.js";
+import { currentRuntime, stageRuntime } from "./linux-runtime.js";
 import { makeStatus } from "./test-fixtures.js";
 import { DrainSafeUpdateCoordinator } from "./updater.js";
 
@@ -353,7 +361,16 @@ describe("desktop updates", () => {
   });
 });
 
-async function linuxFixture(image: boolean, externalLink = false) {
+const pair = generateKeyPairSync("ed25519");
+const pem = pair.publicKey.export({ format: "pem", type: "spki" }).toString();
+const keys = { release: pem };
+function signed(bytes: Buffer) {
+  return JSON.stringify({
+    keyId: "release",
+    signature: sign(null, bytes, pair.privateKey).toString("base64"),
+  });
+}
+async function linuxFixture(image: boolean, externalLink = false, mode = "valid") {
   const dataDir = await fs.mkdtemp(path.join(tmpdir(), "linux-update-"));
   dirs.push(dataDir);
   const root = path.join(dataDir, "AnyProjects");
@@ -365,14 +382,32 @@ async function linuxFixture(image: boolean, externalLink = false) {
   };
   await write(root, boot);
   await fs.writeFile(appImagePath, "old");
+  if (image) {
+    const bin = path.join(root, "resources/app/native-bin");
+    await fs.mkdir(bin);
+    await fs.copyFile(
+      path.resolve(import.meta.dirname, "../../mcp-bridge/native-bin/process-shim"),
+      path.join(bin, "process-shim"),
+    );
+    await stageRuntime(dataDir, root);
+  }
   const asset = `AnyProjects-2.0.0-linux-x64.${image ? "AppImage" : "tar.gz"}`;
   const sums = "SHA256SUMS.txt";
   const digest = createHash("sha256").update("new").digest("hex");
   const fetch = async (input: Parameters<fetchGlobal>[0]) => {
     const url = String(input);
-    if (url.endsWith(sums)) return new Response(`${digest}  ${asset}\n`);
+    const payload = Buffer.from(`# version 2.0.0\n${digest}  ${asset}\n`);
+    if (url.endsWith(".sig")) return new Response(mode === "invalid" ? "bad" : signed(payload));
+    if (url.endsWith(sums)) return new Response(payload);
     if (url.endsWith(asset)) return new Response("new");
-    return Response.json({ tag_name: "v2.0.0", assets: [{ name: asset }, { name: sums }] });
+    return Response.json({
+      tag_name: "v2.0.0",
+      assets: [
+        { name: asset },
+        { name: sums },
+        ...(mode === "missing" ? [] : [{ name: `${sums}.sig` }]),
+      ],
+    });
   };
   const run = async (file: string, args: string[], cwd?: string) => {
     expect(file).not.toBe("/usr/bin/codesign");
@@ -384,6 +419,8 @@ async function linuxFixture(image: boolean, externalLink = false) {
   const auto = new AutoUpdater(
     {
       platform: "linux",
+      pinnedPublicKeys: mode === "empty" ? {} : keys,
+      ...(mode === "deb" ? { installKind: "deb" as const } : {}),
       arch: "x64",
       boot,
       repo: "test/repo",
@@ -391,7 +428,21 @@ async function linuxFixture(image: boolean, externalLink = false) {
       dataDir,
       ...(image ? { appImagePath } : {}),
     },
-    { ...systemIO, fetch, run },
+    {
+      ...systemIO,
+      fetch,
+      run,
+      ...(mode === "readonly"
+        ? {
+            fs: {
+              ...fs,
+              access: async () => {
+                throw new Error("EROFS");
+              },
+            },
+          }
+        : {}),
+    },
   );
   await auto.check(
     async () => makeStatus({ buildId: boot.buildId }),
@@ -406,11 +457,14 @@ it.each([true, false])("Linux 更新と復元 AppImage=%s", async (image) => {
   expect(bundleRoot(path.join(root, "AnyProjects"), "linux")).toBe(root);
   await auto.apply(next.version);
   if (image) {
+    expect(await readBuild(currentRuntime(path.dirname(root)), systemIO, "linux")).toEqual(next);
     expect((await fs.stat(appImagePath)).mode & 0o777).toBe(0o755);
     expect(await fs.readFile(appImagePath, "utf8")).toBe("new");
   }
   expect(await readBuild(root, systemIO, "linux")).toEqual(image ? boot : next);
   await auto.rollback();
+  if (image)
+    expect(await readBuild(currentRuntime(path.dirname(root)), systemIO, "linux")).toEqual(boot);
   expect(await readBuild(root, systemIO, "linux")).toEqual(boot);
   expect(await fs.readFile(appImagePath, "utf8")).toBe("old");
 });
@@ -435,3 +489,68 @@ it.each([true, false])(
     expect(await fs.readFile(appImagePath, "utf8")).toBe("old");
   },
 );
+
+it.each(["invalid", "missing", "empty"])("Linux の未検証リリースを拒否する %s", async (mode) => {
+  await expect(linuxFixture(false, false, mode)).rejects.toThrow("signature");
+});
+it("署名鍵の切り替え、失効、改変、別バージョンの再利用を検査する", () => {
+  const bytes = Buffer.from("# version 2.0.0\n");
+  const envelope = signed(bytes);
+  verifyReleaseSignature(bytes, envelope, "2.0.0", { ...keys, old: pem }, new Set(["old"]));
+  for (const check of [
+    () => verifyReleaseSignature(bytes, envelope, "2.0.0", keys, new Set(["release"])),
+    () => verifyReleaseSignature(bytes, envelope, "2.0.0", {}, new Set()),
+    () => verifyReleaseSignature(bytes, envelope, "2.0.1", keys, new Set()),
+    () =>
+      verifyReleaseSignature(
+        Buffer.concat([bytes, Buffer.from("x")]),
+        envelope,
+        "2.0.0",
+        keys,
+        new Set(),
+      ),
+    () =>
+      verifyReleaseSignature(
+        Buffer.concat([bytes, bytes]),
+        signed(Buffer.concat([bytes, bytes])),
+        "2.0.0",
+        keys,
+        new Set(),
+      ),
+  ])
+    expect(check).toThrow("signature");
+});
+it("書き込み不可のインストール先には手動更新を案内する", async () => {
+  await expect(linuxFixture(false, false, "readonly")).rejects.toThrow("Read-only installation");
+});
+it("deb は自己更新せず、apt 差し替え時のみドレインを要求する", async () => {
+  await expect(linuxFixture(false, false, "deb")).rejects.toThrow("apt");
+  const { root } = await linuxFixture(false);
+  const auto = new AutoUpdater({
+    platform: "linux",
+    installKind: "deb",
+    root,
+    dataDir: path.dirname(root),
+    repo: "test/repo",
+    arch: "x64",
+    boot,
+  });
+  await fs.writeFile(path.join(root, "resources/app/package.json"), JSON.stringify(next));
+  const check = () =>
+    auto.check(
+      async () =>
+        makeStatus({
+          buildId: boot.buildId,
+          phase: "running",
+          activeTurnCount: 0,
+          pendingPermissionCount: 0,
+        }),
+      true,
+      false,
+      () => {},
+    );
+  expect(await check()).toBe(false);
+  expect(await check()).toBe(true);
+  expect(auto.details.source).toBe("local_bundle");
+  await auto.validate(next.version);
+});

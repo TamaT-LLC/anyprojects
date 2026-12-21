@@ -250,6 +250,7 @@ export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
     outfile: path.join(dir, "desktop/preload.cjs"),
   });
   const hash = createHash("sha256");
+  if (platform === "linux") hash.update(version).update("\0").update(process.arch).update("\0");
   const webFiles = readdirSync(path.join(dir, "web"), { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)))

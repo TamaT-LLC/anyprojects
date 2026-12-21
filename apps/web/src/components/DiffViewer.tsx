@@ -38,6 +38,7 @@ import {
 import { ConflictBadge, collectConflictFiles } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
 import { useMediaContext } from "./MediaGallery.js";
+import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
 export {
   buildPullRequestDraftKey,
@@ -185,6 +186,7 @@ function DiffBlobPane(props: {
   readonly trustLevel: "trusted" | "untrusted";
   readonly mediaSession: MediaSessionManager;
 }) {
+  if (textOnlyPreview()) return <TextOnlyPreview path={props.path} />;
   const [url, setUrl] = createSignal<string | null>(null);
   const [lfsNotice, setLfsNotice] = createSignal<string | null>(null);
   const [errorMsg, setErrorMsg] = createMessageSignal();

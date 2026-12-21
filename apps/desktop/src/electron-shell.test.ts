@@ -469,13 +469,16 @@ describe("AnyProjectsDesktopShell", () => {
     expect(h.daemonCalls).toEqual([]);
   });
 
-  it("トレイがない場合は非表示起動でもウィンドウを開き、閉じると UI のみ終了する", async () => {
+  it("トレイのない Linux でも通知を購読し続け、再起動操作でウィンドウを復帰する", async () => {
     const h = createHarness({ startHidden: true, noTray: true });
     await h.shell.start();
     expect(h.windows[0]?.visible).toBe(true);
-    expect(h.windows[0]?.triggerClose()).toBe(false);
+    expect(h.windows[0]?.triggerClose()).toBe(true);
+    expect(h.windows[0]?.visible).toBe(false);
     h.emitApp("window-all-closed");
-    expect(h.getQuitCount()).toBe(1);
+    expect(h.getQuitCount()).toBe(0);
+    h.emitApp("second-instance");
+    expect(h.windows[0]?.visible).toBe(true);
     expect(h.daemonCalls).toEqual(["ensureRunning"]);
     await h.shell.dispose();
   });

@@ -10,6 +10,7 @@ import {
 } from "../arena-preview.js";
 import { tParts, t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
+import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
 export function createPreviewBridge(sync: () => boolean) {
   const frames = new Set<HTMLIFrameElement>();
@@ -193,6 +194,23 @@ export function ArenaPreview(props: {
       ? { url: props.attached, version: props.version, kind: "attached" as const }
       : source(),
   );
+  if (textOnlyPreview())
+    return (
+      <div class="ap-preview">
+        <Show
+          when={props.attached ?? source()?.entry}
+          fallback={
+            <span>
+              {props.loading
+                ? tr("Looking for a preview…")
+                : previewUnavailableMessage(props.result)}
+            </span>
+          }
+        >
+          {(file) => <TextOnlyPreview path={file()} />}
+        </Show>
+      </div>
+    );
   const old = () => !props.attached && (source()?.modifiedAt ?? Infinity) < (props.startedAt ?? 0);
   return (
     <div class="ap-preview">

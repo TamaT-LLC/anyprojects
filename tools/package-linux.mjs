@@ -10,10 +10,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import path from "node:path";
 import { tmpdir } from "node:os";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import { packager } from "@electron/packager";
+import { packageDeb } from "./package-deb.mjs";
 import { assertCleanSymlinks, stageDesktop } from "./package-desktop.mjs";
 
 const electronVersion = "44.10.2";
@@ -30,13 +31,9 @@ export function linuxOptions(args) {
   return { arch: values.arch, appImage: !values["skip-appimage"] };
 }
 
-// AppImage 自身がマウントを保持する。デーモンはディスプレイや Chromium の初期化を必要としない。
 export const appRun = `#!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ "\${1:-}" = "--anyprojects-daemon" ]; then
-  ELECTRON_RUN_AS_NODE=1 exec "$root/AnyProjects" "$root/resources/app/desktop/main.js" "$@"
-fi
 exec "$root/AnyProjects" "$@"
 `;
 
@@ -150,6 +147,14 @@ Terminal=false
         stdio: "inherit",
       });
     }
+    packageDeb(
+      (file, ...args) =>
+        execFileSync(file, args, { stdio: "inherit", env: { ...process.env, TMPDIR: tmp } }),
+      tmp,
+      root,
+      arch,
+      version,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

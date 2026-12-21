@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import path from "node:path";
 import {
   type DaemonStatusSnapshot,
@@ -33,6 +34,7 @@ import {
   LaunchdAgentManager,
 } from "./launchd.js";
 import { LinuxDaemonManager } from "./linux-daemon.js";
+import { linuxControlPath } from "./linux-endpoints.js";
 import { type EnvLike, resolveLoginShellPath } from "./login-shell.js";
 import {
   type NotificationHost,
@@ -360,9 +362,9 @@ export class AnyProjectsDesktopShell {
       this.clearHiddenWindowUnloadTimer();
     });
     app.on("activate", () => this.openWindow());
-    if (this.options.host.trayAvailable) app.on("second-instance", () => this.openWindow());
+    app.on("second-instance", () => this.openWindow());
     app.on("window-all-closed", () => {
-      if (!this.tray && !this.quitting) app.quit();
+      if (!this.tray && !this.options.host.trayAvailable && !this.quitting) app.quit();
     });
     if ((await this.options.host.trayAvailable?.()) ?? true) {
       try {
@@ -446,9 +448,9 @@ export class AnyProjectsDesktopShell {
       allowedUrl: rendererUrl,
     });
     window.on("close", (event) => {
-      // トレイがあるときだけウィンドウを隠す。デーモンは独立して動き続ける。
+      // 通知購読を保ち、トレイがない Linux でもランチャーから再表示できるようにする。
       // After an idle grace period in the background, unload the hidden renderer to reclaim RAM.
-      if (!this.quitting && this.tray) {
+      if (!this.quitting && (this.tray || this.options.host.trayAvailable)) {
         event.preventDefault();
         window.hide();
         this.scheduleHiddenWindowUnload(window);
@@ -1477,7 +1479,17 @@ export function createAnyProjectsDesktopShell(
     platform: process.platform,
   });
 
-  const control = new ControlClient({ socketPath: paths.controlSocketPath });
+  const control = new ControlClient({
+    socketPath: paths.controlSocketPath,
+    ...(process.platform === "linux"
+      ? {
+          createSocket: (fallback: string) =>
+            createConnection(
+              linuxControlPath(dataDir, env["XDG_RUNTIME_DIR"], options.uid, fallback),
+            ),
+        }
+      : {}),
+  });
   const daemonEnv: Record<string, string> = {};
   if (process.platform === "linux") {
     for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]) {
@@ -1487,7 +1499,13 @@ export function createAnyProjectsDesktopShell(
   }
   const manager =
     process.platform === "linux"
-      ? new LinuxDaemonManager(options.homeDir, control, env["APPIMAGE"])
+      ? new LinuxDaemonManager(
+          options.homeDir,
+          control,
+          env["APPIMAGE"]
+            ? env["APPDIR"] || path.dirname(options.electronExecutablePath)
+            : undefined,
+        )
       : new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath });
   const buildLaunchConfig = async (): Promise<LaunchAgentConfig> => ({
     electronExecutablePath: options.electronExecutablePath,

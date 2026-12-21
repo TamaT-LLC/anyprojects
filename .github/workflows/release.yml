@@ -278,7 +278,7 @@ jobs:
       - name: Install verified appimagetool
         run: |
           sudo apt-get update
-          sudo apt-get install -y file imagemagick libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+          sudo apt-get install -y file desktop-file-utils imagemagick libgtk-3-0t64 libnss3 libasound2t64 libgbm1
           cd "$RUNNER_TEMP"
           curl -fLsS --retry 3 "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.tool_arch }}.AppImage" -o appimagetool
           echo "${{ matrix.sha256 }}  appimagetool" | sha256sum -c -
@@ -288,7 +288,7 @@ jobs:
           chmod +x appimagetool
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - name: Package and smoke-test both Linux formats
+      - name: Package and smoke-test Linux packages
         env:
           RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
         run: |
@@ -299,7 +299,12 @@ jobs:
           cd "$RUNNER_TEMP"
           tar -xzf "$base.tar.gz"
           ELECTRON_RUN_AS_NODE=1 ./AnyProjects/AnyProjects ./AnyProjects/resources/app/server/cli.js --help | grep 'AnyProjects server'
-          "$base.AppImage" --appimage-extract-and-run --anyprojects-daemon --help | grep 'AnyProjects server'
+          "$base.AppImage" --appimage-extract
+          ELECTRON_RUN_AS_NODE=1 squashfs-root/AnyProjects squashfs-root/resources/app/server/cli.js --help | grep 'AnyProjects server'
+          deb_arch=${{ matrix.arch }}
+          dpkg-deb -x "${base%-*}-${deb_arch/x64/amd64}.deb" deb
+          desktop-file-validate deb/usr/share/applications/anyprojects.desktop
+          ELECTRON_RUN_AS_NODE=1 deb/opt/AnyProjects/anyprojects deb/opt/AnyProjects/resources/app/server/cli.js --help | grep 'AnyProjects server'
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -308,6 +313,7 @@ jobs:
           path: |
             release/*.tar.gz
             release/*.AppImage
+            release/*.deb
           if-no-files-found: error
 
   build-android:
@@ -587,19 +593,39 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
+    environment: release
     needs: [resolve-release, build-macos, build-linux, build-android, build-ios]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and publish release
+      - name: Bind checksums to the version and sign when configured
+        working-directory: release-assets
+        env:
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+          RELEASE_SIGNING_KEY_ID: ${{ secrets.RELEASE_SIGNING_KEY_ID }}
+        run: |
+          set -euo pipefail
+          assets=(*)
+          { printf '# version %s\n' "$VERSION"; sha256sum -- "${assets[@]}"; } > SHA256SUMS.tmp
+          mv SHA256SUMS.tmp SHA256SUMS.txt
+          node ../tools/sign-checksums.mjs
+
+      - name: Publish release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -618,7 +644,6 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
 
           IS_DRAFT="false"
           if [ "${FORCE_DRAFT}" = "true" ] || [ "${MAC_NOTARIZED}" != "true" ]; then
@@ -660,12 +685,14 @@ jobs:
           | Platform | Artifact | Status |
           | :--- | :--- | :--- |
           | **macOS (Apple Silicon)** | \`${MAC_ASSET}\` | ${MAC_STATUS} |
+          | **Debian / Ubuntu** | AnyProjects-${VERSION}-linux-{amd64,arm64}.deb | apt / dpkg |
           | **Linux (x64, arm64)** | AnyProjects-${VERSION}-linux-{x64,arm64}.{AppImage,tar.gz} | SHA-256 |
           | **Android** | \`${ANDROID_ASSET}\`, \`${ANDROID_ASSET%.apk}.aab\` | ${ANDROID_STATUS} |
           | **iOS** | ${IOS_SUMMARY} | — |
 
           ### Linux installation
 
+          On Debian or Ubuntu, install the matching amd64 or arm64 .deb with \`sudo apt install ./AnyProjects-*.deb\`. Update through apt or a new package. Portable updates require a trusted Ed25519 signature.
           Choose x64 or arm64. After verifying the checksum, run \`chmod +x AnyProjects-*.AppImage\` and launch the AppImage from a permanent location.
           Without FUSE, extract the tar.gz and run \`./AnyProjects/AnyProjects\`. Keep the installation directory writable for updates.
 

@@ -28,7 +28,7 @@ AnyProjects は手元の CLI で契約中のコーディングエージェント
 - 4層の検証: 右ペインの「検証」から Depgraph、TLA+、Lean 4、Bombadil と UI Map を開き、SVG の状態遷移図や証明木を拡大・移動できます。
 - モバイルとリモートの Compare: 追加ポートを開かず、既存の接続で画像やサンドボックス内の操作可能な HTML（`srcdoc`）を表示します。
 - 自動トリガー（Subscriptions）: スターターレシピや Cron プリセットで自動実行を設定し、Cron は「今すぐ実行」で即時実行できます。
-- デスクトップの自動更新: `/Applications/AnyProjects.app` の差し替えを検知します。GitHub Releases の更新は両 OS でチェックサムを検証し、macOS ではコード署名も確認します。実行中の作業が終わってから再起動します。
+- デスクトップの更新では macOS アプリの差し替えと Linux の deb 更新を検知します。GitHub Releases からの更新時はチェックサムに加え、macOS ではコード署名、Linux では信頼済みの Ed25519 署名を検証します。実行中の作業が終わってから再起動します。
 - 日英表示: Web、モバイル、macOS・Linux のトレイと通知はシステム言語に追従します。「設定と状態 → 一般 → 表示言語」から即時に切り替えられます。
 
 ---
@@ -86,9 +86,11 @@ verification/
 `AnyProjects-<version>-darwin-arm64.zip` を展開し、`AnyProjects.app` を `/Applications` に移して起動してください。自動更新時は、チェックサムとコード署名を検証し、実行中のターンが終わるのを待ってから再起動します。
 
 **Linux（x64 / arm64）**
-CPU に合う `AnyProjects-<version>-linux-<arch>.AppImage` を書き込み可能な常設フォルダに保存し、チェックサムを確認してから `chmod +x AnyProjects-*.AppImage` で実行権限を付けて起動してください。FUSE を使えない場合は `.tar.gz` を展開し、`./AnyProjects/AnyProjects` を実行します。更新時にフォルダ全体を置き換えるので、個人ファイルは展開先の外に保存してください。
+ダウンロードしたファイルのチェックサムを確認してください。Debian・Ubuntu では `AnyProjects-<version>-linux-<arch>.deb`（x64 は `amd64`、arm64 は `arm64`）を選び、`sudo apt install ./AnyProjects-*.deb` でインストールします。AppImage は `chmod +x AnyProjects-*.AppImage` で実行権限を付けて起動します。FUSE を使えない場合は `.tar.gz` を展開し、`./AnyProjects/AnyProjects` を実行します。個人ファイルは展開先の外に保存してください。
 
-同じ CPU の Linux 上で、C/C++ ビルド環境、Python 3、ImageMagick、appimagetool を用意して `pnpm package:linux -- --arch arm64`（または `x64`）を実行すると、両形式を `release/` に生成します。`--skip-appimage` を付けると tar.gz のみを作成します。
+ウィンドウを閉じても通知は届きます。もう一度起動すると再表示でき、メニューから終了できます。レンダラーのサンドボックスが無効な場合はテキストとパスのみ表示します。署名検証用の公開鍵を同梱するまでは、新しいパッケージを apt で適用するか、手動で更新してください。
+
+同じ CPU の Linux 上で、C/C++ ビルド環境、Python 3、ImageMagick、file、dpkg-deb、appimagetool を用意して `pnpm package:linux -- --arch arm64`（または `x64`）を実行すると、3 形式を `release/` に生成します。`--skip-appimage` を付けると tar.gz と deb を作成します。
 
 **Android 連携アプリ**
 `AnyProjects-<version>-android.apk` をインストールしてください。デスクトップの **設定と状態 → リモート接続** で Tailscale または Cloudflare Tunnel（エンドツーエンド暗号化による中継）を有効にします。**「モバイルアプリをペアリング（QR）」** を押し、表示されたコードを Android アプリで読み取ってください。

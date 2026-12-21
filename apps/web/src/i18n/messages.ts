@@ -1,5 +1,8 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.":
+    "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.",
+  "Select the path to copy it manually.": "Select the path to copy it manually.",
   opened: "opened",
   review_comment: "review_comment",
   issue_comment: "issue_comment",
@@ -1963,6 +1966,9 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.":
+    "テキストのみのプレビューモードです。サンドボックスが無効なため、HTML とメディアの表示を停止しています。",
+  "Select the path to copy it manually.": "パスを選択して手動でコピーしてください。",
   opened: "PR の作成",
   review_comment: "レビューコメント",
   issue_comment: "Issue コメント",

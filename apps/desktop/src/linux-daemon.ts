@@ -12,6 +12,7 @@ import {
   buildLaunchAgentProgramArguments,
   type LaunchAgentConfig,
 } from "./launchd.js";
+import { currentRuntime, stageRuntime } from "./linux-runtime.js";
 import type { DaemonServiceController } from "./updater.js";
 
 const unit = "anyprojects-daemon.service";
@@ -26,10 +27,18 @@ export function linuxLaunch(config: LaunchAgentConfig, image?: string) {
   const env = buildLaunchAgentEnvironment(config);
   const args = buildLaunchAgentProgramArguments(config);
   if (image) {
-    if (!path.isAbsolute(image)) throw new Error("Invalid APPIMAGE path");
-    args.splice(0, 2, image, "--anyprojects-daemon");
-    delete env["ELECTRON_RUN_AS_NODE"];
+    const root = currentRuntime(config.dataDir);
+    args.splice(
+      0,
+      2,
+      path.join(root, "AnyProjects"),
+      path.join(root, "resources/app/server/cli.js"),
+    );
   }
+  const executable = args[0];
+  if (!executable || !path.isAbsolute(executable)) throw new Error("Invalid executable path");
+  // ConditionPathExists は ExecStart と違い空白や引用符をそのまま読む。
+  const condition = executable.replaceAll("%", "%%");
   const command = args.map((arg) => quote(arg).replaceAll("%", "%%")).join(" ");
   const environment = `${Object.entries(env)
     .map(([key, value]) => `${key}=${quote(value)}`)
@@ -37,8 +46,14 @@ export function linuxLaunch(config: LaunchAgentConfig, image?: string) {
   // ':' で systemd の環境変数展開を無効化。秘密値はユニットに埋め込まない。
   const service = `[Unit]
 Description=AnyProjects daemon
+StartLimitIntervalSec=300
+StartLimitBurst=10
+ConditionPathExists=${condition}
 [Service]
 Type=simple
+KillMode=mixed
+TimeoutStopSec=35
+UMask=0077
 EnvironmentFile=%h/.config/systemd/user/anyprojects-daemon.env
 ExecStart=:${command}
 Restart=on-failure
@@ -53,7 +68,8 @@ async function detached(config: LaunchAgentConfig, launch: ReturnType<typeof lin
   const [command, ...args] = launch.args;
   if (!command) throw new Error("Missing daemon executable");
   const env = { ...process.env, ...launch.env };
-  if (!launch.env["ELECTRON_RUN_AS_NODE"]) delete env["ELECTRON_RUN_AS_NODE"];
+  for (const key of ["APPIMAGE", "APPDIR", "APPIMAGE_EXTRACT_AND_RUN", "OWD", "ARGV0"])
+    delete env[key];
   const out = await open(config.stdoutPath, "a", 0o600);
   try {
     const err = await open(config.stderrPath, "a", 0o600);
@@ -87,9 +103,13 @@ export class LinuxDaemonManager implements DesktopDaemonService, DaemonServiceCo
     private readonly image?: string,
     private readonly run: CommandRunner = runCommand,
     private readonly start = detached,
+    private readonly stage = stageRuntime,
   ) {}
   private async ctl(...args: string[]) {
-    const result = await this.run("systemctl", ["--user", ...args], { timeoutMs: 15000 });
+    const stopping = args[0] === "disable" || args[0] === "restart";
+    const result = await this.run("systemctl", ["--user", ...args], {
+      timeoutMs: stopping ? 45000 : 15000,
+    });
     if (result.exitCode !== 0) throw new Error(`systemctl ${args[0]}: ${result.stderr}`);
   }
   private async running() {
@@ -126,6 +146,13 @@ export class LinuxDaemonManager implements DesktopDaemonService, DaemonServiceCo
     return this.pending;
   }
   private async load(config: LaunchAgentConfig) {
+    if (this.image) {
+      const result = await this.stage(config.dataDir, this.image);
+      if (!result.changed)
+        console.info(
+          `[anyprojects-desktop] Using installed runtime ${result.active.version} (${result.active.buildId})`,
+        );
+    }
     const launch = linuxLaunch(config, this.image);
     this.config = config;
     await mkdir(path.dirname(config.stdoutPath), { recursive: true, mode: 0o700 });
