@@ -20,7 +20,18 @@ import {
   tParts,
 } from "../src/i18n/index.js";
 import { THREAD_LABEL } from "../src/project-activity.js";
+import { formatCommandFailureMessage } from "../src/store.js";
 import { buildUiMap } from "../src/ui-map.js";
+
+it.each(["en", "ja"] as const)("デーモンの世代差を案内する (%s)", (lang) => {
+  setLocalePreference(lang);
+  const guidance = formatCommandFailureMessage({ code: "UNSUPPORTED_COMMAND", message: "unknown" });
+  expect(guidance).toContain(lang === "ja" ? "適用して再起動" : "Apply & Restart");
+  const message = "TypeError: Cannot read properties of undefined (reading 'type')";
+  expect(formatCommandFailureMessage({ code: "COMMAND_FAILED", message })).toBe(guidance);
+  expect(formatCommandFailureMessage({ code: "INTERNAL", message })).toBe(message);
+  expect(formatCommandFailureMessage({ code: "INVALID_STATE", message: "busy" })).toBe("busy");
+});
 
 afterEach(() => {
   resetLocaleForTests();

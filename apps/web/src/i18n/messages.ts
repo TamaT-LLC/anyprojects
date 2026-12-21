@@ -1625,6 +1625,8 @@ export const en = {
     "The Coordinator can review proposals. In Context → Suggested updates, choose Accept or Reject for pending proposals.",
   "The Coordinator stays read-only. Untrusted turns from external subscriptions still require approval for changes and external tools.":
     "The Coordinator stays read-only. Untrusted turns from external subscriptions still require approval for changes and external tools.",
+  "The background daemon is running an older build. Click Apply & Restart (or restart the daemon from the menu bar) and try again.":
+    "The background daemon is running an older build. Click Apply & Restart (or restart the daemon from the menu bar) and try again.",
   "The daemon rejected this pairing token (unknown, expired, or revoked). Paste a valid token to reconnect.":
     "The daemon rejected this pairing token (unknown, expired, or revoked). Paste a valid token to reconnect.",
   "The reset button is offscreen on mobile when there are no results.":
@@ -3536,6 +3538,8 @@ export const ja = {
     "進行役は提案を確認し、採用するか判断できます。あなたもプロジェクトの Context で Suggested updates を開き、保留中の提案を Accept で採用、Reject で却下できます。",
   "The Coordinator stays read-only. Untrusted turns from external subscriptions still require approval for changes and external tools.":
     "Coordinator は読み取り専用です。未信頼の外部トリガーによる変更や外部ツールの使用には引き続き承認が必要です。",
+  "The background daemon is running an older build. Click Apply & Restart (or restart the daemon from the menu bar) and try again.":
+    "バックグラウンドのデーモンが更新前のビルドで動作しています。画面上部の「適用して再起動」（またはメニューバーからのデーモン再起動）を実行してからもう一度お試しください。",
   "The daemon rejected this pairing token (unknown, expired, or revoked). Paste a valid token to reconnect.":
     "トークンが無効、期限切れ、または取り消し済みです。有効なトークンを貼り付けてください。",
   "The reset button is offscreen on mobile when there are no results.":
