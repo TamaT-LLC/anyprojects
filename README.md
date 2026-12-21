@@ -86,6 +86,8 @@ Download the builds from [GitHub Releases](https://github.com/TamaT-LLC/anyproje
 
 **Linux (x64 / arm64)** — Verify the checksum for your download. On Debian or Ubuntu, install the matching `AnyProjects-<version>-linux-<arch>.deb` with `sudo apt install ./AnyProjects-*.deb` (choose `amd64` for x64 or `arm64`). For a portable install, run `chmod +x AnyProjects-*.AppImage` and launch the file. Without FUSE, extract the `.tar.gz` and run `./AnyProjects/AnyProjects`. Keep personal files outside the extracted directory.
 
+On Ubuntu 24.04+ with `apparmor_restrict_unprivileged_userns=1`, we recommend the `.deb` for Chromium sandbox support. Without an AppArmor profile, the AppImage and tar.gz may require `--no-sandbox`, which activates Text-Only Preview Safe Mode.
+
 Closing the window keeps notifications active. Launch again to reopen it, or choose Quit from the menu. Without a renderer sandbox, previews are limited to text and paths. Use apt with the new package or download updates manually until release verification keys ship.
 
 On a matching Linux host with a C/C++ toolchain, Python 3, ImageMagick, file, dpkg-deb and appimagetool, run `pnpm package:linux -- --arch arm64` (or `x64`) to produce all three formats in `release/`. Add `--skip-appimage` for just the tarball and Debian package.

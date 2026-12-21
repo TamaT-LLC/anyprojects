@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import type { DaemonStatusSnapshot } from "@anyprojects/contracts";
 import { currentRuntime, restoreRuntime, runtimeShim, stageRuntime } from "./linux-runtime.js";
 import { resolveLoginShellPath } from "./login-shell.js";
-import type { DesktopActionResult, UpdateDetails } from "./preload.js";
+import type { DesktopActionResult, ManualUpdate, UpdateDetails } from "./preload.js";
 
 import { compareSemver, semver } from "./version.js";
 
@@ -107,11 +107,12 @@ async function verifyApp(io: IO, app: string, platform: NodeJS.Platform, current
   const team = await identity(current);
   if (team !== "not set" && team !== next) throw new Error("TeamIdentifier mismatch");
 }
-type Candidate = Build &
+type Installable = Build &
   (
     | { source: "local_bundle" }
     | { source: "github_release"; dir: string; app: string; archive: string; expected: string }
   );
+type Candidate = Installable | { source: "manual"; version: string; reason: ManualUpdate };
 type InstallKind = "mac-app" | "deb" | "tarball" | "appimage";
 // 公開鍵はリリース運用開始時にレビューを経て組み込む。ダウンロード元から取得しない。
 const pinnedPublicKeys: Readonly<Record<string, string>> = {};
@@ -128,8 +129,17 @@ interface Options {
   repo: string;
   arch: string;
 }
-const signatureError =
-  "Linux release signature unavailable or invalid. Download and verify the release manually.";
+const guidance = {
+  apt: "Managed by apt. Use apt or install the latest .deb manually.",
+  readonly: "Read-only installation. Update manually with apt or a downloaded package.",
+  signature:
+    "Linux release signature unavailable or invalid. Download and verify the release manually.",
+} satisfies Record<ManualUpdate, string>;
+class ReleaseSignatureError extends Error {
+  constructor() {
+    super(guidance.signature);
+  }
+}
 const signatureName = "SHA256SUMS.txt.sig";
 export function verifyReleaseSignature(
   bytes: Buffer,
@@ -164,7 +174,7 @@ export function verifyReleaseSignature(
     )
       throw new Error();
   } catch {
-    throw new Error(signatureError);
+    throw new ReleaseSignatureError();
   }
 }
 async function checksum(opts: Options, io: IO, dir: string, asset: string, version: string) {
@@ -188,19 +198,17 @@ async function checksum(opts: Options, io: IO, dir: string, asset: string, versi
   if (!expected) throw new Error("SHA256 mismatch");
   return expected;
 }
-async function selfUpdateAllowed(opts: Options, io: IO) {
+async function manualUpdateReason(opts: Options, io: IO): Promise<ManualUpdate | undefined> {
   if (opts.platform !== "linux") return;
-  if (opts.installKind === "deb")
-    throw new Error("Managed by apt. Use apt or install the latest .deb manually.");
+  if (opts.installKind === "deb") return "apt";
   const target = opts.appImagePath ?? opts.root;
   try {
     await io.fs.access(path.dirname(target), fs.constants.W_OK);
     await io.fs.access(target, fs.constants.W_OK);
   } catch {
-    throw new Error("Read-only installation. Update manually with apt or a downloaded package.");
+    return "readonly";
   }
-  if (!Object.keys(opts.pinnedPublicKeys ?? pinnedPublicKeys).length)
-    throw new Error(signatureError);
+  if (!Object.keys(opts.pinnedPublicKeys ?? pinnedPublicKeys).length) return "signature";
 }
 const remove = { recursive: true, force: true };
 const authFailure = (status: number) => [401, 403, 404].includes(status);
@@ -258,7 +266,6 @@ async function stageRelease(
   io: IO,
   previous: Candidate | null,
 ): Promise<Candidate | null> {
-  await selfUpdateAllowed(opts, io);
   const { repo, arch, boot } = opts;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((x) => x === "." || x === ".."))
     throw new Error("Invalid update repository");
@@ -275,6 +282,9 @@ async function stageRelease(
   const tag = release.tag_name;
   if (typeof tag !== "string" || compareSemver(tag, boot.version) <= 0) return null;
   const version = tag.replace(/^v/, "");
+  // 新しい版が確認できてから、ダウンロード前に自己更新の可否を判定する。
+  const reason = await manualUpdateReason(opts, io);
+  if (reason) return { source: "manual", version, reason };
   const platform = opts.platform ?? process.platform;
   const extension = platform === "linux" ? (opts.appImagePath ? "AppImage" : "tar.gz") : "zip";
   const asset = `AnyProjects-${version}-${platform}-${arch}.${extension}`;
@@ -285,7 +295,7 @@ async function stageRelease(
     platform === "linux" &&
     !release.assets.some((a: { name: string }) => a.name === signatureName)
   )
-    throw new Error(signatureError);
+    return { source: "manual", version, reason: "signature" };
   if (!assets.every((name) => release.assets.some((a: { name: string }) => a.name === name)))
     throw new Error("Missing release assets");
   if (
@@ -388,6 +398,8 @@ async function stageRelease(
     return { ...build, source: "github_release", dir, app, archive, expected };
   } catch (error) {
     await io.fs.rm(dir, remove);
+    if (error instanceof ReleaseSignatureError)
+      return { source: "manual", version, reason: "signature" };
     throw error;
   }
 }
@@ -483,8 +495,15 @@ export class AutoUpdater {
       checking: this.checking,
       lastCheckedAt: this.checked,
       error: this.error,
-      ...(c ? { source: c.source, buildId: c.buildId } : {}),
+      ...(c?.source === "manual"
+        ? { manualUpdate: c.reason }
+        : c
+          ? { source: c.source, buildId: c.buildId }
+          : {}),
     };
+  }
+  get manualGuidance() {
+    return this.candidate?.source === "manual" ? guidance[this.candidate.reason] : null;
   }
   get version() {
     return this.candidate?.version ?? null;
@@ -554,6 +573,7 @@ export class AutoUpdater {
       if (this.candidate?.source === "local_bundle") this.candidate = null;
       if (github) {
         const next = await stageRelease(this.opts, this.io, this.candidate);
+        if (this.platform === "linux") this.error = null;
         if (next === this.candidate) return false;
         const previous = this.candidate;
         this.candidate = next;
@@ -574,7 +594,10 @@ export class AutoUpdater {
     }
   }
   matchesBuild(status: DaemonStatusSnapshot) {
-    return this.candidate?.fingerprintOnly === true || status.buildId === this.candidate?.buildId;
+    const c = this.candidate;
+    return (
+      !!c && c.source !== "manual" && (c.fingerprintOnly === true || status.buildId === c.buildId)
+    );
   }
   get canRestartAfterFailure() {
     // ローカル更新には退避版がないため、停止後の失敗時も現行パスから復帰する。
@@ -585,13 +608,15 @@ export class AutoUpdater {
     const { root, boot } = this.opts;
     if (!c || c.version !== version || this.backup) throw new Error("Update unavailable");
     const disk = await readBuild(root, this.io, this.platform);
+    if (c.source === "manual") throw new Error(guidance[c.reason]);
     if (c.source === "local_bundle") {
       if (disk.buildId !== c.buildId) throw new Error("Local build changed");
       if (this.platform === "linux") await verifyApp(this.io, root, this.platform);
       else await this.io.run(codesign, ["--verify", "--deep", "--strict", root]);
       return;
     }
-    await selfUpdateAllowed(this.opts, this.io);
+    const reason = await manualUpdateReason(this.opts, this.io);
+    if (reason) throw new Error(guidance[reason]);
     if (disk.buildId !== boot.buildId) throw new Error("Installed build changed");
     await verifyApp(this.io, c.app, this.platform, root);
     if ((await readBuild(c.app, this.io, this.platform)).buildId !== c.buildId)
@@ -703,7 +728,8 @@ export class AutoUpdater {
     this.idleBuild = null;
   }
   failed(message?: string) {
-    this.suppressed = this.candidate?.buildId ?? null;
+    this.suppressed =
+      this.candidate?.source === "manual" ? null : (this.candidate?.buildId ?? null);
     this.idleBuild = null;
     this.error = message ?? null;
   }

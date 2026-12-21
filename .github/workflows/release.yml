@@ -696,6 +696,8 @@ jobs:
           Choose x64 or arm64. After verifying the checksum, run \`chmod +x AnyProjects-*.AppImage\` and launch the AppImage from a permanent location.
           Without FUSE, extract the tar.gz and run \`./AnyProjects/AnyProjects\`. Keep the installation directory writable for updates.
 
+          On Ubuntu 24.04+ with \`apparmor_restrict_unprivileged_userns=1\`, we recommend the \`.deb\` for Chromium sandbox support. Without an AppArmor profile, the AppImage and tar.gz may require \`--no-sandbox\`, which activates Text-Only Preview Safe Mode.
+
           ### Verify Checksums
 
           \`\`\`bash

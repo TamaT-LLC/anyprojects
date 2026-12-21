@@ -396,12 +396,13 @@ async function linuxFixture(image: boolean, externalLink = false, mode = "valid"
   const digest = createHash("sha256").update("new").digest("hex");
   const fetch = async (input: Parameters<fetchGlobal>[0]) => {
     const url = String(input);
+    if (url.endsWith(asset) && mode !== "valid") throw new Error("Unexpected archive download");
     const payload = Buffer.from(`# version 2.0.0\n${digest}  ${asset}\n`);
     if (url.endsWith(".sig")) return new Response(mode === "invalid" ? "bad" : signed(payload));
     if (url.endsWith(sums)) return new Response(payload);
     if (url.endsWith(asset)) return new Response("new");
     return Response.json({
-      tag_name: "v2.0.0",
+      tag_name: mode === "current" ? "v1.0.0" : "v2.0.0",
       assets: [
         { name: asset },
         { name: sums },
@@ -419,7 +420,7 @@ async function linuxFixture(image: boolean, externalLink = false, mode = "valid"
   const auto = new AutoUpdater(
     {
       platform: "linux",
-      pinnedPublicKeys: mode === "empty" ? {} : keys,
+      pinnedPublicKeys: mode === "empty" || mode === "current" ? {} : keys,
       ...(mode === "deb" ? { installKind: "deb" as const } : {}),
       arch: "x64",
       boot,
@@ -490,8 +491,35 @@ it.each([true, false])(
   },
 );
 
-it.each(["invalid", "missing", "empty"])("Linux の未検証リリースを拒否する %s", async (mode) => {
-  await expect(linuxFixture(false, false, mode)).rejects.toThrow("signature");
+it.each([
+  ["invalid", "signature"],
+  ["missing", "signature"],
+  ["empty", "signature"],
+  ["readonly", "readonly"],
+  ["deb", "apt"],
+])("Linux の手動更新は定期確認でもエラーや自動適用にならない %s", async (mode, reason) => {
+  const { auto } = await linuxFixture(false, false, mode);
+  for (const github of [false, true]) {
+    expect(
+      await auto.check(
+        async () => makeStatus({ buildId: boot.buildId }),
+        github,
+        false,
+        () => {},
+      ),
+    ).toBe(false);
+    expect(auto.details).toMatchObject({ error: null, manualUpdate: reason });
+    expect(auto.version).toBe(next.version);
+    await expect(auto.validate(next.version)).rejects.toThrow(
+      auto.manualGuidance ?? "missing guidance",
+    );
+  }
+});
+it("同じ版なら署名鍵の設定がなくても更新を案内しない", async () => {
+  const { auto } = await linuxFixture(false, false, "current");
+  expect(auto.version).toBeNull();
+  expect(auto.details.manualUpdate).toBeUndefined();
+  expect(auto.details.error).toBeNull();
 });
 it("署名鍵の切り替え、失効、改変、別バージョンの再利用を検査する", () => {
   const bytes = Buffer.from("# version 2.0.0\n");
@@ -520,21 +548,9 @@ it("署名鍵の切り替え、失効、改変、別バージョンの再利用�
   ])
     expect(check).toThrow("signature");
 });
-it("書き込み不可のインストール先には手動更新を案内する", async () => {
-  await expect(linuxFixture(false, false, "readonly")).rejects.toThrow("Read-only installation");
-});
 it("deb は自己更新せず、apt 差し替え時のみドレインを要求する", async () => {
-  await expect(linuxFixture(false, false, "deb")).rejects.toThrow("apt");
-  const { root } = await linuxFixture(false);
-  const auto = new AutoUpdater({
-    platform: "linux",
-    installKind: "deb",
-    root,
-    dataDir: path.dirname(root),
-    repo: "test/repo",
-    arch: "x64",
-    boot,
-  });
+  const { auto, root } = await linuxFixture(false, false, "deb");
+  expect(auto.details.manualUpdate).toBe("apt");
   await fs.writeFile(path.join(root, "resources/app/package.json"), JSON.stringify(next));
   const check = () =>
     auto.check(
@@ -552,5 +568,6 @@ it("deb は自己更新せず、apt 差し替え時のみドレインを要求�
   expect(await check()).toBe(false);
   expect(await check()).toBe(true);
   expect(auto.details.source).toBe("local_bundle");
+  expect(auto.details.manualUpdate).toBeUndefined();
   await auto.validate(next.version);
 });

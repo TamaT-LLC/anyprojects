@@ -389,6 +389,48 @@ describe("buildRendererUrl", () => {
 });
 
 describe("AnyProjectsDesktopShell", () => {
+  it("apt 更新の定期確認は案内だけを出し、インストール操作でもドレインしない", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "ap-deb-"));
+    const dir = path.join(root, "resources/app");
+    const boot = { version: "1.0.0", buildId: "old" };
+    for (const file of ["server/cli.js", "desktop/main.js"]) {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), "code");
+    }
+    writeFileSync(path.join(dir, "package.json"), JSON.stringify(boot));
+    const auto = new AutoUpdater(
+      {
+        root,
+        dataDir: root,
+        platform: "linux",
+        installKind: "deb",
+        repo: "test/repo",
+        arch: "x64",
+        boot,
+      },
+      { ...systemIO, fetch: async () => Response.json({ tag_name: "v2.0.0", assets: [] }) },
+    );
+    const h = createHarness({ auto, initialStatus: makeStatus({ buildId: boot.buildId }) });
+    try {
+      await h.shell.start();
+      expect(await h.shell.checkUpdates(true)).toEqual({ ok: true });
+      expect(h.shell.statusPayload.update).toMatchObject({
+        kind: "available",
+        version: "2.0.0",
+        manualUpdate: "apt",
+        error: null,
+      });
+      expect(
+        await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate)?.({}),
+      ).toMatchObject({ ok: false, message: expect.stringContaining("apt") });
+      expect(await h.shell.runUpdate()).toBeNull();
+      expect(h.controlCalls).not.toContain("drain.begin:update");
+      expect(h.appliedUpdates).toEqual([]);
+    } finally {
+      await h.shell.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("drains and relaunches only after two idle checks", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "ap-shell-"));
     const dir = path.join(root, "Contents/Resources/app");
@@ -959,6 +1001,19 @@ describe("createElectronHost", () => {
         sandbox: true,
       },
     });
+
+    try {
+      for (const value of [" 0 ", "true", "2"]) {
+        vi.stubEnv("ELECTRON_DISABLE_SANDBOX", value);
+        host.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
+        const prefs = windowOptions.at(-1)?.["webPreferences"];
+        if (value.trim() === "0") expect(prefs).not.toHaveProperty("additionalArguments");
+        else
+          expect(prefs).toMatchObject({ additionalArguments: ["--anyprojects-unsafe-renderer"] });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
 
     const tray = host.createTray();
     tray.render(

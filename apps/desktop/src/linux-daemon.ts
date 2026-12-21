@@ -112,12 +112,11 @@ export class LinuxDaemonManager implements DesktopDaemonService, DaemonServiceCo
     });
     if (result.exitCode !== 0) throw new Error(`systemctl ${args[0]}: ${result.stderr}`);
   }
-  private async running() {
+  private async daemonStatus() {
     try {
-      await this.control.getStatus();
-      return true;
+      return await this.control.getStatus();
     } catch (error) {
-      if (error instanceof Error && /ENOENT|ECONNREFUSED/.test(error.message)) return false;
+      if (error instanceof Error && /ENOENT|ECONNREFUSED/.test(error.message)) return null;
       throw error;
     }
   }
@@ -131,7 +130,7 @@ export class LinuxDaemonManager implements DesktopDaemonService, DaemonServiceCo
           if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
           throw error;
         }
-      } else if (!(await this.running())) return true;
+      } else if (!(await this.daemonStatus())) return true;
       await delay(150);
     } while (Date.now() < end);
     return false;
@@ -147,7 +146,14 @@ export class LinuxDaemonManager implements DesktopDaemonService, DaemonServiceCo
   }
   private async load(config: LaunchAgentConfig) {
     if (this.image) {
-      const result = await this.stage(config.dataDir, this.image);
+      // current が既に次の版でも、ドレイン前のデーモンは古い世代を使用している。
+      const status = await this.daemonStatus();
+      const result = await this.stage(
+        config.dataDir,
+        this.image,
+        undefined,
+        status?.buildId ? [status.buildId] : [],
+      );
       if (!result.changed)
         console.info(
           `[anyprojects-desktop] Using installed runtime ${result.active.version} (${result.active.buildId})`,
@@ -182,7 +188,7 @@ export class LinuxDaemonManager implements DesktopDaemonService, DaemonServiceCo
   }
   async bootout() {
     if (this.systemd) return this.ctl("disable", "--now", unit);
-    if (await this.running()) {
+    if (await this.daemonStatus()) {
       const status = await this.control.beginDrain({ reason: "restart" });
       try {
         if (!isDaemonDrainReady(status)) throw new Error("Daemon is busy");
@@ -199,10 +205,10 @@ export class LinuxDaemonManager implements DesktopDaemonService, DaemonServiceCo
     if (!this.config) throw new Error("Missing daemon configuration");
     if (this.systemd) return this.ctl(kill ? "restart" : "start", unit);
     if (kill) await this.bootout();
-    if (await this.running()) return;
+    if (await this.daemonStatus()) return;
     await this.start(this.config, linuxLaunch(this.config, this.image));
     const end = Date.now() + 15000;
-    while (!(await this.running())) {
+    while (!(await this.daemonStatus())) {
       if (Date.now() >= end) throw new Error("Daemon startup timed out");
       await delay(150);
     }

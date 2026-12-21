@@ -88,6 +88,8 @@ verification/
 **Linux（x64 / arm64）**
 ダウンロードしたファイルのチェックサムを確認してください。Debian・Ubuntu では `AnyProjects-<version>-linux-<arch>.deb`（x64 は `amd64`、arm64 は `arm64`）を選び、`sudo apt install ./AnyProjects-*.deb` でインストールします。AppImage は `chmod +x AnyProjects-*.AppImage` で実行権限を付けて起動します。FUSE を使えない場合は `.tar.gz` を展開し、`./AnyProjects/AnyProjects` を実行します。個人ファイルは展開先の外に保存してください。
 
+Ubuntu 24.04 以降で `apparmor_restrict_unprivileged_userns=1` の場合、Chromium のサンドボックスを利用できる `.deb` を推奨します。AppArmor プロファイルがない場合、AppImage と tar.gz では `--no-sandbox` が必要になることがあり、その場合はテキスト限定プレビューモードが自動的に有効になります。
+
 ウィンドウを閉じても通知は届きます。もう一度起動すると再表示でき、メニューから終了できます。レンダラーのサンドボックスが無効な場合はテキストとパスのみ表示します。署名検証用の公開鍵を同梱するまでは、新しいパッケージを apt で適用するか、手動で更新してください。
 
 同じ CPU の Linux 上で、C/C++ ビルド環境、Python 3、ImageMagick、file、dpkg-deb、appimagetool を用意して `pnpm package:linux -- --arch arm64`（または `x64`）を実行すると、3 形式を `release/` に生成します。`--skip-appimage` を付けると tar.gz と deb を作成します。

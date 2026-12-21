@@ -5,8 +5,12 @@ import { getUpdateBridge } from "../desktop-bridge.js";
 import { t as tr } from "../i18n/index.js";
 import { formatDrainBannerText } from "../remote-auth.js";
 
+type DisplayUpdate = DesktopUpdateStatus & {
+  readonly manualUpdate?: "apt" | "readonly" | "signature";
+};
+
 export interface SystemStatusBarProps {
-  readonly desktopUpdate?: DesktopUpdateStatus | null;
+  readonly desktopUpdate?: DisplayUpdate | null;
   readonly isRemoteSupervisor: boolean;
   readonly remoteDeviceName: string | null;
   readonly daemonStatus: DaemonStatusSnapshot | null;
@@ -56,7 +60,10 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
             aria-label={tr("Desktop update")}
             class="flex shrink-0 items-center justify-between gap-3 border-b border-sky-500/30 bg-sky-950/45 px-4 py-1.5 text-xs text-sky-100"
           >
-            <Show when={update().kind === "available"} fallback={updateProgress(update())}>
+            <Show
+              when={update().kind === "available" && !update().manualUpdate}
+              fallback={updateProgress(update())}
+            >
               <span>
                 {update().source === "local_bundle"
                   ? tr("New local AnyProjects.app build detected on disk")
@@ -142,7 +149,21 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
   );
 }
 
-function updateProgress(update: DesktopUpdateStatus) {
+function updateProgress(update: DisplayUpdate) {
+  if (update.kind === "available" && update.manualUpdate) {
+    const args = { p0: update.version };
+    if (update.manualUpdate === "apt")
+      return tr("AnyProjects v{p0} is available. Update with apt or install the new .deb.", args);
+    if (update.manualUpdate === "readonly")
+      return tr(
+        "AnyProjects v{p0} is available. This installation is read-only. Update manually.",
+        args,
+      );
+    return tr(
+      "AnyProjects v{p0} is available. The signature could not be verified. Download and verify the release manually.",
+      args,
+    );
+  }
   if (update.kind === "in_progress") {
     const stage = update.stage.replaceAll("_", " ");
     return tr("Updating AnyProjects · {p0}…", {

@@ -62,11 +62,13 @@ export function defaultAppDataDir(
   platform: NodeJS.Platform = process.platform,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
-  if (platform === "linux")
+  if (platform === "linux") {
+    const dataHome = env["XDG_DATA_HOME"]?.trim();
     return path.join(
-      env["XDG_DATA_HOME"]?.trim() || path.join(homeDir, ".local", "share"),
+      dataHome && path.isAbsolute(dataHome) ? dataHome : path.join(homeDir, ".local", "share"),
       DEFAULT_APP_DATA_DIR_NAME,
     );
+  }
   if (platform === "win32")
     return path.join(
       env["LOCALAPPDATA"]?.trim() || path.join(homeDir, "AppData", "Local"),

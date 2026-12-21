@@ -573,7 +573,7 @@ export class AnyProjectsDesktopShell {
 
   /** Called by the auto-update integration when a downloaded update is ready to install. */
   setAvailableUpdate(version: string | null): void {
-    this.availableVersion = version;
+    this.availableVersion = this.options.auto?.manualGuidance ? null : version;
     if (this.update.kind !== "in_progress") {
       this.setUpdateState(version ? { kind: "available", version } : { kind: "none" });
     }
@@ -1314,6 +1314,8 @@ export class AnyProjectsDesktopShell {
       this.pickRepositoryDirectories(options),
     );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, (): DesktopActionResult => {
+      const message = this.options.auto?.manualGuidance;
+      if (message && !this.isRemoteHostActive()) return { ok: false, message };
       if (
         !this.availableVersion ||
         this.options.auto?.details.checking ||

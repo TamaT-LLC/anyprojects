@@ -173,5 +173,8 @@ it("レンダラーのサンドボックス無効化を検出する", () => {
   expect(rendererSandboxed({ ...runtime, sandboxed: false })).toBe(false);
   expect(rendererSandboxed({ ...runtime, argv: ["--no-sandbox"] })).toBe(false);
   expect(rendererSandboxed({ ...runtime, argv: ["--anyprojects-unsafe-renderer"] })).toBe(false);
-  expect(rendererSandboxed({ ...runtime, env: { ELECTRON_DISABLE_SANDBOX: "1" } })).toBe(false);
+  for (const value of ["1", "yes", " true ", "2", "false"])
+    expect(rendererSandboxed({ ...runtime, env: { ELECTRON_DISABLE_SANDBOX: value } })).toBe(false);
+  for (const value of ["0", " 0 ", "", "   "])
+    expect(rendererSandboxed({ ...runtime, env: { ELECTRON_DISABLE_SANDBOX: value } })).toBe(true);
 });

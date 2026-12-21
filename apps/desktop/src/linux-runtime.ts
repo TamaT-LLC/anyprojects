@@ -57,14 +57,19 @@ async function metadata(dir: string) {
   return { version, buildId };
 }
 
-async function readCurrent(base: string) {
+async function readCurrent(base: string, repairId?: string) {
   const target = await fs.readlink(path.join(base, "current")).catch((e: NodeJS.ErrnoException) => {
     if (e.code === "ENOENT") return null;
     throw e;
   });
   if (target === null) return null;
   if (!generation.test(target)) throw new Error("Invalid runtime symlink");
-  const active = await metadata(path.join(base, target));
+  const active = await metadata(path.join(base, target)).catch((error) => {
+    // 同じ世代の配布物があるときだけ修復する。他世代の版が不明なら巻き戻さない。
+    if (target === repairId) return null;
+    throw error;
+  });
+  if (!active) return null;
   if (active.buildId !== target) throw new Error("Runtime generation mismatch");
   return active;
 }
@@ -79,11 +84,16 @@ async function switchLink(base: string, buildId: string) {
   }
 }
 
-export async function stageRuntime(dataDir: string, source: string, shim = runtimeShim(source)) {
+export async function stageRuntime(
+  dataDir: string,
+  source: string,
+  shim = runtimeShim(source),
+  protectedBuildIds: readonly string[] = [],
+) {
   const base = path.dirname(currentRuntime(dataDir));
   return withLock(base, shim, async () => {
-    const active = await readCurrent(base);
     const next = await metadata(source);
+    const active = await readCurrent(base, next.buildId);
     if (active && compareSemver(active.version, next.version) >= 0)
       return { changed: false, active, previous: active };
     const dest = path.join(base, next.buildId);
@@ -99,8 +109,10 @@ export async function stageRuntime(dataDir: string, source: string, shim = runti
         return null;
       });
       if (prior) {
-        const existing = await metadata(dest);
-        if (existing.buildId !== next.buildId || existing.version !== next.version)
+        if (!prior.isDirectory() || protectedBuildIds.includes(next.buildId))
+          throw new Error("Cannot replace protected runtime");
+        const existing = await metadata(dest).catch(() => null);
+        if (existing && (existing.buildId !== next.buildId || existing.version !== next.version))
           throw new Error("Runtime ID collision");
         // メタデータのみ一致する残骸をそのまま有効化しない。
         await fs.rm(dest, { recursive: true });
@@ -111,12 +123,18 @@ export async function stageRuntime(dataDir: string, source: string, shim = runti
       await fs.rm(tmp, { recursive: true, force: true });
     }
     for (const entry of await fs.readdir(base, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name === active?.buildId || entry.name === next.buildId)
+      if (
+        !entry.isDirectory() ||
+        entry.name === active?.buildId ||
+        entry.name === next.buildId ||
+        protectedBuildIds.includes(entry.name)
+      )
         continue;
       const dir = path.join(base, entry.name);
       if (
         entry.name.startsWith(".staging-") ||
-        (await metadata(dir).catch(() => null))?.buildId === entry.name
+        // current の修復中は直前の世代を判別できない。次回の世代交代まで保存する。
+        (active && (await metadata(dir).catch(() => null))?.buildId === entry.name)
       )
         await fs.rm(dir, { force: true, recursive: true }).catch(() => undefined);
     }

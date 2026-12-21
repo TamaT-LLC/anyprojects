@@ -46,6 +46,10 @@ it("プラットフォーム別の保存先を選ぶ", () => {
   expect(defaultAppDataDir("/home/u", "linux", { XDG_DATA_HOME: " /data " })).toBe(
     "/data/anyprojects",
   );
+  for (const value of ["", "   ", "./data", "../shared", " data "])
+    expect(defaultAppDataDir("/home/u", "linux", { XDG_DATA_HOME: value })).toBe(
+      "/home/u/.local/share/anyprojects",
+    );
   expect(defaultAppDataDir("/u", "win32", {})).toBe("/u/AppData/Local/anyprojects");
   expect(defaultAppDataDir("/u", "win32", { LOCALAPPDATA: " /local " })).toBe("/local/anyprojects");
 });
@@ -57,15 +61,21 @@ it("systemd ユニットは一時マウントを参照せず環境変数を分�
     stderr: "",
     timedOut: false,
   }));
+  const stage = vi.fn(async () => ({
+    changed: true,
+    active: { version: "1.0.0", buildId: "build" },
+    previous: null,
+  }));
   const manager = new LinuxDaemonManager(
     home,
-    control,
+    { ...control, getStatus: async () => makeStatus({ buildId: "running" }) },
     "/tmp/.mount_abc",
     run,
     start,
-    async () => ({ changed: true, active: { version: "1.0.0", buildId: "build" }, previous: null }),
+    stage,
   );
   await manager.ensureRunning(config);
+  expect(stage).toHaveBeenCalledWith(home, "/tmp/.mount_abc", undefined, ["running"]);
   await manager.restart();
   await manager.bootout();
   expect(run.mock.calls.map((c) => c[1][1])).toEqual([

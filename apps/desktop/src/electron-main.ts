@@ -17,6 +17,7 @@ import {
 import type { SafeStorageLike } from "./host-store.js";
 import { defaultAppDataDir } from "./launchd.js";
 import type { NativeNotificationSpec, NotificationHost } from "./notifications.js";
+import { sandboxDisabledByEnv } from "./preload.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
 import { type ElectronNativeImageFactoryLike, loadTrayNativeImage } from "./tray-icon.js";
 
@@ -228,7 +229,7 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
           nodeIntegration: false,
           sandbox: true,
           ...(electron.app.commandLine?.hasSwitch("no-sandbox") ||
-          process.env["ELECTRON_DISABLE_SANDBOX"] === "1"
+          sandboxDisabledByEnv(process.env["ELECTRON_DISABLE_SANDBOX"])
             ? { additionalArguments: ["--anyprojects-unsafe-renderer"] }
             : {}),
         },
