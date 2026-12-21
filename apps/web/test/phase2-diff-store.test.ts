@@ -512,8 +512,8 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
           files: [],
         },
       });
-      // Touch w-2 late so it moves to MRU and survives eviction.
-      if (i === MAX_CACHED_DIFFS) {
+      // Touch w-2 right before capacity is exceeded so it moves to MRU and survives eviction.
+      if (i === MAX_CACHED_DIFFS - 1) {
         store.selectThread("w-2");
         store.selectThread("w-0");
       }
