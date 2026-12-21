@@ -49,6 +49,7 @@ import {
   type ObservePreviews,
 } from "./arena-preview.js";
 import { isCommandCatalog } from "./command-options.js";
+import { t as tr } from "./i18n/index.js";
 import { isModelCatalog } from "./model-options.js";
 import {
   appendLocalWsTokenToWsUrl,
@@ -977,12 +978,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       !isClientFrameAllowedForAuthContext(request, store.state.authContext) ||
       !isMobileWorkspaceCurrent()
     )
-      return Promise.reject(new Error("この接続では添付を利用できません"));
+      return Promise.reject(new Error(tr("Attachments are unavailable on this connection.")));
     return new Promise<Reply>((resolve, reject) => {
       const finish = (reply?: Reply) => {
         clearTimeout(timer);
         transfers.delete(request.requestId);
-        if (!reply || reply.error) reject(new Error(reply?.error ?? "転送が中断されました"));
+        if (!reply || reply.error)
+          reject(new Error(reply?.error ?? tr("Transfer was interrupted.")));
         else resolve(reply);
       };
       const timer = setTimeout(() => finish(), 30000);

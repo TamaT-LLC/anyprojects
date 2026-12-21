@@ -16,9 +16,16 @@ export interface Target {
   threadId: string;
 }
 interface Entry {
+  scopeKey: string;
   file: File;
   preview?: string;
   item?: PromptAttachment;
+}
+const imageExtension = /\.(png|jpe?g|webp|gif|avif)$/i;
+function validationMimeType(file: File) {
+  if (file.type) return file.type;
+  const extension = imageExtension.exec(file.name)?.[1]?.toLowerCase();
+  return extension ? `image/${extension === "jpg" ? "jpeg" : extension}` : "";
 }
 const size = (n: number) =>
   n < 1024
@@ -54,19 +61,23 @@ export function createAttachments(
   target: () => Target | undefined,
   transfer: () => Transfer | undefined,
   enabled: () => boolean,
+  ready: () => boolean = enabled,
 ) {
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const [error, setError] = createSignal("");
   const [over, setOver] = createSignal(false);
   let depth = 0;
-  let queue = Promise.resolve();
+  let pumping = false;
   function remove(entry: Entry) {
     if (entry.preview) URL.revokeObjectURL(entry.preview);
     setEntries((all) => all.filter((e) => e !== entry));
     setError("");
   }
   function clear() {
-    for (const entry of entries()) remove(entry);
+    for (const entry of entries()) {
+      if (entry.preview) URL.revokeObjectURL(entry.preview);
+    }
+    setEntries([]);
     setError("");
     depth = 0;
     setOver(false);
@@ -74,6 +85,46 @@ export function createAttachments(
   const key = createMemo(() => JSON.stringify(target()));
   createEffect(on(key, clear, { defer: true }));
   onCleanup(clear);
+  // サーバーが同じ接続で保持できるアップロードは1件だけ。
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (ready()) {
+        const entry = entries().find((e) => !e.item);
+        if (!entry) break;
+        const scope = target();
+        const send = transfer();
+        if (!scope || !send) break;
+        const scopeKey = JSON.stringify(scope);
+        // 同じバッチで同期完了とスレッド切替が起きると clear より先にここへ来る。
+        if (entry.scopeKey !== scopeKey) break;
+        const current = () => entries().includes(entry) && key() === scopeKey;
+        try {
+          const uploaded = await upload(entry.file, scope, send);
+          if (!current()) continue;
+          entry.item = uploaded;
+          setEntries((all) => [...all]);
+        } catch (e) {
+          if (!current()) continue;
+          // 同期復帰後、新しい ID で begin からやり直す。
+          if (!ready()) break;
+          remove(entry);
+          setError(
+            tr("Failed to transfer {p0}. {p1}", {
+              p0: entry.file.name,
+              p1: e instanceof Error ? e.message : String(e),
+            }),
+          );
+        }
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+  createEffect(() => {
+    if (ready() && entries().some((e) => !e.item)) void pump();
+  });
   function add(files: File[]) {
     const scope = target(),
       send = transfer();
@@ -82,7 +133,8 @@ export function createAttachments(
       validateAttachments(
         [...entries().map((e) => e.file), ...files].map((f) => ({
           byteLength: f.size,
-          mimeType: f.type,
+          // MIME が空でも画像の上限を適用する。実際の形式はサーバーが判定する。
+          mimeType: validationMimeType(f),
         })),
       );
     } catch (e) {
@@ -90,28 +142,19 @@ export function createAttachments(
       return;
     }
     setError("");
+    const scopeKey = JSON.stringify(scope);
     for (const file of files) {
       const entry: Entry = {
+        scopeKey,
         file,
-        ...(isAttachmentImage(file.type) && !file.name.toLowerCase().endsWith(".svg")
+        ...((isAttachmentImage(file.type) || imageExtension.test(file.name)) &&
+        !file.name.toLowerCase().endsWith(".svg")
           ? { preview: URL.createObjectURL(file) }
           : {}),
       };
       setEntries((all) => [...all, entry]);
-      queue = queue.then(async () => {
-        if (!entries().includes(entry)) return;
-        try {
-          entry.item = await upload(file, scope, send);
-        } catch (e) {
-          if (entries().includes(entry)) {
-            remove(entry);
-            setError(tr("Failed to transfer {p0}. {p1}", { p0: entry.file.name, p1: String(e) }));
-          }
-          return;
-        }
-        setEntries((all) => [...all]);
-      });
     }
+    void pump();
   }
   const files = (e: DragEvent) => e.dataTransfer?.types.includes("Files");
   const drag = {
@@ -210,7 +253,7 @@ export function createAttachments(
               <span class="truncate">{e.file.name}</span>
               <span class="shrink-0">{size(e.file.size)}</span>
               <Show when={!entries().find((x) => x === e)?.item}>
-                <span role="status">{tr("Transferring…")}</span>
+                <span role="status">{ready() ? tr("Transferring…") : tr("Waiting for sync…")}</span>
               </Show>
               <button
                 type="button"
