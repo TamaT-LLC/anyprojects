@@ -1,17 +1,21 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   accessSync,
   chmodSync,
+  closeSync,
   cpSync,
   existsSync,
   constants as fsConstants,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -201,6 +205,142 @@ function stageAcpAdapters(run, tmpDir, appDir) {
   renameSync(deployedNodeModules, path.join(appDir, "node_modules"));
 }
 
+function isSignableSlice(header) {
+  const magic = header.readUInt32BE();
+  const little = magic === 0xcefaedfe || magic === 0xcffaedfe;
+  if (!little && magic !== 0xfeedface && magic !== 0xfeedfacf) return false;
+  const type = little ? header.readUInt32LE(12) : header.readUInt32BE(12);
+  return type !== 1 && type !== 10; // MH_OBJECT と MH_DSYM は署名対象外。
+}
+
+function isSignableMachO(file) {
+  const header = Buffer.alloc(16);
+  const fd = openSync(file, "r");
+  try {
+    if (readSync(fd, header) !== header.length) return false;
+    const magic = header.readUInt32BE();
+    const fat64 = magic === 0xcafebabf || magic === 0xbfbafeca;
+    if (!fat64 && magic !== 0xcafebabe && magic !== 0xbebafeca) return isSignableSlice(header);
+
+    // Java の class ファイルも CAFEBABE で始まるが、続く 4 バイトはバージョン番号。
+    const little = magic === 0xbebafeca || magic === 0xbfbafeca;
+    const count = little ? header.readUInt32LE(4) : header.readUInt32BE(4);
+    if (count < 1 || count > 8) return false;
+
+    // fat_arch / fat_arch_64 の offset から各スライスの Mach-O ヘッダーを読む。
+    const arch = Buffer.alloc(fat64 ? 32 : 20);
+    for (let i = 0; i < count; i++) {
+      if (readSync(fd, arch, 0, arch.length, 8 + i * arch.length) !== arch.length) return false;
+      const offset = fat64
+        ? Number(little ? arch.readBigUInt64LE(8) : arch.readBigUInt64BE(8))
+        : little
+          ? arch.readUInt32LE(8)
+          : arch.readUInt32BE(8);
+      if (
+        Number.isSafeInteger(offset) &&
+        readSync(fd, header, 0, header.length, offset) === header.length &&
+        isSignableSlice(header)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function discoverCode(app) {
+  const binaries = [];
+  const bundles = [];
+  function walk(dir) {
+    for (const name of readdirSync(dir)) {
+      const entry = path.join(dir, name);
+      const stat = lstatSync(entry);
+      if (stat.isDirectory()) {
+        if (name.endsWith(".app") || name.endsWith(".framework")) bundles.push(entry);
+        walk(entry);
+      } else if (stat.isFile() && isSignableMachO(entry)) {
+        binaries.push(entry);
+      }
+    }
+  }
+  walk(app);
+  const deepestFirst = (a, b) => b.split(path.sep).length - a.split(path.sep).length;
+  return {
+    binaries: binaries.sort(deepestFirst),
+    bundles: bundles.sort(deepestFirst),
+  };
+}
+
+function signDeveloperId(app, identity, entitlements, { binaries, bundles }) {
+  const flags = ["--force", "--options", "runtime", "--timestamp"];
+  const sign = (target, ...options) =>
+    run("codesign", ...flags, ...options, "--sign", identity, target);
+  // バンドルの主実行ファイルはバンドルごと署名する。
+  for (const file of binaries) {
+    if (/(?:^|\/)([^/]+)\.app\/Contents\/MacOS\/\1$/.test(file)) continue;
+    if (/(?:^|\/)([^/]+)\.framework\/(?:Versions\/[^/]+\/)?\1$/.test(file)) continue;
+    sign(file);
+  }
+  for (const bundle of bundles) {
+    if (bundle.endsWith(".app")) sign(bundle, "--entitlements", entitlements);
+    else sign(bundle);
+  }
+  sign(app, "--entitlements", entitlements);
+}
+
+function auditSignatures(binaries) {
+  let team;
+  for (const file of binaries) {
+    // codesign は署名情報を標準エラー出力に書き込む。
+    const { error, status, stderr } = spawnSync("codesign", ["-dv", "--verbose=2", file], {
+      encoding: "utf8",
+    });
+    if (error) throw error;
+    const id = /^TeamIdentifier=([A-Z0-9]{10})$/m.exec(stderr)?.[1];
+    team ??= id;
+    if (
+      status !== 0 ||
+      /^Signature=adhoc/m.test(stderr) ||
+      !id ||
+      id !== team ||
+      !/^Timestamp=\S/m.test(stderr) ||
+      !/^CodeDirectory .*flags=0x[\da-f]+\([^)\n]*\bruntime\b/im.test(stderr)
+    ) {
+      throw new Error(`Developer ID 署名の検証に失敗しました: ${file}\n${stderr}`);
+    }
+  }
+  if (!team) throw new Error("検証対象の Mach-O ファイルがありません");
+  console.log(
+    `Mach-O ${binaries.length} 件の署名を確認しました (TeamIdentifier=${team}, timestamp, runtime)`,
+  );
+}
+
+async function smokeTest(app, packagedAppDir) {
+  const sqlite = path.resolve(packagedAppDir, "node_modules", "better-sqlite3");
+  const script = `
+    const Database = require(process.argv[1]);
+    const db = new Database(":memory:");
+    const row = db.prepare("SELECT 42 AS ok").get();
+    if (row.ok !== 42) process.exit(1);
+    db.close();
+  `;
+  execFileSync(path.join(app, "Contents", "MacOS", "AnyProjects"), ["-e", script, sqlite], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    stdio: "inherit",
+    timeout: 30000,
+  });
+  const shim = path.join(packagedAppDir, "native-bin", "process-shim");
+  const child = spawn(shim, ["--lifeline-fd", "3", "--", "/usr/bin/true"], {
+    stdio: ["ignore", "inherit", "inherit", "pipe"],
+    timeout: 10000,
+  });
+  const [code, signal] = await once(child, "exit");
+  if (code !== 0) throw new Error(`process-shim の実行に失敗しました: ${signal ?? code}`);
+  console.log("Electron、better-sqlite3、process-shim の実行を確認しました");
+}
+
 if (process.platform !== "darwin" || process.arch !== "arm64")
   throw new Error("Apple Silicon の Mac で実行してください");
 process.chdir(path.resolve(import.meta.dirname, ".."));
@@ -330,26 +470,17 @@ try {
     );
   }
   const signingIdentity = process.env.APPLE_SIGNING_IDENTITY?.trim() || "";
+  const code = signingIdentity ? discoverCode(app) : undefined;
   if (signingIdentity) {
     const entitlements =
       process.env.APPLE_ENTITLEMENTS_PATH?.trim() || path.resolve("tools/entitlements.mac.plist");
-    run(
-      "codesign",
-      "--force",
-      "--deep",
-      "--options",
-      "runtime",
-      "--timestamp",
-      "--entitlements",
-      entitlements,
-      "--sign",
-      signingIdentity,
-      app,
-    );
+    signDeveloperId(app, signingIdentity, entitlements, code);
   } else {
     run("codesign", "--force", "--deep", "--sign", "-", app);
   }
   run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app);
+  if (code) auditSignatures(code.binaries);
+  await smokeTest(app, packagedAppDir);
   console.log(app);
 } finally {
   rmSync(tmp, { recursive: true, force: true });

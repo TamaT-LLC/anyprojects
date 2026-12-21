@@ -6,9 +6,9 @@ name: Release
 # - macOS signing:
 #     APPLE_CERTIFICATE_BASE64       (base64-encoded Developer ID Application .p12)
 #     APPLE_CERTIFICATE_PASSWORD     (.p12 export password)
-#     APPLE_SIGNING_IDENTITY         (e.g. "Developer ID Application: TamaT LLC (TEAMID)")
+#     APPLE_SIGNING_IDENTITY         (e.g. "Developer ID Application: TamaT, LLC (TEAMID)")
 # - macOS notarization (App Store Connect API key):
-#     APPLE_API_KEY_BASE64           (base64-encoded AuthKey_XXXX.p8)
+#     APPLE_API_KEY_BASE64           (base64-encoded AuthKey_XXXX.p8 or raw PEM)
 #     APPLE_API_KEY_ID               (10-char Key ID)
 #     APPLE_API_ISSUER_ID            (UUID Issuer ID)
 # - Android signing & FCM:
@@ -174,7 +174,7 @@ jobs:
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
           CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
 
-          printf '%s' "${APPLE_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_PATH}"
+          node tools/decode-release-secret.mjs "${CERT_PATH}" APPLE_CERTIFICATE_BASE64
           security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
           security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
           security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
@@ -211,7 +211,7 @@ jobs:
         run: |
           set -euo pipefail
           API_KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
-          printf '%s' "${APPLE_API_KEY_BASE64}" | base64 --decode > "${API_KEY_PATH}"
+          node tools/decode-release-secret.mjs "${API_KEY_PATH}" APPLE_API_KEY_BASE64
           xcrun notarytool submit "dist-release/${ASSET_NAME}" \
             --key "${API_KEY_PATH}" \
             --key-id "${APPLE_API_KEY_ID}" \
@@ -294,7 +294,7 @@ jobs:
           FCM_ENABLED="false"
           BUILD_ARGS=(--release --no-daemon)
           if [ -n "${ANDROID_GOOGLE_SERVICES_JSON_BASE64}" ]; then
-            printf '%s' "${ANDROID_GOOGLE_SERVICES_JSON_BASE64}" | base64 --decode > apps/mobile/android/app/google-services.json
+            node tools/decode-release-secret.mjs apps/mobile/android/app/google-services.json ANDROID_GOOGLE_SERVICES_JSON_BASE64
             FCM_ENABLED="true"
           else
             BUILD_ARGS+=(--allow-missing-google-services)
@@ -310,7 +310,7 @@ jobs:
             KEYSTORE_PATH="${RUNNER_TEMP}/android-release.keystore"
             ALIGNED_APK="${RUNNER_TEMP}/app-release-aligned.apk"
             ASSET_NAME="AnyProjects-${RELEASE_VERSION}-android.apk"
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+            node tools/decode-release-secret.mjs "${KEYSTORE_PATH}" ANDROID_KEYSTORE_BASE64
 
             "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -v -p 4 "${RAW_APK}" "${ALIGNED_APK}"
             "${ANDROID_HOME}/build-tools/36.0.0/apksigner" sign \
@@ -424,7 +424,7 @@ jobs:
           PROFILE_DIR="${HOME}/Library/MobileDevice/Provisioning Profiles"
           PROFILE_PATH="${RUNNER_TEMP}/ios-dist.mobileprovision"
 
-          printf '%s' "${IOS_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_PATH}"
+          node tools/decode-release-secret.mjs "${CERT_PATH}" IOS_CERTIFICATE_BASE64
           security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
           security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
           security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
@@ -434,7 +434,7 @@ jobs:
           rm -f "${CERT_PATH}"
 
           mkdir -p "${PROFILE_DIR}"
-          printf '%s' "${IOS_PROVISIONING_PROFILE_BASE64}" | base64 --decode > "${PROFILE_PATH}"
+          node tools/decode-release-secret.mjs "${PROFILE_PATH}" IOS_PROVISIONING_PROFILE_BASE64
           PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "${PROFILE_PATH}")")
           PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "${PROFILE_PATH}")")
           cp "${PROFILE_PATH}" "${PROFILE_DIR}/${PROFILE_UUID}.mobileprovision"
