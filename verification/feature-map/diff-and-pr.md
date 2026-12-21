@@ -1,3 +1,5 @@
+English | [日本語](./ja/diff-and-pr.md)
+
 # Diff Viewer, Worktree Conflicts & Pull Requests
 
 ## Sub-features
@@ -6,8 +8,8 @@
 - `diff-viewer-shiki-worker`: Renders changed files (`+add / -del`, `A`/`M`/`D`/`R` status badges) and unified diffs with fixed `20px` monospace `.ap-diff-line` rows. Plain monospace renders immediately to lock row height (zero layout shift), while `apps/web/src/workers/shiki-worker.ts` highlights syntax tokens off the main thread using Shiki's JS RegExp engine.
 - `diff-refresh`: Clicking `button` `"Refresh Diff"` (or opening **Changes** on a thread with no cached diff) sends `{ t: "requestDiff", threadId }` and updates `store.state.diffs[threadId]` on `{ t: "diff", diff }`.
 - `worktree-conflict-badges`: Displays a worker warning in `LeftSidebar`, a conflict summary in the Inbox (with a quick `"View Diff"` button), and as a full `Worktree Conflict Warning` banner in `DiffViewer` whenever `conflictThreadIds` or `conflictDetails` are present.
-- `create-pull-request`: Inline PR form (`textbox` `"PR Title"`, `textbox` `"PR Body"`, `textbox` `"Base Branch"`, `checkbox` `"Draft PR"`, submit `button[data-create-pr-button]` `"Create PR"`) dispatches `CreatePullRequest` and renders created PR cards with safe `https?://` `"Open PR ↗"` links on `pr.created`.
-- `evidence-card-and-gate`: `section[aria-label="Verification Evidence"]` (`[data-evidence-card]`) renders status badge `[data-evidence-badge][data-evidence-status]`, bound `baseSha` / `mergedTreeHash` / `headTreeHash`, `TestDeltaSummary` warnings (`[data-evidence-warning]`), flaky count (`[data-evidence-flaky]`), independent `ReviewVerdict` (`[data-evidence-verdict]`), and `button[data-run-verification]` (`"Run Verification"`). `Create PR` is disabled (`[data-pr-evidence-blocked]`) whenever evidence is `contract_partial`, `stale`, `failed`, `unmergeable`, `awaiting_approval`, `running`, or `unverifiable`.
+- `create-pull-request`: Inline PR form (`textbox` `"PR Title"`, `textbox` `"PR Body"`, `textbox` `"Base Branch"`, `checkbox` `"Draft PR"`, submit `button[data-create-pr-button]` `"Create PR"`) dispatches `CreatePullRequest` and renders created PR cards with safe `https?://` `"Open PR ↗"` links on `pr.created`. Locate the form with `[data-pr-form]`.
+- `evidence-card-and-gate`: `section[aria-label="Verification Evidence"]` (`[data-evidence-card]`) renders status badge `[data-evidence-badge][data-evidence-status]`, bound `baseSha` / `mergedTreeHash` / `headTreeHash`, `TestDeltaSummary` warnings (`[data-evidence-warning]`), flaky count (`[data-evidence-flaky]`), independent `ReviewVerdict` (`[data-evidence-verdict]`), and `button[data-run-verification]` (`"Run Verification"`). `Create PR` is disabled (`[data-pr-evidence-blocked]`) whenever evidence is `contract_partial`, `stale`, `failed`, `unmergeable`, `awaiting_approval`, `running`, or `unverifiable`. Read the status from `[data-evidence-status]`.
 
 ## How to get to it (user POV)
 

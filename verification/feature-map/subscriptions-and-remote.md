@@ -1,3 +1,5 @@
+English | [日本語](./ja/subscriptions-and-remote.md)
+
 # Subscriptions, Untrusted Approval Gate, Remote Pairing & Daemon Drain
 
 ## Sub-features
@@ -13,7 +15,7 @@
 
 ## How to get to it (user POV)
 
-1. Check `LeftSidebar` for the `"Connection Mode"` pill (`Local` / `Remote: Supervisor` / `Remote: Full`) and `"Subscriptions (enabled/total)"` section.
+1. Check `LeftSidebar` for the `"Connection Mode"` pill (`Local` / `Remote: Supervisor` / `Remote: Full`) and `"Subscriptions (enabled/total)"` section. Check the mode and sidebar entries with `[data-connection-mode]`, `[data-sidebar-subscription]`.
 2. Open the `"Inbox"` tab in `RightInspector` to inspect any `[data-untrusted-approval-gate]` card at the top of `"Permission Approval Tray"`, and click `"Approve"` or `"Deny"`.
 3. Open **Settings & status → Subscriptions** to view, toggle, poll, delete, or create subscriptions (`+ Subscription`).
 4. Open **Remote access** for Tailscale, pairing, paired devices and the host update controls. Network diagnostics and the pairing form can be expanded independently.
@@ -26,13 +28,13 @@
   1. Open **Inbox** and verify `[data-permission-card="perm-untrusted-01"]` displays `[data-untrusted-approval-gate="true"]`.
   2. Click `"Approve"` or `"Deny"` and verify it clears into `"Recent Decisions"`.
 - **Scenario 2 — Subscriptions CRUD & Poll**:
-  1. Open **Settings & status → Subscriptions**.
+  1. Open **Settings & status → Subscriptions**. Use `#tab-subs`.
   2. Open `"Create Subscription"`, choose `cron`, enter name + valid 5-field schedule + prompt, and submit.
-  3. Verify the new subscription appears in both `SubscriptionsPanel` and `LeftSidebar` (`Subscriptions (2/3)`).
+  3. Verify the new subscription appears in both `SubscriptionsPanel` and `LeftSidebar` (`Subscriptions (2/3)`). Locate the row and poll action with `[data-subscription-id]`, `[data-subscription-poll]`.
 - **Scenario 3 — Remote Pairing & Daemon Drain**:
-  1. Open **Settings & status → Remote access**.
-  2. Expand **Pair a device** (`details.ap-pair`). Submit `"Pair New Device"`, verify `"Issued Pairing Token"` renders once and clears on `"Dismiss Token"`, then confirm revocation of the extra device.
-  3. Click `[aria-label="Begin Daemon Drain"]`, confirm **Pause new work**, verify `"Daemon Drain Banner"` appears and disables the prompt composer, then click `"Cancel Drain"`.
+  1. Open **Settings & status → Remote access**. Locate the panel with `section[data-remote-access-panel]`.
+  2. Expand **Pair a device** (`details.ap-pair`). Submit `"Pair New Device"`, verify `"Issued Pairing Token"` renders once and clears on `"Dismiss Token"`, then confirm revocation of the extra device. Identify the device and revocation control with `[data-paired-device-id]`, `[data-revoke-device]`.
+  3. Click `[aria-label="Begin Daemon Drain"]`, confirm **Pause new work**, verify `"Daemon Drain Banner"` appears and disables the prompt composer, then click `"Cancel Drain"`. Check the drain state with `[data-daemon-draining]`.
 
 ## Invariants & Gotchas
 

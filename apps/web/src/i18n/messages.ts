@@ -557,6 +557,8 @@ export const en = {
   "○ Unlinked": "○ Unlinked",
   "← Overview": "← Overview",
   "Open specification ↗": "Open specification ↗",
+  "Select a screen to see how to open it and where you can go.":
+    "Select a screen to see how to open it and where you can go.",
   "UI overview · {p0}": "UI overview · {p0}",
   "Run now": "Run now",
   "PR opened": "PR opened",
@@ -2386,6 +2388,8 @@ export const ja = {
   "○ Unlinked": "○ 未連携",
   "← Overview": "← 概要",
   "Open specification ↗": "仕様を開く ↗",
+  "Select a screen to see how to open it and where you can go.":
+    "画面を選ぶと、操作手順と移動先を確認できます。",
   "UI overview · {p0}": "UI の概要 · {p0}",
   "Run now": "今すぐ実行",
   "PR opened": "PR の作成",

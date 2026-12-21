@@ -285,6 +285,8 @@ export interface RepositoryDirectory {
 }
 
 export interface VerificationItem {
+  readonly titleJa?: string;
+  readonly reportJaPath?: string;
   readonly id: string;
   readonly title: string;
   readonly sourcePath?: string;

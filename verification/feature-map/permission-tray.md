@@ -1,17 +1,19 @@
+English | [日本語](./ja/permission-tray.md)
+
 # Permission Approval Tray & Daemon Telemetry
 
-## Permission Mode の切り替え
+## Changing permission modes
 
-1. Project Settings の `select[aria-label="Default tool execution permissions"]` または Coordinator の Composer でプロジェクト既定を変更する。Coordinator 自体は読み取り専用のまま。
-2. Worker / Chat の `select[aria-label="Tool execution permissions"]` で、通常の承認・作業フォルダ内のコマンド自動承認・許可されたツール全般の自動承認を区別する。Use project default で上書きを解除し、モバイル幅では有効な既定値と説明を選択欄直下に表示する。未所属 Chat にこの選択肢はない。
-3. 未接続、supervisor、新規 Chat の作成前は変更できない。readOnly のスレッドでは非表示。外部 Subscription などの untrusted ターンには自動承認の拡大を適用しない。
+1. Set the project default in Project settings or the Coordinator composer. The Coordinator remains read-only. The English settings selector is `select[aria-label="Default tool execution permissions"]`.
+2. In Worker and Chat threads choose standard approval, automatic approval within the worktree, or automatic approval for all permitted tools. Use project default clears the override. On mobile, check the effective default and explanation below the selector. Unfiled chats cannot inherit a project default. The English thread selector is `select[aria-label="Tool execution permissions"]`.
+3. The selector is disabled while disconnected, in supervisor mode and before chat creation. Read-only threads hide it. Automatic approval never expands permissions for untrusted turns such as external subscriptions.
 
 ## Sub-features
 
 - Each card explains the requested action and shows the input, source and conversation. **Tool details** discloses the underlying tool. **Bulk actions** keeps trusted approvals separate from external requests. **Deny All** includes both.
 
 - `perm-pending-tray`: Displays pending tool execution permission requests across the active project in `RightInspector` under `"Permission Approval Tray"`, highlighting requests belonging to the currently selected thread.
-- `decision-queue`: Displays unified Phase 7 decisions in `section[aria-label="Decision Queue"]` (`article[data-decision-card]`) with 1-sentence question, structured `button[data-decision-option]` actions (highlighting recommended option + risk level, requiring a non-empty note for `reply` / `steer` actions, and offering `mark_done` on worker `needs_input` escalations), `[data-unsandboxed-warning]` banner for `human_approved_unsandboxed` `critical` approvals, `blockingScope.impactSummary`, and optional `"Decision response note"` (hidden for `supervisor` remote scope).
+- `decision-queue`: Displays unified Phase 7 decisions in `section[aria-label="Decision Queue"]` (`article[data-decision-card]`) with 1-sentence question, structured `button[data-decision-option]` actions (highlighting recommended option + risk level, requiring a non-empty note for `reply` / `steer` actions, and offering `mark_done` on worker `needs_input` escalations), `[data-unsandboxed-warning]` banner for `human_approved_unsandboxed` `critical` approvals, `blockingScope.impactSummary`, and optional `"Decision response note"` (hidden for `supervisor` remote scope). Use these attributes to distinguish decisions and plans `[data-decision-card]`, `[data-execution-plan-card]`.
 - `perm-resolve-decision`: Provides explicit `"Approve"` and `"Deny"` buttons for every pending permission, dispatching `ResolvePermission` over WebSocket. On `standard`-mode trusted `execute` requests, also shows `button[data-approve-auto-worktree]` (`Approve & Auto-allow worktree`) to escalate the thread to `auto_worktree` in one click. Commands strip redundant worktree `cd` prefixes and show a display-only category badge (`data-permission-category`).
 - `perm-recent-decisions`: Moves resolved permissions (`approved`, `denied`, `cancelled`, `expired`) into the `"Recent Decisions"` list and updates pending badge counts in both `LeftSidebar` and `RightInspector`.
 - `daemon-sync-telemetry`: Displays WebSocket status (`connected` / `connecting` / `reconnecting` / `disconnected`), endpoint URL, truncated `epoch`, monotonic `durable seq`, and latest turn status/checkpoint.
@@ -28,8 +30,8 @@
 ## Driving it with harness
 
 - **Preconditions**:
-  - Harness initializes with seed pending permission `perm-seed-01` (`shell.exec`) and emits additional pending `fs.write` permissions during `SendPrompt` turns (capped at 4 concurrent pending requests).
-  - WebSocket is `connected`.
+  - Harness initializes with seed pending permission `perm-seed-01` (`shell.exec`) and emits additional pending `fs.write` permissions during `SendPrompt` turns (capped at 4 concurrent pending requests). Locate the initial card with `[data-permission-card="perm-seed-01"]`.
+  - WebSocket is `connected`. Inspect `[data-connection-status]`.
 - **Scenario 1 — Approve / Deny resolution**:
   1. Open `button[data-open-inbox]` and verify `RightInspector` renders equal counts of `button` `"Approve"` and `button` `"Deny"`.
   2. Click `button` `"Approve"` or `button` `"Deny"` on a pending permission card.

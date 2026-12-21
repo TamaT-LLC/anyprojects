@@ -1,3 +1,5 @@
+English | [日本語](./ja/task-board.md)
+
 # Shared Task Board
 
 ## Sub-features
@@ -22,8 +24,8 @@
   - Connected to `verification/bombadil/harness-server.mjs` with active project `proj-harness-01`.
   - Seed fixture includes `task-seed-01` (`"Verify Streaming & Checkpoint Diff"`, `status: in_progress`, assigned to `thread-worker-01` with checkpoint summary and conflict details) and `task-seed-02` (`"Audit Coordinator Read-Only Guard"`, `status: queued`).
 - **Scenario 1 — Transition task status & toggle views**:
-  1. Open project details if hidden, then click `button[role="tab"][aria-label="Tasks"]`.
-  2. Verify `section[aria-label="Shared Task Board"]` renders seeded `article[data-task-id]` cards.
+  1. Open project details if hidden, then click `button[role="tab"][aria-label="Tasks"]`. The tab ID is `#tab-tasks`.
+  2. Verify `section[aria-label="Shared Task Board"]` renders seeded `article[data-task-id]` cards. Check the current view and first fixture using `[data-task-board-view]`, `article[data-task-id="task-seed-01"]`.
   3. Change `select[aria-label^="Task Status:"]` to `"review"` or `"merged"`.
   4. Confirm `harness-server.mjs` increments `task_status_updates`, broadcasts `task.upserted`, and the card's `data-task-status` updates without errors.
   5. Click `button[aria-label="List View"]` and `button[aria-label="Kanban View"]` and confirm cards remain intact.

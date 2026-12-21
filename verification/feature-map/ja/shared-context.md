@@ -1,0 +1,41 @@
+[English](../shared-context.md) | 日本語
+
+# Shared Context と自律実行の制御
+
+## 機能の詳細
+
+- **プロジェクトの Context を検索** では、英字の大小と Unicode の文字幅を正規化して、全4分類の公開済み見出しと本文を検索する。結果を選ぶと節やメモにフォーカスする。Escape はペインを閉じる前に検索を解除する。下書きと未処理の提案は含めない。
+
+- `context-proposals-queue` は Worker の保留中の `shared_context_proposals` を `<section aria-label="Worker Proposals Queue">` 内に表示する。`"Accept"` と `"Reject"` のボタン（`ReviewContextProposal`）で確認を終えた項目は `"Reviewed Proposals"` に移る。
+- `context-goal-editor` は利用者が管理する正本の `goal` 文書と `"Edit Goal"` → `"Save Goal"` のインラインフォーム（`textbox` の `"Goal Heading"`、`textbox` の `"Goal Document Body"`）を表示し、`UpdateGoalDocument` を送る。
+- `context-architecture-sections` は構造化した `architecture` の各節を表示し、版を使って楽観的に競合を検出する（`expectedVersion`）。その場で `"Edit"` → `"Save Section"` と編集するか、`"+ Section"` で追加する。どちらも `ReplaceContextSection` を使う。
+- `context-append-logs` は `decisions` と `discoveries` を追記専用の時系列ログとして表示する。各項目には `authorRole`、`sourceThreadId`、`versionAdded` がある。インラインフォーム（`textbox` の `"Context Entry Title"`、`textbox` の `"Context Entry Body"`、`"Append Entry"`）は `AppendContextEntry` を送る。
+- `coordinator-inbox-and-autonomous-guard` は `inboxPendingCount` のバッジを Coordinator の会話と中央のヘッダーに表示する。`"Autonomous Loop Paused"` バナー（`div[role="status"][aria-label="Autonomous Loop Paused"]`）と `"Resume Autonomous Loop"` ボタン（`ResumeAutonomousLoop`）は `autonomousPaused === true` のときに表示する。
+
+## 利用者の操作手順
+
+1. **Context** またはタイトルの下のプロジェクト目標を押す。**更新の提案** で提案を開く。**受信トレイ** の提案操作からは一覧を直接開ける。
+2. `"Worker Proposals Queue"` の保留中のカードを確認し、`"Accept"`（対象文書へ反映して `overallVersion` を増やす）または `"Reject"` を押す。
+3. `"Context Document Selector"` のボタン（`Goal`、`Architecture`、`Decisions`、`Discoveries`）で SQLite を正本とする各文書を確認・編集する。
+4. Coordinator が `maxAutonomousTurns` に達したら中央ペインの `"Autonomous Loop Paused"` バナーを確認し、`"Resume Autonomous Loop"` で続行する。
+
+## 検証環境での操作手順
+
+- **前提条件**
+  - `verification/bombadil/harness-server.mjs` に接続し、`proj-harness-01` を選択しておく。
+  - 初期データの `sharedContext`（`overallVersion: 2`）には `goal` の第1版、`architecture` の第1版（`#sync-spine`）、`decisions` の項目 `entry-dec-01`、`discoveries` の項目 `entry-disc-01`、保留中の Worker 提案2件（`prop-seed-01`、`prop-seed-02`）が含まれる。
+- **シナリオ1　Worker の提案を確認する**
+  1. **Context** を開いて **更新の提案** を展開する。
+  2. `"Accept"` または `"Reject"` を `section[aria-label="Worker Proposals Queue"]` 内で押す。提案の特定と状態の確認に使う属性は `[data-proposal-id]`、`data-proposal-status`。
+  3. `harness-server.mjs` が `context_proposals_reviewed` を増やし、`context.proposalUpserted`（採用時は `context.entryAppended`／`context.docUpdated` も）を配信することを確認する。カードは `"Reviewed Proposals"` に移る（`data-proposal-status="accepted" | "rejected"`）。
+- **シナリオ2　決定事項や発見事項を追記する**
+  1. `"Decisions"` または `"Discoveries"` を `fieldset[aria-label="Context Document Selector"]` 内で押す。文書を特定する属性は `[data-context-doc]`。
+  2. `input[aria-label="Context Entry Title"]` と `textarea[aria-label="Context Entry Body"]` を入力して `"Append Entry"` を押す。
+  3. `harness-server.mjs` が `context_entries_appended` を増やして `context.entryAppended` を配信し、新しい `article[data-context-entry-id]` が表示されることを確認する。項目を特定する属性は `[data-context-entry-id]`。
+
+## 不変条件と注意点
+
+- **Bombadil の検査項目** `exercisesSharedContextProposals`、`permissionButtonsSymmetric`、`threePaneShellIntegrity`、`noNaNOrUndefinedText`、`noConsoleErrors`、`noUncaughtExceptions`。
+- **提案専用のボタン名**　提案には `"Accept"` と `"Reject"` を使い、`"Approve"`／`"Deny"` は使わない。これにより承認トレイのボタン数の一致（`permissionButtonsSymmetric`）をツール実行の承認だけに限定する。
+- **楽観ロック**　`ReplaceContextSection` は常にストアの最新の `archDoc.version` を `expectedVersion` として送る。古い版を編集した場合はサーバーが `VERSION_CONFLICT` を返し、正本の節を保護する。
+- **提案の確認の冪等性**　探索で処理済み提案の `"Accept"`／`"Reject"` が連打されても、`harness-server.mjs` は同じ結果を返す。

@@ -1,3 +1,5 @@
+English | [日本語](./ja/btw-and-reminders.md)
+
 # `/btw` Slash Commands & Reminders
 
 ## Sub-features

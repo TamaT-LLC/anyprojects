@@ -214,12 +214,17 @@ export async function scanCatalog({
     "verification/bombadil/web.spec.ts",
     "verification/bombadil/README.md",
     ...(await names(root, "verification/feature-map"))
-      .filter((f) => f.endsWith(".md"))
+      .filter((f) => f.endsWith(".md") && !f.endsWith(".ja.md"))
       .map((f) => `verification/feature-map/${f}`),
   ]) {
     const text = await read(path);
     if (text === null) continue;
+    const reportJaPath = path.startsWith("verification/feature-map/")
+      ? path.replace("feature-map/", "feature-map/ja/")
+      : "verification/bombadil/README.ja.md";
+    const japanese = path.endsWith(".md") ? await read(reportJaPath) : null;
     ui.push({
+      ...(japanese && { reportJaPath, titleJa: title(japanese) ?? title(text) ?? path }),
       id: path,
       title: title(text) ?? path,
       ...(path.endsWith(".md")
