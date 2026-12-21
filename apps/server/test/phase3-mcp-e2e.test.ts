@@ -865,6 +865,30 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
         (i) => i.refId === suggestion.payload["proposalId"],
       )?.trustLevel,
     ).toBe("untrusted");
+    const unsafeId = String(suggestion.payload["proposalId"]);
+    const denied = await coordBridge.callTool("review_context_proposals", {
+      proposalId: unsafeId,
+      decision: "accept",
+    });
+    expect(denied.isError).toBe(true);
+    expect(denied.payload["error"]).toBe("FORBIDDEN");
+    const readContext = () => server.mainDb.readSharedContext("proj-mcp");
+    expect(readContext().proposals.find((p) => p.id === unsafeId)?.status).toBe("pending");
+    expect(readContext().entries.some((e) => e.body === "External input")).toBe(false);
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ReviewContextProposal",
+        projectId: "proj-mcp",
+        proposalId: unsafeId,
+        decision: "accept",
+        reviewerRole: "user",
+      },
+    });
+    expect(readContext().entries).toContainEqual(
+      expect.objectContaining({ docName: "decisions", body: "External input", authorRole: "user" }),
+    );
+
     // Worker Tool 4: finish -> sets status=completed + enqueues worker_finished inbox item!
     const finishRes = await workerBridge.callTool("finish", {
       status: "done",

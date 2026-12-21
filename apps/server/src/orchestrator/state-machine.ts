@@ -9887,6 +9887,25 @@ export function decide(
           `Context proposal ${proposal.id} is already ${proposal.status}`,
         );
       }
+      const pendingCtxDec = findPendingDecisionBySourceRef(state, "context_proposal", proposal.id);
+      if (command.decision === "accept" && (command.reviewerRole ?? "user") !== "user") {
+        // 提案時の信頼度と、その後の Worker の履歴の両方を確認する。
+        if (
+          pendingCtxDec?.trustLevel === "untrusted" ||
+          resolveThreadTrustLevel(state, proposal.workerThreadId) === "untrusted"
+        ) {
+          throw new OrchestratorError(
+            "FORBIDDEN",
+            "Proposals from untrusted workers require human acceptance in the UI",
+          );
+        }
+        if (proposal.targetDoc === "architecture") {
+          throw new OrchestratorError(
+            "FORBIDDEN",
+            "Architecture proposals require human acceptance in the UI",
+          );
+        }
+      }
       const updatedProposal: SharedContextProposal = {
         ...proposal,
         status: command.decision === "accept" ? "accepted" : "rejected",
@@ -9903,11 +9922,6 @@ export function decide(
         createdAt: ctx.now,
         payload: { proposal: updatedProposal },
       });
-      const pendingCtxDec = findPendingDecisionBySourceRef(
-        state,
-        "context_proposal",
-        updatedProposal.id,
-      );
       if (pendingCtxDec) {
         emitResolveDecisionEvent(
           ctx,

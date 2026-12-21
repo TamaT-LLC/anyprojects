@@ -535,7 +535,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "review_context_proposals",
     description:
-      "Accept or reject a pending Shared Context update proposal submitted by a Worker. Accepting applies it atomically to Shared Context.",
+      "Accept trusted Worker proposals for decisions or discoveries, or reject any pending Worker proposal. Architecture proposals and proposals from untrusted Workers require human acceptance in the UI. Untrusted turns cannot review proposals.",
     inputSchema: {
       type: "object",
       properties: {

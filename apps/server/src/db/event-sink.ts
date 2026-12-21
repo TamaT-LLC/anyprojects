@@ -424,8 +424,16 @@ export class EventSink {
        WHERE id = ?
        RETURNING *`,
     );
-    this.stmtCuration = w.prepare(`INSERT OR REPLACE INTO shared_context_curations
-    (project_id,proposal_id,proposal_json,status,applied_version,record_json) VALUES(?,?,?,?,?,?)`);
+    this.stmtCuration = w.prepare(
+      `INSERT INTO shared_context_curations
+         (project_id, proposal_id, proposal_json, status, applied_version, record_json)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(project_id, proposal_id) DO UPDATE SET
+         proposal_json = excluded.proposal_json,
+         status = excluded.status,
+         applied_version = excluded.applied_version,
+         record_json = excluded.record_json`,
+    );
     this.stmtRetire = w.prepare(
       `UPDATE shared_context_entries SET status=?,retired_reason=?,absorbed_into=?,retired_at_version=? WHERE project_id=? AND id=?`,
     );

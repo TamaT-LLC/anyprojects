@@ -120,7 +120,8 @@ function setup() {
       reopened.close();
     }
   }
-  return { db, path, run, append, propose, review, undo, edit, prompt, reload };
+  const current = () => state.sharedContextByProject[projectId];
+  return { db, path, run, append, propose, review, undo, edit, prompt, reload, current };
 }
 
 it("文書更新と追記が混在したら置換し、発見のみならカーソルを進める", () => {
@@ -188,6 +189,128 @@ it("無関係な追記後も採用し、再起動後に版と逆操作を復元�
   expect(before.entries[0]?.status).toBe("active");
   expect(db.readSharedContextDelta(projectId, 0)).toContain("even later");
 });
+it("採用後の別案を却下しても再起動と Undo の前後で提案順と適用履歴を保つ", () => {
+  const { db, run, append, propose, review, undo, reload, current } = setup();
+  const rows = () =>
+    db.reader
+      .prepare(
+        "SELECT rowid,proposal_id FROM shared_context_curations WHERE project_id=? ORDER BY rowid",
+      )
+      .all(projectId);
+  append("first");
+  propose();
+  const firstRows = rows();
+  review();
+  run({
+    type: "ProposeContextCuration",
+    projectId,
+    proposalId: "another",
+    proposerThreadId: "c",
+    summary: "Second",
+    sectionUpserts: [{ ...section, body: "Second" }],
+    entryRetirements: [],
+  });
+  const originalRows = rows();
+  run({ type: "ReviewContextCuration", projectId, proposalId: "another", decision: "reject" });
+  const accepted = current()?.latestAppliedCuration;
+  expect(accepted?.proposalId).toBe("prop");
+  const order = current()?.curationProposals;
+  expect(order?.map((p) => p.id)).toEqual(["prop", "another"]);
+  const reopened = reload();
+  expect(reopened?.curationProposals).toEqual(order);
+  expect(reopened?.latestAppliedCuration).toEqual(accepted);
+  undo(reopened?.latestAppliedCuration?.id ?? "");
+  const restored = reload();
+  expect(restored?.curationProposals).toEqual(order);
+  expect(restored?.latestAppliedCuration).toMatchObject({
+    proposalId: "prop",
+    revertedAtVersion: 3,
+  });
+  expect(restored?.entries[0]?.status).toBe("active");
+  expect(originalRows.slice(0, 1)).toEqual(firstRows);
+  expect(rows()).toEqual(originalRows);
+});
+
+it.each(["architecture", "decisions"] as const)(
+  "設計の提案と提案後に信頼を失った Worker の提案は人だけが採用できる (%s)",
+  (targetDoc) => {
+    const { run, reload, current } = setup();
+    run({
+      type: "CreateThread",
+      projectId,
+      threadId: "worker",
+      role: "worker",
+      origin: "spawned",
+      title: "Worker",
+      preferredEngine: "codex",
+    });
+    run({
+      type: "ProposeContextUpdate",
+      projectId,
+      proposalId: "worker-proposal",
+      workerThreadId: "worker",
+      targetDoc,
+      title: "Rule",
+      body: "Proposed",
+    });
+    if (targetDoc === "decisions") {
+      run({
+        type: "SendPrompt",
+        projectId,
+        threadId: "worker",
+        turnId: "external",
+        userMessageId: "message",
+        text: "External",
+        trustLevel: "untrusted",
+      });
+    }
+    reload();
+    const command = {
+      type: "ReviewContextProposal",
+      projectId,
+      proposalId: "worker-proposal",
+      decision: "accept",
+    } as const;
+    expect(() => run({ ...command, reviewerRole: "coordinator" })).toThrow(
+      expect.objectContaining({ code: "FORBIDDEN" }),
+    );
+    expect(current()?.proposals[0]?.status).toBe("pending");
+    run({ ...command, reviewerRole: "user" });
+    expect(reload()?.proposals[0]?.status).toBe("accepted");
+  },
+);
+
+it("Coordinator は信頼できない提案を却下できる", () => {
+  const { run, reload } = setup();
+  run({
+    type: "CreateThread",
+    projectId,
+    threadId: "worker",
+    role: "worker",
+    origin: "spawned",
+    title: "Worker",
+    preferredEngine: "codex",
+  });
+  run({
+    type: "ProposeContextUpdate",
+    projectId,
+    proposalId: "spam",
+    workerThreadId: "worker",
+    targetDoc: "architecture",
+    trustLevel: "untrusted",
+    title: "Spam",
+    body: "Spam",
+  });
+  run({
+    type: "ReviewContextProposal",
+    projectId,
+    proposalId: "spam",
+    decision: "reject",
+    reviewerRole: "coordinator",
+  });
+  expect(reload()?.proposals[0]?.status).toBe("rejected");
+});
+
 it("再提案時に旧案を却下し、再起動後も新案のみ採用できる", () => {
   const { append, propose, run, reload, review, db } = setup();
   append("first");

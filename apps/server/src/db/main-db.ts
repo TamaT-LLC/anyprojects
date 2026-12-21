@@ -3809,10 +3809,13 @@ export class MainDb {
 
   private readCurations(projectId: string) {
     const proposals = this.prepareRead(
-      "SELECT proposal_json FROM shared_context_curations WHERE project_id=? ORDER BY rowid",
+      `SELECT proposal_json FROM shared_context_curations WHERE project_id = ?
+       ORDER BY json_extract(proposal_json, '$.createdAt') ASC, rowid ASC`,
     ).all(projectId) as { proposal_json: string }[];
     const latest = this.prepareRead(
-      "SELECT record_json FROM shared_context_curations WHERE project_id=? AND applied_version IS NOT NULL ORDER BY applied_version DESC LIMIT 1",
+      `SELECT record_json FROM shared_context_curations
+       WHERE project_id = ? AND applied_version IS NOT NULL
+       ORDER BY applied_version DESC, rowid DESC LIMIT 1`,
     ).get(projectId) as { record_json: string } | undefined;
     return {
       curationProposals: proposals.map(
