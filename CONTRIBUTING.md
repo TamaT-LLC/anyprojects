@@ -26,7 +26,7 @@ To keep changes aligned with the project's architecture and avoid wasted effort,
 
 Before changing core behavior, schemas, or boundaries, please review:
 
-- [`docs/README.md`](./docs/README.md) — Canonical product, backend, ACP/MCP, and sync specifications
+- [English specifications](./docs/en/README.md) / [Japanese original](./docs/README.md) — Canonical product, backend, ACP/MCP, and sync specifications
 - [`AGENTS.md`](./AGENTS.md) — Architecture invariants (pure orchestrator, 3-tier persistence, invisible Git checkpoints, `mcp.sock`/`control.sock` isolation, zero-flicker SolidJS store)
 
 ### Local Development & Verification
@@ -70,7 +70,7 @@ Please **do not** report security vulnerabilities in public issues. Use [GitHub 
 
 コアロジック・スキーマ・境界を変更する前に、必ず以下を確認してください：
 
-- [`docs/README.md`](./docs/README.md) — プロダクト・バックエンド・ACP/MCP・同期プロトコルの正本仕様書
+- [日本語の正本](./docs/README.md) / [英語版](./docs/en/README.md) — プロダクト・バックエンド・ACP/MCP・同期プロトコルの正本仕様書
 - [`AGENTS.md`](./AGENTS.md) — アーキテクチャ不変条件（純粋 Orchestrator、3層永続化、不可視 Git Checkpoint、`mcp.sock`/`control.sock` 分離、ゼロフリッカー SolidJS Store）
 
 ### ローカル開発と検証

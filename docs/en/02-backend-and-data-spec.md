@@ -1,0 +1,656 @@
+English | [日本語](../02-backend-and-data-spec.md)
+
+# 02. Backend, process topology and SQLite data
+
+## 1. Process topology (macOS first)
+
+Agent execution lives independently of Electron windows. Kernel-level lifelines prevent orphan processes if the server crashes.
+
+```text
+launchd (gui/$UID, label: com.tamat.anyprojects.server, KeepAlive)
+ └─ apps/server daemon (ELECTRON_RUN_AS_NODE=1)
+     ├─ server.lock (exclusive flock)
+     ├─ control.sock (Desktop control only, Unix Domain Socket, mode 0600)
+     ├─ mcp.sock (MCP bridge only, Unix Domain Socket, mode 0600, physically separate from control.sock)
+     ├─ 127.0.0.1:<port> (WebSocket RPC for local UI and tailscale serve)
+     ├─ E2EE Companion Listeners (ap-e2ee-v1 only, off by default, LAN 0.0.0.0:43121 / Cloudflare 127.0.0.1:43122)
+     ├─ main.db (Durable SQLite, WAL mode)
+     ├─ journal.db (In-flight streaming text Journal SQLite, WAL mode)
+     └─ lifeline pipe (server holds write fd)
+         ├─ process-shim ─ [setsid: pgid A] claude-agent-acp ─ mcp-bridge (mcp.sock)
+         ├─ process-shim ─ [setsid: pgid B] codex-acp        ─ mcp-bridge (mcp.sock)
+         ├─ process-shim ─ [setsid: pgid C] agy acp --stdio --process-per-session
+         └─ process-shim ─ [setsid: pgid D] grok agent --no-leader stdio
+
+Electron main (apps/desktop) ── control.sock ──▶ apps/server (independent processes)
+```
+
+* **UDS isolation and path limits** — Physically separate daemon `control.sock` from agent `mcp.sock`. Pass only `mcp.sock` to ACP children so MCP tokens cannot authorize `drain` or `shutdown`. If `<dataDir>/<fileName>` exceeds OS `sun_path` limits (103 bytes on macOS, 107 on Linux), Desktop and Server use `@anyprojects/contracts`' `resolveDaemonSocketPath` for deterministic fallback to `/tmp/ap-<uid>-<hash12>/<fileName>` with directory mode `0700`, verified owner UID and socket mode `0600`.
+
+### 1.1 Native `process-shim`
+Use a few hundred lines of C or Rust in a macOS universal binary to avoid tens of MB of Node.js wrapper overhead per process.
+
+1. Call `setsid()` to create a session and process group (`pgid = pid`).
+2. Pass the parent (`server`) streams `stdin` / `stdout` / `stderr` directly to the agent CLI. Monitor the **lifeline read end** on another descriptor such as `fd 3` via a thread or `kqueue`. Launch the agent with `fork` and `execvp` and mark `fd 3` with `FD_CLOEXEC` to prevent inheritance by grandchildren.
+3. When `server` crashes or receives `SIGKILL` the kernel closes the writer. On EOF immediately send `kill(-child_pgid, SIGTERM)` and after five seconds send `kill(-child_pgid, SIGKILL)` to reap any surviving group.
+4. Pass the `ANYPROJECTS_THREAD_ID` and `ANYPROJECTS_PROCESS_SCOPE` environment variables to each agent and its descendants. This lets the reaper identify and clean up grandchildren even if they call `setsid()` to start a separate process group. Compute `ANYPROJECTS_PROCESS_SCOPE` as the SHA-256 hash of the data directory’s canonical path (`realpath`). Restarting through a symlink or another alias for the same directory yields the same scope, while distinct data directories keep identical thread IDs in separate scopes.
+
+### 1.2 Runtime, PATH and updates
+* **Server runtime** — Run the bundled Electron binary with `ELECTRON_RUN_AS_NODE=1` for `apps/server`. This avoids Node version mismatches, dual ABI builds and signing problems for `better-sqlite3`.
+* **Login shell PATH** — Given the minimal `PATH` under `launchd`, capture the default login shell environment once at daemon startup (`$SHELL -lic 'env -0'`) to find all four CLIs under `~/.local/bin`, `mise` or `homebrew`.
+* **Drain updates** — Pause new turns, wait for current turns to finish or for explicit user interruption, shut down gracefully, replace binaries and restart. Never force active turns to disconnect.
+* Desktop compares startup and on-disk `buildId` to detect replacement of bundles such as `/Applications/AnyProjects.app`. With automatic local updates enabled, apply after sustained absence of active turns and pending approvals. For GitHub Releases verify SHA-256, code signature, Bundle ID and TeamIdentifier when the existing signature specifies a team. Roll back on startup health check failure.
+* **Phase 6 Companion transports, E2EE and sleep**
+  * **Host identity (`<dataDir>/host-identity.json`, mode `0600`)** stores a persistent ULID (`hostId`) and P-256 ECDSA key pair. Expose the SHA-256 fingerprint and SPKI public key.
+  * **`E2eeCompanionGateway` (`ap-e2ee-v1`)** — After `e2ee.clientHello` / `e2ee.serverHello` with P-256 ECDH and IEEE P1363 raw `r||s` ECDSA signature verification, derive directional keys (`c2sKey` / `s2cKey`) and `routeHintKey` via HKDF-SHA256. Protect RPC with fixed AAD (`ap-e2ee-v1:box`), verify the 12-byte IV derived from monotonic 64-bit `seq` and use AES-256-GCM `e2ee.box`. Reject legacy `apd_` bearer tokens, escalation to `local` and all `local`-only commands including `IssueMobilePairingTicket` / `ConfigureCompanionTransports`.
+  * **No unauthorized exposure** — Independently control LAN (macOS `/usr/bin/dns-sd -R` advertising `_anyprojects._tcp` with only `hostId` and `v=1` in TXT), `tailscale serve` and `cloudflared` (Quick / Named). Disable all by default.
+  * **`CaffeinateService`** manages macOS `/usr/bin/caffeinate -w <daemonPid>`. Keep `-i` during active turns, use `-s` with remote transport and the AC-only policy (`sleepPolicy === "ac_only"`), and use `-i -s` for `sleepPolicy === "always"`. Restart only on state change.
+  * **Stateless Push Relay (`services/push-relay`)** forwards to APNs / FCM without DB or disk persistence or logging tokens, bodies or encrypted route hints. Bind `RegisterPushSubscription` exclusively to caller `deviceId`. Revocation disconnects WS and stops Push registration and delivery simultaneously. Omit lock-screen quick approval category `TRUSTED_PERMISSION` for `untrusted` requests.
+
+On archive revoke the MCP token and dispose of the ACP session regardless of Worktree removal. Sessions without active turns, pending approvals or deferred Worker nudges expire by default after three idle minutes for Workers and 15 for Coordinators and Chats. Keep at most four idle sessions, evicting least recently used first. Resume via `session/load` or Rehydration on the next turn.
+
+### 1.3 Seven ordered startup recovery steps
+1. Acquire `flock(server.lock, LOCK_EX | LOCK_NB)`. On failure assume another instance and exit immediately.
+2. **Reap** leftover groups matching `processes` records by `(pid, pgid, start_time)` against the OS process table. Environment scans additionally require the same `ANYPROJECTS_PROCESS_SCOPE` and valid `ANYPROJECTS_THREAD_ID`. Recheck PID, group and start time immediately before signaling. Legacy processes require a DB match because thread ID alone cannot prove ownership.
+3. **Clean Git locks and sweep Media CAS** — Run `git worktree prune` in connected repositories of visible projects and remove stale `index.lock` in managed Worktrees without live processes. Skip archived and trashed projects until the next startup after restoration. Remove leftover `<dataDir>/media/staging/*.tmp`, orphan CAS files unreferenced by `media_artifacts` (`availability = 'available'`) and stale `media-cache`.
+4. **Finalize interruptions** — For `turns.status IN ('dispatched', 'streaming')` **never resend**. Emit `TurnInterrupted`. Promote partial `journal.db` text into `main.db` as `MessageInterrupted` events and empty `journal.db`.
+5. **Expire permissions** — Transition all `permissions.status = 'pending'` to `PermissionExpired`.
+6. **Crash-loop protection** — After at least three crashes in five minutes enter **Safe Mode**, disable automatic Outbox and Subscriptions execution and display a warning to prevent quota depletion. Normally resume only unfinished Outbox work with `idempotency_class = 'idempotent'`.
+7. Listen on `mcp.sock` (mode `0600`), `127.0.0.1:<port>` and, after shutdown handlers are registered, `control.sock` (mode `0600`).
+
+### 1.4 Graceful shutdown order
+1. Reject new external commands and destroy all active HTTP media streams including `206 Partial Content` to prevent indefinite `httpServer.close()` waits.
+2. Send `session/cancel` to all active ACP sessions and answer every pending `request_permission` with `{ outcome: "cancelled" }` to prevent agent hangs.
+3. Flush `journal.db` one last time and record interruptions.
+4. Send `SIGTERM` to each group, close the lifeline pipe and release `flock`.
+
+---
+
+## 2. Pure Orchestrator and three-tier persistence
+
+### 2.1 Single command queue and Pure Orchestrator
+* Four sources submit commands — WebSocket UI, built-in MCP bridge (Coordinator/Worker tools), ACP runtime (turn completion, permission requests) and Subscription Watcher.
+* Serialize all through one queue and evaluate via the pure I/O-free function `decide(state, command) -> { events, outboxEffects }`.
+* `EventSink` atomically commits **`event_log` append, all projection updates, `outbox` insertion and `command_receipts` recording** in one SQLite transaction.
+* **Separate SQLite connections** — Keep synchronous `better-sqlite3` reads from blocking ACP stdio by separating one writer from a read-only connection for heavy snapshots and history (Worker Thread if necessary).
+
+### 2.2 Three stream tiers
+
+| Tier | Storage | Contents | Lifecycle |
+| :--- | :--- | :--- | :--- |
+| **Durable** | `main.db` (`event_log` + `blobs`) | `TurnStarted/Ended/Interrupted`, `MessageStarted`, `MessageCompleted`, ToolCall boundaries, permission requests and resolutions, Thread/Task/Context/Media metadata changes | Permanent with `event_version` and upcasters for compatibility. Store text tool outputs and verification logs over 64 KB in SHA-256-addressed `blobs`. Store image, video and audio binaries outside SQLite in `<dataDir>/media/` CAS. |
+| **Journal** | `journal.db` (`inflight_messages`) | Accumulated `text` of active assistant and thought messages | UPSERT one row per message every 250–500 ms. DELETE after committing completion (`MessageCompleted`). |
+| **Ephemeral** | `apps/server` memory buffer | UTF-16 offset streams and running tool progress | Pull-flush to subscribed WebSocket clients using `sentOff[mid]`. |
+
+---
+
+## 3. SQLite schema (DDL)
+
+### 3.1 `main.db` (event log, Outbox and projections)
+
+#### Chat membership and migration
+
+- Store standalone conversations with `threads.role = 'chat'` and `project_id IS NULL`. Reserve `@chats` for events and subscriptions without creating a Project row. Chat `repoId` is always `null`. Create `<dataDir>/chats/<threadId>/workspace` on first use and keep it fixed across membership changes.
+- `StartChat` stores `ThreadCreated`, first regular turn, message, Outbox and command receipt together. Prompt delivery remains at most once.
+- `MoveChat` checks source, revision and execution state. Record `ProjectCreated` first if necessary and commit source `ChatLeft` and destination `ChatMoved` together. Keep thread ID and previous events. Full rebuilds involving membership replay all subscriptions in `seq` order. Invalidate the old session on move and store the next timeline number as `chat_context_start` on leaving a Project.
+- On older DBs rebuild `threads` after startup locking and interruption handling and validate foreign keys before commit. `MainChatMigrated` converts a Coordinator with history to a Chat with the same ID. Create a management Coordinator inheriting Inbox, Worktrees, side tasks and scheduled launch targets. Existing forks retain original conversation IDs and history bounds. Leave empty Coordinators unchanged. Never copy legacy Project files or repositories into Chat folders.
+
+#### Chat and project visibility
+
+- `ManageLibraryItem` validates target type, membership, operation and `expectedVersion` and records `LibraryItemChanged`. Update name, state, timestamp and version atomically. Existing rows start `active` at version zero. Preserve `threads.status` for execution state.
+- On project deletion with `chats: "keep"` include `ChatLeft` and `ChatMoved` per Chat in the same commit. With `chats: "trash"` or archive retain membership and use parent visibility. Restore to `active`.
+- Trash expires at server time `library_changed_at + 30 × 24 hours`. Deny listing and restoration thereafter. Logical deletion retains events and projections, leaves repository registrations and Git refs unchanged and emits no Worktree removal Outbox effect.
+- Before hiding, check active turns, pending permissions, handoffs, Worker launches and ongoing Worktree operations. Close sessions and suspend reminders, autonomous Inbox wakes and external subscriptions while hidden.
+
+#### Project repository bindings
+
+- `ProjectCreated` accepts v1 with an initial connection and v2 with `repository = null`. `RepositoryAttached`, `RepositoryDetached` and `PrimaryRepositoryChanged` store the connection, resulting primary ID and switching Coordinator ID.
+- List only `project_repositories.attached = 1`. Exactly one primary exists if connected, otherwise none. On primary removal select the lowest remaining ID. Detached rows preserve Worktree, PR and history references.
+- At attachment hash real paths, device numbers, inodes and creation times for checkout and Git directory into `checkout_identity`. Reuse old IDs and reevaluate pending handoffs only when both real path and stored identity match within the Project. Keep legacy identities NULL without inferring history from current link targets.
+- Worker `ThreadCreated` v2 records the target ID in `thread.repoId` or `null` for Git-free work. Omit it for Coordinators. When adding `threads.repo_id` backfill existing Workers in that transaction from Worktree target then historical primary. Never overwrite Git-free Workers on later startups. Record `requires_worktree` where isolation is mandatory and stop execution if creation fails.
+- Block disconnection during Worktree creation or removal. Arena stores one connection in `repo_id` and checks winner and Worktree targets before adoption. A primary change ends the previous Coordinator session and clears latest Git checkpoint and Worktree associations. Preserve conversation, Shared Context, Worker assignments and disk files. Restore history only from checkpoints in the target repository.
+- On first use create Git-free `<dataDir>/projects/<projectId>/workspace` (Coordinator) or `<dataDir>/projects/<projectId>/workers/<threadId>` (Worker). Skip Git Outbox, checkpoints, conflict detection and PR creation.
+
+```sql
+-- 1. Event Sourcing & Outbox Core
+CREATE TABLE command_receipts (
+  command_id TEXT PRIMARY KEY,
+  command_type TEXT NOT NULL,
+  result_seq INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE event_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  repo_id TEXT,
+  aggregate_kind TEXT NOT NULL, -- 'project' | 'thread' | 'turn' | 'task' | 'context'
+  aggregate_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  event_version INTEGER NOT NULL DEFAULT 1,
+  command_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_event_log_project_seq ON event_log(project_id, seq);
+
+CREATE TABLE blobs (
+  sha256 TEXT PRIMARY KEY,
+  byte_length INTEGER NOT NULL,
+  mime_type TEXT NOT NULL,
+  content BLOB NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE outbox (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  effect_type TEXT NOT NULL, -- 'CREATE_WORKTREE' | 'REMOVE_WORKTREE' | 'START_TURN' | 'RUN_MERGE_TREE'
+  idempotency_class TEXT NOT NULL CHECK (idempotency_class IN ('idempotent', 'at-most-once')),
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done', 'failed', 'abandoned')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_seq INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_outbox_pending ON outbox(status, created_seq);
+
+-- 2. Projects & Multi-Repository Projections
+CREATE TABLE projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  default_coordinator_engine TEXT NOT NULL,
+  default_worker_engine TEXT NOT NULL,
+  auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+  permission_mode TEXT NOT NULL DEFAULT 'standard' CHECK (permission_mode IN ('standard','auto_worktree','auto_trusted')),
+  max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
+  max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
+  worktree_setup_script TEXT,
+  routing_preset TEXT NOT NULL DEFAULT 'balanced',
+  require_independent_review INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  library_status TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed')),
+  library_changed_at INTEGER NOT NULL DEFAULT 0,
+  library_version INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE project_repositories (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  root_path TEXT NOT NULL,
+  checkout_identity TEXT,
+  default_base_branch TEXT NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 1,
+  attached INTEGER NOT NULL DEFAULT 1
+);
+
+-- 3. Threads, Worktrees, Engine Sessions & Turns
+CREATE TABLE threads (
+  id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id),
+  chat_context_start INTEGER NOT NULL DEFAULT 0,
+  repo_id TEXT REFERENCES project_repositories(id),
+  role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker', 'chat')),
+  origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
+  arena_group_id TEXT,
+  parent_thread_id TEXT,
+  fork_from_seq INTEGER,
+  title TEXT NOT NULL,
+  preferred_engine TEXT NOT NULL,
+  preferred_model TEXT,
+  preferred_effort TEXT,
+  permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('standard','auto_worktree','auto_trusted')),
+  status TEXT NOT NULL CHECK (status IN (
+    'idle', 'queued', 'running', 'awaiting_permission',
+    'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
+  )),
+  read_only INTEGER NOT NULL DEFAULT 0,
+  requires_worktree INTEGER NOT NULL DEFAULT 0,
+  requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
+  routing_json TEXT,
+  used_families_json TEXT,
+  remind_at INTEGER,
+  remind_note TEXT,
+  finish_summary TEXT,
+  finish_next_steps TEXT,
+  latest_checkpoint_summary TEXT,
+  latest_checkpoint_ref TEXT,
+  conflict_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+  revision INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  library_status TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed')),
+  library_changed_at INTEGER NOT NULL DEFAULT 0,
+  library_version INTEGER NOT NULL DEFAULT 0,
+  CHECK (role = 'chat' OR project_id IS NOT NULL)
+);
+
+CREATE TABLE thread_worktrees (
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  worktree_path TEXT NOT NULL,
+  branch_name TEXT, -- NULL for Coordinator detached HEAD worktree
+  base_branch TEXT NOT NULL,
+  base_remote_ref TEXT,
+  base_commit TEXT NOT NULL,
+  PRIMARY KEY (thread_id, repo_id)
+);
+
+CREATE TABLE engine_sessions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine TEXT NOT NULL,
+  model TEXT,
+  acp_session_id TEXT,
+  generation INTEGER NOT NULL,
+  synced_through_seq INTEGER NOT NULL DEFAULT 0,
+  contract_version_injected INTEGER,
+  context_version_injected INTEGER,
+  cli_version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed')),
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
+
+CREATE TABLE turns (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine_session_id TEXT REFERENCES engine_sessions(id),
+  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('user', 'inbox', 'handover', 'subscription', 'finish_nudge')),
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
+  ordinal INTEGER,
+  preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
+  start_checkpoint_ref TEXT,
+  end_checkpoint_ref TEXT,
+  error_kind TEXT,
+  error_detail TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+
+-- 4. Timeline Items & Permissions
+CREATE TABLE prompt_attachments (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  thread TEXT NOT NULL,
+  meta TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  updated INTEGER NOT NULL
+);
+CREATE INDEX idx_attachment_hash ON prompt_attachments(hash);
+
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY, -- Client-supplied ULID for user messages, Server ULID for assistant/thought
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'thought')),
+  status TEXT NOT NULL CHECK (status IN ('streaming', 'complete', 'interrupted')),
+  text TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT,
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_messages_thread_ord ON messages(thread_id, ordinal);
+
+CREATE TABLE tool_calls (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  acp_tool_call_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+  input_summary TEXT NOT NULL,
+  output_summary TEXT,
+  output_blob_sha256 TEXT REFERENCES blobs(sha256),
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE permissions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  engine_generation INTEGER NOT NULL,
+  acp_request_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_kind TEXT NOT NULL,
+  input_summary TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'cancelled', 'expired')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
+  origin TEXT,
+  subscription_id TEXT
+);
+
+-- 5. Coordinator Durable Inbox
+CREATE TABLE coordinator_inbox (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  kind TEXT NOT NULL CHECK (kind IN (
+    'user_message', 'worker_finished', 'worker_failed', 'worker_question',
+    'btw_spawned', 'btw_finished', 'conflict', 'context_proposal', 'subscription', 'reminder'
+  )),
+  ref_id TEXT NOT NULL,
+  ref_rev INTEGER NOT NULL DEFAULT 0,
+  wakes INTEGER NOT NULL DEFAULT 1,
+  trust_level TEXT NOT NULL DEFAULT 'trusted',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'superseded')),
+  delivered_turn_id TEXT REFERENCES turns(id),
+  created_seq INTEGER NOT NULL,
+  summary TEXT
+);
+CREATE INDEX idx_inbox_pending ON coordinator_inbox(thread_id, status, created_seq);
+
+-- 6. Shared Task Board & Shared Context
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  assigned_thread_id TEXT REFERENCES threads(id),
+  arena_group_id TEXT,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'in_progress', 'review', 'merged', 'cancelled')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE task_prs (
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  pr_url TEXT NOT NULL,
+  PRIMARY KEY (task_id, repo_id)
+);
+
+CREATE TABLE shared_context_docs (
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('goal', 'architecture', 'decisions', 'discoveries')),
+  version INTEGER NOT NULL DEFAULT 1,
+  sections_json TEXT NOT NULL DEFAULT '[]', -- [{ sectionId, heading, body }] for goal/architecture
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, doc_name)
+);
+
+CREATE TABLE shared_context_entries (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('decisions', 'discoveries')),
+  author_role TEXT NOT NULL,
+  source_thread_id TEXT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  version_added INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE shared_context_proposals (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  worker_thread_id TEXT NOT NULL REFERENCES threads(id),
+  target_doc TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected')),
+  created_at INTEGER NOT NULL
+);
+
+-- 7. Subscriptions, Remote Device Pairing & Subprocess Reaper Tracking
+CREATE TABLE subscriptions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  name TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL CHECK (source IN ('github_pr', 'github_ci', 'slack', 'cron')),
+  config_json TEXT NOT NULL,
+  cursor_state_json TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  trust_level TEXT NOT NULL DEFAULT 'untrusted' CHECK (trust_level IN ('trusted', 'untrusted')),
+  last_triggered_at INTEGER,
+  last_error TEXT,
+  dedupe_accepted_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_subscriptions_project ON subscriptions(project_id);
+
+CREATE TABLE subscription_trigger_dedupe (
+  subscription_id TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  inbox_item_id TEXT NOT NULL,
+  triggered_at INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (subscription_id, dedupe_key)
+);
+
+CREATE TABLE device_tokens (
+  id TEXT PRIMARY KEY,
+  device_name TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('supervisor', 'full')),
+  token_hash TEXT NOT NULL UNIQUE, -- SHA-256 hex only, never persist plaintext tokens
+  token_prefix TEXT NOT NULL,
+  auth_method TEXT NOT NULL DEFAULT 'token' CHECK (auth_method IN ('token', 'e2ee_key')),
+  public_key TEXT,
+  public_key_fingerprint TEXT,
+  route_hint_key_hex TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+
+CREATE TABLE device_push_subscriptions (
+  device_id TEXT PRIMARY KEY REFERENCES device_tokens(id),
+  platform TEXT NOT NULL CHECK (platform IN ('ios', 'android')),
+  push_token TEXT NOT NULL,
+  privacy_mode TEXT NOT NULL DEFAULT 'summary' CHECK (privacy_mode IN ('summary', 'redacted')),
+  filter_json TEXT NOT NULL,
+  relay_url TEXT,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE companion_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  lan_enabled INTEGER NOT NULL DEFAULT 0,
+  tailscale_enabled INTEGER NOT NULL DEFAULT 0,
+  cloudflared_enabled INTEGER NOT NULL DEFAULT 0,
+  cloudflared_mode_json TEXT NOT NULL DEFAULT '{"kind":"quick"}',
+  sleep_policy TEXT NOT NULL DEFAULT 'ac_only' CHECK (sleep_policy IN ('ac_only', 'always', 'off')),
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE processes (
+  pid INTEGER PRIMARY KEY,
+  pgid INTEGER NOT NULL,
+  start_time TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL
+);
+
+-- 8. Phase 4: Arenas, Engine Circuit Breakers, Failover Suggestions & /btw Chips
+CREATE TABLE arenas (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT REFERENCES project_repositories(id),
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  context_version INTEGER NOT NULL,
+  context_snapshot_sha256 TEXT,
+  source_thread_id TEXT NOT NULL,
+  source_seq INTEGER NOT NULL,
+  engines_json TEXT NOT NULL,
+  worker_thread_ids_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'ready', 'adopted', 'discarded')),
+  winner_thread_id TEXT,
+  dedup_key TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE engine_circuits (
+  engine TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('closed', 'open', 'half_open')),
+  consecutive_quota_errors INTEGER NOT NULL DEFAULT 0,
+  opened_at INTEGER,
+  cooldown_until INTEGER,
+  last_error TEXT
+);
+
+CREATE TABLE failover_suggestions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  failed_engine TEXT NOT NULL,
+  suggested_engine TEXT,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'dismissed')),
+  trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
+CREATE TABLE btw_chips (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  worker_thread_id TEXT NOT NULL REFERENCES threads(id),
+  title TEXT NOT NULL,
+  read_only INTEGER NOT NULL DEFAULT 0,
+  engine TEXT,
+  status TEXT,
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_btw_chips_thread_ord ON btw_chips(thread_id, ordinal);
+
+CREATE TABLE pending_worker_launches (
+  worker_thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_branch TEXT,
+  base_remote_ref TEXT,
+  from_commit TEXT,
+  reason TEXT NOT NULL CHECK (reason IN ('queued', 'untrusted_approval')),
+  permission_id TEXT,
+  btw_meta_json TEXT,
+  created_at INTEGER NOT NULL
+);
+
+-- 11. Media Artifacts Metadata (Binary bytes live in <dataDir>/media/<ab>/<sha256>)
+CREATE TABLE media_artifacts (
+  id TEXT PRIMARY KEY,                                  -- ULID
+  project_id TEXT REFERENCES projects(id),              -- NULL for unfiled @chats
+  repo_id TEXT REFERENCES project_repositories(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('turn', 'repository_verification', 'workspace_verification')),
+  source_id TEXT NOT NULL,                              -- turn_id or verification run_id
+  command_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio')),
+  relative_path TEXT NOT NULL,
+  label TEXT,
+  mime_type TEXT NOT NULL,
+  byte_length INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  width INTEGER,
+  height INTEGER,
+  duration_ms INTEGER,
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  availability TEXT NOT NULL DEFAULT 'available' CHECK (availability IN ('available', 'evicted')),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_media_artifacts_thread_created ON media_artifacts(thread_id, created_at DESC);
+CREATE INDEX idx_media_artifacts_source ON media_artifacts(source_kind, source_id, created_at ASC);
+CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availability);
+```
+
+### 3.2 `journal.db` (temporary in-flight streams)
+
+```sql
+CREATE TABLE inflight_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+```
+
+---
+
+## 4. Invisible Git Checkpoint Refs and conflict detection
+
+1. **Non-destructive temporary index snapshots**
+   * At turn start and end copy or initialize the current index in OS temporary file `TMP_INDEX`. Use `GIT_INDEX_FILE=$TMP_INDEX git add -A && GIT_INDEX_FILE=$TMP_INDEX git write-tree` with the temporary index for both commands to obtain a tree SHA including all untracked and uncommitted changes.
+   * Create the object with `git commit-tree <tree> -p <HEAD>`, record it with `git update-ref refs/anyprojects/checkpoints/<threadId>/<turnId> <commit>` and remove `TMP_INDEX`. Leave the user's Worktree and real `.git/index` untouched.
+2. **Exclusive shared `.git` access**
+   * Serialize `worktree add/remove`, `branch` creation, `update-ref`, `fetch` and `gc` under a **`repoId`-scoped `Semaphore(1)`**.
+   * Set `git config gc.auto 0` on managed repositories and run app-controlled maintenance only while all threads are `idle`.
+   * Name Worktree branches `ap/<slug>-<shortThreadId>` to avoid Arena collisions.
+3. **Efficient conflict detection including uncommitted changes**
+   * When a Worker turn creates `end_checkpoint_ref` compute and cache the changed file set `F_i` in memory with `git diff --name-only <base_commit>...<end_checkpoint_ref>`.
+   * Among active and review-pending Workers `j`, only for pairs with `F_i ∩ F_j ≠ ∅` run `git merge-tree --write-tree <checkpoint_i> <checkpoint_j>`. On nonzero exit extract conflicting files and emit `ConflictDetected`.
+
+---
+
+## 5. `coordinator_inbox` and Turn Scheduler
+
+| Coordinator state | Incoming event | Scheduler action |
+| :--- | :--- | :--- |
+| `idle` | `wakes = 0` notification such as `/btw` | Store as `pending` without starting a turn. |
+| `idle` | `wakes = 1` Worker / System notice | Debounce 500 ms and batch all `pending` items in the window into one turn. Collapse consecutive matching `ref_id` notices to the latest `ref_rev`. |
+| `idle` | User message | Immediately merge only `trusted` `pending` items without debounce. Handle `untrusted` items in a separate `untrusted` turn to keep user turns trusted. |
+| `running` (`trigger_kind != 'user'`) | User message | Issue `session/cancel` and return all in-delivery Inbox items to `pending`. Immediately start a combined prompt with only `trusted` `pending` items and the user message last, explicitly instructing the agent to answer it first. Separate `untrusted` items into a dedicated `untrusted` turn. Queue without starting if the daemon enters drain while waiting. |
+| `running` (`trigger_kind == 'user'`) | User message | Queue and start immediately after completion. Also provide `[Interrupt & Send Now]` in the UI. |
+| `running` (any) | Worker / System notice | Queue as `pending`. During this turn piggyback pointer summaries in `_pendingNotifications` on any Coordinator MCP JSON response for immediate awareness. |
+
+### Runaway protection
+* At `inbox` turns without user input reaching `projects.max_autonomous_turns` (default 6), pause automatic starts and request UI confirmation to continue autonomously.
+* When `running` Workers reach `projects.max_concurrent_workers` (default 4), hold new `spawn_worker` / `/btw` with `status = 'queued'` and launch from Outbox as slots open.
+
+## 6. Arena preview delivery
+
+`WsGateway` accepts Arena IDs from authenticated subscribers and rechecks Workers, repositories and Worktrees against running or selection-pending comparisons in the current project. Never accept paths or startup commands from clients.
+
+* For remote connections including mobile, verify with `openVerifiedFile` and return images as `dataUrl` and HTML as `srcdoc` over the existing WebSocket. Inline relative CSS, JS and images and block external traffic with CSP. Enforce 2 MiB per candidate and 6 MiB per response, returning `too-large` on overflow. Open no additional ports. The following HTTP serving rules apply locally only.
+
+* Locally allow one `ArenaPreviewSession` per connection. Once artifacts exist use a dynamic port on 127.0.0.1 with a random 128-bit `<hex>.localhost` per candidate. Dispose on subscription change, replacement, release, comparison end, Worktree change, disconnect or shutdown. Exclude URLs from events, SQLite, Outbox and projections.
+* Check `preview.html` and `preview/index.html` first. Search `dist`, `build`, `out`, `apps/web/dist` and `web/dist` directories for `index.html`, then `preview.png`, `preview.webp`, `preview.jpg` and finally root `index.html`. Skip entry points referencing unbuilt sources. The server defines [entry points, allowed extensions, and asset restrictions](../../apps/server/src/ws/arena-preview.ts#L10-L50) and [checks each requested path](../../apps/server/src/ws/arena-preview.ts#L107-L121).
+* Accept GET and HEAD only for allowed Hosts. Check canonical path, type, links and size. Exclude hidden paths, `node_modules`, symlinks and hard links. Limit HTML to 2 MiB and others to 12 MiB. Apply additional static asset restrictions to root entries.
+* HTTP CSP and iframe sandbox restrict scripts. Managed pages communicate only with their preview origin. Forbid form submission, parent DOM access and external scripts. Inject no credentials or tokens. Manually selected local apps bypass this server and retain iframe restrictions.
+
+---
+
+## 7. Media Artifact CAS and delivery
+
+Preserve and serve Worker media and independent verification screenshots and recordings (e.g. Playwright) beyond Verification Sandbox or Worktree cleanup. Keep file validation, hashing, space reservation and conversion in Runtime / Effect. Pass only pure metadata events (`MediaArtifactsRecorded` / `MediaArtifactsEvicted`) to the Orchestrator.
+
+1. **Single-`fd` ingestion against TOCTOU, hard links and confused deputy risks**
+   * Canonicalize the root (Worktree / Workspace / `realWorkspaceDir`). Never follow symlink directories. Limit depth to 8, entries to 2,000 and scan time to five seconds.
+   * Require the `openVerifiedArtifact` procedure shared with [arena-preview.ts](../../apps/server/src/ws/arena-preview.ts#L123-L139). Before `open` require `realpath` equality. Use `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and `handle.stat()` to enforce regular files, size and `nlink === 1`. Recheck `lstat` and `dev / ino` and repeat `realpath` after `open`.
+   * Never `open` again by path. Stream once from the same verified `FileHandle`, checking **MIME via magic bytes**, dimensions (maximum `64 MP`), computing SHA-256 and writing `<dataDir>/media/staging/<ulid>.tmp` (`0600`). Discard on `stat.size` mismatch.
+   * **v1 MIME allowlist** — Images `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/avif` (15 MiB each), video `video/mp4`, `video/webm`, `video/quicktime` (100 MiB each), audio `audio/mpeg`, `audio/wav`, `audio/ogg`, `audio/mp4` (30 MiB each). HTTP CSP cannot protect `blob:` URLs so exclude **`image/svg+xml`** and retain text diffs. Limit each turn or verification run to 20 items and 250 MiB combined.
+2. **CAS transitions, reservation and GC**
+   * Hold an in-memory lease per `sha256` through `fsync` and atomic publication to `<dataDir>/media/<sha256[0..2]>/<sha256>` via `rename` (file `0600`, parent `0700`). Release after recording in `event_log` and `media_artifacts` (`staging -> published -> referenced -> evicted`).
+   * Reserve ahead to enforce the total cap (default **5 GiB** including derived cache) and **2 GiB** free-space floor. Evict oldest videos without leases or active streams first. Commit `MediaArtifactsEvicted` with `availability = 'evicted'` before `unlink`. Immediately before deletion under the same lock verify zero remaining `availability = 'available'` references.
+   * For `Changes` binary image/video comparisons leave `event_log` and `media_artifacts` untouched. Resolve the Git snapshot at diff time (`baseCommit` and `diffTargetRef` / `liveSnapshot.treeSha`), bind `beforeBlobOid` / `afterBlobOid` to short-lived internal in-memory capabilities, check `git cat-file -s` and stream directly from `git cat-file blob <oid>`.
+3. **Enforced transport separation (direct HTTP `Range` and `ap-e2ee-v1` chunks)**
+   * At WS registration store immutable `deliveryTransport: "local" | "direct_remote" | "e2ee"`. **Always deny `deliveryTransport === "e2ee"` clients `media.issueTicket` for plain HTTP tickets on the server.**
+   * **Direct HTTP (`local` / `direct_remote`)** — At the start of `WsGateway` route only `GET` / `HEAD /media/:targetId` ahead of `authenticateRequest`. Verify five-minute HMAC tickets in constant time using a fresh 256-bit key per boot (`principal: { kind: "local", bootEpoch } | { kind: "remote", deviceId }`, `targetKind`, `targetId`, `sha256`, `exp`). Reject `local` tickets unless `classifyConnection(req).kind === "local"` with no proxy headers or non-loopback `Host`. For Electron `file://` construct absolute URLs from the connected WS endpoint origin. Serve one `Range` (`206 Partial Content` or `416` for invalid ranges), rechecking device validity and Project / Chat visibility (`!isHidden`) per request. Track live HTTP streams by `deviceId` and `projectId`. On revocation (`disconnectDevice`), Archive/Trash or daemon exit immediately call `destroy()`. Set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; img-src 'self'; media-src 'self'; sandbox`, `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`.
+   * **Encrypted chunks (`e2ee`)** — Use `ap-e2ee-v1` with `media.open` / `media.readChunk` / `media.close`. To avoid delaying conversations at the [gateway](../../apps/server/src/ws/gateway.ts#L111) `64 KiB` backpressure threshold, enforce **`24–32 KiB`** raw chunks, one in flight per connection. While `ws.bufferedAmount > 32 KiB` prioritize conversation deltas, permission requests and revocations.
+4. **OS-sandboxed on-demand `ffmpeg` conversion for WebM on iOS**
+   * Only when iOS `WKWebView` requests `video/webm` with `preferMp4: true`, run `ffmpeg` from the host login PATH under minimal `sandbox-exec` (`(deny network*)`, read only one input CAS file and required system libraries, deny other `<dataDir>` and `$HOME` access, write only to dedicated temporary output) with `process-shim`.
+   * Fix arguments to `-nostdin -protocol_whitelist file,pipe -f matroska -map 0:v:0 -map 0:a:0? -dn -sn`. Enforce single-flight per `sha256`, `Semaphore(1)`, two waiting jobs, 60-second timeout, ten-minute playback and 48 MiB output limits. On success publish to `<dataDir>/media-cache/<sha256>.h264.mp4` by atomic `rename`. If `sandbox-exec` or `ffmpeg` is missing return `transcode_unavailable` without an error.
+
+## Prompt attachments and collection
+
+DB v15 adds `messages.attachments_json` and `prompt_attachments`. The latter tracks upload ID, project, thread, metadata, hash, size and update time. Sent attachments follow Chat moves. Restore previous messages without attachments. Record metadata only in `TurnRequested.userMessage` and `MessageStarted.item` and preserve it in history rebuilds.
+
+Atomically store bodies at `<dataDir>/attachments/blobs/<first-two-digits>/<sha256>` with mode 0600. Verify hashes on read and repeat if identity, timestamps or size change. Limit registrations to 10,000 and logical size to 2 GiB. On startup and every five minutes collect unreferenced registrations aged at least 24 hours. Keep bodies with surviving same-hash registrations. Allow one read-only copy per registration totaling at most 2 GiB. Collect on registration loss or after 24 hours, deferring age-based cleanup for threads with active turns.
+
+`POST /api/attachments?projectId=…&threadId=…&filename=…&mimeType=…` receives raw files and returns confirmed metadata. GET on the same path uses projectId, threadId and id. Require an existing local token or authenticated full device. Apply nosniff, sandbox CSP and attachment disposition for general files.

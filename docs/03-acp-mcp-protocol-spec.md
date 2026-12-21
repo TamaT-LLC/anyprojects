@@ -1,3 +1,5 @@
+[English](./en/03-acp-mcp-protocol-spec.md) | 日本語
+
 # 03. ACP アダプタ・内蔵 MCP・プロンプト合成仕様書
 
 ## 1. 実機検証済み4エンジン Capability マトリクス
@@ -49,6 +51,8 @@ Claude Code `AskUserQuestion`（`@agentclientprotocol/claude-agent-acp`）、Ope
 ## 2. ロール別内蔵 MCP ブリッジ仕様（`stdio <-> UDS 0600`）
 
 TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding・URL トークンログ残留リスクがあるため使用しない。4エンジンすべてが必須対応する **`stdio` MCP** 一本に統一する。
+
+Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 以上、TS は 24 以上）を優先し、見つからない場合は `ELECTRON_RUN_AS_NODE=1` を使う。CLI は標準入力の終了または標準出力の `EPIPE` で終了する。
 
 ### 2.1 接続と認可の仕組み
 1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。**`ANYPROJECTS_CONTROL_SOCK` には Desktop 制御用の `control.sock` ではなく、MCP 専用の `mcp.sock`（`0600`）を渡す**ことで、MCP トークンしか持たないエージェントプロセスからデーモン制御（`drain` / `shutdown`）を物理的に隔離する。
@@ -113,6 +117,7 @@ Project Settings と Coordinator の Composer でプロジェクト既定値を�
 * `standard`（既定）では以下の規則に加え、trusted の外部 MCP と実行中の計画の `extraAllowedCommands` に一致する作業領域内の単一コマンドを自動許可する。
 * `auto_worktree` では trusted の実行要求について、認識できるローカルコマンドを追加で許可する。複合コマンドは全区間を解析し、作業ディレクトリ・引数・リダイレクト先の実パスを Worktree / Workspace 内に制限する（リダイレクトの /dev/null は例外）。展開、外部通信、権限昇格、破壊的な操作、判別不能な構文は承認に回す。Git はサブコマンドとオプションを完全一致で検査する。参照操作に加えて最終区間の `git add` / `git commit` を許可し、`git config`、`git stash`、共有 ref の変更、オプションの省略形は承認に回す。前置の環境変数は `env` 経由を含め許可したキーに限る。出力リダイレクトやファイルの変更に後続区間がある場合も承認に回す。検証タスク同士は `CI=1 pnpm test && pnpm typecheck` のように引数とファイル参照を伴わない場合に連結できる。この検査はコマンド入力が対象で、プロジェクトのスクリプトや Git フックが内部で行う操作までは隔離できない。
 * `auto_trusted` は trusted の Worker / Chat で、外部通信や作業領域外の変更を含む禁止対象外のツールを自動許可する。
+* Compare では local / full のクライアントが `StartArena` の `permissionMode` で各候補の初期値を指定する。画面の初期値は `auto_trusted`。MCP の `fork_arena` や untrusted ターンからは指定できない。一括承認の対象は信頼済みの要求に限る。
 
 Coordinator と readOnly スレッドの非読取ホスト操作は常に拒否する。外部 Subscription 等による untrusted ターンや信頼度未指定時には緩和せず、変更、実行、外部 MCP は承認に回す。内蔵 MCP の Worker 起動には §2 の承認規則が適用される。
 

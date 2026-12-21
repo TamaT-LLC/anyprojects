@@ -1,3 +1,5 @@
+[English](./en/02-backend-and-data-spec.md) | 日本語
+
 # 02. バックエンド・プロセストポロジ・SQLite データ仕様書
 
 ## 1. プロセストポロジ（macOS First）
@@ -37,12 +39,15 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 * **単一ランタイム**: Electron アプリバンドル内のバイナリを `ELECTRON_RUN_AS_NODE=1` で起動して `apps/server` を動かす。Node バージョン不一致や `better-sqlite3` ネイティブアドオンの ABI 二重ビルド・コード署名問題を排除する。
 * **ログインシェル PATH 解決**: `launchd` 配下は最小限の `PATH` しか持たないため、デーモン起動時にユーザーのデフォルトログインシェル（`$SHELL -lic 'env -0'`）から1回だけ環境変数を採取し、`~/.local/bin` や `mise` / `homebrew` 上の4エージェント CLI を確実に発見できるようにする。
 * **Drain アップデート**: アプリ更新時は稼働中ターンを強制切断せず、新規ターン受付を一時停止（drain）→ 実行中ターンの完了（またはユーザー明示の中断）を待機 → graceful shutdown → バイナリ差し替え → 再起動の順で行う。
+* デスクトップは起動時とディスク上の `buildId` を照合し、`/Applications/AnyProjects.app` などの差し替えを検知する。ローカル版の自動反映が有効なら、実行中ターンと承認待ちがない状態の継続を確認して反映する。GitHub Releases からの更新は SHA-256、コード署名、Bundle ID、既存署名にチーム指定があれば TeamIdentifier を検証し、起動確認に失敗したら旧版に戻す。
 * **Phase 6 Companion トランスポート・E2EE・スリープ制御**:
   * **ホスト識別鍵 (`<dataDir>/host-identity.json`, mode `0600`)**: 永続的なホスト ULID (`hostId`) と P-256 ECDSA 鍵ペアを保持し、SHA-256 フィンガープリントと SPKI 公開鍵を公開する。
   * **`E2eeCompanionGateway` (`ap-e2ee-v1`)**: `e2ee.clientHello` / `e2ee.serverHello`（P-256 ECDH + IEEE P1363 raw `r||s` ECDSA 署名検証）の後に方向別セッション鍵（`c2sKey` / `s2cKey`）と `routeHintKey` を HKDF-SHA256 で導出し、固定 AAD (`ap-e2ee-v1:box`) と 64bit 単調増加 `seq` から導出した 12-byte IV の一致検証を伴う AES-256-GCM `e2ee.box` で RPC を保護する。このゲートウェイは従来の `apd_` ベアラートークンを拒否し、`local` スコープへの昇格や `local` 専用コマンド（`IssueMobilePairingTicket` / `ConfigureCompanionTransports` 等）を一切許可しない。
   * **3 経路と無権限露出の禁止**: LAN（macOS `/usr/bin/dns-sd -R` による `_anyprojects._tcp` 広告、TXT は `hostId` と `v=1` のみ）、`tailscale serve`、`cloudflared`（Quick / Named）を独立して制御し、既定はすべて無効とする。
   * **`CaffeinateService`**: macOS `/usr/bin/caffeinate -w <daemonPid>` を制御し、アクティブターン中は `-i`、リモートトランスポート有効かつ `sleepPolicy === "ac_only"` で `-s`、`sleepPolicy === "always"` で `-i -s` を維持する（状態変化時のみプロセスを再起動）。
   * **ステートレス Push Relay (`services/push-relay`)**: APNs / FCM への中継のみを担い、DB・ディスク永続化やトークン/本文/暗号化経路ヒントのログ出力を行わない。`RegisterPushSubscription` は呼び出し元 `deviceId` にのみ紐づき、端末失効時は WS 切断と同時に Push 登録・配信も遮断する。`untrusted` 権限要求ではロック画面クイック承認用カテゴリ（`TRUSTED_PERMISSION`）を付与しない。
+
+アーカイブ時は Worktree 削除の有無を問わず MCP トークンを失効させ、ACP セッションを破棄する。実行中ターン、承認待ち、保留中の Worker への催促がないセッションは既定で Worker が3分、Coordinator と Chat が15分で解放する。アイドル状態は最大4件とし、古いものから解放する。次のターンは `session/load` または Rehydration で再開する。
 
 ### 1.3 起動時リカバリの厳格な7ステップ
 1. `flock(server.lock, LOCK_EX | LOCK_NB)` を取得。取得失敗時は既に別インスタンスが稼働中とみなして即 exit する。
@@ -159,6 +164,7 @@ CREATE TABLE projects (
   default_coordinator_engine TEXT NOT NULL,
   default_worker_engine TEXT NOT NULL,
   auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+  permission_mode TEXT NOT NULL DEFAULT 'standard' CHECK (permission_mode IN ('standard','auto_worktree','auto_trusted')),
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
   max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
   worktree_setup_script TEXT,
@@ -196,6 +202,7 @@ CREATE TABLE threads (
   preferred_engine TEXT NOT NULL,
   preferred_model TEXT,
   preferred_effort TEXT,
+  permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('standard','auto_worktree','auto_trusted')),
   status TEXT NOT NULL CHECK (status IN (
     'idle', 'queued', 'running', 'awaiting_permission',
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
@@ -266,6 +273,17 @@ CREATE TABLE turns (
 );
 
 -- 4. Timeline Items & Permissions
+CREATE TABLE prompt_attachments (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  thread TEXT NOT NULL,
+  meta TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  updated INTEGER NOT NULL
+);
+CREATE INDEX idx_attachment_hash ON prompt_attachments(hash);
+
 CREATE TABLE messages (
   id TEXT PRIMARY KEY, -- Client-supplied ULID for user messages, Server ULID for assistant/thought
   thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -273,6 +291,7 @@ CREATE TABLE messages (
   role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'thought')),
   status TEXT NOT NULL CHECK (status IN ('streaming', 'complete', 'interrupted')),
   text TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT,
   ordinal INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
@@ -567,7 +586,7 @@ CREATE TABLE inflight_messages (
 ## 4. 不可視 Git Checkpoint Ref と競合検知
 
 1. **一時 Index による非破壊スナップショット**:
-   * ターンの開始時および終了時に、OS 一時ファイル `TMP_INDEX` に現在の index をコピー（または初期化）し、`GIT_INDEX_FILE=$TMP_INDEX git add -A && git write-tree` で未追跡・未コミット変更をすべて含む tree SHA を生成する。
+   * ターンの開始時および終了時に、OS 一時ファイル `TMP_INDEX` に現在の index をコピー（または初期化）し、`GIT_INDEX_FILE=$TMP_INDEX git add -A && GIT_INDEX_FILE=$TMP_INDEX git write-tree` で未追跡・未コミット変更をすべて含む tree SHA を生成する。
    * `git commit-tree <tree> -p <HEAD>` でコミットオブジェクトを作り、`git update-ref refs/anyprojects/checkpoints/<threadId>/<turnId> <commit>` に記録した後、`TMP_INDEX` を削除する。ユーザーの作業ツリーも実際の `.git/index` も一切汚れない。
 2. **共有 `.git` の排他制御**:
    * `worktree add/remove`、`branch` 作成、`update-ref`、`fetch`、`gc` は必ず **`repoId` 単位の `Semaphore(1)`** を取得して直列実行する。
@@ -596,10 +615,12 @@ CREATE TABLE inflight_messages (
 
 ## 6. Arena プレビューの配信
 
-`WsGateway` は購読済みローカル接続から Arena ID を受け取り、現在のプロジェクトで進行中・選択待ちの比較に所属する Worker、リポジトリと Worktree を再確認する。パスや起動コマンドはクライアントから受け取らない。リモート接続では `full` も含めてこの機能を利用できない。
+`WsGateway` は認証済みでプロジェクトを購読中の接続から Arena ID を受け取り、現在のプロジェクトで進行中・選択待ちの比較に所属する Worker、リポジトリと Worktree を再確認する。パスや起動コマンドはクライアントから受け取らない。
 
-* `ArenaPreviewSession` は接続ごとに最大1つ。成果物が見つかると 127.0.0.1 の動的ポートを使い、案ごとに128ビットのランダム値を含む `<hex>.localhost` を割り当てる。ゲートウェイの購読先変更、置き換え、解放、比較の終了、Worktree の変更、切断、サーバー停止時に破棄する。URL はイベント、SQLite、Outbox、投影状態に含めない。
-* 探索順は `preview.html`、`preview/index.html`、`dist`・`build`・`out`・`apps/web/dist`・`web/dist` 内の `index.html`、`preview.png`・`preview.webp`・`preview.jpg`、ルートの `index.html`。ビルド前のソースを参照する入口はスキップする。自動検出できるパスと拡張子は [配信実装](../apps/server/src/ws/arena-preview.ts) で限定する。
+* リモート接続（モバイルを含む）では `openVerifiedFile` で検査し、既存の WebSocket で画像を `dataUrl`、HTML を `srcdoc` として返す。相対参照の CSS・JS・画像を埋め込み、CSP で外部通信を遮断する。候補ごとに 2 MiB、応答全体で 6 MiB を上限とし、超過時は `too-large` を返す。追加ポートは開かない。以下の HTTP 配信はローカル専用。
+
+* ローカル接続の `ArenaPreviewSession` は接続ごとに最大1つ。成果物が見つかると 127.0.0.1 の動的ポートを使い、案ごとに128ビットのランダム値を含む `<hex>.localhost` を割り当てる。ゲートウェイの購読先変更、置き換え、解放、比較の終了、Worktree の変更、切断、サーバー停止時に破棄する。URL はイベント、SQLite、Outbox、投影状態に含めない。
+* 探索順は `preview.html`、`preview/index.html`、`dist`・`build`・`out`・`apps/web/dist`・`web/dist` 内の `index.html`、`preview.png`・`preview.webp`・`preview.jpg`、ルートの `index.html`。ビルド前のソースを参照する入口はスキップする。サーバーは[探索対象、許可する拡張子、静的アセットの制限](../apps/server/src/ws/arena-preview.ts#L10-L50)を定め、[要求されたパスを検査する](../apps/server/src/ws/arena-preview.ts#L107-L121)。
 * 許可された Host に対する GET と HEAD だけを処理する。正規パス、ファイル種別、リンクとサイズを検査し、隠しパス、`node_modules`、シンボリックリンク・ハードリンクなどは配信しない。上限は HTML が 2 MiB、その他が 12 MiB。ルート直下の入口には静的アセットの追加制限を適用する。
 * HTTP の CSP とブラウザの iframe sandbox でスクリプトの実行範囲を制限する。管理ページの通信先は同じプレビュー配信元に限定し、フォーム送信、親画面の DOM へのアクセス、外部のスクリプト読み込みを許可しない。認証情報やトークンの注入はしない。ユーザーが手で指定するローカルアプリには iframe 側の制約を適用し、この配信サーバーは経由しない。
 
@@ -611,7 +632,7 @@ Worker の生成メディアおよび独立検証（Playwright 等）のスク�
 
 1. **TOCTOU・ハードリンク・Confused Deputy を防ぐ単一 `fd` 取り込み**:
    * ルート（Worktree / Workspace / `realWorkspaceDir`）を正規化し、走査時はシンボリックリンクディレクトリを一切辿らない（最大深さ 8・最大 2,000 エントリ・走査 5 秒上限）。
-   * [arena-preview.ts](../apps/server/src/ws/arena-preview.ts#L122-L152) と共通の `openVerifiedArtifact` 手順（`open` 前 `realpath` 一致 → `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` → `handle.stat()` による通常ファイル・サイズ上限・`nlink === 1` ハードリンク拒否 → `lstat` との `dev / ino` および `open` 後 `realpath` 再照合）を必須とする。
+   * [arena-preview.ts](../apps/server/src/ws/arena-preview.ts#L123-L139) と共通の `openVerifiedArtifact` 手順（`open` 前 `realpath` 一致 → `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` → `handle.stat()` による通常ファイル・サイズ上限・`nlink === 1` ハードリンク拒否 → `lstat` との `dev / ino` および `open` 後 `realpath` 再照合）を必須とする。
    * パスの再 `open` を禁止し、検証済みの同一 `FileHandle` からストリーム読み取りを行いながら **Magic Bytes による MIME 検証**・画像寸法検査（上限 `64 MP`）・SHA-256 算出・`<dataDir>/media/staging/<ulid>.tmp`（`0600`）への書き込みを1パスで行い、`stat.size` 不一致時は破棄する。
    * **v1 許可 MIME**: 画像 `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/avif`（15 MiB / 件）、動画 `video/mp4`, `video/webm`, `video/quicktime`（100 MiB / 件）、音声 `audio/mpeg`, `audio/wav`, `audio/ogg`, `audio/mp4`（30 MiB / 件）。`blob:` URL 上で HTTP CSP が効かない **`image/svg+xml` は v1 対象外**（テキスト Diff 維持）とする。1 ターンまたは 1 検証 Run あたり最大 20 件・全種別合計 250 MiB までとする。
 2. **CAS 状態遷移・事前容量予約・GC**:
@@ -621,7 +642,7 @@ Worker の生成メディアおよび独立検証（Playwright 等）のスク�
 3. **トランスポート強制分離（Direct HTTP `Range` vs `ap-e2ee-v1` チャンク）**:
    * サーバーは WS 接続登録時にクライアント変更不能な `deliveryTransport: "local" | "direct_remote" | "e2ee"` を記録する。**`deliveryTransport === "e2ee"` の接続に対する `media.issueTicket`（平文 HTTP チケット発行）はサーバー側で常に拒否**する。
    * **Direct HTTP (`local` / `direct_remote`)**: `WsGateway` の HTTP ハンドラ先頭で `GET` / `HEAD /media/:targetId` のみを既存 `authenticateRequest` より前に分岐し、起動ごと生成の 256-bit 鍵による短命（5分）HMAC チケット（`principal: { kind: "local", bootEpoch } | { kind: "remote", deviceId }`, `targetKind`, `targetId`, `sha256`, `exp`）を定数時間検証する。`local` チケットは `classifyConnection(req).kind === "local"`（プロキシヘッダ・非ループバック `Host` なし）でない限り拒否し、URL は Electron `file://` でも解決できるよう接続中の WS エンドポイント origin から絶対 URL で組み立てる。単一 `Range`（`206 Partial Content` / 不正範囲 `416`）を返し、リクエストごとに対象デバイスの有効性と Project / Chat の非表示状態（`!isHidden`）を再検査する。進行中の HTTP ストリームは `deviceId`・`projectId` 別に追跡し、端末失効（`disconnectDevice`）・Archive/Trash 非表示化・デーモン終了時に即座に `destroy()` する。応答には `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; img-src 'self'; media-src 'self'; sandbox`、`Referrer-Policy: no-referrer`、`Cache-Control: private, no-store` を付与する。
-   * **E2EE チャンク転送 (`e2ee`)**: `ap-e2ee-v1` 暗号化チャネル上の `media.open` / `media.readChunk` / `media.close` で配信する。[gateway.ts](../apps/server/src/ws/gateway.ts#L64) の `64 KiB` バックプレッシャー閾値を圧迫して会話ストリームを遅延させないよう、サーバー側で 1 チャンクの生バイト長を **`24〜32 KiB`**・1 接続あたり in-flight 1 件に制限し、`ws.bufferedAmount > 32 KiB` の間は会話デルタ・権限要求・失効通知を優先する。
+   * **E2EE チャンク転送 (`e2ee`)**: `ap-e2ee-v1` 暗号化チャネル上の `media.open` / `media.readChunk` / `media.close` で配信する。[gateway.ts](../apps/server/src/ws/gateway.ts#L111) の `64 KiB` バックプレッシャー閾値を圧迫して会話ストリームを遅延させないよう、サーバー側で 1 チャンクの生バイト長を **`24〜32 KiB`**・1 接続あたり in-flight 1 件に制限し、`ws.bufferedAmount > 32 KiB` の間は会話デルタ・権限要求・失効通知を優先する。
 4. **OS サンドボックス隔離 `ffmpeg` オンデマンド変換（iOS WebM 互換）**:
    * iOS `WKWebView` クライアントが `video/webm` に対して `preferMp4: true` を要求した場合のみ、ホストのログインシェル PATH 上の `ffmpeg` を専用最小 `sandbox-exec` プロファイル（`(deny network*)`、読み取りは入力 CAS 1ファイルと実行に必要なシステムライブラリのみ、`<dataDir>` とユーザー `$HOME` 拒否、書き込みは専用一時出力先のみ）＋ `process-shim` で起動する。
    * 引数は `-nostdin -protocol_whitelist file,pipe -f matroska -map 0:v:0 -map 0:a:0? -dn -sn` に固定し、同一 `sha256` の single-flight・`Semaphore(1)`・待機キュー上限 2 件・60 秒タイムアウト・最大再生時間 10 分・出力上限 48 MiB を強制し、正常終了後に `<dataDir>/media-cache/<sha256>.h264.mp4` へ原子的 `rename` する。`sandbox-exec` または `ffmpeg` 不在時はエラーにせず `transcode_unavailable` を返す。
