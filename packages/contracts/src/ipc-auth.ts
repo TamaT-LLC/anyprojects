@@ -139,8 +139,7 @@ export function authenticateClient(
   socket: Socket,
   channel: Channel,
   credential: IpcCredential,
-  allowLegacy = false,
-): Promise<"ok" | "legacy"> {
+): Promise<void> {
   const { keyId, secret } = credential;
   const cn = randomBytes(16);
   return new Promise((resolve, reject) => {
@@ -170,25 +169,7 @@ export function authenticateClient(
       if (proved) {
         if (msg.kind !== "auth.ok" || msg.v !== 2) return fail();
         cleanup();
-        resolve("ok");
-        return;
-      }
-      if (
-        channel === "control" &&
-        allowLegacy &&
-        process.platform !== "win32" &&
-        msg.kind === "response" &&
-        msg.ok === false &&
-        msg.id === "" &&
-        msg.method === null &&
-        typeof msg.error === "object" &&
-        msg.error &&
-        "code" in msg.error &&
-        (msg.error.code === "BAD_REQUEST" || msg.error.code === "UNSUPPORTED_PROTOCOL")
-      ) {
-        cleanup();
-        socket.destroy();
-        resolve("legacy");
+        resolve();
         return;
       }
       const sn = nonce(msg.sn);

@@ -42,6 +42,7 @@ import {
   type RunVerificationOptions,
   VerificationRunner,
 } from "../src/verification/index.js";
+import { materializeMergedTree } from "../src/verification/sandbox.js";
 
 const tempDirs: string[] = [];
 
@@ -424,6 +425,31 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
       semaphores,
       runner: ghRunner,
       now: () => 1_700_000_000_000,
+    });
+
+    const protectedMember = await trainService.verifyIntegrationTrain({
+      trainId: "protected",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      repoPath,
+      baseBranch: "main",
+      spec,
+      members: [
+        {
+          threadId: "th-m1",
+          checkpointRef: cp1.refName,
+          worktreePath: join(dataDir, "secrets"),
+          verificationRun: run1,
+        },
+      ],
+      dataDir,
+      verifyRoot,
+      processScope: "p8-train",
+    });
+    expect(protectedMember).toMatchObject({
+      status: "error",
+      errorKind: "protected_secret_path",
+      detail: expect.stringContaining("control.key"),
     });
 
     const verified = await verifyTrainWithLinuxSandboxApproval(trainService, {
@@ -1778,4 +1804,18 @@ describe("Phase 8 Integration Train, Linked PRs, Red->Green Proof, and Non-Git W
     expect(prRes.prUrl).toBe("https://github.com/upstreamorg/repo/pull/101");
     expect(prRes.updated).toBe(true);
   }, 30_000);
+});
+
+it("統合ツリーを展開する前に鍵のパスを拒否する", async () => {
+  const repoPath = makeTempDir("ap-key-repo-");
+  const targetWorkspaceDir = makeTempDir("ap-key-stage-");
+  runGitSync(repoPath, ["init", "-q"]);
+  mkdirSync(join(repoPath, "secrets"));
+  writeFileSync(join(repoPath, "secrets/control.key"), "fixture");
+  runGitSync(repoPath, ["add", "-f", "secrets/control.key"]);
+  const mergedTreeHash = runGitSync(repoPath, ["write-tree"]);
+  await expect(
+    materializeMergedTree({ repoPath, mergedTreeHash, targetWorkspaceDir }),
+  ).rejects.toThrow("control.key");
+  expect(() => readFileSync(join(targetWorkspaceDir, "secrets/control.key"))).toThrow();
 });

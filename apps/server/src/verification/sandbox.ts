@@ -35,9 +35,11 @@ import {
   hashVerifiedFileForManifest,
   traverseDirectoryNoSymlinks,
 } from "../media/verified-open.js";
+import { SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import {
   BWRAP_PATH,
   buildLinuxBwrapArgs,
+  DOCKER_SOCKET_HOME_REL_PATHS,
   probeLinuxBwrap,
   SENSITIVE_HOME_REL_PATHS,
 } from "./linux-bwrap.js";
@@ -247,13 +249,6 @@ export function buildSanitizedSandboxEnv(options: {
 }
 
 const DOCKER_SOCKET_ABS_PATHS = ["/var/run/docker.sock", "/private/var/run/docker.sock"] as const;
-
-const DOCKER_SOCKET_HOME_REL_PATHS = [
-  ".docker/run/docker.sock",
-  ".colima/default/docker.sock",
-  ".orbstack/run/docker.sock",
-  ".rd/docker.sock",
-] as const;
 
 export interface BuildMacOsSbplOptions {
   readonly realDataDir: string;
@@ -511,6 +506,18 @@ export async function materializeMergedTree(params: {
       env,
       ...(params.signal ? { signal: params.signal } : {}),
     });
+    // 統合ツリーや通常の検証ツリーに含まれる鍵を展開前に拒否する。
+    const protectedFiles = await execFileAsync(
+      "git",
+      ["ls-files", "-z", "--", ":(icase,glob)**/control.key"],
+      {
+        cwd: repoPath,
+        env,
+        ...(params.signal ? { signal: params.signal } : {}),
+      },
+    );
+    if (protectedFiles.stdout)
+      throw new SandboxConfigurationError("protected_secret_path", SECRET_PATH_DENIAL);
     await execFileAsync("git", ["checkout-index", "-a", "-f", `--prefix=${realTargetDir}/`], {
       cwd: repoPath,
       env,

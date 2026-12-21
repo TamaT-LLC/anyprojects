@@ -17,8 +17,10 @@ import {
   type VerificationSandboxMode,
 } from "@anyprojects/contracts";
 import { MediaCasStore } from "../media/cas-store.js";
+import { overlapsDaemonSecrets, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import type { ApprovedVerificationSnapshot } from "../verification/runner.js";
 import {
+  resolveRealpathOrAncestor,
   resolveSandboxBackend,
   runCommandsInVerificationSandbox,
   sandboxApprovalReason,
@@ -399,6 +401,29 @@ export class IntegrationTrainService {
         conflictingThreadId: null,
         conflictingFiles: [],
         errorKind: "no_commands_for_stage",
+      };
+    }
+
+    const realDataDir = resolveRealpathOrAncestor(input.dataDir);
+    const roots = [repoPath, ...input.members.map((member) => member.worktreePath)];
+    if (
+      roots.some(
+        (root) => root && overlapsDaemonSecrets(resolveRealpathOrAncestor(root), realDataDir),
+      )
+    ) {
+      return {
+        status: "error",
+        adoptable: false,
+        trainRef: null,
+        baseRef: null,
+        baseSha: null,
+        combinedTreeHash: null,
+        verifiedCommitSha: null,
+        verificationRun: null,
+        conflictingThreadId: null,
+        conflictingFiles: [],
+        errorKind: "protected_secret_path",
+        detail: SECRET_PATH_DENIAL,
       };
     }
 
@@ -1080,6 +1105,7 @@ export class IntegrationTrainService {
       conflictingThreadId: null,
       conflictingFiles: [],
       errorKind: execRes.errorKind,
+      ...(execRes.errorKind === "protected_secret_path" ? { detail: SECRET_PATH_DENIAL } : {}),
       ...(harvestedMedia.length > 0 ? { harvestedMedia } : {}),
       ...(harvestWarnings.length > 0 ? { harvestWarnings } : {}),
     };

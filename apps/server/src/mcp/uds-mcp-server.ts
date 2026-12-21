@@ -77,6 +77,7 @@ import {
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
 import { ensurePrivateDir } from "../security/private-dir.js";
+import { isControlKeyName, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 
 const JSONRPC_INVALID_REQUEST = -32600;
 const JSONRPC_METHOD_NOT_FOUND = -32601;
@@ -215,9 +216,7 @@ function optionalBoundedInt(
 }
 
 function hasProtectedSegment(relativePath: string): boolean {
-  return relativePath
-    .split("/")
-    .some((part) => part === ".git" || part.toLowerCase() === "control.key");
+  return relativePath.split("/").some((part) => part === ".git" || isControlKeyName(part));
 }
 
 function hasHiddenSegment(relativePath: string): boolean {
@@ -2501,6 +2500,9 @@ export class UdsMcpServer {
 
     const normalizedSubpath = normalizeVerifiedRelativePath(trimmedSubpath);
     if (!normalizedSubpath) {
+      if (trimmedSubpath.split("/").some(isControlKeyName)) {
+        throw new OrchestratorError("FORBIDDEN", SECRET_PATH_DENIAL);
+      }
       throw new Error(
         `Invalid argument "path": expected repository-relative path without traversal`,
       );
@@ -3228,6 +3230,9 @@ export class UdsMcpServer {
     }
     const normalizedRelPath = normalizeVerifiedRelativePath(rawPath);
     if (!normalizedRelPath) {
+      if (rawPath.split("/").some(isControlKeyName)) {
+        throw new OrchestratorError("FORBIDDEN", SECRET_PATH_DENIAL);
+      }
       return {
         ok: false,
         errorCode: "INVALID_REQUEST",

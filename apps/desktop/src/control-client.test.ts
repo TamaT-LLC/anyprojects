@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,6 +11,7 @@ import {
   encodeControlSocketLine,
   parseControlSocketRequest,
 } from "@anyprojects/contracts";
+import { ServerHandshake } from "@anyprojects/contracts/ipc-auth";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ControlClient, ControlClientError } from "./control-client.js";
 import { makeEvent, makeStatus } from "./test-fixtures.js";
@@ -37,7 +39,14 @@ function respondOk(request: ControlSocketRequest, result: unknown): ControlSocke
   } as ControlSocketServerMessage;
 }
 
-async function startFakeDaemon(name: string): Promise<FakeDaemon> {
+async function startFakeDaemon(
+  name: string,
+  auth?: {
+    key: Buffer;
+    onFrame: (msg: Record<string, string>, socket: Socket) => void;
+    rejectHello?: boolean;
+  },
+): Promise<FakeDaemon> {
   const socketPath = path.join(dir, `${name}.sock`);
   const requests: ControlSocketRequest[] = [];
   const sockets = new Set<Socket>();
@@ -61,6 +70,16 @@ async function startFakeDaemon(name: string): Promise<FakeDaemon> {
   };
   const server: Server = createServer((socket) => {
     sockets.add(socket);
+    const handshake =
+      auth &&
+      new ServerHandshake({
+        channel: "control",
+        lookup: (id) => (id === "control" ? auth.key : undefined),
+        write: (line) => socket.write(line),
+        expire: () => socket.destroy(),
+      });
+    socket.on("close", () => handshake?.close());
+    let ready = !handshake;
     socket.on("close", () => sockets.delete(socket));
     socket.setEncoding("utf8");
     let buffer = "";
@@ -70,6 +89,15 @@ async function startFakeDaemon(name: string): Promise<FakeDaemon> {
       while (index !== -1) {
         const line = buffer.slice(0, index);
         buffer = buffer.slice(index + 1);
+        index = buffer.indexOf("\n");
+        auth?.onFrame(JSON.parse(line), socket);
+        if (!ready && handshake) {
+          if (auth?.rejectHello) continue;
+          const result = handshake.receive(line);
+          if (result === "denied" || result === "legacy") socket.destroy();
+          ready = typeof result === "object";
+          continue;
+        }
         const request = parseControlSocketRequest(line);
         if (request) {
           requests.push(request);
@@ -78,7 +106,6 @@ async function startFakeDaemon(name: string): Promise<FakeDaemon> {
             socket.write(encodeControlSocketLine(reply));
           }
         }
-        index = buffer.indexOf("\n");
       }
     });
   });
@@ -290,6 +317,142 @@ describe("ControlClient over a real Unix domain socket", () => {
       await subscription.close();
       await expect(subscription.closed).resolves.toBeNull();
       await expect.poll(() => daemon.sockets.size).toBe(0);
+    } finally {
+      await client.close();
+      await daemon.close();
+    }
+  });
+});
+
+describe("制御ソケットの相互認証", () => {
+  const key = randomBytes(32);
+  function provision() {
+    const dataDir = path.join(dir, "data");
+    mkdirSync(path.join(dataDir, "secrets"), { recursive: true, mode: 0o700 });
+    const keyPath = path.join(dataDir, "secrets", "control.key");
+    writeFileSync(keyPath, key.toString("hex"), { mode: 0o600 });
+    return { dataDir, keyPath };
+  }
+
+  it("dataDir の外にあるソケットでも要求と購読をそれぞれ v2 で認証する", async () => {
+    const { dataDir, keyPath } = provision();
+    const frames: string[] = [];
+    const daemon = await startFakeDaemon("runtime", {
+      key,
+      onFrame: (msg) => frames.push(msg.kind ?? ""),
+    });
+    const client = new ControlClient({ socketPath: daemon.socketPath, dataDir });
+    try {
+      await client.getStatus();
+      const sub = await client.subscribeNotifications(() => undefined);
+      await sub.close();
+      expect(frames).toEqual([
+        "auth.hello",
+        "auth.prove",
+        "request",
+        "auth.hello",
+        "auth.prove",
+        "request",
+      ]);
+      await client.close();
+      chmodSync(keyPath, 0o644);
+      await expect(client.getStatus()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    } finally {
+      await client.close();
+      await daemon.close();
+    }
+  });
+
+  it.each(["secret", "secretKeyPath"] as const)(
+    "明示的な %s で Windows モードの接続を認証する",
+    async (source) => {
+      const { keyPath } = provision();
+      const frames: string[] = [];
+      const daemon = await startFakeDaemon("explicit", {
+        key,
+        onFrame: (msg) => frames.push(msg.kind ?? ""),
+      });
+      const client = new ControlClient({
+        socketPath: daemon.socketPath,
+        platform: "win32",
+        ...(source === "secret" ? { secret: key } : { secretKeyPath: keyPath }),
+      });
+      try {
+        await client.getStatus();
+        expect(frames).toEqual(["auth.hello", "auth.prove", "request"]);
+        expect(daemon.requests).toHaveLength(1);
+      } finally {
+        await client.close();
+        await daemon.close();
+      }
+    },
+  );
+
+  it.each(["BAD_REQUEST", "UNSUPPORTED_PROTOCOL", "wrong-channel"])(
+    "%s を返す相手には hello 以外を送らず再接続しない",
+    async (error) => {
+      const { dataDir } = provision();
+      const frames: unknown[] = [];
+      const daemon = await startFakeDaemon("rogue", {
+        key,
+        rejectHello: true,
+        onFrame: (msg, socket) => {
+          frames.push(msg);
+          const sn = randomBytes(16);
+          const sp = createHmac("sha256", key)
+            .update("AP-S:mcp")
+            .update(Buffer.from(msg.cn ?? "", "hex"))
+            .update(sn)
+            .digest("hex");
+          const reply =
+            error === "wrong-channel"
+              ? { kind: "auth.challenge", v: 2, sn: sn.toString("hex"), sp }
+              : {
+                  kind: "response",
+                  id: "",
+                  method: null,
+                  ok: false,
+                  error: { code: error, message: "malformed control socket request" },
+                };
+          socket.write(`${JSON.stringify(reply)}\n`);
+        },
+      });
+      const client = new ControlClient({
+        socketPath: daemon.socketPath,
+        platform: "linux",
+        dataDir,
+      });
+      try {
+        await expect(client.shutdown({ force: true })).rejects.toMatchObject({
+          code: "UNAUTHORIZED",
+        });
+        expect(frames).toEqual([
+          {
+            kind: "auth.hello",
+            v: 2,
+            keyId: "control",
+            cn: expect.stringMatching(/^[a-f0-9]{32}$/),
+          },
+        ]);
+      } finally {
+        await client.close();
+        await daemon.close();
+      }
+    },
+  );
+
+  it("鍵のない POSIX だけが v1 を使用し、ソケットの隣の鍵を参照しない", async () => {
+    const daemon = await startFakeDaemon("legacy");
+    mkdirSync(path.join(dir, "secrets"));
+    writeFileSync(path.join(dir, "secrets/control.key"), "broken");
+    const options = { socketPath: daemon.socketPath, dataDir: path.join(dir, "old") };
+    const client = new ControlClient(options);
+    try {
+      await client.getStatus();
+      await expect(
+        new ControlClient({ ...options, platform: "win32" }).getStatus(),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+      expect(daemon.requests).toHaveLength(1);
     } finally {
       await client.close();
       await daemon.close();

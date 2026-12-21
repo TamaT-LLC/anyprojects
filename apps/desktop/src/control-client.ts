@@ -1,5 +1,5 @@
 import { createConnection, type Socket } from "node:net";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   type ControlSocketErrorCode,
   type ControlSocketMethod,
@@ -54,6 +54,7 @@ export type SocketFactory = (socketPath: string) => Socket | null;
 export interface ControlClientOptions {
   readonly dataDir?: string;
   readonly secretKeyPath?: string;
+  readonly secret?: Buffer;
   readonly loadSecret?: () => Promise<Buffer | null> | Buffer | null;
   readonly platform?: NodeJS.Platform;
   readonly allowPosixV1Fallback?: boolean;
@@ -117,43 +118,35 @@ class ControlConnection {
     }
     if (!secret && !options.allowPosixV1Fallback)
       throw new ControlClientError("UNAUTHORIZED", "Missing control key");
-    const connect = () =>
-      new Promise<Socket>((resolve, reject) => {
-        const socket = createSocket(options.socketPath);
-        if (!socket) {
-          reject(
-            new ControlClientError("CONNECT_FAILED", "ENOENT: daemon endpoint not published yet"),
-          );
-          return;
-        }
-        const fail = (message: string) => {
-          clearTimeout(timer);
-          socket.removeAllListeners();
-          socket.destroy();
-          reject(new ControlClientError("CONNECT_FAILED", message));
-        };
-        const timer = setTimeout(
-          () => fail(`connect to ${options.socketPath} timed out`),
-          options.connectTimeoutMs,
+    const socket = await new Promise<Socket>((resolve, reject) => {
+      const socket = createSocket(options.socketPath);
+      if (!socket) {
+        reject(
+          new ControlClientError("CONNECT_FAILED", "ENOENT: daemon endpoint not published yet"),
         );
-        socket.once("error", (error) => fail(`connect to ${options.socketPath}: ${error.message}`));
-        socket.once("connect", () => {
-          clearTimeout(timer);
-          socket.removeAllListeners("error");
-          resolve(socket);
-        });
+        return;
+      }
+      const fail = (message: string) => {
+        clearTimeout(timer);
+        socket.removeAllListeners();
+        socket.destroy();
+        reject(new ControlClientError("CONNECT_FAILED", message));
+      };
+      const timer = setTimeout(
+        () => fail(`connect to ${options.socketPath} timed out`),
+        options.connectTimeoutMs,
+      );
+      socket.once("error", (error) => fail(`connect to ${options.socketPath}: ${error.message}`));
+      socket.once("connect", () => {
+        clearTimeout(timer);
+        socket.removeAllListeners("error");
+        resolve(socket);
       });
-    const socket = await connect();
+    });
     if (secret) {
-      const result = await authenticateClient(
-        socket,
-        "control",
-        { keyId: "control", secret },
-        options.allowPosixV1Fallback,
-      ).catch(() => {
+      await authenticateClient(socket, "control", { keyId: "control", secret }).catch(() => {
         throw new ControlClientError("UNAUTHORIZED", "Control authentication failed");
       });
-      if (result === "legacy") return new ControlConnection(await connect(), options);
     }
     return new ControlConnection(socket, options);
   }
@@ -382,6 +375,9 @@ export class ControlClient implements DaemonControl {
 
   constructor(options: ControlClientOptions) {
     let nextRequestSeq = 0;
+    const keyPath =
+      options.secretKeyPath ??
+      (options.dataDir !== undefined ? join(options.dataDir, "secrets", "control.key") : undefined);
     this.options = {
       socketPath: options.socketPath,
       allowPosixV1Fallback:
@@ -389,13 +385,12 @@ export class ControlClient implements DaemonControl {
         options.platform !== "win32" &&
         !isWindowsNamedPipePath(options.socketPath) &&
         options.allowPosixV1Fallback !== false,
-      loadSecret:
-        options.loadSecret ??
-        (() =>
-          readControlSecret(
-            options.secretKeyPath ??
-              join(options.dataDir ?? dirname(options.socketPath), "secrets", "control.key"),
-          )),
+      // 接続先は XDG_RUNTIME_DIR や一時ディレクトリにも移る。鍵は毎回 dataDir から読む。
+      loadSecret: async () => {
+        if (options.secret !== undefined) return options.secret;
+        if (keyPath !== undefined) return readControlSecret(keyPath);
+        return options.loadSecret?.() ?? null;
+      },
       requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_CONTROL_REQUEST_TIMEOUT_MS,
       connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONTROL_CONNECT_TIMEOUT_MS,
       createRequestId:

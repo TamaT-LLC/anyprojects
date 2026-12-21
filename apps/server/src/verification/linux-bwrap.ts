@@ -52,6 +52,13 @@ interface LinuxBwrapOptions {
   runtimeDir?: string;
 }
 
+export const DOCKER_SOCKET_HOME_REL_PATHS = [
+  ".docker/run/docker.sock",
+  ".colima/default/docker.sock",
+  ".orbstack/run/docker.sock",
+  ".rd/docker.sock",
+] as const;
+
 export const SENSITIVE_HOME_REL_PATHS = [
   ".ssh",
   ".aws",
@@ -89,10 +96,14 @@ export function buildLinuxBwrapArgs(options: LinuxBwrapOptions): string[] {
     default:
       throw new Error("Unknown network mode");
   }
+  // full でも共有するのはネットワーク名前空間だけ。dataDir の local-ws.token と
+  // secrets/control.key は隠す。control.sock と mcp.sock は dataDir、XDG_RUNTIME_DIR、
+  // 長いパス用の /tmp のいずれでも隠し、個別指定やリンク先もマスクする。
   const masks = new Map<string, boolean>();
   for (const path of [
     options.realDataDir,
     ...(runtime && isAbsolute(runtime) ? [runtime] : []),
+    ...DOCKER_SOCKET_HOME_REL_PATHS.map((name) => join(home, name)),
     ...SENSITIVE_HOME_REL_PATHS.map((name) => join(home, name)),
     "/var/run/docker.sock",
     "/run/docker.sock",

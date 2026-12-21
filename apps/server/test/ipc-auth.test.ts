@@ -1,19 +1,19 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { chmod, mkdtemp, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ControlClient } from "./desktop/src/control-client.js";
-import { forwardUdsRequest, PersistentUdsTransport } from "./mcp-bridge/src/bridge-cli.js";
-import { UdsMcpServer, validateUdsSocketPathLength } from "./server/src/mcp/uds-mcp-server.js";
-import {
-  ControlSocketServer,
-  DesktopNotificationHub,
-} from "./server/src/runtime/control-socket.js";
-import { evaluatePermissionPolicy } from "./server/src/runtime/session-manager.js";
-import { loadOrCreateControlSecret } from "./server/src/security/control-secret.js";
+import { authenticateClient } from "@anyprojects/contracts/ipc-auth";
+import { forwardUdsRequest, PersistentUdsTransport } from "@anyprojects/mcp-bridge/cli";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { computeLiveWorkspaceManifest } from "../src/git/workspace-manifest.js";
+import { UdsMcpServer, validateUdsSocketPathLength } from "../src/mcp/uds-mcp-server.js";
+import { openVerifiedFile } from "../src/media/verified-open.js";
+import { ControlSocketServer, DesktopNotificationHub } from "../src/runtime/control-socket.js";
+import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
+import { loadOrCreateControlSecret } from "../src/security/control-secret.js";
+import { SECRET_PATH_DENIAL } from "../src/security/secret-paths.js";
 
 let dir: string;
 let path: string;
@@ -117,34 +117,98 @@ it("信頼済みでも鍵と secrets ディレクトリの参照を許可しな�
   ).not.toThrow();
 });
 
-it("ControlClient は v2 必須のサーバーで要求と購読の両接続を認証する", async () => {
-  await start("control");
-  const client = new ControlClient({
-    socketPath: path,
-    platform: "win32",
-    loadSecret: async () => secret,
-  });
-  cleanups.push(() => client.close());
-  expect((await client.getStatus()).phase).toBe("running");
-  const sub = await client.subscribeNotifications(() => undefined);
-  await sub.close();
+it("編集本文や検索パターンに鍵名や絶対パスが含まれても、対象パスだけを判定する", async () => {
+  const secretsDir = join(dir, "secrets");
+  const worktreePath = join(dir, "worktrees", "worker");
+  const key = join(secretsDir, "control.key");
+  await mkdir(worktreePath, { recursive: true });
+  await loadOrCreateControlSecret(dir);
+  await symlink(key, join(worktreePath, "alias"));
+  await symlink(secretsDir, join(worktreePath, "linked"));
+  const policy = (toolName: string, toolKind: string, rawInput: unknown) =>
+    evaluatePermissionPolicy({
+      role: "worker",
+      worktreePath,
+      toolName,
+      toolKind,
+      rawInput,
+      secretsDir,
+      trustLevel: "trusted",
+      permissionMode: "auto_trusted",
+    });
+  const file_path = "client.ts";
+  expect(policy("Edit", "edit", { file_path, old_string: "control.key", new_string: key })).toBe(
+    "auto_allow",
+  );
+  expect(policy("Write", "write", { file_path, content: 'const name = "control.key"' })).toBe(
+    "auto_allow",
+  );
+  expect(policy("grep", "search", { path: ".", pattern: key })).toBe("auto_allow");
+  for (const command of [
+    "rg -n 'control.key' client.ts",
+    "grep -e control.key .",
+    "rg -g '*.ts' control.key .",
+    "git grep control.key",
+  ]) {
+    expect(policy("shell", "execute", { command }), command).toBe("auto_allow");
+  }
+  for (const target of [
+    "secrets/control.key",
+    "alias",
+    "linked/another",
+    "../../secrets/new",
+    key,
+  ]) {
+    expect(policy("Edit", "edit", { file_path: target }), target).toBe("deny_secret");
+    expect(policy("Write", "write", { TargetFile: target }), target).toBe("deny_secret");
+    expect(policy("grep", "search", { pattern: "test", path: target }), target).toBe("deny_secret");
+  }
+  for (const command of [
+    "grep test control.key",
+    "rg -f alias client.ts",
+    "echo text > linked/another",
+    "grep -e pattern alias",
+  ]) {
+    expect(policy("shell", "execute", { command }), command).toBe("deny_secret");
+  }
 });
 
-it("POSIX の v1 接続と鍵の自動検出を併用し、鍵の破損時には v1 に戻さない", async () => {
+it("成果物とマニフェストは鍵を読み込む前に保護理由を返す", async () => {
+  await loadOrCreateControlSecret(dir);
+  expect(
+    await openVerifiedFile({ rootDir: dir, relativePath: "secrets/control.key", maxBytes: 128 }),
+  ).toMatchObject({ ok: false, message: SECRET_PATH_DENIAL });
+  await expect(computeLiveWorkspaceManifest(dir)).rejects.toThrow(SECRET_PATH_DENIAL);
+  const link = join(dir, "linked");
+  await symlink(join(dir, "secrets"), link);
+  await expect(computeLiveWorkspaceManifest(link, dir)).rejects.toThrow(SECRET_PATH_DENIAL);
+  const worktree = join(dir, "worker");
+  await mkdir(worktree);
+  await writeFile(join(worktree, "code.ts"), 'const name = "control.key"');
+  expect((await computeLiveWorkspaceManifest(worktree, dir)).fileCount).toBe(1);
+});
+
+it("同じ POSIX サーバーで認証済み接続と旧クライアントの要求を処理する", async () => {
   const key = await loadOrCreateControlSecret(dir);
   await start("control", "linux", 5000, key);
-  const v1 = new ControlClient({ socketPath: path, loadSecret: () => null });
-  const v2 = new ControlClient({ socketPath: path, allowPosixV1Fallback: false });
-  cleanups.push(
-    () => v1.close(),
-    () => v2.close(),
-  );
-  expect((await v1.getStatus()).phase).toBe("running");
-  expect((await v2.getStatus()).phase).toBe("running");
-  await chmod(join(dir, "secrets/control.key"), 0o644);
-  await expect(new ControlClient({ socketPath: path }).getStatus()).rejects.toMatchObject({
-    code: "UNAUTHORIZED",
-  });
+  for (const legacy of [true, false]) {
+    const socket = connect(path);
+    try {
+      await once(socket, "connect");
+      if (!legacy) await authenticateClient(socket, "control", { keyId: "control", secret: key });
+      const line = once(createInterface({ input: socket }), "line");
+      socket.write(encode(status));
+      expect(JSON.parse((await line)[0]).result.phase).toBe("running");
+    } finally {
+      socket.destroy();
+    }
+  }
+});
+
+it("Windows のブリッジは旧トークンを送らない", async () => {
+  await expect(
+    forwardUdsRequest(path, { ...init, token: "legacy" }, 2000, "win32"),
+  ).rejects.toThrow("UNAUTHORIZED");
 });
 
 it("POSIX でも発行済み MCP トークンを平文で送る v1 要求を受け付けない", async () => {
@@ -176,43 +240,33 @@ it("MCP の単発・持続接続で認証し、接続後の失効も検出する
   }
 });
 
-it.each(["control", "mcp"] as const)(
-  "%s は別チャネルのサーバー証明を拒否し、hello だけを送る",
-  async (channel) => {
-    const received: unknown[] = [];
-    await fake((msg, socket) => {
-      received.push(msg);
-      const sn = randomBytes(16);
-      const sp = createHmac("sha256", secret)
-        .update(channel === "control" ? "AP-S:mcp" : "AP-S:control")
-        .update(Buffer.from(msg.cn ?? "", "hex"))
-        .update(sn)
-        .digest("hex");
-      socket.write(encode({ kind: "auth.challenge", v: 2, sn: sn.toString("hex"), sp }));
-    });
-    if (channel === "control") {
-      const client = new ControlClient({ socketPath: path, loadSecret: () => secret });
-      await expect(client.shutdown({ force: true })).rejects.toMatchObject({
-        code: "UNAUTHORIZED",
-      });
-    } else {
-      const bridge = new PersistentUdsTransport(path);
-      try {
-        await expect(bridge.request(init, 2000)).rejects.toThrow("UNAUTHORIZED");
-      } finally {
-        bridge.close();
-      }
-    }
-    expect(received).toEqual([
-      {
-        kind: "auth.hello",
-        v: 2,
-        keyId: channel === "control" ? "control" : token.slice(0, 32),
-        cn: expect.stringMatching(/^[a-f0-9]{32}$/),
-      },
-    ]);
-  },
-);
+it("MCP は control のサーバー証明を拒否し、hello だけを送る", async () => {
+  const received: unknown[] = [];
+  await fake((msg, socket) => {
+    received.push(msg);
+    const sn = randomBytes(16);
+    const sp = createHmac("sha256", secret)
+      .update("AP-S:control")
+      .update(Buffer.from(msg.cn ?? "", "hex"))
+      .update(sn)
+      .digest("hex");
+    socket.write(encode({ kind: "auth.challenge", v: 2, sn: sn.toString("hex"), sp }));
+  });
+  const bridge = new PersistentUdsTransport(path);
+  try {
+    await expect(bridge.request(init, 2000)).rejects.toThrow("UNAUTHORIZED");
+  } finally {
+    bridge.close();
+  }
+  expect(received).toEqual([
+    {
+      kind: "auth.hello",
+      v: 2,
+      keyId: token.slice(0, 32),
+      cn: expect.stringMatching(/^[a-f0-9]{32}$/),
+    },
+  ]);
+});
 
 it.each(["control", "mcp"] as const)(
   "%s は不正な cp・後続 RPC・Windows の v1 を拒否する",
@@ -255,52 +309,4 @@ it.each(["control", "mcp"] as const)("%s は認証前の長大な行と無応答
   });
   sockets[0]?.write("あ".repeat(1366));
   await Promise.all(closed);
-});
-
-it.each(["linux", "win32"] as const)("%s の旧 daemon への再接続条件", async (platform) => {
-  const received: string[] = [];
-  await fake((msg, socket) => {
-    received.push(msg.kind ?? "");
-    socket.write(
-      encode(
-        msg.kind === "auth.hello"
-          ? {
-              kind: "response",
-              id: "",
-              method: null,
-              ok: false,
-              error: { code: "BAD_REQUEST", message: "malformed control socket request" },
-            }
-          : {
-              kind: "response",
-              id: msg.id,
-              method: "status",
-              ok: true,
-              result: { phase: "running" },
-            },
-      ),
-    );
-  });
-  const client = new ControlClient({ socketPath: path, platform, loadSecret: () => secret });
-  cleanups.push(() => client.close());
-  if (platform === "linux") {
-    expect((await client.getStatus()).phase).toBe("running");
-    expect(received).toEqual(["auth.hello", "request"]);
-  } else {
-    await expect(client.getStatus()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-    expect(received).toEqual(["auth.hello"]);
-    const createSocket = vi.fn();
-    await expect(
-      new ControlClient({
-        socketPath: path,
-        platform,
-        createSocket,
-        loadSecret: () => null,
-      }).getStatus(),
-    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-    expect(createSocket).not.toHaveBeenCalled();
-    await expect(
-      forwardUdsRequest(path, { ...init, token: "legacy" }, 2000, platform),
-    ).rejects.toThrow("UNAUTHORIZED");
-  }
 });

@@ -1482,6 +1482,7 @@ export function createAnyProjectsDesktopShell(
   });
 
   const control = new ControlClient({
+    dataDir,
     socketPath: paths.controlSocketPath,
     ...(process.platform === "linux"
       ? {

@@ -15,7 +15,13 @@ import {
 } from "@anyprojects/contracts";
 import { MediaCasStore } from "../media/cas-store.js";
 import {
+  isControlKeyName,
+  overlapsDaemonSecrets,
+  SECRET_PATH_DENIAL,
+} from "../security/secret-paths.js";
+import {
   assertVerificationRootOutsideDataDir,
+  resolveRealpathOrAncestor,
   resolveSandboxBackend,
   runCommandsInVerificationSandbox,
   sandboxApprovalReason,
@@ -54,8 +60,11 @@ export interface LiveWorkspaceManifest {
  */
 export async function computeLiveWorkspaceManifest(
   workspaceDir: string,
+  dataDir?: string,
 ): Promise<LiveWorkspaceManifest> {
   const realRoot = await realpath(resolve(workspaceDir));
+  if (dataDir && overlapsDaemonSecrets(realRoot, resolveRealpathOrAncestor(dataDir)))
+    throw new Error(SECRET_PATH_DENIAL);
   const entries: WorkspaceManifestEntry[] = [];
 
   const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
@@ -67,6 +76,7 @@ export async function computeLiveWorkspaceManifest(
       if (entry.isSymbolicLink()) {
         continue;
       }
+      if (isControlKeyName(entry.name)) throw new Error(SECRET_PATH_DENIAL);
       const absPath = join(dirPath, entry.name);
       const relPath = relPrefix.length > 0 ? `${relPrefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
@@ -108,7 +118,7 @@ async function copyVerifiedManifestEntries(params: {
   for (const entry of params.entries) {
     const srcPath = join(params.sourceRoot, entry.path);
     const srcStat = await lstat(srcPath);
-    if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+    if (srcStat.isSymbolicLink() || !srcStat.isFile() || (await realpath(srcPath)) !== srcPath) {
       throw new Error(`Workspace entry ${entry.path} changed to non-regular file during staging`);
     }
     const dstPath = join(params.targetRoot, entry.path);
@@ -213,7 +223,7 @@ export async function runWorkspaceManifestVerification(
       testGlobs: [],
     });
 
-  const manifest = await computeLiveWorkspaceManifest(options.workspaceDir);
+  const manifest = await computeLiveWorkspaceManifest(options.workspaceDir, options.dataDir);
 
   if (options.commands.length === 0) {
     return {

@@ -929,6 +929,21 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     });
     expect(searchedDotGitFile.isError).toBe(false);
     expect(searchedDotGitFile.payload["matches"]).toEqual([]);
+    const deniedKeySearch = await coordBridge.callTool("search_files", {
+      path: "docs/control.key",
+      query: "test",
+    });
+    expect(deniedKeySearch.isError).toBe(true);
+    expect(deniedKeySearch.payload).toMatchObject({
+      error: "FORBIDDEN",
+      message: expect.stringContaining("control.key"),
+    });
+    const literal = await coordBridge.callTool("search_files", {
+      path: "docs",
+      query: "control.key",
+    });
+    expect(literal.isError).toBe(false);
+
     // Deep directory exceeding maxDepth=8 marks search_files `truncated: true`
     const deepDir = join(repoPath, "docs", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9");
     mkdirSync(deepDir, { recursive: true });

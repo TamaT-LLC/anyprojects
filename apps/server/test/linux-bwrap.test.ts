@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runWorkspaceManifestVerification } from "../src/git/workspace-manifest.js";
 import { buildLinuxBwrapArgs, createBwrapProbe } from "../src/verification/linux-bwrap.js";
@@ -110,6 +110,21 @@ it.each(["none", "loopback", "full"] as const)(
     await writeFile(npm, "secret");
     await symlink(npm, join(home, ".npmrc"));
     await writeFile(docker, "");
+    const sockets = [
+      ".colima/default/docker.sock",
+      ".rd/docker.sock",
+      ".orbstack/run/docker.sock",
+    ].map((name) => join(home, name));
+    for (const path of sockets) {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, "");
+    }
+    await mkdir(join(data, "secrets"));
+    await mkdir(join(runtime, "anyprojects"));
+    await writeFile(join(data, "local-ws.token"), "test");
+    await writeFile(join(data, "secrets/control.key"), "test");
+    const daemonSockets = [join(data, "control.sock"), join(runtime, "anyprojects/mcp.sock")];
+    for (const path of daemonSockets) await writeFile(path, "");
     const args = buildLinuxBwrapArgs({
       realSandboxDir: sandbox,
       cwd: sandbox,
@@ -117,13 +132,14 @@ it.each(["none", "loopback", "full"] as const)(
       realDataDir: data,
       realHomeDir: home,
       runtimeDir: runtime,
-      blockedSocketPaths: [docker],
+      blockedSocketPaths: [docker, ...daemonSockets],
     });
     expect(args.includes("--unshare-net")).toBe(networkMode !== "full");
     expect(args).toContain("--unshare-pid");
     expect(args.slice(-6)).toEqual(["--bind", sandbox, sandbox, "--chdir", sandbox, "--"]);
     for (const path of [ssh, runtime, data]) expect(args[args.indexOf(path) - 1]).toBe("--tmpfs");
-    for (const path of [npm, docker])
+    for (const path of daemonSockets) expect(args).not.toContain(path);
+    for (const path of [npm, docker, ...sockets])
       expect(args.slice(args.indexOf(path) - 2, args.indexOf(path))).toEqual([
         "--ro-bind",
         "/dev/null",

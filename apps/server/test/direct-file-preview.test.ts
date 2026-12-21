@@ -71,6 +71,7 @@ it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ�
       "auth.p8",
       "id_ed25519.pub",
       "local-ws.token",
+      "secrets/control.key",
       "my-credentials.json",
       "secret.json",
       "store.sqlite-wal",
@@ -79,6 +80,16 @@ it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ�
     ]) {
       expect(await read(join(root, name))).toEqual({ kind: "unavailable", reason: "protected" });
     }
+    const protectedFile = join(root, "secrets", "credential.txt");
+    await mkdir(join(root, "secrets"));
+    await writeFile(protectedFile, "private");
+    expect(
+      await readDirectFilePreview(
+        state,
+        { kind: "open", projectId: "p", path: protectedFile },
+        root,
+      ),
+    ).toEqual({ kind: "unavailable", reason: "protected" });
     for (const slot of ["deleted-worker", "coordinator-ro-r"]) {
       const lookup = vi.fn();
       const result = await readDirectFilePreview(
