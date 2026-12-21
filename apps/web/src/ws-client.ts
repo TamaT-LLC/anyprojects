@@ -913,7 +913,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const desktopPicker = getDesktopDirectoryPicker();
     if (desktopPicker) {
       try {
-        const picked = await desktopPicker(options);
+        const { defaultPath, multiple, title } = options;
+        const plainOptions: PickRepositoryDirectoriesOptions = {
+          ...(typeof defaultPath === "string" && defaultPath ? { defaultPath } : {}),
+          ...(typeof multiple === "boolean" ? { multiple } : {}),
+          ...(typeof title === "string" && title ? { title } : {}),
+        };
+        const picked = await desktopPicker(plainOptions);
         if (picked.error) {
           return { supported: false, cancelled: true, paths: [], reason: "error" };
         }

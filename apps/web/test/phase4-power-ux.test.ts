@@ -133,6 +133,24 @@ function makeSnapshot(
 }
 
 describe("Phase 4 Slash Command Parser", () => {
+  it("ローカルフォルダを作業先にでき、Compare の対象は Git のみに絞る", () => {
+    const folder = { id: "docs", kind: "folder" as const, isPrimary: true };
+    const git = { id: "app", isPrimary: false };
+    const arena = "/arena claude,codex Compare";
+    expect(resolveDraftRepository(undefined, [folder], undefined, "/btw Write")).toMatchObject({
+      showTarget: true,
+      repoId: "docs",
+    });
+    expect(resolveDraftRepository(undefined, [folder], undefined, arena)).toMatchObject({
+      showTarget: false,
+      arenaRepoId: undefined,
+    });
+    expect(resolveDraftRepository(undefined, [folder, git], "docs", arena)).toMatchObject({
+      showTarget: true,
+      arenaRepoId: "app",
+    });
+  });
+
   it("切断した Worker は再開せず、新しい下書きの作業先だけを選び直す", () => {
     const worker = { id: "w", repoId: "old" };
     for (const text of ["continue", "/fork copy", "/btw --from w copy"]) {

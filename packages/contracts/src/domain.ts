@@ -243,7 +243,30 @@ export function resolveProjectRepairSettings(
   };
 }
 
+export type ProjectRepositoryKind = "git" | "folder";
+
+export function isLocalFolder(repo: Pick<ProjectRepository, "kind"> | null | undefined): boolean {
+  return repo?.kind === "folder";
+}
+
+/** 正規化済みの接続先を比較する。Git 同士は独立した worktree で作業できる。 */
+export function projectRootConflict(
+  a: Pick<ProjectRepository, "kind" | "rootPath">,
+  b: Pick<ProjectRepository, "kind" | "rootPath">,
+): string | undefined {
+  const left = a.rootPath.replace(/\/+$/, "");
+  const right = b.rootPath.replace(/\/+$/, "");
+  if (left === right) return "This repository or folder is already connected";
+  if (
+    (isLocalFolder(a) || isLocalFolder(b)) &&
+    (left.startsWith(`${right}/`) || right.startsWith(`${left}/`))
+  )
+    return "Folder overlaps with an already connected repository or folder";
+  return undefined;
+}
+
 export interface ProjectRepository {
+  readonly kind?: ProjectRepositoryKind;
   /** 登録時の実体の識別子。未記録の旧データは自動で再接続しない。 */
   readonly checkoutIdentity?: string;
   readonly id: string;

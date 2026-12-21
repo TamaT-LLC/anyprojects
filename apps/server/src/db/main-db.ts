@@ -498,6 +498,7 @@ interface RawRepoRow {
   project_id: string;
   root_path: string;
   checkout_identity: string | null;
+  kind: string;
   default_base_branch: string;
   is_primary: number;
   attached: number;
@@ -892,6 +893,7 @@ function mapRepo(row: RawRepoRow): ProjectRepository {
     id: row.id,
     projectId: row.project_id,
     rootPath: row.root_path,
+    kind: row.kind === "folder" ? "folder" : "git",
     ...(row.checkout_identity ? { checkoutIdentity: row.checkout_identity } : {}),
     defaultBaseBranch: row.default_base_branch,
     isPrimary: row.is_primary !== 0,
@@ -1331,7 +1333,7 @@ export class MainDb {
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
-                  WHERE name IN ('attached', 'checkout_identity')) +
+                  WHERE name IN ('attached', 'checkout_identity', 'kind')) +
                  (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
                   WHERE name IN ('repo_id', 'library_status', 'library_changed_at', 'library_version')) +
@@ -1364,7 +1366,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 58;
+      ) === 59;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1391,6 +1393,7 @@ export class MainDb {
         ensureColumns(this.writer, "project_repositories", [
           ["attached", "INTEGER NOT NULL DEFAULT 1"],
           ["checkout_identity", "TEXT"],
+          ["kind", "TEXT NOT NULL DEFAULT 'git'"],
         ]);
         const addedThreadCols = ensureColumns(this.writer, "threads", [
           ...libraryEntries,

@@ -203,16 +203,18 @@ const ROLE_CONTRACT_READ_ONLY_BTW_BODY =
 export function buildRoleContract(
   role: ThreadRole,
   contractVersion: number,
-  workspace = false,
+  workspace: boolean | "folder" = false,
 ): string {
   const body =
     role === "chat"
       ? ROLE_CONTRACT_CHAT_BODY
       : role === "coordinator"
         ? ROLE_CONTRACT_COORDINATOR_BODY
-        : workspace
-          ? ROLE_CONTRACT_WORKER_WORKSPACE_BODY
-          : ROLE_CONTRACT_WORKER_WORKTREE_BODY;
+        : workspace === "folder"
+          ? "You are a Worker editing the user’s local folder directly. There is no isolated Git worktree or checkpoint. Preserve unrelated files. Call checkpoint({ summary, nextSteps }) at major milestones and finish({ status, summary, nextSteps }) before ending when available."
+          : workspace
+            ? ROLE_CONTRACT_WORKER_WORKSPACE_BODY
+            : ROLE_CONTRACT_WORKER_WORKTREE_BODY;
   return `[Role Contract v${contractVersion}] ${body}`;
 }
 
@@ -247,7 +249,7 @@ export interface PromptComposeInput {
   /** Optional deterministic Rehydration Handoff Packet for the first turn of a new session generation. */
   readonly rehydrationPacket?: string | null;
   /** True for read-only `/btw --read-only` or `/ask` workers so role contract forbids file edits. */
-  readonly workspace?: boolean;
+  readonly workspace?: boolean | "folder";
   readonly readOnly?: boolean;
   /** Optional Phase 7 verification repair preamble injected on `verification_repair` turns. */
   readonly verificationRepairPreamble?: string | null;
@@ -509,7 +511,7 @@ export interface RehydrationPacketInput {
   /** Pre-allocated path where the caller will write `spillContent` if `spilled` is true. */
   readonly spillFilePath?: string | null;
   /** True for read-only `/btw --read-only` / `/ask` workers so rehydration preserves no-edit rules. */
-  readonly workspace?: boolean;
+  readonly workspace?: boolean | "folder";
   readonly readOnly?: boolean;
 }
 
@@ -836,7 +838,10 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
 
   let section4: string;
   if (input.workspace) {
-    section4 = REHYDRATION_WORKSPACE_SECTION4;
+    section4 =
+      input.workspace === "folder"
+        ? "## 4. Filesystem State\nLocal folder. Edits apply directly without Git checkpoints."
+        : REHYDRATION_WORKSPACE_SECTION4;
   } else {
     const fsLines: string[] = ["## 4. Filesystem State"];
     if (input.baseCommit || input.latestCheckpointRef) {
@@ -976,7 +981,7 @@ export interface BriefPacketInput {
   readonly fromWorkerId?: string | null;
   readonly fromCheckpointRef?: string | null;
   /** True for `/ask` or `/btw --read-only` detached quick-answer mode (no worktree / no file edits). */
-  readonly workspace?: boolean;
+  readonly workspace?: boolean | "folder";
   readonly readOnly?: boolean;
   /** Whether the built-in `"anyprojects"` MCP server is available (`enableControlSocket !== false`). Defaults to `true`. */
   readonly mcpAvailable?: boolean;
@@ -1172,7 +1177,7 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
   const section3Lines: string[] = [
     "## 3. /btw Instruction & Resolved @file Mentions",
     `- Worker: ${input.workerTitle} (${input.workerThreadId})`,
-    `- Mode: ${readOnly ? "read-only (detached, no file modifications)" : input.workspace ? "private non-Git workspace" : "isolated worktree"}`,
+    `- Mode: ${readOnly ? "read-only (detached, no file modifications)" : input.workspace === "folder" ? "local folder (direct edits)" : input.workspace ? "private non-Git workspace" : "isolated worktree"}`,
     "",
     "### Verbatim User Prompt",
     input.btwPrompt,

@@ -49,7 +49,11 @@ import {
 } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
-import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
+import {
+  type GitWorktreeService,
+  isCurrentLocalFolder,
+  normalizeBranchName,
+} from "../git/worktree.js";
 import { MediaCasStore } from "../media/cas-store.js";
 import {
   isPathStrictlyInside,
@@ -1313,12 +1317,14 @@ export class UdsMcpServer {
       }
       inherited = target;
     }
-    const repoId =
-      this.commandQueue.selectRepository(
-        grant.projectId,
-        requestedId === undefined ? inherited : requestedId,
-        stateSnapshot,
-      )?.id ?? null;
+    const selectedRepo = this.commandQueue.selectRepository(
+      grant.projectId,
+      requestedId === undefined ? inherited : requestedId,
+      stateSnapshot,
+    );
+    if (selectedRepo?.kind === "folder" && baseBranch)
+      throw new OrchestratorError("INVALID_STATE", "A local folder does not have a base branch.");
+    const repoId = selectedRepo?.id ?? null;
     if (repoId === null && baseBranch) throw new Error("A base branch requires a repository");
     const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
     const promptHash = sha256Hex(prompt);
@@ -1460,7 +1466,12 @@ export class UdsMcpServer {
             baseBranch,
             origin: "spawned",
             permissionId,
-            ...(readOnly ? { readOnly: true, requiresDetachedWorktree: repoId !== null } : {}),
+            ...(readOnly
+              ? {
+                  readOnly: true,
+                  requiresDetachedWorktree: repoId !== null && selectedRepo?.kind !== "folder",
+                }
+              : {}),
             routing,
           },
           beforeCommitHook: (nextState, committedEvents) => {
@@ -1576,6 +1587,11 @@ export class UdsMcpServer {
       requestedRepoId === undefined
         ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
         : this.commandQueue.selectRepository(grant.projectId, requestedRepoId, state);
+    if (repo?.kind === "folder")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Local folder "${repo.rootPath}" does not support Compare. Choose a Git repository.`,
+      );
     if (!repo)
       throw new OrchestratorError("NOT_FOUND", "Connect a repository before starting an Arena");
     const sourceRepo = sourceThread
@@ -1892,7 +1908,7 @@ export class UdsMcpServer {
 
     return {
       workers,
-      repositories: this.commandQueue.getRepositoriesForProject(grant.projectId),
+      repositories: this.commandQueue.describeProjectFolders(grant.projectId),
     };
   }
 
@@ -1903,6 +1919,7 @@ export class UdsMcpServer {
   ): Promise<string | null> {
     const thread = state.threads[threadId];
     const repo = thread?.repoId ? state.repositories[thread.repoId] : undefined;
+    if (repo?.kind === "folder") return null;
     if (!repo || repo.projectId !== thread?.projectId) return provided || null;
     const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId, repo.id);
     const path = worktree?.repoId === repo.id ? worktree.worktreePath : undefined;
@@ -1947,7 +1964,12 @@ export class UdsMcpServer {
       const worktree =
         state.worktrees[workerThreadId] ?? this.mainDb.getThreadWorktree(workerThreadId);
       const repo = worker.repoId ? state.repositories[worker.repoId] : undefined;
-      if (repo && (!worktree || worktree.repoId === repo.id) && existsSync(repo.rootPath)) {
+      if (
+        repo &&
+        repo.kind !== "folder" &&
+        (!worktree || worktree.repoId === repo.id) &&
+        existsSync(repo.rootPath)
+      ) {
         const baseCommit = worktree?.baseCommit ?? repo.defaultBaseBranch;
         const headRef = worker.latestCheckpointRef ?? worktree?.branchName ?? "HEAD";
         try {
@@ -2262,6 +2284,11 @@ export class UdsMcpServer {
       requestedRepoId === undefined
         ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
         : this.commandQueue.selectRepository(grant.projectId, requestedRepoId);
+    if (repo?.kind === "folder")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Folder "${repo.rootPath}" is attached as a local folder without Git; use list_files or search_files instead`,
+      );
     if (!repo || !existsSync(repo.rootPath)) {
       throw new OrchestratorError(
         "NOT_FOUND",
@@ -2301,6 +2328,11 @@ export class UdsMcpServer {
       effectiveRepoId === undefined
         ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
         : this.commandQueue.selectRepository(grant.projectId, effectiveRepoId);
+    if (repo?.kind === "folder")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Folder "${repo.rootPath}" is attached as a local folder without Git; use list_files or search_files instead`,
+      );
     if (!repo || !existsSync(repo.rootPath)) {
       throw new OrchestratorError(
         "NOT_FOUND",
@@ -2392,7 +2424,11 @@ export class UdsMcpServer {
         undefined;
     }
 
-    if (!rawRoot || !existsSync(rawRoot)) {
+    if (
+      !rawRoot ||
+      !existsSync(rawRoot) ||
+      (repo?.kind === "folder" && !isCurrentLocalFolder(repo))
+    ) {
       throw new OrchestratorError(
         "NOT_FOUND",
         `Readable repository or workspace not found for project ${grant.projectId}`,

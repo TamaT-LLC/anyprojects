@@ -42,7 +42,7 @@ export function CompareDialog(props: {
   const disabled = createMemo(
     () =>
       props.blocked ||
-      !props.repositories.some((r) => r.id === repoId()) ||
+      !props.repositories.some((r) => r.kind !== "folder" && r.id === repoId()) ||
       !prompt().trim() ||
       selected().length < 2,
   );

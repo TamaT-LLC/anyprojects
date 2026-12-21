@@ -1268,6 +1268,18 @@ export const en = {
   "General settings": "General settings",
   "Git repositories, worktrees and local files stay on disk.":
     "Git repositories, worktrees and local files stay on disk.",
+  "Select repositories or folders": "Select repositories or folders",
+  "Select repository or folder": "Select repository or folder",
+  "Cannot open folder: {p0}": "Cannot open folder: {p0}",
+  "Local folder": "Local folder",
+  "Local folder — files are edited directly in place (no Git diff or pull requests).":
+    "Local folder — files are edited directly in place (no Git diff or pull requests).",
+  "New Workers use the primary target by default. Workers edit local folders directly.":
+    "New Workers use the primary target by default. Workers edit local folders directly.",
+  "Choose Git repositories or local folders, or start in a private workspace.":
+    "Choose Git repositories or local folders, or start in a private workspace.",
+  "Local repository or folder path": "Local repository or folder path",
+  "Repositories and local folders": "Repositories and local folders",
   "Git repository": "Git repository",
   Guides: "Guides",
   "Help for {p0}": "Help for {p0}",
@@ -3195,6 +3207,18 @@ export const ja = {
   "General settings": "一般設定",
   "Git repositories, worktrees and local files stay on disk.":
     "Git リポジトリ、Worktree、ローカルファイルはディスクに残ります。",
+  "Select repositories or folders": "リポジトリまたはフォルダを選択",
+  "Select repository or folder": "リポジトリまたはフォルダを選択",
+  "Cannot open folder: {p0}": "フォルダを開けません（{p0}）",
+  "Local folder": "ローカルフォルダ",
+  "Local folder — files are edited directly in place (no Git diff or pull requests).":
+    "ローカルフォルダ — フォルダ内のファイルを直接編集します（Git 差分やプルリクエストはありません）。",
+  "New Workers use the primary target by default. Workers edit local folders directly.":
+    "新しい Worker は既定でメインの作業先を使います。ローカルフォルダではファイルを直接編集します。",
+  "Choose Git repositories or local folders, or start in a private workspace.":
+    "Git リポジトリやローカルフォルダを選択できます。何も選ばずに専用ワークスペースで始めることもできます。",
+  "Local repository or folder path": "ローカルリポジトリまたはフォルダのパス",
+  "Repositories and local folders": "リポジトリとローカルフォルダ",
   "Git repository": "Git リポジトリ",
   Guides: "目的別ガイド",
   "Help for {p0}": "{p0} のヘルプ",

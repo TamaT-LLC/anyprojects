@@ -439,6 +439,7 @@ CREATE TABLE IF NOT EXISTS project_repositories (
   project_id TEXT NOT NULL REFERENCES projects(id),
   root_path TEXT NOT NULL,
   checkout_identity TEXT,
+  kind TEXT NOT NULL DEFAULT 'git',
   default_base_branch TEXT NOT NULL,
   is_primary INTEGER NOT NULL DEFAULT 1,
   attached INTEGER NOT NULL DEFAULT 1

@@ -34,6 +34,119 @@ describe("Permission Mode", () => {
       worktreePath,
       rawInput,
     });
+  it("担当外のローカルフォルダでの自動許可は信頼済み Worker と Chat の読み取りと検索に限定する", () => {
+    const worktreePath = fixture(),
+      reference = fixture();
+    const path = join(reference, "file");
+    writeFileSync(path, "example");
+    for (const role of ["worker", "chat"] as const)
+      for (const permissionMode of ALL_PERMISSION_MODES) {
+        for (const toolKind of ["read", "search", "write", "edit", "delete", "move", "execute"]) {
+          const opts = {
+            role,
+            permissionMode,
+            toolName: toolKind,
+            toolKind,
+            worktreePath,
+            protectedFolderRoots: [reference],
+            additionalReadableRoots: [reference],
+            rawInput: toolKind === "execute" ? { command: `touch ${path}` } : { path },
+          };
+          expect(evaluatePermissionPolicy({ ...opts, trustLevel: "trusted" })).toBe(
+            ["read", "search"].includes(toolKind) ? "auto_allow" : "escalate",
+          );
+          expect(evaluatePermissionPolicy({ ...opts, trustLevel: "untrusted" })).toBe("escalate");
+        }
+      }
+  });
+  it("接続先があっても Project Chat はどのモードでも専用の作業領域に書き込める", () => {
+    const worktreePath = fixture();
+    const folder = fixture();
+    for (const permissionMode of ALL_PERMISSION_MODES) {
+      for (const path of ["memo.md", join(worktreePath, "memo.md")]) {
+        expect(
+          evaluatePermissionPolicy({
+            role: "chat",
+            toolKind: "write",
+            toolName: "Write",
+            permissionMode,
+            trustLevel: "trusted",
+            worktreePath,
+            protectedFolderRoots: [folder],
+            rawInput: { path },
+          }),
+        ).toBe("auto_allow");
+      }
+    }
+  });
+  it("auto_trusted は外部コマンドや作業先外の変更を許可し、担当外フォルダを明示した変更は確認する", () => {
+    const worktreePath = fixture();
+    const folder = join(fixture(), "docs folder");
+    mkdirSync(folder);
+    symlinkSync(folder, join(worktreePath, "docs"));
+    symlinkSync(worktreePath, join(folder, "link"));
+    const target = join(folder, "draft.md");
+    for (const role of ["worker", "chat"] as const) {
+      const permission = (toolKind: string, rawInput: unknown) =>
+        evaluatePermissionPolicy({
+          role,
+          toolName: toolKind,
+          toolKind,
+          rawInput,
+          permissionMode: "auto_trusted",
+          trustLevel: "trusted",
+          worktreePath,
+          protectedFolderRoots: [folder],
+        });
+      expect(permission("write", { path: "../outside.md" })).toBe("auto_allow");
+      expect(permission("edit", { path: `${folder}-backup/draft.md` })).toBe("auto_allow");
+      for (const command of [
+        "curl https://example.com",
+        "gh pr view",
+        "pnpm install && git push",
+      ]) {
+        expect(permission("execute", { command })).toBe("auto_allow");
+      }
+      expect(permission("move", { sourcePath: "file", destPath: target })).toBe("escalate");
+      expect(permission("delete", { path: join(folder, "link") })).toBe("escalate");
+      expect(permission("delete", { path: "docs/draft.md" })).toBe("escalate");
+      for (const input of [
+        { command: "gh pr view", cwd: folder },
+        { CommandLine: "pnpm install", WorkDir: "docs" },
+        { command: `curl https://example.com --output="${target}"` },
+        { argv: ["tee", target] },
+        { argv: ["/bin/bash", "-lc", `echo x > "${target}"`] },
+        { executable: "/bin/sh", args: ["-c", `touch "${target}"`] },
+        { command: `curl https://example.com?q=1 --output="${target}"` },
+        { executable: "touch", args: [target] },
+        `echo text > "${target}"`,
+        "cd sub && touch ../docs/note",
+        `touch "${target}"`,
+      ])
+        expect(permission("execute", input), JSON.stringify(input)).toBe("escalate");
+    }
+  });
+  it("担当 Worker のみローカルフォルダ内の変更を自動許可する", () => {
+    const worktreePath = fixture();
+    for (const toolKind of ["write", "edit", "execute"]) {
+      const options = {
+        role: "worker",
+        worktreePath,
+        protectedFolderRoots: [],
+        toolName: toolKind,
+        toolKind,
+        permissionMode: "auto_worktree",
+        trustLevel: "trusted",
+        rawInput:
+          toolKind === "execute"
+            ? { command: "touch draft.txt", cwd: worktreePath }
+            : { path: join(worktreePath, "draft.txt") },
+      } as const;
+      expect(evaluatePermissionPolicy(options)).toBe("auto_allow");
+      expect(evaluatePermissionPolicy({ ...options, readOnly: true })).toBe("deny_coordinator");
+      expect(evaluatePermissionPolicy({ ...options, trustLevel: "untrusted" })).toBe("escalate");
+    }
+  });
   it("Coordinator は作業ツリーがなくても相対パスを読み取り・検索できる", () => {
     for (const toolKind of ["read", "search"]) {
       expect(
@@ -86,9 +199,14 @@ describe("Permission Mode", () => {
       );
     }
     expect(evaluatePermissionPolicy({ ...reviewer, trustLevel: "untrusted" })).toBe("escalate");
-    expect(evaluatePermissionPolicy({ ...reviewer, role: "chat", readOnly: false })).toBe(
-      "escalate",
-    );
+    expect(
+      evaluatePermissionPolicy({
+        ...reviewer,
+        role: "chat",
+        readOnly: false,
+        additionalReadableRoots: [],
+      }),
+    ).toBe("escalate");
     for (const path of [
       join(other, "file"),
       "/etc/hosts",

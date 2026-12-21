@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
 import {
   access,
   lstat,
@@ -17,11 +18,13 @@ import { promisify } from "node:util";
 import type {
   DiffFileEntry,
   DiffFileStatus,
+  ProjectRepository,
   RepositoryVerificationSpec,
   ThreadConflictInfo,
   ThreadDiffPayload,
   VerificationRun,
 } from "@anyprojects/contracts";
+import { projectRootConflict } from "@anyprojects/contracts";
 import {
   BASE_COMMIT_MARKER,
   type CleanupThreadVerificationRefsOptions,
@@ -317,7 +320,97 @@ export function assertSafeGitRefArg(label: string, value: string): void {
   }
 }
 
-/** 同じチェックアウトをシンボリックリンク経由で二重登録しない。 */
+function localFolderIdentity(info: { dev: bigint; ino: bigint }) {
+  return createHash("sha256").update(`folder:${info.dev}:${info.ino}`).digest("hex");
+}
+
+/** 接続後のルート差し替えで、別のディレクトリに読み書きの許可を引き継がない。 */
+export function isCurrentLocalFolder(
+  folder: Pick<ProjectRepository, "rootPath" | "checkoutIdentity">,
+) {
+  try {
+    if (realpathSync(folder.rootPath) !== folder.rootPath) return false;
+    const info = statSync(folder.rootPath, { bigint: true });
+    return (
+      info.isDirectory() &&
+      (!folder.checkoutIdentity || folder.checkoutIdentity === localFolderIdentity(info))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveLocalFolderRoot(
+  rawPath: string,
+  connectedRoots: readonly string[] = [],
+  disallowedRoots: readonly string[] = [],
+) {
+  if (!isAbsolute(rawPath)) throw new Error("Enter the absolute path to a local folder");
+  const rootPath = await realpath(rawPath);
+  const info = await stat(rootPath, { bigint: true });
+  if (!info.isDirectory() || dirname(rootPath) === rootPath)
+    throw new Error("Choose a folder other than the filesystem root");
+  for (const path of disallowedRoots) {
+    const reserved = await realpath(path);
+    if (
+      rootPath === reserved ||
+      rootPath.startsWith(`${reserved}/`) ||
+      reserved.startsWith(`${rootPath}/`)
+    )
+      throw new Error("Local folders cannot overlap AnyProjects internal storage");
+  }
+  for (const path of connectedRoots) {
+    const existing = await realpath(path).catch(() => path);
+    const conflict = projectRootConflict({ kind: "folder", rootPath }, { rootPath: existing });
+    if (conflict) throw new Error(conflict);
+  }
+  return {
+    kind: "folder",
+    rootPath,
+    checkoutIdentity: localFolderIdentity(info),
+    defaultBaseBranch: "",
+  } as const;
+}
+
+export async function resolveProjectFolderOrRepository(
+  rawPath: string,
+  baseBranch: string,
+  connectedRoots: readonly string[],
+  options: { disallowedRoots?: readonly string[] } = {},
+) {
+  if (!isAbsolute(rawPath))
+    throw new Error("Enter the absolute path to a local Git repository or folder");
+
+  const root = await realpath(rawPath).catch(() => {
+    throw new Error(
+      "The local Git repository or folder is unavailable. Check the path and permissions.",
+    );
+  });
+  // Git 管理下ならブランチ検証の失敗をローカルフォルダに読み替えない。
+  const git = await lstat(join(root, ".git")).then(
+    () => true,
+    async () =>
+      execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+        cwd: root,
+        env: { ...createIsolatedGitEnv(), LC_ALL: "C" },
+        timeout: 5000,
+      }).then(
+        () => true,
+        (error) => {
+          if (error.code === 128 && /not a git repository/i.test(error.stderr)) return false;
+          throw error;
+        },
+      ),
+  );
+  if (git)
+    return {
+      kind: "git",
+      ...(await resolveRepositoryRoot(root, baseBranch, connectedRoots)),
+      defaultBaseBranch: baseBranch,
+    } as const;
+  return resolveLocalFolderRoot(root, connectedRoots, options.disallowedRoots);
+}
+
 export async function resolveRepositoryRoot(
   path: string,
   baseBranch: string,

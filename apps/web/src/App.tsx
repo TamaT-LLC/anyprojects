@@ -1669,7 +1669,7 @@ export function App() {
       .join(","),
   );
 
-  const repositories = createMemo<readonly ProjectRepository[]>(() => {
+  const projectFolders = createMemo<readonly ProjectRepository[]>(() => {
     const pid = store.state.projectId;
     if (!pid || pid === CHAT_SCOPE) return EMPTY_REPOSITORIES;
     const matched: ProjectRepository[] = [];
@@ -1686,6 +1686,7 @@ export function App() {
     }
     return matched;
   });
+  const repositories = createMemo(() => projectFolders().filter((repo) => repo.kind !== "folder"));
   const primaryRepository = createMemo(() => {
     const first = repositories()[0];
     return first?.isPrimary ? first : undefined;
@@ -2647,7 +2648,7 @@ export function App() {
 
   const handleRequestDiff = () => {
     const threadId = reviewThread()?.id;
-    if (!threadId) {
+    if (!threadId || !reviewRepository()) {
       return;
     }
     wsClient?.requestDiff(threadId);
@@ -3282,7 +3283,7 @@ export function App() {
             isConnected={isConnected()}
             openNewProjectTick={openNewProjectTick()}
             startWithRepository={startWithRepository()}
-            repositories={repositories()}
+            repositories={projectFolders()}
             projectCreateReset={projectCreateReset()}
             creatingProject={creatingProject()}
             projectCreateError={projectCreateError()}
@@ -3426,7 +3427,7 @@ export function App() {
                   loadingProject={
                     !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
                   }
-                  repositories={repositories()}
+                  repositories={projectFolders()}
                   resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
                   renderSharedFilePreview={renderSharedFilePreview}
                   onOpenTour={openTour}
@@ -3581,7 +3582,7 @@ export function App() {
             epoch={store.state.epoch}
             seq={store.state.seq}
             activeProject={activeProject()}
-            repositories={repositories()}
+            repositories={projectFolders()}
             onRepositoryChange={handleRepositoryChange}
             pickRepositoryDirectory={(options) => {
               if (desktopHostsSnapshot()?.endpoint.isLocal === false) {

@@ -21,6 +21,7 @@ interface RightInspectorHarness {
   readonly resolveModule: (name: string) => void;
   readonly rejectModule: (name: string, err: unknown) => void;
   readonly getLoadCount: (name: string) => number;
+  readonly getPickerOptions: () => object;
   readonly getRepositoryActions: () => readonly unknown[];
   readonly getLastTaskComparisonsCount: () => number;
   readonly dispose: () => void;
@@ -51,7 +52,10 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
 
 let mountInstanceCounter = 0;
 
-async function mountRightInspectorInSolid(initialVisible = true): Promise<RightInspectorHarness> {
+async function mountRightInspectorInSolid(
+  initialVisible = true,
+  localFolder = false,
+): Promise<RightInspectorHarness> {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const webRoot = resolve(testDir, "..");
   const rightInspectorPath = resolve(webRoot, "src/components/RightInspector.tsx");
@@ -142,6 +146,7 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
       const root = createElement("div");
       const [visible, setVisible] = createSignal(initialVisible);
       const [activeTab, setActiveTab] = createSignal("inspector");
+      let pickerOptions;
       const actions = [];
       let lastTaskComparisonsCount = -1;
 
@@ -210,7 +215,7 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
         usedFamilies: [],
         status: "idle",
         readOnly: false,
-        requiresWorktree: true,
+        requiresWorktree: ${!localFolder},
         repoId: "repo-1",
         parentThreadId: null,
         forkFromSeq: null,
@@ -255,7 +260,8 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
         id: "repo-1",
         projectId: "proj-1",
         rootPath: "/repo",
-        defaultBaseBranch: "main",
+        kind: "${localFolder ? "folder" : "git"}",
+        defaultBaseBranch: "${localFolder ? "" : "main"}",
         isPrimary: true,
         checkoutIdentity: "id-1",
         createdAt: 100,
@@ -301,11 +307,11 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
               // Keep the first request intentionally in-flight (never calling _settle)
               actions.push(action);
             },
-            pickRepositoryDirectory: async () => ({
+            pickRepositoryDirectory: async (options) => {pickerOptions=options;return ({
               supported: false,
               cancelled: true,
               paths: [],
-            }),
+            });},
             listDirectory: async (targetPath) =>
               targetPath === "/Users/dev/repos/app-b"
                 ? {
@@ -382,6 +388,7 @@ async function mountRightInspectorInSolid(initialVisible = true): Promise<RightI
           entry.reject(err);
         },
         getLoadCount: (name) => loadCounts.get(name) ?? 0,
+        getPickerOptions:()=>pickerOptions,
         getRepositoryActions: () => actions,
         getLastTaskComparisonsCount: () => lastTaskComparisonsCount,
         dispose: () => {
@@ -880,6 +887,23 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
     }
   });
 
+  it("ローカルフォルダの変更対象には接続先名とパスを表示し、Git 差分を読み込まない", async () => {
+    const harness = await mountRightInspectorInSolid(true, true);
+    try {
+      harness.setActiveTab("diff");
+      await flushMicrotasks();
+      const text = getText(harness.root);
+      expect(text).toContain("Worker 1 · repo");
+      expect(text).toContain("Local folder — files are edited directly in place");
+      expect(text).toContain("/repo");
+      expect(text).not.toContain("Disconnected repository");
+      expect(text).not.toContain("Reconnect this repository");
+      expect(harness.getLoadCount("DiffViewer")).toBe(0);
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it("falls back to daemon folder browser in RepositorySettings when native picker is unsupported", async () => {
     const harness = await mountRightInspectorInSolid();
     try {
@@ -900,9 +924,22 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
       // the daemon host folder browser so the user can pick a PC folder.
       (findButton("Choose folder…")?.props["onClick"] as (() => void) | undefined)?.();
       await flushMicrotasks();
+      expect(Object.getOwnPropertyDescriptor(harness.getPickerOptions(), "title")).toMatchObject({
+        value: "Select repository or folder",
+      });
+      expect(
+        Object.getOwnPropertyDescriptor(harness.getPickerOptions(), "title")?.get,
+      ).toBeUndefined();
       expect(getText(harness.root)).toContain("Folder on daemon host");
-      expect(getText(harness.root)).toContain("Choose a Git repository");
-      expect(findButton("Use this folder")?.props["disabled"]).toBe(true);
+      expect(getText(harness.root)).toContain("Local folder");
+      expect(findButton("Use this folder")?.props["disabled"]).toBe(false);
+
+      (findButton("Use this folder")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
+      expect(getText(harness.root)).toContain("files are edited directly in place");
+      expect(collectNodes(harness.root, (n) => n.props["placeholder"] === "main")).toHaveLength(0);
+      (findButton("Choose folder…")?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
 
       // Navigate into the Git repository folder on the PC host
       (findButton("app-b")?.props["onClick"] as (() => void) | undefined)?.();

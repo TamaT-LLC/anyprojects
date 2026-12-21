@@ -565,7 +565,10 @@ export function buildWorkerThreadInput(
     repoId,
     title: draft.title.trim(),
     preferredEngine: draft.engine,
-    createWorktree: !!repoId && draft.createWorktree,
+    createWorktree:
+      !!repoId &&
+      repositories.find((r) => r.id === repoId)?.kind !== "folder" &&
+      draft.createWorktree,
     ...(model.length > 0 ? { model } : {}),
     ...(effort.length > 0 ? { effort } : {}),
   };
@@ -670,8 +673,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
   } | null>(null);
   const [projectName, setProjectName] = createSignal("");
   const [projectNameEdited, setProjectNameEdited] = createSignal(false);
-  const [paths, setPaths] = createSignal<readonly string[]>([]);
-  const projectPath = () => paths()[0] ?? "";
+  const [paths, setPaths] = createSignal<readonly import("./NewProjectDialog.js").ProjectFolder[]>(
+    [],
+  );
+  const projectPath = () => paths()[0]?.path ?? "";
   const [baseBranch, setBaseBranch] = createSignal("main");
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
@@ -926,7 +931,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
       return;
     }
     const result = props.onCreateProject({
-      additionalRootPaths: paths().slice(1),
+      additionalRootPaths: paths()
+        .slice(1)
+        .map((p) => p.path),
       name,
       rootPath,
       defaultBaseBranch: baseBranch().trim() || "main",
@@ -1639,8 +1646,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <Show
                             when={
                               loaded() &&
-                              props.repositories.length > 0 &&
-                              threadDraft().repoId !== null
+                              props.repositories.some(
+                                (r) =>
+                                  r.kind !== "folder" &&
+                                  (threadDraft().repoId === undefined
+                                    ? r.isPrimary
+                                    : r.id === threadDraft().repoId),
+                              )
                             }
                           >
                             <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
@@ -2229,7 +2241,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               }}
               onPathsChange={(next) => {
                 setPaths(next);
-                const path = next[0] ?? "";
+                const path = next[0]?.path ?? "";
                 if (!projectNameEdited()) setProjectName(inferProjectNameFromPath(path));
               }}
               onBaseBranchInput={setBaseBranch}

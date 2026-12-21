@@ -450,8 +450,22 @@ export function RightInspector(props: RightInspectorProps) {
     props.selectedThreadId ? props.threads[props.selectedThreadId] : undefined,
   );
 
+  const gitRepositories = createMemo(() =>
+    props.repositories.filter((repo) => repo.kind !== "folder"),
+  );
+  const reviewFolder = createMemo(() => {
+    const thread = props.reviewThread;
+    return (
+      thread?.role === "worker" &&
+      props.repositories.find(
+        (repo) =>
+          repo.kind === "folder" &&
+          (thread.repoId === undefined ? repo.isPrimary : thread.repoId === repo.id),
+      )
+    );
+  });
   const hasReviewRepository = createMemo(() =>
-    props.repositories.some((repo) =>
+    gitRepositories().some((repo) =>
       props.reviewThread?.repoId === undefined
         ? repo.isPrimary
         : repo.id === props.reviewThread.repoId,
@@ -601,7 +615,7 @@ export function RightInspector(props: RightInspectorProps) {
     ) {
       return undefined;
     }
-    const repo = resolveThreadRepositoryForEvidence(thread, props.repositories);
+    const repo = resolveThreadRepositoryForEvidence(thread, gitRepositories());
     const spec = repo ? props.verificationSpecs?.[repo.id] : undefined;
     const latestTurn =
       props.activeTurn?.threadId === thread.id
@@ -909,7 +923,7 @@ export function RightInspector(props: RightInspectorProps) {
                 <FormalVerificationPanel
                   request={props.requestVerification}
                   connected={props.isConnected}
-                  repositories={props.repositories}
+                  repositories={gitRepositories()}
                   onDetected={props.onHarnessDetected}
                   workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
                     if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId)) return [];
@@ -995,16 +1009,31 @@ export function RightInspector(props: RightInspectorProps) {
                       )}
                     </Show>
                     <p>
-                      {props.reviewThread?.repoId
-                        ? tr("Reconnect this repository to review changes.")
-                        : tr("Workspace files have no Git diff or pull requests.")}
+                      {reviewFolder()
+                        ? tr(
+                            "Local folder — files are edited directly in place (no Git diff or pull requests).",
+                          )
+                        : props.reviewThread?.repoId
+                          ? tr("Reconnect this repository to review changes.")
+                          : tr("Workspace files have no Git diff or pull requests.")}
                     </p>
-                    <Show when={reviewWorkspacePath()}>
-                      {(path) => (
-                        <div>
-                          <p>{tr("Local folder · Created on first use")}</p>
-                          <code class="block select-all break-all text-zinc-200">{path()}</code>
-                        </div>
+                    <Show
+                      when={reviewFolder()}
+                      fallback={
+                        <Show when={reviewWorkspacePath()}>
+                          {(path) => (
+                            <div>
+                              <p>{tr("Local folder · Created on first use")}</p>
+                              <code class="block select-all break-all text-zinc-200">{path()}</code>
+                            </div>
+                          )}
+                        </Show>
+                      }
+                    >
+                      {(folder) => (
+                        <code class="block select-all break-all text-zinc-200">
+                          {folder().rootPath}
+                        </code>
                       )}
                     </Show>
                   </div>
@@ -1062,7 +1091,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "subs"}>
               <LazyPanelBoundary label={tr("Loading subscriptions…")}>
                 <SubscriptionsPanel
-                  repositories={props.repositories}
+                  repositories={gitRepositories()}
                   projectId={props.activeProject?.id}
                   projectName={props.activeProject?.name}
                   subscriptions={subscriptionsList()}
@@ -1139,7 +1168,7 @@ export function RightInspector(props: RightInspectorProps) {
                   verificationSpecs={props.verificationSpecs}
                   verificationRuns={props.verificationRuns}
                   reviewVerdicts={props.reviewVerdicts}
-                  repositories={props.repositories}
+                  repositories={gitRepositories()}
                   executionPlans={props.executionPlans}
                   executionPlanNodes={props.executionPlanNodes}
                   integrationTrains={props.integrationTrains}
@@ -1243,7 +1272,7 @@ export function RightInspector(props: RightInspectorProps) {
                       <Suspense fallback={<PanelLoadingFallback label={tr("Loading settings…")} />}>
                         <ProjectSettingsExtraFields
                           project={project()}
-                          repositories={props.repositories}
+                          repositories={gitRepositories()}
                           verificationSpecs={props.verificationSpecs}
                           engineCircuits={props.engineCircuits}
                           circuitNowMs={props.circuitNowMs}

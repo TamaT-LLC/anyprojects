@@ -638,7 +638,7 @@ export async function startAnyProjectsServer(
                 pushRoot(worktree?.worktreePath ?? threadRepoRoot);
               } else {
                 const projectRepos = Object.values(state.repositories)
-                  .filter((repo) => repo.projectId === projectId)
+                  .filter((repo) => repo.kind !== "folder" && repo.projectId === projectId)
                   .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
                 for (const repo of projectRepos) {
                   pushRoot(repo.rootPath);

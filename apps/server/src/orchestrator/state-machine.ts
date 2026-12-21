@@ -51,6 +51,7 @@ import {
   type ProofMode,
   type PullRequestInfo,
   projectContextCuration,
+  projectRootConflict,
   type RecordToolCallCompletedCommand,
   type RepositoryVerificationSpec,
   type ReviewIndependence,
@@ -277,6 +278,20 @@ export function selectRepository(
   return repo;
 }
 
+export function selectGitRepository(
+  state: OrchestratorState,
+  projectId: string,
+  repoId?: string | null,
+) {
+  const repo = selectRepository(state, projectId, repoId);
+  if (repo?.kind === "folder")
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Local folders have no Git worktree. Choose a Git repository for this operation.",
+    );
+  return repo;
+}
+
 export function threadRepository(state: OrchestratorState, thread: Thread) {
   return selectRepository(state, thread.projectId, thread.repoId);
 }
@@ -294,6 +309,11 @@ function sameCheckout(
 }
 
 function validateRepository(state: OrchestratorState, repo: ProjectRepository) {
+  for (const id of getStateIndex(state).repoIdsByProject.get(repo.projectId) ?? []) {
+    const existing = state.repositories[id];
+    const conflict = existing && projectRootConflict(repo, existing);
+    if (conflict) throw new OrchestratorError("ALREADY_EXISTS", conflict);
+  }
   const previous = state.detachedRepositories[repo.id];
   if (
     typeof repo.id !== "string" ||
@@ -303,7 +323,10 @@ function validateRepository(state: OrchestratorState, repo: ProjectRepository) {
   ) {
     throw new OrchestratorError("ALREADY_EXISTS", "Repository ID is already in use");
   }
-  if (!repo.rootPath.trim() || !repo.defaultBaseBranch.trim()) {
+  if (
+    !repo.rootPath.trim() ||
+    (repo.kind === "folder" ? repo.defaultBaseBranch !== "" : !repo.defaultBaseBranch.trim())
+  ) {
     throw new OrchestratorError("INVALID_STATE", "Repository path and base branch are required");
   }
 }
@@ -1002,6 +1025,55 @@ function findAssignedTask(
   return undefined;
 }
 
+export function hasActiveWriterOnFolder(
+  state: OrchestratorState,
+  repoId: string,
+  excludeThreadId?: string,
+): boolean {
+  const folder = state.repositories[repoId];
+  if (folder?.kind !== "folder") return false;
+  const index = getStateIndex(state);
+  for (const id of index.threadIdsByProject.get(folder.projectId) ?? []) {
+    const thread = state.threads[id];
+    if (
+      !thread ||
+      id === excludeThreadId ||
+      thread.role !== "worker" ||
+      thread.readOnly ||
+      thread.repoId !== repoId ||
+      thread.status === "archived" ||
+      isHidden(thread)
+    )
+      continue;
+    if (
+      thread.status === "running" ||
+      thread.status === "awaiting_permission" ||
+      index.activeTurnIdsByThread.get(id)?.size ||
+      index.pendingPermissionsByThread.get(id)?.size ||
+      index.pendingElicitationsByThread.get(id)?.size
+    )
+      return true;
+  }
+  return false;
+}
+
+export function folderWriterBusy(state: OrchestratorState, thread: Thread): boolean {
+  return (
+    thread.role === "worker" &&
+    !thread.readOnly &&
+    !!thread.repoId &&
+    hasActiveWriterOnFolder(state, thread.repoId, thread.id)
+  );
+}
+
+function assertFolderWriterAvailable(state: OrchestratorState, thread: Thread) {
+  if (folderWriterBusy(state, thread))
+    throw new OrchestratorError(
+      "THREAD_BUSY",
+      "Another worker is currently editing this local folder. Wait for it to finish before starting another edit turn.",
+    );
+}
+
 export function countRunningWorkers(
   state: OrchestratorState,
   projectId: string,
@@ -1043,6 +1115,8 @@ function hasWorkerCapacityForFailover(
   if (thread.role !== "worker") {
     return true;
   }
+  // 即時の自動切り替えと保留していた引き継ぎで同じ書き込み制約を使う。
+  if (folderWriterBusy(state, thread)) return false;
   const runningCount = countRunningWorkers(state, projectId);
   const occupiesWorkerSlot =
     thread.status === "running" || findActiveTurnForThread(state, threadId) !== undefined;
@@ -6470,11 +6544,13 @@ function buildCreateProjectEvent(
   }
   const repository: ProjectRepository | null = command.rootPath
     ? {
+        kind: command.primaryKind ?? "git",
         id: command.repoId ?? ctx.nextId(),
         projectId: command.projectId,
         rootPath: command.rootPath,
         ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
-        defaultBaseBranch: command.defaultBaseBranch ?? "main",
+        defaultBaseBranch:
+          command.primaryKind === "folder" ? "" : (command.defaultBaseBranch ?? "main"),
         isPrimary: true,
       }
     : null;
@@ -6959,14 +7035,6 @@ export function decide(
       let primaryRepoId = previousId;
       let repository: ProjectRepository;
       if (command.type === "AttachRepository") {
-        const projectRepoIds = index.repoIdsByProject.get(projectId);
-        if (projectRepoIds) {
-          for (const rid of projectRepoIds) {
-            if (state.repositories[rid]?.rootPath === command.rootPath) {
-              throw new OrchestratorError("ALREADY_EXISTS", "This repository is already connected");
-            }
-          }
-        }
         let prior: ProjectRepository | undefined;
         const detachedIds = index.detachedRepoIdsByProject.get(projectId);
         if (detachedIds) {
@@ -6983,11 +7051,12 @@ export function decide(
           projectId,
           rootPath: command.rootPath,
           ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
-          defaultBaseBranch: command.defaultBaseBranch,
+          kind: command.kind ?? "git",
+          defaultBaseBranch: command.kind === "folder" ? "" : command.defaultBaseBranch,
           isPrimary: previousId === null,
         };
         validateRepository(state, repository);
-        primaryRepoId ??= repository.id;
+        if (repository.isPrimary) primaryRepoId = repository.id;
       } else {
         const selected =
           typeof command.repoId === "string" ? state.repositories[command.repoId] : undefined;
@@ -7087,7 +7156,9 @@ export function decide(
       const thread: Thread = {
         id: command.threadId,
         ...(command.role === "worker" ? { repoId: repo?.id ?? null } : {}),
-        ...(repo && command.createWorktree ? { requiresWorktree: true } : {}),
+        ...(repo && repo.kind !== "folder" && command.createWorktree
+          ? { requiresWorktree: true }
+          : {}),
         projectId: command.projectId,
         role: command.role,
         origin: command.origin,
@@ -7125,7 +7196,7 @@ export function decide(
         createdAt: ctx.now,
         payload: { thread },
       });
-      if (command.createWorktree && repo) {
+      if (command.createWorktree && repo && repo.kind !== "folder") {
         outboxEffects.push({
           id: ctx.nextId(),
           projectId: command.projectId,
@@ -7254,6 +7325,7 @@ export function decide(
         );
       }
       threadRepository(state, thread);
+      assertFolderWriterAvailable(state, thread);
       if (thread.status === "archived") {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -10201,7 +10273,19 @@ export function decide(
           : "trusted";
 
       const runningCount = countRunningWorkers(state, command.projectId);
-      const isAtCapacity = runningCount >= project.maxConcurrentWorkers;
+      const repo = selectRepository(state, command.projectId, command.repoId);
+      const readOnly =
+        command.readOnly === true ||
+        effectiveRouting?.slot === "review" ||
+        effectiveRouting?.slot === "explore";
+      const folderBusy = !readOnly && !!repo && hasActiveWriterOnFolder(state, repo.id);
+      const isAtCapacity = runningCount >= project.maxConcurrentWorkers || folderBusy;
+      // 承認待ち同士で相互に待ち続けないよう、信頼されていない重複要求には明示的に応答する。
+      if (effectiveTrustLevel === "untrusted" && folderBusy)
+        throw new OrchestratorError(
+          "THREAD_BUSY",
+          "Another worker is currently editing this local folder. Wait for it to finish before starting another edit turn.",
+        );
       const workerStatus: ThreadStatus =
         effectiveTrustLevel === "untrusted"
           ? "awaiting_permission"
@@ -10209,7 +10293,6 @@ export function decide(
             ? "queued"
             : "running";
 
-      const repo = selectRepository(state, command.projectId, command.repoId);
       const workerThread: Thread = {
         id: command.workerThreadId,
         repoId: repo?.id ?? null,
@@ -10224,9 +10307,11 @@ export function decide(
         preferredModel: command.model ?? null,
         preferredEffort: command.effort ?? null,
         status: workerStatus,
-        ...(repo ? { requiresWorktree: true } : {}),
-        ...(command.readOnly ? { readOnly: true } : {}),
-        ...(command.requiresDetachedWorktree ? { requiresDetachedWorktree: true } : {}),
+        ...(repo && repo.kind !== "folder" ? { requiresWorktree: true } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(repo?.kind !== "folder" && command.requiresDetachedWorktree
+          ? { requiresDetachedWorktree: true }
+          : {}),
         ...(effectiveRouting ? { routing: effectiveRouting } : {}),
         remindAt: null,
         finishSummary: null,
@@ -10340,7 +10425,7 @@ export function decide(
           events,
         );
       } else {
-        if (repo) {
+        if (repo && repo.kind !== "folder") {
           outboxEffects.push({
             id: ctx.nextId(),
             projectId: command.projectId,
@@ -10853,8 +10938,6 @@ export function decide(
             : "Side Task");
 
       const runningCount = countRunningWorkers(state, command.projectId);
-      const isAtCapacity = runningCount >= project.maxConcurrentWorkers;
-      const workerStatus: ThreadStatus = isAtCapacity ? "queued" : "running";
 
       const fromThread = command.fromThreadId ? state.threads[command.fromThreadId] : undefined;
       if (command.fromThreadId && (!fromThread || fromThread.projectId !== command.projectId)) {
@@ -10884,7 +10967,11 @@ export function decide(
           "A stacked worker must use the source repository",
         );
       }
-      if (fromThread && !repo)
+      const isAtCapacity =
+        runningCount >= project.maxConcurrentWorkers ||
+        (!readOnly && !!repo && hasActiveWriterOnFolder(state, repo.id));
+      const workerStatus: ThreadStatus = isAtCapacity ? "queued" : "running";
+      if (fromThread && (!repo || repo.kind === "folder"))
         throw new OrchestratorError("INVALID_STATE", "Stacking requires a Git checkpoint");
       const workerThread: Thread = {
         id: command.workerThreadId,
@@ -10901,8 +10988,10 @@ export function decide(
         preferredEffort: command.effort ?? null,
         status: workerStatus,
         readOnly,
-        ...(repo && (!readOnly || fromCommit !== undefined) ? { requiresWorktree: true } : {}),
-        ...(readOnly && fromCommit !== undefined && command.fromThreadId
+        ...(repo && repo.kind !== "folder" && (!readOnly || fromCommit !== undefined)
+          ? { requiresWorktree: true }
+          : {}),
+        ...(repo?.kind !== "folder" && readOnly && fromCommit !== undefined && command.fromThreadId
           ? { requiresDetachedWorktree: true }
           : {}),
         remindAt: null,
@@ -11021,7 +11110,7 @@ export function decide(
         payload: { item: inboxItem, supersededItemIds, pendingCount },
       });
 
-      if (!readOnly && repo) {
+      if (!readOnly && repo && repo.kind !== "folder") {
         outboxEffects.push({
           id: ctx.nextId(),
           projectId: command.projectId,
@@ -11037,7 +11126,7 @@ export function decide(
               : {}),
           },
         });
-      } else if (readOnly && fromCommit !== undefined && repo) {
+      } else if (readOnly && fromCommit !== undefined && repo && repo.kind !== "folder") {
         outboxEffects.push({
           id: ctx.nextId(),
           projectId: command.projectId,
@@ -11154,7 +11243,7 @@ export function decide(
           ? (command.fromCommit ?? undefined)
           : (command.fromCommit ?? sourceThread.latestCheckpointRef ?? undefined);
       const repo = threadRepository(state, sourceThread);
-      if (command.fromSeq !== undefined && !fromCommit && repo) {
+      if (command.fromSeq !== undefined && !fromCommit && repo && repo.kind !== "folder") {
         throw new OrchestratorError(
           "INVALID_STATE",
           `Cannot fork thread ${command.sourceThreadId} from sequence ${command.fromSeq}: no checkpoint or base commit found at or before seq ${command.fromSeq}`,
@@ -11164,7 +11253,7 @@ export function decide(
       const title = command.title?.trim() || `Fork: ${sourceThread.title}`;
 
       const forkedThread: Thread = {
-        ...(repo ? { requiresWorktree: true } : {}),
+        ...(repo && repo.kind !== "folder" ? { requiresWorktree: true } : {}),
         repoId: repo?.id ?? null,
         id: command.newThreadId,
         projectId: command.projectId,
@@ -11231,7 +11320,7 @@ export function decide(
         payload: { task },
       });
 
-      if (repo) {
+      if (repo && repo.kind !== "folder") {
         outboxEffects.push({
           id: ctx.nextId(),
           projectId: command.projectId,
@@ -11323,8 +11412,8 @@ export function decide(
 
       const repo =
         command.repoId === undefined
-          ? threadRepository(state, sourceThread)
-          : selectRepository(state, command.projectId, command.repoId);
+          ? selectGitRepository(state, command.projectId, sourceThread.repoId)
+          : selectGitRepository(state, command.projectId, command.repoId);
       if (!repo)
         throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
       const arena: ArenaGroup = {
@@ -12408,6 +12497,7 @@ export function decide(
         );
       }
       threadRepository(state, thread);
+      assertFolderWriterAvailable(state, thread);
       if (thread.status === "archived") {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -13013,7 +13103,7 @@ export function decide(
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       if (!repo) {
         throw new OrchestratorError(
           "NOT_FOUND",
@@ -13199,7 +13289,7 @@ export function decide(
           `Thread ${thread.id} has no Git repository (unverifiable)`,
         );
       }
-      const repo = selectRepository(state, command.projectId, effectiveRepoId);
+      const repo = selectGitRepository(state, command.projectId, effectiveRepoId);
       const repoSpec = repo ? getRepoVerificationSpec(state, repo.id) : undefined;
       if (!repo || !repoSpec) {
         throw new OrchestratorError(
@@ -14154,6 +14244,7 @@ export function decide(
                 `sync_and_repair for decision ${decision.id} requires base merge preparation to succeed first.`,
               );
             }
+            assertFolderWriterAvailable(state, targetThread);
             if (findActiveTurnForThread(state, targetThread.id)) {
               throw new OrchestratorError(
                 "THREAD_BUSY",
@@ -14540,6 +14631,7 @@ export function decide(
               ) {
                 continue;
               }
+              assertFolderWriterAvailable(workingState, target);
               const turnId = ctx.nextId();
               const msgId = ctx.nextId();
               const ordinal = getNextOrdinal(workingState, tid);
@@ -14981,6 +15073,7 @@ export function decide(
                 `Cannot steer archived thread ${targetThread.id}.`,
               );
             }
+            assertFolderWriterAvailable(state, targetThread);
             if (findActiveTurnForThread(state, targetThread.id)) {
               throw new OrchestratorError(
                 "THREAD_BUSY",
@@ -15409,7 +15502,7 @@ export function decide(
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       if (!repo) {
         throw new OrchestratorError("NOT_FOUND", `Repository ${command.repoId} not found`);
       }
@@ -17352,6 +17445,7 @@ export function decide(
           `Worker thread ${command.workerThreadId} not found in project ${command.projectId}`,
         );
       }
+      assertFolderWriterAvailable(state, worker);
       if (worker.status === "archived" || worker.status === "awaiting_permission") {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -18406,7 +18500,7 @@ export function decide(
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
-      const repo = selectRepository(state, command.projectId, command.repoId);
+      const repo = selectGitRepository(state, command.projectId, command.repoId);
       if (!repo) {
         throw new OrchestratorError(
           "INVALID_STATE",

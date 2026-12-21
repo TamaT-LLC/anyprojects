@@ -14,6 +14,7 @@ import type {
   PermissionDecision,
   PermissionMode,
   PermissionOrigin,
+  ProjectRepositoryKind,
   PullRequestInfo,
   SharedContextAuthorRole,
   SharedContextCurationProposal,
@@ -126,7 +127,12 @@ export interface MoveChatCommand {
 export const MAX_INITIAL_REPOSITORIES = 64;
 
 export interface CreateProjectCommand {
-  readonly additionalRepositories?: readonly { rootPath: string; checkoutIdentity: string }[];
+  readonly primaryKind?: ProjectRepositoryKind;
+  readonly additionalRepositories?: readonly {
+    rootPath: string;
+    checkoutIdentity: string;
+    kind?: ProjectRepositoryKind;
+  }[];
   readonly type: "CreateProject";
   readonly checkoutIdentity?: string;
   readonly projectId: string;
@@ -141,6 +147,7 @@ export interface CreateProjectCommand {
 }
 
 export interface AttachRepositoryCommand {
+  readonly kind?: ProjectRepositoryKind;
   readonly type: "AttachRepository";
   readonly checkoutIdentity?: string;
   readonly projectId: string;

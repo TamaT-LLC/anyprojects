@@ -1333,11 +1333,22 @@ describe("Native repository directory picker", () => {
       anyprojectsDesktop: { pickRepositoryDirectories: picker },
     };
     try {
-      const result = await client.pickRepositoryDirectories({
-        defaultPath: "/Users/dev",
-        multiple: true,
-        title: "Select Git repositories",
-      });
+      const result = await client.pickRepositoryDirectories(
+        new Proxy(
+          {
+            defaultPath: "/Users/dev",
+            multiple: true,
+            get title() {
+              return "Select Git repositories";
+            },
+            ignored: () => {},
+          },
+          {},
+        ),
+      );
+      const passed = (picker.mock.calls[0] as unknown[])[0];
+      expect(Object.getOwnPropertyDescriptor(passed, "title")?.get).toBeUndefined();
+      expect(structuredClone(passed)).toEqual(passed);
       expect(result).toEqual({
         supported: true,
         cancelled: false,
@@ -1348,6 +1359,17 @@ describe("Native repository directory picker", () => {
         multiple: true,
         title: "Select Git repositories",
       });
+      picker.mockImplementationOnce(async () => ({ cancelled: true, paths: [], error: true }));
+      picker.mockImplementationOnce(() => {
+        throw new Error("contextBridge");
+      });
+      for (let i = 0; i < 2; i++)
+        expect(await client.pickRepositoryDirectories()).toEqual({
+          supported: false,
+          cancelled: true,
+          paths: [],
+          reason: "error",
+        });
       expect(socket.sent.filter((f) => f.t === "requestPickRepositoryDirectories")).toHaveLength(0);
     } finally {
       if (origWindow === undefined) {
