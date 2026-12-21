@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { isCommandAllowedForAuthContext } from "@anyprojects/contracts";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createResumeActions } from "./App.js";
 import { RESUME_INTERRUPTED_TURN_PROMPT } from "./components/ChatTimeline.js";
 
@@ -110,9 +110,13 @@ document.body.textContent=sent.join(",");
 `;
 
 it.skipIf(!chrome)("Chrome で個別・一括再開と差分ゼロの比較終了をクリックする", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "resume-chrome-"));
+  onTestFinished(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
   const server = await createServer({
     configFile: false,
     root: fileURLToPath(new URL("../", import.meta.url)),
+    // 並行する SSR テストの依存再最適化で Chrome が読み込むファイルが消えないようにする。
+    cacheDir: join(temp, "vite"),
     server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
     plugins: [
       solid(),
@@ -136,7 +140,6 @@ it.skipIf(!chrome)("Chrome で個別・一括再開と差分ゼロの比較終�
       },
     ],
   });
-  const profile = await mkdtemp(join(tmpdir(), "resume-chrome-"));
   try {
     await server.listen();
     const { stdout } = await promisify(execFile)(
@@ -145,7 +148,7 @@ it.skipIf(!chrome)("Chrome で個別・一括再開と差分ゼロの比較終�
         "--headless",
         "--no-first-run",
         "--disable-background-networking",
-        `--user-data-dir=${profile}`,
+        `--user-data-dir=${join(temp, "profile")}`,
         "--dump-dom",
         `${server.resolvedUrls?.local[0]}fixture`,
       ],
@@ -154,6 +157,5 @@ it.skipIf(!chrome)("Chrome で個別・一括再開と差分ゼロの比較終�
     expect(stdout.slice(stdout.indexOf("<body"))).toContain("<body>a,b,c,arena</body>");
   } finally {
     await server.close();
-    await rm(profile, { recursive: true, force: true, maxRetries: 3 });
   }
 });
