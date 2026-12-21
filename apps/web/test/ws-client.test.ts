@@ -63,8 +63,9 @@ describe("WorkspaceWsClient", () => {
         return socket;
       },
     });
-    const snapshot = (projectId: string, seq: number): ServerFrame => ({
+    const snapshot = (projectId: string, seq: number, requestId?: string): ServerFrame => ({
       t: "snapshot",
+      ...(requestId !== undefined ? { requestId } : {}),
       epoch: "ep",
       seq,
       state: {
@@ -113,34 +114,140 @@ describe("WorkspaceWsClient", () => {
         client.sendPrompt({ projectId: CHAT_SCOPE, threadId: "chat-1", text: "once" }).sent,
       ).toBe(true);
 
+      // Foreground resume on a healthy open socket sends a full snapshot probe on the SAME socket
+      // instead of tearing down the connection, while keeping writes held until the matching snapshot arrives.
       doc.hidden = true;
       visibility.dispatchEvent(new Event("visibilitychange"));
       first.simulateMessage(snapshot(CHAT_SCOPE, 2));
       expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      const sentBeforeResume = first.sent.length;
       doc.hidden = false;
       visibility.dispatchEvent(new Event("visibilitychange"));
-      const next = sockets[1];
-      if (!next) throw new Error("Expected the foreground reconnection");
-      next.simulateOpen();
+      expect(sockets).toHaveLength(1);
       expect(client.isMobileWorkspaceCurrent()).toBe(false);
-      next.simulateMessage(snapshot("other", 3));
+      const resumeSubscribe = first.sent.at(-1);
+      expect(resumeSubscribe?.t).toBe("subscribe");
+      if (resumeSubscribe?.t !== "subscribe" || !resumeSubscribe.requestId) {
+        throw new Error("Expected foreground resume subscribe frame with requestId");
+      }
+      expect(resumeSubscribe.epoch).toBeUndefined();
+      expect(resumeSubscribe.lastSeq).toBeUndefined();
+      // Duplicate visible events coalesce without sending duplicate probes
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      expect(first.sent).toHaveLength(sentBeforeResume + 1);
+
+      // Unrelated project, mismatched requestId, or synchronous pre-resume snapshot must NOT lift barrier
+      first.simulateMessage(snapshot("other", 3, resumeSubscribe.requestId));
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      first.simulateMessage(snapshot(CHAT_SCOPE, 2, "stale-request-id"));
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      first.simulateMessage(snapshot(CHAT_SCOPE, 2));
       expect(client.isMobileWorkspaceCurrent()).toBe(false);
       expect(
         client.sendPrompt({ projectId: CHAT_SCOPE, threadId: "chat-1", text: "not sent" }).sent,
       ).toBe(false);
       expect(store.state.seq).toBe(2);
-      expect(next.sent).toEqual([{ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] }]);
-      next.simulateMessage(snapshot(CHAT_SCOPE, 3));
+
+      // Matching snapshot on the existing socket lifts the barrier with zero disconnect
+      first.simulateMessage(snapshot(CHAT_SCOPE, 3, resumeSubscribe.requestId));
       expect(client.isMobileWorkspaceCurrent()).toBe(true);
-      expect(next.sent.some((frame) => frame.t === "command")).toBe(false);
+      expect(sockets).toHaveLength(1);
+      expect(first.sent.slice(sentBeforeResume).some((frame) => frame.t === "command")).toBe(false);
 
       client.setSubscription("different", []);
       expect(client.isMobileWorkspaceCurrent()).toBe(false);
       expect(client.mobileLastConfirmedAt()).toBeNull();
-      next.simulateMessage(snapshot(CHAT_SCOPE, 4));
+      first.simulateMessage(snapshot(CHAT_SCOPE, 4));
       expect(client.isMobileWorkspaceCurrent()).toBe(false);
-      next.simulateMessage(snapshot("different", 4));
+      first.simulateMessage(snapshot("different", 4));
       expect(client.isMobileWorkspaceCurrent()).toBe(true);
+    } finally {
+      client.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falls back to reconnectNow when foreground snapshot verification times out, and supports legacy 0.1.0 snapshots without requestId", async () => {
+    vi.useFakeTimers();
+    const visibility = new EventTarget();
+    const doc = Object.assign(visibility, { hidden: false });
+    vi.stubGlobal("document", doc);
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const sockets: MockWebSocket[] = [];
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: CHAT_SCOPE,
+      requireFreshMobileSnapshot: true,
+      resumeVerifyTimeoutMs: 1_500,
+      createSocket: (url) => {
+        const socket = new MockWebSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const snapshot = (projectId: string, seq: number, requestId?: string): ServerFrame => ({
+      t: "snapshot",
+      ...(requestId !== undefined ? { requestId } : {}),
+      epoch: "ep",
+      seq,
+      state: {
+        projectId,
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+      },
+    });
+    try {
+      const s0 = sockets[0];
+      if (!s0) throw new Error("Expected initial socket");
+      s0.simulateOpen();
+      s0.simulateMessage(snapshot(CHAT_SCOPE, 1));
+      expect(client.isMobileWorkspaceCurrent()).toBe(true);
+
+      // Case 1: Dead/suspended socket stays silent -> watchdog triggers reconnectNow()
+      doc.hidden = true;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      doc.hidden = false;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      expect(sockets).toHaveLength(1);
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+
+      vi.advanceTimersByTime(1_499);
+      expect(sockets).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(2);
+      const s1 = sockets[1];
+      if (!s1) throw new Error("Expected watchdog reconnect socket");
+      s1.simulateOpen();
+      s1.simulateMessage(snapshot(CHAT_SCOPE, 2));
+      expect(client.isMobileWorkspaceCurrent()).toBe(true);
+
+      // Case 2: Legacy 0.1.0 daemon replies asynchronously without requestId -> lifts barrier
+      doc.hidden = true;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      doc.hidden = false;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      expect(sockets).toHaveLength(2);
+      // Flush microtask so async legacy snapshot is eligible
+      await Promise.resolve();
+      s1.simulateMessage(snapshot(CHAT_SCOPE, 3));
+      expect(client.isMobileWorkspaceCurrent()).toBe(true);
+      // Watchdog must have been cancelled
+      vi.advanceTimersByTime(5_000);
+      expect(sockets).toHaveLength(2);
+
+      // Case 3: Foreground return while in backoff reconnecting cancels sleep immediately
+      s1.simulateClose();
+      expect(client.status()).toBe("reconnecting");
+      doc.hidden = true;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      doc.hidden = false;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      expect(sockets).toHaveLength(3);
     } finally {
       client.dispose();
       vi.unstubAllGlobals();

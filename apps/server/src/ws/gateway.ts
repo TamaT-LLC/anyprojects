@@ -1242,7 +1242,10 @@ function isClientFrame(value: unknown): value is ClientFrame {
   if (obj.t === "command") {
     return typeof obj.commandId === "string";
   }
-  return obj.t === "subscribe" || obj.t === "requestBody";
+  if (obj.t === "subscribe") {
+    return obj.requestId === undefined || isValidMediaRequestId(obj.requestId);
+  }
+  return obj.t === "requestBody";
 }
 
 /**
@@ -3218,6 +3221,7 @@ export class WsGateway {
       targetProjectId,
       redirected ? frame.projectId : undefined,
       options?.snapshotCache,
+      frame.requestId,
     );
 
     this.updateClientSubscription(client, true, targetProjectId, nextLiveThreads);
@@ -4145,6 +4149,7 @@ export class WsGateway {
     projectId: string,
     redirectedFrom: string | undefined,
     cache?: SnapshotBroadcastCache,
+    requestId?: string,
   ): {
     readonly seq: number;
     readonly streamingLengths: readonly (readonly [string, number])[];
@@ -4160,7 +4165,7 @@ export class WsGateway {
       (isLocal ? "local" : "direct_remote");
     const mediaDeliveryMode: MediaDeliveryMode =
       deliveryTransport === "e2ee" ? "e2ee_chunk" : "direct_http";
-    if (isLocal && mediaDeliveryMode === "direct_http" && cache) {
+    if (isLocal && mediaDeliveryMode === "direct_http" && cache && requestId === undefined) {
       const cachedJson =
         redirectedFrom === undefined
           ? cache.localDirectFrames.get(projectId)
@@ -4209,12 +4214,13 @@ export class WsGateway {
     };
     const json = JSON.stringify({
       t: "snapshot",
+      ...(requestId !== undefined ? { requestId } : {}),
       ...(redirectedFrom !== undefined ? { redirectedFrom } : {}),
       epoch: this.epoch,
       seq: baseSnap.seq,
       state,
     });
-    if (isLocal && mediaDeliveryMode === "direct_http" && cache) {
+    if (isLocal && mediaDeliveryMode === "direct_http" && cache && requestId === undefined) {
       if (redirectedFrom === undefined) {
         cache.localDirectFrames.set(projectId, json);
       } else {

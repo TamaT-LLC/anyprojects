@@ -15,6 +15,7 @@ import {
   Show,
 } from "solid-js";
 import { Portal } from "solid-js/web";
+import { createMessageSignal, t as tr } from "../i18n/index.js";
 import {
   confirmSharedFileLease,
   interruptSharedFileLease,
@@ -52,7 +53,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
   const [shares, setShares] = createSignal<readonly SharedFileMetadata[]>([]);
   const [device, setDevice] = createSignal("");
   const [source, setSource] = createSignal<File | null>(null);
-  const [message, setMessage] = createSignal("");
+  const [message, setMessage] = createMessageSignal();
   const [busy, setBusy] = createSignal(false);
   let wanted: string | null = null;
   let serial = 0;
@@ -78,7 +79,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
     setSource(null);
     setDevice("");
     setShares([]);
-    setMessage("");
+    setMessage(null);
     setBusy(false);
     setPanel(false);
   };
@@ -183,7 +184,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
     try {
       await refresh(seq);
     } catch {
-      if (seq === serial) setMessage("Could not reach the Mac.");
+      if (seq === serial) setMessage(() => tr("Could not reach the Mac."));
     } finally {
       if (seq === serial) setBusy(false);
     }
@@ -197,13 +198,13 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
       const file = await props.onRead(entry.id);
       if (seq !== serial || !props.remoteMediaAllowed || !connected()) return;
       if (!file || file.id !== entry.id) {
-        setMessage("This snapshot is no longer available.");
+        setMessage(() => tr("This snapshot is no longer available."));
         setShares([]);
         return;
       }
       arm(file, startSharedFileLease(performance.now(), file.ttlMs));
     } catch {
-      if (seq === serial) setMessage("Could not reach the Mac.");
+      if (seq === serial) setMessage(() => tr("Could not reach the Mac."));
     } finally {
       if (seq === serial) {
         wanted = null;
@@ -216,7 +217,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
     const id = device();
     if (!file || !connected() || !isLocal() || !devices().some((d) => d.id === id)) return;
     if (file.name !== name() || file.size > MAX_SHARED_FILE_BYTES) {
-      setMessage("Choose the matching text file, up to 12 KB.");
+      setMessage(() => tr("Choose the matching text file, up to 12 KB."));
       return;
     }
     const seq = ++serial;
@@ -226,16 +227,16 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
       if (seq !== serial || !connected()) return;
       const result = await props.onShare(props.projectId, props.path, id, text);
       if (seq !== serial) return;
-      setMessage(
+      setMessage(() =>
         result === "limit"
-          ? "Share limit reached. Revoke an older snapshot before sharing a new file."
+          ? tr("Share limit reached. Revoke an older snapshot before sharing a new file.")
           : result
-            ? "Snapshot shared for one hour."
-            : "This file or device cannot be shared.",
+            ? tr("Snapshot shared for one hour.")
+            : tr("This file or device cannot be shared."),
       );
       if (result && result !== "limit") await refresh(seq);
     } catch {
-      if (seq === serial) setMessage("Could not share this UTF-8 text file.");
+      if (seq === serial) setMessage(() => tr("Could not share this UTF-8 text file."));
     } finally {
       if (seq === serial) {
         setSource(null);
@@ -250,10 +251,12 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
     try {
       const removed = await props.onRevoke(entry.id);
       if (seq !== serial) return;
-      setMessage(removed ? "Sharing removed." : "This snapshot is already unavailable.");
+      setMessage(() =>
+        removed ? tr("Sharing removed.") : tr("This snapshot is already unavailable."),
+      );
       await refresh(seq);
     } catch {
-      if (seq === serial) setMessage("Could not reach the Mac.");
+      if (seq === serial) setMessage(() => tr("Could not reach the Mac."));
     } finally {
       if (seq === serial) setBusy(false);
     }
@@ -267,13 +270,13 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
         disabled={props.status !== "ready"}
         onClick={() => void open()}
       >
-        {isLocal() ? "Share snapshot" : "Preview shared file"}
+        {isLocal() ? tr("Share snapshot") : tr("Preview shared file")}
       </button>
       <Show when={panel()}>
         <Portal>
           <dialog
             ref={dialog}
-            aria-label={isLocal() ? "Share file snapshot" : "Shared file preview"}
+            aria-label={isLocal() ? tr("Share file snapshot") : tr("Shared file preview")}
             class="m-auto max-h-[80dvh] w-[min(92vw,44rem)] rounded-xl border border-zinc-700 bg-zinc-950 p-4 text-zinc-100 backdrop:bg-black/60"
             onCancel={(event) => {
               event.preventDefault();
@@ -283,22 +286,23 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
             <header class="mb-3 flex items-center justify-between gap-2">
               <strong class="min-w-0 break-all">{name()}</strong>
               <button type="button" class="ap-link min-h-8" onClick={close}>
-                Close
+                {tr("Close")}
               </button>
             </header>
             <Show when={isLocal()}>
               <p class="mb-3 text-sm text-zinc-300">
-                Choose the file on this Mac and one paired device. Only this copy is shared, for one
-                hour.
+                {tr(
+                  "Choose the file on this Mac and one paired device. Only this copy is shared, for one hour.",
+                )}
               </p>
               <label class="block text-sm">
-                Paired device
+                {tr("Paired device")}
                 <select
                   class="ml-2 border border-zinc-700 bg-zinc-950 p-1"
                   value={device()}
                   onChange={(event) => setDevice(event.currentTarget.value)}
                 >
-                  <option value="">Select a device</option>
+                  <option value="">{tr("Select a device")}</option>
                   <For each={devices()}>
                     {(entry) => <option value={entry.id}>{entry.deviceName}</option>}
                   </For>
@@ -309,7 +313,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                 fallback={<p class="my-2 text-sm">{source()?.name}</p>}
               >
                 <label class="my-2 block text-sm">
-                  File to share
+                  {tr("File to share")}
                   <input
                     type="file"
                     class="ml-2 max-w-full"
@@ -323,7 +327,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                 disabled={!source() || !device() || busy()}
                 onClick={() => void share()}
               >
-                Share this snapshot
+                {tr("Share this snapshot")}
               </button>
               <Show when={source()}>
                 <button
@@ -332,16 +336,18 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                   disabled={busy()}
                   onClick={() => setSource(null)}
                 >
-                  Change file
+                  {tr("Change file")}
                 </button>
               </Show>
               <For each={shares()}>
                 {(entry) => (
                   <div class="mt-2 flex flex-wrap items-center gap-2 text-sm">
                     <span>
-                      Shared with{" "}
-                      {devices().find((d) => d.id === entry.deviceId)?.deviceName ??
-                        "paired device"}
+                      {tr("Shared with {p0}", {
+                        p0:
+                          devices().find((d) => d.id === entry.deviceId)?.deviceName ??
+                          tr("paired device"),
+                      })}
                     </span>
                     <button
                       type="button"
@@ -349,7 +355,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                       disabled={busy()}
                       onClick={() => void revoke(entry)}
                     >
-                      Revoke
+                      {tr("Revoke")}
                     </button>
                   </div>
                 )}
@@ -364,8 +370,8 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                     fallback={
                       <p class="text-sm">
                         {busy()
-                          ? "Checking for a shared snapshot…"
-                          : "No snapshot shared with this device. Share it from the Mac first."}
+                          ? tr("Checking for a shared snapshot…")
+                          : tr("No snapshot shared with this device. Share it from the Mac first.")}
                       </p>
                     }
                   >
@@ -376,7 +382,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                         disabled={busy() || props.status !== "ready"}
                         onClick={() => void read(entry())}
                       >
-                        Open read-only snapshot
+                        {tr("Open read-only snapshot")}
                       </button>
                     )}
                   </Show>
@@ -397,8 +403,13 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                   return (
                     <>
                       <p class="mb-2 text-sm text-zinc-400">
-                        Snapshot from {new Date(current().file.createdAt).toLocaleTimeString()} ·
-                        read-only{current().lease.graceUntil === null ? "" : " · reconnecting"}
+                        {current().lease.graceUntil === null
+                          ? tr("Snapshot from {p0} · read-only", {
+                              p0: new Date(current().file.createdAt).toLocaleTimeString(),
+                            })
+                          : tr("Snapshot from {p0} · read-only · reconnecting", {
+                              p0: new Date(current().file.createdAt).toLocaleTimeString(),
+                            })}
                       </p>
                       <pre class="max-h-[55dvh] overflow-auto whitespace-pre-wrap break-words rounded-md bg-zinc-900 p-3 text-sm">
                         {itemText()}

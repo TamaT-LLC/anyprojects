@@ -95,7 +95,7 @@ export interface DeviceKeyStore {
   delete(keyHandleId: string): Promise<void>;
 }
 
-export const DEFAULT_BIOMETRIC_GRACE_MS = 15_000;
+export const DEFAULT_BIOMETRIC_GRACE_MS = 5 * 60_000;
 
 export class BiometricAuthError extends Error {
   readonly hostId?: string;
@@ -1724,6 +1724,24 @@ export class HostVault {
       return;
     }
     this.biometricUnlockedAt.clear();
+  }
+
+  /**
+   * Slides the biometric unlock timestamp forward when `hostId` is already unlocked and still
+   * inside the active grace window. Never unlocks a locked or expired host.
+   */
+  touchBiometricUnlockIfWithinGrace(hostId: string): boolean {
+    const unlockedAt = this.biometricUnlockedAt.get(hostId);
+    if (unlockedAt === undefined) {
+      return false;
+    }
+    const nowMs = this.now();
+    const elapsed = nowMs - unlockedAt;
+    if (elapsed < 0 || elapsed >= this.biometricGraceMs) {
+      return false;
+    }
+    this.biometricUnlockedAt.set(hostId, nowMs);
+    return true;
   }
 
   async verifyBiometricsIfAvailable(

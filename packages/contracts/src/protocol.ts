@@ -374,6 +374,7 @@ export type ServerFrame =
     }
   | {
       readonly t: "snapshot";
+      readonly requestId?: string;
       /** 購読先の非表示に伴う未所属への移動。古い購読への応答は無視できる。 */
       readonly redirectedFrom?: string;
       readonly epoch: string;
@@ -538,6 +539,7 @@ export type ClientFrame =
       readonly epoch?: string;
       readonly lastSeq?: number;
       readonly liveThreads: readonly string[];
+      readonly requestId?: string;
     }
   | {
       readonly t: "requestBody";
