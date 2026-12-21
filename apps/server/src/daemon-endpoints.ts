@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdtemp, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   CONTROL_SOCKET_FILE_NAME,
   type DaemonEndpointsRecord,
@@ -12,7 +12,7 @@ import {
   utf8ByteLength,
 } from "@anyprojects/contracts";
 import { type FileLockHandle, tryAcquireFileLock } from "@anyprojects/mcp-bridge";
-import { ensurePrivateDir } from "./security/private-dir.js";
+import { absoluteXdgPath, ensurePrivateDir } from "./security/private-dir.js";
 
 const fallbackRoot = "/tmp";
 
@@ -83,7 +83,7 @@ export async function prepareLinuxEndpoints(
     }
     await unlink(file);
   }
-  const runtimeRoot = runtimeDir && isAbsolute(runtimeDir) ? resolve(runtimeDir) : undefined;
+  const runtimeRoot = absoluteXdgPath(runtimeDir);
   const runtimeLock = await acquireRuntimeDir(runtimeRoot, shimPath);
   let tempSocketDir: string | null = null;
   const cleanup = async (crash = false) => {

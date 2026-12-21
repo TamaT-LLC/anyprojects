@@ -28,6 +28,44 @@ describe("Linux /proc", () => {
     expect(verifyProcessIdentity(live, live)).toBe(true);
   });
   it.runIf(process.platform === "linux")(
+    "記録済み PID と ticks が同一でも boot_id が違えば停止しない",
+    async () => {
+      vi.resetModules();
+      const pid = 99991;
+      const live = {
+        pid,
+        ppid: 1,
+        pgid: pid,
+        startTime: "linux:11111111-1111-4111-8111-111111111111:900",
+      };
+      vi.doMock("../src/proc.js", async () => {
+        const actual = await vi.importActual<typeof import("../src/proc.js")>("../src/proc.js");
+        return {
+          ...actual,
+          readProcStat: async (id: number) => (id === pid ? live : actual.readProcStat(id)),
+        };
+      });
+      const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+      try {
+        const { reapOrphanProcesses } = await import("../src/reaper.js");
+        const record = {
+          pid,
+          pgid: pid,
+          startTime: "linux:22222222-2222-4222-8222-222222222222:900",
+        };
+        const result = await reapOrphanProcesses({ recorded: [record], scanThreadMarkers: false });
+        expect(result.recorded).toEqual([
+          { record, status: "skipped", reason: "identity_mismatch" },
+        ]);
+        expect(kill).not.toHaveBeenCalled();
+      } finally {
+        kill.mockRestore();
+        vi.doUnmock("../src/proc.js");
+        vi.resetModules();
+      }
+    },
+  );
+  it.runIf(process.platform === "linux")(
     "マーカー発見後に PID が再利用された場合は送信直前の再検査で止める",
     async () => {
       vi.resetModules();

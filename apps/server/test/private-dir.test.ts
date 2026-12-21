@@ -54,12 +54,49 @@ describe.skipIf(process.platform === "win32")("ensurePrivateDir", () => {
     await expect(ensurePrivateDir(events.wrongOwner)).rejects.toThrow("wrong uid");
     expect(events.calls.some((call) => call.startsWith("chmod"))).toBe(false);
   });
-  it("末尾と途中の symlink を拒否する", async () => {
+  it("末尾の symlink を拒否する", async () => {
     const link = join(base, "link");
     symlinkSync(base, link);
     await expect(ensurePrivateDir(link)).rejects.toThrow("symlink");
-    await expect(ensurePrivateDir(join(link, "child"))).rejects.toThrow("symlink");
+  });
+  it("安全な親の下で相対・絶対リンクを経由しても実体側に専用ディレクトリを作る", async () => {
+    const home = join(base, "var/home");
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    symlinkSync("var/home", join(base, "home"));
+    symlinkSync(join(base, "home"), join(base, "alias"));
+    await ensurePrivateDir(join(base, "alias", "user", "cache"));
+    expect(statSync(join(home, "user/cache")).mode & 0o777).toBe(0o700);
+  });
+  it("共有ディレクトリを経由するリンクは実体が安全でも拒否する", async () => {
+    const shared = join(base, "shared");
+    mkdirSync(shared);
+    symlinkSync(base, join(shared, "link"));
+    symlinkSync(join(shared, "link"), join(base, "alias"));
+    chmodSync(shared, 0o777);
+    for (const link of [join(shared, "link"), join(base, "alias")]) {
+      await expect(ensurePrivateDir(join(link, "child"))).rejects.toThrow("writable ancestor");
+    }
     expect(existsSync(join(base, "child"))).toBe(false);
+  });
+  it("sticky 直下のリンクは自分が所有する場合だけ許可する", async () => {
+    const sticky = join(base, "sticky");
+    mkdirSync(sticky);
+    chmodSync(sticky, 0o1777);
+    const link = join(sticky, "home");
+    symlinkSync(base, link);
+    await ensurePrivateDir(join(link, "safe"));
+    expect(statSync(join(base, "safe")).mode & 0o777).toBe(0o700);
+    events.wrongOwner = link;
+    await expect(ensurePrivateDir(join(link, "unsafe"))).rejects.toThrow("wrong uid");
+    expect(existsSync(join(base, "unsafe"))).toBe(false);
+  });
+  it("別 uid のリンクと循環を拒否する", async () => {
+    const link = join(base, "link");
+    symlinkSync(base, link);
+    events.wrongOwner = link;
+    await expect(ensurePrivateDir(join(link, "child"))).rejects.toThrow("wrong uid");
+    symlinkSync("cycle", join(base, "cycle"));
+    await expect(ensurePrivateDir(join(base, "cycle", "child"))).rejects.toThrow("symlink hops");
   });
   it("sticky 直下の公開ディレクトリを拒否する", async () => {
     chmodSync(base, 0o755);
@@ -79,6 +116,9 @@ describe.skipIf(process.platform === "win32")("ensurePrivateDir", () => {
       "/cache/anyprojects/verify/1234567890abcdef",
     );
     expect(defaultVerifyRoot(scope, { XDG_CACHE_HOME: " " }, "linux")).toBe(
+      join(homedir(), ".cache/anyprojects/verify/1234567890abcdef"),
+    );
+    expect(defaultVerifyRoot(scope, { XDG_CACHE_HOME: "relative/cache" }, "linux")).toBe(
       join(homedir(), ".cache/anyprojects/verify/1234567890abcdef"),
     );
     expect(defaultVerifyRoot(scope, {}, "darwin")).toBe(

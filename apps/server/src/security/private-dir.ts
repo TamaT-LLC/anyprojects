@@ -1,6 +1,11 @@
-import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
+import { chmod, lstat, mkdir, readlink, realpath } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+
+export function absoluteXdgPath(value: string | undefined): string | undefined {
+  const path = value?.trim();
+  return path && isAbsolute(path) ? resolve(path) : undefined;
+}
 
 export function defaultVerifyRoot(
   scope: string,
@@ -9,12 +14,16 @@ export function defaultVerifyRoot(
 ): string {
   const base =
     platform === "linux"
-      ? join(env.XDG_CACHE_HOME?.trim() || join(homedir(), ".cache"), "anyprojects", "verify")
+      ? join(
+          absoluteXdgPath(env.XDG_CACHE_HOME) ?? join(homedir(), ".cache"),
+          "anyprojects",
+          "verify",
+        )
       : join(tmpdir(), "anyprojects-verify");
   return join(base, scope.slice(0, 16));
 }
 
-/** 親から順に検査し、安全を確認した親の下だけに新しい要素を作る。 */
+/** 既存の祖先リンクはリンク元とリンク先の全経路を検査する。末尾と新規作成部分には許可しない。 */
 export async function ensurePrivateDir(
   dirPath: string,
   options: { readonly checkOnly?: boolean } = {},
@@ -26,40 +35,61 @@ export async function ensurePrivateDir(
   const uid = process.getuid?.();
   const fail = (path: string, reason: string) =>
     new Error(`Unsafe private directory (${reason}): ${path}`);
-  let target = resolve(dirPath);
+  const target = resolve(dirPath);
   if (uid === undefined || target === "/") throw fail(target, "invalid owner or root");
-  // macOS のシステムリンクだけを許可し、末尾や利用者が用意したリンクは辿らない。
-  if (process.platform === "darwin") {
-    const anchor = /^\/(var|tmp|etc)\//.exec(target)?.[1];
-    if (anchor && (await realpath(`/${anchor}`)) === `/private/${anchor}`)
-      target = `/private${target}`;
-  }
-  let path = "/";
-  let stickyParent = false;
-  for (const segment of target.split("/")) {
-    path = join(path, segment);
-    const leaf = path === target;
-    const info = await lstat(path).catch(async (err: NodeJS.ErrnoException) => {
-      if (err.code !== "ENOENT" || options.checkOnly) throw err;
-      await mkdir(path, { mode: 0o700 }).catch((e: NodeJS.ErrnoException) => {
-        if (e.code !== "EEXIST") throw e;
+
+  let hops = 0;
+  // realpath だけでは途中のリンクや ".." の直前のディレクトリが検査から抜ける。
+  async function walk(
+    absolute: string,
+    original: boolean,
+  ): Promise<{ path: string; sticky: boolean }> {
+    const parts = ["", ...absolute.split("/").filter((part) => part && part !== ".")];
+    let creating = false;
+    let path = "/";
+    let stickyParent = false;
+    for (const [index, segment] of parts.entries()) {
+      const leaf = original && index === parts.length - 1;
+      if (segment === "..") stickyParent = false;
+      const parent = path;
+      path = join(parent, segment);
+      const info = await lstat(path).catch(async (err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT" || !original || options.checkOnly) throw err;
+        creating = true;
+        await mkdir(path, { mode: 0o700 }).catch((e: NodeJS.ErrnoException) => {
+          if (e.code !== "EEXIST") throw e;
+        });
+        return lstat(path);
       });
-      return lstat(path);
-    });
-    if (!info.isDirectory()) throw fail(path, "symlink or non-directory");
-    if (info.uid !== uid && (leaf || stickyParent || info.uid !== 0)) throw fail(path, "wrong uid");
-    if (stickyParent && (info.mode & 0o077) !== 0) throw fail(path, "exposed sticky child");
-    if (leaf) {
-      if ((info.mode & 0o1000) !== 0 && (info.mode & 0o022) !== 0)
-        throw fail(path, "shared sticky directory");
-      if (!options.checkOnly) await chmod(path, 0o700);
-      const verified = await lstat(path);
-      if (!verified.isDirectory() || verified.uid !== uid || (verified.mode & 0o777) !== 0o700) {
-        throw fail(path, "expected mode 0700");
+      if (info.uid !== uid && (leaf || creating || stickyParent || info.uid !== 0))
+        throw fail(path, "wrong uid");
+      if (info.isSymbolicLink()) {
+        if (leaf || creating) throw fail(path, "symlink");
+        if (++hops > 32) throw fail(path, "too many symlink hops");
+        const link = await readlink(path);
+        const dest = isAbsolute(link) ? link : `${parent}/${link}`;
+        const checked = await walk(dest, false);
+        if ((await realpath(path)) !== checked.path) throw fail(path, "symlink target changed");
+        path = checked.path;
+        stickyParent = checked.sticky;
+        continue;
       }
-      return;
+      if (!info.isDirectory()) throw fail(path, "non-directory");
+      if (stickyParent && (info.mode & 0o077) !== 0) throw fail(path, "exposed sticky child");
+      if (leaf || creating) {
+        if ((info.mode & 0o1000) !== 0 && (info.mode & 0o022) !== 0)
+          throw fail(path, "shared sticky directory");
+        if (!options.checkOnly) await chmod(path, 0o700);
+        const verified = await lstat(path);
+        if (!verified.isDirectory() || verified.uid !== uid || (verified.mode & 0o777) !== 0o700)
+          throw fail(path, "expected mode 0700");
+        stickyParent = (verified.mode & 0o1000) !== 0;
+      } else {
+        stickyParent = (info.mode & 0o1000) !== 0;
+        if (!stickyParent && (info.mode & 0o022) !== 0) throw fail(path, "writable ancestor");
+      }
     }
-    stickyParent = (info.mode & 0o1000) !== 0;
-    if (!stickyParent && (info.mode & 0o022) !== 0) throw fail(path, "writable ancestor");
+    return { path, sticky: stickyParent };
   }
+  await walk(target, true);
 }

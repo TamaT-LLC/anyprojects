@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -176,10 +176,44 @@ describe("native process-shim", () => {
   });
 
   it.runIf(process.platform === "linux")(
+    "短い stop 指定でも SIGTERM は1回だけ送り、猶予後に 137 で終了する",
+    async () => {
+      const log = path.join(createTempDir("ap-term-"), "signals");
+      const child = `
+      const {appendFileSync} = require("node:fs");
+      process.on("SIGTERM",()=>appendFileSync(${JSON.stringify(log)},"T"));
+      setInterval(()=>{},1000);
+      console.log(process.pid);
+    `;
+      const shim = spawnWithShim({
+        command: process.execPath,
+        args: ["-e", child],
+        threadId: "test-term",
+        graceMs: 250,
+      });
+      try {
+        const pid = await readFirstJsonLine<number>(shim.child.stdout);
+        const started = Date.now();
+        const exit = await shim.stop(50);
+        const elapsed = Date.now() - started;
+        expect(exit).toEqual({ code: 137, signal: null });
+        expect(elapsed).toBeGreaterThanOrEqual(230);
+        expect(elapsed).toBeLessThan(1500);
+        expect(readFileSync(log, "utf8")).toBe("T");
+        expect(isPidAlive(pid)).toBe(false);
+      } finally {
+        await shim.stop();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
     "setsid と二重 fork 後の養子を、生存中と lifeline 終了時に回収する",
     async () => {
+      const log = path.join(createTempDir("ap-escaped-"), "signals");
       const worker = `
-      process.on("SIGTERM", () => {});
+      const {appendFileSync} = require("node:fs");
+      process.on("SIGTERM", () => appendFileSync(${JSON.stringify(log)}, "T"));
       setInterval(() => {}, 1000);
       console.log(JSON.stringify({pid: process.pid}));
     `;
@@ -206,7 +240,8 @@ describe("native process-shim", () => {
           expect(info?.pgid).not.toBe(shim.pgid);
         });
         shim.closeLifeline();
-        await shim.exited;
+        expect((await shim.exited).code).toBe(137);
+        expect(readFileSync(log, "utf8")).toBe("T");
         expect(isPidAlive(pid)).toBe(false);
       } finally {
         await shim.stop(1000);

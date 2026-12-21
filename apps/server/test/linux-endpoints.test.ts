@@ -68,6 +68,15 @@ describe.runIf(process.platform === "linux")("Linux のサーバー起動", () =
     await server.shutdown();
     expect(existsSync(daemonEndpointsPath(server))).toBe(false);
   });
+  it("runtime の空白を除き相対パスは無視する", async () => {
+    const real = runtime;
+    runtime = " relative/runtime ";
+    const first = await start(join(base, "relative"));
+    expect(first.controlSockPath).toBe(join(first.dataDir, "control.sock"));
+    runtime = `  ${real}  `;
+    const second = await start(join(base, "absolute"));
+    expect(second.controlSockPath).toBe(join(real, "anyprojects/control.sock"));
+  });
   it("不正な runtime のモードを変更せず直接配置に戻る", async () => {
     chmodSync(runtime, 0o755);
     const server = await start(join(base, "direct"));

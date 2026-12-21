@@ -224,17 +224,23 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
       return exited;
     }
     closeLifeline();
-    try {
-      process.kill(-pgid, "SIGTERM");
-    } catch {
+    const linux = process.platform === "linux";
+    // Linux は lifeline EOF を受けた shim だけが SIGTERM を送る。
+    if (!linux) {
       try {
-        child.kill("SIGTERM");
+        process.kill(-pgid, "SIGTERM");
       } catch {
-        // Process already exited
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process already exited
+        }
       }
     }
 
-    const effectiveTimeout = timeoutMs ?? graceMs + 2_000;
+    // 短い stop 指定でも subreaper の猶予期間と最終回収 (300ms + 余裕) を確保する。
+    const requestedTimeout = timeoutMs ?? graceMs + 2_000;
+    const effectiveTimeout = linux ? Math.max(requestedTimeout, graceMs + 750) : requestedTimeout;
     let timer: NodeJS.Timeout | undefined;
     try {
       return await new Promise<ShimmedProcessExit>((resolve) => {

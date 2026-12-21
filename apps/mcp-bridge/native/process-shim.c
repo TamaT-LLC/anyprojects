@@ -11,7 +11,7 @@
  *      - Monitors lifeline_fd for EOF (parent crash / SIGKILL / explicit close) and
  *        SIGTERM/SIGINT/SIGHUP. On trigger, sends kill(-pgid, SIGTERM), waits up to
  *        grace_ms (default 5000ms) for the entire process group to exit, and escalates
- *        to kill(-pgid, SIGKILL) if any member survives.
+ *        to SIGKILL if any member survives.
  *
  *   2. Non-blocking exclusive flock holder:
  *        process-shim --flock <lock-path> [--owner-pid <pid>]
@@ -62,6 +62,7 @@
 #define MAX_GRACE_MS 600000ULL
 #define SHUTDOWN_POLL_INITIAL_MS 5ULL
 #define SHUTDOWN_POLL_MS 25ULL
+#define KILL_DRAIN_MS 300ULL
 
 #define EXIT_USAGE 2
 #define EXIT_LOCK_BUSY 11
@@ -223,13 +224,28 @@ static int has_other_pgrp_members(pid_t pgid, pid_t self_pid) {
     return found;
 }
 #else
-/* SIGKILL を自分のグループへ送ると、再親子化の途中で shim も終了する。
- * 同じグループは個別に、別セッションに移った養子はグループごと停止する。 */
-static int has_other_pgrp_members(pid_t pgid, pid_t self_pid, int signo) {
+/* 直接の子の終了コードだけを保存し、養子のゾンビも残さない。 */
+static int reap_children(pid_t child_pid, int *child_reaped, int *child_exit_code) {
+    int status;
+    pid_t reaped;
+    while ((reaped = waitpid(-1, &status, WNOHANG)) > 0) {
+        if (reaped == child_pid) {
+            *child_reaped = 1;
+            *child_exit_code = status_to_exit_code(status);
+        }
+    }
+    return reaped < 0 && errno == ECHILD;
+}
+
+/* shim 自身がグループリーダーなので、SIGKILL は同じグループの各メンバーに送る。
+ * 別セッションの養子はグループ単位で停止する。signo == 0 は確認のみ。 */
+static int sweep_members(pid_t pgid, pid_t self_pid, int signo) {
     DIR *dir = opendir("/proc");
     if (dir == NULL) {
-        return 1;
+        return kill(-pgid, 0) == 0 || errno != ESRCH;
     }
+    pid_t *notified = NULL;
+    size_t count = 0;
     int found = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
@@ -259,14 +275,39 @@ static int has_other_pgrp_members(pid_t pgid, pid_t self_pid, int signo) {
             continue;
         }
         found = 1;
-        /* 元のグループには開始時に一括で SIGTERM を送信済み。 */
-        if ((signo == SIGKILL || group != pgid) && getpgid((pid_t)val) == group) {
-            (void)kill((pid_t)val, signo);
-            if (parent == self_pid && group > 1 && group != pgid) {
-                (void)kill(-(pid_t)group, signo);
+        if (signo == 0) {
+            break;
+        }
+        if (getpgid((pid_t)val) != group) {
+            continue;
+        }
+        if (group == pgid) {
+            /* 元のグループには開始時に一括で SIGTERM を送信済み。 */
+            if (signo == SIGKILL) {
+                (void)kill((pid_t)val, SIGKILL);
             }
+        } else if (group > 1) {
+            if (signo == SIGTERM) {
+                size_t i = 0;
+                while (i < count && notified[i] != group) {
+                    i++;
+                }
+                if (i < count) {
+                    continue;
+                }
+                pid_t *next = realloc(notified, (count + 1) * sizeof(*next));
+                if (next == NULL) {
+                    continue; /* メモリ不足時は期限後の SIGKILL で回収する。 */
+                }
+                notified = next;
+                notified[count++] = (pid_t)group;
+            }
+            (void)kill(-(pid_t)group, signo);
+        } else {
+            (void)kill((pid_t)val, signo);
         }
     }
+    free(notified);
     closedir(dir);
     return found;
 }
@@ -575,50 +616,45 @@ int main(int argc, char **argv) {
     }
     return child_exit_code;
 #else
-    /* Portable POSIX fallback for non-macOS systems */
-    sigset_t term_set;
-    sigemptyset(&term_set);
-    sigaddset(&term_set, SIGTERM);
-    sigaddset(&term_set, SIGINT);
-    sigaddset(&term_set, SIGHUP);
-
+    int escalated_sigkill = 0;
+    int clean_exit_before_kill = 0;
     for (;;) {
+        int no_children = reap_children(child_pid, &child_reaped, &child_exit_code);
         if (!shutting_down) {
             sigset_t pend;
-            if (sigpending(&pend) == 0 &&
+            int signaled = sigpending(&pend) == 0 &&
                 (sigismember(&pend, SIGTERM) == 1 ||
                  sigismember(&pend, SIGINT) == 1 ||
-                 sigismember(&pend, SIGHUP) == 1)) {
-                int caught = 0;
-                (void)sigwait(&term_set, &caught);
-                (void)caught;
+                 sigismember(&pend, SIGHUP) == 1);
+            if (child_reaped || !lifeline_open || signaled) {
                 shutting_down = 1;
-                (void)kill(-my_pgid, SIGTERM);
                 deadline_ms = monotonic_now_ms() + grace_ms;
+                (void)kill(-my_pgid, SIGTERM);
+                (void)sweep_members(my_pgid, my_pid, SIGTERM);
             }
         }
 
-        int status;
-        pid_t reaped;
-        while ((reaped = waitpid(-1, &status, WNOHANG)) > 0) {
-            if (reaped == child_pid) {
-                child_reaped = 1;
-                child_exit_code = status_to_exit_code(status);
-            }
-        }
-        /* 走査中にも養子が増えるため、waitpid の ECHILD と両方を確認する。 */
-        int no_children = reaped < 0 && errno == ECHILD;
-        if (child_reaped && !shutting_down) {
-            shutting_down = 1;
-            (void)kill(-my_pgid, SIGTERM);
-            deadline_ms = monotonic_now_ms() + grace_ms;
-        }
         if (shutting_down) {
-            int signo = monotonic_now_ms() >= deadline_ms ? SIGKILL : SIGTERM;
-            int members = has_other_pgrp_members(my_pgid, my_pid, signo);
-            if (child_reaped && no_children && !members) {
-                if (lifeline_open) {
-                    close(lifeline_fd);
+            int members = sweep_members(my_pgid, my_pid, escalated_sigkill ? SIGKILL : 0);
+            int drained = child_reaped && no_children && !members;
+            uint64_t now = monotonic_now_ms();
+            if (!escalated_sigkill && !drained && now >= deadline_ms) {
+                escalated_sigkill = 1;
+                clean_exit_before_kill = child_reaped && child_exit_code == 0;
+                deadline_ms = now + KILL_DRAIN_MS;
+                if (!child_reaped) {
+                    (void)kill(child_pid, SIGKILL);
+                }
+                (void)sweep_members(my_pgid, my_pid, SIGKILL);
+            }
+            if (drained || (escalated_sigkill && now >= deadline_ms)) {
+                if (escalated_sigkill) {
+                    /* 直前の走査中に再親子化された子も最後に回収する。 */
+                    (void)sweep_members(my_pgid, my_pid, SIGKILL);
+                    (void)reap_children(child_pid, &child_reaped, &child_exit_code);
+                    if (!clean_exit_before_kill) {
+                        return 128 + SIGKILL;
+                    }
                 }
                 return child_exit_code;
             }
@@ -639,11 +675,6 @@ int main(int argc, char **argv) {
             if (drain_lifeline_nonblock(lifeline_fd) || (pfd.revents & (POLLHUP | POLLERR))) {
                 close(lifeline_fd);
                 lifeline_open = 0;
-                if (!shutting_down) {
-                    shutting_down = 1;
-                    (void)kill(-my_pgid, SIGTERM);
-                    deadline_ms = monotonic_now_ms() + grace_ms;
-                }
             }
         }
     }
