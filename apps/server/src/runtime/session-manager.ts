@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -51,6 +51,7 @@ import {
   buildPresetPolicy,
   CHAT_SCOPE,
   contextHygiene,
+  explicitCommandPaths,
   inferElicitationSourceKind,
   inspectCommandForAutoWorktree,
   isElicitationAction,
@@ -100,7 +101,7 @@ import {
 } from "../git/worktree.js";
 import type { PendingWorkerLaunchRequest, UdsMcpServer } from "../mcp/uds-mcp-server.js";
 import { DiffBlobRegistry, MediaCasStore, MediaTranscoder } from "../media/index.js";
-import { resolveThreadTrustLevel } from "../orchestrator/evidence.js";
+import { findLatestTurnForThread, resolveThreadTrustLevel } from "../orchestrator/evidence.js";
 import { computeSlotRoutingRecommendations } from "../orchestrator/routing-recommendations.js";
 import {
   canDispatchEngine,
@@ -723,6 +724,55 @@ function isLocalWorktreeCommand(rawInput: unknown, worktree: string): boolean {
   }
 }
 
+/** 担当外フォルダだけを保護する。外部通信や他の作業領域へのアクセスは制限しない。 */
+function targetsProtectedFolder(
+  rawInput: unknown,
+  execute: boolean,
+  worktreePath: string | null,
+  roots: readonly string[],
+): boolean {
+  const cache = new Map<string, string>();
+  const protectedPaths = roots.map((root) => canonicalizeForBoundaryCheck(root, cache));
+  const targetPath = (path: string, base: string | null) => {
+    if (path === "~" || path.startsWith("~/")) return join(homedir(), path.slice(1));
+    return base ? resolve(base, path) : isAbsolute(path) ? resolve(path) : null;
+  };
+  const protectedTarget = (path: string | null) => {
+    if (!path) return false;
+    // シンボリックリンクそのものの移動・削除と、リンク経由の書き込みの両方を検査する。
+    const entry = join(canonicalizeForBoundaryCheck(dirname(path), cache), basename(path));
+    const canonical = canonicalizeForBoundaryCheck(path, cache);
+    return protectedPaths.some(
+      (root) =>
+        entry === root ||
+        entry.startsWith(`${root}/`) ||
+        canonical === root ||
+        canonical.startsWith(`${root}/`),
+    );
+  };
+  const { cwds, segments } = execute ? explicitCommandPaths(rawInput) : { cwds: [], segments: [] };
+  let cwd = worktreePath;
+  for (const dir of cwds) {
+    cwd = targetPath(dir, worktreePath);
+    if (protectedTarget(cwd)) return true;
+  }
+  if (
+    extractCandidatePathsFromRawInput(rawInput).some((path) =>
+      protectedTarget(targetPath(path, cwd)),
+    )
+  )
+    return true;
+  for (const { words, redirects } of segments) {
+    for (const arg of [...words, ...redirects]) {
+      const path = arg.replace(/^(?:--?[\w-]+|\w+)=|^-[a-zA-Z](?=\/)/, "");
+      if (!path || /^[a-z][a-z0-9+.-]*:\/\//i.test(path)) continue;
+      if (protectedTarget(targetPath(path, cwd))) return true;
+    }
+    if (words[0] === "cd" && words[1]) cwd = targetPath(words.at(-1) ?? words[1], cwd);
+  }
+  return false;
+}
+
 export function evaluatePermissionPolicy(params: {
   readonly permissionMode?: PermissionMode;
   readonly role: ThreadRole;
@@ -733,7 +783,7 @@ export function evaluatePermissionPolicy(params: {
   readonly hasExplicitToolName?: boolean;
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
-  readonly hasLocalFolders?: boolean;
+  readonly protectedFolderRoots?: readonly string[];
   readonly readOnly?: boolean;
   /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
   readonly trustLevel?: TrustLevel;
@@ -766,6 +816,19 @@ export function evaluatePermissionPolicy(params: {
     return "deny_coordinator";
   }
 
+  if (
+    params.trustLevel === "trusted" &&
+    params.protectedFolderRoots?.length &&
+    (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind) || params.toolKind === "execute") &&
+    targetsProtectedFolder(
+      params.rawInput,
+      params.toolKind === "execute",
+      params.worktreePath,
+      params.protectedFolderRoots,
+    )
+  )
+    return "escalate";
+
   if (mcpServer !== undefined) {
     // External MCP tools for workers/chat also fail closed unless explicitly trusted.
     return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
@@ -776,15 +839,9 @@ export function evaluatePermissionPolicy(params: {
     !params.readOnly &&
     (params.role === "worker" || params.role === "chat")
   ) {
-    // 参照先を含む場合は自動許可でも書き込み・実行を作業先に限定する。
+    if (params.permissionMode === "auto_trusted") return "auto_allow";
     if (
-      params.permissionMode === "auto_trusted" &&
-      (!params.hasLocalFolders ||
-        (!WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind) && params.toolKind !== "execute"))
-    )
-      return "auto_allow";
-    if (
-      (params.permissionMode === "auto_worktree" || params.permissionMode === "auto_trusted") &&
+      params.permissionMode === "auto_worktree" &&
       params.toolKind === "execute" &&
       params.worktreePath &&
       isLocalWorktreeCommand(params.rawInput, params.worktreePath)
@@ -1300,28 +1357,7 @@ export class SessionManager {
       return;
     }
     void this.refreshNonGitManifestsForProject("");
-    if (this.deferredWorkerNudges.size > 0) {
-      const nudges = [...this.deferredWorkerNudges.values()];
-      this.deferredWorkerNudges.clear();
-      const nudgeState = this.commandQueue.getState();
-      for (const nudge of nudges) {
-        const thread = nudgeState.threads[nudge.threadId];
-        const hasActiveTurn =
-          this.activeTurns.has(nudge.threadId) ||
-          this.commandQueue.hasActiveTurnForThread(nudge.threadId);
-        if (thread?.role !== "worker" || thread.status === "archived" || hasActiveTurn) {
-          continue;
-        }
-        void this.handleWorkerEndTurnFinishCheck(
-          nudge.projectId,
-          nudge.threadId,
-          nudge.turnId,
-          nudge.triggerKind,
-          nudge.trustLevel,
-        );
-      }
-      this.refreshIdleSessions();
-    }
+    this.resumeDeferredWorkerNudges();
     const projectIds = new Set<string>();
     for (const worker of this.queuedWorkers) {
       projectIds.add(worker.projectId);
@@ -3580,6 +3616,7 @@ export class SessionManager {
     if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
       return;
     }
+    this.resumeDeferredWorkerNudges(projectId);
     const state = this.commandQueue.getState();
     const project = state.projects[projectId];
     if (!project) {
@@ -5503,6 +5540,32 @@ export class SessionManager {
     }
   }
 
+  private resumeDeferredWorkerNudges(projectId?: string): void {
+    if (this.deferredWorkerNudges.size === 0) return;
+    const state = this.commandQueue.getState();
+    for (const nudge of [...this.deferredWorkerNudges.values()]) {
+      if (projectId && projectId !== nudge.projectId) continue;
+      const thread = state.threads[nudge.threadId];
+      if (thread && folderWriterBusy(state, thread)) continue;
+      this.deferredWorkerNudges.delete(nudge.threadId);
+      if (
+        thread?.role !== "worker" ||
+        thread.status === "archived" ||
+        this.commandQueue.hasActiveTurnForThread(thread.id) ||
+        findLatestTurnForThread(state, thread.id)?.id !== nudge.turnId
+      )
+        continue;
+      void this.handleWorkerEndTurnFinishCheck(
+        nudge.projectId,
+        thread.id,
+        nudge.turnId,
+        nudge.triggerKind,
+        nudge.trustLevel,
+      );
+    }
+    this.refreshIdleSessions();
+  }
+
   private async handleWorkerEndTurnFinishCheck(
     projectId: string,
     threadId: string,
@@ -5524,14 +5587,11 @@ export class SessionManager {
     }
 
     if (triggerKind !== "finish_nudge") {
-      if (!this.isDaemonAcceptingNewTurns()) {
-        this.deferredWorkerNudges.set(threadId, {
-          projectId,
-          threadId,
-          turnId,
-          triggerKind,
-          trustLevel,
-        });
+      const nudge = { projectId, threadId, turnId, triggerKind, trustLevel };
+      const blocked = () =>
+        latestThread && folderWriterBusy(this.commandQueue.getState(), latestThread);
+      if (!this.isDaemonAcceptingNewTurns() || blocked()) {
+        this.deferredWorkerNudges.set(threadId, nudge);
         return;
       }
       try {
@@ -5548,8 +5608,11 @@ export class SessionManager {
             trustLevel,
           },
         });
-      } catch {
-        // Ignore if thread concurrently started another turn or closed
+      } catch (error) {
+        // 順番待ちの別 Worker が SendPrompt の直前に昇格した場合も、終了後に再通知する。
+        if (error instanceof OrchestratorError && error.code === "THREAD_BUSY" && blocked()) {
+          this.deferredWorkerNudges.set(threadId, nudge);
+        }
       }
       return;
     }
@@ -7327,11 +7390,15 @@ export class SessionManager {
               ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
               hasExplicitToolName,
               additionalReadableRoots,
-              hasLocalFolders: localFolders.length > 0,
+              protectedFolderRoots: localFolders
+                .filter((folder) => folder.id !== assignedFolder?.id)
+                .map((folder) => folder.rootPath),
               worktreePath:
-                worktree?.worktreePath ??
-                assignedFolder?.rootPath ??
-                (thread?.repoId === null ? session.cwd : null),
+                role === "chat"
+                  ? session.cwd
+                  : (worktree?.worktreePath ??
+                    assignedFolder?.rootPath ??
+                    (thread?.repoId === null ? session.cwd : null)),
               ...(thread?.readOnly === true ? { readOnly: true } : {}),
               trustLevel: activeTurnTrust,
               ...(extraAllowedCommands ? { extraAllowedCommands } : {}),

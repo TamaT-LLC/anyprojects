@@ -128,6 +128,108 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     expect((await reloaded.send(worker)).state.threads.w?.repoId).toBe("ref");
   });
 
+  it("同じプロジェクト内でローカルフォルダの親子を別々の作業先にできない", async () => {
+    const { send, attach, queue } = open();
+    await send(project);
+    await attach("a");
+    const connect = (rootPath: string, kind: "folder" | "git" = "folder") =>
+      send({ type: "AttachRepository", projectId: "p", repoId: randomUUID(), rootPath, kind });
+    await expect(connect("/repo")).rejects.toThrow(/Folder overlaps/);
+    await expect(connect("/repo/a/notes")).rejects.toThrow(/Folder overlaps/);
+    await connect("/repo/a-copy");
+    await expect(connect("/repo/a-copy/code", "git")).rejects.toThrow(/Folder overlaps/);
+    await expect(connect("/repo/a-copy/..notes")).rejects.toThrow(/Folder overlaps/);
+    await connect("/repo/a/submodule", "git");
+    expect(queue.getRepositoriesForProject("p")).toHaveLength(3);
+  });
+
+  async function activeFolderWriter() {
+    const { send, queue } = open();
+    await send(project);
+    await send({
+      type: "AttachRepository",
+      projectId: "p",
+      repoId: "local",
+      rootPath: "/docs",
+      kind: "folder",
+    });
+    await send(worker);
+    await send({ ...worker, threadId: "other", preferredEngine: "codex" });
+    await send({
+      type: "SendPrompt",
+      projectId: "p",
+      threadId: "w",
+      text: "Write",
+      userMessageId: "msg",
+      turnId: "active",
+    });
+    return { send, queue };
+  }
+
+  it("判断の回答で別の書き込み Worker を起動せず、回答を保留して再試行できる", async () => {
+    const { queue, send } = await activeFolderWriter();
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "EscalateDecision",
+        projectId: "p",
+        decisionId: "question",
+        coordinatorThreadId: "main",
+        question: "再開しますか？",
+        options: [{ id: "yes", label: "再開", riskLevel: "low" }],
+        blockedThreadIds: ["other"],
+      },
+    });
+    const answer = {
+      type: "ResolveDecision",
+      projectId: "p",
+      decisionId: "question",
+      optionId: "yes",
+    } as const;
+    await expect(send(answer)).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    expect(queue.getState().decisions.question?.status).toBe("pending");
+    expect(queue.getActiveTurnForThread("other")).toBeUndefined();
+    await send({ type: "CancelTurn", projectId: "p", threadId: "w" });
+    await send(answer);
+    expect(queue.getActiveTurnForThread("other")?.status).toBe("requested");
+  });
+
+  it.each([true, false])(
+    "他の書き込みが終わるまでフェイルオーバーを開始しない（自動 %s）",
+    async (autoFailoverEnabled) => {
+      const { queue, send } = await activeFolderWriter();
+      await send({ type: "UpdateProjectSettings", projectId: "p", autoFailoverEnabled });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId: "p",
+          threadId: "other",
+          engine: "codex",
+          errorDetail: "quota",
+          suggestionId: "failure",
+        },
+      });
+      const accept = { type: "AcceptFailover", projectId: "p", suggestionId: "failure" } as const;
+      const flush = () =>
+        queue.enqueue({
+          source: "runtime",
+          command: { type: "FlushPendingFailoverHandover", projectId: "p", threadId: "other" },
+        });
+      if (autoFailoverEnabled) {
+        expect(queue.getState().pendingHandoverByThread.other?.suggestionId).toBe("failure");
+        await flush();
+      } else {
+        await expect(send(accept)).rejects.toMatchObject({ code: "THREAD_BUSY" });
+      }
+      expect(queue.getActiveTurnForThread("other")).toBeUndefined();
+      await send({ type: "CancelTurn", projectId: "p", threadId: "w" });
+      if (autoFailoverEnabled) await flush();
+      else await send(accept);
+      expect(queue.getActiveTurnForThread("other")?.triggerKind).toBe("handover");
+    },
+  );
+
   it("一括作成は重複時に何も保存せず、成功時は先頭だけを既定にする", async () => {
     const { queue } = open();
     const create = (path: string) =>

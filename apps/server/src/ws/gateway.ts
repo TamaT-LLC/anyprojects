@@ -51,6 +51,7 @@ import {
   type PairedDeviceRecord,
   type Project,
   type ProjectionOp,
+  projectRootConflict,
   REMOTE_COMMAND_ACCESS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteAuthContext,
@@ -3421,9 +3422,9 @@ export class WsGateway {
       ) {
         if (payload.repoId !== undefined) assertSafeSegment("repoId", payload.repoId);
         const projectId = payload.projectId;
-        const roots =
+        const connected =
           payload.type === "AttachRepository" && projectId !== undefined
-            ? this.commandQueue.getRepositoriesForProject(projectId).map((r) => r.rootPath)
+            ? this.commandQueue.getRepositoriesForProject(projectId)
             : [];
         const base = payload.defaultBaseBranch?.trim() || "main";
         const options = { disallowedRoots: this.disallowedRoots };
@@ -3431,9 +3432,13 @@ export class WsGateway {
           const resolved = await resolveProjectFolderOrRepository(
             payload.rootPath,
             base,
-            roots,
+            connected.map((r) => r.rootPath),
             options,
           );
+          for (const existing of connected) {
+            const conflict = projectRootConflict(resolved, existing);
+            if (conflict) throw new Error(conflict);
+          }
           payload = {
             ...payload,
             rootPath: resolved.rootPath,
@@ -3454,13 +3459,14 @@ export class WsGateway {
               );
             }
           });
-          const seen = new Set<string>();
-
+          const seen: typeof additionalRepositories = [];
           for (const outcome of outcomes) {
             if (outcome instanceof Error) throw outcome;
-            if (seen.has(outcome.rootPath))
-              throw new Error(`${outcome.rootPath} — This repository is already selected`);
-            seen.add(outcome.rootPath);
+            for (const existing of seen) {
+              const conflict = projectRootConflict(outcome, existing);
+              if (conflict) throw new Error(`${outcome.rootPath} — ${conflict}`);
+            }
+            seen.push(outcome);
             if (!checkoutIdentity) {
               primaryKind = outcome.kind;
               checkoutIdentity = outcome.checkoutIdentity;

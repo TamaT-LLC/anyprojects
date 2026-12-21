@@ -196,10 +196,29 @@ describe("WsGateway native directory picker", () => {
     expect(mainDb.listRepositories("mixed")).toContainEqual(
       expect.objectContaining({ kind: "git", isPrimary: false, defaultBaseBranch: "main" }),
     );
-    await send({ ...attach, projectId: "mixed", rootPath: temp });
+    const sibling = mkdtempSync(join(temp, "docs-more-"));
+    await send({ ...attach, projectId: "mixed", rootPath: sibling });
     expect(mainDb.listRepositories("mixed")).toContainEqual(
-      expect.objectContaining({ ...folder, isPrimary: false, rootPath: temp }),
+      expect.objectContaining({ ...folder, isPrimary: false, rootPath: sibling }),
     );
+    const child = mkdtempSync(join(alias, "nested-"));
+    await send({ ...attach, rootPath: child }, false);
+    await send({ ...attach, rootPath: temp }, false);
+    await send({ ...project, projectId: "parent", rootPath: temp });
+    await send({ ...attach, projectId: "parent", rootPath: git }, false);
+    for (const [rootPath, other] of [
+      [temp, git],
+      [git, temp],
+      [alias, child],
+      [child, ref],
+    ] as const) {
+      await send(
+        { ...project, projectId: "nested", rootPath, additionalRootPaths: [other] },
+        false,
+      );
+      expect(mainDb.listRepositories("nested")).toEqual([]);
+      expect(commandQueue.getState().projects.nested).toBeUndefined();
+    }
     await send({ ...project, projectId: "bad", rootPath: git, defaultBaseBranch: "typo" }, false);
     await send({ ...project, projectId: "dup", additionalRootPaths: [ref] }, false);
     expect(mainDb.listRepositories("dup")).toEqual([]);

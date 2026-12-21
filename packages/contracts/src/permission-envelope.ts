@@ -345,6 +345,55 @@ const WORKTREE_CWD_KEYS = [
   "dir",
   "Dir",
 ];
+
+/** 担当外フォルダへの明示的な操作を探す。auto_worktree の安全判定には使わない。 */
+export function explicitCommandPaths(input: unknown) {
+  const record =
+    input && typeof input === "object" && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : undefined;
+  const cwds = WORKTREE_CWD_KEYS.map((key) => record?.[key]).filter(
+    (cwd): cwd is string => typeof cwd === "string" && cwd.length > 0,
+  );
+  const fields = record ? WORKTREE_COMMAND_KEYS.map((key) => record[key]) : [input];
+  if (Array.isArray(record?.["args"])) {
+    // executable + args も argv と同様に扱い、シェルの -c とスクリプトを分離しない。
+    fields.push([record["executable"] ?? record["command"] ?? record["cmd"], ...record["args"]]);
+  }
+  const segments: Segment[] = [];
+  for (const value of fields) {
+    if (Array.isArray(value)) {
+      segments.push({
+        words: value.filter((arg): arg is string => typeof arg === "string"),
+        redirects: [],
+      });
+    } else if (typeof value === "string") {
+      segments.push(...commandPathSegments(value));
+    }
+  }
+  // ACP はシェルへの引数としてコマンド全体を渡す場合もある。
+  for (const { words } of [...segments]) {
+    const flag = words.findIndex((word) => /^-[a-z]*c$/.test(word));
+    const script = words[flag + 1];
+    if (
+      flag >= 0 &&
+      script &&
+      words.slice(0, flag).some((word) => /(?:^|\/)(?:ba|z|da)?sh$/.test(word))
+    ) {
+      segments.push(...commandPathSegments(script));
+    }
+  }
+  return { cwds, segments };
+}
+
+function commandPathSegments(value: string): Segment[] {
+  const parsed = parseSegments(value);
+  if (parsed) return parsed;
+  // 展開などを含む場合も、空白を含む引用済みのパスは一つの引数として扱う。
+  const tokens = value.match(/(?:[^\s;&|<>"'\\]|\\.|"[^"]*"|'[^']*')+/g) ?? [];
+  return [{ words: tokens.map((word) => word.replace(/\\(.)|["']/g, "$1")), redirects: [] }];
+}
+
 // 未知の実行設定を無視すると、検査した環境と実際の実行環境が異なるおそれがある。
 const WORKTREE_INPUT_KEYS = new Set([
   ...WORKTREE_COMMAND_KEYS,

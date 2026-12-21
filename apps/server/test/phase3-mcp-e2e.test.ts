@@ -1,4 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -106,13 +107,15 @@ rl.on("line", (line) => {
     if (text.includes("SECOND_FOLDER_WRITE")) writeFileSync("second.txt",process.cwd());
     if (text.includes("MAKE_REVIEW_CHANGE")) writeFileSync("review-change.txt", "checkpoint content");
     const review = text.match(/READ_REVIEW_FILES (\\[.*?\\])/);
+    const chat = text.includes("CHECK_CHAT_PATHS");
     if (review) {
       activePromptId = msg.id;
       reviewSession = msg.params.sessionId;
       JSON.parse(review[1]).forEach((file_path, i) => {
+        const edit = chat && i !== 1;
         send({jsonrpc:"2.0",id:901+i,method:"session/request_permission",params:{
           sessionId:reviewSession,
-          toolCall:{toolCallId:"read-"+i,title:"Read",kind:"read",rawInput:{file_path}},
+          toolCall:{toolCallId:"file-"+i,title:edit?"Edit":"Read",kind:edit?"edit":"read",rawInput:{file_path}},
           options:[{optionId:"allow_once",name:"Allow",kind:"allow_once"},
                    {optionId:"reject_once",name:"Reject",kind:"reject_once"}],
         }});
@@ -285,7 +288,7 @@ afterEach(async () => {
 });
 
 describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
-  async function setupProject() {
+  async function setupProject(enableWorkerFinishNudge = false) {
     const dir = makeTempDir("anyprojects-p3-mcp-e2e-");
     const repoPath = createTempGitRepo(dir);
     const dataDir = join(dir, "data");
@@ -296,7 +299,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       port: 0,
       scanThreadMarkersOnStartup: false,
       inboxDebounceMs: 60_000, // keep inbox pending so we can assert _pendingNotifications piggybacking!
-      enableWorkerFinishNudge: false,
+      enableWorkerFinishNudge,
       engineSpecs: {
         claude: { engine: "claude", command: process.execPath, args: [mockScript] },
         codex: { engine: "codex", command: process.execPath, args: [mockScript] },
@@ -384,6 +387,108 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     renameSync(path, join(parent, "previous"));
     mkdirSync(path);
     expect((await list()).isError).toBe(true);
+  });
+
+  it("Project Chat は専用領域の編集と接続フォルダの参照を自動許可し、担当外の編集だけ確認する", async () => {
+    const { server, dir } = await setupProject();
+    const queue = server.commandQueue;
+    const projectId = "proj-mcp";
+    const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir("ap-chat-"));
+    await queue.enqueueClientCommand(
+      "attach",
+      { type: "AttachRepository", projectId, repoId: "local", rootPath, kind: "folder" },
+      undefined,
+      checkoutIdentity,
+    );
+    for (const permissionMode of ["standard", "auto_worktree", "auto_trusted"] as const) {
+      const threadId = `chat-${permissionMode}`;
+      const files = [
+        join(realpathSync(dir), "data", "chats", threadId, "workspace", "own.md"),
+        join(rootPath, "read.md"),
+        join(rootPath, "other.md"),
+      ];
+      await queue.enqueueClientCommand(randomUUID(), {
+        type: "UpdateProjectSettings",
+        projectId,
+        permissionMode,
+      });
+      await queue.enqueueClientCommand(randomUUID(), {
+        type: "StartChat",
+        projectId,
+        threadId,
+        userMessageId: randomUUID(),
+        text: `CHECK_CHAT_PATHS READ_REVIEW_FILES ${JSON.stringify(files)}`,
+      });
+      const approval = await vi.waitFor(
+        () => {
+          const pending = Object.values(queue.getState().permissions).filter(
+            (p) => p.threadId === threadId && p.status === "pending",
+          );
+          expect(pending.map((p) => p.inputSummary)).toEqual([expect.stringContaining("other.md")]);
+          return pending[0];
+        },
+        { timeout: 5000 },
+      );
+      if (!approval) throw new Error("編集の承認要求がありません");
+      await queue.enqueueClientCommand(randomUUID(), {
+        type: "ResolvePermission",
+        projectId,
+        permissionId: approval.id,
+        decision: "denied",
+      });
+      await vi.waitFor(
+        () =>
+          expect(Object.values(queue.getState().messages)).toContainEqual(
+            expect.objectContaining({
+              threadId,
+              role: "assistant",
+              text: "allow_once,allow_once,reject_once",
+            }),
+          ),
+        { timeout: 5000 },
+      );
+    }
+  });
+
+  it("別の書き込み Worker が先に起動した場合は finish の再通知を終了まで保留する", async () => {
+    const { server, coordBridge } = await setupProject(true);
+    const queue = server.commandQueue;
+    const projectId = "proj-mcp";
+    const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir("ap-nudge-"));
+    await queue.enqueueClientCommand(
+      "attach",
+      { type: "AttachRepository", projectId, repoId: "local", rootPath, kind: "folder" },
+      undefined,
+      checkoutIdentity,
+    );
+    const start = async (prompt: string) => {
+      const result = await coordBridge.callTool("spawn_worker", {
+        taskTitle: prompt,
+        prompt,
+        repoId: "local",
+      });
+      expect(result.isError, JSON.stringify(result.raw)).toBe(false);
+      return String(result.payload.workerThreadId);
+    };
+    const first = await start("FIRST_FOLDER_WRITE");
+    await vi.waitFor(() => expect(existsSync(join(rootPath, "first.txt"))).toBe(true), {
+      timeout: 10000,
+    });
+    const second = await start("STAY_RUNNING");
+    expect(queue.getState().threads[second]?.status).toBe("queued");
+    writeFileSync(join(rootPath, "release.txt"), "ok");
+    await vi.waitFor(() => expect(queue.getActiveTurnForThread(second)?.status).toBe("streaming"), {
+      timeout: 10000,
+    });
+    const nudges = () =>
+      Object.values(queue.getState().turns).filter(
+        (turn) => turn.threadId === first && turn.triggerKind === "finish_nudge",
+      );
+    expect(nudges()).toHaveLength(0);
+    await queue.enqueueClientCommand("stop", { type: "CancelTurn", projectId, threadId: second });
+    await vi.waitFor(() => expect(nudges().map((turn) => turn.status)).toEqual(["completed"]), {
+      timeout: 10000,
+    });
   });
 
   it("ローカルフォルダで書き込みを直列化し、読み取りは並列に実行して Coordinator を隔離する", async () => {

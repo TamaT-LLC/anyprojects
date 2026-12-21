@@ -24,6 +24,7 @@ import type {
   ThreadDiffPayload,
   VerificationRun,
 } from "@anyprojects/contracts";
+import { projectRootConflict } from "@anyprojects/contracts";
 import {
   BASE_COMMIT_MARKER,
   type CleanupThreadVerificationRefsOptions,
@@ -359,8 +360,9 @@ export async function resolveLocalFolderRoot(
       throw new Error("Local folders cannot overlap AnyProjects internal storage");
   }
   for (const path of connectedRoots) {
-    if (path === rootPath || (await realpath(path).catch(() => null)) === rootPath)
-      throw new Error("This folder is already connected");
+    const existing = await realpath(path).catch(() => path);
+    const conflict = projectRootConflict({ kind: "folder", rootPath }, { rootPath: existing });
+    if (conflict) throw new Error(conflict);
   }
   return {
     kind: "folder",

@@ -51,6 +51,7 @@ import {
   type ProofMode,
   type PullRequestInfo,
   projectContextCuration,
+  projectRootConflict,
   type RecordToolCallCompletedCommand,
   type RepositoryVerificationSpec,
   type ReviewIndependence,
@@ -308,6 +309,11 @@ function sameCheckout(
 }
 
 function validateRepository(state: OrchestratorState, repo: ProjectRepository) {
+  for (const id of getStateIndex(state).repoIdsByProject.get(repo.projectId) ?? []) {
+    const existing = state.repositories[id];
+    const conflict = existing && projectRootConflict(repo, existing);
+    if (conflict) throw new OrchestratorError("ALREADY_EXISTS", conflict);
+  }
   const previous = state.detachedRepositories[repo.id];
   if (
     typeof repo.id !== "string" ||
@@ -1109,6 +1115,8 @@ function hasWorkerCapacityForFailover(
   if (thread.role !== "worker") {
     return true;
   }
+  // 即時の自動切り替えと保留していた引き継ぎで同じ書き込み制約を使う。
+  if (folderWriterBusy(state, thread)) return false;
   const runningCount = countRunningWorkers(state, projectId);
   const occupiesWorkerSlot =
     thread.status === "running" || findActiveTurnForThread(state, threadId) !== undefined;
@@ -4204,10 +4212,7 @@ function maybeEmitPendingFailoverHandover(
   if (suggestion?.status !== "accepted") {
     return false;
   }
-  if (
-    folderWriterBusy(state, thread) ||
-    hasOtherActiveTurnForThread(state, threadId, endingTurnId)
-  ) {
+  if (hasOtherActiveTurnForThread(state, threadId, endingTurnId)) {
     return false;
   }
   if (!hasWorkerCapacityForFailover(state, projectId, threadId, endingTurnId !== "")) {
@@ -7030,14 +7035,6 @@ export function decide(
       let primaryRepoId = previousId;
       let repository: ProjectRepository;
       if (command.type === "AttachRepository") {
-        const projectRepoIds = index.repoIdsByProject.get(projectId);
-        if (projectRepoIds) {
-          for (const rid of projectRepoIds) {
-            if (state.repositories[rid]?.rootPath === command.rootPath) {
-              throw new OrchestratorError("ALREADY_EXISTS", "This repository is already connected");
-            }
-          }
-        }
         let prior: ProjectRepository | undefined;
         const detachedIds = index.detachedRepoIdsByProject.get(projectId);
         if (detachedIds) {
@@ -14247,6 +14244,7 @@ export function decide(
                 `sync_and_repair for decision ${decision.id} requires base merge preparation to succeed first.`,
               );
             }
+            assertFolderWriterAvailable(state, targetThread);
             if (findActiveTurnForThread(state, targetThread.id)) {
               throw new OrchestratorError(
                 "THREAD_BUSY",
@@ -14633,6 +14631,7 @@ export function decide(
               ) {
                 continue;
               }
+              assertFolderWriterAvailable(workingState, target);
               const turnId = ctx.nextId();
               const msgId = ctx.nextId();
               const ordinal = getNextOrdinal(workingState, tid);
@@ -15074,6 +15073,7 @@ export function decide(
                 `Cannot steer archived thread ${targetThread.id}.`,
               );
             }
+            assertFolderWriterAvailable(state, targetThread);
             if (findActiveTurnForThread(state, targetThread.id)) {
               throw new OrchestratorError(
                 "THREAD_BUSY",
