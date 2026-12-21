@@ -21,6 +21,7 @@ import {
   resolvePushFilter,
   resolvePushPrivacyMode,
   resolveSelectedPreferredTransport,
+  submitPairingInput,
 } from "../src/components/MobileHostsSheet.js";
 import {
   evaluateIssuedQrRouteState,
@@ -136,6 +137,17 @@ function makeTicket(): MobilePairingTicketQrPayload {
 }
 
 describe("Phase 6 Mobile Companion Web UX", () => {
+  it("submits a pasted pairing link once and clears the ticket after submission", async () => {
+    const field = { value: "  anyprojects://pair?p=sample  ", disabled: false };
+    const submit = vi.fn(async () => {
+      expect(field.disabled).toBe(true);
+    });
+    await Promise.all([submitPairingInput(field, submit), submitPairingInput(field, submit)]);
+    expect(submit).toHaveBeenCalledExactlyOnceWith("anyprojects://pair?p=sample");
+    expect(field).toEqual({ value: "", disabled: false });
+    await submitPairingInput(field, submit);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
   afterEach(() => {
     vi.useRealTimers();
     delete (globalThis as { __ANYPROJECTS_MOBILE__?: unknown }).__ANYPROJECTS_MOBILE__;

@@ -32,11 +32,11 @@
     <string>_anyprojects._tcp</string>
   </array>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>AnyProjects discovers and connects directly to your paired Mac on the local network using end-to-end encryption.</string>
+  <string>Discover and connect directly to your paired AnyProjects Mac on your local network with end-to-end encryption.</string>
   <key>NSCameraUsageDescription</key>
-  <string>AnyProjects uses the camera to scan pairing QR codes from your desktop host.</string>
+  <string>Scan pairing QR codes displayed on your AnyProjects Mac desktop app.</string>
   <key>NSFaceIDUsageDescription</key>
-  <string>AnyProjects uses Face ID to protect paired host credentials and approve sensitive actions.</string>
+  <string>Unlock saved end-to-end encrypted Mac host keys using Face ID.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -52,6 +52,27 @@
   <array>
     <string>remote-notification</string>
   </array>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key>
+    <false/>
+    <key>UISceneConfigurations</key>
+    <dict>
+      <key>UIWindowSceneSessionRoleApplication</key>
+      <array>
+        <dict>
+          <key>UISceneConfigurationName</key>
+          <string>Default Configuration</string>
+          <key>UISceneDelegateClassName</key>
+          <string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+          <key>UISceneStoryboardFile</key>
+          <string>Main</string>
+        </dict>
+      </array>
+    </dict>
+  </dict>
+  <key>UIMainStoryboardFile</key>
+  <string>Main</string>
   <key>UILaunchStoryboardName</key>
   <string>LaunchScreen</string>
   <key>UIRequiredDeviceCapabilities</key>
