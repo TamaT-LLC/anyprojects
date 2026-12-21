@@ -261,7 +261,7 @@ export interface MobileHostsSheetProps {
   readonly onRemoveHost: (hostId: string) => void;
   readonly onStartDemo?: (() => void) | undefined;
   readonly onExitDemo?: (() => void) | undefined;
-  readonly onPairWithInput?: ((raw: string) => Promise<void>) | undefined;
+  readonly onPairWithInput?: ((raw: string) => Promise<boolean>) | undefined;
   readonly onScanPairingQr: () => void;
   readonly onReconnectNow?: (() => void) | undefined;
   readonly onSelectPreferredTransport?:
@@ -295,9 +295,8 @@ export async function submitPairingInput(
   if (!pair || field.disabled || !field.value.trim()) return;
   field.disabled = true;
   try {
-    await pair(field.value.trim());
+    if (await pair(field.value.trim())) field.value = "";
   } finally {
-    field.value = "";
     field.disabled = false;
   }
 }

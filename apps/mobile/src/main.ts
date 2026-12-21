@@ -745,6 +745,8 @@ export async function createMobileShellRuntime(
     sendClientFrame,
     ...(options.now ? { now: options.now } : {}),
     onPairingDeepLink: async (qrPayload) => {
+      // 新しい接続先の通知まで再接続を待ち、直前の Mac への接続を挟まない。
+      if (qrPayload.hostId !== DEMO_HOST_ID) demo = null;
       await startPairingFromPayload(qrPayload, false);
     },
   });
@@ -1101,7 +1103,7 @@ export async function createMobileShellRuntime(
       demo ? demoHost.wsUrl : (routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null),
     pairWithInput: async (rawText) => {
       const payload = parsePairingInput(rawText.trim());
-      if (!payload) throw new Error("Invalid pairing link or code.");
+      if (!payload) throw new SyntaxError("Invalid pairing link or code.");
       await startPairingFromPayload(payload, true);
     },
     startDemoWorkspace: () => {

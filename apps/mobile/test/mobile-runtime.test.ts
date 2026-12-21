@@ -141,7 +141,9 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
       createRawSocket: server.createRawSocket,
     });
     const { bridge, vault } = runtime;
-    await expect(bridge.pairWithInput?.("invalid")).rejects.toThrow();
+    await expect(bridge.pairWithInput?.("invalid")).rejects.toThrow(
+      "Invalid pairing link or code.",
+    );
     for (const input of [JSON.stringify(qr), buildMobilePairingDeepLink(qr)]) {
       await bridge.pairWithInput?.(input);
       expect(vault.getPendingPairing()?.qrPayload.hostId).toBe(identity.hostId);
@@ -154,6 +156,39 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     expect(vault.getHost(identity.hostId)).toEqual(saved);
     await bridge.exitDemoWorkspace?.();
     expect(await bridge.getActiveHostId()).toBe(identity.hostId);
+    await runtime.stop();
+  });
+
+  it("switches from demo directly to the real pairing deep link", async () => {
+    const identity = await createTestHostIdentity("real-mac", "Mac");
+    const qr: MobilePairingTicketQrPayload = {
+      v: 1,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      hostPubKey: identity.hostPubKey,
+      ticketId: "demo-exit",
+      ticketSecret: "secret",
+      expiresAt: Date.now() + 60000,
+      suggestedDeviceName: "Phone",
+      scope: "full",
+      routes: [{ kind: "tailscale", wsUrl: "wss://real.tailnet.ts.net/ws", label: "Mac" }],
+    };
+    const runtime = await createMobileShellRuntime({
+      plugins: { secureStorage: createInMemorySecureStorageFallback() },
+    });
+    const { bridge, vault, pushClient } = runtime;
+    await bridge.startDemoWorkspace?.();
+    const snapshots: MobileHostStateSnapshot[] = [];
+    bridge.onHostStateChanged((snapshot) => snapshots.push(snapshot));
+    await pushClient.handleDeepLinkUrl(buildMobilePairingDeepLink({ ...qr, hostId: "__demo__" }));
+    expect(await bridge.getActiveHostId()).toBe("__demo__");
+    await pushClient.handleDeepLinkUrl(buildMobilePairingDeepLink(qr));
+    expect(vault.getPendingPairing()?.qrPayload.hostId).toBe(identity.hostId);
+    expect(snapshots[0]).toMatchObject({
+      hostSwitched: true,
+      activeHostId: null,
+      activeWsUrl: "wss://real.tailnet.ts.net/ws",
+    });
     await runtime.stop();
   });
 
@@ -1783,6 +1818,7 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     const snapshots: MobileHostStateSnapshot[] = [];
     runtime.bridge.onHostStateChanged((snap) => snapshots.push(snap));
 
+    await expect(runtime.bridge.pairWithInput?.(deepLink)).rejects.toThrow(PAIRING_NO_ROUTES_ERROR);
     await expect(runtime.bridge.scanPairingQr()).rejects.toThrow(PAIRING_NO_ROUTES_ERROR);
     expect(runtime.vault.getPendingPairing()).toBeNull();
     expect(snapshots.at(-1)?.pairingError).toBe(PAIRING_NO_ROUTES_ERROR);

@@ -141,6 +141,7 @@ describe("Phase 6 Mobile Companion Web UX", () => {
     const field = { value: "  anyprojects://pair?p=sample  ", disabled: false };
     const submit = vi.fn(async () => {
       expect(field.disabled).toBe(true);
+      return true;
     });
     await Promise.all([submitPairingInput(field, submit), submitPairingInput(field, submit)]);
     expect(submit).toHaveBeenCalledExactlyOnceWith("anyprojects://pair?p=sample");
@@ -148,6 +149,15 @@ describe("Phase 6 Mobile Companion Web UX", () => {
     await submitPairingInput(field, submit);
     expect(submit).toHaveBeenCalledTimes(1);
   });
+  it("keeps a rejected pairing link editable until a successful retry", async () => {
+    const field = { value: "  anyprojects://pair?p=typo  ", disabled: false };
+    await submitPairingInput(field, async () => false);
+    expect(field).toEqual({ value: "  anyprojects://pair?p=typo  ", disabled: false });
+    field.value = "anyprojects://pair?p=fixed";
+    await submitPairingInput(field, async () => true);
+    expect(field).toEqual({ value: "", disabled: false });
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     delete (globalThis as { __ANYPROJECTS_MOBILE__?: unknown }).__ANYPROJECTS_MOBILE__;

@@ -3816,8 +3816,14 @@ export function App() {
                       try {
                         await mobileBridge.pairWithInput?.(raw);
                         setMobileHostsOpen(false);
-                      } catch {
-                        setMobileScanError(tr("Check the pairing link or code and try again."));
+                        return true;
+                      } catch (error) {
+                        setMobileScanError(
+                          error instanceof Error && !(error instanceof SyntaxError) && error.message
+                            ? error.message
+                            : tr("Check the pairing link or code and try again."),
+                        );
+                        return false;
                       }
                     }
                   : undefined
