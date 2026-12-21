@@ -4,27 +4,27 @@
 
 ## 開始と再開
 
-- 入力欄の **Compare**（`button[aria-label="Compare approaches"]`）を開く。現在の依頼文がダイアログにコピーされる。文面を編集し、異なるエンジンを2〜4個選び、Web プレビューを依頼するか決める。1個では **比較を開始** は無効になる。キャンセル時は下書きが残り、送信成功時は同じ内容の下書きだけが消える。`/arena` も引き続き使える。
-- **プロジェクトの進捗**、**受信トレイ**、**Tasks** または `section[aria-label="Arenas"] button[data-arena-item]` から比較を開く。終了した比較はサイドバーの **過去の比較** にまとまる。サイドバーの項目は `[data-arena-item]` で特定する。
-- `main[data-arena-view]` で選択中の比較を特定する。依頼には共通の基点コミットと Context の版が表示される。**チャットに戻る** で比較を離れる。候補ごとに専用の会話へのリンクがあり、会話からは **比較に戻る** で復帰できる。
+- 入力欄の「Compare」（`button[aria-label="Compare approaches"]`）を開く。現在の依頼文がダイアログにコピーされる。文面を編集し、異なるエンジンを2〜4個選び、Web プレビューを依頼するか決める。1個では「比較を開始」は無効になる。キャンセル時は下書きが残り、送信成功時は同じ内容の下書きだけが消える。`/arena` も引き続き使える。
+- 「プロジェクトの進捗」、「受信トレイ」、「Tasks」または `section[aria-label="Arenas"] button[data-arena-item]` から比較を開く。終了した比較はサイドバーの「過去の比較」にまとまる。サイドバーの項目は `[data-arena-item]` で特定する。
+- `main[data-arena-view]` で選択中の比較を特定する。依頼には共通の基点コミットと Context のバージョンが表示される。「チャットに戻る」で比較を離れる。候補ごとに専用の会話へのリンクがあり、会話からは「比較に戻る」で復帰できる。
 
 ## 結果の比較
 
-1. 検証環境の `arena-seed-01`（**カンファレンスの日程**）には完了済みの Worker が2つある。マークアップと差分には同じ[独立したサンプルページ](../../bombadil/fixtures/arena)を使う。プレビューサーバーは製品版と共通で、候補ごとにエージェント CLI や開発サーバーは起動しない。
-2. `article[data-arena-worker-id]` を `.ap-arena[data-mode="preview"]` 内で確認する。表示中のページはそれぞれ専用の `iframe[sandbox="allow-scripts"][referrerpolicy="no-referrer"]` を持つ。A で講演を保存し、B の状態が独立していることを確認する。**スクロール同期** を切り替え、ページをスクロールして相対位置を比べる。**モバイル・390px**、**デスクトップ・1280px**、**ペインに合わせる** を試す。表示を切り替えても操作状態は残る。候補を識別する属性は `[data-arena-worker-id]`。
-3. 作業領域が幅756px未満なら `fieldset[aria-label="Switch version"]` で候補を切り替える。広い場合は拡大でき、3〜4候補なら **左の候補** と **右の候補** を選べる。反対側の候補を選ぶと左右が入れ替わる。
-4. **要約** には Worker の報告、次の作業、警告、最新ターンに記録した確認コマンド、ファイル総数が含まれる。完了したコマンドには **実行済み** と表示される。出力は別途確認する。**コード** で Worker ごとの差分を開く。現在の表示は `.ap-arena[data-mode]` で識別する。
-5. 成果物がなければ先に要約を読む。**プレビューを設定** で Worker 宛ての未送信の下書きを用意できる。ローカルサーバーを指定できるのは利用者だけで、外部アドレス、予約ポート、認証情報は使えない。リモート接続では認証済み WebSocket 経由で検証済みの `srcdoc` または `dataUrl` プレビューを配信する。新たなポートは開かず、ローカルサーバー URL の手動指定も受け付けない。
+1. 検証環境の `arena-seed-01`（「カンファレンスの日程」）には完了済みの Worker が2つある。マークアップと差分には同じ[独立したサンプルページ](../../bombadil/fixtures/arena)を使う。プレビューサーバーは製品版と共通で、候補ごとにエージェント CLI や開発サーバーは起動しない。
+2. `article[data-arena-worker-id]` を `.ap-arena[data-mode="preview"]` 内で確認する。表示中のページはそれぞれ専用の `iframe[sandbox="allow-scripts"][referrerpolicy="no-referrer"]` を持つ。A で講演を保存し、B の状態が独立していることを確認する。「スクロール同期」を切り替え、ページをスクロールして相対位置を比べる。「モバイル・390px」、「デスクトップ・1280px」、「ペインに合わせる」を試す。表示を切り替えても操作状態は残る。候補を識別する属性は `[data-arena-worker-id]`。
+3. 作業領域が幅756px未満なら `fieldset[aria-label="Switch version"]` で候補を切り替える。広い場合は拡大でき、3〜4候補なら「左の候補」と「右の候補」を選べる。反対側の候補を選ぶと左右が入れ替わる。
+4. 「要約」には Worker の報告、次の作業、警告、最新ターンに記録した確認コマンド、ファイル総数が含まれる。完了したコマンドには「実行済み」と表示される。出力は別途確認する。「コード」で Worker ごとの差分を開く。現在の表示は `.ap-arena[data-mode]` で識別する。
+5. 成果物がなければ先に要約を読む。「プレビューを設定」で Worker 宛ての未送信の下書きを用意できる。ローカルサーバーを指定できるのは利用者だけで、外部アドレス、予約ポート、認証情報は使えない。リモート接続では認証済み WebSocket 経由で検証済みの `srcdoc` または `dataUrl` プレビューを配信する。新たなポートは開かず、ローカルサーバー URL の手動指定も受け付けない。
 
 ## 確定とキャンセル
 
-- `button[data-arena-adopt]` で Worker の要約と **採用方法** の選択欄があるダイアログを開く。キャンセルまたは Escape で操作が送信されないことを確認する。隔離された検証環境では `button[data-confirm-arena="adopt"]` で確定すると `arenas_adopted` が増え、採用した候補の article に `data-arena-winner="true"` が付く。対象が変更された場合や古い場合は確定できない。**Arena を破棄** には専用の `button[data-confirm-arena="discard"]` がある。採用、確定、採用結果、破棄を順に確認するときは `[data-arena-adopt]`、`[data-confirm-arena="adopt"]`、`[data-arena-winner="true"]`、`[data-confirm-arena="discard"]` を使う。
+- `button[data-arena-adopt]` で Worker の要約と「採用方法」の選択欄があるダイアログを開く。キャンセルまたは Escape で操作が送信されないことを確認する。隔離された検証環境では `button[data-confirm-arena="adopt"]` で確定すると `arenas_adopted` が増え、採用した候補の article に `data-arena-winner="true"` が付く。対象が変更された場合や古い場合は確定できない。「Arena を破棄」には専用の `button[data-confirm-arena="discard"]` がある。採用、確定、採用結果、破棄を順に確認するときは `[data-arena-adopt]`、`[data-confirm-arena="adopt"]`、`[data-arena-winner="true"]`、`[data-confirm-arena="discard"]` を使う。
 - 比較を閉じる、プロジェクトを切り替える、接続を切る操作で以前のプレビューセッションが解放されることを確認する。サーバーとクライアントのテストでは購読範囲、セッションの入れ替え、遅延応答、タイムアウトも検査する。
 - Chromium の仕様で次の項目を検査する。`exercisesArenaSplitView`、`exercisesLivePreview`、`previewFramesAreIsolated`、`exercisesArenaConfirmation`、`exercisesArenaAdoption`
 
 ## 利用上限
 
-- 検証環境では Grok が上限に達し、Codex への引き継ぎが保留になっている。**受信トレイ** で `[data-failover-action="accept"]` と `[data-failover-action="dismiss"]` を調べ、判断後に対応する提案と保留マークが消えることを確認する。両方の操作に共通する属性は `[data-failover-action]`。
-- **左サイドバー下部 → 使用量**（`button[aria-label^="Engine usage"]`）には控えめな点が固定順で4つ並ぶ（`[data-usage-dot]`）。エンジンが上限に達した場合、過負荷の場合、残量が20%以下の場合に限り見出しが1件出る。押すと `dialog[aria-label="Engine usage"]` が開く（デスクトップはポップオーバー、モバイルは下部シート）。固定順の `[data-usage-engine]` カード、プロバイダーが報告した残量バー（`% left`）、展開できる AnyProjects のローカル使用量の行がある。左サイドバーを閉じると `WorkspaceHeader` に小さな `Engine usage` ボタンが `Toggle projects` の隣に現れる。
-- **ModelPicker** はエンジンタブの下に選択中の使用量の要約（`.ap-model-usage-strip`）を1行で表示する。モデル専用の利用枠か横断検索の行には `.ap-model-quota` を付ける（`<span>` を使い、`<small>` は使わない）。
-- **設定と状態 → 一般** には `[aria-label="Auto-failover"]`、折りたたんだ Worktree セットアップスクリプト、稼働状況（`[data-circuit-engine]` と `[data-circuit-state]`）、同じダイアログを開く `Open usage & quotas` ボタンがある。保存した振り分け設定は今後の割り当てに適用される。
+- 検証環境では Grok が上限に達し、Codex への引き継ぎが保留になっている。「受信トレイ」で `[data-failover-action="accept"]` と `[data-failover-action="dismiss"]` を調べ、判断後に対応する提案と保留マークが消えることを確認する。両方の操作に共通する属性は `[data-failover-action]`。
+- 「左サイドバー下部 → 使用量」（`button[aria-label^="Engine usage"]`）には控えめな点が固定順で4つ並ぶ（`[data-usage-dot]`）。エンジンが上限に達した場合、過負荷の場合、残量が20%以下の場合に限り見出しが1件出る。押すと `dialog[aria-label="Engine usage"]` が開く（デスクトップはポップオーバー、モバイルは下部シート）。固定順の `[data-usage-engine]` カード、プロバイダーが報告した残量バー（`% left`）、展開できる AnyProjects のローカル使用量の行がある。左サイドバーを閉じると `WorkspaceHeader` に小さな `Engine usage` ボタンが `Toggle projects` の隣に現れる。
+- ModelPicker はエンジンタブの下に選択中の使用量の要約（`.ap-model-usage-strip`）を1行で表示する。モデル専用の利用枠か横断検索の行には `.ap-model-quota` を付ける（`<span>` を使い、`<small>` は使わない）。
+- 「設定と状態 → 一般」には `[aria-label="Auto-failover"]`、折りたたんだ Worktree セットアップスクリプト、稼働状況（`[data-circuit-engine]` と `[data-circuit-state]`）、同じダイアログを開く `Open usage & quotas` ボタンがある。保存した振り分け設定は今後の割り当てに適用される。

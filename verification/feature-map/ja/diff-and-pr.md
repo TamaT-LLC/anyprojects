@@ -4,36 +4,36 @@
 
 ## 機能の詳細
 
-- プロジェクトの **変更** タブ（`#tab-diff`）から `section[aria-label="Diff and Pull Request"]` を開く。**変更の確認対象** はメインチャットと独立して選べる。Arena の候補には比較に戻るリンクがある。
+- プロジェクトの「変更」タブ（`#tab-diff`）から `section[aria-label="Diff and Pull Request"]` を開く。「変更の確認対象」はメインチャットと独立して選べる。Arena の候補には比較に戻るリンクがある。
 - `diff-viewer-shiki-worker` は変更ファイル（`+add / -del`、状態バッジ `A`／`M`／`D`／`R`）と統一形式の差分を、高さ `20px` の等幅フォントの行 `.ap-diff-line` で表示する。最初に装飾のない等幅テキストで行高を固定してレイアウトのずれを防ぎ、`apps/web/src/workers/shiki-worker.ts` がメインスレッドの外で Shiki の JS 正規表現エンジンを使って構文を色分けする。
-- `diff-refresh` では `button` の `"Refresh Diff"` を押すか、差分キャッシュのない会話で **変更** を開くと `{ t: "requestDiff", threadId }` を送信する。`store.state.diffs[threadId]` を更新するのは `{ t: "diff", diff }` を受け取ったときである。
+- `diff-refresh` では `button` の `"Refresh Diff"` を押すか、差分キャッシュのない会話で「変更」を開くと `{ t: "requestDiff", threadId }` を送信する。`store.state.diffs[threadId]` を更新するのは `{ t: "diff", diff }` を受け取ったときである。
 - `worktree-conflict-badges` は `LeftSidebar` に Worker の警告、受信トレイに競合の要約と `"View Diff"` ボタン、さらに `Worktree Conflict Warning` バナーを `DiffViewer` に表示する。表示条件は `conflictThreadIds` または `conflictDetails` があること。
 - `create-pull-request` のインラインフォームには `textbox` の `"PR Title"`、`textbox` の `"PR Body"`、`textbox` の `"Base Branch"`、`checkbox` の `"Draft PR"`、送信用の `button[data-create-pr-button]`（`"Create PR"`）がある。`CreatePullRequest` を送信し、安全な `https?://` の `"Open PR ↗"` リンクを持つ PR カードを `pr.created` の受信時に表示する。フォームの識別には `[data-pr-form]` を使う。
 - `evidence-card-and-gate` の `section[aria-label="Verification Evidence"]`（`[data-evidence-card]`）には、状態バッジ `[data-evidence-badge][data-evidence-status]`、検証対象の `baseSha`／`mergedTreeHash`／`headTreeHash`、`TestDeltaSummary` の警告（`[data-evidence-warning]`）、結果が安定しない件数（`[data-evidence-flaky]`）、独立した `ReviewVerdict`（`[data-evidence-verdict]`）、`button[data-run-verification]`（`"Run Verification"`）が表示される。`Create PR` は検証結果が次のいずれかなら無効（`[data-pr-evidence-blocked]`）になる。`contract_partial`、`stale`、`failed`、`unmergeable`、`awaiting_approval`、`running`、`unverifiable`。状態の確認には `[data-evidence-status]` を使う。
 
 ## 利用者の操作手順
 
-1. 書き込み可能な Worker の実行中は **プロジェクトの進捗** で **変更** を選ぶ。完了後は **レビュー待ち** または **Tasks** で未マージの変更を確認する。ヘッダーの **変更** からも開ける。狭い画面では **プロジェクト詳細の切り替え** から **変更** を開く。
-2. **変更の確認対象** を選ぶ。表示中の会話は変わらない。チャットまたはプロジェクトを切り替えると確認対象はリセットされる。
+1. 書き込み可能な Worker の実行中は「プロジェクトの進捗」で「変更」を選ぶ。完了後は「レビュー待ち」または「Tasks」で未マージの変更を確認する。ヘッダーの「変更」からも開ける。狭い画面では「プロジェクト詳細の切り替え」から「変更」を開く。
+2. 「変更の確認対象」を選ぶ。表示中の会話は変わらない。チャットまたはプロジェクトを切り替えると確認対象はリセットされる。
 3. 要約、次の作業、競合ファイルがあれば読み、変更一覧（`+add / -del`）からファイルを選んで色分けされた統一差分を確認する。`"Refresh Diff"` で最新チェックポイントの差分を再取得する。
-4. **プルリクエストの準備** を開く。`"PR Title"` と任意の `"PR Body"`、`"Base Branch"`、`"Draft PR"` を設定し、`"Create PR"` で `CreatePullRequest` を送って PR リンクを表示する。
+4. 「プルリクエストの準備」を開く。`"PR Title"` と任意の `"PR Body"`、`"Base Branch"`、`"Draft PR"` を設定し、`"Create PR"` で `CreatePullRequest` を送って PR リンクを表示する。
 
 ## 検証環境での操作手順
 
-- **前提条件**
+- 前提条件
   - `verification/bombadil/harness-server.mjs` に接続し、`proj-harness-01` を選択しておく。
   - 初期データの `thread-worker-01` は Worktree `ap/verify-streaming-01` を持ち、`thread-coord-01` と `["src/auth.ts", "src/sync.ts"]` で競合している。
-- **シナリオ1　Shiki で色分けした差分を確認する**
+- シナリオ1: Shiki で色分けした差分を確認する
   1. ペインが閉じていれば `button[data-open-details]` で開く。`button[role="tab"][aria-label="Changes"]` を押し、選択中の確認対象が `[data-review-thread-id]` と一致することを確認する。
   2. `harness-server.mjs` が `{ t: "requestDiff", threadId }` を受信し、`ws_diff_requests` を増やして複数ファイル（`src/auth.ts`、`docs/phase2-notes.md`）の固定の差分を返すことを確認する。
-  3. `button[data-review-file]` を開き、**指定パスの変更** 領域にフォーカスして矢印キーでスクロールする。Shiki の Web Worker が色を順次適用しても `.ap-diff-line` の高さは `20px` のままで、コンソールエラーも未捕捉例外も出ないことを確認する。
-- **シナリオ2　プルリクエストを作成する**
-  1. **プルリクエストの準備** を開き、`input[aria-label="PR Title"]` と `textarea[aria-label="PR Body"]` を入力して `"Create PR"` を押す。
+  3. `button[data-review-file]` を開き、「指定パスの変更」領域にフォーカスして矢印キーでスクロールする。Shiki の Web Worker が色を順次適用しても `.ap-diff-line` の高さは `20px` のままで、コンソールエラーも未捕捉例外も出ないことを確認する。
+- シナリオ2: プルリクエストを作成する
+  1. 「プルリクエストの準備」を開き、`input[aria-label="PR Title"]` と `textarea[aria-label="PR Body"]` を入力して `"Create PR"` を押す。
   2. `harness-server.mjs` が `prs_created` を増やして `pr.created` を配信し、画面の `"Open PR ↗"` リンクの href が安全な `http(s)://` であることを確認する。
 
 ## 不変条件と注意点
 
-- **Bombadil の検査項目** `exercisesDiffAndPrTab`、`changesMatchReviewSelection`、`exercisesReviewAcrossThreads`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`exercisesDecisionQueueAndEvidenceCard`、`noJavascriptLinks`、`noConsoleErrors`、`noUncaughtExceptions`、`noUnexpectedHttp5xx`、`threePaneShellIntegrity`、`permissionButtonsSymmetric`。
-- **レイアウトの安定性**　Shiki のトークン受信前後とも全行に `.ap-diff-line`（`line-height: 20px; min-height: 20px`）を使う。`highlightLinesWithShiki` は入力と出力の行数を必ず一致させる。
-- **オフラインとテスト時の代替表示**　Vitest の Node や jsdom などで `Worker` が使えない場合やエラー時は、`createShikiHighlightClient` が例外を投げず、装飾のない等幅表示に戻す。
-- **安全な PR リンク**　`DiffViewer` はリンクを描画する前に全 `prUrl` を `/^https?:\/\//i` で検査し、`noJavascriptLinks` を満たす。`harness-server.mjs` のスタブは PR の URL に `${origin}/#pr-<N>` を使い、Bombadil のクリック先を同一オリジンに限定する。
+- Bombadil の検査項目: `exercisesDiffAndPrTab`、`changesMatchReviewSelection`、`exercisesReviewAcrossThreads`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`exercisesDecisionQueueAndEvidenceCard`、`noJavascriptLinks`、`noConsoleErrors`、`noUncaughtExceptions`、`noUnexpectedHttp5xx`、`threePaneShellIntegrity`、`permissionButtonsSymmetric`。
+- レイアウトの安定性: Shiki のトークン受信前後とも全行に `.ap-diff-line`（`line-height: 20px; min-height: 20px`）を使う。`highlightLinesWithShiki` は入力と出力の行数を必ず一致させる。
+- オフラインとテスト時の代替表示: Vitest の Node や jsdom などで `Worker` が使えない場合やエラー時は、`createShikiHighlightClient` が例外を投げず、装飾のない等幅表示に戻す。
+- 安全な PR リンク: `DiffViewer` はリンクを描画する前に全 `prUrl` を `/^https?:\/\//i` で検査し、`noJavascriptLinks` を満たす。`harness-server.mjs` のスタブは PR の URL に `${origin}/#pr-<N>` を使い、Bombadil のクリック先を同一オリジンに限定する。

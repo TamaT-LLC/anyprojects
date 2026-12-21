@@ -10,7 +10,7 @@
 
 ## 機能の詳細
 
-- 各カードには依頼された操作と入力、依頼元、会話が表示される。**ツールの詳細** で実際のツールを確認できる。**一括操作** では信頼済みの承認と外部要求を区別する。**すべて拒否** は両方を対象にする。
+- 各カードには依頼された操作と入力、依頼元、会話が表示される。「ツールの詳細」で実際のツールを確認できる。「一括操作」では信頼済みの承認と外部要求を区別する。「すべて拒否」は両方を対象にする。
 
 - `perm-pending-tray` は現在のプロジェクト全体で承認を待つツール実行要求を `RightInspector` の `"Permission Approval Tray"` に表示し、選択中の会話に属する要求を強調する。
 - `decision-queue` はフェーズ7の判断事項を `section[aria-label="Decision Queue"]`（`article[data-decision-card]`）にまとめる。質問は1文で示し、`button[data-decision-option]` の操作には推奨候補とリスクを強調する。`reply`／`steer` には空でないメモが必要で、`mark_done` は Worker が `needs_input` で判断を求めた場合に選べる。`[data-unsandboxed-warning]` の警告は `human_approved_unsandboxed` の `critical` 承認時に表示する。`blockingScope.impactSummary` と任意の `"Decision response note"` も表示するが、メモはリモートの `supervisor` では非表示になる。判断カードと計画の識別に使う属性は `[data-decision-card]`、`[data-execution-plan-card]`。
@@ -20,28 +20,28 @@
 
 ## 利用者の操作手順
 
-1. **受信トレイ** または **メッセージ** 欄の上の承認通知を開く。
+1. 「受信トレイ」または「メッセージ」欄の上の承認通知を開く。
 2. バッジが要求ごとに数えていることを確認する。受信トレイの合計には保留中の提案、引き継ぎ、作業が止まった会話、レビューも含まれる。
-3. 承認トレイで操作、依頼元、会話、入力を確認する。**ツールの詳細** を展開して実際のツール名と種類を確認する。
+3. 承認トレイで操作、依頼元、会話、入力を確認する。「ツールの詳細」を展開して実際のツール名と種類を確認する。
 4. 保留中のカードで `"Approve"` か `"Deny"` を押す。トレイから `"Recent Decisions"` に移り、状態バッジが更新されることを確認する。
 
-5. 接続診断は **設定と状態** またはプロジェクト詳細の **プロジェクト設定** から開く。
+5. 接続診断は「設定と状態」またはプロジェクト詳細の「プロジェクト設定」から開く。
 
 ## 検証環境での操作手順
 
-- **前提条件**
+- 前提条件
   - 初期の承認待ちは `perm-seed-01`（`shell.exec`）。さらに `fs.write` の承認要求を `SendPrompt` のターン中に発行する。同時に保留できるのは4件まで。初期カードは `[data-permission-card="perm-seed-01"]` で特定する。
   - WebSocket の状態は `connected`。確認する属性は `[data-connection-status]`。
-- **シナリオ1　承認または拒否を確定する**
+- シナリオ1: 承認または拒否を確定する
   1. `button[data-open-inbox]` を開き、`RightInspector` に `button` の `"Approve"` と `button` の `"Deny"` が同数あることを確認する。
   2. 保留中のカードで `button` の `"Approve"` または `button` の `"Deny"` を押す。
   3. サーバーが `ResolvePermission` を受信して `permission.upserted` を配信し、`"Recent Decisions"` が `RightInspector` に表示されることを確認する。
-- **シナリオ2　切断中の操作制限と再読み込み後の保持**
+- シナリオ2: 切断中の操作制限と再読み込み後の保持
   1. 再読み込みして設定を開く。`"Daemon Sync"` が5秒以内に `connected` に戻り、スタブデーモンのスナップショットに含まれる過去の判断が残ることを確認する。
 
 ## 不変条件と注意点
 
-- **Bombadil の検査項目** `permissionButtonsSymmetric`、`exercisesPermissionResolution`、`exercisesDecisionQueueAndEvidenceCard`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`noNaNOrUndefinedText`、`safeModeNotUnexpectedlyActive`、`connectionConvergesToConnected`。
-- **ボタンの対称性**　各承認待ちカードには必ず `"Approve"` と `"Deny"` の両方を表示する（`approveButtonCount === denyButtonCount`）。`!isConnected` のときは両方とも無効にする。
-- **連打時の冪等性**　探索中の連打で `ResolvePermission` が同一の `permissionId` に対し差分の受信前に2回送信される場合がある。スタブデーモンは処理済みの要求に同じ結果を返し、不要なエラーバナーを出さない。
-- **スタブの保留上限**　`harness-server.mjs` では新たな承認待ちを `MAX_PENDING_PERMISSIONS = 4` に制限し、ランダム探索中にトレイの項目を維持しながら DOM が増え続けるのを防ぐ。
+- Bombadil の検査項目: `permissionButtonsSymmetric`、`exercisesPermissionResolution`、`exercisesDecisionQueueAndEvidenceCard`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`noNaNOrUndefinedText`、`safeModeNotUnexpectedlyActive`、`connectionConvergesToConnected`。
+- ボタンの対称性: 各承認待ちカードには必ず `"Approve"` と `"Deny"` の両方を表示する（`approveButtonCount === denyButtonCount`）。`!isConnected` のときは両方とも無効にする。
+- 連打時の冪等性: 探索中の連打で `ResolvePermission` が同一の `permissionId` に対し差分の受信前に2回送信される場合がある。スタブデーモンは処理済みの要求に同じ結果を返し、不要なエラーバナーを出さない。
+- スタブの保留上限: `harness-server.mjs` では新たな承認待ちを `MAX_PENDING_PERMISSIONS = 4` に制限し、ランダム探索中にトレイの項目を維持しながら DOM が増え続けるのを防ぐ。
