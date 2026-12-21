@@ -284,12 +284,109 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 30px;
-  margin: 4px 0;
+  gap: 6px;
+  min-height: 28px;
+  margin: 4px 0 2px;
   padding-left: 8px;
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
+}
+.ap-heading-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  color: var(--muted);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.ap-heading-action:hover,
+.ap-heading-action[aria-expanded="true"] {
+  background: #ffffff10;
+  color: #f4f4f5;
+}
+.ap-tree-disclosure {
+  margin-top: 2px;
+}
+.ap-tree-disclosure-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+.ap-tree-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  list-style: none;
+  white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.ap-tree-toggle:hover {
+  background: #ffffff0c;
+  color: #f4f4f5;
+}
+.ap-tree-toggle-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-tree-chevron {
+  flex-shrink: 0;
+  color: #7c808b;
+  transition: transform 150ms ease;
+}
+.ap-tree-toggle[aria-expanded="false"] .ap-tree-chevron,
+.ap-tree-disclosure:not([open]) > .ap-tree-toggle .ap-tree-chevron {
+  transform: rotate(-90deg);
+}
+.ap-tree-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  background: #ffffff0d;
+  color: #a4a7af;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.ap-tree-trash-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  color: #7c808b;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.ap-tree-trash-btn:hover,
+.ap-tree-trash-btn:focus-visible {
+  background: rgba(244, 63, 94, 0.14);
+  color: #fda4af;
 }
 .ap-folder,
 .ap-thread-row {
@@ -1285,6 +1382,8 @@
     min-height: 44px;
   }
   .ap-icon,
+  .ap-heading-action,
+  .ap-tree-trash-btn,
   .ap-permission-button,
   .ap-controls :where(.ap-icon, .ap-stop, .ap-send),
   .ap-pane-head .ap-icon {

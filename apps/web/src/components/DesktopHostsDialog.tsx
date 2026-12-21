@@ -4,12 +4,29 @@ import {
   type DesktopHostSummary,
   type DesktopHostsSnapshot,
   type DesktopTunnelState,
-  describeDesktopHostTransport,
   parseDesktopQuickConnectUrl,
   type UpsertDesktopHostInput,
   validateUpsertDesktopHostInput,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { ChevronRight, Globe, Laptop, RefreshCw, Server, Terminal, X } from "lucide";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
+import {
+  formatDesktopHostDisplayName,
+  formatDesktopHostTransportLabel,
+} from "../desktop-bridge.js";
+import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
+import type { ConnectionStatus } from "../ws-client.js";
+import { Icon } from "./Icon.js";
+
+export { formatDesktopHostDisplayName, formatDesktopHostTransportLabel };
 
 export type DesktopHostFormMode = "ssh" | "ws";
 
@@ -25,6 +42,34 @@ export interface DesktopHostFormDraft {
   readonly wsUrl: string;
   readonly token: string;
   readonly clearStoredToken: boolean;
+}
+
+const VALIDATION_ERROR_TRANSLATORS: Readonly<Record<string, () => string>> = {
+  "SSH port must be a valid integer.": () => tr("SSH port must be a valid integer."),
+  "The built-in local host cannot be modified.": () =>
+    tr("The built-in local host cannot be modified."),
+  "Host name is required.": () => tr("Host name is required."),
+  "Host name must be 1-80 printable characters.": () =>
+    tr("Host name must be 1-80 printable characters."),
+  "Token must start with apd_ (pairing token) or apl_ (local WS token).": () =>
+    tr("Token must start with apd_ (pairing token) or apl_ (local WS token)."),
+  "Enter a valid ws://, wss://, http://, or https:// server URL without query params.": () =>
+    tr("Enter a valid ws://, wss://, http://, or https:// server URL without query params."),
+  "Local WS tokens (apl_...) can only be used with loopback (127.0.0.1 / localhost) URLs.": () =>
+    tr("Local WS tokens (apl_...) can only be used with loopback (127.0.0.1 / localhost) URLs."),
+  "SSH target must be a valid host alias, hostname, or user@host (no spaces or leading '-').": () =>
+    tr("SSH target must be a valid host alias, hostname, or user@host (no spaces or leading '-')."),
+  "Remote port must be an integer between 1 and 65535.": () =>
+    tr("Remote port must be an integer between 1 and 65535."),
+  "SSH port must be an integer between 1 and 65535.": () =>
+    tr("SSH port must be an integer between 1 and 65535."),
+  "Identity file path is invalid.": () => tr("Identity file path is invalid."),
+  "Unsupported host transport.": () => tr("Unsupported host transport."),
+};
+
+export function translateDesktopHostValidationError(error: string): string {
+  const translate = VALIDATION_ERROR_TRANSLATORS[error];
+  return translate ? translate() : error;
 }
 
 export function createEmptyDesktopHostDraft(
@@ -80,7 +125,7 @@ export function buildUpsertInputFromDraft(
   draft: DesktopHostFormDraft,
 ):
   | { readonly ok: true; readonly input: UpsertDesktopHostInput }
-  | { readonly ok: false; readonly error: string } {
+  | { readonly ok: false; readonly error: string; readonly rawError: string } {
   const tokenField: { readonly token?: string | null } = draft.clearStoredToken
     ? { token: null }
     : draft.token.trim().length > 0
@@ -97,7 +142,12 @@ export function buildUpsertInputFromDraft(
       trimmedSshPort.length > 0 &&
       (!Number.isInteger(parsedSshPort) || Number.isNaN(parsedSshPort))
     ) {
-      return { ok: false, error: "SSH port must be a valid integer." };
+      const rawError = "SSH port must be a valid integer.";
+      return {
+        ok: false,
+        rawError,
+        error: translateDesktopHostValidationError(rawError),
+      };
     }
     const trimmedIdentity = draft.identityFile.trim();
     candidate = {
@@ -127,7 +177,11 @@ export function buildUpsertInputFromDraft(
 
   const validated = validateUpsertDesktopHostInput(candidate);
   if (!validated.ok) {
-    return validated;
+    return {
+      ok: false,
+      rawError: validated.error,
+      error: translateDesktopHostValidationError(validated.error),
+    };
   }
   return { ok: true, input: candidate };
 }
@@ -135,32 +189,30 @@ export function buildUpsertInputFromDraft(
 export function formatDesktopHostAuthLabel(host: DesktopHostSummary): string {
   switch (host.authKind) {
     case "local_daemon":
-      return "Local token";
+      return tr("Local token");
     case "ssh_auto_local_token":
-      return "SSH auto local token";
+      return tr("SSH auto local token");
     case "pairing_token":
-      return "Pairing token";
+      return tr("Pairing token");
     case "local_token":
-      return "Stored local token";
+      return tr("Stored local token");
     case "none":
-      return "Prompt on connect";
+      return tr("Prompt on connect");
   }
 }
 
 export function formatDesktopTunnelStatusLabel(state: DesktopTunnelState): string | null {
   switch (state) {
     case "starting":
-      return "Starting SSH tunnel…";
+      return tr("Starting SSH tunnel…");
     case "connected":
-      return "SSH tunnel active";
+      return tr("SSH tunnel active");
     case "error":
-      return "Tunnel error";
+      return tr("Tunnel error");
     case "not_applicable":
       return null;
   }
 }
-
-import type { ConnectionStatus } from "../ws-client.js";
 
 export interface DesktopHostsDialogProps {
   readonly open: boolean;
@@ -174,10 +226,11 @@ export interface DesktopHostsDialogProps {
 }
 
 export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
+  const titleId = createUniqueId();
   const [draft, setDraft] = createSignal<DesktopHostFormDraft>(createEmptyDesktopHostDraft("ssh"));
   const [showAdvancedSsh, setShowAdvancedSsh] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
-  const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
+  const [errorMessage, setErrorMessage] = createMessageSignal();
 
   const editingHost = createMemo(() => {
     const id = draft().editingId;
@@ -233,7 +286,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     try {
       const result = await props.onSelectHost(hostId);
       if (!result.ok) {
-        setErrorMessage(result.message ?? "Failed to switch host.");
+        setErrorMessage(result.message ?? (() => tr("Failed to switch host.")));
       }
     } finally {
       setBusy(false);
@@ -249,7 +302,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     try {
       const result = await props.onRemoveHost(hostId);
       if (!result.ok) {
-        setErrorMessage(result.message ?? "Failed to remove host.");
+        setErrorMessage(result.message ?? (() => tr("Failed to remove host.")));
       } else if (draft().editingId === hostId) {
         resetForm("ssh");
       }
@@ -267,7 +320,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     try {
       const result = await props.onReconnectHost();
       if (!result.ok) {
-        setErrorMessage(result.message ?? "Failed to reconnect.");
+        setErrorMessage(result.message ?? (() => tr("Failed to reconnect.")));
       }
     } finally {
       setBusy(false);
@@ -280,7 +333,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     }
     const built = buildUpsertInputFromDraft(draft());
     if (!built.ok) {
-      setErrorMessage(built.error);
+      setErrorMessage(() => translateDesktopHostValidationError(built.rawError));
       return;
     }
     setBusy(true);
@@ -288,13 +341,13 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     try {
       const saved = await props.onUpsertHost(built.input);
       if (!saved.ok) {
-        setErrorMessage(saved.message ?? "Failed to save host.");
+        setErrorMessage(saved.message ?? (() => tr("Failed to save host.")));
         return;
       }
       if (connectImmediately && saved.hostId) {
         const selected = await props.onSelectHost(saved.hostId);
         if (!selected.ok) {
-          setErrorMessage(selected.message ?? "Host saved, but switching failed.");
+          setErrorMessage(selected.message ?? (() => tr("Host saved, but switching failed.")));
           return;
         }
       }
@@ -308,13 +361,28 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     formatDesktopTunnelStatusLabel(props.snapshot.endpoint.tunnelState),
   );
 
+  const wsDotClass = () => {
+    switch (props.wsStatus) {
+      case "connected":
+        return "bg-emerald-400";
+      case "connecting":
+      case "reconnecting":
+        return "bg-amber-400 animate-pulse";
+      case "disconnected":
+        return "bg-rose-400";
+    }
+  };
+
+  const inputClass =
+    "w-full rounded-lg border border-white/[0.12] bg-[#16181c] px-3 py-2 text-[12.5px] text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-[#89baff]/60 focus:outline-none disabled:opacity-45";
+
   return (
     <Show when={props.open}>
       <div
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
         role="dialog"
         aria-modal="true"
-        aria-label="Manage Remote Hosts"
+        aria-labelledby={titleId}
         data-desktop-hosts-dialog="true"
         onClick={(ev) => {
           if (ev.target === ev.currentTarget && !busy()) {
@@ -328,32 +396,35 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
           }
         }}
       >
-        <div class="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 text-zinc-100 shadow-2xl">
-          <header class="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
-            <div>
-              <h2 class="text-sm font-semibold tracking-tight text-zinc-100">AnyProjects Hosts</h2>
-              <p class="mt-0.5 text-[11.5px] text-zinc-400">
-                Switch between this Mac and remote AnyProjects hosts over SSH tunnel or Tailscale
-                WebSocket.
+        <div class="flex max-h-[88vh] w-full max-w-[640px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#141518] text-zinc-100 shadow-[0_24px_80px_rgba(0,0,0,0.65)]">
+          <header class="flex items-start justify-between gap-4 border-b border-white/[0.08] px-5 py-4">
+            <div class="min-w-0">
+              <h2 id={titleId} class="text-[15px] font-semibold tracking-tight text-zinc-100">
+                {tr("AnyProjects Hosts")}
+              </h2>
+              <p class="mt-1 text-[12px] leading-relaxed text-[#a4a7af]">
+                {tr(
+                  "Switch between this Mac and remote AnyProjects hosts over SSH tunnel or Tailscale WebSocket.",
+                )}
               </p>
             </div>
             <button
               type="button"
-              aria-label="Close hosts dialog"
+              aria-label={tr("Close hosts dialog")}
               disabled={busy()}
               onClick={() => props.onClose()}
-              class="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+              class="ap-icon shrink-0 disabled:opacity-45"
             >
-              Close
+              <Icon name={X} size={16} />
             </button>
           </header>
 
-          <div class="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          <div class="ap-scroll flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 py-4">
             <Show when={errorMessage()}>
               {(err) => (
                 <div
                   role="alert"
-                  class="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+                  class="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
                 >
                   {err()}
                 </div>
@@ -364,34 +435,35 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
               {(tunnelErr) => (
                 <div
                   role="status"
-                  class="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-100"
+                  class="flex items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100"
                 >
                   <span class="min-w-0 break-words">{tunnelErr()}</span>
                   <button
                     type="button"
                     disabled={busy()}
                     onClick={() => void handleReconnect()}
-                    class="shrink-0 rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+                    class="shrink-0 rounded-lg border border-amber-300/35 bg-amber-400/15 px-2.5 py-1 text-[11.5px] font-medium text-amber-100 transition-colors hover:bg-amber-400/25 disabled:opacity-45"
                   >
-                    Retry
+                    {tr("Retry")}
                   </button>
                 </div>
               )}
             </Show>
 
             {/* Registered Hosts */}
-            <section class="space-y-2" aria-label="Registered Hosts">
-              <div class="flex items-center justify-between">
-                <h3 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Saved Hosts
+            <section class="space-y-2.5" aria-label={tr("Registered Hosts")}>
+              <div class="flex items-center justify-between gap-2">
+                <h3 class="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#a4a7af]">
+                  {tr("Saved Hosts")}
                 </h3>
                 <button
                   type="button"
                   disabled={busy()}
                   onClick={() => void handleReconnect()}
-                  class="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                  class="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.09] hover:text-white disabled:opacity-45"
                 >
-                  Reconnect Active
+                  <Icon name={RefreshCw} size={12} />
+                  <span>{tr("Reconnect Active")}</span>
                 </button>
               </div>
 
@@ -399,47 +471,62 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                 <For each={props.snapshot.hosts}>
                   {(host) => {
                     const isActive = () => host.id === props.snapshot.activeHostId;
+                    const displayName = () => formatDesktopHostDisplayName(host);
                     return (
                       <div
                         data-desktop-host-item={host.id}
-                        class={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${
+                        class={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-3 transition-colors ${
                           isActive()
-                            ? "border-sky-500/50 bg-sky-950/25"
-                            : "border-zinc-800 bg-zinc-900/50"
+                            ? "border-[#89baff]/30 bg-[#89baff]/[0.07] ring-1 ring-inset ring-[#89baff]/15"
+                            : "border-white/[0.08] bg-white/[0.025] hover:border-white/[0.14] hover:bg-white/[0.04]"
                         }`}
                       >
-                        <div class="min-w-0 flex-1">
-                          <div class="flex flex-wrap items-center gap-2">
-                            <span class="truncate text-[13px] font-semibold text-zinc-100">
-                              {host.name}
-                            </span>
-                            <Show when={isActive()}>
-                              <span class="rounded-full border border-sky-500/40 bg-sky-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-200">
-                                Active · {props.wsStatus}
+                        <div class="flex min-w-0 flex-1 items-center gap-3">
+                          <span
+                            class={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                              isActive()
+                                ? "border-[#89baff]/25 bg-[#89baff]/12 text-[#a2d5ff]"
+                                : "border-white/10 bg-white/[0.04] text-[#a4a7af]"
+                            }`}
+                          >
+                            <Icon name={host.isLocal ? Laptop : Server} size={15} />
+                          </span>
+                          <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-2">
+                              <span class="truncate text-[13px] font-semibold text-zinc-100">
+                                {displayName()}
                               </span>
-                            </Show>
-                            <Show when={isActive() && activeTunnelLabel()}>
-                              {(label) => (
-                                <span
-                                  class={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
-                                    props.snapshot.endpoint.tunnelState === "connected"
-                                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                                      : props.snapshot.endpoint.tunnelState === "error"
-                                        ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
-                                        : "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                                  }`}
-                                >
-                                  {label()}
+                              <Show when={isActive()}>
+                                <span class="inline-flex items-center gap-1.5 rounded-full border border-[#89baff]/25 bg-[#89baff]/10 px-2 py-0.5 text-[10.5px] font-medium text-[#cbe5ff]">
+                                  <span
+                                    class={`h-1.5 w-1.5 shrink-0 rounded-full ${wsDotClass()}`}
+                                  />
+                                  {tr("Active · {status}", { status: tr(props.wsStatus) })}
                                 </span>
-                              )}
-                            </Show>
-                          </div>
-                          <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-400">
-                            <span class="font-mono">
-                              {describeDesktopHostTransport(host.transport)}
-                            </span>
-                            <span>·</span>
-                            <span>{formatDesktopHostAuthLabel(host)}</span>
+                              </Show>
+                              <Show when={isActive() && activeTunnelLabel()}>
+                                {(label) => (
+                                  <span
+                                    class={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
+                                      props.snapshot.endpoint.tunnelState === "connected"
+                                        ? "border-emerald-400/25 bg-emerald-500/10 text-emerald-300"
+                                        : props.snapshot.endpoint.tunnelState === "error"
+                                          ? "border-rose-400/30 bg-rose-500/12 text-rose-200"
+                                          : "border-amber-400/30 bg-amber-500/12 text-amber-200"
+                                    }`}
+                                  >
+                                    {label()}
+                                  </span>
+                                )}
+                              </Show>
+                            </div>
+                            <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[#a4a7af]">
+                              <span class={host.transport.kind === "local" ? "" : "font-mono"}>
+                                {formatDesktopHostTransportLabel(host.transport)}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{formatDesktopHostAuthLabel(host)}</span>
+                            </div>
                           </div>
                         </div>
 
@@ -449,9 +536,9 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                               type="button"
                               disabled={busy()}
                               onClick={() => void handleSelect(host.id)}
-                              class="rounded-lg border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-[11.5px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                              class="rounded-lg border border-[#89baff]/30 bg-[#89baff]/14 px-2.5 py-1 text-[11.5px] font-medium text-[#cbe5ff] transition-colors hover:bg-[#89baff]/22 disabled:opacity-45"
                             >
-                              Connect
+                              {tr("Connect")}
                             </button>
                           </Show>
                           <Show when={!host.isLocal}>
@@ -467,17 +554,17 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                                 );
                                 setErrorMessage(null);
                               }}
-                              class="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                              class="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.09] hover:text-white disabled:opacity-45"
                             >
-                              Edit
+                              {tr("Edit")}
                             </button>
                             <button
                               type="button"
                               disabled={busy()}
                               onClick={() => void handleRemove(host.id)}
-                              class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                              class="rounded-lg border border-rose-400/20 bg-rose-500/[0.08] px-2.5 py-1 text-[11.5px] font-medium text-rose-200 transition-colors hover:border-rose-400/35 hover:bg-rose-500/[0.16] disabled:opacity-45"
                             >
-                              Remove
+                              {tr("Remove")}
                             </button>
                           </Show>
                         </div>
@@ -490,146 +577,176 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
 
             {/* Add / Edit Remote Host Form */}
             <section
-              aria-label="Remote Host Form"
-              class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4"
+              aria-label={tr("Remote Host Form")}
+              class="space-y-3.5 rounded-xl border border-white/[0.08] bg-[#101114] p-4"
             >
               <div class="flex items-center justify-between gap-2">
-                <h3 class="text-xs font-semibold text-zinc-100">
-                  {draft().editingId ? "Edit Remote Host" : "Add Remote Host"}
+                <h3 class="text-[13px] font-semibold text-zinc-100">
+                  {draft().editingId ? tr("Edit Remote Host") : tr("Add Remote Host")}
                 </h3>
                 <Show when={draft().editingId}>
                   <button
                     type="button"
                     disabled={busy()}
                     onClick={() => resetForm("ssh")}
-                    class="text-[11px] text-zinc-400 hover:text-zinc-200"
+                    class="text-[11.5px] text-[#a4a7af] transition-colors hover:text-zinc-100"
                   >
-                    Cancel edit
+                    {tr("Cancel edit")}
                   </button>
                 </Show>
               </div>
 
               {/* Transport Mode Selector */}
-              <div class="grid grid-cols-2 gap-2">
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <button
                   type="button"
                   onClick={() => patchDraft({ mode: "ssh" })}
-                  class={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                  class={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
                     draft().mode === "ssh"
-                      ? "border-sky-500/50 bg-sky-500/15 text-sky-100"
-                      : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                      ? "border-[#89baff]/35 bg-[#89baff]/[0.09] text-[#e4f2ff] ring-1 ring-inset ring-[#89baff]/15"
+                      : "border-white/[0.08] bg-white/[0.02] text-[#a4a7af] hover:border-white/[0.15] hover:bg-white/[0.04] hover:text-zinc-200"
                   }`}
                 >
-                  <div class="font-semibold">SSH Tunnel (Recommended)</div>
-                  <div class="mt-0.5 text-[10.5px] opacity-80">
-                    Forwards remote 43120 via ~/.ssh/config over Tailnet/LAN
+                  <div class="flex items-center gap-1.5 font-semibold">
+                    <Icon name={Terminal} size={14} />
+                    <span>{tr("SSH Tunnel (Recommended)")}</span>
+                  </div>
+                  <div class="mt-1 text-[11px] leading-snug opacity-80">
+                    {tr("Forwards remote 43120 via ~/.ssh/config over Tailnet/LAN")}
                   </div>
                 </button>
                 <button
                   type="button"
                   onClick={() => patchDraft({ mode: "ws" })}
-                  class={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                  class={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
                     draft().mode === "ws"
-                      ? "border-sky-500/50 bg-sky-500/15 text-sky-100"
-                      : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                      ? "border-[#89baff]/35 bg-[#89baff]/[0.09] text-[#e4f2ff] ring-1 ring-inset ring-[#89baff]/15"
+                      : "border-white/[0.08] bg-white/[0.02] text-[#a4a7af] hover:border-white/[0.15] hover:bg-white/[0.04] hover:text-zinc-200"
                   }`}
                 >
-                  <div class="font-semibold">WebSocket URL</div>
-                  <div class="mt-0.5 text-[10.5px] opacity-80">
-                    Tailscale Serve (wss://*.ts.net/ws) or custom URL + token
+                  <div class="flex items-center gap-1.5 font-semibold">
+                    <Icon name={Globe} size={14} />
+                    <span>{tr("WebSocket URL")}</span>
+                  </div>
+                  <div class="mt-1 text-[11px] leading-snug opacity-80">
+                    {tr("Tailscale Serve (wss://*.ts.net/ws) or custom URL + token")}
                   </div>
                 </button>
               </div>
 
               <form
-                class="space-y-3"
+                class="space-y-3.5"
                 onSubmit={(ev) => {
                   ev.preventDefault();
                   void saveDraft(true);
                 }}
               >
-                <label class="block space-y-1">
-                  <span class="text-[11px] font-medium text-zinc-300">Display name</span>
+                <label class="block space-y-1.5">
+                  <span class="text-[11.5px] font-medium text-zinc-300">{tr("Display name")}</span>
                   <input
                     type="text"
-                    placeholder="Tanaka Mac mini"
+                    placeholder={tr("e.g. Studio Mac mini")}
                     value={draft().name}
                     onInput={(ev) => patchDraft({ name: ev.currentTarget.value })}
-                    class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                    class={inputClass}
                   />
                 </label>
 
                 <Show when={draft().mode === "ssh"}>
                   <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <label class="block space-y-1 sm:col-span-2">
-                      <span class="text-[11px] font-medium text-zinc-300">SSH host or alias</span>
+                    <label class="block space-y-1.5 sm:col-span-2">
+                      <span class="text-[11.5px] font-medium text-zinc-300">
+                        {tr("SSH host or alias")}
+                      </span>
                       <input
                         type="text"
-                        placeholder="tanakamac-mini or takehiro@100.76.11.85"
+                        placeholder={tr("my-mac-mini or user@100.x.y.z")}
                         value={draft().sshTarget}
                         onInput={(ev) => patchDraft({ sshTarget: ev.currentTarget.value })}
-                        class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                        class={`${inputClass} font-mono`}
                       />
                     </label>
-                    <label class="block space-y-1">
-                      <span class="text-[11px] font-medium text-zinc-300">Remote port</span>
+                    <label class="block space-y-1.5">
+                      <span class="text-[11.5px] font-medium text-zinc-300">
+                        {tr("Remote port")}
+                      </span>
                       <input
                         type="text"
                         inputMode="numeric"
                         placeholder="43120"
                         value={draft().remotePort}
                         onInput={(ev) => patchDraft({ remotePort: ev.currentTarget.value })}
-                        class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                        class={`${inputClass} font-mono`}
                       />
                     </label>
                   </div>
 
-                  <label class="flex items-start gap-2 text-xs text-zinc-300">
+                  <label class="flex items-start gap-2.5 text-[12px] leading-relaxed text-zinc-300">
                     <input
                       type="checkbox"
                       checked={draft().fetchRemoteLocalToken}
                       onChange={(ev) =>
                         patchDraft({ fetchRemoteLocalToken: ev.currentTarget.checked })
                       }
-                      class="mt-0.5 rounded border-zinc-600 bg-zinc-900"
+                      class="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-white/20 bg-[#16181c] accent-[#a2d5ff]"
                     />
                     <span>
-                      Auto-fetch remote <code class="font-mono text-[11px]">local-ws.token</code>{" "}
-                      over SSH when no token is stored (Full access)
+                      {tParts(
+                        "Auto-fetch remote {file} over SSH when no token is stored (Full access)",
+                        {
+                          file: (
+                            <code class="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px] text-zinc-200">
+                              local-ws.token
+                            </code>
+                          ),
+                        },
+                      )}
                     </span>
                   </label>
 
                   <div>
                     <button
                       type="button"
+                      aria-expanded={showAdvancedSsh()}
                       onClick={() => setShowAdvancedSsh((v) => !v)}
-                      class="text-[11px] text-zinc-400 hover:text-zinc-200"
+                      class="inline-flex items-center gap-1.5 rounded-md py-1 text-[11.5px] font-medium text-[#a4a7af] transition-colors hover:text-zinc-100"
                     >
-                      {showAdvancedSsh() ? "▾ Hide advanced SSH options" : "▸ Advanced SSH options"}
+                      <Icon
+                        name={ChevronRight}
+                        size={13}
+                        class={`transition-transform duration-150 ${showAdvancedSsh() ? "rotate-90" : ""}`}
+                      />
+                      <span>
+                        {showAdvancedSsh()
+                          ? tr("Hide advanced SSH options")
+                          : tr("Advanced SSH options")}
+                      </span>
                     </button>
                     <Show when={showAdvancedSsh()}>
                       <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                        <label class="block space-y-1">
-                          <span class="text-[11px] font-medium text-zinc-300">SSH port</span>
+                        <label class="block space-y-1.5">
+                          <span class="text-[11.5px] font-medium text-zinc-300">
+                            {tr("SSH port")}
+                          </span>
                           <input
                             type="text"
                             inputMode="numeric"
                             placeholder="22"
                             value={draft().sshPort}
                             onInput={(ev) => patchDraft({ sshPort: ev.currentTarget.value })}
-                            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                            class={`${inputClass} font-mono`}
                           />
                         </label>
-                        <label class="block space-y-1 sm:col-span-2">
-                          <span class="text-[11px] font-medium text-zinc-300">
-                            Identity file (optional)
+                        <label class="block space-y-1.5 sm:col-span-2">
+                          <span class="text-[11.5px] font-medium text-zinc-300">
+                            {tr("Identity file (optional)")}
                           </span>
                           <input
                             type="text"
                             placeholder="~/.ssh/id_rsa"
                             value={draft().identityFile}
                             onInput={(ev) => patchDraft({ identityFile: ev.currentTarget.value })}
-                            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                            class={`${inputClass} font-mono`}
                           />
                         </label>
                       </div>
@@ -638,43 +755,43 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                 </Show>
 
                 <Show when={draft().mode === "ws"}>
-                  <label class="block space-y-1">
-                    <span class="text-[11px] font-medium text-zinc-300">
-                      Server URL (paste quick-connect URL or wss:// endpoint)
+                  <label class="block space-y-1.5">
+                    <span class="text-[11.5px] font-medium text-zinc-300">
+                      {tr("Server URL (paste quick-connect URL or wss:// endpoint)")}
                     </span>
                     <input
                       type="text"
-                      placeholder="wss://tanakamac-mini.tail26c338.ts.net/ws"
+                      placeholder="wss://my-mac.tailnet.ts.net/ws"
                       value={draft().wsUrl}
                       onInput={(ev) => handleWsUrlInput(ev.currentTarget.value)}
-                      class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                      class={`${inputClass} font-mono`}
                     />
                   </label>
                 </Show>
 
-                <label class="block space-y-1">
-                  <span class="text-[11px] font-medium text-zinc-300">
+                <label class="block space-y-1.5">
+                  <span class="text-[11.5px] font-medium text-zinc-300">
                     {draft().mode === "ssh"
-                      ? "Pairing or local token (optional — overrides auto-fetch)"
-                      : "Pairing token (apd_...)"}
+                      ? tr("Pairing or local token (optional — overrides auto-fetch)")
+                      : tr("Pairing token (apd_...)")}
                   </span>
                   <input
                     type="password"
                     autocomplete="off"
                     placeholder={
                       editingHost()?.hasStoredToken
-                        ? "Leave blank to keep stored token"
-                        : "apd_... or apl_..."
+                        ? tr("Leave blank to keep stored token")
+                        : tr("apd_... or apl_...")
                     }
                     value={draft().token}
                     disabled={draft().clearStoredToken}
                     onInput={(ev) => patchDraft({ token: ev.currentTarget.value })}
-                    class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+                    class={`${inputClass} font-mono`}
                   />
                 </label>
 
                 <Show when={editingHost()?.hasStoredToken}>
-                  <label class="flex items-center gap-2 text-[11.5px] text-zinc-300">
+                  <label class="flex items-center gap-2 text-[12px] text-zinc-300">
                     <input
                       type="checkbox"
                       checked={draft().clearStoredToken}
@@ -684,27 +801,27 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                           ...(ev.currentTarget.checked ? { token: "" } : {}),
                         })
                       }
-                      class="rounded border-zinc-600 bg-zinc-900"
+                      class="h-3.5 w-3.5 rounded border-white/20 bg-[#16181c] accent-[#a2d5ff]"
                     />
-                    <span>Clear stored token</span>
+                    <span>{tr("Clear stored token")}</span>
                   </label>
                 </Show>
 
-                <div class="flex items-center justify-end gap-2 pt-1">
+                <div class="flex items-center justify-end gap-2 border-t border-white/[0.06] pt-3.5">
                   <button
                     type="button"
                     disabled={busy()}
                     onClick={() => void saveDraft(false)}
-                    class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                    class="rounded-lg border border-white/12 bg-white/[0.05] px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.1] hover:text-white disabled:opacity-45"
                   >
-                    Save
+                    {tr("Save")}
                   </button>
                   <button
                     type="submit"
                     disabled={busy()}
-                    class="rounded-lg border border-sky-500/50 bg-sky-500/20 px-3.5 py-1.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
+                    class="rounded-lg bg-[#a2d5ff] px-4 py-1.5 text-xs font-semibold text-[#102538] transition-colors hover:bg-[#c2e5ff] disabled:opacity-45"
                   >
-                    Save &amp; Connect
+                    {tr("Save & Connect")}
                   </button>
                 </div>
               </form>

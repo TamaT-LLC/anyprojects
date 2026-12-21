@@ -27,6 +27,7 @@ import {
   FolderOpen,
   Gauge,
   GitCompare,
+  Laptop,
   Monitor,
   PanelLeft,
   Plus,
@@ -36,8 +37,10 @@ import {
   SquarePen,
   Trash2,
   TriangleAlert,
+  X,
 } from "lucide";
 import { createEffect, createMemo, createSelector, createSignal, For, lazy, Show } from "solid-js";
+import { formatDesktopHostDisplayName } from "../desktop-bridge.js";
 import { buildEngineUsageFooterSummary } from "../engine-usage.js";
 import { locale, t as tr } from "../i18n/index.js";
 import type { ModelHistory } from "../model-options.js";
@@ -1460,14 +1463,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <Show when={props.canEdit}>
                             <button
                               type="button"
-                              class="ap-small"
+                              class="ap-heading-action"
                               aria-label={tr("New chat in {p0}", {
+                                p0: project()?.name ?? projectId,
+                              })}
+                              title={tr("New chat in {p0}", {
                                 p0: project()?.name ?? projectId,
                               })}
                               onClick={() => props.onNewChat(projectId)}
                             >
                               <Icon name={Plus} size={14} />
-                              {tr("Chat")}
                             </button>
                           </Show>
                         </div>
@@ -1519,9 +1524,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <Show when={isActive() && props.canEdit}>
                             <button
                               type="button"
-                              class="ap-small"
+                              class="ap-heading-action"
+                              data-new-worker-toggle="true"
                               aria-expanded={threadDraft().open}
                               aria-label={
+                                threadDraft().open ? tr("Cancel new worker") : tr("New worker")
+                              }
+                              title={
                                 threadDraft().open ? tr("Cancel new worker") : tr("New worker")
                               }
                               onClick={(ev) => {
@@ -1530,7 +1539,12 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                 if (threadDraft().open) revealInline(ev, workerFrame);
                               }}
                             >
-                              {threadDraft().open ? tr("Cancel") : tr("+ Thread")}
+                              <Show
+                                when={threadDraft().open}
+                                fallback={<Icon name={Plus} size={14} />}
+                              >
+                                <Icon name={X} size={14} />
+                              </Show>
                             </button>
                           </Show>
                         </div>
@@ -1643,17 +1657,21 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       </section>
                       <Show when={isActive() && props.arenas.length}>
                         <section aria-label={tr("Arenas")}>
-                          <div class="ap-heading">{tr("Comparisons")}</div>
-                          <For each={openArenas()}>{arenaRow}</For>
+                          <Show when={openArenas().length > 0}>
+                            <div class="ap-heading">{tr("Comparisons")}</div>
+                            <For each={openArenas()}>{arenaRow}</For>
+                          </Show>
                           <Show when={pastArenas().length}>
                             <details
+                              class="ap-tree-disclosure"
                               open={pastArenas().some(
                                 (arena) => arena.id === props.selectedArenaId,
                               )}
                             >
-                              <summary class="ap-heading">
-                                {tr("Past comparisons (")}
-                                {pastArenas().length})
+                              <summary class="ap-tree-toggle">
+                                <Icon name={ChevronDown} size={13} class="ap-tree-chevron" />
+                                <span class="ap-tree-toggle-label">{tr("Past comparisons")}</span>
+                                <span class="ap-tree-count">{pastArenas().length}</span>
                               </summary>
                               <For each={pastArenas()}>{arenaRow}</For>
                             </details>
@@ -1667,10 +1685,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         </section>
                       </Show>
                       <Show when={archivedWorkerIds().length}>
-                        <div class="flex items-center">
+                        <div class="ap-tree-disclosure-row">
                           <button
                             type="button"
-                            class="ap-nav-row"
+                            class="ap-tree-toggle flex-1"
                             aria-expanded={archivedOpen()}
                             onClick={() =>
                               setArchivedOpenByProject((prev) => ({
@@ -1679,21 +1697,22 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               }))
                             }
                           >
-                            <Icon name={ChevronDown} size={14} />
-                            {tr("Archived (")}
-                            {archivedWorkerIds().length})
+                            <Icon name={ChevronDown} size={13} class="ap-tree-chevron" />
+                            <span class="ap-tree-toggle-label">{tr("Archived")}</span>
+                            <span class="ap-tree-count">{archivedWorkerIds().length}</span>
                           </button>
                           <Show when={canTrash()}>
                             <button
-                              class="ap-small shrink-0"
+                              class="ap-tree-trash-btn"
                               type="button"
                               data-clear-archived-workers={projectId}
                               aria-label={tr("Move archived workers to trash")}
+                              title={tr("Move archived workers to trash")}
                               onClick={() =>
                                 setClearWorkers({ projectId, ids: [...archivedWorkerIds()] })
                               }
                             >
-                              {tr("Clear all archived")}
+                              <Icon name={Trash2} size={13.5} />
                             </button>
                           </Show>
                         </div>
@@ -1713,7 +1732,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     data-active-project={isActive() ? "true" : "false"}
                   >
                     <div class="ap-folder">
-                      <div class="flex min-w-0 flex-1 items-center">
+                      <div class="flex min-w-0 flex-1 items-center gap-1.5">
                         <button
                           type="button"
                           class="ap-icon"
@@ -1931,14 +1950,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       ? tr("Engine usage ({p0})", { p0: summary().alertHeadline })
                       : tr("Engine usage")
                   }
+                  title={summary().alertHeadline ?? tr("Engine usage")}
                   aria-haspopup="dialog"
                   data-usage-attention={summary().hasAttention ? "true" : "false"}
                   onClick={(ev) => openUsage()(ev.currentTarget)}
                 >
                   <Icon name={Gauge} size={16} />
-                  <span>{tr("Usage")}</span>
+                  <span class="ap-usage-label">{tr("Usage")}</span>
                   <span class="ap-usage-trigger-right">
-                    <Show when={summary().alertHeadline}>
+                    <Show when={summary().compactAlertHeadline ?? summary().alertHeadline}>
                       {(headline) => (
                         <span class="ap-usage-alert-text" data-tone={summary().alertTone}>
                           {headline()}
@@ -1972,6 +1992,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <Show when={props.desktopHostsSnapshot}>
             {(snapshot) => {
               const endpoint = () => snapshot().endpoint;
+              const hostDisplayName = () =>
+                formatDesktopHostDisplayName({
+                  isLocal: endpoint().isLocal,
+                  name: endpoint().hostName,
+                });
               const tunnelDot = () => {
                 const state = endpoint().tunnelState;
                 if (state === "starting") return "bg-amber-400 animate-pulse";
@@ -1986,15 +2011,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   title={
                     endpoint().errorMessage
                       ? tr("Host: {p0} ({p1})", {
-                          p0: endpoint().hostName,
+                          p0: hostDisplayName(),
                           p1: endpoint().errorMessage,
                         })
-                      : tr("Switch host (current: {p0})", { p0: endpoint().hostName })
+                      : tr("Switch host (current: {p0})", { p0: hostDisplayName() })
                   }
                   onClick={() => props.onOpenDesktopHosts?.()}
                 >
-                  <Icon name={Server} size={16} />
-                  <span class="min-w-0 flex-1 truncate text-left">{endpoint().hostName}</span>
+                  <Icon name={endpoint().isLocal ? Laptop : Server} size={16} />
+                  <span class="min-w-0 flex-1 truncate text-left">{hostDisplayName()}</span>
                   <Show when={!endpoint().isLocal}>
                     <span class="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-sky-300">
                       {endpoint().tunnelState === "starting"

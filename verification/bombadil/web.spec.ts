@@ -911,9 +911,11 @@ const createWorkerThread = registerCustomAction(
     }
     let input = leftAside.querySelector("#new-worker-title") as HTMLInputElement | null;
     if (!input) {
-      const toggleBtn = Array.from(leftAside.querySelectorAll("button")).find((btn) =>
-        ["+ Thread", "+ スレッド"].includes((btn.textContent ?? "").trim()),
-      ) as HTMLButtonElement | undefined;
+      const toggleBtn =
+        leftAside.querySelector<HTMLButtonElement>("button[data-new-worker-toggle]") ??
+        (Array.from(leftAside.querySelectorAll("button")).find((btn) =>
+          ["+ Thread", "+ スレッド"].includes((btn.textContent ?? "").trim()),
+        ) as HTMLButtonElement | undefined);
       toggleBtn?.click();
       input = leftAside.querySelector("#new-worker-title") as HTMLInputElement | null;
     }

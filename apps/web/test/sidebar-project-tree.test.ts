@@ -1,11 +1,18 @@
-import type {
-  Project,
-  ProjectThreadSummary,
-  ServerFrame,
-  Thread,
-  WorkspaceProjectionSnapshot,
+import { resolve } from "node:path";
+import {
+  type ArenaGroup,
+  createEmptyEngineUsageSnapshot,
+  type DesktopHostsSnapshot,
+  LOCAL_DESKTOP_HOST_NAME,
+  type Project,
+  type ProjectThreadSummary,
+  type ServerFrame,
+  type Thread,
+  type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { createMemo, createRoot, createSignal } from "solid-js";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it, vi } from "vitest";
 import {
   areStringListsEqual,
@@ -633,4 +640,372 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
       ["Beta", "alpha"].sort((a, b) => a.localeCompare(b)),
     );
   });
+
+  it("renders polished sidebar disclosures, unified + buttons, compact usage footer, and localized local host name", async () => {
+    const webRoot = resolve(import.meta.dirname, "..");
+    const universalId = "\0test-sidebar-universal";
+    const entryId = "\0test-sidebar-entry";
+    const built = await build({
+      root: webRoot,
+      configFile: false,
+      logLevel: "silent",
+      resolve: { conditions: ["browser"] },
+      plugins: [
+        {
+          name: "virtual-sidebar-test",
+          enforce: "pre",
+          resolveId(id) {
+            if (id.endsWith("/Icon.js")) return "\0icon";
+            if (id.endsWith("/EngineBadge.js")) return "\0engine-badge";
+            if (id.endsWith("/ModelPicker.js")) return "\0model-picker";
+            if (id.endsWith("/LibraryDialog.js")) return "\0library-dialog";
+            if (id.endsWith("/NewProjectDialog.js")) return "\0new-project-dialog";
+            if (id === "virtual:sidebar-universal" || id.endsWith("virtual:sidebar-universal")) {
+              return universalId;
+            }
+            if (id === "virtual:sidebar-entry" || id.endsWith("virtual:sidebar-entry")) {
+              return entryId;
+            }
+            return null;
+          },
+          load(id) {
+            if (id === "\0icon") return "export const Icon=()=>null";
+            if (id === "\0engine-badge") {
+              return `
+                export const ENGINE_META = {
+                  claude: { id: "claude", label: "Claude Code", shortLabel: "Claude" },
+                  codex: { id: "codex", label: "Codex", shortLabel: "Codex" },
+                  antigravity: { id: "antigravity", label: "Antigravity", shortLabel: "Antigravity" },
+                  grok: { id: "grok", label: "Grok", shortLabel: "Grok" },
+                };
+                export const ProviderIcon = () => null;
+                export const ThreadStatusDot = () => null;
+              `;
+            }
+            if (id === "\0model-picker") return "export const ModelPicker=()=>null";
+            if (id === "\0library-dialog") return "export const LibraryDialog=()=>null";
+            if (id === "\0new-project-dialog") return "export const NewProjectDialog=()=>null";
+            if (id === universalId) {
+              return `
+                import { createRenderer } from "solid-js/universal";
+                const renderer = createRenderer({
+                  createElement(tag) { return { kind: "element", tag, props: {}, text: "", children: [], parent: null }; },
+                  createTextNode(value) { return { kind: "text", props: {}, text: String(value), children: [], parent: null }; },
+                  replaceText(node, value) { node.text = String(value); },
+                  setProperty(node, name, value) { node.props[name] = value; },
+                  insertNode(parent, node, anchor) {
+                    if (node.parent) {
+                      const prev = node.parent.children.indexOf(node);
+                      if (prev >= 0) node.parent.children.splice(prev, 1);
+                    }
+                    node.parent = parent;
+                    if (!anchor) { parent.children.push(node); return; }
+                    const idx = parent.children.indexOf(anchor);
+                    if (idx < 0) parent.children.push(node);
+                    else parent.children.splice(idx, 0, node);
+                  },
+                  isTextNode(node) { return node.kind === "text"; },
+                  removeNode(parent, node) {
+                    const idx = parent.children.indexOf(node);
+                    if (idx >= 0) parent.children.splice(idx, 1);
+                    node.parent = null;
+                  },
+                  getParentNode(node) { return node.parent; },
+                  getFirstChild(node) { return node.children[0] ?? null; },
+                  getNextSibling(node) {
+                    if (!node.parent) return null;
+                    const idx = node.parent.children.indexOf(node);
+                    return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null;
+                  },
+                });
+                export const { render, effect, memo, createComponent, createElement, createTextNode, insertNode, insert, spread, setProp, mergeProps, use } = renderer;
+              `;
+            }
+            if (id === entryId) {
+              return `
+                import { createSignal } from "solid-js";
+                import { render, createComponent, createElement } from "virtual:sidebar-universal";
+                import { LeftSidebar } from ${JSON.stringify(resolve(webRoot, "src/components/LeftSidebar.tsx"))};
+                import { setLocalePreference } from ${JSON.stringify(resolve(webRoot, "src/i18n/index.ts"))};
+
+                export function mount(initialProps) {
+                  setLocalePreference("ja");
+                  const [arenas, setArenas] = createSignal(initialProps.arenas);
+                  const root = createElement("div");
+                  const dispose = render(() => createComponent(LeftSidebar, {
+                    ...initialProps,
+                    get arenas() { return arenas(); },
+                  }), root);
+                  const text = n => (n ? n.text + n.children.map(text).join("") : "");
+                  const nodes = n => [n, ...n.children.flatMap(nodes)];
+                  return {
+                    dispose,
+                    setLocalePreference,
+                    setArenas,
+                    text: () => text(root),
+                    nodes: () => nodes(root),
+                    textOf: n => text(n),
+                  };
+                }
+              `;
+            }
+            return null;
+          },
+        },
+        solidPlugin({
+          solid: {
+            moduleName: "virtual:sidebar-universal",
+            generate: "universal",
+          },
+        }),
+      ],
+      build: {
+        write: false,
+        minify: false,
+        lib: { entry: "virtual:sidebar-entry", formats: ["es"], fileName: "entry" },
+      },
+    });
+    const output = Array.isArray(built) ? built[0] : built;
+    const chunk =
+      output && "output" in output ? output.output.find((o) => o.type === "chunk") : undefined;
+    expect(chunk?.type).toBe("chunk");
+    if (chunk?.type !== "chunk") return;
+
+    const mod = (await import(
+      `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
+    )) as {
+      mount: (props: Record<string, unknown>) => {
+        dispose: () => void;
+        setLocalePreference: (pref: "en" | "ja") => void;
+        setArenas: (next: readonly ArenaGroup[]) => void;
+        text: () => string;
+        nodes: () => Array<{ tag?: string; props: Record<string, unknown> }>;
+        textOf: (node: { tag?: string; props: Record<string, unknown> } | undefined) => string;
+      };
+    };
+
+    const nowMs = 1_800_000_000_000;
+    const baseUsage = createEmptyEngineUsageSnapshot(nowMs);
+    const engineUsage = {
+      ...baseUsage,
+      engines: {
+        ...baseUsage.engines,
+        antigravity: {
+          ...baseUsage.engines.antigravity,
+          quotaSource: "acp_quota" as const,
+          pools: [
+            {
+              poolId: "ag",
+              label: "Quota",
+              description: null,
+              state: "available" as const,
+              modelHint: null,
+              meters: [
+                {
+                  meterId: "primary",
+                  label: null,
+                  usedPercent: 85,
+                  used: null,
+                  limit: null,
+                  remaining: null,
+                  unit: null,
+                  window: "P7D",
+                  resetsAt: nowMs + 86_400_000,
+                  status: "warning" as const,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const project = makeProject("proj-1", "anyprojects", 100);
+    const coord = makeThread("t-coord", "proj-1", "coordinator");
+    const archivedWorkers = Array.from({ length: 99 }, (_, index) =>
+      makeThread(`t-arch-${index}`, "proj-1", "worker", { status: "archived" }),
+    );
+    const pastArena: ArenaGroup = {
+      id: "arena-past-1",
+      projectId: "proj-1",
+      title: "Past Layout Compare",
+      prompt: "Compare layouts",
+      baseCommit: "abc1234",
+      contextVersion: 1,
+      sourceThreadId: "t-coord",
+      sourceSeq: 1,
+      engines: ["claude", "codex"],
+      workerThreadIds: ["t-arch-0", "t-arch-1"],
+      status: "adopted",
+      winnerThreadId: "t-arch-0",
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const openArena: ArenaGroup = {
+      id: "arena-open-1",
+      projectId: "proj-1",
+      title: "Active Compare",
+      prompt: "Compare active",
+      baseCommit: "abc1234",
+      contextVersion: 1,
+      sourceThreadId: "t-coord",
+      sourceSeq: 2,
+      engines: ["claude", "codex"],
+      workerThreadIds: ["t-arch-2", "t-arch-3"],
+      status: "ready",
+      winnerThreadId: null,
+      createdAt: 3000,
+      updatedAt: 3000,
+    };
+    const desktopHostsSnapshot: DesktopHostsSnapshot = {
+      activeHostId: "local",
+      snapshotSeq: 1,
+      hosts: [
+        {
+          id: "local",
+          name: LOCAL_DESKTOP_HOST_NAME,
+          isLocal: true,
+          transport: { kind: "local" },
+          authKind: "local_daemon",
+          hasStoredToken: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      endpoint: {
+        hostId: "local",
+        hostName: LOCAL_DESKTOP_HOST_NAME,
+        isLocal: true,
+        wsUrl: "ws://127.0.0.1:43120/ws",
+        pairingToken: null,
+        localToken: "apl_test",
+        trustedWsOrigins: [],
+        allowTailscaleWss: false,
+        tunnelState: "not_applicable",
+      },
+    };
+
+    const mounted = mod.mount({
+      modelHistory: { connected: true, recent: [], load: async () => ({}) },
+      onOpenTour: () => {},
+      onNewChat: () => {},
+      onMoveChat: () => {},
+      movingChat: false,
+      libraryItems: [],
+      onManage: () => {},
+      repositories: [],
+      startWithRepository: false,
+      connectionStatus: "connected",
+      projects: [project],
+      activeProjectId: "proj-1",
+      loadedProjectId: "proj-1",
+      threads: [coord, ...archivedWorkers],
+      threadsById: Object.fromEntries([coord, ...archivedWorkers].map((t) => [t.id, t])),
+      threadSummaries: {},
+      arenas: [pastArena],
+      selectedThreadId: "t-coord",
+      selectedArenaId: null,
+      visible: true,
+      canEdit: true,
+      onClose: () => {},
+      onOpenPanel: () => {},
+      onOpenUsage: () => {},
+      engineUsage,
+      engineCircuits: {},
+      usageNowMs: nowMs,
+      unsavedSettings: false,
+      pendingPermissionCountByThread: {},
+      conflictsByThread: {},
+      worktreesByThread: {},
+      isConnected: true,
+      creatingProject: false,
+      projectCreateError: undefined,
+      onSelectProject: () => {},
+      onSelectProjectThread: () => {},
+      onSelectArena: () => {},
+      onCancelReminder: () => {},
+      listDirectory: async () => null,
+      onCreateProject: () => ({ sent: true }),
+      onCreateThread: () => {},
+      desktopHostsSnapshot,
+      onOpenDesktopHosts: () => {},
+    });
+
+    try {
+      const nodes = mounted.nodes();
+      const workerToggle = nodes.find((n) => n.props["data-new-worker-toggle"] === "true");
+      expect(workerToggle).toBeDefined();
+      expect(mounted.textOf(workerToggle)).toBe("");
+
+      const headings = nodes
+        .filter((n) => n.props["class"] === "ap-heading")
+        .map((n) => mounted.textOf(n));
+      // With only past arenas (openArenas = 0), no empty "比較" heading is rendered
+      expect(headings).not.toContain("比較");
+
+      const pastSummary = nodes.find(
+        (n) => n.tag === "summary" && n.props["class"] === "ap-tree-toggle",
+      );
+      expect(pastSummary).toBeDefined();
+      expect(mounted.textOf(pastSummary)).toContain("過去の比較");
+      expect(mounted.textOf(pastSummary)).toContain("1");
+
+      // Once an open arena exists, "比較" heading appears
+      mounted.setArenas([openArena, pastArena]);
+      const headingsWithOpen = mounted
+        .nodes()
+        .filter((n) => n.props["class"] === "ap-heading")
+        .map((n) => mounted.textOf(n));
+      expect(headingsWithOpen).toContain("比較");
+
+      // Archived row uses compact disclosure + icon-only clear button
+      const clearBtn = mounted
+        .nodes()
+        .find((n) => n.props["data-clear-archived-workers"] === "proj-1");
+      expect(clearBtn).toBeDefined();
+      expect(clearBtn?.props["aria-label"]).toBe("アーカイブ済みの Worker をゴミ箱に移動");
+      expect(mounted.textOf(clearBtn)).toBe("");
+
+      const archivedToggle = mounted
+        .nodes()
+        .find(
+          (n) =>
+            n.tag === "button" &&
+            typeof n.props["class"] === "string" &&
+            n.props["class"].includes("ap-tree-toggle"),
+        );
+      expect(archivedToggle).toBeDefined();
+      expect(mounted.textOf(archivedToggle)).toContain("アーカイブ済み");
+      expect(mounted.textOf(archivedToggle)).toContain("99");
+
+      // Footer usage row shows compact percentage without truncation-prone prefix, keeping detailed aria-label
+      const usageBtn = mounted
+        .nodes()
+        .find(
+          (n) =>
+            n.tag === "button" &&
+            typeof n.props["class"] === "string" &&
+            n.props["class"].includes("ap-usage-trigger"),
+        );
+      expect(usageBtn?.props["aria-label"]).toBe("エンジン使用量（Antigravity 残り 15%）");
+      expect(usageBtn?.props["title"]).toBe("Antigravity 残り 15%");
+      expect(mounted.textOf(usageBtn)).toContain("使用量");
+      expect(mounted.textOf(usageBtn)).toContain("Antigravity 15%");
+      expect(mounted.textOf(usageBtn)).not.toContain("残り 15%");
+
+      // Footer host switcher localizes "This Mac" -> "この Mac"
+      const hostBtn = mounted.nodes().find((n) => n.props["data-desktop-host-switcher"] === "true");
+      expect(hostBtn).toBeDefined();
+      expect(mounted.textOf(hostBtn)).toContain("この Mac");
+      expect(mounted.textOf(hostBtn)).not.toContain("This Mac");
+
+      // Switching to English restores English labels cleanly
+      mounted.setLocalePreference("en");
+      const enHostBtn = mounted
+        .nodes()
+        .find((n) => n.props["data-desktop-host-switcher"] === "true");
+      expect(mounted.textOf(enHostBtn)).toContain("This Mac");
+    } finally {
+      mounted.dispose();
+    }
+  }, 15_000);
 });

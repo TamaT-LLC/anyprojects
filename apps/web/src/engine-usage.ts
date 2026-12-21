@@ -28,6 +28,8 @@ export interface EngineUsageFooterSummary {
   readonly indicators: readonly EngineIndicatorItem[];
   /** Non-null ONLY when at least one engine is limited, overloaded, or <= 20% remaining. */
   readonly alertHeadline: string | null;
+  /** Compact variant tailored for the narrow 252px sidebar footer without truncating percentages. */
+  readonly compactAlertHeadline: string | null;
   readonly alertTone: EngineIndicatorTone;
   readonly hasAttention: boolean;
 }
@@ -67,6 +69,13 @@ export function formatWindowShortLabel(meter: Pick<EngineQuotaMeter, "window" | 
     default:
       return meter.label ?? tr("Limit");
   }
+}
+
+function formatCompactRemainingPercent(usedPercent: number): string {
+  const left = computeRemainingPercent(usedPercent);
+  const rounded =
+    left < 10 && left > 0 ? left.toFixed(1).replace(/\.0$/, "") : String(Math.round(left));
+  return `${rounded}%`;
 }
 
 export function formatPercentLeft(usedPercent: number): string {
@@ -214,15 +223,17 @@ export function resolveEngineTone(
 ): {
   readonly tone: EngineIndicatorTone;
   readonly shortReason: string | null;
+  readonly compactReason: string | null;
   readonly severity: number;
 } {
   const effectiveCircuit = resolveEffectiveCircuitState(circuit, nowMs);
   if (effectiveCircuit === "open") {
     const label = circuit?.limitKind === "overloaded" ? tr("Overloaded") : tr("Limited");
-    return { tone: "limited", shortReason: label, severity: 3 };
+    return { tone: "limited", shortReason: label, compactReason: label, severity: 3 };
   }
   if (effectiveCircuit === "half_open") {
-    return { tone: "warning", shortReason: tr("Retry"), severity: 2 };
+    const retry = tr("Retry");
+    return { tone: "warning", shortReason: retry, compactReason: retry, severity: 2 };
   }
   const constrained = findMostConstrainedMeter(entry, nowMs);
   if (constrained && !constrained.expired) {
@@ -231,20 +242,27 @@ export function resolveEngineTone(
       constrained.meter.status === "exceeded" ||
       constrained.remainingPercent <= 0
     ) {
-      return { tone: "limited", shortReason: tr("{percent}% left", { percent: 0 }), severity: 3 };
+      return {
+        tone: "limited",
+        shortReason: tr("{percent}% left", { percent: 0 }),
+        compactReason: "0%",
+        severity: 3,
+      };
     }
     if (
       constrained.meter.status === "warning" ||
       (constrained.meter.usedPercent ?? 0) >= ENGINE_QUOTA_WARNING_USED_PERCENT
     ) {
+      const usedPercent = constrained.meter.usedPercent ?? 100;
       return {
         tone: "warning",
-        shortReason: formatPercentLeft(constrained.meter.usedPercent ?? 100),
+        shortReason: formatPercentLeft(usedPercent),
+        compactReason: formatCompactRemainingPercent(usedPercent),
         severity: 2,
       };
     }
   }
-  return { tone: "neutral", shortReason: null, severity: 0 };
+  return { tone: "neutral", shortReason: null, compactReason: null, severity: 0 };
 }
 
 /**
@@ -261,6 +279,7 @@ export function buildEngineUsageFooterSummary(
     engine: EngineId;
     tone: EngineIndicatorTone;
     reason: string;
+    compactReason: string;
     severity: number;
   } | null = null;
 
@@ -274,13 +293,14 @@ export function buildEngineUsageFooterSummary(
       tone: resolved.tone,
       label: resolved.shortReason
         ? `${metaLabel}: ${resolved.shortReason}`
-        : `${metaLabel}: Available`,
+        : `${metaLabel}: ${tr("Available")}`,
     });
     if (resolved.shortReason && (!topAlert || resolved.severity > topAlert.severity)) {
       topAlert = {
         engine,
         tone: resolved.tone,
         reason: resolved.shortReason,
+        compactReason: resolved.compactReason ?? resolved.shortReason,
         severity: resolved.severity,
       };
     }
@@ -289,6 +309,9 @@ export function buildEngineUsageFooterSummary(
   return {
     indicators,
     alertHeadline: topAlert ? `${SHORT_NAMES[topAlert.engine]} ${topAlert.reason}` : null,
+    compactAlertHeadline: topAlert
+      ? `${SHORT_NAMES[topAlert.engine]} ${topAlert.compactReason}`
+      : null,
     alertTone: topAlert?.tone ?? "neutral",
     hasAttention: topAlert !== null,
   };

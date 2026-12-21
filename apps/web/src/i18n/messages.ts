@@ -956,7 +956,6 @@ export const en = {
   "+ Add command": "+ Add command",
   "+ Add repository": "+ Add repository",
   "+ Arg": "+ Arg",
-  "+ Thread": "+ Thread",
   "2 (default)": "2 (default)",
   "Actions for {p0}": "Actions for {p0}",
   Active: "Active",
@@ -999,7 +998,6 @@ export const en = {
   "Archive worker": "Archive worker",
   "Archive worker {p0}": "Archive worker {p0}",
   "Archive?": "Archive?",
-  "Archived (": "Archived (",
   "Arena Split Comparison": "Arena Split Comparison",
   Arenas: "Arenas",
   "Arg {p0}": "Arg {p0}",
@@ -1221,8 +1219,8 @@ export const en = {
   "Executable (e.g. pnpm)": "Executable (e.g. pnpm)",
   "Existing conversations keep their current engine.":
     "Existing conversations keep their current engine.",
-  "Expand the project and choose + Thread under Workers. Enter a title, pick a model and choose Add.":
-    "Expand the project and choose + Thread under Workers. Enter a title, pick a model and choose Add.",
+  "Expand the project and choose + beside Workers. Enter a title, pick a model and choose Add.":
+    "Expand the project and choose + beside Workers. Enter a title, pick a model and choose Add.",
   "Expand the project and open Coordinator. Describe your goal and what to delegate. The Coordinator can split up the work and summarize results.":
     "Expand the project and open Coordinator. Describe your goal and what to delegate. The Coordinator can split up the work and summarize results.",
   "Explain the problem in chat. Ask the Coordinator to plan and review the list under Tasks. Specify if you only want research.":
@@ -1359,7 +1357,6 @@ export const en = {
   "Delete permanently": "Delete permanently",
   "Move {p0} archived workers to trash? You can restore them for 30 days.":
     "Move {p0} archived workers to trash? You can restore them for 30 days.",
-  "Clear all archived": "Clear all",
   "Move archived workers to trash": "Move archived workers to trash",
   "Move worker to trash: {p0}": "Move worker to trash: {p0}",
   "Move {p0} to trash": "Move {p0} to trash",
@@ -1434,7 +1431,7 @@ export const en = {
   "Pairing tokens start with": "Pairing tokens start with",
   "Parallel /arena": "Parallel /arena",
   "Pass decisions on to the next agent": "Pass decisions on to the next agent",
-  "Past comparisons (": "Past comparisons (",
+  "Past comparisons": "Past comparisons",
   "Permission requests": "Permission requests",
   Permissions: "Permissions",
   "Plain prompt (Tab → {p0})": "Plain prompt (Tab → {p0})",
@@ -1731,7 +1728,7 @@ export const en = {
   "Worker target": "Worker target",
   "Worker task title": "Worker task title",
   Workers: "Workers",
-  "Workers  /  + Thread": "Workers  /  + Thread",
+  "Workers  /  +": "Workers  /  +",
   "Workers can resume when you reconnect the same checkout at the same path.":
     "Workers can resume when you reconnect the same checkout at the same path.",
   "Workers can suggest discoveries for the shared Context. Learning here means recording decisions and findings for future tasks. It does not retrain the models.":
@@ -1838,6 +1835,77 @@ export const en = {
   "↑↓ · Tab/Enter · Esc": "↑↓ · Tab/Enter · Esc",
   "− No results\n+ Try changing your filters": "− No results\n+ Try changing your filters",
   "⚠ Not independent": "⚠ Not independent",
+  "This Mac": "This Mac",
+  "Local daemon": "Local daemon",
+  "AnyProjects Hosts": "AnyProjects Hosts",
+  "Close hosts dialog": "Close hosts dialog",
+  "Switch between this Mac and remote AnyProjects hosts over SSH tunnel or Tailscale WebSocket.":
+    "Switch between this Mac and remote AnyProjects hosts over SSH tunnel or Tailscale WebSocket.",
+  "Registered Hosts": "Registered Hosts",
+  "Saved Hosts": "Saved Hosts",
+  "Reconnect Active": "Reconnect Active",
+  "Active · {status}": "Active · {status}",
+  "Remote Host Form": "Remote Host Form",
+  "Add Remote Host": "Add Remote Host",
+  "Edit Remote Host": "Edit Remote Host",
+  "Cancel edit": "Cancel edit",
+  "SSH Tunnel (Recommended)": "SSH Tunnel (Recommended)",
+  "Forwards remote 43120 via ~/.ssh/config over Tailnet/LAN":
+    "Forwards remote 43120 via ~/.ssh/config over Tailnet/LAN",
+  "WebSocket URL": "WebSocket URL",
+  "Tailscale Serve (wss://*.ts.net/ws) or custom URL + token":
+    "Tailscale Serve (wss://*.ts.net/ws) or custom URL + token",
+  "Display name": "Display name",
+  "e.g. Studio Mac mini": "e.g. Studio Mac mini",
+  "SSH host or alias": "SSH host or alias",
+  "my-mac-mini or user@100.x.y.z": "my-mac-mini or user@100.x.y.z",
+  "Remote port": "Remote port",
+  "Auto-fetch remote {file} over SSH when no token is stored (Full access)":
+    "Auto-fetch remote {file} over SSH when no token is stored (Full access)",
+  "Advanced SSH options": "Advanced SSH options",
+  "Hide advanced SSH options": "Hide advanced SSH options",
+  "SSH port": "SSH port",
+  "Identity file (optional)": "Identity file (optional)",
+  "Server URL (paste quick-connect URL or wss:// endpoint)":
+    "Server URL (paste quick-connect URL or wss:// endpoint)",
+  "Pairing or local token (optional — overrides auto-fetch)":
+    "Pairing or local token (optional — overrides auto-fetch)",
+  "Pairing token (apd_...)": "Pairing token (apd_...)",
+  "Leave blank to keep stored token": "Leave blank to keep stored token",
+  "apd_... or apl_...": "apd_... or apl_...",
+  "Clear stored token": "Clear stored token",
+  "Save & Connect": "Save & Connect",
+  "Local token": "Local token",
+  "SSH auto local token": "SSH auto local token",
+  "Pairing token": "Pairing token",
+  "Stored local token": "Stored local token",
+  "Prompt on connect": "Prompt on connect",
+  "Starting SSH tunnel…": "Starting SSH tunnel…",
+  "SSH tunnel active": "SSH tunnel active",
+  "Tunnel error": "Tunnel error",
+  "Failed to switch host.": "Failed to switch host.",
+  "Failed to remove host.": "Failed to remove host.",
+  "Failed to reconnect.": "Failed to reconnect.",
+  "Failed to save host.": "Failed to save host.",
+  "Host saved, but switching failed.": "Host saved, but switching failed.",
+  "SSH port must be a valid integer.": "SSH port must be a valid integer.",
+  "The built-in local host cannot be modified.": "The built-in local host cannot be modified.",
+  "Host name is required.": "Host name is required.",
+  "Host name must be 1-80 printable characters.": "Host name must be 1-80 printable characters.",
+  "Token must start with apd_ (pairing token) or apl_ (local WS token).":
+    "Token must start with apd_ (pairing token) or apl_ (local WS token).",
+  "Enter a valid ws://, wss://, http://, or https:// server URL without query params.":
+    "Enter a valid ws://, wss://, http://, or https:// server URL without query params.",
+  "Local WS tokens (apl_...) can only be used with loopback (127.0.0.1 / localhost) URLs.":
+    "Local WS tokens (apl_...) can only be used with loopback (127.0.0.1 / localhost) URLs.",
+  "SSH target must be a valid host alias, hostname, or user@host (no spaces or leading '-').":
+    "SSH target must be a valid host alias, hostname, or user@host (no spaces or leading '-').",
+  "Remote port must be an integer between 1 and 65535.":
+    "Remote port must be an integer between 1 and 65535.",
+  "SSH port must be an integer between 1 and 65535.":
+    "SSH port must be an integer between 1 and 65535.",
+  "Identity file path is invalid.": "Identity file path is invalid.",
+  "Unsupported host transport.": "Unsupported host transport.",
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
@@ -2796,7 +2864,6 @@ export const ja = {
   "+ Add command": "+ コマンドを追加",
   "+ Add repository": "+ リポジトリを追加",
   "+ Arg": "+ 引数",
-  "+ Thread": "+ スレッド",
   "2 (default)": "2（既定）",
   "Actions for {p0}": "{p0} の操作",
   Active: "使用中",
@@ -2841,7 +2908,6 @@ export const ja = {
   "Archive worker": "Worker をアーカイブ",
   "Archive worker {p0}": "Worker「{p0}」をアーカイブ",
   "Archive?": "アーカイブしますか？",
-  "Archived (": "アーカイブ済み (",
   "Arena Split Comparison": "Arena 分割比較",
   Arenas: "Arena 一覧",
   "Arg {p0}": "引数 {p0}",
@@ -3061,8 +3127,8 @@ export const ja = {
   Example: "例",
   "Executable (e.g. pnpm)": "実行ファイル（例 pnpm）",
   "Existing conversations keep their current engine.": "既存の会話では現在のエンジンを維持します。",
-  "Expand the project and choose + Thread under Workers. Enter a title, pick a model and choose Add.":
-    "プロジェクトを展開し、Worker の + スレッド を選びます。作業名を入力し、モデルを選んで 追加 を押すと、専用の会話ができます。",
+  "Expand the project and choose + beside Workers. Enter a title, pick a model and choose Add.":
+    "プロジェクトを展開し、Worker の横の + を選びます。作業名を入力し、モデルを選んで 追加 を押すと、専用の会話ができます。",
   "Expand the project and open Coordinator. Describe your goal and what to delegate. The Coordinator can split up the work and summarize results.":
     "プロジェクト でプロジェクトを展開し、進行役の Coordinator を開きます。入力欄に目標と任せたい範囲を書いて送信します。作業を分けて担当のAIに依頼し、結果をまとめてもらえます。",
   "Explain the problem in chat. Ask the Coordinator to plan and review the list under Tasks. Specify if you only want research.":
@@ -3200,7 +3266,6 @@ export const ja = {
   "Delete permanently": "完全に削除",
   "Move {p0} archived workers to trash? You can restore them for 30 days.":
     "アーカイブ済みの Worker を {p0} 件ゴミ箱に移動しますか？ 30 日間はゴミ箱から復元できます。",
-  "Clear all archived": "一括削除",
   "Move archived workers to trash": "アーカイブ済みの Worker をゴミ箱に移動",
   "Move worker to trash: {p0}": "Worker をゴミ箱に移動: {p0}",
   "Move {p0} to trash": "{p0} をゴミ箱に移動",
@@ -3275,7 +3340,7 @@ export const ja = {
   "Pairing tokens start with": "ペアリングトークンは",
   "Parallel /arena": "並列実行 /arena",
   "Pass decisions on to the next agent": "次の担当にも決定事項が伝わる",
-  "Past comparisons (": "過去の比較 (",
+  "Past comparisons": "過去の比較",
   "Permission requests": "権限リクエスト",
   Permissions: "権限",
   "Plain prompt (Tab → {p0})": "通常のメッセージ（Tab → {p0}）",
@@ -3575,7 +3640,7 @@ export const ja = {
   "Worker target": "Worker の作業先",
   "Worker task title": "Worker の作業名",
   Workers: "Worker",
-  "Workers  /  + Thread": "Worker  /  + スレッド",
+  "Workers  /  +": "Worker  /  +",
   "Workers can resume when you reconnect the same checkout at the same path.":
     "同じパスで同じチェックアウトに再接続すると Worker を再開できます。",
   "Workers can suggest discoveries for the shared Context. Learning here means recording decisions and findings for future tasks. It does not retrain the models.":
@@ -3683,4 +3748,76 @@ export const ja = {
   "↑↓ · Tab/Enter · Esc": "↑↓ · Tab/Enter · Esc",
   "− No results\n+ Try changing your filters": "−  結果なし\n+  条件を変えて検索してください",
   "⚠ Not independent": "⚠ 非独立",
+  "This Mac": "この Mac",
+  "Local daemon": "ローカルデーモン",
+  "AnyProjects Hosts": "AnyProjects ホスト",
+  "Close hosts dialog": "ホスト設定を閉じる",
+  "Switch between this Mac and remote AnyProjects hosts over SSH tunnel or Tailscale WebSocket.":
+    "この Mac と、SSH トンネルまたは Tailscale WebSocket 経由のリモート AnyProjects ホストを切り替えます。",
+  "Registered Hosts": "登録済みホスト",
+  "Saved Hosts": "保存済みホスト",
+  "Reconnect Active": "再接続",
+  "Active · {status}": "使用中 · {status}",
+  "Remote Host Form": "リモートホストの設定",
+  "Add Remote Host": "リモートホストを追加",
+  "Edit Remote Host": "リモートホストを編集",
+  "Cancel edit": "編集をキャンセル",
+  "SSH Tunnel (Recommended)": "SSH トンネル（推奨）",
+  "Forwards remote 43120 via ~/.ssh/config over Tailnet/LAN":
+    "Tailnet / LAN 経由で ~/.ssh/config を使いリモート 43120 番ポートを転送",
+  "WebSocket URL": "WebSocket URL",
+  "Tailscale Serve (wss://*.ts.net/ws) or custom URL + token":
+    "Tailscale Serve（wss://*.ts.net/ws）または任意の URL とトークン",
+  "Display name": "表示名",
+  "e.g. Studio Mac mini": "例：Studio Mac mini",
+  "SSH host or alias": "SSH ホスト名またはエイリアス",
+  "my-mac-mini or user@100.x.y.z": "my-mac-mini または user@100.x.y.z",
+  "Remote port": "リモートポート",
+  "Auto-fetch remote {file} over SSH when no token is stored (Full access)":
+    "トークン未保存時に SSH 経由でリモートの {file} を自動取得（フルアクセス）",
+  "Advanced SSH options": "SSH 詳細設定",
+  "Hide advanced SSH options": "SSH 詳細設定を隠す",
+  "SSH port": "SSH ポート",
+  "Identity file (optional)": "秘密鍵ファイル（任意）",
+  "Server URL (paste quick-connect URL or wss:// endpoint)":
+    "サーバー URL（クイック接続 URL または wss:// エンドポイントを貼り付け）",
+  "Pairing or local token (optional — overrides auto-fetch)":
+    "ペアリングまたはローカルトークン（任意・自動取得より優先）",
+  "Pairing token (apd_...)": "ペアリングトークン（apd_…）",
+  "Leave blank to keep stored token": "空欄にすると保存済みトークンを維持",
+  "apd_... or apl_...": "apd_… または apl_…",
+  "Clear stored token": "保存済みトークンをクリア",
+  "Save & Connect": "保存して接続",
+  "Local token": "ローカルトークン",
+  "SSH auto local token": "SSH 自動ローカルトークン",
+  "Pairing token": "ペアリングトークン",
+  "Stored local token": "保存済みローカルトークン",
+  "Prompt on connect": "接続時に入力",
+  "Starting SSH tunnel…": "SSH トンネルを起動中…",
+  "SSH tunnel active": "SSH トンネル接続中",
+  "Tunnel error": "トンネルエラー",
+  "Failed to switch host.": "ホストの切り替えに失敗しました。",
+  "Failed to remove host.": "ホストの削除に失敗しました。",
+  "Failed to reconnect.": "再接続に失敗しました。",
+  "Failed to save host.": "ホストの保存に失敗しました。",
+  "Host saved, but switching failed.": "ホストは保存されましたが、切り替えに失敗しました。",
+  "SSH port must be a valid integer.": "SSH ポートには有効な整数を入力してください。",
+  "The built-in local host cannot be modified.": "組み込みのローカルホストは変更できません。",
+  "Host name is required.": "ホスト名を入力してください。",
+  "Host name must be 1-80 printable characters.":
+    "ホスト名は 1〜80 文字の印字可能な文字で入力してください。",
+  "Token must start with apd_ (pairing token) or apl_ (local WS token).":
+    "トークンは apd_（ペアリングトークン）または apl_（ローカル WS トークン）で始まる必要があります。",
+  "Enter a valid ws://, wss://, http://, or https:// server URL without query params.":
+    "クエリパラメータのない有効な ws://、wss://、http://、または https:// のサーバー URL を入力してください。",
+  "Local WS tokens (apl_...) can only be used with loopback (127.0.0.1 / localhost) URLs.":
+    "ローカル WS トークン（apl_…）はループバック URL（127.0.0.1 / localhost）でのみ使用できます。",
+  "SSH target must be a valid host alias, hostname, or user@host (no spaces or leading '-').":
+    "SSH 接続先には有効なホストエイリアス、ホスト名、または user@host を入力してください（空白や先頭の '-' は不可）。",
+  "Remote port must be an integer between 1 and 65535.":
+    "リモートポートは 1〜65535 の整数で入力してください。",
+  "SSH port must be an integer between 1 and 65535.":
+    "SSH ポートは 1〜65535 の整数で入力してください。",
+  "Identity file path is invalid.": "秘密鍵ファイルのパスが無効です。",
+  "Unsupported host transport.": "サポートされていないホスト接続方式です。",
 } as const satisfies Record<TranslationKey, string>;
