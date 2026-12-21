@@ -5,6 +5,8 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { readProcStat, readProcStatSync } from "./proc.js";
+
 const execFileAsync = promisify(execFile);
 
 export const THREAD_MARKER_ENV = "ANYPROJECTS_THREAD_ID";
@@ -44,7 +46,7 @@ export interface ShimmedProcess extends ProcessIdentity {
   readonly lifeline: Writable;
   /** Resolves when process-shim exits. */
   readonly exited: Promise<ShimmedProcessExit>;
-  /** Re-queries the OS start_time asynchronously via `ps`. */
+  /** Re-queries the OS start_time asynchronously. */
   getStartTime(): Promise<string | null>;
   /** Closes the lifeline pipe write end, triggering process-shim SIGTERM -> grace -> SIGKILL. */
   closeLifeline(): void;
@@ -71,7 +73,7 @@ export function resolveProcessShimPath(overridePath?: string): string {
 }
 
 /**
- * Queries the OS process start time (`ps -o lstart=`) synchronously using `LC_ALL=C`.
+ * Queries the OS process start time synchronously.
  * Returns an empty string if the process has already exited or cannot be inspected.
  */
 export function getProcessStartTimeSync(pid: number): string {
@@ -79,6 +81,7 @@ export function getProcessStartTimeSync(pid: number): string {
     return "";
   }
   try {
+    if (process.platform === "linux") return readProcStatSync(pid).startTime;
     const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
       env: { ...process.env, LC_ALL: "C" },
       encoding: "utf8",
@@ -91,13 +94,14 @@ export function getProcessStartTimeSync(pid: number): string {
 }
 
 /**
- * Queries the OS process start time (`ps -o lstart=`) asynchronously using `LC_ALL=C`.
+ * Queries the OS process start time asynchronously.
  */
 export async function getProcessStartTime(pid: number): Promise<string | null> {
   if (!Number.isInteger(pid) || pid <= 0) {
     return null;
   }
   try {
+    if (process.platform === "linux") return (await readProcStat(pid)).startTime;
     const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
       env: { ...process.env, LC_ALL: "C" },
       encoding: "utf8",
@@ -220,17 +224,23 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
       return exited;
     }
     closeLifeline();
-    try {
-      process.kill(-pgid, "SIGTERM");
-    } catch {
+    const linux = process.platform === "linux";
+    // Linux は lifeline EOF を受けた shim だけが SIGTERM を送る。
+    if (!linux) {
       try {
-        child.kill("SIGTERM");
+        process.kill(-pgid, "SIGTERM");
       } catch {
-        // Process already exited
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process already exited
+        }
       }
     }
 
-    const effectiveTimeout = timeoutMs ?? graceMs + 2_000;
+    // 短い stop 指定でも subreaper の猶予期間と最終回収 (300ms + 余裕) を確保する。
+    const requestedTimeout = timeoutMs ?? graceMs + 2_000;
+    const effectiveTimeout = linux ? Math.max(requestedTimeout, graceMs + 750) : requestedTimeout;
     let timer: NodeJS.Timeout | undefined;
     try {
       return await new Promise<ShimmedProcessExit>((resolve) => {

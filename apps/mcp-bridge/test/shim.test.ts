@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -174,6 +174,109 @@ describe("native process-shim", () => {
       await shimmed.stop(1_000);
     }
   });
+
+  it.runIf(process.platform === "linux")(
+    "短い stop 指定でも SIGTERM は1回だけ送り、猶予後に 137 で終了する",
+    async () => {
+      const log = path.join(createTempDir("ap-term-"), "signals");
+      const child = `
+      const {appendFileSync} = require("node:fs");
+      process.on("SIGTERM",()=>appendFileSync(${JSON.stringify(log)},"T"));
+      setInterval(()=>{},1000);
+      console.log(process.pid);
+    `;
+      const shim = spawnWithShim({
+        command: process.execPath,
+        args: ["-e", child],
+        threadId: "test-term",
+        graceMs: 250,
+      });
+      try {
+        const pid = await readFirstJsonLine<number>(shim.child.stdout);
+        const started = Date.now();
+        const exit = await shim.stop(50);
+        const elapsed = Date.now() - started;
+        expect(exit).toEqual({ code: 137, signal: null });
+        expect(elapsed).toBeGreaterThanOrEqual(230);
+        expect(elapsed).toBeLessThan(1500);
+        expect(readFileSync(log, "utf8")).toBe("T");
+        expect(isPidAlive(pid)).toBe(false);
+      } finally {
+        await shim.stop();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "setsid と二重 fork 後の養子を、生存中と lifeline 終了時に回収する",
+    async () => {
+      const log = path.join(createTempDir("ap-escaped-"), "signals");
+      const worker = `
+      const {appendFileSync} = require("node:fs");
+      process.on("SIGTERM", () => appendFileSync(${JSON.stringify(log)}, "T"));
+      setInterval(() => {}, 1000);
+      console.log(JSON.stringify({pid: process.pid}));
+    `;
+      const intermediate = `
+      const {spawn} = require("node:child_process");
+      spawn(process.execPath, ["-e", ${JSON.stringify(worker)}], {stdio:"inherit"}).unref();
+    `;
+      const parent = `
+      const {spawn} = require("node:child_process");
+      spawn(process.execPath, ["-e", ${JSON.stringify(intermediate)}], {detached:true,stdio:"inherit"});
+      setInterval(() => {}, 1000);
+    `;
+      const shim = spawnWithShim({
+        command: process.execPath,
+        args: ["-e", parent],
+        threadId: "test-subreaper",
+        graceMs: 150,
+      });
+      try {
+        const { pid } = await readFirstJsonLine<{ pid: number }>(shim.child.stdout);
+        await vi.waitFor(async () => {
+          const info = await inspectProcess(pid);
+          expect(info?.ppid).toBe(shim.pid);
+          expect(info?.pgid).not.toBe(shim.pgid);
+        });
+        shim.closeLifeline();
+        expect((await shim.exited).code).toBe(137);
+        expect(readFileSync(log, "utf8")).toBe("T");
+        expect(isPidAlive(pid)).toBe(false);
+      } finally {
+        await shim.stop(1000);
+      }
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "実行中に終了した養子を回収し、直接の子の終了コードを保つ",
+    async () => {
+      const intermediate = `
+      const grandchild = require("node:child_process").spawn(process.execPath, ["-e","setTimeout(()=>process.exit(9),150)"],{stdio:"ignore"});
+      console.log(grandchild.pid);
+      grandchild.unref();
+    `;
+      const parent = `
+      require("node:child_process").spawn(process.execPath, ["-e",${JSON.stringify(intermediate)}],{detached:true,stdio:["ignore","inherit","inherit"]});
+      process.stdin.on("data",()=>process.exit(7));
+    `;
+      const shim = spawnWithShim({
+        command: process.execPath,
+        args: ["-e", parent],
+        threadId: "test-zombie",
+      });
+      try {
+        const pid = await readFirstJsonLine<number>(shim.child.stdout);
+        expect(await waitForPidDead(pid)).toBe(true);
+        expect(isPidAlive(shim.pid)).toBe(true);
+        shim.child.stdin.write("exit");
+        expect((await shim.exited).code).toBe(7);
+      } finally {
+        await shim.stop(1000);
+      }
+    },
+  );
 
   it("kills child and grandchild cleanly when lifeline pipe is closed", async () => {
     const threadId = `thr_lifeline_close_${Date.now()}`;
@@ -637,7 +740,8 @@ describe("startup orphan reaper", () => {
     }
   });
 
-  it("re-verifies PID, PGID, and startTime via inspectProcess immediately before signaling on both recorded and marker paths", async () => {
+  const test = it.skipIf(process.platform === "linux");
+  test("re-verifies PID, PGID, and startTime via inspectProcess immediately before signaling on both recorded and marker paths", async () => {
     vi.resetModules();
     const perPidChecks: string[] = [];
     const targetPid = 99991;
@@ -718,26 +822,10 @@ describe("startup orphan reaper", () => {
       };
     });
 
-    vi.doMock("node:fs/promises", async () => {
-      const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
-      return {
-        ...actual,
-        readFile: async (
-          filePath: Parameters<typeof actual.readFile>[0],
-          options?: Parameters<typeof actual.readFile>[1],
-        ) => {
-          if (String(filePath) === `/proc/${markerPid}/environ`) {
-            return `${PROCESS_SCOPE_ENV}=${scope}\0${THREAD_MARKER_ENV}=thr_reuse\0`;
-          }
-          return actual.readFile(filePath, options);
-        },
-      };
-    });
-
     const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
     try {
       const mod = await import("../src/reaper.js");
-      // 1. Both recorded-process and marker paths with stale bulk snapshot -> live inspectProcess catches PID reuse on both Darwin and Linux.
+      // 1. Both recorded-process and marker paths with stale bulk snapshot -> live inspectProcess catches PID reuse on the ps backend.
       const report = await mod.reapOrphanProcesses({
         recorded: [{ pid: targetPid, pgid: targetPid, startTime: oldStart }],
         scanThreadMarkers: true,
@@ -745,7 +833,10 @@ describe("startup orphan reaper", () => {
         graceMs: 100,
       });
       expect(report.recorded).toHaveLength(1);
-      expect(report.recorded[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
+      expect(report.recorded[0]).toMatchObject({
+        status: "skipped",
+        reason: "identity_mismatch",
+      });
       expect(report.markers).toHaveLength(1);
       expect(report.markers[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
       expect(perPidChecks).toEqual(expect.arrayContaining([String(targetPid), String(markerPid)]));
@@ -768,13 +859,12 @@ describe("startup orphan reaper", () => {
       expect(killSpy).not.toHaveBeenCalled();
     } finally {
       killSpy.mockRestore();
-      vi.doUnmock("node:fs/promises");
       vi.doUnmock("node:child_process");
       vi.resetModules();
     }
   });
 
-  it("bounds inspectProcess concurrency and does not misclassify ps EAGAIN spawn failures as not_found or already_dead", async () => {
+  test("bounds inspectProcess concurrency and does not misclassify ps EAGAIN spawn failures as not_found or already_dead", async () => {
     vi.resetModules();
     const startTime = "Mon Jan  1 00:00:00 2026";
     const reusedTime = "Tue Jan  2 12:34:56 2026";
@@ -792,25 +882,6 @@ describe("startup orphan reaper", () => {
     let eagainCount = 0;
     const inspectedMarkerPids: string[] = [];
     const markerOnlyPid = 99899;
-
-    vi.doMock("node:fs/promises", async () => {
-      const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
-      return {
-        ...actual,
-        readFile: async (
-          filePath: Parameters<typeof actual.readFile>[0],
-          options?: Parameters<typeof actual.readFile>[1],
-        ) => {
-          if (
-            String(filePath) === `/proc/${pids[0]}/environ` ||
-            String(filePath) === `/proc/${markerOnlyPid}/environ`
-          ) {
-            return `${PROCESS_SCOPE_ENV}=${scope}\0${THREAD_MARKER_ENV}=thr_eagain\0`;
-          }
-          return actual.readFile(filePath, options);
-        },
-      };
-    });
 
     vi.doMock("node:child_process", async () => {
       const actual =
@@ -1008,7 +1079,6 @@ describe("startup orphan reaper", () => {
       expect(killSpy).not.toHaveBeenCalled();
     } finally {
       killSpy.mockRestore();
-      vi.doUnmock("node:fs/promises");
       vi.doUnmock("node:child_process");
       vi.resetModules();
     }

@@ -21,15 +21,17 @@ import {
   type ControlSocketPush,
   type ControlSocketResponse,
   type ControlSocketServerMessage,
+  daemonEndpointsPath,
   type EngineId,
   encodeControlSocketLine,
   MCP_SOCKET_FILE_NAME,
   parseControlSocketServerMessage,
+  parseDaemonEndpoints,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   resolveDaemonSocketPath,
   type ServerFrame,
 } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
@@ -398,7 +400,11 @@ function buildEngineSpecFactory(scriptPath: string) {
   });
 }
 
+beforeEach(() => {
+  if (process.platform === "linux") vi.stubEnv("XDG_RUNTIME_DIR", "");
+});
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (activeServers.length > 0) {
     const srv = activeServers.pop();
     await srv?.shutdown().catch(() => undefined);
@@ -1017,22 +1023,6 @@ describe("Phase 5 server end-to-end integration", () => {
     const logPath = join(baseDir, "acp.log");
     const scriptPath = writePhase5MockAcp(baseDir, logPath);
 
-    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-    const expectedControl = resolveDaemonSocketPath({
-      dataDir: longDataDir,
-      fileName: CONTROL_SOCKET_FILE_NAME,
-      platform: process.platform,
-      ...(uid !== undefined ? { uid } : {}),
-    });
-    const expectedMcp = resolveDaemonSocketPath({
-      dataDir: longDataDir,
-      fileName: MCP_SOCKET_FILE_NAME,
-      platform: process.platform,
-      ...(uid !== undefined ? { uid } : {}),
-    });
-    expect(expectedControl.usedShortFallback).toBe(true);
-    expect(expectedMcp.usedShortFallback).toBe(true);
-
     const server = await startAnyProjectsServer({
       dataDir: longDataDir,
       port: 0,
@@ -1041,6 +1031,29 @@ describe("Phase 5 server end-to-end integration", () => {
       engineSpecFactory: buildEngineSpecFactory(scriptPath),
     });
     activeServers.push(server);
+
+    const tempSocketDir =
+      process.platform === "linux"
+        ? parseDaemonEndpoints(readFileSync(daemonEndpointsPath({ dataDir: longDataDir }), "utf8"))
+            ?.tempSocketDir
+        : null;
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const expectedControl = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      fileName: CONTROL_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(tempSocketDir ? { tempSocketDir } : {}),
+      ...(uid !== undefined ? { uid } : {}),
+    });
+    const expectedMcp = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      fileName: MCP_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(tempSocketDir ? { tempSocketDir } : {}),
+      ...(uid !== undefined ? { uid } : {}),
+    });
+    expect(expectedControl.usedShortFallback).toBe(true);
+    expect(expectedMcp.usedShortFallback).toBe(true);
 
     expect(server.controlSockPath).toBe(expectedControl.socketPath);
     expect(server.mcpSockPath).toBe(expectedMcp.socketPath);
@@ -1097,6 +1110,10 @@ describe("Phase 5 server end-to-end integration", () => {
 
     await server.shutdown();
     activeServers.pop();
+    if (process.platform === "linux") {
+      expect(existsSync(expectedControl.socketDir)).toBe(false);
+      return;
+    }
     rmSync(expectedControl.socketDir, { recursive: true, force: true });
 
     // Symlink at fallback socketDir must be refused before binding

@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, mkdtempSync } from "node:fs";
 import { chmod, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -122,7 +122,7 @@ export class DiffBlobRegistry {
       ? resolve(options.cacheDir)
       : options.dataDir
         ? join(resolve(options.dataDir), "media-diff-cache")
-        : join(tmpdir(), `anyprojects-diff-blobs-${process.pid}`);
+        : mkdtempSync(join(tmpdir(), "anyprojects-diff-blobs-"));
     this.maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_CAPABILITIES);
     this.ttlMs = Math.max(1000, options.ttlMs ?? DEFAULT_CAPABILITY_TTL_MS);
     this.maxMaterialized = Math.max(1, options.maxMaterialized ?? DEFAULT_MAX_MATERIALIZED);

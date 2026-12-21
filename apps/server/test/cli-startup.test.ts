@@ -1,11 +1,13 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   CONTROL_SOCKET_FILE_NAME,
+  daemonEndpointsPath,
   MCP_SOCKET_FILE_NAME,
+  parseDaemonEndpoints,
   resolveDaemonSocketPath,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
@@ -46,21 +48,6 @@ describe("CLI startup failure reporting & UDS path length validation", () => {
     const baseDir = mkdtempSync(join(tmpdir(), "anyp-cli-uds-"));
     tempDirs.push(baseDir);
     const longDataDir = join(baseDir, "very-long-directory-segment-".repeat(4));
-    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-    const expectedControl = resolveDaemonSocketPath({
-      dataDir: longDataDir,
-      fileName: CONTROL_SOCKET_FILE_NAME,
-      platform: process.platform,
-      ...(uid !== undefined ? { uid } : {}),
-    });
-    const expectedMcp = resolveDaemonSocketPath({
-      dataDir: longDataDir,
-      fileName: MCP_SOCKET_FILE_NAME,
-      platform: process.platform,
-      ...(uid !== undefined ? { uid } : {}),
-    });
-    tempDirs.push(expectedControl.socketDir);
-
     const tsxBin = resolve(import.meta.dirname, "../node_modules/.bin/tsx");
     const cliEntry = resolve(import.meta.dirname, "../src/cli.ts");
 
@@ -69,6 +56,7 @@ describe("CLI startup failure reporting & UDS path length validation", () => {
       [cliEntry, "--port", "0", "--data-dir", longDataDir, "--no-scan-thread-markers"],
       {
         stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, XDG_RUNTIME_DIR: "" },
       },
     );
     let stdout = "";
@@ -99,6 +87,29 @@ describe("CLI startup failure reporting & UDS path length validation", () => {
           rejectReady(new Error(`CLI exited early (${code}): ${stderr}`));
         });
       });
+
+      const tempSocketDir =
+        process.platform === "linux"
+          ? parseDaemonEndpoints(
+              readFileSync(daemonEndpointsPath({ dataDir: longDataDir }), "utf8"),
+            )?.tempSocketDir
+          : null;
+      const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+      const expectedControl = resolveDaemonSocketPath({
+        dataDir: longDataDir,
+        fileName: CONTROL_SOCKET_FILE_NAME,
+        platform: process.platform,
+        ...(tempSocketDir ? { tempSocketDir } : {}),
+        ...(uid !== undefined ? { uid } : {}),
+      });
+      const expectedMcp = resolveDaemonSocketPath({
+        dataDir: longDataDir,
+        fileName: MCP_SOCKET_FILE_NAME,
+        platform: process.platform,
+        ...(tempSocketDir ? { tempSocketDir } : {}),
+        ...(uid !== undefined ? { uid } : {}),
+      });
+      if (process.platform !== "linux") tempDirs.push(expectedControl.socketDir);
 
       expect(existsSync(expectedControl.socketPath)).toBe(true);
       expect(existsSync(expectedMcp.socketPath)).toBe(true);

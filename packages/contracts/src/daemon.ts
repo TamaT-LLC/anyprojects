@@ -69,7 +69,52 @@ function stripTrailingSlashes(path: string): string {
   return path.slice(0, end);
 }
 
+export const DAEMON_ENDPOINTS_REL_PATH = "run/endpoints.json";
+
+export interface DaemonEndpointsRecord {
+  readonly version: 1;
+  readonly pid: number;
+  readonly epoch?: string;
+  readonly controlSocketPath: string;
+  readonly mcpSocketPath: string;
+  readonly tempSocketDir?: string | null;
+  readonly updatedAt: number;
+}
+
+/** Linux のクライアントは所有者と権限を確認したファイルを読み、公開済みの値を使う。 */
+export function parseDaemonEndpoints(raw: string): DaemonEndpointsRecord | null {
+  try {
+    const record: Partial<DaemonEndpointsRecord> | null = JSON.parse(raw);
+    if (
+      record?.version !== 1 ||
+      !Number.isSafeInteger(record.pid) ||
+      !record.pid ||
+      record.pid < 1 ||
+      !Number.isSafeInteger(record.updatedAt) ||
+      (record.epoch !== undefined && typeof record.epoch !== "string") ||
+      (record.tempSocketDir != null && typeof record.tempSocketDir !== "string") ||
+      typeof record.controlSocketPath !== "string" ||
+      typeof record.mcpSocketPath !== "string" ||
+      record.controlSocketPath === record.mcpSocketPath ||
+      [record.controlSocketPath, record.mcpSocketPath].some(
+        (path) =>
+          !path.startsWith("/") ||
+          path.includes("\0") ||
+          utf8ByteLength(path) > MAX_UNIX_SOCKET_PATH_BYTES_LINUX,
+      )
+    )
+      return null;
+    return record as DaemonEndpointsRecord;
+  } catch {
+    return null;
+  }
+}
+
 export interface ResolveDaemonSocketPathOptions {
+  readonly runtimeDir?: string;
+  readonly endpointsFileName?: string;
+  /** Linux の長いパス用にサーバーが mkdtemp で確保したディレクトリ。 */
+  readonly tempSocketDir?: string;
   readonly dataDir: string;
   readonly fileName?: string;
   readonly platform?: string;
@@ -78,30 +123,39 @@ export interface ResolveDaemonSocketPathOptions {
   readonly fallbackRootDir?: string;
 }
 
+export function daemonEndpointsPath(options: ResolveDaemonSocketPathOptions): string {
+  return `${stripTrailingSlashes(options.dataDir)}/${options.endpointsFileName ?? DAEMON_ENDPOINTS_REL_PATH}`;
+}
+
 export interface ResolvedDaemonSocketPath {
+  readonly usedRuntimeDir: boolean;
   readonly socketPath: string;
   readonly socketDir: string;
   readonly usedShortFallback: boolean;
   readonly maxBytes: number;
 }
 
-/**
- * Shared deterministic Unix domain socket path rule for both `apps/desktop` and `apps/server`.
- * Uses `<dataDir>/<fileName>` when it fits within `sun_path` (103B on darwin, 107B on linux);
- * otherwise falls back to a short user-scoped directory `<fallbackRootDir>/ap-<uid>-<hash16>/<fileName>`
- * so long home directories never fail daemon startup or drain/update control.
- */
+/** Linux は検証済みの runtimeDir を優先し、長いパスでは一時ディレクトリを必須にする。 */
 export function resolveDaemonSocketPath(
   options: ResolveDaemonSocketPathOptions,
 ): ResolvedDaemonSocketPath {
   const fileName = options.fileName ?? CONTROL_SOCKET_FILE_NAME;
   const platform = options.platform ?? "darwin";
   const maxBytes = getMaxUnixSocketPathBytes(platform);
+  if (platform === "linux" && options.runtimeDir?.trim()) {
+    const socketDir = `${stripTrailingSlashes(options.runtimeDir)}/anyprojects`;
+    const socketPath = `${socketDir}/${fileName}`;
+    if (utf8ByteLength(socketPath) <= maxBytes) {
+      return { socketDir, socketPath, usedRuntimeDir: true, usedShortFallback: false, maxBytes };
+    }
+  }
   const normalizedDataDir = stripTrailingSlashes(options.dataDir);
   const directPath = `${normalizedDataDir}/${fileName}`;
-  if (utf8ByteLength(directPath) <= maxBytes) {
+  // 片方だけ長さ超過でも、確保済みの一時ディレクトリを両ソケットで共有する。
+  if (!(platform === "linux" && options.tempSocketDir) && utf8ByteLength(directPath) <= maxBytes) {
     return {
       socketPath: directPath,
+      usedRuntimeDir: false,
       socketDir: normalizedDataDir,
       usedShortFallback: false,
       maxBytes,
@@ -111,7 +165,10 @@ export function resolveDaemonSocketPath(
   const uidPart =
     options.uid !== undefined && Number.isFinite(options.uid) ? String(options.uid) : "u";
   const hash = fnv1a64Hex(normalizedDataDir).slice(0, 12);
-  const socketDir = `${fallbackRoot}/ap-${uidPart}-${hash}`;
+  const socketDir =
+    platform === "linux" ? options.tempSocketDir : `${fallbackRoot}/ap-${uidPart}-${hash}`;
+  if (!socketDir)
+    throw new Error(`Linux socket directory required, see ${daemonEndpointsPath(options)}`);
   const socketPath = `${socketDir}/${fileName}`;
   if (utf8ByteLength(socketPath) > maxBytes) {
     throw new Error(
@@ -122,6 +179,7 @@ export function resolveDaemonSocketPath(
     socketPath,
     socketDir,
     usedShortFallback: true,
+    usedRuntimeDir: false,
     maxBytes,
   };
 }
