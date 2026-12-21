@@ -8,8 +8,9 @@ import {
   type Project,
   TRASH_RETENTION_MS,
   type TrashArchivedWorkersCommand,
+  type TrashPastArenasCommand,
 } from "@anyprojects/contracts";
-import { Archive, Blocks, Folder, MessageSquare, Trash2 } from "lucide";
+import { Archive, Blocks, Folder, GitCompare, MessageSquare, Trash2 } from "lucide";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import "../library.css";
@@ -37,7 +38,7 @@ export type LibraryView =
 
 type Page = LibraryView | { kind: "delete" | "rename" | "trash"; item: Selection };
 export type ManageLibrary = (
-  command: ManageLibraryItemCommand | TrashArchivedWorkersCommand,
+  command: ManageLibraryItemCommand | TrashArchivedWorkersCommand | TrashPastArenasCommand,
   settle: (error?: string) => void,
 ) => void;
 
@@ -148,6 +149,10 @@ export function LibraryDialog(props: {
           const context = (entry: LibraryItem) => {
             if (entry.target.kind === "project") return tr("Project");
             if (entry.projectId === CHAT_SCOPE) return tr("Chat");
+            if (entry.target.kind === "arena")
+              return tr("{p0} · Comparison", {
+                p0: projectNameById().get(entry.projectId) ?? tr("Project"),
+              });
             if (entry.target.kind === "worker")
               return tr("{p0} · Worker", {
                 p0: projectNameById().get(entry.projectId) ?? tr("Project"),
@@ -180,7 +185,9 @@ export function LibraryDialog(props: {
                             ? Folder
                             : entry.target.kind === "worker"
                               ? Blocks
-                              : MessageSquare
+                              : entry.target.kind === "arena"
+                                ? GitCompare
+                                : MessageSquare
                         }
                         size={17}
                       />

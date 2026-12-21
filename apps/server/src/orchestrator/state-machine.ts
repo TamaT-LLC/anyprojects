@@ -2457,6 +2457,12 @@ function applyEventsToState(
           mutProjects()[project.id] = { ...project, name, library, updatedAt: event.createdAt };
           break;
         }
+        if (target.kind === "arena") {
+          const arena = arenas[target.arenaGroupId];
+          if (arena)
+            mutArenas()[arena.id] = { ...arena, title: name, library, updatedAt: event.createdAt };
+          break;
+        }
         const thread = threads[target.threadId];
         if (!thread) {
           break;
@@ -6489,10 +6495,17 @@ function decideLibraryChange(
     throw new OrchestratorError("INVALID_STATE", "Choose a thread or project and an action.");
   const project = Object.hasOwn(state.projects, projectId) ? state.projects[projectId] : undefined;
   const subject =
-    target.kind !== "project" && typeof target.threadId === "string"
+    (target.kind === "worker" || target.kind === "chat") && typeof target.threadId === "string"
       ? state.threads[target.threadId]
       : undefined;
-  if (target.kind === "project") {
+  const arena =
+    target.kind === "arena" && typeof target.arenaGroupId === "string"
+      ? state.arenas[target.arenaGroupId]
+      : undefined;
+  if (target.kind === "arena") {
+    if (!project || isHidden(project) || !arena || arena.projectId !== projectId)
+      throw new OrchestratorError("NOT_FOUND", "Comparison not found.");
+  } else if (target.kind === "project") {
     if (!project) throw new OrchestratorError("NOT_FOUND", "Project not found.");
   } else if (
     (target.kind !== "chat" && target.kind !== "worker") ||
@@ -6503,7 +6516,7 @@ function decideLibraryChange(
     throw new OrchestratorError("NOT_FOUND", "This thread is no longer here.");
   }
 
-  const current = subject ?? project;
+  const current = arena ?? subject ?? project;
   if (!current || (current.library && isTrashExpired(current.library, ctx.now)))
     throw new OrchestratorError("NOT_FOUND", "This item is no longer available.");
   if (expectedVersion !== (current.library?.version ?? 0))
@@ -6516,7 +6529,17 @@ function decideLibraryChange(
     action.kind !== "delete"
   )
     throw new OrchestratorError("INVALID_STATE", "Unsupported worker library action.");
-  let name = subject?.title ?? project?.name ?? "";
+  if (arena) {
+    if (action.kind === "trash") {
+      if (isHidden(arena) || (arena.status !== "adopted" && arena.status !== "discarded"))
+        throw new OrchestratorError("INVALID_STATE", "Finish or discard this comparison first.");
+    } else if (
+      (action.kind !== "restore" && action.kind !== "delete") ||
+      arena.library?.status !== "trashed"
+    )
+      throw new OrchestratorError("INVALID_STATE", "Invalid comparison library action.");
+  }
+  let name = arena?.title ?? subject?.title ?? project?.name ?? "";
   let status: LibraryState["status"] = "active";
   const events: DomainEvent[] = [];
   if (action.kind === "delete") {
@@ -6542,6 +6565,8 @@ function decideLibraryChange(
       name.includes("\0")
     )
       throw new OrchestratorError("INVALID_STATE", "Enter a valid, single-line name.");
+  } else if (arena && action.kind === "trash") {
+    status = "trashed";
   } else if (action.kind === "archive" || action.kind === "trash") {
     const index = getStateIndex(state);
     if (subject) {
@@ -6609,7 +6634,7 @@ function decideLibraryChange(
     eventId: ctx.nextId(),
     projectId,
     repoId: null,
-    aggregateKind: subject ? "thread" : "project",
+    aggregateKind: arena ? "arena" : subject ? "thread" : "project",
     aggregateId: current.id,
     eventType: "LibraryItemChanged",
     eventVersion: 1,
@@ -6620,7 +6645,9 @@ function decideLibraryChange(
       target:
         target.kind === "project"
           ? { kind: "project" }
-          : { kind: target.kind, threadId: target.threadId },
+          : target.kind === "arena"
+            ? { kind: "arena", arenaGroupId: target.arenaGroupId }
+            : { kind: target.kind, threadId: target.threadId },
       name,
       library: {
         status,
@@ -6673,7 +6700,7 @@ export function decide(
   const outboxEffects: OutboxEffect[] = [];
 
   if (command.type === "ManageLibraryItem") return decideLibraryChange(state, command, ctx);
-  if (command.type === "TrashArchivedWorkers") {
+  if (command.type === "TrashArchivedWorkers" || command.type === "TrashPastArenas") {
     const project =
       typeof command.projectId === "string" && Object.hasOwn(state.projects, command.projectId)
         ? state.projects[command.projectId]
@@ -6683,6 +6710,9 @@ export function decide(
   }
   if (
     isHidden(state.projects[command.projectId]) ||
+    ("arenaGroupId" in command &&
+      command.arenaGroupId &&
+      isHidden(state.arenas[command.arenaGroupId])) ||
     ("threadId" in command && command.threadId && isHidden(state.threads[command.threadId])) ||
     ("sourceThreadId" in command &&
       command.sourceThreadId &&
@@ -7673,6 +7703,58 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "TrashPastArenas": {
+      const { projectId, arenaGroupIds: ids } = command;
+      if (
+        ids !== undefined &&
+        (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id))
+      )
+        throw new OrchestratorError("INVALID_STATE", "Invalid comparison IDs.");
+
+      const arenas = ids
+        ? [...new Set(ids)].map((id) => {
+            const arena = state.arenas[id];
+            if (arena?.projectId !== projectId)
+              throw new OrchestratorError("NOT_FOUND", "Comparison not found.");
+            if (arena.status !== "adopted" && arena.status !== "discarded")
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                "Finish or discard this comparison first.",
+              );
+            return arena;
+          })
+        : Object.values(state.arenas)
+            .filter(
+              (t) =>
+                t.projectId === projectId && (t.status === "adopted" || t.status === "discarded"),
+            )
+            .sort((x, y) => x.createdAt - y.createdAt || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+      for (const arena of arenas) {
+        if (isHidden(arena)) continue;
+        events.push({
+          eventId: ctx.nextId(),
+          projectId,
+          repoId: null,
+          aggregateKind: "arena",
+          aggregateId: arena.id,
+          eventType: "LibraryItemChanged",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            operation: "trash",
+            target: { kind: "arena", arenaGroupId: arena.id },
+            name: arena.title,
+            library: {
+              status: "trashed",
+              changedAt: ctx.now,
+              version: (arena.library?.version ?? 0) + 1,
+            },
+          },
+        });
+      }
+      return finalizeDecision(state, events, []);
+    }
     case "TrashArchivedWorkers": {
       const { projectId, workerThreadIds: ids } = command;
       if (

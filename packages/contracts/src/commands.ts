@@ -92,6 +92,12 @@ export type ChatDestination =
       readonly name: string;
     };
 
+export interface TrashPastArenasCommand {
+  readonly type: "TrashPastArenas";
+  readonly projectId: string;
+  readonly arenaGroupIds?: readonly string[];
+}
+
 export interface TrashArchivedWorkersCommand {
   readonly type: "TrashArchivedWorkers";
   readonly projectId: string;
@@ -1188,6 +1194,7 @@ export interface RequestWorkspaceVerificationApprovalCommand {
 export type Command =
   | StartChatCommand
   | MoveChatCommand
+  | TrashPastArenasCommand
   | TrashArchivedWorkersCommand
   | ManageLibraryItemCommand
   | CreateProjectCommand
@@ -1292,6 +1299,7 @@ export type ClientCommandPayload =
       readonly engine?: EngineId;
     })
   | MoveChatCommand
+  | TrashPastArenasCommand
   | TrashArchivedWorkersCommand
   | ManageLibraryItemCommand
   | (Omit<AttachRepositoryCommand, "repoId" | "defaultBaseBranch" | "checkoutIdentity"> & {

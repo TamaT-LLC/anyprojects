@@ -2917,9 +2917,11 @@ export class SessionManager {
         const ids =
           event.eventType === "ChatMoved"
             ? [event.payload.threadId]
-            : event.payload.target.kind !== "project"
-              ? [event.payload.target.threadId]
-              : this.commandQueue.getThreadIdsForProject(event.projectId);
+            : event.payload.target.kind === "project"
+              ? this.commandQueue.getThreadIdsForProject(event.projectId)
+              : event.payload.target.kind === "arena"
+                ? []
+                : [event.payload.target.threadId];
         for (const id of ids) {
           this.udsMcpServer?.revokeThreadTokens(id);
           const previous = this.sessions.get(id);

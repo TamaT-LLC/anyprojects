@@ -93,6 +93,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   ResumeAutonomousLoop: "supervisor",
   StartChat: "full",
   MoveChat: "full",
+  TrashPastArenas: "full",
   TrashArchivedWorkers: "full",
   ManageLibraryItem: "full",
   CreateProject: "full",

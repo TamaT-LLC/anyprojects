@@ -242,6 +242,7 @@ export function normalizeClientCommand(
       };
     }
     case "MoveChat":
+    case "TrashPastArenas":
     case "TrashArchivedWorkers":
     case "ManageLibraryItem":
       return payload;
@@ -1484,7 +1485,7 @@ export class CommandQueue {
           break;
         }
         case "LibraryItemChanged": {
-          if (event.payload.target.kind !== "project") {
+          if (event.payload.target.kind === "chat" || event.payload.target.kind === "worker") {
             const tid = event.payload.target.threadId;
             this.syncThreadIndex(prevState.threads[tid], nextState.threads[tid], tid);
           }

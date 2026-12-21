@@ -658,7 +658,6 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
             if (id.endsWith("/Icon.js")) return "\0icon";
             if (id.endsWith("/EngineBadge.js")) return "\0engine-badge";
             if (id.endsWith("/ModelPicker.js")) return "\0model-picker";
-            if (id.endsWith("/LibraryDialog.js")) return "\0library-dialog";
             if (id.endsWith("/NewProjectDialog.js")) return "\0new-project-dialog";
             if (id === "virtual:sidebar-universal" || id.endsWith("virtual:sidebar-universal")) {
               return universalId;
@@ -669,7 +668,8 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
             return null;
           },
           load(id) {
-            if (id === "\0icon") return "export const Icon=()=>null";
+            if (id === "\0icon")
+              return 'import {GitCompare} from "lucide"; export const Icon=props=>props.name===GitCompare?"[GitCompare]":null';
             if (id === "\0engine-badge") {
               return `
                 export const ENGINE_META = {
@@ -683,13 +683,12 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
               `;
             }
             if (id === "\0model-picker") return "export const ModelPicker=()=>null";
-            if (id === "\0library-dialog") return "export const LibraryDialog=()=>null";
             if (id === "\0new-project-dialog") return "export const NewProjectDialog=()=>null";
             if (id === universalId) {
               return `
                 import { createRenderer } from "solid-js/universal";
                 const renderer = createRenderer({
-                  createElement(tag) { return { kind: "element", tag, props: {}, text: "", children: [], parent: null }; },
+                  createElement(tag) { return { showModal(){},close(){},kind: "element", tag, props: {}, text: "", children: [], parent: null }; },
                   createTextNode(value) { return { kind: "text", props: {}, text: String(value), children: [], parent: null }; },
                   replaceText(node, value) { node.text = String(value); },
                   setProperty(node, name, value) { node.props[name] = value; },
@@ -725,14 +724,15 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
               return `
                 import { createSignal } from "solid-js";
                 import { render, createComponent, createElement } from "virtual:sidebar-universal";
-                import { LeftSidebar } from ${JSON.stringify(resolve(webRoot, "src/components/LeftSidebar.tsx"))};
+                import { LibraryDialog } from ${JSON.stringify(resolve(webRoot, "src/components/LibraryDialog.tsx"))};
+import { LeftSidebar } from ${JSON.stringify(resolve(webRoot, "src/components/LeftSidebar.tsx"))};
                 import { setLocalePreference } from ${JSON.stringify(resolve(webRoot, "src/i18n/index.ts"))};
 
                 export function mount(initialProps) {
                   setLocalePreference("ja");
                   const [arenas, setArenas] = createSignal(initialProps.arenas);
                   const root = createElement("div");
-                  const dispose = render(() => createComponent(LeftSidebar, {
+                  const dispose = render(() => createComponent(initialProps.initial?LibraryDialog:LeftSidebar, {
                     ...initialProps,
                     get arenas() { return arenas(); },
                   }), root);
@@ -884,6 +884,12 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
       },
     };
 
+    const sent: unknown[] = [];
+    let settle = () => {};
+    const onManage = (command: unknown, done: () => void) => {
+      sent.push(command);
+      settle = done;
+    };
     const mounted = mod.mount({
       modelHistory: { connected: true, recent: [], load: async () => ({}) },
       onOpenTour: () => {},
@@ -891,7 +897,7 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
       onMoveChat: () => {},
       movingChat: false,
       libraryItems: [],
-      onManage: () => {},
+      onManage,
       repositories: [],
       startWithRepository: false,
       connectionStatus: "connected",
@@ -943,7 +949,7 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
       expect(headings).not.toContain("比較");
 
       const pastSummary = nodes.find(
-        (n) => n.tag === "summary" && n.props["class"] === "ap-tree-toggle",
+        (n) => n.tag === "button" && mounted.textOf(n).includes("過去の比較"),
       );
       expect(pastSummary).toBeDefined();
       expect(mounted.textOf(pastSummary)).toContain("過去の比較");
@@ -957,6 +963,72 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
         .map((n) => mounted.textOf(n));
       expect(headingsWithOpen).toContain("比較");
 
+      const click = (n: { props: Record<string, unknown> } | undefined) => {
+        const fn = n?.props.onClick;
+        if (typeof fn !== "function") throw new Error("クリックできません");
+        fn();
+      };
+      click(pastSummary);
+      const button = (key: string) => mounted.nodes().find((n) => n.props[key]);
+      expect(mounted.nodes().filter((n) => n.props["data-trash-past-arena"])).toHaveLength(1);
+      click(button("data-trash-past-arena"));
+      click(button("data-trash-past-arena"));
+      expect(sent).toMatchObject([
+        {
+          type: "ManageLibraryItem",
+          target: { kind: "arena", arenaGroupId: pastArena.id },
+          expectedVersion: 0,
+          action: { kind: "trash" },
+        },
+      ]);
+      settle();
+      click(button("data-clear-past-arenas"));
+      expect(mounted.text()).toContain(
+        "過去の比較を 1 件ゴミ箱に移動しますか？ 30 日間はゴミ箱から復元できます。",
+      );
+      expect(sent).toHaveLength(1);
+      click(button("data-confirm-action"));
+      click(button("data-clear-past-arenas"));
+      expect(button("data-confirm-action")?.props.disabled).toBe(true);
+      click(button("data-confirm-action"));
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toMatchObject({ type: "TrashPastArenas", arenaGroupIds: [pastArena.id] });
+      settle();
+      for (const lang of ["ja", "en"] as const) {
+        const target = { kind: "arena", arenaGroupId: pastArena.id };
+        const dialog = mod.mount({
+          initial: { kind: "list", status: "trashed" },
+          items: [
+            {
+              target,
+              name: pastArena.title,
+              projectId: project.id,
+              library: { version: 1, status: "trashed", changedAt: Date.now() },
+            },
+          ],
+          projects: [project],
+          connected: true,
+          onManage,
+        });
+        try {
+          dialog.setLocalePreference(lang);
+          expect(dialog.text()).toContain("[GitCompare]");
+          expect(dialog.text()).toContain(
+            lang === "ja" ? "anyprojects · 比較" : "anyprojects · Comparison",
+          );
+          const find = (cls: string) => dialog.nodes().find((n) => n.props["class"] === cls);
+          click(find("ap-small"));
+          expect(sent.at(-1)).toMatchObject({ target, action: { kind: "restore" } });
+          settle();
+          click(find("ap-icon ap-library-delete"));
+          click(find("ap-danger"));
+          expect(sent.at(-1)).toMatchObject({ target, action: { kind: "delete" } });
+          settle();
+        } finally {
+          dialog.dispose();
+        }
+      }
+      mounted.setLocalePreference("ja");
       // Archived row uses compact disclosure + icon-only clear button
       const clearBtn = mounted
         .nodes()
@@ -971,7 +1043,8 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
           (n) =>
             n.tag === "button" &&
             typeof n.props["class"] === "string" &&
-            n.props["class"].includes("ap-tree-toggle"),
+            n.props["class"].includes("ap-tree-toggle") &&
+            mounted.textOf(n).includes("アーカイブ済み"),
         );
       expect(archivedToggle).toBeDefined();
       expect(mounted.textOf(archivedToggle)).toContain("アーカイブ済み");

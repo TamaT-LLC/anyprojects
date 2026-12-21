@@ -613,6 +613,13 @@ describe("WorkspaceWsClient", () => {
       for (const payload of [
         { ...item, action: { kind: "trash" }, expectedVersion: 0 },
         { type: "TrashArchivedWorkers", projectId: "a", workerThreadIds: ["x", "y"] },
+        { type: "TrashPastArenas", projectId: "a", arenaGroupIds: ["a1", "a2"] },
+        {
+          ...item,
+          target: { kind: "arena", arenaGroupId: "a1" },
+          action: { kind: "restore" },
+          expectedVersion: 1,
+        },
         { ...item, action: { kind: "delete" }, expectedVersion: 1 },
       ] as const) {
         const { commandId } = client.sendChatCommand(payload);

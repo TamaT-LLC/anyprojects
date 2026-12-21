@@ -1348,8 +1348,11 @@ export const en = {
   "Move chats out of this project. They’ll stay separate if you restore it.":
     "Move chats out of this project. They’ll stay separate if you restore it.",
   "Move chats to trash too": "Move chats to trash too",
+  "Move comparison to trash: {p0}": "Move comparison to trash: {p0}",
+  "Move past comparisons to trash": "Move past comparisons to trash",
   "Move project to trash?": "Move project to trash?",
   "Move to trash": "Move to trash",
+  "{p0} · Comparison": "{p0} · Comparison",
   "{p0} · Worker": "{p0} · Worker",
   "Delete “{p0}” permanently? This cannot be undone.":
     "Delete “{p0}” permanently? This cannot be undone.",
@@ -1357,6 +1360,8 @@ export const en = {
   "Delete permanently": "Delete permanently",
   "Move {p0} archived workers to trash? You can restore them for 30 days.":
     "Move {p0} archived workers to trash? You can restore them for 30 days.",
+  "Move {p0} past comparisons to trash? You can restore them for 30 days.":
+    "Move {p0} past comparisons to trash? You can restore them for 30 days.",
   "Move archived workers to trash": "Move archived workers to trash",
   "Move worker to trash: {p0}": "Move worker to trash: {p0}",
   "Move {p0} to trash": "Move {p0} to trash",
@@ -3259,8 +3264,11 @@ export const ja = {
   "Move chats out of this project. They’ll stay separate if you restore it.":
     "プロジェクトからチャットを外します。復元してもチャットは別のままです。",
   "Move chats to trash too": "チャットもゴミ箱に移動",
+  "Move comparison to trash: {p0}": "比較をゴミ箱に移動: {p0}",
+  "Move past comparisons to trash": "過去の比較をゴミ箱に移動",
   "Move project to trash?": "プロジェクトをゴミ箱に移動しますか？",
   "Move to trash": "ゴミ箱に移動",
+  "{p0} · Comparison": "{p0} · 比較",
   "{p0} · Worker": "{p0} · Worker",
   "Delete “{p0}” permanently? This cannot be undone.":
     "「{p0}」を完全に削除しますか？ この操作は取り消せません。",
@@ -3268,6 +3276,8 @@ export const ja = {
   "Delete permanently": "完全に削除",
   "Move {p0} archived workers to trash? You can restore them for 30 days.":
     "アーカイブ済みの Worker を {p0} 件ゴミ箱に移動しますか？ 30 日間はゴミ箱から復元できます。",
+  "Move {p0} past comparisons to trash? You can restore them for 30 days.":
+    "過去の比較を {p0} 件ゴミ箱に移動しますか？ 30 日間はゴミ箱から復元できます。",
   "Move archived workers to trash": "アーカイブ済みの Worker をゴミ箱に移動",
   "Move worker to trash: {p0}": "Worker をゴミ箱に移動: {p0}",
   "Move {p0} to trash": "{p0} をゴミ箱に移動",

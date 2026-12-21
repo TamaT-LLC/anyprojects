@@ -641,6 +641,7 @@ export interface CoordinatorViolation {
 export type ArenaStatus = "running" | "ready" | "adopted" | "discarded";
 
 export interface ArenaGroup {
+  readonly library?: LibraryState;
   readonly repoId?: string;
   readonly id: string;
   readonly projectId: string;
