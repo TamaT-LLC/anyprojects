@@ -26,6 +26,7 @@ interface MarkdownTestHarness {
   readonly root: TestTreeNode;
   readonly setText: (next: string) => void;
   readonly setStreaming: (next: boolean) => void;
+  readonly loads: string[];
   readonly enablePreview: (language: string, open: (action: unknown) => Promise<unknown>) => void;
   readonly ready: () => void;
   readonly dispose: () => void;
@@ -137,12 +138,14 @@ async function mountMarkdownRendererInSolid(
     import { createComponent, createElement, insert } from ${JSON.stringify(universalModuleId)};
     import { MarkdownRenderer } from ${JSON.stringify(rendererPath)};
 
+    import {MediaUiContext} from ${JSON.stringify(resolve(webRoot, "src/components/MediaGallery.tsx"))};
     import { SharedFilePreview } from ${JSON.stringify(resolve(webRoot, "src/components/SharedFilePreview.tsx"))};
     import { resetLocaleForTests } from ${JSON.stringify(resolve(webRoot, "src/i18n/index.ts"))};
 
     export function mount(initialText, initialStreaming, highlightClient, resolveFileReferenceUrl) {
       let dispose = () => {};
       const root = createElement("div");
+      const loads=[];
       const [preview,setPreview]=createSignal();
       const [status,setStatus]=createSignal("syncing");
       const [target,setTarget]=createSignal();
@@ -168,11 +171,20 @@ async function mountMarkdownRendererInSolid(
             resolveFileReferenceUrl,
           }),
         );
-        insert(root,()=>target() && createComponent(SharedFilePreview,{
+        const portal=createElement("div");
+        root.children.push(portal);
+        portal.parent=root;
+        insert(portal,()=>target() && createComponent(MediaUiContext.Provider,{
+ value:{mediaDeliveryMode:()=>"e2ee_chunk",mediaSession:{
+ registerMountedView:()=>()=>{},reveal:()=>{}, isRevealed:()=>false,canAutoLoad:()=>false,
+ loadArtifact:async(artifact,options)=>{loads.push(artifact.id);return {status:"ready",url:options.openTarget.path}}
+ }},
+ get children(){return createComponent(SharedFilePreview,{
           target:target(), projectId:"project",get status(){return status();},onOpen:preview(),onClose:()=>setTarget(undefined)
+ });}
         }));
       });
-      return { root, setText, setStreaming, dispose,enablePreview,ready:()=>setStatus("ready") };
+      return { root,loads, setText, setStreaming, dispose,enablePreview,ready:()=>setStatus("ready") };
     }
   `;
 
@@ -188,6 +200,7 @@ async function mountMarkdownRendererInSolid(
         name: "markdown-test-virtual-modules",
         enforce: "pre",
         resolveId(id) {
+          if (id === "./Icon.js") return "\0test-chip-icon";
           if (id === entryModuleId || id.endsWith(entryModuleId)) return resolvedEntryId;
           if (id === universalModuleId || id.endsWith(universalModuleId)) {
             return resolvedUniversalId;
@@ -198,6 +211,7 @@ async function mountMarkdownRendererInSolid(
           return null;
         },
         load(id) {
+          if (id === "\0test-chip-icon") return "export const Icon = () => null";
           if (id === resolvedUniversalId) return universalRendererSource;
           if (id === resolvedEntryId) return entrySource;
           if (id === shikiStubId) {
@@ -363,6 +377,84 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
     }
   });
 
+  it.each(["ja", "en"])(
+    "%s でチップの動画を直接読み込み、未信頼なら開示を待ち、対象外なら理由を示す",
+    async (language) => {
+      const harness = await mountMarkdownRendererInSolid(
+        "[movie.mp4](file:///repo/movie.mp4)",
+        false,
+      );
+      vi.stubGlobal("document", {
+        documentElement: {},
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      });
+      vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+      try {
+        const target = { kind: "project_file", projectId: "project", path: "/repo/movie.mp4" };
+        const artifact = {
+          id: "movie",
+          kind: "video",
+          mimeType: "video/mp4",
+          relativePath: "movie.mp4",
+          byteLength: 123,
+          availability: "available",
+          trustLevel: "trusted",
+        };
+        const open = vi
+          .fn()
+          .mockResolvedValueOnce({ kind: "media", artifact, target })
+          .mockResolvedValueOnce({
+            kind: "media",
+            artifact: {
+              ...artifact,
+              id: "worker-clip",
+              threadId: "worker",
+              trustLevel: "untrusted",
+            },
+            target,
+          })
+          .mockResolvedValueOnce({ kind: "unavailable", reason: "outside_project" });
+        harness.enablePreview(language, open);
+        harness.ready();
+        const click = (label: string) => {
+          const b = collectElementsByTag(harness.root, "button").find(
+            (n) => getTextContent(n) === label,
+          );
+          if (!b) throw new Error(label);
+          (b.props["onClick"] as () => void)();
+        };
+        const close = language === "ja" ? "閉じる" : "Close";
+        click("movie.mp4");
+        await vi.waitFor(() =>
+          expect(collectElementsByTag(harness.root, "video")[0]?.props["src"]).toBe(target.path),
+        );
+        click(close);
+        click("movie.mp4");
+        await Promise.resolve();
+        expect(collectElementsByTag(harness.root, "video")).toHaveLength(0);
+        const gate = collectElementsByTag(harness.root, "button").find(
+          (n) => n.props["data-untrusted-media-gate"] === "true",
+        );
+        if (!gate) throw new Error("開示ボタンがありません");
+        expect(harness.loads).toEqual(["movie"]);
+        (gate.props["onClick"] as () => void)();
+        await vi.waitFor(() => expect(collectElementsByTag(harness.root, "video")).toHaveLength(1));
+        expect(harness.loads).toEqual(["movie", "worker-clip"]);
+        click(close);
+        click("movie.mp4");
+        await Promise.resolve();
+        expect(getTextContent(harness.root)).toContain(
+          language === "ja"
+            ? "このファイルはプロジェクト外の場所にあるためリモートプレビューできません。"
+            : "This file is outside the project folder and cannot be previewed remotely.",
+        );
+      } finally {
+        harness.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
   it.each(["ja", "en"])("%s で単一チップから同期待機後に行範囲を開く", async (language) => {
     const harness = await mountMarkdownRendererInSolid(
       "[main.ts](file:///repo/main.ts#L12-L15)",

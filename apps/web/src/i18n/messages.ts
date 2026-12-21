@@ -306,6 +306,8 @@ export const en = {
   "This file is protected and cannot be previewed.":
     "This file is protected and cannot be previewed.",
   "File not found.": "File not found.",
+  "This file is outside the project folder and cannot be previewed remotely.":
+    "This file is outside the project folder and cannot be previewed remotely.",
   "Showing lines {p1}–{p2} of {p0}": "Showing lines {p1}–{p2} of {p0}",
   "Loading file…": "Loading file…",
   "File preview": "File preview",
@@ -2264,6 +2266,8 @@ export const ja = {
     "バイナリファイルまたはサイズ上限を超えたファイルはプレビューできません。",
   "This file is protected and cannot be previewed.": "保護対象のファイルはプレビューできません。",
   "File not found.": "ファイルが見つかりません。",
+  "This file is outside the project folder and cannot be previewed remotely.":
+    "このファイルはプロジェクト外の場所にあるためリモートプレビューできません。",
   "Showing lines {p1}–{p2} of {p0}": "全 {p0} 行中 {p1}–{p2} 行を表示",
   "Loading file…": "ファイルを読み込み中…",
   "File preview": "ファイルプレビュー",

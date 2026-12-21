@@ -4,6 +4,7 @@ import {
   MEDIA_TICKET_TTL_MS,
   type MediaArtifact,
   type MediaDeliveryMode,
+  type MediaTicketTarget,
 } from "@anyprojects/contracts";
 import { ChevronLeft, ChevronRight, Film, Image as ImageIcon, Lock, Music, X } from "lucide";
 import {
@@ -78,6 +79,7 @@ type ItemVisualState =
   | "error";
 
 export interface MediaGalleryItemProps {
+  readonly openTarget?: MediaTicketTarget | undefined;
   readonly artifact: MediaArtifact;
   readonly mediaSession?: MediaSessionManager | undefined;
   readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
@@ -200,7 +202,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     }
     const activeSession = session();
     const mode = deliveryMode();
-    const tapped = userTapped();
+    const tapped = userTapped() || (props.lightbox === true && artifact.trustLevel === "trusted");
     const revealed = userRevealed() || (activeSession?.isRevealed(artifact.id) ?? false);
     const isDisposed = disposed();
     void loadNonce();
@@ -253,8 +255,10 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
     }
 
     let cancelled = false;
+    const preview = props.openTarget ? new AbortController() : undefined;
     onCleanup(() => {
       cancelled = true;
+      preview?.abort();
     });
 
     setVisualState("loading");
@@ -262,6 +266,8 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
 
     void activeSession
       .loadArtifact(artifact, {
+        ...(props.openTarget ? { openTarget: props.openTarget } : {}),
+        ...(preview ? { previewSignal: preview.signal } : {}),
         userInitiated: tapped || revealed,
         onProgress: (nextProgress) => {
           if (!cancelled) {
@@ -397,8 +403,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       .refreshVideoTicketOnExpiry(
         element,
         {
-          kind: "artifact",
-          artifactId: props.artifact.id,
+          ...(props.openTarget ?? { kind: "artifact", artifactId: props.artifact.id }),
           ...(preferMp4 ? { preferMp4: true } : {}),
         },
         {
@@ -658,7 +663,11 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                       wasVideoPlaying = false;
                     }}
                     onError={() => handlePlaybackError("video")}
-                    class="max-h-64 w-full rounded bg-black"
+                    class={
+                      props.lightbox
+                        ? "max-h-[60dvh] w-full rounded bg-black"
+                        : "max-h-64 w-full rounded bg-black"
+                    }
                   >
                     <track kind="captions" />
                   </video>

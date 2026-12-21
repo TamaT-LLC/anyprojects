@@ -5454,6 +5454,19 @@ export class MainDb {
     return rows.map(mapMediaArtifactRow);
   }
 
+  findAvailableProjectMedia(projectId: string, name: string): MediaArtifact | null {
+    const row = this.prepareRead(
+      `SELECT ma.* FROM media_artifacts ma
+       INNER JOIN threads th ON th.id = ma.thread_id AND th.project_id = ma.project_id
+       INNER JOIN projects p ON p.id = ma.project_id
+       WHERE ma.project_id = ? AND ma.availability = 'available' AND p.library_status = 'active'
+         AND (th.library_status = 'active' OR (th.library_status = 'archived' AND th.role = 'worker'))
+         AND (ma.relative_path = ? OR substr(ma.relative_path, -length(?) - 1) = '/' || ? OR ma.label = ?)
+       ORDER BY ma.created_at DESC, ma.id DESC LIMIT 1`,
+    ).get(projectId, name, name, name, name) as RawMediaArtifactRow | undefined;
+    return row ? mapMediaArtifactRow(row) : null;
+  }
+
   getMediaArtifactById(id: string): MediaArtifact | null {
     const row = this.prepareRead(`SELECT * FROM media_artifacts WHERE id = ?`).get(id) as
       | RawMediaArtifactRow

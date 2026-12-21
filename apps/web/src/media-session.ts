@@ -129,6 +129,7 @@ interface TransferState {
   readonly hostId: string;
   readonly artifactId: string;
   readonly openTarget?: MediaTicketTarget;
+  readonly previewSignal?: AbortSignal;
   expectedSha256: string;
   mimeType: string;
   totalBytes: number;
@@ -154,6 +155,8 @@ interface MountedViewEntry {
 }
 
 export interface LoadArtifactOptions {
+  readonly openTarget?: MediaTicketTarget;
+  readonly previewSignal?: AbortSignal;
   readonly userInitiated?: boolean;
   readonly onProgress?: (progress: MediaLoadProgress) => void;
 }
@@ -837,7 +840,24 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
             copy.set(assembled);
             const blob = new Blob([copy.buffer], { type: transfer.mimeType });
             const blobUrl = createObjectUrl(blob);
-            storeBlobInCache(kind, transfer.key, blobUrl, assembled.byteLength, transfer.mimeType);
+            if (transfer.previewSignal) {
+              // プレビュー専用 URL をタイムラインのキャッシュと共有しない。
+              uncachedBlobUrls.add(blobUrl);
+              transfer.previewSignal.addEventListener(
+                "abort",
+                () => {
+                  if (uncachedBlobUrls.delete(blobUrl)) revokeObjectUrl(blobUrl);
+                },
+                { once: true },
+              );
+            } else
+              storeBlobInCache(
+                kind,
+                transfer.key,
+                blobUrl,
+                assembled.byteLength,
+                transfer.mimeType,
+              );
             transfers.delete(transfer.key);
             return {
               done: true,
@@ -906,6 +926,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
     }
   }
 
+  let previewSequence = 0;
   async function loadArtifact(
     artifact: MediaArtifact,
     loadOptions: LoadArtifactOptions = {},
@@ -941,8 +962,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
           }
           try {
             ticket = await options.requestMediaTicket({
-              kind: "artifact",
-              artifactId: artifact.id,
+              ...(loadOptions.openTarget ?? { kind: "artifact", artifactId: artifact.id }),
               ...(preferMp4 ? { preferMp4: true } : {}),
             });
           } catch (ticketErr: unknown) {
@@ -1008,7 +1028,10 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
     }
 
     const hostId = getHostId();
-    const cacheKey = makeTransferKey(hostId, artifact.id, artifact.sha256);
+    const previewSignal = loadOptions.previewSignal;
+    const cacheKey = previewSignal
+      ? `preview:${++previewSequence}`
+      : makeTransferKey(hostId, artifact.id, artifact.sha256);
     const cached = getCachedBlob(artifact.kind, cacheKey);
     if (cached) {
       return {
@@ -1029,6 +1052,8 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         key: cacheKey,
         hostId,
         artifactId: artifact.id,
+        ...(loadOptions.openTarget ? { openTarget: loadOptions.openTarget } : {}),
+        ...(previewSignal ? { previewSignal } : {}),
         expectedSha256: artifact.sha256,
         mimeType: artifact.mimeType,
         totalBytes: artifact.byteLength,
@@ -1041,6 +1066,17 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         transcoded: false,
       };
       transfers.set(cacheKey, transfer);
+      previewSignal?.addEventListener(
+        "abort",
+        () => {
+          const active = transfers.get(cacheKey);
+          if (!active) return;
+          transfers.delete(cacheKey);
+          active.controller?.abort(createAbortError());
+          closeTransferSafely(active);
+        },
+        { once: true },
+      );
     }
 
     if (loadOptions.onProgress) {

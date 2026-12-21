@@ -117,6 +117,12 @@ export interface MediaArtifact {
 }
 
 export type MediaTicketTarget =
+  | {
+      readonly kind: "project_file";
+      readonly projectId: string;
+      readonly path: string;
+      readonly preferMp4?: boolean;
+    }
   | { readonly kind: "artifact"; readonly artifactId: string; readonly preferMp4?: boolean }
   | {
       readonly kind: "diff_blob";
