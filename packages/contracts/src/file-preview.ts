@@ -1,3 +1,9 @@
+import {
+  classifyMediaMimeType,
+  type MediaArtifact,
+  type MediaTicketTarget,
+  maxBytesForMediaKind,
+} from "./media.js";
 export const MAX_SHARED_FILE_BYTES = 12 * 1024;
 export const SHARED_FILE_GRACE_MS = 30_000;
 export const SHARED_FILE_LEASE_MS = 5 * 60_000;
@@ -33,6 +39,7 @@ export interface DirectFilePreviewContent {
 }
 
 export type FilePreviewUnavailableReason =
+  | "outside_project"
   | "not_found"
   | "forbidden"
   | "protected"
@@ -58,6 +65,11 @@ export type FilePreviewAction =
   | { readonly kind: "revoke"; readonly id: string };
 
 export type FilePreviewResult =
+  | {
+      readonly kind: "media";
+      readonly artifact: MediaArtifact;
+      readonly target?: MediaTicketTarget;
+    }
   | { readonly kind: "list"; readonly files: readonly SharedFileMetadata[] }
   | { readonly kind: "read"; readonly file: SharedFileContent }
   | { readonly kind: "share"; readonly file: SharedFileMetadata }
@@ -120,10 +132,73 @@ function isSharedFileMetadata(value: unknown): value is SharedFileMetadata {
   );
 }
 
+export function isMediaTicketTarget(value: unknown): value is MediaTicketTarget {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const t = value as Record<string, unknown>;
+  const validId = (v: unknown) => typeof v === "string" && v.length > 0 && v.length <= 256;
+  if (t.kind === "diff_blob")
+    return (
+      validId(t.threadId) &&
+      validId(t.blobOid) &&
+      (t.repoId === undefined || t.repoId === null || validId(t.repoId)) &&
+      (t.path === undefined || isPath(t.path))
+    );
+  if (t.preferMp4 !== undefined && typeof t.preferMp4 !== "boolean") return false;
+  if (t.kind === "artifact") return validId(t.artifactId);
+  return t.kind === "project_file" && isId(t.projectId) && isPath(t.path) && t.path.startsWith("/");
+}
+
+function isPreviewArtifact(value: unknown): value is MediaArtifact {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const a = value as Record<string, unknown>;
+  const source = a.source as Record<string, unknown> | undefined;
+  const kind = typeof a.mimeType === "string" ? classifyMediaMimeType(a.mimeType) : null;
+  return (
+    !!kind &&
+    a.kind === kind &&
+    isId(a.id) &&
+    (a.projectId === null || isId(a.projectId)) &&
+    (a.repoId === null || isId(a.repoId)) &&
+    isId(a.threadId) &&
+    !!source &&
+    typeof source === "object" &&
+    !Array.isArray(source) &&
+    (source.kind === "turn"
+      ? isId(source.turnId)
+      : (source.kind === "repository_verification" || source.kind === "workspace_verification") &&
+        isId(source.runId)) &&
+    (a.commandId == null || isId(a.commandId)) &&
+    isPath(a.relativePath) &&
+    !a.relativePath.startsWith("/") &&
+    (a.label == null || typeof a.label === "string") &&
+    isLine(a.byteLength) &&
+    a.byteLength <= maxBytesForMediaKind(kind) &&
+    typeof a.sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(a.sha256) &&
+    (a.width == null || isLine(a.width)) &&
+    (a.height == null || isLine(a.height)) &&
+    (a.durationMs == null ||
+      (typeof a.durationMs === "number" && Number.isFinite(a.durationMs) && a.durationMs >= 0)) &&
+    (a.trustLevel === "trusted" || a.trustLevel === "untrusted") &&
+    (a.availability === "available" || a.availability === "evicted") &&
+    typeof a.createdAt === "number" &&
+    Number.isFinite(a.createdAt)
+  );
+}
+
 export function isFilePreviewResult(value: unknown): value is FilePreviewResult {
   if (typeof value !== "object" || value === null) return false;
   const data = value as Record<string, unknown>;
   switch (data.kind) {
+    case "media":
+      return (
+        isPreviewArtifact(data.artifact) &&
+        (data.target === undefined ||
+          (isMediaTicketTarget(data.target) &&
+            (data.target.kind !== "artifact" || data.target.artifactId === data.artifact.id) &&
+            (data.target.kind !== "project_file" ||
+              data.target.projectId === data.artifact.projectId)))
+      );
     case "direct": {
       if (typeof data.file !== "object" || data.file === null) return false;
       const f = data.file as Record<string, unknown>;
@@ -145,6 +220,7 @@ export function isFilePreviewResult(value: unknown): value is FilePreviewResult 
     case "unavailable":
       return (
         data.reason === undefined ||
+        data.reason === "outside_project" ||
         data.reason === "not_found" ||
         data.reason === "forbidden" ||
         data.reason === "protected" ||

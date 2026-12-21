@@ -1,25 +1,31 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   CHAT_SCOPE,
   isHidden,
   MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
+  type MediaArtifact,
   type MediaTicketTarget,
   type RemoteAuthContext,
 } from "@anyprojects/contracts";
 import type { MainDb } from "../db/main-db.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
-import type {
-  MediaGatewayBackend,
-  MediaHistoryPage,
-  MediaResolveResult,
+import { readProjectFile } from "../ws/direct-file-preview.js";
+import {
+  isMediaTargetHidden,
+  type MediaGatewayBackend,
+  type MediaHistoryPage,
+  type MediaResolveResult,
 } from "../ws/media-ticket.js";
 import type { MediaCasStore } from "./cas-store.js";
 import type { DiffBlobRegistry } from "./diff-blobs.js";
-import type { MediaTranscoder } from "./transcoder.js";
+import type { MediaTranscoder, TranscodeResult } from "./transcoder.js";
 
 export interface MediaGatewayBackendDeps {
+  readonly dataDir?: string;
   readonly mainDb: Pick<MainDb, "getMediaArtifactById" | "listMediaArtifactsByThread">;
   readonly casStore: MediaCasStore;
   readonly transcoder: MediaTranscoder;
@@ -51,20 +57,8 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
     { readonly byteLength: number; readonly sha256: string }
   >();
 
-  const isHiddenTarget = (projectId: string | null, threadId: string): boolean => {
-    const state = getState();
-    const thread = state.threads[threadId];
-    if (isHidden(thread)) {
-      return true;
-    }
-    if (thread && isHidden(state.projects[thread.projectId])) {
-      return true;
-    }
-    if (projectId !== null && projectId !== CHAT_SCOPE && isHidden(state.projects[projectId])) {
-      return true;
-    }
-    return false;
-  };
+  const isHiddenTarget = (projectId: string | null, threadId: string) =>
+    isMediaTargetHidden(getState(), "artifact", projectId, threadId);
 
   const resolveTranscodedSha256 = async (
     sourceSha256: string,
@@ -86,6 +80,87 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
     return sha256;
   };
 
+  async function resolveMedia(
+    artifact: MediaArtifact,
+    preferMp4?: boolean,
+    bytes?: Buffer,
+  ): Promise<MediaResolveResult> {
+    const casPath = casStore.getCasPath(artifact.sha256);
+    const retain = bytes ? () => () => {} : () => casStore.retainStream(artifact.sha256);
+    const source = bytes
+      ? {
+          readRange: async (offset: number, length: number) =>
+            bytes.subarray(offset, offset + length),
+        }
+      : { filePath: casPath };
+    if (preferMp4 && artifact.mimeType === "video/webm") {
+      const tmp = bytes ? await mkdtemp(join(tmpdir(), "media-preview-")) : null;
+      let transcodeRes: TranscodeResult;
+      try {
+        const inputPath = tmp ? join(tmp, "input.webm") : casPath;
+        if (tmp && bytes) await writeFile(inputPath, bytes, { mode: 0o600 });
+        transcodeRes = await transcoder.transcodeWebmToMp4({
+          sha256: artifact.sha256,
+          inputPath,
+        });
+      } finally {
+        if (tmp) await rm(tmp, { recursive: true, force: true });
+      }
+      if (transcodeRes.ok) {
+        const transcodedSha256 = await resolveTranscodedSha256(
+          artifact.sha256,
+          transcodeRes.cachePath,
+          transcodeRes.byteLength,
+        );
+        return {
+          ok: true,
+          filePath: transcodeRes.cachePath,
+          mimeType: "video/mp4",
+          byteLength: transcodeRes.byteLength,
+          sha256: transcodedSha256,
+          projectId: artifact.projectId,
+          threadId: artifact.threadId,
+          transcoded: true,
+          transcodeStatus: "transcoded",
+          retain,
+        };
+      }
+      if (transcodeRes.reason === "transcode_unavailable") {
+        return {
+          ok: true,
+          ...source,
+          mimeType: artifact.mimeType,
+          byteLength: artifact.byteLength,
+          sha256: artifact.sha256,
+          projectId: artifact.projectId,
+          threadId: artifact.threadId,
+          transcoded: false,
+          transcodeStatus: "transcode_unavailable",
+          retain,
+        };
+      }
+      if (transcodeRes.reason === "transfer_busy") {
+        return { ok: false, code: "TRANSFER_BUSY", message: transcodeRes.message };
+      }
+      if (transcodeRes.reason === "too_large") {
+        return { ok: false, code: "TOO_LARGE", message: transcodeRes.message };
+      }
+      return { ok: false, code: "INTERNAL", message: transcodeRes.message };
+    }
+
+    return {
+      ok: true,
+      ...source,
+      mimeType: artifact.mimeType,
+      byteLength: artifact.byteLength,
+      sha256: artifact.sha256,
+      projectId: artifact.projectId,
+      threadId: artifact.threadId,
+      transcoded: false,
+      transcodeStatus: "native",
+      retain,
+    };
+  }
   return {
     isHiddenTarget,
 
@@ -104,10 +179,34 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
     },
 
     async resolveTarget(
-      _authContext: RemoteAuthContext,
+      authContext: RemoteAuthContext,
       target: MediaTicketTarget,
       options?: { readonly preferMp4?: boolean },
     ): Promise<MediaResolveResult> {
+      if (target.kind === "project_file") {
+        const forbidden = {
+          ok: false,
+          code: "FORBIDDEN",
+          message: "Project file access denied",
+        } as const;
+        const state = getState();
+        if (
+          (authContext.mode !== "local" && authContext.scope !== "full") ||
+          !Object.hasOwn(state.projects, target.projectId) ||
+          target.projectId === CHAT_SCOPE
+        )
+          return forbidden;
+        if (isHidden(state.projects[target.projectId]))
+          return { ok: false, code: "HIDDEN", message: "Project is hidden" };
+        const result = await readProjectFile(
+          state,
+          { kind: "open", projectId: target.projectId, path: target.path },
+          deps.dataDir,
+          "delivery",
+        );
+        if (result.kind !== "media" || !result.bytes) return forbidden;
+        return resolveMedia(result.artifact, options?.preferMp4 ?? target.preferMp4, result.bytes);
+      }
       if (target.kind === "artifact") {
         const artifact = mainDb.getMediaArtifactById(target.artifactId);
         if (!artifact) {
@@ -144,65 +243,7 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
             };
           }
 
-          if (options?.preferMp4 && artifact.mimeType === "video/webm") {
-            const transcodeRes = await transcoder.transcodeWebmToMp4({
-              sha256: artifact.sha256,
-              inputPath: casPath,
-            });
-            if (transcodeRes.ok) {
-              const transcodedSha256 = await resolveTranscodedSha256(
-                artifact.sha256,
-                transcodeRes.cachePath,
-                transcodeRes.byteLength,
-              );
-              return {
-                ok: true,
-                filePath: transcodeRes.cachePath,
-                mimeType: "video/mp4",
-                byteLength: transcodeRes.byteLength,
-                sha256: transcodedSha256,
-                projectId: artifact.projectId,
-                threadId: artifact.threadId,
-                transcoded: true,
-                transcodeStatus: "transcoded",
-                retain: () => casStore.retainStream(artifact.sha256),
-              };
-            }
-            if (transcodeRes.reason === "transcode_unavailable") {
-              return {
-                ok: true,
-                filePath: casPath,
-                mimeType: artifact.mimeType,
-                byteLength: artifact.byteLength,
-                sha256: artifact.sha256,
-                projectId: artifact.projectId,
-                threadId: artifact.threadId,
-                transcoded: false,
-                transcodeStatus: "transcode_unavailable",
-                retain: () => casStore.retainStream(artifact.sha256),
-              };
-            }
-            if (transcodeRes.reason === "transfer_busy") {
-              return { ok: false, code: "TRANSFER_BUSY", message: transcodeRes.message };
-            }
-            if (transcodeRes.reason === "too_large") {
-              return { ok: false, code: "TOO_LARGE", message: transcodeRes.message };
-            }
-            return { ok: false, code: "INTERNAL", message: transcodeRes.message };
-          }
-
-          return {
-            ok: true,
-            filePath: casPath,
-            mimeType: artifact.mimeType,
-            byteLength: artifact.byteLength,
-            sha256: artifact.sha256,
-            projectId: artifact.projectId,
-            threadId: artifact.threadId,
-            transcoded: false,
-            transcodeStatus: "native",
-            retain: () => casStore.retainStream(artifact.sha256),
-          };
+          return await resolveMedia(artifact, options?.preferMp4 ?? target.preferMp4);
         } finally {
           releaseTempStream();
         }
@@ -221,7 +262,7 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
         };
       }
       const threadProjectId = getState().threads[cap.threadId]?.projectId ?? null;
-      if (isHiddenTarget(threadProjectId, cap.threadId)) {
+      if (isMediaTargetHidden(getState(), "diff_blob", threadProjectId, cap.threadId)) {
         return {
           ok: false,
           code: "HIDDEN",

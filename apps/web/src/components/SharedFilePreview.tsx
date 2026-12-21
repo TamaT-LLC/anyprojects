@@ -7,6 +7,7 @@ import { createEffect, createMemo, createSignal, Index, onCleanup, onMount, Show
 import type { FilePreviewTarget } from "../file-references.js";
 import { t as tr } from "../i18n/index.js";
 
+import { MediaGalleryItem } from "./MediaGallery.js";
 export interface SharedFilePreviewProps {
   readonly target: FilePreviewTarget;
   readonly projectId: string;
@@ -19,6 +20,8 @@ export interface SharedFilePreviewProps {
 
 function unavailable(reason?: FilePreviewUnavailableReason) {
   switch (reason) {
+    case "outside_project":
+      return tr("This file is outside the project folder and cannot be previewed remotely.");
     case "protected":
       return tr("This file is protected and cannot be previewed.");
     case "binary_or_large":
@@ -38,6 +41,10 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
   const file = createMemo(() => {
     const current = result();
     return current?.kind === "direct" ? current.file : null;
+  });
+  const media = createMemo(() => {
+    const current = result();
+    return current?.kind === "media" ? current : null;
   });
   const lines = createMemo(() => file()?.text.split(/\r?\n/) ?? []);
   const [line, endLine] = props.target.line
@@ -130,7 +137,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
             >
               {copy() === "Select the path to copy it"
                 ? props.target.path
-                : (file()?.relativePath ?? props.target.path)}
+                : (file()?.relativePath ?? media()?.artifact.relativePath ?? props.target.path)}
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-4 text-sm">
@@ -156,9 +163,25 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
         <Show
           when={file()}
           fallback={
-            <p role="status" class="p-5 text-sm text-zinc-300">
-              {message()}
-            </p>
+            <Show
+              when={media()}
+              keyed
+              fallback={
+                <p role="status" class="p-5 text-sm text-zinc-300">
+                  {message()}
+                </p>
+              }
+            >
+              {(item) => (
+                <div class="min-h-0 overflow-auto overscroll-contain p-3">
+                  <MediaGalleryItem
+                    lightbox
+                    artifact={item.artifact}
+                    openTarget={item.target ?? { kind: "artifact", artifactId: item.artifact.id }}
+                  />
+                </div>
+              )}
+            </Show>
           }
         >
           {(current) => (

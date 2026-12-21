@@ -11,6 +11,7 @@ import {
   MEDIA_TICKET_TTL_MS,
   type MediaArtifact,
   type MediaDeliveryMode,
+  type MediaTicketTarget,
   type ServerFrame,
   type Thread,
   type ThreadDiffPayload,
@@ -71,6 +72,10 @@ function toBase64Url(data: Uint8Array): string {
   return Buffer.from(data).toString("base64url");
 }
 
+function ticketTargetId(target: MediaTicketTarget) {
+  if (target.kind === "project_file") return target.path;
+  return target.kind === "artifact" ? target.artifactId : target.blobOid;
+}
 function makeArtifact(overrides: Partial<MediaArtifact> = {}): MediaArtifact {
   return {
     id: "art-1",
@@ -737,13 +742,15 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     let interruptAtSecondChunk = true;
     const readOffsets: number[] = [];
     const closedTransfers: string[] = [];
+    const openedTargets: MediaTicketTarget[] = [];
 
     const session = createMediaSessionManager({
       getDeliveryMode: () => "e2ee_chunk",
       getHostId: () => currentHost,
       maxImageCacheBytes: 100, // Small LRU ceiling for deterministic image LRU test
       requestMediaTicket: vi.fn(),
-      openMediaTransfer: async (artifactId) => {
+      openMediaTransfer: async (artifactId, opts) => {
+        if (opts?.target) openedTargets.push(opts.target);
         if (artifactId === "art-img-a") {
           return {
             transferId: "tr-a",
@@ -868,6 +875,18 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     expect(readOffsets).toContain(MAX_E2EE_MEDIA_CHUNK_BYTES);
     expect(progressUpdates.at(-1)).toBe(bigVideoBytes.byteLength);
 
+    const preview = new AbortController();
+    const target = { kind: "project_file", projectId: "p", path: "/repo/clip.mp4" } as const;
+    const loaded = await session.loadArtifact(vid, {
+      userInitiated: true,
+      openTarget: target,
+      previewSignal: preview.signal,
+    });
+    expect(openedTargets).toEqual([target]);
+    expect(loaded).toMatchObject({ status: "ready", url: "blob:test-4" });
+    preview.abort();
+    expect(revokedUrls).toContain("blob:test-4");
+    expect(revokedUrls).not.toContain("blob:test-3");
     // 4. disposeAll() clears mounted views and revokes all active Blob URLs
     const clearedViews: string[] = [];
     session.registerMountedView(() => clearedViews.push("cleared"));
@@ -940,7 +959,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         if (target.kind === "diff_blob" && target.blobOid === "oid-lfs") {
           throw new Error("Git LFS pointer cannot be previewed directly");
         }
-        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        const id = ticketTargetId(target);
         return {
           url: `http://127.0.0.1/media/${id}`,
           expiresAt: 99_999,
@@ -2031,7 +2050,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         getDeliveryMode: () => "direct_http",
         requestMediaTicket: async (target) => {
           ticketCounter += 1;
-          const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+          const id = ticketTargetId(target);
           return {
             url: `https://127.0.0.1:4321/media/${id}?t=${ticketCounter}`,
             expiresAt: fakeNow + 60_000,
@@ -2110,7 +2129,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       getDeliveryMode: () => "direct_http",
       requestMediaTicket: async (target) => {
         refreshRequests += 1;
-        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        const id = ticketTargetId(target);
         return {
           url: `https://127.0.0.1:4321/media/${id}?attempt=${refreshRequests}`,
           expiresAt: Date.now() + 60_000,
@@ -2380,7 +2399,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       getDeliveryMode: () => "direct_http",
       requestMediaTicket: async (target) => {
         inflightCalls += 1;
-        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        const id = ticketTargetId(target);
         if (inflightCalls === 1) {
           return {
             url: `https://127.0.0.1:4321/media/${id}?first`,
@@ -2677,7 +2696,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         if (isPrefer) {
           directPreferInFlight -= 1;
         }
-        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        const id = ticketTargetId(target);
         return {
           url: `https://127.0.0.1:4321/media/${id}`,
           expiresAt: Date.now() + 60_000,
@@ -3038,7 +3057,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       getDeliveryMode: () => "direct_http",
       preferMp4: true,
       requestMediaTicket: async (target) => {
-        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        const id = ticketTargetId(target);
         requestedIds.push(id);
         if (id === "hold-1" || id === "hold-2") {
           return new Promise((resolve) => {

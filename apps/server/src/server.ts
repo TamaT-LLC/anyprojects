@@ -867,6 +867,7 @@ export async function startAnyProjectsServer(
             : {}),
         });
         const mediaBackend = createMediaGatewayBackend({
+          dataDir,
           mainDb,
           casStore: mediaCasStore,
           transcoder: mediaTranscoder,

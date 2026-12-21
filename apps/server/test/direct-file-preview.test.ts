@@ -76,6 +76,33 @@ it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ�
     ]) {
       expect(await read(join(root, name))).toEqual({ kind: "unavailable", reason: "protected" });
     }
+    const png = join(root, "pixel.png");
+    await writeFile(png, Buffer.from("89504e470d0a1a0a0000000d494844520000000100000002", "hex"));
+    const media = await read(png);
+    expect(media).toMatchObject({
+      kind: "media",
+      artifact: { repoId: "r", width: 1, height: 2, mimeType: "image/png" },
+      target: { kind: "project_file", projectId: "p", path: png },
+    });
+    if (media.kind !== "media") throw new Error("画像がありません");
+    expect(isFilePreviewResult(media)).toBe(true);
+    expect(isFilePreviewResult({ ...media, target: { ...media.target, preferMp4: 1 } })).toBe(
+      false,
+    );
+    expect(
+      isFilePreviewResult({ ...media, artifact: { ...media.artifact, trustLevel: "unknown" } }),
+    ).toBe(false);
+    await writeFile(join(root, "sound.wav"), Buffer.from("RIFF0000WAVE"));
+    expect(await read(join(root, "sound.wav"))).toMatchObject({
+      kind: "media",
+      artifact: { kind: "audio" },
+    });
+    await writeFile(join(root, "file.svg"), "<svg/>");
+    expect(await read(join(root, "file.svg"))).toMatchObject({ kind: "direct" });
+    expect(await read(join(root, "missing.mp4"))).toEqual({
+      kind: "unavailable",
+      reason: "not_found",
+    });
     const outside = join(data, "outside");
     await writeFile(outside, "private");
     await symlink(outside, join(root, "link"));

@@ -34,6 +34,7 @@ import {
   isElicitationAction,
   isFilePreviewAction,
   isHidden,
+  isMediaTicketTarget,
   isPermissionMode,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
@@ -87,6 +88,7 @@ import { readDirectFilePreview } from "./direct-file-preview.js";
 import { generateEphemeralLocalWsToken, isValidLocalWsToken } from "./local-token.js";
 import {
   getMediaTicketTargetId,
+  isMediaTargetHidden,
   type MediaGatewayBackend,
   type MediaResolvedTarget,
   type MediaResolveResult,
@@ -811,6 +813,7 @@ function sliceLiveEntry(entry: LiveStreamEntry, start: number, end: number): str
 }
 
 interface OpenE2eeMediaTransfer {
+  readonly targetKind: MediaTicketTarget["kind"];
   readonly transferId: string;
   readonly client: ClientSubscriptionState;
   readonly artifactId: string;
@@ -837,6 +840,7 @@ interface InFlightE2eeMediaRead {
 }
 
 interface ActiveHttpMediaStream {
+  readonly targetKind: MediaTicketTarget["kind"];
   readonly req: IncomingMessage;
   readonly res: ServerResponse;
   readonly deviceId: string | null;
@@ -856,6 +860,7 @@ interface ClientSubscriptionState {
   readonly mediaBaseUrl: string;
   readonly mediaTransfers: Map<string, OpenE2eeMediaTransfer>;
   pendingMediaOpens: number;
+  pendingFilePreviews: number;
   inFlightMediaRead: InFlightE2eeMediaRead | null;
   foreground: boolean;
   alive: boolean;
@@ -1930,6 +1935,7 @@ export class WsGateway {
       mediaBaseUrl: transportInfo.mediaBaseUrl,
       mediaTransfers: new Map(),
       pendingMediaOpens: 0,
+      pendingFilePreviews: 0,
       inFlightMediaRead: null,
       foreground: false,
       alive: true,
@@ -2926,9 +2932,17 @@ export class WsGateway {
       };
       const forbidden = { kind: "unavailable", reason: "forbidden" } as const;
       if (!allowed()) return void respond(forbidden);
-      void readDirectFilePreview(state, action, this.dataDir).then((result) =>
-        respond(allowed() ? result : forbidden),
-      );
+      if (client.pendingFilePreviews >= MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT)
+        return void unavailable();
+      client.pendingFilePreviews++;
+      void readDirectFilePreview(state, action, this.dataDir, this.mainDb)
+        .finally(() => {
+          client.pendingFilePreviews--;
+        })
+        .then(
+          (result) => respond(allowed() ? result : forbidden),
+          () => respond(forbidden),
+        );
       return;
     }
     if (
@@ -4392,25 +4406,20 @@ export class WsGateway {
   }
 
   private isTargetHiddenInState(
+    kind: MediaTicketTarget["kind"],
     projectId: string | null,
     threadId: string,
     state: OrchestratorState = this.commandQueue.getState(),
   ): boolean {
-    const thread = state.threads[threadId];
-    if (isHidden(thread)) {
-      return true;
-    }
-    if (thread && isHidden(state.projects[thread.projectId])) {
-      return true;
-    }
-    if (projectId !== null && projectId !== CHAT_SCOPE && isHidden(state.projects[projectId])) {
-      return true;
-    }
-    return false;
+    return isMediaTargetHidden(state, kind, projectId, threadId);
   }
 
-  private async isTargetHidden(projectId: string | null, threadId: string): Promise<boolean> {
-    if (this.isTargetHiddenInState(projectId, threadId)) {
+  private async isTargetHidden(
+    kind: MediaTicketTarget["kind"],
+    projectId: string | null,
+    threadId: string,
+  ): Promise<boolean> {
+    if (this.isTargetHiddenInState(kind, projectId, threadId)) {
       return true;
     }
     if (this.mediaBackend?.isHiddenTarget) {
@@ -4421,13 +4430,20 @@ export class WsGateway {
 
   private evictHiddenMediaSessions(state: OrchestratorState): void {
     for (const stream of Array.from(this.activeMediaStreams)) {
-      if (this.isTargetHiddenInState(stream.projectId, stream.threadId, state)) {
+      if (this.isTargetHiddenInState(stream.targetKind, stream.projectId, stream.threadId, state)) {
         stream.destroy("hidden");
       }
     }
     for (const client of Array.from(this.clients.values())) {
       for (const transfer of Array.from(client.mediaTransfers.values())) {
-        if (this.isTargetHiddenInState(transfer.projectId, transfer.threadId, state)) {
+        if (
+          this.isTargetHiddenInState(
+            transfer.targetKind,
+            transfer.projectId,
+            transfer.threadId,
+            state,
+          )
+        ) {
           this.closeMediaTransfer(transfer, {
             code: "HIDDEN",
             message: "Media target is archived or trashed",
@@ -4464,33 +4480,19 @@ export class WsGateway {
     res.end(JSON.stringify({ ok: false, code, error: message }));
   }
 
-  private validateTicketTarget(target: unknown): target is MediaTicketTarget {
-    if (!isPlainMediaRecord(target)) {
-      return false;
-    }
-    if (target["kind"] === "artifact") {
-      return (
-        typeof target["artifactId"] === "string" &&
-        target["artifactId"].length > 0 &&
-        target["artifactId"].length <= 256 &&
-        (target["preferMp4"] === undefined || typeof target["preferMp4"] === "boolean")
-      );
-    }
-    if (target["kind"] === "diff_blob") {
-      return (
-        typeof target["threadId"] === "string" &&
-        target["threadId"].length > 0 &&
-        target["threadId"].length <= 256 &&
-        typeof target["blobOid"] === "string" &&
-        target["blobOid"].length > 0 &&
-        target["blobOid"].length <= 256 &&
-        (target["repoId"] === undefined ||
-          target["repoId"] === null ||
-          typeof target["repoId"] === "string") &&
-        (target["path"] === undefined || typeof target["path"] === "string")
-      );
-    }
-    return false;
+  private canReadProjectMedia(client: ClientSubscriptionState, projectId: string): boolean {
+    const ctx = client.authContext;
+    return (
+      client.subscribed &&
+      client.projectId === projectId &&
+      projectId !== CHAT_SCOPE &&
+      (ctx.mode === "local"
+        ? client.deliveryTransport === "local"
+        : client.deliveryTransport === "e2ee" &&
+          client.foreground &&
+          ctx.scope === "full" &&
+          this.resolveActiveRemoteContext(ctx.deviceId)?.scope === "full")
+    );
   }
 
   private async handleMediaIssueTicket(
@@ -4507,7 +4509,7 @@ export class WsGateway {
       );
       return;
     }
-    if (!this.validateTicketTarget(frame.target)) {
+    if (!isMediaTicketTarget(frame.target)) {
       this.sendMediaError(client, frame.requestId, "INVALID_REQUEST", "Invalid media target");
       return;
     }
@@ -4515,7 +4517,14 @@ export class WsGateway {
       this.sendMediaError(client, frame.requestId, "NOT_FOUND", "Media backend is not configured");
       return;
     }
-    const preferMp4 = frame.target.kind === "artifact" ? Boolean(frame.target.preferMp4) : false;
+    if (
+      frame.target.kind === "project_file" &&
+      !this.canReadProjectMedia(client, frame.target.projectId)
+    ) {
+      this.sendMediaError(client, frame.requestId, "FORBIDDEN", "Project file access denied");
+      return;
+    }
+    const preferMp4 = frame.target.kind !== "diff_blob" ? Boolean(frame.target.preferMp4) : false;
     let resolved: MediaResolveResult;
     try {
       resolved = await this.mediaBackend.resolveTarget(client.authContext, frame.target, {
@@ -4543,7 +4552,7 @@ export class WsGateway {
       if (!this.clients.has(client.ws) || !this.isClientStillAuthorized(client)) {
         return;
       }
-      if (await this.isTargetHidden(resolved.projectId, resolved.threadId)) {
+      if (await this.isTargetHidden(frame.target.kind, resolved.projectId, resolved.threadId)) {
         this.sendMediaError(client, frame.requestId, "HIDDEN", "Media target is hidden");
         return;
       }
@@ -4678,7 +4687,14 @@ export class WsGateway {
       remoteDeviceId = claims.principal.deviceId;
     }
 
-    if (claims.threadId && (await this.isTargetHidden(null, claims.threadId))) {
+    if (
+      claims.threadId &&
+      (await this.isTargetHidden(
+        claims.targetKind,
+        this.commandQueue.getState().threads[claims.threadId]?.projectId ?? null,
+        claims.threadId,
+      ))
+    ) {
       this.writeMediaHttpError(res, 403, "HIDDEN", "Target thread or project is hidden");
       return;
     }
@@ -4738,7 +4754,7 @@ export class WsGateway {
         this.writeMediaHttpError(res, 403, "FORBIDDEN", "Media digest mismatch");
         return;
       }
-      if (await this.isTargetHidden(resolved.projectId, resolved.threadId)) {
+      if (await this.isTargetHidden(target.kind, resolved.projectId, resolved.threadId)) {
         this.writeMediaHttpError(res, 403, "HIDDEN", "Target thread or project is hidden");
         return;
       }
@@ -4800,6 +4816,7 @@ export class WsGateway {
       const readStream = openReadableForResolvedTarget(resolved, { start, end });
       res.writeHead(statusCode, headers);
       this.trackAndPipeMediaStream({
+        targetKind: target.kind,
         req,
         res,
         readStream,
@@ -4817,6 +4834,7 @@ export class WsGateway {
   }
 
   private trackAndPipeMediaStream(input: {
+    readonly targetKind: MediaTicketTarget["kind"];
     readonly req: IncomingMessage;
     readonly res: ServerResponse;
     readonly readStream: Readable;
@@ -4867,6 +4885,7 @@ export class WsGateway {
     };
 
     const stream: ActiveHttpMediaStream = {
+      targetKind: input.targetKind,
       req: input.req,
       res: input.res,
       deviceId: input.deviceId,
@@ -5059,7 +5078,7 @@ export class WsGateway {
     }
     let target: MediaTicketTarget;
     if (frame.target !== undefined) {
-      if (!this.validateTicketTarget(frame.target)) {
+      if (!isMediaTicketTarget(frame.target)) {
         this.sendMediaError(client, frame.requestId, "INVALID_REQUEST", "Invalid media target");
         return;
       }
@@ -5079,15 +5098,19 @@ export class WsGateway {
       );
       return;
     }
+    if (target.kind === "project_file" && !this.canReadProjectMedia(client, target.projectId)) {
+      this.sendMediaError(client, frame.requestId, "FORBIDDEN", "Project file access denied");
+      return;
+    }
     const targetLabelId =
-      target.kind === "artifact"
-        ? target.artifactId
+      target.kind !== "diff_blob"
+        ? getMediaTicketTargetId(target)
         : `diff_blob:${target.threadId}:${target.blobOid}`;
     client.pendingMediaOpens += 1;
     let release: (() => void) | null = null;
     try {
       const preferMp4 =
-        Boolean(frame.preferMp4) || (target.kind === "artifact" && Boolean(target.preferMp4));
+        Boolean(frame.preferMp4) || (target.kind !== "diff_blob" && Boolean(target.preferMp4));
       const resolved = await this.mediaBackend.resolveTarget(client.authContext, target, {
         preferMp4,
       });
@@ -5106,7 +5129,7 @@ export class WsGateway {
       ) {
         return;
       }
-      if (await this.isTargetHidden(resolved.projectId, resolved.threadId)) {
+      if (await this.isTargetHidden(target.kind, resolved.projectId, resolved.threadId)) {
         this.sendMediaError(client, frame.requestId, "HIDDEN", "Media target is hidden");
         return;
       }
@@ -5128,12 +5151,17 @@ export class WsGateway {
         );
         return;
       }
+      if (target.kind === "project_file" && !this.canReadProjectMedia(client, target.projectId)) {
+        this.sendMediaError(client, frame.requestId, "FORBIDDEN", "Project file access denied");
+        return;
+      }
       const transferId = randomUUID();
       const transferRelease = release;
       release = null;
       const transfer: OpenE2eeMediaTransfer = {
         transferId,
         client,
+        targetKind: target.kind,
         artifactId: targetLabelId,
         resolved,
         projectId: resolved.projectId,
@@ -5192,7 +5220,7 @@ export class WsGateway {
       );
       return;
     }
-    if (this.isTargetHiddenInState(transfer.projectId, transfer.threadId)) {
+    if (this.isTargetHiddenInState(transfer.targetKind, transfer.projectId, transfer.threadId)) {
       this.closeMediaTransfer(transfer);
       this.sendMediaError(client, frame.requestId, "HIDDEN", "Media target is hidden");
       return;
@@ -5372,9 +5400,17 @@ export class WsGateway {
       ) {
         return;
       }
-      if (await this.isTargetHidden(transfer.projectId, transfer.threadId)) {
+      if (await this.isTargetHidden(transfer.targetKind, transfer.projectId, transfer.threadId)) {
         this.closeMediaTransfer(transfer);
         this.sendMediaError(client, inFlight.requestId, "HIDDEN", "Media target is hidden");
+        return;
+      }
+      if (
+        transfer.targetKind === "project_file" &&
+        !this.canReadProjectMedia(client, transfer.projectId ?? "")
+      ) {
+        this.closeMediaTransfer(transfer);
+        this.sendMediaError(client, inFlight.requestId, "FORBIDDEN", "Project file access denied");
         return;
       }
       if (client.inFlightMediaRead === inFlight) {
@@ -5435,7 +5471,7 @@ export class WsGateway {
     try {
       const state = this.commandQueue.getState();
       const threadProjectId = state.threads[frame.threadId]?.projectId ?? null;
-      if (await this.isTargetHidden(threadProjectId, frame.threadId)) {
+      if (await this.isTargetHidden("artifact", threadProjectId, frame.threadId)) {
         this.sendMediaError(client, frame.requestId, "HIDDEN", "Thread or project is hidden");
         return;
       }

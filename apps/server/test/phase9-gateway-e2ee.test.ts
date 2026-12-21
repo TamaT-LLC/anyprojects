@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import {
   type ClientFrame,
@@ -17,6 +17,7 @@ import {
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   MEDIA_TICKET_TTL_MS,
   type MediaArtifact,
+  type MediaTicketTarget,
   type ServerFrame,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -463,6 +464,7 @@ describe("Phase 9 Wave 2: MediaTicketSigner", () => {
 describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chunk Streaming", () => {
   async function createFullHarness(options?: {
     readonly mediaBackend?: MediaGatewayBackend;
+    readonly realMedia?: boolean;
     readonly mediaStreamIdleTimeoutMs?: number;
     readonly mediaTransferTtlMs?: number;
     readonly bufferedAmountHighWaterMark?: number;
@@ -513,13 +515,24 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       getDaemonPhase: () => daemonLifecycle.getPhase(),
     });
 
+    const casStore = new MediaCasStore({ dataDir: dir });
+    const mediaBackend = options?.realMedia
+      ? createMediaGatewayBackend({
+          mainDb,
+          dataDir: dir,
+          casStore,
+          transcoder: new MediaTranscoder({ dataDir: dir, casStore }),
+          diffBlobRegistry: new DiffBlobRegistry(),
+          getState: () => commandQueue.getState(),
+        })
+      : options?.mediaBackend;
     const gateway = new WsGateway({
       dataDir: dir,
       epoch: "epoch-p9",
       mainDb,
       commandQueue,
       port: 0,
-      ...(options?.mediaBackend ? { mediaBackend: options.mediaBackend } : {}),
+      ...(mediaBackend ? { mediaBackend } : {}),
       ...(options?.mediaStreamIdleTimeoutMs !== undefined
         ? { mediaStreamIdleTimeoutMs: options.mediaStreamIdleTimeoutMs }
         : {}),
@@ -545,7 +558,7 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       getCachedTailscaleStatus: () => null,
       setCachedTailscaleStatus: () => undefined,
       hostIdentity,
-      ...(options?.mediaBackend ? { mediaBackend: options.mediaBackend } : {}),
+      ...(mediaBackend ? { mediaBackend } : {}),
       ...(options?.now ? { now: options.now } : {}),
     });
 
@@ -581,19 +594,10 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       mainDb.close();
     });
 
-    return {
-      dir,
-      mainDb,
-      commandQueue,
-      pairing,
-      hostIdentity,
-      gateway,
-      e2eeGateway,
-    };
+    return { casStore, dir, mainDb, commandQueue, pairing, hostIdentity, gateway, e2eeGateway };
   }
 
-  it("delivers a Mac-selected text snapshot only to its paired Full device over E2EE and revokes it live", async () => {
-    const harness = await createFullHarness();
+  async function setupPreview(harness: Awaited<ReturnType<typeof createFullHarness>>) {
     const rootPath = makeTempDir("file-preview-project-");
     execFileSync("git", ["init", "-b", "main"], { cwd: rootPath });
     await harness.commandQueue.enqueueClientCommand("create-preview-project", {
@@ -631,6 +635,161 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       await client.waitForFrame((f) => f.t === "snapshot");
       return client;
     };
+    local.send({ t: "subscribe", projectId: "preview-project", liveThreads: [] });
+    await local.waitFor((f) => f.t === "snapshot");
+    const result =
+      (requestId: string) =>
+      (f: ServerFrame): f is Extract<ServerFrame, { t: "filePreview.result" }> =>
+        f.t === "filePreview.result" && f.requestId === requestId;
+    const localCall = async (requestId: string, action: FilePreviewAction) => {
+      local.send({ t: "filePreview.request", requestId, action });
+      const frame = await local.waitFor(result(requestId));
+      if (frame.t !== "filePreview.result") throw new Error("Missing preview result");
+      return frame.result;
+    };
+    const remoteCall = async (
+      client: Awaited<ReturnType<typeof connect>>,
+      requestId: string,
+      action: FilePreviewAction,
+    ) => {
+      client.sendFrame({ t: "filePreview.request", requestId, action });
+      const frame = await client.waitForFrame(result(requestId));
+      if (frame.t !== "filePreview.result") throw new Error("Missing preview result");
+      return frame.result;
+    };
+
+    return { rootPath, local, connect, result, localCall, remoteCall };
+  }
+
+  it("ファイルチップのプロジェクト内配信とアーカイブ済み Worker の CAS を認可境界内で開く", async () => {
+    const harness = await createFullHarness({ realMedia: true });
+    const { rootPath, local, connect, localCall, remoteCall } = await setupPreview(harness);
+    const [phone, supervisor] = await Promise.all([connect("full"), connect("supervisor")]);
+    const projectId = "preview-project";
+    const name = "anyprojects-v0.1.0-x-launch.mp4";
+    const bytes = Buffer.concat([
+      Buffer.from("000000106674797069736f6d00000000", "hex"),
+      randomBytes(136000),
+    ]);
+    const path = join(rootPath, name);
+    writeFileSync(path, bytes);
+    const action = { kind: "open", projectId, path } as const;
+    const target = { kind: "project_file", projectId, path } as const;
+    const outside = { ...target, path: `/Users/takehiro/Downloads/${name}` };
+    const expectStream = async (requestId: string, openTarget: MediaTicketTarget) => {
+      phone.sendFrame({ t: "media.open", requestId, target: openTarget });
+      const opened = await phone.waitForFrame(
+        (f) => f.t === "mediaOpened" && f.requestId === requestId,
+      );
+      if (opened.t !== "mediaOpened") throw new Error("open");
+      expect(opened.sha256).toBe(sha256Hex(bytes));
+      const chunks: Buffer[] = [];
+      for (let offset = 0; offset < bytes.length; offset += MAX_E2EE_MEDIA_CHUNK_BYTES) {
+        const id = `${requestId}-${offset}`;
+        phone.sendFrame({
+          t: "media.readChunk",
+          requestId: id,
+          transferId: opened.transferId,
+          offset,
+          length: MAX_E2EE_MEDIA_CHUNK_BYTES,
+        });
+        const chunk = await phone.waitForFrame((f) => f.t === "mediaChunk" && f.requestId === id);
+        if (chunk.t !== "mediaChunk") throw new Error("chunk");
+        chunks.push(Buffer.from(chunk.dataBase64Url, "base64url"));
+      }
+      expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+    };
+    expect(await localCall("video", action)).toMatchObject({
+      kind: "media",
+      artifact: { sha256: sha256Hex(bytes) },
+      target,
+    });
+    expect(await remoteCall(phone, "video-remote", action)).toMatchObject({
+      kind: "media",
+      target,
+    });
+    await expectStream("inside", target);
+    local.send({ t: "media.issueTicket", requestId: "ticket", target });
+    const ticket = await local.waitFor((f) => f.t === "mediaTicket");
+    if (ticket.t !== "mediaTicket") throw new Error("ticket");
+    const url = new URL(ticket.url);
+    expect(url.pathname).toMatch(/^\/media\/[a-f0-9]{64}$/);
+    const response = await sendHttpRequest({
+      port: Number(url.port),
+      path: url.pathname + url.search,
+      headers: { Range: "bytes=7-999" },
+    });
+    expect(response.status).toBe(206);
+    expect(response.body).toEqual(bytes.subarray(7, 1000));
+    const deny = async (
+      client: typeof phone,
+      requestId: string,
+      t: "media.open" | "media.issueTicket",
+      item = target,
+    ) => {
+      client.sendFrame({ t, requestId, target: item });
+      expect(
+        await client.waitForFrame((f) => f.t === "mediaError" && f.requestId === requestId),
+      ).toMatchObject({ code: "FORBIDDEN" });
+    };
+    for (const t of ["media.open", "media.issueTicket"] as const) {
+      await deny(supervisor, `scope-${t}`, t);
+      phone.sendFrame({ t: "clientPresence", foreground: false });
+      await deny(phone, `background-${t}`, t);
+      phone.sendFrame({ t: "clientPresence", foreground: true });
+      await deny(phone, `external-${t}`, t, outside);
+    }
+    local.send({ t: "media.issueTicket", requestId: "outside-ticket", target: outside });
+    expect(
+      await local.waitFor((f) => f.t === "mediaError" && f.requestId === "outside-ticket"),
+    ).toMatchObject({ code: "FORBIDDEN" });
+    const external = { ...action, path: outside.path };
+    expect(await remoteCall(phone, "absent", external)).toEqual({
+      kind: "unavailable",
+      reason: "outside_project",
+    });
+    const hash = sha256Hex(bytes);
+    const cas = harness.casStore.getCasPath(hash);
+    mkdirSync(dirname(cas), { recursive: true });
+    writeFileSync(cas, bytes);
+    const db = harness.mainDb.writer;
+    for (const [id, status, time] of [
+      ["old", "archived", 1],
+      ["latest", "archived", 2],
+      ["trash", "trashed", 3],
+    ] as const) {
+      db.prepare(`INSERT INTO threads(id,project_id,role,origin,title,preferred_engine,status,created_at,updated_at,library_status,library_version)
+ VALUES (?,?,'worker','spawned','video','codex','archived',1,1,?,1)`).run(id, projectId, status);
+      db.prepare(`INSERT INTO media_artifacts(id,project_id,thread_id,source_kind,source_id,kind,relative_path,mime_type,byte_length,sha256,trust_level,availability,created_at)
+ VALUES (?,?,?,'turn','turn-1','video',?,'video/mp4',?,?,'untrusted','available',?)`).run(
+        id,
+        projectId,
+        id,
+        `out/${name}`,
+        bytes.length,
+        hash,
+        time,
+      );
+    }
+    const spy = vi
+      .spyOn(harness.commandQueue, "getState")
+      .mockReturnValue(harness.mainDb.readOrchestratorState());
+    const casTarget = { kind: "artifact", artifactId: "latest" } as const;
+    expect(await remoteCall(phone, "found", external)).toMatchObject({
+      kind: "media",
+      artifact: { id: "latest", trustLevel: "untrusted" },
+      target: casTarget,
+    });
+    await expectStream("archived", casTarget);
+    phone.sendFrame({ t: "media.open", requestId: "trash", artifactId: "trash" });
+    expect(
+      await phone.waitForFrame((f) => f.t === "mediaError" && f.requestId === "trash"),
+    ).toMatchObject({ code: "HIDDEN" });
+    spy.mockRestore();
+  });
+  it("delivers a Mac-selected text snapshot only to its paired Full device over E2EE and revokes it live", async () => {
+    const harness = await createFullHarness();
+    const { rootPath, connect, result, localCall, remoteCall } = await setupPreview(harness);
     const [phone, otherPhone, supervisor] = await Promise.all([
       connect("full"),
       connect("full"),
@@ -720,28 +879,6 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     expect(download.headers.get("x-content-type-options")).toBe("nosniff");
     expect(download.headers.get("content-security-policy")).toContain("sandbox");
     expect(await download.text()).toBe("<svg/>");
-    local.send({ t: "subscribe", projectId: "preview-project", liveThreads: [] });
-    await local.waitFor((f) => f.t === "snapshot");
-    const result =
-      (requestId: string) =>
-      (f: ServerFrame): f is Extract<ServerFrame, { t: "filePreview.result" }> =>
-        f.t === "filePreview.result" && f.requestId === requestId;
-    const localCall = async (requestId: string, action: FilePreviewAction) => {
-      local.send({ t: "filePreview.request", requestId, action });
-      const frame = await local.waitFor(result(requestId));
-      if (frame.t !== "filePreview.result") throw new Error("Missing preview result");
-      return frame.result;
-    };
-    const remoteCall = async (
-      client: typeof phone,
-      requestId: string,
-      action: FilePreviewAction,
-    ) => {
-      client.sendFrame({ t: "filePreview.request", requestId, action });
-      const frame = await client.waitForFrame(result(requestId));
-      if (frame.t !== "filePreview.result") throw new Error("Missing preview result");
-      return frame.result;
-    };
     const folder = makeTempDir("preview-folder-");
     const projectId = "preview-project";
     const worktreePath = join(harness.dir, "worktrees", projectId, "preview-coordinator");

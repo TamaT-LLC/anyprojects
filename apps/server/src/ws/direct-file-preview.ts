@@ -1,13 +1,17 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type FilePreviewAction,
   type FilePreviewResult,
   isHidden,
   MAX_DIRECT_FILE_PREVIEW_BYTES,
+  type MediaArtifact,
 } from "@anyprojects/contracts";
+import type { MainDb } from "../db/main-db.js";
 import { isCurrentLocalFolder } from "../git/worktree.js";
+import { detectVerifiedMediaMime, extractImageDimensionsFromBuffer } from "../media/magic-mime.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 
 type OpenAction = Extract<FilePreviewAction, { kind: "open" }>;
@@ -129,7 +133,33 @@ export async function readDirectFilePreview(
   state: PreviewState,
   action: OpenAction,
   dataDir?: string,
+  db?: Pick<MainDb, "findAvailableProjectMedia">,
 ): Promise<FilePreviewResult> {
+  const result = await readProjectFile(state, action, dataDir, "preview");
+  if (result.kind === "media")
+    return {
+      kind: "media",
+      artifact: result.artifact,
+      target: { kind: "project_file", projectId: action.projectId, path: action.path },
+    };
+  if (result.kind === "unavailable" && result.reason === "outside_project") {
+    const artifact = db?.findAvailableProjectMedia(action.projectId, basename(action.path));
+    if (artifact)
+      return { kind: "media", artifact, target: { kind: "artifact", artifactId: artifact.id } };
+  }
+  return result;
+}
+
+// 配信時も同じ検査を行い、検証済みのバイト列だけを渡す。パスからの再オープンは禁止。
+export async function readProjectFile(
+  state: PreviewState,
+  action: OpenAction,
+  dataDir: string | undefined,
+  purpose: "preview" | "delivery",
+): Promise<
+  | Extract<FilePreviewResult, { kind: "direct" | "unavailable" }>
+  | { kind: "media"; artifact: MediaArtifact; bytes: Buffer | null }
+> {
   const { path } = action;
   const parts = path.slice(1).split("/");
   if (
@@ -142,7 +172,7 @@ export async function readDirectFilePreview(
   if (parts.some(protectedSegment)) return { kind: "unavailable", reason: "protected" };
   try {
     const match = await resolveTarget(state, action, dataDir);
-    if (!match) return missing;
+    if (!match) return { kind: "unavailable", reason: "outside_project" };
     const { root, relativePath } = match;
     const folder = Object.values(state.repositories).find(
       (repo) =>
@@ -178,18 +208,74 @@ export async function readDirectFilePreview(
         stat.ino !== check.ino
       )
         return forbidden;
-      if (stat.size > MAX_FILE_BYTES) return unsupported;
-      const bytes = Buffer.alloc(stat.size + 1);
-      let offset = 0;
-      while (offset < bytes.length) {
-        const { bytesRead } = await fh.read(bytes, offset, bytes.length - offset, offset);
-        if (!bytesRead) break;
-        offset += bytesRead;
+      const header = Buffer.alloc(Math.min(stat.size, 64 * 1024));
+      const { bytesRead } = await fh.read(header, 0, header.length, 0);
+      const media = detectVerifiedMediaMime(header.subarray(0, bytesRead), relativePath);
+      if (stat.size > (media?.maxBytes ?? MAX_FILE_BYTES)) return unsupported;
+      // 動画・音声のメタデータ取得時は全体をメモリに保持しない。
+      const keepBytes = purpose === "delivery" || !media || media.kind === "image";
+      const bytes = keepBytes ? Buffer.alloc(stat.size + 1) : null;
+      bytes?.set(header.subarray(0, bytesRead));
+      const hash = media ? createHash("sha256").update(header.subarray(0, bytesRead)) : null;
+      let offset = bytesRead;
+      while (offset <= stat.size) {
+        const buffer = bytes ?? header;
+        const start = bytes ? offset : 0;
+        const length = Math.min(buffer.length - start, stat.size + 1 - offset);
+        const read = await fh.read(buffer, start, length, offset);
+        if (!read.bytesRead) break;
+        hash?.update(buffer.subarray(start, start + read.bytesRead));
+        offset += read.bytesRead;
       }
-      if (offset !== stat.size || bytes.subarray(0, offset).includes(0)) return unsupported;
+      if (offset !== stat.size) return unsupported;
+      const content = bytes?.subarray(0, offset) ?? null;
+      if (media && hash) {
+        const dimensions =
+          media.kind === "image" && content
+            ? await extractImageDimensionsFromBuffer(content, media.mimeType)
+            : null;
+        if (dimensions && !dimensions.ok) return unsupported;
+        const tree = Object.values(state.worktrees).find(
+          (t) =>
+            t.worktreePath === root && state.repositories[t.repoId]?.projectId === action.projectId,
+        );
+        const repoId =
+          tree?.repoId ??
+          Object.values(state.repositories).find(
+            (r) => r.projectId === action.projectId && r.rootPath.replace(/\/+$/, "") === root,
+          )?.id ??
+          null;
+        const id =
+          "file-" +
+          createHash("sha256")
+            .update(JSON.stringify([action.projectId, path]))
+            .digest("hex");
+        return {
+          kind: "media",
+          bytes: content,
+          artifact: {
+            id,
+            projectId: action.projectId,
+            repoId,
+            threadId: tree?.threadId ?? id,
+            source: { kind: "turn", turnId: id },
+            kind: media.kind,
+            relativePath,
+            label: basename(relativePath),
+            mimeType: media.mimeType,
+            byteLength: stat.size,
+            sha256: hash.digest("hex"),
+            ...dimensions?.dimensions,
+            trustLevel: "trusted",
+            availability: "available",
+            createdAt: stat.mtimeMs,
+          },
+        };
+      }
+      if (!content || content.includes(0)) return unsupported;
       let text: string;
       try {
-        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset));
+        text = new TextDecoder("utf-8", { fatal: true }).decode(content);
       } catch {
         return unsupported;
       }

@@ -1,13 +1,46 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FileHandle } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import {
+  CHAT_SCOPE,
+  isHidden,
   MEDIA_TICKET_TTL_MS,
   type MediaArtifact,
   type MediaErrorCode,
   type MediaTicketTarget,
   type RemoteAuthContext,
 } from "@anyprojects/contracts";
+
+import type { OrchestratorState } from "../orchestrator/state-machine.js";
+
+// アーカイブ済み Worker の成果物のみ閲覧可能。作業ツリーや差分には適用しない。
+export function isMediaTargetHidden(
+  state: OrchestratorState,
+  kind: MediaTicketTarget["kind"],
+  projectId: string | null,
+  threadId: string,
+): boolean {
+  const thread = state.threads[threadId];
+  if (
+    isHidden(thread) &&
+    !(
+      kind === "artifact" &&
+      thread?.role === "worker" &&
+      thread.library?.status === "archived" &&
+      thread.projectId === projectId &&
+      state.projects[thread.projectId]
+    )
+  ) {
+    return true;
+  }
+  if (thread && isHidden(state.projects[thread.projectId])) {
+    return true;
+  }
+  if (projectId !== null && projectId !== CHAT_SCOPE && isHidden(state.projects[projectId])) {
+    return true;
+  }
+  return false;
+}
 
 export type MediaTicketPrincipal =
   | { readonly kind: "local"; readonly bootEpoch: string }
@@ -23,6 +56,7 @@ export interface MediaTicketClaims {
   readonly exp: number;
   readonly threadId?: string;
   readonly repoId?: string | null;
+  readonly projectId?: string;
   readonly path?: string;
 }
 
@@ -127,7 +161,7 @@ function parseClaims(raw: unknown): MediaTicketClaims | null {
     return null;
   }
   const targetKind = raw["targetKind"];
-  if (targetKind !== "artifact" && targetKind !== "diff_blob") {
+  if (targetKind !== "project_file" && targetKind !== "artifact" && targetKind !== "diff_blob") {
     return null;
   }
   const targetId = raw["targetId"];
@@ -146,6 +180,15 @@ function parseClaims(raw: unknown): MediaTicketClaims | null {
   const threadId = raw["threadId"];
   const repoId = raw["repoId"];
   const path = raw["path"];
+  const projectId = raw["projectId"];
+  if (
+    targetKind === "project_file" &&
+    (!isNonEmptyString(projectId) ||
+      !isNonEmptyString(path) ||
+      !path.startsWith("/") ||
+      targetId !== getMediaTicketTargetId({ kind: "project_file", projectId, path }))
+  )
+    return null;
   if (
     (threadId !== undefined && !isNonEmptyString(threadId)) ||
     (repoId !== undefined && repoId !== null && typeof repoId !== "string") ||
@@ -166,17 +209,29 @@ function parseClaims(raw: unknown): MediaTicketClaims | null {
     exp,
     ...(threadId !== undefined ? { threadId } : {}),
     ...(repoId !== undefined ? { repoId } : {}),
+    ...(isNonEmptyString(projectId) ? { projectId } : {}),
     ...(path !== undefined ? { path } : {}),
   };
 }
 
 /** Resolves the `targetId` string bound into URL paths and HMAC ticket claims. */
 export function getMediaTicketTargetId(target: MediaTicketTarget): string {
+  if (target.kind === "project_file")
+    return createHash("sha256")
+      .update(JSON.stringify([target.projectId, target.path]))
+      .digest("hex");
   return target.kind === "artifact" ? target.artifactId : target.blobOid;
 }
 
 /** Reconstructs the `MediaTicketTarget` from verified HMAC ticket claims. */
 export function reconstructMediaTicketTarget(claims: MediaTicketClaims): MediaTicketTarget {
+  if (claims.targetKind === "project_file")
+    return {
+      kind: "project_file",
+      projectId: claims.projectId ?? "",
+      path: claims.path ?? "",
+      ...(claims.preferMp4 ? { preferMp4: true } : {}),
+    };
   if (claims.targetKind === "artifact") {
     return {
       kind: "artifact",
@@ -231,7 +286,10 @@ export class MediaTicketSigner {
       targetKind: input.target.kind,
       targetId,
       sha256: input.sha256,
-      preferMp4: input.target.kind === "artifact" ? Boolean(input.target.preferMp4) : false,
+      ...(input.target.kind === "project_file"
+        ? { projectId: input.target.projectId, path: input.target.path }
+        : {}),
+      preferMp4: input.target.kind !== "diff_blob" ? Boolean(input.target.preferMp4) : false,
       exp: expiresAt,
       ...(threadId !== undefined && threadId.length > 0 ? { threadId } : {}),
       ...(input.target.kind === "diff_blob" && input.target.repoId !== undefined
