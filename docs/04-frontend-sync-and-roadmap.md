@@ -9,9 +9,9 @@
 ### 1.1 サーバー側の5つの不変条件（Invariants）
 * **I1（先行確定）**: `messageId` (`mid`) はメッセージ開始時に確定させ、Durable Delta の `message.started { item }` を必ずその `mid` のどの `stream` フレームよりも先に送出する。
 * **I2（Pull 型 Conflation）**: サーバーは WebSocket 接続ごとに `sentOff[mid]`（送信済み UTF-16 オフセット）を保持し、flush 時に `liveBuffer[mid].slice(sentOff[mid])` を送る。Tailscale 等の低速回線で `ws.bufferedAmount` が閾値を超えた場合は送信を見送り、次回 flush 時に自動で大きな単一スライスへ連結（conflation）する。
-* **I3（完了前 Flush）**: `message.completed { id, len }` の Durable Delta を送る直前に、必ず該当 `mid` の未送信 tail を flush する。`message.completed` 送出後は、その `mid` の `stream` フレームを二度と送らない。
+* **I3（完了前 Flush）**: `message.completed { id, len }` の Durable Delta を送る直前に、必ず該当 `mid` の未送信 tail を flush する。`message.completed` 送出後はその `mid` の `stream` フレームを二度と送らない。
 * **I4（UTF-16 サロゲート境界保護）**: `off` および `len` は JavaScript の `string.length`（UTF-16 code units）で計測し、サロゲートペアの途中でスライスを分割しない。
-* **I5（完全一致保証）**: `MessageCompleted` で `main.db` に確定保存される `text` は、Ephemeral ストリームで累積された文字列と1文字の狂いもなく一致させる。
+* **I5（完全一致保証）**: `MessageCompleted` で `main.db` に確定保存される `text` は Ephemeral ストリームで累積された文字列と1文字の狂いもなく一致させる。
 
 ### 1.2 ワイヤフレーム定義（`@anyprojects/contracts` 準拠）
 
@@ -40,24 +40,24 @@
 - `repositories.changed` は `projectId` と接続中の `repositories` 全件を返す。Store はその Project の一覧だけを置換する。既定変更時の `worktree.removed` と `thread.upserted` も同じ差分内で反映する。
 - `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は選択した Git リポジトリ1件で比較する。切断した Worker から別の接続先を指定した場合は、その接続先のブランチを起点にする。`fromSeq` を指定した比較には元の接続先が必要。
 
-* **Server -> Client (`ServerFrame`)**:
+* Server -> Client（`ServerFrame`）
   * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。
-  * `{ t: "delta", prevSeq, seq, ops }`: `event_log.seq` は全プロジェクト共通のグローバル連番であるため、単一 Project 購読時の欠落を正確に検知できるよう「この Project の直前 `seq`」である **`prevSeq`** を必ず含める。
+  * `{ t: "delta", prevSeq, seq, ops }`: `event_log.seq` は全プロジェクト共通のグローバル連番であるため、単一 Project 購読時の欠落を正確に検知できるよう「この Project の直前 `seq`」である `prevSeq` を必ず含める。
   * `{ t: "stream", mid, off, text }`: クライアントが `liveThreads` で購読宣言している表示中スレッドの進行中メッセージにのみ配信する。非表示 Worker の稼働プレビューは 1Hz の軽量サマリ更新のみとする。
   * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
   * `{ t: "body", mid, text }`: 万一クライアント側で `text.length !== len` が発生した際の自己修復レスポンス。
-  * `{ t: "arenaPreview", requestId, arenaId, previews }` で各案の `threadId` と `kind` を返す。`site`・`image` のときはローカルでは一時 URL、リモートでは `srcdoc` または `dataUrl`、入口の相対パス `entry`、更新時刻 `modifiedAt` を含む。`unavailable` のときは `reason` で Worktree なし、ビルド待ち、成果物なし、読み取り不可、サイズ超過を区別する。
+  * `{ t: "arenaPreview", requestId, arenaId, previews }` で各案の `threadId` と `kind` を返す。`site`・`image` のときはローカルでは一時 URL、リモートでは `srcdoc` または `dataUrl`、エントリファイルの相対パス `entry`、更新時刻 `modifiedAt` を含む。`unavailable` のときは `reason` で Worktree なし、ビルド待ち、成果物なし、読み取り不可、サイズ超過を区別する。
   * `{ t: "mediaTicket", requestId, url, expiresAt }` / `{ t: "mediaOpened", requestId, transferId, mimeType, totalBytes, sha256 }` / `{ t: "mediaChunk", requestId, transferId, offset, dataBase64Url, eof }` / `{ t: "mediaError", requestId, code, message }`: [Media Artifact 配信](./02-backend-and-data-spec.md#7-media-artifact-cas-と成果物メディア配信) 用の応答フレーム。スナップショット（スレッド・検証 Run ごとに直近最大 50 件、過去分はページング取得）にはサーバーが決定した `mediaDeliveryMode: "direct_http" | "e2ee_chunk"` を含め、`delta` の `ProjectionOp` として `mediaArtifact.recorded` / `mediaArtifact.evicted` を配信する。
   * `{ t: "mobile.pairingTicketIssued", commandId, qrPayload }`: `IssueMobilePairingTicket` を発行したローカル接続にのみ返すワンタイム QR ペアリング情報。
   * `{ t: "system", event }`: `DeviceTokenIssued` / `DeviceTokenRevoked` / `TailscaleStatusUpdated` / `DaemonDrainChanged` / `CompanionTransportStatusUpdated` / `CompanionRoutesUpdated` のデーモン全体イベント。
-* **Client -> Server (`ClientFrame`)**:
+* Client -> Server（`ClientFrame`）
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
   * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` は一時的な要求。待ち受けポートを開くのはローカル接続だけ。遅れて届いた古い応答・解放要求は無視する。
   * `{ t: "media.issueTicket", requestId, target }`（`local` / `direct_remote` 専用、`e2ee` ではサーバー拒否）および `{ t: "media.open", requestId, artifactId, preferMp4? }` / `{ t: "media.readChunk", requestId, transferId, offset, length }` / `{ t: "media.close", transferId }`（`e2ee` チャンク転送用、リモートの `supervisor` スコープでも閲覧可）。
   * `{ t: "clientPresence", foreground }`: モバイルシェル等のフォアグラウンド／バックグラウンド状態をサーバーへ通知し、Push 配信抑止の判断に用いる。
   * `{ t: "command", commandId, payload }`（ユーザー発話時はクライアント生成の ULID をそのまま正式 `messageId` 兼冪等キーとして渡す）
-* **E2EE トランスポート外枠 (`E2eeHandshakeFrame`)**:
+* E2EE トランスポート外枠（`E2eeHandshakeFrame`）
   * `ap-e2ee-v1` 経路では平文の `ServerFrame` / `ClientFrame` を直接流さず、`e2ee.clientHello` → `e2ee.serverHello` による鍵合意後に `e2ee.box { seq, iv, ct }` で内包暗号化する。初回ペアリング時は `e2ee.auth.pair`、再接続時は `e2ee.auth.resume` を送り、サーバーが `e2ee.auth.ok` で認証結果と暗号化経路ヒント鍵（`routeHintKeyHex`）を返す。
 
 ---
@@ -65,32 +65,32 @@
 ## 2. SolidJS フロントエンド設計（ゼロフリッカー保証）
 
 ### 2.1 `createStore` 状態構造と適用ルール
-* **単一テキストフィールド原則**: メッセージ本文は `store.items[mid].text` の**1箇所のみ**に保持する（「ストリーミング用の一時バッファ」と「確定済みメッセージ配列」を絶対に分けない）。
-* **`onDelta(frame)`**:
+* 単一テキストフィールド原則: メッセージ本文は `store.items[mid].text` の1箇所のみに保持する（「ストリーミング用の一時バッファ」と「確定済みメッセージ配列」を絶対に分けない）。
+* `onDelta(frame)`
   * `frame.seq <= store.seq` なら重複として破棄。
   * `frame.prevSeq !== store.seq` なら欠落（gap）と判定して `subscribe` を再送。
   * `batch(() => { applyOps(frame.ops); setStore("seq", frame.seq); })` で原子的に反映。
-* **`onStream(frame)` (`computeStreamAppend`)**:
+* `onStream(frame)`（`computeStreamAppend`）
   * `items[frame.mid]` が存在しない、または `status !== "streaming"`（既に `complete` / `interrupted`）なら即破棄。
   * `have = item.text.length` に対し、`frame.off > have` なら resubscribe、`frame.off <= have` なら重複分を切り落とした `frame.text.slice(have - frame.off)` のみを `setStore("items", frame.mid, "text", prev => prev + suffix)` で追記（完全冪等）。
-* **`message.completed { id, len }` 適用時**:
+* `message.completed { id, len }` 適用時
   * `items[id].text.length !== len` の場合のみ `requestBody(id)` で修復を要求。
   * 一致している通常時は **`text` に一切触れず `setStore("items", id, "status", "complete")` のみを実行**する。DOM のテキストノードが差し替わらないため、確定時の二重表示やスクロールジャンプが原理的に起きない。
-* **非表示タブ最適化**: `document.hidden` 中は WebSocket 受信データを plain Map に文字列連結するだけで止め、`requestAnimationFrame`（または `visibilitychange` 復帰時）に1回だけ `setStore` へ反映する。
-* **モバイル経路ハンドオフと RAM-only 保護**: `WorkspaceWsClient.switchEndpoint()` で接続経路（`lan` / `tailscale` / `cloudflared`）を切り替える際は、`clearPendingStreams()`・差分タイマー解除・Arena プレビュー解放・再接続状態リセットを行った上で新ソケットを開き、`subscribe(epoch, lastSeq, liveThreads)` により `items[mid].text` 単一テキスト原則を保ったままゼロフリッカーで同期復帰する。`isMobileShell()` 環境では会話・共有情報・PR の下書きや生トークンをブラウザストレージに保存せず RAM のみに保持する（任意のホスト別最近使ったモデル設定 `anyprojects.mobile.models.v1:<hostId>` を除く）。
-* **プロジェクトの切り替え**は、保存した選択の復元とユーザー操作で同じ購読処理を通す。他プロジェクトの `lastSeq` は使わず、切り替え中の再接続でも新しいスナップショットを要求する。後から届いた旧プロジェクトのスナップショットで現在の選択を巻き戻さない。
-* **差分レビュー**では Git 接続のある対象スレッドに `requestDiff` を送り、会話の `liveThreads` はそのまま維持する。接続変更と再接続時のスナップショットのどちらでも、既定が変わった Coordinator と接続を失った Worker の古い差分を破棄する。`repoId` がない応答は取得失敗として扱い、直前に取得した差分を保持して再取得を案内する。
+* 非表示タブ最適化: `document.hidden` 中は WebSocket 受信データを plain Map に文字列連結するだけで止め、`requestAnimationFrame`（または `visibilitychange` 復帰時）に1回だけ `setStore` へ反映する。
+* モバイル経路ハンドオフと RAM-only 保護: `WorkspaceWsClient.switchEndpoint()` で接続経路（`lan` / `tailscale` / `cloudflared`）を切り替える際は、`clearPendingStreams()`・差分タイマー解除・Arena プレビュー解放・再接続状態リセットを行った上で新ソケットを開き、`subscribe(epoch, lastSeq, liveThreads)` により `items[mid].text` 単一テキスト原則を保ったままゼロフリッカーで同期復帰する。`isMobileShell()` 環境では会話・共有情報・PR の下書きや生トークンをブラウザストレージに保存せず RAM のみに保持する（任意のホスト別最近使ったモデル設定 `anyprojects.mobile.models.v1:<hostId>` を除く）。
+* プロジェクトの切り替えは保存した選択の復元とユーザー操作で同じ購読処理を通す。他プロジェクトの `lastSeq` は使わず、切り替え中の再接続でも新しいスナップショットを要求する。後から届いた旧プロジェクトのスナップショットで現在の選択を巻き戻さない。
+* 差分レビューでは Git 接続のある対象スレッドに `requestDiff` を送り、会話の `liveThreads` はそのまま維持する。接続変更と再接続時のスナップショットのどちらでも、既定が変わった Coordinator と接続を失った Worker の古い差分を破棄する。`repoId` がない応答は取得失敗として扱い、直前に取得した差分を保持して再取得を案内する。
 
-* **Arena のプレビュー** は [接続中だけ有効な配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) を使う。URL はコンポーネント内だけに置き、Store や `sessionStorage` に保存しない。プレビュー応答は現在の要求と比較 ID が一致し、形式検査を通過したときだけ表示する。8秒で応答がなければ解放し、要約から作業を続けられる。
+* Arena のプレビューは [接続中だけ有効な配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) を使う。URL はコンポーネント内だけに置き、Store や `sessionStorage` に保存しない。プレビュー応答は現在の要求と比較 ID が一致し、形式検査を通過したときだけ表示する。8秒で応答がなければ解放し、要約から作業を続けられる。
 * iframe は `sandbox="allow-scripts"` と `referrerpolicy="no-referrer"` を指定し、初めて表示されるときに読み込む。表示モードやペイン幅の切り替えでは同一の iframe を維持する。同期対象は管理下のページのみ。送信元ウィンドウと不透明な Origin を確認し、0〜1 の有限なスクロール率だけを相手へ渡す。ローカルで手動で添付できるのは `localhost`、`127.0.0.1`、`[::1]` のポート付き HTTP(S) URL に限る。認証情報・クエリ・フラグメント、UI・デーモンや他案と同じポートは拒否する。
-* **会話履歴** のグループ化は ID、発話の境界とツール状態から計算する。メッセージ本文のコピーを作らず、ストリーム更新で表示グループを作り直さない。
-* **成果物メディアの再生と RAM-only ライフサイクル**:
+* 会話履歴のグループ化は ID、発話の境界とツール状態から計算する。メッセージ本文のコピーを作らず、ストリーム更新で表示グループを作り直さない。
+* 成果物メディアの再生と RAM-only ライフサイクル
   * Direct HTTP 経路で `<video>` 視聴中に短命チケットが期限切れ（`403`）になった場合は、`currentTime` と再生状態を保持したまま新チケットを再取得して再開する。
   * E2EE 経路およびモバイルシェルでは単一の `MediaSessionManager` が `(hostId, artifactId, sha256, byteOffset)` 単位で転送を管理し、経路ハンドオフ（`switchEndpoint`）時は取得済み `byteOffset` から再開して完了時に `sha256` を照合する。RAM 上の `Blob` キャッシュには LRU 上限（画像合計 32 MiB、動画は同時 1 件・最大 48 MiB）を設け、**ホスト切替・端末失効・バックグラウンド遷移時は即座に進行中転送を中断し、`<img / video src>` を外した上で全 `URL.revokeObjectURL` を実行**する。
-  * `trustLevel === "untrusted"` の成果物は、全表示経路（Media Strip・Markdown・Evidence・Diff・自動プリフェッチ）共通のゲートを通し、ユーザーの明示クリック前にチケット発行・`media.open`・プリフェッチ・`src`/`poster` 設定を行わない。
+  * `trustLevel === "untrusted"` の成果物は全表示経路（Media Strip・Markdown・Evidence・Diff・自動プリフェッチ）共通の制御を通し、ユーザーの明示クリック前にチケット発行・`media.open`・プリフェッチ・`src`/`poster` 設定を行わない。
 
 ### 2.2 ストリーミング Markdown & Shiki レンダリング規約
-* ストリーミング中と確定後で別々のレンダラに切り替えるとレイアウトシフト（高さ変動によるチラつき）が発生するため、**最初から最後まで同一のブロック分割 Markdown レンダラ**を使用する。
+* ストリーミング中と確定後で別々のレンダラに切り替えるとレイアウトシフト（高さ変動によるチラつき）が発生するため、最初から最後まで同一のブロック分割 Markdown レンダラを使用する。
 * 閉じられた確定済みブロック（段落・完了したコードブロック）はメモ化して再パースせず、末尾の進行中ブロック1つだけを再パースする。
 * コードブロックは等幅フォント・固定 `line-height` のプレーンテキストとして即座に高さを確定描画し、Web Worker 上の Shiki が生成したトークン色情報（CSS クラス／インラインカラー）のみを後から非同期適用する（行高が変わらないためレイアウトシフトゼロ）。
 * インライン画像構文 `![alt](path)` はリンク構文より先に評価し、`(turnId, relativePath)` が当該ターンの登録済み `MediaArtifact` に一致する場合のみ `artifactId` に固定解決して `width` / `height` 付きで描画する（外部 `http(s)://` 画像の自動取得は行わずテキスト／リンク扱いに留める）。
@@ -138,7 +138,7 @@ Web、モバイル、macOS のトレイと通知は `system` を既定に OS・�
 ### Phase 5: Electron Thin Shell (`launchd`)・Tailscale リモート・Subscriptions【完了】
 - [x] `apps/desktop`（Electron）による `ELECTRON_RUN_AS_NODE=1` `launchd` エージェント登録、トレイ常駐、OS ネイティブ通知、drain アップデート
 - [x] デバイスペアリングトークン認証付き Tailscale リモート監視モード
-- [x] Untrusted 人間承認ゲート付きの Subscriptions（GitHub PR/CI、Slack Socket Mode、Cron）
+- [x] Untrusted 実行時の人間承認付きの Subscriptions（GitHub PR/CI、Slack Socket Mode、Cron）
 
 ### Phase 6: Android & iOS E2EE Mobile Companion【進行中】
 - [ ] `packages/contracts` の `ap-e2ee-v1`・3経路トランスポート・Push 登録/通知拡張と 4層検証ハーネス（Lean 4 E2EE/Push 境界証明、TLA+ 経路ハンドオフ、Bombadil モバイル・Remote Access 検証）

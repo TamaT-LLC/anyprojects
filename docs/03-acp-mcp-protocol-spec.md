@@ -4,61 +4,61 @@
 
 ## 1. 実機検証済み4エンジン Capability マトリクス
 
-Phase 0 ハーネス（`pnpm probe:acp`）による実測結果と、各エンジンのプロセス起動・制御規約。すべてのエンジンは **`1 Thread = 1 Dedicated Process`**（`process-shim` 経由）で隔離起動する。
+Phase 0 ハーネス（`pnpm probe:acp`）による実測結果と、各エンジンのプロセス起動・制御規約。すべてのエンジンは `1 Thread = 1 Dedicated Process`（`process-shim` 経由）で隔離起動する。
 
 | 項目 | Claude Code | OpenAI Codex | Google Antigravity | xAI Grok Build |
 | :--- | :--- | :--- | :--- | :--- |
-| **パッケージ / CLI** | `@agentclientprotocol/claude-agent-acp` (`v0.117.1`) | `@agentclientprotocol/codex-acp` (`v2.14.0`) | `agy` (`v1.5.27`) | `grok` (`v2.0.5`) |
-| **起動コマンド** | `claude-agent-acp` | `codex-acp` | `agy acp --stdio --process-per-session` | `grok agent --no-leader stdio` |
-| **ACP Version** | `1` | `1` | `1` | `1` |
-| **`load` / `resume`** | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
-| **`fork`** | `true` | `true` | `true` | **`false`** (常に Rehydration) |
-| **`additionalDirs`** | `true` | `true` | `true` | **`false`** |
-| **`systemPrompt` Cap** | `override` (不使用) | `none` | `append` (補助利用) | `none` |
-| **MCP Transports** | `stdio`, `http`, `sse` | `stdio`, `http` | `stdio`, `http` | `stdio`, `http`, `sse` |
-| **Mid-Turn Steering** | `true` | `true` | `false` | `false` |
-| **Cancel Semantics** | `keep` | `keep` | `keep` | **`rewind`** (`cancelRewind: true`) |
-| **Model / Effort 変更** | Runtime | Runtime | Runtime | **Spawn 引数** (`-m`, `--reasoning-effort` → 再起動+Rehydration) |
-| **重要な固有注意事項** | `--bare` は Keychain/OAuth を読まないため絶対に使わない | `node_modules/.bin/codex-acp` を pin 利用 | `--process-per-session` 必須 | `--no-leader` は `stdio` の前に置く。`initialize` 応答前に `_x.ai/settings/update` を送出 |
+| パッケージ / CLI | `@agentclientprotocol/claude-agent-acp` (`v0.117.1`) | `@agentclientprotocol/codex-acp` (`v2.14.0`) | `agy` (`v1.5.27`) | `grok` (`v2.0.5`) |
+| 起動コマンド | `claude-agent-acp` | `codex-acp` | `agy acp --stdio --process-per-session` | `grok agent --no-leader stdio` |
+| ACP Version | `1` | `1` | `1` | `1` |
+| `load` / `resume` | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
+| `fork` | `true` | `true` | `true` | `false` (常に Rehydration) |
+| `additionalDirs` | `true` | `true` | `true` | `false` |
+| `systemPrompt` Cap | `override` (不使用) | `none` | `append` (補助利用) | `none` |
+| MCP Transports | `stdio`, `http`, `sse` | `stdio`, `http` | `stdio`, `http` | `stdio`, `http`, `sse` |
+| Mid-Turn Steering | `true` | `true` | `false` | `false` |
+| Cancel Semantics | `keep` | `keep` | `keep` | `rewind` (`cancelRewind: true`) |
+| Model / Effort 変更 | Runtime | Runtime | Runtime | Spawn 引数 (`-m`, `--reasoning-effort` → 再起動+Rehydration) |
+| 重要な固有注意事項 | `--bare` は Keychain/OAuth を読まないため絶対に使わない | `node_modules/.bin/codex-acp` を pin 利用 | `--process-per-session` 必須 | `--no-leader` は `stdio` の前に置く。`initialize` 応答前に `_x.ai/settings/update` を送出 |
 
 ### 1.1 トランスポート直上フィルタ（`classifyAcpStdoutLine`）
-ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に必ず行単位フィルタを通す：
-1. **非 JSON 行**（バナー、デバッグ出力）：破棄し、最新64行の `DiagnosticRingBuffer` にのみ保持。
-2. **`_` プレフィックス通知**（`id` なし、例: `_x.ai/settings/update`）：`initialize` 完了前であっても許容し、`ExtNotification` として捕捉して標準デコーダからは除外する（Durable Event には入れない）。
-3. **`_` プレフィックスリクエスト**（`id` あり）：未対応拡張でエージェントがハングするのを防ぐため、即座に JSON-RPC Error `-32601 (Method not found)` を `stdin` へ返送する。
+ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に、必ず次の行単位フィルタを通す。
+1. 非 JSON 行（バナー、デバッグ出力）：破棄し、最新64行の `DiagnosticRingBuffer` にのみ保持。
+2. `_` プレフィックス通知（`id` なし、例: `_x.ai/settings/update`）：`initialize` 完了前であっても許容し、`ExtNotification` として捕捉して標準デコーダからは除外する（Durable Event には入れない）。
+3. `_` プレフィックスリクエスト（`id` あり）：未対応拡張でエージェントがハングするのを防ぐため、即座に JSON-RPC Error `-32601 (Method not found)` を `stdin` へ返送する。
 
 ### 1.2 OAuth トークンリフレッシュ競合とエラー分類
 * 同一エンジンの複数 Worker を同時起動する際は、OAuth リフレッシュトークンのローテーション競合を避けるため spawn を 250〜500ms ずつスタッガリングする。
 * `EngineErrorKind` は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError` の5種に正規化する。`AuthExpiredError` 発生時はそのエンジンの新規起動を一時ポーズしてユーザーに再ログイン（例: `agy acp --login` 等）を案内する。
 * ACP リクエストのタイマーが満了した場合は、過去の標準エラー出力にかかわらず `TimeoutError` とする。`session/prompt` の無通信タイムアウトは既定で180秒。承認待ちと同期フォーム入力待ちの間は計測を止め、すべて解決した時点から再び計測する。
-* タイムアウトは可用性エラーとして扱い、Circuit Breaker を開かず、プロンプトを自動再送しない。タイムラインの Retry では、失敗したターンのユーザー入力を新しいターンとして送信する。
+* タイムアウトは可用性エラーとして扱い、Circuit Breaker を開かず、プロンプトを自動再送しない。タイムラインの Retry では失敗したターンのユーザー入力を新しいターンとして送信する。
 
 ### 1.3 ACP Form Elicitation（`elicitation/create`, `mode: "form"`）と Alignment vs Delegation 境界
-Claude Code `AskUserQuestion`（`@agentclientprotocol/claude-agent-acp`）、OpenAI Codex `request_user_input` / `request_user_input_async`（`@agentclientprotocol/codex-acp`）、および MCP サーバーのフォーム入力要求は、すべて標準 ACP v1 クライアント要求 **`elicitation/create`（`mode: "form"`）** として正規化する。
-1. **Capability 広告とロール・ターン境界（Alignment vs Delegation）**:
-   * **有効（`clientCapabilities: { elicitation: { form: {} } }` を広告）**: `chat` スレッド、`ExecutionPlan` に属さない直接対話 `/btw`・`/fork` Worker（`planId == null`）、および **`coordinator` スレッドの人間対話ターン（`turn.triggerKind === "user"`）**。
-   * **バックグラウンド `coordinator` ターンの即時非ブロック拒否**: `coordinator` は同一 ACP セッション上で `user` ターンと `inbox` / `subscription` 等の自動集約ターンを実行するため、`turn.triggerKind !== "user"` のターン中に到着した `elicitation/create` は UI に滞留させず即座に JSON-RPC Error **`-32000`**（`"Interactive form elicitation is unavailable in background turns; use escalate_decision instead."`）を返送し、`coordinator_inbox` の集約ループ停止を防ぐ。
-   * **自律委譲 Worker の無効化**: `origin IN ("spawned", "arena")` または `planId !== null` の自律 Worker は `clientCapabilities: {}` で起動し（万一 `elicitation/create` を送出した場合も `AcpSessionClient` が `-32601` で即時拒否）、非同期の `finish({ status: "needs_input" })` → `escalate_decision` 経路へ統一する。
-   * **`url` モード**: OAuth・外部ブラウザ誘導を伴う `mode: "url"` は広告せず、要求時は JSON-RPC Error `-32602`（Unsupported elicitation mode）で fail-closed 拒否する。
-2. **双方向キャンセル排他とタイマー連動**:
+Claude Code `AskUserQuestion`（`@agentclientprotocol/claude-agent-acp`）、OpenAI Codex `request_user_input` / `request_user_input_async`（`@agentclientprotocol/codex-acp`）、および MCP サーバーのフォーム入力要求は、すべて標準 ACP v1 クライアント要求 `elicitation/create`（`mode: "form"`）として正規化する。
+1. Capability 広告とロール・ターン境界（Alignment vs Delegation）
+   * 有効（`clientCapabilities: { elicitation: { form: {} } }` を広告）: `chat` スレッド、`ExecutionPlan` に属さない直接対話 `/btw`・`/fork` Worker（`planId == null`）、および `coordinator` スレッドの人間対話ターン（`turn.triggerKind === "user"`）。
+   * バックグラウンド `coordinator` ターンの即時非ブロック拒否: `coordinator` は同一 ACP セッション上で `user` ターンと `inbox` / `subscription` 等の自動集約ターンを実行するため、`turn.triggerKind !== "user"` のターン中に到着した `elicitation/create` は UI に滞留させず即座に JSON-RPC Error `-32000`（`"Interactive form elicitation is unavailable in background turns; use escalate_decision instead."`）を返送し、`coordinator_inbox` の集約ループ停止を防ぐ。
+   * 自律委譲 Worker の無効化: `origin IN ("spawned", "arena")` または `planId !== null` の自律 Worker は `clientCapabilities: {}` で起動し（万一 `elicitation/create` を送出した場合も `AcpSessionClient` が `-32601` で即時拒否）、非同期の `finish({ status: "needs_input" })` → `escalate_decision` 経路へ統一する。
+   * `url` モード: OAuth・外部ブラウザ誘導を伴う `mode: "url"` は広告せず、要求時は JSON-RPC Error `-32602`（Unsupported elicitation mode）で fail-closed 拒否する。
+2. 双方向キャンセル排他とタイマー連動
    * エージェントからの JSON-RPC `$/cancel_request`（`params.requestId`）を `session/request_permission` と `elicitation/create` の双方で処理し、ユーザー応答との競合は `claimPendingPermission` / `claimPendingElicitation` で単一確定させる。
    * `delivery === "sync"` の未決 Elicitation（および未決 Permission）待機中は、`AcpSessionClient` のプロンプト無通信タイムアウトと Coordinator の 90秒 Wall-Clock 予算タイマー（`PausableBudgetTimer`）を一時停止する。`delivery === "async"` の未決 Elicitation は `session/prompt` 完了と同時に `ElicitationCancelled(reason: "turn_ended")` で同期クローズする。
-3. **Secret ゼロ永続化**:
-   * `isSecret: true` フィールドの平文値は、認証済みクライアント→デーモン送信コマンド `ResolveElicitation`（ローカル `apl_` トークン接続・TLS・または `ap-e2ee-v1` 暗号化トランスポート。クライアント側 `pendingCommands` や Web Storage には保持しない）で1回送信された後、`SessionManager` のプロセス内 RAM Vault にのみ一時保持し、ACP 子プロセス `stdin` へ1回書き出した直後にゼロクリアする。`event_log`・SQLite `elicitations` テーブル・サーバーから配信される全 WebSocket フレーム（`snapshot` / `delta`）・Web Storage には `"[REDACTED]"` プレースホルダのみを記録する。
+3. Secret ゼロ永続化
+   * `isSecret: true` フィールドの平文値は認証済みクライアント→デーモン送信コマンド `ResolveElicitation`（ローカル `apl_` トークン接続・TLS・または `ap-e2ee-v1` 暗号化トランスポート。クライアント側 `pendingCommands` や Web Storage には保持しない）で1回送信された後、`SessionManager` のプロセス内 RAM Vault にのみ一時保持し、ACP 子プロセス `stdin` へ1回書き出した直後にゼロクリアする。`event_log`・SQLite `elicitations` テーブル・サーバーから配信される全 WebSocket フレーム（`snapshot` / `delta`）・Web Storage には `"[REDACTED]"` プレースホルダのみを記録する。
 
 ---
 
 ## 2. ロール別内蔵 MCP ブリッジ仕様（`stdio <-> UDS 0600`）
 
-TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding・URL トークンログ残留リスクがあるため使用しない。4エンジンすべてが必須対応する **`stdio` MCP** 一本に統一する。
+TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding・URL トークンログ残留リスクがあるため使用しない。4エンジンすべてが必須対応する `stdio` MCP 一本に統一する。
 
 Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 以上、TS は 24 以上）を優先し、見つからない場合は `ELECTRON_RUN_AS_NODE=1` を使う。CLI は標準入力の終了または標準出力の `EPIPE` で終了する。
 
 ### 2.1 接続と認可の仕組み
 1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。**`ANYPROJECTS_CONTROL_SOCK` には Desktop 制御用の `control.sock` ではなく、MCP 専用の `mcp.sock`（`0600`）を渡す**ことで、MCP トークンしか持たないエージェントプロセスからデーモン制御（`drain` / `shutdown`）を物理的に隔離する。
 2. `apps/server` はトークンから `(projectId, threadId, role, trustLevel)` を解決し、ロールに応じたツール一覧（`tools/list`）のみを公開・認可する。**ツール引数でエージェントが自己申告する `threadId` 等は認可に使わない。**
-3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合（`_meta` / `mcp__anyprojects__*` 等のツール名に加え、Antigravity 等の `call_mcp_tool` / `list_resources` / `read_resource` ラッパーの `rawInput.ServerName` を含む）、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示承認ゲートへ入れる。
-4. エンジンごとの MCP タイムアウト差を踏まえ、**すべての内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計**とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
+3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合（`_meta` / `mcp__anyprojects__*` 等のツール名に加え、Antigravity 等の `call_mcp_tool` / `list_resources` / `read_resource` ラッパーの `rawInput.ServerName` を含む）、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示的な承認待ちにする。
+4. エンジンごとの MCP タイムアウト差を踏まえ、すべての内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
 
 #### Chat のツールと所属変更
 
@@ -83,9 +83,9 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `git_diff` | `{ repoId?, baseRef, targetRef?, path?, statOnly?, maxBytes? }` | 2つの ref / コミット / チェックポイント間の差分を読み取り専用で返す（オプションインジェクション・パストラバーサルを拒否し、`maxBytes` 上限で切り詰め） |
 | `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | Coordinator に `ls` / `find` を許さない代替として、シンボリックリンクを追跡せず接続リポジトリ（未接続時はプロジェクト Workspace）配下のファイル一覧を件数・深さ・時間上限付きで返す |
 | `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | Coordinator に `rg` / `grep` を許さない代替として、リテラル部分一致（バイナリ・256KB超・シンボリックリンク・ハードリンク除外）でテキスト検索し、`{ file, line, text }` を上限付きで返す |
-| `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在版と本文を返す |
+| `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在のバージョンと本文を返す |
 | `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | 追記型ドキュメントに ID 付きエントリを追加し、新 `contextVersion` を返す |
-| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | 楽観ロック付きでセクションを更新。版不一致時は最新本文と現在版を返して再試行させる（`goal` はユーザー専用のため更新不可） |
+| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | 楽観ロック付きでセクションを更新。バージョン不一致時は最新本文と現在のバージョンを返して再試行させる（`goal` はユーザー専用のため更新不可） |
 | `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | Worker から上がった `propose_context_update` を承認して Shared Context に反映、または却下する |
 
 ### 2.3 Worker ロール公開ツール一覧
@@ -105,10 +105,10 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 ## 3. Coordinator の 4層 Read-Only 防御と Permission ポリシー
 
 ### 3.1 Coordinator のファイル書き換え防止（4層防御）
-1. **エンジン別プロファイル制限**: Write / Edit / Bash ツールを起動オプションまたはセッション設定で無効化（Codex は read-only sandbox を適用）。
-2. **作業場所の分離**。Git 接続時は `<dataDir>/worktrees/<projectId>/coordinator-ro-<repoId>` の detached HEAD で動かし、ターン終了時に意図しない変更を破棄して違反を記録する。Git なしでは専用の Workspace を使う。いずれもエンジンの読み取り専用設定と権限判定を適用する。
-3. **ACP Permission ハンドラ強制**: `"anyprojects"` MCP（`call_mcp_tool` 等のラッパー経由を含む）は自動許可し、`"anyprojects"` 以外の外部 MCP ツールは `trusted` ターンでは自動許可、`untrusted` ターンでは `tool_kind` によらず人間の明示承認（`escalate`）へ回す。ホストツールは `tool_kind` が `read` / `search` / `think` のみ自動許可し、それ以外（`edit` / `delete` / `move` / シェル `execute` 等）は機械的に `deny` を返す。なお、明示 `name` を持たず `title` にフォールバックしたツール名は MCP 判定に使わない。
-4. **アクティビティ連動ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、無通信/停滞 90秒または 1ターン絶対上限 240秒（同期フォーム質問・承認待ち中は一時停止）を超過したら警告または委譲促進を行う。
+1. エンジン別プロファイル制限: Write / Edit / Bash ツールを起動オプションまたはセッション設定で無効化（Codex は read-only sandbox を適用）。
+2. 作業場所の分離。Git 接続時は `<dataDir>/worktrees/<projectId>/coordinator-ro-<repoId>` の detached HEAD で動かし、ターン終了時に意図しない変更を破棄して違反を記録する。Git なしでは専用の Workspace を使う。いずれもエンジンの読み取り専用設定と権限判定を適用する。
+3. ACP Permission ハンドラ強制: `"anyprojects"` MCP（`call_mcp_tool` 等のラッパー経由を含む）は自動許可し、`"anyprojects"` 以外の外部 MCP ツールは `trusted` ターンでは自動許可、`untrusted` ターンでは `tool_kind` によらず人間の明示承認（`escalate`）へ回す。ホストツールは `tool_kind` が `read` / `search` / `think` のみ自動許可し、それ以外（`edit` / `delete` / `move` / シェル `execute` 等）は機械的に `deny` を返す。なお、明示 `name` を持たず `title` にフォールバックしたツール名は MCP 判定に使わない。
+4. アクティビティ連動ターン予算: Coordinator が自分で長時間のコード読解に没頭しないよう、無通信/停滞 90秒または 1ターン絶対上限 240秒（同期フォーム質問・承認待ち中は一時停止）を超過したら警告または委譲促進を行う。
 
 ### 3.2 Worker / Chat の Permission ポリシー
 
@@ -122,26 +122,26 @@ Project Settings と Coordinator の Composer でプロジェクト既定値を�
 Coordinator と readOnly スレッドの非読取ホスト操作は常に拒否する。外部 Subscription 等による untrusted ターンや信頼度未指定時には緩和せず、変更、実行、外部 MCP は承認に回す。内蔵 MCP の Worker 起動には §2 の承認規則が適用される。
 
 #### standard のファイル操作と承認要求
-* **自動許可（`trusted` ターン）**: 自身の割り当て `worktree_path` または専用 Workspace 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
-* **人間への非同期承認要求**（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信、および **`trustLevel = "untrusted"` ターン（承認済み外部 Subscription 由来 Worker を含む）におけるファイル変更・外部通信**（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。
+* 自動許可（`trusted` ターン）: 自身の割り当て `worktree_path` または専用 Workspace 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
+* 人間への非同期承認要求（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信、および `trustLevel = "untrusted"` ターン（承認済み外部 Subscription 由来 Worker を含む）におけるファイル変更・外部通信（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。
 
 ---
 
 ## 4. 3チャネル注入・`PromptComposer`・コンテキスト引き継ぎパケット
 
 ### 4.1 3チャネル注入戦略
-`codex-acp` と `grok` が `systemPrompt` capability を持たないため、以下の3チャネルで全4エンジン均一に規律と記憶を維持する：
-1. **Role Contract（400 tokens 以内）**: MCP サーバーの `instructions` と各 MCP ツールの `description`（コンテキスト圧縮で消えない最強チャネル）＋ 初回ターンプリアンブル（および N=8 ターンごとの定期再掲、`agy` のみ `systemPrompt.append` にも追加）。
-2. **Context Snapshot**: `goal` / `architecture` と直近の重要 `decisions` を、初回ターンは全量、以降は `engine_sessions.context_version_injected < currentVersion` のときのみ差分としてターンプリアンブルに付与（`turns.preamble_blob_sha256` に保存し、チャット UI には表示しない）。
-3. **詳細 Pull**: `discoveries` 全文などは `read_shared_context` でオンデマンド取得。
+`codex-acp` と `grok` が `systemPrompt` capability を持たないため、以下の3チャネルで全4エンジン均一に規律と記憶を維持する。
+1. Role Contract（400 tokens 以内）: MCP サーバーの `instructions` と各 MCP ツールの `description`（コンテキスト圧縮で消えない最強チャネル）＋ 初回ターンプリアンブル（および N=8 ターンごとの定期再掲、`agy` のみ `systemPrompt.append` にも追加）。
+2. Context Snapshot: `goal` / `architecture` と直近の重要 `decisions` を、初回ターンは全量、以降は `engine_sessions.context_version_injected < currentVersion` のときのみ差分としてターンプリアンブルに付与（`turns.preamble_blob_sha256` に保存し、チャット UI には表示しない）。
+3. 詳細 Pull: `discoveries` 全文などは `read_shared_context` でオンデマンド取得。
 
 ### 4.2 Handoff Packet（異種エンジン Failover / Rehydration 仕様）
-エンジン切り替え時・`session/resume` 失効時・異種エンジン `/fork` 時は、LLM を使わず `main.db` と Git Checkpoint Ref から以下の5セクションを決定的に合成して新セッションの初回プロンプトに渡す：
-1. **Role Contract & Shared Context Snapshot**（バージョン固定）
-2. **Task Definition**（元タスクの指示と受け入れ条件）
-3. **Conversation Digest**（ユーザー発話は全件逐語、アシスタント発話は直近3ターンのみ逐語＋それ以前は `checkpoint` 要約、Tool Call はツール名と対象パス履歴のみ。エンジンのトークン上限を超える長大ログは一時ファイルに書き出してパス参照にする）
-4. **Filesystem State**（`git diff <base_commit>...<latest_checkpoint_ref> --stat` と現在の未コミット `git status --short`）
-5. **Resume Instruction**（最後の `checkpoint.nextSteps` と、中断復帰時は「まず `git status` と現在のファイル状態を確認してから続行せよ」という照合指示）
+エンジン切り替え時・`session/resume` 失効時・異種エンジン `/fork` 時は、LLM を使わず `main.db` と Git Checkpoint Ref から以下の5セクションを決定的に合成して新セッションの初回プロンプトに渡す。
+1. Role Contract & Shared Context Snapshot（バージョン固定）
+2. Task Definition（元タスクの指示と受け入れ条件）
+3. Conversation Digest（ユーザー発話は全件逐語、アシスタント発話は直近3ターンのみ逐語＋それ以前は `checkpoint` 要約、Tool Call はツール名と対象パス履歴のみ。エンジンのトークン上限を超える長大ログは一時ファイルに書き出してパス参照にする）
+4. Filesystem State（`git diff <base_commit>...<latest_checkpoint_ref> --stat` と現在の未コミット `git status --short`）
+5. Resume Instruction（最後の `checkpoint.nextSteps` と、中断復帰時は「まず `git status` と現在のファイル状態を確認してから続行せよ」という照合指示）
 
 ### 4.3 Brief Packet（`/btw` 直接起動仕様）
 1. Worker Role Contract
