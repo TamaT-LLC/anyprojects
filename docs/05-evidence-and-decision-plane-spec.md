@@ -1,3 +1,5 @@
+[English](./en/05-evidence-and-decision-plane-spec.md) | 日本語
+
 # 05. Evidence Plane & Cognitive-Compression Orchestrator 設計仕様書
 
 本書は **AnyProjects (`anyprojects` / `anyp`)** の Phase 7 / Phase 7.5 / Phase 8 / Phase 9 にわたる正本設計仕様書である。Phase 0〜6 で確立したローカルファースト実行基盤（Pure Orchestrator・3層永続化・不可視 Git Checkpoint・異種4エンジン ACP・E2EE Mobile Companion）の上に、**独立検証基盤（Evidence Plane）**・**認知負荷圧縮型オーケストレーター（Decision Queue & Static Execution Plan）**・**成果物メディア基盤（Media Artifact Plane）** を統合する。
