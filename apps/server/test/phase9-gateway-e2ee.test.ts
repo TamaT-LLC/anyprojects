@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,7 +19,7 @@ import {
   type MediaArtifact,
   type ServerFrame,
 } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ClientOptions, WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
@@ -742,6 +742,72 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       if (frame.t !== "filePreview.result") throw new Error("Missing preview result");
       return frame.result;
     };
+    const folder = makeTempDir("preview-folder-");
+    const projectId = "preview-project";
+    const worktreePath = join(harness.dir, "worktrees", projectId, "preview-coordinator");
+    mkdirSync(worktreePath, { recursive: true });
+    const state = harness.commandQueue.getState();
+    const previewState = vi.spyOn(harness.commandQueue, "getState").mockReturnValue({
+      ...state,
+      repositories: {
+        ...state.repositories,
+        folder: {
+          id: "folder",
+          projectId,
+          rootPath: folder,
+          kind: "folder",
+          defaultBaseBranch: "",
+          isPrimary: false,
+        },
+      },
+      worktrees: {
+        ...state.worktrees,
+        "preview-coordinator": {
+          threadId: "preview-coordinator",
+          repoId: "preview-repo",
+          worktreePath,
+          branchName: null,
+          baseBranch: "main",
+          baseCommit: "base",
+        },
+      },
+    });
+    const open = { kind: "open", projectId, path: join(rootPath, "main.ts") } as const;
+    for (const [index, root] of [rootPath, folder, worktreePath].entries()) {
+      const action = { ...open, path: join(root, "main.ts") };
+      const text = `日本語の本文${index}`;
+      writeFileSync(action.path, text);
+      const expected = {
+        kind: "direct",
+        file: { text, relativePath: "main.ts", startLine: 1, totalLines: 1, truncated: false },
+      };
+      expect(await localCall(`open-local-${index}`, action)).toMatchObject(expected);
+      phone.sendFrame({ t: "clientPresence", foreground: false });
+      expect(await remoteCall(phone, `background-${index}`, action)).toEqual({
+        kind: "unavailable",
+        reason: "forbidden",
+      });
+      phone.sendFrame({ t: "clientPresence", foreground: true });
+      expect(await remoteCall(phone, `open-phone-${index}`, action)).toMatchObject(expected);
+    }
+    const denied = { kind: "unavailable", reason: "forbidden" };
+    expect(await remoteCall(supervisor, "supervisor-open", open)).toEqual(denied);
+    expect(await localCall("other-project", { ...open, projectId: "other" })).toEqual(denied);
+    const issued = harness.pairing.issueToken({ deviceName: "Browser", scope: "full" });
+    const browser = await TestWsClient.connect(harness.gateway.baseWsUrl, {
+      headers: {
+        Authorization: `Bearer ${issued.token}`,
+        "X-Forwarded-Proto": "https",
+        Host: "mac.tail999.ts.net",
+      },
+    });
+    cleanups.push(() => browser.close());
+    browser.send({ t: "clientPresence", foreground: true });
+    browser.send({ t: "subscribe", projectId, liveThreads: [] });
+    await browser.waitFor((f) => f.t === "snapshot");
+    browser.send({ t: "filePreview.request", requestId: "direct-browser", action: open });
+    expect(await browser.waitFor(result("direct-browser"))).toMatchObject({ result: denied });
+    previewState.mockRestore();
     const share = {
       kind: "share" as const,
       projectId: "preview-project",
@@ -797,6 +863,12 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     expect(await remoteCall(phone, "after-revocation", { kind: "read", id: newId })).toEqual({
       kind: "unavailable",
     });
+    const closed = phone.waitForClose();
+    harness.pairing.revokeDevice(phone.deviceId);
+    if (phone.ws.readyState === WebSocket.OPEN)
+      phone.sendFrame({ t: "filePreview.request", requestId: "revoked-open", action: open });
+    await closed;
+    expect(phone.frames.some(result("revoked-open"))).toBe(false);
   });
 
   it("enforces immutable deliveryTransport, isolates SnapshotBroadcastCache, and enforces INV-MED-001", async () => {

@@ -64,8 +64,8 @@
 - Bombadil の検査項目: `threePaneShellIntegrity`、`workerCountsMatchSidebar`、`noJavascriptLinks`、`noDuplicateMessageIds`、`noNaNOrUndefinedText`、`streamingTurnConverges`、`connectionConvergesToConnected`、`reachesConnectedWorkspaceShell`、`exercisesPromptAndStreaming`。
 - 先行表示と統合の不変条件: クライアントが `userMessageId`（ULID）を生成してカードを先に挿入する。サーバーから `message.started` が同じ `id` で届くと `store.ts` がその場で統合するため、`noDuplicateMessageIds` に違反しない。
 - 完了時のちらつき防止: `message.completed` は UTF-16 の長さ `len` を含む。`existing.text.length === op.len` なら `store.ts` は `status` だけを切り替えて `text` を書き換えない。長さが異なる場合は `requestBody` を送る。
-- ホストのファイル参照: Markdown 内で `file:///` から始まるパスは、ホスト側のパスを操作できる短いファイル名として表示する。検証済みのプロジェクトルートに GitHub PR が関連付けられていれば既定ブランチのコピーも開ける。ブラウザの `file:` への移動、アップロード、デーモンによるファイル読み取りは行わない。
-- Mac から共有するテキストのスナップショット: 登録済みプロジェクトのチャットで参照する UTF-8 ファイル（最大12 KiB）を Mac で選び、ペアリング済みの Full 端末を明示的に1台指定する。スマートフォンは認証済み E2EE 接続で保存済みコピーの引用行を開ける。本文と許可はメモリだけに保持し、1時間後またはデーモン再起動時に失効する。明示的な取り消しもできる。パス指定の読み取りや HTTP ダウンロードは行わない。開いたプレビューは最長5分で失効する。通信中断時は表示中のものだけを最大30秒維持し、オフラインで新たに開いたり開き直したりはできない。バックグラウンド移行、閉じる操作、取り消し、期限切れ、再接続後の認証失敗でプレビューを消す。
+- ファイル参照はファイル名と行範囲を示すチップ1個で表示する。プロジェクト内のローカル接続と E2EE の Full 端末は、タップすると同期完了後にコードと行番号を表示し、指定行を強調する。ダイアログでパスをコピーでき、解決済みの GitHub リンクも開ける。
+- 単体 Chat や閲覧専用の接続では、チップから GitHub を開くか、リンクがない場合はパスを表示してコピーする。ブラウザで `file:` に移動しない。
 - XSS 対策: `parseInlineMarkdown` は `https://`、`http://`、`mailto:` だけを許可する。`javascript:`、`vbscript:`、`data:text/html` のリンクはすべてプレーンテキストのまま表示する。
 - 再読み込みと初期表示の待ち時間: 初回移動または `Reload` の直後は WebSocket が `connecting` から `connected` に移る。操作候補には `[1, "Wait"]` を `weighted([...])` 内に残し、接続の成立を `always(now(...).implies(eventually(...).within(5, "seconds")))` で確認する。
 

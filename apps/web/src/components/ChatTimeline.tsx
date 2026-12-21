@@ -80,7 +80,7 @@ import {
   createElicitationDraftManager,
   formatSettledElicitationSummary,
 } from "../elicitation-form.js";
-import type { LocalFileReference } from "../file-references.js";
+import type { FilePreviewTarget, LocalFileReference } from "../file-references.js";
 import { t as tr } from "../i18n/index.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
@@ -428,7 +428,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onOpenTour: () => void;
   readonly onRequestCreateProject?: (connect: boolean) => void;
   readonly repositories: readonly ProjectRepository[];
-  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
+  readonly onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly transfer?: Transfer | undefined;
   readonly uploadThreadId?: string | undefined;
@@ -473,7 +473,7 @@ export interface ChatTimelineProps extends ProjectActions {
 function MessageCard(props: {
   transfer: Transfer | undefined;
   target: Target | undefined;
-  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
+  readonly onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   item: MessageItem;
   isPendingAck: boolean;
@@ -560,7 +560,7 @@ function MessageCard(props: {
             turnId={props.item.turnId}
             resolveMediaArtifact={props.resolveMediaArtifact}
             resolveFileReferenceUrl={props.resolveFileReferenceUrl}
-            renderSharedFilePreview={props.renderSharedFilePreview}
+            onPreviewFile={props.onPreviewFile}
             mediaSession={props.mediaSession}
             mediaDeliveryMode={props.mediaDeliveryMode}
           />
@@ -2045,7 +2045,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                     item={msg() as MessageItem}
                                     isPendingAck={isPendingMessage(itemId)}
                                     resolveFileReferenceUrl={props.resolveFileReferenceUrl}
-                                    renderSharedFilePreview={props.renderSharedFilePreview}
+                                    onPreviewFile={props.onPreviewFile}
                                     resolveMediaArtifact={(src) =>
                                       resolveTurnMediaArtifact(
                                         turnMediaByTurnId().get((msg() as MessageItem).turnId),

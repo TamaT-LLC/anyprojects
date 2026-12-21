@@ -461,3 +461,17 @@
 .ap-md-file-path .ap-md-inline-code {
   user-select: text;
 }
+
+.ap-md-file-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0.2em 0.55em;
+  text-align: start;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+.ap-md-file-chip:hover,
+.ap-md-file-chip:focus-visible {
+  border-color: var(--blue);
+  background: rgba(96, 165, 250, 0.16);
+}

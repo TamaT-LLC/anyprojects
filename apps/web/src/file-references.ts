@@ -9,6 +9,10 @@ export interface LocalFileReference {
   readonly line: string;
 }
 
+export interface FilePreviewTarget extends LocalFileReference {
+  readonly githubUrl: string | null;
+}
+
 export function parseLocalFileReference(href: string): LocalFileReference | null {
   const match = /^file:\/\/(\/[^?#]+)(?:#([^?]*))?$/i.exec(href.trim());
   if (!match?.[1] || /%(?:2f|5c)/i.test(match[1])) return null;

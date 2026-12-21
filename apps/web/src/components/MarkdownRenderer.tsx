@@ -5,7 +5,6 @@ import {
   createSignal,
   For,
   Index,
-  type JSX,
   Match,
   on,
   onCleanup,
@@ -13,7 +12,8 @@ import {
   Switch,
 } from "solid-js";
 import { type HighlightedLines, resolveShikiLang } from "../diff-parser.js";
-import type { LocalFileReference } from "../file-references.js";
+import type { FilePreviewTarget, LocalFileReference } from "../file-references.js";
+import { t as tr } from "../i18n/index.js";
 import {
   getAllMarkdownBlocks,
   type IncrementalParseState,
@@ -35,7 +35,7 @@ const MAX_HIGHLIGHT_LINES = 1000;
 const COPY_FEEDBACK_MS = 1600;
 
 export interface MarkdownMediaContext {
-  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
+  readonly onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
   readonly mediaSession?: MediaSessionManager | undefined;
@@ -80,66 +80,71 @@ function CheckIcon() {
 }
 
 function FileReferenceView(props: {
-  label: string;
   reference: LocalFileReference;
   href: string | null;
-  renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
+  onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
 }) {
   const [showPath, setShowPath] = createSignal(false);
-  const [copyStatus, setCopyStatus] = createSignal("");
+  const [copyStatus, setCopyStatus] = createSignal<"Copied" | "Select the path to copy it" | null>(
+    null,
+  );
   const target = () => props.reference.path;
-  const caption = () => props.label + (props.reference.line ? `#${props.reference.line}` : "");
+  const caption = () =>
+    target().split("/").at(-1) + (props.reference.line ? `#${props.reference.line}` : "");
   createEffect(
     on(target, () => {
       setShowPath(false);
-      setCopyStatus("");
+      setCopyStatus(null);
     }),
   );
   const copyPath = async () => {
     const path = target();
     try {
       await navigator.clipboard.writeText(path);
-      if (target() === path) setCopyStatus("Path copied");
+      if (target() === path) setCopyStatus("Copied");
     } catch {
       if (target() === path) setCopyStatus("Select the path to copy it");
     }
   };
   return (
     <span class="ap-md-file-reference">
-      <Show when={props.href}>
+      <Show
+        when={!props.onPreviewFile && props.href}
+        fallback={
+          <button
+            type="button"
+            class="ap-md-file-chip ap-md-inline-code"
+            aria-haspopup={props.onPreviewFile ? "dialog" : undefined}
+            aria-expanded={props.onPreviewFile ? undefined : showPath()}
+            onClick={() =>
+              props.onPreviewFile
+                ? props.onPreviewFile({ ...props.reference, githubUrl: props.href })
+                : setShowPath(!showPath())
+            }
+          >
+            {caption()}
+          </button>
+        }
+      >
         {(href) => (
           <a
             href={href()}
             target="_blank"
             rel="noopener noreferrer"
-            class="ap-md-link"
-            aria-label={`Open ${caption()} on GitHub (default branch)`}
+            class="ap-md-file-chip ap-md-inline-code"
           >
-            <code class="ap-md-inline-code">{caption()}</code>{" "}
-            <small>GitHub (default branch) ↗</small>
+            {caption()} ↗
           </a>
         )}
       </Show>
-      <button
-        type="button"
-        class="ap-md-file-path-toggle"
-        aria-expanded={showPath()}
-        onClick={() => setShowPath(!showPath())}
-        aria-label={(showPath() ? "Hide host path for " : "Show host path for ") + caption()}
-      >
-        <Show when={!props.href} fallback="Host path">
-          <code class="ap-md-inline-code">{caption()}</code> <small>Host path</small>
-        </Show>
-      </button>
-      {props.renderSharedFilePreview?.(props.reference)}
-      <Show when={showPath()}>
+      <Show when={!props.onPreviewFile && !props.href && showPath()}>
         <span class="ap-md-file-path">
           <code class="ap-md-inline-code">{target()}</code>
           <button type="button" class="ap-md-file-path-toggle" onClick={() => void copyPath()}>
-            Copy path
+            {tr("Copy path")}
           </button>
           <Show when={copyStatus()}>
-            <small role="status">{copyStatus()}</small>
+            {(message) => <small role="status">{tr(message())}</small>}
           </Show>
         </span>
       </Show>
@@ -211,10 +216,9 @@ function InlineTokenView(props: {
             label()
           ) : (
             <FileReferenceView
-              label={label()}
               reference={t().reference}
               href={props.media?.resolveFileReferenceUrl?.(t().reference) ?? null}
-              renderSharedFilePreview={props.media?.renderSharedFilePreview}
+              onPreviewFile={props.media?.onPreviewFile}
             />
           );
         }}
@@ -817,7 +821,7 @@ function BlockView(props: {
 }
 
 export interface MarkdownRendererProps {
-  readonly renderSharedFilePreview?: ((reference: LocalFileReference) => JSX.Element) | undefined;
+  readonly onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly text: string;
   readonly streaming?: boolean;
@@ -847,7 +851,9 @@ export function MarkdownRenderer(props: MarkdownRendererProps) {
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const mediaContext: MarkdownMediaContext = {
-    renderSharedFilePreview: (file) => props.renderSharedFilePreview?.(file),
+    get onPreviewFile() {
+      return props.onPreviewFile;
+    },
     resolveFileReferenceUrl: (file) => props.resolveFileReferenceUrl?.(file) ?? null,
     resolveMediaArtifact: (src: string) => {
       if (props.resolveMediaArtifact) {

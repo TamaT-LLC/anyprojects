@@ -47,6 +47,105 @@ describe("WorkspaceWsClient", () => {
     vi.useRealTimers();
   });
 
+  it("初回・再接続・復帰時は購読と直接プレビューに表示状態の通知が先行する", async () => {
+    const doc = Object.assign(new EventTarget(), { hidden: false });
+    vi.stubGlobal("document", doc);
+    const visibility = (hidden: boolean) => {
+      doc.hidden = hidden;
+      doc.dispatchEvent(new Event("visibilitychange"));
+    };
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const sockets: MockWebSocket[] = [];
+    const projectId = "p";
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: projectId,
+      requireFreshMobileSnapshot: true,
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    const foreground = { t: "clientPresence", foreground: true };
+    const background = { t: "clientPresence", foreground: false };
+    const open = { kind: "open", projectId, path: "/repo/main.ts" } as const;
+    let seq = 0;
+    const confirmAndOpen = async (ws: MockWebSocket) => {
+      const sub = ws.sent.at(-1);
+      if (sub?.t !== "subscribe") throw new Error("購読要求がありません");
+      expect(ws.sent.at(-2)).toEqual(foreground);
+      expect(client.isMobileWorkspaceCurrent()).toBe(false);
+      ws.simulateMessage({
+        t: "snapshot",
+        epoch: "ep",
+        seq: ++seq,
+        ...(sub.requestId ? { requestId: sub.requestId } : {}),
+        state: {
+          projectId,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+          authContext: { mode: "remote", scope: "full", deviceId: "d", deviceName: "phone" },
+          mediaDeliveryMode: "e2ee_chunk",
+        },
+      });
+      expect(client.isMobileWorkspaceCurrent()).toBe(true);
+      // 復帰と前後してネイティブ側から古い非表示通知が届いた場合も検証する。
+      client.setClientPresence(false);
+      const result = client.requestFilePreview(open);
+      const frame = ws.sent.at(-1);
+      if (frame?.t !== "filePreview.request") throw new Error("直接プレビュー要求がありません");
+      expect(frame.action).toEqual(open);
+      expect(ws.sent.at(-2)).toEqual(foreground);
+      ws.simulateMessage({ t: "filePreview.revoked", id: "legacy" });
+      ws.simulateMessage({
+        t: "filePreview.result",
+        requestId: frame.requestId,
+        result: { kind: "unavailable", reason: "not_found" },
+      });
+      expect(await result).toEqual({ kind: "unavailable", reason: "not_found" });
+    };
+    try {
+      const first = sockets[0];
+      if (!first) throw new Error("初回接続がありません");
+      first.simulateOpen();
+      await confirmAndOpen(first);
+      visibility(true);
+      expect(await client.requestFilePreview(open)).toEqual({
+        kind: "unavailable",
+        reason: "forbidden",
+      });
+      expect(first.sent.at(-1)).toEqual(background);
+      visibility(false);
+      expect(await client.requestFilePreview(open)).toEqual({
+        kind: "unavailable",
+        reason: "forbidden",
+      });
+      await confirmAndOpen(first);
+      client.reconnectNow();
+      const second = sockets[1];
+      if (!second) throw new Error("再接続がありません");
+      second.simulateOpen();
+      await confirmAndOpen(second);
+      visibility(true);
+      client.reconnectNow();
+      const hidden = sockets[2];
+      if (!hidden) throw new Error("非表示中の接続がありません");
+      hidden.simulateOpen();
+      expect(hidden.sent[0]).toEqual(background);
+      visibility(false);
+      await confirmAndOpen(hidden);
+    } finally {
+      client.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("holds mobile writes until a new snapshot after socket open and foreground resume", () => {
     const visibility = new EventTarget();
     const doc = Object.assign(visibility, { hidden: false });
@@ -105,7 +204,10 @@ describe("WorkspaceWsClient", () => {
           optionId: "approve",
         }).sent,
       ).toBe(false);
-      expect(first.sent).toEqual([{ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] }]);
+      expect(first.sent).toEqual([
+        { t: "clientPresence", foreground: true },
+        { t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] },
+      ]);
       first.simulateMessage(snapshot(CHAT_SCOPE, 1));
       expect(client.isMobileWorkspaceCurrent()).toBe(true);
       expect(client.mobileLastConfirmedAt()).toBeTypeOf("number");
@@ -134,7 +236,11 @@ describe("WorkspaceWsClient", () => {
       expect(resumeSubscribe.lastSeq).toBeUndefined();
       // Duplicate visible events coalesce without sending duplicate probes
       visibility.dispatchEvent(new Event("visibilitychange"));
-      expect(first.sent).toHaveLength(sentBeforeResume + 1);
+      expect(first.sent.slice(sentBeforeResume)).toEqual([
+        { t: "clientPresence", foreground: true },
+        resumeSubscribe,
+        { t: "clientPresence", foreground: true },
+      ]);
 
       // Unrelated project, mismatched requestId, or synchronous pre-resume snapshot must NOT lift barrier
       first.simulateMessage(snapshot("other", 3, resumeSubscribe.requestId));
