@@ -26,6 +26,7 @@ interface MarkdownTestHarness {
   readonly root: TestTreeNode;
   readonly setText: (next: string) => void;
   readonly setStreaming: (next: boolean) => void;
+  readonly loads: string[];
   readonly enablePreview: (language: string, open: (action: unknown) => Promise<unknown>) => void;
   readonly ready: () => void;
   readonly dispose: () => void;
@@ -144,6 +145,7 @@ async function mountMarkdownRendererInSolid(
     export function mount(initialText, initialStreaming, highlightClient, resolveFileReferenceUrl) {
       let dispose = () => {};
       const root = createElement("div");
+      const loads=[];
       const [preview,setPreview]=createSignal();
       const [status,setStatus]=createSignal("syncing");
       const [target,setTarget]=createSignal();
@@ -174,15 +176,15 @@ async function mountMarkdownRendererInSolid(
         portal.parent=root;
         insert(portal,()=>target() && createComponent(MediaUiContext.Provider,{
  value:{mediaDeliveryMode:()=>"e2ee_chunk",mediaSession:{
- registerMountedView:()=>()=>{}, isRevealed:()=>false,canAutoLoad:()=>false,
- loadArtifact:async(artifact,options)=>({status:"ready",url:options.openTarget.path})
+ registerMountedView:()=>()=>{},reveal:()=>{}, isRevealed:()=>false,canAutoLoad:()=>false,
+ loadArtifact:async(artifact,options)=>{loads.push(artifact.id);return {status:"ready",url:options.openTarget.path}}
  }},
  get children(){return createComponent(SharedFilePreview,{
           target:target(), projectId:"project",get status(){return status();},onOpen:preview(),onClose:()=>setTarget(undefined)
  });}
         }));
       });
-      return { root, setText, setStreaming, dispose,enablePreview,ready:()=>setStatus("ready") };
+      return { root,loads, setText, setStreaming, dispose,enablePreview,ready:()=>setStatus("ready") };
     }
   `;
 
@@ -404,7 +406,12 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
           .mockResolvedValueOnce({ kind: "media", artifact, target })
           .mockResolvedValueOnce({
             kind: "media",
-            artifact: { ...artifact, trustLevel: "untrusted" },
+            artifact: {
+              ...artifact,
+              id: "worker-clip",
+              threadId: "worker",
+              trustLevel: "untrusted",
+            },
             target,
           })
           .mockResolvedValueOnce({ kind: "unavailable", reason: "outside_project" });
@@ -426,11 +433,14 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
         click("movie.mp4");
         await Promise.resolve();
         expect(collectElementsByTag(harness.root, "video")).toHaveLength(0);
-        expect(
-          collectElementsByTag(harness.root, "button").some(
-            (n) => n.props["data-untrusted-media-gate"] === "true",
-          ),
-        ).toBe(true);
+        const gate = collectElementsByTag(harness.root, "button").find(
+          (n) => n.props["data-untrusted-media-gate"] === "true",
+        );
+        if (!gate) throw new Error("開示ボタンがありません");
+        expect(harness.loads).toEqual(["movie"]);
+        (gate.props["onClick"] as () => void)();
+        await vi.waitFor(() => expect(collectElementsByTag(harness.root, "video")).toHaveLength(1));
+        expect(harness.loads).toEqual(["movie", "worker-clip"]);
         click(close);
         click("movie.mp4");
         await Promise.resolve();

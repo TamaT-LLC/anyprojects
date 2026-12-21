@@ -337,6 +337,7 @@ export class MediaTranscoder {
   async transcodeWebmToMp4(options: {
     readonly sha256: string;
     readonly inputPath?: string;
+    readonly writeVerifiedInput?: (destination: string) => Promise<void>;
     readonly signal?: AbortSignal;
   }): Promise<TranscodeResult> {
     if (this.closed) {
@@ -410,6 +411,7 @@ export class MediaTranscoder {
         cachePath,
         ffmpegPath,
         combinedSignal,
+        options.writeVerifiedInput,
       );
     })();
     this.inFlightBySha256.set(options.sha256, job);
@@ -464,8 +466,9 @@ export class MediaTranscoder {
     cachePath: string,
     ffmpegPath: string,
     signal?: AbortSignal,
+    writeVerifiedInput?: (destination: string) => Promise<void>,
   ): Promise<TranscodeResult> {
-    if (!inputPath || !existsSync(inputPath)) {
+    if (!writeVerifiedInput && (!inputPath || !existsSync(inputPath))) {
       return {
         ok: false,
         reason: "failed",
@@ -495,7 +498,11 @@ export class MediaTranscoder {
       transcodeTmpDir = await mkdtemp(join(realTmpRoot, "anyprojects-transcode-"));
       await chmod(transcodeTmpDir, 0o700);
       const realTmpDir = realpathSync(transcodeTmpDir);
-      const realInputPath = resolveRealpathOrAncestor(inputPath);
+      // 変換キャッシュを再確認した後にだけ、検証済みの入力を専用ディレクトリへコピーする。
+      const realInputPath = writeVerifiedInput
+        ? join(realTmpDir, "input.webm")
+        : resolveRealpathOrAncestor(inputPath);
+      if (writeVerifiedInput) await writeVerifiedInput(realInputPath);
       const tmpOutPath = join(realTmpDir, `${sha256}.mp4`);
 
       const sbpl = buildTranscoderSbplProfile({

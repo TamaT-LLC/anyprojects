@@ -52,6 +52,7 @@ export interface MediaTicketClaims {
   readonly targetKind: MediaTicketTarget["kind"];
   readonly targetId: string;
   readonly sha256: string;
+  readonly fileVersion?: string;
   readonly preferMp4: boolean;
   readonly exp: number;
   readonly threadId?: string;
@@ -64,6 +65,7 @@ export interface MediaTicketSignInput {
   readonly principal: MediaTicketPrincipal;
   readonly target: MediaTicketTarget;
   readonly sha256: string;
+  readonly fileVersion?: string;
   readonly threadId?: string;
   readonly nowMs?: number;
   readonly ttlMs?: number;
@@ -83,6 +85,7 @@ export interface MediaResolvedTarget {
   readonly mimeType: string;
   readonly byteLength: number;
   readonly sha256: string;
+  readonly fileVersion?: string;
   readonly projectId: string | null;
   readonly threadId: string;
   readonly transcoded?: boolean;
@@ -112,7 +115,7 @@ export interface MediaGatewayBackend {
   resolveTarget(
     authContext: RemoteAuthContext,
     target: MediaTicketTarget,
-    options?: { readonly preferMp4?: boolean },
+    options?: { readonly preferMp4?: boolean; readonly fileVersion?: string },
   ): Promise<MediaResolveResult> | MediaResolveResult;
   listHistory?(
     threadId: string,
@@ -181,6 +184,12 @@ function parseClaims(raw: unknown): MediaTicketClaims | null {
   const repoId = raw["repoId"];
   const path = raw["path"];
   const projectId = raw["projectId"];
+  const fileVersion = raw["fileVersion"];
+  if (
+    fileVersion !== undefined &&
+    (!isNonEmptyString(fileVersion) || !/^[a-f0-9]{64}$/.test(fileVersion))
+  )
+    return null;
   if (
     targetKind === "project_file" &&
     (!isNonEmptyString(projectId) ||
@@ -209,6 +218,7 @@ function parseClaims(raw: unknown): MediaTicketClaims | null {
     exp,
     ...(threadId !== undefined ? { threadId } : {}),
     ...(repoId !== undefined ? { repoId } : {}),
+    ...(fileVersion !== undefined ? { fileVersion } : {}),
     ...(isNonEmptyString(projectId) ? { projectId } : {}),
     ...(path !== undefined ? { path } : {}),
   };
@@ -286,6 +296,7 @@ export class MediaTicketSigner {
       targetKind: input.target.kind,
       targetId,
       sha256: input.sha256,
+      ...(input.fileVersion ? { fileVersion: input.fileVersion } : {}),
       ...(input.target.kind === "project_file"
         ? { projectId: input.target.projectId, path: input.target.path }
         : {}),

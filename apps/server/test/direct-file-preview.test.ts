@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { type FileHandle, mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -6,8 +6,8 @@ import {
   isFilePreviewResult,
   MAX_DIRECT_FILE_PREVIEW_BYTES,
 } from "@anyprojects/contracts";
-import { expect, it } from "vitest";
-import { readDirectFilePreview } from "../src/ws/direct-file-preview.js";
+import { expect, it, vi } from "vitest";
+import { readDirectFilePreview, readProjectFile } from "../src/ws/direct-file-preview.js";
 
 it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ、過去リンクを検証する", async () => {
   const data = await mkdtemp(join(tmpdir(), "direct-preview-"));
@@ -31,6 +31,7 @@ it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ�
         f: { ...repo, id: "f", kind: "folder" as const, rootPath: folder, isPrimary: false },
       },
       threads: {},
+      turns: {},
       worktrees: {},
     };
     const read = (path: string, line = 1) =>
@@ -75,6 +76,17 @@ it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ�
       ".npmrc",
     ]) {
       expect(await read(join(root, name))).toEqual({ kind: "unavailable", reason: "protected" });
+    }
+    for (const slot of ["deleted-worker", "coordinator-ro-r"]) {
+      const lookup = vi.fn();
+      const result = await readDirectFilePreview(
+        state,
+        { kind: "open", projectId: "p", path: join(managed, slot, "absent.mp4") },
+        data,
+        { findAvailableProjectMedia: lookup },
+      );
+      expect(result).toEqual({ kind: "unavailable", reason: "not_found" });
+      expect(lookup).not.toHaveBeenCalled();
     }
     const png = join(root, "pixel.png");
     await writeFile(png, Buffer.from("89504e470d0a1a0a0000000d494844520000000100000002", "hex"));
@@ -153,4 +165,54 @@ it("open の行番号と unavailable の理由を検査する", () => {
     expect(isFilePreviewAction({ ...action, endLine: value })).toBe(false);
   }
   expect(isFilePreviewResult({ kind: "unavailable", reason: "invalid" })).toBe(false);
+});
+
+it("キャッシュ済みの動画はヘッダーと要求範囲だけを読み、配信中の変更を拒否する", async () => {
+  const rootPath = await mkdtemp(join(tmpdir(), "preview-range-"));
+  const path = join(rootPath, "clip.mp4");
+  const bytes = Buffer.alloc(512 * 1024, 42);
+  Buffer.from("000000106674797069736f6d00000000", "hex").copy(bytes);
+  const state = {
+    repositories: {
+      r: { id: "r", projectId: "p", rootPath, isPrimary: true, defaultBaseBranch: "main" },
+    },
+    threads: {},
+    turns: {},
+    worktrees: {},
+  };
+  const action = { kind: "open", projectId: "p", path } as const;
+  try {
+    await writeFile(path, bytes);
+    const initial = await readDirectFilePreview(state, action);
+    if (initial.kind !== "media") throw new Error("動画がありません");
+    const probe = await open(path);
+    const prototype: FileHandle = Object.getPrototypeOf(probe);
+    await probe.close();
+    const reads = vi.spyOn(prototype, "read");
+    try {
+      const result = await readProjectFile(state, action, undefined, "delivery");
+      if (result.kind !== "media" || !result.file) throw new Error("動画がありません");
+      const file = result.file;
+      try {
+        expect(result.artifact.sha256).toBe(initial.artifact.sha256);
+        expect(await file.readRange(120000, 64)).toEqual(bytes.subarray(120000, 120064));
+        expect(reads).toHaveBeenCalledTimes(2);
+        expect(reads).toHaveBeenNthCalledWith(1, expect.any(Buffer), 0, 65536, 0);
+        expect(reads).toHaveBeenNthCalledWith(2, expect.any(Buffer), 0, 64, 120000);
+        bytes[120000] = 9;
+        await writeFile(path, bytes);
+        await expect(file.readRange(120000, 64)).rejects.toThrow("changed");
+      } finally {
+        await file.close();
+      }
+      await expect(file.readRange(0, 1)).rejects.toThrow();
+    } finally {
+      reads.mockRestore();
+    }
+    const next = await readDirectFilePreview(state, action);
+    if (next.kind !== "media") throw new Error("動画がありません");
+    expect(next.artifact.sha256).not.toBe(initial.artifact.sha256);
+  } finally {
+    await rm(rootPath, { recursive: true, force: true });
+  }
 });

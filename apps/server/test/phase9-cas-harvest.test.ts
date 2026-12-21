@@ -592,7 +592,12 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     writeFileSync(cas.getCasPath(shaD), makeWebmHeaderBytes("webm"));
 
     // 1 active + single-flight duplicate for sha -> spawns once
-    const pA1 = transcoder.transcodeWebmToMp4({ sha256: sha });
+    const prepared: string[] = [];
+    const writeVerifiedInput = async (destination: string) => {
+      prepared.push(destination);
+      writeFileSync(destination, makeWebmHeaderBytes("webm"));
+    };
+    const pA1 = transcoder.transcodeWebmToMp4({ sha256: sha, writeVerifiedInput });
     const pA2 = transcoder.transcodeWebmToMp4({ sha256: sha });
     // Queue slot 1 and 2 (let pA1/pB/pC settle into active + waitQueue before pD)
     const pB = transcoder.transcodeWebmToMp4({ sha256: shaB });
@@ -621,7 +626,9 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     }
 
     // Subsequent call hits cache with 0 spawns
-    const cachedHit = await transcoder.transcodeWebmToMp4({ sha256: sha });
+    const cachedHit = await transcoder.transcodeWebmToMp4({ sha256: sha, writeVerifiedInput });
+    expect(prepared).toHaveLength(1);
+    expect(prepared.some((path) => existsSync(path))).toBe(false);
     expect(cachedHit).toMatchObject({ ok: true, cached: true });
     expect(spawnCount).toBe(3);
 

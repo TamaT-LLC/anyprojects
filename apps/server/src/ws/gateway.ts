@@ -4573,6 +4573,7 @@ export class WsGateway {
         principal,
         target: frame.target,
         sha256: resolved.sha256,
+        ...(resolved.fileVersion ? { fileVersion: resolved.fileVersion } : {}),
         threadId: resolved.threadId,
         nowMs: this.now(),
       });
@@ -4708,6 +4709,7 @@ export class WsGateway {
     try {
       resolved = await this.mediaBackend.resolveTarget(authContext, target, {
         preferMp4: claims.preferMp4,
+        ...(claims.fileVersion ? { fileVersion: claims.fileVersion } : {}),
       });
     } catch (err) {
       this.writeMediaHttpError(
@@ -4750,7 +4752,7 @@ export class WsGateway {
         this.writeMediaHttpError(res, 401, "FORBIDDEN", "Device token is revoked or expired");
         return;
       }
-      if (resolved.sha256 !== claims.sha256) {
+      if (resolved.sha256 !== claims.sha256 || resolved.fileVersion !== claims.fileVersion) {
         this.writeMediaHttpError(res, 403, "FORBIDDEN", "Media digest mismatch");
         return;
       }

@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { open, stat } from "node:fs/promises";
 import {
   CHAT_SCOPE,
   isHidden,
@@ -13,7 +11,7 @@ import {
 } from "@anyprojects/contracts";
 import type { MainDb } from "../db/main-db.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
-import { readProjectFile } from "../ws/direct-file-preview.js";
+import { type ProjectMediaFile, readProjectFile } from "../ws/direct-file-preview.js";
 import {
   isMediaTargetHidden,
   type MediaGatewayBackend,
@@ -22,7 +20,7 @@ import {
 } from "../ws/media-ticket.js";
 import type { MediaCasStore } from "./cas-store.js";
 import type { DiffBlobRegistry } from "./diff-blobs.js";
-import type { MediaTranscoder, TranscodeResult } from "./transcoder.js";
+import type { MediaTranscoder } from "./transcoder.js";
 
 export interface MediaGatewayBackendDeps {
   readonly dataDir?: string;
@@ -44,6 +42,31 @@ async function computeFileSha256(filePath: string): Promise<string> {
     stream.on("end", resolvePromise);
   });
   return hash.digest("hex");
+}
+
+function retainProjectFile(file: ProjectMediaFile) {
+  let refs = 0;
+  return () => {
+    refs++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--refs === 0) void file.close().catch(() => undefined);
+    };
+  };
+}
+
+async function copyVerifiedInput(file: ProjectMediaFile, size: number, path: string) {
+  const output = await open(path, "wx", 0o600);
+  try {
+    const step = 256 * 1024;
+    for (let offset = 0; offset < size; offset += step) {
+      await output.writeFile(await file.readRange(offset, Math.min(step, size - offset)));
+    }
+  } finally {
+    await output.close();
+  }
 }
 
 /**
@@ -83,29 +106,21 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
   async function resolveMedia(
     artifact: MediaArtifact,
     preferMp4?: boolean,
-    bytes?: Buffer,
+    file?: ProjectMediaFile,
   ): Promise<MediaResolveResult> {
     const casPath = casStore.getCasPath(artifact.sha256);
-    const retain = bytes ? () => () => {} : () => casStore.retainStream(artifact.sha256);
-    const source = bytes
-      ? {
-          readRange: async (offset: number, length: number) =>
-            bytes.subarray(offset, offset + length),
-        }
-      : { filePath: casPath };
+    const retain = file ? retainProjectFile(file) : () => casStore.retainStream(artifact.sha256);
+    const source = file ? { readRange: file.readRange } : { filePath: casPath };
     if (preferMp4 && artifact.mimeType === "video/webm") {
-      const tmp = bytes ? await mkdtemp(join(tmpdir(), "media-preview-")) : null;
-      let transcodeRes: TranscodeResult;
-      try {
-        const inputPath = tmp ? join(tmp, "input.webm") : casPath;
-        if (tmp && bytes) await writeFile(inputPath, bytes, { mode: 0o600 });
-        transcodeRes = await transcoder.transcodeWebmToMp4({
-          sha256: artifact.sha256,
-          inputPath,
-        });
-      } finally {
-        if (tmp) await rm(tmp, { recursive: true, force: true });
-      }
+      const transcodeRes = await transcoder.transcodeWebmToMp4({
+        sha256: artifact.sha256,
+        ...(file
+          ? {
+              writeVerifiedInput: (path: string) =>
+                copyVerifiedInput(file, artifact.byteLength, path),
+            }
+          : { inputPath: casPath }),
+      });
       if (transcodeRes.ok) {
         const transcodedSha256 = await resolveTranscodedSha256(
           artifact.sha256,
@@ -181,7 +196,7 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
     async resolveTarget(
       authContext: RemoteAuthContext,
       target: MediaTicketTarget,
-      options?: { readonly preferMp4?: boolean },
+      options?: { readonly preferMp4?: boolean; readonly fileVersion?: string },
     ): Promise<MediaResolveResult> {
       if (target.kind === "project_file") {
         const forbidden = {
@@ -203,9 +218,26 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
           { kind: "open", projectId: target.projectId, path: target.path },
           deps.dataDir,
           "delivery",
+          options?.fileVersion,
         );
-        if (result.kind !== "media" || !result.bytes) return forbidden;
-        return resolveMedia(result.artifact, options?.preferMp4 ?? target.preferMp4, result.bytes);
+        if (result.kind !== "media" || !result.file) return forbidden;
+        const { file, artifact } = result;
+        let handedOff = false;
+        try {
+          const resolved = await resolveMedia(
+            artifact,
+            options?.preferMp4 ?? target.preferMp4,
+            file,
+          );
+          if (!resolved.ok) return resolved;
+          await file.assertCurrent();
+          handedOff = true;
+          return { ...resolved, fileVersion: file.version };
+        } catch {
+          return forbidden;
+        } finally {
+          if (!handedOff) await file.close();
+        }
       }
       if (target.kind === "artifact") {
         const artifact = mainDb.getMediaArtifactById(target.artifactId);

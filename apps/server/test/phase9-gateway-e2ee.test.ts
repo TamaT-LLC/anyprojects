@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -594,7 +594,17 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       mainDb.close();
     });
 
-    return { casStore, dir, mainDb, commandQueue, pairing, hostIdentity, gateway, e2eeGateway };
+    return {
+      mediaBackend,
+      casStore,
+      dir,
+      mainDb,
+      commandQueue,
+      pairing,
+      hostIdentity,
+      gateway,
+      e2eeGateway,
+    };
   }
 
   async function setupPreview(harness: Awaited<ReturnType<typeof createFullHarness>>) {
@@ -661,6 +671,73 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     return { rootPath, local, connect, result, localCall, remoteCall };
   }
 
+  it("Worker の過去の未信頼ターンを Worktree と削除後のリポジトリ参照に引き継ぐ", async () => {
+    const harness = await createFullHarness({ realMedia: true });
+    const { rootPath, localCall } = await setupPreview(harness);
+    const state = harness.commandQueue.getState();
+    const base = state.threads["preview-coordinator"];
+    if (!base) throw new Error("Coordinator がありません");
+    const projectId = "preview-project";
+    const threadId = "worker";
+    const worktreePath = join(harness.dir, "worktrees", projectId, threadId);
+    mkdirSync(worktreePath, { recursive: true });
+    const worker = { ...base, id: threadId, role: "worker" as const, repoId: "preview-repo" };
+    const turn = {
+      id: "first",
+      threadId,
+      engineSessionId: null,
+      triggerKind: "subscription" as const,
+      trustLevel: "untrusted" as const,
+      status: "completed" as const,
+      preambleBlobSha256: null,
+      startCheckpointRef: null,
+      endCheckpointRef: null,
+      errorKind: null,
+      errorDetail: null,
+      startedAt: 1,
+      endedAt: 2,
+    };
+    const history = {
+      ...state,
+      threads: { ...state.threads, worker },
+      turns: {
+        first: turn,
+        last: { ...turn, id: "last", startedAt: 3, endedAt: 4, trustLevel: "trusted" as const },
+      },
+    };
+    const tree = {
+      threadId,
+      repoId: "preview-repo",
+      worktreePath,
+      branchName: null,
+      baseBranch: "main",
+      baseCommit: "base",
+    };
+    const spy = vi
+      .spyOn(harness.commandQueue, "getState")
+      .mockReturnValue({ ...history, worktrees: { worker: tree } });
+    try {
+      const bytes = Buffer.from("000000106674797069736f6d00000000", "hex");
+      writeFileSync(join(worktreePath, "clip.mp4"), bytes);
+      writeFileSync(join(rootPath, "saved.mp4"), bytes);
+      const read = (id: string, root: string, name: string) =>
+        localCall(id, { kind: "open", projectId, path: join(root, name) });
+      const gated = { kind: "media", artifact: { threadId, trustLevel: "untrusted" } };
+      expect(await read("worker", worktreePath, "clip.mp4")).toMatchObject(gated);
+      expect(await read("missing", worktreePath, "missing.mp4")).toEqual({
+        kind: "unavailable",
+        reason: "not_found",
+      });
+      expect(await read("repo", rootPath, "saved.mp4")).toMatchObject({
+        artifact: { trustLevel: "trusted" },
+      });
+      spy.mockReturnValue(history);
+      expect(await read("slot", worktreePath, "saved.mp4")).toMatchObject(gated);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("ファイルチップのプロジェクト内配信とアーカイブ済み Worker の CAS を認可境界内で開く", async () => {
     const harness = await createFullHarness({ realMedia: true });
     const { rootPath, local, connect, localCall, remoteCall } = await setupPreview(harness);
@@ -721,6 +798,41 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     });
     expect(response.status).toBe(206);
     expect(response.body).toEqual(bytes.subarray(7, 1000));
+    const seek = () =>
+      sendHttpRequest({
+        port: Number(url.port),
+        path: url.pathname + url.search,
+        headers: { Range: "bytes=120000-120099" },
+      });
+    expect((await seek()).body).toEqual(bytes.subarray(120000, 120100));
+    const backend = harness.mediaBackend;
+    if (!backend) throw new Error("配信先がありません");
+    const resolved = await backend.resolveTarget(LOCAL_AUTH_CONTEXT, target);
+    if (!resolved.ok || !resolved.readRange) throw new Error("範囲取得に失敗しました");
+    const read = resolved.readRange;
+    const release = resolved.retain();
+    const secondRelease = resolved.retain();
+    release();
+    release();
+    expect(await read(7, 8)).toEqual(bytes.subarray(7, 15));
+    secondRelease();
+    await expect(read(7, 8)).rejects.toThrow();
+    // ファイル世代が一致してもチケットと異なるダイジェストでは配信しない。
+    const resolve = backend.resolveTarget.bind(backend);
+    const digestSpy = vi.spyOn(backend, "resolveTarget").mockImplementationOnce(async (...args) => {
+      const source = await resolve(...args);
+      return source.ok ? { ...source, sha256: "0".repeat(64) } : source;
+    });
+    try {
+      expect((await seek()).status).toBe(403);
+    } finally {
+      digestSpy.mockRestore();
+    }
+    // 同じ内容でもファイルの世代が変わったチケットは再利用させない。
+    utimesSync(path, 100, 100);
+    expect((await seek()).status).toBe(403);
+    writeFileSync(path, bytes.subarray(0, 1000));
+    expect((await seek()).status).toBe(403);
     const deny = async (
       client: typeof phone,
       requestId: string,
