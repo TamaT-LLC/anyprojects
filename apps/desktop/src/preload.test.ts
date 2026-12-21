@@ -72,6 +72,7 @@ describe("preload desktop bridge", () => {
     fake.setNextResult({ ok: true });
     await bridge.checkForUpdates();
     await bridge.setAutoApplyLocalBuilds(false);
+    await bridge.setUnsavedDraftState?.(true);
     await expect(bridge.drainAndInstallUpdate()).resolves.toEqual({ ok: true });
     await expect(bridge.cancelDrain()).resolves.toEqual({ ok: true });
     await expect(bridge.forceInterruptAndDrain("manual")).resolves.toEqual({ ok: true });
@@ -84,6 +85,7 @@ describe("preload desktop bridge", () => {
       },
       { channel: DESKTOP_IPC_CHANNELS.checkForUpdates, args: [] },
       { channel: DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds, args: [false] },
+      { channel: DESKTOP_IPC_CHANNELS.setUnsavedDraftState, args: [true] },
       { channel: DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, args: [] },
       { channel: DESKTOP_IPC_CHANNELS.cancelDrain, args: [] },
       { channel: DESKTOP_IPC_CHANNELS.forceInterruptAndDrain, args: ["manual"] },

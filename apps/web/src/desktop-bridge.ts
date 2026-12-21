@@ -78,6 +78,21 @@ export function getUpdateBridge() {
     : null;
 }
 
+/** Notifies the Electron shell whether the renderer currently holds unsaved drafts. */
+export function reportDesktopUnsavedDraftState(hasUnsavedDrafts: boolean): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  const api = (
+    window as {
+      anyprojectsDesktop?: { setUnsavedDraftState?(hasUnsavedDrafts: boolean): Promise<unknown> };
+    }
+  ).anyprojectsDesktop;
+  if (typeof api?.setUnsavedDraftState === "function") {
+    void api.setUnsavedDraftState(hasUnsavedDrafts).catch(() => undefined);
+  }
+}
+
 /** Localizes the built-in local host display name while preserving custom remote names. */
 export function formatDesktopHostDisplayName(host: {
   readonly isLocal: boolean;

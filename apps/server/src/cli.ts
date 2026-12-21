@@ -56,11 +56,29 @@ function packagedVersion() {
   return {};
 }
 
+function parseNonNegativeIntEnv(raw: string | undefined): number | undefined {
+  if (!raw || !/^\d+$/.test(raw)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parsePositiveIntEnv(raw: string | undefined): number | undefined {
+  const parsed = parseNonNegativeIntEnv(raw);
+  return parsed !== undefined && parsed > 0 ? parsed : undefined;
+}
+
 async function main(): Promise<void> {
   hydrateLoginShellPath({ env: process.env });
   const args = parseArgs(process.argv.slice(2));
   const envPort = process.env["ANYPROJECTS_PORT"];
   const parsedEnvPort = envPort && /^\d+$/.test(envPort) ? Number.parseInt(envPort, 10) : undefined;
+  const maxIdleSessions = parseNonNegativeIntEnv(process.env["ANYPROJECTS_MAX_IDLE_SESSIONS"]);
+  const interactiveIdleSessionTtlMs = parsePositiveIntEnv(
+    process.env["ANYPROJECTS_INTERACTIVE_IDLE_TTL_MS"],
+  );
+  const workerIdleSessionTtlMs = parsePositiveIntEnv(process.env["ANYPROJECTS_WORKER_IDLE_TTL_MS"]);
 
   const startupKeepAlive = setInterval(() => {}, 60_000);
   try {
@@ -82,6 +100,9 @@ async function main(): Promise<void> {
       ...(args.scanThreadMarkersOnStartup !== undefined
         ? { scanThreadMarkersOnStartup: args.scanThreadMarkersOnStartup }
         : {}),
+      ...(maxIdleSessions !== undefined ? { maxIdleSessions } : {}),
+      ...(interactiveIdleSessionTtlMs !== undefined ? { interactiveIdleSessionTtlMs } : {}),
+      ...(workerIdleSessionTtlMs !== undefined ? { workerIdleSessionTtlMs } : {}),
     });
     clearInterval(startupKeepAlive);
 

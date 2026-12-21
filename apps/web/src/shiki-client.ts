@@ -20,6 +20,8 @@ export interface ShikiHighlightClient {
     lang: SupportedShikiLang,
     lines: readonly string[],
   ): HighlightedLines | undefined;
+  /** Terminates the background worker when no highlight requests are in flight; preserves cache. */
+  releaseIdleWorker?(): void;
   dispose(): void;
 }
 
@@ -164,6 +166,14 @@ export function createShikiHighlightClient(
         const tokens = Array.isArray(res.tokens) ? res.tokens : createPlainTokens(entry.lines);
         setCache(entry.cacheKey, entry.cacheChars, tokens);
         entry.resolve(tokens);
+        if (
+          pending.size === 0 &&
+          inFlight.size === 0 &&
+          typeof document !== "undefined" &&
+          document.visibilityState === "hidden"
+        ) {
+          releaseIdleWorker();
+        }
       };
       worker.onerror = () => {
         workerBroken = true;
@@ -236,7 +246,36 @@ export function createShikiHighlightClient(
     return promise;
   }
 
+  function releaseIdleWorker(): void {
+    if (pending.size > 0 || inFlight.size > 0 || !worker) {
+      return;
+    }
+    worker.onmessage = null;
+    worker.onerror = null;
+    try {
+      worker.terminate();
+    } catch {
+      // ignore termination failure
+    }
+    worker = null;
+    workerInitialized = false;
+  }
+
+  const onVisibilityChange = (): void => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      releaseIdleWorker();
+    }
+  };
+  const hasVisibilityTarget =
+    typeof document !== "undefined" && typeof document.addEventListener === "function";
+  if (hasVisibilityTarget) {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
   function dispose(): void {
+    if (hasVisibilityTarget && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     flushPendingWithFallback();
     cache.clear();
     totalCachedChars = 0;
@@ -257,6 +296,7 @@ export function createShikiHighlightClient(
   return {
     highlightLines,
     getCachedHighlight,
+    releaseIdleWorker,
     dispose,
   };
 }

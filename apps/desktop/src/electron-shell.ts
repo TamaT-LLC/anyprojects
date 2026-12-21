@@ -94,8 +94,13 @@ export interface PreventableEvent {
   preventDefault(): void;
 }
 
+export const DEFAULT_HIDDEN_WINDOW_UNLOAD_MS = 10 * 60_000;
+const MAX_HIDDEN_WINDOW_UNLOAD_MS = 2_147_483_647;
+
 export interface WebContentsLike {
   send(channel: string, payload: unknown): void;
+  isLoading?(): boolean;
+  once?(event: "did-finish-load" | "did-fail-load", listener: () => void): void;
   on?(
     event: "will-navigate" | "will-redirect",
     listener: (event: PreventableEvent, url: string) => void,
@@ -109,7 +114,9 @@ export interface BrowserWindowLike {
   show(): void;
   hide(): void;
   focus(): void;
+  isVisible?(): boolean;
   isDestroyed(): boolean;
+  destroy?(): void;
   loadURL(url: string): Promise<void>;
   on(event: "close", listener: (event: PreventableEvent) => void): void;
   readonly webContents: WebContentsLike;
@@ -193,6 +200,8 @@ export interface AnyProjectsDesktopShellOptions {
   ) => SshTunnelManager;
   readonly defaultWsPort?: number;
   readonly startHidden?: boolean;
+  /** Destroy hidden BrowserWindow after this idle duration (ms) to reclaim Chromium RAM. `null` or `<= 0` disables unloading. */
+  readonly hiddenWindowUnloadMs?: number | null;
   readonly reconnectDelayMs?: number;
   readonly logger?: DesktopLogger;
 }
@@ -256,6 +265,11 @@ export class AnyProjectsDesktopShell {
   private availableVersion: string | null = null;
   private quitting = false;
   private updateTimer?: NodeJS.Timeout;
+  private hiddenWindowUnloadTimer: NodeJS.Timeout | undefined;
+  private readonly hiddenWindowUnloadMs: number | null;
+  private hasUnsavedRendererDrafts = false;
+  private readonly pendingWindowMessages = new Map<string, unknown>();
+  private waitingForWindowLoad: BrowserWindowLike | null = null;
   private stopped = false;
   private connectedOnce = false;
   private readonly router: NotificationRouter;
@@ -289,6 +303,13 @@ export class AnyProjectsDesktopShell {
       host: options.host.notifications,
       onNavigate: (target) => this.navigateTo(target),
     });
+    const rawUnloadMs = options.hiddenWindowUnloadMs;
+    this.hiddenWindowUnloadMs =
+      rawUnloadMs === undefined
+        ? DEFAULT_HIDDEN_WINDOW_UNLOAD_MS
+        : rawUnloadMs !== null && Number.isFinite(rawUnloadMs) && rawUnloadMs > 0
+          ? Math.min(Math.floor(rawUnloadMs), MAX_HIDDEN_WINDOW_UNLOAD_MS)
+          : null;
   }
 
   get isQuitting(): boolean {
@@ -331,6 +352,7 @@ export class AnyProjectsDesktopShell {
 
     app.on("before-quit", () => {
       this.quitting = true;
+      this.clearHiddenWindowUnloadTimer();
     });
     app.on("activate", () => this.openWindow());
     // Hiding to the tray means windows are rarely closed, but never auto-quit when they are.
@@ -394,6 +416,7 @@ export class AnyProjectsDesktopShell {
   }
 
   openWindow(): void {
+    this.clearHiddenWindowUnloadTimer();
     if (this.options.auto && !this.options.disablePolling) void this.checkUpdates(false);
     const existing = this.window;
     if (existing && !existing.isDestroyed()) {
@@ -410,18 +433,100 @@ export class AnyProjectsDesktopShell {
     });
     window.on("close", (event) => {
       // Closing the window only hides it: the launchd daemon (and its agents) keep running.
+      // After an idle grace period in the background, unload the hidden renderer to reclaim RAM.
       if (!this.quitting) {
         event.preventDefault();
         window.hide();
+        this.scheduleHiddenWindowUnload(window);
       }
     });
     this.window = window;
     this.loadedRendererUrl = rendererUrl;
+    this.hasUnsavedRendererDrafts = false;
+    this.clearPendingWindowMessages();
     window.loadURL(rendererUrl).catch((error: unknown) => {
       this.logger.error(`failed to load renderer: ${describeError(error)}`);
     });
     window.show();
     window.focus();
+  }
+
+  private clearHiddenWindowUnloadTimer(): void {
+    if (this.hiddenWindowUnloadTimer !== undefined) {
+      clearTimeout(this.hiddenWindowUnloadTimer);
+      this.hiddenWindowUnloadTimer = undefined;
+    }
+  }
+
+  private scheduleHiddenWindowUnload(targetWindow: BrowserWindowLike): void {
+    this.clearHiddenWindowUnloadTimer();
+    if (
+      this.stopped ||
+      this.quitting ||
+      this.hasUnsavedRendererDrafts ||
+      this.hiddenWindowUnloadMs === null ||
+      typeof targetWindow.destroy !== "function"
+    ) {
+      return;
+    }
+    this.hiddenWindowUnloadTimer = setTimeout(() => {
+      this.hiddenWindowUnloadTimer = undefined;
+      if (this.stopped || this.quitting || this.hasUnsavedRendererDrafts) {
+        return;
+      }
+      if (this.window !== targetWindow || targetWindow.isDestroyed()) {
+        return;
+      }
+      if (targetWindow.isVisible?.() === true) {
+        return;
+      }
+      this.window = null;
+      this.loadedRendererUrl = null;
+      this.hasUnsavedRendererDrafts = false;
+      this.clearPendingWindowMessages();
+      targetWindow.destroy?.();
+      this.logger.info("unloaded idle hidden window to reclaim memory");
+    }, this.hiddenWindowUnloadMs).unref();
+  }
+
+  private clearPendingWindowMessages(): void {
+    this.pendingWindowMessages.clear();
+    this.waitingForWindowLoad = null;
+  }
+
+  private sendToWindow(channel: string, payload: unknown): void {
+    const window = this.window;
+    if (!window || window.isDestroyed()) {
+      return;
+    }
+    if (window.webContents.isLoading?.() && typeof window.webContents.once === "function") {
+      this.pendingWindowMessages.set(channel, payload);
+      if (this.waitingForWindowLoad !== window) {
+        this.waitingForWindowLoad = window;
+        window.webContents.once("did-finish-load", () => {
+          if (this.waitingForWindowLoad !== window) {
+            return;
+          }
+          this.waitingForWindowLoad = null;
+          if (this.window !== window || window.isDestroyed()) {
+            this.pendingWindowMessages.clear();
+            return;
+          }
+          const queued = [...this.pendingWindowMessages.entries()];
+          this.pendingWindowMessages.clear();
+          for (const [queuedChannel, queuedPayload] of queued) {
+            window.webContents.send(queuedChannel, queuedPayload);
+          }
+        });
+        window.webContents.once("did-fail-load", () => {
+          if (this.waitingForWindowLoad === window) {
+            this.clearPendingWindowMessages();
+          }
+        });
+      }
+      return;
+    }
+    window.webContents.send(channel, payload);
   }
 
   async checkUpdates(github: boolean, manual = false): Promise<DesktopActionResult> {
@@ -581,7 +686,7 @@ export class AnyProjectsDesktopShell {
 
   openHostsManager(): void {
     this.openWindow();
-    this.window?.webContents.send(DESKTOP_IPC_CHANNELS.openHostsManager, {});
+    this.sendToWindow(DESKTOP_IPC_CHANNELS.openHostsManager, {});
   }
 
   getHostsSnapshot(): DesktopHostsSnapshot {
@@ -811,6 +916,8 @@ export class AnyProjectsDesktopShell {
     }
     this.stopped = true;
     clearInterval(this.updateTimer);
+    this.clearHiddenWindowUnloadTimer();
+    this.clearPendingWindowMessages();
     this.settleInitialStatusWait();
     await this.stopLocalConnectLoop();
     await this.sshTunnel?.dispose().catch(() => undefined);
@@ -818,6 +925,7 @@ export class AnyProjectsDesktopShell {
       DESKTOP_IPC_CHANNELS.checkForUpdates,
       DESKTOP_IPC_CHANNELS.setLocalePreference,
       DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds,
+      DESKTOP_IPC_CHANNELS.setUnsavedDraftState,
       DESKTOP_IPC_CHANNELS.getStatus,
       DESKTOP_IPC_CHANNELS.getLocalWsToken,
       DESKTOP_IPC_CHANNELS.getHosts,
@@ -1106,7 +1214,7 @@ export class AnyProjectsDesktopShell {
       threadId: target.threadId,
       notificationId: target.eventId,
     };
-    this.window?.webContents.send(DESKTOP_IPC_CHANNELS.navigate, request);
+    this.sendToWindow(DESKTOP_IPC_CHANNELS.navigate, request);
   }
 
   private async setAuto(enabled: unknown): Promise<DesktopActionResult> {
@@ -1136,6 +1244,26 @@ export class AnyProjectsDesktopShell {
     });
     ipcMain.handle(DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds, (_, enabled) =>
       this.setAuto(enabled),
+    );
+    ipcMain.handle(
+      DESKTOP_IPC_CHANNELS.setUnsavedDraftState,
+      (_, hasUnsaved): DesktopActionResult => {
+        if (typeof hasUnsaved !== "boolean") {
+          return { ok: false, message: "Invalid draft state" };
+        }
+        this.hasUnsavedRendererDrafts = hasUnsaved;
+        if (hasUnsaved) {
+          this.clearHiddenWindowUnloadTimer();
+        } else if (
+          this.window &&
+          !this.window.isDestroyed() &&
+          this.window.isVisible?.() === false &&
+          this.hiddenWindowUnloadTimer === undefined
+        ) {
+          this.scheduleHiddenWindowUnload(this.window);
+        }
+        return { ok: true };
+      },
     );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () => {
@@ -1298,6 +1426,7 @@ export interface CreateDesktopShellOptions {
   readonly env?: EnvLike;
   readonly extraDaemonEnv?: Readonly<Record<string, string>>;
   readonly startHidden?: boolean;
+  readonly hiddenWindowUnloadMs?: number | null;
   readonly logger?: DesktopLogger;
   readonly readLocalWsToken?: () => string | null;
   readonly safeStorage?: SafeStorageLike | null;
@@ -1377,6 +1506,9 @@ export function createAnyProjectsDesktopShell(
     hostStore,
     defaultWsPort: wsPort,
     ...(options.startHidden !== undefined ? { startHidden: options.startHidden } : {}),
+    ...(options.hiddenWindowUnloadMs !== undefined
+      ? { hiddenWindowUnloadMs: options.hiddenWindowUnloadMs }
+      : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   return { shell, control, launchd, updater, service, hostStore };

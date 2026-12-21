@@ -55,10 +55,13 @@ const launchConfig: LaunchAgentConfig = {
 
 interface FakeWindow extends BrowserWindowLike {
   visible: boolean;
+  destroyed: boolean;
+  loading: boolean;
   focused: number;
   loadedUrls: string[];
   sent: { channel: string; payload: unknown }[];
   triggerClose(): boolean;
+  finishLoad(): void;
 }
 
 function createHarness(
@@ -72,6 +75,8 @@ function createHarness(
     readonly backlog?: DesktopNotificationEvent[];
     readonly hostStore?: DesktopHostStore;
     readonly onEnsureRunning?: () => Promise<void>;
+    readonly hiddenWindowUnloadMs?: number | null;
+    readonly deferWindowLoad?: boolean;
   } = {},
 ) {
   const appListeners = new Map<string, (() => void)[]>();
@@ -120,8 +125,11 @@ function createHarness(
     },
     createWindow() {
       const closeListeners: ((event: PreventableEvent) => void)[] = [];
+      const didFinishLoadListeners: (() => void)[] = [];
       const win: FakeWindow = {
         visible: false,
+        destroyed: false,
+        loading: options.deferWindowLoad ?? false,
         focused: 0,
         loadedUrls: [],
         sent: [],
@@ -134,7 +142,12 @@ function createHarness(
         focus() {
           win.focused += 1;
         },
-        isDestroyed: () => false,
+        isVisible: () => win.visible,
+        isDestroyed: () => win.destroyed,
+        destroy() {
+          win.destroyed = true;
+          win.visible = false;
+        },
         async loadURL(url) {
           win.loadedUrls.push(url);
         },
@@ -144,6 +157,12 @@ function createHarness(
         webContents: {
           send(channel, payload) {
             win.sent.push({ channel, payload });
+          },
+          isLoading: () => win.loading,
+          once(event, listener) {
+            if (event === "did-finish-load") {
+              didFinishLoadListeners.push(listener);
+            }
           },
         },
         triggerClose() {
@@ -156,6 +175,13 @@ function createHarness(
             });
           }
           return prevented;
+        },
+        finishLoad() {
+          win.loading = false;
+          const queued = didFinishLoadListeners.splice(0);
+          for (const listener of queued) {
+            listener();
+          }
         },
       };
       windows.push(win);
@@ -291,6 +317,9 @@ function createHarness(
     resolveRendererUrl: (status) =>
       buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
     ...(options.hostStore ? { hostStore: options.hostStore } : {}),
+    ...(options.hiddenWindowUnloadMs !== undefined
+      ? { hiddenWindowUnloadMs: options.hiddenWindowUnloadMs }
+      : {}),
     reconnectDelayMs: 50,
   });
 
@@ -1398,4 +1427,112 @@ it("言語変更を検証し、次回起動時の最初のトレイに反映す�
     await first.shell.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("hidden window idle unload", () => {
+  it("destroys a hidden window after the idle grace period and recreates it on reopen", async () => {
+    const h = createHarness({ hiddenWindowUnloadMs: 40 });
+    await h.shell.start();
+    expect(h.windows).toHaveLength(1);
+    const first = h.windows[0];
+    expect(first?.visible).toBe(true);
+
+    expect(first?.triggerClose()).toBe(true);
+    expect(first?.visible).toBe(false);
+    expect(first?.destroyed).toBe(false);
+
+    await expect.poll(() => first?.destroyed).toBe(true);
+
+    h.shell.openWindow();
+    expect(h.windows).toHaveLength(2);
+    expect(h.windows[1]?.visible).toBe(true);
+    expect(h.windows[1]?.destroyed).toBe(false);
+    await h.shell.dispose();
+  });
+
+  it("cancels scheduled unload when reopened before the grace period expires", async () => {
+    const h = createHarness({ hiddenWindowUnloadMs: 80 });
+    await h.shell.start();
+    const first = h.windows[0];
+
+    expect(first?.triggerClose()).toBe(true);
+    expect(first?.visible).toBe(false);
+
+    h.shell.openWindow();
+    expect(first?.visible).toBe(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(first?.destroyed).toBe(false);
+    expect(h.windows).toHaveLength(1);
+    await h.shell.dispose();
+  });
+
+  it("delivers notification navigation after did-finish-load when recreating an unloaded window", async () => {
+    const h = createHarness({ hiddenWindowUnloadMs: 30, deferWindowLoad: true });
+    await h.shell.start();
+    await expect.poll(() => h.controlCalls.includes("notifications.subscribe")).toBe(true);
+
+    const first = h.windows[0];
+    first?.finishLoad();
+    expect(first?.triggerClose()).toBe(true);
+    await expect.poll(() => first?.destroyed).toBe(true);
+
+    h.pushNotification(
+      makeEvent({
+        id: "n-after-unload",
+        kind: "untrusted_approval",
+        projectId: "proj-7",
+        threadId: "thread-9",
+        title: "Approval needed",
+      }),
+    );
+    h.shownNotifications[0]?.onClick();
+
+    expect(h.windows).toHaveLength(2);
+    const recreated = h.windows[1];
+    expect(recreated?.sent).toEqual([]);
+
+    recreated?.finishLoad();
+    expect(recreated?.sent.at(-1)).toEqual({
+      channel: DESKTOP_IPC_CHANNELS.navigate,
+      payload: {
+        projectId: "proj-7",
+        threadId: "thread-9",
+        notificationId: "n-after-unload",
+      },
+    });
+    await h.shell.dispose();
+  });
+
+  it("skips unloading while renderer reports unsaved drafts and resumes once drafts clear", async () => {
+    const h = createHarness({ hiddenWindowUnloadMs: 40 });
+    await h.shell.start();
+    const first = h.windows[0];
+    const setDraft = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState);
+    expect(await setDraft?.({}, true)).toEqual({ ok: true });
+    expect(await setDraft?.({}, "invalid")).toMatchObject({ ok: false });
+
+    expect(first?.triggerClose()).toBe(true);
+    expect(first?.visible).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(first?.destroyed).toBe(false);
+
+    expect(await setDraft?.({}, false)).toEqual({ ok: true });
+    await expect.poll(() => first?.destroyed).toBe(true);
+    await h.shell.dispose();
+  });
+
+  it("clamps oversized hiddenWindowUnloadMs instead of overflowing setTimeout to 1ms", async () => {
+    const h = createHarness({ hiddenWindowUnloadMs: 9_999_999_999 });
+    await h.shell.start();
+    const first = h.windows[0];
+
+    expect(first?.triggerClose()).toBe(true);
+    expect(first?.visible).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(first?.destroyed).toBe(false);
+    await h.shell.dispose();
+  });
 });

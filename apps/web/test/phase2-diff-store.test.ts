@@ -11,7 +11,7 @@ import type {
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { collectConflictFiles, formatConflictSummary } from "../src/components/EngineBadge.js";
-import { createWorkspaceStore } from "../src/store.js";
+import { createWorkspaceStore, MAX_CACHED_DIFFS } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
 
 class MockWebSocket implements WebSocketLike {
@@ -450,5 +450,100 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
     expect(store.state.diffs["t-worker"]?.baseCommit).toBe("deadbeef");
 
     client.dispose();
+  });
+
+  it("caps cached diffs with LRU eviction while preserving selected thread, active arena workers, and clearing foreign project diffs on project switch", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const repo = {
+      id: "repo-1",
+      projectId: "proj-1",
+      rootPath: "/repo",
+      defaultBaseBranch: "main",
+      isPrimary: true,
+    };
+    const totalThreads = MAX_CACHED_DIFFS + 4;
+    const threads: Record<string, Thread> = {};
+    for (let i = 0; i < totalThreads; i += 1) {
+      const id = `w-${i}`;
+      threads[id] = { ...makeThread(id, `Worker ${i}`), repoId: "repo-1" };
+    }
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-lru",
+      seq: 1,
+      state: makeSnapshot({
+        repositories: { "repo-1": repo },
+        threads,
+        arenas: {
+          "arena-1": {
+            id: "arena-1",
+            projectId: "proj-1",
+            repoId: "repo-1",
+            title: "Arena 1",
+            prompt: "compare",
+            baseCommit: "base-0",
+            contextVersion: 1,
+            sourceThreadId: "w-0",
+            sourceSeq: 1,
+            engines: ["codex"],
+            status: "running",
+            workerThreadIds: ["w-1"],
+            winnerThreadId: null,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        },
+      }),
+    });
+
+    // Select w-0 so it is protected as the active thread; w-1 is protected by the running arena;
+    // w-4 is pinned as an inspector reviewTarget separate from the active thread.
+    store.selectThread("w-0");
+    store.setPinnedDiffThread("w-4");
+    for (let i = 0; i < totalThreads; i += 1) {
+      store.onDiff({
+        t: "diff",
+        diff: {
+          threadId: `w-${i}`,
+          repoId: "repo-1",
+          baseCommit: `base-${i}`,
+          headRef: "HEAD",
+          truncated: false,
+          files: [],
+        },
+      });
+      // Touch w-2 right before capacity is exceeded so it moves to MRU and survives eviction.
+      if (i === MAX_CACHED_DIFFS - 1) {
+        store.selectThread("w-2");
+        store.selectThread("w-0");
+      }
+    }
+
+    expect(Object.keys(store.state.diffs)).toHaveLength(MAX_CACHED_DIFFS);
+    expect(store.state.diffs["w-0"]?.baseCommit).toBe("base-0");
+    expect(store.state.diffs["w-1"]?.baseCommit).toBe("base-1");
+    expect(store.state.diffs["w-2"]?.baseCommit).toBe("base-2");
+    expect(store.state.diffs["w-4"]?.baseCommit).toBe("base-4");
+    expect(store.state.diffs["w-3"]).toBeUndefined();
+    expect(store.state.diffs["w-5"]).toBeUndefined();
+    expect(store.state.diffs[`w-${totalThreads - 1}`]?.baseCommit).toBe(`base-${totalThreads - 1}`);
+
+    // Switching to another project within the same epoch evicts diffs from the previous project.
+    const proj2 = makeProject("proj-2");
+    const p2Coord = { ...makeThread("p2-coord", "Coord 2", "coordinator"), projectId: "proj-2" };
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-lru",
+      seq: 2,
+      state: makeSnapshot({
+        projectId: "proj-2",
+        projects: { "proj-1": makeProject("proj-1"), "proj-2": proj2 },
+        threads: { "p2-coord": p2Coord },
+        timeline: { "p2-coord": [] },
+      }),
+    });
+    expect(Object.keys(store.state.diffs)).toEqual([]);
+
+    store.dispose();
   });
 });

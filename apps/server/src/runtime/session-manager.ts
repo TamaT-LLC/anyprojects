@@ -406,6 +406,10 @@ function resolveBtwMentions(
   });
 }
 
+export const DEFAULT_WORKER_IDLE_SESSION_TTL_MS = 60_000;
+export const DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS = 10 * 60_000;
+export const DEFAULT_MAX_IDLE_SESSIONS = 2;
+
 export interface SessionManagerOptions {
   readonly mainDb: MainDb;
   readonly journalDb: JournalDb;
@@ -1043,9 +1047,14 @@ export class SessionManager {
   private abortedForCrashTest = false;
 
   constructor(options: SessionManagerOptions) {
-    this.workerIdleSessionTtlMs = options.workerIdleSessionTtlMs ?? 3 * 60_000;
-    this.interactiveIdleSessionTtlMs = options.interactiveIdleSessionTtlMs ?? 15 * 60_000;
-    this.maxIdleSessions = Math.max(0, Math.floor(options.maxIdleSessions ?? 4));
+    this.workerIdleSessionTtlMs =
+      options.workerIdleSessionTtlMs ?? DEFAULT_WORKER_IDLE_SESSION_TTL_MS;
+    this.interactiveIdleSessionTtlMs =
+      options.interactiveIdleSessionTtlMs ?? DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS;
+    this.maxIdleSessions = Math.max(
+      0,
+      Math.floor(options.maxIdleSessions ?? DEFAULT_MAX_IDLE_SESSIONS),
+    );
     this.mainDb = options.mainDb;
     this.journalDb = options.journalDb;
     this.commandQueue = options.commandQueue;
