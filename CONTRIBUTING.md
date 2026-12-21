@@ -50,17 +50,17 @@ Please **do not** report security vulnerabilities in public issues. Use [GitHub 
 
 ## 日本語
 
-**AnyProjects** へのコントリビューションにご関心をお寄せいただきありがとうございます。
+AnyProjects へのコントリビューションにご関心をお寄せいただきありがとうございます。
 
-### Issue 起点（Issue-First）のフロー
+### Issue 起点のフロー
 
-設計方針との齟齬や手戻りを防ぐため、**外部からの Pull Request はすべて既存 Issue への紐づけを必須**としています。
+設計方針との齟齬や手戻りを防ぐため、外部からの Pull Request はすべて既存 Issue への紐づけを必須としています。
 
-1. **実装前に Issue を作成してください**（Bug Report / Feature Request テンプレートを使用）。
+1. Bug Report または Feature Request テンプレートを使って、実装前に Issue を作成してください。
    - 機能追加や設計に関わる変更は、メンテナの確認（`triage`）と方針合意を得てから着手してください。
-   - 軽微なドキュメント修正・タイポ修正であっても、履歴管理のため簡潔な Issue を立ててください。
-2. **`main` からブランチを切って実装**してください。
-3. **PR 本文に関連 Issue を明記してください**（以下のキーワード形式）：
+   - 軽微なドキュメント修正やタイポ修正であっても、履歴管理のため簡潔な Issue を立ててください。
+2. `main` からブランチを切って実装してください。
+3. PR 本文に関連 Issue を次のキーワード形式で明記してください。
    - `Closes #<issue番号>`
    - `Fixes #<issue番号>`
    - `Refs #<issue番号>`
@@ -68,10 +68,10 @@ Please **do not** report security vulnerabilities in public issues. Use [GitHub 
 
 ### 設計仕様と不変条件
 
-コアロジック・スキーマ・境界を変更する前に、必ず以下を確認してください：
+コアロジック、スキーマ、境界を変更する前に、必ず次のドキュメントを確認してください。
 
-- [日本語の正本](./docs/README.md) / [英語版](./docs/en/README.md) — プロダクト・バックエンド・ACP/MCP・同期プロトコルの正本仕様書
-- [`AGENTS.md`](./AGENTS.md) — アーキテクチャ不変条件（純粋 Orchestrator、3層永続化、不可視 Git Checkpoint、`mcp.sock`/`control.sock` 分離、ゼロフリッカー SolidJS Store）
+- [日本語の正本](./docs/README.md) / [英語版](./docs/en/README.md): プロダクト、バックエンド、ACP/MCP、同期プロトコルの正本仕様書
+- [`AGENTS.md`](./AGENTS.md): アーキテクチャ不変条件（純粋 Orchestrator、3層永続化、不可視 Git Checkpoint、`mcp.sock`/`control.sock` 分離、ゼロフリッカー SolidJS Store）
 
 ### ローカル開発と検証
 

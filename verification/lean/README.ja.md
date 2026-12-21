@@ -2,7 +2,7 @@
 
 # Layer 3: Lean 4 & Statechart 定理証明
 
-`anyprojects` の中核不変条件のうち、テストケースの網羅だけでは取りこぼす**任意の入力・任意の文字列長・任意の履歴組み合わせに対する数学的性質**を Lean 4 (`v4.34.1`, スタンドアロン・標準ライブラリのみ) で形式証明し、`tools/statechart/statechart` と `verify-lean.mjs` により閉包性・公理健全性・宣言網羅性・成果物ゼロドリフトを機械監査する層。
+`anyprojects` の中核不変条件のうち、テストケースの網羅だけでは取りこぼす任意の入力・任意の文字列長・任意の履歴組み合わせに対する数学的性質を Lean 4 (`v4.34.1`, スタンドアロン・標準ライブラリのみ) で形式証明し、`tools/statechart/statechart` と `verify-lean.mjs` により証明の完結性（Closed proof）・公理健全性・宣言網羅性・成果物ゼロドリフトを機械監査する層。
 
 - `lakefile.toml` / `lakefile.lean` は置かず、`.lake/` を生成しないスタンドアロン構成。
 - 許可する公理は Lean 標準 3 公理 (`propext`, `Quot.sound`, `Classical.choice`) のみ。`sorry` (`sorryAx`)・`native_decide` (`Lean.ofReduceBool` / `Lean.ofReduceNat` / `Lean.trustCompiler`)・カスタム `axiom` は一切禁止。
@@ -120,14 +120,14 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 
 ## 監査アーキテクチャ (`verify-lean.mjs`)
 
-1. **初回逐次＋残り並列実行**: 最初の `statechart` ターゲットを逐次完了させて `mise install` の競合を防ぎ、残りのターゲットと Lean 環境監査を並列実行する。
-2. **Statechart 閉包・公理検証**: すべての Primary / Auxiliary ターゲットで `report.md` の判定行が `Clean. Closed proof` で始まること、`facts.json` にエラー・`sorry`・非標準公理が 0 件であることを検査する。
-3. **構文レベルの全宣言突合 (`stripLeanCommentsAndStrings` + Unicode/ギユメ対応パーサー)**:
+1. 初回逐次＋残り並列実行: 最初の `statechart` ターゲットを逐次完了させて `mise install` の競合を防ぎ、残りのターゲットと Lean 環境監査を並列実行する。
+2. Statechart による証明完結性・公理検証: すべての Primary / Auxiliary ターゲットで `report.md` の判定行が `Clean. Closed proof` で始まること、`facts.json` にエラー・`sorry`・非標準公理が 0 件であることを検査する。
+3. 構文レベルの全宣言突合 (`stripLeanCommentsAndStrings` + Unicode/ギユメ対応パーサー)
    - ネストした `/- ... -/`・`--`・文字列/文字リテラルを改行位置を保持したまま除去し、Unicode 識別子およびギユメ `«...»` を含む全宣言を抽出する。
    - 任意の `axiom` 宣言を即座に拒否し、すべての `theorem` / `lemma` を `{line}:{leaf}` キーで `facts.json` の `decls` と 1 対 1 突合する。
-4. **Lean 4 コンパイラ環境監査 (`lean --run`)**:
+4. Lean 4 コンパイラ環境監査 (`lean --run`)
    - 各 `.lean` ファイルを Lean 4.34.1 フロントエンドで展開し、`privateEnv.constants.foldStage2` の全ローカル定数（主要定理から未参照の `def` / `abbrev` / `instance` / `opaque` や無名 `example` を含む）に対して `Expr.hasSorry`・`collectAxioms`・`uses 'sorry'` 警告を全件検査する。
-5. **コミット成果物制限**: `out/<id>/` にコミットするのは `{lemmas.mmd, proof.mmd, report.md}` の 3 ファイルのみ。`facts.json` は一時ディレクトリで監査後に破棄し、`--check` で余分なファイル混入や 1 文字ドリフトを即座にエラーにする。
+5. コミット成果物制限: `out/<id>/` にコミットするのは `{lemmas.mmd, proof.mmd, report.md}` の 3 ファイルのみ。`facts.json` は一時ディレクトリで監査後に破棄し、`--check` で余分なファイル混入や 1 文字ドリフトを即座にエラーにする。
 
 ---
 
@@ -137,40 +137,40 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 
 ### 1. `StreamSyncInvariants.lean` と現行実装 (`apps/web/src/store.ts`)
 
-1. **前提条件 `ValidServerChunk`（サーバー不変条件 I2/I5）**:
+1. 前提条件 `ValidServerChunk`（サーバー不変条件 I2/I5）
    - `applyStream_preserves_prefix` は、サーバーが送出するすべての `(off, chunk)` が単調追記バッファ `server` の正確な部分列 `(server.drop off).take chunk.length = chunk` であることを前提とする。
    - 現行の `computeStreamAppend` (`apps/web/src/store.ts:86-103`) は重複部分の文字列一致を再検査せず `chunkText.slice(have - off)` を追記するため、サーバー側が過去オフセットを書き換えるバグを起こした場合はクライアント側だけでは検知できない。
-2. **非負オフセット前提 (`off : Nat`)**:
+2. 非負オフセット前提 (`off : Nat`)
    - Lean モデルでは `off : Nat` により非負を型レベルで強制している。
-   - TypeScript 実装の `computeStreamAppend` (`apps/web/src/store.ts:88`) は `off: number` であり、`off < 0` に対する明示的なランタイム検証（ガード）は存在しない（負値が来た場合は `have - off > have` となり `slice` がサイレントに空文字を返す）。
-3. **非表示タブバッファ (`hiddenStreamBuffer`) でのロジック重複**:
+   - TypeScript 実装の `computeStreamAppend` (`apps/web/src/store.ts:88`) は `off: number` であり、`off < 0` に対する明示的なランタイム検証（ガード）は存在しない（負値が来た場合は `have - off > have` となり `slice` がエラーを出さずに空文字を返す）。
+3. 非表示タブバッファ (`hiddenStreamBuffer`) でのロジック重複
    - `onStream` (`apps/web/src/store.ts:544-559`) は `isDocumentHidden()` が真のとき `computeStreamAppend` を直接呼ばず、同等のオフセット計算・スライス処理をインラインで再実装している。`onDelta` が `flushHiddenBuffer()` を先頭で呼ぶことで `message.completed` 時の長さ一致を維持している。
-4. **ゼロ置換 `message.completed` の長さのみ照合**:
+4. ゼロ置換 `message.completed` の長さのみ照合
    - `applyOp("message.completed")` (`apps/web/src/store.ts:335-351`) は `existing.text.length === op.len` のみで一致判定を行う。この安全性は `completed_exact_match` により「`client` が `server` の prefix である」前提（`ValidServerChunk` + `snapshot`/`stream.reset` の整合）に厳密に依存する。
 
 ### 2. `TurnContractAndSafety.lean` と現行実装・設計仕様
 
-1. **Turn 遷移検証の適用境界 (`apps/server/src/orchestrator/state-machine.ts`)**:
+1. Turn 遷移検証の適用境界 (`apps/server/src/orchestrator/state-machine.ts`)
    - `ALLOWED_TURN_TRANSITIONS` (`state-machine.ts:56-65`) は `decide()` 内の `assertTurnTransition` により強制される。
    - 一方、純粋リデューサ `applyEventToState` (`state-machine.ts:216-310`) 自体は遷移可否を再検証せず `TurnDispatched` / `TurnStreaming` 等をそのまま適用するため、イベントログの不変条件は「全イベントが `decide()` 経由で生成される」前提に依存する。
-2. **Outbox `START_TURN` の DB スキーマ制約 (`apps/server/src/db/schema.ts`)**:
+2. Outbox `START_TURN` の DB スキーマ制約 (`apps/server/src/db/schema.ts`)
    - TypeScript の判別共用体 `OutboxEffect` (`packages/contracts/src/events.ts:228-274`) および `decide()` (`state-machine.ts:735-746`) では `START_TURN` が常に `at-most-once` として型制約されている。
    - 一方、SQLite DDL (`outbox` テーブル) は `idempotency_class IN ('idempotent', 'at-most-once')` のみを制約し、`(effect_type = 'START_TURN' AND idempotency_class = 'idempotent')` を SQL レベルで禁止する複合 `CHECK` 制約は持たない（アプリ層の型安全性に依存）。なお、`abandonProcessingAtMostOnceOutbox` (`apps/server/src/db/main-db.ts:753-763`) は `pending` と `processing` の双方を `abandoned` に更新し、`listResumableIdempotentOutbox` (`main-db.ts:734-744`) は `idempotent` のみを抽出するため、リカバリ経路の挙動はモデルと一致している。
-3. **`CrashLoopDetector` の時刻単調性前提 (`apps/server/src/orchestrator/recovery.ts`)**:
+3. `CrashLoopDetector` の時刻単調性前提 (`apps/server/src/orchestrator/recovery.ts`)
    - `safeMode_monotone` は固定評価時刻 `now` および非負 `Nat` 演算の下での単調性を証明している。
    - 実コード (`recovery.ts:97-113`) は `ts >= cutoff && ts <= now` で未来時刻も除外するため、OS の壁時計 (`Date.now()`) が NTP 補正等で大きく逆行した場合、直前のクラッシュ記録が `ts <= now` で除外されて一時的に Safe Mode が解除される可能性がある。
-4. **Coordinator Read-Only 防御および `untrusted` `spawn_worker` 承認ゲート（設計仕様モデルに対する証明）**:
-   - `untrusted_spawn_requires_approval`・`coordinator_untrusted_spawn_waits_human`・`coordinator_readonly_denies_mutations` は **Phase 3 / Phase 5 設計仕様**（`docs/01-product-spec.md` §2.1, §3.4 および `docs/03-acp-mcp-protocol-spec.md` §2.2, §3.1）に対する先行形式証明である。
+4. Coordinator Read-Only 防御および `untrusted` `spawn_worker` の承認必須条件（設計仕様モデルに対する証明）
+   - `untrusted_spawn_requires_approval`・`coordinator_untrusted_spawn_waits_human`・`coordinator_readonly_denies_mutations` は Phase 3 / Phase 5 設計仕様（`docs/01-product-spec.md` §2.1, §3.4 および `docs/03-acp-mcp-protocol-spec.md` §2.2, §3.1）に対する先行形式証明である。
    - 実装側では `mcp-catalog.ts` のロール別ツールと `uds-mcp-server.ts` の実行時判定を使う。Chat からの Worker 起動拒否を信頼レベルごとに証明する。実際の接続、所属変更時のトークン失効、ファイル操作の範囲はこの証明の対象外。
 
 ### 3. `CircuitBreakerAndArena.lean` と現行実装・設計仕様
 
-1. **Engine Circuit Breaker & Quota Failover（設計仕様モデルに対する証明）**:
-   - `open_circuit_blocks_dispatch`・`failover_never_selects_failed_or_open`・`all_open_returns_none`・`tripCircuit_blocks_and_excludes_failed` は **Phase 4 設計仕様**（`docs/01-product-spec.md` §2.5）に対する先行形式証明である。
+1. Engine Circuit Breaker & Quota Failover（設計仕様モデルに対する証明）
+   - `open_circuit_blocks_dispatch`・`failover_never_selects_failed_or_open`・`all_open_returns_none`・`tripCircuit_blocks_and_excludes_failed` は Phase 4 設計仕様（`docs/01-product-spec.md` §2.5）に対する先行形式証明である。
    - 現行コードには `EngineId` / `EngineErrorKind`（`QuotaExceededError`）の型定義（`packages/contracts/src/engines.ts:1-18`）およびプロジェクト単位の `autoFailoverEnabled` フラグ（既定 `false`、`packages/contracts/src/domain.ts:62`・`apps/server/src/db/schema.ts:53`）が実装済みだが、エンジン単位 Circuit Breaker 状態機械（`closed` / `open` / `half_open`）と `selectFailoverTarget` / Handoff Packet 生成ランタイムは Phase 4 で実装予定（未実装ギャップ）。
-2. **Arena 公平性前提 `ValidArena` と現行 `handleForkArena` のギャップ (`apps/server/src/mcp/uds-mcp-server.ts:673-740`)**:
+2. Arena 公平性前提 `ValidArena` と現行 `handleForkArena` のギャップ (`apps/server/src/mcp/uds-mcp-server.ts:673-740`)
    - `arena_fairness_shared_snapshot` は、Arena 起動時に解決・固定された単一の `(baseCommit, contextVersion, taskPrompt)` スナップショットを全 Worker へ渡す前提 `ValidArena`（`spawnArena_valid` で構成可能）の下で公平性を証明している。
    - 現行 Phase 3 の `handleForkArena`（`uds-mcp-server.ts:703-736`）は共通の `arenaGroupId` と `baseBranch` を渡してエンジンごとに `SpawnWorkerFromMcp` を逐次 enqueue するのみで、起動前の `baseCommit` SHA および `SharedContext` バージョンの事前固定（スナップショットピン留め）は未実装である。ループ実行中にベースブランチや Shared Context が更新された場合、Worker 間で前提スナップショットがずれる実装ギャップがあるため、Phase 4 で `baseCommit` / `contextVersion` の事前解決・固定が必要。
-3. **Arena 単一勝者採用 (`adoptWinner`) の不可逆性（設計仕様モデルに対する証明）**:
+3. Arena 単一勝者採用 (`adoptWinner`) の不可逆性（設計仕様モデルに対する証明）
    - `adopt_produces_unique_winner`・`adopted_arena_irreversible`・`adoptWinner_twice_fails` は `docs/01-product-spec.md` §2.3 の採用アクション仕様に対する先行形式証明である。
-   - 現行コードには `threads.arena_group_id` / `tasks.arena_group_id` の永続化（`apps/server/src/db/schema.ts:75,203`）までが存在し、Split Diff View からの勝者確定（マージ/PR 作成・敗者 Worktree/Thread の `archived` 化・二重採用拒否）を司る Arena 状態テーブルおよび `adoptWinner` ハンドラは Phase 4 で実装予定（未実装ギャップ）。なお、本モデルは `adoptWinner` による原子的状態遷移を仮定しているため、実実装でも SQLite トランザクション／直列化 `CommandQueue` 経由で `status IN ('running', 'comparing')` の原子的検証と `archived` 一括遷移を強制する必要がある。
+   - 現行コードには `threads.arena_group_id` / `tasks.arena_group_id` の永続化（`apps/server/src/db/schema.ts:75,203`）までが存在し、Split Diff View からの勝者確定（マージ/PR 作成・敗者 Worktree/Thread の `archived` 化・二重採用拒否）を扱う Arena 状態テーブルおよび `adoptWinner` ハンドラは Phase 4 で実装予定（未実装ギャップ）。なお、本モデルは `adoptWinner` による原子的状態遷移を仮定しているため、実実装でも SQLite トランザクション／直列化 `CommandQueue` 経由で `status IN ('running', 'comparing')` の原子的検証と `archived` 一括遷移を強制する必要がある。
