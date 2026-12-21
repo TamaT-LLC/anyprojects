@@ -1,9 +1,13 @@
-import type {
-  DesktopHostMutationResult,
-  DesktopHostsSnapshot,
-  DesktopUpdateStatus,
-  UpsertDesktopHostInput,
+import {
+  type DesktopHostMutationResult,
+  type DesktopHostsSnapshot,
+  type DesktopHostTransport,
+  type DesktopUpdateStatus,
+  describeDesktopHostTransport,
+  LOCAL_DESKTOP_HOST_NAME,
+  type UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
+import { t as tr } from "./i18n/index.js";
 
 export const DESKTOP_REMOTE_BOOT_QUERY_PARAM = "desktopRemote";
 
@@ -72,4 +76,23 @@ export function getUpdateBridge() {
     typeof api.drainAndInstallUpdate === "function"
     ? api
     : null;
+}
+
+/** Localizes the built-in local host display name while preserving custom remote names. */
+export function formatDesktopHostDisplayName(host: {
+  readonly isLocal: boolean;
+  readonly name: string;
+}): string {
+  if (host.isLocal && host.name === LOCAL_DESKTOP_HOST_NAME) {
+    return tr("This Mac");
+  }
+  return host.name;
+}
+
+/** Localizes the local daemon transport label while preserving remote SSH/WS descriptors. */
+export function formatDesktopHostTransportLabel(transport: DesktopHostTransport): string {
+  if (transport.kind === "local") {
+    return tr("Local daemon");
+  }
+  return describeDesktopHostTransport(transport);
 }

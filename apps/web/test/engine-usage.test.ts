@@ -1,13 +1,18 @@
 import { createEmptyEngineUsageSnapshot } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   buildEngineUsageFooterSummary,
   findModelSpecificMeter,
   formatModelPickerEngineSummary,
 } from "../src/engine-usage.js";
+import { resetLocaleForTests, setLocalePreference } from "../src/i18n/index.js";
 
 describe("web engine-usage view helpers", () => {
   const nowMs = 1_800_000_000_000;
+
+  afterEach(() => {
+    resetLocaleForTests();
+  });
 
   it("keeps the footer completely neutral and quiet when all engines are healthy", () => {
     const base = createEmptyEngineUsageSnapshot(nowMs);
@@ -48,6 +53,7 @@ describe("web engine-usage view helpers", () => {
     const summary = buildEngineUsageFooterSummary(snap, {}, nowMs);
     expect(summary.hasAttention).toBe(false);
     expect(summary.alertHeadline).toBeNull();
+    expect(summary.compactAlertHeadline).toBeNull();
     expect(summary.indicators.every((i) => i.tone === "neutral")).toBe(true);
     expect(summary.indicators.map((i) => i.engine)).toEqual([
       "claude",
@@ -185,5 +191,73 @@ describe("web engine-usage view helpers", () => {
     const inline = formatModelPickerEngineSummary(snap.engines.claude, undefined, nowMs);
     expect(inline.tone).toBe("neutral");
     expect(inline.text).toContain("5h 100% left");
+  });
+
+  it("produces compact footer headlines for narrow sidebars across en and ja while keeping full alertHeadline", () => {
+    const base = createEmptyEngineUsageSnapshot(nowMs);
+    const snap = {
+      ...base,
+      engines: {
+        ...base.engines,
+        antigravity: {
+          ...base.engines.antigravity,
+          quotaSource: "acp_quota" as const,
+          pools: [
+            {
+              poolId: "ag",
+              label: "Quota",
+              description: null,
+              state: "available" as const,
+              modelHint: null,
+              meters: [
+                {
+                  meterId: "primary",
+                  label: null,
+                  usedPercent: 85,
+                  used: null,
+                  limit: null,
+                  remaining: null,
+                  unit: null,
+                  window: "P7D",
+                  resetsAt: nowMs + 86_400_000,
+                  status: "warning" as const,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    setLocalePreference("en");
+    const enWarn = buildEngineUsageFooterSummary(snap, {}, nowMs);
+    expect(enWarn.alertHeadline).toBe("Antigravity 15% left");
+    expect(enWarn.compactAlertHeadline).toBe("Antigravity 15%");
+
+    setLocalePreference("ja");
+    const jaWarn = buildEngineUsageFooterSummary(snap, {}, nowMs);
+    expect(jaWarn.alertHeadline).toBe("Antigravity 残り 15%");
+    expect(jaWarn.compactAlertHeadline).toBe("Antigravity 15%");
+    expect(jaWarn.indicators.find((i) => i.engine === "claude")?.label).toBe(
+      "Claude Code: 利用可能",
+    );
+
+    const jaLimited = buildEngineUsageFooterSummary(
+      snap,
+      {
+        antigravity: {
+          engine: "antigravity",
+          state: "open",
+          consecutiveQuotaErrors: 1,
+          openedAt: nowMs - 10_000,
+          cooldownUntil: nowMs + 60_000,
+          lastError: "rate limited",
+          limitKind: "rate_limit",
+        },
+      },
+      nowMs,
+    );
+    expect(jaLimited.alertHeadline).toBe("Antigravity 制限中");
+    expect(jaLimited.compactAlertHeadline).toBe("Antigravity 制限中");
   });
 });

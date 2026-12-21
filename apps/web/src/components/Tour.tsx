@@ -148,11 +148,11 @@ const code = [
     },
     get body() {
       return tr(
-        "Expand the project and choose + Thread under Workers. Enter a title, pick a model and choose Add.",
+        "Expand the project and choose + beside Workers. Enter a title, pick a model and choose Add.",
       );
     },
     get label() {
-      return tr("Workers  /  + Thread");
+      return tr("Workers  /  +");
     },
     get example() {
       return tr("Improve the empty search screen");

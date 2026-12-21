@@ -7,7 +7,6 @@ import {
   DEFAULT_DEVICE_TOKEN_TTL_MS,
   DEFAULT_REMOTE_SCOPE,
   type DesktopHostsSnapshot,
-  describeDesktopHostTransport,
   type IssuedDeviceToken,
   isPairedDeviceActive,
   type MobilePairingTicketQrPayload,
@@ -28,6 +27,10 @@ import {
   Show,
   untrack,
 } from "solid-js";
+import {
+  formatDesktopHostDisplayName,
+  formatDesktopHostTransportLabel,
+} from "../desktop-bridge.js";
 import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
 import type { RenderedQrSvg, RenderQrSvgOptions } from "../qr-svg.js";
 import { formatConnectionModeLabel, PAIRING_TOKEN_QUERY_PARAM } from "../remote-auth.js";
@@ -748,7 +751,8 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                   <For each={snapshot().hosts}>
                     {(host) => (
                       <option value={host.id}>
-                        {host.name} ({describeDesktopHostTransport(host.transport)})
+                        {formatDesktopHostDisplayName(host)} (
+                        {formatDesktopHostTransportLabel(host.transport)})
                       </option>
                     )}
                   </For>
@@ -765,7 +769,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                 {(host) => (
                   <div class="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
                     <span class="truncate font-mono">
-                      {describeDesktopHostTransport(host().transport)}
+                      {formatDesktopHostTransportLabel(host().transport)}
                     </span>
                     <Show when={!endpoint().isLocal}>
                       <button
