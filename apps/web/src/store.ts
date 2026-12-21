@@ -59,6 +59,7 @@ import {
 } from "@anyprojects/contracts";
 import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
+import { t as tr } from "./i18n/index.js";
 
 export type StreamApplyResult =
   | { readonly action: "noop" }
@@ -89,6 +90,22 @@ export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
     entry.type === "ManageLibraryItem" ||
     entry.type === "TrashArchivedWorkers"
   );
+}
+
+export function formatCommandFailureMessage(error: {
+  readonly code: string;
+  readonly message: string;
+}): string {
+  if (
+    error.code === "UNSUPPORTED_COMMAND" ||
+    (error.code === "COMMAND_FAILED" &&
+      error.message.includes("Cannot read properties of undefined (reading 'type')"))
+  ) {
+    return tr(
+      "The background daemon is running an older build. Click Apply & Restart (or restart the daemon from the menu bar) and try again.",
+    );
+  }
+  return error.message;
 }
 
 export interface CommandErrorNotice {
@@ -2283,7 +2300,7 @@ export function createWorkspaceStore(
       setState("lastError", {
         commandId: frame.commandId,
         code: frame.code,
-        message: frame.message,
+        message: formatCommandFailureMessage(frame),
         timestamp: now(),
       });
     });

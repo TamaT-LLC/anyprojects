@@ -103,9 +103,14 @@ describe("desktop updates", () => {
     expect(fresh.details.autoApplyLocalBuilds).toBe(false);
     expect(fetch).not.toHaveBeenCalled();
   });
-  it("detects a stale daemon alone", async () => {
+  it.each(["stale", undefined])("旧デーモンだけなら初回に適用する (%s)", async (buildId) => {
     const { auto, check } = await fixture();
-    await check(makeStatus({ buildId: "stale" }));
+    const status = makeStatus(buildId ? { buildId } : {});
+    expect(await check(status)).toBe(true);
+    auto.failed("cancelled");
+    expect(await check(status)).toBe(false);
+    await auto.setEnabled(false);
+    expect(await check(status)).toBe(false);
     expect(auto.details).toMatchObject({ source: "local_bundle", buildId: "old" });
   });
   it.each(["public", "private"])("stages %s release without restarting", async (mode) => {

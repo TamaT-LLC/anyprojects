@@ -51,6 +51,7 @@ import {
   type PairedDeviceRecord,
   type Project,
   type ProjectionOp,
+  REMOTE_COMMAND_ACCESS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteAuthContext,
   type SafeModeState,
@@ -416,7 +417,44 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 function validateClientCommandPayloadFields(payload: ClientCommandPayload): void {
+  if (!Object.hasOwn(REMOTE_COMMAND_ACCESS, payload.type)) {
+    throw new CommandQueueError(
+      "UNSUPPORTED_COMMAND",
+      `Unsupported command "${String(payload.type)}". Restart the AnyProjects daemon to finish updating.`,
+    );
+  }
   switch (payload.type) {
+    case "TrashArchivedWorkers": {
+      if (!isNonEmptyString(payload.projectId))
+        throw new CommandQueueError("INVALID_COMMAND", "TrashArchivedWorkers requires projectId");
+      const ids = payload.workerThreadIds;
+      if (ids !== undefined && (!Array.isArray(ids) || !ids.every(isNonEmptyString)))
+        throw new CommandQueueError("INVALID_STATE", "Invalid worker IDs.");
+      break;
+    }
+    case "ManageLibraryItem": {
+      const { projectId, target, action, expectedVersion } = payload;
+      if (
+        !isNonEmptyString(projectId) ||
+        !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0 ||
+        !(
+          target?.kind === "project" ||
+          ((target?.kind === "worker" || target?.kind === "chat") &&
+            isNonEmptyString(target.threadId))
+        ) ||
+        !(
+          action?.kind === "archive" ||
+          action?.kind === "restore" ||
+          action?.kind === "delete" ||
+          (action?.kind === "rename" && typeof action.name === "string") ||
+          (action?.kind === "trash" &&
+            (action.chats === undefined || action.chats === "keep" || action.chats === "trash"))
+        )
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid library item command");
+      break;
+    }
     case "RunIntegrationTrain": {
       if (!isNonEmptyString(payload.projectId)) {
         throw new CommandQueueError("INVALID_COMMAND", "RunIntegrationTrain requires projectId");
@@ -2689,6 +2727,15 @@ export class WsGateway {
           commandId: parsed.commandId,
           code: "INVALID_COMMAND",
           message: "Malformed command frame: payload must be an object with a string type",
+        });
+        return;
+      }
+      if (!Object.hasOwn(REMOTE_COMMAND_ACCESS, parsed.payload.type)) {
+        this.sendFrame(client.ws, {
+          t: "command.error",
+          commandId: parsed.commandId,
+          code: "UNSUPPORTED_COMMAND",
+          message: `Unsupported command "${parsed.payload.type}". Restart the AnyProjects daemon to finish updating.`,
         });
         return;
       }

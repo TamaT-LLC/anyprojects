@@ -375,6 +375,8 @@ export class AnyProjectsDesktopShell {
       if (!this.stopped && !this.isRemoteHostActive()) {
         this.openWindow();
       }
+    } else if (this.options.auto && !this.options.disablePolling) {
+      void initialStatusSettled.then(() => this.checkUpdates(false));
     }
     return true;
   }

@@ -65,6 +65,7 @@ function createHarness(
   options: {
     readonly localeFile?: string;
     readonly auto?: AutoUpdater;
+    readonly startHidden?: boolean;
     readonly singleInstance?: boolean;
     readonly confirmResult?: boolean;
     readonly initialStatus?: DaemonStatusSnapshot;
@@ -274,7 +275,13 @@ function createHarness(
 
   const shell = new AnyProjectsDesktopShell({
     ...(options.localeFile ? { localeFile: options.localeFile } : {}),
-    ...(options.auto ? { auto: options.auto, disablePolling: true } : {}),
+    ...(options.auto
+      ? {
+          auto: options.auto,
+          disablePolling: !options.startHidden,
+          startHidden: options.startHidden ?? false,
+        }
+      : {}),
     host,
     control,
     daemon,
@@ -384,6 +391,26 @@ describe("AnyProjectsDesktopShell", () => {
     } finally {
       await h.shell.dispose();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it("非表示起動でも初回接続時にローカル更新を確認する", async () => {
+    const auto = new AutoUpdater({
+      root: "/unused",
+      dataDir: "/unused",
+      repo: "test/repo",
+      arch: "arm64",
+      boot: { version: "1.0.0", buildId: "a" },
+    });
+    vi.spyOn(auto, "initialize").mockResolvedValue(undefined);
+    const check = vi.spyOn(auto, "check").mockResolvedValue(false);
+    const h = createHarness({ auto, startHidden: true });
+    try {
+      await h.shell.start();
+      await expect.poll(() => check.mock.calls.length).toBe(1);
+      expect(check.mock.calls[0]?.slice(1, 3)).toEqual([false, false]);
+      expect(h.windows).toHaveLength(0);
+    } finally {
+      await h.shell.dispose();
     }
   });
   it("quits immediately if another instance already holds the lock", async () => {

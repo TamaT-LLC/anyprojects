@@ -3,6 +3,7 @@ import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type ClientCommandPayload,
   type ClientFrame,
   isPairedDeviceActive,
   LOCAL_WS_TOKEN_HEADER,
@@ -18,7 +19,7 @@ import {
   hashDeviceToken,
   toPairedDeviceRecord,
 } from "../src/remote/pairing.js";
-import { CommandQueue } from "../src/runtime/command-queue.js";
+import { CommandQueue, normalizeClientCommand } from "../src/runtime/command-queue.js";
 import { WsGateway } from "../src/ws/gateway.js";
 import {
   type RemoteAuthenticator,
@@ -317,6 +318,92 @@ afterEach(async () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+describe("クライアントとデーモンの世代差", () => {
+  const future = {
+    type: "FutureUnknownCommand",
+    projectId: "a",
+  } as unknown as ClientCommandPayload;
+  it("正規化で未知のコマンドを拒否する", async () => {
+    const h = await createHarness();
+    expect(() =>
+      normalizeClientCommand(future, h.commandQueue.getState(), () => "unused"),
+    ).toThrowError(
+      expect.objectContaining({ name: "CommandQueueError", code: "UNSUPPORTED_COMMAND" }),
+    );
+  });
+  it("リモートの full 接続でも未知のコマンドと権限不足を区別する", async () => {
+    const h = await createHarness();
+    const { token } = h.pairing.issueToken({ deviceName: "Full Laptop", scope: "full" });
+    const client = await TestWsClient.connect(`${h.baseWsUrl}?token=${token}`);
+    h.clients.push(client);
+    client.send({ t: "command", commandId: "cmd-unknown", payload: future });
+    expect(
+      await client.waitFor((f) => f.t === "command.error" && f.commandId === "cmd-unknown"),
+    ).toMatchObject({ code: "UNSUPPORTED_COMMAND" });
+  });
+  it("ローカル接続で未知のコマンドを拒否し、Worker の整理を永続化する", async () => {
+    const h = await createHarness();
+    const client = await TestWsClient.connect(h.wsUrl);
+    h.clients.push(client);
+    const send = (commandId: string, payload: ClientCommandPayload) => {
+      client.send({ t: "command", commandId, payload });
+      return client.waitFor(
+        (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+      );
+    };
+    expect(await send("cmd-unknown", future)).toMatchObject({
+      t: "command.error",
+      commandId: "cmd-unknown",
+      code: "UNSUPPORTED_COMMAND",
+      message:
+        'Unsupported command "FutureUnknownCommand". Restart the AnyProjects daemon to finish updating.',
+    });
+    const projectId = "a";
+    const threadId = "w";
+    await h.commandQueue.enqueueClientCommand("project", {
+      type: "CreateProject",
+      projectId,
+      primaryThreadId: "main",
+      name: "A",
+    });
+    await h.commandQueue.enqueueClientCommand("worker", {
+      type: "CreateThread",
+      projectId,
+      threadId,
+      role: "worker",
+      title: "W",
+      preferredEngine: "codex",
+    });
+    await h.commandQueue.enqueueClientCommand("archive", {
+      type: "ArchiveWorkers",
+      projectId,
+      threadIds: [threadId],
+    });
+    const batch = { type: "TrashArchivedWorkers", projectId } as const;
+    expect(await send("invalid", { ...batch, workerThreadIds: [""] })).toMatchObject({
+      code: "INVALID_STATE",
+    });
+    expect(await send("empty", { ...batch, workerThreadIds: [] })).toMatchObject({
+      t: "command.ack",
+    });
+    expect(h.mainDb.readSidebar(1000100).libraryItems).toHaveLength(0);
+    expect(await send("trash", batch)).toMatchObject({ t: "command.ack" });
+    const target = { kind: "worker", threadId } as const;
+    expect(h.mainDb.readSidebar(1000100).libraryItems).toMatchObject([{ target }]);
+    expect(
+      await send("restore", {
+        type: "ManageLibraryItem",
+        projectId,
+        target,
+        action: { kind: "restore" },
+        expectedVersion: 1,
+      }),
+    ).toMatchObject({ t: "command.ack" });
+    expect(h.mainDb.readSidebar(1000100).libraryItems).toHaveLength(0);
+    expect(h.mainDb.readOrchestratorState().threads[threadId]?.status).toBe("archived");
+  });
 });
 
 describe("WsGateway Phase 5 remote authentication and scope enforcement", () => {

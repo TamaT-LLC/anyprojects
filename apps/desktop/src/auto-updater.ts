@@ -399,7 +399,12 @@ export class AutoUpdater {
           status.activeTurnCount === 0 &&
           status.pendingPermissionCount === 0 &&
           this.suppressed !== disk.buildId;
-        const apply = idle && this.idleBuild === disk.buildId;
+        // 起動済みのビルドなら、ディスク差し替えの安定待ちは不要。
+        const staleDaemonOnly =
+          disk.buildId === this.opts.boot.buildId &&
+          !disk.fingerprintOnly &&
+          status.buildId !== disk.buildId;
+        const apply = idle && (staleDaemonOnly || this.idleBuild === disk.buildId);
         this.idleBuild = idle ? disk.buildId : null;
         return apply;
       }

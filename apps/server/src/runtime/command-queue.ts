@@ -225,7 +225,7 @@ export function normalizeClientCommand(
     readonly findActiveTurnForThread?: (threadId: string) => Turn | undefined;
   },
 ): Command {
-  switch (payload.type) {
+  switch (payload?.type) {
     case "StartChat": {
       const projectId = payload.projectId ?? CHAT_SCOPE;
       return {
@@ -816,6 +816,13 @@ export function normalizeClientCommand(
       throw new OrchestratorError(
         "INVALID_STATE",
         `${payload.type} is a runtime/daemon-wide command handled by the gateway, not the orchestrator`,
+      );
+    }
+    default: {
+      const unknownType = (payload as { readonly type?: unknown } | null | undefined)?.type;
+      throw new CommandQueueError(
+        "UNSUPPORTED_COMMAND",
+        `Unsupported client command "${String(unknownType)}". Restart the AnyProjects daemon to finish updating.`,
       );
     }
   }
