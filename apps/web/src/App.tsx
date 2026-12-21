@@ -101,6 +101,7 @@ import {
   getDesktopHostsBridge,
   getUpdateBridge,
   hasDesktopRemoteBootParam,
+  reportDesktopUnsavedDraftState,
 } from "./desktop-bridge.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
 import { createGithubFileResolver, type LocalFileReference } from "./file-references.js";
@@ -1306,6 +1307,9 @@ export function App() {
       () => setReviewTarget(null),
     ),
   );
+  createEffect(() => {
+    store.setPinnedDiffThread(reviewTarget());
+  });
   const reviewThread = createMemo(() => {
     const id = reviewTarget() ?? store.state.selectedThreadId;
     const thread = id ? store.state.threads[id] : undefined;
@@ -1609,6 +1613,68 @@ export function App() {
       },
       { once: true, signal: controller.signal },
     );
+  });
+
+  const hasAnyUnsavedDraft = createMemo(() => {
+    if (hasUnsavedContextDraft() || hasUnsavedPrDraft()) {
+      return true;
+    }
+    for (const draft of Object.values(draftsByThread())) {
+      if (draft.trim().length > 0) {
+        return true;
+      }
+    }
+    const activeProjectId = store.state.projectId;
+    for (const pid of Object.keys(goalDraftsByProject())) {
+      if (pid !== activeProjectId) {
+        return true;
+      }
+    }
+    for (const draft of Object.values(archNewByProject())) {
+      if (isArchNewSectionDraftDirty(draft)) {
+        return true;
+      }
+    }
+    for (const pid of Object.keys(archEditByProject())) {
+      if (pid !== activeProjectId) {
+        return true;
+      }
+    }
+    for (const draft of Object.values(entryDraftsByKey())) {
+      if (isContextEntryDraftDirty(draft)) {
+        return true;
+      }
+    }
+    const reviewThreadId = reviewThread()?.id;
+    const currentPrKey =
+      activeProjectId && reviewThreadId
+        ? buildPullRequestDraftKey(activeProjectId, reviewThreadId)
+        : null;
+    for (const [key, draft] of Object.entries(prDraftsByKey())) {
+      if (key === currentPrKey) {
+        continue;
+      }
+      if (draft.title.trim().length > 0 || draft.body.trim().length > 0 || draft.draft === true) {
+        return true;
+      }
+    }
+    for (const [pid, draft] of Object.entries(setupScriptDraftsByProject())) {
+      const saved = store.state.projects[pid]?.worktreeSetupScript ?? "";
+      if (draft !== saved) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  let lastReportedUnsavedDraftState: boolean | null = null;
+  createEffect(() => {
+    const dirty = hasAnyUnsavedDraft();
+    if (lastReportedUnsavedDraftState === dirty) {
+      return;
+    }
+    lastReportedUnsavedDraftState = dirty;
+    reportDesktopUnsavedDraftState(dirty);
   });
 
   // One path drives both user selection and same-tab restoration. The socket

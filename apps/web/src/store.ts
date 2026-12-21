@@ -755,6 +755,7 @@ function cloneElicitationsRecord(
 }
 
 const MAX_RETAINED_VIOLATIONS = 20;
+export const MAX_CACHED_DIFFS = 12;
 
 function setOwnRecordEntry<T>(target: Record<string, T>, key: string, value: T): void {
   if (key === "__proto__") {
@@ -1047,6 +1048,9 @@ export function createWorkspaceStore(
   const confirmedMessageIds = new Set<string>();
   // Plain O(1) shadow membership index per thread so timeline appends never scan SolidJS proxies
   const timelineSetsByThread = new Map<string, Set<string>>();
+  // Tracks cached thread diffs in LRU order (oldest first, most-recently-used last)
+  const diffAccessOrder = new Set<string>();
+  let pinnedDiffThreadId: string | null = null;
   let pendingThreadSelection: { readonly projectId: string; readonly threadId: string } | null =
     null;
   const lastSelectedThreadByProject = new Map<string, string>();
@@ -1292,6 +1296,9 @@ export function createWorkspaceStore(
       }
     }
     if (toInvalidate.length === 0) return;
+    for (const tid of toInvalidate) {
+      diffAccessOrder.delete(tid);
+    }
     setState(
       "diffs",
       produce((draft) => {
@@ -1305,6 +1312,120 @@ export function createWorkspaceStore(
       if (state.diffError[tid] !== null && state.diffError[tid] !== undefined) {
         setState("diffError", tid, null);
       }
+    }
+  }
+
+  function touchDiffAccess(threadId: string): void {
+    diffAccessOrder.delete(threadId);
+    diffAccessOrder.add(threadId);
+  }
+
+  function pruneDiffCache(protectedThreadId?: string): void {
+    if (diffAccessOrder.size <= MAX_CACHED_DIFFS) {
+      return;
+    }
+    const protectedIds = new Set<string>();
+    if (protectedThreadId) {
+      protectedIds.add(protectedThreadId);
+    }
+    if (state.selectedThreadId) {
+      protectedIds.add(state.selectedThreadId);
+    }
+    if (pinnedDiffThreadId) {
+      protectedIds.add(pinnedDiffThreadId);
+    }
+    const selectedArena = state.selectedArenaId ? state.arenas[state.selectedArenaId] : undefined;
+    if (selectedArena) {
+      for (const wid of selectedArena.workerThreadIds) {
+        protectedIds.add(wid);
+      }
+    }
+    for (const arena of Object.values(state.arenas)) {
+      if (arena.status === "running") {
+        for (const wid of arena.workerThreadIds) {
+          protectedIds.add(wid);
+        }
+      }
+    }
+    const toEvict: string[] = [];
+    let remaining = diffAccessOrder.size;
+    for (const candidate of diffAccessOrder) {
+      if (remaining <= MAX_CACHED_DIFFS) {
+        break;
+      }
+      if (protectedIds.has(candidate)) {
+        continue;
+      }
+      toEvict.push(candidate);
+      remaining -= 1;
+    }
+    if (toEvict.length === 0) {
+      return;
+    }
+    for (const id of toEvict) {
+      diffAccessOrder.delete(id);
+    }
+    setState(
+      "diffs",
+      produce((draft) => {
+        for (const id of toEvict) {
+          delete draft[id];
+        }
+      }),
+    );
+  }
+
+  function evictForeignProjectDiffs(nextThreads: Readonly<Record<string, Thread>>): void {
+    const staleDiffIds: string[] = [];
+    for (const id in state.diffs) {
+      if (Object.hasOwn(state.diffs, id) && !Object.hasOwn(nextThreads, id)) {
+        staleDiffIds.push(id);
+      }
+    }
+    const staleLoadingIds: string[] = [];
+    for (const id in state.diffLoading) {
+      if (Object.hasOwn(state.diffLoading, id) && !Object.hasOwn(nextThreads, id)) {
+        staleLoadingIds.push(id);
+      }
+    }
+    const staleErrorIds: string[] = [];
+    for (const id in state.diffError) {
+      if (Object.hasOwn(state.diffError, id) && !Object.hasOwn(nextThreads, id)) {
+        staleErrorIds.push(id);
+      }
+    }
+    if (staleDiffIds.length > 0) {
+      for (const id of staleDiffIds) {
+        diffAccessOrder.delete(id);
+      }
+      setState(
+        "diffs",
+        produce((draft) => {
+          for (const id of staleDiffIds) {
+            delete draft[id];
+          }
+        }),
+      );
+    }
+    if (staleLoadingIds.length > 0) {
+      setState(
+        "diffLoading",
+        produce((draft) => {
+          for (const id of staleLoadingIds) {
+            delete draft[id];
+          }
+        }),
+      );
+    }
+    if (staleErrorIds.length > 0) {
+      setState(
+        "diffError",
+        produce((draft) => {
+          for (const id of staleErrorIds) {
+            delete draft[id];
+          }
+        }),
+      );
     }
   }
 
@@ -1782,6 +1903,7 @@ export function createWorkspaceStore(
     const snap: WorkspaceProjectionSnapshot = frame.state;
     const sameEpoch = state.epoch !== null && state.epoch === frame.epoch;
     const isEpochReset = state.epoch !== null && state.epoch !== frame.epoch;
+    const previousLoadedProjectId = state.loadedProjectId;
 
     const nextProjects = cloneProjectsRecord(snap.projects);
     const nextRepositories = cloneRecordValues(snap.repositories);
@@ -2023,6 +2145,9 @@ export function createWorkspaceStore(
       applyRecord("projects", nextProjects);
       if (sameEpoch) {
         invalidateRepositoryDiffs(snap.projectId, Object.values(nextRepositories), nextThreads);
+        if (previousLoadedProjectId !== null && previousLoadedProjectId !== snap.projectId) {
+          evictForeignProjectDiffs(nextThreads);
+        }
       }
       applyRecord("repositories", nextRepositories);
       applyRecord("threads", nextThreads);
@@ -2104,6 +2229,7 @@ export function createWorkspaceStore(
             }
           }),
         );
+        diffAccessOrder.clear();
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
         setState("diffError", reconcile({}, { merge: false }));
@@ -2225,6 +2351,8 @@ export function createWorkspaceStore(
           return;
       }
       setState("diffs", tid, cloneDiffPayload(frame.diff));
+      touchDiffAccess(tid);
+      pruneDiffCache(tid);
       setState("diffLoading", tid, false);
       setState("diffError", tid, null);
       setState("diffReceivedCount", tid, (state.diffReceivedCount[tid] ?? 0) + 1);
@@ -2434,6 +2562,9 @@ export function createWorkspaceStore(
     if (state.projectId && threadId) {
       lastSelectedThreadByProject.set(state.projectId, threadId);
     }
+    if (threadId && state.diffs[threadId]) {
+      touchDiffAccess(threadId);
+    }
     batch(() => {
       setState("composingChat", false);
       setState("selectedThreadId", threadId);
@@ -2443,6 +2574,16 @@ export function createWorkspaceStore(
 
   function selectArena(arenaId: string | null): void {
     selectionVersion++;
+    if (arenaId) {
+      const arena = state.arenas[arenaId];
+      if (arena) {
+        for (const wid of arena.workerThreadIds) {
+          if (state.diffs[wid]) {
+            touchDiffAccess(wid);
+          }
+        }
+      }
+    }
     setState("selectedArenaId", arenaId);
   }
 
@@ -2505,6 +2646,13 @@ export function createWorkspaceStore(
     setState("diffLoading", reconcile({}, { merge: false }));
   }
 
+  function setPinnedDiffThread(threadId: string | null): void {
+    pinnedDiffThreadId = threadId;
+    if (threadId && state.diffs[threadId]) {
+      touchDiffAccess(threadId);
+    }
+  }
+
   function mergeMediaArtifacts(artifacts: readonly MediaArtifact[]): void {
     if (artifacts.length === 0) {
       return;
@@ -2529,6 +2677,8 @@ export function createWorkspaceStore(
     lastSelectedThreadByProject.clear();
     confirmedMessageIds.clear();
     timelineSetsByThread.clear();
+    diffAccessOrder.clear();
+    pinnedDiffThreadId = null;
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
     globalThis.clearTimeout(trashExpiryTimer);
@@ -2546,6 +2696,8 @@ export function createWorkspaceStore(
     scheduledTrashExpiryAt = null;
     scheduledTrashFireAt = null;
     timelineSetsByThread.clear();
+    diffAccessOrder.clear();
+    pinnedDiffThreadId = null;
   }
 
   function setEngineUsage(usage: EngineUsageSnapshot): void {
@@ -2566,6 +2718,7 @@ export function createWorkspaceStore(
     markDiffLoading,
     markDiffError,
     clearDiffLoading,
+    setPinnedDiffThread,
     mergeMediaArtifacts,
     onCommandAck,
     onCommandError,

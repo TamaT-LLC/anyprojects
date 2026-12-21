@@ -17,6 +17,11 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { CommandRunner } from "../src/git/pr.js";
+import {
+  DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS,
+  DEFAULT_MAX_IDLE_SESSIONS,
+  DEFAULT_WORKER_IDLE_SESSION_TTL_MS,
+} from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -436,6 +441,12 @@ describe("ACP セッション回収", () => {
       close.mockRestore();
       revoke.mockRestore();
     }
+  });
+
+  it("既定のアイドルセッション回収上限と TTL が省メモリ寄りに設定されている", () => {
+    expect(DEFAULT_MAX_IDLE_SESSIONS).toBe(2);
+    expect(DEFAULT_WORKER_IDLE_SESSION_TTL_MS).toBe(60_000);
+    expect(DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS).toBe(10 * 60_000);
   });
 
   it("承認待ちのターンを保持し、直近で再利用した Worker を LRU で優先する", async () => {

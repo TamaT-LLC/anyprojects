@@ -307,6 +307,13 @@ export async function main(): Promise<void> {
       consoleLogger.warn(String(error));
     }
   }
+  const rawHiddenUnloadMs = env["ANYPROJECTS_HIDDEN_WINDOW_UNLOAD_MS"];
+  const hiddenWindowUnloadMs =
+    rawHiddenUnloadMs !== undefined && /^\d+$/.test(rawHiddenUnloadMs)
+      ? Number.parseInt(rawHiddenUnloadMs, 10) === 0
+        ? null
+        : Number.parseInt(rawHiddenUnloadMs, 10)
+      : undefined;
   const { shell } = createAnyProjectsDesktopShell({
     host: createElectronHost(electron),
     homeDir: homedir(),
@@ -331,6 +338,7 @@ export async function main(): Promise<void> {
     env,
     safeStorage: electron.safeStorage ?? null,
     startHidden: env["ANYPROJECTS_START_HIDDEN"] === "1",
+    ...(hiddenWindowUnloadMs !== undefined ? { hiddenWindowUnloadMs } : {}),
     logger: consoleLogger,
   });
   await shell.start();

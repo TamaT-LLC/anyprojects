@@ -273,4 +273,53 @@ describe("Diff parser & Shiki Web Worker highlighting", () => {
 
     client.dispose();
   });
+
+  it("releases idle worker without dropping cache and lazily restarts on next cache miss", async () => {
+    const created: MockShikiWorker[] = [];
+    const client = createShikiHighlightClient(() => {
+      const w = new MockShikiWorker();
+      created.push(w);
+      return w;
+    });
+
+    const linesA = ["const first = 1;"];
+    const p1 = client.highlightLines("typescript", linesA);
+    expect(created).toHaveLength(1);
+    const w1 = created[0];
+    if (!w1) throw new Error("Expected first worker");
+
+    // Releasing while a request is still in flight must NOT terminate the worker.
+    client.releaseIdleWorker?.();
+    expect(w1.terminated).toBe(false);
+
+    w1.respond({
+      id: w1.requests[0]?.id ?? 1,
+      tokens: [[{ content: "const first = 1;", color: "#79c0ff" }]],
+    });
+    const resA = await p1;
+
+    // Once idle, releaseIdleWorker terminates the worker while keeping cached tokens intact.
+    client.releaseIdleWorker?.();
+    expect(w1.terminated).toBe(true);
+    expect(client.getCachedHighlight?.("typescript", linesA)).toEqual(resA);
+
+    // Cache hit does not respawn the worker.
+    expect(await client.highlightLines("typescript", linesA)).toEqual(resA);
+    expect(created).toHaveLength(1);
+
+    // Cache miss lazily spawns a fresh worker.
+    const linesB = ["const second = 2;"];
+    const p2 = client.highlightLines("typescript", linesB);
+    expect(created).toHaveLength(2);
+    const w2 = created[1];
+    if (!w2) throw new Error("Expected second worker");
+    w2.respond({
+      id: w2.requests[0]?.id ?? 2,
+      tokens: [[{ content: "const second = 2;", color: "#ff7b72" }]],
+    });
+    expect(await p2).toEqual([[{ content: "const second = 2;", color: "#ff7b72" }]]);
+
+    client.dispose();
+    expect(w2.terminated).toBe(true);
+  });
 });

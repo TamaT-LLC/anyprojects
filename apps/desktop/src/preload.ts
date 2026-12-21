@@ -29,6 +29,7 @@ export const DESKTOP_IPC_CHANNELS = {
   checkForUpdates: "anyprojects:desktop:check-for-updates",
   setLocalePreference: "anyprojects:desktop:locale",
   setAutoApplyLocalBuilds: "anyprojects:desktop:auto-apply-local-builds",
+  setUnsavedDraftState: "anyprojects:desktop:set-unsaved-draft-state",
   drainAndInstallUpdate: "anyprojects:desktop:drain-and-install-update",
   cancelDrain: "anyprojects:desktop:cancel-drain",
   forceInterruptAndDrain: "anyprojects:desktop:force-interrupt-and-drain",
@@ -87,6 +88,7 @@ export interface AnyProjectsDesktopBridge {
   checkForUpdates(): Promise<DesktopActionResult>;
   setLocalePreference?(preference: UiLocalePreference): Promise<DesktopActionResult>;
   setAutoApplyLocalBuilds(enabled: boolean): Promise<DesktopActionResult>;
+  setUnsavedDraftState?(hasUnsavedDrafts: boolean): Promise<DesktopActionResult>;
   drainAndInstallUpdate(): Promise<DesktopActionResult>;
   cancelDrain(): Promise<DesktopActionResult>;
   forceInterruptAndDrain(reason?: string): Promise<DesktopActionResult>;
@@ -147,6 +149,11 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
       ipc.invoke(
         DESKTOP_IPC_CHANNELS.setAutoApplyLocalBuilds,
         enabled,
+      ) as Promise<DesktopActionResult>,
+    setUnsavedDraftState: (hasUnsavedDrafts: boolean) =>
+      ipc.invoke(
+        DESKTOP_IPC_CHANNELS.setUnsavedDraftState,
+        hasUnsavedDrafts,
       ) as Promise<DesktopActionResult>,
     drainAndInstallUpdate: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate) as Promise<DesktopActionResult>,
