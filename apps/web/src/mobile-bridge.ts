@@ -12,6 +12,9 @@ import type { WebSocketLike } from "./ws-client.js";
  * injects `window.__ANYPROJECTS_MOBILE__` before or at app boot.
  */
 
+export const DEMO_HOST_ID = "__demo__";
+export const DEMO_PROJECT_ID = "acme-shop";
+
 export type MobilePlatform = "ios" | "android";
 
 export type MobileHapticKind = "light" | "success" | "warning";
@@ -104,6 +107,9 @@ export interface MobilePlatformBridge {
   getActiveRouteLabel(): string | null | Promise<string | null>;
   getActiveWsUrl?: (() => string | null | Promise<string | null>) | undefined;
   selectHost(hostId: string): Promise<void> | void;
+  startDemoWorkspace?(): Promise<void> | void;
+  exitDemoWorkspace?(): Promise<void> | void;
+  pairWithInput?(rawText: string): Promise<void>;
   scanPairingQr(): Promise<MobileScannedPairingQr | null>;
   removeHost(hostId: string): Promise<void> | void;
   updateHostSettings(hostId: string, patch: MobileHostSettingsPatch): Promise<void> | void;

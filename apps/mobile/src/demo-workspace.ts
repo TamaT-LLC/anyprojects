@@ -1,0 +1,439 @@
+import {
+  CHAT_SCOPE,
+  type ClientFrame,
+  type ServerFrame,
+  type Thread,
+  type TimelineItem,
+  type WorkspaceProjectionSnapshot,
+} from "@anyprojects/contracts";
+import { DEMO_HOST_ID, DEMO_PROJECT_ID as projectId } from "@anyprojects/web/mobile-bridge.js";
+import type { WebSocketLike } from "./e2ee-transport.js";
+
+export { DEMO_HOST_ID };
+export const demoHost = {
+  hostId: DEMO_HOST_ID,
+  hostName: "Demo Mac Studio",
+  hostKeyFingerprint: "SHA256:demo-offline-sample",
+  activeRouteLabel: "Offline Demo",
+  wsUrl: "wss://offline.invalid/ws",
+  connected: true,
+};
+
+function thread(id: string, title: string, role: Thread["role"], scope = projectId): Thread {
+  const now = Date.now();
+  return {
+    id,
+    title,
+    projectId: scope,
+    role,
+    origin: role === "worker" ? "spawned" : "primary",
+    repoId: role === "worker" ? "shop" : null,
+    arenaGroupId: null,
+    parentThreadId: role === "worker" ? "lead" : null,
+    forkFromSeq: null,
+    preferredEngine: "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: id === "cart" ? "awaiting_permission" : "idle",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function sample(): WorkspaceProjectionSnapshot {
+  const now = Date.now();
+  const items: Record<string, TimelineItem> = {};
+  const timeline: Record<string, string[]> = {};
+  for (const [id, text, inputSummary, outputSummary] of [
+    [
+      "lead",
+      "Welcome to the offline demo. Check Inbox to review the cart test, or ask for an update.",
+      "list_files src",
+      "cart.ts, checkout.ts",
+    ],
+    [
+      "cart",
+      "I added a quantity limit. May I run the cart tests?",
+      "read src/cart.ts",
+      "Found the quantity handler.",
+    ],
+    [
+      "checkout",
+      "Checkout now displays the shipping cost before payment.",
+      "pnpm test checkout",
+      "12 tests passed.",
+    ],
+  ] as const) {
+    const turnId = `turn-${id}`;
+    items[id] = {
+      kind: "message",
+      id,
+      threadId: id,
+      turnId,
+      role: "assistant",
+      status: "complete",
+      text,
+      createdAt: now,
+    };
+    const tool = `tool-${id}`;
+    items[tool] = {
+      kind: "toolCall",
+      id: tool,
+      threadId: id,
+      turnId,
+      acpToolCallId: tool,
+      toolName: "Shell",
+      toolKind: "execute",
+      status: "completed",
+      inputSummary,
+      outputSummary,
+      outputBlobSha256: null,
+      createdAt: now,
+    };
+    timeline[id] = [tool, id];
+  }
+  return {
+    projectId,
+    authContext: { mode: "remote", scope: "full", deviceId: "demo", deviceName: "Offline Demo" },
+    projects: {
+      [projectId]: {
+        id: projectId,
+        name: projectId,
+        defaultCoordinatorEngine: "codex",
+        defaultWorkerEngine: "codex",
+        autoFailoverEnabled: false,
+        maxConcurrentWorkers: 3,
+        maxAutonomousTurns: 10,
+        worktreeSetupScript: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    repositories: {
+      shop: {
+        id: "shop",
+        projectId,
+        rootPath: "/demo/acme-shop",
+        defaultBaseBranch: "main",
+        isPrimary: true,
+      },
+    },
+    threads: {
+      lead: thread("lead", "Store launch", "coordinator"),
+      cart: thread("cart", "Cart quantity limit", "worker"),
+      checkout: thread("checkout", "Shipping costs", "worker"),
+    },
+    worktrees: Object.fromEntries(
+      ["cart", "checkout"].map((threadId) => [
+        threadId,
+        {
+          threadId,
+          repoId: "shop",
+          worktreePath: `/demo/${threadId}`,
+          branchName: `demo/${threadId}`,
+          baseBranch: "main",
+          baseCommit: "dc13f44",
+        },
+      ]),
+    ),
+    turns: {},
+    timeline,
+    items,
+    permissions: {
+      test: {
+        id: "test",
+        threadId: "cart",
+        turnId: "turn-cart",
+        engineGeneration: 1,
+        acpRequestId: "req",
+        toolName: "Shell",
+        toolKind: "execute",
+        inputSummary: "pnpm test cart",
+        status: "pending",
+        createdAt: now,
+        resolvedAt: null,
+      },
+    },
+    decisions: {
+      run: {
+        id: "run",
+        projectId,
+        threadId: "cart",
+        kind: "permission",
+        status: "pending",
+        trustLevel: "trusted",
+        sourceRefId: "test",
+        question: "Run pnpm test cart? (simulation)",
+        options: [
+          { id: "approve", label: "Approve", riskLevel: "low", action: "approve" },
+          { id: "deny", label: "Deny", riskLevel: "low", action: "deny" },
+        ],
+        recommendedOptionId: null,
+        evidence: null,
+        blockingScope: {
+          blockedThreadIds: ["cart"],
+          blockedNodeIds: [],
+          continuingCount: 1,
+          impactSummary: "Cart tests are waiting.",
+        },
+        defaultOnIdle: "hold_blocked_continue_others",
+        chosenOptionId: null,
+        responseNote: null,
+        createdAt: now,
+        resolvedAt: null,
+      },
+    },
+    tasks: {
+      limit: {
+        id: "limit",
+        projectId,
+        title: "Limit each product to 10 units",
+        assignedThreadId: "cart",
+        arenaGroupId: null,
+        status: "in_progress",
+        createdAt: now,
+        updatedAt: now,
+      },
+      shipping: {
+        id: "shipping",
+        projectId,
+        title: "Show shipping before payment",
+        assignedThreadId: "checkout",
+        arenaGroupId: null,
+        status: "review",
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    sharedContext: {
+      overallVersion: 3,
+      proposals: [],
+      docs: {
+        goal: {
+          projectId,
+          docName: "goal",
+          version: 1,
+          sections: [
+            {
+              sectionId: "launch",
+              heading: "Launch",
+              body: "Make checkout totals predictable before Friday.",
+            },
+          ],
+        },
+        architecture: {
+          projectId,
+          docName: "architecture",
+          version: 2,
+          sections: [
+            {
+              sectionId: "pricing",
+              heading: "Pricing",
+              body: "Use integer cents for all amounts.",
+            },
+          ],
+        },
+      },
+      entries: [
+        {
+          id: "units",
+          projectId,
+          docName: "decisions",
+          authorRole: "coordinator",
+          sourceThreadId: "lead",
+          title: "Quantity limit",
+          body: "Limit each product to ten units per order.",
+          versionAdded: 3,
+          createdAt: now,
+        },
+      ],
+    },
+  };
+}
+
+export function createDemoWorkspace() {
+  let state = sample();
+  let chats: WorkspaceProjectionSnapshot = {
+    projectId: CHAT_SCOPE,
+    projects: state.projects,
+    authContext: { mode: "remote", scope: "full", deviceId: "demo", deviceName: "Offline Demo" },
+    repositories: {},
+    threads: {},
+    turns: {},
+    timeline: {},
+    items: {},
+    permissions: {},
+  };
+  let seq = 0;
+  return (): WebSocketLike => {
+    let scope = projectId;
+    const emit = (frame: ServerFrame) =>
+      queueMicrotask(() => {
+        if (socket.readyState === 1)
+          socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) }));
+      });
+    const snapshot = () =>
+      emit({
+        t: "snapshot",
+        epoch: "offline",
+        seq: ++seq,
+        state: scope === CHAT_SCOPE ? chats : state,
+      });
+    const socket: WebSocketLike & { readyState: number } = {
+      readyState: 0,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      close() {
+        if (socket.readyState === 3) return;
+        socket.readyState = 3;
+        socket.onclose?.(new CloseEvent("close", { code: 1000 }));
+      },
+      send(data) {
+        if (socket.readyState !== 1) return;
+        const frame: ClientFrame = JSON.parse(data);
+        if (frame.t === "subscribe") {
+          scope = frame.projectId === CHAT_SCOPE ? CHAT_SCOPE : projectId;
+          snapshot();
+        } else if (frame.t === "requestDiff") {
+          const cart = frame.threadId === "cart";
+          emit({
+            t: "diff",
+            ...(frame.requestId ? { requestId: frame.requestId } : {}),
+            diff: {
+              threadId: frame.threadId,
+              repoId: "shop",
+              baseCommit: "dc13f44",
+              headRef: `demo/${frame.threadId}`,
+              truncated: false,
+              files: [
+                {
+                  path: cart ? "src/cart.ts" : "src/checkout.ts",
+                  status: "modified",
+                  binary: false,
+                  additions: 1,
+                  deletions: 1,
+                  patch: cart
+                    ? "@@ -1 +1 @@\n-return count;\n+return Math.min(count, 10);"
+                    : "@@ -1 +1 @@\n-return subtotal;\n+return subtotal + shipping;",
+                },
+              ],
+            },
+          });
+        } else if (frame.t === "command") {
+          const { commandId, payload: p } = frame;
+          const reject = () =>
+            emit({
+              t: "command.error",
+              commandId,
+              code: "OFFLINE_DEMO",
+              message: "Unavailable in the offline demo.",
+            });
+          const now = Date.now();
+          if (p.type === "ResolveDecision" || p.type === "ResolvePermission") {
+            const permission = state.permissions.test,
+              decision = state.decisions?.run,
+              worker = state.threads.cart;
+            if (
+              p.projectId !== projectId ||
+              (p.type === "ResolveDecision" && !["approve", "deny"].includes(p.optionId)) ||
+              !worker ||
+              !decision ||
+              permission?.status !== "pending" ||
+              (p.type === "ResolveDecision"
+                ? p.decisionId !== decision.id
+                : p.permissionId !== permission.id)
+            )
+              return reject();
+            const approve =
+              p.type === "ResolveDecision" ? p.optionId === "approve" : p.decision === "approved";
+            state = {
+              ...state,
+              permissions: {
+                test: { ...permission, status: approve ? "approved" : "denied", resolvedAt: now },
+              },
+              decisions: {
+                run: {
+                  ...decision,
+                  status: "resolved",
+                  chosenOptionId: approve ? "approve" : "deny",
+                  resolvedAt: now,
+                },
+              },
+              threads: { ...state.threads, cart: { ...worker, status: "idle" } },
+              timeline: { ...state.timeline, cart: [...(state.timeline.cart ?? []), "result"] },
+              items: {
+                ...state.items,
+                result: {
+                  kind: "message",
+                  id: "result",
+                  turnId: "turn-cart",
+                  threadId: "cart",
+                  role: "assistant",
+                  status: "complete",
+                  text: approve
+                    ? "Cart tests passed (simulation)."
+                    : "Test request denied. No tests ran.",
+                  createdAt: now,
+                },
+              },
+            };
+          } else if (p.type === "SendPrompt" || p.type === "StartChat") {
+            const current = scope === CHAT_SCOPE ? chats : state;
+            const { threadId, userMessageId: id, text } = p;
+            const target =
+              p.type === "StartChat"
+                ? thread(threadId, text.slice(0, 48), "chat", scope)
+                : current.threads[threadId];
+            if (!target) return reject();
+            const reply = `reply-${id}`;
+            const base = {
+              kind: "message",
+              turnId: p.turnId ?? id,
+              threadId,
+              status: "complete",
+              createdAt: now,
+            } as const;
+            const next: WorkspaceProjectionSnapshot = {
+              ...current,
+              threads: { ...current.threads, [threadId]: target },
+              timeline: {
+                ...current.timeline,
+                [threadId]: [...(current.timeline[threadId] ?? []), id, reply],
+              },
+              items: {
+                ...current.items,
+                [id]: { ...base, id, text, role: "user" as const },
+                [reply]: {
+                  ...base,
+                  id: reply,
+                  role: "assistant" as const,
+                  text: `Offline demo · “${text}” — Shipping is ready for review. Cart tests: ${state.permissions.test?.status}.`,
+                },
+              },
+            };
+            if (scope === CHAT_SCOPE) chats = next;
+            else state = next;
+          } else return reject();
+          emit({ t: "command.ack", commandId, seq: seq + 1, ok: true });
+          snapshot();
+        }
+      },
+    };
+    queueMicrotask(() => {
+      if (socket.readyState !== 0) return;
+      socket.readyState = 1;
+      socket.onopen?.(new Event("open"));
+      if (seq === 0 && scope === projectId) snapshot();
+    });
+    return socket;
+  };
+}

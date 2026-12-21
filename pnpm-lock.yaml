@@ -84,6 +84,9 @@ importers:
       '@capacitor/haptics':
         specifier: ^8.0.2
         version: 8.0.2(@capacitor/core@8.7.1)
+      '@capacitor/ios':
+        specifier: ^8.7.1
+        version: 8.7.1(@capacitor/core@8.7.1)
       '@capacitor/keyboard':
         specifier: ^8.0.6
         version: 8.0.6(@capacitor/core@8.7.1)

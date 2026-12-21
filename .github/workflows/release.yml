@@ -17,7 +17,7 @@ name: Release
 #     ANDROID_KEY_ALIAS
 #     ANDROID_KEY_PASSWORD
 #     ANDROID_GOOGLE_SERVICES_JSON_BASE64 (optional Firebase google-services.json)
-# - iOS signing (active once apps/mobile/ios/App/App.xcodeproj is generated):
+# - iOS signing:
 #     IOS_CERTIFICATE_BASE64         (base64-encoded Apple Distribution .p12)
 #     IOS_CERTIFICATE_PASSWORD
 #     IOS_PROVISIONING_PROFILE_BASE64 (base64-encoded .mobileprovision)
@@ -279,7 +279,7 @@ jobs:
         shell: bash
         run: pnpm install --frozen-lockfile
 
-      - name: Build and optionally sign Android APK
+      - name: Build and optionally sign Android APK and AAB
         id: android
         shell: bash
         env:
@@ -292,7 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           FCM_ENABLED="false"
-          BUILD_ARGS=(--release --no-daemon)
+          BUILD_ARGS=(--no-daemon)
           if [ -n "${ANDROID_GOOGLE_SERVICES_JSON_BASE64}" ]; then
             node tools/decode-release-secret.mjs apps/mobile/android/app/google-services.json ANDROID_GOOGLE_SERVICES_JSON_BASE64
             FCM_ENABLED="true"
@@ -300,31 +300,25 @@ jobs:
             BUILD_ARGS+=(--allow-missing-google-services)
           fi
 
-          node tools/build-android.mjs "${BUILD_ARGS[@]}"
-
-          RAW_APK="apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          mkdir -p dist-release
-
           SIGNED="false"
+          SUFFIX="-unsigned"
           if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
-            KEYSTORE_PATH="${RUNNER_TEMP}/android-release.keystore"
-            ALIGNED_APK="${RUNNER_TEMP}/app-release-aligned.apk"
-            ASSET_NAME="AnyProjects-${RELEASE_VERSION}-android.apk"
-            node tools/decode-release-secret.mjs "${KEYSTORE_PATH}" ANDROID_KEYSTORE_BASE64
-
-            "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -v -p 4 "${RAW_APK}" "${ALIGNED_APK}"
-            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" sign \
-              --ks "${KEYSTORE_PATH}" \
-              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
-              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
-              --key-pass "env:ANDROID_KEY_PASSWORD" \
-              --out "dist-release/${ASSET_NAME}" \
-              "${ALIGNED_APK}"
-            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose "dist-release/${ASSET_NAME}"
+            export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/android-release.keystore"
+            node tools/decode-release-secret.mjs "${ANDROID_KEYSTORE_PATH}" ANDROID_KEYSTORE_BASE64
             SIGNED="true"
-          else
-            ASSET_NAME="AnyProjects-${RELEASE_VERSION}-android-unsigned.apk"
-            cp "${RAW_APK}" "dist-release/${ASSET_NAME}"
+            SUFFIX=""
+          fi
+
+          node tools/build-android.mjs --release "${BUILD_ARGS[@]}"
+          node tools/build-android.mjs --bundle --skip-web-build "${BUILD_ARGS[@]}"
+          OUTPUTS="apps/mobile/android/app/build/outputs"
+          ASSET_NAME="AnyProjects-${RELEASE_VERSION}-android${SUFFIX}.apk"
+          mkdir -p dist-release
+          cp "${OUTPUTS}/apk/release/app-release${SUFFIX}.apk" "dist-release/${ASSET_NAME}"
+          cp "${OUTPUTS}/bundle/release/app-release.aab" "dist-release/${ASSET_NAME%.apk}.aab"
+          if [ "${SIGNED}" = "true" ]; then
+            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose "dist-release/${ASSET_NAME}"
+            jarsigner -J-Duser.language=en -J-Duser.country=US -verify "dist-release/${ASSET_NAME%.apk}.aab" | grep -F 'jar verified.'
           fi
 
           {
@@ -337,7 +331,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f "${RUNNER_TEMP}/android-release.keystore" "${RUNNER_TEMP}/app-release-aligned.apk"
+          rm -f "${RUNNER_TEMP}/android-release.keystore"
           git checkout -- apps/mobile/android/app/google-services.json 2>/dev/null || rm -f apps/mobile/android/app/google-services.json
 
       - name: Upload Android release artifact
@@ -472,14 +466,19 @@ jobs:
             XCODE_TARGET_ARGS=(-project apps/mobile/ios/App/App.xcodeproj)
           fi
 
+          SIGN_IDENTITY="Apple Distribution"
+          if [ "${EXPORT_METHOD}" = "development" ]; then
+            SIGN_IDENTITY="Apple Development"
+          fi
           xcodebuild "${XCODE_TARGET_ARGS[@]}" \
             -scheme App \
             -configuration Release \
             -destination "generic/platform=iOS" \
             -archivePath "${ARCHIVE_PATH}" \
             DEVELOPMENT_TEAM="${IOS_TEAM_ID}" \
-            CODE_SIGN_STYLE=Manual \
-            PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}" \
+            ANYPROJECTS_SIGN_IDENTITY="${SIGN_IDENTITY}" \
+            ANYPROJECTS_SIGN_STYLE=Manual \
+            ANYPROJECTS_PROFILE="${PROFILE_NAME}" \
             archive
 
           xcodebuild -exportArchive \
@@ -562,9 +561,9 @@ jobs:
           fi
 
           if [ "${ANDROID_SIGNED}" = "true" ]; then
-            ANDROID_STATUS="Signed release APK (FCM: ${ANDROID_FCM})"
+            ANDROID_STATUS="Signed release APK + AAB (FCM: ${ANDROID_FCM})"
           else
-            ANDROID_STATUS="Unsigned release APK (FCM: ${ANDROID_FCM})"
+            ANDROID_STATUS="Unsigned release APK + AAB (FCM: ${ANDROID_FCM})"
           fi
 
           case "${IOS_STATUS}" in
@@ -588,7 +587,7 @@ jobs:
           | Platform | Artifact | Status |
           | :--- | :--- | :--- |
           | **macOS (Apple Silicon)** | \`${MAC_ASSET}\` | ${MAC_STATUS} |
-          | **Android** | \`${ANDROID_ASSET}\` | ${ANDROID_STATUS} |
+          | **Android** | \`${ANDROID_ASSET}\`, \`${ANDROID_ASSET%.apk}.aab\` | ${ANDROID_STATUS} |
           | **iOS** | ${IOS_SUMMARY} | — |
 
           ### Verify Checksums

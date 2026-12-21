@@ -20,7 +20,7 @@ Builds the @anyprojects/mobile web bundle, syncs Capacitor Android plugins/asset
 and compiles an Android APK (or AAB) via Gradle.
 
 Options:
-  --release                        Build unsigned release APK (:app:assembleRelease)
+  --release                        Build release APK (:app:assembleRelease)
   --bundle                         Build Android App Bundle (:app:bundleRelease)
   --allow-missing-google-services  Allow --release/--bundle without app/google-services.json (disables FCM push)
   --sync-only                      Run web build + cap sync android without invoking Gradle
@@ -315,10 +315,11 @@ function main() {
   console.log(`[build-android] Running Gradle task ${gradleTask}...`);
   runCommand(gradlew, gradleArgs, androidDir, execEnv);
 
+  const signed = ["ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"].every((key) => execEnv[key]?.trim());
   const outputPath = options.bundle
     ? path.join(androidDir, "app/build/outputs/bundle/release/app-release.aab")
     : options.release
-      ? path.join(androidDir, "app/build/outputs/apk/release/app-release-unsigned.apk")
+      ? path.join(androidDir, `app/build/outputs/apk/release/app-release${signed ? "" : "-unsigned"}.apk`)
       : path.join(androidDir, "app/build/outputs/apk/debug/app-debug.apk");
 
   if (existsSync(outputPath)) {

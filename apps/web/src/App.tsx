@@ -112,6 +112,8 @@ import {
   registerMediaSessionLifecycle,
 } from "./media-session.js";
 import {
+  DEMO_HOST_ID,
+  DEMO_PROJECT_ID,
   getMobileBridge,
   isMobileShell,
   type MobileDeepLinkEvent,
@@ -918,7 +920,7 @@ export function App() {
     let receivedHostStateEvent = false;
     const syncPushSettingsForHost = (hostId: string | null) => {
       const reqSeq = ++pushSettingsRequestSeq;
-      if (!hostId) {
+      if (!hostId || hostId === DEMO_HOST_ID) {
         setMobilePushSettings(null);
         return;
       }
@@ -951,6 +953,8 @@ export function App() {
           if (hostPrefs?.chatOptions) setChatOptions(hostPrefs.chatOptions);
           if (hostPrefs?.recentModels) setRecentModels(hostPrefs.recentModels);
         });
+        if (!activeHostId && !activeWsUrl && mobileBridge.startDemoWorkspace)
+          setMobileHostsOpen(true);
         syncPushSettingsForHost(activeHostId);
         if (wsClient) {
           if (activeWsUrl) {
@@ -976,7 +980,7 @@ export function App() {
       const hostChanged =
         snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
       const hostPrefs =
-        hostChanged && snapshot.activeHostId
+        hostChanged && snapshot.activeHostId && snapshot.activeHostId !== DEMO_HOST_ID
           ? loadMobileModelPreferences(snapshot.activeHostId)
           : null;
       batch(() => {
@@ -1034,6 +1038,9 @@ export function App() {
             disconnectedForMissingUrl = false;
             wsClient.switchEndpoint({
               url: snapshot.activeWsUrl,
+              ...(snapshot.activeHostId === DEMO_HOST_ID
+                ? { initialProjectId: DEMO_PROJECT_ID }
+                : {}),
               resetSubscription,
             });
             lastSwitchedSnapshotSeq = snapshot.snapshotSeq ?? null;
@@ -1057,7 +1064,7 @@ export function App() {
 
     createEffect(
       on([mobileActiveHostId, chatOptions, recentModels], ([hostId, options, recent]) => {
-        if (hostId) {
+        if (hostId && hostId !== DEMO_HOST_ID) {
           saveMobileModelPreferences(hostId, { chatOptions: options, recentModels: recent });
         }
       }),
@@ -1191,6 +1198,11 @@ export function App() {
       return;
     }
     appliedScopeLanding = true;
+    if (mobileActiveHostId() === DEMO_HOST_ID) {
+      const lead = Object.values(store.state.threads).find((t) => t.role === "coordinator");
+      if (lead) store.selectThread(lead.id);
+      return;
+    }
     const landing = resolveRemoteScopeLanding({
       authContext: store.state.authContext,
       hasSavedProject: Boolean(initialSession.selectedProjectId),
@@ -1479,7 +1491,7 @@ export function App() {
 
   // Restore saved project/thread selection once after the first server snapshot arrives
   createEffect(() => {
-    if (restoredSavedSelection()) {
+    if (mobileActiveHostId() === DEMO_HOST_ID || restoredSavedSelection()) {
       return;
     }
     const savedProjectId = initialSession.selectedProjectId;
@@ -1569,6 +1581,7 @@ export function App() {
   }
 
   createEffect(() => {
+    if (mobileActiveHostId() === DEMO_HOST_ID) return;
     const restored = restoredSavedSelection();
     const pid = store.state.projectId || (restored ? "" : (initialSession.selectedProjectId ?? ""));
     const tid =
@@ -3796,6 +3809,35 @@ export function App() {
                 Promise.resolve(mobileBridge?.removeHost(hostId)).catch(() => {});
               }}
               onScanPairingQr={handleMobileScanQr}
+              onPairWithInput={
+                mobileBridge?.pairWithInput
+                  ? async (raw) => {
+                      setMobileScanError(null);
+                      try {
+                        await mobileBridge.pairWithInput?.(raw);
+                        setMobileHostsOpen(false);
+                        return true;
+                      } catch (error) {
+                        setMobileScanError(
+                          error instanceof Error && !(error instanceof SyntaxError) && error.message
+                            ? error.message
+                            : tr("Check the pairing link or code and try again."),
+                        );
+                        return false;
+                      }
+                    }
+                  : undefined
+              }
+              onStartDemo={
+                mobileBridge?.startDemoWorkspace
+                  ? async () => {
+                      await mobileBridge.startDemoWorkspace?.();
+                      setMobileHostsOpen(false);
+                      panels.close();
+                    }
+                  : undefined
+              }
+              onExitDemo={mobileBridge?.exitDemoWorkspace}
               onReconnectNow={() => {
                 if (!disconnectedForMissingUrl) {
                   wsClient?.reconnectNow();

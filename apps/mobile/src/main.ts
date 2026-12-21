@@ -36,6 +36,7 @@ import type {
 } from "@anyprojects/web/mobile-bridge.js";
 import { render } from "solid-js/web";
 import { ulid } from "ulid";
+import { createDemoWorkspace, DEMO_HOST_ID, demoHost } from "./demo-workspace.js";
 import {
   createE2eeSocketFactory,
   type E2eeSessionTarget,
@@ -446,6 +447,7 @@ export async function createMobileShellRuntime(
 
   await vault.load();
 
+  let demo: ReturnType<typeof createDemoWorkspace> | null = null;
   let activeHostConnectedId: string | null = null;
   let activeSocketId: number | null = null;
   let activeSendPlaintext: ((json: string) => void) | null = null;
@@ -512,6 +514,7 @@ export async function createMobileShellRuntime(
 
   const sendClientFrame = (frame: ClientFrame, targetHostId?: string): boolean => {
     if (
+      demo ||
       !activeSendPlaintext ||
       (targetHostId !== undefined && activeHostConnectedId !== targetHostId)
     ) {
@@ -609,6 +612,7 @@ export async function createMobileShellRuntime(
     app: plugins.app,
     ...(options.now ? { now: options.now } : {}),
     onReconnectNeeded: () => {
+      if (demo) return;
       if (
         biometricLockedHostId !== null &&
         vault.getActiveHostId() === biometricLockedHostId &&
@@ -626,13 +630,35 @@ export async function createMobileShellRuntime(
     },
   });
 
+  const getHosts = () =>
+    demo
+      ? [demoHost]
+      : vault.toHostSummaries((host) => {
+          const best = routeManager.selectBestRouteForHost(host);
+          const mdns = routeManager.getDiscoveredMdnsRoute(host.hostId);
+          const pendingAttentionCount = attentionCountByHostId.get(host.hostId);
+          const bestRouteKind = best && best.kind !== "custom" ? best.kind : undefined;
+          return {
+            connected: activeHostConnectedId === host.hostId,
+            ...(best
+              ? {
+                  activeTransport: best.transport,
+                  activeRouteLabel: best.label,
+                  wsUrl: best.wsUrl,
+                }
+              : {}),
+            ...(bestRouteKind !== undefined ? { routeKind: bestRouteKind } : {}),
+            ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
+            ...(mdns ? { mdnsUrl: mdns.wsUrl } : {}),
+          };
+        });
   const emitHostStateSnapshot = (): void => {
     if (suppressHostStateSnapshots) {
       deferredHostStateSnapshot = true;
       return;
     }
-    const activeId = vault.getActiveHostId();
-    const activeRoute = routeManager.selectBestRouteForActiveTarget();
+    const activeId = demo ? DEMO_HOST_ID : vault.getActiveHostId();
+    const activeRoute = demo ? null : routeManager.selectBestRouteForActiveTarget();
     const activeRouteKind = activeRoute && activeRoute.kind !== "custom" ? activeRoute.kind : null;
     const hostSwitched = lastEmittedHostId !== null && activeId !== lastEmittedHostId;
     lastEmittedHostId = activeId;
@@ -642,28 +668,10 @@ export async function createMobileShellRuntime(
     snapshotSeq += 1;
 
     const snapshot: MobileHostStateSnapshot = {
-      hosts: vault.toHostSummaries((host) => {
-        const best = routeManager.selectBestRouteForHost(host);
-        const mdns = routeManager.getDiscoveredMdnsRoute(host.hostId);
-        const pendingAttentionCount = attentionCountByHostId.get(host.hostId);
-        const bestRouteKind = best && best.kind !== "custom" ? best.kind : undefined;
-        return {
-          connected: activeHostConnectedId === host.hostId,
-          ...(best
-            ? {
-                activeTransport: best.transport,
-                activeRouteLabel: best.label,
-                wsUrl: best.wsUrl,
-              }
-            : {}),
-          ...(bestRouteKind !== undefined ? { routeKind: bestRouteKind } : {}),
-          ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
-          ...(mdns ? { mdnsUrl: mdns.wsUrl } : {}),
-        };
-      }),
+      hosts: getHosts(),
       activeHostId: activeId,
-      activeRouteLabel: activeRoute?.label ?? null,
-      activeWsUrl: activeRoute?.wsUrl ?? null,
+      activeRouteLabel: demo ? demoHost.activeRouteLabel : (activeRoute?.label ?? null),
+      activeWsUrl: demo ? demoHost.wsUrl : (activeRoute?.wsUrl ?? null),
       activeRouteKind,
       ...(hostSwitched ? { hostSwitched: true } : {}),
       snapshotSeq,
@@ -685,6 +693,10 @@ export async function createMobileShellRuntime(
     payload: MobilePairingTicketQrPayload,
     rethrow: boolean,
   ): Promise<"started" | "superseded" | "failed"> => {
+    if (payload.hostId === DEMO_HOST_ID || demo) {
+      if (rethrow) throw new Error("Invalid pairing target");
+      return "failed";
+    }
     const candidates = routeManager.getOrderedCandidatesForRoutes(payload.hostId, payload.routes);
     if (candidates.length === 0) {
       const err = new Error(PAIRING_NO_ROUTES_ERROR);
@@ -704,6 +716,7 @@ export async function createMobileShellRuntime(
     try {
       const session = await vault.beginPairing(payload);
       if (attemptSeq !== pairingAttemptSeq) {
+        if (demo && vault.getPendingPairing() === session) vault.cancelPendingPairing();
         return "superseded";
       }
       if (vault.getPendingPairing() === session) {
@@ -732,6 +745,8 @@ export async function createMobileShellRuntime(
     sendClientFrame,
     ...(options.now ? { now: options.now } : {}),
     onPairingDeepLink: async (qrPayload) => {
+      // 新しい接続先の通知まで再接続を待ち、直前の Mac への接続を挟まない。
+      if (qrPayload.hostId !== DEMO_HOST_ID) demo = null;
       await startPairingFromPayload(qrPayload, false);
     },
   });
@@ -1077,31 +1092,39 @@ export async function createMobileShellRuntime(
 
   const bridge: MobilePlatformBridge = {
     platform,
-    createSocket,
-    getHosts: () =>
-      vault.toHostSummaries((host) => {
-        const best = routeManager.selectBestRouteForHost(host);
-        const mdns = routeManager.getDiscoveredMdnsRoute(host.hostId);
-        const pendingAttentionCount = attentionCountByHostId.get(host.hostId);
-        const bestRouteKind = best && best.kind !== "custom" ? best.kind : undefined;
-        return {
-          connected: activeHostConnectedId === host.hostId,
-          ...(best
-            ? {
-                activeTransport: best.transport,
-                activeRouteLabel: best.label,
-                wsUrl: best.wsUrl,
-              }
-            : {}),
-          ...(bestRouteKind !== undefined ? { routeKind: bestRouteKind } : {}),
-          ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
-          ...(mdns ? { mdnsUrl: mdns.wsUrl } : {}),
-        };
-      }),
-    getActiveHostId: () => vault.getActiveHostId(),
-    getActiveRouteLabel: () => routeManager.selectBestRouteForActiveTarget()?.label ?? null,
-    getActiveWsUrl: () => routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null,
+    createSocket: (url) => (demo ? demo() : createSocket(url)),
+    getHosts,
+    getActiveHostId: () => (demo ? DEMO_HOST_ID : vault.getActiveHostId()),
+    getActiveRouteLabel: () =>
+      demo
+        ? demoHost.activeRouteLabel
+        : (routeManager.selectBestRouteForActiveTarget()?.label ?? null),
+    getActiveWsUrl: () =>
+      demo ? demoHost.wsUrl : (routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null),
+    pairWithInput: async (rawText) => {
+      const payload = parsePairingInput(rawText.trim());
+      if (!payload) throw new SyntaxError("Invalid pairing link or code.");
+      await startPairingFromPayload(payload, true);
+    },
+    startDemoWorkspace: () => {
+      if (demo) return;
+      pairingAttemptSeq++;
+      sessionAttemptSeq++;
+      demo = createDemoWorkspace();
+      lastPairingError = null;
+      vault.cancelPendingPairing();
+      emitHostStateSnapshot();
+      triggerReconnect(snapshotSeq);
+    },
+    exitDemoWorkspace: () => {
+      if (!demo) return;
+      demo = null;
+      emitHostStateSnapshot();
+      if (vault.getActiveHostId()) triggerReconnect(snapshotSeq);
+    },
     selectHost: async (hostId: string) => {
+      if (hostId === DEMO_HOST_ID) return;
+      demo = null;
       disposeAllMedia();
       pairingAttemptSeq += 1;
       sessionAttemptSeq += 1;

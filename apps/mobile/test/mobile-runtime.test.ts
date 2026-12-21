@@ -1,6 +1,8 @@
 import {
   buildMobilePairingDeepLink,
+  type ClientFrame,
   type MobilePairingTicketQrPayload,
+  type ServerFrame,
 } from "@anyprojects/contracts";
 import { getMobileBridge, isMobileShell, type MobileHostStateSnapshot } from "@anyprojects/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +26,170 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     } else {
       (globalThis as { WebSocket?: unknown }).WebSocket = originalWebSocket;
     }
+  });
+
+  it.each(["ResolvePermission", "ResolveDecision"] as const)(
+    "keeps the interactive demo offline and resolves %s",
+    async (type) => {
+      const storage = createInMemorySecureStorageFallback();
+      const createRawSocket = vi.fn();
+      const runtime = await createMobileShellRuntime({
+        plugins: { secureStorage: storage },
+        createRawSocket,
+      });
+      const { bridge, vault } = runtime;
+      const writes = vi.spyOn(storage, "set");
+      await bridge.startDemoWorkspace?.();
+      expect(await bridge.getActiveHostId()).toBe("__demo__");
+      expect(vault.getActiveHostId()).toBeNull();
+      const ws = bridge.createSocket?.(String(await bridge.getActiveWsUrl?.()));
+      if (!ws) throw new Error("Missing demo socket");
+      expect(ws.readyState).toBe(0);
+      const frames: ServerFrame[] = [];
+      ws.onmessage = (e) => frames.push(JSON.parse(e.data));
+      await vi.waitFor(() =>
+        expect(frames[0]).toMatchObject({
+          t: "snapshot",
+          state: { projectId: "acme-shop", permissions: { test: { status: "pending" } } },
+        }),
+      );
+      expect(ws.readyState).toBe(1);
+      const send = async (frame: ClientFrame) => {
+        ws.send(JSON.stringify(frame));
+        await Promise.resolve();
+      };
+      const projectId = "acme-shop";
+      await send({
+        t: "command",
+        commandId: "resolve",
+        payload:
+          type === "ResolvePermission"
+            ? { type, projectId, permissionId: "test", decision: "approved" }
+            : { type, projectId, decisionId: "run", optionId: "deny" },
+      });
+      expect(frames.at(-2)).toMatchObject({ t: "command.ack", commandId: "resolve", ok: true });
+      expect(frames.at(-1)).toMatchObject({
+        t: "snapshot",
+        state: {
+          permissions: { test: { status: type === "ResolvePermission" ? "approved" : "denied" } },
+          decisions: { run: { status: "resolved" } },
+        },
+      });
+      for (const kind of ["SendPrompt", "StartChat"] as const) {
+        const threadId = kind === "SendPrompt" ? "lead" : "new";
+        await send({
+          t: "command",
+          commandId: kind,
+          payload: {
+            type: kind,
+            projectId,
+            threadId,
+            userMessageId: kind,
+            text: "Shipping update?",
+          },
+        });
+        expect(frames.at(-1)).toMatchObject({
+          t: "snapshot",
+          state: {
+            items: {
+              [kind]: { role: "user" },
+              [`reply-${kind}`]: {
+                role: "assistant",
+                text: expect.stringContaining("Shipping update?"),
+              },
+            },
+          },
+        });
+      }
+      await send({ t: "requestDiff", threadId: "cart", requestId: "diff" });
+      expect(frames.at(-1)).toMatchObject({
+        t: "diff",
+        requestId: "diff",
+        diff: { threadId: "cart" },
+      });
+      ws.close();
+      await bridge.exitDemoWorkspace?.();
+      expect(await bridge.getActiveHostId()).toBeNull();
+      expect(await bridge.getHosts()).toEqual([]);
+      expect(createRawSocket).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+      await runtime.stop();
+    },
+  );
+
+  it("pairs from QR JSON or link and restores the paired host after demo", async () => {
+    const identity = await createTestHostIdentity("manual", "Mac");
+    const qr: MobilePairingTicketQrPayload = {
+      v: 1,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      hostPubKey: identity.hostPubKey,
+      ticketId: "ticket",
+      ticketSecret: "secret",
+      expiresAt: Date.now() + 60000,
+      suggestedDeviceName: "Phone",
+      scope: "full",
+      routes: [{ kind: "tailscale", wsUrl: "wss://mac.tailnet.ts.net/ws", label: "Mac" }],
+    };
+    const server = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: qr.ticketId,
+      expectedTicketSecret: qr.ticketSecret,
+      routes: qr.routes,
+    });
+    const runtime = await createMobileShellRuntime({
+      plugins: { secureStorage: createInMemorySecureStorageFallback() },
+      createRawSocket: server.createRawSocket,
+    });
+    const { bridge, vault } = runtime;
+    await expect(bridge.pairWithInput?.("invalid")).rejects.toThrow(
+      "Invalid pairing link or code.",
+    );
+    for (const input of [JSON.stringify(qr), buildMobilePairingDeepLink(qr)]) {
+      await bridge.pairWithInput?.(input);
+      expect(vault.getPendingPairing()?.qrPayload.hostId).toBe(identity.hostId);
+    }
+    const ws = bridge.createSocket?.(String(await bridge.getActiveWsUrl?.()));
+    await vi.waitFor(() => expect(vault.getActiveHostId()).toBe(identity.hostId));
+    ws?.close();
+    const saved = vault.getHost(identity.hostId);
+    await bridge.startDemoWorkspace?.();
+    expect(vault.getHost(identity.hostId)).toEqual(saved);
+    await bridge.exitDemoWorkspace?.();
+    expect(await bridge.getActiveHostId()).toBe(identity.hostId);
+    await runtime.stop();
+  });
+
+  it("switches from demo directly to the real pairing deep link", async () => {
+    const identity = await createTestHostIdentity("real-mac", "Mac");
+    const qr: MobilePairingTicketQrPayload = {
+      v: 1,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      hostPubKey: identity.hostPubKey,
+      ticketId: "demo-exit",
+      ticketSecret: "secret",
+      expiresAt: Date.now() + 60000,
+      suggestedDeviceName: "Phone",
+      scope: "full",
+      routes: [{ kind: "tailscale", wsUrl: "wss://real.tailnet.ts.net/ws", label: "Mac" }],
+    };
+    const runtime = await createMobileShellRuntime({
+      plugins: { secureStorage: createInMemorySecureStorageFallback() },
+    });
+    const { bridge, vault, pushClient } = runtime;
+    await bridge.startDemoWorkspace?.();
+    const snapshots: MobileHostStateSnapshot[] = [];
+    bridge.onHostStateChanged((snapshot) => snapshots.push(snapshot));
+    await pushClient.handleDeepLinkUrl(buildMobilePairingDeepLink({ ...qr, hostId: "__demo__" }));
+    expect(await bridge.getActiveHostId()).toBe("__demo__");
+    await pushClient.handleDeepLinkUrl(buildMobilePairingDeepLink(qr));
+    expect(vault.getPendingPairing()?.qrPayload.hostId).toBe(identity.hostId);
+    expect(snapshots[0]).toMatchObject({
+      hostSwitched: true,
+      activeHostId: null,
+      activeWsUrl: "wss://real.tailnet.ts.net/ws",
+    });
+    await runtime.stop();
   });
 
   it("restores mobile navigation after keyboard dismissal and cleans up listeners", async () => {
@@ -1652,6 +1818,7 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     const snapshots: MobileHostStateSnapshot[] = [];
     runtime.bridge.onHostStateChanged((snap) => snapshots.push(snap));
 
+    await expect(runtime.bridge.pairWithInput?.(deepLink)).rejects.toThrow(PAIRING_NO_ROUTES_ERROR);
     await expect(runtime.bridge.scanPairingQr()).rejects.toThrow(PAIRING_NO_ROUTES_ERROR);
     expect(runtime.vault.getPendingPairing()).toBeNull();
     expect(snapshots.at(-1)?.pairingError).toBe(PAIRING_NO_ROUTES_ERROR);

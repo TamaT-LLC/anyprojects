@@ -14,10 +14,11 @@ import {
   Show,
 } from "solid-js";
 import { t as tr } from "../i18n/index.js";
-import type {
-  MobileHostSummary,
-  MobilePushSettings,
-  MobileRouteTransport,
+import {
+  DEMO_HOST_ID,
+  type MobileHostSummary,
+  type MobilePushSettings,
+  type MobileRouteTransport,
 } from "../mobile-bridge.js";
 import { dismissSheet } from "../motion.js";
 import { Icon } from "./Icon.js";
@@ -258,6 +259,9 @@ export interface MobileHostsSheetProps {
   readonly onClose: () => void;
   readonly onSelectHost: (hostId: string) => void;
   readonly onRemoveHost: (hostId: string) => void;
+  readonly onStartDemo?: (() => void) | undefined;
+  readonly onExitDemo?: (() => void) | undefined;
+  readonly onPairWithInput?: ((raw: string) => Promise<boolean>) | undefined;
   readonly onScanPairingQr: () => void;
   readonly onReconnectNow?: (() => void) | undefined;
   readonly onSelectPreferredTransport?:
@@ -282,6 +286,19 @@ function areStringArraysEqual(a: readonly string[], b: readonly string[]): boole
     if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+export async function submitPairingInput(
+  field: Pick<HTMLTextAreaElement, "value" | "disabled">,
+  pair: MobileHostsSheetProps["onPairWithInput"],
+) {
+  if (!pair || field.disabled || !field.value.trim()) return;
+  field.disabled = true;
+  try {
+    if (await pair(field.value.trim())) field.value = "";
+  } finally {
+    field.disabled = false;
+  }
 }
 
 export function MobileHostsSheet(props: MobileHostsSheetProps) {
@@ -372,7 +389,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                           class="font-mono text-[11px] text-emerald-300"
                           data-active-route-label="true"
                         >
-                          {label()}
+                          {props.activeHostId === DEMO_HOST_ID ? tr("Offline Demo") : label()}
                         </p>
                       )}
                     </Show>
@@ -405,17 +422,65 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
               </header>
 
               <div class="mt-3 space-y-3">
-                <button
-                  type="button"
-                  aria-label={tr("Scan Pairing QR")}
-                  disabled={props.scanningQr === true}
-                  onClick={() => props.onScanPairingQr()}
-                  class="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                <Show
+                  when={props.activeHostId !== DEMO_HOST_ID}
+                  fallback={
+                    <button
+                      type="button"
+                      class="w-full rounded-xl bg-sky-600 p-3 font-semibold text-white"
+                      onClick={() => props.onExitDemo?.()}
+                    >
+                      {tr("Exit Demo")}
+                    </button>
+                  }
                 >
-                  <Icon name={QrCode} size={17} />
-                  <span>{props.scanningQr ? tr("Opening camera…") : tr("Scan Pairing QR")}</span>
-                </button>
+                  <button
+                    type="button"
+                    aria-label={tr("Scan Pairing QR")}
+                    disabled={props.scanningQr === true}
+                    onClick={() => props.onScanPairingQr()}
+                    class="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    <Icon name={QrCode} size={17} />
+                    <span>{props.scanningQr ? tr("Opening camera…") : tr("Scan Pairing QR")}</span>
+                  </button>
 
+                  <Show when={props.onPairWithInput}>
+                    <details class="rounded-xl border border-zinc-700 p-3 text-sm">
+                      <summary class="cursor-pointer">{tr("Paste pairing link or code")}</summary>
+                      <form
+                        class="mt-3 space-y-2"
+                        onSubmit={async (event) => {
+                          event.preventDefault();
+                          const field = event.currentTarget.querySelector("textarea");
+                          if (field) await submitPairingInput(field, props.onPairWithInput);
+                        }}
+                      >
+                        <textarea
+                          required
+                          autocomplete="off"
+                          spellcheck={false}
+                          autocapitalize="off"
+                          aria-label={tr("Paste pairing link or code")}
+                          class="w-full rounded-lg bg-zinc-950 p-2 text-base text-white"
+                        />
+                        <button type="submit" class="w-full rounded-lg bg-sky-700 p-2 text-white">
+                          {tr("Pair Mac")}
+                        </button>
+                      </form>
+                    </details>
+                  </Show>
+                  <Show when={props.onStartDemo}>
+                    <button
+                      type="button"
+                      disabled={props.scanningQr}
+                      class="w-full rounded-xl border border-sky-400/60 bg-sky-500/15 p-3 text-sm font-semibold text-sky-200"
+                      onClick={() => props.onStartDemo?.()}
+                    >
+                      {tr("Try Demo Workspace")}
+                    </button>
+                  </Show>
+                </Show>
                 <Show when={props.scanError}>
                   {(err) => (
                     <p
@@ -427,100 +492,108 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                   )}
                 </Show>
 
-                {/* Paired hosts list */}
-                <Show
-                  when={props.hosts.length > 0}
-                  fallback={
-                    <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 px-4 py-5 text-center text-xs text-zinc-400">
-                      {tr(
-                        "No Macs paired yet. Open Remote Access on your desktop, enable LAN Direct, Tailscale, or Cloudflare Tunnel, click “Pair Mobile App (QR)”, and scan it using “Scan Pairing QR” above.",
-                      )}
-                    </div>
-                  }
-                >
-                  <ul class="space-y-2" aria-label={tr("Paired Hosts List")}>
-                    <For each={hostIds()}>
-                      {(hostId) => {
-                        const host = () => hostById().get(hostId);
-                        const isActive = () => isActiveHost(hostId);
-                        const routeBadge = () => {
-                          const h = host();
-                          return h ? formatRouteE2eeBadge(h) : tr("Offline");
-                        };
-                        return (
-                          <Show when={host()}>
-                            {(current) => (
-                              <li
-                                data-mobile-host-id={hostId}
-                                data-active-host={isActive() ? "true" : "false"}
-                                class={`rounded-xl border p-3 ${
-                                  isActive()
-                                    ? "border-sky-500/50 bg-sky-500/10"
-                                    : "border-zinc-800 bg-zinc-900/60"
-                                }`}
-                              >
-                                <div class="flex items-start justify-between gap-2">
-                                  <button
-                                    type="button"
-                                    class="min-w-0 flex-1 text-left"
-                                    aria-current={isActive() ? "true" : undefined}
-                                    onClick={() => props.onSelectHost(hostId)}
-                                  >
-                                    <div class="flex items-center gap-2">
-                                      <span class="truncate text-sm font-semibold text-zinc-100">
-                                        {current().hostName}
-                                      </span>
-                                      <Show when={(current().pendingAttentionCount ?? 0) > 0}>
-                                        <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                                          {current().pendingAttentionCount}
-                                        </span>
-                                      </Show>
-                                    </div>
-                                    <div class="mt-1 flex flex-wrap items-center gap-1.5">
-                                      <span
-                                        data-host-route-badge={routeBadge()}
-                                        class={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                                          current().connected
-                                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                                            : "border-zinc-700 bg-zinc-800 text-zinc-400"
-                                        }`}
-                                      >
-                                        {routeBadge()}
-                                      </span>
-                                      <Show when={current().scope}>
-                                        {(scope) => (
-                                          <span class="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
-                                            {scope()}
-                                          </span>
-                                        )}
-                                      </Show>
-                                    </div>
-                                    <p class="mt-1 truncate font-mono text-[10px] text-zinc-400">
-                                      {tr("Key:")} {current().hostKeyFingerprint}
-                                    </p>
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    aria-label={tr("Remove host {p0}", { p0: current().hostName })}
-                                    onClick={() => props.onRemoveHost(hostId)}
-                                    class="ap-icon text-zinc-400 hover:text-rose-300"
-                                    title={tr("Remove host")}
-                                  >
-                                    <Icon name={Trash2} size={15} />
-                                  </button>
-                                </div>
-                              </li>
-                            )}
-                          </Show>
-                        );
-                      }}
-                    </For>
-                  </ul>
+                <Show when={props.activeHostId === DEMO_HOST_ID}>
+                  <p class="text-center text-sm text-zinc-300">
+                    Demo Mac Studio · {tr("Offline Demo")}
+                  </p>
                 </Show>
+                <Show when={props.activeHostId !== DEMO_HOST_ID}>
+                  {/* Paired hosts list */}
+                  <Show
+                    when={props.hosts.length > 0}
+                    fallback={
+                      <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 px-4 py-5 text-center text-xs text-zinc-400">
+                        {tr(
+                          "No Macs paired yet. Open Remote Access on your desktop, enable LAN Direct, Tailscale, or Cloudflare Tunnel, click “Pair Mobile App (QR)”, and scan it using “Scan Pairing QR” above.",
+                        )}
+                      </div>
+                    }
+                  >
+                    <ul class="space-y-2" aria-label={tr("Paired Hosts List")}>
+                      <For each={hostIds()}>
+                        {(hostId) => {
+                          const host = () => hostById().get(hostId);
+                          const isActive = () => isActiveHost(hostId);
+                          const routeBadge = () => {
+                            const h = host();
+                            return h ? formatRouteE2eeBadge(h) : tr("Offline");
+                          };
+                          return (
+                            <Show when={host()}>
+                              {(current) => (
+                                <li
+                                  data-mobile-host-id={hostId}
+                                  data-active-host={isActive() ? "true" : "false"}
+                                  class={`rounded-xl border p-3 ${
+                                    isActive()
+                                      ? "border-sky-500/50 bg-sky-500/10"
+                                      : "border-zinc-800 bg-zinc-900/60"
+                                  }`}
+                                >
+                                  <div class="flex items-start justify-between gap-2">
+                                    <button
+                                      type="button"
+                                      class="min-w-0 flex-1 text-left"
+                                      aria-current={isActive() ? "true" : undefined}
+                                      onClick={() => props.onSelectHost(hostId)}
+                                    >
+                                      <div class="flex items-center gap-2">
+                                        <span class="truncate text-sm font-semibold text-zinc-100">
+                                          {current().hostName}
+                                        </span>
+                                        <Show when={(current().pendingAttentionCount ?? 0) > 0}>
+                                          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                                            {current().pendingAttentionCount}
+                                          </span>
+                                        </Show>
+                                      </div>
+                                      <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                                        <span
+                                          data-host-route-badge={routeBadge()}
+                                          class={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                            current().connected
+                                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                                              : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                                          }`}
+                                        >
+                                          {routeBadge()}
+                                        </span>
+                                        <Show when={current().scope}>
+                                          {(scope) => (
+                                            <span class="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
+                                              {scope()}
+                                            </span>
+                                          )}
+                                        </Show>
+                                      </div>
+                                      <p class="mt-1 truncate font-mono text-[10px] text-zinc-400">
+                                        {tr("Key:")} {current().hostKeyFingerprint}
+                                      </p>
+                                    </button>
 
+                                    <button
+                                      type="button"
+                                      aria-label={tr("Remove host {p0}", {
+                                        p0: current().hostName,
+                                      })}
+                                      onClick={() => props.onRemoveHost(hostId)}
+                                      class="ap-icon text-zinc-400 hover:text-rose-300"
+                                      title={tr("Remove host")}
+                                    >
+                                      <Icon name={Trash2} size={15} />
+                                    </button>
+                                  </div>
+                                </li>
+                              )}
+                            </Show>
+                          );
+                        }}
+                      </For>
+                    </ul>
+                  </Show>
+                </Show>
                 {/* Active host route, security & push preferences */}
-                <Show when={activeHost()}>
+                <Show when={props.activeHostId !== DEMO_HOST_ID && activeHost()}>
                   {(host) => (
                     <div class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
                       <section aria-label={tr("Connection Routes")} class="space-y-2">
