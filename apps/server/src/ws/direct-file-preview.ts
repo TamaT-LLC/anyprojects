@@ -22,6 +22,19 @@ const forbidden = { kind: "unavailable", reason: "forbidden" } as const;
 const unsupported = { kind: "unavailable", reason: "binary_or_large" } as const;
 const missing = { kind: "unavailable", reason: "not_found" } as const;
 
+// 非 Git フォルダには書き込み元の Worktree がない。INV-EVD-004 に従い、
+// アーカイブ・ゴミ箱移動後も全書き込み元の履歴を一度の走査で確認する。
+function hasUntrustedFolderWriter(state: PreviewState, projectId: string, repoId: string) {
+  for (const id in state.turns) {
+    const turn = state.turns[id];
+    if (!turn || turn.trustLevel === "trusted") continue;
+    const thread = state.threads[turn.threadId];
+    if (thread?.projectId === projectId && thread.repoId === repoId && !thread.readOnly)
+      return true;
+  }
+  return false;
+}
+
 function protectedSegment(segment: string) {
   const name = segment.toLowerCase();
   return (
@@ -289,7 +302,9 @@ export async function readProjectFile(
     const { root, relativePath, threadId } = match;
     const folder = Object.values(state.repositories).find(
       (repo) =>
-        repo.projectId === action.projectId && repo.kind === "folder" && repo.rootPath === root,
+        repo.projectId === action.projectId &&
+        repo.kind === "folder" &&
+        repo.rootPath.replace(/\/+$/, "") === root.replace(/\/+$/, ""),
     );
     if (folder?.checkoutIdentity && !isCurrentLocalFolder(folder)) return forbidden;
     if ((await lstat(root)).isSymbolicLink()) return forbidden;
@@ -364,7 +379,12 @@ export async function readProjectFile(
           label: basename(relativePath),
           ...metadata,
           byteLength: size,
-          trustLevel: threadId ? resolveThreadTrustLevel(state, threadId) : "trusted",
+          trustLevel:
+            folder && hasUntrustedFolderWriter(state, action.projectId, folder.id)
+              ? "untrusted"
+              : threadId
+                ? resolveThreadTrustLevel(state, threadId)
+                : "trusted",
           availability: "available",
           createdAt: Number(stat.mtimeNs) / 1e6,
         };

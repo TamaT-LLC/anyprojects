@@ -5,6 +5,8 @@ import {
   isFilePreviewAction,
   isFilePreviewResult,
   MAX_DIRECT_FILE_PREVIEW_BYTES,
+  type Thread,
+  type Turn,
 } from "@anyprojects/contracts";
 import { expect, it, vi } from "vitest";
 import { readDirectFilePreview, readProjectFile } from "../src/ws/direct-file-preview.js";
@@ -212,6 +214,87 @@ it("キャッシュ済みの動画はヘッダーと要求範囲だけを読み�
     const next = await readDirectFilePreview(state, action);
     if (next.kind !== "media") throw new Error("動画がありません");
     expect(next.artifact.sha256).not.toBe(initial.artifact.sha256);
+  } finally {
+    await rm(rootPath, { recursive: true, force: true });
+  }
+});
+
+it("非 Git フォルダではアーカイブ・ゴミ箱を含む書き込み Worker の未信頼履歴を引き継ぐ", async () => {
+  const rootPath = await mkdtemp(join(tmpdir(), "preview-folder-trust-"));
+  try {
+    const path = join(rootPath, "clip.mp4");
+    await writeFile(path, Buffer.from("000000106674797069736f6d00000000", "hex"));
+    const folder = {
+      id: "f",
+      projectId: "p",
+      kind: "folder" as const,
+      rootPath,
+      isPrimary: false,
+      defaultBaseBranch: "",
+    };
+    const worker: Thread = {
+      id: "writer",
+      projectId: "p",
+      repoId: "f",
+      role: "worker",
+      origin: "spawned",
+      title: "writer",
+      status: "completed",
+      arenaGroupId: null,
+      parentThreadId: null,
+      forkFromSeq: null,
+      preferredEngine: "codex",
+      preferredModel: null,
+      preferredEffort: null,
+      remindAt: null,
+      finishSummary: null,
+      finishNextSteps: null,
+      latestCheckpointSummary: null,
+      latestCheckpointRef: null,
+      conflictThreadIds: [],
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const turn: Turn = {
+      id: "first",
+      threadId: worker.id,
+      engineSessionId: null,
+      triggerKind: "subscription",
+      trustLevel: "untrusted",
+      status: "completed",
+      preambleBlobSha256: null,
+      startCheckpointRef: null,
+      endCheckpointRef: null,
+      errorKind: null,
+      errorDetail: null,
+      startedAt: 1,
+      endedAt: 2,
+    };
+    const trusted: Turn = { ...turn, id: "last", trustLevel: "trusted", startedAt: 3, endedAt: 4 };
+    const read = async (thread?: Thread, history: Turn[] = []) => {
+      const result = await readDirectFilePreview(
+        {
+          repositories: { f: folder },
+          worktrees: {},
+          threads: thread ? { [thread.id]: thread } : {},
+          turns: Object.fromEntries(history.map((t) => [t.id, t])),
+        },
+        { kind: "open", projectId: "p", path },
+      );
+      if (result.kind !== "media") throw new Error("動画がありません");
+      return result.artifact.trustLevel;
+    };
+    expect(await read()).toBe("trusted");
+    expect(await read(worker, [trusted])).toBe("trusted");
+    expect(await read({ ...worker, readOnly: true }, [turn])).toBe("trusted");
+    expect(await read({ ...worker, repoId: "other" }, [turn])).toBe("trusted");
+    expect(await read({ ...worker, projectId: "other" }, [turn])).toBe("trusted");
+    for (const status of ["active", "archived", "trashed"] as const) {
+      expect(
+        await read({ ...worker, library: { status, version: 1, changedAt: 5 } }, [turn, trusted]),
+      ).toBe("untrusted");
+    }
   } finally {
     await rm(rootPath, { recursive: true, force: true });
   }
