@@ -28,6 +28,7 @@ import { build } from "esbuild";
 import {
   auditSignedMachOBinaries,
   hasAllowJitEntitlement,
+  parseDeveloperIdSignatureInfo,
   resolveBinarySigningAction,
 } from "../apps/desktop/src/mac-signing-policy.ts";
 
@@ -360,7 +361,7 @@ function findPackagedVendorBinaries(nodeModulesDir, names) {
   return found.sort();
 }
 
-async function smokeTest(app, packagedAppDir) {
+async function smokeTest(app, packagedAppDir, { requireHardenedRuntime = false } = {}) {
   const sqlite = path.resolve(packagedAppDir, "node_modules", "better-sqlite3");
   const script = `
     const Database = require(process.argv[1]);
@@ -394,7 +395,17 @@ async function smokeTest(app, packagedAppDir) {
       );
     }
   }
+  let checkedEntitlementCount = 0;
   for (const bin of vendorBins) {
+    const inspect = spawnSync("codesign", ["-dv", "--verbose=2", bin], {
+      encoding: "utf8",
+    });
+    if (inspect.error) throw inspect.error;
+    const hasRuntime =
+      inspect.status === 0 && parseDeveloperIdSignatureInfo(inspect.stderr ?? "").hasRuntimeFlag;
+    if (!requireHardenedRuntime && !hasRuntime) {
+      continue;
+    }
     const ent = spawnSync("codesign", ["-d", "--entitlements", "-", "--xml", bin], {
       encoding: "utf8",
     });
@@ -404,6 +415,7 @@ async function smokeTest(app, packagedAppDir) {
         `ベンダーバイナリに com.apple.security.cs.allow-jit が保持されていません: ${bin}\n${ent.stdout ?? ""}\n${ent.stderr ?? ""}`,
       );
     }
+    checkedEntitlementCount += 1;
   }
 
   const claudeAcp = path.join(packagedAppDir, "node_modules", ".bin", "claude-agent-acp");
@@ -418,7 +430,7 @@ async function smokeTest(app, packagedAppDir) {
     );
   }
   console.log(
-    `Electron、better-sqlite3、process-shim、ベンダー JIT entitlement (${vendorBins.length} 件)、claude-agent-acp の実行を確認しました`,
+    `Electron、better-sqlite3、process-shim、ベンダー JIT entitlement (${checkedEntitlementCount}/${vendorBins.length} 件)、claude-agent-acp の実行を確認しました`,
   );
 }
 
@@ -561,7 +573,7 @@ try {
   }
   run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app);
   if (signingIdentity) auditSignatures(app, code.binaries);
-  await smokeTest(app, packagedAppDir);
+  await smokeTest(app, packagedAppDir, { requireHardenedRuntime: Boolean(signingIdentity) });
   console.log(app);
 } finally {
   rmSync(tmp, { recursive: true, force: true });

@@ -74,6 +74,12 @@ describe("mac-signing-policy", () => {
     expect(
       isNodeModulesVendorExecutable(APP_PATH, `${APP_PATH}/Contents/Resources/app/node_modules`),
     ).toBe(false);
+    expect(
+      isNodeModulesVendorExecutable(
+        APP_PATH,
+        `${APP_PATH}/Contents/Resources/app/node_modules_extra/tool/bin/helper`,
+      ),
+    ).toBe(false);
   });
 
   it("parses Developer ID signature metadata strictly", () => {

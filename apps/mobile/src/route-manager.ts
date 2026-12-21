@@ -430,8 +430,12 @@ export class RouteManager {
               // Tailscale) blocked when foregrounding a still-connected host without a network
               // change; on non-cellular links, expire failures older than 60s so returning home
               // eventually re-probes LAN instead of staying permanently on a fallback route.
-              const prevBestUrl = this.selectBestRouteForActiveTarget()?.wsUrl ?? null;
               const activeHostId = this.vault.getActiveHostId();
+              const prevBestUrl = this.selectBestRouteForActiveTarget()?.wsUrl ?? null;
+              const currentActiveUrl =
+                (activeHostId !== null
+                  ? this.lastConnectedRouteByHostId.get(activeHostId)?.wsUrl
+                  : undefined) ?? prevBestUrl;
               if (activeHostId !== null) {
                 if (this.networkConnectionType !== "cellular") {
                   this.expireStaleFailedRoutes(activeHostId, FOREGROUND_LAN_REPROBE_MS);
@@ -440,7 +444,7 @@ export class RouteManager {
               }
               this.notify();
               const nextBestUrl = this.selectBestRouteForActiveTarget()?.wsUrl ?? null;
-              if (nextBestUrl !== prevBestUrl) {
+              if (nextBestUrl !== currentActiveUrl) {
                 this.reconnectNow();
               }
             } else {

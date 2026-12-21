@@ -526,37 +526,63 @@ describe("route-manager", () => {
     expect(reconnectSpy).toHaveBeenCalledTimes(1);
     expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
 
-    // Foreground resume while already connected on LAN (unchanged best route) does not reconnect.
+    // Foreground resume while already connected on LAN (unchanged active route) does not reconnect.
+    const lanCandidate = manager.selectBestRouteForActiveTarget();
+    if (lanCandidate) {
+      manager.markRouteSucceeded("host-pin", lanCandidate);
+    }
     hooks.appListener?.({ isActive: false });
     hooks.appListener?.({ isActive: true });
     expect(reconnectSpy).toHaveBeenCalledTimes(1);
 
+    // If applyServerRoutes adds a higher-priority LAN route while connected on Tailscale,
+    // foreground resume promotes from the actually connected Tailscale route to LAN.
+    const updatedLanUrl = "ws://192.168.1.99:43121/ws";
+    await manager.applyServerRoutes("host-pin", [
+      { kind: "tailscale", wsUrl: tsUrl, label: "Tailscale" },
+    ]);
+    if (tsCandidate) {
+      manager.markRouteSucceeded("host-pin", tsCandidate);
+    }
+    await manager.applyServerRoutes("host-pin", [
+      { kind: "lan", wsUrl: updatedLanUrl, label: "LAN Direct" },
+      { kind: "tailscale", wsUrl: tsUrl, label: "Tailscale" },
+    ]);
+    expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(updatedLanUrl);
+    hooks.appListener?.({ isActive: false });
+    hooks.appListener?.({ isActive: true });
+    expect(reconnectSpy).toHaveBeenCalledTimes(2);
+    await manager.applyServerRoutes("host-pin", [
+      { kind: "lan", wsUrl: lanUrl, label: "LAN Direct" },
+      { kind: "tailscale", wsUrl: tsUrl, label: "Tailscale" },
+    ]);
+
     // On cellular, redundant `cellular -> cellular` ticks while connected on Tailscale are ignored
     hooks.netListener?.({ connected: true, connectionType: "cellular" });
-    expect(reconnectSpy).toHaveBeenCalledTimes(2);
+    expect(reconnectSpy).toHaveBeenCalledTimes(3);
     expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(tsUrl);
     if (tsCandidate) {
       manager.markRouteSucceeded("host-pin", tsCandidate);
     }
     hooks.netListener?.({ connected: true, connectionType: "cellular" });
-    expect(reconnectSpy).toHaveBeenCalledTimes(2);
+    expect(reconnectSpy).toHaveBeenCalledTimes(3);
 
     // Switching back to Wi-Fi clears cooldowns and retries LAN
     hooks.netListener?.({ connected: true, connectionType: "wifi" });
-    expect(reconnectSpy).toHaveBeenCalledTimes(3);
+    expect(reconnectSpy).toHaveBeenCalledTimes(4);
     expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
 
     // When disconnected, same-type network tick and foreground resume both clear cooldowns and reconnect
     manager.setHostConnected("host-pin", false);
     manager.markRouteFailed("host-pin", lanUrl);
     hooks.netListener?.({ connected: true, connectionType: "wifi" });
-    expect(reconnectSpy).toHaveBeenCalledTimes(4);
+    expect(reconnectSpy).toHaveBeenCalledTimes(5);
     expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
 
     manager.markRouteFailed("host-pin", lanUrl);
     hooks.appListener?.({ isActive: false });
     hooks.appListener?.({ isActive: true });
-    expect(reconnectSpy).toHaveBeenCalledTimes(5);
+    expect(reconnectSpy).toHaveBeenCalledTimes(6);
     expect(manager.selectBestRouteForActiveTarget()?.wsUrl).toBe(lanUrl);
 
     await manager.stop();
