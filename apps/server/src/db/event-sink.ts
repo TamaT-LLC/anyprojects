@@ -177,6 +177,8 @@ export class EventSink {
   private readonly stmtUpsertTask: Database.Statement;
   private readonly stmtUpdateThreadFinished: Database.Statement;
   private readonly stmtUpdateThreadCheckpointSummary: Database.Statement;
+  private readonly stmtCuration: Database.Statement;
+  private readonly stmtRetire: Database.Statement;
   private readonly stmtUpsertSharedContextDoc: Database.Statement;
   private readonly stmtInsertSharedContextEntry: Database.Statement;
   private readonly stmtUpsertSharedContextProposal: Database.Statement;
@@ -421,6 +423,11 @@ export class EventSink {
        SET latest_checkpoint_summary = ?, finish_next_steps = ?, revision = ?, updated_at = ?
        WHERE id = ?
        RETURNING *`,
+    );
+    this.stmtCuration = w.prepare(`INSERT OR REPLACE INTO shared_context_curations
+    (project_id,proposal_id,proposal_json,status,applied_version,record_json) VALUES(?,?,?,?,?,?)`);
+    this.stmtRetire = w.prepare(
+      `UPDATE shared_context_entries SET status=?,retired_reason=?,absorbed_into=?,retired_at_version=? WHERE project_id=? AND id=?`,
     );
     this.stmtUpsertSharedContextDoc = w.prepare(
       `INSERT OR REPLACE INTO shared_context_docs
@@ -2008,6 +2015,45 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "SharedContextCurationProposalUpserted":
+      case "SharedContextCurated":
+      case "SharedContextCurationReverted": {
+        const { proposal } = event.payload;
+        const record =
+          event.eventType === "SharedContextCurationProposalUpserted" ? null : event.payload.record;
+        this.stmtCuration.run(
+          event.projectId,
+          proposal.id,
+          JSON.stringify(proposal),
+          proposal.status,
+          record?.overallVersion ?? null,
+          record ? JSON.stringify(record) : null,
+        );
+        if (event.eventType === "SharedContextCurationProposalUpserted") {
+          ops.push({ op: "context.curationProposalUpserted", proposal });
+          break;
+        }
+        const { architecture, entries } = event.payload;
+        if (architecture)
+          this.stmtUpsertSharedContextDoc.run(
+            event.projectId,
+            "architecture",
+            architecture.version,
+            JSON.stringify(architecture.sections),
+            event.createdAt,
+          );
+        for (const entry of entries)
+          this.stmtRetire.run(
+            entry.status ?? "active",
+            entry.retiredReason ?? null,
+            entry.absorbedInto ?? null,
+            entry.retiredAtVersion ?? null,
+            event.projectId,
+            entry.id,
+          );
+        ops.push({ op: "context.curated", change: event.payload });
+        break;
+      }
       case "SharedContextDocUpdated": {
         const { doc, overallVersion } = event.payload;
         this.stmtUpsertSharedContextDoc.run(

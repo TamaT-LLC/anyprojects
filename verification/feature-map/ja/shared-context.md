@@ -6,6 +6,9 @@
 
 - 「プロジェクトの Context を検索」では、英字の大小と Unicode の文字幅を正規化して、全4分類の公開済み見出しと本文を検索する。結果を選ぶと節やメモにフォーカスする。Escape はペインを閉じる前に検索を解除する。下書きと未処理の提案は含めない。
 
+- 「Context を整理」（`[data-curate-context-trigger]`）は Coordinator にユーザーの依頼を送る。有効な決定が8件以上、または4,000文字を超えると整理を勧める。発見は明示的に取得したときだけ参照する。
+- 「更新の提案」には保留中の整理案1件（`[data-curation-proposal-id]`、`data-curation-proposal-status="pending"`）も含む。設計の差分と退役理由を確認し、「一括採用」（`[data-accept-curation]`）で全件を反映するか「却下」（`[data-reject-curation]`）する。保留中の案を処理してから次の案を提出する。
+- 「退役済み (N)」（`[data-toggle-retired-entries]`）で検索対象外の決定・発見を確認できる。「元に戻す」（`[data-revert-curation]`）で直近の整理を取り消せる。対象の節を上書きした後は取り消せない。検証環境では `curation-seed` で一連の操作を試せる。
 - `context-proposals-queue` は Worker の保留中の `shared_context_proposals` を `<section aria-label="Worker Proposals Queue">` 内に表示する。`"Accept"` と `"Reject"` のボタン（`ReviewContextProposal`）で確認を終えた項目は `"Reviewed Proposals"` に移る。
 - `context-goal-editor` は利用者が管理する正本の `goal` 文書と `"Edit Goal"` → `"Save Goal"` のインラインフォーム（`textbox` の `"Goal Heading"`、`textbox` の `"Goal Document Body"`）を表示し、`UpdateGoalDocument` を送る。
 - `context-architecture-sections` は構造化した `architecture` の各節を表示し、バージョンを使って楽観的に競合を検出する（`expectedVersion`）。その場で `"Edit"` → `"Save Section"` と編集するか、`"+ Section"` で追加する。どちらも `ReplaceContextSection` を使う。

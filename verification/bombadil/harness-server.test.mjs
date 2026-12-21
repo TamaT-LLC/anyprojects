@@ -762,3 +762,30 @@ test("Phase 9 mediaArtifacts スナップショット・media.issueTicket・GET/
   });
   assert.equal(proxiedRes.status, 403);
 });
+
+test("整理案を一括採用・却下し、二重送信と Undo で版を余分に進めない", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t);
+  const review = { type: "ReviewContextCuration", proposalId: "curation-seed", decision: "accept" };
+  for (let i = 0; i < 2; i++) assert.equal((await command(review)).t, "command.ack");
+  const applied = (await snapshot()).sharedContext;
+  assert.equal(applied.overallVersion, 3);
+  assert.equal(applied.entries[0].status, "retired");
+  for (let i = 0; i < 2; i++)
+    assert.equal(
+      (
+        await command({
+          type: "RevertContextCuration",
+          curationId: applied.latestAppliedCuration.id,
+        })
+      ).t,
+      "command.ack",
+    );
+  const restored = (await snapshot()).sharedContext;
+  assert.equal(restored.overallVersion, 4);
+  assert.notEqual(restored.entries[0].status, "retired");
+  const other = await connect(t);
+  await other.command({ ...review, decision: "reject" });
+  assert.equal((await other.snapshot()).sharedContext.curationProposals[0].status, "rejected");
+});

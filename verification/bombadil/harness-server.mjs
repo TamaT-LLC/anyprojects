@@ -555,6 +555,28 @@ function createInitialState(origin) {
         createdAt: now - 44_000,
       },
     ],
+    curationProposals: [
+      {
+        id: "curation-seed",
+        projectId: DEFAULT_FIXTURE.projectId,
+        proposerThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+        createdAt: now,
+        baseVersion: 2,
+        expectedArchVersion: 1,
+        status: "pending",
+        summary: "Document the MCP socket boundary",
+        sectionUpserts: [
+          {
+            sectionId: "mcp-socket",
+            heading: "MCP Bridge",
+            body: "Use a private UDS (0600) and capability tokens.",
+          },
+        ],
+        entryRetirements: [
+          { entryId: "entry-dec-01", reason: "absorbed", absorbedInto: "architecture#mcp-socket" },
+        ],
+      },
+    ],
     proposals: [
       {
         id: DEFAULT_FIXTURE.seedProposalId,
@@ -2489,6 +2511,9 @@ export async function startHarnessServer(options = {}) {
         return op.doc.projectId;
       case "context.entryAppended":
         return op.entry.projectId;
+      case "context.curated":
+        return op.change.proposal.projectId;
+      case "context.curationProposalUpserted":
       case "context.proposalUpserted":
         return op.proposal.projectId;
       case "task.upserted":
@@ -3938,6 +3963,85 @@ export async function startHarnessServer(options = {}) {
         ]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
+      }
+
+      case "ReviewContextCuration":
+      case "RevertContextCuration": {
+        const undo = payload.type === "RevertContextCuration";
+        const latest = sharedContext?.latestAppliedCuration;
+        const proposal = sharedContext?.curationProposals?.find((p) =>
+          undo ? p.appliedCurationId === payload.curationId : p.id === payload.proposalId,
+        );
+        const ack = (seq) => safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        if (
+          !proposal ||
+          (undo
+            ? !latest || latest.id !== payload.curationId || latest.revertedAtVersion !== null
+            : proposal.status !== "pending")
+        )
+          return ack(state.seq);
+        if (!undo && payload.decision === "reject") {
+          proposal.status = "rejected";
+          return ack(broadcastDelta([{ op: "context.curationProposalUpserted", proposal }]));
+        }
+        const arch = sharedContext.docs.architecture;
+        if (arch.version !== proposal.expectedArchVersion + (undo ? 1 : 0))
+          return safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "VERSION_CONFLICT",
+            message: "Architecture changed.",
+          });
+        const overallVersion = ++sharedContext.overallVersion;
+        const entry = sharedContext.entries.find(
+          (e) => e.id === proposal.entryRetirements[0].entryId,
+        );
+        const record = undo
+          ? { ...latest, revertedAtVersion: overallVersion }
+          : {
+              id: "applied-seed",
+              proposalId: proposal.id,
+              summary: proposal.summary,
+              overallVersion,
+              createdAt: Date.now(),
+              revertedAtVersion: null,
+              inverseOps: {
+                previousEntries: [entry],
+                previousSections: [{ sectionId: "mcp-socket", previous: null }],
+              },
+            };
+        proposal.status = "accepted";
+        proposal.appliedCurationId = record.id;
+        const restored = undo
+          ? record.inverseOps.previousEntries[0]
+          : {
+              ...entry,
+              status: "retired",
+              retiredAtVersion: overallVersion,
+              retiredReason: "absorbed",
+              absorbedInto: proposal.entryRetirements[0].absorbedInto,
+            };
+        sharedContext.entries = sharedContext.entries.map((e) =>
+          e.id === entry.id ? restored : e,
+        );
+        sharedContext.latestAppliedCuration = record;
+        sharedContext.lastRewriteVersion = overallVersion;
+        const architecture = {
+          ...arch,
+          version: arch.version + 1,
+          sections: undo
+            ? arch.sections.filter((s) => s.sectionId !== "mcp-socket")
+            : [...arch.sections, ...proposal.sectionUpserts],
+        };
+        sharedContext.docs.architecture = architecture;
+        return ack(
+          broadcastDelta([
+            {
+              op: "context.curated",
+              change: { proposal, record, entries: [restored], architecture, overallVersion },
+            },
+          ]),
+        );
       }
 
       case "ReviewContextProposal": {

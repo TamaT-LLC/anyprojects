@@ -50,6 +50,7 @@ import {
   type ProjectRepository,
   type ProofMode,
   type PullRequestInfo,
+  projectContextCuration,
   type RecordToolCallCompletedCommand,
   type RepositoryVerificationSpec,
   type ReviewIndependence,
@@ -63,6 +64,8 @@ import {
   resolveThreadEvidenceFields,
   resolveWorkerRoute,
   responseContainsFreeformInput,
+  type SharedContextCurationProposal,
+  type SharedContextCurationRecord,
   type SharedContextDoc,
   type SharedContextDocName,
   type SharedContextEntry,
@@ -747,6 +750,9 @@ export function createEmptySharedContextState(): SharedContextState {
     docs: {},
     entries: [],
     proposals: [],
+    curationProposals: [],
+    latestAppliedCuration: null,
+    lastRewriteVersion: 0,
     overallVersion: 0,
   };
 }
@@ -3261,6 +3267,17 @@ function applyEventsToState(
         break;
       }
 
+      case "SharedContextCurationProposalUpserted":
+      case "SharedContextCurated":
+      case "SharedContextCurationReverted": {
+        const prev = sharedContextByProject[event.projectId] ?? createEmptySharedContextState();
+        mutSharedContext()[event.projectId] = projectContextCuration(
+          prev,
+          event.payload.proposal,
+          event.eventType === "SharedContextCurationProposalUpserted" ? undefined : event.payload,
+        );
+        break;
+      }
       case "SharedContextDocUpdated": {
         const { doc, overallVersion } = event.payload;
         const prev = sharedContextByProject[event.projectId] ?? createEmptySharedContextState();
@@ -3270,6 +3287,7 @@ function applyEventsToState(
             ...prev.docs,
             [doc.docName]: doc,
           },
+          lastRewriteVersion: overallVersion,
           overallVersion,
         };
         break;
@@ -9401,6 +9419,181 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "ProposeContextCuration":
+    case "ReviewContextCuration":
+    case "RevertContextCuration": {
+      const { projectId } = command;
+      if (!state.projects[projectId]) throw new OrchestratorError("NOT_FOUND", "Project not found");
+      const shared = getSharedContext(state, projectId);
+      const proposals = shared.curationProposals ?? [];
+      const arch = shared.docs.architecture;
+      const archVersion = arch?.version ?? 0;
+      const base = {
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: null,
+        aggregateKind: "context",
+        aggregateId: projectId,
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+      } as const;
+      const storeProposal = (proposal: SharedContextCurationProposal) => {
+        events.push({
+          ...base,
+          eventType: "SharedContextCurationProposalUpserted",
+          payload: { proposal },
+        });
+        return finalizeDecision(state, events, outboxEffects);
+      };
+      const byId = new Map(shared.entries.map((e) => [e.id, e]));
+      function requireActive(id: string) {
+        const entry = byId.get(id);
+        if (!entry || entry.status === "retired")
+          throw new OrchestratorError(
+            "VERSION_CONFLICT",
+            `Entry missing or already retired: ${id}`,
+          );
+        return entry;
+      }
+      if (command.type === "ProposeContextCuration") {
+        const { proposalId, summary, sectionUpserts, entryRetirements, proposerThreadId } = command;
+        if (
+          command.expectedArchVersion !== undefined &&
+          command.expectedArchVersion !== archVersion
+        )
+          throw new OrchestratorError("VERSION_CONFLICT", "Architecture version conflict", {
+            currentVersion: archVersion,
+            currentDoc: arch,
+          });
+        if (proposals.some((p) => p.status === "pending" || p.id === proposalId))
+          throw new OrchestratorError(
+            "ALREADY_EXISTS",
+            "Resolve the pending curation before submitting another",
+          );
+        if (
+          !summary.trim() ||
+          !(sectionUpserts.length + entryRetirements.length) ||
+          new Set(sectionUpserts.map((s) => s.sectionId)).size !== sectionUpserts.length ||
+          new Set(entryRetirements.map((r) => r.entryId)).size !== entryRetirements.length ||
+          sectionUpserts.some((s) => !s.sectionId.trim() || !s.heading.trim() || !s.body.trim()) ||
+          entryRetirements.some(
+            (r) => !["absorbed", "superseded", "implemented", "obsolete"].includes(r.reason),
+          )
+        )
+          throw new OrchestratorError("INVALID_STATE", "Invalid or duplicate curation operations");
+        for (const r of entryRetirements) requireActive(r.entryId);
+        return storeProposal({
+          id: proposalId,
+          projectId,
+          proposerThreadId,
+          baseVersion: shared.overallVersion,
+          expectedArchVersion: archVersion,
+          summary,
+          sectionUpserts,
+          entryRetirements,
+          status: "pending",
+          createdAt: ctx.now,
+        });
+      }
+      const overallVersion = shared.overallVersion + 1;
+      const sections = new Map((arch?.sections ?? []).map((s) => [s.sectionId, s]));
+      let proposal: SharedContextCurationProposal;
+      let record: SharedContextCurationRecord;
+      let entries: SharedContextEntry[];
+      if (command.type === "ReviewContextCuration") {
+        const pending = proposals.find(
+          (p) => p.id === command.proposalId && p.status === "pending",
+        );
+        if (!pending)
+          throw new OrchestratorError("VERSION_CONFLICT", "Curation is no longer pending");
+        if (command.decision === "reject")
+          return storeProposal({ ...pending, status: "rejected", resolvedAt: ctx.now });
+        if (pending.sectionUpserts.length && pending.expectedArchVersion !== archVersion)
+          throw new OrchestratorError("VERSION_CONFLICT", "Architecture changed since proposal");
+        const id = ctx.nextId();
+        proposal = { ...pending, status: "accepted", resolvedAt: ctx.now, appliedCurationId: id };
+        const previousEntries = pending.entryRetirements.map((r) => requireActive(r.entryId));
+        record = {
+          id,
+          proposalId: pending.id,
+          createdAt: ctx.now,
+          overallVersion,
+          summary: pending.summary,
+          revertedAtVersion: null,
+          inverseOps: {
+            previousSections: pending.sectionUpserts.map(({ sectionId }) => ({
+              sectionId,
+              previous: sections.get(sectionId) ?? null,
+            })),
+            previousEntries,
+          },
+        };
+        for (const s of pending.sectionUpserts) sections.set(s.sectionId, { ...s, curationId: id });
+        entries = pending.entryRetirements.map((r) => ({
+          ...requireActive(r.entryId),
+          status: "retired",
+          retiredReason: r.reason,
+          absorbedInto: r.absorbedInto ?? null,
+          retiredAtVersion: overallVersion,
+        }));
+      } else {
+        const latest = shared.latestAppliedCuration;
+        const applied = proposals.find((p) => p.appliedCurationId === command.curationId);
+        if (
+          !applied ||
+          !latest ||
+          latest.id !== command.curationId ||
+          latest.revertedAtVersion !== null
+        )
+          throw new OrchestratorError("VERSION_CONFLICT", "Curation is no longer reversible");
+        proposal = applied;
+        record = { ...latest, revertedAtVersion: overallVersion };
+        for (const s of applied.sectionUpserts) {
+          const current = sections.get(s.sectionId);
+          if (
+            current?.curationId !== latest.id ||
+            current.heading !== s.heading ||
+            current.body !== s.body
+          )
+            throw new OrchestratorError(
+              "VERSION_CONFLICT",
+              `Architecture section changed since curation: ${s.sectionId}`,
+            );
+        }
+        for (const { sectionId, previous } of latest.inverseOps.previousSections) {
+          if (previous) sections.set(sectionId, previous);
+          else sections.delete(sectionId);
+        }
+        entries = latest.inverseOps.previousEntries.map((e) => {
+          if (byId.get(e.id)?.retiredAtVersion !== latest.overallVersion)
+            throw new OrchestratorError("VERSION_CONFLICT", "Retirement changed since curation");
+          return {
+            ...e,
+            status: "active",
+            retiredReason: null,
+            absorbedInto: null,
+            retiredAtVersion: null,
+          };
+        });
+      }
+      const architecture: SharedContextDoc | null = proposal.sectionUpserts.length
+        ? {
+            projectId,
+            docName: "architecture",
+            version: archVersion + 1,
+            sections: [...sections.values()],
+            updatedAt: ctx.now,
+          }
+        : null;
+      const payload = { proposal, record, architecture, entries, overallVersion };
+      events.push(
+        command.type === "ReviewContextCuration"
+          ? { ...base, eventType: "SharedContextCurated", payload }
+          : { ...base, eventType: "SharedContextCurationReverted", payload },
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
     case "UpdateGoalDocument": {
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
@@ -9563,6 +9756,10 @@ export function decide(
           "Read-only threads cannot propose context updates",
         );
       }
+      const proposalTrust =
+        command.trustLevel === "untrusted"
+          ? "untrusted"
+          : resolveThreadTrustLevel(state, command.workerThreadId);
       const proposal: SharedContextProposal = {
         id: command.proposalId,
         projectId: command.projectId,
@@ -9593,7 +9790,7 @@ export function decide(
           threadId: command.workerThreadId,
           kind: "context_proposal",
           status: "pending",
-          trustLevel: resolveThreadTrustLevel(state, command.workerThreadId),
+          trustLevel: proposalTrust,
           sourceRefId: proposal.id,
           riskLevel: "low",
           reason: "shared_context_proposal",
@@ -9632,7 +9829,7 @@ export function decide(
           refId: proposal.id,
           refRev: 1,
           wakes: true,
-          trustLevel: "trusted",
+          trustLevel: proposalTrust,
           status: "pending",
           deliveredTurnId: null,
           createdSeq: 0,

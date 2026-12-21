@@ -2039,6 +2039,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
 
+  function sendCuration(
+    payload: Extract<
+      ClientCommandPayload,
+      { type: "ReviewContextCuration" | "RevertContextCuration" }
+    >,
+  ) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: payload.type });
+    return sendCommand(payload, commandId);
+  }
   function reviewContextProposal(input: {
     readonly projectId: string;
     readonly proposalId: string;
@@ -2834,6 +2844,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     updateGoalDocument,
     appendContextEntry,
     replaceContextSection,
+    sendCuration,
     reviewContextProposal,
     updateTaskStatus,
     resumeAutonomousLoop,

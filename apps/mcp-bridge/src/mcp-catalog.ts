@@ -10,10 +10,12 @@ export interface McpToolPropertySchema {
   readonly type: McpFlatScalarType | "array";
   readonly description: string;
   readonly enum?: readonly (string | number)[];
-  readonly items?: {
-    readonly type: "string";
-    readonly enum?: readonly string[];
-  };
+  readonly items?:
+    | McpToolInputSchema
+    | {
+        readonly type: "string";
+        readonly enum?: readonly string[];
+      };
   readonly minimum?: number;
   readonly maximum?: number;
 }
@@ -429,7 +431,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "append_context_entry",
     description:
-      "Append an immutable decision or discovery entry to Shared Context (decisions or discoveries) and return the incremented contextVersion.",
+      "Append an immutable decision or discovery entry to Shared Context (decisions or discoveries) and return the incremented contextVersion. Keep merge reports and commit SHAs in Git. Pull-only discoveries are for non-obvious traps.",
     inputSchema: {
       type: "object",
       properties: {
@@ -454,7 +456,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "replace_context_section",
     description:
-      "Update or insert a section in the architecture Shared Context document using optimistic locking (expectedVersion). The goal document is user-only and cannot be modified by Coordinator.",
+      "Propose a section in architecture for human acceptance with optimistic locking (expectedVersion). The goal document is user-only and cannot be modified by Coordinator.",
     inputSchema: {
       type: "object",
       properties: {
@@ -482,6 +484,51 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
         },
       },
       required: ["docName", "sectionId", "heading", "body", "expectedVersion"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "curate_shared_context",
+    description:
+      "Propose a batch for human acceptance. Read Shared Context first, promote durable decisions into architecture and retire shipped specs. Retirement alone also needs acceptance. Only one pending batch per project. Keep merge reports and SHAs in Git, reserve pull-only discoveries for non-obvious traps.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        summary: { type: "string", description: "Reason for the batch" },
+        sectionUpserts: {
+          type: "array",
+          description: "Architecture changes",
+          items: {
+            type: "object",
+            properties: {
+              sectionId: { type: "string", description: "Stable section ID" },
+              heading: { type: "string", description: "Heading" },
+              body: { type: "string", description: "Full section text" },
+            },
+            required: ["sectionId", "heading", "body"],
+            additionalProperties: false,
+          },
+        },
+        entryRetirements: {
+          type: "array",
+          description: "Active entries to retire",
+          items: {
+            type: "object",
+            properties: {
+              entryId: { type: "string", description: "Active entry ID" },
+              reason: {
+                type: "string",
+                description: "Retirement reason",
+                enum: ["absorbed", "superseded", "implemented", "obsolete"],
+              },
+              absorbedInto: { type: "string", description: "Destination reference" },
+            },
+            required: ["entryId", "reason"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["summary"],
       additionalProperties: false,
     },
   },
@@ -803,7 +850,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "2. Delegate all code edits, builds, and tests to Workers via spawn_worker or fork_arena. Use list_workers for repository IDs. Each Worker has one target. Use workspace=true for non-Git tasks.",
   "3. All anyprojects MCP tools are non-blocking and return immediately. Do NOT poll or wait for Workers; end your turn and the inbox will wake you when Workers report back.",
   "4. Inspect repositories and Worker results with list_files, search_files, list_workers, inspect_worker, git_summary, and git_diff; follow up via steer_worker, cancel_worker, or archive_worker (for completed/inactive Workers).",
-  "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals.",
+  "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals. Use curate_shared_context to distill durable rules and retire shipped specs. Keep PR reports and SHAs in Git. Pull-only discoveries are for non-obvious traps.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
   "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
 ].join("\n");

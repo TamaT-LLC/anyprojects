@@ -16,6 +16,7 @@ import type {
   PermissionOrigin,
   PullRequestInfo,
   SharedContextAuthorRole,
+  SharedContextCurationProposal,
   SharedContextEntryDocName,
   SharedContextProposalTargetDoc,
   SharedContextSection,
@@ -489,7 +490,28 @@ export interface ReplaceContextSectionCommand {
   readonly actorRole?: SharedContextAuthorRole;
 }
 
+export interface ProposeContextCurationCommand
+  extends Pick<
+    SharedContextCurationProposal,
+    "projectId" | "proposerThreadId" | "summary" | "sectionUpserts" | "entryRetirements"
+  > {
+  readonly type: "ProposeContextCuration";
+  readonly proposalId: string;
+  readonly expectedArchVersion?: number;
+}
+export interface ReviewContextCurationCommand {
+  readonly type: "ReviewContextCuration";
+  readonly projectId: string;
+  readonly proposalId: string;
+  readonly decision: "accept" | "reject";
+}
+export interface RevertContextCurationCommand {
+  readonly type: "RevertContextCuration";
+  readonly projectId: string;
+  readonly curationId: string;
+}
 export interface ProposeContextUpdateCommand {
+  readonly trustLevel?: TrustLevel;
   readonly type: "ProposeContextUpdate";
   readonly projectId: string;
   readonly proposalId: string;
@@ -1233,6 +1255,9 @@ export type Command =
   | AppendContextEntryCommand
   | ReplaceContextSectionCommand
   | ProposeContextUpdateCommand
+  | ProposeContextCurationCommand
+  | ReviewContextCurationCommand
+  | RevertContextCurationCommand
   | ReviewContextProposalCommand
   | UpsertTaskCommand
   | UpdateTaskStatusCommand
@@ -1397,6 +1422,8 @@ export type ClientCommandPayload =
       readonly body: string;
       readonly expectedVersion: number;
     }
+  | ReviewContextCurationCommand
+  | RevertContextCurationCommand
   | {
       readonly type: "ReviewContextProposal";
       readonly projectId: string;

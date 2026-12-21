@@ -544,6 +544,8 @@ export type SharedContextProposalStatus = "pending" | "accepted" | "rejected";
 export type SharedContextAuthorRole = Exclude<ThreadRole, "chat"> | "user";
 
 export interface SharedContextSection {
+  /** 手動編集で消える印。編集後に同じ本文に戻った場合も Undo の競合を検出する。 */
+  readonly curationId?: string;
   readonly sectionId: string;
   readonly heading: string;
   readonly body: string;
@@ -557,7 +559,57 @@ export interface SharedContextDoc {
   readonly updatedAt?: number;
 }
 
+export type SharedContextRetirementReason = "absorbed" | "superseded" | "implemented" | "obsolete";
+export type SharedContextCurationSectionUpsert = Pick<
+  SharedContextSection,
+  "sectionId" | "heading" | "body"
+>;
+export interface SharedContextCurationEntryRetirement {
+  readonly entryId: string;
+  readonly reason: SharedContextRetirementReason;
+  readonly absorbedInto?: string | null;
+}
+export interface SharedContextCurationProposal {
+  readonly id: string;
+  readonly projectId: string;
+  readonly proposerThreadId: string | null;
+  readonly baseVersion: number;
+  readonly expectedArchVersion: number;
+  readonly summary: string;
+  readonly sectionUpserts: readonly SharedContextCurationSectionUpsert[];
+  readonly entryRetirements: readonly SharedContextCurationEntryRetirement[];
+  readonly status: SharedContextProposalStatus;
+  readonly appliedCurationId?: string | null;
+  readonly createdAt: number;
+  readonly resolvedAt?: number | null;
+}
+export interface SharedContextCurationRecord {
+  readonly id: string;
+  readonly proposalId: string;
+  readonly overallVersion: number;
+  readonly summary: string;
+  readonly revertedAtVersion: number | null;
+  readonly createdAt: number;
+  readonly inverseOps: {
+    readonly previousSections: readonly {
+      readonly sectionId: string;
+      readonly previous: SharedContextSection | null;
+    }[];
+    readonly previousEntries: readonly SharedContextEntry[];
+  };
+}
+export interface SharedContextCurationChange {
+  readonly proposal: SharedContextCurationProposal;
+  readonly record: SharedContextCurationRecord;
+  readonly architecture: SharedContextDoc | null;
+  readonly entries: readonly SharedContextEntry[];
+  readonly overallVersion: number;
+}
 export interface SharedContextEntry {
+  readonly status?: "active" | "retired";
+  readonly retiredReason?: SharedContextRetirementReason | null;
+  readonly absorbedInto?: string | null;
+  readonly retiredAtVersion?: number | null;
   readonly id: string;
   readonly projectId: string;
   readonly docName: SharedContextEntryDocName;
@@ -580,11 +632,56 @@ export interface SharedContextProposal {
   readonly createdAt: number;
 }
 
+export const DEFAULT_SHARED_CONTEXT_ARCH_CHAR_BUDGET = 6000;
+export const DEFAULT_SHARED_CONTEXT_DECISIONS_CHAR_BUDGET = 4000;
+export function contextHygiene(
+  entries: readonly Pick<SharedContextEntry, "title" | "body" | "status" | "docName">[],
+) {
+  let count = 0;
+  let chars = 0;
+  for (const e of entries) {
+    if (e.docName === "decisions" && e.status !== "retired") {
+      count++;
+      chars += e.title.length + e.body.length;
+    }
+  }
+  return {
+    count,
+    chars,
+    recommended: count >= 8 || chars > DEFAULT_SHARED_CONTEXT_DECISIONS_CHAR_BUDGET,
+  };
+}
+
 export interface SharedContextState {
+  readonly lastRewriteVersion?: number;
+  readonly curationProposals?: readonly SharedContextCurationProposal[];
+  readonly latestAppliedCuration?: SharedContextCurationRecord | null;
   readonly docs: Readonly<Partial<Record<SharedContextDocName, SharedContextDoc>>>;
   readonly entries: readonly SharedContextEntry[];
   readonly proposals: readonly SharedContextProposal[];
   readonly overallVersion: number;
+}
+
+export function projectContextCuration(
+  state: SharedContextState,
+  proposal: SharedContextCurationProposal,
+  change?: SharedContextCurationChange,
+): SharedContextState {
+  const proposals = state.curationProposals ?? [];
+  const curationProposals = proposals.some((p) => p.id === proposal.id)
+    ? proposals.map((p) => (p.id === proposal.id ? proposal : p))
+    : [...proposals, proposal];
+  if (!change) return { ...state, curationProposals };
+  const updates = new Map(change.entries.map((e) => [e.id, e]));
+  return {
+    ...state,
+    curationProposals,
+    latestAppliedCuration: change.record,
+    docs: change.architecture ? { ...state.docs, architecture: change.architecture } : state.docs,
+    entries: state.entries.map((e) => updates.get(e.id) ?? e),
+    overallVersion: change.overallVersion,
+    lastRewriteVersion: change.overallVersion,
+  };
 }
 
 export type InboxItemKind =

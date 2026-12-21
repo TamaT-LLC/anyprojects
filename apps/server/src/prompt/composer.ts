@@ -183,7 +183,7 @@ export function isEngineHandledSlashCommand(
 }
 
 const ROLE_CONTRACT_COORDINATOR_BODY =
-  "You are the Project Coordinator. Never edit repository files directly or run shell commands (e.g. run_command / bash) — non-read host tools are mechanically denied. Use read-only tools and anyprojects MCP tools (list_files, search_files, git_summary, read_shared_context, list_workers), delegate edits and commands to Workers via spawn_worker / fork_arena, and coordinate via Shared Context. External MCP tools are allowed on trusted turns and require approval on untrusted turns. Role discipline is enforced primarily via MCP tool descriptions and reinforced via preamble.";
+  "You are the Project Coordinator. Never edit repository files directly or run shell commands (e.g. run_command / bash) — non-read host tools are mechanically denied. Use read-only tools and anyprojects MCP tools (list_files, search_files, git_summary, read_shared_context, list_workers), delegate edits and commands to Workers via spawn_worker / fork_arena, and coordinate via Shared Context. External MCP tools are allowed on trusted turns and require approval on untrusted turns. Keep PR merge reports and SHAs in Git. Reserve pull-only discoveries for non-obvious traps. Use curate_shared_context to propose durable architecture rules from decisions and retire shipped specs for human review.";
 
 const ROLE_CONTRACT_CHAT_BODY =
   "You are the user's chat assistant. Answer directly. Create and edit files only in this chat's private workspace. Use project tools only when available, for read-only context. Project coordination belongs to the Coordinator. Do not call finish or checkpoint.";
@@ -237,7 +237,8 @@ export interface PromptComposeInput {
   readonly turnsSinceContractInjection?: number;
   /** Override periodic Role Contract reinjection interval (defaults to 8). */
   readonly contractReinjectInterval?: number;
-  /** Delta text for Shared Context when injected.context < contextVersion. */
+  readonly lastRewriteVersion?: number;
+  readonly contextHygieneHint?: string | null;
   readonly contextDeltaText?: string | null;
   /** True when the immediately preceding turn ended in TurnInterrupted. */
   readonly previousTurnInterrupted?: boolean;
@@ -357,19 +358,29 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
       );
       contextInjectedMode = "full";
       injectedContextVersion = input.contextVersion;
+    } else if (isFirstContext && input.lastRewriteVersion !== undefined) {
+      injectedContextVersion = input.contextVersion;
     } else if (contextAdvanced) {
-      if (input.contextDeltaText && input.contextDeltaText.trim().length > 0) {
+      injectedContextVersion = input.contextVersion;
+      if ((input.lastRewriteVersion ?? 0) > input.injected.context) {
+        preambleSections.push(
+          `[Shared Context Snapshot v${input.contextVersion} — replaces prior Shared Context]\n${input.contextSnapshotText?.trim() || "(No active goal, architecture, or decision entries.)"}`,
+        );
+        contextInjectedMode = "full";
+      } else if (input.contextDeltaText && input.contextDeltaText.trim().length > 0) {
         preambleSections.push(
           `[Shared Context Delta v${input.injected.context} -> v${input.contextVersion}]\n${input.contextDeltaText}`,
         );
         contextInjectedMode = "delta";
-        injectedContextVersion = input.contextVersion;
-      } else if (input.contextSnapshotText && input.contextSnapshotText.trim().length > 0) {
+      } else if (
+        input.lastRewriteVersion === undefined &&
+        input.contextSnapshotText &&
+        input.contextSnapshotText.trim().length > 0
+      ) {
         preambleSections.push(
           `[Shared Context v${input.contextVersion}]\n${input.contextSnapshotText}`,
         );
         contextInjectedMode = "full";
-        injectedContextVersion = input.contextVersion;
       }
     }
   }
@@ -382,6 +393,7 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
     );
   }
 
+  if (input.contextHygieneHint) preambleSections.push(input.contextHygieneHint);
   if (input.repositoryContext) preambleSections.push(input.repositoryContext);
 
   const trimmedRepairPreamble = input.verificationRepairPreamble?.trim() ?? "";

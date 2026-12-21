@@ -413,6 +413,9 @@ export function normalizeClientCommand(
       };
     }
 
+    case "ReviewContextCuration":
+    case "RevertContextCuration":
+      return payload;
     case "ReviewContextProposal": {
       return {
         type: "ReviewContextProposal",
@@ -1696,6 +1699,9 @@ export class CommandQueue {
         case "PullRequestCreated":
         case "WorkerFinished":
         case "WorkerCheckpointRecorded":
+        case "SharedContextCurationProposalUpserted":
+        case "SharedContextCurated":
+        case "SharedContextCurationReverted":
         case "SharedContextDocUpdated":
         case "SharedContextEntryAppended":
         case "SharedContextProposalUpserted":

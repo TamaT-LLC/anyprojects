@@ -6,6 +6,9 @@ English | [日本語](./ja/shared-context.md)
 
 - **Search project context** searches published headings and bodies across all four document categories, with case and Unicode width normalization. Select a result to focus its section or note. Escape clears a search before closing the pane. Drafts and pending proposals are excluded.
 
+- **Review & Distill Context** (`[data-curate-context-trigger]`) sends a user turn to the Coordinator. The badge appears at 8 active decisions or more than 4,000 characters. Discoveries are pull-only.
+- **Suggested updates** includes one pending batch (`[data-curation-proposal-id]`, `data-curation-proposal-status="pending"`). Inspect architecture changes and retirement reasons. **Accept curation** (`[data-accept-curation]`) applies the entire batch. **Reject** (`[data-reject-curation]`) dismisses it. Resolve the pending batch before proposing another.
+- **Retired (N)** (`[data-toggle-retired-entries]`) shows retired decisions and discoveries outside search. **Undo** (`[data-revert-curation]`) restores the latest batch unless a touched section changed. The harness seeds `curation-seed` for this round trip.
 - `context-proposals-queue`: Displays pending Worker `shared_context_proposals` inside `<section aria-label="Worker Proposals Queue">` with `"Accept"` and `"Reject"` buttons (`ReviewContextProposal`) and moves reviewed items into `"Reviewed Proposals"`.
 - `context-goal-editor`: Displays the user-canonical `goal` document and provides an inline `"Edit Goal"` -> `"Save Goal"` form (`textbox` `"Goal Heading"`, `textbox` `"Goal Document Body"`) dispatching `UpdateGoalDocument`.
 - `context-architecture-sections`: Displays structured `architecture` sections with optimistic version tracking (`expectedVersion`), allowing inline `"Edit"` -> `"Save Section"` or `"+ Section"` creation via `ReplaceContextSection`.

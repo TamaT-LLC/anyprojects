@@ -424,6 +424,17 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
     );
   }
   switch (payload.type) {
+    case "ReviewContextCuration":
+    case "RevertContextCuration":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        (payload.type === "ReviewContextCuration"
+          ? !isNonEmptyString(payload.proposalId) ||
+            !["accept", "reject"].includes(payload.decision)
+          : !isNonEmptyString(payload.curationId))
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid curation command");
+      break;
     case "TrashPastArenas": {
       if (!isNonEmptyString(payload.projectId))
         throw new CommandQueueError("INVALID_COMMAND", "TrashPastArenas requires projectId");
@@ -2379,6 +2390,9 @@ export class WsGateway {
           return op.doc.projectId;
         case "context.entryAppended":
           return op.entry.projectId;
+        case "context.curated":
+          return op.change.proposal.projectId;
+        case "context.curationProposalUpserted":
         case "context.proposalUpserted":
           return op.proposal.projectId;
         case "coordinator.violationRecorded":

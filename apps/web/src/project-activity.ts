@@ -52,7 +52,20 @@ export function contextForProject(
   for (const proposal of context.proposals) {
     if (proposal.projectId === projectId) proposals.push(proposal);
   }
+  const curationProposals =
+    context.curationProposals?.filter((p) => p.projectId === projectId) ?? [];
+  const latest = context.latestAppliedCuration;
   return {
+    ...(curationProposals.length
+      ? {
+          curationProposals,
+          latestAppliedCuration:
+            latest && curationProposals.some((p) => p.id === latest.proposalId) ? latest : null,
+        }
+      : {}),
+    ...(context.lastRewriteVersion !== undefined
+      ? { lastRewriteVersion: hasDocs || entries.length ? context.lastRewriteVersion : 0 }
+      : {}),
     docs,
     entries,
     proposals,

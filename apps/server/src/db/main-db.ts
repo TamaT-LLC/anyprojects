@@ -49,6 +49,8 @@ import type {
   RoutingSlot,
   SafeModeState,
   SharedContextAuthorRole,
+  SharedContextCurationProposal,
+  SharedContextCurationRecord,
   SharedContextDoc,
   SharedContextDocName,
   SharedContextEntry,
@@ -79,6 +81,8 @@ import type {
 import {
   ALL_ROUTING_SLOTS,
   CHAT_SCOPE,
+  DEFAULT_SHARED_CONTEXT_ARCH_CHAR_BUDGET,
+  DEFAULT_SHARED_CONTEXT_DECISIONS_CHAR_BUDGET,
   isHidden,
   isPermissionMode,
   isTrashExpired,
@@ -358,15 +362,54 @@ export interface EngineSessionRow {
   readonly createdAt: number;
 }
 
+function clipContext(text: string, limit: number) {
+  return text.slice(0, Math.max(0, limit)).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
+function budgetDecisions(entries: readonly SharedContextEntryRow[], delta = false) {
+  const selected: string[] = [];
+  let remaining = DEFAULT_SHARED_CONTEXT_DECISIONS_CHAR_BUDGET;
+  for (const e of [...entries].reverse()) {
+    const line = delta
+      ? `- [decisions v${e.versionAdded}] ${e.title}: ${e.body}`
+      : `- [v${e.versionAdded} id:${e.id}] ${e.title}: ${e.body}`;
+    if (line.length > remaining) {
+      if (!selected.length) {
+        const suffix = '… [truncated; read_shared_context({ docName: "decisions" })]';
+        selected.push(clipContext(line, remaining - suffix.length) + suffix);
+      }
+      break;
+    }
+    remaining -= line.length + 1;
+    selected.push(line);
+  }
+  const omitted = entries.length - selected.length;
+  selected.reverse();
+  if (omitted) {
+    const labels = entries
+      .slice(Math.max(0, omitted - 3), omitted)
+      .map((e) => `${clipContext(e.title, 48)} [${clipContext(e.id, 40)}]`)
+      .join(", ")
+      .replace(/\s+/g, " ");
+    selected.push(
+      `(… +${omitted} decisions omitted: ${labels} — call read_shared_context({ docName: "decisions" }) for full history)`,
+    );
+  }
+  return selected.join("\n");
+}
+
 export interface SharedContextEntryRow {
   readonly id: string;
-  readonly docName: string;
+  readonly docName: SharedContextEntryDocName;
   readonly title: string;
   readonly body: string;
   readonly versionAdded: number;
 }
 
 export interface SharedContextPromptSummary {
+  readonly lastRewriteVersion: number;
+  readonly architectureSections: number;
+  readonly hasPendingCuration: boolean;
   readonly version: number;
   readonly snapshotText: string | null;
   readonly entries: readonly SharedContextEntryRow[];
@@ -643,6 +686,10 @@ interface RawSharedContextDocRow {
 }
 
 interface RawSharedContextEntryRow {
+  status: "active" | "retired";
+  retired_reason: SharedContextEntry["retiredReason"];
+  absorbed_into: string | null;
+  retired_at_version: number | null;
   id: string;
   project_id: string;
   doc_name: string;
@@ -1066,7 +1113,12 @@ function parseSharedContextSections(sectionsJson: string): SharedContextSection[
         const heading = typeof rec["heading"] === "string" ? rec["heading"] : "";
         const body = typeof rec["body"] === "string" ? rec["body"] : "";
         if (sectionId || heading || body) {
-          out.push({ sectionId: sectionId || heading || "section", heading, body });
+          out.push({
+            sectionId: sectionId || heading || "section",
+            heading,
+            body,
+            ...(typeof rec["curationId"] === "string" ? { curationId: rec["curationId"] } : {}),
+          });
         }
       }
     }
@@ -1272,6 +1324,7 @@ export class MainDb {
           this.writer
             .prepare(
               `SELECT
+                 (SELECT COUNT(*) FROM pragma_table_info('shared_context_entries') WHERE name IN ('status','retired_reason','absorbed_into','retired_at_version')) +
                  (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='attachments_json' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
@@ -1300,7 +1353,7 @@ export class MainDb {
                     'repository_verification_specs', 'verification_runs', 'review_verdicts',
                     'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
                     'integration_trains', 'workspace_verification_runs', 'media_artifacts',
-                    'elicitations'
+                    'elicitations','shared_context_curations'
                   )) +
                  (SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
@@ -1311,12 +1364,18 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 53;
+      ) === 58;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
       const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
       this.writer.transaction(() => {
+        ensureColumns(this.writer, "shared_context_entries", [
+          ["status", "TEXT NOT NULL DEFAULT 'active'"],
+          ["retired_reason", "TEXT"],
+          ["absorbed_into", "TEXT"],
+          ["retired_at_version", "INTEGER"],
+        ]);
         ensureColumns(this.writer, "messages", [["attachments_json", "TEXT"]]);
         ensureColumns(this.writer, "projects", [
           ...libraryEntries,
@@ -1882,6 +1941,10 @@ export class MainDb {
         title: row.title,
         body: row.body,
         versionAdded: row.version_added,
+        status: row.status,
+        retiredReason: row.retired_reason ?? null,
+        absorbedInto: row.absorbed_into,
+        retiredAtVersion: row.retired_at_version,
         createdAt: row.created_at,
       });
     }
@@ -1906,31 +1969,13 @@ export class MainDb {
       });
     }
 
-    const latestCtxStmt = this.prepareRead(
-      `SELECT payload_json FROM event_log
-       WHERE seq = MAX(
-         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextDocUpdated' AND project_id = ?), -1),
-         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextEntryAppended' AND project_id = ?), -1)
-       )`,
-    );
-
     const out: Record<string, SharedContextState> = {};
     for (const pid of projectIds) {
-      let eventOverallVersion = 0;
-      const latestCtxEv = latestCtxStmt.get(pid, pid) as { payload_json: string } | undefined;
-      if (latestCtxEv) {
-        const parsed = parseJsonRecord(latestCtxEv.payload_json) as {
-          overallVersion?: unknown;
-        } | null;
-        if (
-          parsed &&
-          typeof parsed.overallVersion === "number" &&
-          Number.isFinite(parsed.overallVersion)
-        ) {
-          eventOverallVersion = parsed.overallVersion;
-        }
-      }
+      const { eventOverallVersion, lastRewriteVersion } =
+        this.readLatestSharedContextEventVersion(pid);
       out[pid] = {
+        lastRewriteVersion,
+        ...this.readCurations(pid),
         docs: docsByProject[pid] ?? {},
         entries: entriesByProject[pid] ?? [],
         proposals: proposalsByProject[pid] ?? [],
@@ -3762,28 +3807,39 @@ export class MainDb {
     return this.txReadSharedContext(projectId);
   }
 
-  private readLatestSharedContextEventVersion(projectId: string): number {
-    const latestCtxEv = this.prepareRead(
-      `SELECT payload_json FROM event_log
-       WHERE seq = MAX(
-         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextDocUpdated' AND project_id = ?), -1),
-         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextEntryAppended' AND project_id = ?), -1)
-       )`,
-    ).get(projectId, projectId) as { payload_json: string } | undefined;
-    if (!latestCtxEv) {
-      return 0;
-    }
-    const parsed = parseJsonRecord(latestCtxEv.payload_json) as {
-      overallVersion?: unknown;
-    } | null;
-    if (
-      parsed &&
-      typeof parsed.overallVersion === "number" &&
-      Number.isFinite(parsed.overallVersion)
-    ) {
-      return parsed.overallVersion;
-    }
-    return 0;
+  private readCurations(projectId: string) {
+    const proposals = this.prepareRead(
+      "SELECT proposal_json FROM shared_context_curations WHERE project_id=? ORDER BY rowid",
+    ).all(projectId) as { proposal_json: string }[];
+    const latest = this.prepareRead(
+      "SELECT record_json FROM shared_context_curations WHERE project_id=? AND applied_version IS NOT NULL ORDER BY applied_version DESC LIMIT 1",
+    ).get(projectId) as { record_json: string } | undefined;
+    return {
+      curationProposals: proposals.map(
+        (row) => JSON.parse(row.proposal_json) as SharedContextCurationProposal,
+      ),
+      latestAppliedCuration: latest
+        ? (JSON.parse(latest.record_json) as SharedContextCurationRecord)
+        : null,
+    };
+  }
+
+  private readLatestSharedContextEventVersion(projectId: string) {
+    // 種別ごとの末尾だけを複合インデックスで取得する。
+    const stmt = this.prepareRead(
+      "SELECT json_extract(payload_json,'$.overallVersion') AS version FROM event_log WHERE event_type=? AND project_id=? ORDER BY seq DESC LIMIT 1",
+    );
+    const latest = (type: string) =>
+      (stmt.get(type, projectId) as { version: number } | undefined)?.version ?? 0;
+    const lastRewriteVersion = Math.max(
+      latest("SharedContextDocUpdated"),
+      latest("SharedContextCurated"),
+      latest("SharedContextCurationReverted"),
+    );
+    return {
+      lastRewriteVersion,
+      eventOverallVersion: Math.max(lastRewriteVersion, latest("SharedContextEntryAppended")),
+    };
   }
 
   private readSharedContextImpl(projectId: string): SharedContextState {
@@ -3829,6 +3885,10 @@ export class MainDb {
         title: row.title,
         body: row.body,
         versionAdded: row.version_added,
+        status: row.status,
+        retiredReason: row.retired_reason ?? null,
+        absorbedInto: row.absorbed_into,
+        retiredAtVersion: row.retired_at_version,
         createdAt: row.created_at,
       };
     });
@@ -3844,9 +3904,11 @@ export class MainDb {
       createdAt: row.created_at,
     }));
 
-    const eventOverallVersion = this.readLatestSharedContextEventVersion(projectId);
-
+    const { lastRewriteVersion, eventOverallVersion } =
+      this.readLatestSharedContextEventVersion(projectId);
     return {
+      lastRewriteVersion,
+      ...this.readCurations(projectId),
       docs,
       entries,
       proposals,
@@ -3866,7 +3928,7 @@ export class MainDb {
     const entryRows = this.prepareRead(
       `SELECT id, doc_name, title, body, version_added
        FROM shared_context_entries
-       WHERE project_id = ?
+       WHERE project_id = ? AND doc_name='decisions' AND status='active'
        ORDER BY version_added ASC, created_at ASC`,
     ).all(projectId) as Array<{
       id: string;
@@ -3892,80 +3954,62 @@ export class MainDb {
       const sections = sectionsByDoc[docName];
       if (sections && sections.length > 0) {
         parts.push(`### ${docName}`);
-        for (const sec of sections) {
-          if (sec.heading) {
-            parts.push(`#### ${sec.heading}`);
+        let remaining = docName === "goal" ? Infinity : DEFAULT_SHARED_CONTEXT_ARCH_CHAR_BUDGET;
+        for (const [i, sec] of sections.entries()) {
+          const text = [sec.heading ? `#### ${sec.heading}` : "", sec.body]
+            .filter(Boolean)
+            .join("\n");
+          if (text.length > remaining) {
+            if (remaining > 0) parts.push(`${clipContext(text, remaining - 1)}…`);
+            parts.push(
+              `(… +${sections.length - i} architecture sections omitted — call read_shared_context({ docName: "architecture" }) for full text)`,
+            );
+            break;
           }
-          if (sec.body) {
-            parts.push(sec.body);
-          }
+          parts.push(text);
+          remaining -= text.length + 1;
         }
       }
     }
-
-    const mappedEntries: SharedContextEntryRow[] = new Array(entryRows.length);
-    const decisions: SharedContextEntryRow[] = [];
-    for (let i = 0; i < entryRows.length; i += 1) {
-      const e = entryRows[i] as {
-        id: string;
-        doc_name: string;
-        title: string;
-        body: string;
-        version_added: number;
-      };
-      if (e.version_added > fallbackVersion) {
-        fallbackVersion = e.version_added;
-      }
-      const mapped: SharedContextEntryRow = {
+    const entries = entryRows.map((e): SharedContextEntryRow => {
+      fallbackVersion = Math.max(fallbackVersion, e.version_added);
+      return {
         id: e.id,
-        docName: e.doc_name,
+        docName: "decisions",
         title: e.title,
         body: e.body,
         versionAdded: e.version_added,
       };
-      mappedEntries[i] = mapped;
-      if (e.doc_name === "decisions") {
-        decisions.push(mapped);
-      }
-    }
-
-    const recentDecisionsStart = Math.max(0, decisions.length - 10);
-    if (decisions.length > 0) {
-      parts.push("### decisions");
-      for (let i = recentDecisionsStart; i < decisions.length; i += 1) {
-        const dec = decisions[i] as SharedContextEntryRow;
-        parts.push(`- ${dec.title}: ${dec.body}`);
-      }
-    }
-
-    const eventOverallVersion = this.readLatestSharedContextEventVersion(projectId);
-
+    });
+    if (entries.length) parts.push("### decisions", budgetDecisions(entries));
+    const { eventOverallVersion, lastRewriteVersion } =
+      this.readLatestSharedContextEventVersion(projectId);
     return {
+      lastRewriteVersion,
+      architectureSections: sectionsByDoc.architecture?.length ?? 0,
+      hasPendingCuration: !!this.prepareRead(
+        "SELECT 1 FROM shared_context_curations WHERE project_id=? AND status='pending' LIMIT 1",
+      ).get(projectId),
       version: Math.max(fallbackVersion, eventOverallVersion),
-      snapshotText: parts.length > 0 ? parts.join("\n") : null,
-      entries: mappedEntries,
+      snapshotText: parts.length ? parts.join("\n") : null,
+      entries,
     };
   }
 
-  readSharedContextDelta(projectId: string, sinceVersion: number): string | null {
-    const entries = this.prepareRead(
-      `SELECT doc_name, version_added, title, body FROM shared_context_entries
-       WHERE project_id = ? AND version_added > ?
-       ORDER BY version_added ASC, created_at ASC`,
-    ).all(projectId, sinceVersion) as Array<{
-      doc_name: string;
-      version_added: number;
-      title: string;
-      body: string;
-    }>;
-
-    if (entries.length === 0) {
-      return null;
-    }
-
-    return entries
-      .map((e) => `- [${e.doc_name} v${e.version_added}] ${e.title}: ${e.body}`)
-      .join("\n");
+  readSharedContextDelta(
+    projectId: string,
+    sinceVersion: number,
+    throughVersion = Number.MAX_SAFE_INTEGER,
+  ): string | null {
+    const entries =
+      this.prepareRead(`SELECT id,doc_name AS docName,version_added AS versionAdded,title,body FROM shared_context_entries
+   WHERE project_id=? AND doc_name='decisions' AND status='active' AND version_added>? AND version_added<=?
+   ORDER BY version_added,created_at`).all(
+        projectId,
+        sinceVersion,
+        throughVersion,
+      ) as SharedContextEntryRow[];
+    return entries.length ? budgetDecisions(entries, true) : null;
   }
 
   listAllInboxItems(): CoordinatorInboxItem[] {

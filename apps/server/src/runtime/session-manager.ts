@@ -50,6 +50,7 @@ import {
   authorizeElicitationResolution,
   buildPresetPolicy,
   CHAT_SCOPE,
+  contextHygiene,
   inferElicitationSourceKind,
   inspectCommandForAutoWorktree,
   isElicitationAction,
@@ -153,6 +154,7 @@ const WORKER_FINISH_NUDGE_PROMPT =
   "You ended your turn without calling the required `finish` MCP tool. Please call `finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? })` now to report your outcome to the Coordinator.";
 
 interface SessionHandle {
+  lastContextHygieneHintVersion: number | null;
   lastActiveAt: number;
   automaticModel: boolean;
   readonly threadId: string;
@@ -5759,6 +5761,7 @@ export class SessionManager {
         }
       } else if (arena) {
         sharedContext = {
+          ...sharedContext,
           version: arena.contextVersion,
           entries: [],
           snapshotText: null,
@@ -6111,8 +6114,14 @@ export class SessionManager {
         : null;
 
     const contextDeltaText =
-      injected !== null && injected.context < sharedContext.version
-        ? this.mainDb.readSharedContextDelta(thread.projectId, injected.context)
+      injected !== null &&
+      injected.context >= sharedContext.lastRewriteVersion &&
+      injected.context < sharedContext.version
+        ? this.mainDb.readSharedContextDelta(
+            thread.projectId,
+            injected.context,
+            sharedContext.version,
+          )
         : null;
 
     const currentTurn = targets.turns[turnId];
@@ -6144,7 +6153,21 @@ export class SessionManager {
       }
     }
 
-    return composeTurnPrompt({
+    const contextHygieneHint =
+      thread.role === "coordinator"
+        ? buildContextHygieneHint(
+            thread,
+            currentTurn,
+            sharedContext,
+            session.lastContextHygieneHintVersion,
+            inboxSummaryLines,
+            resolveThreadTrustLevel(targets, thread.id, turnId),
+            Object.values(targets.threads),
+          )
+        : null;
+    const composed = composeTurnPrompt({
+      contextHygieneHint,
+      lastRewriteVersion: sharedContext.lastRewriteVersion,
       role: thread.role,
       caps,
       contractVersion: this.contractVersion,
@@ -6175,6 +6198,9 @@ export class SessionManager {
       readOnly: thread.readOnly === true,
       ...(currentSlashOptions !== undefined ? { slashClassification: currentSlashOptions } : {}),
     });
+    if (contextHygieneHint && !composed.preambleDeferred)
+      session.lastContextHygieneHintVersion = sharedContext.version;
+    return composed;
   }
 
   private async ensureSession(thread: Thread, cwd: string, turnId: string): Promise<SessionHandle> {
@@ -6764,6 +6790,7 @@ export class SessionManager {
     const priorTurnsOnSession = this.mainDb.countTurnsForEngineSession(dbRow.id);
 
     const handle: SessionHandle = {
+      lastContextHygieneHintVersion: null,
       lastActiveAt: this.now(),
       automaticModel: params.automaticModel,
       threadId,
@@ -9541,4 +9568,33 @@ export class SessionManager {
       release();
     }
   }
+}
+
+export function buildContextHygieneHint(
+  thread: Pick<Thread, "role" | "readOnly" | "projectId">,
+  currentTurn: { triggerKind: TurnTriggerKind; trustLevel: TrustLevel } | undefined,
+  sharedContext: import("../db/main-db.js").SharedContextPromptSummary,
+  lastHintVersion: number | null,
+  inboxSummaryLines: readonly string[],
+  effectiveTrust: TrustLevel,
+  threads: readonly Pick<Thread, "projectId" | "role" | "status">[],
+) {
+  const hygiene = contextHygiene(sharedContext.entries);
+  return hygiene.recommended &&
+    thread.role === "coordinator" &&
+    !thread.readOnly &&
+    currentTurn?.triggerKind === "user" &&
+    currentTurn.trustLevel === "trusted" &&
+    lastHintVersion !== sharedContext.version &&
+    !sharedContext.hasPendingCuration &&
+    !inboxSummaryLines.length &&
+    effectiveTrust === "trusted" &&
+    !threads.some(
+      (t) =>
+        t.projectId === thread.projectId &&
+        t.role === "worker" &&
+        ["running", "blocked", "needs_input", "awaiting_permission"].includes(t.status),
+    )
+    ? `[Context Hygiene Hint] Shared Context has ${hygiene.count} active decisions (${hygiene.chars} chars; architecture sections: ${sharedContext.architectureSections}). When convenient after answering the user, consider calling read_shared_context and curate_shared_context to distill durable invariants into architecture and retire shipped task specs.`
+    : null;
 }

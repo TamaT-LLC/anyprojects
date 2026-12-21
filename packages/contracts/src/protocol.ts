@@ -13,6 +13,8 @@ import type {
   ProjectRepository,
   ProjectThreadSummary,
   PullRequestInfo,
+  SharedContextCurationChange,
+  SharedContextCurationProposal,
   SharedContextDoc,
   SharedContextEntry,
   SharedContextProposal,
@@ -91,6 +93,11 @@ export type ProjectionOp =
     }
   | { readonly op: "pr.created"; readonly pr: PullRequestInfo }
   | { readonly op: "task.upserted"; readonly task: TaskItem }
+  | {
+      readonly op: "context.curationProposalUpserted";
+      readonly proposal: SharedContextCurationProposal;
+    }
+  | { readonly op: "context.curated"; readonly change: SharedContextCurationChange }
   | {
       readonly op: "context.docUpdated";
       readonly doc: SharedContextDoc;

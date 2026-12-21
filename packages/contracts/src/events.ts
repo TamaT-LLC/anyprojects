@@ -15,6 +15,8 @@ import type {
   Project,
   ProjectRepository,
   PullRequestInfo,
+  SharedContextCurationChange,
+  SharedContextCurationProposal,
   SharedContextDoc,
   SharedContextEntry,
   SharedContextProposal,
@@ -432,6 +434,18 @@ export type WorkerCheckpointRecordedEvent = DomainEventBase<
   }
 >;
 
+export type SharedContextCurationProposalUpsertedEvent = DomainEventBase<
+  "SharedContextCurationProposalUpserted",
+  { readonly proposal: SharedContextCurationProposal }
+>;
+export type SharedContextCuratedEvent = DomainEventBase<
+  "SharedContextCurated",
+  SharedContextCurationChange
+>;
+export type SharedContextCurationRevertedEvent = DomainEventBase<
+  "SharedContextCurationReverted",
+  SharedContextCurationChange
+>;
 export type SharedContextDocUpdatedEvent = DomainEventBase<
   "SharedContextDocUpdated",
   {
@@ -969,6 +983,9 @@ export type DomainEvent =
   | TaskUpsertedEvent
   | WorkerFinishedEvent
   | WorkerCheckpointRecordedEvent
+  | SharedContextCurationProposalUpsertedEvent
+  | SharedContextCuratedEvent
+  | SharedContextCurationRevertedEvent
   | SharedContextDocUpdatedEvent
   | SharedContextEntryAppendedEvent
   | SharedContextProposalUpsertedEvent

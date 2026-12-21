@@ -617,7 +617,17 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       expectedVersion: 0,
     });
     expect(archOk.isError).toBe(false);
-    expect(archOk.payload["version"]).toBe(1);
+    expect(archOk.payload["version"]).toBe(0);
+    expect(archOk.payload["status"]).toBe("pending");
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ReviewContextCuration",
+        projectId: "proj-mcp",
+        proposalId: String(archOk.payload["proposalId"]),
+        decision: "accept",
+      },
+    });
 
     const archConflict = await coordBridge.callTool("replace_context_section", {
       docName: "architecture",
@@ -640,6 +650,14 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect(goalForbidden.isError).toBe(true);
     expect(goalForbidden.payload["error"]).toBe("FORBIDDEN");
 
+    const retirement = await coordBridge.callTool("curate_shared_context", {
+      summary: "Shipped",
+      entryRetirements: [{ entryId: appendDec.payload["entryId"], reason: "implemented" }],
+    });
+    expect(retirement.payload["status"]).toBe("pending");
+    expect(
+      server.commandQueue.getState().sharedContextByProject["proj-mcp"]?.entries[0]?.status,
+    ).not.toBe("retired");
     // Coordinator Tool 5: spawn_worker (normal + idempotent dedup)
     const spawn1 = await coordBridge.callTool("spawn_worker", {
       taskTitle: "Implement Feature X",
@@ -735,6 +753,25 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const proposalId = String(proposalRes.payload["proposalId"]);
     expect(proposalRes.payload["status"]).toBe("pending");
 
+    const unsafeWorker = udsMcpServer.issueCapabilityToken({
+      projectId: "proj-mcp",
+      threadId: worker1Id,
+      role: "worker",
+      turnId: "worker-turn-1",
+      trustLevel: "untrusted",
+    });
+    const unsafeBridge = McpStdioClient.spawn(sockPath, unsafeWorker.token);
+    const suggestion = await unsafeBridge.callTool("propose_context_update", {
+      targetDoc: "decisions",
+      title: "Unsafe",
+      body: "External input",
+    });
+    expect(suggestion.isError).toBe(false);
+    expect(
+      Object.values(server.commandQueue.getState().inboxItems).find(
+        (i) => i.refId === suggestion.payload["proposalId"],
+      )?.trustLevel,
+    ).toBe("untrusted");
     // Worker Tool 4: finish -> sets status=completed + enqueues worker_finished inbox item!
     const finishRes = await workerBridge.callTool("finish", {
       status: "done",
@@ -827,6 +864,15 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       turnId: "coord-untrusted-turn",
     });
     const untrustedBridge = McpStdioClient.spawn(sockPath, untrustedGrant.token);
+    for (const tool of [
+      "append_context_entry",
+      "replace_context_section",
+      "review_context_proposals",
+      "curate_shared_context",
+    ]) {
+      expect((await untrustedBridge.callTool(tool, {})).payload["error"]).toBe("FORBIDDEN");
+      expect((await coordBridge.callTool(tool, {})).payload["error"]).toBe("FORBIDDEN");
+    }
     const untrustedSpawn = await untrustedBridge.callTool("spawn_worker", {
       taskTitle: "Untrusted Webhook Worker",
       prompt: "Run from external event",
