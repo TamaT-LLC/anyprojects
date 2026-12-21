@@ -9,5 +9,6 @@ export * from "./notifications.js";
 export * from "./preload.js";
 export * from "./ssh-tunnel.js";
 export * from "./tray.js";
+export * from "./tray-icon.js";
 export * from "./updater.js";
 // `electron-main.ts` is the Electron runtime entry (side effects); import it directly.

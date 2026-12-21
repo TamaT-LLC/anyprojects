@@ -1,6 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 import type {
   DaemonStatusSnapshot,
   DesktopNotificationEvent,
@@ -41,6 +43,12 @@ import type { NativeNotificationSpec } from "./notifications.js";
 import { DESKTOP_IPC_CHANNELS } from "./preload.js";
 import { makeEvent, makeStatus } from "./test-fixtures.js";
 import type { TrayActionId, TrayHost, TrayPresentation } from "./tray.js";
+import {
+  type ElectronNativeImageLike,
+  TRAY_ICON_1X_PNG_BASE64,
+  TRAY_ICON_2X_PNG_BASE64,
+  TRAY_ICON_TEMPLATE_FILENAME,
+} from "./tray-icon.js";
 import { DrainSafeUpdateCoordinator } from "./updater.js";
 
 const launchConfig: LaunchAgentConfig = {
@@ -1206,6 +1214,363 @@ describe("createElectronHost", () => {
       }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("loads the packaged macOS template tray icon from web/ and renders icon-only in the menu bar", () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-tray-packaged-"));
+    try {
+      const webDir = path.join(tmpRoot, "web");
+      mkdirSync(webDir, { recursive: true });
+      const iconPath = path.join(webDir, TRAY_ICON_TEMPLATE_FILENAME);
+      writeFileSync(iconPath, Buffer.from(TRAY_ICON_1X_PNG_BASE64, "base64"));
+
+      const loadedPaths: string[] = [];
+      const templateFlags: boolean[] = [];
+      const trayImages: unknown[] = [];
+      const trayTitles: string[] = [];
+      const trayTooltips: string[] = [];
+
+      const createdImage: ElectronNativeImageLike = {
+        isEmpty: () => false,
+        setTemplateImage: (flag) => {
+          templateFlags.push(flag);
+        },
+      };
+
+      const host = createElectronHost({
+        app: {
+          whenReady: async () => undefined,
+          on: () => undefined,
+          quit: () => undefined,
+          requestSingleInstanceLock: () => true,
+          getAppPath: () => tmpRoot,
+          isPackaged: true,
+        },
+        ipcMain: { handle: () => undefined, removeHandler: () => undefined },
+        BrowserWindow: class {
+          readonly webContents = { send: () => undefined };
+          show() {}
+          hide() {}
+          focus() {}
+          isDestroyed() {
+            return false;
+          }
+          async loadURL() {}
+          on() {}
+        },
+        Tray: class {
+          constructor(image: unknown) {
+            trayImages.push(image);
+          }
+          setTitle(title: string) {
+            trayTitles.push(title);
+          }
+          setToolTip(tooltip: string) {
+            trayTooltips.push(tooltip);
+          }
+          setContextMenu() {}
+          destroy() {}
+        },
+        Menu: { buildFromTemplate: (items: unknown[]) => items },
+        nativeImage: {
+          createEmpty: () => ({ isEmpty: () => true }),
+          createFromPath: (imagePath: string) => {
+            loadedPaths.push(imagePath);
+            return createdImage;
+          },
+        },
+        Notification: class {
+          static isSupported() {
+            return true;
+          }
+          on() {}
+          show() {}
+        },
+        dialog: {
+          showMessageBox: async () => ({ response: 0 }),
+          showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+        },
+      });
+
+      const tray = host.createTray();
+      expect(loadedPaths).toEqual([iconPath]);
+      expect(templateFlags).toEqual([true]);
+      expect(trayImages).toEqual([createdImage]);
+
+      tray.render(
+        {
+          title: "",
+          tooltip: "AnyProjects — Running",
+          badge: null,
+          severity: "normal",
+          menu: [],
+        },
+        () => undefined,
+      );
+      tray.render(
+        {
+          title: "2",
+          tooltip: "AnyProjects — 2 active workers",
+          badge: "1",
+          severity: "attention",
+          menu: [],
+        },
+        () => undefined,
+      );
+      tray.render(
+        {
+          title: "リモート",
+          tooltip: "AnyProjects — リモート：Mini",
+          badge: null,
+          severity: "normal",
+          menu: [],
+        },
+        () => undefined,
+      );
+
+      expect(trayTitles).toEqual(["", "", ""]);
+      expect(trayTooltips).toEqual([
+        "AnyProjects — Running",
+        "AnyProjects — 2 active workers",
+        "AnyProjects — リモート：Mini",
+      ]);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("builds a multi-DPI 1x/2x template tray icon from embedded buffers in dev launches and falls back cleanly on corrupt files", () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-tray-dev-"));
+    try {
+      const bufferCalls: {
+        buffer: Buffer;
+        options?: {
+          readonly width?: number;
+          readonly height?: number;
+          readonly scaleFactor?: number;
+        };
+      }[] = [];
+      const repCalls: {
+        readonly scaleFactor: number;
+        readonly width?: number;
+        readonly height?: number;
+        readonly buffer?: Buffer;
+      }[] = [];
+      const templateFlags: boolean[] = [];
+      const trayImages: unknown[] = [];
+      const trayTitles: string[] = [];
+
+      const embeddedImage: ElectronNativeImageLike = {
+        isEmpty: () => false,
+        setTemplateImage: (flag) => {
+          templateFlags.push(flag);
+        },
+        addRepresentation: (options) => {
+          repCalls.push(options);
+        },
+      };
+
+      const makeHost = (createFromPath?: (imagePath: string) => ElectronNativeImageLike) =>
+        createElectronHost({
+          app: {
+            whenReady: async () => undefined,
+            on: () => undefined,
+            quit: () => undefined,
+            requestSingleInstanceLock: () => true,
+            getAppPath: () => tmpRoot,
+            isPackaged: false,
+          },
+          ipcMain: { handle: () => undefined, removeHandler: () => undefined },
+          BrowserWindow: class {
+            readonly webContents = { send: () => undefined };
+            show() {}
+            hide() {}
+            focus() {}
+            isDestroyed() {
+              return false;
+            }
+            async loadURL() {}
+            on() {}
+          },
+          Tray: class {
+            constructor(image: unknown) {
+              trayImages.push(image);
+            }
+            setTitle(title: string) {
+              trayTitles.push(title);
+            }
+            setToolTip() {}
+            setContextMenu() {}
+            destroy() {}
+          },
+          Menu: { buildFromTemplate: (items: unknown[]) => items },
+          nativeImage: {
+            createEmpty: () => ({ isEmpty: () => true }),
+            ...(createFromPath ? { createFromPath } : {}),
+            createFromBuffer: (buffer, options) => {
+              bufferCalls.push({ buffer, ...(options ? { options } : {}) });
+              return embeddedImage;
+            },
+          },
+          Notification: class {
+            static isSupported() {
+              return true;
+            }
+            on() {}
+            show() {}
+          },
+          dialog: {
+            showMessageBox: async () => ({ response: 0 }),
+            showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+          },
+        });
+
+      const devTray = makeHost().createTray();
+      expect(bufferCalls).toHaveLength(1);
+      expect(bufferCalls[0]?.buffer.equals(Buffer.from(TRAY_ICON_1X_PNG_BASE64, "base64"))).toBe(
+        true,
+      );
+      expect(bufferCalls[0]?.options).toEqual({ width: 18, height: 18, scaleFactor: 1 });
+      expect(repCalls).toHaveLength(1);
+      expect(repCalls[0]).toMatchObject({ scaleFactor: 2, width: 36, height: 36 });
+      expect(repCalls[0]?.buffer?.equals(Buffer.from(TRAY_ICON_2X_PNG_BASE64, "base64"))).toBe(
+        true,
+      );
+      expect(templateFlags).toEqual([true]);
+      expect(trayImages).toEqual([embeddedImage]);
+
+      devTray.render(
+        {
+          title: "…",
+          tooltip: "AnyProjects — connecting…",
+          badge: null,
+          severity: "normal",
+          menu: [],
+        },
+        () => undefined,
+      );
+      expect(trayTitles).toEqual([""]);
+
+      // Corrupt packaged file must fall through to embedded buffer without throwing.
+      const webDir = path.join(tmpRoot, "web");
+      mkdirSync(webDir, { recursive: true });
+      writeFileSync(path.join(webDir, TRAY_ICON_TEMPLATE_FILENAME), "not-a-png");
+      const fallbackHost = makeHost(() => {
+        throw new Error("corrupt template png");
+      });
+      expect(() => fallbackHost.createTray()).not.toThrow();
+      expect(bufferCalls).toHaveLength(2);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps macOS tray template PNG assets byte-identical to embedded fallbacks and strictly black+alpha RGBA", () => {
+    const publicDir = fileURLToPath(new URL("../../web/public", import.meta.url));
+    const png1x = readFileSync(path.join(publicDir, "anyprojectsTrayTemplate.png"));
+    const png2x = readFileSync(path.join(publicDir, "anyprojectsTrayTemplate@2x.png"));
+
+    expect(png1x.equals(Buffer.from(TRAY_ICON_1X_PNG_BASE64, "base64"))).toBe(true);
+    expect(png2x.equals(Buffer.from(TRAY_ICON_2X_PNG_BASE64, "base64"))).toBe(true);
+
+    const parseRgbaPng = (buf: Buffer) => {
+      const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      expect(buf.subarray(0, 8).equals(signature)).toBe(true);
+      let width = 0;
+      let height = 0;
+      let bitDepth = 0;
+      let colorType = 0;
+      const idatChunks: Buffer[] = [];
+      let offset = 8;
+      while (offset + 12 <= buf.length) {
+        const length = buf.readUInt32BE(offset);
+        const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+        const data = buf.subarray(offset + 8, offset + 8 + length);
+        offset += 12 + length;
+        if (type === "IHDR") {
+          width = data.readUInt32BE(0);
+          height = data.readUInt32BE(4);
+          bitDepth = data[8] ?? 0;
+          colorType = data[9] ?? 0;
+        } else if (type === "IDAT") {
+          idatChunks.push(data);
+        } else if (type === "IEND") {
+          break;
+        }
+      }
+      expect(bitDepth).toBe(8);
+      expect(colorType).toBe(6);
+
+      const inflated = inflateSync(Buffer.concat(idatChunks));
+      const stride = width * 4;
+      expect(inflated.length).toBe(height * (1 + stride));
+      const pixels = new Uint8Array(height * stride);
+      const paeth = (a: number, b: number, c: number): number => {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        if (pa <= pb && pa <= pc) return a;
+        if (pb <= pc) return b;
+        return c;
+      };
+      for (let y = 0; y < height; y += 1) {
+        const filterType = inflated[y * (1 + stride)] ?? 0;
+        const rowIn = y * (1 + stride) + 1;
+        const rowOut = y * stride;
+        for (let i = 0; i < stride; i += 1) {
+          const raw = inflated[rowIn + i] ?? 0;
+          const left = i >= 4 ? (pixels[rowOut + i - 4] ?? 0) : 0;
+          const up = y > 0 ? (pixels[rowOut - stride + i] ?? 0) : 0;
+          const upLeft = y > 0 && i >= 4 ? (pixels[rowOut - stride + i - 4] ?? 0) : 0;
+          let value = raw;
+          if (filterType === 1) value = (raw + left) & 0xff;
+          else if (filterType === 2) value = (raw + up) & 0xff;
+          else if (filterType === 3) value = (raw + ((left + up) >> 1)) & 0xff;
+          else if (filterType === 4) value = (raw + paeth(left, up, upLeft)) & 0xff;
+          else expect(filterType).toBe(0);
+          pixels[rowOut + i] = value;
+        }
+      }
+      return { width, height, pixels };
+    };
+
+    for (const [buf, expectedSize] of [
+      [png1x, 18],
+      [png2x, 36],
+    ] as const) {
+      const { width, height, pixels } = parseRgbaPng(buf);
+      expect(width).toBe(expectedSize);
+      expect(height).toBe(expectedSize);
+
+      let opaqueCount = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const r = pixels[i] ?? 0;
+        const g = pixels[i + 1] ?? 0;
+        const b = pixels[i + 2] ?? 0;
+        const a = pixels[i + 3] ?? 0;
+        if (a > 0) {
+          expect(r).toBe(0);
+          expect(g).toBe(0);
+          expect(b).toBe(0);
+        }
+        if (a === 255) {
+          opaqueCount += 1;
+        }
+      }
+      expect(opaqueCount).toBeGreaterThan(0);
+
+      // All four corners must remain transparent.
+      const cornerOffsets = [
+        0,
+        (width - 1) * 4,
+        (height - 1) * width * 4,
+        ((height - 1) * width + (width - 1)) * 4,
+      ];
+      for (const offset of cornerOffsets) {
+        expect(pixels[offset + 3]).toBe(0);
+      }
     }
   });
 

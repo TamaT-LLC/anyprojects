@@ -17,6 +17,7 @@ import type { SafeStorageLike } from "./host-store.js";
 import { defaultAppDataDir } from "./launchd.js";
 import type { NativeNotificationSpec, NotificationHost } from "./notifications.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
+import { type ElectronNativeImageFactoryLike, loadTrayNativeImage } from "./tray-icon.js";
 
 /**
  * Thin Electron runtime entry. `electron` is loaded dynamically so this workspace typechecks,
@@ -55,7 +56,7 @@ interface ElectronModuleLike {
   readonly BrowserWindow: new (options: Record<string, unknown>) => BrowserWindowLike;
   readonly Tray: new (image: unknown) => ElectronTrayLike;
   readonly Menu: { buildFromTemplate(template: ElectronMenuTemplateItem[]): unknown };
-  readonly nativeImage: { createEmpty(): unknown };
+  readonly nativeImage: ElectronNativeImageFactoryLike;
   readonly Notification: (new (
     options: Record<string, unknown>,
   ) => ElectronNotificationLike) & {
@@ -158,10 +159,11 @@ function toMenuTemplate(
 }
 
 function createElectronTrayHost(electron: ElectronModuleLike): TrayHost {
-  const tray = new electron.Tray(electron.nativeImage.createEmpty());
+  const { image, hasIcon } = loadTrayNativeImage(electron.nativeImage, electron.app.getAppPath());
+  const tray = new electron.Tray(image);
   return {
     render(presentation: TrayPresentation, onAction) {
-      tray.setTitle(presentation.title || "AnyProjects");
+      tray.setTitle(hasIcon ? "" : presentation.title || "AnyProjects");
       tray.setToolTip(presentation.tooltip);
       tray.setContextMenu(
         electron.Menu.buildFromTemplate(toMenuTemplate(presentation.menu, onAction)),
