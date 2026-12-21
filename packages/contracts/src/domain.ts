@@ -569,12 +569,18 @@ export interface SharedContextCurationEntryRetirement {
   readonly reason: SharedContextRetirementReason;
   readonly absorbedInto?: string | null;
 }
+export interface SharedContextSectionSnapshot {
+  readonly sectionId: string;
+  readonly previous: SharedContextSection | null;
+}
 export interface SharedContextCurationProposal {
   readonly id: string;
   readonly projectId: string;
   readonly proposerThreadId: string | null;
   readonly baseVersion: number;
   readonly expectedArchVersion: number;
+  /** 旧提案のみ未記録。その場合は文書版で競合を判定する。 */
+  readonly expectedSections?: readonly SharedContextSectionSnapshot[];
   readonly summary: string;
   readonly sectionUpserts: readonly SharedContextCurationSectionUpsert[];
   readonly entryRetirements: readonly SharedContextCurationEntryRetirement[];
@@ -591,10 +597,7 @@ export interface SharedContextCurationRecord {
   readonly revertedAtVersion: number | null;
   readonly createdAt: number;
   readonly inverseOps: {
-    readonly previousSections: readonly {
-      readonly sectionId: string;
-      readonly previous: SharedContextSection | null;
-    }[];
+    readonly previousSections: readonly SharedContextSectionSnapshot[];
     readonly previousEntries: readonly SharedContextEntry[];
   };
 }

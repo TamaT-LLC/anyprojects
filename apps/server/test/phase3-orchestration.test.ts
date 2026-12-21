@@ -2306,6 +2306,26 @@ it("稼働中の Coordinator で整理ヒント、WS 採用・Undo と三種類�
           .at(-1)?.["promptText"],
       );
     }
+    await enqueue({
+      type: "SendPrompt",
+      projectId,
+      threadId,
+      turnId: "hook",
+      userMessageId: "u-hook",
+      text: "hook",
+      triggerKind: "subscription",
+      trustLevel: "untrusted",
+    });
+    await client.waitFor(
+      (f) =>
+        f.t === "delta" &&
+        f.ops.some(
+          (op) =>
+            op.op === "turn.upserted" && op.turn.id === "hook" && op.turn.status === "completed",
+        ),
+    );
+    const hook = readJsonlLog(logPath).find((l) => l["event"] === "session_prompt");
+    expect(hook?.["promptText"]).not.toContain("[Context Hygiene Hint]");
     expect(await prompt("initial")).toContain("[Context Hygiene Hint]");
     expect(await prompt("again")).not.toContain("[Context Hygiene Hint]");
     await enqueue({

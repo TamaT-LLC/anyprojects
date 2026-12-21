@@ -563,6 +563,7 @@ function createInitialState(origin) {
         createdAt: now,
         baseVersion: 2,
         expectedArchVersion: 1,
+        expectedSections: [{ sectionId: "mcp-socket", previous: null }],
         status: "pending",
         summary: "Document the MCP socket boundary",
         sectionUpserts: [
@@ -3985,7 +3986,8 @@ export async function startHarnessServer(options = {}) {
           return ack(broadcastDelta([{ op: "context.curationProposalUpserted", proposal }]));
         }
         const arch = sharedContext.docs.architecture;
-        if (arch.version !== proposal.expectedArchVersion + (undo ? 1 : 0))
+        const target = arch.sections.find((s) => s.sectionId === "mcp-socket");
+        if (undo ? target?.curationId !== latest.id : target !== undefined)
           return safeSend(ws, {
             t: "command.error",
             commandId,
@@ -4031,7 +4033,10 @@ export async function startHarnessServer(options = {}) {
           version: arch.version + 1,
           sections: undo
             ? arch.sections.filter((s) => s.sectionId !== "mcp-socket")
-            : [...arch.sections, ...proposal.sectionUpserts],
+            : [
+                ...arch.sections,
+                ...proposal.sectionUpserts.map((s) => ({ ...s, curationId: record.id })),
+              ],
         };
         sharedContext.docs.architecture = architecture;
         return ack(

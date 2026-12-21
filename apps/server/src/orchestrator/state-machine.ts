@@ -7370,10 +7370,13 @@ export function decide(
         threadId: command.threadId,
         engineSessionId: null,
         triggerKind,
+        // 常設の Coordinator は起動元ごとに判定し、Worker の信頼履歴は維持する。
         trustLevel:
-          command.trustLevel === "untrusted"
-            ? "untrusted"
-            : resolveThreadTrustLevel(state, command.threadId),
+          thread.role === "coordinator"
+            ? (command.trustLevel ?? "trusted")
+            : command.trustLevel === "untrusted"
+              ? "untrusted"
+              : resolveThreadTrustLevel(state, command.threadId),
         status: "requested",
         ordinal: getNextTurnOrdinal(state, command.threadId),
         preambleBlobSha256: null,
@@ -9428,8 +9431,10 @@ export function decide(
       const proposals = shared.curationProposals ?? [];
       const arch = shared.docs.architecture;
       const archVersion = arch?.version ?? 0;
+      const sections = new Map((arch?.sections ?? []).map((s) => [s.sectionId, s]));
+      const snapshotSections = (upserts: readonly SharedContextSection[]) =>
+        upserts.map(({ sectionId }) => ({ sectionId, previous: sections.get(sectionId) ?? null }));
       const base = {
-        eventId: ctx.nextId(),
         projectId,
         repoId: null,
         aggregateKind: "context",
@@ -9438,13 +9443,13 @@ export function decide(
         commandId: ctx.commandId,
         createdAt: ctx.now,
       } as const;
-      const storeProposal = (proposal: SharedContextCurationProposal) => {
+      const emitProposal = (proposal: SharedContextCurationProposal) => {
         events.push({
           ...base,
+          eventId: ctx.nextId(),
           eventType: "SharedContextCurationProposalUpserted",
           payload: { proposal },
         });
-        return finalizeDecision(state, events, outboxEffects);
       };
       const byId = new Map(shared.entries.map((e) => [e.id, e]));
       function requireActive(id: string) {
@@ -9458,19 +9463,16 @@ export function decide(
       }
       if (command.type === "ProposeContextCuration") {
         const { proposalId, summary, sectionUpserts, entryRetirements, proposerThreadId } = command;
+        if (proposals.some((p) => p.id === proposalId))
+          throw new OrchestratorError("ALREADY_EXISTS", "Curation proposal ID already exists");
         if (
           command.expectedArchVersion !== undefined &&
           command.expectedArchVersion !== archVersion
         )
           throw new OrchestratorError("VERSION_CONFLICT", "Architecture version conflict", {
             currentVersion: archVersion,
-            currentDoc: arch,
+            currentDoc: arch ?? { projectId, docName: "architecture", version: 0, sections: [] },
           });
-        if (proposals.some((p) => p.status === "pending" || p.id === proposalId))
-          throw new OrchestratorError(
-            "ALREADY_EXISTS",
-            "Resolve the pending curation before submitting another",
-          );
         if (
           !summary.trim() ||
           !(sectionUpserts.length + entryRetirements.length) ||
@@ -9483,21 +9485,26 @@ export function decide(
         )
           throw new OrchestratorError("INVALID_STATE", "Invalid or duplicate curation operations");
         for (const r of entryRetirements) requireActive(r.entryId);
-        return storeProposal({
+        for (const prior of proposals) {
+          if (prior.status === "pending")
+            emitProposal({ ...prior, status: "rejected", resolvedAt: ctx.now });
+        }
+        emitProposal({
           id: proposalId,
           projectId,
           proposerThreadId,
           baseVersion: shared.overallVersion,
           expectedArchVersion: archVersion,
+          expectedSections: snapshotSections(sectionUpserts),
           summary,
           sectionUpserts,
           entryRetirements,
           status: "pending",
           createdAt: ctx.now,
         });
+        return finalizeDecision(state, events, outboxEffects);
       }
       const overallVersion = shared.overallVersion + 1;
-      const sections = new Map((arch?.sections ?? []).map((s) => [s.sectionId, s]));
       let proposal: SharedContextCurationProposal;
       let record: SharedContextCurationRecord;
       let entries: SharedContextEntry[];
@@ -9507,9 +9514,22 @@ export function decide(
         );
         if (!pending)
           throw new OrchestratorError("VERSION_CONFLICT", "Curation is no longer pending");
-        if (command.decision === "reject")
-          return storeProposal({ ...pending, status: "rejected", resolvedAt: ctx.now });
-        if (pending.sectionUpserts.length && pending.expectedArchVersion !== archVersion)
+        if (command.decision === "reject") {
+          emitProposal({ ...pending, status: "rejected", resolvedAt: ctx.now });
+          return finalizeDecision(state, events, outboxEffects);
+        }
+        const conflict =
+          pending.expectedSections?.some(({ sectionId, previous }) => {
+            const current = sections.get(sectionId);
+            return previous === null
+              ? current !== undefined
+              : !current ||
+                  current.heading !== previous.heading ||
+                  current.body !== previous.body ||
+                  current.curationId !== previous.curationId;
+          }) ??
+          (pending.sectionUpserts.length > 0 && pending.expectedArchVersion !== archVersion);
+        if (conflict)
           throw new OrchestratorError("VERSION_CONFLICT", "Architecture changed since proposal");
         const id = ctx.nextId();
         proposal = { ...pending, status: "accepted", resolvedAt: ctx.now, appliedCurationId: id };
@@ -9522,10 +9542,7 @@ export function decide(
           summary: pending.summary,
           revertedAtVersion: null,
           inverseOps: {
-            previousSections: pending.sectionUpserts.map(({ sectionId }) => ({
-              sectionId,
-              previous: sections.get(sectionId) ?? null,
-            })),
+            previousSections: snapshotSections(pending.sectionUpserts),
             previousEntries,
           },
         };
@@ -9587,10 +9604,11 @@ export function decide(
           }
         : null;
       const payload = { proposal, record, architecture, entries, overallVersion };
+      const eventId = ctx.nextId();
       events.push(
         command.type === "ReviewContextCuration"
-          ? { ...base, eventType: "SharedContextCurated", payload }
-          : { ...base, eventType: "SharedContextCurationReverted", payload },
+          ? { ...base, eventId, eventType: "SharedContextCurated", payload }
+          : { ...base, eventId, eventType: "SharedContextCurationReverted", payload },
       );
       return finalizeDecision(state, events, outboxEffects);
     }

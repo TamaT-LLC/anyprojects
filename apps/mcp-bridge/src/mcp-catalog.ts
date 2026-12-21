@@ -490,7 +490,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "curate_shared_context",
     description:
-      "Propose a batch for human acceptance. Read Shared Context first, promote durable decisions into architecture and retire shipped specs. Retirement alone also needs acceptance. Only one pending batch per project. Keep merge reports and SHAs in Git, reserve pull-only discoveries for non-obvious traps.",
+      "Propose a batch for human acceptance. Read Shared Context first, promote durable decisions into architecture and retire shipped specs. Retirement alone also needs acceptance. A valid new batch replaces the pending batch for this project. Keep merge reports and SHAs in Git, reserve pull-only discoveries for non-obvious traps.",
     inputSchema: {
       type: "object",
       properties: {

@@ -6161,7 +6161,7 @@ export class SessionManager {
             sharedContext,
             session.lastContextHygieneHintVersion,
             inboxSummaryLines,
-            resolveThreadTrustLevel(targets, thread.id, turnId),
+            currentTurn?.trustLevel ?? "trusted",
             Object.values(targets.threads),
           )
         : null;

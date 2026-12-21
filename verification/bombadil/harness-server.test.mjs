@@ -768,9 +768,18 @@ test("整理案を一括採用・却下し、二重送信と Undo で版を余�
 }, async (t) => {
   const { command, snapshot } = await connect(t);
   const review = { type: "ReviewContextCuration", proposalId: "curation-seed", decision: "accept" };
+  const edit = {
+    type: "ReplaceContextSection",
+    docName: "architecture",
+    sectionId: "other",
+    heading: "Other",
+    body: "Edited",
+    expectedVersion: 1,
+  };
+  assert.equal((await command(edit)).t, "command.ack");
   for (let i = 0; i < 2; i++) assert.equal((await command(review)).t, "command.ack");
   const applied = (await snapshot()).sharedContext;
-  assert.equal(applied.overallVersion, 3);
+  assert.equal(applied.overallVersion, 4);
   assert.equal(applied.entries[0].status, "retired");
   for (let i = 0; i < 2; i++)
     assert.equal(
@@ -783,7 +792,11 @@ test("整理案を一括採用・却下し、二重送信と Undo で版を余�
       "command.ack",
     );
   const restored = (await snapshot()).sharedContext;
-  assert.equal(restored.overallVersion, 4);
+  assert.equal(restored.overallVersion, 5);
+  assert.equal(restored.docs.architecture.sections.at(-1).body, "Edited");
+  const conflict = await connect(t);
+  await conflict.command({ ...edit, sectionId: "mcp-socket" });
+  assert.equal((await conflict.command(review)).code, "VERSION_CONFLICT");
   assert.notEqual(restored.entries[0].status, "retired");
   const other = await connect(t);
   await other.command({ ...review, decision: "reject" });

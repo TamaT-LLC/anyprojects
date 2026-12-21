@@ -339,6 +339,95 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
   }
 
+  it("Subscription 後の同じ Coordinator でユーザーターンの Context 操作を再開できる", async () => {
+    const { server, coordBridge } = await setupProject();
+    const queue = server.commandQueue;
+    const projectId = "proj-mcp";
+    const threadId = "th-coord";
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: "hook",
+        userMessageId: "u-hook",
+        text: "hook",
+        triggerKind: "subscription",
+        trustLevel: "untrusted",
+      },
+    });
+    await vi.waitFor(() => expect(queue.getState().turns["hook"]?.status).toBe("completed"), {
+      timeout: 5000,
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: "human",
+        userMessageId: "u-human",
+        text: "STAY_RUNNING",
+        triggerKind: "user",
+        trustLevel: "trusted",
+      },
+    });
+    expect(queue.getActiveTurnForThread(threadId)?.trustLevel).toBe("trusted");
+    const appended = await coordBridge.callTool("append_context_entry", {
+      docName: "decisions",
+      title: "Test",
+      body: "Rule",
+    });
+    expect(appended.isError).toBe(false);
+    const section = { sectionId: "s", heading: "Heading", body: "Rule" };
+    const first = await coordBridge.callTool("replace_context_section", {
+      docName: "architecture",
+      ...section,
+      expectedVersion: 0,
+    });
+    expect(first.payload["status"]).toBe("pending");
+    const revised = await coordBridge.callTool("curate_shared_context", {
+      summary: "Revised",
+      sectionUpserts: [section],
+      entryRetirements: [{ entryId: appended.payload["entryId"], reason: "absorbed" }],
+    });
+    expect(revised.payload["status"]).toBe("pending");
+    expect(server.mainDb.readSharedContext(projectId).curationProposals).toMatchObject([
+      { id: first.payload["proposalId"], status: "rejected" },
+      { id: revised.payload["proposalId"], status: "pending" },
+    ]);
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "CreateThread",
+        projectId,
+        threadId: "worker",
+        role: "worker",
+        origin: "spawned",
+        title: "Worker",
+        preferredEngine: "codex",
+      },
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "ProposeContextUpdate",
+        projectId,
+        workerThreadId: "worker",
+        proposalId: "worker-proposal",
+        targetDoc: "decisions",
+        title: "Test",
+        body: "Text",
+      },
+    });
+    const reviewed = await coordBridge.callTool("review_context_proposals", {
+      proposalId: "worker-proposal",
+      decision: "accept",
+    });
+    expect(reviewed.payload["status"]).toBe("accepted");
+  });
+
   it("レビュー対象の最新チェックポイントを暗黙に選び、tree SHA で同じ差分を再取得できる", async () => {
     const { repoPath, server, sockPath, udsMcpServer, coordBridge } = await setupProject();
     const author = await coordBridge.callTool("spawn_worker", {
@@ -639,6 +728,10 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect(archConflict.isError).toBe(true);
     expect(archConflict.payload["error"]).toBe("VERSION_CONFLICT");
     expect(archConflict.payload["currentVersion"]).toBe(1);
+    expect(archConflict.payload["currentDoc"]).toMatchObject({
+      version: 1,
+      docName: "architecture",
+    });
 
     const goalForbidden = await coordBridge.callTool("replace_context_section", {
       docName: "goal",

@@ -1036,9 +1036,16 @@ export class UdsMcpServer {
   }
 
   private resolveEffectiveTrustLevel(grant: CapabilityTokenGrant): TrustLevel {
-    return grant.trustLevel === "trusted"
-      ? resolveThreadTrustLevel(this.commandQueue.getState(), grant.threadId, grant.turnId)
-      : "untrusted";
+    if (grant.trustLevel !== "trusted") return "untrusted";
+    const state = this.commandQueue.getState();
+    // Worker の作業履歴に対する INV-EVD-004 を、常設の Coordinator に持ち越さない。
+    if (grant.role === "coordinator") {
+      const activeTurn =
+        (grant.turnId ? state.turns[grant.turnId] : undefined) ??
+        this.commandQueue.getActiveTurnForThread(grant.threadId);
+      return activeTurn?.trustLevel ?? "trusted";
+    }
+    return resolveThreadTrustLevel(state, grant.threadId, grant.turnId);
   }
 
   private async executeTool(

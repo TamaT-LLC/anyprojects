@@ -83,12 +83,13 @@ function setup() {
     run({ type: "ReviewContextCuration", projectId, proposalId: "prop", decision });
   const undo = (curationId: string) =>
     run({ type: "RevertContextCuration", projectId, curationId });
-  const edit = (body: string, expectedVersion = 0) =>
+  const edit = (body: string, expectedVersion = 0, sectionId = section.sectionId) =>
     run({
       type: "ReplaceContextSection",
       projectId,
       docName: "architecture",
       ...section,
+      sectionId,
       body,
       expectedVersion,
       actorRole: "user",
@@ -108,7 +109,18 @@ function setup() {
       userText: "Go",
     });
   };
-  return { db, path, run, append, propose, review, undo, edit, prompt };
+  function reload() {
+    const reopened = new MainDb(path);
+    try {
+      state = reopened.readOrchestratorState();
+      const shared = state.sharedContextByProject[projectId];
+      expect(shared).toEqual(reopened.readSharedContext(projectId));
+      return shared;
+    } finally {
+      reopened.close();
+    }
+  }
+  return { db, path, run, append, propose, review, undo, edit, prompt, reload };
 }
 
 it("文書更新と追記が混在したら置換し、発見のみならカーソルを進める", () => {
@@ -148,7 +160,7 @@ it("無関係な追記後も採用し、再起動後に版と逆操作を復元�
   append("first");
   edit("previous");
   propose([section, { ...section, sectionId: "new" }]);
-  expect(() => propose([], "second")).toThrow(/pending/);
+  expect(() => propose([], "prop")).toThrow(expect.objectContaining({ code: "ALREADY_EXISTS" }));
   append("unrelated");
   expect(review()).toHaveLength(1);
   const read = (v: number) => {
@@ -175,6 +187,58 @@ it("無関係な追記後も採用し、再起動後に版と逆操作を復元�
   expect(before.docs.architecture?.sections).toEqual([{ ...section, body: "previous" }]);
   expect(before.entries[0]?.status).toBe("active");
   expect(db.readSharedContextDelta(projectId, 0)).toContain("even later");
+});
+it("再提案時に旧案を却下し、再起動後も新案のみ採用できる", () => {
+  const { append, propose, run, reload, review, db } = setup();
+  append("first");
+  propose();
+  expect(() => propose([section, section], "invalid")).toThrow(/duplicate/);
+  expect(db.readSharedContext(projectId).curationProposals?.[0]?.status).toBe("pending");
+  const events = propose([], "second");
+  expect(events.map((e) => e.eventType)).toEqual([
+    "SharedContextCurationProposalUpserted",
+    "SharedContextCurationProposalUpserted",
+  ]);
+  const shared = reload();
+  expect(shared?.overallVersion).toBe(1);
+  expect(shared?.curationProposals).toMatchObject([
+    { id: "prop", status: "rejected", resolvedAt: events[0]?.createdAt },
+    { id: "second", status: "pending" },
+  ]);
+  expect(() => review()).toThrow(expect.objectContaining({ code: "VERSION_CONFLICT" }));
+  run({ type: "ReviewContextCuration", projectId, proposalId: "second", decision: "accept" });
+  expect(reload()?.entries[0]?.status).toBe("retired");
+});
+it("再起動後も別の節の編集は採用と Undo で保持する", () => {
+  const { append, edit, propose, reload, review, undo } = setup();
+  append("first");
+  edit("previous");
+  propose();
+  edit("other", 1, "another");
+  expect(reload()?.curationProposals?.[0]?.expectedSections).toEqual([
+    { sectionId: "s", previous: { ...section, body: "previous" } },
+  ]);
+  review();
+  const applied = reload();
+  expect(applied?.docs.architecture?.sections).toMatchObject([
+    section,
+    { sectionId: "another", body: "other" },
+  ]);
+  undo(applied?.latestAppliedCuration?.id ?? "");
+  expect(reload()?.docs.architecture?.sections).toMatchObject([
+    { body: "previous" },
+    { sectionId: "another", body: "other" },
+  ]);
+});
+it("既存の対象節を編集すると再起動後も採用できない", () => {
+  const { append, edit, propose, reload, review } = setup();
+  append("first");
+  edit("previous");
+  propose();
+  edit("changed", 1);
+  reload();
+  expect(() => review()).toThrow(expect.objectContaining({ code: "VERSION_CONFLICT" }));
+  expect(reload()?.entries[0]?.status).toBe("active");
 });
 it("提案後の編集に競合し、却下は文書の版を変えない", () => {
   const { db, append, edit, propose, review } = setup();
