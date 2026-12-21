@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
-import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { existsSync, lstatSync, mkdtempSync, realpathSync, statSync } from "node:fs";
+import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -1040,6 +1040,7 @@ export class SessionManager {
   private readonly gitHubPr: GitHubPrService;
   private readonly integrationTrainService: IntegrationTrainService;
   private readonly engineUsageService: EngineUsageService | undefined;
+  private readonly temporaryRoots: string[] = [];
   private readonly dataDir: string;
   private readonly worktreesRoot: string;
   private readonly spawnStagger: EngineSpawnStagger;
@@ -1163,7 +1164,7 @@ export class SessionManager {
       options.dataDir ??
       (options.mainDb.dbPath !== ":memory:"
         ? dirname(options.mainDb.dbPath)
-        : join(tmpdir(), "anyprojects-runtime"));
+        : this.temporaryRoot("anyprojects-runtime-"));
     this.worktreesRoot = options.worktreesRoot ?? join(this.dataDir, "worktrees");
     this.spawnStagger = options.spawnStagger ?? new EngineSpawnStagger();
     this.contractVersion = options.contractVersion ?? DEFAULT_CONTRACT_VERSION;
@@ -1190,7 +1191,7 @@ export class SessionManager {
         prs: this.gitHubPr,
         ...(options.now ? { now: options.now } : {}),
       });
-    this.verifyRoot = options.verifyRoot ?? join(tmpdir(), "anyprojects-verify");
+    this.verifyRoot = options.verifyRoot ?? this.temporaryRoot("anyprojects-verify-");
     this.processScope =
       options.processScope ??
       createHash("sha256").update(resolveRealpathOrAncestor(this.dataDir)).digest("hex");
@@ -2767,6 +2768,7 @@ export class SessionManager {
     await this.mediaTranscoder.close().catch(() => undefined);
     await this.diffBlobRegistry.close().catch(() => undefined);
     this.unsubscribeQueue();
+    await this.removeTemporaryRoots();
   }
 
   /**
@@ -2824,6 +2826,19 @@ export class SessionManager {
           timer.unref();
         }),
       ]);
+    }
+    await this.removeTemporaryRoots();
+  }
+
+  private temporaryRoot(prefix: string): string {
+    const path = mkdtempSync(join(tmpdir(), prefix));
+    this.temporaryRoots.push(path);
+    return path;
+  }
+
+  private async removeTemporaryRoots(): Promise<void> {
+    for (const path of this.temporaryRoots.splice(0)) {
+      await rm(path, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 

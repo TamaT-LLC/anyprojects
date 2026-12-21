@@ -1,0 +1,84 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  getProcessStartTime,
+  getProcessStartTimeSync,
+  inspectProcess,
+  scanThreadMarkerProcesses,
+  verifyProcessIdentity,
+} from "../src/index.js";
+import { parseProcStat } from "../src/proc.js";
+
+describe("Linux /proc", () => {
+  const raw = `1234 (evil ) (name)\n) S 1 1234 ${Array.from({ length: 16 }, (_, i) => i + 6).join(" ")} 9007199254740993 23\n`;
+  it("comm 内の改行と括弧を無視し、第22フィールドを精度を落とさず読む", () => {
+    expect(parseProcStat(raw, "a")).toEqual({
+      pid: 1234,
+      ppid: 1,
+      pgid: 1234,
+      startTime: "linux:a:9007199254740993",
+    });
+    expect(() => parseProcStat("1234 (bad) S 1 1234", "a")).toThrow();
+  });
+  it("再起動前の同一 ticks や旧 ps 形式は一致しない", () => {
+    const live = parseProcStat(raw, "current");
+    expect(verifyProcessIdentity(parseProcStat(raw, "previous"), live)).toBe(false);
+    expect(verifyProcessIdentity({ ...live, startTime: "Mon Jan  1 00:00:00 2020" }, live)).toBe(
+      false,
+    );
+    expect(verifyProcessIdentity(live, live)).toBe(true);
+  });
+  it.runIf(process.platform === "linux")(
+    "マーカー発見後に PID が再利用された場合は送信直前の再検査で止める",
+    async () => {
+      vi.resetModules();
+      let inspected = 0;
+      const pid = 99991;
+      vi.doMock("node:fs/promises", async () => {
+        const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+        return {
+          ...fs,
+          readdir: async () => [String(pid)],
+          stat: async () => ({ uid: process.getuid?.() }),
+          readFile: async (path: string, encoding: "utf8") => {
+            if (path === `/proc/${pid}/stat`)
+              return `${pid} (node) S 1 ${pid} ${"0 ".repeat(16)}${++inspected}`;
+            if (path === `/proc/${pid}/environ`)
+              return "ANYPROJECTS_THREAD_ID=worker\0ANYPROJECTS_PROCESS_SCOPE=mine\0";
+            if (path === `/proc/${pid}/cmdline`) return "node\0worker.js\0";
+            return fs.readFile(path, encoding);
+          },
+        };
+      });
+      const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+      try {
+        const { reapOrphanProcesses } = await import("../src/reaper.js");
+        const result = await reapOrphanProcesses({ processScope: "mine" });
+        expect(result.markers).toMatchObject([
+          {
+            status: "skipped",
+            reason: "identity_mismatch",
+            process: { pid, command: "node worker.js" },
+          },
+        ]);
+        expect(inspected).toBe(2);
+        expect(kill).not.toHaveBeenCalled();
+      } finally {
+        kill.mockRestore();
+        vi.doUnmock("node:fs/promises");
+        vi.resetModules();
+      }
+    },
+  );
+  it.runIf(process.platform === "linux")("ps のない PATH でも検査と走査が可能", async () => {
+    vi.stubEnv("PATH", "/nonexistent");
+    try {
+      const time = getProcessStartTimeSync(process.pid);
+      expect(time).toMatch(/^linux:[a-f0-9-]{36}:\d+$/);
+      expect(await getProcessStartTime(process.pid)).toBe(time);
+      expect((await inspectProcess(process.pid))?.startTime).toBe(time);
+      expect(await scanThreadMarkerProcesses({ processScope: "missing-scope" })).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

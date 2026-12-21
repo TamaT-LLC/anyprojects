@@ -52,6 +52,9 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <poll.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #endif
 
 #define DEFAULT_LIFELINE_FD 3
@@ -106,7 +109,7 @@ static int status_to_exit_code(int status) {
 static int run_flock_mode(const char *lock_path, long owner_pid) {
     signal(SIGPIPE, SIG_IGN);
 
-    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         fprintf(stderr, "process-shim: open(%s) failed: %s\n", lock_path, strerror(errno));
         return EXIT_LOCK_ERROR;
@@ -220,72 +223,48 @@ static int has_other_pgrp_members(pid_t pgid, pid_t self_pid) {
     return found;
 }
 #else
-static int is_proc_zombie(pid_t p) {
-    char stat_path[64];
-    snprintf(stat_path, sizeof(stat_path), "/proc/%ld/stat", (long)p);
-    int fd = open(stat_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return 1; /* Already exited or unreadable */
-    }
-    char buf[512];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) {
-        return 1;
-    }
-    buf[n] = '\0';
-    char *rparen = strrchr(buf, ')');
-    if (rparen == NULL) {
-        return 0;
-    }
-    char *cursor = rparen + 1;
-    while (*cursor == ' ' || *cursor == '\t') {
-        cursor++;
-    }
-    return *cursor == 'Z' || *cursor == 'X';
-}
-
-static int has_other_pgrp_members(pid_t pgid, pid_t self_pid) {
+/* SIGKILL を自分のグループへ送ると、再親子化の途中で shim も終了する。
+ * 同じグループは個別に、別セッションに移った養子はグループごと停止する。 */
+static int has_other_pgrp_members(pid_t pgid, pid_t self_pid, int signo) {
     DIR *dir = opendir("/proc");
     if (dir == NULL) {
-        return 0;
+        return 1;
     }
     int found = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
-        const char *name = ent->d_name;
-        if (name[0] == '\0') {
+        long val;
+        if (!isdigit((unsigned char)ent->d_name[0]) ||
+            parse_nonneg_long(ent->d_name, &val) != 0 || val <= 1 || val == self_pid) {
             continue;
         }
-        int all_digits = 1;
-        for (size_t idx = 0; name[idx] != '\0'; idx++) {
-            if (!isdigit((unsigned char)name[idx])) {
-                all_digits = 0;
-                break;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%ld/stat", val);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        char buf[512];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) {
+            continue;
+        }
+        buf[n] = '\0';
+        char *end = strrchr(buf, ')');
+        char state;
+        long parent, group;
+        if (!end || sscanf(end + 1, " %c %ld %ld", &state, &parent, &group) != 3 ||
+            state == 'Z' || state == 'X' || (group != pgid && parent != self_pid)) {
+            continue;
+        }
+        found = 1;
+        /* 元のグループには開始時に一括で SIGTERM を送信済み。 */
+        if ((signo == SIGKILL || group != pgid) && getpgid((pid_t)val) == group) {
+            (void)kill((pid_t)val, signo);
+            if (parent == self_pid && group > 1 && group != pgid) {
+                (void)kill(-(pid_t)group, signo);
             }
-        }
-        if (!all_digits) {
-            continue;
-        }
-        char *end = NULL;
-        errno = 0;
-        long val = strtol(name, &end, 10);
-        if (errno != 0 || end == name || *end != '\0' || val <= 0) {
-            continue;
-        }
-        pid_t p = (pid_t)val;
-        if (p == self_pid) {
-            continue;
-        }
-        if (getpgid(p) != pgid) {
-            continue;
-        }
-        if (is_proc_zombie(p)) {
-            continue;
-        }
-        if (kill(p, 0) == 0 || errno == EPERM) {
-            found = 1;
-            break;
         }
     }
     closedir(dir);
@@ -427,6 +406,13 @@ int main(int argc, char **argv) {
         return 126;
     }
 
+#ifdef __linux__
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 ||
+        access("/proc/self/stat", R_OK) != 0) {
+        fprintf(stderr, "process-shim: subreaper setup failed: %s\n", strerror(errno));
+        return 126;
+    }
+#endif
     pid_t child_pid = fork();
     if (child_pid < 0) {
         fprintf(stderr, "process-shim: fork() failed: %s\n", strerror(errno));
@@ -612,37 +598,29 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (!child_reaped) {
-            int status = 0;
-            pid_t w = waitpid(child_pid, &status, WNOHANG);
-            if (w == child_pid) {
+        int status;
+        pid_t reaped;
+        while ((reaped = waitpid(-1, &status, WNOHANG)) > 0) {
+            if (reaped == child_pid) {
                 child_reaped = 1;
                 child_exit_code = status_to_exit_code(status);
-                if (!shutting_down) {
-                    if (!has_other_pgrp_members(my_pgid, my_pid)) {
-                        if (lifeline_open) {
-                            close(lifeline_fd);
-                        }
-                        return child_exit_code;
-                    }
-                    shutting_down = 1;
-                    (void)kill(-my_pgid, SIGTERM);
-                    deadline_ms = monotonic_now_ms() + grace_ms;
-                }
-            } else if (w < 0 && errno == ECHILD) {
-                child_reaped = 1;
             }
         }
+        /* 走査中にも養子が増えるため、waitpid の ECHILD と両方を確認する。 */
+        int no_children = reaped < 0 && errno == ECHILD;
+        if (child_reaped && !shutting_down) {
+            shutting_down = 1;
+            (void)kill(-my_pgid, SIGTERM);
+            deadline_ms = monotonic_now_ms() + grace_ms;
+        }
         if (shutting_down) {
-            if (child_reaped && !has_other_pgrp_members(my_pgid, my_pid)) {
+            int signo = monotonic_now_ms() >= deadline_ms ? SIGKILL : SIGTERM;
+            int members = has_other_pgrp_members(my_pgid, my_pid, signo);
+            if (child_reaped && no_children && !members) {
                 if (lifeline_open) {
                     close(lifeline_fd);
                 }
                 return child_exit_code;
-            }
-            if (monotonic_now_ms() >= deadline_ms) {
-                (void)kill(-my_pgid, SIGKILL);
-                _exit(137);
             }
         }
         struct pollfd pfd;
@@ -654,7 +632,7 @@ int main(int argc, char **argv) {
             uint64_t now = monotonic_now_ms();
             uint64_t remaining = now < deadline_ms ? (deadline_ms - now) : 0;
             uint64_t wait_ms = remaining < SHUTDOWN_POLL_MS ? remaining : SHUTDOWN_POLL_MS;
-            timeout_ms = (int)wait_ms;
+            timeout_ms = wait_ms > 0 ? (int)wait_ms : (int)SHUTDOWN_POLL_INITIAL_MS;
         }
         int ret = poll(&pfd, lifeline_open ? 1 : 0, timeout_ms);
         if (ret > 0 && lifeline_open && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {

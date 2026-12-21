@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { accessSync, existsSync, constants as fsConstants, statSync } from "node:fs";
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   type AcpProcessSpawner,
@@ -28,6 +28,7 @@ import {
   tryAcquireFileLock,
 } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
+import { prepareLinuxEndpoints } from "./daemon-endpoints.js";
 import { EventSink } from "./db/event-sink.js";
 import { JournalDb } from "./db/journal-db.js";
 import { MainDb } from "./db/main-db.js";
@@ -74,6 +75,7 @@ import type { ChildProcessSpawner } from "./runtime/managed-child.js";
 import { createModelCatalog, withSessionModels } from "./runtime/model-catalog.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
+import { defaultVerifyRoot, ensurePrivateDir } from "./security/private-dir.js";
 import { SubscriptionRunner } from "./subscriptions/runner.js";
 import type { SlackConnector } from "./subscriptions/slack.js";
 import { VerificationRunner } from "./verification/runner.js";
@@ -336,50 +338,34 @@ export interface AnyProjectsServerHandle {
 export async function startAnyProjectsServer(
   options: StartServerOptions = {},
 ): Promise<AnyProjectsServerHandle> {
-  const dataDir = options.dataDir ?? join(homedir(), ".anyprojects");
-  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-  const resolvedControlSock =
-    options.enableControlSocket === false
-      ? null
-      : resolveDaemonSocketPath({
-          dataDir,
-          fileName: CONTROL_SOCKET_FILE_NAME,
-          platform: process.platform,
-          ...(uid !== undefined ? { uid } : {}),
-        });
-  const resolvedMcpSock =
-    options.enableControlSocket === false
-      ? null
-      : resolveDaemonSocketPath({
-          dataDir,
-          fileName: MCP_SOCKET_FILE_NAME,
-          platform: process.platform,
-          ...(uid !== undefined ? { uid } : {}),
-        });
-  const controlSockPath = resolvedControlSock?.socketPath ?? null;
-  const mcpSockPath = resolvedMcpSock?.socketPath ?? null;
-  if (controlSockPath !== null) {
-    // Fail fast before opening DBs, acquiring server.lock, or scanning/reaping orphan processes
-    validateUdsSocketPathLength(controlSockPath);
+  const dataDir = resolve(options.dataDir ?? join(homedir(), ".anyprojects"));
+  const env = { ...process.env, ...options.env };
+  const linux = process.platform === "linux";
+  let endpoints: Awaited<ReturnType<typeof prepareLinuxEndpoints>> | undefined;
+  let controlSockPath: string | null = null;
+  let mcpSockPath: string | null = null;
+  if (linux) {
+    await ensurePrivateDir(dataDir);
+  } else {
+    await mkdir(dataDir, { recursive: true });
+    if (options.enableControlSocket !== false) {
+      const uid = process.getuid?.();
+      const paths = { dataDir, platform: process.platform, ...(uid !== undefined ? { uid } : {}) };
+      const control = resolveDaemonSocketPath({ ...paths, fileName: CONTROL_SOCKET_FILE_NAME });
+      const mcp = resolveDaemonSocketPath({ ...paths, fileName: MCP_SOCKET_FILE_NAME });
+      await ensureSecureFallbackSocketDir(control);
+      if (mcp.socketDir !== control.socketDir) await ensureSecureFallbackSocketDir(mcp);
+      controlSockPath = control.socketPath;
+      mcpSockPath = mcp.socketPath;
+      validateUdsSocketPathLength(controlSockPath);
+      validateUdsSocketPathLength(mcpSockPath);
+    }
   }
-  if (mcpSockPath !== null) {
-    validateUdsSocketPathLength(mcpSockPath);
-  }
-  await mkdir(dataDir, { recursive: true });
-  // server.lock と同じ範囲で所有者を識別する。再起動やパスの別名で変化させない。
-  const [canonicalDataDir] = await Promise.all([
-    realpath(dataDir),
-    resolvedControlSock ? ensureSecureFallbackSocketDir(resolvedControlSock) : Promise.resolve(),
-    resolvedMcpSock &&
-    (!resolvedControlSock?.usedShortFallback ||
-      resolvedMcpSock.socketDir !== resolvedControlSock.socketDir)
-      ? ensureSecureFallbackSocketDir(resolvedMcpSock)
-      : Promise.resolve(),
-  ]);
+  const canonicalDataDir = await realpath(dataDir);
   const processScope = createHash("sha256").update(canonicalDataDir).digest("hex");
-  const verifyRoot =
-    options.verifyRoot ?? join(tmpdir(), "anyprojects-verify", processScope.slice(0, 16));
-  await mkdir(verifyRoot, { recursive: true, mode: 0o700 });
+  const verifyRoot = resolve(options.verifyRoot ?? defaultVerifyRoot(processScope, env));
+  assertVerificationRootOutsideDataDir(canonicalDataDir, verifyRoot);
+  await ensurePrivateDir(verifyRoot);
   const { realVerifyRoot } = assertVerificationRootOutsideDataDir(canonicalDataDir, verifyRoot);
   const verifyScopeRoot = buildVerifyScopeRoot(realVerifyRoot, processScope);
 
@@ -536,6 +522,17 @@ export async function startAnyProjectsServer(
           return { acquired: false };
         }
         runtimeRefs.fileLock = acquired;
+        if (linux && options.enableControlSocket !== false) {
+          endpoints = await prepareLinuxEndpoints(
+            dataDir,
+            epoch,
+            acquired,
+            env.XDG_RUNTIME_DIR,
+            options.shimPath,
+          );
+          controlSockPath = endpoints.controlSocketPath;
+          mcpSockPath = endpoints.mcpSocketPath;
+        }
         return {
           acquired: true,
           release: () => acquired.release(),
@@ -1190,7 +1187,7 @@ export async function startAnyProjectsServer(
 
     let stopPromise: Promise<void> | undefined;
 
-    const cleanupSocketsAndLock = async (): Promise<void> => {
+    const cleanupSocketsAndLock = async (crash: boolean): Promise<void> => {
       // Keep the Node event loop ref'd while waiting on unref'd native lock/shim teardown promises
       const keepAlive = setInterval(() => {}, 60_000);
       try {
@@ -1220,7 +1217,11 @@ export async function startAnyProjectsServer(
         if (runtimeRefs.fileLock) {
           const lock = runtimeRefs.fileLock;
           runtimeRefs.fileLock = null;
-          await lock.release();
+          try {
+            await endpoints?.cleanup(crash);
+          } finally {
+            await lock.release();
+          }
         }
       } finally {
         clearInterval(keepAlive);
@@ -1238,7 +1239,7 @@ export async function startAnyProjectsServer(
       } else {
         await finalSessionManager.abortAllSessionsForTest();
       }
-      await cleanupSocketsAndLock();
+      await cleanupSocketsAndLock(mode === "crash");
     };
 
     // 制御ソケットと呼び出し元からの同時終了では、後続の要求もロック解放まで待つ。
@@ -1251,6 +1252,7 @@ export async function startAnyProjectsServer(
       await shutdown();
     } else if (controlSockPath !== null) {
       await finalControlSocketServer.listen(controlSockPath);
+      await endpoints?.publish();
     }
 
     const simulateCrashForTest = (): Promise<void> => {
@@ -1334,6 +1336,7 @@ export async function startAnyProjectsServer(
       // ignore
     }
     if (runtimeRefs.fileLock) {
+      await endpoints?.cleanup().catch(() => undefined);
       await runtimeRefs.fileLock.release().catch(() => undefined);
     }
     throw err;

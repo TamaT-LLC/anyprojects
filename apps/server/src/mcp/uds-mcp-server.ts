@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, realpath, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -74,6 +74,7 @@ import {
 } from "../orchestrator/state-machine.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
+import { ensurePrivateDir } from "../security/private-dir.js";
 
 const JSONRPC_INVALID_REQUEST = -32600;
 const JSONRPC_METHOD_NOT_FOUND = -32601;
@@ -486,19 +487,7 @@ export async function ensureSecureFallbackSocketDir(
   if (!resolved.usedShortFallback) {
     return;
   }
-  await mkdir(resolved.socketDir, { recursive: true, mode: 0o700 });
-  const dirStat = await lstat(resolved.socketDir);
-  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-    throw new Error(
-      `Refusing to bind socket in symlink or non-directory fallback path: ${resolved.socketDir}`,
-    );
-  }
-  if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
-    throw new Error(
-      `Refusing to bind socket in fallback directory not owned by current user: ${resolved.socketDir}`,
-    );
-  }
-  await chmod(resolved.socketDir, 0o700);
+  await ensurePrivateDir(resolved.socketDir);
 }
 
 /**

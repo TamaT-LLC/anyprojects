@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { promisify } from "node:util";
+import { readProcStat } from "./proc.js";
 import { DEFAULT_SHIM_GRACE_MS, PROCESS_SCOPE_ENV, THREAD_MARKER_ENV } from "./shim.js";
 
 const execFileAsync = promisify(execFile);
@@ -198,6 +199,9 @@ async function inspectProcessDetailed(pid: number): Promise<InspectProcessResult
   }
   for (let attempt = 0; attempt <= MAX_INSPECT_SPAWN_RETRIES; attempt += 1) {
     try {
+      if (process.platform === "linux") {
+        return { kind: "found", info: await readProcStat(pid) };
+      }
       const { stdout } = await execFileAsync(
         "ps",
         ["-p", String(pid), "-o", "pid=,pgid=,ppid=,lstart="],
@@ -230,7 +234,11 @@ async function inspectProcessDetailed(pid: number): Promise<InspectProcessResult
         },
       };
     } catch (error) {
-      if (isPsProcessMissingError(error)) {
+      if (
+        process.platform === "linux"
+          ? ["ENOENT", "ESRCH"].includes(getErrnoCode(error) ?? "")
+          : isPsProcessMissingError(error)
+      ) {
         return { kind: "not_found" };
       }
       const errno = getErrnoCode(error);
@@ -295,6 +303,7 @@ export function verifyProcessIdentity(
  * so ancestor protection walking and recorded-PID verification avoid N+M serial `ps` spawns.
  */
 async function snapshotOsProcesses(): Promise<Map<number, OsProcessInfo> | null> {
+  if (process.platform === "linux") return null;
   const psArgs =
     process.platform === "darwin"
       ? ["-ax", "-o", "pid=,pgid=,ppid=,lstart="]
@@ -496,6 +505,7 @@ async function readProcEnvironThreadId(
 }
 
 async function fetchMarkerPsStdout(): Promise<string | null> {
+  if (process.platform === "linux") return null;
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : undefined;
   const isDarwin = process.platform === "darwin";
   const psArgs = isDarwin
@@ -541,7 +551,40 @@ async function scanThreadMarkerProcessesWithProtected(
   preFetchedStdout?: string | null,
 ): Promise<ThreadMarkerProcess[]> {
   const isDarwin = process.platform === "darwin";
-  const isLinux = process.platform === "linux";
+  if (process.platform === "linux") {
+    const uid = process.getuid?.();
+    const entries = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
+    const results: ThreadMarkerProcess[] = [];
+    for (let i = 0; i < entries.length; i += LINUX_PROC_READ_CONCURRENCY) {
+      const batch = entries.slice(i, i + LINUX_PROC_READ_CONCURRENCY);
+      const rows = await Promise.all(
+        batch.map(async (name) => {
+          const pid = Number(name);
+          if (protectedIds.pids.has(pid)) return;
+          try {
+            const info = await readProcStat(pid);
+            if (protectedIds.pgids.has(info.pgid) || (await stat(`/proc/${pid}`)).uid !== uid)
+              return;
+            const threadId = await readProcEnvironThreadId(pid, options?.processScope);
+            if (!threadId) return;
+            const command = (await readFile(`/proc/${pid}/cmdline`, "utf8"))
+              .slice(0, 200)
+              .replaceAll("\0", " ")
+              .trimEnd();
+            return { ...info, threadId, command };
+          } catch {
+            // 列挙後に終了したプロセスや参照できないプロセスは候補から除外する。
+            return;
+          }
+        }),
+      );
+      for (const row of rows) {
+        if (row && (!options?.matchThreadId || options.matchThreadId(row.threadId)))
+          results.push(row);
+      }
+    }
+    return results;
+  }
   const stdout = preFetchedStdout !== undefined ? preFetchedStdout : await fetchMarkerPsStdout();
   if (stdout === null) {
     return [];
@@ -612,14 +655,6 @@ async function scanThreadMarkerProcessesWithProtected(
     return matches;
   }
 
-  const linuxCandidates: Array<{
-    readonly pid: number;
-    readonly pgid: number;
-    readonly ppid: number;
-    readonly startTime: string;
-    readonly command: string;
-  }> = [];
-
   let start = 0;
   const len = stdout.length;
   while (start < len) {
@@ -648,18 +683,6 @@ async function scanThreadMarkerProcessesWithProtected(
       continue;
     }
 
-    if (isLinux) {
-      // コマンドライン引数を環境変数として扱わない。
-      linuxCandidates.push({
-        pid,
-        pgid,
-        ppid,
-        startTime,
-        command: commandAndEnv.slice(0, 200),
-      });
-      continue;
-    }
-
     if (
       options?.processScope !== undefined &&
       PROCESS_SCOPE_TOKEN_RE.exec(commandAndEnv)?.[1] !== options.processScope
@@ -681,29 +704,6 @@ async function scanThreadMarkerProcessesWithProtected(
       threadId,
       command: commandAndEnv.slice(0, 200),
     });
-  }
-
-  if (linuxCandidates.length > 0) {
-    for (let i = 0; i < linuxCandidates.length; i += LINUX_PROC_READ_CONCURRENCY) {
-      const batch = linuxCandidates.slice(i, i + LINUX_PROC_READ_CONCURRENCY);
-      const threadIds = await Promise.all(
-        batch.map((candidate) => readProcEnvironThreadId(candidate.pid, options?.processScope)),
-      );
-      for (let j = 0; j < batch.length; j += 1) {
-        const candidate = batch[j];
-        const threadId = threadIds[j];
-        if (!candidate || !threadId) {
-          continue;
-        }
-        if (options?.matchThreadId && !options.matchThreadId(threadId)) {
-          continue;
-        }
-        matches.push({
-          ...candidate,
-          threadId,
-        });
-      }
-    }
   }
 
   return matches;
@@ -877,7 +877,7 @@ async function reapDiscoveredMarkerProcesses(
 /**
  * Startup orphan reaper (Spec 1.3 step 2):
  * 1. Verifies each recorded `(pid, pgid, start_time)` row against the OS process table
- *    via `ps` before killing the orphan process group (preventing PID-reuse mis-kills).
+ *    before killing the orphan process group (preventing PID-reuse mis-kills).
  * 2. 別の pgid に移った子孫は、指定された所有者またはスレッドの範囲内で回収する。
  */
 export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapReport> {
