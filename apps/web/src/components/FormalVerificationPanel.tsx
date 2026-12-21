@@ -14,9 +14,9 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import { t as tr } from "../i18n/index.js";
+import { locale, t as tr } from "../i18n/index.js";
 import { decodeLabel, parseDiagram } from "../mermaid-diagram.js";
-import { buildUiMap, mapIndex } from "../ui-map.js";
+import { buildUiMap, japaneseReport, localizedTitle, mapIndex } from "../ui-map.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
 import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
@@ -42,7 +42,7 @@ function views(item: VerificationItem | undefined, lemma: boolean) {
   return new Map<string, string>(
     [
       ["Diagram", chart],
-      ["Report", item?.reportPath],
+      ["Report", locale() === "ja" ? (item?.reportJaPath ?? item?.reportPath) : item?.reportPath],
       ["Source", item?.specPath ?? item?.sourcePath],
       ["Config", item?.cfgPath],
       ["Raw .mmd", chart],
@@ -172,7 +172,7 @@ export function FormalVerificationPanel(props: {
                 <For each={items()}>
                   {(m) => (
                     <button type="button" aria-pressed={item() === m} onClick={() => select(m.id)}>
-                      {decodeLabel(m.title)}
+                      {decodeLabel(localizedTitle(m, locale()))}
                     </button>
                   )}
                 </For>
@@ -187,7 +187,7 @@ export function FormalVerificationPanel(props: {
                   <For each={items()}>
                     {(m) => (
                       <option value={m.id} selected={item() === m}>
-                        {decodeLabel(m.title)}
+                        {decodeLabel(localizedTitle(m, locale()))}
                       </option>
                     )}
                   </For>
@@ -281,7 +281,15 @@ export function FormalVerificationPanel(props: {
                                     when={view() === "Report"}
                                     fallback={<pre>{content()}</pre>}
                                   >
-                                    <MarkdownRenderer text={content() ?? ""} />
+                                    <MarkdownRenderer
+                                      text={
+                                        locale() === "ja" &&
+                                        !m().reportJaPath &&
+                                        (active() === "tla" || active() === "lean")
+                                          ? japaneseReport(content() ?? "")
+                                          : (content() ?? "")
+                                      }
+                                    />
                                   </Show>
                                 </div>
                               </>
@@ -324,8 +332,11 @@ export function FormalVerificationPanel(props: {
               {(data) => (
                 <UiMap
                   map={data()}
-                  selected={screen()}
-                  choose={setScreen}
+                  selected={
+                    Array.from(data().screens.values()).find((s) => s.selector === screen())
+                      ?.name ?? ""
+                  }
+                  choose={(name) => setScreen(data().screens.get(name)?.selector ?? "")}
                   openDocument={(id) => {
                     select(id);
                     setDocuments(true);

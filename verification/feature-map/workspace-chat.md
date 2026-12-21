@@ -1,46 +1,48 @@
+English | [日本語](./ja/workspace-chat.md)
+
 # Workspace Chat & Streaming Timeline
 
 ## Sub-features
 
-- 初回と **New chat** では `main [data-welcome="true"] textarea[aria-label="Message"]` に入力できる。最初の送信で履歴が作成される。選択中の会話を `main[data-thread-id]` で識別する。
-- **New project** は名前のみで作成できる。**+ Add repository** でフォルダを開き、**Add this folder** で追加する。複数選択時は **Make primary** で既定を切り替えられる。作成後の例文は **Message** 欄に下書きとして入る。目標を保存すると **Plan this goal** で並列作業への分解を依頼できる。
-- Every message has `data-message-id`, `data-message-role` and `data-message-status`. Consecutive completed tools in the same turn share a single expandable row. Failed, running and cancelled tools stay separate. **Stop Turn** is available during active turns with sufficient scope. Empty interrupted messages are hidden. Interrupted, failed, and empty completed turns render inline recovery banners with `button[data-turn-resume-button]` or `button[data-turn-retry-button]`. Completed workers can be archived individually via `button[data-archive-worker]` or in bulk via `button[data-cleanup-completed-workers]`. Restart-interrupted idle threads show `"Interrupted"` instead of `"Idle"`.
+- On first launch or after **New chat**, type in `main [data-welcome="true"] textarea[aria-label="Message"]`. The first send creates history. Identify the current chat by `main[data-thread-id]`.
+- **New project** needs only a name. Use **+ Add repository** and **Add this folder** for each folder, then **Make primary** to choose the default. Examples populate a draft. Save a goal and select **Plan this goal** to request parallel work.
+- Every message has `data-message-id`, `data-message-role` and `data-message-status`. Consecutive completed tools in the same turn share a single expandable row. Failed, running and cancelled tools stay separate. **Stop Turn** is available during active turns with sufficient scope. Empty interrupted messages are hidden. Interrupted, failed, and empty completed turns render inline recovery banners with `button[data-turn-resume-button]` or `button[data-turn-retry-button]`. Completed workers can be archived individually via `button[data-archive-worker]` or in bulk via `button[data-cleanup-completed-workers]`. Restart-interrupted idle threads show `"Interrupted"` instead of `"Idle"`. Locate individual messages with `[data-message-id]`.
 - **Project progress** shows work in progress, queued work, and items that need attention. When no such items remain, only active Arena comparison buttons are shown. Select a task to open its thread, **Changes** to review it in place, or **Compare** for an Arena. Chat shows up to two active comparisons, counting the action above the composer. **View all … comparisons in Tasks** opens the full queue.
 - **Inbox** counts outstanding human decisions for this project independently of the coordinator's machine queue. The main composer suggests one action at a time. The priority order is approval, usage limit, input, comparison, task review, and proposed updates.
 
 ## How to get to it
 
-1. 初回は `/` で未所属の下書きを開く。サイドバーを開くには **Toggle projects** を押す。
+1. Open `/` to start an unfiled draft. Use **Toggle projects** to open the sidebar.
 2. Enter text in **Message**. Shift+Enter adds a newline. Enter sends after IME composition ends.
 3. Scroll up while streaming. The timeline holds the reading position until **Latest** or scrolling to the bottom resumes following.
-4. **Add to project** → 既存の Project → **Add chat** を選ぶ。履歴を確認し、**Open Coordinator** で管理用の会話へ移る。下書きを入力し、進捗から変更を開いて **Review changes in** を切り替えても下書きと `main[data-thread-id]` が変わらないことを確認する。
-5. Use **New worker** under Workers and add a thread. The worker count matches the rows in `section[aria-label="Workers"]` and the new conversation receives focus.
+4. Choose **Add to project**, select a project and click **Add chat**. Check history, open the Coordinator and type a draft. Switching the review target in Changes must preserve the draft and `main[data-thread-id]`.
+5. Use **New worker** under Workers, fill `#new-worker-title` and add a thread. The count in `[data-worker-count]` matches the Worker rows in `section[aria-label="Workers"]` and the new conversation receives focus.
 6. Switch projects and reload in the same tab. Check that the saved selection and draft return and subscriptions settle. A stale snapshot cannot switch back to the previous project.
 
-## チャットの移動確認
+## Moving chats
 
-1. 未所属で送信し、返信完了後に **Add to project** → **New project** を選ぶ。先頭行から提案された名前を編集し、**Create & move** で作成する。
-2. プロジェクトの **New chat in …** で別のチャットを作り、**Move chat** → **Remove from project** → **Remove** を選ぶ。別の端末で開いていた場合も表示が重複しないことを確認する。
-3. サイドバーの `[data-chat-item="true"]` を既存のプロジェクトにドロップする。再読み込み後も同じ会話・選択・履歴が残る。実サーバーへのローカル接続では **Inbox → Chat files** に同じフォルダが表示される。
-4. Bombadil は `exercisesUnfiledChat` と `exercisesAddChatToProject` で発話と応答のある未所属・所属済みチャットを探索する。`chatsAreUniqueAndSeparateFromWorkers` で重複と Worker 欄への混入を検査する。
+1. After an unfiled chat receives a reply, select **Add to project → New project**. Edit the name suggested from the first line and choose **Create & move**.
+2. Create another chat in a project. Select **Move chat → Remove from project → Remove**. Check for duplicates on a second device.
+3. Drop `[data-chat-item="true"]` onto an existing project. Reload and verify selection and history. On a local server check that **Inbox → Chat files** shows the same folder.
+4. Bombadil exercises both flows with `exercisesUnfiledChat` and `exercisesAddChatToProject`. `chatsAreUniqueAndSeparateFromWorkers` detects duplicates and chats listed as Workers.
 
-## アーカイブとゴミ箱
+## Archive and trash
 
-1. チャットの **Chat actions for …** またはプロジェクトの **Project actions for …** を開く。**Rename** で空白のみの名前を保存できないこと、日本語の名前で保存して再接続後も反映されることを確認する。
-2. **Archive** で非表示にした項目を、サイドバー下部の **Archive** から **Restore** する。履歴が残り、一覧に項目が重複しないことを確認する。実行中は非表示の操作が無効になる。
-3. **Move to trash** の確認画面をキャンセルして変更がないことを確認する。テスト用の項目で確定し、**Trash** に期限が出ること、**Restore** で元に戻ることを確認する。
-4. テスト用のプロジェクトで **Keep chats** と **Move chats to trash too** の両方を試す。前者は未所属へ移り、後者はプロジェクトを復元すると所属が戻る。ローカルの Git リポジトリと作業ファイルは両方の操作で残る。
-5. Bombadil の `libraryActionsAreSafe` は Worker 欄にチャット用メニューが出ないことを検査する。プロジェクトの削除確認を開いた際は、チャットの扱いが二択で片方だけ選択されていること、復元期間とファイルが残る旨の説明があることも検査する。
+1. Open chat or project actions. Rename rejects whitespace alone and preserves Japanese names across reconnects.
+2. Archive an idle item and restore it from **Archive**. Check history and uniqueness. Active items cannot be archived.
+3. Cancel **Move to trash** and verify nothing changes. Confirm with a test item, check the deadline in Trash and restore it.
+4. Try both project deletion options. Kept chats become unfiled. Chats trashed together return to the restored project. Both options preserve local repositories and files.
+5. `libraryActionsAreSafe` checks that Workers lack chat menus and that deletion offers two mutually exclusive choices, explains retention and preserves files.
 
-## リポジトリの接続確認
+## Repository connections
 
-1. **New project** で名前だけを入力し、Coordinator と Git なしの Worker が使えることを確認する。
-2. **Settings** の `section[aria-label="Repositories"]` で **Connect repository** から2件接続する。**Make primary** を選び、既定表示が1件だけであることを確認する。
-3. **New worker** の **Worker target** で既定以外を指定する。**Workspace · No Git** を選んだ別の Worker には Git 差分と PR 操作を表示しない。
-4. 対象を **Disconnect** して確認ダイアログで確定する。その Worker は送信できず、元のパスの同じチェックアウトを再接続すると送信できる。別のクローンへの差し替えや識別情報のない旧接続では元の Worker を再開しない。既存の Workspace の Worker には影響しない。
-5. **New worker** と `/ASK` の下書きで同じ接続先を明示的に選び、最後の接続を外す。両方の下書きで **Workspace · No Git** を選び直せる。作業完了後、**Changes** に要約が表示され、Git 操作は表示されない。
-6. 切断済みの Worker で通常の送信と `/fork` が無効なことを確認する。`/btw` と `/ask` は **Task target** で Workspace を選べる。別のリポジトリを接続すると、そのリポジトリを指定して `/arena` を開始できる。元の Worker の作業先は変わらない。続けて元の接続先も再接続すると、サイドバーと会話ヘッダーの両方で **Disconnected repository** が元のリポジトリ名に変わり、通常の送信を再開できる。
-7. リポジトリのあるプロジェクトで **New worker** のタイトルを入力し、別プロジェクトへ移動してから戻る。読み込み中は **Add** と Enter で送信できない。読み込み後は下書きが残り、既定のリポジトリと **Isolated Git Worktree** が選択されている。
+1. Create a project by name alone. Check its Coordinator and a Worker without Git.
+2. In Settings, connect two repositories under `section[aria-label="Repositories"]`. Use **Make primary** and check that exactly one is primary.
+3. Select a non-default target for a new Worker. A second Worker using **Workspace · No Git** should have no Git diff or PR controls.
+4. Disconnect the target and confirm. Sending resumes only after reconnecting the same checkout at the original path. A different clone or missing legacy identity cannot resume it. Workspace Workers remain available.
+5. Select the same repository in new Worker and `/ASK` drafts. Disconnect the last repository and reselect Workspace in both drafts. After completion, Changes shows a summary without Git controls.
+6. A disconnected Worker blocks ordinary sends and `/fork`. Target Workspace for `/btw` or `/ask`, or another connected repository for `/arena`. The original target stays unchanged. Reconnect it and check both sidebar and header replace **Disconnected repository** with its name and sending resumes.
+7. Enter a Worker title in `#new-worker-title`, switch projects and return. Add and Enter are disabled during loading. Check the draft, default repository and isolated Worktree selection afterward.
 
 ## Driving it with harness
 
@@ -66,9 +68,9 @@
 - **XSS link guard**: `parseInlineMarkdown` only permits `https://`, `http://`, and `mailto:`. Any `javascript:`, `vbscript:`, or `data:text/html` link stays plain text.
 - **Reload / mount window**: Right after initial navigation or `Reload`, WebSocket status transitions from `connecting` to `connected`. Actions keep `[1, "Wait"]` in `weighted([...])` and connection convergence uses `always(now(...).implies(eventually(...).within(5, "seconds")))`.
 
-## 画像とファイルの送信
+## Sending images and files
 
-1. 新規チャットと既存の Coordinator・Worker で `button[aria-label="Attach files"]` から複数ファイルを選択する。390px 幅でチップと削除ボタンが画面内に収まることを確認する。
-2. PC で履歴にファイルをドロップし、入力欄に画像を貼り付ける。文字列の貼り付けは本文に入る。SVG には画像プレビューが付かない。
-3. `button[aria-label^="Remove "]` で個別削除し、転送完了後に本文を空にして Enter または Send で送信する。再読み込み後も `[data-message-role="user"]` 内に画像と一般ファイルのチップが表示される。
-4. 11 件または合計 50 MiB 超の選択で入力欄にエラーが表示される。supervisor では操作できない。
+1. Use `button[aria-label="Attach files"]` to attach multiple files to a new chat and existing Coordinator and Worker threads. At 390 px check chips and removal buttons fit.
+2. Drop files onto desktop history and paste an image into the composer. Plain text goes into the body. SVG files have no image preview.
+3. Remove one file with `button[aria-label^="Remove "]` and send the rest with an empty body after upload using Enter or Send. Reload and check image and file chips in `[data-message-role="user"]`.
+4. Selecting 11 files or over 50 MiB in total shows a composer error. Supervisor mode blocks attachments.

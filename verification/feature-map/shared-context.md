@@ -1,3 +1,5 @@
+English | [日本語](./ja/shared-context.md)
+
 # Shared Context & Autonomous Loop Guard
 
 ## Sub-features
@@ -24,12 +26,12 @@
   - Seed fixture includes `sharedContext` (`overallVersion: 2`) with `goal` v1, `architecture` v1 (`#sync-spine`), `decisions` entry `entry-dec-01`, `discoveries` entry `entry-disc-01`, and two pending Worker proposals (`prop-seed-01`, `prop-seed-02`).
 - **Scenario 1 — Review Worker proposals**:
   1. Open **Context**, then expand **Suggested updates**.
-  2. Click `"Accept"` or `"Reject"` inside `section[aria-label="Worker Proposals Queue"]`.
+  2. Click `"Accept"` or `"Reject"` inside `section[aria-label="Worker Proposals Queue"]`. Identify the proposal and read its status using `[data-proposal-id]`, `data-proposal-status`.
   3. Confirm `harness-server.mjs` increments `context_proposals_reviewed`, broadcasts `context.proposalUpserted` (and `context.entryAppended` / `context.docUpdated` on accept), and moves the card into `"Reviewed Proposals"` (`data-proposal-status="accepted" | "rejected"`).
 - **Scenario 2 — Append decision/discovery entry**:
-  1. Click `"Decisions"` or `"Discoveries"` inside `fieldset[aria-label="Context Document Selector"]`.
+  1. Click `"Decisions"` or `"Discoveries"` inside `fieldset[aria-label="Context Document Selector"]`. Identify the document with `[data-context-doc]`.
   2. Fill `input[aria-label="Context Entry Title"]` and `textarea[aria-label="Context Entry Body"]`, then click `"Append Entry"`.
-  3. Confirm `harness-server.mjs` increments `context_entries_appended`, broadcasts `context.entryAppended`, and renders a new `article[data-context-entry-id]`.
+  3. Confirm `harness-server.mjs` increments `context_entries_appended`, broadcasts `context.entryAppended`, and renders a new `article[data-context-entry-id]`. Identify the entry with `[data-context-entry-id]`.
 
 ## Invariants & Gotchas
 

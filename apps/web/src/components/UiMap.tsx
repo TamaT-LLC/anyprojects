@@ -1,6 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
-import { t as tr } from "../i18n/index.js";
-import type { buildUiMap } from "../ui-map.js";
+import { locale, t as tr } from "../i18n/index.js";
+import { type buildUiMap, localizedTitle } from "../ui-map.js";
 
 export function UiMap(props: {
   map: ReturnType<typeof buildUiMap>;
@@ -80,7 +80,7 @@ export function UiMap(props: {
         keyed
         fallback={
           <div class="um-hint">
-            <p>画面を選ぶと、操作手順と移動先を確認できます。</p>
+            <p>{tr("Select a screen to see how to open it and where you can go.")}</p>
             <Show when={props.map.transitions[0]}>{(first) => routes(first().from, "from")}</Show>
           </div>
         }
@@ -100,7 +100,7 @@ export function UiMap(props: {
             <Show when={s.document}>
               {(doc) => (
                 <button type="button" onClick={() => props.openDocument(doc().id)}>
-                  {tr("Open specification ↗")}
+                  {tr("Open specification ↗")} {localizedTitle(doc(), locale())}
                 </button>
               )}
             </Show>
