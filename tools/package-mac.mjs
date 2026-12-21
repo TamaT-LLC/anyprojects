@@ -205,35 +205,62 @@ function stageAcpAdapters(run, tmpDir, appDir) {
   renameSync(deployedNodeModules, path.join(appDir, "node_modules"));
 }
 
-function isMachO(file) {
-  const header = Buffer.alloc(8);
+function isSignableSlice(header) {
+  const magic = header.readUInt32BE();
+  const little = magic === 0xcefaedfe || magic === 0xcffaedfe;
+  if (!little && magic !== 0xfeedface && magic !== 0xfeedfacf) return false;
+  const type = little ? header.readUInt32LE(12) : header.readUInt32BE(12);
+  return type !== 1 && type !== 10; // MH_OBJECT と MH_DSYM は署名対象外。
+}
+
+function isSignableMachO(file) {
+  const header = Buffer.alloc(16);
   const fd = openSync(file, "r");
   try {
     if (readSync(fd, header) !== header.length) return false;
+    const magic = header.readUInt32BE();
+    const fat64 = magic === 0xcafebabf || magic === 0xbfbafeca;
+    if (!fat64 && magic !== 0xcafebabe && magic !== 0xbebafeca) return isSignableSlice(header);
+
+    // Java の class ファイルも CAFEBABE で始まるが、続く 4 バイトはバージョン番号。
+    const little = magic === 0xbebafeca || magic === 0xbfbafeca;
+    const count = little ? header.readUInt32LE(4) : header.readUInt32BE(4);
+    if (count < 1 || count > 8) return false;
+
+    // fat_arch / fat_arch_64 の offset から各スライスの Mach-O ヘッダーを読む。
+    const arch = Buffer.alloc(fat64 ? 32 : 20);
+    for (let i = 0; i < count; i++) {
+      if (readSync(fd, arch, 0, arch.length, 8 + i * arch.length) !== arch.length) return false;
+      const offset = fat64
+        ? Number(little ? arch.readBigUInt64LE(8) : arch.readBigUInt64BE(8))
+        : little
+          ? arch.readUInt32LE(8)
+          : arch.readUInt32BE(8);
+      if (
+        Number.isSafeInteger(offset) &&
+        readSync(fd, header, 0, header.length, offset) === header.length &&
+        isSignableSlice(header)
+      ) {
+        return true;
+      }
+    }
+    return false;
   } finally {
     closeSync(fd);
   }
-  const magic = header.readUInt32BE();
-  if ([0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe].includes(magic)) return true;
-  if (magic !== 0xcafebabe && magic !== 0xbebafeca) return false;
-  // Java の class ファイルも CAFEBABE で始まるが、続く 4 バイトはバージョン番号。
-  const count = magic === 0xcafebabe ? header.readUInt32BE(4) : header.readUInt32LE(4);
-  return count >= 1 && count <= 8;
 }
 
 function discoverCode(app) {
   const binaries = [];
-  const helpers = [];
-  const frameworks = [];
+  const bundles = [];
   function walk(dir) {
     for (const name of readdirSync(dir)) {
       const entry = path.join(dir, name);
       const stat = lstatSync(entry);
       if (stat.isDirectory()) {
-        if (name.endsWith(".app")) helpers.push(entry);
-        if (name.endsWith(".framework")) frameworks.push(entry);
+        if (name.endsWith(".app") || name.endsWith(".framework")) bundles.push(entry);
         walk(entry);
-      } else if (stat.isFile() && isMachO(entry)) {
+      } else if (stat.isFile() && isSignableMachO(entry)) {
         binaries.push(entry);
       }
     }
@@ -242,12 +269,11 @@ function discoverCode(app) {
   const deepestFirst = (a, b) => b.split(path.sep).length - a.split(path.sep).length;
   return {
     binaries: binaries.sort(deepestFirst),
-    helpers: helpers.sort(deepestFirst),
-    frameworks: frameworks.sort(deepestFirst),
+    bundles: bundles.sort(deepestFirst),
   };
 }
 
-function signDeveloperId(app, identity, entitlements, { binaries, helpers, frameworks }) {
+function signDeveloperId(app, identity, entitlements, { binaries, bundles }) {
   const flags = ["--force", "--options", "runtime", "--timestamp"];
   const sign = (target, ...options) =>
     run("codesign", ...flags, ...options, "--sign", identity, target);
@@ -257,8 +283,10 @@ function signDeveloperId(app, identity, entitlements, { binaries, helpers, frame
     if (/(?:^|\/)([^/]+)\.framework\/(?:Versions\/[^/]+\/)?\1$/.test(file)) continue;
     sign(file);
   }
-  for (const helper of helpers) sign(helper, "--entitlements", entitlements);
-  for (const framework of frameworks) sign(framework);
+  for (const bundle of bundles) {
+    if (bundle.endsWith(".app")) sign(bundle, "--entitlements", entitlements);
+    else sign(bundle);
+  }
   sign(app, "--entitlements", entitlements);
 }
 
