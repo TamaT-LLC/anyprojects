@@ -234,25 +234,19 @@ it("Worker のゴミ箱操作を日英で切り替える", () => {
   expect(t("Delete {p0} permanently", { p0: "A" })).toBe("Delete A permanently");
 });
 
-it("共有ファイルプレビューの文言を日英で切り替える", () => {
+it("直接プレビューのエラーを日英で切り替える", () => {
   setLocalePreference("ja");
-  expect(t("Share snapshot")).toBe("スナップショットを共有");
-  expect(t("Preview shared file")).toBe("共有ファイルをプレビュー");
-  expect(t("No snapshot shared with this device. Share it from the Mac first.")).toBe(
-    "この端末に共有されたスナップショットはありません。閲覧するには Mac 側から先に共有してください。",
+  expect(t("This file is protected and cannot be previewed.")).toBe(
+    "保護対象のファイルはプレビューできません。",
   );
-  expect(t("Shared with {p0}", { p0: "Pixel 9" })).toBe("Pixel 9 と共有中");
-  expect(t("Snapshot from {p0} · read-only", { p0: "12:00:00" })).toBe(
-    "12:00:00 のスナップショット · 読み取り専用",
-  );
-  expect(t("Snapshot from {p0} · read-only · reconnecting", { p0: "12:00:00" })).toBe(
-    "12:00:00 のスナップショット · 読み取り専用 · 再接続中",
+  expect(t("File preview is unavailable on this connection.")).toBe(
+    "この接続ではファイルをプレビューできません。",
   );
   setLocalePreference("en");
-  expect(t("Share snapshot")).toBe("Share snapshot");
-  expect(t("Preview shared file")).toBe("Preview shared file");
-  expect(t("No snapshot shared with this device. Share it from the Mac first.")).toBe(
-    "No snapshot shared with this device. Share it from the Mac first.",
+  expect(t("This file is protected and cannot be previewed.")).toBe(
+    "This file is protected and cannot be previewed.",
   );
-  expect(t("Shared with {p0}", { p0: "Pixel 9" })).toBe("Shared with Pixel 9");
+  expect(t("File preview is unavailable on this connection.")).toBe(
+    "File preview is unavailable on this connection.",
+  );
 });

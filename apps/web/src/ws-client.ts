@@ -750,7 +750,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
   const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
   const directoryPickRequests = new Map<string, (value: PickRepositoryDirectoriesResult) => void>();
-  const [revokedSharedFileId, setRevokedSharedFileId] = createSignal<string>();
   const verificationRequests = new Map<string, (reply: VerificationReply | null) => void>();
   function requestVerification(
     target: VerificationTarget,
@@ -786,6 +785,17 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     };
     if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
       return Promise.resolve({ kind: "unavailable" });
+    }
+    if (action.kind === "open" && store.state.authContext.mode === "remote") {
+      // ネイティブの状態通知と復帰時の再購読が交差しても、同じ送信キューで open に先行させる。
+      if (
+        typeof document === "undefined" ||
+        document.hidden ||
+        !isMobileWorkspaceCurrent() ||
+        !setClientPresence(true)
+      ) {
+        return Promise.resolve({ kind: "unavailable", reason: "forbidden" });
+      }
     }
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => finish(null), 5000);
@@ -1229,6 +1239,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         hasDisconnectedOnce = false;
         store.dismissPairingTicket();
       }
+      if (typeof document !== "undefined") setClientPresence(!document.hidden);
       // Delta catch-up has no scoped completion frame, including when there are zero deltas.
       // On mobile use the existing snapshot path as a positive synchronization barrier.
       sendSubscribe(requireFreshMobileSnapshot);
@@ -1311,7 +1322,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (parsed.t === "filePreview.revoked") {
-        setRevokedSharedFileId(parsed.id);
+        // 旧クライアント向けの共有解除通知。直接プレビューには共有 ID がない。
         return;
       }
       if (parsed.t === "modelCatalog") {
@@ -1673,6 +1684,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   const onVisibilityChange = () => {
     if (typeof document === "undefined") return;
+    setClientPresence(!document.hidden);
     if (document.hidden) {
       clearResumeVerify();
       if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
@@ -2880,7 +2892,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     requestBody,
     requestVerification,
     requestFilePreview,
-    revokedSharedFileId,
     requestMediaTicket,
     openMediaTransfer,
     readMediaChunk,

@@ -2904,8 +2904,14 @@ export class WsGateway {
     const projectId = client.projectId;
     const state = this.commandQueue.getState();
     const project = state.projects[projectId];
+    const ctx = client.authContext;
+    const canReadRemote = () =>
+      ctx.mode === "remote" &&
+      client.deliveryTransport === "e2ee" &&
+      ctx.scope === "full" &&
+      client.foreground &&
+      this.resolveActiveRemoteContext(ctx.deviceId)?.scope === "full";
     if (action.kind === "open") {
-      const ctx = client.authContext;
       const allowed = () => {
         const current = this.commandQueue.getState().projects[projectId];
         return (
@@ -2915,11 +2921,7 @@ export class WsGateway {
           projectId !== CHAT_SCOPE &&
           current &&
           !isHidden(current) &&
-          (ctx.mode === "local"
-            ? client.deliveryTransport === "local"
-            : client.deliveryTransport === "e2ee" &&
-              ctx.scope === "full" &&
-              this.resolveActiveRemoteContext(ctx.deviceId)?.scope === "full")
+          (ctx.mode === "local" ? client.deliveryTransport === "local" : canReadRemote())
         );
       };
       const forbidden = { kind: "unavailable", reason: "forbidden" } as const;
@@ -2956,14 +2958,8 @@ export class WsGateway {
         .map((worktree) => worktree.worktreePath),
     ];
 
-    const ctx = client.authContext;
     if (ctx.mode === "remote") {
-      if (
-        client.deliveryTransport !== "e2ee" ||
-        ctx.scope !== "full" ||
-        !client.foreground ||
-        this.resolveActiveRemoteContext(ctx.deviceId)?.scope !== "full"
-      ) {
+      if (!canReadRemote()) {
         unavailable();
         return;
       }

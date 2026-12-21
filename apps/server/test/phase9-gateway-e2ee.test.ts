@@ -772,7 +772,6 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
         },
       },
     });
-    phone.sendFrame({ t: "clientPresence", foreground: false });
     const open = { kind: "open", projectId, path: join(rootPath, "main.ts") } as const;
     for (const [index, root] of [rootPath, folder, worktreePath].entries()) {
       const action = { ...open, path: join(root, "main.ts") };
@@ -783,6 +782,12 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
         file: { text, relativePath: "main.ts", startLine: 1, totalLines: 1, truncated: false },
       };
       expect(await localCall(`open-local-${index}`, action)).toMatchObject(expected);
+      phone.sendFrame({ t: "clientPresence", foreground: false });
+      expect(await remoteCall(phone, `background-${index}`, action)).toEqual({
+        kind: "unavailable",
+        reason: "forbidden",
+      });
+      phone.sendFrame({ t: "clientPresence", foreground: true });
       expect(await remoteCall(phone, `open-phone-${index}`, action)).toMatchObject(expected);
     }
     const denied = { kind: "unavailable", reason: "forbidden" };
@@ -797,11 +802,11 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
       },
     });
     cleanups.push(() => browser.close());
+    browser.send({ t: "clientPresence", foreground: true });
     browser.send({ t: "subscribe", projectId, liveThreads: [] });
     await browser.waitFor((f) => f.t === "snapshot");
     browser.send({ t: "filePreview.request", requestId: "direct-browser", action: open });
     expect(await browser.waitFor(result("direct-browser"))).toMatchObject({ result: denied });
-    phone.sendFrame({ t: "clientPresence", foreground: true });
     previewState.mockRestore();
     const share = {
       kind: "share" as const,
