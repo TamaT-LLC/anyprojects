@@ -86,18 +86,24 @@ export function defaultLaunchAgentPaths(
     typeof labelOrOptions === "string" ? { label: labelOrOptions } : labelOrOptions;
   const label = options.label ?? MACOS_LAUNCHD_LABEL;
   const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
-  const resolved = resolveDaemonSocketPath({
-    dataDir,
-    fileName: CONTROL_SOCKET_FILE_NAME,
-    platform: options.platform ?? "darwin",
-    ...(uid !== undefined ? { uid } : {}),
-    ...(options.fallbackRootDir !== undefined ? { fallbackRootDir: options.fallbackRootDir } : {}),
-  });
+  // Linux の直接パスは接続時の候補。長い場合の配置先はデーモンが起動後に公開する。
+  const controlSocketPath =
+    options.platform === "linux"
+      ? path.join(dataDir, CONTROL_SOCKET_FILE_NAME)
+      : resolveDaemonSocketPath({
+          dataDir,
+          fileName: CONTROL_SOCKET_FILE_NAME,
+          platform: options.platform ?? "darwin",
+          ...(uid !== undefined ? { uid } : {}),
+          ...(options.fallbackRootDir !== undefined
+            ? { fallbackRootDir: options.fallbackRootDir }
+            : {}),
+        }).socketPath;
   return {
     plistPath: path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`),
     stdoutPath: path.join(dataDir, "logs", "server.out.log"),
     stderrPath: path.join(dataDir, "logs", "server.err.log"),
-    controlSocketPath: resolved.socketPath,
+    controlSocketPath,
   };
 }
 

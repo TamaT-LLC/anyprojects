@@ -1,16 +1,33 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
-import type {
-  DaemonStatusSnapshot,
-  DesktopNotificationEvent,
-  DrainBeginParams,
-  ForceInterruptParams,
-  NotificationsPollParams,
-  NotificationsPollResult,
-  ShutdownParams,
+import {
+  type DaemonEndpointsRecord,
+  type DaemonStatusSnapshot,
+  type DesktopNotificationEvent,
+  type DrainBeginParams,
+  daemonEndpointsPath,
+  encodeControlSocketLine,
+  type ForceInterruptParams,
+  MCP_SOCKET_FILE_NAME,
+  type NotificationsPollParams,
+  type NotificationsPollResult,
+  parseControlSocketRequest,
+  resolveDaemonSocketPath,
+  type ShutdownParams,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { AutoUpdater, systemIO } from "./auto-updater.js";
@@ -887,6 +904,81 @@ describe("AnyProjectsDesktopShell", () => {
     expect(h.shownNotifications.map((n) => n.spec.title)).toContain("Live push");
 
     await shell.dispose();
+  });
+
+  it("Linux の長い dataDir で公開前から待機し、公開と再起動のたびに新しい制御ソケットへ接続する", async () => {
+    const home = mkdtempSync("/tmp/apd-");
+    const dataDir = path.join(home, "長".repeat(40));
+    const file = daemonEndpointsPath({ dataDir });
+    const uid = process.getuid?.() ?? 0;
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    try {
+      const { control, shell } = createAnyProjectsDesktopShell({
+        host: createHarness().host,
+        homeDir: home,
+        dataDir,
+        uid,
+        env: {},
+        electronExecutablePath: "/opt/AnyProjects/AnyProjects",
+        serverEntryPath: "/app/server/cli.js",
+        preloadPath: "/app/preload.cjs",
+        rendererBaseUrl: "file:///app/web/index.html",
+        applyUpdate: async () => undefined,
+      });
+      try {
+        expect(Buffer.byteLength(dataDir)).toBeGreaterThan(107);
+        await expect(control.getStatus()).rejects.toMatchObject({
+          code: "CONNECT_FAILED",
+          message: expect.stringContaining("ENOENT"),
+        });
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        for (const epoch of ["first", "second"]) {
+          const tempSocketDir = mkdtempSync(path.join(home, "ap-"));
+          const options = { platform: "linux", dataDir, tempSocketDir };
+          const record: DaemonEndpointsRecord = {
+            version: 1,
+            pid: process.pid,
+            epoch,
+            updatedAt: Date.now(),
+            tempSocketDir,
+            controlSocketPath: resolveDaemonSocketPath(options).socketPath,
+            mcpSocketPath: resolveDaemonSocketPath({ ...options, fileName: MCP_SOCKET_FILE_NAME })
+              .socketPath,
+          };
+          const server = createServer((socket) => {
+            createInterface({ input: socket }).on("line", (line) => {
+              const request = parseControlSocketRequest(line);
+              if (request?.method === "status")
+                socket.write(
+                  encodeControlSocketLine({
+                    kind: "response",
+                    id: request.id,
+                    method: "status",
+                    ok: true,
+                    result: makeStatus({ buildId: epoch }),
+                  }),
+                );
+            });
+          });
+          try {
+            server.listen(record.controlSocketPath);
+            await once(server, "listening");
+            chmodSync(record.controlSocketPath, 0o600);
+            writeFileSync(`${file}.tmp`, JSON.stringify(record), { mode: 0o600 });
+            renameSync(`${file}.tmp`, file);
+            await expect(control.getStatus()).resolves.toMatchObject({ buildId: epoch });
+          } finally {
+            await control.close();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+          }
+        }
+      } finally {
+        await shell.dispose();
+      }
+    } finally {
+      platform.mockRestore();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("reloads the renderer URL when <dataDir>/local-ws.token rotates after daemon restart", async () => {

@@ -1485,10 +1485,10 @@ export function createAnyProjectsDesktopShell(
     socketPath: paths.controlSocketPath,
     ...(process.platform === "linux"
       ? {
-          createSocket: (fallback: string) =>
-            createConnection(
-              linuxControlPath(dataDir, env["XDG_RUNTIME_DIR"], options.uid, fallback),
-            ),
+          createSocket: (fallback: string) => {
+            const target = linuxControlPath(dataDir, env["XDG_RUNTIME_DIR"], options.uid, fallback);
+            return target ? createConnection(target) : null;
+          },
         }
       : {}),
   });

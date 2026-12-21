@@ -1,5 +1,14 @@
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
+import {
+  CONTROL_SOCKET_FILE_NAME,
+  daemonEndpointsPath,
+  MAX_UNIX_SOCKET_PATH_BYTES_LINUX,
+  parseDaemonEndpoints,
+  utf8ByteLength,
+} from "@anyprojects/contracts";
+
+const fits = (file: string) => utf8ByteLength(file) <= MAX_UNIX_SOCKET_PATH_BYTES_LINUX;
 
 function owned(file: string, uid: number, kind: "socket" | "directory" | "file") {
   try {
@@ -11,7 +20,7 @@ function owned(file: string, uid: number, kind: "socket" | "directory" | "file")
         ? stat.isSocket()
         : kind === "directory"
           ? stat.isDirectory()
-          : stat.isFile())
+          : stat.isFile() && stat.size <= 4096)
     );
   } catch {
     return false;
@@ -25,15 +34,14 @@ export function linuxControlPath(
   uid: number,
   fallback: string,
 ) {
-  const run = path.join(dataDir, "run");
-  const manifest = path.join(run, "endpoints.json");
+  const manifest = daemonEndpointsPath({ dataDir });
+  const run = path.dirname(manifest);
   if (owned(run, uid, "directory") && owned(manifest, uid, "file")) {
     try {
-      const { controlSocketPath: file } = JSON.parse(readFileSync(manifest, "utf8"));
+      const file = parseDaemonEndpoints(readFileSync(manifest, "utf8"))?.controlSocketPath;
       if (
-        typeof file === "string" &&
-        path.isAbsolute(file) &&
-        path.basename(file) === "control.sock" &&
+        file &&
+        path.basename(file) === CONTROL_SOCKET_FILE_NAME &&
         owned(path.dirname(file), uid, "directory") &&
         owned(file, uid, "socket")
       )
@@ -42,10 +50,12 @@ export function linuxControlPath(
       /* 起動途中の記録は次回の接続で再確認する。 */
     }
   }
-  if (runtime && path.isAbsolute(runtime) && owned(runtime, uid, "directory")) {
-    const dir = path.join(runtime, "anyprojects");
-    const socket = path.join(dir, "control.sock");
-    if (owned(dir, uid, "directory") && owned(socket, uid, "socket")) return socket;
+  const root = runtime?.trim();
+  if (root && path.isAbsolute(root) && owned(path.resolve(root), uid, "directory")) {
+    const dir = path.join(root, "anyprojects");
+    const socket = path.join(dir, CONTROL_SOCKET_FILE_NAME);
+    if (fits(socket) && owned(dir, uid, "directory") && owned(socket, uid, "socket")) return socket;
   }
-  return fallback;
+  // 上限を超えたパスを connect に渡すと切り詰められて別のソケットに接続し得る。
+  return fits(fallback) ? fallback : null;
 }
