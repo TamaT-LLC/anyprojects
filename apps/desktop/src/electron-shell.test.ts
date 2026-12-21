@@ -1466,6 +1466,140 @@ describe("createElectronHost", () => {
     }
   });
 
+  it("falls through to the embedded 1x/2x buffer when createFromPath returns an empty NativeImage", () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-tray-empty-"));
+    try {
+      const webDir = path.join(tmpRoot, "web");
+      mkdirSync(webDir, { recursive: true });
+      const iconPath = path.join(webDir, TRAY_ICON_TEMPLATE_FILENAME);
+      writeFileSync(iconPath, "corrupt-or-unreadable-png");
+
+      const loadedPaths: string[] = [];
+      const emptyTemplateFlags: boolean[] = [];
+      const fallbackBufferCalls: {
+        buffer: Buffer;
+        options?: {
+          readonly width?: number;
+          readonly height?: number;
+          readonly scaleFactor?: number;
+        };
+      }[] = [];
+      const fallbackRepCalls: {
+        readonly scaleFactor: number;
+        readonly width?: number;
+        readonly height?: number;
+        readonly buffer?: Buffer;
+      }[] = [];
+      const fallbackTemplateFlags: boolean[] = [];
+      const trayImages: unknown[] = [];
+      const trayTitles: string[] = [];
+
+      const emptyFromPathImage: ElectronNativeImageLike = {
+        isEmpty: () => true,
+        setTemplateImage: (flag) => {
+          emptyTemplateFlags.push(flag);
+        },
+      };
+
+      const embeddedImage: ElectronNativeImageLike = {
+        isEmpty: () => false,
+        setTemplateImage: (flag) => {
+          fallbackTemplateFlags.push(flag);
+        },
+        addRepresentation: (options) => {
+          fallbackRepCalls.push(options);
+        },
+      };
+
+      const host = createElectronHost({
+        app: {
+          whenReady: async () => undefined,
+          on: () => undefined,
+          quit: () => undefined,
+          requestSingleInstanceLock: () => true,
+          getAppPath: () => tmpRoot,
+          isPackaged: true,
+        },
+        ipcMain: { handle: () => undefined, removeHandler: () => undefined },
+        BrowserWindow: class {
+          readonly webContents = { send: () => undefined };
+          show() {}
+          hide() {}
+          focus() {}
+          isDestroyed() {
+            return false;
+          }
+          async loadURL() {}
+          on() {}
+        },
+        Tray: class {
+          constructor(image: unknown) {
+            trayImages.push(image);
+          }
+          setTitle(title: string) {
+            trayTitles.push(title);
+          }
+          setToolTip() {}
+          setContextMenu() {}
+          destroy() {}
+        },
+        Menu: { buildFromTemplate: (items: unknown[]) => items },
+        nativeImage: {
+          createEmpty: () => ({ isEmpty: () => true }),
+          createFromPath: (imagePath: string) => {
+            loadedPaths.push(imagePath);
+            return emptyFromPathImage;
+          },
+          createFromBuffer: (buffer, options) => {
+            fallbackBufferCalls.push({ buffer, ...(options ? { options } : {}) });
+            return embeddedImage;
+          },
+        },
+        Notification: class {
+          static isSupported() {
+            return true;
+          }
+          on() {}
+          show() {}
+        },
+        dialog: {
+          showMessageBox: async () => ({ response: 0 }),
+          showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+        },
+      });
+
+      const tray = host.createTray();
+      expect(loadedPaths).toEqual([iconPath]);
+      expect(emptyTemplateFlags).toEqual([]);
+      expect(fallbackBufferCalls).toHaveLength(1);
+      expect(
+        fallbackBufferCalls[0]?.buffer.equals(Buffer.from(TRAY_ICON_1X_PNG_BASE64, "base64")),
+      ).toBe(true);
+      expect(fallbackBufferCalls[0]?.options).toEqual({ width: 18, height: 18, scaleFactor: 1 });
+      expect(fallbackRepCalls).toHaveLength(1);
+      expect(fallbackRepCalls[0]).toMatchObject({ scaleFactor: 2, width: 36, height: 36 });
+      expect(
+        fallbackRepCalls[0]?.buffer?.equals(Buffer.from(TRAY_ICON_2X_PNG_BASE64, "base64")),
+      ).toBe(true);
+      expect(fallbackTemplateFlags).toEqual([true]);
+      expect(trayImages).toEqual([embeddedImage]);
+
+      tray.render(
+        {
+          title: "2",
+          tooltip: "AnyProjects — Running",
+          badge: null,
+          severity: "normal",
+          menu: [],
+        },
+        () => undefined,
+      );
+      expect(trayTitles).toEqual([""]);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it("keeps macOS tray template PNG assets byte-identical to embedded fallbacks and strictly black+alpha RGBA", () => {
     const publicDir = fileURLToPath(new URL("../../web/public", import.meta.url));
     const png1x = readFileSync(path.join(publicDir, "anyprojectsTrayTemplate.png"));
