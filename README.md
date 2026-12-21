@@ -1,3 +1,5 @@
+English | [日本語](./README.ja.md)
+
 # AnyProjects (`anyprojects` / `anyp`)
 
 **AnyProjects** is a local-first, multi-agent orchestration control plane that brings the best of **Claude Projects** and **Cursor Projects** to *any* coding agent speaking the **Agent Client Protocol (ACP)** — using the local CLI subscriptions you already have.
@@ -18,24 +20,30 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 
 - **Heterogeneous Coordinator & Worker Fleet**: Assign a frontier planner as your non-blocking, read-only **Coordinator**, delegate large-context exploration to **Grok Build**, run parallel feature implementations across **Codex** and **Claude**, and cross-review PRs with **Antigravity** — with routing presets (`balanced`, `fast`, `thorough`) and cross-family independent review.
 - **`/fork` Arena & Interactive Preview Comparison**: Branch from an identical invisible Git checkpoint ref and shared context snapshot into 2–4 engines simultaneously, compare live sandboxed previews (`<hex>.localhost`), summaries, and diffs side-by-side, and adopt the winner via merge or `gh pr create`.
-- **Instant `/btw` Side-Threads & Reminders**: Spin off tangential fixes or read-only questions into isolated Git worktrees via a deterministic Brief Packet without blocking the Coordinator's main conversation, and snooze threads with wall-clock Reminders.
+- **Instant `/btw` Side-Threads & Reminders**: Use a deterministic Brief Packet to spin off fixes in isolated Git Worktrees or ask read-only questions without blocking the Coordinator's main conversation, and snooze threads with wall-clock Reminders.
 - **Zero-Conflict Parallelism**: Invisible temporary-index Git checkpoint refs (`refs/anyprojects/checkpoints/<thread>/<turn>`) enable uncommitted-aware `git merge-tree` conflict detection across active workers.
 - **Event-Sourced Control Plane + Fine-Grained SolidJS UI**: Built on a strictly pure TypeScript orchestrator (`decide`/`apply`), 3-tier persistence (Durable SQLite Event Log / In-Flight Journal / Ephemeral Offset Stream), role-scoped `mcp.sock` + desktop `control.sock` (`0600`) separation, an independent `launchd` daemon (`ELECTRON_RUN_AS_NODE=1`) with native lifeline-pipe process shims, and a zero-flicker SolidJS frontend wrapped in a thin Electron shell.
 - **Tailscale Remote Supervision & Untrusted-Gated Subscriptions**: Pair remote devices with SHA-256 hashed tokens (`supervisor` read + approve/deny by default, optional `full` scope) and automate GitHub PR/CI, Slack Socket Mode, and Cron triggers behind a mandatory human approval gate for `untrusted` turns.
+- **Permission modes** let Workers and Chats inherit project settings or override them per thread. Choose `standard`, `auto_worktree` or `auto_trusted`. Compare defaults to `auto_trusted` and supports inline and bulk approvals for trusted requests.
+- **Verify** in the right pane brings together Depgraph, TLA+, Lean 4, Bombadil and UI Map. Zoom and pan SVG state diagrams and proof trees.
+- **Mobile and remote Compare** displays images and renders interactive HTML in sandboxed `srcdoc` frames over the existing connection without opening another port.
+- **Subscriptions** include starter recipes, Cron presets and **Run now** for schedules.
+- **Desktop updates** detect replacement of `/Applications/AnyProjects.app` and verify checksums and signatures of GitHub Releases. The daemon drains active work before restarting.
+- **English and Japanese** follow your system language on web, mobile and in the macOS tray and notifications. Switch instantly under **Settings → General**.
 
 ---
 
-## チャットの始め方
+## Getting Started with Chats
 
-初回は **Message** にそのまま入力して送信できます。履歴には最初の発話から付けたタイトルが表示されます。別の話題を始めるときは **New chat** を押します。
+Type in **Message** and send. The first message supplies the history title. Choose **New chat** for another topic.
 
-あとから **Add to project** で既存のプロジェクトを選ぶか、その場で新しく作れます。履歴とチャット専用のファイルは移動後も残ります。ローカルでファイルの保存先を確認するには **Inbox → Chat files** を開きます。プロジェクトを離れると、前のプロジェクトでの会話を次の応答に自動で渡さなくなります。
+Use **Add to project** to choose or create a project later. Your history and private chat files stay available. On a local connection, open **Inbox → Chat files** to find their location. Leaving a project stops earlier project conversations from being included automatically in the next response.
 
-## プロジェクトとリポジトリ
+## Projects & Repositories
 
-**New project** は名前だけで始められます。Git を使う場合は **Local repository path** とベースブランチを指定します。作成後も **Settings → Repositories** から接続を追加、変更、切断できます。
+Start a **New project** with just a name. For Git, enter a **Local repository path** and base branch. Add, change or disconnect repositories later in **Settings → Repositories**.
 
-たとえば Web と API の2件を接続し、実装はそれぞれのリポジトリに、調査は **Workspace · No Git** に割り当てられます。既定を変更しても既存の Worker の作業先は変わりません。詳しくは[作業の始め方](./docs/01-product-spec.md#31-作業を始める)を参照してください。
+For example, connect separate Web and API repositories, assign implementation to each and use **Workspace · No Git** for research. Changing the default leaves existing Workers in place. See [Getting started](./docs/en/01-product-spec.md#31-getting-started).
 
 ## Supported ACP Backends
 
@@ -66,7 +74,7 @@ verification/
   feature-map/     # User-facing UI behavior & ARIA selector ledger
 ```
 
-See [docs/README.md](./docs/README.md) for the complete product, data model, ACP/MCP protocol, and frontend sync specifications (Phases 0–5 complete).
+See [docs/en/README.md](./docs/en/README.md) for the complete product, data model, ACP/MCP protocol, and frontend sync specifications.
 
 ---
 
@@ -99,7 +107,7 @@ pnpm probe:acp                 # Live ACP capability probe against locally insta
 
 ## Contributing
 
-External pull requests require a linked issue first. See [CONTRIBUTING.md](./CONTRIBUTING.md) (English / 日本語) before opening a PR.
+External pull requests require a linked issue first. See [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a PR.
 
 ---
 

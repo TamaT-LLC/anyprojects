@@ -1,3 +1,5 @@
+[English](./en/04-frontend-sync-and-roadmap.md) | 日本語
+
 # 04. WebSocket 同期プロトコル・SolidJS Store・実装ロードマップ
 
 ## 1. WebSocket 同期プロトコルとサーバー不変条件
@@ -44,14 +46,14 @@
   * `{ t: "stream", mid, off, text }`: クライアントが `liveThreads` で購読宣言している表示中スレッドの進行中メッセージにのみ配信する。非表示 Worker の稼働プレビューは 1Hz の軽量サマリ更新のみとする。
   * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
   * `{ t: "body", mid, text }`: 万一クライアント側で `text.length !== len` が発生した際の自己修復レスポンス。
-  * `{ t: "arenaPreview", requestId, arenaId, previews }` で各案の `threadId` と `kind` を返す。`site`・`image` のときは一時 URL、入口の相対パス `entry`、更新時刻 `modifiedAt` を含む。`unavailable` のときは `reason` で Worktree なし、ビルド待ち、成果物なし、読み取り不可を区別する。
+  * `{ t: "arenaPreview", requestId, arenaId, previews }` で各案の `threadId` と `kind` を返す。`site`・`image` のときはローカルでは一時 URL、リモートでは `srcdoc` または `dataUrl`、入口の相対パス `entry`、更新時刻 `modifiedAt` を含む。`unavailable` のときは `reason` で Worktree なし、ビルド待ち、成果物なし、読み取り不可、サイズ超過を区別する。
   * `{ t: "mediaTicket", requestId, url, expiresAt }` / `{ t: "mediaOpened", requestId, transferId, mimeType, totalBytes, sha256 }` / `{ t: "mediaChunk", requestId, transferId, offset, dataBase64Url, eof }` / `{ t: "mediaError", requestId, code, message }`: [Media Artifact 配信](./02-backend-and-data-spec.md#7-media-artifact-cas-と成果物メディア配信) 用の応答フレーム。スナップショット（スレッド・検証 Run ごとに直近最大 50 件、過去分はページング取得）にはサーバーが決定した `mediaDeliveryMode: "direct_http" | "e2ee_chunk"` を含め、`delta` の `ProjectionOp` として `mediaArtifact.recorded` / `mediaArtifact.evicted` を配信する。
   * `{ t: "mobile.pairingTicketIssued", commandId, qrPayload }`: `IssueMobilePairingTicket` を発行したローカル接続にのみ返すワンタイム QR ペアリング情報。
   * `{ t: "system", event }`: `DeviceTokenIssued` / `DeviceTokenRevoked` / `TailscaleStatusUpdated` / `DaemonDrainChanged` / `CompanionTransportStatusUpdated` / `CompanionRoutesUpdated` のデーモン全体イベント。
 * **Client -> Server (`ClientFrame`)**:
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
-  * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` はローカル限定の一時的な要求。遅れて届いた古い応答・解放要求は無視する。
+  * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` は一時的な要求。待ち受けポートを開くのはローカル接続だけ。遅れて届いた古い応答・解放要求は無視する。
   * `{ t: "media.issueTicket", requestId, target }`（`local` / `direct_remote` 専用、`e2ee` ではサーバー拒否）および `{ t: "media.open", requestId, artifactId, preferMp4? }` / `{ t: "media.readChunk", requestId, transferId, offset, length }` / `{ t: "media.close", transferId }`（`e2ee` チャンク転送用、リモートの `supervisor` スコープでも閲覧可）。
   * `{ t: "clientPresence", foreground }`: モバイルシェル等のフォアグラウンド／バックグラウンド状態をサーバーへ通知し、Push 配信抑止の判断に用いる。
   * `{ t: "command", commandId, payload }`（ユーザー発話時はクライアント生成の ULID をそのまま正式 `messageId` 兼冪等キーとして渡す）
@@ -80,7 +82,7 @@
 * **差分レビュー**では Git 接続のある対象スレッドに `requestDiff` を送り、会話の `liveThreads` はそのまま維持する。接続変更と再接続時のスナップショットのどちらでも、既定が変わった Coordinator と接続を失った Worker の古い差分を破棄する。`repoId` がない応答は取得失敗として扱い、直前に取得した差分を保持して再取得を案内する。
 
 * **Arena のプレビュー** は [接続中だけ有効な配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) を使う。URL はコンポーネント内だけに置き、Store や `sessionStorage` に保存しない。プレビュー応答は現在の要求と比較 ID が一致し、形式検査を通過したときだけ表示する。8秒で応答がなければ解放し、要約から作業を続けられる。
-* iframe は `sandbox="allow-scripts"` と `referrerpolicy="no-referrer"` を指定し、初めて表示されるときに読み込む。表示モードやペイン幅の切り替えでは同一の iframe を維持する。同期対象は管理下のページのみ。送信元ウィンドウと不透明な Origin を確認し、0〜1 の有限なスクロール率だけを相手へ渡す。手動で添付できるのは `localhost`、`127.0.0.1`、`[::1]` のポート付き HTTP(S) URL に限る。認証情報・クエリ・フラグメント、UI・デーモンや他案と同じポートは拒否する。
+* iframe は `sandbox="allow-scripts"` と `referrerpolicy="no-referrer"` を指定し、初めて表示されるときに読み込む。表示モードやペイン幅の切り替えでは同一の iframe を維持する。同期対象は管理下のページのみ。送信元ウィンドウと不透明な Origin を確認し、0〜1 の有限なスクロール率だけを相手へ渡す。ローカルで手動で添付できるのは `localhost`、`127.0.0.1`、`[::1]` のポート付き HTTP(S) URL に限る。認証情報・クエリ・フラグメント、UI・デーモンや他案と同じポートは拒否する。
 * **会話履歴** のグループ化は ID、発話の境界とツール状態から計算する。メッセージ本文のコピーを作らず、ストリーム更新で表示グループを作り直さない。
 * **成果物メディアの再生と RAM-only ライフサイクル**:
   * Direct HTTP 経路で `<video>` 視聴中に短命チケットが期限切れ（`403`）になった場合は、`currentTime` と再生状態を保持したまま新チケットを再取得して再開する。
@@ -92,6 +94,12 @@
 * 閉じられた確定済みブロック（段落・完了したコードブロック）はメモ化して再パースせず、末尾の進行中ブロック1つだけを再パースする。
 * コードブロックは等幅フォント・固定 `line-height` のプレーンテキストとして即座に高さを確定描画し、Web Worker 上の Shiki が生成したトークン色情報（CSS クラス／インラインカラー）のみを後から非同期適用する（行高が変わらないためレイアウトシフトゼロ）。
 * インライン画像構文 `![alt](path)` はリンク構文より先に評価し、`(turnId, relativePath)` が当該ターンの登録済み `MediaArtifact` に一致する場合のみ `artifactId` に固定解決して `width` / `height` 付きで描画する（外部 `http(s)://` 画像の自動取得は行わずテキスト／リンク扱いに留める）。
+
+### 2.3 言語設定と検証画面
+
+Web、モバイル、macOS のトレイと通知は `system` を既定に OS・ブラウザーの言語に追従する。設定の「一般」で `ja` / `en` に即時切替できる。辞書のキーとプレースホルダーを日英で揃え、HTML の `lang` とデスクトップ設定を同期する。日本語でも Tasks、Task Board、Context、Shared Context の表記を保つ。
+
+右ペインの Verify とモバイルの Work から Depgraph、TLA+、Lean 4、Bombadil と UI Map を開く。状態遷移図と証明木は SVG で描画し、拡大画面でズームとパンを提供する。
 
 ---
 

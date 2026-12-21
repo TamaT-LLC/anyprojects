@@ -1,0 +1,178 @@
+English | [日本語](../01-product-spec.md)
+
+# 01. Product, features and UI
+
+## 1. Overview
+
+**AnyProjects** is a local-first control plane. It connects locally installed coding agents authenticated with the developer's subscriptions (**Claude Code / OpenAI Codex / Google Antigravity / xAI Grok Build**) through **ACP (Agent Client Protocol)** so they can collaborate in one project.
+
+* **CLI** — `anyprojects` (alias `anyp`)
+* **Platform** — macOS first, with a resident `launchd` daemon, Electron desktop shell and Web UI.
+
+---
+
+## 2. Core features
+
+### 2.1 Coordinating Workers across engines
+* A **Chat** can start independently and belongs to at most one Project. Each Project owns any number of Chats and repositories, one persistent **Coordinator Thread**, Tasks and Shared Context.
+* A Chat can edit files in its own folder and, while filed, consult project information and repository summaries. The Coordinator launches Workers and manages tasks.
+* When repositories are connected, one is the default. The Coordinator follows it. Each Worker stays bound to the repository or Git-free **Workspace** selected at creation. For work across repositories the Coordinator assigns separate Workers and combines their results.
+* **Coordinator** responsibilities are limited to user dialogue, scoping requirements, launching parallel Workers on suitable engines (`spawn_worker` / `fork_arena`), reviewing deliverables and updating Shared Context. **It must never edit repository code itself.**
+* **Workers** implement, test and investigate in their assigned Git Worktree or private directory. On completion, blockage or a question they must return a structured report through the built-in MCP `finish` tool.
+* **Engine selection**
+  * Override project defaults for engine, model and effort per task. For example, use Claude Fable as Coordinator, Grok Build for broad exploration, Codex for parallel implementation and Antigravity for cross-review.
+
+### 2.2 Nonblocking side tasks with `/btw`
+Spin off a fix or investigation during a discussion without disrupting Coordinator context or blocking inference.
+
+* **Launch**
+  1. Send `/btw [--engine <id>] [--from <workerId>] <instructions>` from the composer.
+  2. Select a repository or Workspace there. The server launches a Worker directly from `BtwRequested` **without a Coordinator LLM turn**.
+  3. Only a `btw_spawned` item with `wakes: false` enters `coordinator_inbox`. The next turn's preamble reports the background `/btw` job without forcing a wake.
+* **Branch origin**
+  * Use the current commit SHA of the selected local base branch without a network `git fetch`.
+  * `--from <workerId>` inherits the source repository and branches from its checkpoint or Worktree base. Workspace cannot be a source.
+  * Exclude uncommitted main-checkout changes.
+* **Display and notifications**
+  * Show only a compact **`btwChip`** in the Coordinator timeline, with a status badge and link to the Worker, outside conversation messages.
+  * Report `/btw` Worker completion and questions directly through native OS notifications and Task Board.
+* **Read-only variant (`/ask` or `/btw --read-only`)**
+  * Deny changes at the target. Ordinary Git reads need no new Worktree. Branching from history uses a read-only detached HEAD.
+
+### 2.3 `/fork` and Arena for best-of-N comparisons
+Compare actual outputs and results from different approaches or engines under identical conditions and choose one.
+
+* A **single `/fork`** inherits the conversation target. With Git, branch a Worker Thread and Worktree at the selected turn's Git Checkpoint Ref and conversation position (`fork_from_seq`). Workspace inherits conversation without copying files. Use ACP `session/fork` as the fast path on the same engine with `caps.fork === true`. Otherwise use deterministic Rehydration, including across engines and on engines without `fork` support such as Grok.
+* **Arena (`fork_arena`)**
+  * Select one connection per Arena. Never mix checkpoints from different repositories. Comparison and adoption require a Git connection.
+  * Run 2–4 engines (e.g. `["claude", "codex"]`) concurrently with **the same `baseCommit` (Checkpoint Ref), task prompt and `SharedContext` version** for fairness.
+  * **Worktree setup hook** — Worktrees do not inherit `.env` or `node_modules`. Configure `worktreeSetupScript` per Project to run immediately after creation, for example to symlink `.env` or run `pnpm install --offline`.
+  * **Start** from **Compare** in the conversation with a request and 2–4 engines. A web preview request adds identical conditions to every prompt. Edit or cancel before sending. Explicit `/arena` prompts pass through unchanged.
+  * Compare starts with `auto_trusted`. Approve or deny per candidate or approve trusted requests in bulk within the comparison. Alternatives include the project default, `standard` and `auto_worktree`.
+  * [Compare and adopt](#35-comparing-arena-outputs) by merging the winner into the base or opening a PR. Archive the rest and clean up their Worktrees.
+
+### 2.4 Reminders
+* Snooze active Workers or those awaiting review into `reminded` at an absolute or relative time, for example in two hours or tomorrow at 9 am.
+* They move from the active left list to Reminders. At the deadline, notify the OS and `coordinator_inbox`, reevaluating wall-clock time after sleep.
+
+### 2.5 Quota handoff across engines
+* On `QuotaExceededError`, open a **per-engine Circuit Breaker** to stop cascading retries by other Workers on that engine.
+* Deterministically construct a **Handoff Packet** from routine Worker `checkpoint` reports and the latest Git Checkpoint Ref without another LLM call to the old engine.
+* **Default to a one-click suggestion** such as “Claude has reached its limit. Continue with Codex using the current Worktree and progress?” Automatic failover requires explicit project opt-in because permissions and billing vary.
+
+### 2.6 Shared Context and Shared Task Board
+* **Shared Context**
+  * A structured document shared across project threads (`goal`, `architecture`, `decisions`, `discoveries`).
+  * SQLite holds authoritative versions. Inject differences at every agent turn start to preserve knowledge across engine switches.
+  * One click can export one way to a repository directory such as `docs/` for a PR.
+* **Shared Task Board**
+  * List and Kanban views cover all project tasks (`queued` / `in_progress` / `review` / `merged` / `cancelled`).
+  * Cards show the engine icon, latest `checkpoint` summary and **file conflicts with other Workers including uncommitted changes**. Open the assigned thread's diff and PR form there. Approval requests collect in Inbox.
+
+### 2.7 Subscriptions for external triggers
+Review a starter recipe before creating a subscription. Cron offers presets and immediate execution (`Run now`). Local Cron is trusted by default.
+
+* **Sources**
+  1. `github_pr` polls a selected repository with `gh` for new PRs and review comments.
+  2. `github_ci` detects CI failures on PRs or a target branch.
+  3. `slack` watches selected channels for mentions and bug reports via Slack Socket Mode.
+  4. `cron` schedules maintenance such as gardening or regression audits using standard five-field expressions.
+* **Untrusted input gate**
+  * Mark all turns triggered by external input such as PR comments or Slack messages with `trust_level = "untrusted"`.
+  * Require **explicit human approval** for Coordinator `spawn_worker` and permissions involving file changes or external communication on `untrusted` turns to prevent remote code execution via prompt injection.
+
+### 2.8 Mobile Companion for iOS and Android
+The thin Capacitor shell connects securely to the local Mac daemon for remote approvals, instructions and monitoring.
+
+* **Three transports, all off by default**
+  1. **LAN Direct (mDNS)** uses WebSocket on the local network. macOS `dns-sd` advertises `_anyprojects._tcp` without secrets or personal information in TXT records.
+  2. **Tailscale** uses `tailscale serve` (`wss://`) on the tailnet.
+  3. **Cloudflare Tunnel** uses `cloudflared` with either a temporary **Quick Tunnel** URL or a fixed custom domain through **Named Tunnel**.
+* **End-to-end encryption (`ap-e2ee-v1`) and single-use QR pairing**
+  * **Settings & status → Remote access → Pair Mobile App (QR)** issues a `MobilePairingTicketQrPayload` (`anyprojects://pair?p=<base64url>`) valid for five minutes.
+  * Client and server establish transport-independent E2EE using P-256 ECDH and ECDSA with host identity pinning, HKDF-SHA256 and AES-256-GCM. After redeeming the ticket once, reauthenticate with a device-specific P-256 key (`authMethod: "e2ee_key"`).
+  * **Paired Devices** distinguishes `E2EE Key` from legacy `Token`, shows public key fingerprints and supports immediate revocation of both WS and Push.
+* **Mac Sleep Policy (`caffeinate`)**
+  * For remote responsiveness choose `ac_only` (prevent sleep on AC power, recommended), `always` (including battery) or `off` (`-i` only during turns).
+* **Mobile UX, RAM-only protection and Push**
+  * `Full` uses Chat-First with one-tap switching between `@chats` and Global Home. Supervisor automatically opens [Global Home](./06-global-home-and-portfolio-plane-spec.md) with Global Decision Inbox first for fast, accurate cross-project approvals.
+  * Keep conversation, shared information and PR drafts and raw tokens only in RAM, outside `localStorage` and `sessionStorage`.
+  * Deliver Push via the stateless `services/push-relay`. Configure privacy (`summary` / `redacted`) and event filters (`untrusted_approval` / `permission_requested` / `worker_finished` / `worker_failed` / `quota_failover` / `reminder_triggered` / `conflict_detected`) per device. Disable lock-screen quick approvals for `untrusted` requests.
+
+---
+
+## 3. Conversation-centered project screen
+
+### 3.1 Getting started
+
+1. Send directly from **Message** on first use. **New chat** opens an unfiled draft. Create history only on send. Normalize the first line as the title, truncating to 56 characters including the ellipsis.
+2. Select **Add to project**. **New project** suggests the editable conversation title. **New chat** within a project starts another conversation there.
+3. Use **Move chat** or drag in the sidebar to change projects or unfile. Require no active turn, unresolved approval or handoff in the conversation and no unfinished source project Workers.
+4. History and files remain accessible. Filing preserves previous conversation context. Leaving starts a fresh session that omits earlier messages and tool history from automatic input. Check sensitive files before moving because their location stays unchanged.
+
+To start with a project, enter just a name in **New project** or supply a Git repository on the daemon host under **Local repository path**. The folder name becomes the suggested name. Creation opens the Coordinator.
+
+**Settings → Repositories** connects, changes defaults and disconnects. The first connection becomes default. Removing it selects a remaining repository or returns to Workspace after the last one. Never change defaults while the Coordinator runs. Wait for active, queued, approval-pending or comparing Workers to finish before disconnecting their repository. Files and history remain. Reconnecting the same checkout at its original path in the same project resumes those Workers. Treat a different clone or unverifiable legacy registration as new and leave previous Workers disconnected.
+
+The initial Coordinator example is a draft until sent. Choose `/btw`, `/ask`, `/fork` or `/arena` from **Commands** in the composer. The composer also selects engine, model and reasoning effort and stops running turns.
+
+#### Organizing chats and projects
+
+Open **…** in the sidebar. **Rename** edits the name, **Archive** hides it while preserving history and **Move to trash** requires confirmation. Use **Restore** under **Archive** or **Trash** at the bottom. Archives never expire. After 30 days in Trash, entries leave the app list and can no longer be restored.
+
+Archiving a project hides its Chats and Workers. Trashing offers two choices.
+
+- **Keep chats** (default) unfiles chats while retaining history, files, individual archive status and restoration deadlines. Restoring the project does not refile them.
+- **Move chats to trash too** hides chats with the project while retaining membership. Restoring the project restores their prior states without extending earlier trash deadlines.
+
+Both preserve local repositories, branches, Worktrees and files. Finish running, launch-pending and approval-pending work first. Worker **Archived** remains an execution management state.
+
+### 3.2 Returning to work
+
+| Location | Display and actions |
+| --- | --- |
+| Below project name | Open Goal in **Context** from the shared goal heading. Search Goal, Architecture, Decisions and Discoveries and jump to matches. Review pending **Suggested updates** individually. |
+| End of Coordinator conversation | **Progress** shows active, waiting, in-review and completed work. Avoid counting assigned Workers and Arena candidates again as standalone jobs. Select a row to open the thread or task list. |
+| Above composer | Suggest one Coordinator action in priority order of approval, quota handoff, input, comparison, change review and shared proposals. Chats and Workers show approvals and handoffs for the open conversation. |
+| **Inbox** | Collect human approvals, engine handoffs, input requests, comparisons, task reviews and shared proposals. Exclude internal `coordinator_inbox` counts. Show action meaning, origin, thread and actual input. Approve external input individually. Bulk approval covers trusted requests only. Deny all includes external input. |
+| Left **Chats** and **Projects** | Switch between unfiled and filed chats, Coordinator, individual Workers, comparisons, reminders and archives. **Past comparisons** groups adopted and discarded runs. The Worker header returns to Coordinator. |
+
+### 3.3 Inspecting and managing work
+
+* **Tasks** switches between list and Kanban. Count active and selection-pending Arenas once each. Open **Individual tasks** for candidate status. Requesting a task prepares a Coordinator draft and preserves any existing draft. Manually created Workers do not automatically become tasks.
+* **Changes** shows Workspace Worker summaries and next steps without Git diffs or PR operations. Local UI shows the storage path created on first use. Connected Workers use their own repository and base branch.
+* Review summary, next steps, conflicts and scope in **Changes** before opening individual file diffs. A progress row's **Changes** opens another Worker's changes without switching conversation subscriptions. Keep selection, conflicts, diff, PR destination and draft aligned to one thread.
+* In **Settings & status**, **General** manages engines and environment, **Subscriptions** external events and schedules, and **Remote access** LAN Direct, Tailscale, Cloudflare Tunnel, Mac sleep policy, QR mobile pairing and paired device and host updates. Remote Supervisor follows `@anyprojects/contracts`.
+* In **Verify** on the right, switch between repository and Worker Worktree to inspect Depgraph, TLA+, Lean 4, Bombadil and UI Map. Zoom and pan SVG state diagrams and proof trees.
+
+### 3.4 Layout and input retention
+
+Desktop shows left navigation and conversation with details on demand at right. At 1059px or less use full-width conversation with one side overlay at a time. Close or press Escape to return. Incoming items preserve scrollback. **Latest** resumes following.
+
+Collapse consecutive completed tools in one turn into an expandable row showing each input. Never group across running, failed or cancelled operations, messages or turn boundaries.
+
+On same-tab reload restore the selected project, thread and drafts for conversation, shared information and PRs. Never save pairing tokens.
+
+### 3.5 Comparing Arena outputs
+
+1. Open from **Comparisons**, progress, Tasks or **Inbox**. Expand the request to inspect the common starting commit and shared version.
+2. **Preview** displays actual static outputs. Show two side by side or select left and right headers for three or four. Below 756px switch one at a time with A–D. Fit the pane or fix desktop (1280px) or mobile (390px) width. Managed interactive pages can synchronize vertical document scroll ratios. Clicks, input and independent scrolling regions remain separate.
+   Mobile and remote clients display isolated HTML or images without opening another port. **Local app** requires a local connection.
+3. Start with **Summary** when web output is absent or after adoption or discard. Show completion reports, unchecked items, latest turn check commands and execution status, and change size. `Ran` indicates tool completion only. Inspect **Code** and conversation links for details.
+4. Locally, **Set up a preview** drafts a request in each conversation. Use a static build, standalone `preview.html` or `preview.png`. Explicitly enter a trusted loopback URL in **Local app** for an already running app. Authentication, external communication or storage dependencies may break. Never start builds or development servers automatically.
+5. **Choose** shows the selected summary, caveats, destination and treatment of alternatives. Review again if changes or execution status update. Explicitly confirm merge, PR creation or discarding all. **Back to comparison** returns from a candidate conversation.
+
+### 3.6 Reviewing image, video and audio artifacts
+
+Agent-generated media and independent verification captures (e.g. Playwright screenshots and failure recordings) remain immutable **Media Artifacts** after sandbox removal or Worktree cleanup in three places.
+
+1. **Timeline** displays Worker `attach_artifact` output at turn end in a **Media Strip** with fixed-size thumbnails, click-to-enlarge Lightbox and `<video controls playsinline>`. Render Markdown `![alt](path)` inline only for relative paths registered in that turn. Never fetch external URLs automatically.
+2. **Evidence cards** show **Captured Media** immediately above log summaries for `VerificationRun` and Phase 8 `AC-804` Non-Git Workspace runs. Play failure recordings or enlarge screenshots there.
+3. **Changes** presents **Before / After** binary image and video previews excluding SVG pinned to Git Blobs at listing time. Additions and deletions show one side. LFS pointers show guidance.
+4. **Remote access and untrusted content**
+   * Local and directly authenticated remote clients such as `tailscale serve` seek via short-ticket HTTP `Range` streams. Mobile Companion and other `ap-e2ee-v1` clients use encrypted chunks and RAM-only `Blob URL` references discarded immediately on revocation, host switch or backgrounding. For WebM on iOS return cached on-demand H.264 from isolated host `ffmpeg` if available, otherwise suggest desktop playback or installation.
+   * Never fetch or decode `trust_level = "untrusted"` media before an explicit click. Mark videos evicted by the storage limit (default 5 GiB) with the reason instead of broken links.
+
+## User message attachments
+
+New chats and existing Chat, Coordinator and Worker threads accept images and files via picker, drop or paste in the composer. Mobile uses the picker. Each send allows 10 files totaling 50 MiB, up to 15 MiB per image and 20 MiB per general file. Once uploaded, attachments alone can be sent. Show general files and SVG as download chips. Exclude bulk cross-project instructions and side tasks created by slash commands.

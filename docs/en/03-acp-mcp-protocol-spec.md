@@ -1,0 +1,168 @@
+English | [日本語](../03-acp-mcp-protocol-spec.md)
+
+# 03. ACP adapters, built-in MCP and prompt composition
+
+## 1. Four-engine capability matrix from live probes
+
+Phase 0 harness (`pnpm probe:acp`) measurements and process launch and control rules. Isolate every engine using **`1 Thread = 1 Dedicated Process`** via `process-shim`.
+
+| Item | Claude Code | OpenAI Codex | Google Antigravity | xAI Grok Build |
+| :--- | :--- | :--- | :--- | :--- |
+| **Package / CLI** | `@agentclientprotocol/claude-agent-acp` (`v0.117.1`) | `@agentclientprotocol/codex-acp` (`v2.14.0`) | `agy` (`v1.5.27`) | `grok` (`v2.0.5`) |
+| **Launch command** | `claude-agent-acp` | `codex-acp` | `agy acp --stdio --process-per-session` | `grok agent --no-leader stdio` |
+| **ACP Version** | `1` | `1` | `1` | `1` |
+| **`load` / `resume`** | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
+| **`fork`** | `true` | `true` | `true` | **`false`** (always Rehydration) |
+| **`additionalDirs`** | `true` | `true` | `true` | **`false`** |
+| **`systemPrompt` Cap** | `override` (unused) | `none` | `append` (supplementary) | `none` |
+| **MCP Transports** | `stdio`, `http`, `sse` | `stdio`, `http` | `stdio`, `http` | `stdio`, `http`, `sse` |
+| **Mid-Turn Steering** | `true` | `true` | `false` | `false` |
+| **Cancel Semantics** | `keep` | `keep` | `keep` | **`rewind`** (`cancelRewind: true`) |
+| **Model / effort change** | Runtime | Runtime | Runtime | **Spawn arguments** (`-m`, `--reasoning-effort` require restart and Rehydration) |
+| **Engine caveats** | Never use `--bare` because it skips Keychain/OAuth | Pin `node_modules/.bin/codex-acp` | Require `--process-per-session` | Place `--no-leader` before `stdio`. Before the `initialize` response it emits `_x.ai/settings/update`. |
+
+### 1.1 Transport filter (`classifyAcpStdoutLine`)
+Always line-filter ACP child `stdout` before passing it to `@agentclientprotocol/sdk`.
+1. **Non-JSON** banners and debugging lines are discarded except for the latest 64 lines in `DiagnosticRingBuffer`.
+2. **`_`-prefixed notifications** without `id` such as `_x.ai/settings/update` are accepted even before `initialize` completes. Capture as `ExtNotification` outside the standard decoder and Durable Events.
+3. **`_`-prefixed requests** with `id` receive immediate JSON-RPC Error `-32601 (Method not found)` on `stdin` to prevent unsupported extensions hanging agents.
+
+### 1.2 OAuth refresh races and error classification
+* Stagger concurrent same-engine Worker launches by 250–500 ms to avoid refresh token rotation races.
+* Normalize `EngineErrorKind` to `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError`. On `AuthExpiredError` pause new launches for that engine and suggest signing in again, e.g. `agy acp --login`.
+* Classify ACP request timer expiry as `TimeoutError` regardless of previous stderr. Default `session/prompt` inactivity timeout is 180 seconds. Pause during approvals and synchronous form input and restart measurement once all resolve.
+* Treat timeout as an availability error without opening the Circuit Breaker or resending prompts. Timeline Retry submits the failed turn's user input as a new turn.
+
+### 1.3 ACP Form Elicitation (`elicitation/create`, `mode: "form"`) and the alignment/delegation boundary
+Normalize Claude Code `AskUserQuestion` (`@agentclientprotocol/claude-agent-acp`), OpenAI Codex `request_user_input` / `request_user_input_async` (`@agentclientprotocol/codex-acp`) and MCP server forms to standard ACP v1 client request **`elicitation/create` (`mode: "form"`)**.
+1. **Capability advertisement by role and turn**
+   * **Enabled (advertise `clientCapabilities: { elicitation: { form: {} } }`)** for `chat` threads, direct `ExecutionPlan`-independent `/btw` and `/fork` Workers (`planId == null`), and **human-interactive turns on `coordinator` threads (`turn.triggerKind === "user"`)**.
+   * **Reject background `coordinator` without blocking** — `coordinator` shares an ACP session between `user` turns and automatic aggregation such as `inbox` / `subscription`. During `turn.triggerKind !== "user"` return JSON-RPC Error **`-32000`** immediately for `elicitation/create` without leaving UI requests pending, so `coordinator_inbox` can continue. Return `"Interactive form elicitation is unavailable in background turns; use escalate_decision instead."`
+   * **Autonomous delegation** — Launch `origin IN ("spawned", "arena")` or `planId !== null` Workers with `clientCapabilities: {}`. If they send `elicitation/create`, `AcpSessionClient` immediately rejects with `-32601`. Use the asynchronous `finish({ status: "needs_input" })` → `escalate_decision` path.
+   * **`url` mode** — Never advertise `mode: "url"` involving OAuth or an external browser. Fail closed with JSON-RPC Error `-32602` (Unsupported elicitation mode).
+2. **Bidirectional cancellation and timers**
+   * Handle agent JSON-RPC `$/cancel_request` (`params.requestId`) in both `session/request_permission` and `elicitation/create`. Resolve races with user responses exactly once via `claimPendingPermission` / `claimPendingElicitation`.
+   * While `delivery === "sync"` awaits elicitation or permission, pause the `AcpSessionClient` prompt inactivity timeout and Coordinator 90-second wall-clock budget (`PausableBudgetTimer`). For `delivery === "async"` close pending elicitation synchronously on `session/prompt` completion via `ElicitationCancelled(reason: "turn_ended")`.
+3. **Zero secret persistence**
+   * Send plaintext `isSecret: true` fields once via authenticated client-to-daemon `ResolveElicitation` (local `apl_` token, TLS or `ap-e2ee-v1` encrypted transport). Never retain them in client `pendingCommands` or Web Storage. Temporarily hold only in the `SessionManager` process RAM vault and zero immediately after one write to ACP child `stdin`. In `event_log`, SQLite `elicitations`, all outgoing WebSocket frames (`snapshot` / `delta`) and Web Storage record only the `"[REDACTED]"` placeholder.
+
+---
+
+## 2. Role-scoped built-in MCP bridge (`stdio <-> UDS 0600`)
+
+Avoid TCP (`http://127.0.0.1:...`) because of binding errors, DNS rebinding and URL token logging. Use only **`stdio` MCP**, required by all four engines.
+
+Under Electron, `mcp-bridge` prefers a compatible `node` on PATH (22+ for JS, 24+ for TS), falling back to `ELECTRON_RUN_AS_NODE=1`. The CLI exits on stdin closure or stdout `EPIPE`.
+
+### 2.1 Connection and authorization
+1. On `session/new` and again on every `session/load` / `session/resume` supply in `mcpServers` the configuration `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }`. **For `ANYPROJECTS_CONTROL_SOCK` keep Desktop `control.sock` separate and pass only MCP `mcp.sock` (`0600`)**. This physically isolates daemon operations (`drain` / `shutdown`) from agent processes holding only MCP tokens.
+2. `apps/server` resolves `(projectId, threadId, role, trustLevel)` from the token and exposes and authorizes only the role's tools (`tools/list`). **Never authorize from self-reported tool arguments such as `threadId`.**
+3. For `"anyprojects"` MCP calls receiving ACP `session/request_permission` (including `_meta` / `mcp__anyprojects__*` and Antigravity-style `call_mcp_tool` / `list_resources` / `read_resource` wrapper `rawInput.ServerName`), verify the server name in the adapter and immediately auto-allow. On `trustLevel = "untrusted"` turns from GitHub PR/CI, Slack or other external Subscriptions, the server gates `spawn_worker` / `fork_arena` behind `Permission` (`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`) for explicit human approval before execution.
+4. Given different engine timeouts **all built-in MCP tools must return within two seconds without blocking**. Never implement waiting tools such as `wait_for_worker`. For portability restrict schemas to shallow flat JSON objects (string / number / boolean / enum / string[]).
+
+#### Chat tools and membership changes
+
+Give unfiled Chats no built-in MCP connection settings or token. After filing permit only `list_workers`, `git_summary` and `read_shared_context`. Check token membership against current membership on every request. Deny Worker launches and shared mutations.
+
+Revoke the token on move and start the next turn in a new ACP session. Reconstruct only messages and tools from `chat_context_start` onward. Exclude previous titles and interruption reasons on departure. The conversation ID retains its folder and files.
+
+### 2.2 Coordinator tools
+
+Coordinator prompts and `list_workers` expose IDs, paths, primary flags and base branches for repositories connected to the same Project. Use listed IDs for `repoId`. Reject unknown, disconnected or foreign IDs. Omitting the target in `spawn_worker` normally selects the primary or a private Workspace if disconnected. Reviews and retries inherit the original Worker assignment. When combining `reviewOf` and `retryOf` require matching targets. `workspace=true` allows Git-free work even with connections.
+
+| Tool | Main arguments | Behavior and result |
+| :--- | :--- | :--- |
+| `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch?, repoId?, workspace? }` | Deduplicate by request including target, launch or enqueue and return `workerThreadId`, `taskId`, `repoId` and `status`. Await human approval for `untrusted`. |
+| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId? }` | Compare from one base in one selected repository. Await human approval for `untrusted`. |
+| `list_workers` | `{ statusFilter? }` | Return connections and each Worker's target, status, `revision`, latest progress summary and conflict flag. |
+| `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | Return Worker target and results including registered `MediaArtifact` metadata summaries without binaries. Fetch diffs only when the repository is connected. |
+| `steer_worker` | `{ workerThreadId, feedbackPrompt }` | Submit follow-up turns to completed, questioning or blocked Workers. |
+| `cancel_worker` | `{ workerThreadId, reason }` | Cancel the selected Worker's active turn. |
+| `archive_worker` | `{ workerThreadId?, allCompleted? }` | Archive inactive completed individual Workers, clear conflicts, synchronize linked tasks (`merged` only for adopted work, otherwise `cancelled`) and execute `REMOVE_WORKTREE`. `allCompleted: true` covers only completed adopted, readOnly or Worktree-free Workers and skips unmerged Worktrees. Explicitly archiving unadopted Workers retains `ap/*` branches. Deny on `untrusted` turns. |
+| `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Safely return read-only `git log --oneline` and interbranch `diff --stat` without granting Coordinator Bash. |
+| `git_diff` | `{ repoId?, baseRef, targetRef?, path?, statOnly?, maxBytes? }` | Return read-only diffs between two refs, commits or checkpoints. Reject option injection and path traversal and truncate at `maxBytes`. |
+| `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | In place of `ls` / `find` list files under a connected repository or disconnected project Workspace without following symlinks. Bound count, depth and time. |
+| `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | In place of `rg` / `grep` search literal substrings excluding binaries, files over 256 KB, symlinks and hard links. Return bounded `{ file, line, text }`. |
+| `read_shared_context` | `{ docName }` | Return current version and body of the selected document (`goal` / `architecture` / `decisions` / `discoveries`). |
+| `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | Add an entry with ID to an append-only document and return new `contextVersion`. |
+| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | Update sections under optimistic locking. Return latest body and version for retry on mismatch. Keep `goal` user-only. |
+| `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | Approve Worker `propose_context_update` into Shared Context or reject it. |
+
+### 2.3 Worker tools
+
+| Tool | Main arguments | Behavior and result |
+| :--- | :--- | :--- |
+| `finish` | `{ status: "done" \| "blocked" \| "needs_input", summary, nextSteps? }` | **Mandatory for Workers**. Record final task status and summary and notify `coordinator_inbox`. If a Worker omits `finish` on `end_turn` the server sends one automatic nudge turn. If still absent escalate to Coordinator as `status: "needs_input"`. |
+| `checkpoint` | `{ summary, nextSteps }` | Record progress and next steps at milestones for Handoff Packets on sudden quota exhaustion. |
+| `read_shared_context` | `{ docName }` | Read Shared Context. |
+| `propose_context_update` | `{ targetDoc: "architecture" \| "decisions" \| "discoveries", title, body }` | Propose specifications and decisions discovered during implementation to Coordinator to prevent concurrent direct writes. |
+| `attach_artifact` | `{ path, label? }` | Register relative paths of generated images, video or audio under the Worker's own Worktree / Workspace in Media CAS. Return `{ artifactId, kind, mimeType, byteLength }` or structured capacity or format errors. Separate from terminal tools so `finish` can succeed independently. Synchronously pin the turn's `turnId` and server-derived `trustLevel` before first asynchronous I/O. Hide from read-only `review` Workers. |
+| `list_files` / `search_files` / `git_summary` / `git_diff` (`review` Workers only) | Same read-only schemas as Coordinator | Read-only `review` Workers can compare checkpoints and investigate code entirely via built-in MCP because shell execution is mechanically denied. |
+| `submit_review` (`review` Workers only) | `{ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }` | Record a structured review verdict bound to the target Worker and tree hash. |
+
+---
+
+## 3. Four-layer Coordinator read-only protection and permission policy
+
+### 3.1 Preventing Coordinator writes
+1. **Engine profile** — Disable Write, Edit and Bash via launch options or session configuration. Use Codex read-only sandbox.
+2. **Location isolation** — With Git use `<dataDir>/worktrees/<projectId>/coordinator-ro-<repoId>` detached HEAD, discard unintended changes at turn end and record violations. Otherwise use a private Workspace. Apply engine read-only settings and permission checks in both cases.
+3. **ACP permission handler** — Auto-allow `"anyprojects"` MCP including wrappers such as `call_mcp_tool`. For external MCP other than `"anyprojects"` auto-allow on `trusted` turns and require explicit human approval on `untrusted` turns regardless of `tool_kind` (`escalate`). For host tools auto-allow only `tool_kind` of `read` / `search` / `think`. For all others including `edit` / `delete` / `move` and shell `execute` automatically return `deny`. Never infer MCP from tool names lacking explicit `name` and falling back to `title`.
+4. **Activity budget** — Warn or encourage delegation after 90 seconds of inactivity or stalled progress or an absolute 240 seconds per turn, pausing during synchronous questions and approvals, to avoid prolonged solo code reading.
+
+### 3.2 Worker and Chat permission policy
+
+Change project defaults in Project Settings or Coordinator composer. Worker and Chat thread overrides take precedence. Missing or `null` inherits project settings. Unfiled Chat (`@chats`) defaults to `standard`. Apply from the next request without retroactively changing pending approvals. Restrict `UpdateProjectSettings` and `UpdateThreadPermissionMode` to local / full. Return `REMOTE_SCOPE_FORBIDDEN` to supervisor.
+
+* `standard` (default) additionally auto-allows trusted external MCP and single in-workspace commands matching the running plan's `extraAllowedCommands`.
+* `auto_worktree` additionally allows recognized local commands for trusted execution. Parse every compound segment and constrain real paths for working directories, arguments and redirects to Worktree / Workspace except /dev/null redirects. Escalate expansions, external communication, elevation, destructive actions and unknown syntax. Match Git subcommands and options exactly. Allow reads and final-segment `git add` / `git commit`. Escalate `git config`, `git stash`, shared ref mutations and abbreviated options. Restrict environment prefixes including `env` to allowed keys. Escalate if segments follow output redirection or file mutation. Chain verification tasks like `CI=1 pnpm test && pnpm typecheck` only without arguments or file references. This validates command input and cannot isolate internal project scripts or Git hooks.
+* `auto_trusted` automatically allows all permitted tools for trusted Workers and Chats including external communication and changes outside the work area.
+* In Compare a local / full client sets each candidate’s initial mode through `StartArena` field `permissionMode`. The UI defaults to `auto_trusted`. MCP `fork_arena` and untrusted turns cannot set it. Bulk approval covers trusted requests only.
+
+Always deny non-read host operations for Coordinator and readOnly threads. Keep strict checks on untrusted turns from external Subscriptions and on unspecified trust. Route mutations, execution and external MCP for approval. Section 2 governs built-in MCP Worker launches.
+
+#### Standard file operations and approval requests
+* **Auto-allow (`trusted` turns)** reads and writes under the assigned `worktree_path` or private Workspace and `"anyprojects"` MCP tools.
+* **Asynchronous human approval** via UI Permission Tray and OS notifications covers writes outside `worktree_path`, `git push`, destructive commands, outbound network traffic and **file changes and external communication in `trustLevel = "untrusted"` turns including Workers from approved external Subscriptions**. Humans or predefined rules authorize to prevent circular waits on synchronous Coordinator approval.
+
+---
+
+## 4. Three injection channels, `PromptComposer` and context transfer packets
+
+### 4.1 Three-channel strategy
+Because `codex-acp` and `grok` lack `systemPrompt` capability, use three channels to maintain consistent rules and memory across all four engines.
+1. **Role Contract (at most 400 tokens)** — MCP server `instructions` and per-tool `description` survive context compression. Also inject into the initial preamble and repeat every N=8 turns. For `agy` only also add to `systemPrompt.append`.
+2. **Context Snapshot** — Include `goal` / `architecture` and recent important `decisions` in full on first turn and then as preamble deltas only when `engine_sessions.context_version_injected < currentVersion`. Store in `turns.preamble_blob_sha256` outside chat display.
+3. **Pull details** — Retrieve full `discoveries` and similar documents on demand via `read_shared_context`.
+
+### 4.2 Handoff Packet for cross-engine failover and Rehydration
+On engine change, `session/resume` expiry or cross-engine `/fork`, deterministically compose five sections from `main.db` and Git Checkpoint Ref without LLM calls for the first new-session prompt.
+1. **Role Contract and Shared Context Snapshot** pinned to a version
+2. **Task Definition** with original instructions and acceptance criteria
+3. **Conversation Digest** with all user messages verbatim, assistant messages verbatim for the last three turns and earlier `checkpoint` summaries, and only tool names and target paths for calls. Write logs exceeding engine token limits to temporary files and reference by path.
+4. **Filesystem State** with `git diff <base_commit>...<latest_checkpoint_ref> --stat` and current uncommitted `git status --short`
+5. **Resume Instruction** with latest `checkpoint.nextSteps` and, after interruption, an explicit instruction to check `git status` and current files before continuing
+
+### 4.3 Brief Packet for direct `/btw` launch
+1. Worker Role Contract
+2. Version-pinned Shared Context Snapshot
+3. Complete user `/btw` instruction and resolved `@file` mention paths
+4. Verbatim last K Coordinator turns capped at 6,000 tokens for references like “that earlier thing”. Explicitly require asking via `finish({ status: "needs_input" })` if unresolved.
+5. Latest `checkpoint` summary of any Worker selected in the UI
+6. Active peers and their changed file sets for advance conflict avoidance
+7. `base_commit` SHA and mandatory `finish` rule
+
+
+## Chat file sharing snapshots
+
+`filePreview.request` is an auxiliary authenticated WebSocket RPC outside ACP and MCP. Return `filePreview.result` only to the requester and on revocation notify only the target device via `filePreview.revoked`. Exclude bodies and share lists from `snapshot`, `delta`, audit events and HTTP media tickets.
+
+- `share` / `revoke` require local Mac connections. At creation verify a Chat reference inside a registered repository or existing same-project Worktree and a registered Full key-paired device. The Mac user selects up to 12 KiB of UTF-8 text via file picker. The daemon never opens the path.
+- Remote `list` / `read` require the designated E2EE-authenticated Full device in foreground subscribed to the target project. Accept only Mac-issued share IDs. Recheck device, project, scope and expiry every time.
+- Keep shares in daemon RAM for up to one hour and open previews for five minutes. On temporary disconnect keep only the current preview visible for up to 30 seconds and reauthorize on reconnect. Never extend deadlines under uncertain connectivity. No device saving or offline reopening.
+
+## Attachment transfer and ACP delivery
+
+Match `attachment` requests and `attachment.result` responses by requestId over authenticated WebSocket and E2EE tunnels for local / full only. Specify target and metadata at begin, then Base64 chunks in order from offset zero up to 32 KiB each. At finish check received length and return a server-issued ID. Read by ID, destination and byte position.
+
+SessionManager passes image blocks to image-capable engines. Copy other files and unsupported images to `attachments/staged/<id>/<safe-name>` with mode 0444 and report absolute paths. For embeddedContext deliver NUL-free UTF-8 text up to 64 KiB as a resource. Within attachment storage permit only reading the current thread's staged files.
