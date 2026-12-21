@@ -357,6 +357,13 @@ async function buildPhase9UiHarness() {
     import { EvidenceCard } from ${JSON.stringify(evidenceCardPath)};
     import { DiffViewer } from ${JSON.stringify(diffViewerPath)};
 
+    import { ArenaPreview } from ${JSON.stringify(resolve(webRoot, "src/components/ArenaPreview.tsx"))};
+    export function mountArenaPreview(props) {
+      const root = createElement("div");
+      const dispose = render(() => createComponent(ArenaPreview, props), root);
+      return { root, dispose };
+    }
+
     export function mountMediaGallery(props) {
       const root = createElement("div");
       const [state, setState] = createSignal(props);
@@ -469,6 +476,10 @@ async function buildPhase9UiHarness() {
   const modUrl = `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`;
   return (await import(modUrl)) as {
     readonly setLocalePreference: (value: "ja" | "en") => void;
+    readonly mountArenaPreview: (props: Record<string, unknown>) => {
+      root: TestNode;
+      dispose: () => void;
+    };
     readonly mountMediaGallery: (props: Record<string, unknown>) => {
       root: TestNode;
       setState: (p: Record<string, unknown>) => void;
@@ -1004,6 +1015,39 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     const okVid = makeArtifact({ id: "art-vid-ok", kind: "video", mimeType: "video/mp4" });
     const okAudio = makeArtifact({ id: "art-aud-ok", kind: "audio", mimeType: "audio/mpeg" });
 
+    vi.stubGlobal("window", { anyprojectsDesktop: { rendererSandboxed: false } });
+    const blocked = harness.mountMediaGallery({
+      artifacts: [img1, untrustedImg, okVid, okAudio],
+      mediaSession: session,
+      mediaDeliveryMode: "direct_http",
+    });
+    try {
+      await flushMicrotasks(8);
+      for (const result of [
+        { kind: "site", entry: "preview.html", srcdoc: "<p>HTML</p>" },
+        { kind: "image", entry: "preview.png", dataUrl: "data:image/png;base64,YQ==" },
+        undefined,
+      ]) {
+        const preview = harness.mountArenaPreview({ result, label: "Worker A" });
+        try {
+          expect(
+            collectNodes(preview.root, (n) => n.tag === "iframe" || n.tag === "img"),
+          ).toHaveLength(0);
+          if (result) expect(collectText(preview.root)).toContain(result.entry);
+          else expect(collectNodes(preview.root, (n) => n.tag === "button")).toHaveLength(0);
+        } finally {
+          preview.dispose();
+        }
+      }
+      expect(collectText(blocked.root)).toContain("a.png");
+      expect(
+        collectNodes(blocked.root, (n) => ["img", "video", "audio"].includes(n.tag ?? "")),
+      ).toHaveLength(0);
+      expect(ticketCalls).toHaveLength(0);
+    } finally {
+      blocked.dispose();
+      vi.unstubAllGlobals();
+    }
     const gallery = harness.mountMediaGallery({
       artifacts: [img1, img2, untrustedImg, evictedVid, transcodeVid, okVid, okAudio],
       mediaSession: session,

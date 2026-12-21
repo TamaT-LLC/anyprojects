@@ -9,7 +9,7 @@ import { LAUNCHD_MINIMAL_PATH } from "./constants.js";
  * shell once (`$SHELL -lic 'env -0'`) and bake the resulting `PATH` into the LaunchAgent plist.
  */
 
-export const DEFAULT_LOGIN_SHELL = "/bin/zsh";
+export const DEFAULT_LOGIN_SHELL = process.platform === "linux" ? "/bin/bash" : "/bin/zsh";
 export const DEFAULT_LOGIN_SHELL_TIMEOUT_MS = 5_000;
 export const DEFAULT_LOGIN_SHELL_CACHE_TTL_MS = 60_000;
 export const LOGIN_SHELL_ENV_COMMAND = "env -0";

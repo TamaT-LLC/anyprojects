@@ -25,6 +25,11 @@ launchd (gui/$UID, label: com.tamat.anyprojects.server, KeepAlive)
 Electron main (apps/desktop) ── control.sock ──▶ apps/server (親子関係を持たない)
 ```
 
+* Linux は `$XDG_DATA_HOME/anyprojects`（既定は `~/.local/share/anyprojects`）に状態を保存する。Desktop は所有者と権限を検証し、`run/endpoints.json` の制御ソケット、`$XDG_RUNTIME_DIR/anyprojects/control.sock`、従来の共通解決処理の順で接続先を探す。
+* `systemctl --user show-environment` が成功すれば `~/.config/systemd/user/anyprojects-daemon.service`（0644）と環境ファイル（0600）を使う。`KillMode=mixed` と停止猶予 35 秒でデーモンに中断の記録を任せ、異常終了時は 3 秒後に再起動する（300 秒に 10 回まで）。ユーザーバスがなければ稼働を確認してから独立プロセスを起動する。
+* デーモンは Electron の Node モードで起動する。deb と tar.gz は配置先を直接使う。AppImage は `runtime/.lock` の排他下で AppDir を一時ディレクトリへコピーし、初回または新しい版のときだけ `runtime/current` を `<buildId>` へ切り替える。直前の世代も残す。deb の更新でディスクとデーモンのビルド ID が異なる場合はドレイン後に再起動する。
+* Linux の自己更新には `# version <v>` を含む `SHA256SUMS.txt` と Ed25519 署名 `SHA256SUMS.txt.sig`（JSON の `keyId` と Base64 の `signature`）が必要。release 環境の `RELEASE_SIGNING_PRIVATE_KEY`（PEM）と `RELEASE_SIGNING_KEY_ID` で署名し、同梱の公開鍵と失効リストで検証する。鍵の未設定、署名不備、書込不可、deb はドレイン前に手動更新を案内する。ハッシュ・リンク境界・版・ビルド ID を確認し、再起動の検証失敗時は退避版を戻す。codesign は macOS 専用。
+* deb はユーザー名前空間制限用の sysctl が存在し AppArmor 4 以上のときだけプロファイルを導入する。サンドボックス無効時は警告を表示し、HTML・SVG・画像・動画・音声の埋め込みを止める。ウィンドウを閉じても通知購読を維持し、再起動操作で再表示する。鍵保管機能が `basic_text` または `unknown` の場合は `plain:v1:` として 0600 で保存する。Linux の mDNS と caffeinate は無効で、GUI でのフォルダ選択には zenity または kdialog を使う。
 * UDS ソケット分離とパス長制限: デーモン制御用の `control.sock` とエージェント向け MCP 用の `mcp.sock` は物理分離し、ACP 子プロセスへは `mcp.sock` のみを渡すことで、MCP トークンしか持たないプロセスによる `drain` / `shutdown` 実行を防ぐ。`<dataDir>/<fileName>` が OS の `sun_path` 上限（macOS 103 バイト / Linux 107 バイト）を超える場合は、`@anyprojects/contracts` の `resolveDaemonSocketPath` により Desktop・Server 共通の決定論的短縮ディレクトリ（`/tmp/ap-<uid>-<hash12>/<fileName>`、ディレクトリ `0700`・所有者 UID 検証済み・ソケット `0600`）へフォールバックする。
 
 ### 1.1 ネイティブ `process-shim` 仕様

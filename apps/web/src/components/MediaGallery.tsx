@@ -28,6 +28,7 @@ import {
   type MediaSessionManager,
 } from "../media-session.js";
 import { Icon } from "./Icon.js";
+import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
 export interface MediaUiContextValue {
   readonly mediaArtifacts: () => Readonly<Record<string, MediaArtifact>>;
@@ -89,6 +90,7 @@ export interface MediaGalleryItemProps {
 }
 
 export function MediaGalleryItem(props: MediaGalleryItemProps) {
+  if (textOnlyPreview()) return <TextOnlyPreview path={props.artifact.relativePath} />;
   const ctx = useMediaContext();
   const session = () => props.mediaSession ?? ctx?.mediaSession;
   const deliveryMode = (): MediaDeliveryMode =>

@@ -57,8 +57,23 @@ export interface LaunchAgentPathsOptions {
   readonly fallbackRootDir?: string;
 }
 
-/** `~/Library/Application Support/anyprojects`. */
-export function defaultAppDataDir(homeDir: string): string {
+export function defaultAppDataDir(
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (platform === "linux") {
+    const dataHome = env["XDG_DATA_HOME"]?.trim();
+    return path.join(
+      dataHome && path.isAbsolute(dataHome) ? dataHome : path.join(homeDir, ".local", "share"),
+      DEFAULT_APP_DATA_DIR_NAME,
+    );
+  }
+  if (platform === "win32")
+    return path.join(
+      env["LOCALAPPDATA"]?.trim() || path.join(homeDir, "AppData", "Local"),
+      DEFAULT_APP_DATA_DIR_NAME,
+    );
   return path.join(homeDir, "Library", "Application Support", DEFAULT_APP_DATA_DIR_NAME);
 }
 
@@ -71,18 +86,24 @@ export function defaultLaunchAgentPaths(
     typeof labelOrOptions === "string" ? { label: labelOrOptions } : labelOrOptions;
   const label = options.label ?? MACOS_LAUNCHD_LABEL;
   const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
-  const resolved = resolveDaemonSocketPath({
-    dataDir,
-    fileName: CONTROL_SOCKET_FILE_NAME,
-    platform: options.platform ?? "darwin",
-    ...(uid !== undefined ? { uid } : {}),
-    ...(options.fallbackRootDir !== undefined ? { fallbackRootDir: options.fallbackRootDir } : {}),
-  });
+  // Linux の直接パスは接続時の候補。長い場合の配置先はデーモンが起動後に公開する。
+  const controlSocketPath =
+    options.platform === "linux"
+      ? path.join(dataDir, CONTROL_SOCKET_FILE_NAME)
+      : resolveDaemonSocketPath({
+          dataDir,
+          fileName: CONTROL_SOCKET_FILE_NAME,
+          platform: options.platform ?? "darwin",
+          ...(uid !== undefined ? { uid } : {}),
+          ...(options.fallbackRootDir !== undefined
+            ? { fallbackRootDir: options.fallbackRootDir }
+            : {}),
+        }).socketPath;
   return {
     plistPath: path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`),
     stdoutPath: path.join(dataDir, "logs", "server.out.log"),
     stderrPath: path.join(dataDir, "logs", "server.err.log"),
-    controlSocketPath: resolved.socketPath,
+    controlSocketPath,
   };
 }
 

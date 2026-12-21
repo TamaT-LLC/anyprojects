@@ -3,6 +3,7 @@ import { homedir, userInfo } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { AutoUpdater, bundleRoot, readBuild } from "./auto-updater.js";
+import { runCommand } from "./command-runner.js";
 import {
   type BrowserWindowLike,
   type ConfirmRequest,
@@ -16,6 +17,7 @@ import {
 import type { SafeStorageLike } from "./host-store.js";
 import { defaultAppDataDir } from "./launchd.js";
 import type { NativeNotificationSpec, NotificationHost } from "./notifications.js";
+import { sandboxDisabledByEnv } from "./preload.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
 import { type ElectronNativeImageFactoryLike, loadTrayNativeImage } from "./tray-icon.js";
 
@@ -28,6 +30,8 @@ import { type ElectronNativeImageFactoryLike, loadTrayNativeImage } from "./tray
 const ELECTRON_MODULE_ID = "electron";
 
 interface ElectronMenuTemplateItem {
+  readonly role?: string;
+  readonly submenu?: ElectronMenuTemplateItem[];
   readonly type?: "separator";
   readonly label?: string;
   readonly enabled?: boolean;
@@ -35,7 +39,7 @@ interface ElectronMenuTemplateItem {
 }
 
 interface ElectronTrayLike {
-  setTitle(title: string): void;
+  setTitle?(title: string): void;
   setToolTip(tooltip: string): void;
   setContextMenu(menu: unknown): void;
   destroy(): void;
@@ -48,6 +52,7 @@ interface ElectronNotificationLike {
 
 interface ElectronModuleLike {
   readonly app: ElectronAppLike & {
+    readonly commandLine?: { hasSwitch(name: string): boolean };
     getAppPath(): string;
     readonly isPackaged: boolean;
     readonly dock?: { setIcon(icon: string): void };
@@ -55,7 +60,10 @@ interface ElectronModuleLike {
   readonly ipcMain: IpcMainLike;
   readonly BrowserWindow: new (options: Record<string, unknown>) => BrowserWindowLike;
   readonly Tray: new (image: unknown) => ElectronTrayLike;
-  readonly Menu: { buildFromTemplate(template: ElectronMenuTemplateItem[]): unknown };
+  readonly Menu: {
+    buildFromTemplate(template: ElectronMenuTemplateItem[]): unknown;
+    setApplicationMenu?(menu: unknown): void;
+  };
   readonly nativeImage: ElectronNativeImageFactoryLike;
   readonly Notification: (new (
     options: Record<string, unknown>,
@@ -159,11 +167,15 @@ function toMenuTemplate(
 }
 
 function createElectronTrayHost(electron: ElectronModuleLike): TrayHost {
-  const { image, hasIcon } = loadTrayNativeImage(electron.nativeImage, electron.app.getAppPath());
+  const icon =
+    process.platform === "linux" ? resolveAppIconPath(electron.app.getAppPath()) : undefined;
+  const { image, hasIcon } = icon
+    ? { image: icon, hasIcon: true }
+    : loadTrayNativeImage(electron.nativeImage, electron.app.getAppPath());
   const tray = new electron.Tray(image);
   return {
     render(presentation: TrayPresentation, onAction) {
-      tray.setTitle(hasIcon ? "" : presentation.title || "AnyProjects");
+      tray.setTitle?.(hasIcon ? "" : presentation.title || "AnyProjects");
       tray.setToolTip(presentation.tooltip);
       tray.setContextMenu(
         electron.Menu.buildFromTemplate(toMenuTemplate(presentation.menu, onAction)),
@@ -216,6 +228,10 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
           contextIsolation: true,
           nodeIntegration: false,
           sandbox: true,
+          ...(electron.app.commandLine?.hasSwitch("no-sandbox") ||
+          sandboxDisabledByEnv(process.env["ELECTRON_DISABLE_SANDBOX"])
+            ? { additionalArguments: ["--anyprojects-unsafe-renderer"] }
+            : {}),
         },
       });
       attachWindowNavigationGuards(win.webContents, allowedUrl, electron.shell);
@@ -279,21 +295,55 @@ async function loadElectron(): Promise<ElectronModuleLike> {
   return candidate as ElectronModuleLike;
 }
 
-/** Starts the desktop shell inside the Electron main process (macOS only). */
+async function hasLinuxTray() {
+  try {
+    const result = await runCommand(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.kde.StatusNotifierWatcher",
+        "--object-path",
+        "/StatusNotifierWatcher",
+        "--method",
+        "org.freedesktop.DBus.Properties.Get",
+        "org.kde.StatusNotifierWatcher",
+        "IsStatusNotifierHostRegistered",
+      ],
+      { timeoutMs: 2000 },
+    );
+    return result.exitCode === 0 && result.stdout.includes("<true>");
+  } catch {
+    return false;
+  }
+}
 export async function main(): Promise<void> {
-  if (process.platform !== "darwin") {
-    consoleLogger.error("the AnyProjects desktop shell currently supports macOS (launchd) only");
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    consoleLogger.error("the AnyProjects desktop shell currently supports macOS and Linux");
     process.exitCode = 1;
     return;
   }
   const electron = await loadElectron();
+  if (process.platform === "linux") {
+    await electron.app.whenReady();
+    electron.Menu.setApplicationMenu?.(
+      electron.Menu.buildFromTemplate([
+        { label: "AnyProjects", submenu: [{ role: "quit" }] },
+        { role: "editMenu" },
+        { role: "viewMenu" },
+        { role: "windowMenu" },
+      ]),
+    );
+  }
   const appPath = electron.app.getAppPath();
   const env = process.env;
   const root = bundleRoot(process.execPath);
   let auto: AutoUpdater | undefined;
   if (
     root &&
-    appPath === path.join(root, "Contents/Resources/app") &&
+    appPath ===
+      path.join(root, process.platform === "linux" ? "resources/app" : "Contents/Resources/app") &&
     !env["ANYPROJECTS_SERVER_ENTRY"] &&
     !env["ANYPROJECTS_RENDERER_URL"]
   ) {
@@ -317,7 +367,10 @@ export async function main(): Promise<void> {
         : Number.parseInt(rawHiddenUnloadMs, 10)
       : undefined;
   const { shell } = createAnyProjectsDesktopShell({
-    host: createElectronHost(electron),
+    host: {
+      ...createElectronHost(electron),
+      ...(process.platform === "linux" ? { trayAvailable: hasLinuxTray } : {}),
+    },
     homeDir: homedir(),
     uid: userInfo().uid,
     electronExecutablePath: process.execPath,

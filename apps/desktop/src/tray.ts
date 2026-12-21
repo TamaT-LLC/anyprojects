@@ -2,9 +2,9 @@ import {
   type DaemonStatusSnapshot,
   type DesktopTunnelState,
   LOCAL_DESKTOP_HOST_ID,
-  type DesktopUpdateStatus as TrayUpdateState,
   type UiLocale,
 } from "@anyprojects/contracts";
+import type { DesktopUpdateStatus as TrayUpdateState } from "./preload.js";
 
 /**
  * Tray residency. `buildTrayPresentation` is a pure function of the daemon status, update state,
@@ -400,6 +400,16 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
   const running = status.phase === "running";
   // Restarting kills in-flight turns, so it is only offered when nothing is running.
   const restartable = running && status.activeTurnCount === 0;
+  const manualLabel =
+    update.kind === "available" && update.manualUpdate
+      ? update.manualUpdate === "apt"
+        ? locale === "ja"
+          ? `v${update.version} を apt または .deb で更新`
+          : `v${update.version} available via apt or .deb`
+        : locale === "ja"
+          ? `v${update.version} は手動で更新してください`
+          : `v${update.version} available for manual download`
+      : null;
   const drainLabel =
     update.kind === "available"
       ? update.source === "local_bundle"
@@ -451,11 +461,13 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
             : []),
         ]
       : []),
-    action(
-      "drain_and_update",
-      drainLabel,
-      running && !update.checking && update.kind === "available",
-    ),
+    manualLabel
+      ? { kind: "status", id: "update.manual", label: manualLabel }
+      : action(
+          "drain_and_update",
+          drainLabel,
+          running && !update.checking && update.kind === "available",
+        ),
   ];
 }
 
@@ -552,6 +564,7 @@ function isSameTrayUpdate(a: TrayUpdateState, b: TrayUpdateState): boolean {
   if (
     a.kind !== b.kind ||
     a.source !== b.source ||
+    a.manualUpdate !== b.manualUpdate ||
     a.error !== b.error ||
     a.checking !== b.checking ||
     a.bootVersion !== b.bootVersion ||

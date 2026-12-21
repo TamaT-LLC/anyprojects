@@ -2,12 +2,16 @@ import type {
   DaemonStatusSnapshot,
   DesktopHostMutationResult,
   DesktopHostsSnapshot,
-  DesktopUpdateStatus,
+  UpdateDetails as SharedUpdateDetails,
+  DesktopUpdateStatus as SharedUpdateStatus,
   UiLocalePreference,
   UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 
-export type { DesktopUpdateStatus, UpdateDetails } from "@anyprojects/contracts";
+// 手動更新の案内は Desktop のみで生成し、デーモンのプロトコルには載せない。
+export type ManualUpdate = "apt" | "readonly" | "signature";
+export type UpdateDetails = SharedUpdateDetails & { readonly manualUpdate?: ManualUpdate };
+export type DesktopUpdateStatus = SharedUpdateStatus & UpdateDetails;
 
 /**
  * Typed renderer bridge (Electron preload). This module must stay free of Node-only imports: it
@@ -75,6 +79,7 @@ export interface DesktopDirectoryPickerResult {
 
 /** API exposed to the renderer as `window.anyprojectsDesktop`. */
 export interface AnyProjectsDesktopBridge {
+  readonly rendererSandboxed: boolean;
   getStatus(): Promise<DesktopStatusPayload>;
   getLocalWsToken(): Promise<string | null>;
   getHosts(): Promise<DesktopHostsSnapshot>;
@@ -122,8 +127,25 @@ function subscribe<T>(
   };
 }
 
+export function sandboxDisabledByEnv(value: string | undefined) {
+  const flag = value?.trim();
+  return !!flag && flag !== "0";
+}
+
+export function rendererSandboxed(runtime: {
+  sandboxed?: boolean;
+  argv: readonly string[];
+  env: Readonly<Record<string, string | undefined>>;
+}) {
+  return (
+    runtime.sandboxed === true &&
+    !sandboxDisabledByEnv(runtime.env["ELECTRON_DISABLE_SANDBOX"]) &&
+    !runtime.argv.some((arg) => arg === "--no-sandbox" || arg === "--anyprojects-unsafe-renderer")
+  );
+}
 export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBridge {
   return {
+    rendererSandboxed: rendererSandboxed(process),
     getStatus: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getStatus) as Promise<DesktopStatusPayload>,
     getLocalWsToken: () =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken) as Promise<string | null>,

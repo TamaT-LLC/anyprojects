@@ -1,16 +1,33 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
-import type {
-  DaemonStatusSnapshot,
-  DesktopNotificationEvent,
-  DrainBeginParams,
-  ForceInterruptParams,
-  NotificationsPollParams,
-  NotificationsPollResult,
-  ShutdownParams,
+import {
+  type DaemonEndpointsRecord,
+  type DaemonStatusSnapshot,
+  type DesktopNotificationEvent,
+  type DrainBeginParams,
+  daemonEndpointsPath,
+  encodeControlSocketLine,
+  type ForceInterruptParams,
+  MCP_SOCKET_FILE_NAME,
+  type NotificationsPollParams,
+  type NotificationsPollResult,
+  parseControlSocketRequest,
+  resolveDaemonSocketPath,
+  type ShutdownParams,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { AutoUpdater, systemIO } from "./auto-updater.js";
@@ -78,6 +95,7 @@ function createHarness(
     readonly auto?: AutoUpdater;
     readonly startHidden?: boolean;
     readonly singleInstance?: boolean;
+    readonly noTray?: boolean;
     readonly confirmResult?: boolean;
     readonly initialStatus?: DaemonStatusSnapshot;
     readonly backlog?: DesktopNotificationEvent[];
@@ -99,6 +117,7 @@ function createHarness(
   let trayDestroyed = false;
 
   const host: ElectronHost = {
+    ...(options.noTray ? { trayAvailable: async () => false } : {}),
     app: {
       relaunch: vi.fn(),
       whenReady: async () => undefined,
@@ -387,6 +406,48 @@ describe("buildRendererUrl", () => {
 });
 
 describe("AnyProjectsDesktopShell", () => {
+  it("apt 更新の定期確認は案内だけを出し、インストール操作でもドレインしない", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "ap-deb-"));
+    const dir = path.join(root, "resources/app");
+    const boot = { version: "1.0.0", buildId: "old" };
+    for (const file of ["server/cli.js", "desktop/main.js"]) {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), "code");
+    }
+    writeFileSync(path.join(dir, "package.json"), JSON.stringify(boot));
+    const auto = new AutoUpdater(
+      {
+        root,
+        dataDir: root,
+        platform: "linux",
+        installKind: "deb",
+        repo: "test/repo",
+        arch: "x64",
+        boot,
+      },
+      { ...systemIO, fetch: async () => Response.json({ tag_name: "v2.0.0", assets: [] }) },
+    );
+    const h = createHarness({ auto, initialStatus: makeStatus({ buildId: boot.buildId }) });
+    try {
+      await h.shell.start();
+      expect(await h.shell.checkUpdates(true)).toEqual({ ok: true });
+      expect(h.shell.statusPayload.update).toMatchObject({
+        kind: "available",
+        version: "2.0.0",
+        manualUpdate: "apt",
+        error: null,
+      });
+      expect(
+        await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate)?.({}),
+      ).toMatchObject({ ok: false, message: expect.stringContaining("apt") });
+      expect(await h.shell.runUpdate()).toBeNull();
+      expect(h.controlCalls).not.toContain("drain.begin:update");
+      expect(h.appliedUpdates).toEqual([]);
+    } finally {
+      await h.shell.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("drains and relaunches only after two idle checks", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "ap-shell-"));
     const dir = path.join(root, "Contents/Resources/app");
@@ -402,6 +463,7 @@ describe("AnyProjectsDesktopShell", () => {
     const auto = new AutoUpdater(
       {
         root,
+        platform: "darwin",
         dataDir: root,
         repo: "test/repo",
         arch: "arm64",
@@ -466,6 +528,19 @@ describe("AnyProjectsDesktopShell", () => {
     expect(h.daemonCalls).toEqual([]);
   });
 
+  it("トレイのない Linux でも通知を購読し続け、再起動操作でウィンドウを復帰する", async () => {
+    const h = createHarness({ startHidden: true, noTray: true });
+    await h.shell.start();
+    expect(h.windows[0]?.visible).toBe(true);
+    expect(h.windows[0]?.triggerClose()).toBe(true);
+    expect(h.windows[0]?.visible).toBe(false);
+    h.emitApp("window-all-closed");
+    expect(h.getQuitCount()).toBe(0);
+    h.emitApp("second-instance");
+    expect(h.windows[0]?.visible).toBe(true);
+    expect(h.daemonCalls).toEqual(["ensureRunning"]);
+    await h.shell.dispose();
+  });
   it("bootstraps launchd, primes backlog without flooding, hides window on close, and keeps daemon alive on quitUi", async () => {
     const h = createHarness({
       backlog: [makeEvent({ id: "old-1" })],
@@ -831,6 +906,81 @@ describe("AnyProjectsDesktopShell", () => {
     await shell.dispose();
   });
 
+  it("Linux の長い dataDir で公開前から待機し、公開と再起動のたびに新しい制御ソケットへ接続する", async () => {
+    const home = mkdtempSync("/tmp/apd-");
+    const dataDir = path.join(home, "長".repeat(40));
+    const file = daemonEndpointsPath({ dataDir });
+    const uid = process.getuid?.() ?? 0;
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    try {
+      const { control, shell } = createAnyProjectsDesktopShell({
+        host: createHarness().host,
+        homeDir: home,
+        dataDir,
+        uid,
+        env: {},
+        electronExecutablePath: "/opt/AnyProjects/AnyProjects",
+        serverEntryPath: "/app/server/cli.js",
+        preloadPath: "/app/preload.cjs",
+        rendererBaseUrl: "file:///app/web/index.html",
+        applyUpdate: async () => undefined,
+      });
+      try {
+        expect(Buffer.byteLength(dataDir)).toBeGreaterThan(107);
+        await expect(control.getStatus()).rejects.toMatchObject({
+          code: "CONNECT_FAILED",
+          message: expect.stringContaining("ENOENT"),
+        });
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        for (const epoch of ["first", "second"]) {
+          const tempSocketDir = mkdtempSync(path.join(home, "ap-"));
+          const options = { platform: "linux", dataDir, tempSocketDir };
+          const record: DaemonEndpointsRecord = {
+            version: 1,
+            pid: process.pid,
+            epoch,
+            updatedAt: Date.now(),
+            tempSocketDir,
+            controlSocketPath: resolveDaemonSocketPath(options).socketPath,
+            mcpSocketPath: resolveDaemonSocketPath({ ...options, fileName: MCP_SOCKET_FILE_NAME })
+              .socketPath,
+          };
+          const server = createServer((socket) => {
+            createInterface({ input: socket }).on("line", (line) => {
+              const request = parseControlSocketRequest(line);
+              if (request?.method === "status")
+                socket.write(
+                  encodeControlSocketLine({
+                    kind: "response",
+                    id: request.id,
+                    method: "status",
+                    ok: true,
+                    result: makeStatus({ buildId: epoch }),
+                  }),
+                );
+            });
+          });
+          try {
+            server.listen(record.controlSocketPath);
+            await once(server, "listening");
+            chmodSync(record.controlSocketPath, 0o600);
+            writeFileSync(`${file}.tmp`, JSON.stringify(record), { mode: 0o600 });
+            renameSync(`${file}.tmp`, file);
+            await expect(control.getStatus()).resolves.toMatchObject({ buildId: epoch });
+          } finally {
+            await control.close();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+          }
+        }
+      } finally {
+        await shell.dispose();
+      }
+    } finally {
+      platform.mockRestore();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("reloads the renderer URL when <dataDir>/local-ws.token rotates after daemon restart", async () => {
     const h = createHarness();
     const dir = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-rotate-"));
@@ -943,6 +1093,19 @@ describe("createElectronHost", () => {
         sandbox: true,
       },
     });
+
+    try {
+      for (const value of [" 0 ", "true", "2"]) {
+        vi.stubEnv("ELECTRON_DISABLE_SANDBOX", value);
+        host.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
+        const prefs = windowOptions.at(-1)?.["webPreferences"];
+        if (value.trim() === "0") expect(prefs).not.toHaveProperty("additionalArguments");
+        else
+          expect(prefs).toMatchObject({ additionalArguments: ["--anyprojects-unsafe-renderer"] });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
 
     const tray = host.createTray();
     tray.render(

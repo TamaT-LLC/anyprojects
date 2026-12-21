@@ -45,7 +45,8 @@ export class ControlClientError extends Error {
   }
 }
 
-export type SocketFactory = (socketPath: string) => Socket;
+/** null はデーモンが接続先をまだ公開していない場合。次の接続で再解決する。 */
+export type SocketFactory = (socketPath: string) => Socket | null;
 
 export interface ControlClientOptions {
   readonly socketPath: string;
@@ -91,6 +92,12 @@ class ControlConnection {
   ): Promise<ControlConnection> {
     return new Promise((resolve, reject) => {
       const socket = createSocket(options.socketPath);
+      if (!socket) {
+        reject(
+          new ControlClientError("CONNECT_FAILED", "ENOENT: daemon endpoint not published yet"),
+        );
+        return;
+      }
       const fail = (message: string) => {
         clearTimeout(timer);
         socket.removeAllListeners();

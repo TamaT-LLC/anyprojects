@@ -31,6 +31,16 @@ function online(overrides: Parameters<typeof makeStatus>[0] = {}): TrayState {
 }
 
 describe("buildTrayPresentation", () => {
+  it("手動更新ではインストール操作をトレイに出さない", () => {
+    const { menu } = buildTrayPresentation(
+      { ...online(), update: { kind: "available", version: "2.0.0", manualUpdate: "apt" } },
+      "ja",
+    );
+    expect(action(menu, "drain_and_update")).toBeUndefined();
+    expect(
+      statusLabels(menu).some((label) => label.includes("v2.0.0") && label.includes("apt")),
+    ).toBe(true);
+  });
   it("offers local build actions and shows the idle preference", () => {
     const { menu } = buildTrayPresentation({
       ...online(),

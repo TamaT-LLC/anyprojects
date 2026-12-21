@@ -28,8 +28,8 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 - **Verify** in the right pane brings together Depgraph, TLA+, Lean 4, Bombadil and UI Map. Zoom and pan SVG state diagrams and proof trees.
 - **Mobile and remote Compare** displays images and renders interactive HTML in sandboxed `srcdoc` frames over the existing connection without opening another port.
 - **Subscriptions** include starter recipes, Cron presets and **Run now** for schedules.
-- **Desktop updates** detect replacement of `/Applications/AnyProjects.app` and verify checksums and signatures of GitHub Releases. The daemon drains active work before restarting.
-- **English and Japanese** follow your system language on web, mobile and in the macOS tray and notifications. Switch instantly under **Settings → General**.
+- **Desktop updates** detect replacements of the macOS app and upgrades of the Linux deb. Release updates verify checksums and require a macOS code signature or a trusted Linux Ed25519 signature. The daemon drains active work before restarting.
+- **English and Japanese** follow your system language on web, mobile and in the macOS and Linux tray and notifications. Switch instantly under **Settings → General**.
 
 ---
 
@@ -66,7 +66,7 @@ apps/
   server/          # Pure TypeScript orchestrator, SQLite EventSink + Journal, Git checkpoint/worktree, WS/UDS/Tailscale/Subscriptions
   mcp-bridge/      # Role-scoped stdio <-> Unix Domain Socket (mcp.sock 0600) MCP bridge & native lifeline process shim
   web/             # SolidJS + Vite + Tailwind CSS v4 + Shiki + Lucide zero-flicker workspace UI
-  desktop/         # Thin Electron shell (macOS launchd daemon management, control.sock client, tray, native notifications, drain updater)
+  desktop/         # Thin Electron shell (launchd or systemd user service, detached Linux fallback, control.sock client, tray, native notifications, drain updater)
 verification/
   tla/             # Layer 2: TLA+ & Statechart models (turn-outbox-recovery, ws-zero-flicker-sync, coordinator-inbox-scheduler, project-repositories)
   lean/            # Layer 3: Standalone Lean 4 proofs (StreamSyncInvariants, TurnContractAndSafety, CircuitBreakerAndArena)
@@ -80,11 +80,19 @@ See [docs/en/README.md](./docs/en/README.md) for the complete product, data mode
 
 ## Download & Install
 
-Download the signed builds from [GitHub Releases](https://github.com/TamaT-LLC/anyprojects/releases/latest).
+Download the builds from [GitHub Releases](https://github.com/TamaT-LLC/anyprojects/releases/latest).
 
 **macOS (Apple Silicon)** — Unzip `AnyProjects-<version>-darwin-arm64.zip`, move `AnyProjects.app` to `/Applications`, and open it. The built-in updater verifies checksums and code signatures, then waits for active turns to finish before restarting.
 
-**Android Companion** — Install `AnyProjects-<version>-android.apk`. On your Mac, open **Settings & status → Remote Access** and enable Tailscale or Cloudflare Tunnel (E2EE relay). Click **Pair Mobile App (QR)** and scan the code with the Android app.
+**Linux (x64 / arm64)** — Verify the checksum for your download. On Debian or Ubuntu, install the matching `AnyProjects-<version>-linux-<arch>.deb` with `sudo apt install ./AnyProjects-*.deb` (choose `amd64` for x64 or `arm64`). For a portable install, run `chmod +x AnyProjects-*.AppImage` and launch the file. Without FUSE, extract the `.tar.gz` and run `./AnyProjects/AnyProjects`. Keep personal files outside the extracted directory.
+
+On Ubuntu 24.04+ with `apparmor_restrict_unprivileged_userns=1`, we recommend the `.deb` for Chromium sandbox support. Without an AppArmor profile, the AppImage and tar.gz may require `--no-sandbox`, which activates Text-Only Preview Safe Mode.
+
+Closing the window keeps notifications active. Launch again to reopen it, or choose Quit from the menu. Without a renderer sandbox, previews are limited to text and paths. Use apt with the new package or download updates manually until release verification keys ship.
+
+On a matching Linux host with a C/C++ toolchain, Python 3, ImageMagick, file, dpkg-deb and appimagetool, run `pnpm package:linux -- --arch arm64` (or `x64`) to produce all three formats in `release/`. Add `--skip-appimage` for just the tarball and Debian package.
+
+**Android Companion** — Install `AnyProjects-<version>-android.apk`. On your desktop, open **Settings & status → Remote Access** and enable Tailscale or Cloudflare Tunnel (E2EE relay). Click **Pair Mobile App (QR)** and scan the code with the Android app.
 
 To verify checksums, save `SHA256SUMS.txt` alongside the release files and run the following command.
 

@@ -1,9 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AutoUpdater, bundleRoot, compareSemver, readBuild, systemIO } from "./auto-updater.js";
+import {
+  AutoUpdater,
+  bundleRoot,
+  compareSemver,
+  readBuild,
+  systemIO,
+  verifyReleaseSignature,
+} from "./auto-updater.js";
+import { currentRuntime, stageRuntime } from "./linux-runtime.js";
 import { makeStatus } from "./test-fixtures.js";
 import { DrainSafeUpdateCoordinator } from "./updater.js";
 
@@ -58,7 +66,14 @@ async function fixture(mode = "public") {
       stderr: `Identifier=${mode === "wrongId" ? "other" : "com.tamat.anyprojects"}\nTeamIdentifier=${team}\n`,
     };
   });
-  const opts = { root, dataDir, boot, repo: "test/repo", arch: "arm64" };
+  const opts = {
+    platform: "darwin" as const,
+    root,
+    dataDir,
+    boot,
+    repo: "test/repo",
+    arch: "arm64",
+  };
   const io = { ...systemIO, run, fetch };
   const auto = new AutoUpdater(opts, io);
   const check = (status = makeStatus({ buildId: boot.buildId })) =>
@@ -82,8 +97,8 @@ describe("desktop updates", () => {
     ] as const)
       expect(compareSemver(a, b)).toBe(expected);
     expect(() => compareSemver("../../bad", "1.0.0")).toThrow();
-    expect(bundleRoot("/tmp/A.app/Contents/MacOS/A")).toBe("/tmp/A.app");
-    expect(bundleRoot("/bin/node")).toBeNull();
+    expect(bundleRoot("/tmp/A.app/Contents/MacOS/A", "darwin")).toBe("/tmp/A.app");
+    expect(bundleRoot("/bin/node", "darwin")).toBeNull();
   });
   it("requires consecutive idle observations and persists opt out", async () => {
     const { auto, root, check, opts, io, fetch } = await fixture();
@@ -120,10 +135,10 @@ describe("desktop updates", () => {
     expect(run.mock.calls.filter(([file]) => file === "gh")).toHaveLength(
       mode === "private" ? 2 : 0,
     );
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
     await auto.apply(next.version);
-    expect(await readBuild(root)).toEqual(next);
-    expect(await readBuild(`${root}.rollback`)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(next);
+    expect(await readBuild(`${root}.rollback`, systemIO, "darwin")).toEqual(boot);
     await auto.completed();
     await expect(fs.stat(`${root}.rollback`)).rejects.toThrow();
   });
@@ -137,7 +152,7 @@ describe("desktop updates", () => {
     const { auto, check, root } = await fixture(mode);
     await expect(check()).rejects.toThrow(message);
     expect(auto.version).toBeNull();
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
   });
   it("does not drain an invalid local app or stop when approval arrives during validation", async () => {
     const { auto, root, check, run } = await fixture();
@@ -179,7 +194,10 @@ describe("desktop updates", () => {
     expect(auto.details.source).toBe("local_bundle");
     expect(auto.matchesBuild(makeStatus())).toBe(false);
     await bundle(root, { ...boot, buildId: "" });
-    const legacy = new AutoUpdater({ ...opts, boot: await readBuild(root) }, io);
+    const legacy = new AutoUpdater(
+      { ...opts, boot: await readBuild(root, systemIO, "darwin") },
+      io,
+    );
     await legacy.check(
       async () => makeStatus(),
       false,
@@ -207,9 +225,9 @@ describe("desktop updates", () => {
     await auto.validate(next.version);
     await bundle(backup, next);
     await auto.apply(next.version);
-    expect(await readBuild(backup)).toEqual(boot);
+    expect(await readBuild(backup, systemIO, "darwin")).toEqual(boot);
     await auto.rollback();
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
   });
   it.each(["missing", "unsigned", "symlink"])(
     "preserves recovery data when unsafe: %s",
@@ -222,7 +240,7 @@ describe("desktop updates", () => {
       if (mode === "symlink") await fs.symlink(target, backup);
       await auto.initialize();
       expect(auto.details.error).toBeTruthy();
-      expect(await readBuild(backup)).toEqual(boot);
+      expect(await readBuild(backup, systemIO, "darwin")).toEqual(boot);
     },
   );
   it.each(["public", "private"])(
@@ -339,6 +357,217 @@ describe("desktop updates", () => {
       rolledBack: true,
       daemonRecovered: true,
     });
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
   });
+});
+
+const pair = generateKeyPairSync("ed25519");
+const pem = pair.publicKey.export({ format: "pem", type: "spki" }).toString();
+const keys = { release: pem };
+function signed(bytes: Buffer) {
+  return JSON.stringify({
+    keyId: "release",
+    signature: sign(null, bytes, pair.privateKey).toString("base64"),
+  });
+}
+async function linuxFixture(image: boolean, externalLink = false, mode = "valid") {
+  const dataDir = await fs.mkdtemp(path.join(tmpdir(), "linux-update-"));
+  dirs.push(dataDir);
+  const root = path.join(dataDir, "AnyProjects");
+  const appImagePath = path.join(dataDir, "persistent.AppImage");
+  const write = async (dir: string, build: typeof boot) => {
+    await bundle(dir, build);
+    await fs.rename(path.join(dir, "Contents/Resources"), path.join(dir, "resources"));
+    await fs.writeFile(path.join(dir, "AnyProjects"), "bin", { mode: 0o755 });
+  };
+  await write(root, boot);
+  await fs.writeFile(appImagePath, "old");
+  if (image) {
+    const bin = path.join(root, "resources/app/native-bin");
+    await fs.mkdir(bin);
+    await fs.copyFile(
+      path.resolve(import.meta.dirname, "../../mcp-bridge/native-bin/process-shim"),
+      path.join(bin, "process-shim"),
+    );
+    await stageRuntime(dataDir, root);
+  }
+  const asset = `AnyProjects-2.0.0-linux-x64.${image ? "AppImage" : "tar.gz"}`;
+  const sums = "SHA256SUMS.txt";
+  const digest = createHash("sha256").update("new").digest("hex");
+  const fetch = async (input: Parameters<fetchGlobal>[0]) => {
+    const url = String(input);
+    if (url.endsWith(asset) && mode !== "valid") throw new Error("Unexpected archive download");
+    const payload = Buffer.from(`# version 2.0.0\n${digest}  ${asset}\n`);
+    if (url.endsWith(".sig")) return new Response(mode === "invalid" ? "bad" : signed(payload));
+    if (url.endsWith(sums)) return new Response(payload);
+    if (url.endsWith(asset)) return new Response("new");
+    return Response.json({
+      tag_name: mode === "current" ? "v1.0.0" : "v2.0.0",
+      assets: [
+        { name: asset },
+        { name: sums },
+        ...(mode === "missing" ? [] : [{ name: `${sums}.sig` }]),
+      ],
+    });
+  };
+  const run = async (file: string, args: string[], cwd?: string) => {
+    expect(file).not.toBe("/usr/bin/codesign");
+    const dest = path.join(cwd ?? args[3] ?? "", image ? "squashfs-root" : "AnyProjects");
+    await write(dest, next);
+    if (externalLink) await fs.symlink("/tmp", path.join(dest, "escape"));
+    return { stdout: "", stderr: "" };
+  };
+  const auto = new AutoUpdater(
+    {
+      platform: "linux",
+      pinnedPublicKeys: mode === "empty" || mode === "current" ? {} : keys,
+      ...(mode === "deb" ? { installKind: "deb" as const } : {}),
+      arch: "x64",
+      boot,
+      repo: "test/repo",
+      root,
+      dataDir,
+      ...(image ? { appImagePath } : {}),
+    },
+    {
+      ...systemIO,
+      fetch,
+      run,
+      ...(mode === "readonly"
+        ? {
+            fs: {
+              ...fs,
+              access: async () => {
+                throw new Error("EROFS");
+              },
+            },
+          }
+        : {}),
+    },
+  );
+  await auto.check(
+    async () => makeStatus({ buildId: boot.buildId }),
+    true,
+    true,
+    () => {},
+  );
+  return { auto, root, appImagePath };
+}
+it.each([true, false])("Linux 更新と復元 AppImage=%s", async (image) => {
+  const { auto, root, appImagePath } = await linuxFixture(image);
+  expect(bundleRoot(path.join(root, "AnyProjects"), "linux")).toBe(root);
+  await auto.apply(next.version);
+  if (image) {
+    expect(await readBuild(currentRuntime(path.dirname(root)), systemIO, "linux")).toEqual(next);
+    expect((await fs.stat(appImagePath)).mode & 0o777).toBe(0o755);
+    expect(await fs.readFile(appImagePath, "utf8")).toBe("new");
+  }
+  expect(await readBuild(root, systemIO, "linux")).toEqual(image ? boot : next);
+  await auto.rollback();
+  if (image)
+    expect(await readBuild(currentRuntime(path.dirname(root)), systemIO, "linux")).toEqual(boot);
+  expect(await readBuild(root, systemIO, "linux")).toEqual(boot);
+  expect(await fs.readFile(appImagePath, "utf8")).toBe("old");
+});
+it.each([true, false])("Linux 外部リンクを拒否 AppImage=%s", async (image) => {
+  await expect(linuxFixture(image, true)).rejects.toThrow("External bundle symlink");
+});
+
+it.each([true, false])(
+  "Linux ダウンロード後の改変を交換前に検出する AppImage=%s",
+  async (image) => {
+    const { auto, root, appImagePath } = await linuxFixture(image);
+    const base = path.join(path.dirname(root), "updates", next.version);
+    const [stage] = await fs.readdir(base);
+    const archive = path.join(
+      base,
+      stage ?? "",
+      `AnyProjects-2.0.0-linux-x64.${image ? "AppImage" : "tar.gz"}`,
+    );
+    await fs.writeFile(archive, "tampered");
+    await expect(auto.apply(next.version)).rejects.toThrow("SHA256 mismatch");
+    expect(await readBuild(root, systemIO, "linux")).toEqual(boot);
+    expect(await fs.readFile(appImagePath, "utf8")).toBe("old");
+  },
+);
+
+it.each([
+  ["invalid", "signature"],
+  ["missing", "signature"],
+  ["empty", "signature"],
+  ["readonly", "readonly"],
+  ["deb", "apt"],
+])("Linux の手動更新は定期確認でもエラーや自動適用にならない %s", async (mode, reason) => {
+  const { auto } = await linuxFixture(false, false, mode);
+  for (const github of [false, true]) {
+    expect(
+      await auto.check(
+        async () => makeStatus({ buildId: boot.buildId }),
+        github,
+        false,
+        () => {},
+      ),
+    ).toBe(false);
+    expect(auto.details).toMatchObject({ error: null, manualUpdate: reason });
+    expect(auto.version).toBe(next.version);
+    await expect(auto.validate(next.version)).rejects.toThrow(
+      auto.manualGuidance ?? "missing guidance",
+    );
+  }
+});
+it("同じ版なら署名鍵の設定がなくても更新を案内しない", async () => {
+  const { auto } = await linuxFixture(false, false, "current");
+  expect(auto.version).toBeNull();
+  expect(auto.details.manualUpdate).toBeUndefined();
+  expect(auto.details.error).toBeNull();
+});
+it("署名鍵の切り替え、失効、改変、別バージョンの再利用を検査する", () => {
+  const bytes = Buffer.from("# version 2.0.0\n");
+  const envelope = signed(bytes);
+  verifyReleaseSignature(bytes, envelope, "2.0.0", { ...keys, old: pem }, new Set(["old"]));
+  for (const check of [
+    () => verifyReleaseSignature(bytes, envelope, "2.0.0", keys, new Set(["release"])),
+    () => verifyReleaseSignature(bytes, envelope, "2.0.0", {}, new Set()),
+    () => verifyReleaseSignature(bytes, envelope, "2.0.1", keys, new Set()),
+    () =>
+      verifyReleaseSignature(
+        Buffer.concat([bytes, Buffer.from("x")]),
+        envelope,
+        "2.0.0",
+        keys,
+        new Set(),
+      ),
+    () =>
+      verifyReleaseSignature(
+        Buffer.concat([bytes, bytes]),
+        signed(Buffer.concat([bytes, bytes])),
+        "2.0.0",
+        keys,
+        new Set(),
+      ),
+  ])
+    expect(check).toThrow("signature");
+});
+it("deb は自己更新せず、apt 差し替え時のみドレインを要求する", async () => {
+  const { auto, root } = await linuxFixture(false, false, "deb");
+  expect(auto.details.manualUpdate).toBe("apt");
+  await fs.writeFile(path.join(root, "resources/app/package.json"), JSON.stringify(next));
+  const check = () =>
+    auto.check(
+      async () =>
+        makeStatus({
+          buildId: boot.buildId,
+          phase: "running",
+          activeTurnCount: 0,
+          pendingPermissionCount: 0,
+        }),
+      true,
+      false,
+      () => {},
+    );
+  expect(await check()).toBe(false);
+  expect(await check()).toBe(true);
+  expect(auto.details.source).toBe("local_bundle");
+  expect(auto.details.manualUpdate).toBeUndefined();
+  await auto.validate(next.version);
 });

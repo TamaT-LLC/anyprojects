@@ -123,10 +123,19 @@ function setup(legacy = false) {
 }
 afterEach(() => {
   ui?.dispose();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   locale("en-US");
 });
 
+it("サンドボックスが無効なら画像の URL とサムネイルを作らない", () => {
+  vi.stubGlobal("window", { anyprojectsDesktop: { rendererSandboxed: false } });
+  const create = vi.spyOn(URL, "createObjectURL");
+  const { select, images } = setup();
+  select(photo);
+  expect(images()).toHaveLength(0);
+  expect(create).not.toHaveBeenCalled();
+});
 it("ピッカー復帰時に画像を保持し、再同期後もサムネイルを維持して転送する", async () => {
   const { select, images, roles, attachments, ops, setReady, send } = setup();
   select(new File(["a"], "photo.PNG"));

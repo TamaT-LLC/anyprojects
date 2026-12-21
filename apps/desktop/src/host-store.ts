@@ -31,6 +31,7 @@ const PLAIN_PREFIX = "plain:v1:";
 
 /** Minimal interface matching Electron's `safeStorage` API. */
 export interface SafeStorageLike {
+  getSelectedStorageBackend?(): string;
   isEncryptionAvailable(): boolean;
   encryptString(plainText: string): Buffer;
   decryptString(encrypted: Buffer): string;
@@ -41,10 +42,18 @@ export interface SecretVault {
   open(sealed: string): string | null;
 }
 
-export function createSafeStorageVault(safeStorage?: SafeStorageLike | null): SecretVault {
+export function createSafeStorageVault(
+  safeStorage?: SafeStorageLike | null,
+  platform: NodeJS.Platform = process.platform,
+): SecretVault {
   return {
     seal(plainText: string): string {
-      if (safeStorage?.isEncryptionAvailable()) {
+      const backend = platform === "linux" ? safeStorage?.getSelectedStorageBackend?.() : undefined;
+      if (
+        backend !== "basic_text" &&
+        backend !== "unknown" &&
+        safeStorage?.isEncryptionAvailable()
+      ) {
         return `${ENC_PREFIX}${safeStorage.encryptString(plainText).toString("base64")}`;
       }
       return `${PLAIN_PREFIX}${Buffer.from(plainText, "utf8").toString("base64")}`;

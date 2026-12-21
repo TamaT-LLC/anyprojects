@@ -1,5 +1,14 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  "AnyProjects v{p0} is available. Update with apt or install the new .deb.":
+    "AnyProjects v{p0} is available. Update with apt or install the new .deb.",
+  "AnyProjects v{p0} is available. This installation is read-only. Update manually.":
+    "AnyProjects v{p0} is available. This installation is read-only. Update manually.",
+  "AnyProjects v{p0} is available. The signature could not be verified. Download and verify the release manually.":
+    "AnyProjects v{p0} is available. The signature could not be verified. Download and verify the release manually.",
+  "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.":
+    "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.",
+  "Select the path to copy it manually.": "Select the path to copy it manually.",
   opened: "opened",
   review_comment: "review_comment",
   issue_comment: "issue_comment",
@@ -1963,6 +1972,15 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  "AnyProjects v{p0} is available. Update with apt or install the new .deb.":
+    "AnyProjects v{p0} を利用できます。apt で更新するか、新しい .deb をインストールしてください。",
+  "AnyProjects v{p0} is available. This installation is read-only. Update manually.":
+    "AnyProjects v{p0} を利用できます。インストール先が読み取り専用のため、手動で更新してください。",
+  "AnyProjects v{p0} is available. The signature could not be verified. Download and verify the release manually.":
+    "AnyProjects v{p0} を利用できます。署名を検証できないため、手動でダウンロードして配布物を検証してください。",
+  "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.":
+    "テキストのみのプレビューモードです。サンドボックスが無効なため、HTML とメディアの表示を停止しています。",
+  "Select the path to copy it manually.": "パスを選択して手動でコピーしてください。",
   opened: "PR の作成",
   review_comment: "レビューコメント",
   issue_comment: "Issue コメント",

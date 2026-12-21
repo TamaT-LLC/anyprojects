@@ -149,7 +149,7 @@ describe("buildLaunchAgentPlist", () => {
   });
 
   it("derives default macOS paths", () => {
-    const dataDir = defaultAppDataDir("/Users/me");
+    const dataDir = defaultAppDataDir("/Users/me", "darwin");
     expect(dataDir).toBe("/Users/me/Library/Application Support/anyprojects");
     const paths = defaultLaunchAgentPaths("/Users/me", dataDir);
     expect(paths.plistPath).toBe(
@@ -160,7 +160,7 @@ describe("buildLaunchAgentPlist", () => {
 
   it("falls back to a deterministic <=103B socket path for long corporate home directories", () => {
     const longHome = "/Volumes/CorporateData/ManagedAccounts/Engineering/qa-user";
-    const dataDir = defaultAppDataDir(longHome);
+    const dataDir = defaultAppDataDir(longHome, "darwin");
     expect(utf8ByteLength(`${dataDir}/${CONTROL_SOCKET_FILE_NAME}`)).toBeGreaterThan(
       MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
     );

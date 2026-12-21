@@ -94,6 +94,7 @@ import {
   shouldClearGoalDraftOnAck,
 } from "./components/shared-context-drafts.js";
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
+import { textOnlyPreview } from "./components/TextOnlyPreview.js";
 import { Tour } from "./components/Tour.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
@@ -3179,6 +3180,13 @@ export function App() {
         data-pending-failover-ids={projectPendingFailoverIds()}
         class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
       >
+        <Show when={textOnlyPreview()}>
+          <div role="alert" class="shrink-0 bg-amber-950 px-4 py-2 text-sm text-amber-100">
+            {tr(
+              "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.",
+            )}
+          </div>
+        </Show>
         <Show when={canPreviewFile() && previewTarget()} keyed>
           {(target) => (
             <SharedFilePreview

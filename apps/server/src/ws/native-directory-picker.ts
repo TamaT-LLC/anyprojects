@@ -90,6 +90,19 @@ const NATIVE_PICKER_TIMEOUT_MS = 5 * 60_000;
 export async function pickNativeDirectories(
   options: NativeDirectoryPickerOptions = {},
 ): Promise<NativeDirectoryPickerResult> {
+  if (
+    process.platform === "linux" &&
+    (process.env["DISPLAY"]?.trim() || process.env["WAYLAND_DISPLAY"]?.trim())
+  ) {
+    const dir = await resolveExistingDirectory(options.defaultPath);
+    const args = [
+      "--file-selection",
+      "--directory",
+      ...(options.multiple ? ["--multiple", "--separator=\n"] : []),
+      ...(dir ? [`--filename=${dir}/`] : []),
+    ];
+    return pickLinuxDirectory("zenity", args, dir);
+  }
   if (process.platform !== "darwin") {
     return { supported: false, cancelled: true, paths: [] };
   }
@@ -123,6 +136,42 @@ export async function pickNativeDirectories(
           cancelled: paths.length === 0,
           paths,
         });
+      },
+    );
+  });
+}
+
+function pickLinuxDirectory(
+  file: string,
+  args: string[],
+  dir: string,
+): Promise<NativeDirectoryPickerResult> {
+  return new Promise((done) => {
+    execFile(
+      file,
+      args,
+      { timeout: NATIVE_PICKER_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      (error, stdout) => {
+        if (error?.code === "ENOENT" && file === "zenity") {
+          done(
+            pickLinuxDirectory("kdialog", ["--getexistingdirectory", ...(dir ? [dir] : [])], dir),
+          );
+        } else if (error) {
+          done({
+            supported: error.code === 1,
+            cancelled: true,
+            paths: [],
+            ...(error.code === 1 || error.code === "ENOENT"
+              ? {}
+              : { reason: error.killed ? "timeout" : "error" }),
+          });
+        } else {
+          const paths = stdout
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith("/"))
+            .map((line) => resolve(line));
+          done({ supported: true, cancelled: !paths.length, paths });
+        }
       },
     );
   });
