@@ -424,6 +424,14 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
     );
   }
   switch (payload.type) {
+    case "TrashPastArenas": {
+      if (!isNonEmptyString(payload.projectId))
+        throw new CommandQueueError("INVALID_COMMAND", "TrashPastArenas requires projectId");
+      const ids = payload.arenaGroupIds;
+      if (ids !== undefined && (!Array.isArray(ids) || !ids.every(isNonEmptyString)))
+        throw new CommandQueueError("INVALID_STATE", "Invalid comparison IDs.");
+      break;
+    }
     case "TrashArchivedWorkers": {
       if (!isNonEmptyString(payload.projectId))
         throw new CommandQueueError("INVALID_COMMAND", "TrashArchivedWorkers requires projectId");
@@ -440,6 +448,7 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
         expectedVersion < 0 ||
         !(
           target?.kind === "project" ||
+          (target?.kind === "arena" && isNonEmptyString(target.arenaGroupId)) ||
           ((target?.kind === "worker" || target?.kind === "chat") &&
             isNonEmptyString(target.threadId))
         ) ||
@@ -2271,6 +2280,7 @@ export class WsGateway {
   private handleCommittedCommand(result: ExecutedCommandResult): void {
     // 移動や非表示の差分だけでは履歴を再構成できない。関係する購読を同じコミットで更新する。
     if (
+      result.command.type === "TrashPastArenas" ||
       result.command.type === "TrashArchivedWorkers" ||
       result.command.type === "ManageLibraryItem" ||
       result.command.type === "MoveChat"
@@ -4224,6 +4234,8 @@ export class WsGateway {
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "AdoptArenaWinner" }>,
   ): Promise<ExecutedCommandResult> {
+    if (isHidden(this.commandQueue.getState().arenas[payload.arenaGroupId]))
+      throw new CommandQueueError("INVALID_STATE", "Restore this item before continuing.");
     if (!this.adoptArenaWinnerHandler) {
       throw new CommandQueueError(
         "UNSUPPORTED",
@@ -4237,6 +4249,8 @@ export class WsGateway {
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "DiscardArena" }>,
   ): Promise<ExecutedCommandResult> {
+    if (isHidden(this.commandQueue.getState().arenas[payload.arenaGroupId]))
+      throw new CommandQueueError("INVALID_STATE", "Restore this item before continuing.");
     if (!this.discardArenaHandler) {
       throw new CommandQueueError(
         "UNSUPPORTED",

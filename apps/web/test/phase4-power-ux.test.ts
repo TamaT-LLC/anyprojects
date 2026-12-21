@@ -621,6 +621,38 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     }
     expect(requestBody).not.toHaveBeenCalled();
 
+    const snapshot = (seq: number, id: string) =>
+      store.onSnapshot({
+        t: "snapshot",
+        epoch: "ep-p4",
+        seq,
+        state: makeSnapshot({
+          arenas: {},
+          libraryItems: [
+            {
+              projectId: initialArena.projectId,
+              name: "比較",
+              target: { kind: "arena", arenaGroupId: id },
+              library: { status: "trashed", changedAt: now, version: 1 },
+            },
+          ],
+        }),
+      });
+    const now = Date.now();
+    store.selectThread("t-coord");
+    store.selectArena("arena-1");
+    expect(store.state.selectedArenaId).toBe("arena-1");
+    snapshot(5, "arena-1");
+    expect(store.state.selectedArenaId).toBeNull();
+    expect(store.state.selectedThreadId).toBe("t-coord");
+    snapshot(6, "arena-2");
+    expect(store.state.libraryItems[0]?.target).toEqual({ kind: "arena", arenaGroupId: "arena-2" });
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-p4",
+      seq: 7,
+      state: makeSnapshot({ arenas: { "arena-1": initialArena } }),
+    });
     // Epoch reset clears selectedArenaId and replaces arenas cleanly
     store.selectArena("arena-1");
     store.onSnapshot({

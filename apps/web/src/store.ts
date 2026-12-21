@@ -88,6 +88,7 @@ export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
     entry.type === "StartChat" ||
     entry.type === "MoveChat" ||
     entry.type === "ManageLibraryItem" ||
+    entry.type === "TrashPastArenas" ||
     entry.type === "TrashArchivedWorkers"
   );
 }
@@ -780,7 +781,12 @@ function areLibraryItemsEqual(a: readonly LibraryItem[], b: readonly LibraryItem
       ai.projectId !== bi.projectId ||
       ai.name !== bi.name ||
       ai.target.kind !== bi.target.kind ||
-      (ai.target.kind !== "project" &&
+      (ai.target.kind === "arena" &&
+        bi.target.kind === "arena" &&
+        ai.target.arenaGroupId !== bi.target.arenaGroupId) ||
+      (ai.target.kind !== "arena" &&
+        bi.target.kind !== "arena" &&
+        ai.target.kind !== "project" &&
         bi.target.kind !== "project" &&
         ai.target.threadId !== bi.target.threadId) ||
       ai.library.status !== bi.library.status ||

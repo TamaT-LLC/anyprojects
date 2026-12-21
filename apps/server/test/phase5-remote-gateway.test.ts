@@ -381,6 +381,22 @@ describe("クライアントとデーモンの世代差", () => {
       projectId,
       threadIds: [threadId],
     });
+    const past = { type: "TrashPastArenas", projectId } as const;
+    expect(await send("invalid-comparison", { ...past, arenaGroupIds: [""] })).toMatchObject({
+      code: "INVALID_STATE",
+    });
+    expect(await send("empty-comparison", { ...past, arenaGroupIds: [] })).toMatchObject({
+      t: "command.ack",
+    });
+    expect(
+      await send("missing-comparison", {
+        type: "ManageLibraryItem",
+        projectId,
+        target: { kind: "arena", arenaGroupId: "missing" },
+        action: { kind: "trash" },
+        expectedVersion: 0,
+      }),
+    ).toMatchObject({ code: "NOT_FOUND" });
     const batch = { type: "TrashArchivedWorkers", projectId } as const;
     expect(await send("invalid", { ...batch, workerThreadIds: [""] })).toMatchObject({
       code: "INVALID_STATE",

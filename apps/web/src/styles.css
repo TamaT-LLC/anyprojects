@@ -310,9 +310,6 @@
   background: #ffffff10;
   color: #f4f4f5;
 }
-.ap-tree-disclosure {
-  margin-top: 2px;
-}
 .ap-tree-disclosure-row {
   display: flex;
   align-items: center;
@@ -351,8 +348,7 @@
   color: #7c808b;
   transition: transform 150ms ease;
 }
-.ap-tree-toggle[aria-expanded="false"] .ap-tree-chevron,
-.ap-tree-disclosure:not([open]) > .ap-tree-toggle .ap-tree-chevron {
+.ap-tree-toggle[aria-expanded="false"] .ap-tree-chevron {
   transform: rotate(-90deg);
 }
 .ap-tree-count {
@@ -428,6 +424,7 @@
   background: #89baff1a;
   color: #cbe5ff;
 }
+.ap-thread-row > [data-arena-item],
 .ap-thread-row > [data-thread-item] {
   flex: 1;
 }

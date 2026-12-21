@@ -2261,6 +2261,19 @@ export async function startHarnessServer(options = {}) {
         });
       }
     }
+    for (const arena of Object.values(state.arenas)) {
+      if (
+        arena.library?.status === "trashed" &&
+        !isHidden(state.projects[arena.projectId]) &&
+        !isTrashExpired(arena.library, Date.now())
+      )
+        libraryItems.push({
+          target: { kind: "arena", arenaGroupId: arena.id },
+          projectId: arena.projectId,
+          name: arena.title,
+          library: arena.library,
+        });
+    }
     libraryItems.sort((a, b) => b.library.changedAt - a.library.changedAt);
     const inThread = (row) => !!threads[row.threadId];
     const byThread = (_, id) => !!threads[id];
@@ -2298,7 +2311,7 @@ export async function startHarnessServer(options = {}) {
         prs: scoped(state.prs, byThread),
         tasks: scoped(state.tasks, inProject),
         sharedContext: state.sharedContextByProject.get(targetProjectId),
-        arenas: scoped(state.arenas, inProject),
+        arenas: scoped(state.arenas, (a) => inProject(a) && !isHidden(a)),
         engineCircuits: state.engineCircuits,
         engineUsage: state.engineUsage,
         failoverSuggestions: scoped(state.failoverSuggestions, inProject),
@@ -2743,6 +2756,32 @@ export async function startHarnessServer(options = {}) {
     )
       return rejectRepository("Restore this item first.");
     switch (payload.type) {
+      case "TrashPastArenas": {
+        const ids = payload.arenaGroupIds;
+        if (
+          !parent ||
+          isHidden(parent) ||
+          (ids !== undefined &&
+            (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id)))
+        )
+          return rejectRepository();
+        const past = (a) =>
+          a?.projectId === payload.projectId && ["adopted", "discarded"].includes(a.status);
+        const arenas = ids
+          ? [...new Set(ids)].map((id) => state.arenas[id])
+          : Object.values(state.arenas).filter(past);
+        if (!arenas.every(past)) return rejectRepository();
+        for (const arena of arenas) {
+          if (isHidden(arena)) continue;
+          arena.library = {
+            status: "trashed",
+            version: (arena.library?.version ?? 0) + 1,
+            changedAt: now,
+          };
+          arena.updatedAt = now;
+        }
+        return refreshWorkspace(ws, commandId);
+      }
       case "TrashArchivedWorkers": {
         const ids = payload.workerThreadIds;
         if (!parent || isHidden(parent) || (ids !== undefined && !Array.isArray(ids)))
@@ -2777,10 +2816,27 @@ export async function startHarnessServer(options = {}) {
       case "ManageLibraryItem": {
         const { projectId, target, action, expectedVersion } = payload;
         const project = target?.kind === "project";
-        const item = project ? parent : state.threads[target?.threadId];
+        const arena = target?.kind === "arena";
+        const item = project
+          ? parent
+          : arena
+            ? state.arenas[target.arenaGroupId]
+            : state.threads[target?.threadId];
+        if (
+          arena &&
+          (!item ||
+            !parent ||
+            isHidden(parent) ||
+            item.projectId !== projectId ||
+            !(action?.kind === "trash"
+              ? !isHidden(item) && ["adopted", "discarded"].includes(item.status)
+              : ["restore", "delete"].includes(action?.kind) && item.library?.status === "trashed"))
+        )
+          return rejectRepository();
         if (
           !item ||
           (!project &&
+            !arena &&
             (!["chat", "worker"].includes(target?.kind) ||
               item.role !== target.kind ||
               item.projectId !== projectId ||
@@ -2814,7 +2870,7 @@ export async function startHarnessServer(options = {}) {
           const affected = project
             ? Object.values(state.threads).filter((t) => t.projectId === projectId)
             : [item];
-          if (affected.some(isBusy)) return rejectRepository("Item busy", "THREAD_BUSY");
+          if (!arena && affected.some(isBusy)) return rejectRepository("Item busy", "THREAD_BUSY");
           if (project && action.kind === "trash") {
             if (!["keep", "trash"].includes(action.chats))
               return rejectRepository("Choose what to do with chats");
@@ -2829,7 +2885,7 @@ export async function startHarnessServer(options = {}) {
           }
         } else return rejectRepository("Invalid action");
         item.updatedAt = now;
-        if (!project) item.revision += 1;
+        if (!project && !arena) item.revision += 1;
         item.library = {
           status:
             action.kind === "archive"
@@ -4371,6 +4427,7 @@ export async function startHarnessServer(options = {}) {
 
       case "AdoptArenaWinner": {
         const arena = state.arenas[payload.arenaGroupId];
+        if (isHidden(arena)) return rejectRepository("Restore this item before continuing.");
         if (!arena?.workerThreadIds.includes(payload.winnerThreadId)) {
           safeSend(ws, {
             t: "command.error",
@@ -4488,6 +4545,7 @@ export async function startHarnessServer(options = {}) {
 
       case "DiscardArena": {
         const arena = state.arenas[payload.arenaGroupId];
+        if (isHidden(arena)) return rejectRepository("Restore this item before continuing.");
         if (!arena) {
           safeSend(ws, {
             t: "command.error",
@@ -4499,38 +4557,6 @@ export async function startHarnessServer(options = {}) {
         }
         if (arena.status === "adopted" || arena.status === "discarded") {
           safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
-          return;
-        }
-        const winnerHasActiveTurn =
-          [...activeTurns.values()].some(
-            (entry) => entry.threadId === payload.winnerThreadId && !entry.cancelled,
-          ) ||
-          Object.values(state.turns).some(
-            (t) =>
-              t.threadId === payload.winnerThreadId &&
-              (t.status === "requested" || t.status === "dispatched" || t.status === "streaming"),
-          );
-        if (winnerHasActiveTurn) {
-          safeSend(ws, {
-            t: "command.error",
-            commandId,
-            code: "INVALID_STATE",
-            message: "Cannot adopt Arena winner while its turn is still active.",
-          });
-          return;
-        }
-        const winnerThread = state.threads[payload.winnerThreadId];
-        const winnerRepo = winnerThread
-          ? workerRepository(winnerThread.projectId, winnerThread.repoId)
-          : undefined;
-        const arenaGate = checkAdoptionEvidenceGate(winnerThread, winnerRepo);
-        if (!arenaGate.ok) {
-          safeSend(ws, {
-            t: "command.error",
-            commandId,
-            code: "EVIDENCE_GATE_BLOCKED",
-            message: arenaGate.message,
-          });
           return;
         }
         const discarded = {

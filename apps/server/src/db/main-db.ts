@@ -698,7 +698,7 @@ interface RawBlobRow {
   created_at: number;
 }
 
-interface RawArenaRow {
+interface RawArenaRow extends LibraryRow {
   repo_id: string | null;
   id: string;
   project_id: string;
@@ -1122,6 +1122,7 @@ function parseStringArray(json: string): string[] {
 
 function mapArenaRow(row: RawArenaRow): ArenaGroup {
   return {
+    ...libraryFields(row),
     ...(row.repo_id ? { repoId: row.repo_id } : {}),
     id: row.id,
     projectId: row.project_id,
@@ -1280,7 +1281,7 @@ export class MainDb {
                   WHERE name IN ('attached', 'checkout_identity')) +
                  (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
-                  WHERE name = 'repo_id') +
+                  WHERE name IN ('repo_id', 'library_status', 'library_changed_at', 'library_version')) +
                  (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
                   WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
                  (SELECT COUNT(*) FROM pragma_table_info('repository_verification_specs')
@@ -1310,7 +1311,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 50;
+      ) === 53;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1364,6 +1365,7 @@ export class MainDb {
             )`);
         }
         const addedArenaCols = ensureColumns(this.writer, "arenas", [
+          ...libraryEntries,
           ["repo_id", "TEXT REFERENCES project_repositories(id)"],
           ["dedup_key", "TEXT"],
           ["context_snapshot_sha256", "TEXT"],
@@ -2375,6 +2377,18 @@ export class MainDb {
         library,
       });
     }
+    for (const row of this.prepareRead(
+      "SELECT id, project_id, title, library_status, library_changed_at, library_version FROM arenas WHERE library_status = 'trashed' ORDER BY library_changed_at DESC",
+    ).all() as Pick<RawArenaRow, "id" | "project_id" | "title" | keyof LibraryRow>[]) {
+      const { library } = libraryFields(row);
+      if (!library || hiddenProjects.has(row.project_id) || isTrashExpired(library, now)) continue;
+      libraryItems.push({
+        target: { kind: "arena", arenaGroupId: row.id },
+        projectId: row.project_id,
+        name: row.title,
+        library,
+      });
+    }
     if (libraryItems.length > 1) {
       libraryItems.sort((a, b) => b.library.changedAt - a.library.changedAt);
     }
@@ -2697,6 +2711,7 @@ export class MainDb {
     const arenas: Record<string, ArenaGroup> = {};
     if (!isUnregisteredScope) {
       for (const arena of this.listArenas(projectId || undefined)) {
+        if (isHidden(arena)) continue;
         arenas[arena.id] = arena;
       }
     }

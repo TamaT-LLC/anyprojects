@@ -736,25 +736,43 @@ export function LeftSidebar(props: LeftSidebarProps) {
     );
   };
 
-  const [trashingWorkers, setTrashingWorkers] = createSignal<ReadonlySet<string>>(new Set());
-  const [clearWorkers, setClearWorkers] = createSignal<{
-    projectId: string;
-    ids: readonly string[];
-  }>();
   const [trashError, setTrashError] = createSignal<string>();
   const canTrash = () => props.canEdit && props.isConnected;
-  const trashWorkers = (ids: readonly string[], command: Parameters<ManageLibrary>[0]) => {
-    if (!canTrash() || ids.some((id) => trashingWorkers().has(id))) return;
-    setTrashingWorkers((previous) => new Set([...previous, ...ids]));
-    props.onManage(command, (failure) => {
-      setTrashingWorkers((previous) => {
-        const next = new Set(previous);
-        for (const id of ids) next.delete(id);
-        return next;
+  const createTrashActions = () => {
+    const [trashing, setTrashing] = createSignal<ReadonlySet<string>>(new Set());
+    const [clear, setClear] = createSignal<{
+      projectId: string;
+      ids: readonly string[];
+    }>();
+    const trash = (ids: readonly string[], command: Parameters<ManageLibrary>[0]) => {
+      if (!canTrash() || ids.some((id) => trashing().has(id))) return;
+      setTrashing((previous) => new Set([...previous, ...ids]));
+      props.onManage(command, (failure) => {
+        setTrashing((previous) => {
+          const next = new Set(previous);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+        if (failure) setTrashError(failure);
       });
-      if (failure) setTrashError(failure);
-    });
+    };
+    return { trashing, clear, setClear, trash };
   };
+  const {
+    trashing: trashingWorkers,
+    clear: clearWorkers,
+    setClear: setClearWorkers,
+    trash: trashWorkers,
+  } = createTrashActions();
+  const {
+    trashing: trashingArenas,
+    clear: clearArenas,
+    setClear: setClearArenas,
+    trash: trashArenas,
+  } = createTrashActions();
+  const [pastArenasOpenByProject, setPastArenasOpenByProject] = createSignal<
+    Record<string, boolean>
+  >({});
   const [archivedOpenByProject, setArchivedOpenByProject] = createSignal<Record<string, boolean>>(
     {},
   );
@@ -1450,6 +1468,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     undefined,
                     { equals: areStringListsEqual },
                   );
+                  const pastArenasOpen = () =>
+                    pastArenasOpenByProject()[projectId] ??
+                    pastArenas().some((a) => a.id === props.selectedArenaId);
                   const archivedOpen = () => archivedOpenByProject()[projectId] === true;
                   const threadDraft = () => getNewThreadDraft(projectId);
                   const loaded = () => projectId === effectiveLoadedProjectId();
@@ -1662,19 +1683,72 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             <For each={openArenas()}>{arenaRow}</For>
                           </Show>
                           <Show when={pastArenas().length}>
-                            <details
-                              class="ap-tree-disclosure"
-                              open={pastArenas().some(
-                                (arena) => arena.id === props.selectedArenaId,
-                              )}
-                            >
-                              <summary class="ap-tree-toggle">
+                            <div class="ap-tree-disclosure-row">
+                              <button
+                                type="button"
+                                class="ap-tree-toggle flex-1"
+                                aria-expanded={pastArenasOpen()}
+                                onClick={() =>
+                                  setPastArenasOpenByProject((prev) => ({
+                                    ...prev,
+                                    [projectId]: !pastArenasOpen(),
+                                  }))
+                                }
+                              >
                                 <Icon name={ChevronDown} size={13} class="ap-tree-chevron" />
                                 <span class="ap-tree-toggle-label">{tr("Past comparisons")}</span>
                                 <span class="ap-tree-count">{pastArenas().length}</span>
-                              </summary>
-                              <For each={pastArenas()}>{arenaRow}</For>
-                            </details>
+                              </button>
+                              <Show when={canTrash()}>
+                                <button
+                                  class="ap-tree-trash-btn"
+                                  type="button"
+                                  data-clear-past-arenas={projectId}
+                                  aria-label={tr("Move past comparisons to trash")}
+                                  title={tr("Move past comparisons to trash")}
+                                  onClick={() =>
+                                    setClearArenas({
+                                      projectId,
+                                      ids: pastArenas().map((a) => a.id),
+                                    })
+                                  }
+                                >
+                                  <Icon name={Trash2} size={13.5} />
+                                </button>
+                              </Show>
+                            </div>
+                            <Show when={pastArenasOpen()}>
+                              <For each={pastArenas()}>
+                                {(arena) => (
+                                  <div class="ap-thread-row">
+                                    {arenaRow(arena)}
+                                    <Show when={canTrash()}>
+                                      <button
+                                        type="button"
+                                        class="ap-icon"
+                                        data-trash-past-arena={arena.id}
+                                        disabled={trashingArenas().has(arena.id)}
+                                        aria-label={tr("Move comparison to trash: {p0}", {
+                                          p0: arena.title,
+                                        })}
+                                        title={tr("Move to trash")}
+                                        onClick={() =>
+                                          trashArenas([arena.id], {
+                                            type: "ManageLibraryItem",
+                                            target: { kind: "arena", arenaGroupId: arena.id },
+                                            projectId: arena.projectId,
+                                            action: { kind: "trash" },
+                                            expectedVersion: arena.library?.version ?? 0,
+                                          })
+                                        }
+                                      >
+                                        <Icon name={Trash2} size={14} />
+                                      </button>
+                                    </Show>
+                                  </div>
+                                )}
+                              </For>
+                            </Show>
                           </Show>
                         </section>
                       </Show>
@@ -2060,6 +2134,27 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </button>
         </footer>
       </aside>
+      <Show when={clearArenas()} keyed>
+        {(selection) => (
+          <ConfirmAction
+            title={tr("Move past comparisons to trash")}
+            description={tr(
+              "Move {p0} past comparisons to trash? You can restore them for 30 days.",
+              { p0: selection.ids.length },
+            )}
+            action={tr("Move to trash")}
+            disabled={!canTrash() || selection.ids.some((id) => trashingArenas().has(id))}
+            onClose={() => setClearArenas(undefined)}
+            onConfirm={() =>
+              trashArenas(selection.ids, {
+                type: "TrashPastArenas",
+                projectId: selection.projectId,
+                arenaGroupIds: selection.ids,
+              })
+            }
+          />
+        )}
+      </Show>
       <Show when={clearWorkers()} keyed>
         {(selection) => (
           <ConfirmAction

@@ -213,6 +213,7 @@ export class EventSink {
   private readonly stmtUpdateThreadReminderScheduled: Database.Statement;
   private readonly stmtUpdateThreadReminderCancelled: Database.Statement;
   private readonly stmtUpdateThreadReminderTriggered: Database.Statement;
+  private readonly stmtUpdateArenaLibrary: Database.Statement;
   private readonly stmtUpsertArena: Database.Statement;
   private readonly stmtUpsertEngineCircuit: Database.Statement;
   private readonly stmtUpsertFailoverSuggestion: Database.Statement;
@@ -609,12 +610,15 @@ export class EventSink {
        WHERE id = ?
        RETURNING *`,
     );
+    this.stmtUpdateArenaLibrary =
+      w.prepare(`UPDATE arenas SET title = ?, library_status = ?, library_changed_at = ?, library_version = ?, updated_at = ?
+WHERE id = ? AND project_id = ? AND library_version = ?`);
     this.stmtUpsertArena = w.prepare(
       `INSERT OR REPLACE INTO arenas
          (id, project_id, repo_id, title, prompt, base_commit, context_version,
           context_snapshot_sha256, source_thread_id, source_seq, engines_json,
-          worker_thread_ids_json, status, winner_thread_id, dedup_key, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          worker_thread_ids_json, status, winner_thread_id, dedup_key, created_at, updated_at, library_status, library_changed_at, library_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpsertEngineCircuit = w.prepare(
       `INSERT OR REPLACE INTO engine_circuits
@@ -1331,17 +1335,28 @@ export class EventSink {
                 event.projectId,
                 library.version - 1,
               )
-            : this.stmtUpdateThreadLibrary.run(
-                name,
-                library.status,
-                library.changedAt,
-                library.version,
-                event.createdAt,
-                target.threadId,
-                target.kind,
-                event.projectId === CHAT_SCOPE ? null : event.projectId,
-                library.version - 1,
-              );
+            : target.kind === "arena"
+              ? this.stmtUpdateArenaLibrary.run(
+                  name,
+                  library.status,
+                  library.changedAt,
+                  library.version,
+                  event.createdAt,
+                  target.arenaGroupId,
+                  event.projectId,
+                  library.version - 1,
+                )
+              : this.stmtUpdateThreadLibrary.run(
+                  name,
+                  library.status,
+                  library.changedAt,
+                  library.version,
+                  event.createdAt,
+                  target.threadId,
+                  target.kind,
+                  event.projectId === CHAT_SCOPE ? null : event.projectId,
+                  library.version - 1,
+                );
         if (result.changes !== 1) throw new Error("Library item changed");
         // 追加・除外をまとめた購読の再同期を Gateway が行う。Git や Worker の状態は変更しない。
         break;
@@ -2620,6 +2635,9 @@ export class EventSink {
       arena.dedupKey ?? null,
       arena.createdAt,
       arena.updatedAt,
+      arena.library?.status ?? "active",
+      arena.library?.changedAt ?? 0,
+      arena.library?.version ?? 0,
     );
   }
 

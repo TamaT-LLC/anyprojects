@@ -6,6 +6,7 @@ English | [日本語](./ja/arena-and-failover.md)
 
 - Open **Compare** (`button[aria-label="Compare approaches"]`) in the composer. A dialog copies the current request. Change it, select two to four distinct engines, and choose whether to request a web preview. A single selection disables **Start comparison**. Cancel leaves the chat draft alone. A successful submission clears only an identical draft. The explicit `/arena` command still works.
 - Open a comparison from **Project progress**, **Inbox**, **Tasks**, or `section[aria-label="Arenas"] button[data-arena-item]`. The sidebar groups closed comparisons under **Past comparisons**. The sidebar entry uses `[data-arena-item]`.
+- Under **Past comparisons**, move an adopted or discarded comparison to **Trash** with `button[data-trash-past-arena]`, or select `button[data-clear-past-arenas]` and confirm to move all past comparisons in the project. For 30 days, you can restore a comparison to **Past comparisons** from **Trash**. Confirming **Delete permanently** ends recovery immediately.
 - `main[data-arena-view]` identifies the selected comparison. The request discloses the common base commit and context version. **Back to Chat** leaves the comparison. Each version links to its own conversation and **Back to comparison** returns from the conversation.
 
 ## Compare results

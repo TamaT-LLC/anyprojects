@@ -7,6 +7,7 @@ export interface LibraryState {
 
 export type LibraryTarget =
   | { readonly kind: "project" }
+  | { readonly kind: "arena"; readonly arenaGroupId: string }
   | { readonly kind: "worker"; readonly threadId: string }
   | { readonly kind: "chat"; readonly threadId: string };
 

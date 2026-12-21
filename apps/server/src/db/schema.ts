@@ -703,7 +703,8 @@ CREATE TABLE IF NOT EXISTS arenas (
   winner_thread_id TEXT,
   dedup_key TEXT,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  ${LIBRARY_COLUMNS_SQL}
 );
 
 CREATE TABLE IF NOT EXISTS engine_circuits (

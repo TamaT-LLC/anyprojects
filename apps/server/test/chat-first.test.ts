@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type ArenaGroup,
   CHAT_SCOPE,
   type ClientCommandPayload,
   chatTitle,
@@ -96,6 +97,121 @@ function organize(
 }
 
 describe("チャットとプロジェクトの整理", () => {
+  it("過去の比較の旧テーブル移行・一括移動・復元・期限切れ・完全削除と再生を検証する", async () => {
+    const base = open();
+    await base.send(create);
+    const update = (db: MainDb, arena: ArenaGroup) => {
+      const commandId = randomUUID();
+      new EventSink(db).commit({
+        commandId,
+        commandType: "ArenaUpdated",
+        projectId: "a",
+        outboxEffects: [],
+        events: [
+          {
+            eventId: randomUUID(),
+            projectId: "a",
+            repoId: null,
+            aggregateKind: "arena",
+            aggregateId: arena.id,
+            eventType: "ArenaUpdated",
+            eventVersion: 1,
+            commandId,
+            createdAt: arena.updatedAt,
+            payload: { arena },
+          },
+        ],
+      });
+    };
+    for (const status of ["running", "ready", "adopted", "discarded"] as const)
+      update(base.db, {
+        id: status,
+        title: status,
+        projectId: "a",
+        status,
+        prompt: "test",
+        baseCommit: "abc",
+        contextVersion: 1,
+        sourceThreadId: "main",
+        sourceSeq: 1,
+        engines: ["codex", "claude"],
+        workerThreadIds: [],
+        winnerThreadId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    for (const column of ["library_status", "library_changed_at", "library_version"])
+      base.db.writer.exec(`ALTER TABLE arenas DROP COLUMN ${column}`);
+    base.db.close();
+    let now = Date.now();
+    const { db, send } = open(base.dir, () => now);
+    const visible = () => Object.keys(db.readWorkspaceSnapshot("a").state.arenas ?? {}).sort();
+    expect(visible()).toHaveLength(4);
+    const manage = (arenaGroupId: string, action: LibraryAction, expectedVersion = 0) =>
+      send({
+        type: "ManageLibraryItem",
+        target: { kind: "arena", arenaGroupId },
+        projectId: "a",
+        action,
+        expectedVersion,
+      });
+    const batch = { type: "TrashPastArenas", projectId: "a" } as const;
+    for (const id of ["ready", "running"]) {
+      await expect(manage(id, { kind: "trash" })).rejects.toMatchObject({ code: "INVALID_STATE" });
+      await expect(send({ ...batch, arenaGroupIds: ["adopted", id] })).rejects.toMatchObject({
+        code: "INVALID_STATE",
+      });
+    }
+    for (const action of [
+      { kind: "rename", name: "other" },
+      { kind: "archive" },
+      { kind: "restore" },
+      { kind: "delete" },
+    ] as const)
+      await expect(manage("adopted", action)).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await expect(send({ ...batch, arenaGroupIds: ["unknown"] })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    await manage("adopted", { kind: "trash" });
+    await expect(manage("adopted", { kind: "restore" })).rejects.toMatchObject({
+      code: "VERSION_CONFLICT",
+    });
+    expect(visible()).not.toContain("adopted");
+    expect(db.readSidebar(now).libraryItems).toMatchObject([
+      { target: { kind: "arena", arenaGroupId: "adopted" } },
+    ]);
+    const item = db.readOrchestratorState().arenas.adopted;
+    if (!item) throw new Error("比較がありません");
+    update(db, item);
+    expect(db.readOrchestratorState().arenas.adopted?.library?.version).toBe(1);
+    await manage("adopted", { kind: "restore" }, 1);
+    expect(visible()).toContain("adopted");
+    expect((await send({ ...batch, arenaGroupIds: ["adopted", "adopted"] })).events).toHaveLength(
+      1,
+    );
+    expect((await send(batch)).events).toHaveLength(1);
+    expect(visible()).toEqual(["ready", "running"]);
+    await manage("adopted", { kind: "delete" }, 3);
+    await expect(manage("adopted", { kind: "restore" }, 4)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    expect(db.readSidebar(now + TRASH_RETENTION_MS - 1).libraryItems).toHaveLength(1);
+    now += TRASH_RETENTION_MS;
+    expect(db.readSidebar(now).libraryItems).toHaveLength(0);
+    await expect(manage("discarded", { kind: "restore" }, 1)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    const replay = new EventSink(db)
+      .readUpcastedEvents(null)
+      .reduce(
+        (state, event) => applyEventToState(state, event as DomainEvent),
+        createEmptyOrchestratorState(),
+      );
+    expect(db.readOrchestratorState().arenas).toEqual(replay.arenas);
+    await send(organize("a", null, { kind: "archive" }));
+    await expect(send(batch)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(manage("ready", { kind: "trash" })).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
   it("アーカイブ済み Worker の一括移動・復元・完全削除を再生できる", async () => {
     const { db, send } = open(undefined, () => 1000);
     await send(create);
