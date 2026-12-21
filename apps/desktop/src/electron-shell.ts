@@ -32,6 +32,7 @@ import {
   type LaunchAgentConfig,
   LaunchdAgentManager,
 } from "./launchd.js";
+import { LinuxDaemonManager } from "./linux-daemon.js";
 import { type EnvLike, resolveLoginShellPath } from "./login-shell.js";
 import {
   type NotificationHost,
@@ -125,7 +126,10 @@ export interface BrowserWindowLike {
 export interface ElectronAppLike {
   getLocale?(): string;
   whenReady(): Promise<unknown>;
-  on(event: "before-quit" | "activate" | "window-all-closed", listener: () => void): void;
+  on(
+    event: "before-quit" | "activate" | "window-all-closed" | "second-instance",
+    listener: () => void,
+  ): void;
   relaunch?(options?: { args?: readonly string[]; execPath?: string }): void;
   quit(): void;
   requestSingleInstanceLock(): boolean;
@@ -157,6 +161,7 @@ export interface ElectronHost {
     readonly title: string;
     readonly allowedUrl?: string;
   }): BrowserWindowLike;
+  trayAvailable?(): Promise<boolean>;
   createTray(): TrayHost;
   /** Native confirmation dialog; when absent, destructive actions proceed without prompting. */
   confirm?(request: ConfirmRequest): Promise<boolean>;
@@ -355,15 +360,24 @@ export class AnyProjectsDesktopShell {
       this.clearHiddenWindowUnloadTimer();
     });
     app.on("activate", () => this.openWindow());
-    // Hiding to the tray means windows are rarely closed, but never auto-quit when they are.
-    app.on("window-all-closed", () => undefined);
-    this.tray = new TrayController(
-      this.options.host.createTray(),
-      (id) => {
-        void this.handleTrayAction(id);
-      },
-      this.locale,
-    );
+    if (this.options.host.trayAvailable) app.on("second-instance", () => this.openWindow());
+    app.on("window-all-closed", () => {
+      if (!this.tray && !this.quitting) app.quit();
+    });
+    if ((await this.options.host.trayAvailable?.()) ?? true) {
+      try {
+        this.tray = new TrayController(
+          this.options.host.createTray(),
+          (id) => {
+            void this.handleTrayAction(id);
+          },
+          this.locale,
+        );
+      } catch (error) {
+        if (!this.options.host.trayAvailable) throw error;
+        this.logger.warn(`Tray unavailable: ${describeError(error)}`);
+      }
+    }
     this.registerIpc();
     if (this.options.auto) {
       this.setAvailableUpdate(null);
@@ -379,7 +393,7 @@ export class AnyProjectsDesktopShell {
     this.syncTrayHostSwitcher();
     if (this.isRemoteHostActive()) {
       await this.activateActiveRemoteHost();
-      if (!this.options.startHidden && !this.stopped) {
+      if ((!this.tray || !this.options.startHidden) && !this.stopped) {
         this.openWindow();
       }
       return true;
@@ -392,7 +406,7 @@ export class AnyProjectsDesktopShell {
       this.resolveInitialStatusWait = resolve;
     });
     this.startLocalConnectLoop();
-    if (!this.options.startHidden) {
+    if (!this.tray || !this.options.startHidden) {
       await initialStatusSettled;
       if (!this.stopped && !this.isRemoteHostActive()) {
         this.openWindow();
@@ -403,14 +417,14 @@ export class AnyProjectsDesktopShell {
     return true;
   }
 
-  /** Writes the LaunchAgent plist and bootstraps the daemon if it is not running. */
+  /** 実行中のターンを中断せずにデーモンを起動する。 */
   async ensureDaemon(): Promise<boolean> {
     try {
       await this.options.daemon.ensureRunning(await this.options.buildLaunchConfig());
       return true;
     } catch (error) {
-      this.logger.error(`failed to start daemon via launchd: ${describeError(error)}`);
-      this.tray?.setOffline(`launchd: ${describeError(error)}`);
+      this.logger.error(`failed to start daemon: ${describeError(error)}`);
+      this.tray?.setOffline(`daemon: ${describeError(error)}`);
       return false;
     }
   }
@@ -432,9 +446,9 @@ export class AnyProjectsDesktopShell {
       allowedUrl: rendererUrl,
     });
     window.on("close", (event) => {
-      // Closing the window only hides it: the launchd daemon (and its agents) keep running.
+      // トレイがあるときだけウィンドウを隠す。デーモンは独立して動き続ける。
       // After an idle grace period in the background, unload the hidden renderer to reclaim RAM.
-      if (!this.quitting) {
+      if (!this.quitting && this.tray) {
         event.preventDefault();
         window.hide();
         this.scheduleHiddenWindowUnload(window);
@@ -586,7 +600,9 @@ export class AnyProjectsDesktopShell {
       this.setUpdateState({ kind: "none" });
       this.logger.info(`updated daemon to v${version}`);
       if (relaunch) {
-        this.options.host.app.relaunch?.();
+        const image = process.platform === "linux" ? process.env["APPIMAGE"] : undefined;
+        if (image) this.options.host.app.relaunch?.({ execPath: image, args: [] });
+        else this.options.host.app.relaunch?.();
         await this.quitUi();
       } else if (auto) {
         this.loadedRendererUrl = null;
@@ -643,7 +659,7 @@ export class AnyProjectsDesktopShell {
     }
   }
 
-  /** Quits the UI process only; the daemon keeps running under launchd. */
+  /** UI だけを終了し、デーモンは動かし続ける。 */
   async quitUi(): Promise<void> {
     this.quitting = true;
     await this.dispose();
@@ -665,7 +681,7 @@ export class AnyProjectsDesktopShell {
     try {
       await this.options.daemon.bootout();
     } catch (error) {
-      this.logger.warn(`launchctl bootout failed: ${describeError(error)}`);
+      this.logger.warn(`daemon stop failed: ${describeError(error)}`);
     }
     await this.quitUi();
     return { ok: true };
@@ -1436,17 +1452,18 @@ export interface CreateDesktopShellOptions {
 export interface DesktopShellComponents {
   readonly shell: AnyProjectsDesktopShell;
   readonly control: ControlClient;
-  readonly launchd: LaunchdAgentManager;
+  readonly launchd: LaunchdAgentManager | LinuxDaemonManager;
   readonly updater: DrainSafeUpdateCoordinator;
   readonly service: DaemonServiceController;
   readonly hostStore: DesktopHostStore;
 }
 
-/** Production composition: launchd manager + control.sock client + drain updater + shell. */
+/** OS ごとのデーモン管理、制御クライアント、更新処理と UI を接続する。 */
 export function createAnyProjectsDesktopShell(
   options: CreateDesktopShellOptions,
 ): DesktopShellComponents {
-  const dataDir = options.dataDir ?? defaultAppDataDir(options.homeDir);
+  const env = options.env ?? process.env;
+  const dataDir = options.dataDir ?? defaultAppDataDir(options.homeDir, process.platform, env);
   const wsPort = options.wsPort ?? DEFAULT_DAEMON_WS_PORT;
   const getLocalWsToken = options.readLocalWsToken ?? (() => readLocalWsToken(dataDir));
   const hostStore =
@@ -1459,8 +1476,19 @@ export function createAnyProjectsDesktopShell(
     uid: options.uid,
     platform: process.platform,
   });
-  const launchd = new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath });
+
   const control = new ControlClient({ socketPath: paths.controlSocketPath });
+  const daemonEnv: Record<string, string> = {};
+  if (process.platform === "linux") {
+    for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]) {
+      const value = env[key];
+      if (value) daemonEnv[key] = value;
+    }
+  }
+  const manager =
+    process.platform === "linux"
+      ? new LinuxDaemonManager(options.homeDir, control, env["APPIMAGE"])
+      : new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath });
   const buildLaunchConfig = async (): Promise<LaunchAgentConfig> => ({
     electronExecutablePath: options.electronExecutablePath,
     serverEntryPath: options.serverEntryPath,
@@ -1469,12 +1497,15 @@ export function createAnyProjectsDesktopShell(
     resolvedPath: await resolveLoginShellPath(options.env ? { env: options.env } : {}),
     stdoutPath: paths.stdoutPath,
     stderrPath: paths.stderrPath,
-    ...(options.extraDaemonEnv ? { extraEnv: options.extraDaemonEnv } : {}),
+    extraEnv: { ...daemonEnv, ...options.extraDaemonEnv },
   });
-  const service = createLaunchdServiceController({
-    manager: launchd,
-    buildConfig: buildLaunchConfig,
-  });
+  const service =
+    manager instanceof LinuxDaemonManager
+      ? manager
+      : createLaunchdServiceController({
+          manager,
+          buildConfig: buildLaunchConfig,
+        });
   let shell: AnyProjectsDesktopShell | null = null;
   const updater = new DrainSafeUpdateCoordinator({
     control,
@@ -1495,7 +1526,7 @@ export function createAnyProjectsDesktopShell(
     localeFile: path.join(dataDir, "desktop-locale"),
     host: options.host,
     control,
-    daemon: launchd,
+    daemon: manager,
     buildLaunchConfig,
     updater,
     ...(options.auto ? { auto: options.auto, disablePolling: !!options.disablePolling } : {}),
@@ -1511,5 +1542,5 @@ export function createAnyProjectsDesktopShell(
       : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
-  return { shell, control, launchd, updater, service, hostStore };
+  return { shell, control, launchd: manager, updater, service, hostStore };
 }

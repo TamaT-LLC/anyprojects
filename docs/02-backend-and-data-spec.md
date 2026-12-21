@@ -25,6 +25,8 @@ launchd (gui/$UID, label: com.tamat.anyprojects.server, KeepAlive)
 Electron main (apps/desktop) ── control.sock ──▶ apps/server (親子関係を持たない)
 ```
 
+* Linux では `$XDG_DATA_HOME/anyprojects`（既定は `~/.local/share/anyprojects`）に状態を保存する。`systemctl --user show-environment` が成功すれば `~/.config/systemd/user/anyprojects-daemon.service`（`0644`、`Restart=on-failure`）と専用環境ファイル（`0600`）を使う。ユーザーバスがない場合は制御用ソケットで起動を確認し、未起動時のみログをファイルに送る独立プロセスを起動する。トレイがない環境では最後のウィンドウを閉じると UI だけが終了する。
+* Linux の AppImage は永続パス `$APPIMAGE --anyprojects-daemon` で独自のマウントを保持する。展開版は Electron の Node モードで起動する。更新時は `SHA256SUMS.txt`、展開先のリンク境界、バージョンとビルド ID を検証する。ドレインと終了後に、同一ファイルシステムで AppImage を実行可能な単一ファイルとしてアトミックに置換し、展開版はディレクトリ単位で交換する。再起動の検証に失敗したら退避版を戻す。コード署名の検証は macOS 専用。Linux では mDNS と caffeinate を無効にし、GUI セッションでのフォルダ選択には zenity または kdialog を使う。
 * UDS ソケット分離とパス長制限: デーモン制御用の `control.sock` とエージェント向け MCP 用の `mcp.sock` は物理分離し、ACP 子プロセスへは `mcp.sock` のみを渡すことで、MCP トークンしか持たないプロセスによる `drain` / `shutdown` 実行を防ぐ。`<dataDir>/<fileName>` が OS の `sun_path` 上限（macOS 103 バイト / Linux 107 バイト）を超える場合は、`@anyprojects/contracts` の `resolveDaemonSocketPath` により Desktop・Server 共通の決定論的短縮ディレクトリ（`/tmp/ap-<uid>-<hash12>/<fileName>`、ディレクトリ `0700`・所有者 UID 検証済み・ソケット `0600`）へフォールバックする。
 
 ### 1.1 ネイティブ `process-shim` 仕様

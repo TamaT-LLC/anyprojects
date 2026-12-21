@@ -57,8 +57,21 @@ export interface LaunchAgentPathsOptions {
   readonly fallbackRootDir?: string;
 }
 
-/** `~/Library/Application Support/anyprojects`. */
-export function defaultAppDataDir(homeDir: string): string {
+export function defaultAppDataDir(
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (platform === "linux")
+    return path.join(
+      env["XDG_DATA_HOME"]?.trim() || path.join(homeDir, ".local", "share"),
+      DEFAULT_APP_DATA_DIR_NAME,
+    );
+  if (platform === "win32")
+    return path.join(
+      env["LOCALAPPDATA"]?.trim() || path.join(homeDir, "AppData", "Local"),
+      DEFAULT_APP_DATA_DIR_NAME,
+    );
   return path.join(homeDir, "Library", "Application Support", DEFAULT_APP_DATA_DIR_NAME);
 }
 

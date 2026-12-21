@@ -25,6 +25,8 @@ launchd (gui/$UID, label: com.tamat.anyprojects.server, KeepAlive)
 Electron main (apps/desktop) ── control.sock ──▶ apps/server (independent processes)
 ```
 
+* Linux stores state in `$XDG_DATA_HOME/anyprojects` (default `~/.local/share/anyprojects`). When `systemctl --user show-environment` succeeds, use `~/.config/systemd/user/anyprojects-daemon.service` (`0644`, `Restart=on-failure`) and a private environment file (`0600`). Without a user bus, check the control socket and start a detached process with file logging only if needed. Without a tray, closing the last window exits only the UI.
+* Launch `$APPIMAGE --anyprojects-daemon` from its persistent path to maintain a separate mount. Extracted installations use Electron in Node mode. Verify `SHA256SUMS.txt`, extracted symlink containment, version and build ID. After drain and exit, atomically replace the executable AppImage file or swap the extracted directory on the same filesystem. Restore the backup if restart verification fails. Only macOS checks code signatures. Linux leaves mDNS and caffeinate inactive and uses zenity or kdialog for GUI directory selection.
 * **UDS isolation and path limits** — Physically separate daemon `control.sock` from agent `mcp.sock`. Pass only `mcp.sock` to ACP children so MCP tokens cannot authorize `drain` or `shutdown`. If `<dataDir>/<fileName>` exceeds OS `sun_path` limits (103 bytes on macOS, 107 on Linux), Desktop and Server use `@anyprojects/contracts`' `resolveDaemonSocketPath` for deterministic fallback to `/tmp/ap-<uid>-<hash12>/<fileName>` with directory mode `0700`, verified owner UID and socket mode `0600`.
 
 ### 1.1 Native `process-shim`

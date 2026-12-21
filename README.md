@@ -28,8 +28,8 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 - **Verify** in the right pane brings together Depgraph, TLA+, Lean 4, Bombadil and UI Map. Zoom and pan SVG state diagrams and proof trees.
 - **Mobile and remote Compare** displays images and renders interactive HTML in sandboxed `srcdoc` frames over the existing connection without opening another port.
 - **Subscriptions** include starter recipes, Cron presets and **Run now** for schedules.
-- **Desktop updates** detect replacement of `/Applications/AnyProjects.app` and verify checksums and signatures of GitHub Releases. The daemon drains active work before restarting.
-- **English and Japanese** follow your system language on web, mobile and in the macOS tray and notifications. Switch instantly under **Settings → General**.
+- **Desktop updates** detect replacement of `/Applications/AnyProjects.app` and verify release checksums on both platforms. macOS also verifies code signatures. The daemon drains active work before restarting.
+- **English and Japanese** follow your system language on web, mobile and in the macOS and Linux tray and notifications. Switch instantly under **Settings → General**.
 
 ---
 
@@ -66,7 +66,7 @@ apps/
   server/          # Pure TypeScript orchestrator, SQLite EventSink + Journal, Git checkpoint/worktree, WS/UDS/Tailscale/Subscriptions
   mcp-bridge/      # Role-scoped stdio <-> Unix Domain Socket (mcp.sock 0600) MCP bridge & native lifeline process shim
   web/             # SolidJS + Vite + Tailwind CSS v4 + Shiki + Lucide zero-flicker workspace UI
-  desktop/         # Thin Electron shell (macOS launchd daemon management, control.sock client, tray, native notifications, drain updater)
+  desktop/         # Thin Electron shell (launchd or systemd user service, detached Linux fallback, control.sock client, tray, native notifications, drain updater)
 verification/
   tla/             # Layer 2: TLA+ & Statechart models (turn-outbox-recovery, ws-zero-flicker-sync, coordinator-inbox-scheduler, project-repositories)
   lean/            # Layer 3: Standalone Lean 4 proofs (StreamSyncInvariants, TurnContractAndSafety, CircuitBreakerAndArena)
@@ -80,11 +80,15 @@ See [docs/en/README.md](./docs/en/README.md) for the complete product, data mode
 
 ## Download & Install
 
-Download the signed builds from [GitHub Releases](https://github.com/TamaT-LLC/anyprojects/releases/latest).
+Download the builds from [GitHub Releases](https://github.com/TamaT-LLC/anyprojects/releases/latest).
 
 **macOS (Apple Silicon)** — Unzip `AnyProjects-<version>-darwin-arm64.zip`, move `AnyProjects.app` to `/Applications`, and open it. The built-in updater verifies checksums and code signatures, then waits for active turns to finish before restarting.
 
-**Android Companion** — Install `AnyProjects-<version>-android.apk`. On your Mac, open **Settings & status → Remote Access** and enable Tailscale or Cloudflare Tunnel (E2EE relay). Click **Pair Mobile App (QR)** and scan the code with the Android app.
+**Linux (x64 / arm64)** — Save `AnyProjects-<version>-linux-<arch>.AppImage` for your CPU in a permanent writable location. Verify the checksum, run `chmod +x AnyProjects-*.AppImage`, then launch it. Without FUSE, extract the `.tar.gz` and run `./AnyProjects/AnyProjects`. Keep personal files outside the extracted directory because updates replace it entirely.
+
+On a matching Linux host with a C/C++ toolchain, Python 3, ImageMagick and appimagetool, run `pnpm package:linux -- --arch arm64` (or `x64`) to produce both formats in `release/`. Add `--skip-appimage` for the tarball alone.
+
+**Android Companion** — Install `AnyProjects-<version>-android.apk`. On your desktop, open **Settings & status → Remote Access** and enable Tailscale or Cloudflare Tunnel (E2EE relay). Click **Pair Mobile App (QR)** and scan the code with the Android app.
 
 To verify checksums, save `SHA256SUMS.txt` alongside the release files and run the following command.
 

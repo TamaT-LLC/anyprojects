@@ -17,6 +17,7 @@
     "build": "pnpm -r build",
     "build:android": "node tools/build-android.mjs",
     "build:ios": "node tools/build-ios.mjs",
+    "package:linux": "node tools/package-linux.mjs",
     "package:mac": "node tools/package-mac.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run --testTimeout=20000 --exclude 'verification/**' --exclude 'tools/**'",

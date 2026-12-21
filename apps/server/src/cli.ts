@@ -70,6 +70,12 @@ function parsePositiveIntEnv(raw: string | undefined): number | undefined {
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "--help") {
+    process.stdout.write(
+      "AnyProjects server [--data-dir DIR] [--port PORT] [--host HOST] [--no-scan-thread-markers]\n",
+    );
+    return;
+  }
   hydrateLoginShellPath({ env: process.env });
   const args = parseArgs(process.argv.slice(2));
   const envPort = process.env["ANYPROJECTS_PORT"];

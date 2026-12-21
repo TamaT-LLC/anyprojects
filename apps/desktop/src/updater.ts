@@ -23,7 +23,7 @@ export type DrainControl = Pick<
 /** Process-level control of the daemon service (`launchd` in production). */
 export interface DaemonServiceController {
   /** Resolves `true` once the daemon process is gone, `false` when `timeoutMs` elapses first. */
-  waitForExit(timeoutMs: number): Promise<boolean>;
+  waitForExit(timeoutMs: number, pid?: number): Promise<boolean>;
   /** Rewrites the service definition and starts the daemon again. */
   restart(): Promise<void>;
 }
@@ -279,7 +279,7 @@ export class DrainSafeUpdateCoordinator {
     const exitTimeoutMs = this.options.exitTimeoutMs ?? DEFAULT_DAEMON_EXIT_TIMEOUT_MS;
     let exited: boolean;
     try {
-      exited = await this.options.service.waitForExit(exitTimeoutMs);
+      exited = await this.options.service.waitForExit(exitTimeoutMs, waited.status.pid);
     } catch (error) {
       return this.failed(
         "shutting_down",

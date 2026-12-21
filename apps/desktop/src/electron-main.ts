@@ -3,6 +3,7 @@ import { homedir, userInfo } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { AutoUpdater, bundleRoot, readBuild } from "./auto-updater.js";
+import { runCommand } from "./command-runner.js";
 import {
   type BrowserWindowLike,
   type ConfirmRequest,
@@ -35,7 +36,7 @@ interface ElectronMenuTemplateItem {
 }
 
 interface ElectronTrayLike {
-  setTitle(title: string): void;
+  setTitle?(title: string): void;
   setToolTip(tooltip: string): void;
   setContextMenu(menu: unknown): void;
   destroy(): void;
@@ -159,11 +160,15 @@ function toMenuTemplate(
 }
 
 function createElectronTrayHost(electron: ElectronModuleLike): TrayHost {
-  const { image, hasIcon } = loadTrayNativeImage(electron.nativeImage, electron.app.getAppPath());
+  const icon =
+    process.platform === "linux" ? resolveAppIconPath(electron.app.getAppPath()) : undefined;
+  const { image, hasIcon } = icon
+    ? { image: icon, hasIcon: true }
+    : loadTrayNativeImage(electron.nativeImage, electron.app.getAppPath());
   const tray = new electron.Tray(image);
   return {
     render(presentation: TrayPresentation, onAction) {
-      tray.setTitle(hasIcon ? "" : presentation.title || "AnyProjects");
+      tray.setTitle?.(hasIcon ? "" : presentation.title || "AnyProjects");
       tray.setToolTip(presentation.tooltip);
       tray.setContextMenu(
         electron.Menu.buildFromTemplate(toMenuTemplate(presentation.menu, onAction)),
@@ -279,10 +284,41 @@ async function loadElectron(): Promise<ElectronModuleLike> {
   return candidate as ElectronModuleLike;
 }
 
-/** Starts the desktop shell inside the Electron main process (macOS only). */
+async function hasLinuxTray() {
+  try {
+    const result = await runCommand(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.kde.StatusNotifierWatcher",
+        "--object-path",
+        "/StatusNotifierWatcher",
+        "--method",
+        "org.freedesktop.DBus.Properties.Get",
+        "org.kde.StatusNotifierWatcher",
+        "IsStatusNotifierHostRegistered",
+      ],
+      { timeoutMs: 2000 },
+    );
+    return result.exitCode === 0 && result.stdout.includes("<true>");
+  } catch {
+    return false;
+  }
+}
 export async function main(): Promise<void> {
-  if (process.platform !== "darwin") {
-    consoleLogger.error("the AnyProjects desktop shell currently supports macOS (launchd) only");
+  if (process.argv.includes("--anyprojects-daemon")) {
+    const entry =
+      process.env["ANYPROJECTS_SERVER_ENTRY"] ??
+      path.resolve(import.meta.dirname, "../server/cli.js");
+    process.argv.splice(process.argv.indexOf("--anyprojects-daemon"), 1);
+    if (process.argv[1]?.startsWith("--") || !process.argv[1]) process.argv.splice(1, 0, entry);
+    await import(pathToFileURL(entry).href);
+    return;
+  }
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    consoleLogger.error("the AnyProjects desktop shell currently supports macOS and Linux");
     process.exitCode = 1;
     return;
   }
@@ -293,7 +329,8 @@ export async function main(): Promise<void> {
   let auto: AutoUpdater | undefined;
   if (
     root &&
-    appPath === path.join(root, "Contents/Resources/app") &&
+    appPath ===
+      path.join(root, process.platform === "linux" ? "resources/app" : "Contents/Resources/app") &&
     !env["ANYPROJECTS_SERVER_ENTRY"] &&
     !env["ANYPROJECTS_RENDERER_URL"]
   ) {
@@ -317,7 +354,10 @@ export async function main(): Promise<void> {
         : Number.parseInt(rawHiddenUnloadMs, 10)
       : undefined;
   const { shell } = createAnyProjectsDesktopShell({
-    host: createElectronHost(electron),
+    host: {
+      ...createElectronHost(electron),
+      ...(process.platform === "linux" ? { trayAvailable: hasLinuxTray } : {}),
+    },
     homeDir: homedir(),
     uid: userInfo().uid,
     electronExecutablePath: process.execPath,
@@ -351,7 +391,7 @@ function isElectronMainProcess(): boolean {
   return (process as { readonly type?: string }).type === "browser";
 }
 
-if (isElectronMainProcess()) {
+if (isElectronMainProcess() || process.argv.includes("--anyprojects-daemon")) {
   main().catch((error: unknown) => {
     consoleLogger.error(`desktop shell failed to start: ${String(error)}`);
     process.exitCode = 1;

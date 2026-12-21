@@ -78,6 +78,7 @@ function createHarness(
     readonly auto?: AutoUpdater;
     readonly startHidden?: boolean;
     readonly singleInstance?: boolean;
+    readonly noTray?: boolean;
     readonly confirmResult?: boolean;
     readonly initialStatus?: DaemonStatusSnapshot;
     readonly backlog?: DesktopNotificationEvent[];
@@ -99,6 +100,7 @@ function createHarness(
   let trayDestroyed = false;
 
   const host: ElectronHost = {
+    ...(options.noTray ? { trayAvailable: async () => false } : {}),
     app: {
       relaunch: vi.fn(),
       whenReady: async () => undefined,
@@ -402,6 +404,7 @@ describe("AnyProjectsDesktopShell", () => {
     const auto = new AutoUpdater(
       {
         root,
+        platform: "darwin",
         dataDir: root,
         repo: "test/repo",
         arch: "arm64",
@@ -466,6 +469,16 @@ describe("AnyProjectsDesktopShell", () => {
     expect(h.daemonCalls).toEqual([]);
   });
 
+  it("トレイがない場合は非表示起動でもウィンドウを開き、閉じると UI のみ終了する", async () => {
+    const h = createHarness({ startHidden: true, noTray: true });
+    await h.shell.start();
+    expect(h.windows[0]?.visible).toBe(true);
+    expect(h.windows[0]?.triggerClose()).toBe(false);
+    h.emitApp("window-all-closed");
+    expect(h.getQuitCount()).toBe(1);
+    expect(h.daemonCalls).toEqual(["ensureRunning"]);
+    await h.shell.dispose();
+  });
   it("bootstraps launchd, primes backlog without flooding, hides window on close, and keeps daemon alive on quitUi", async () => {
     const h = createHarness({
       backlog: [makeEvent({ id: "old-1" })],

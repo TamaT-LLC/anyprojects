@@ -58,7 +58,14 @@ async function fixture(mode = "public") {
       stderr: `Identifier=${mode === "wrongId" ? "other" : "com.tamat.anyprojects"}\nTeamIdentifier=${team}\n`,
     };
   });
-  const opts = { root, dataDir, boot, repo: "test/repo", arch: "arm64" };
+  const opts = {
+    platform: "darwin" as const,
+    root,
+    dataDir,
+    boot,
+    repo: "test/repo",
+    arch: "arm64",
+  };
   const io = { ...systemIO, run, fetch };
   const auto = new AutoUpdater(opts, io);
   const check = (status = makeStatus({ buildId: boot.buildId })) =>
@@ -82,8 +89,8 @@ describe("desktop updates", () => {
     ] as const)
       expect(compareSemver(a, b)).toBe(expected);
     expect(() => compareSemver("../../bad", "1.0.0")).toThrow();
-    expect(bundleRoot("/tmp/A.app/Contents/MacOS/A")).toBe("/tmp/A.app");
-    expect(bundleRoot("/bin/node")).toBeNull();
+    expect(bundleRoot("/tmp/A.app/Contents/MacOS/A", "darwin")).toBe("/tmp/A.app");
+    expect(bundleRoot("/bin/node", "darwin")).toBeNull();
   });
   it("requires consecutive idle observations and persists opt out", async () => {
     const { auto, root, check, opts, io, fetch } = await fixture();
@@ -120,10 +127,10 @@ describe("desktop updates", () => {
     expect(run.mock.calls.filter(([file]) => file === "gh")).toHaveLength(
       mode === "private" ? 2 : 0,
     );
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
     await auto.apply(next.version);
-    expect(await readBuild(root)).toEqual(next);
-    expect(await readBuild(`${root}.rollback`)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(next);
+    expect(await readBuild(`${root}.rollback`, systemIO, "darwin")).toEqual(boot);
     await auto.completed();
     await expect(fs.stat(`${root}.rollback`)).rejects.toThrow();
   });
@@ -137,7 +144,7 @@ describe("desktop updates", () => {
     const { auto, check, root } = await fixture(mode);
     await expect(check()).rejects.toThrow(message);
     expect(auto.version).toBeNull();
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
   });
   it("does not drain an invalid local app or stop when approval arrives during validation", async () => {
     const { auto, root, check, run } = await fixture();
@@ -179,7 +186,10 @@ describe("desktop updates", () => {
     expect(auto.details.source).toBe("local_bundle");
     expect(auto.matchesBuild(makeStatus())).toBe(false);
     await bundle(root, { ...boot, buildId: "" });
-    const legacy = new AutoUpdater({ ...opts, boot: await readBuild(root) }, io);
+    const legacy = new AutoUpdater(
+      { ...opts, boot: await readBuild(root, systemIO, "darwin") },
+      io,
+    );
     await legacy.check(
       async () => makeStatus(),
       false,
@@ -207,9 +217,9 @@ describe("desktop updates", () => {
     await auto.validate(next.version);
     await bundle(backup, next);
     await auto.apply(next.version);
-    expect(await readBuild(backup)).toEqual(boot);
+    expect(await readBuild(backup, systemIO, "darwin")).toEqual(boot);
     await auto.rollback();
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
   });
   it.each(["missing", "unsigned", "symlink"])(
     "preserves recovery data when unsafe: %s",
@@ -222,7 +232,7 @@ describe("desktop updates", () => {
       if (mode === "symlink") await fs.symlink(target, backup);
       await auto.initialize();
       expect(auto.details.error).toBeTruthy();
-      expect(await readBuild(backup)).toEqual(boot);
+      expect(await readBuild(backup, systemIO, "darwin")).toEqual(boot);
     },
   );
   it.each(["public", "private"])(
@@ -339,6 +349,89 @@ describe("desktop updates", () => {
       rolledBack: true,
       daemonRecovered: true,
     });
-    expect(await readBuild(root)).toEqual(boot);
+    expect(await readBuild(root, systemIO, "darwin")).toEqual(boot);
   });
 });
+
+async function linuxFixture(image: boolean, externalLink = false) {
+  const dataDir = await fs.mkdtemp(path.join(tmpdir(), "linux-update-"));
+  dirs.push(dataDir);
+  const root = path.join(dataDir, "AnyProjects");
+  const appImagePath = path.join(dataDir, "persistent.AppImage");
+  const write = async (dir: string, build: typeof boot) => {
+    await bundle(dir, build);
+    await fs.rename(path.join(dir, "Contents/Resources"), path.join(dir, "resources"));
+    await fs.writeFile(path.join(dir, "AnyProjects"), "bin", { mode: 0o755 });
+  };
+  await write(root, boot);
+  await fs.writeFile(appImagePath, "old");
+  const asset = `AnyProjects-2.0.0-linux-x64.${image ? "AppImage" : "tar.gz"}`;
+  const sums = "SHA256SUMS.txt";
+  const digest = createHash("sha256").update("new").digest("hex");
+  const fetch = async (input: Parameters<fetchGlobal>[0]) => {
+    const url = String(input);
+    if (url.endsWith(sums)) return new Response(`${digest}  ${asset}\n`);
+    if (url.endsWith(asset)) return new Response("new");
+    return Response.json({ tag_name: "v2.0.0", assets: [{ name: asset }, { name: sums }] });
+  };
+  const run = async (file: string, args: string[], cwd?: string) => {
+    expect(file).not.toBe("/usr/bin/codesign");
+    const dest = path.join(cwd ?? args[3] ?? "", image ? "squashfs-root" : "AnyProjects");
+    await write(dest, next);
+    if (externalLink) await fs.symlink("/tmp", path.join(dest, "escape"));
+    return { stdout: "", stderr: "" };
+  };
+  const auto = new AutoUpdater(
+    {
+      platform: "linux",
+      arch: "x64",
+      boot,
+      repo: "test/repo",
+      root,
+      dataDir,
+      ...(image ? { appImagePath } : {}),
+    },
+    { ...systemIO, fetch, run },
+  );
+  await auto.check(
+    async () => makeStatus({ buildId: boot.buildId }),
+    true,
+    true,
+    () => {},
+  );
+  return { auto, root, appImagePath };
+}
+it.each([true, false])("Linux 更新と復元 AppImage=%s", async (image) => {
+  const { auto, root, appImagePath } = await linuxFixture(image);
+  expect(bundleRoot(path.join(root, "AnyProjects"), "linux")).toBe(root);
+  await auto.apply(next.version);
+  if (image) {
+    expect((await fs.stat(appImagePath)).mode & 0o777).toBe(0o755);
+    expect(await fs.readFile(appImagePath, "utf8")).toBe("new");
+  }
+  expect(await readBuild(root, systemIO, "linux")).toEqual(image ? boot : next);
+  await auto.rollback();
+  expect(await readBuild(root, systemIO, "linux")).toEqual(boot);
+  expect(await fs.readFile(appImagePath, "utf8")).toBe("old");
+});
+it.each([true, false])("Linux 外部リンクを拒否 AppImage=%s", async (image) => {
+  await expect(linuxFixture(image, true)).rejects.toThrow("External bundle symlink");
+});
+
+it.each([true, false])(
+  "Linux ダウンロード後の改変を交換前に検出する AppImage=%s",
+  async (image) => {
+    const { auto, root, appImagePath } = await linuxFixture(image);
+    const base = path.join(path.dirname(root), "updates", next.version);
+    const [stage] = await fs.readdir(base);
+    const archive = path.join(
+      base,
+      stage ?? "",
+      `AnyProjects-2.0.0-linux-x64.${image ? "AppImage" : "tar.gz"}`,
+    );
+    await fs.writeFile(archive, "tampered");
+    await expect(auto.apply(next.version)).rejects.toThrow("SHA256 mismatch");
+    expect(await readBuild(root, systemIO, "linux")).toEqual(boot);
+    expect(await fs.readFile(appImagePath, "utf8")).toBe("old");
+  },
+);
