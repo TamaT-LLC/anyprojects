@@ -1,3 +1,5 @@
+[English](./en/06-global-home-and-portfolio-plane-spec.md) | 日本語
+
 # 06. Global Home & 0-Token Portfolio Control Plane 設計仕様書（Phase 10A）
 
 本書は **AnyProjects (`anyprojects` / `anyp`)** の Phase 10A における正本設計仕様書である。Phase 0〜9 で確立したローカルファースト実行基盤・独立検証基盤（Evidence Plane）・認知負荷圧縮オーケストレーター（Decision Queue & Static Execution Plan）・Media Artifact 基盤の上に、**上位の中間管理職 LLM を一切挟まず、複数プロジェクト数 `P` に比例する横断監視・決裁・定型振り分け負荷を 0 トークンの決定論的プロジェクションで `O(1)` 化する「Global Home & Portfolio Control Plane」** を統合する。

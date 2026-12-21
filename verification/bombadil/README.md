@@ -1,3 +1,5 @@
+English | [日本語](./README.ja.md)
+
 # Layer 4: Bombadil UI Property Testing Harness
 
 `verification/bombadil/` verifies `@anyprojects/web` in a real headless Chromium browser using `@antithesishq/bombadil` (`>= 0.8.0`) **without modifying any product code in `apps/web/`**.
@@ -24,10 +26,14 @@
    - Typechecked via dedicated `verification/bombadil/tsconfig.json` (`lib: ["ES2023", "DOM", "DOM.Iterable"]`, `types: []` — zero Node.js APIs allowed in `boa_engine`).
    - Includes `[1, "Wait"]` at the tail of `weighted([...])` to prevent `Error: no actions available` during initial mount or reload.
 
+## Live language switching (Stages 1 and 2)
+
+While connected, the weighted explorer can choose `languageActions` (weight 28). It opens Settings if needed. When Settings is active, `switchLocale` reads the document language, selects the opposite language (`ja` or `en`) in `select[data-ui-locale]` and dispatches a bubbling `change` event. Exploration continues in the same session across the shell, inspector and Compare. The temporal properties remain active in either language. A short random run may finish before a switch occurs.
+
 ## Commands
 
 ```bash
-# リポジトリ切断の拒否条件と /btw の対象を WebSocket 経由で確認する
+# Check repository disconnect guards and /btw targeting over WebSocket
 node --test verification/bombadil/harness-server.test.mjs
 
 # Typecheck web.spec.ts (fast, runs in standard CI)
@@ -56,7 +62,7 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | Health                  | `noUncaughtExceptions`, `noUnhandledPromiseRejections`, `noConsoleErrors`, `noHttpErrorCodes`, `noUnexpectedHttp5xx` | Zero runtime exceptions, rejected promises, console errors, HTTP error responses, or `>= 500` resource loads   |
 | Safety (`always`)       | `threePaneShellIntegrity`                                                                                            | Navigation and details remain reachable when hidden, the main landmark persists, and no command error appears           |
-| Safety (`always`) | `exactlyOnePrimaryWhenConnected` | 接続一覧に重複がなく、1件以上接続しているときだけ既定が1件ある |
+| Safety (`always`) | `exactlyOnePrimaryWhenConnected` | Connections are unique, with exactly one primary whenever the list is nonempty |
 | Safety (`always`) | `workerCountsMatchSidebar` | Each expanded project shows the number of workers listed under Workers, including new threads added during a session |
 | Safety (`always`) | `changesMatchReviewSelection` | The diff and PR target always matches the review selector, including when chat is on another thread |
 | Safety (`always`)       | `noJavascriptLinks`                                                                                                  | Rendered Markdown never produces `<a href="javascript:...">` even when streamed `[click](javascript:alert(1))` |
@@ -69,8 +75,8 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | Liveness (`eventually`) | `reachesConnectedWorkspaceShell`                                                                                     | Exploration reaches a connected workspace with a selected thread                                              |
 | Liveness (`eventually`) | `exercisesPromptAndStreaming`                                                                                        | Exploration sends at least one prompt and receives streamed assistant output                                   |
 | Liveness (`eventually`) | `exercisesPermissionResolution`                                                                                      | Exploration approves or denies a pending permission and observes `Recent Decisions`                            |
-| Safety (`always`) | `chatsAreUniqueAndSeparateFromWorkers` | チャットを二重に表示せず、Worker として扱わない |
-| Liveness (`eventually`) | `exercisesUnfiledChat`、`exercisesAddChatToProject` | 初回に未所属で送信し、追加操作時のチャット ID、移動先 ID、ユーザーとアシスタントのメッセージ ID が移動後の画面と10秒以内に一致することを確認する |
+| Safety (`always`) | `chatsAreUniqueAndSeparateFromWorkers` | Each chat appears once and is never treated as a Worker |
+| Liveness (`eventually`) | `exercisesUnfiledChat`, `exercisesAddChatToProject` | Send the first message outside a project. Within ten seconds of adding the chat, the destination view must match the chat, project, user message and assistant message IDs captured at the time of the move |
 | Liveness (`eventually`) | `exercisesEngineOrThreadInteraction`                                                                                 | Exploration switches thread engine or creates additional worker threads                                        |
 
 `exercisesReviewAcrossThreads` checks for a diff target distinct from the active conversation. `exercisesArenaAdoption` checks the winning state with completed candidate turns. Hidden details do not count as a visit. Message checks read the full `data-message-id`, role and status, independently of styling.

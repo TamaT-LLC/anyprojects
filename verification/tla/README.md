@@ -1,131 +1,133 @@
-# Layer 2: TLA+ & Statechart モデル検査 (`verification/tla`)
+English | [日本語](./README.ja.md)
 
-AnyProjects の非同期オーケストレーション・Outbox 配送・障害リカバリ・WebSocket ゼロフリッカー同期・Phase 3 Coordinator Durable Inbox / Turn Scheduler プロトコルを TLA+ (TLC) で全状態網羅検査し、`tools/statechart/statechart` により人間がレビュー可能な Mermaid 状態遷移図 (`out/chart.mmd`) と検査レポート (`out/report.md`) をゼロドリフトで維持する層です。
+# Layer 2: TLA+ & Statechart Model Checking (`verification/tla`)
+
+TLC explores every reachable state in the bounded TLA+ models of AnyProjects orchestration, Outbox delivery, recovery, flicker-free WebSocket synchronization and the Phase 3 Coordinator Durable Inbox and Turn Scheduler. `tools/statechart/statechart` keeps the reviewable Mermaid charts (`out/chart.mmd`) and reports (`out/report.md`) exactly in sync.
 
 ---
 
-## 1. 検証対象モデル一覧
+## 1. Models Under Verification
 
-| モデル                 | 仕様ファイル                                                                                   |  到達状態数 / 遷移数   |                                 状態遷移図                                 | 主な検証対象                                                                                                                                                                                                                                                                                |
+| Model | Specification | Reachable states / steps | State diagram | Coverage |
 | :--------------------- | :--------------------------------------------------------------------------------------------- | :--------------------: | :------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **TurnOutboxRecovery** | [`turn-outbox-recovery/TurnOutboxRecovery.tla`](./turn-outbox-recovery/TurnOutboxRecovery.tla) | 44 状態 / 81 ステップ  | [`out/chart.mmd`](./turn-outbox-recovery/out/chart.mmd) (13 状態・27 矢印) | Phase 1 ターン状態機械 (`requested -> dispatched -> streaming -> completed \| failed \| interrupted`)、`at-most-once` `START_TURN` Outbox、非同期 Permission ライフサイクル、`CancelTurn`、任意タイミング障害 (`#15` 送信前クラッシュ含む) と 7 ステップ起動時リカバリ                      |
-| **ChatMembership** | [`chat-membership/ChatMembership.tla`](./chat-membership/ChatMembership.tla) | 282 状態 / 1082 ステップ | [`out/chart.mmd`](./chat-membership/out/chart.mmd) (7 状態・14 矢印) | 初回送信、所属変更、元のセッション失効と会話履歴の保持 |
-| **ProjectRepositories** | [`project-repositories/ProjectRepositories.tla`](./project-repositories/ProjectRepositories.tla) | 62 状態 / 222 ステップ | [`out/chart.mmd`](./project-repositories/out/chart.mmd) (9 状態・20 矢印) | 接続、切断、既定変更、Main chat と Worker の実行先の不変条件 |
-| **WsZeroFlickerSync**  | [`ws-zero-flicker-sync/WsZeroFlickerSync.tla`](./ws-zero-flicker-sync/WsZeroFlickerSync.tla)   | 95 状態 / 198 ステップ | [`out/chart.mmd`](./ws-zero-flicker-sync/out/chart.mmd) (10 状態・22 矢印) | WebSocket サーバー不変条件 I1–I5、`prevSeq` ギャップ検知→再購読、`off > have` ストリームギャップ検知→再購読、UTF-16 オフセット冪等追記 (`computeStreamAppend`)、完了前末尾フラッシュ・完了後ストリーム遮断、切断→`stream.reset` / `snapshot` 復旧、長不一致時の `requestBody` / `body` 修復 |
-| **CoordinatorInboxScheduler** | [`coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla`](./coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla) | 110 状態 / 312 ステップ | [`out/chart.mmd`](./coordinator-inbox-scheduler/out/chart.mmd) (9 状態・23 矢印) | Phase 3 Coordinator Durable Inbox (`none \| pending_wake \| pending_nowake \| delivered`) と Turn Scheduler (`idle \| running_user \| running_system`)、`running_system` 中のユーザー割込 (`session/cancel` + 配送中 inbox の `pending_wake` 再キュー + 統合ユーザーターン即起動)、`running_user` 中の後続ユーザー発話キュー、連続自律ターン上限 `MaxAutonomousTurns` による `autonomousPaused` 暴走防止と人間再開リセット、Worker `finish` 自動催促（最大 1 回 → `needs_input` エスカレーション） |
-| **VerificationAdoptGate** | [`verification-adopt-gate/VerificationAdoptGate.tla`](./verification-adopt-gate/VerificationAdoptGate.tla) | 421 状態 / 647 ステップ | [`out/chart.mmd`](./verification-adopt-gate/out/chart.mmd) (18 状態・36 矢印) | Phase 7 Evidence Plane ゲート (`finish(done)` 申告→`CompleteTurn` 境界での `RUN_VERIFICATION` 発行、`contract_partial` vs `full_adoptable` + `adoptable` 分離、検証後 live worktree 未コミット編集・Base 進行による即時 Stale 失効と再検証、PR 作成/更新における先行 Base 進行の保持、有界自己修復ループと `surface_touched` / `same_digest` / `base_advanced` / 上限停止、ユーザー新ターン割込と superseded 遅延結果の無害記録、`turnSeq \in 1..3` による遅延結果後の修復到達性検証、デーモン異常終了時の Step 4/5 リカバリ失効) |
-| **ExecutionPlanBarrier** | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 33 状態 / 81 ステップ | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (21 状態・56 矢印) | Phase 7.5 静的 Execution Plan (`contract` → 並列 `impl1` / `impl2` → `audit`) と Verified Fan-In Barrier、一部ブランチ判断待ち中の兄弟ブランチ継続実行、`running`/`verifying` 中のクラッシュ・検証承認拒否による `blocked` 遷移と復帰/キャンセル、`audit` 実行中および完了後（未決 `adopt` 失効）の Base 追従再監査と遅延 `superseded_by_reverification` 中断の無害回収 |
-| **MediaCasLifecycle** | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 状態 / 94 ステップ | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 状態・21 矢印) | Phase 9 Media Artifact CAS ライフサイクル (`absent` → `staging` → `published` → `evicted`)、メモリ上 Lease (`leaseCount`)・アクティブ配信ストリーム (`activeStreams`)・永続 DB 参照数 (`dbRefCount`, `availability = "available"`)・`MediaArtifactsEvicted` イベント記録 (`evictionEventRecorded`) の順序制約、重複 SHA-256 取り込み時の退避キャンセル、および起動時孤立ファイル回収・クラッシュ耐性 |
+| **TurnOutboxRecovery** | [`turn-outbox-recovery/TurnOutboxRecovery.tla`](./turn-outbox-recovery/TurnOutboxRecovery.tla) | 289 states / 690 steps  | [`out/chart.mmd`](./turn-outbox-recovery/out/chart.mmd) (16 states, 50 arrows) | Phase 1 turns (`requested -> dispatched -> streaming -> completed \| failed \| interrupted`), `at-most-once` Outbox delivery of `START_TURN`, asynchronous permissions, `CancelTurn`, crashes at any point including the pre-send window in `#15`, and seven-step recovery. |
+| **ChatMembership** | [`chat-membership/ChatMembership.tla`](./chat-membership/ChatMembership.tla) | 282 states / 1082 steps | [`out/chart.mmd`](./chat-membership/out/chart.mmd) (7 states, 14 arrows) | First send, changes of membership, revocation of the old session and retention of conversation history. |
+| **ProjectRepositories** | [`project-repositories/ProjectRepositories.tla`](./project-repositories/ProjectRepositories.tla) | 62 states / 222 steps | [`out/chart.mmd`](./project-repositories/out/chart.mmd) (9 states, 20 arrows) | Connect, disconnect, change the primary repository and preserve execution targets for Main chat and Workers. |
+| **WsZeroFlickerSync**  | [`ws-zero-flicker-sync/WsZeroFlickerSync.tla`](./ws-zero-flicker-sync/WsZeroFlickerSync.tla)   | 312 states / 969 steps | [`out/chart.mmd`](./ws-zero-flicker-sync/out/chart.mmd) (10 states, 26 arrows) | I1–I5, resubscription on a `prevSeq` gap or `off > have`, idempotent UTF-16 appends (`computeStreamAppend`), flushing before completion and suppressing subsequent streams, `stream.reset` / `snapshot` after disconnect and `requestBody` / `body` on length mismatch. |
+| **CoordinatorInboxScheduler** | [`coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla`](./coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla) | 110 states / 312 steps | [`out/chart.mmd`](./coordinator-inbox-scheduler/out/chart.mmd) (9 states, 23 arrows) | Phase 3 Durable Inbox (`none \| pending_wake \| pending_nowake \| delivered`) and scheduler (`idle \| running_user \| running_system`). A user interrupt during `running_system` sends `session/cancel`, requeues delivered items as `pending_wake` and immediately starts a combined user turn. During `running_user`, later messages queue. `MaxAutonomousTurns` triggers `autonomousPaused` with human reset. Nudge a Worker to call `finish` at most once before escalating to `needs_input`. |
+| **VerificationAdoptGate** | [`verification-adopt-gate/VerificationAdoptGate.tla`](./verification-adopt-gate/VerificationAdoptGate.tla) | 421 states / 647 steps | [`out/chart.mmd`](./verification-adopt-gate/out/chart.mmd) (18 states, 36 arrows) | Phase 7 separates a `finish(done)` claim from `RUN_VERIFICATION` at `CompleteTurn`, and `contract_partial` from `full_adoptable` and `adoptable`. Live edits or base advances invalidate evidence and require reverification. PR operations preserve prior base advances. Repairs stop on `surface_touched`, `same_digest`, `base_advanced` or exhaustion. User turns supersede late results, which are recorded without effects. `turnSeq \in 1..3` exercises repair reachability after late results. Recovery steps 4–5 invalidate interrupted work and approvals. |
+| **ExecutionPlanBarrier** | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 33 states / 81 steps | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (21 states, 56 arrows) | Phase 7.5 verified fan-in (`contract` → parallel `impl1` / `impl2` → `audit`). Siblings continue during decisions. Crashes during `running` / `verifying` or denied verification lead to `blocked`, recovery or cancellation. A base advance during or after audit requires another audit, invalidates pending `adopt` and safely absorbs late `superseded_by_reverification` interruptions. |
+| **MediaCasLifecycle** | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 states / 94 steps | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 states, 21 arrows) | Phase 9 CAS (`absent` → `staging` → `published` → `evicted`). Order in-memory leases (`leaseCount`), streams (`activeStreams`), durable references (`dbRefCount` for `availability = "available"`) and `MediaArtifactsEvicted` recording (`evictionEventRecorded`). Reimporting a duplicate SHA-256 cancels eviction. Startup collects crash orphans. |
 
-いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
+Every model stays within the 500-state limit of `statechart`. TLC runs its standard `NoDeadlock` check with no nonterminal state hidden by `Done`.
 
 ---
 
-## 2. 証明・検証された性質（Invariants / Temporal Properties）
+## 2. Proven and Verified Properties (Invariants / Temporal Properties)
 
 ### 2.1 `TurnOutboxRecovery`
 
-- **`TypeOK`** (`INVARIANT`): 全状態変数が有限ドメイン内に収まること。
-- **`AtMostOncePromptDispatch`** (`INVARIANT`): ACP `session/prompt` 実行回数 `promptDispatches <= 1` かつ `requested` 以前は `0`、`dispatched` / `streaming` / `completed` は必ず `1` であること。
-- **`NoOrphanRunningAfterRecovery`** (`INVARIANT`): 7 ステップ起動時リカバリ完了後 (`recovered /\ daemonState = "running"`) に、`requested` / `dispatched` / `streaming` の孤児ターンや `pending` / `processing` の `at-most-once` Outbox が一切残存しないこと（`#15` 送信前クラッシュ窓を含む）。
-- **`NoPendingPermissionAfterTerminalOrRecovery`** (`INVARIANT`): デーモン稼働中にターンが終端状態へ達した際、または起動時リカバリ Step 5–7 完了後に、`pending` の Permission が一切残らないこと。
-- **`OutboxTurnConsistent`** (`INVARIANT`): `START_TURN` Outbox の状態 (`none` / `pending` / `processing` / `done` / `failed` / `abandoned`) がターン状態およびリカバリ有無と常に整合すること。
-- **`NoDeadlock`** (TLC 標準): すべての非終端状態から必ず有効な遷移が存在すること。
-- **`TerminalTurnIrreversible`** (`PROPERTY`, `[][...]_vars`): 一度 `completed` / `failed` / `interrupted` に到達したターンは二度と別状態へ遷移せず、`promptDispatches` も単調非減少であること。
+- **`TypeOK`** (`INVARIANT`): Every variable stays within its finite domain.
+- **`AtMostOncePromptDispatch`** (`INVARIANT`): ACP `session/prompt` runs at most once (`promptDispatches <= 1`). The count is `0` through `requested` inclusive and exactly `1` in `dispatched`, `streaming` or `completed`.
+- **`NoOrphanRunningAfterRecovery`** (`INVARIANT`): After seven-step startup recovery (`recovered /\ daemonState = "running"`), no orphaned `requested`, `dispatched` or `streaming` turn remains. No `at-most-once` Outbox item remains `pending` or `processing`, even after a pre-send crash (`#15`).
+- **`NoPendingPermissionAfterTerminalOrRecovery`** (`INVARIANT`): No permission remains `pending` when a turn terminates with the daemon running or after recovery steps 5–7.
+- **`OutboxTurnConsistent`** (`INVARIANT`): The `START_TURN` Outbox state (`none`, `pending`, `processing`, `done`, `failed` or `abandoned`) always agrees with turn and recovery state.
+- **`NoDeadlock`** (TLC standard): Every nonterminal state enables a transition.
+- **`TerminalTurnIrreversible`** (`PROPERTY`, `[][...]_vars`): Once a turn reaches `completed`, `failed` or `interrupted` it never changes state again. `promptDispatches` never decreases.
 
 ### 2.2 `WsZeroFlickerSync`
 
-- **`TypeOK`** (`INVARIANT`): サーバー・接続・クライアント状態およびテキスト列が型ドメインに収まること。
-- **`NoStreamBeforeStarted`** (`INVARIANT`, I1): `message.started` 確定前に `stream` フレームを送出しないこと。
-- **`NoStreamAfterCompleted`** (`INVARIANT`, I3): `message.completed` 確定後に `stream` フレームを二度と送出しないこと。
-- **`ClientPrefixMatchesServer`** (`INVARIANT`, I2/I4/I5): 任意のタイミング（重複・重畳チャンク適用後やギャップ・切断中を含む）で、クライアント保持文字列 `cliText` がサーバー蓄積文字列の厳密な先頭一致プレフィックスであること。
-- **`CompletedTextExactMatch`** (`INVARIANT`, I3/I5): クライアントが `completed` に確定し本文修復待ちでないとき、クライアント本文がサーバーの Durable 確定本文と 1 文字の狂いもなく一致すること。
-- **`NoDeadlock`** (TLC 標準): 切断・ギャップ・修復待ちを含む任意の非終端状態から必ず同期完了へ進行できること。
-- **`ServerMonotonicProgress`** (`PROPERTY`, `[][...]_vars`): サーバーの `srvSeq`・`srvLen` は単調非減少であり、`completed` 到達後は状態・本文長ともに不変であること。
+- **`TypeOK`** (`INVARIANT`): Server, connection and client states and text sequences stay within their declared types.
+- **`NoStreamBeforeStarted`** (`INVARIANT`, I1): No `stream` frame precedes commitment of `message.started`.
+- **`NoStreamAfterCompleted`** (`INVARIANT`, I3): No `stream` frame follows commitment of `message.completed`.
+- **`ClientPrefixMatchesServer`** (`INVARIANT`, I2/I4/I5): `cliText` always matches the beginning of the accumulated server text exactly, even after duplicate or overlapping chunks, during a gap or while disconnected.
+- **`CompletedTextExactMatch`** (`INVARIANT`, I3/I5): Once the client is `completed` and no body repair is pending, the client text equals the durable server text character for character.
+- **`NoDeadlock`** (TLC standard): Progress toward synchronization remains possible from every nonterminal state, including disconnects, gaps and pending repairs.
+- **`ServerMonotonicProgress`** (`PROPERTY`, `[][...]_vars`): Neither `srvSeq` nor `srvLen` decreases. After `completed`, both status and text length remain fixed.
 
 ### 2.3 `CoordinatorInboxScheduler`
 
-- **`TypeOK`** (`INVARIANT`): Coordinator ターン状態・inbox 状態・割込/キュー状態・連続自律ターン数・一時停止状態・Worker 状態および催促回数がすべて有限ドメイン内に収まること。
-- **`SingleActiveCoordinatorTurn`** (`INVARIANT`): Coordinator の同時稼働ターン数は常に `<= 1` であり、`idle` と稼働数 `0`、`running_user` / `running_system` と稼働数 `1` が厳密一致すること（`running_user` 中の後続ユーザー発話は二重起動せず待機キューへ積む）。
-- **`AutonomousTurnsBounded`** (`INVARIANT`): ユーザー発話を挟まない連続自律システムターン数が常に `<= MaxAutonomousTurns` であり、`autonomousPaused` は上限到達かつ `idle`・`pending_wake` 待機時にのみ成立し、`running_user` では常にカウンタ `0`・非一時停止であること。
-- **`NoLostDeliveredInboxOnCancel`** (`INVARIANT`): 未完了 inbox 項目はターン正常完了前に決して消失せず、`running_system` へのユーザー割込キャンセル時は配送中だった inbox 項目が必ず `pending_wake` に再キューされて直後の統合ユーザーターンへ引き継がれること。
-- **`WorkerNudgeAtMostOnce`** (`INVARIANT`): `finish` 未呼出の Worker に対する自動催促（`finish_nudge`）は最大 1 回（`workerNudges <= 1`）に制限され、再失敗時は再催促せず `needs_input` へエスカレーションすること。
-- **`NoDeadlock`** (TLC 標準): `autonomousPaused`・割込再キュー待ち・稼働中ターン・未完了 Worker を `Done` に一切含めず、すべての非終端状態から必ず有効な遷移が存在すること。
-- **`PausedRequiresHumanToResume`** (`PROPERTY`, `[][...]_vars`): `autonomousPaused` 中は自律システムターンへ直接遷移できず、一時停止解除には人間による再開またはユーザーターン起動による連続カウンタ `0` リセットが必須であること。併せて、システムターン割込キャンセル時の `pending_wake` 再キューおよび Worker 催促回数の単調非減少を保証する。
+- **`TypeOK`** (`INVARIANT`): Finite domains bound the Coordinator turn, inbox, interrupts, queue, consecutive autonomous turn count, pause flag, Worker state and nudge count.
+- **`SingleActiveCoordinatorTurn`** (`INVARIANT`): The active count is `<= 1`, exactly `0` in `idle` and `1` in `running_user` or `running_system`. During `running_user`, subsequent user messages queue without starting another turn.
+- **`AutonomousTurnsBounded`** (`INVARIANT`): Between user messages the consecutive system turn count stays `<= MaxAutonomousTurns`. `autonomousPaused` requires the limit to have been reached, an `idle` Coordinator and a waiting `pending_wake`. During `running_user` the count is always `0` and the pause flag is clear.
+- **`NoLostDeliveredInboxOnCancel`** (`INVARIANT`): An outstanding item cannot disappear before successful completion. A user cancellation of `running_system` requeues in-flight items as `pending_wake` for the immediately following combined user turn.
+- **`WorkerNudgeAtMostOnce`** (`INVARIANT`): If a Worker omits `finish`, send at most one `finish_nudge` (`workerNudges <= 1`). A second omission escalates to `needs_input` without another nudge.
+- **`NoDeadlock`** (TLC standard): `Done` excludes `autonomousPaused`, pending interrupt requeues, active turns and unfinished Workers. Every nonterminal state enables a transition.
+- **`PausedRequiresHumanToResume`** (`PROPERTY`, `[][...]_vars`): `autonomousPaused` cannot lead directly to an autonomous turn. A human must resume or start a user turn, resetting the count to `0`. Interrupted system turns requeue items as `pending_wake` and the Worker nudge count never decreases.
 
 ### 2.4 `VerificationAdoptGate`
 
-- **`TypeOK`** (`INVARIANT`): 全状態変数（ターン・チェックポイント・検証ラン・承認・証拠・自己修復・PR/採用・リカバリ）が有限ドメイン内に収まること。
-- **`NoVerificationBeforeTurnComplete`** (`INVARIANT`): Worker が `finish(done)` を申告しても `streaming` / `finish_claimed` 中のターンに対して `RUN_VERIFICATION` が起動・完了しないこと（`CompleteTurn` 確定後のみ発行）。
-- **`NoAdoptWithoutFullFreshMatchingEvidence`** (`INVARIANT`): ローカルマージ採用および PR 作成/更新は `status = "passed"`・`adoptable = TRUE`（`requestedScope = "full_adoptable"`）・最新チェックポイント一致・`~liveTreeDirty`・`evBase = baseSeq` の全条件を満たす場合のみ到達可能であり、PR 作成後の追加ターン・再検証でも先行 Base 進行が消失しないこと。
-- **`SupersededVerificationNeverTriggersRepair`** (`INVARIANT`), **`SupersededResultNeverStartsRepair`** (`PROPERTY`), & **`RepairStartsOnlyFromLatestFailure`** (`PROPERTY`): 古いチェックポイントに対する遅延失敗結果やアクティブターン中の検証結果が自己修復ターンや修復カウンタ増加を発火させないこと（`turnSeq \in 1..3` で遅延 superseded 結果到達後に修復ガードがなければ発火可能な状態まで探索）。`base_advanced`（Base 進行後の再検証失敗）も即停止させる。
-- **`PrUpdateRequiresFreshEvidence`** (`PROPERTY`, `[][...]_vars`): 幽霊フラグ `prEvidenceValid` を排し、PR の新規作成・`prBase` / `prCp` 更新のたびに `FreshFullMatchingEvidence /\ ~adopted /\ prBase' = evBase /\ prCp' = evCp` が成立することを遷移性質として直接検査する。
-- **`NoGhostPermissionDecisionAfterRecovery`** (`INVARIANT`): デーモン異常終了後の起動時リカバリ Step 4/5 完了時に、`pending` の検証承認 Decision が一切残存しないこと（`expired` へ失効）。
-- **`NoDeadlock`** (TLC 標準): すべての非終端状態から必ず有効な遷移が存在すること。
-- **モデル化上の抽象化（500 状態上限維持のため）**: 検証実行中の `specHash` 変更（`specFresh`）および検証実行中の Base 進行（mid-run `AdvanceBase`）は TLA+ の 500 状態予算内に収めるためモデル外へ抽象化しており、実装上の `RecordVerificationResult` / `adoptWorktreeBranch` と Lean 4（`EvidenceAndDecisionSafety.lean` の `isStale` / `canAdopt`）およびサーバー単体・E2E テストで保証する。
+- **`TypeOK`** (`INVARIANT`): Turn, checkpoint, verification, approval, evidence, repair, PR, adoption and recovery variables remain within finite domains.
+- **`NoVerificationBeforeTurnComplete`** (`INVARIANT`): Even after `finish(done)`, `RUN_VERIFICATION` can neither start nor finish while the turn is `streaming` or `finish_claimed`. Issue it only after `CompleteTurn` commits.
+- **`NoAdoptWithoutFullFreshMatchingEvidence`** (`INVARIANT`): Local adoption and PR creation or update require **all** of `status = "passed"`, `adoptable = TRUE` (`requestedScope = "full_adoptable"`), the latest checkpoint, `~liveTreeDirty` and `evBase = baseSeq`. Later turns and reverification after PR creation preserve earlier base advances.
+- **`SupersededVerificationNeverTriggersRepair`** (`INVARIANT`), **`SupersededResultNeverStartsRepair`** (`PROPERTY`), & **`RepairStartsOnlyFromLatestFailure`** (`PROPERTY`): Neither a delayed failure for an obsolete checkpoint nor a result received during an active turn may start repair or increment its counter. With `turnSeq \in 1..3`, TLC reaches states where a late superseded result could trigger repair without the guard. Failed reverification after a base advance (`base_advanced`) also stops immediately.
+- **`PrUpdateRequiresFreshEvidence`** (`PROPERTY`, `[][...]_vars`): Every PR creation or change to `prBase` or `prCp` must satisfy `FreshFullMatchingEvidence /\ ~adopted /\ prBase' = evBase /\ prCp' = evCp`. Check the transition directly without a ghost flag `prEvidenceValid`.
+- **`NoGhostPermissionDecisionAfterRecovery`** (`INVARIANT`): After crash recovery steps 4–5, no verification approval Decision remains `pending`. It expires to `expired`.
+- **`NoDeadlock`** (TLC standard): Every nonterminal state enables a transition.
+- **Scope of the 500-state model.** Mid-run `specHash` changes (`specFresh`) and mid-run `AdvanceBase` are outside this model. Coverage comes from `RecordVerificationResult` and `adoptWorktreeBranch`, Lean 4 (`isStale` and `canAdopt` in `EvidenceAndDecisionSafety.lean`), and server unit and end-to-end tests.
 
 ### 2.5 `ExecutionPlanBarrier`
 
-- **`TypeOK`** (`INVARIANT`): `planStatus`・各ノード状態 (`contract`, `impl1`, `impl2`, `audit`)・`auditVerdictPending`・`adoptDecisionStatus`・`decisionPending`・`supersededCancelInflight` が有限ドメイン内に収まること。
-- **`DownstreamNeverStartsBeforeUpstreamStageVerified`** (`INVARIANT`): `contract` が `verified` に達する前に `impl1`/`impl2` が起動せず、`impl1` と `impl2` の双方が `verified` に達する前に `audit` が起動しないこと。
-- **`NonBlockedBranchesContinueDuringDecision`** (`INVARIANT`): `impl1` が判断待ち (`decisionPending`) の間もプラン全体や兄弟ブランチ `impl2` を停止させず、`impl2` が独立して `running` → `verifying` → `verified` へ進行できること。
-- **`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`** (`INVARIANT`) & **`CrashOrRejectTransitionValid`** (`PROPERTY`): `running` または `verifying` 中のノード障害・検証承認拒否時のみ当該ノードと親プランが `blocked` へ遷移すること（`superseded_by_reverification` キャンセルの遅延 `TurnInterrupted` は `blocked` にしない）。
-- **`BlockedNodeRecoversOrCancelsViaDecision`** (`INVARIANT`) & **`BlockedExitsOnlyViaRecoveryOrCancel`** (`PROPERTY`): `blocked` なプランは Decision 経由で対象ノードを `running`/`verifying` へ復帰させて `planStatus = "running"` に戻るか、全ノード `cancelled` で終端すること。
-- **`NoDeadlock`** (`CHECK_DEADLOCK TRUE`): 終端状態 (`completed` かつ `adoptDecisionStatus = "resolved"`、または `cancelled`) のみに `TerminalStutter` を許可し、非終端状態にデッドロックが存在しないこと。
+- **`TypeOK`** (`INVARIANT`): Finite domains constrain `planStatus`, `contract`, `impl1`, `impl2`, `audit`, `auditVerdictPending`, `adoptDecisionStatus`, `decisionPending` and `supersededCancelInflight`.
+- **`DownstreamNeverStartsBeforeUpstreamStageVerified`** (`INVARIANT`): Neither implementation starts before `contract` is `verified`. The `audit` must wait until **both** `impl1` and `impl2` are `verified`.
+- **`NonBlockedBranchesContinueDuringDecision`** (`INVARIANT`): When `impl1` awaits a decision (`decisionPending`), the plan remains active and `impl2` can independently advance from `running` through `verifying` to `verified`.
+- **`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`** (`INVARIANT`) & **`CrashOrRejectTransitionValid`** (`PROPERTY`): Only node failure while `running` or `verifying`, or denial of verification approval, sets the affected node and parent plan to `blocked`. A delayed `TurnInterrupted` for `superseded_by_reverification` must never set either to `blocked`.
+- **`BlockedNodeRecoversOrCancelsViaDecision`** (`INVARIANT`) & **`BlockedExitsOnlyViaRecoveryOrCancel`** (`PROPERTY`): A Decision is the only exit from `blocked`. Resume the affected node in `running` or `verifying` with `planStatus = "running"`, or terminate with every node `cancelled`.
+- **`NoDeadlock`** (`CHECK_DEADLOCK TRUE`): Allow `TerminalStutter` only in `cancelled` or when both `completed` and `adoptDecisionStatus = "resolved"` hold. No nonterminal state may deadlock.
 
 ### 2.6 `MediaCasLifecycle`
 
-- **`TypeOK`** (`INVARIANT`): `casState` (`"absent" | "staging" | "published" | "evicted"`)・`leaseCount`・`activeStreams`・`dbRefCount` (`0..MaxRefs`, `MaxRefs = 2`)・`evictionEventRecorded` が有限ドメイン内に収まること。
-- **`ReferencedBlobNeverMissingOnDisk`** (`INVARIANT`): 永続 DB 上で `availability = "available"` の参照が 1 件以上残存 (`dbRefCount > 0`) している Blob は、常にディスク上で `"published"` 状態であること。
-- **`LeasedOrStreamingBlobNeverUnlinked`** (`INVARIANT`): メモリ上 Lease (`leaseCount > 0`) または配信ストリーム (`activeStreams > 0`) を保持中の Blob は決して `"absent"` や `"evicted"` へ遷移せず、特に配信中は常に `"published"` であること。
-- **`EvictionRequiresZeroActiveStreamsAndDurableEvent`** (`INVARIANT`): `evictionEventRecorded = TRUE` の成立および `"evicted"` への `unlink` 完了には、`activeStreams = 0`・`leaseCount = 0`・`dbRefCount = 0`・`MediaArtifactsEvicted` 永続化済みが必須であること。
-- **`NoDeadlock`** (TLC 標準): クラッシュ後の孤立 `staging` / 未参照 `published` を含む全非終端状態から最終的に `"evicted"` へ収束でき、デッドロックが存在しないこと。
-- **`EvictedBlobNeverResurrected`** (`PROPERTY`, `[][...]_vars`): 一度 `unlink` されて `"evicted"` へ到達した Blob 状態は不変であること。
+- **`TypeOK`** (`INVARIANT`): `casState` ranges over `"absent" | "staging" | "published" | "evicted"`. Finite domains bound `leaseCount`, `activeStreams`, `dbRefCount` (`0..MaxRefs` with `MaxRefs = 2`) and `evictionEventRecorded`.
+- **`ReferencedBlobNeverMissingOnDisk`** (`INVARIANT`): Even one durable reference with `availability = "available"` (`dbRefCount > 0`) requires the blob to remain `"published"` on disk.
+- **`LeasedOrStreamingBlobNeverUnlinked`** (`INVARIANT`): Either `leaseCount > 0` or `activeStreams > 0` prevents transition to `"absent"` or `"evicted"`. Streaming also requires `"published"` throughout.
+- **`EvictionRequiresZeroActiveStreamsAndDurableEvent`** (`INVARIANT`): Both `evictionEventRecorded = TRUE` and completion of `unlink` into `"evicted"` require `activeStreams = 0`, `leaseCount = 0`, `dbRefCount = 0` and a durable `MediaArtifactsEvicted` event.
+- **`NoDeadlock`** (TLC standard): Every nonterminal state can progress to `"evicted"` without deadlock, including orphaned `staging` and unreferenced `published` blobs after a crash.
+- **`EvictedBlobNeverResurrected`** (`PROPERTY`, `[][...]_vars`): Once `unlink` leaves a blob `"evicted"`, its state never changes again.
 
 ---
 
-### 2.5 `ProjectRepositories`
+### 2.7 `ProjectRepositories`
 
-接続候補2件と Worker 1件の有限モデルで、接続があれば既定がその中の1件になること、Main chat の実行中は対象が変わらないこと、Worker が作成時の対象を維持することを検査する。切断後の Worker は同じ対象の再接続まで実行できない。Git なしの Worker は既定変更の影響を受けない。
+With two candidate repositories and one Worker, any nonempty set of connected repositories has exactly one primary among its members. Main chat keeps its target throughout execution. A Worker keeps its creation target and cannot run after disconnection until that same target reconnects. Changing the primary never affects a Worker without Git.
 
-### 2.6 `ChatMembership`
+### 2.8 `ChatMembership`
 
-会話1件、Project 2件、Worker 1件の有限モデルを検査する。`FirstMessageCreatesChat` で下書きと初回送信を区別し、`NoForeignSession` と `NoForeignContext` でセッションと再開時の情報の所属を検査する。`MoveIsAtomic` は待機時かつ元の Project の Worker が停止中の移動に限定し、履歴の維持、セッション破棄、離脱時の文脈のリセットを検査する。
+The model has one conversation, two projects and one Worker. `FirstMessageCreatesChat` distinguishes a draft from the first send. `NoForeignSession` and `NoForeignContext` check session and resume-data ownership. `MoveIsAtomic` permits a move only while idle and with the original project's Worker stopped. The move preserves history, discards the session and clears context on departure.
 
-履歴は発話の出所の集合に縮約している。実際のイベント順、ファイルの内容、MCP トークン、再接続時の購読先はモデルの対象外で、サーバーと Web のテストで確認する。
+History is a set of message origins. Server and Web tests cover the actual event order, file contents, MCP tokens and subscriptions after reconnection, all outside this model.
 
-## 3. 実行方法
+## 3. Running the Checks
 
 ```bash
-# ゼロドリフト検査（既定・読み取り専用。CI ではこちらを実行）
+# Zero-drift test (default/read-only. Run this in CI)
 STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/tla" pnpm verify:tla
 
-# モデル変更時に out/{chart.mmd,report.md} を再生成
+# Regenerate out/{chart.mmd,report.md} during model change
 STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/tla" pnpm verify:tla:write
 ```
 
-### ランナー (`verification/tla/verify-tla.mjs`) の仕様
+### Runner (`verification/tla/verify-tla.mjs`) specification
 
-- **引数検証**: `--check`（省略時の既定）または `--write` のみを受け付け、両方同時指定や不正引数は **Exit 2** で即終了します。
-- **一時ディレクトリ隔離**: `os.tmpdir()` 配下に一時ディレクトリを作成して `tools/statechart/statechart` を実行し、`finally` ブロックで必ず削除します。
-- **ツールチェーン分離と PATH 保護**: `STATECHART_MISE_DATA_DIR` が指定されている場合は子プロセスに `MISE_DATA_DIR` / `MISE_CACHE_DIR` / `MISE_STATE_DIR` を設定し、同時に `path.dirname(process.execPath)` を `PATH` 先頭へ前置して親プロセスの `node` を見失わないようにしています（CI で Layer 3 Lean 4 と並列実行しても `mise install` が競合しません）。
-- **厳格な 2 ファイル集合 & バイト一致検証**: 各モデルの `out/` には **`chart.mmd` と `report.md` の 2 ファイルのみ** をコミット対象とし、`--check` 時は余分なファイル・欠損ファイル・1 バイトの差異でも **Exit 1** で失敗します。
+- **Arguments.** Accept only `--check` (default) or `--write`. Both together or invalid arguments immediately exit with code **2**.
+- **Isolation.** Run `tools/statechart/statechart` in a temporary directory under `os.tmpdir()` and always remove it in `finally`.
+- **Toolchain.** With `STATECHART_MISE_DATA_DIR` set, configure child `MISE_DATA_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR` separately from Layer 3 to avoid concurrent `mise install` conflicts in CI. Prepend `path.dirname(process.execPath)` to `PATH` so children find the parent’s `node`.
+- **Exact artifact set.** Commit only `chart.mmd` and `report.md` in each model’s `out/`. Under `--check`, an extra file, missing file or single differing byte causes exit code **1**.
 
 ---
 
-## 4. 現行 Phase 1 実装との前提条件ギャップ・観測メモ
+## 4. Phase 1 Implementation Assumptions and Observed Gaps
 
-形式モデル化にあたり、実際の Phase 1 プロダクトコード（本検証タスクでは無改変）と照合して以下の前提条件・ギャップを観測しました。
+The following observations compare the models with the Phase 1 code, which this verification leaves unchanged.
 
-1. **`CompleteTurn` 時の未決 Permission 検査（`apps/server/src/orchestrator/state-machine.ts` L1218–L1245）**
-   - モデル `TurnOutboxRecovery` の `CompleteTurn` は `permStatus /= "pending"` を前提条件として `NoPendingPermissionAfterTerminalOrRecovery` を保証しています。
-   - 現行 `decide()` では `CancelTurn`（L1166–L1188）および `FailTurn`（L1253–L1273）は未決 Permission を `PermissionCancelled` へ遷移させますが、`CompleteTurn` は未決 Permission の有無を検査・キャンセルしていません。現行 Phase 1 では ACP エージェントが未解決 `request_permission` を残したまま `session/prompt` を正常終了しないランタイム前提に依存しています。
-2. **`gracefulShutdown` における DB 上の未決 Permission の扱い（`apps/server/src/runtime/session-manager.ts` L210–L220）**
-   - `gracefulShutdown()` は ACP セッションへ `session/cancel` を送ってプロセス側の待機を解除した後、`CancelTurn` ではなく `InterruptTurn` を投入します。`state-machine.ts`（L1164–L1166）の設計上、`InterruptTurn` は `permissions` を `cancelled` にせず、次回起動時の Step 5（`ExpirePendingPermissions`）に委ねます。そのため正常終了直後の `main.db` スナップショットには一時的に `status = 'pending'` の Permission 行が残り、次回起動時に `expired` へ収束します。
-3. **`docs/02-backend-and-data-spec.md` §1.3 Step 4 文面と `main-db.ts` の `#15` 修正の差異**
-   - 設計書 `docs/02-backend-and-data-spec.md` §1.3 Step 4 は `turns.status IN ('dispatched', 'streaming')` と記載していますが、現行実装 `apps/server/src/db/main-db.ts`（`listInflightTurns` L708 / `abandonProcessingAtMostOnceOutbox` L759）は既に `requested` および Outbox `pending` を対象に含めて `#15` クラッシュ窓を塞いでいます。本モデルは実装側（`requested` + `pending` を含む）が `NoOrphanRunningAfterRecovery` の成立に必須であることを確認しています。
-4. **同一 WebSocket 接続上でのストリームギャップ再購読時の `stream.reset` 送出条件（`apps/server/src/ws/gateway.ts` L633–L651）**
-   - モデル `WsZeroFlickerSync` の `ServerHandleResubscribe` はクライアントが `resubscribing` に遷移したら常に `stream.reset` を返す前提です。
-   - 現行 `WsGateway.handleSubscribe` は `newlyAddedThread || catchUpDeltas.length > 0 || !prevProjectId` のときにのみ `stream.reset` を送出します。TCP/WS 切断後の新規再接続時は `prevProjectId === ""`（`!prevProjectId === true`）のため問題なく `stream.reset` が送られますが、**切断を伴わずに同一ソケット上で `off > have` ギャップを検知して `resubscribe()` を送った場合**（`apps/web/src/store.ts` L95, L570）、その間に新規 Durable Delta が無く `lastSeq === latestSeq`（`catchUpDeltas.length === 0`）だと `stream.reset` が送出されません。この場合、クライアントは `message.completed { id, len }` 到達時の長不一致検知→`requestBody`→`body` 経路で最終収束します。
-5. **単一イベントループ・順序保証トランスポートへの前提（`apps/server/src/ws/gateway.ts` L505–L549）**
-   - I1（`message.started` が `stream` に先行）は、`handleCommittedCommand` 内の `sendFrame(deltaFrame)` が同期的に完了し、`appendStreamDelta` が後続の非同期 `setTimeout` フラッシュで `stream` を送出すること、および単一 WebSocket 接続がフレーム順序を保存することに依存しています。
+1. **Pending permissions at `CompleteTurn` (`apps/server/src/orchestrator/state-machine.ts` L1218–L1245)**
+   - `TurnOutboxRecovery` requires `permStatus /= "pending"` before `CompleteTurn` to establish `NoPendingPermissionAfterTerminalOrRecovery`.
+   - In `decide()`, `CancelTurn` (L1166–L1188) and `FailTurn` (L1253–L1273) emit `PermissionCancelled` for pending permissions. `CompleteTurn` neither checks nor cancels them. Phase 1 assumes the ACP agent never successfully ends `session/prompt` with an unresolved `request_permission`.
+2. **Pending permissions in `gracefulShutdown` (`apps/server/src/runtime/session-manager.ts` L210–L220)**
+   - `gracefulShutdown()` sends `session/cancel` to release ACP waiters, then submits `InterruptTurn` instead of `CancelTurn`. By design (`state-machine.ts` L1164–L1166), `InterruptTurn` leaves `permissions` uncancelled. A clean shutdown can therefore leave `status = 'pending'` in `main.db` until step 5 (`ExpirePendingPermissions`) of the next startup marks them `expired`.
+3. **Recovery step 4 in `docs/02-backend-and-data-spec.md` §1.3 and the `#15` fix in `main-db.ts`**
+   - `docs/02-backend-and-data-spec.md` §1.3 step 4 lists `turns.status IN ('dispatched', 'streaming')`. In `apps/server/src/db/main-db.ts`, `listInflightTurns` (L708) also includes `requested` and `abandonProcessingAtMostOnceOutbox` (L759) includes `pending`. Both additions close the `#15` crash window and are necessary for `NoOrphanRunningAfterRecovery`.
+4. **Same-socket resubscription and `stream.reset` (`apps/server/src/ws/gateway.ts` L633–L651)**
+   - In `WsZeroFlickerSync`, `ServerHandleResubscribe` assumes every transition to `resubscribing` receives `stream.reset`.
+   - `WsGateway.handleSubscribe` sends `stream.reset` only if `newlyAddedThread || catchUpDeltas.length > 0 || !prevProjectId`. A new TCP/WS connection satisfies `prevProjectId === ""` and thus `!prevProjectId === true`. On the same socket, however, an `off > have` gap can trigger `resubscribe()` (`apps/web/src/store.ts` L95, L570) with no new durable delta. If `lastSeq === latestSeq` and `catchUpDeltas.length === 0` for the existing subscription, no reset follows. A length mismatch at `message.completed { id, len }` then triggers `requestBody` and `body` to restore consistency.
+5. **One event loop and ordered delivery (`apps/server/src/ws/gateway.ts` L505–L549)**
+   - I1 requires `message.started` before `stream`. This depends on synchronous completion of `sendFrame(deltaFrame)` in `handleCommittedCommand`, a later asynchronous `setTimeout` flush of `appendStreamDelta` and ordered frames on a single WebSocket.
