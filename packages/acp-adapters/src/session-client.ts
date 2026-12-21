@@ -1202,7 +1202,7 @@ export class AcpSessionClient {
     this.env = options.env ? { ...process.env, ...options.env } : { ...process.env };
     this.spawner = options.spawner ?? defaultProcessSpawner;
     this.spawnStagger = options.spawnStagger;
-    this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.1.0" };
+    this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.1.1" };
     this.clientCapabilities = options.clientCapabilities ?? {};
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxStdoutLineLength = options.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;

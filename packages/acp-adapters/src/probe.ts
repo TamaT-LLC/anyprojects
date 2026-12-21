@@ -194,7 +194,7 @@ export async function probeEngineInitialize(
         clientCapabilities: {},
         clientInfo: {
           name: "anyprojects",
-          version: "0.1.0",
+          version: "0.1.1",
         },
       },
     };
