@@ -1349,7 +1349,13 @@
   .ap-inspector .ap-panel-tabs button {
     min-height: 36px;
   }
-  .ap-inspector [role="tabpanel"] :is(button, select, input:not([type="checkbox"], [type="radio"])),
+  .ap-inspector
+    [role="tabpanel"]
+    :is(
+      button:not(.ap-md-file-chip, .ap-md-copy-btn, .ap-md-file-path-toggle),
+      select,
+      input:not([type="checkbox"], [type="radio"])
+    ),
   .ap-header .ap-icon,
   .ap-header .ap-inbox,
   .ap-controls :is(button, select),
@@ -1375,7 +1381,14 @@
 
 @media (pointer: coarse) {
   .ap-root
-    :is(button, summary, select, [role="tab"], .ap-nav-row, .ap-thread-row > [data-thread-item]) {
+    :is(
+      button:not(.ap-md-file-chip, .ap-md-copy-btn, .ap-md-file-path-toggle),
+      summary,
+      select,
+      [role="tab"],
+      .ap-nav-row,
+      .ap-thread-row > [data-thread-item]
+    ) {
     min-height: 44px;
   }
   .ap-icon,

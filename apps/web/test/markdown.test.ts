@@ -517,6 +517,73 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
     }
   });
 
+  it("renders typed 12px file-kind icons and split filename/line spans while preserving chip textContent", async () => {
+    const md = [
+      "動画 [demo](file:///repo/anyprojects-v0.1.0-x-launch.MP4)、",
+      "画像 [shot](file:///repo/screen.webp)、",
+      "音声 [clip](file:///repo/voice.m4a)、",
+      "コード [ChatTimeline.tsx](file:///repo/src/ChatTimeline.tsx#L1593-L1602)、",
+      "SVG [logo.svg](file:///repo/logo.svg)、",
+      "ドットファイル [.gitignore](file:///repo/.gitignore)。",
+    ].join("");
+    const harness = await mountMarkdownRendererInSolid(md, false, undefined, (file) =>
+      file.path.endsWith(".tsx")
+        ? "https://github.com/acme/demo/blob/HEAD/src/ChatTimeline.tsx#L1593-L1602"
+        : null,
+    );
+    try {
+      const buttons = collectElementsByTag(harness.root, "button");
+      const links = collectElementsByTag(harness.root, "a");
+      expect(buttons).toHaveLength(5);
+      expect(links).toHaveLength(1);
+
+      // Chips do not carry ap-md-inline-code so they stay visually distinct from static <code>
+      for (const chip of [...buttons, ...links]) {
+        expect(chip.props["class"]).toBe("ap-md-file-chip");
+      }
+
+      const svgs = collectElementsByTag(harness.root, "svg");
+      expect(svgs.map((svg) => svg.props["data-file-chip-kind"])).toEqual([
+        "video",
+        "image",
+        "audio",
+        "file",
+        "file",
+        "file",
+      ]);
+      for (const svg of svgs) {
+        expect(svg.props["width"]).toBe("12");
+        expect(svg.props["height"]).toBe("12");
+        expect(svg.props["aria-hidden"]).toBe("true");
+      }
+
+      // Line suffix is rendered in its own muted span while overall textContent stays intact
+      const tsxLink = links[0];
+      if (!tsxLink) throw new Error("Expected GitHub link chip");
+      expect(getTextContent(tsxLink)).toBe("ChatTimeline.tsx#L1593-L1602 ↗");
+      const nameSpans = collectElementsByTag(tsxLink, "span").filter(
+        (n) => n.props["class"] === "ap-md-file-chip-name",
+      );
+      const lineSpans = collectElementsByTag(tsxLink, "span").filter(
+        (n) => n.props["class"] === "ap-md-file-chip-line",
+      );
+      expect(nameSpans.map(getTextContent)).toEqual(["ChatTimeline.tsx"]);
+      expect(lineSpans.map(getTextContent)).toEqual(["#L1593-L1602"]);
+
+      // Chips without line numbers do not render a line suffix span
+      const videoBtn = buttons[0];
+      if (!videoBtn) throw new Error("Expected video chip button");
+      expect(getTextContent(videoBtn)).toBe("anyprojects-v0.1.0-x-launch.MP4");
+      expect(
+        collectElementsByTag(videoBtn, "span").filter(
+          (n) => n.props["class"] === "ap-md-file-chip-line",
+        ),
+      ).toHaveLength(0);
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it("handles tail rewrites, sealed-prefix edits, plain-text fast path, and CRLF cleanly", () => {
     const s1 = parseMarkdownIncremental(undefined, "# Heading\r\n\r\nDraft tail");
     expect(s1.sealedBlocks).toHaveLength(1);
