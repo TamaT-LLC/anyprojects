@@ -1225,7 +1225,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       });
       invokePropOrEvent(textarea, "onPaste", paste("A1\tB1"));
       for (const blocked of [
-        { isConnected: false },
+        { startingChat: true },
         { canControlThread: false },
         { composerBlockedReason: "blocked" },
       ]) {
@@ -1241,6 +1241,26 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       await flushMicrotasks();
       expect(preventDefault).not.toHaveBeenCalled();
       expect(transfer).not.toHaveBeenCalled();
+      const syncing = harness.mountChatTimeline({
+        ...baseTimelineProps,
+        transfer,
+        isConnected: false,
+      });
+      try {
+        const input = collectNodes(syncing.root, (n) => n.tag === "textarea")[0];
+        if (!input) throw new Error("入力欄なし");
+        invokePropOrEvent(input, "onPaste", paste(""));
+        await flushMicrotasks();
+        expect(preventDefault).toHaveBeenCalledTimes(1);
+        expect(collectText(syncing.root)).toContain("Waiting for sync…");
+        expect(
+          collectNodes(syncing.root, (n) => n.props["aria-label"] === "Send")[0]?.props.disabled,
+        ).toBe(true);
+        expect(transfer).not.toHaveBeenCalled();
+      } finally {
+        syncing.dispose();
+      }
+      preventDefault.mockClear();
       invokePropOrEvent(textarea, "onPaste", paste(""));
       expect(preventDefault).toHaveBeenCalledTimes(1);
       await flushMicrotasks(30);

@@ -1596,9 +1596,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
       !!props.thread &&
       !!props.transfer &&
       canControlThread() &&
-      props.isConnected &&
       !submissionBlockedReason() &&
       !props.startingChat,
+    () => props.isConnected,
   );
   createEffect(
     on(
