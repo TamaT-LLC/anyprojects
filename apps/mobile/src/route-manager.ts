@@ -393,23 +393,15 @@ export class RouteManager {
             const nextType = status.connectionType || "unknown";
             this.networkConnected = status.connected;
             this.networkConnectionType = nextType;
-            // Ignore redundant ticks of the same connected transport (e.g. cellular handoff or
-            // VPN rebind jitter) while the active host already has a live connection, EXCEPT
-            // `wifi -> wifi` while on a non-LAN fallback route (an SSID switch such as
-            // office Wi-Fi -> home Wi-Fi may emit a single `wifi` tick without disconnecting).
-            const activeHostId = this.vault.getActiveHostId();
-            const activeLastRoute =
-              activeHostId !== null ? this.lastConnectedRouteByHostId.get(activeHostId) : undefined;
-            const isWifiOnFallback =
-              nextType === "wifi" &&
-              activeLastRoute !== undefined &&
-              activeLastRoute.kind !== "lan";
+            // Ignore redundant ticks of the same connected transport (e.g. Android Wi-Fi RSSI
+            // changes, cellular handoff, or VPN rebind jitter) while the active host already has
+            // a live connection. LAN promotion relies on actual transport switches, offline
+            // recovery, reconnects after disconnect, or mDNS `_anyprojects._tcp` discovery.
             if (
               status.connected &&
               wasConnected &&
               nextType === prevType &&
-              this.isActiveHostConnected() &&
-              !isWifiOnFallback
+              this.isActiveHostConnected()
             ) {
               return;
             }
@@ -428,23 +420,33 @@ export class RouteManager {
             this.appActive = state.isActive;
             this.onPresenceChange?.(state.isActive);
             if (state.isActive) {
+              if (!this.isActiveHostConnected()) {
+                this.clearFailureCooldowns();
+                this.notify();
+                this.reconnectNow();
+                return;
+              }
               // Keep recently failed higher-priority routes (e.g. unreachable LAN while on
               // Tailscale) blocked when foregrounding a still-connected host without a network
               // change; on non-cellular links, expire failures older than 60s so returning home
               // eventually re-probes LAN instead of staying permanently on a fallback route.
-              if (this.isActiveHostConnected()) {
-                const activeHostId = this.vault.getActiveHostId();
-                if (activeHostId !== null) {
-                  if (this.networkConnectionType !== "cellular") {
-                    this.expireStaleFailedRoutes(activeHostId, FOREGROUND_LAN_REPROBE_MS);
-                  }
-                  this.refreshFailedRouteCooldowns(activeHostId);
+              const activeHostId = this.vault.getActiveHostId();
+              const prevBestUrl = this.selectBestRouteForActiveTarget()?.wsUrl ?? null;
+              const currentActiveUrl =
+                (activeHostId !== null
+                  ? this.lastConnectedRouteByHostId.get(activeHostId)?.wsUrl
+                  : undefined) ?? prevBestUrl;
+              if (activeHostId !== null) {
+                if (this.networkConnectionType !== "cellular") {
+                  this.expireStaleFailedRoutes(activeHostId, FOREGROUND_LAN_REPROBE_MS);
                 }
-              } else {
-                this.clearFailureCooldowns();
+                this.refreshFailedRouteCooldowns(activeHostId);
               }
               this.notify();
-              this.reconnectNow();
+              const nextBestUrl = this.selectBestRouteForActiveTarget()?.wsUrl ?? null;
+              if (nextBestUrl !== currentActiveUrl) {
+                this.reconnectNow();
+              }
             } else {
               this.notify();
             }

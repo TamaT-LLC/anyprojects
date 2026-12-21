@@ -5939,12 +5939,18 @@ export async function startHarnessServer(options = {}) {
         }
         if (frame.t === "subscribe") {
           const snapshot = buildSnapshot(frame.projectId, clientAuthContexts.get(ws));
+          const reply =
+            typeof frame.requestId === "string" &&
+            frame.requestId.length > 0 &&
+            frame.requestId.length <= 128
+              ? { ...snapshot, requestId: frame.requestId }
+              : snapshot;
           if (projectId !== snapshot.state.projectId) clearPreview(ws);
           projectId = snapshot.state.projectId;
           counters.ws_subscribes += 1;
           subscribedClients.add(ws);
           subscriptionsBySocket.set(ws, projectId);
-          safeSend(ws, snapshot);
+          safeSend(ws, reply);
           return;
         }
         if (

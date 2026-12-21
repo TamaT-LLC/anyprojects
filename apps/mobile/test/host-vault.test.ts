@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createE2eeSocketFactory } from "../src/e2ee-transport.js";
 import {
   createIndexedDbDeviceKeyStore,
+  DEFAULT_BIOMETRIC_GRACE_MS,
   type DeviceKeyStore,
   DeviceKeyStoreError,
   HostKeyCleanupError,
@@ -1186,6 +1187,80 @@ describe("host-vault", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("defaults biometric grace to 5 minutes and slides active unlocks without unlocking locked or expired hosts", async () => {
+    expect(DEFAULT_BIOMETRIC_GRACE_MS).toBe(300_000);
+
+    let nowMs = 1_000_000;
+    const secureStorage = createInMemorySecureStorageFallback();
+    const { store: keyStore } = createSpyKeyStore();
+    const verifyIdentity = vi.fn(async () => {});
+    const vault = new HostVault({
+      secureStorage,
+      keyStore,
+      now: () => nowMs,
+      biometrics: {
+        isAvailable: async () => ({ isAvailable: true }),
+        verifyIdentity,
+      },
+    });
+    await vault.load();
+
+    const pending = await vault.beginPairing({
+      v: 1,
+      hostId: "host_bio_grace",
+      hostName: "Grace Mac",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_bio",
+      ticketSecret: "s_bio",
+      expiresAt: nowMs + 60_000,
+      suggestedDeviceName: "Android",
+      scope: "full",
+      routes: [],
+    });
+    await vault.completePairing(pending, {
+      t: "e2ee.auth.ok",
+      hostId: "host_bio_grace",
+      hostName: "Grace Mac",
+      deviceId: "dev_bio",
+      deviceName: "Android",
+      scope: "full",
+      publicKeyFingerprint: "bb".repeat(32),
+      routeHintKeyHex: "cc".repeat(32),
+      routes: [],
+    });
+    await vault.updateHostSettings("host_bio_grace", { biometricsEnabled: true });
+    expect(verifyIdentity).toHaveBeenCalledTimes(1);
+
+    // Cold/cleared unlock: touching must return false and not unlock the host
+    vault.clearBiometricUnlock("host_bio_grace");
+    expect(vault.touchBiometricUnlockIfWithinGrace("host_bio_grace")).toBe(false);
+    await vault.buildSessionTarget();
+    expect(verifyIdentity).toHaveBeenCalledTimes(2);
+
+    // 4 minutes later (still within default 5-minute grace): no re-prompt, and touch slides the window
+    nowMs += 4 * 60_000;
+    expect(vault.touchBiometricUnlockIfWithinGrace("host_bio_grace")).toBe(true);
+    await vault.buildSessionTarget();
+    expect(verifyIdentity).toHaveBeenCalledTimes(2);
+
+    // Another 4 minutes later (8 min after original unlock, 4 min after touch): still within grace
+    nowMs += 4 * 60_000;
+    await vault.buildSessionTarget();
+    expect(verifyIdentity).toHaveBeenCalledTimes(2);
+
+    // Security setting changes still bypass grace and require a fresh prompt
+    await vault.updateHostSettings("host_bio_grace", { biometricsEnabled: false });
+    expect(verifyIdentity).toHaveBeenCalledTimes(3);
+    await vault.updateHostSettings("host_bio_grace", { biometricsEnabled: true });
+    expect(verifyIdentity).toHaveBeenCalledTimes(4);
+
+    // After 5 full minutes without activity: touch returns false and next buildSessionTarget prompts
+    nowMs += DEFAULT_BIOMETRIC_GRACE_MS;
+    expect(vault.touchBiometricUnlockIfWithinGrace("host_bio_grace")).toBe(false);
+    await vault.buildSessionTarget();
+    expect(verifyIdentity).toHaveBeenCalledTimes(5);
   });
 });
 

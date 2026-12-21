@@ -521,6 +521,9 @@ export async function createMobileShellRuntime(
       return false;
     }
     activeSendPlaintext(JSON.stringify(frame));
+    if (activeHostConnectedId !== null && routeManager.isAppActive()) {
+      vault.touchBiometricUnlockIfWithinGrace(activeHostConnectedId);
+    }
     return true;
   };
 
@@ -624,6 +627,10 @@ export async function createMobileShellRuntime(
     },
     onPresenceChange: (isActive) => {
       if (!isActive) {
+        const activeHostId = vault.getActiveHostId();
+        if (activeHostId !== null) {
+          vault.touchBiometricUnlockIfWithinGrace(activeHostId);
+        }
         disposeAllMedia();
       }
       sendClientFrame({ t: "clientPresence", foreground: isActive });
@@ -852,6 +859,9 @@ export async function createMobileShellRuntime(
         }
         if (attemptCtx?.route) {
           routeManager.markRouteSucceeded(authOk.hostId, attemptCtx.route);
+        }
+        if (routeManager.isAppActive()) {
+          vault.touchBiometricUnlockIfWithinGrace(authOk.hostId);
         }
       } finally {
         suppressHostStateSnapshots = false;

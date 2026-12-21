@@ -25,6 +25,12 @@ import {
 import path from "node:path";
 import { packager } from "@electron/packager";
 import { build } from "esbuild";
+import {
+  auditSignedMachOBinaries,
+  hasAllowJitEntitlement,
+  parseDeveloperIdSignatureInfo,
+  resolveBinarySigningAction,
+} from "../apps/desktop/src/mac-signing-policy.ts";
 
 const REQUIRED_ACP_BINS = ["claude-agent-acp", "codex-acp"];
 const MIN_ADAPTER_NODE_MAJOR = 22;
@@ -277,47 +283,85 @@ function signDeveloperId(app, identity, entitlements, { binaries, bundles }) {
   const flags = ["--force", "--options", "runtime", "--timestamp"];
   const sign = (target, ...options) =>
     run("codesign", ...flags, ...options, "--sign", identity, target);
+  let preservedVendorCount = 0;
+  let signedWithEntitlementsCount = 0;
+  let signedPlainCount = 0;
   // バンドルの主実行ファイルはバンドルごと署名する。
+  // node_modules 内の有効なベンダー Developer ID 実行ファイルは TeamIdentifier と JIT entitlement を保持する。
   for (const file of binaries) {
-    if (/(?:^|\/)([^/]+)\.app\/Contents\/MacOS\/\1$/.test(file)) continue;
-    if (/(?:^|\/)([^/]+)\.framework\/(?:Versions\/[^/]+\/)?\1$/.test(file)) continue;
+    const action = resolveBinarySigningAction(app, file);
+    if (action === "skip_bundle_main") continue;
+    if (action === "preserve_vendor") {
+      preservedVendorCount += 1;
+      continue;
+    }
+    if (action === "sign_with_entitlements") {
+      sign(file, "--entitlements", entitlements);
+      signedWithEntitlementsCount += 1;
+      continue;
+    }
     sign(file);
+    signedPlainCount += 1;
   }
   for (const bundle of bundles) {
     if (bundle.endsWith(".app")) sign(bundle, "--entitlements", entitlements);
     else sign(bundle);
   }
   sign(app, "--entitlements", entitlements);
-}
-
-function auditSignatures(binaries) {
-  let team;
-  for (const file of binaries) {
-    // codesign は署名情報を標準エラー出力に書き込む。
-    const { error, status, stderr } = spawnSync("codesign", ["-dv", "--verbose=2", file], {
-      encoding: "utf8",
-    });
-    if (error) throw error;
-    const id = /^TeamIdentifier=([A-Z0-9]{10})$/m.exec(stderr)?.[1];
-    team ??= id;
-    if (
-      status !== 0 ||
-      /^Signature=adhoc/m.test(stderr) ||
-      !id ||
-      id !== team ||
-      !/^Timestamp=\S/m.test(stderr) ||
-      !/^CodeDirectory .*flags=0x[\da-f]+\([^)\n]*\bruntime\b/im.test(stderr)
-    ) {
-      throw new Error(`Developer ID 署名の検証に失敗しました: ${file}\n${stderr}`);
-    }
-  }
-  if (!team) throw new Error("検証対象の Mach-O ファイルがありません");
   console.log(
-    `Mach-O ${binaries.length} 件の署名を確認しました (TeamIdentifier=${team}, timestamp, runtime)`,
+    `Developer ID 署名完了 (signed=${signedPlainCount}, vendor-signed-with-entitlements=${signedWithEntitlementsCount}, vendor-preserved=${preservedVendorCount}, bundles=${bundles.length + 1})`,
   );
 }
 
-async function smokeTest(app, packagedAppDir) {
+function signAdHoc(app, { binaries, bundles }) {
+  const sign = (target) => run("codesign", "--force", "--sign", "-", target);
+  let preservedVendorCount = 0;
+  for (const file of binaries) {
+    const action = resolveBinarySigningAction(app, file);
+    if (action === "skip_bundle_main") continue;
+    if (action === "preserve_vendor") {
+      preservedVendorCount += 1;
+      continue;
+    }
+    sign(file);
+  }
+  for (const bundle of bundles) {
+    sign(bundle);
+  }
+  sign(app);
+  console.log(`Ad-hoc 署名完了 (vendor-preserved=${preservedVendorCount}, bundles=${bundles.length + 1})`);
+}
+
+function auditSignatures(app, binaries) {
+  const summary = auditSignedMachOBinaries(app, binaries);
+  const vendorDetail =
+    summary.vendorTeams.length > 0 ? ` [${summary.vendorTeams.join(", ")}]` : "";
+  console.log(
+    `Mach-O ${summary.totalCount} 件の署名を確認しました (first-party=${summary.firstPartyCount} [TeamIdentifier=${summary.appTeam}], vendor-preserved=${summary.preservedVendorCount}${vendorDetail}, timestamp, runtime)`,
+  );
+}
+
+function findPackagedVendorBinaries(nodeModulesDir, names) {
+  const targetNames = new Set(names);
+  const found = [];
+  function walk(dir) {
+    for (const name of readdirSync(dir)) {
+      const entry = path.join(dir, name);
+      const stat = lstatSync(entry);
+      if (stat.isDirectory()) {
+        walk(entry);
+      } else if (stat.isFile() && targetNames.has(name) && isSignableMachO(entry)) {
+        found.push(entry);
+      }
+    }
+  }
+  if (existsSync(nodeModulesDir)) {
+    walk(nodeModulesDir);
+  }
+  return found.sort();
+}
+
+async function smokeTest(app, packagedAppDir, { requireHardenedRuntime = false } = {}) {
   const sqlite = path.resolve(packagedAppDir, "node_modules", "better-sqlite3");
   const script = `
     const Database = require(process.argv[1]);
@@ -338,7 +382,56 @@ async function smokeTest(app, packagedAppDir) {
   });
   const [code, signal] = await once(child, "exit");
   if (code !== 0) throw new Error(`process-shim の実行に失敗しました: ${signal ?? code}`);
-  console.log("Electron、better-sqlite3、process-shim の実行を確認しました");
+
+  const vendorBins = findPackagedVendorBinaries(path.join(packagedAppDir, "node_modules"), [
+    "codex-code-mode-host",
+    "claude",
+  ]);
+  const foundNames = new Set(vendorBins.map((bin) => path.basename(bin)));
+  for (const requiredName of ["codex-code-mode-host", "claude"]) {
+    if (!foundNames.has(requiredName)) {
+      throw new Error(
+        `パッケージ内に必須ベンダーネイティブバイナリが見つかりません: ${requiredName}`,
+      );
+    }
+  }
+  let checkedEntitlementCount = 0;
+  for (const bin of vendorBins) {
+    const inspect = spawnSync("codesign", ["-dv", "--verbose=2", bin], {
+      encoding: "utf8",
+    });
+    if (inspect.error) throw inspect.error;
+    const hasRuntime =
+      inspect.status === 0 && parseDeveloperIdSignatureInfo(inspect.stderr ?? "").hasRuntimeFlag;
+    if (!requireHardenedRuntime && !hasRuntime) {
+      continue;
+    }
+    const ent = spawnSync("codesign", ["-d", "--entitlements", "-", "--xml", bin], {
+      encoding: "utf8",
+    });
+    if (ent.error) throw ent.error;
+    if (ent.status !== 0 || !hasAllowJitEntitlement(ent.stdout ?? "")) {
+      throw new Error(
+        `ベンダーバイナリに com.apple.security.cs.allow-jit が保持されていません: ${bin}\n${ent.stdout ?? ""}\n${ent.stderr ?? ""}`,
+      );
+    }
+    checkedEntitlementCount += 1;
+  }
+
+  const claudeAcp = path.join(packagedAppDir, "node_modules", ".bin", "claude-agent-acp");
+  const acpCheck = spawnSync(claudeAcp, ["--version"], {
+    encoding: "utf8",
+    timeout: 15000,
+  });
+  if (acpCheck.error) throw acpCheck.error;
+  if (acpCheck.status !== 0) {
+    throw new Error(
+      `claude-agent-acp --version の実行に失敗しました (status=${acpCheck.status}): ${acpCheck.stderr ?? ""}`,
+    );
+  }
+  console.log(
+    `Electron、better-sqlite3、process-shim、ベンダー JIT entitlement (${checkedEntitlementCount}/${vendorBins.length} 件)、claude-agent-acp の実行を確認しました`,
+  );
 }
 
 if (process.platform !== "darwin" || process.arch !== "arm64")
@@ -470,17 +563,17 @@ try {
     );
   }
   const signingIdentity = process.env.APPLE_SIGNING_IDENTITY?.trim() || "";
-  const code = signingIdentity ? discoverCode(app) : undefined;
+  const code = discoverCode(app);
   if (signingIdentity) {
     const entitlements =
       process.env.APPLE_ENTITLEMENTS_PATH?.trim() || path.resolve("tools/entitlements.mac.plist");
     signDeveloperId(app, signingIdentity, entitlements, code);
   } else {
-    run("codesign", "--force", "--deep", "--sign", "-", app);
+    signAdHoc(app, code);
   }
   run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app);
-  if (code) auditSignatures(code.binaries);
-  await smokeTest(app, packagedAppDir);
+  if (signingIdentity) auditSignatures(app, code.binaries);
+  await smokeTest(app, packagedAppDir, { requireHardenedRuntime: Boolean(signingIdentity) });
   console.log(app);
 } finally {
   rmSync(tmp, { recursive: true, force: true });

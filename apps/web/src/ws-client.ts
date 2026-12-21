@@ -93,6 +93,7 @@ const INITIAL_RECONNECT_MS = 500;
 const PRE_PARSED_FRAME_SYMBOL = Symbol.for("anyprojects.ws.preParsedFrame");
 const MAX_RECONNECT_MS = 5_000;
 const DEFAULT_DIFF_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_RESUME_VERIFY_TIMEOUT_MS = 3_000;
 
 function isLoopbackWsUrl(wsUrl: string): boolean {
   try {
@@ -159,6 +160,7 @@ function getDesktopDirectoryPicker():
 
 export interface WorkspaceWsClientOptions {
   readonly requireFreshMobileSnapshot?: boolean;
+  readonly resumeVerifyTimeoutMs?: number;
   readonly store: WorkspaceStore;
   readonly url?: string;
   readonly initialProjectId?: string;
@@ -313,7 +315,7 @@ function isServerFrame(value: unknown): value is ServerFrame {
       frame.previews.every(isPreviewResult)
     );
   }
-  if (t === "diff") {
+  if (t === "diff" || t === "snapshot") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
   if (t === "mobile.pairingTicketIssued") {
@@ -388,7 +390,6 @@ function isServerFrame(value: unknown): value is ServerFrame {
     );
   }
   return (
-    t === "snapshot" ||
     t === "stream.reset" ||
     t === "body" ||
     t === "command.ack" ||
@@ -488,7 +489,20 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   let socket: WebSocketLike | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let resumeVerifyTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingResumeRequestId: string | null = null;
+  let pendingResumeLegacyEligible = false;
+  const resumeVerifyTimeoutMs = options.resumeVerifyTimeoutMs ?? DEFAULT_RESUME_VERIFY_TIMEOUT_MS;
   const diffTimeoutTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function clearResumeVerify(): void {
+    if (resumeVerifyTimer !== null) {
+      clearTimeout(resumeVerifyTimer);
+      resumeVerifyTimer = null;
+    }
+    pendingResumeRequestId = null;
+    pendingResumeLegacyEligible = false;
+  }
   const latestDiffRequestIdByThread = new Map<string, string>();
   let nextDiffRequestSeq = 0;
   const diffRequestTimeoutMs = options.diffRequestTimeoutMs ?? DEFAULT_DIFF_REQUEST_TIMEOUT_MS;
@@ -581,7 +595,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return true;
   }
 
-  function buildSubscribeFrame(forceFullSnapshot = false): ClientFrame {
+  function buildSubscribeFrame(forceFullSnapshot = false, requestId?: string): ClientFrame {
     const skipStoreFallback = skipStoreFallbackOnNextSubscribe;
     const projectId = skipStoreFallback
       ? activeProjectId || CHAT_SCOPE
@@ -607,6 +621,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         epoch: store.state.epoch,
         lastSeq: store.state.seq,
         liveThreads,
+        ...(requestId !== undefined ? { requestId } : {}),
       };
     }
 
@@ -614,11 +629,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       t: "subscribe",
       projectId,
       liveThreads,
+      ...(requestId !== undefined ? { requestId } : {}),
     };
   }
 
-  function sendSubscribe(forceFullSnapshot = false): boolean {
-    const sent = sendFrame(buildSubscribeFrame(forceFullSnapshot));
+  function sendSubscribe(forceFullSnapshot = false, requestId?: string): boolean {
+    const sent = sendFrame(buildSubscribeFrame(forceFullSnapshot, requestId));
     if (sent) {
       skipStoreFallbackOnNextSubscribe = false;
     }
@@ -632,6 +648,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   ): void {
     const previous = activeProjectId || store.state.loadedProjectId;
     if (previous !== projectId) {
+      clearResumeVerify();
       forgetPreview(true);
       if (requireFreshMobileSnapshot) {
         setAwaitingMobileSnapshot(true);
@@ -1060,6 +1077,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function resubscribe(): boolean {
+    clearResumeVerify();
     if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
     return sendSubscribe(requireFreshMobileSnapshot);
   }
@@ -1119,6 +1137,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (disposed) {
       return;
     }
+    clearResumeVerify();
     if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
     const gen = ++connectGeneration;
     if (reconnectTimer !== null) {
@@ -1364,6 +1383,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           return;
         }
         if (parsed.t === "snapshot") {
+          if (pendingResumeRequestId !== null) {
+            const matchesResume =
+              parsed.requestId === pendingResumeRequestId ||
+              (parsed.requestId === undefined && pendingResumeLegacyEligible);
+            if (!matchesResume) {
+              return;
+            }
+            clearResumeVerify();
+          }
           setMobileLastConfirmedAt(Date.now());
           setAwaitingMobileSnapshot(false);
         } else if (
@@ -1384,6 +1412,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws) {
         return;
       }
+      clearResumeVerify();
       flushPendingStreams();
       socket = null;
       releaseChatCommands();
@@ -1610,6 +1639,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   function disconnect(): void {
     connectGeneration += 1;
+    clearResumeVerify();
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -1642,14 +1672,41 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const onVisibilityChange = () => {
     if (typeof document === "undefined") return;
     if (document.hidden) {
+      clearResumeVerify();
       if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
       return;
     }
     flushPendingStreams();
     store.flushHiddenBuffer();
-    // WebViews can suspend a socket without delivering close. A new socket also
-    // prevents any response from the previous connection lifting the barrier.
-    if (requireFreshMobileSnapshot && status() === "connected") reconnectNow();
+    if (!requireFreshMobileSnapshot) return;
+    if (status() === "connected" && socket && socket.readyState === WS_OPEN) {
+      setAwaitingMobileSnapshot(true);
+      if (pendingResumeRequestId !== null) {
+        return;
+      }
+      const reqId = ulid();
+      pendingResumeRequestId = reqId;
+      pendingResumeLegacyEligible = false;
+      queueMicrotask(() => {
+        if (pendingResumeRequestId === reqId) {
+          pendingResumeLegacyEligible = true;
+        }
+      });
+      if (!sendSubscribe(true, reqId)) {
+        clearResumeVerify();
+        reconnectNow();
+        return;
+      }
+      resumeVerifyTimer = setTimeout(() => {
+        if (disposed || pendingResumeRequestId !== reqId) return;
+        clearResumeVerify();
+        reconnectNow();
+      }, resumeVerifyTimeoutMs);
+      return;
+    }
+    if (status() === "reconnecting" || status() === "connected") {
+      reconnectNow();
+    }
   };
 
   if (typeof document !== "undefined") {
