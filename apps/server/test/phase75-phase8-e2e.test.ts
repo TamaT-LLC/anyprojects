@@ -31,8 +31,9 @@ import {
 } from "../src/git/pr.js";
 import { ensureWorkspace, evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
-import { isOsSandboxAvailable } from "../src/verification/sandbox.js";
+import { resolveSandboxBackend } from "../src/verification/sandbox.js";
 
+const sandboxBackend = await resolveSandboxBackend();
 const tempDirs: string[] = [];
 const activeServers: AnyProjectsServerHandle[] = [];
 
@@ -373,9 +374,8 @@ function attachUnsandboxedAutoApprover(
   server: AnyProjectsServerHandle,
   client: WsClient,
   projectId: string,
-  enabled = !isOsSandboxAvailable(),
 ): () => void {
-  if (!enabled) {
+  if (sandboxBackend !== "unsandboxed") {
     return () => undefined;
   }
   let stopped = false;
@@ -2228,7 +2228,7 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
           currentBaseSha: webMovedSha,
         },
       });
-      if (!isOsSandboxAvailable()) {
+      if (sandboxBackend === "unsandboxed") {
         // Unsandboxed runs do not auto-reverify on base advance; user explicitly triggers re-verification.
         const webNode = (server.commandQueue.getState().executionPlanNodes[planId] ?? []).find(
           (n) => n.nodeId === "web-impl",

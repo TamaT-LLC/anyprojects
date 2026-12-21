@@ -22,8 +22,9 @@ import {
 } from "../src/git/pr.js";
 import { hasInflightVerificationForThread } from "../src/orchestrator/evidence.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
-import { buildVerifyScopeRoot, isOsSandboxAvailable } from "../src/verification/sandbox.js";
+import { buildVerifyScopeRoot, resolveSandboxBackend } from "../src/verification/sandbox.js";
 
+const sandboxBackend = await resolveSandboxBackend();
 const tempDirs: string[] = [];
 const activeServers: AnyProjectsServerHandle[] = [];
 
@@ -330,18 +331,15 @@ async function waitFor<T>(
 }
 
 /**
- * On hosts without macOS `sandbox-exec`, verification intentionally blocks on an explicit
- * `permission` decision (`reason === "os_sandbox_unavailable"`). Approve only that exact reason
- * over the local operator WS so E2E tests exercise the full flow on Linux CI without relaxing
- * `verification_surface_touched`, `untrusted_thread`, or `full_network_requested` gates.
+ * OS サンドボックスが使えない場合だけ、単独の os_sandbox_unavailable を
+ * ローカルの WebSocket 経由で承認する。他の承認条件は変更しない。
  */
 function attachUnsandboxedAutoApprover(
   server: AnyProjectsServerHandle,
   client: WsClient,
   projectId: string,
-  enabled = !isOsSandboxAvailable(),
 ): () => void {
-  if (!enabled) {
+  if (sandboxBackend !== "unsandboxed") {
     return () => undefined;
   }
   let stopped = false;
@@ -934,6 +932,9 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       );
       expect(runA1.adoptable).toBe(true);
       expect(runB1.adoptable).toBe(true);
+      expect(runB1.sandboxMode).toBe(
+        sandboxBackend === "unsandboxed" ? "human_approved_unsandboxed" : "os_sandbox",
+      );
 
       const adoptDecA = await waitFor(
         () =>
@@ -1007,9 +1008,8 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       const newMainSha = runGit(repoPath, ["rev-parse", "refs/heads/main"]);
       expect(newMainSha).not.toBe(runA2.baseSha);
 
-      // Sibling Worker B automatically re-verifies against newMainSha when os_sandbox is available!
-      if (!isOsSandboxAvailable()) {
-        // ObserveRepositoryBase intentionally restricts automatic re-verification to os_sandbox runs.
+      // ObserveRepositoryBase は前回の sandboxMode が os_sandbox なら自動で再検証する。
+      if (runB1.sandboxMode === "human_approved_unsandboxed") {
         const reverifyAck = await client.sendCommand("cmd-reverify-b-unsandboxed", {
           type: "RunVerification",
           projectId: "proj-702",
@@ -1023,9 +1023,13 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
             .listVerificationRuns({ threadId: "wb-702", status: "passed" })
             .find((r) => r.baseSha === newMainSha),
         10_000,
-        "Worker B auto-reverify against advanced main",
+        "Worker B re-verification against advanced main",
       );
       expect(runB2.adoptable).toBe(true);
+      // 合格済みだけを数えると、重複してキューに入った手動検証を見落とす。
+      expect(
+        server.mainDb.listVerificationRuns({ threadId: "wb-702" }).map((run) => run.id),
+      ).toEqual([runB1.id, runB2.id]);
 
       // Push `main` to bare `origin` so remote base matches Worker B's verified baseSha, then create & update PR
       runGit(repoPath, ["push", "origin", "main"]);
@@ -1040,7 +1044,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         title: "Worker B PR",
         body: "First PR push",
       });
-      expect(prAck1.t).toBe("command.ack");
+      expect(prAck1.t, JSON.stringify(prAck1)).toBe("command.ack");
       expect(ghCalls.filter((c) => c[0] === "pr" && c[1] === "create")).toHaveLength(1);
       // Local worker branch ref was NOT moved!
       expect(runGit(repoPath, ["rev-parse", `refs/heads/${wtB?.branchName}`])).toBe(
@@ -1073,7 +1077,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         title: "Worker B PR",
         body: "Second PR push",
       });
-      expect(prAck2.t).toBe("command.ack");
+      expect(prAck2.t, JSON.stringify(prAck2)).toBe("command.ack");
       expect(ghCalls.filter((c) => c[0] === "pr" && c[1] === "create")).toHaveLength(1);
       const prHead2 = runGit(repoPath, ["rev-parse", "refs/anyprojects/pr-heads/wb-702"]);
       expect(prHead2).not.toBe(prHead1);
@@ -1086,7 +1090,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
     }
   }, 45_000);
 
-  it.skipIf(!isOsSandboxAvailable())(
+  it.skipIf(sandboxBackend !== "macos-seatbelt")(
     "AC-703: enforces sandbox-exec isolation (blocks local-ws.token & daemon WS port), monorepo surface guard, error non-repair, superseded silence, steer_worker non-reset, and human reset",
     async () => {
       const dataDir = makeShortTempDir("ap7-703-");
