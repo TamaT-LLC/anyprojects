@@ -90,6 +90,7 @@ import type {
   IssueMobilePairingFormInput,
 } from "./RemoteAccessPanel.js";
 import { type ChangeRepository, threadTarget } from "./RepositoryControls.js";
+import type { CurationActions } from "./SharedContextPanel.js";
 import type {
   AppendContextEntryInput,
   ArchEditSectionDraftState,
@@ -364,6 +365,7 @@ export interface RightInspectorProps {
   ) => void;
   readonly onReplaceContextSection: (input: ReplaceContextSectionInput) => void;
   readonly onAppendContextEntry: (input: AppendContextEntryInput) => void;
+  readonly curation?: CurationActions;
   readonly onReviewContextProposal: (proposalId: string, decision: "accept" | "reject") => void;
   readonly onScheduleReminder: (threadId: string, remindAt: number, note?: string) => void;
   readonly onCancelReminder: (threadId: string) => void;
@@ -894,6 +896,7 @@ export function RightInspector(props: RightInspectorProps) {
                   onUpdateGoalDocument={props.onUpdateGoalDocument}
                   onReplaceContextSection={props.onReplaceContextSection}
                   onAppendContextEntry={props.onAppendContextEntry}
+                  curation={props.curation}
                   onReviewContextProposal={props.onReviewContextProposal}
                 />
               </LazyPanelBoundary>

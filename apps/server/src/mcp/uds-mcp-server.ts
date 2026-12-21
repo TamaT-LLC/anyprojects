@@ -28,6 +28,7 @@ import {
   type ReviewVerdictKind,
   type RoutingSlot,
   resolveWorkerRoute,
+  type SharedContextCurationEntryRetirement,
   type SharedContextDocName,
   type SharedContextEntryDocName,
   type SharedContextProposalTargetDoc,
@@ -57,7 +58,10 @@ import {
   resolveCanonicalRoot,
   traverseDirectoryNoSymlinks,
 } from "../media/verified-open.js";
-import { hasInflightVerificationForThread } from "../orchestrator/evidence.js";
+import {
+  hasInflightVerificationForThread,
+  resolveThreadTrustLevel,
+} from "../orchestrator/evidence.js";
 import {
   buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
@@ -1031,12 +1035,43 @@ export class UdsMcpServer {
     }
   }
 
+  private resolveEffectiveTrustLevel(grant: CapabilityTokenGrant): TrustLevel {
+    if (grant.trustLevel !== "trusted") return "untrusted";
+    const state = this.commandQueue.getState();
+    // Worker の作業履歴に対する INV-EVD-004 を、常設の Coordinator に持ち越さない。
+    if (grant.role === "coordinator") {
+      const activeTurn =
+        (grant.turnId ? state.turns[grant.turnId] : undefined) ??
+        this.commandQueue.getActiveTurnForThread(grant.threadId);
+      return activeTurn?.trustLevel ?? "trusted";
+    }
+    return resolveThreadTrustLevel(state, grant.threadId, grant.turnId);
+  }
+
   private async executeTool(
     grant: CapabilityTokenGrant,
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    if (
+      [
+        "append_context_entry",
+        "replace_context_section",
+        "review_context_proposals",
+        "curate_shared_context",
+      ].includes(toolName)
+    ) {
+      if (grant.role !== "coordinator")
+        throw new OrchestratorError("FORBIDDEN", "Only the coordinator can change shared context");
+      if (this.resolveEffectiveTrustLevel(grant) !== "trusted")
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Shared Context mutations are forbidden on untrusted turns",
+        );
+    }
     switch (toolName) {
+      case "curate_shared_context":
+        return this.handleCurateContext(grant, args);
       case "spawn_worker":
         return this.handleSpawnWorker(grant, args);
       case "fork_arena":
@@ -2729,8 +2764,11 @@ export class UdsMcpServer {
     if (grant.role !== "coordinator")
       throw new OrchestratorError("FORBIDDEN", "Only the coordinator can change shared context");
     const docName = requireNonEmptyString(args, "docName");
-    if (docName !== "goal" && docName !== "architecture") {
-      throw new Error(`Invalid docName "${docName}": expected "architecture"`);
+    if (docName !== "architecture") {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        "Only architecture may be proposed. Goal is user-only.",
+      );
     }
     const sectionId = requireNonEmptyString(args, "sectionId");
     const heading = requireNonEmptyString(args, "heading");
@@ -2740,26 +2778,71 @@ export class UdsMcpServer {
       throw new Error('Invalid argument "expectedVersion": expected integer');
     }
 
+    return this.handleCurateContext(
+      grant,
+      { summary: heading, sectionUpserts: [{ sectionId, heading, body }] },
+      expectedVersion,
+    );
+  }
+
+  private async handleCurateContext(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+    expectedArchVersion?: number,
+  ) {
+    function items(key: string): Record<string, unknown>[] {
+      const value = args[key];
+      if (value === undefined) return [];
+      if (
+        !Array.isArray(value) ||
+        !value.every((v) => v && typeof v === "object" && !Array.isArray(v))
+      )
+        throw new OrchestratorError("INVALID_STATE", `Invalid ${key}`);
+      return value;
+    }
+    const summary = requireNonEmptyString(args, "summary");
+    const sectionUpserts = items("sectionUpserts").map((s) => ({
+      sectionId: requireNonEmptyString(s, "sectionId"),
+      heading: requireNonEmptyString(s, "heading"),
+      body: requireNonEmptyString(s, "body"),
+    }));
+    const entryRetirements = items("entryRetirements").map(
+      (r): SharedContextCurationEntryRetirement => {
+        const reason = requireNonEmptyString(r, "reason");
+        if (
+          reason !== "absorbed" &&
+          reason !== "superseded" &&
+          reason !== "implemented" &&
+          reason !== "obsolete"
+        )
+          throw new OrchestratorError("INVALID_STATE", "Unknown retirement reason");
+        return {
+          entryId: requireNonEmptyString(r, "entryId"),
+          reason,
+          absorbedInto: r["absorbedInto"] == null ? null : requireNonEmptyString(r, "absorbedInto"),
+        };
+      },
+    );
+    const proposalId = this.nextId();
     const res = await this.commandQueue.enqueue({
       source: "external",
       command: {
-        type: "ReplaceContextSection",
+        type: "ProposeContextCuration",
         projectId: grant.projectId,
-        docName,
-        sectionId,
-        heading,
-        body,
-        expectedVersion,
-        actorRole: grant.role,
+        proposerThreadId: grant.threadId,
+        proposalId,
+        summary,
+        sectionUpserts,
+        entryRetirements,
+        ...(expectedArchVersion !== undefined ? { expectedArchVersion } : {}),
       },
     });
-
     const shared = res.state.sharedContextByProject[grant.projectId];
     return {
-      docName,
-      sectionId,
-      version: shared?.docs[docName]?.version ?? expectedVersion + 1,
-      contextVersion: shared?.overallVersion ?? 1,
+      proposalId,
+      status: "pending",
+      version: shared?.docs.architecture?.version ?? 0,
+      contextVersion: shared?.overallVersion ?? 0,
     };
   }
 
@@ -2880,6 +2963,7 @@ export class UdsMcpServer {
       source: "external",
       command: {
         type: "ProposeContextUpdate",
+        trustLevel: this.resolveEffectiveTrustLevel(grant),
         projectId: grant.projectId,
         proposalId,
         workerThreadId: grant.threadId,

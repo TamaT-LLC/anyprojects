@@ -3668,6 +3668,45 @@ export function App() {
             onUpdateGoalDocument={handleUpdateGoalDocument}
             onReplaceContextSection={handleReplaceContextSection}
             onAppendContextEntry={handleAppendContextEntry}
+            curation={{
+              get pending() {
+                return Object.values(store.state.pendingCommands).some(
+                  (c) => c.type === "ReviewContextCuration" || c.type === "RevertContextCuration",
+                );
+              },
+              get canRequest() {
+                return !!coordinatorThread() && isWorkspaceCurrent();
+              },
+              request: () => {
+                const coord = coordinatorThread();
+                if (
+                  coord &&
+                  wsClient?.sendPrompt({
+                    projectId: store.state.projectId,
+                    threadId: coord.id,
+                    text: tr(
+                      "Review Shared Context and use curate_shared_context to propose durable architecture rules and retire shipped decisions.",
+                    ),
+                  }).sent
+                ) {
+                  store.selectThread(coord.id);
+                  panels.close();
+                }
+              },
+              review: (proposalId, decision) =>
+                wsClient?.sendCuration({
+                  type: "ReviewContextCuration",
+                  projectId: store.state.projectId,
+                  proposalId,
+                  decision,
+                }),
+              undo: (curationId) =>
+                wsClient?.sendCuration({
+                  type: "RevertContextCuration",
+                  projectId: store.state.projectId,
+                  curationId,
+                }),
+            }}
             onReviewContextProposal={handleReviewContextProposal}
             onScheduleReminder={handleScheduleReminder}
             onCancelReminder={handleCancelReminder}

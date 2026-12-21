@@ -2232,3 +2232,163 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     }
   }, 20_000);
 });
+
+it("稼働中の Coordinator で整理ヒント、WS 採用・Undo と三種類の Context 同期を確認する", async () => {
+  const dir = makeTempDir("ap-curation-");
+  const logPath = join(dir, "acp.log");
+  const mockScript = writePhase3MockAcp(dir, logPath);
+  const server = await startAnyProjectsServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    scanThreadMarkersOnStartup: false,
+    engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [mockScript] } },
+  });
+  activeServers.push(server);
+  const projectId = "context-test";
+  const threadId = "coordinator";
+  const enqueue = (command: Parameters<typeof decide>[1]) =>
+    server.commandQueue.enqueue({ source: "external", command });
+  await enqueue({
+    type: "CreateProject",
+    projectId,
+    repoId: "r",
+    primaryThreadId: threadId,
+    name: "Context",
+    rootPath: createTempGitRepo(dir),
+    defaultBaseBranch: "main",
+    defaultCoordinatorEngine: "claude",
+    defaultWorkerEngine: "codex",
+  });
+  const ids = Array.from({ length: 8 }, (_, i) => `entry-${i}`);
+  for (const id of ids)
+    await enqueue({
+      type: "AppendContextEntry",
+      projectId,
+      entryId: id,
+      docName: "decisions",
+      authorRole: "user",
+      title: id,
+      body: "intent",
+    });
+  const client = await TestWsClient.connect(server.wsUrl);
+  try {
+    client.send({ t: "subscribe", projectId, liveThreads: [threadId] });
+    await client.waitFor((f) => f.t === "snapshot");
+    let serial = 0;
+    async function send(payload: ClientCommandPayload) {
+      const commandId = `send-${++serial}`;
+      client.send({ t: "command", commandId, payload });
+      const ack = await client.waitFor(
+        (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+      );
+      expect(ack.t).toBe("command.ack");
+    }
+    async function prompt(turnId: string) {
+      await send({
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId,
+        userMessageId: `u-${turnId}`,
+        text: turnId,
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === turnId && op.turn.status === "completed",
+          ),
+      );
+      return String(
+        readJsonlLog(logPath)
+          .filter((l) => l["event"] === "session_prompt")
+          .at(-1)?.["promptText"],
+      );
+    }
+    await enqueue({
+      type: "SendPrompt",
+      projectId,
+      threadId,
+      turnId: "hook",
+      userMessageId: "u-hook",
+      text: "hook",
+      triggerKind: "subscription",
+      trustLevel: "untrusted",
+    });
+    await client.waitFor(
+      (f) =>
+        f.t === "delta" &&
+        f.ops.some(
+          (op) =>
+            op.op === "turn.upserted" && op.turn.id === "hook" && op.turn.status === "completed",
+        ),
+    );
+    const hook = readJsonlLog(logPath).find((l) => l["event"] === "session_prompt");
+    expect(hook?.["promptText"]).not.toContain("[Context Hygiene Hint]");
+    expect(await prompt("initial")).toContain("[Context Hygiene Hint]");
+    expect(await prompt("again")).not.toContain("[Context Hygiene Hint]");
+    await enqueue({
+      type: "ProposeContextCuration",
+      projectId,
+      proposalId: "proposal",
+      proposerThreadId: threadId,
+      summary: "Retire",
+      sectionUpserts: [],
+      entryRetirements: ids.map((entryId) => ({ entryId, reason: "implemented" })),
+    });
+    await client.waitFor(
+      (f) => f.t === "delta" && f.ops.some((op) => op.op === "context.curationProposalUpserted"),
+    );
+    await send({
+      type: "ReviewContextCuration",
+      projectId,
+      proposalId: "proposal",
+      decision: "accept",
+    });
+    await client.waitFor((f) => f.t === "delta" && f.ops.some((op) => op.op === "context.curated"));
+    expect(await prompt("empty")).toContain("(No active goal, architecture, or decision entries.)");
+    const curationId = server.mainDb.readSharedContext(projectId).latestAppliedCuration?.id ?? "";
+    await send({ type: "RevertContextCuration", projectId, curationId });
+    await enqueue({
+      type: "UpdateGoalDocument",
+      projectId,
+      sections: [{ sectionId: "g", heading: "Goal", body: "Changed goal" }],
+    });
+    await enqueue({
+      type: "AppendContextEntry",
+      projectId,
+      entryId: "last",
+      docName: "decisions",
+      authorRole: "user",
+      title: "Last",
+      body: "Mixed append",
+    });
+    const mixed = await prompt("mixed");
+    expect(mixed).toContain("[Shared Context Snapshot v12 — replaces prior Shared Context]");
+    expect(mixed).toContain("Changed goal");
+    expect(mixed).toContain("Mixed append");
+    await enqueue({
+      type: "AppendContextEntry",
+      projectId,
+      entryId: "discovery",
+      docName: "discoveries",
+      authorRole: "user",
+      title: "Pull",
+      body: "Hide me",
+    });
+    expect(await prompt("skip")).not.toContain("[Shared Context");
+    await enqueue({
+      type: "AppendContextEntry",
+      projectId,
+      entryId: "more",
+      docName: "decisions",
+      authorRole: "user",
+      title: "More",
+      body: "Delta",
+    });
+    expect(await prompt("delta")).toContain("[Shared Context Delta v13 -> v14]");
+  } finally {
+    await client.close();
+  }
+});

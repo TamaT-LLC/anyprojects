@@ -583,8 +583,22 @@ CREATE TABLE IF NOT EXISTS shared_context_entries (
   source_thread_id TEXT,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  retired_reason TEXT,
+  absorbed_into TEXT,
+  retired_at_version INTEGER,
   version_added INTEGER NOT NULL,
   created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shared_context_curations (
+ project_id TEXT NOT NULL REFERENCES projects(id),
+ proposal_id TEXT NOT NULL,
+ proposal_json TEXT NOT NULL,
+ status TEXT NOT NULL,
+ applied_version INTEGER,
+ record_json TEXT,
+ PRIMARY KEY(project_id,proposal_id)
 );
 
 CREATE TABLE IF NOT EXISTS shared_context_proposals (

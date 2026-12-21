@@ -292,11 +292,11 @@ afterEach(async () => {
 });
 
 describe("MCP tool catalog", () => {
-  it("defines 19 Coordinator tools and 5 Worker tools with strictly flat schemas", () => {
+  it("defines 20 Coordinator tools and 5 Worker tools with structured arrays only for curation", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(19);
+    expect(coordTools).toHaveLength(20);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "spawn_worker",
       "fork_arena",
@@ -312,6 +312,7 @@ describe("MCP tool catalog", () => {
       "read_shared_context",
       "append_context_entry",
       "replace_context_section",
+      "curate_shared_context",
       "review_context_proposals",
       "submit_plan",
       "propose_plan_patch",
@@ -335,7 +336,9 @@ describe("MCP tool catalog", () => {
       for (const prop of Object.values(tool.inputSchema.properties)) {
         expect(["string", "number", "integer", "boolean", "array"]).toContain(prop.type);
         if (prop.type === "array") {
-          expect(prop.items?.type).toBe("string");
+          expect(prop.items?.type).toBe(
+            tool.name === "curate_shared_context" ? "object" : "string",
+          );
         }
       }
     }

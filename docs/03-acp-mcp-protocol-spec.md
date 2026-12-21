@@ -84,9 +84,12 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | Coordinator に `ls` / `find` を許さない代替として、シンボリックリンクを追跡せず接続リポジトリ（未接続時はプロジェクト Workspace）配下のファイル一覧を件数・深さ・時間上限付きで返す |
 | `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | Coordinator に `rg` / `grep` を許さない代替として、リテラル部分一致（バイナリ・256KB超・シンボリックリンク・ハードリンク除外）でテキスト検索し、`{ file, line, text }` を上限付きで返す |
 | `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在のバージョンと本文を返す |
-| `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | 追記型ドキュメントに ID 付きエントリを追加し、新 `contextVersion` を返す |
-| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | 楽観ロック付きでセクションを更新。バージョン不一致時は最新本文と現在のバージョンを返して再試行させる（`goal` はユーザー専用のため更新不可） |
-| `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | Worker から上がった `propose_context_update` を承認して Shared Context に反映、または却下する |
+| `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | ID 付きで追記し、新しい `contextVersion` を返す。`untrusted` ターンでは実行できない。 |
+| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | `architecture` の文書版と `expectedVersion` を照合する。不一致なら `VERSION_CONFLICT` とともに `currentVersion` と `currentDoc` を返す。一致したら人の採用を待つ整理案として登録する。`goal` への書き込みと `untrusted` ターンでの実行は禁止する。 |
+| `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | 信頼済みの Coordinator ターンでは、信頼済み Worker の `decisions`・`discoveries` 提案を採用できる。`architecture` の提案、提案時の Decision または Worker の履歴が `untrusted` の提案は、人が UI で採用する。却下はどの提案でも可能。`untrusted` ターンでは採用も却下もできない。 |
+| `curate_shared_context` | `{ summary, sectionUpserts?, entryRetirements? }` | 設計の節の追加・更新、有効な項目の退役、またはその両方を提案する。`untrusted` ターンでは実行できない。新しい案の検証が通ると旧保留案を却下する。人が採用する際に対象の節と項目の有効性を照合し、無関係な編集を残して一括反映する。直近の整理は競合を確認してワンクリックで取り消せる。 |
+
+Shared Context を変更する Coordinator ツールは権限トークンと現在のターンの信頼度を確認する。過去の Subscription が `untrusted` でも、その後の信頼済みユーザーターンは制限しない。Worker の提案を Inbox に通知する際はスレッドの信頼履歴（`INV-EVD-004`）を引き継ぐ。
 
 ### 2.3 Worker ロール公開ツール一覧
 
@@ -132,8 +135,9 @@ Coordinator と readOnly スレッドの非読取ホスト操作は常に拒否�
 ### 4.1 3チャネル注入戦略
 `codex-acp` と `grok` が `systemPrompt` capability を持たないため、以下の3チャネルで全4エンジン均一に規律と記憶を維持する。
 1. Role Contract（400 tokens 以内）: MCP サーバーの `instructions` と各 MCP ツールの `description`（コンテキスト圧縮で消えない最強チャネル）＋ 初回ターンプリアンブル（および N=8 ターンごとの定期再掲、`agy` のみ `systemPrompt.append` にも追加）。
-2. Context Snapshot: `goal` / `architecture` と直近の重要 `decisions` を、初回ターンは全量、以降は `engine_sessions.context_version_injected < currentVersion` のときのみ差分としてターンプリアンブルに付与（`turns.preamble_blob_sha256` に保存し、チャット UI には表示しない）。
-3. 詳細 Pull: `discoveries` 全文などは `read_shared_context` でオンデマンド取得。
+2. **Shared Context** — 初回は `goal` の全文、文書順の `architecture`（6,000文字）、有効な `decisions`（4,000文字）を注入する。文字数は UTF-16 コード単位で数え、決定は新しい順に選び、時系列順に並べる。省略時は全文の取得方法を添える。プリアンブルは `turns.preamble_blob_sha256` に保存し、チャットには表示しない。
+   `engine_sessions.context_version_injected < currentVersion` の場合、注入済みの版と、文書更新・整理・取り消しの最新の版 `lastRewriteVersion` を比較する。注入済みの版が古ければ、空になった場合も含めて全文を置換する（`replace`）。それ以外は有効な決定の追記だけを注入し（`delta`）、追記がなければ注入を省く（`skip`）。いずれもカーソルを進める。保留案の登録では版を進めない。
+3. **詳細の取得と整理** — 全文は `read_shared_context` で取得する。`discoveries` は自動注入しない。有効な決定が8件以上、またはタイトルと本文の合計が4,000文字を超えた場合、書き込み可能な Coordinator の信頼済みユーザーターンに `[Context Hygiene Hint]` を添える。稼働中・応答待ちの Worker、未処理の Inbox 通知、保留中の整理案がいずれもないときに限り、同じセッションで各版につき1回だけ表示する。整理のための自動起動は行わない。
 
 ### 4.2 Handoff Packet（異種エンジン Failover / Rehydration 仕様）
 エンジン切り替え時・`session/resume` 失効時・異種エンジン `/fork` 時は、LLM を使わず `main.db` と Git Checkpoint Ref から以下の5セクションを決定的に合成して新セッションの初回プロンプトに渡す。

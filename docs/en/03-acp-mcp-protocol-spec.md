@@ -84,9 +84,12 @@ Coordinator prompts and `list_workers` expose IDs, paths, primary flags and base
 | `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | In place of `ls` / `find` list files under a connected repository or disconnected project Workspace without following symlinks. Bound count, depth and time. |
 | `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | In place of `rg` / `grep` search literal substrings excluding binaries, files over 256 KB, symlinks and hard links. Return bounded `{ file, line, text }`. |
 | `read_shared_context` | `{ docName }` | Return current version and body of the selected document (`goal` / `architecture` / `decisions` / `discoveries`). |
-| `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | Add an entry with ID to an append-only document and return new `contextVersion`. |
-| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | Update sections under optimistic locking. Return latest body and version for retry on mismatch. Keep `goal` user-only. |
-| `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | Approve Worker `propose_context_update` into Shared Context or reject it. |
+| `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | Add an entry with an ID and return the new `contextVersion`. Denied on `untrusted` turns. |
+| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | Check `expectedVersion` against the architecture document. A mismatch returns `VERSION_CONFLICT` with `currentVersion` and `currentDoc`. On success, submit a pending curation for human acceptance. Writes to `goal` and calls on `untrusted` turns are forbidden. |
+| `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | On a trusted turn, the Coordinator can accept trusted Worker proposals for `decisions` or `discoveries` and reject any pending proposal. Human acceptance in the UI is required for `architecture` or if either the linked Decision or the Worker’s thread history is `untrusted`. Denied on `untrusted` turns. |
+| `curate_shared_context` | `{ summary, sectionUpserts?, entryRetirements? }` | Propose architecture section changes, active entry retirements, or both. Denied on `untrusted` turns. A valid revision supersedes the pending proposal. Human acceptance checks the targeted sections and active entries, then applies the whole batch atomically. Unrelated edits are preserved. The latest batch supports one-click Undo with conflict checks. |
+
+Coordinator tools that modify Shared Context check the grant and the current turn. An untrusted Subscription does not block later trusted user turns. Worker proposals retain the thread’s untrusted history (`INV-EVD-004`) in their Inbox notifications.
 
 ### 2.3 Worker tools
 
@@ -132,8 +135,9 @@ Always deny non-read host operations for Coordinator and readOnly threads. Keep 
 ### 4.1 Three-channel strategy
 Because `codex-acp` and `grok` lack `systemPrompt` capability, use three channels to maintain consistent rules and memory across all four engines.
 1. **Role Contract (at most 400 tokens)** — MCP server `instructions` and per-tool `description` survive context compression. Also inject into the initial preamble and repeat every N=8 turns. For `agy` only also add to `systemPrompt.append`.
-2. **Context Snapshot** — Include `goal` / `architecture` and recent important `decisions` in full on first turn and then as preamble deltas only when `engine_sessions.context_version_injected < currentVersion`. Store in `turns.preamble_blob_sha256` outside chat display.
-3. **Pull details** — Retrieve full `discoveries` and similar documents on demand via `read_shared_context`.
+2. **Shared Context** — The initial snapshot includes the full `goal`, ordered `architecture` sections (6,000 UTF-16 code units), and active `decisions` selected newest first (4,000 units) and shown chronologically. Truncated or omitted content has a retrieval pointer. Store the preamble in `turns.preamble_blob_sha256` outside chat display.
+   When `engine_sessions.context_version_injected < currentVersion`, compare the cursor with `lastRewriteVersion`, the latest document edit, curation, or Undo. An older cursor requires `replace`, even for an empty snapshot. Otherwise use `delta` for newly appended active decisions or `skip` when there are none. All three advance the cursor. Pending proposals do not increment the version.
+3. **Pull and review** — Retrieve full content via `read_shared_context`. The prompt never includes `discoveries` automatically. A writable Coordinator may receive one `[Context Hygiene Hint]` per session and version on a trusted user turn with no active or blocked Workers, pending Inbox notifications, or pending curation. The threshold is at least eight active decisions or more than 4,000 UTF-16 code units in their titles and bodies. The hint never wakes the Coordinator.
 
 ### 4.2 Handoff Packet for cross-engine failover and Rehydration
 On engine change, `session/resume` expiry or cross-engine `/fork`, deterministically compose five sections from `main.db` and Git Checkpoint Ref without LLM calls for the first new-session prompt.

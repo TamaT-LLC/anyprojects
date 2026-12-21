@@ -109,6 +109,8 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   UpdateGoalDocument: "full",
   AppendContextEntry: "full",
   ReplaceContextSection: "full",
+  ReviewContextCuration: "full",
+  RevertContextCuration: "full",
   ReviewContextProposal: "full",
   UpdateTaskStatus: "full",
   BtwRequested: "full",

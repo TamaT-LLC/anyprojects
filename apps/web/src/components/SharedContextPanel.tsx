@@ -7,6 +7,7 @@ import type {
   SharedContextState,
   Thread,
 } from "@anyprojects/contracts";
+import { contextHygiene } from "@anyprojects/contracts";
 import {
   createEffect,
   createMemo,
@@ -120,7 +121,8 @@ export function searchProjectContext(context: SharedContextState, query: string)
       consider(doc, entry.sectionId, entry.heading, entry.body);
     }
   }
-  for (const entry of context.entries) consider(entry.docName, entry.id, entry.title, entry.body);
+  for (const entry of context.entries)
+    if (entry.status !== "retired") consider(entry.docName, entry.id, entry.title, entry.body);
   return matches;
 }
 
@@ -128,7 +130,9 @@ export function getContextEntriesByDoc(
   entries: readonly SharedContextEntry[],
   docName: SharedContextEntryDocName,
 ): readonly SharedContextEntry[] {
-  const filtered = entries.filter((entry) => entry.docName === docName);
+  const filtered = entries.filter(
+    (entry) => entry.docName === docName && entry.status !== "retired",
+  );
   if (filtered.length > 1) {
     filtered.sort((a, b) => a.createdAt - b.createdAt);
   }
@@ -153,7 +157,15 @@ export function partitionContextProposals(proposals: readonly SharedContextPropo
   return { pending, resolved };
 }
 
+export interface CurationActions {
+  readonly pending: boolean;
+  readonly canRequest: boolean;
+  readonly request: () => void;
+  readonly review: (proposalId: string, decision: "accept" | "reject") => void;
+  readonly undo: (curationId: string) => void;
+}
 export interface SharedContextPanelProps {
+  readonly curation?: CurationActions | undefined;
   readonly projectId?: string | undefined;
   readonly projectName?: string | undefined;
   readonly sharedContext: SharedContextState;
@@ -407,6 +419,14 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     getContextEntriesByDoc(props.sharedContext.entries, "discoveries"),
   );
 
+  const pendingCuration = createMemo(() =>
+    props.sharedContext.curationProposals?.find((p) => p.status === "pending"),
+  );
+  const reversible = createMemo(() => {
+    const latest = props.sharedContext.latestAppliedCuration;
+    return latest?.revertedAtVersion === null ? latest : null;
+  });
+  const busy = () => !props.isConnected || !props.curation || props.curation.pending;
   const partitionedProposals = createMemo(() =>
     partitionContextProposals(props.sharedContext.proposals),
   );
@@ -574,7 +594,116 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
         </div>
       </Show>
       <Show when={!query().trim()}>
-        <Show when={props.sharedContext.proposals.length}>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            data-curate-context-trigger
+            disabled={busy() || !props.curation?.canRequest || !!pendingCuration()}
+            onClick={() => props.curation?.request()}
+            class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+          >
+            {tr("Review & Distill Context")}
+          </button>
+          <Show when={contextHygiene(props.sharedContext.entries).recommended}>
+            <span class="rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
+              {tr("Review recommended")}
+            </span>
+          </Show>
+        </div>
+        <Show when={pendingCuration()}>
+          {(p) => (
+            <article
+              data-curation-proposal-id={p().id}
+              data-curation-proposal-status="pending"
+              class="space-y-2 rounded-xl border border-amber-400/30 bg-zinc-900/60 p-3 text-xs break-words"
+            >
+              <strong class="text-zinc-100">{p().summary}</strong>
+              <For each={p().sectionUpserts}>
+                {(section) => {
+                  const before = () =>
+                    props.sharedContext.docs.architecture?.sections.find(
+                      (s) => s.sectionId === section.sectionId,
+                    );
+                  return (
+                    <div class="space-y-1 rounded-lg bg-zinc-950/60 p-2 whitespace-pre-wrap">
+                      <span class="text-zinc-400">
+                        {SHARED_CONTEXT_DOC_LABELS.architecture} · {section.sectionId}
+                      </span>
+                      <Show when={before()}>
+                        {(old) => (
+                          <p class="text-zinc-400">
+                            {tr("Before")} · {old().heading}
+                            {"\n"}
+                            {old().body}
+                          </p>
+                        )}
+                      </Show>
+                      <p class="text-emerald-200">
+                        {before() ? tr("After") : tr("New section")} · {section.heading}
+                        {"\n"}
+                        {section.body}
+                      </p>
+                    </div>
+                  );
+                }}
+              </For>
+              <Show when={p().entryRetirements.length}>
+                <p class="text-zinc-400">
+                  {tr("To retire ({count})", { count: p().entryRetirements.length })}
+                </p>
+              </Show>
+              <For each={p().entryRetirements}>
+                {(item) => (
+                  <Show when={props.sharedContext.entries.find((e) => e.id === item.entryId)}>
+                    {(entry) => (
+                      <p>
+                        {SHARED_CONTEXT_DOC_LABELS[entry().docName]} · {entry().title} ·{" "}
+                        {tr(item.reason)} {item.absorbedInto}
+                      </p>
+                    )}
+                  </Show>
+                )}
+              </For>
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-accept-curation
+                  disabled={busy()}
+                  onClick={() => props.curation?.review(p().id, "accept")}
+                  class="rounded-lg bg-emerald-600 px-2 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {tr("Accept curation")}
+                </button>
+                <button
+                  type="button"
+                  data-reject-curation
+                  disabled={busy()}
+                  onClick={() => props.curation?.review(p().id, "reject")}
+                  class="rounded-lg border border-rose-500/40 py-1.5 text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                >
+                  {tr("Reject")}
+                </button>
+              </div>
+            </article>
+          )}
+        </Show>
+        <Show when={reversible()}>
+          {(record) => (
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 p-2 text-xs">
+              <span class="min-w-0 break-words">{record().summary}</span>
+              <button
+                type="button"
+                data-revert-curation
+                disabled={busy()}
+                onClick={() => props.curation?.undo(record().id)}
+                class="shrink-0 rounded border border-zinc-700 px-2 py-1 text-zinc-100 disabled:opacity-50"
+              >
+                {tr("Undo")}
+              </button>
+            </div>
+          )}
+        </Show>
+        <Show when={props.sharedContext.proposals.length || pendingCuration()}>
           <button
             type="button"
             class="ap-proposals"
@@ -586,7 +715,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
           >
             <span>{tr("Suggested updates")}</span>
             <span class="ml-auto text-amber-200">
-              {tr("{p0} pending", { p0: partitionedProposals().pending.length })}
+              {tr("{p0} pending", {
+                p0: partitionedProposals().pending.length + (pendingCuration() ? 1 : 0),
+              })}
             </span>
             <span>{props.reviewProposals ? tr("Hide") : tr("Review")}</span>
           </button>
@@ -1067,6 +1198,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             {(() => {
               const activeEntryDoc = (): SharedContextEntryDocName =>
                 selectedDoc() === "discoveries" ? "discoveries" : "decisions";
+              const retired = createMemo(() =>
+                props.sharedContext.entries.filter(
+                  (e) => e.docName === activeEntryDoc() && e.status === "retired",
+                ),
+              );
               const activeEntries = () =>
                 activeEntryDoc() === "discoveries" ? discoveriesEntries() : decisionsEntries();
 
@@ -1140,6 +1276,31 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     </div>
                   </Show>
 
+                  <Show when={retired().length}>
+                    <details class="space-y-2 text-xs text-zinc-400">
+                      <summary data-toggle-retired-entries class="cursor-pointer">
+                        {tr("Retired ({count})", { count: retired().length })}
+                      </summary>
+                      <For each={retired()}>
+                        {(entry) => (
+                          <article class="space-y-1 rounded-lg border border-zinc-800 p-2 break-words">
+                            <strong>{entry.title}</strong>
+                            <div>
+                              <Show when={entry.retiredReason}>
+                                {(reason) => (
+                                  <span class="mr-2 rounded bg-zinc-800 px-1.5 py-0.5">
+                                    {tr(reason())}
+                                  </span>
+                                )}
+                              </Show>
+                              <code>{entry.absorbedInto}</code>
+                            </div>
+                            <p class="whitespace-pre-wrap">{entry.body}</p>
+                          </article>
+                        )}
+                      </For>
+                    </details>
+                  </Show>
                   {/* Inline Append Entry Form */}
                   <form
                     onSubmit={(ev) => handleAppendEntry(ev, activeEntryDoc())}

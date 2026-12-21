@@ -30,6 +30,7 @@ import {
   type ProjectRepository,
   type ProjectThreadSummary,
   type PullRequestInfo,
+  projectContextCuration,
   type RedGreenProof,
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
@@ -116,7 +117,8 @@ export interface CommandErrorNotice {
   readonly timestamp: number;
 }
 
-export interface MutableSharedContextState {
+export interface MutableSharedContextState extends SharedContextState {
+  lastRewriteVersion?: number;
   docs: Partial<Record<SharedContextDocName, SharedContextDoc>>;
   entries: SharedContextEntry[];
   proposals: SharedContextProposal[];
@@ -386,6 +388,9 @@ function cloneSharedContextState(ctx: SharedContextState | undefined): MutableSh
   }
   return {
     docs,
+    lastRewriteVersion: ctx.lastRewriteVersion ?? 0,
+    curationProposals: ctx.curationProposals ?? [],
+    latestAppliedCuration: ctx.latestAppliedCuration ?? null,
     entries: ctx.entries.map((entry) => ({ ...entry })),
     proposals: ctx.proposals.map((proposal) => ({ ...proposal })),
     overallVersion: ctx.overallVersion,
@@ -1636,7 +1641,17 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "context.curationProposalUpserted":
+      case "context.curated": {
+        const next =
+          op.op === "context.curated"
+            ? projectContextCuration(state.sharedContext, op.change.proposal, op.change)
+            : projectContextCuration(state.sharedContext, op.proposal);
+        setState("sharedContext", cloneSharedContextState(next));
+        break;
+      }
       case "context.docUpdated": {
+        setState("sharedContext", "lastRewriteVersion", op.overallVersion);
         const clonedDoc = cloneSharedContextDoc(op.doc);
         setState("sharedContext", "docs", op.doc.docName, clonedDoc);
         setState("sharedContext", "overallVersion", op.overallVersion);
