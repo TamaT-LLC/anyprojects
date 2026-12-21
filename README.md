@@ -78,6 +78,20 @@ See [docs/en/README.md](./docs/en/README.md) for the complete product, data mode
 
 ---
 
+## Download & Install
+
+Download the signed builds from [GitHub Releases](https://github.com/TamaT-LLC/anyprojects/releases/latest).
+
+**macOS (Apple Silicon, macOS 14+)** — Unzip `AnyProjects-<version>-darwin-arm64.zip`, move `AnyProjects.app` to `/Applications`, and open it. The built-in updater verifies checksums and code signatures, then waits for active turns to finish before restarting.
+
+**Android Companion** — Install `AnyProjects-<version>-android.apk`. On your Mac, open **Settings → Remote Access** and enable Tailscale or Cloudflare Tunnel (E2EE relay). Click **Pair Mobile App (QR)** and scan the code with the Android app.
+
+To verify checksums, save `SHA256SUMS.txt` alongside the release files and run the following command.
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
+
 ## Quick Start
 
 Requires Node.js `>=24.0.0` (see `.node-version`) and `pnpm >=10`.

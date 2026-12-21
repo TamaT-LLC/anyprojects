@@ -78,6 +78,22 @@ verification/
 
 ---
 
+## ダウンロードと導入
+
+[GitHub Releases](https://github.com/TamaT-LLC/anyprojects/releases/latest) から署名済みのアプリをダウンロードできます。
+
+**macOS（Apple シリコン搭載、macOS 14 以降）**
+`AnyProjects-<version>-darwin-arm64.zip` を展開し、`AnyProjects.app` を `/Applications` に移して起動してください。自動更新時は、チェックサムとコード署名を検証し、実行中のターンが終わるのを待ってから再起動します。
+
+**Android 連携アプリ**
+`AnyProjects-<version>-android.apk` をインストールしてください。Mac の **「設定」→「リモート接続」** で Tailscale または Cloudflare Tunnel（エンドツーエンド暗号化による中継）を有効にします。**「モバイルアプリをペアリング（QR）」** を押し、表示されたコードを Android アプリで読み取ってください。
+
+チェックサムを確認するには、配布ファイルと同じフォルダに `SHA256SUMS.txt` を保存し、次のコマンドを実行してください。
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
+
 ## 開発環境の起動
 
 Node.js `>=24.0.0`（`.node-version` 参照）と `pnpm >=10` が必要です。
