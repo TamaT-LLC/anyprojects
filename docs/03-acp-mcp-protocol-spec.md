@@ -30,7 +30,7 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 ### 1.2 OAuth トークンリフレッシュ競合とエラー分類
 * 同一エンジンの複数 Worker を同時起動する際は、OAuth リフレッシュトークンのローテーション競合を避けるため spawn を 250〜500ms ずつスタッガリングする。
 * `EngineErrorKind` は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError` の5種に正規化する。`AuthExpiredError` 発生時はそのエンジンの新規起動を一時ポーズしてユーザーに再ログイン（例: `agy acp --login` 等）を案内する。
-* ACP リクエストのタイマーが満了した場合は、過去の標準エラー出力にかかわらず `TimeoutError` とする。`session/prompt` の無通信タイムアウトは既定で180秒。承認待ちと同期フォーム入力待ちの間は計測を止め、すべて解決した時点から再び計測する。
+* ACP リクエストのタイマーが満了した場合は、過去の標準エラー出力にかかわらず `TimeoutError` とする。`session/prompt` の無通信タイムアウトは既定で20分、実効 `effort` が `high`・`xhigh`・`max` の場合は45分とする。`promptTimeoutMs` の明示指定を優先し、0以下で無効化する。`session/update`、ベンダー拡張通知・要求、`quota/status_update` の受信時と、対象スレッドで許可された AnyProjects MCP ツールの呼び出し時に計測をリセットする。承認待ちと同期フォーム入力待ちの間は計測を止め、すべて解決した時点から再び計測する。
 * タイムアウトは可用性エラーとして扱い、Circuit Breaker を開かず、プロンプトを自動再送しない。タイムラインの Retry では失敗したターンのユーザー入力を新しいターンとして送信する。
 
 ### 1.3 ACP Form Elicitation（`elicitation/create`, `mode: "form"`）と Alignment vs Delegation 境界

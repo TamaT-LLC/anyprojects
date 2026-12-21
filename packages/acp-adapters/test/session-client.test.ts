@@ -2520,7 +2520,7 @@ describe("AcpSessionClient", () => {
     }
   });
 
-  it("resets prompt inactivity timeout on session/update and pauses while awaiting permission approval", async () => {
+  it("resets prompt inactivity on session, vendor, quota and external activity and pauses during approval", async () => {
     vi.useFakeTimers();
     try {
       const { EventEmitter } = await import("node:events");
@@ -2609,6 +2609,23 @@ describe("AcpSessionClient", () => {
       await vi.advanceTimersByTimeAsync(400);
       expect(settledError).toBeNull();
 
+      for (const message of [
+        { method: "_x.ai/settings/update" },
+        { method: "_vendor/request", id: "vendor-1" },
+        { method: "quota/status_update", params: { pools: [] } },
+      ]) {
+        stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+        await vi.advanceTimersByTimeAsync(499);
+        expect(settledError, message.method).toBeNull();
+      }
+
+      client.recordExternalActivity();
+      await vi.advanceTimersByTimeAsync(499);
+      expect(settledError).toBeNull();
+      client.recordExternalActivity("s-active");
+      await vi.advanceTimersByTimeAsync(499);
+      expect(settledError).toBeNull();
+
       // Pending human permission pauses the timer indefinitely until resolved.
       stdout.write(
         `${JSON.stringify({
@@ -2631,6 +2648,7 @@ describe("AcpSessionClient", () => {
       await vi.advanceTimersByTimeAsync(499);
       expect(settledError).toBeNull();
 
+      client.recordExternalActivity("other-session");
       await vi.advanceTimersByTimeAsync(1);
       const err = await promptPromise;
       expect(err).toBeInstanceOf(TimeoutError);
