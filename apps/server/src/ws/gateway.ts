@@ -83,6 +83,7 @@ import {
   buildInlineArenaPreviews,
   previewCandidates,
 } from "./arena-preview.js";
+import { readDirectFilePreview } from "./direct-file-preview.js";
 import { generateEphemeralLocalWsToken, isValidLocalWsToken } from "./local-token.js";
 import {
   getMediaTicketTargetId,
@@ -1335,8 +1336,10 @@ export class WsGateway {
 
   readonly attachments?: AttachmentStore;
   private readonly attachmentTimer?: ReturnType<typeof setInterval>;
+  private readonly dataDir: string | undefined;
   private readonly disallowedRoots: readonly string[];
   constructor(options: WsGatewayOptions) {
+    this.dataDir = options.dataDir;
     this.disallowedRoots = options.dataDir ? [options.dataDir] : [];
     if (options.dataDir) {
       const store = options.commandQueue.getAttachmentStore(options.dataDir);
@@ -2796,7 +2799,10 @@ export class WsGateway {
         this.sendFrame(client.ws, {
           t: "filePreview.result",
           requestId: parsed.requestId,
-          result: { kind: "unavailable" },
+          result:
+            parsed.action.kind === "open"
+              ? { kind: "unavailable", reason: "forbidden" }
+              : { kind: "unavailable" },
         });
       } else if (parsed.t === "requestPickRepositoryDirectories") {
         this.sendFrame(client.ws, {
@@ -2898,6 +2904,31 @@ export class WsGateway {
     const projectId = client.projectId;
     const state = this.commandQueue.getState();
     const project = state.projects[projectId];
+    if (action.kind === "open") {
+      const ctx = client.authContext;
+      const allowed = () => {
+        const current = this.commandQueue.getState().projects[projectId];
+        return (
+          client.subscribed &&
+          client.projectId === projectId &&
+          action.projectId === projectId &&
+          projectId !== CHAT_SCOPE &&
+          current &&
+          !isHidden(current) &&
+          (ctx.mode === "local"
+            ? client.deliveryTransport === "local"
+            : client.deliveryTransport === "e2ee" &&
+              ctx.scope === "full" &&
+              this.resolveActiveRemoteContext(ctx.deviceId)?.scope === "full")
+        );
+      };
+      const forbidden = { kind: "unavailable", reason: "forbidden" } as const;
+      if (!allowed()) return void respond(forbidden);
+      void readDirectFilePreview(state, action, this.dataDir).then((result) =>
+        respond(allowed() ? result : forbidden),
+      );
+      return;
+    }
     if (
       !client.subscribed ||
       !project ||

@@ -157,10 +157,11 @@ On engine change, `session/resume` expiry or cross-engine `/fork`, deterministic
 7. `base_commit` SHA and mandatory `finish` rule
 
 
-## Chat file sharing snapshots
+## Chat file previews and shared snapshots
 
 `filePreview.request` is an auxiliary authenticated WebSocket RPC outside ACP and MCP. Return `filePreview.result` only to the requester and on revocation notify only the target device via `filePreview.revoked`. Exclude bodies and share lists from `snapshot`, `delta`, audit events and HTTP media tickets.
 
+- `open` requires an active project subscription and either a local connection or a currently authorized Full E2EE device. Return `direct` for UTF-8 text up to 2 MiB in registered repositories, folders or visible Worktrees. Exclude protected paths and symlink escapes. Resolve Coordinator and missing Worktree links against the corresponding repository. Return at most 96 KiB around the requested line. Keep text in memory only and discard it on close, navigation or loss of access.
 - `share` / `revoke` require local Mac connections. At creation verify a Chat reference inside a registered repository or existing same-project Worktree and a registered Full key-paired device. The Mac user selects up to 12 KiB of UTF-8 text via file picker. The daemon never opens the path.
 - Remote `list` / `read` require the designated E2EE-authenticated Full device in foreground subscribed to the target project. Accept only Mac-issued share IDs. Recheck device, project, scope and expiry every time.
 - Keep shares in daemon RAM for up to one hour and open previews for five minutes. On temporary disconnect keep only the current preview visible for up to 30 seconds and reauthorize on reconnect. Never extend deadlines under uncertain connectivity. No device saving or offline reopening.

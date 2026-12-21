@@ -104,7 +104,7 @@ import {
   reportDesktopUnsavedDraftState,
 } from "./desktop-bridge.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
-import { createGithubFileResolver, type LocalFileReference } from "./file-references.js";
+import { createGithubFileResolver, type FilePreviewTarget } from "./file-references.js";
 import { initializeLocale, t as tr } from "./i18n/index.js";
 import {
   createMediaSessionManager,
@@ -2173,54 +2173,35 @@ export function App() {
       .sort((a, b) => a.createdAt - b.createdAt);
   });
   const pairedDevicesList = createMemo(() => Object.values(store.state.pairedDevices));
-  const renderSharedFilePreview = (reference: LocalFileReference) => {
-    const projectId = store.state.projectId;
-    if (!projectId || projectId === CHAT_SCOPE) return null;
-    const status = () => (isWorkspaceCurrent() ? "ready" : isConnected() ? "syncing" : "offline");
-    const canRead = () =>
-      mobileBridge !== null &&
-      authState() === "ok" &&
-      store.state.authContext.scope === "full" &&
-      store.state.mediaDeliveryMode === "e2ee_chunk";
-    const line = Number(/^L(\d+)/.exec(reference.line)?.[1]);
+  const [previewTarget, setPreviewTarget] = createSignal<FilePreviewTarget | null>(null);
+  const canPreviewFile = createMemo(() => {
+    const ctx = store.state.authContext;
     return (
-      <SharedFilePreview
-        path={reference.path}
-        line={Number.isSafeInteger(line) ? line : undefined}
-        projectId={projectId}
-        routeKey={`${mobileActiveHostId() ?? "local"}:${store.state.projectId}`}
-        status={status()}
-        remoteMediaAllowed={canRead()}
-        localDevices={
-          mobileBridge === null && store.state.authContext.mode === "local"
-            ? pairedDevicesList()
-            : undefined
-        }
-        revokedShareId={wsClient.revokedSharedFileId()}
-        onList={async (pid) => {
-          const result = await wsClient.requestFilePreview({ kind: "list", projectId: pid });
-          return result.kind === "list" ? result.files : [];
-        }}
-        onRead={async (id) => {
-          const result = await wsClient.requestFilePreview({ kind: "read", id });
-          return result.kind === "read" ? result.file : null;
-        }}
-        onShare={async (pid, path, deviceId, text) => {
-          const result = await wsClient.requestFilePreview({
-            kind: "share",
-            projectId: pid,
-            path,
-            deviceId,
-            text,
-          });
-          return result.kind === "share" ? result.file : result.kind === "limit" ? "limit" : null;
-        }}
-        onRevoke={async (id) =>
-          (await wsClient.requestFilePreview({ kind: "revoke", id })).kind === "revoked"
-        }
-      />
+      !!store.state.projectId &&
+      store.state.projectId !== CHAT_SCOPE &&
+      mobileActiveHostId() !== DEMO_HOST_ID &&
+      (ctx.mode === "local"
+        ? mobileBridge === null
+        : authState() === "ok" &&
+          ctx.scope === "full" &&
+          store.state.mediaDeliveryMode === "e2ee_chunk")
     );
-  };
+  });
+  const closePreview = () => setPreviewTarget(null);
+  createEffect(
+    on(
+      [
+        mobileActiveHostId,
+        mobileHostsOpen,
+        desktopHostsOpen,
+        () => store.state.projectId,
+        () => store.state.selectedThreadId,
+        canPreviewFile,
+      ],
+      closePreview,
+      { defer: true },
+    ),
+  );
 
   const handleCreateSubscription = (input: CreateSubscriptionInput): boolean => {
     const projectId = store.state.projectId;
@@ -3198,6 +3179,17 @@ export function App() {
         data-pending-failover-ids={projectPendingFailoverIds()}
         class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
       >
+        <Show when={canPreviewFile() && previewTarget()} keyed>
+          {(target) => (
+            <SharedFilePreview
+              target={target}
+              projectId={store.state.projectId}
+              status={isWorkspaceCurrent() ? "ready" : isConnected() ? "syncing" : "offline"}
+              onOpen={(action) => wsClient.requestFilePreview(action)}
+              onClose={closePreview}
+            />
+          )}
+        </Show>
         <Show when={tourOpen()}>
           <Tour
             onClose={() => setTourOpen(false)}
@@ -3442,7 +3434,7 @@ export function App() {
                   }
                   repositories={projectFolders()}
                   resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
-                  renderSharedFilePreview={renderSharedFilePreview}
+                  onPreviewFile={canPreviewFile() ? setPreviewTarget : undefined}
                   onOpenTour={openTour}
                   onRequestCreateProject={requestNewProject}
                   draft={currentThreadDraft()}

@@ -26,6 +26,8 @@ interface MarkdownTestHarness {
   readonly root: TestTreeNode;
   readonly setText: (next: string) => void;
   readonly setStreaming: (next: boolean) => void;
+  readonly enablePreview: (language: string, open: (action: unknown) => Promise<unknown>) => void;
+  readonly ready: () => void;
   readonly dispose: () => void;
 }
 
@@ -67,7 +69,7 @@ async function mountMarkdownRendererInSolid(
     import { createRenderer } from "solid-js/universal";
     const renderer = createRenderer({
       createElement(tag) {
-        return { kind: "element", tag, text: "", props: {}, children: [], parent: null };
+        return { showModal(){this.props.open=true}, querySelector(){return null}, kind: "element", tag, text: "", props: {}, children: [], parent: null };
       },
       createTextNode(value) {
         return { kind: "text", text: String(value), props: {}, children: [], parent: null };
@@ -135,9 +137,19 @@ async function mountMarkdownRendererInSolid(
     import { createComponent, createElement, insert } from ${JSON.stringify(universalModuleId)};
     import { MarkdownRenderer } from ${JSON.stringify(rendererPath)};
 
+    import { SharedFilePreview } from ${JSON.stringify(resolve(webRoot, "src/components/SharedFilePreview.tsx"))};
+    import { resetLocaleForTests } from ${JSON.stringify(resolve(webRoot, "src/i18n/index.ts"))};
+
     export function mount(initialText, initialStreaming, highlightClient, resolveFileReferenceUrl) {
       let dispose = () => {};
       const root = createElement("div");
+      const [preview,setPreview]=createSignal();
+      const [status,setStatus]=createSignal("syncing");
+      const [target,setTarget]=createSignal();
+      const enablePreview=(language,open)=>{
+        resetLocaleForTests(language);
+        setPreview(()=>open);
+      };
       const [text, setText] = createSignal(initialText);
       const [streaming, setStreaming] = createSignal(initialStreaming);
       createRoot((d) => {
@@ -151,12 +163,16 @@ async function mountMarkdownRendererInSolid(
             get streaming() {
               return streaming();
             },
+            get onPreviewFile(){return preview()?setTarget:undefined;},
             highlightClient,
             resolveFileReferenceUrl,
           }),
         );
+        insert(root,()=>target() && createComponent(SharedFilePreview,{
+          target:target(), projectId:"project",get status(){return status();},onOpen:preview(),onClose:()=>setTarget(undefined)
+        }));
       });
-      return { root, setText, setStreaming, dispose };
+      return { root, setText, setStreaming, dispose,enablePreview,ready:()=>setStatus("ready") };
     }
   `;
 
@@ -320,13 +336,13 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
       expect(links.map((node) => node.props["href"])).toEqual([
         "https://github.com/acme/demo/blob/HEAD/ui.ts#L12-L19",
       ]);
-      expect(getTextContent(links[0] ?? harness.root)).toContain("画面.ts#L12-L19");
+      expect(getTextContent(links[0] ?? harness.root)).toContain("ui.ts#L12-L19");
       expect(getTextContent(harness.root)).not.toContain("file://");
       expect(getTextContent(harness.root)).toContain("[その他](data:text/html,plain)");
       const toggle = collectElementsByTag(harness.root, "button").find(
-        (node) => node.props["aria-label"] === "Show host path for 設定",
+        (node) => getTextContent(node) === "settings.txt",
       );
-      if (!toggle) throw new Error("Host path action not rendered");
+      if (!toggle) throw new Error("Path action not rendered");
       expect(getTextContent(harness.root)).not.toContain("/host/settings.txt");
       (toggle.props["onClick"] as () => void)();
       expect(getTextContent(harness.root)).toContain("/host/settings.txt");
@@ -340,10 +356,72 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
       (copy.props["onClick"] as () => void)();
       await Promise.resolve();
       expect(writeText).toHaveBeenCalledWith("/host/settings.txt");
-      expect(getTextContent(harness.root)).toContain("Path copied");
+      expect(getTextContent(harness.root)).toContain("Copied");
     } finally {
       vi.unstubAllGlobals();
       harness.dispose();
+    }
+  });
+
+  it.each(["ja", "en"])("%s で単一チップから同期待機後に行範囲を開く", async (language) => {
+    const harness = await mountMarkdownRendererInSolid(
+      "[main.ts](file:///repo/main.ts#L12-L15)",
+      false,
+      undefined,
+      () => "https://github.com/example/repo/blob/HEAD/main.ts",
+    );
+    vi.stubGlobal("document", {
+      documentElement: {},
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    try {
+      const open = vi.fn().mockResolvedValue({
+        kind: "direct",
+        file: {
+          path: "/repo/main.ts",
+          relativePath: "main.ts",
+          text: "a\nb\nc\nd\ne\nf",
+          startLine: 11,
+          totalLines: 200,
+          truncated: true,
+          modifiedAt: 1,
+        },
+      });
+      harness.enablePreview(language, open);
+      const buttons = collectElementsByTag(harness.root, "button");
+      expect(buttons).toHaveLength(1);
+      expect(collectElementsByTag(harness.root, "a")).toHaveLength(0);
+      expect(getTextContent(harness.root)).toBe("main.ts#L12-L15");
+      if (!buttons[0]) throw new Error("ファイルチップがありません");
+      (buttons[0].props["onClick"] as () => void)();
+      expect(collectElementsByTag(harness.root, "dialog")[0]?.props["open"]).toBe(true);
+      expect(getTextContent(harness.root)).toContain(
+        language === "ja" ? "同期完了を待機中…" : "Waiting for sync…",
+      );
+      expect(open).not.toHaveBeenCalled();
+      harness.ready();
+      await Promise.resolve();
+      expect(open).toHaveBeenCalledExactlyOnceWith({
+        kind: "open",
+        projectId: "project",
+        path: "/repo/main.ts",
+        line: 12,
+        endLine: 15,
+      });
+      expect(getTextContent(harness.root)).toContain(
+        language === "ja" ? "全 200 行中 11–16 行を表示" : "Showing lines 11–16 of 200",
+      );
+      expect(
+        collectElementsByTag(harness.root, "span")
+          .filter((n) => n.props["data-highlighted-line"] === "true")
+          .map(getTextContent),
+      ).toEqual(["12b", "13c", "14d", "15e"]);
+      expect(collectElementsByTag(harness.root, "a")).toHaveLength(1);
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
     }
   });
 
