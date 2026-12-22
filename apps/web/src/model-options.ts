@@ -26,15 +26,17 @@ export const SHORT_NAMES = {
   antigravity: "Antigravity",
   grok: "Grok",
 };
-const aliases: readonly ModelOption[] = ["Opus", "Sonnet", "Haiku", "Fable"].map((label) => ({
-  id: label.toLowerCase(),
-  label,
-}));
-const opus56: ModelOption = { id: "claude-opus-5-6", label: "Claude Opus 5.6" };
-const claudeDefaultModels: readonly ModelOption[] = [opus56, ...aliases];
-const commonEfforts: readonly string[] = ["low", "medium", "high", "xhigh"];
-const claudeCommonEfforts: readonly string[] = [...commonEfforts, "max"];
-const VARIANT_EFFORTS: readonly string[] = ["none", ...commonEfforts, "max"];
+const opus56: ModelOption = Object.freeze({ id: "claude-opus-5-6", label: "Claude Opus 5.6" });
+const OPUS_56_LABEL = /\bopus[\s-]*5[.-]6\b/i;
+const claudeDefaultModels: readonly ModelOption[] = Object.freeze([
+  opus56,
+  ...["Opus", "Sonnet", "Haiku", "Fable"].map((label) =>
+    Object.freeze({ id: label.toLowerCase(), label }),
+  ),
+]);
+const commonEfforts = Object.freeze(["low", "medium", "high", "xhigh"]);
+const claudeCommonEfforts = Object.freeze([...commonEfforts, "max"]);
+const VARIANT_EFFORTS = Object.freeze(["none", ...claudeCommonEfforts]);
 const VARIANT_EFFORT_INDEX = new Map<string, number>(
   VARIANT_EFFORTS.map((effort, index) => [effort, index]),
 );
@@ -65,7 +67,7 @@ const optionSearchCache = new WeakMap<ModelOption, OptionSearchEntry>();
 
 // ACP は明示 ID を opus に解決する。表示名が一致する場合だけ検索と重複判定で同一視する。
 function pickerModelId(engine: EngineId, id: string | null, label: string) {
-  return engine === "claude" && id === "opus" && label === "Opus 5.6" ? opus56.id : id;
+  return engine === "claude" && id === "opus" && OPUS_56_LABEL.test(label) ? opus56.id : id;
 }
 
 function getOptionSearchEntry(engine: EngineId, item: ModelOption): OptionSearchEntry {

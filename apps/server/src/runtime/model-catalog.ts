@@ -8,19 +8,8 @@ const LIMIT = 128;
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i;
 const CONTROL_CHAR_RE = /\p{C}/u;
 const GROK_LINE_RE = /^\s*[-*]\s+(\S+)(?: \(default\))?\s*$/;
-// セッションを起動せずに選べる候補。会話ごとの ACP の一覧を優先する。
-const CLAUDE_CATALOG = Promise.resolve<ModelCatalog>({
-  claude: {
-    models: [
-      { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
-      { id: "opus", label: "Opus" },
-      { id: "sonnet", label: "Sonnet" },
-      { id: "haiku", label: "Haiku" },
-      { id: "fable", label: "Fable" },
-    ],
-    efforts: ["low", "medium", "high", "xhigh", "max"],
-  },
-});
+const EMPTY_CATALOG: ModelCatalog = Object.freeze({});
+const EMPTY_CATALOG_PROMISE: Promise<ModelCatalog> = Promise.resolve(EMPTY_CATALOG);
 
 let cachedCodexFile:
   | {
@@ -338,7 +327,7 @@ export function createModelCatalog(
   const cache = new Map<EngineId, { expires: number; pending: Promise<ModelCatalog> }>();
   const lastNonEmpty = new Map<EngineId, ModelCatalog>();
   return (engine: EngineId): Promise<ModelCatalog> => {
-    if (engine === "claude") return CLAUDE_CATALOG;
+    if (engine === "claude") return EMPTY_CATALOG_PROMISE;
     const now = Date.now();
     const cached = cache.get(engine);
     if (cached && cached.expires > now) return cached.pending;
