@@ -30,7 +30,7 @@ const aliases: readonly ModelOption[] = ["Opus", "Sonnet", "Haiku", "Fable"].map
   id: label.toLowerCase(),
   label,
 }));
-const opus56: ModelOption = { id: "claude-opus-5-6", label: "Claude Opus 5.6", efforts: [] };
+const opus56: ModelOption = { id: "claude-opus-5-6", label: "Claude Opus 5.6" };
 const claudeDefaultModels: readonly ModelOption[] = [opus56, ...aliases];
 const commonEfforts: readonly string[] = ["low", "medium", "high", "xhigh"];
 const claudeCommonEfforts: readonly string[] = [...commonEfforts, "max"];
@@ -63,11 +63,17 @@ interface OptionSearchEntry {
 
 const optionSearchCache = new WeakMap<ModelOption, OptionSearchEntry>();
 
+// ACP は明示 ID を opus に解決する。表示名が一致する場合だけ検索と重複判定で同一視する。
+function pickerModelId(engine: EngineId, id: string | null, label: string) {
+  return engine === "claude" && id === "opus" && label === "Opus 5.6" ? opus56.id : id;
+}
+
 function getOptionSearchEntry(engine: EngineId, item: ModelOption): OptionSearchEntry {
   const cached = optionSearchCache.get(item);
   if (cached && cached.engine === engine && cached.id === item.id && cached.label === item.label) {
     return cached;
   }
+  const pickerId = pickerModelId(engine, item.id, item.label);
   const lowerId = item.id.toLowerCase();
   const lowerLabel = item.label.toLowerCase();
   const variant = modelVariant(engine, item.id);
@@ -77,9 +83,9 @@ function getOptionSearchEntry(engine: EngineId, item: ModelOption): OptionSearch
     label: item.label,
     lowerId,
     lowerLabel,
-    text: `${lowerId} ${lowerLabel} ${ENGINE_SEARCH_SUFFIX[engine]}`,
+    text: `${pickerId === item.id ? lowerId : pickerId} ${lowerLabel} ${ENGINE_SEARCH_SUFFIX[engine]}`,
     compact: undefined,
-    key: variant ? `${engine}:1:${variant.base}` : `${engine}:2:${item.id}`,
+    key: variant ? `${engine}:1:${variant.base}` : `${engine}:2:${pickerId}`,
     variantEffort: variant?.effort,
   };
   optionSearchCache.set(item, entry);
@@ -298,12 +304,13 @@ export function modelRows(
   const keys = new Set<string>();
 
   const addRaw = (row: ModelRow) => {
-    const key = modelKey(row.engine, row.id);
+    const pickerId = pickerModelId(row.engine, row.id, row.label);
+    const key = modelKey(row.engine, pickerId);
     if (keys.has(key)) return;
     if (hasTokens && tokens) {
       const lowerId = row.id ? row.id.toLowerCase() : "";
       const lowerLabel = row.label.toLowerCase();
-      const text = `${lowerId} ${lowerLabel} ${ENGINE_SEARCH_SUFFIX[row.engine]}`;
+      const text = `${pickerId === row.id ? lowerId : pickerId} ${lowerLabel} ${ENGINE_SEARCH_SUFFIX[row.engine]}`;
       let compact: string | undefined;
       for (let i = 0; i < tokens.length; i += 1) {
         const t = tokens[i];
@@ -347,12 +354,13 @@ export function modelRows(
   let labelMaps: Partial<Record<EngineId, Map<string, string>>> | undefined;
   const known = (e: EngineId, id: string): string => {
     const choices = choicesFor(catalog, e);
+    const fallback = e === "claude" && id === opus56.id ? opus56.label : id;
     if (choices.length <= 8) {
       for (let i = 0; i < choices.length; i += 1) {
         const item = choices[i];
         if (item && item.id === id) return item.label;
       }
-      return id;
+      return fallback;
     }
     if (!labelMaps) labelMaps = {};
     let map = labelMaps[e];
@@ -364,15 +372,17 @@ export function modelRows(
       }
       labelMaps[e] = map;
     }
-    return map.get(id) ?? id;
+    return map.get(id) ?? fallback;
   };
 
-  const currentKey = modelKey(current.engine, current.model);
+  const choiceKey = ({ engine, model }: ModelChoice) =>
+    modelKey(engine, model === "opus" ? pickerModelId(engine, model, known(engine, model)) : model);
+  const currentKey = choiceKey(current);
   for (let i = 0; i < history.length; i += 1) {
     const recent = history[i];
     if (!recent) continue;
     if (!hasTerm && engine !== current.engine && recent.engine !== engine) continue;
-    if (!recent.model || modelKey(recent.engine, recent.model) === currentKey) continue;
+    if (!recent.model || choiceKey(recent) === currentKey) continue;
     if (!hasTokens && rows.length >= 2) break;
     addRaw({
       engine: recent.engine,

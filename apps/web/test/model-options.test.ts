@@ -82,9 +82,9 @@ describe("モデル選択", () => {
       ),
     ).toBe(true);
   });
-  it("Claude の初回一覧から Opus 5.6 を選べ、ライブ一覧と履歴に同じ ID があっても重複しない", () => {
+  it("Opus 5.6 の明示 ID とライブの opus は全5段階に対応し、検索や履歴で重複しない", () => {
     const id = "claude-opus-5-6";
-    const option = { id, label: "Claude Opus 5.6", efforts: [] };
+    const efforts = ["low", "medium", "high", "xhigh", "max"];
     expect(choicesFor({}, "claude").map((item) => item.id)).toEqual([
       id,
       "opus",
@@ -92,20 +92,26 @@ describe("モデル選択", () => {
       "haiku",
       "fable",
     ]);
-    const choice = modelChoice({}, "claude", id, "high");
-    expect(choice).toEqual({ engine: "claude", model: id, effort: null });
-    const live = {
-      claude: { models: [option, { id: "opus", label: "Opus 5.5" }], efforts: ["high"] },
-    };
+    const live = { claude: { models: [{ id: "opus", label: "Opus 5.6" }], efforts } };
     expect(choicesFor(live, "claude")).toBe(live.claude.models);
+    const explicit = modelChoice({}, "claude", id, "max");
+    const alias = modelChoice(live, "claude", "opus", "high");
     for (const source of [{}, live]) {
-      expect(effortsFor(source, "claude", id)).toEqual([]);
-      for (const query of ["opus 5.6", "5.6", "opus56", id]) {
-        for (const history of [[], [choice]]) {
-          const ids = modelRows(source, "claude", query, selected, history).map((row) => row.id);
-          expect(ids).toEqual([id]);
-        }
+      expect(effortsFor(source, "claude", id)).toEqual(efforts);
+      for (const effort of efforts) {
+        expect(modelChoice(source, "claude", id, effort).effort).toBe(effort);
       }
+      expect(modelChoice(source, "claude", id, "ultra").effort).toBeNull();
+    }
+    for (const query of ["opus 5.6", "5.6", "opus56", id]) {
+      expect(modelRows({}, "claude", query, selected, []).map((row) => row.id)).toEqual([id]);
+      expect(modelRows(live, "claude", query, selected, []).map((row) => row.id)).toEqual(["opus"]);
+      expect(modelRows(live, "claude", query, alias, [explicit]).map((row) => row.id)).toEqual([
+        "opus",
+      ]);
+      expect(modelRows(live, "claude", query, explicit, [alias]).map((row) => row.id)).toEqual([
+        id,
+      ]);
     }
   });
   it("一覧がない場合にも既定値とカスタムIDを選び直せる", () => {

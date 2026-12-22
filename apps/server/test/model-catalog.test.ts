@@ -97,32 +97,25 @@ describe("モデル一覧の取得", () => {
       base,
     );
   });
-  it("Claude のライブ一覧に未掲載の Opus 5.6 も一度だけ表示し、別モデルの強度を引き継がない", async () => {
+  it("Claude の初期候補は全5段階に対応し、セッション開始後は ACP の候補を優先する", async () => {
     const catalog = createModelCatalog();
     const base = await catalog("claude");
-    const id = "claude-opus-5-6";
-    const opus = { value: "opus", name: "Opus 5.5" };
-    const explicit = { value: id, name: id };
-    for (const models of [[opus], [explicit, opus, explicit]]) {
-      const live = withSessionModels(base, {
-        engine: "claude",
-        models,
-        efforts: [{ value: "high" }, { value: "max" }],
-      });
-      expect(live.claude).toEqual({
-        models: [
-          { id, label: "Claude Opus 5.6", efforts: [] },
-          { id: "opus", label: "Opus 5.5" },
-        ],
-        efforts: ["high", "max"],
-      });
-    }
-    const advertised = withSessionModels(base, {
+    const efforts = ["low", "medium", "high", "xhigh", "max"];
+    expect(base.claude?.efforts).toEqual(efforts);
+    expect(base.claude?.models[0]).toEqual({ id: "claude-opus-5-6", label: "Claude Opus 5.6" });
+    const opus = { value: "opus", name: "Opus 5.6" };
+    const live = withSessionModels(base, {
       engine: "claude",
-      models: [{ value: id, name: "Opus 5.6" }],
-      efforts: [{ value: "xhigh" }],
+      models: [{ value: "default" }, opus, opus, { value: "claude-opus-5-5", name: "Opus 5.5" }],
+      efforts: ["default", ...efforts].map((value) => ({ value })),
     });
-    expect(advertised.claude).toEqual({ models: [{ id, label: "Opus 5.6" }], efforts: ["xhigh"] });
+    expect(live.claude).toEqual({
+      models: [
+        { id: "opus", label: "Opus 5.6" },
+        { id: "claude-opus-5-5", label: "Opus 5.5" },
+      ],
+      efforts,
+    });
     expect((await catalog("claude")).claude?.models).toHaveLength(5);
   });
   it("同じCLIへの同時要求をまとめ、他のCLIは要求が来るまで実行しない", async () => {
