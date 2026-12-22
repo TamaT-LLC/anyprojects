@@ -28,8 +28,8 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 - **Verify** in the right pane brings together Depgraph, TLA+, Lean 4, Bombadil and UI Map. Zoom and pan SVG state diagrams and proof trees.
 - **Mobile and remote Compare** displays images and renders interactive HTML in sandboxed `srcdoc` frames over the existing connection without opening another port.
 - **Subscriptions** include starter recipes, Cron presets and **Run now** for schedules.
-- **Desktop updates** detect replacements of the macOS app and upgrades of the Linux deb. Release updates verify checksums and require a macOS code signature or a trusted Linux Ed25519 signature. The daemon drains active work before restarting.
-- **English and Japanese** follow your system language on web, mobile and in the macOS and Linux tray and notifications. Switch instantly under **Settings → General**.
+- **Desktop updates** detect replacements of the macOS app and upgrades of the Linux deb. Release updates verify checksums and require a macOS code signature or a trusted Ed25519 signature on Linux and Windows. The daemon drains active work before restarting.
+- **English and Japanese** follow your system language on web, mobile and in the macOS, Linux and Windows tray and notifications. Switch instantly under **Settings → General**.
 
 ---
 
@@ -66,7 +66,7 @@ apps/
   server/          # Pure TypeScript orchestrator, SQLite EventSink + Journal, Git checkpoint/worktree, WS/UDS/Tailscale/Subscriptions
   mcp-bridge/      # Role-scoped stdio <-> Unix Domain Socket (mcp.sock 0600) MCP bridge & native lifeline process shim
   web/             # SolidJS + Vite + Tailwind CSS v4 + Shiki + Lucide zero-flicker workspace UI
-  desktop/         # Thin Electron shell (launchd or systemd user service, detached Linux fallback, control.sock client, tray, native notifications, drain updater)
+  desktop/         # Thin Electron shell (launchd, systemd or Windows Task Scheduler, detached fallback, control IPC, tray, native notifications, drain updater)
 verification/
   tla/             # Layer 2: TLA+ & Statechart models (turn-outbox-recovery, ws-zero-flicker-sync, coordinator-inbox-scheduler, project-repositories)
   lean/            # Layer 3: Standalone Lean 4 proofs (StreamSyncInvariants, TurnContractAndSafety, CircuitBreakerAndArena)
@@ -91,6 +91,12 @@ On Ubuntu 24.04+ with `apparmor_restrict_unprivileged_userns=1`, we recommend th
 Closing the window keeps notifications active. Launch again to reopen it, or choose Quit from the menu. Without a renderer sandbox, previews are limited to text and paths. Use apt with the new package or download updates manually until release verification keys ship.
 
 On a matching Linux host with a C/C++ toolchain, Python 3, ImageMagick, file, dpkg-deb and appimagetool, run `pnpm package:linux -- --arch arm64` (or `x64`) to produce all three formats in `release/`. Add `--skip-appimage` for just the tarball and Debian package.
+
+**Windows (x64)**
+
+Verify the SHA-256 checksum. For a per-user installation, run `AnyProjects-<version>-win32-x64-setup.exe`. For the portable build, extract the entire `AnyProjects-<version>-win32-x64.zip` archive and open `AnyProjects.exe`. Closing the window keeps notifications active. Launch again to reopen it or quit from the tray. Update manually until release verification keys ship.
+
+On a matching Windows host with Visual Studio C++ tools, Python 3 and Inno Setup 6, open a Developer Command Prompt and run `pnpm package:win -- --arch x64` (or `arm64`). To build only the ZIP without Inno Setup, add `--skip-installer`.
 
 **Android Companion** — Install `AnyProjects-<version>-android.apk`. On your desktop, open **Settings & status → Remote Access** and enable Tailscale or Cloudflare Tunnel (E2EE relay). Click **Pair Mobile App (QR)** and scan the code with the Android app.
 

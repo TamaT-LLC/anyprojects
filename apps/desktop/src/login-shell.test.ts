@@ -324,3 +324,19 @@ describe("runCommand", () => {
     expect(result).toMatchObject({ stdout: "hi", exitCode: 3, timedOut: false });
   });
 });
+
+it("Windows ではシェルを起動せず Path を PATH にまとめる", async () => {
+  const runner = vi.fn();
+  for (const env of [{ Path: "C:\\bin" }, { Path: "old", PATH: "C:\\bin" }, { pAtH: "C:\\bin" }]) {
+    const result = await resolveLoginShellEnv({
+      platform: "win32",
+      env: { ...env, USER: "test" },
+      runner,
+    });
+    expect(result.env).toEqual({ PATH: "C:\\bin", USER: "test" });
+  }
+  expect(await resolveLoginShellPath({ platform: "win32", env: {}, runner })).toBe(
+    "C:\\Windows\\System32",
+  );
+  expect(runner).not.toHaveBeenCalled();
+});

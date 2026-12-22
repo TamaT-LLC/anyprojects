@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
+import { accessSync, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -7,11 +8,12 @@ import type { DaemonStatusSnapshot } from "@anyprojects/contracts";
 import { currentRuntime, restoreRuntime, runtimeShim, stageRuntime } from "./linux-runtime.js";
 import { resolveLoginShellPath } from "./login-shell.js";
 import type { DesktopActionResult, ManualUpdate, UpdateDetails } from "./preload.js";
-
 import { compareSemver, semver } from "./version.js";
+import { restoreWindowsRuntime, stageWindowsRuntime } from "./windows-runtime.js";
 
 export { compareSemver } from "./version.js";
 export function bundleRoot(executable: string, platform: NodeJS.Platform = process.platform) {
+  if (platform === "win32") return path.win32.dirname(executable);
   if (platform === "linux") return path.dirname(executable);
   const root = path.resolve(executable, "../../..");
   return root.endsWith(".app") && path.dirname(executable) === path.join(root, "Contents/MacOS")
@@ -30,6 +32,7 @@ export const systemIO = {
         : process.env;
     return promisify(execFile)(file, args, {
       cwd,
+      windowsHide: true,
       env,
       timeout: 300000,
       maxBuffer: 8 * 1024 * 1024,
@@ -43,7 +46,7 @@ export async function readBuild(
   io: IO = systemIO,
   platform: NodeJS.Platform = process.platform,
 ): Promise<Build> {
-  const dir = path.join(root, platform === "linux" ? "resources/app" : "Contents/Resources/app");
+  const dir = path.join(root, platform !== "darwin" ? "resources/app" : "Contents/Resources/app");
   const { version, buildId } = JSON.parse(
     await io.fs.readFile(path.join(dir, "package.json"), "utf8"),
   );
@@ -89,6 +92,18 @@ async function verifyLinks(io: IO, root: string) {
 const codesign = "/usr/bin/codesign";
 async function verifyApp(io: IO, app: string, platform: NodeJS.Platform, current?: string) {
   await verifyLinks(io, app);
+  if (platform === "win32") {
+    for (const file of [
+      "AnyProjects.exe",
+      "resources/app/native-bin/anyprojects-daemon-host.exe",
+      "resources/app/native-bin/process-shim.exe",
+      "resources/app/node_modules/better-sqlite3/build/Release/better_sqlite3.node",
+    ]) {
+      if (!(await io.fs.lstat(path.join(app, file))).isFile())
+        throw new Error("Incomplete Windows application");
+    }
+    return;
+  }
   if (platform === "linux") {
     await io.fs.access(path.join(app, "AnyProjects"), fs.constants.X_OK);
     return;
@@ -113,7 +128,25 @@ type Installable = Build &
     | { source: "github_release"; dir: string; app: string; archive: string; expected: string }
   );
 type Candidate = Installable | { source: "manual"; version: string; reason: ManualUpdate };
-type InstallKind = "mac-app" | "deb" | "tarball" | "appimage";
+type InstallKind = "mac-app" | "deb" | "tarball" | "appimage" | "win-installer" | "win-portable";
+function windowsInstallKind(root: string) {
+  if (
+    existsSync(path.join(root, "unins000.exe")) ||
+    /[\\/]Program Files(?: \(x86\))?(?:[\\/]|$)/i.test(root)
+  )
+    return "win-installer";
+  try {
+    accessSync(root, fs.constants.W_OK);
+    return "win-portable";
+  } catch {
+    return "win-installer";
+  }
+}
+async function extractWindows(io: IO, archive: string, dir: string) {
+  const tar = path.win32.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "tar.exe");
+  await io.run(tar, ["-xf", archive], dir);
+  return path.join(dir, "AnyProjects");
+}
 // 公開鍵はリリース運用開始時にレビューを経て組み込む。ダウンロード元から取得しない。
 const pinnedPublicKeys: Readonly<Record<string, string>> = {};
 const revokedKeyIds: ReadonlySet<string> = new Set();
@@ -121,7 +154,7 @@ interface Options {
   installKind?: InstallKind;
   pinnedPublicKeys?: Readonly<Record<string, string>>;
   revokedKeyIds?: ReadonlySet<string>;
-  platform?: "darwin" | "linux";
+  platform?: "darwin" | "linux" | "win32";
   appImagePath?: string;
   root: string;
   dataDir: string;
@@ -132,8 +165,7 @@ interface Options {
 const guidance = {
   apt: "Managed by apt. Use apt or install the latest .deb manually.",
   readonly: "Read-only installation. Update manually with apt or a downloaded package.",
-  signature:
-    "Linux release signature unavailable or invalid. Download and verify the release manually.",
+  signature: "Release signature unavailable or invalid. Download and verify the release manually.",
 } satisfies Record<ManualUpdate, string>;
 class ReleaseSignatureError extends Error {
   constructor() {
@@ -179,7 +211,7 @@ export function verifyReleaseSignature(
 }
 async function checksum(opts: Options, io: IO, dir: string, asset: string, version: string) {
   const bytes = await io.fs.readFile(path.join(dir, "SHA256SUMS.txt"));
-  if (opts.platform === "linux") {
+  if (opts.platform === "linux" || opts.platform === "win32") {
     const sig = await io.fs.readFile(path.join(dir, signatureName), "utf8").catch(() => "");
     verifyReleaseSignature(
       bytes,
@@ -199,6 +231,8 @@ async function checksum(opts: Options, io: IO, dir: string, asset: string, versi
   return expected;
 }
 async function manualUpdateReason(opts: Options, io: IO): Promise<ManualUpdate | undefined> {
+  if (opts.platform === "win32")
+    return Object.keys(opts.pinnedPublicKeys ?? pinnedPublicKeys).length ? undefined : "signature";
   if (opts.platform !== "linux") return;
   if (opts.installKind === "deb") return "apt";
   const target = opts.appImagePath ?? opts.root;
@@ -289,10 +323,10 @@ async function stageRelease(
   const extension = platform === "linux" ? (opts.appImagePath ? "AppImage" : "tar.gz") : "zip";
   const asset = `AnyProjects-${version}-${platform}-${arch}.${extension}`;
   const sums = "SHA256SUMS.txt";
-  const manifests = platform === "linux" ? [sums, signatureName] : [sums];
+  const manifests = platform !== "darwin" ? [sums, signatureName] : [sums];
   const assets = [asset, ...manifests];
   if (
-    platform === "linux" &&
+    platform !== "darwin" &&
     !release.assets.some((a: { name: string }) => a.name === signatureName)
   )
     return { source: "manual", version, reason: "signature" };
@@ -355,7 +389,7 @@ async function stageRelease(
       .filter((entry) => entry.isDirectory() && stageName.test(entry.name))
       .map((entry) => path.join(base, entry.name))
       .filter((file) => file !== dir);
-    const manifestsFirst = platform === "linux" || cached.length > 0;
+    const manifestsFirst = platform !== "darwin" || cached.length > 0;
     await download(manifestsFirst ? manifests : assets);
     const archive = path.join(dir, asset);
     const expected = await checksum(opts, io, dir, asset, version);
@@ -379,7 +413,8 @@ async function stageRelease(
     const extracted = path.join(dir, "extracted");
     await io.fs.mkdir(extracted, { mode: 0o700 });
     let app: string;
-    if (platform === "linux") {
+    if (platform === "win32") app = await extractWindows(io, archive, extracted);
+    else if (platform === "linux") {
       if (opts.appImagePath) {
         await io.fs.chmod(archive, 0o755);
         await io.run(archive, ["--appimage-extract"], extracted);
@@ -415,7 +450,7 @@ export class AutoUpdater {
   private backup = false;
   private installed = false;
   private readonly settings: string;
-  private readonly platform: "darwin" | "linux";
+  private readonly platform: "darwin" | "linux" | "win32";
   readonly installKind: InstallKind;
   private previousRuntime: string | null = null;
   private swapDir: string | null = null;
@@ -424,20 +459,24 @@ export class AutoUpdater {
     private readonly io: IO = systemIO,
   ) {
     const platform = opts.platform ?? process.platform;
-    if (platform !== "darwin" && platform !== "linux") throw new Error("Unsupported platform");
+    if (platform !== "darwin" && platform !== "linux" && platform !== "win32")
+      throw new Error("Unsupported platform");
     this.platform = platform;
     const image = platform === "linux" ? (opts.appImagePath ?? process.env["APPIMAGE"]) : undefined;
     if (image && !path.isAbsolute(image)) throw new Error("Invalid AppImage path");
     this.installKind =
       opts.installKind ??
-      (platform === "darwin"
-        ? "mac-app"
-        : image
-          ? "appimage"
-          : opts.root === "/opt/AnyProjects"
-            ? "deb"
-            : "tarball");
+      (platform === "win32"
+        ? windowsInstallKind(opts.root)
+        : platform === "darwin"
+          ? "mac-app"
+          : image
+            ? "appimage"
+            : opts.root === "/opt/AnyProjects"
+              ? "deb"
+              : "tarball");
     if (
+      (platform === "win32") !== this.installKind.startsWith("win-") ||
       (this.installKind === "appimage") !== Boolean(image) ||
       (platform === "darwin") !== (this.installKind === "mac-app")
     )
@@ -451,7 +490,7 @@ export class AutoUpdater {
     this.settings = path.join(opts.dataDir, "desktop-updater.json");
   }
   private async cleanStaleRollback() {
-    if (this.platform === "linux") return;
+    if (this.platform !== "darwin") return;
     const { root, boot } = this.opts;
     const backup = `${root}.rollback`;
     if (this.backup) throw new Error("Rollback in progress");
@@ -470,7 +509,13 @@ export class AutoUpdater {
       throw new Error("Rollback path changed");
     await this.io.fs.rm(backup, remove);
   }
+  windowsExecutable?: string;
   async initialize() {
+    if (this.platform === "win32") {
+      const active = await stageWindowsRuntime(this.opts.dataDir, this.opts.root);
+      if (active.buildId !== this.opts.boot.buildId)
+        this.windowsExecutable = path.join(active.runtimeDir, "AnyProjects.exe");
+    }
     try {
       await this.cleanStaleRollback();
     } catch (error) {
@@ -573,7 +618,7 @@ export class AutoUpdater {
       if (this.candidate?.source === "local_bundle") this.candidate = null;
       if (github) {
         const next = await stageRelease(this.opts, this.io, this.candidate);
-        if (this.platform === "linux") this.error = null;
+        if (this.platform !== "darwin") this.error = null;
         if (next === this.candidate) return false;
         const previous = this.candidate;
         this.candidate = next;
@@ -586,7 +631,7 @@ export class AutoUpdater {
       return false;
     } catch (e) {
       this.idleBuild = null;
-      if (manual || this.platform === "linux") this.error = String(e);
+      if (manual || this.platform !== "darwin") this.error = String(e);
       throw e;
     } finally {
       this.checking = false;
@@ -611,7 +656,7 @@ export class AutoUpdater {
     if (c.source === "manual") throw new Error(guidance[c.reason]);
     if (c.source === "local_bundle") {
       if (disk.buildId !== c.buildId) throw new Error("Local build changed");
-      if (this.platform === "linux") await verifyApp(this.io, root, this.platform);
+      if (this.platform !== "darwin") await verifyApp(this.io, root, this.platform);
       else await this.io.run(codesign, ["--verify", "--deep", "--strict", root]);
       return;
     }
@@ -621,9 +666,10 @@ export class AutoUpdater {
     await verifyApp(this.io, c.app, this.platform, root);
     if ((await readBuild(c.app, this.io, this.platform)).buildId !== c.buildId)
       throw new Error("Staged build changed");
-    if (this.platform === "linux") {
+    if (this.platform !== "darwin") {
       const target = this.opts.appImagePath ?? root;
       if (
+        this.platform === "linux" &&
         !this.opts.appImagePath &&
         (path.resolve(this.opts.dataDir) === path.resolve(root) ||
           path.resolve(this.opts.dataDir).startsWith(path.resolve(root) + path.sep))
@@ -646,9 +692,29 @@ export class AutoUpdater {
     // ドレイン中にバンドルやステージが変更されていないことを再確認する。
     await this.validate(version);
     const c = this.candidate;
+    if (this.platform === "win32" && c?.source === "local_bundle") {
+      const active = await stageWindowsRuntime(this.opts.dataDir, this.opts.root);
+      if (active.buildId !== c.buildId) throw new Error("Newer runtime already installed");
+      this.windowsExecutable = path.join(active.runtimeDir, "AnyProjects.exe");
+      return;
+    }
     if (c?.source !== "github_release") return;
     const { root } = this.opts;
     const fs = this.io.fs;
+    if (this.platform === "win32") {
+      // 展開済みファイルはドレイン待ちの間に変更され得る。再検証した ZIP から新規展開する。
+      const fresh = await fs.mkdtemp(path.join(c.dir, "install-"));
+      const app = await extractWindows(this.io, c.archive, fresh);
+      await verifyApp(this.io, app, "win32");
+      const build = await readBuild(app, this.io, "win32");
+      if (build.version !== version || build.buildId !== c.buildId)
+        throw new Error("Unexpected Windows release");
+      await stageWindowsRuntime(this.opts.dataDir, root);
+      const next = await stageWindowsRuntime(this.opts.dataDir, app, c.buildId);
+      this.backup = true;
+      this.windowsExecutable = path.join(next.runtimeDir, "AnyProjects.exe");
+      return;
+    }
     if (this.platform === "linux") {
       const image = this.opts.appImagePath;
       const target = image ?? root;
@@ -702,6 +768,12 @@ export class AutoUpdater {
     const { root } = this.opts;
     const c = this.candidate;
     if (!this.backup || c?.source !== "github_release") throw new Error("No backup available");
+    if (this.platform === "win32") {
+      await restoreWindowsRuntime(this.opts.dataDir, c.buildId);
+      this.backup = false;
+      delete this.windowsExecutable;
+      return;
+    }
     if (this.previousRuntime) {
       await restoreRuntime(this.opts.dataDir, runtimeShim(root), c.buildId, this.previousRuntime);
       this.previousRuntime = null;

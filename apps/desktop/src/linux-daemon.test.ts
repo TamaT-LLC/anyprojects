@@ -50,8 +50,10 @@ it("プラットフォーム別の保存先を選ぶ", () => {
     expect(defaultAppDataDir("/home/u", "linux", { XDG_DATA_HOME: value })).toBe(
       "/home/u/.local/share/anyprojects",
     );
-  expect(defaultAppDataDir("/u", "win32", {})).toBe("/u/AppData/Local/anyprojects");
-  expect(defaultAppDataDir("/u", "win32", { LOCALAPPDATA: " /local " })).toBe("/local/anyprojects");
+  expect(defaultAppDataDir("/u", "win32", {})).toBe("\\u\\AppData\\Local\\anyprojects");
+  expect(defaultAppDataDir("/u", "win32", { LOCALAPPDATA: " /local " })).toBe(
+    "\\local\\anyprojects",
+  );
 });
 it("systemd ユニットは一時マウントを参照せず環境変数を分離する", async () => {
   const { home, config, control, start } = await fixture();

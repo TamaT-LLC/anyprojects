@@ -21,6 +21,7 @@ export const TRAY_ICON_2X_PNG_BASE64 =
 
 export interface ElectronNativeImageLike {
   isEmpty?(): boolean;
+  resize?(options: { width: number; height: number; quality: "best" }): ElectronNativeImageLike;
   setTemplateImage?(option: boolean): void;
   addRepresentation?(options: {
     readonly scaleFactor: number;
@@ -51,7 +52,21 @@ export interface LoadedTrayNativeImage {
 export function loadTrayNativeImage(
   nativeImage: ElectronNativeImageFactoryLike,
   appPath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
 ): LoadedTrayNativeImage {
+  if (platform === "win32") {
+    // Windows の明暗両テーマで判別できる、濃い背景付きのカラーロゴを使う。
+    if (appPath)
+      for (const dir of ["web", "../web/public"]) {
+        const image = nativeImage.createFromPath?.(path.join(appPath, dir, "anyprojects.png"));
+        if (image && !image.isEmpty?.())
+          return {
+            image: image.resize?.({ width: 32, height: 32, quality: "best" }) ?? image,
+            hasIcon: true,
+          };
+      }
+    return { image: nativeImage.createEmpty(), hasIcon: false };
+  }
   if (appPath && typeof nativeImage.createFromPath === "function") {
     const candidate = path.join(appPath, "web", TRAY_ICON_TEMPLATE_FILENAME);
     if (existsSync(candidate)) {

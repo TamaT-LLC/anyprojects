@@ -53,6 +53,7 @@ interface ElectronNotificationLike {
 interface ElectronModuleLike {
   readonly app: ElectronAppLike & {
     readonly commandLine?: { hasSwitch(name: string): boolean };
+    setAppUserModelId?(id: string): void;
     getAppPath(): string;
     readonly isPackaged: boolean;
     readonly dock?: { setIcon(icon: string): void };
@@ -319,13 +320,20 @@ async function hasLinuxTray() {
   }
 }
 export async function main(): Promise<void> {
-  if (process.platform !== "darwin" && process.platform !== "linux") {
-    consoleLogger.error("the AnyProjects desktop shell currently supports macOS and Linux");
+  if (
+    process.platform !== "darwin" &&
+    process.platform !== "linux" &&
+    process.platform !== "win32"
+  ) {
+    consoleLogger.error(
+      "the AnyProjects desktop shell currently supports macOS, Linux and Windows",
+    );
     process.exitCode = 1;
     return;
   }
   const electron = await loadElectron();
-  if (process.platform === "linux") {
+  if (process.platform === "win32") electron.app.setAppUserModelId?.("com.tamat.anyprojects");
+  if (process.platform === "linux" || process.platform === "win32") {
     await electron.app.whenReady();
     electron.Menu.setApplicationMenu?.(
       electron.Menu.buildFromTemplate([
@@ -343,7 +351,7 @@ export async function main(): Promise<void> {
   if (
     root &&
     appPath ===
-      path.join(root, process.platform === "linux" ? "resources/app" : "Contents/Resources/app") &&
+      path.join(root, process.platform !== "darwin" ? "resources/app" : "Contents/Resources/app") &&
     !env["ANYPROJECTS_SERVER_ENTRY"] &&
     !env["ANYPROJECTS_RENDERER_URL"]
   ) {

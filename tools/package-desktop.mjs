@@ -75,7 +75,7 @@ export function assertCleanSymlinks(rootDir) {
       const entryPath = path.join(current, entry.name);
       if (entry.isSymbolicLink()) {
         const rawTarget = readlinkSync(entryPath);
-        if (path.isAbsolute(rawTarget)) {
+        if (path.isAbsolute(rawTarget) && process.platform !== "win32") {
           throw new Error(
             `絶対パスのシンボリックリンクは許可されません: ${entryPath} -> ${rawTarget}`,
           );
@@ -102,13 +102,49 @@ export function assertCleanSymlinks(rootDir) {
   }
 }
 
+export function windowsAdapterBins(modules) {
+  const bin = path.join(modules, ".bin");
+  rmSync(bin, { recursive: true, force: true });
+  mkdirSync(bin);
+  for (const name of REQUIRED_ACP_BINS) {
+    const dir = ["@agentclientprotocol", "@zed-industries"]
+      .map((scope) => path.join(modules, scope, name))
+      .find((folder) => existsSync(path.join(folder, "package.json")));
+    if (!dir) throw new Error("ACP パッケージが見つかりません: " + name);
+    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+    const entry = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.[name];
+    if (typeof entry !== "string" || !/^[a-zA-Z0-9._/-]+$/.test(entry))
+      throw new Error("不正な ACP bin");
+    const target = path.resolve(dir, entry);
+    if (
+      !isPathInside(dir, target) ||
+      !isPathInside(realpathSync(modules), realpathSync(target)) ||
+      !statSync(target).isFile()
+    )
+      throw new Error("不正な ACP bin");
+    const script = '"%~dp0' + path.relative(bin, target).replaceAll("/", "\\") + '"';
+    const wrapper = [
+      "@echo off",
+      "setlocal DisableDelayedExpansion",
+      'set "NoDefaultCurrentDirectoryInExePath=1"',
+      'set "ELECTRON_RUN_AS_NODE=1"',
+      '"%~dp0..\\..\\..\\..\\AnyProjects.exe" ' + script + " %*",
+      "exit /b %errorlevel%",
+      "",
+    ].join("\r\n");
+    writeFileSync(path.join(bin, name + ".cmd"), wrapper);
+  }
+}
+
 function stageAcpAdapters(run, tmpDir, appDir, platform) {
   const deployDir = path.join(tmpDir, "acp-adapters");
   run(
     "pnpm",
     "--filter",
     "@anyprojects/acp-adapters",
-    "--config.prefer-symlinked-executables=true",
+    platform === "win32"
+      ? "--config.node-linker=hoisted"
+      : "--config.prefer-symlinked-executables=true",
     "deploy",
     "--prod",
     "--legacy",
@@ -129,6 +165,16 @@ function stageAcpAdapters(run, tmpDir, appDir, platform) {
     }
   }
 
+  if (platform === "win32") {
+    windowsAdapterBins(deployedNodeModules);
+    assertCleanSymlinks(deployedNodeModules);
+    // 展開先で無効になる pnpm ジャンクションを実体化する。
+    cpSync(deployedNodeModules, path.join(appDir, "node_modules"), {
+      recursive: true,
+      dereference: true,
+    });
+    return;
+  }
   const binDir = path.join(deployedNodeModules, ".bin");
   if (!existsSync(binDir)) {
     throw new Error(`ACP アダプタの .bin ディレクトリが見つかりません: ${binDir}`);
@@ -208,13 +254,16 @@ export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
     });
   stageAcpAdapters(run, tmp, dir, platform);
   copy("apps/web/dist", "web");
-  copy("apps/mcp-bridge/native-bin/process-shim", "native-bin/process-shim");
+  if (platform === "win32") {
+    copy("apps/mcp-bridge/native-bin/process-shim.exe", "native-bin/process-shim.exe");
+    copy(path.join(tmp, "anyprojects-daemon-host.exe"), "native-bin/anyprojects-daemon-host.exe");
+  } else copy("apps/mcp-bridge/native-bin/process-shim", "native-bin/process-shim");
   for (const file of ["package.json", "LICENSE", "lib"]) {
     copy("node_modules/electron-sqlite/" + file, "node_modules/better-sqlite3/" + file);
   }
   copy(
     sqliteBinary,
-    platform === "linux"
+    platform !== "darwin"
       ? "node_modules/better-sqlite3/build/Release/better_sqlite3.node"
       : "node_modules/better-sqlite3/prebuilds/darwin-arm64.node",
   );
@@ -251,6 +300,17 @@ export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
   });
   const hash = createHash("sha256");
   if (platform === "linux") hash.update(version).update("\0").update(process.arch).update("\0");
+  if (platform === "win32") {
+    for (const value of [platform, version, process.arch]) hash.update(value).update("\0");
+    for (const file of [
+      "apps/desktop/native/win-daemon-host.c",
+      "apps/mcp-bridge/native/process-shim-win.c",
+      "pnpm-lock.yaml",
+      "tools/package-win.mjs",
+      "tools/package-desktop.mjs",
+    ])
+      hash.update(readFileSync(file)).update("\0");
+  }
   const webFiles = readdirSync(path.join(dir, "web"), { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)))

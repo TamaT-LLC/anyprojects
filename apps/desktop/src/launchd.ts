@@ -69,11 +69,13 @@ export function defaultAppDataDir(
       DEFAULT_APP_DATA_DIR_NAME,
     );
   }
-  if (platform === "win32")
-    return path.join(
-      env["LOCALAPPDATA"]?.trim() || path.join(homeDir, "AppData", "Local"),
+  if (platform === "win32") {
+    const local = env["LOCALAPPDATA"]?.trim();
+    return path.win32.join(
+      local && path.win32.isAbsolute(local) ? local : path.win32.join(homeDir, "AppData", "Local"),
       DEFAULT_APP_DATA_DIR_NAME,
     );
+  }
   return path.join(homeDir, "Library", "Application Support", DEFAULT_APP_DATA_DIR_NAME);
 }
 
@@ -88,7 +90,7 @@ export function defaultLaunchAgentPaths(
   const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
   // Linux の直接パスは接続時の候補。長い場合の配置先はデーモンが起動後に公開する。
   const controlSocketPath =
-    options.platform === "linux"
+    options.platform === "linux" || options.platform === "win32"
       ? path.join(dataDir, CONTROL_SOCKET_FILE_NAME)
       : resolveDaemonSocketPath({
           dataDir,

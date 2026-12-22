@@ -28,8 +28,8 @@ AnyProjects は手元の CLI で契約中のコーディングエージェント
 - 4層の検証: 右ペインの「検証」から Depgraph、TLA+、Lean 4、Bombadil と UI Map を開き、SVG の状態遷移図や証明木を拡大・移動できます。
 - モバイルとリモートの Compare: 追加ポートを開かず、既存の接続で画像やサンドボックス内の操作可能な HTML（`srcdoc`）を表示します。
 - 自動トリガー（Subscriptions）: スターターレシピや Cron プリセットで自動実行を設定し、Cron は「今すぐ実行」で即時実行できます。
-- デスクトップの更新では macOS アプリの差し替えと Linux の deb 更新を検知します。GitHub Releases からの更新時はチェックサムに加え、macOS ではコード署名、Linux では信頼済みの Ed25519 署名を検証します。実行中の作業が終わってから再起動します。
-- 日英表示: Web、モバイル、macOS・Linux のトレイと通知はシステム言語に追従します。「設定と状態 → 一般 → 表示言語」から即時に切り替えられます。
+- デスクトップの更新では macOS アプリの差し替えと Linux の deb 更新を検知します。GitHub Releases からの更新時はチェックサムに加え、macOS ではコード署名、Linux・Windows では信頼済みの Ed25519 署名を検証します。実行中の作業が終わってから再起動します。
+- 日英表示: Web、モバイル、macOS・Linux・Windows のトレイと通知はシステム言語に追従します。「設定と状態 → 一般 → 表示言語」から即時に切り替えられます。
 
 ---
 
@@ -66,7 +66,7 @@ apps/
   server/          # TypeScript の純粋な判断処理、SQLite EventSink と Journal、Git、WS、UDS、Tailscale、Subscriptions
   mcp-bridge/      # ロール別 MCP ブリッジ（標準入出力と mcp.sock 0600）、ネイティブの監視プロセス
   web/             # SolidJS、Vite、Tailwind CSS v4、Shiki、Lucide による操作画面
-  desktop/         # Electron シェル、launchd・systemd ユーザーサービス管理、Linux の独立起動、control.sock、トレイ、通知、更新
+  desktop/         # Electron シェル、launchd・systemd ユーザーサービス管理、Windows タスク、独立起動、制御用 IPC、トレイ、通知、更新
 verification/
   tla/             # 第2層 TLA+ と状態遷移図（ターン復旧、WS 同期、受信処理、リポジトリ）
   lean/            # 第3層 Lean 4 の証明（同期、ターン契約、Circuit Breaker と Arena）
@@ -93,6 +93,12 @@ Ubuntu 24.04 以降で `apparmor_restrict_unprivileged_userns=1` の場合、Chr
 ウィンドウを閉じても通知は届きます。もう一度起動すると再表示でき、メニューから終了できます。レンダラーのサンドボックスが無効な場合はテキストとパスのみ表示します。署名検証用の公開鍵を同梱するまでは、新しいパッケージを apt で適用するか、手動で更新してください。
 
 同じ CPU の Linux 上で、C/C++ ビルド環境、Python 3、ImageMagick、file、dpkg-deb、appimagetool を用意して `pnpm package:linux -- --arch arm64`（または `x64`）を実行すると、3 形式を `release/` に生成します。`--skip-appimage` を付けると tar.gz と deb を作成します。
+
+**Windows（x64）**
+
+ダウンロードしたファイルの SHA-256 を確認してください。ユーザーごとにインストールするには、`AnyProjects-<version>-win32-x64-setup.exe` を実行します。ポータブル版は `AnyProjects-<version>-win32-x64.zip` をすべて展開し、`AnyProjects.exe` を起動します。ウィンドウを閉じても通知は届きます。再度起動すると画面が開きます。終了するにはトレイのメニューを使います。署名の検証鍵が同梱されるまでは手動で更新してください。
+
+同じ CPU の Windows 上で Visual Studio の C++ 開発環境、Python 3、Inno Setup 6 を用意し、開発者コマンドプロンプトで `pnpm package:win -- --arch x64`（Arm64 は `arm64`）を実行します。Inno Setup を使わず ZIP だけを作るには `--skip-installer` を追加します。
 
 **Android 連携アプリ**
 `AnyProjects-<version>-android.apk` をインストールしてください。デスクトップの **設定と状態 → リモート接続** で Tailscale または Cloudflare Tunnel（エンドツーエンド暗号化による中継）を有効にします。**「モバイルアプリをペアリング（QR）」** を押し、表示されたコードを Android アプリで読み取ってください。

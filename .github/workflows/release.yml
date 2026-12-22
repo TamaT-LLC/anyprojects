@@ -316,6 +316,83 @@ jobs:
             release/*.deb
           if-no-files-found: error
 
+  build-windows:
+    needs: resolve-release
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Windows のネイティブビルド環境を設定
+        shell: pwsh
+        run: |
+          npm install -g "node-gyp@12.1.0"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $gyp = Join-Path (npm root -g) "node-gyp/bin/node-gyp.js"
+          if (!(Test-Path $gyp)) { throw "Missing node-gyp" }
+          "npm_config_node_gyp=$gyp" >> $env:GITHUB_ENV
+          npm prefix -g >> $env:GITHUB_PATH
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "Missing Visual Studio C++ tools" }
+          "VCVARS64=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
+
+      - name: Install dependencies
+        run: |
+          git config --global core.longpaths true
+          pnpm install --frozen-lockfile
+
+      - name: Package Windows x64
+        shell: cmd
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
+          CC: cl
+        run: |
+          call "%VCVARS64%" || exit /b 1
+          call pnpm exec vitest run apps/desktop/src/windows- || exit /b 1
+          node --test tools/package-win.test.mjs || exit /b 1
+          call pnpm package:win -- --arch x64 || exit /b 1
+
+      - name: Smoke-test extracted Windows release
+        shell: pwsh
+        env:
+          ELECTRON_RUN_AS_NODE: "1"
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          $base = "release/AnyProjects-$env:RELEASE_VERSION-win32-x64"
+          if (!(Test-Path "$base-setup.exe")) { throw "Missing installer" }
+          tar -xf "$base.zip" -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location "$env:RUNNER_TEMP/AnyProjects"
+          foreach ($file in "anyprojects-daemon-host.exe", "process-shim.exe") {
+            if (!(Test-Path "resources/app/native-bin/$file")) { throw "Missing $file" }
+          }
+          $help = & .\AnyProjects.exe resources/app/server/cli.js --help | Out-String
+          if ($LASTEXITCODE -or $help -notmatch "AnyProjects server") { throw "Server smoke failed" }
+          & .\AnyProjects.exe -e "new (require('./resources/app/node_modules/better-sqlite3'))(':memory:').close()" | Out-Host
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-windows-x64
+          if-no-files-found: error
+          path: |
+            release/*-win32-x64.zip
+            release/*-win32-x64-setup.exe
+
   build-android:
     name: Build Android (APK)
     needs: resolve-release
@@ -594,7 +671,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     environment: release
-    needs: [resolve-release, build-macos, build-linux, build-android, build-ios]
+    needs: [resolve-release, build-macos, build-linux, build-windows, build-android, build-ios]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -687,8 +764,17 @@ jobs:
           | **macOS (Apple Silicon)** | \`${MAC_ASSET}\` | ${MAC_STATUS} |
           | **Debian / Ubuntu** | AnyProjects-${VERSION}-linux-{amd64,arm64}.deb | apt / dpkg |
           | **Linux (x64, arm64)** | AnyProjects-${VERSION}-linux-{x64,arm64}.{AppImage,tar.gz} | SHA-256 |
+          | **Windows (x64)** | AnyProjects-${VERSION}-win32-x64-setup.exe / .zip | SHA-256 |
           | **Android** | \`${ANDROID_ASSET}\`, \`${ANDROID_ASSET%.apk}.aab\` | ${ANDROID_STATUS} |
           | **iOS** | ${IOS_SUMMARY} | — |
+
+          ### Installation
+
+          **macOS** — Unzip the archive and move AnyProjects.app into /Applications.
+
+          **Windows** — Run the per-user setup.exe or extract the entire ZIP and open AnyProjects.exe. Verify the checksum first. Download updates manually until a trusted Ed25519 key is bundled.
+
+          **Android** — Install the APK and scan the pairing QR code under Remote Access on the desktop.
 
           ### Linux installation
 
