@@ -82,6 +82,61 @@ describe("モデル選択", () => {
       ),
     ).toBe(true);
   });
+  it("Claude の初期候補と強度は変更できず、Opus 5.6 を先頭で選択できる", () => {
+    const models = choicesFor({}, "claude");
+    const id = "claude-opus-5-6";
+    expect(Object.isFrozen(models)).toBe(true);
+    expect(models.every(Object.isFrozen)).toBe(true);
+    expect(models.map((item) => item.id)).toEqual([id, "opus", "sonnet", "haiku", "fable"]);
+    expect(choicesFor({ claude: { models: [] } }, "claude")).toBe(models);
+    expect(modelRows({}, "claude", "", selected, [])[1]).toMatchObject({
+      id,
+      label: "Claude Opus 5.6",
+    });
+    const efforts = effortsFor({}, "claude", id);
+    expect(Object.isFrozen(efforts)).toBe(true);
+    expect(efforts).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    for (const effort of efforts) {
+      expect(modelChoice({}, "claude", id, effort).effort).toBe(effort);
+    }
+    expect(modelChoice({}, "claude", id, "ultra").effort).toBeNull();
+    for (const query of ["opus 5.6", "5.6", "opus56", id]) {
+      expect(modelRows({}, "claude", query, selected, []).map((row) => row.id)).toEqual([id]);
+    }
+  });
+  it.each(["Opus 5.6", "Claude Opus 5.6", "CLAUDE OPUS-5-6"])(
+    "ライブの %s と履歴の明示 ID を重複表示しない",
+    (label) => {
+      const id = "claude-opus-5-6";
+      const live = {
+        claude: {
+          models: [{ id: "opus", label }],
+          efforts: ["low", "medium", "high", "xhigh", "max"],
+        },
+      };
+      expect(choicesFor(live, "claude")).toBe(live.claude.models);
+      const explicit = modelChoice({}, "claude", id, "max");
+      const alias = modelChoice(live, "claude", "opus", "high");
+      for (const query of ["opus 5.6", "5.6", "opus56", id]) {
+        expect(modelRows(live, "claude", query, selected, []).map((row) => row.id)).toEqual([
+          "opus",
+        ]);
+        expect(modelRows(live, "claude", query, alias, [explicit]).map((row) => row.id)).toEqual([
+          "opus",
+        ]);
+        expect(modelRows(live, "claude", query, explicit, [alias]).map((row) => row.id)).toEqual([
+          id,
+        ]);
+      }
+    },
+  );
+  it("Sonnet だけのライブ候補には初期候補を混ぜない", () => {
+    const live = { claude: { models: [{ id: "sonnet", label: "Sonnet 5.5" }] } };
+    expect(modelRows(live, "claude", "", selected, []).map((row) => row.id)).toEqual([
+      null,
+      "sonnet",
+    ]);
+  });
   it("一覧がない場合にも既定値とカスタムIDを選び直せる", () => {
     expect(
       modelRows({}, "codex", "", { ...selected, model: "custom" }, []).map((r) => r.id),
