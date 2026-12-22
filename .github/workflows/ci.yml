@@ -56,7 +56,7 @@ jobs:
 
       - name: Run unit and integration tests
         shell: bash
-        run: pnpm test
+        run: pnpm test && pnpm test:tools
 
       - name: Build web app
         shell: bash

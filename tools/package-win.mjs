@@ -159,6 +159,20 @@ async function main({ arch, installer }) {
     const root = path.join(tmp, "AnyProjects");
     renameSync(output, root);
     assertCleanSymlinks(root);
+    execFileSync(
+      path.join(root, "AnyProjects.exe"),
+      [path.join(root, "resources", "app", "server", "cli.js"), "--help"],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: "1",
+          NoDefaultCurrentDirectoryInExePath: "1",
+        },
+        stdio: "inherit",
+        timeout: 30000,
+      },
+    );
     const zip = path.resolve("release", "AnyProjects-" + version + "-win32-" + arch + ".zip");
     run(
       path.join(process.env.SystemRoot, "System32/tar.exe"),
