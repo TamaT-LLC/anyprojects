@@ -16,7 +16,13 @@ mkdirSync(outDir, { recursive: true });
 function buildWindows() {
   const failures = [];
   const objectPath = `${tmpOutPath}.obj`;
-  for (const compiler of new Set([process.env.CC, "clang", "cl", "clang-cl", "gcc"])) {
+  const llvmClang = path.join(
+    process.env.ProgramFiles ?? "C:\\Program Files",
+    "LLVM",
+    "bin",
+    "clang.exe",
+  );
+  for (const compiler of new Set([process.env.CC, "clang", llvmClang, "cl", "clang-cl", "gcc"])) {
     if (!compiler) continue;
     const msvc = /^(?:clang-)?cl(?:\.exe)?$/i.test(path.basename(compiler));
     const args = msvc
