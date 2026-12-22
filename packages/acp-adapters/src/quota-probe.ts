@@ -25,6 +25,7 @@ const DEFAULT_CLI_SIGKILL_GRACE_MS = 1_500;
 const MAX_CLI_STDERR_BYTES = 16 * 1024;
 
 export interface ExecCliUsageCommandOptions {
+  readonly envOverrides?: NodeJS.ProcessEnv;
   readonly timeoutMs: number;
   readonly maxBuffer: number;
   readonly sigkillGraceMs?: number;
@@ -61,7 +62,7 @@ export async function execCliUsageCommand(
       windowsHide: true,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, ...bin.env },
+      env: { ...process.env, ...options.envOverrides, ...bin.env },
       ...(useProcessGroup ? { detached: true } : {}),
     });
 

@@ -9,6 +9,7 @@ import {
   type AcpProcessSpawner,
   AcpSessionClient,
   type AcpSessionEvent,
+  buildUnresolvedEngineSpawnSpec,
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   EngineSpawnStagger,
@@ -146,6 +147,7 @@ import {
   type ExecutedCommandResult,
   resolveArenaTarget,
 } from "./command-queue.js";
+import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
 
@@ -172,6 +174,7 @@ export function resolveDefaultPromptTimeoutMs(effort: string | null | undefined)
 }
 
 interface SessionHandle {
+  readonly binary: BinaryLease | undefined;
   lastContextHygieneHintVersion: number | null;
   lastActiveAt: number;
   automaticModel: boolean;
@@ -431,6 +434,7 @@ export const DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS = 10 * 60_000;
 export const DEFAULT_MAX_IDLE_SESSIONS = 2;
 
 export interface SessionManagerOptions {
+  readonly binaryResolver?: EngineBinaryResolver;
   readonly mainDb: MainDb;
   readonly journalDb: JournalDb;
   readonly commandQueue: CommandQueue;
@@ -1192,7 +1196,40 @@ function conflictsEqual(
   return leftKeys.every((val, idx) => val === rightKeys[idx]);
 }
 
+export function binaryStartupFailure(error: unknown, initializing: boolean) {
+  if (
+    !(error instanceof Error) ||
+    /AuthExpired|QuotaExceeded|TurnCancelled|AbortError|TimeoutError/i.test(error.name)
+  )
+    return false;
+  const detail =
+    error instanceof AcpEngineError
+      ? [error.message, error.stderr, JSON.stringify(error.rpcData)].join("\n")
+      : error.message;
+  if (
+    /auth|login|log in|sign in|quota|rate.?limit|network|api[ _-]?(error|key)|fetch failed|socket hang up|connection (?:refused|reset)|\bHTTP(S)?\b|cancel|timed? ?out|ECONN|ENOTFOUND|EAI_AGAIN|EHOST|ENET|TLS|certificate/i.test(
+      detail,
+    )
+  )
+    return false;
+  if (
+    /OUTDATED_CLI|is too old to read MCP|CLAUDE_CODE_EXECUTABLE.*is too old|unknown option '--initialize-fields|minimum CLI version|spawn\b.*\b(?:ENOENT|EACCES)\b/i.test(
+      detail,
+    )
+  )
+    return true;
+  return (
+    initializing &&
+    (/ACP subprocess exited unexpectedly|invalid (?:ACP initialize|JSON-RPC)|unsupported protocol version|oversized stdout line/i.test(
+      detail,
+    ) ||
+      (error instanceof AcpEngineError &&
+        (error.rpcCode === -32601 || error.rpcCode === -32600 || error.rpcCode === -32700)))
+  );
+}
+
 export class SessionManager {
+  private readonly binaryResolver: EngineBinaryResolver | undefined;
   private readonly mainDb: MainDb;
   private readonly journalDb: JournalDb;
   private readonly commandQueue: CommandQueue;
@@ -1300,6 +1337,7 @@ export class SessionManager {
       Math.floor(options.maxIdleSessions ?? DEFAULT_MAX_IDLE_SESSIONS),
     );
     this.mainDb = options.mainDb;
+    this.binaryResolver = options.binaryResolver;
     this.journalDb = options.journalDb;
     this.commandQueue = options.commandQueue;
     this.wsGateway = options.wsGateway;
@@ -1863,9 +1901,10 @@ export class SessionManager {
     return null;
   }
 
-  getSessionModelOptions(threadId: string) {
+  getSessionModelOptions(threadId: string, key?: string) {
     const session = this.sessions.get(threadId);
     if (!session || session.client.isClosed()) return;
+    if (key !== undefined && session.binary?.generationKey !== key) return;
     const options = session.client.getModelOptions();
     return {
       engine: session.engine,
@@ -1874,9 +1913,13 @@ export class SessionManager {
     };
   }
 
-  getAnySessionModelOptionsForEngine(engine: EngineId) {
+  getAnySessionModelOptionsForEngine(engine: EngineId, key?: string) {
     for (const session of this.sessions.values()) {
-      if (session.engine !== engine || session.client.isClosed()) {
+      if (
+        session.engine !== engine ||
+        session.client.isClosed() ||
+        (key !== undefined && session.binary?.generationKey !== key)
+      ) {
         continue;
       }
       const options = session.client.getModelOptions();
@@ -2975,8 +3018,10 @@ export class SessionManager {
         stopPromises.push(handle.client.close({ timeoutMs: 500 }).catch(() => undefined));
       }
     }
+    const stopping = [...this.sessions.values()];
     this.sessions.clear();
     await Promise.all(stopPromises);
+    for (const handle of stopping) handle.binary?.release();
     await this.mediaTranscoder.close().catch(() => undefined);
     await this.diffBlobRegistry.close().catch(() => undefined);
     const inFlightWorktrees = [...this.pendingWorktrees.values()];
@@ -4816,6 +4861,7 @@ export class SessionManager {
         }
       }
     } finally {
+      handle.binary?.release();
       if (handle.capabilityToken) {
         this.udsMcpServer?.revokeToken(handle.capabilityToken);
       }
@@ -6508,14 +6554,52 @@ export class SessionManager {
   }
 
   private async ensureSession(thread: Thread, cwd: string, turnId: string): Promise<SessionHandle> {
+    const engine = thread.preferredEngine;
+    for (const bundledOnly of [false, true]) {
+      const binary = await this.binaryResolver?.resolveForSession(engine, { bundledOnly, cwd });
+      let startupFailure = false;
+      try {
+        const session = await this.ensureSessionAttempt(thread, cwd, turnId, binary, () => {
+          startupFailure = true;
+        });
+        if (session.binary !== binary) binary?.release();
+        return session;
+      } catch (error) {
+        binary?.release();
+        if (
+          !this.binaryResolver ||
+          !binary ||
+          bundledOnly ||
+          !startupFailure ||
+          (engine !== "claude" && engine !== "codex") ||
+          (binary.source !== "local_cli" && binary.source !== "managed") ||
+          this.shuttingDown ||
+          this.activeTurns.get(thread.id)?.cancelled ||
+          this.commandQueue.getState().turns[turnId]?.status !== "requested"
+        )
+          throw error;
+        await this.binaryResolver.quarantine(binary).catch(() => undefined);
+      }
+    }
+    throw new Error("Session startup exhausted");
+  }
+
+  private async ensureSessionAttempt(
+    thread: Thread,
+    cwd: string,
+    turnId: string,
+    binary: BinaryLease | undefined,
+    onBinaryFailure: () => void,
+  ): Promise<SessionHandle> {
     await this.waitForSessionDisposal(thread.id);
     // 取消後、初期化中に所属が変わった古いセッションを登録し直さない。
     const assertCurrentTurn = () => {
       const state = this.commandQueue.getState();
       const turn = state.turns[turnId];
       if (
-        !turn ||
-        !isTurnActive(turn.status) ||
+        turn?.status !== "requested" ||
+        this.shuttingDown ||
+        this.activeTurns.get(thread.id)?.cancelled ||
         isHidden(state.projects[thread.projectId]) ||
         isHidden(state.threads[thread.id]) ||
         state.threads[thread.id]?.projectId !== thread.projectId
@@ -6534,7 +6618,11 @@ export class SessionManager {
     const existing = this.sessions.get(threadId);
     if (existing && !existing.client.isClosed()) {
       existing.lastActiveAt = this.now();
-      if (existing.engine === engine && existing.cwd === cwd) {
+      if (
+        existing.engine === engine &&
+        existing.cwd === cwd &&
+        existing.binary?.generationKey === binary?.generationKey
+      ) {
         const configChanged =
           (existing.automaticModel ? null : existing.model) !== desiredModel ||
           existing.effort !== desiredEffort;
@@ -6619,6 +6707,7 @@ export class SessionManager {
       engine,
       cwd,
       spawnOptions,
+      binary,
       thread.readOnly === true,
     );
     const roleContractAppend =
@@ -6637,53 +6726,61 @@ export class SessionManager {
     // on both `session/new` AND `session/load` (docs/03 §2.1).
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
-    if (this.udsMcpServer && thread.projectId !== CHAT_SCOPE) {
-      assertCurrentTurn();
-      const stateForRole = this.commandQueue.getState();
-      const planNodeForRole =
-        thread.planId && thread.planNodeId
-          ? stateForRole.executionPlanNodes[thread.planId]?.find(
-              (n) => n.nodeId === thread.planNodeId,
-            )
-          : undefined;
-      const workerIntentRole =
-        thread.role === "worker" &&
-        (thread.routing?.slot === "review" || planNodeForRole?.stage === "audit")
-          ? ("review" as const)
-          : undefined;
-      const grant = this.udsMcpServer.issueCapabilityToken({
-        projectId: thread.projectId,
-        threadId,
-        role: thread.role,
-        ...(workerIntentRole !== undefined ? { workerIntentRole } : {}),
-        trustLevel: "trusted",
-        turnId: null,
-      });
-      capabilityToken = grant.token;
-      const spec = resolveMcpBridgeLaunchSpec({
-        controlSockPath: this.udsMcpServer.sockPath,
-        capabilityToken: grant.token,
-      });
-      mcpServers = [
-        {
-          name: spec.name,
-          command: spec.command,
-          args: spec.args,
-          env: spec.env,
-        },
-      ];
-    }
-
     let shimmedRef: ShimmedProcess | null = null;
-
+    let phase: "initialize" | "new" | undefined;
     try {
+      if (this.udsMcpServer && thread.projectId !== CHAT_SCOPE) {
+        assertCurrentTurn();
+        const stateForRole = this.commandQueue.getState();
+        const planNodeForRole =
+          thread.planId && thread.planNodeId
+            ? stateForRole.executionPlanNodes[thread.planId]?.find(
+                (n) => n.nodeId === thread.planNodeId,
+              )
+            : undefined;
+        const workerIntentRole =
+          thread.role === "worker" &&
+          (thread.routing?.slot === "review" || planNodeForRole?.stage === "audit")
+            ? ("review" as const)
+            : undefined;
+        const grant = this.udsMcpServer.issueCapabilityToken({
+          projectId: thread.projectId,
+          threadId,
+          role: thread.role,
+          ...(workerIntentRole !== undefined ? { workerIntentRole } : {}),
+          trustLevel: "trusted",
+          turnId: null,
+        });
+        capabilityToken = grant.token;
+        const spec = resolveMcpBridgeLaunchSpec({
+          controlSockPath: this.udsMcpServer.sockPath,
+          capabilityToken: grant.token,
+        });
+        mcpServers = [
+          {
+            name: spec.name,
+            command: spec.command,
+            args: spec.args,
+            env: spec.env,
+          },
+        ];
+      }
+
       const clientCapabilities = shouldAdvertiseFormElicitation(thread)
         ? { elicitation: { form: {} } }
         : {};
+      phase = "initialize";
       const initRes = await client.initialize({
         timeoutMs: this.initTimeoutMs,
         clientCapabilities,
       });
+      if (
+        binary &&
+        (engine === "claude" || engine === "codex") &&
+        initRes.rawResult["protocolVersion"] !== 1
+      )
+        throw new Error("Invalid ACP initialize response");
+      phase = undefined;
       shimmedRef = getShimmed();
       const caps = initRes.caps;
       const systemPromptAppend = caps.systemPrompt === "append" ? roleContractAppend : null;
@@ -6756,6 +6853,7 @@ export class SessionManager {
                       m.turnId !== turnId && (m.ordinal ?? 0) >= (thread.chatContextStart ?? 0),
                   )));
           return this.registerSessionHandle({
+            binary,
             automaticModel:
               engine === "antigravity" && desiredModel === null && appliedModel !== null,
             threadId,
@@ -6859,6 +6957,7 @@ export class SessionManager {
               createdAt: this.now(),
             });
             return this.registerSessionHandle({
+              binary,
               automaticModel:
                 engine === "antigravity" && desiredModel === null && appliedModel !== null,
               threadId,
@@ -6894,12 +6993,14 @@ export class SessionManager {
       const engineSessionId = this.nextId();
 
       assertCurrentTurn();
+      phase = "new";
       const newSessRes = await client.newSession({
         cwd,
         ...(mcpServers !== undefined ? { mcpServers } : {}),
         systemPromptAppend,
         timeoutMs: this.initTimeoutMs,
       });
+      phase = undefined;
 
       const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
         client,
@@ -6957,6 +7058,7 @@ export class SessionManager {
       })();
 
       return this.registerSessionHandle({
+        binary,
         automaticModel: engine === "antigravity" && desiredModel === null && appliedModel !== null,
         threadId,
         engine,
@@ -6991,6 +7093,7 @@ export class SessionManager {
       if (capabilityToken) {
         this.udsMcpServer?.revokeToken(capabilityToken);
       }
+      if (phase && binaryStartupFailure(err, phase === "initialize")) onBinaryFailure();
       throw err;
     }
   }
@@ -7001,6 +7104,7 @@ export class SessionManager {
     engine: EngineId,
     cwd: string,
     spawnOptions: EngineSpawnOptions,
+    binary: BinaryLease | undefined,
     readOnly = false,
   ): { readonly client: AcpSessionClient; readonly getShimmed: () => ShimmedProcess | null } {
     let shimmedRef: ShimmedProcess | null = null;
@@ -7036,12 +7140,23 @@ export class SessionManager {
     const roleEnv: NodeJS.ProcessEnv = {
       ...(this.extraEnv ?? {}),
       [PROCESS_SCOPE_ENV]: this.processScope,
+      ...binary?.envOverrides,
       ANYPROJECTS_ROLE: role,
       ...(role === "coordinator" || readOnly ? { ANYPROJECTS_READ_ONLY: "1" } : {}),
     };
 
     const dynamicSpec = this.engineSpecFactory?.(engine, spawnOptions);
-    const specOverride = dynamicSpec ?? this.engineSpecs[engine];
+    let specOverride = dynamicSpec ?? this.engineSpecs[engine];
+    if (!specOverride && binary?.source === "unresolved")
+      throw new Error("Engine CLI not installed");
+    if (!specOverride && binary?.commandOverride) {
+      const spec = buildUnresolvedEngineSpawnSpec(engine, spawnOptions);
+      specOverride = {
+        engine,
+        command: binary.commandOverride,
+        args: [...(binary.commandArgs ?? []), ...spec.args],
+      };
+    }
     const client = new AcpSessionClient({
       engine,
       cwd,
@@ -7065,6 +7180,7 @@ export class SessionManager {
   }
 
   private registerSessionHandle(params: {
+    readonly binary: BinaryLease | undefined;
     readonly automaticModel: boolean;
     readonly threadId: string;
     readonly engine: EngineId;
@@ -7101,6 +7217,7 @@ export class SessionManager {
     const priorTurnsOnSession = this.mainDb.countTurnsForEngineSession(dbRow.id);
 
     const handle: SessionHandle = {
+      binary: params.binary,
       lastContextHygieneHintVersion: null,
       lastActiveAt: this.now(),
       automaticModel: params.automaticModel,
@@ -7162,6 +7279,8 @@ export class SessionManager {
     });
 
     handle.unsubscribeExit = client.onExit(() => {
+      if (shimmed) void shimmed.exited.then(() => handle.binary?.release());
+      else handle.binary?.release();
       if (handle.capabilityToken) {
         this.udsMcpServer?.revokeToken(handle.capabilityToken);
       }

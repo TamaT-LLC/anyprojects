@@ -1,0 +1,496 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync,
+  constants,
+  createReadStream,
+  existsSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { lstat, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { execCliUsageCommand, resolveWindowsCommand } from "@anyprojects/acp-adapters";
+import { type EngineId, isUnsafeWindowsPath } from "@anyprojects/contracts";
+import { ensurePrivateDir } from "../security/private-dir.js";
+
+export type NativeEngine = "claude" | "codex";
+const override = { claude: "CLAUDE_CODE_EXECUTABLE", codex: "CODEX_PATH" };
+const windows = process.platform === "win32";
+const ext = windows ? ".exe" : "";
+const platform = `${process.platform}-${process.arch}`;
+function musl() {
+  if (process.platform !== "linux") return false;
+  try {
+    const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } };
+    if (report?.header) return !report.header.glibcVersionRuntime;
+  } catch {
+    /* Alpine の識別ファイルも確認する。 */
+  }
+  return existsSync("/etc/alpine-release");
+}
+export const suffix = { claude: platform + (musl() ? "-musl" : ""), codex: platform };
+const triple = `${process.arch === "arm64" ? "aarch64" : "x86_64"}-${windows ? "pc-windows-msvc" : process.platform === "linux" ? "unknown-linux-musl" : "apple-darwin"}`;
+export function packageBinary(engine: NativeEngine, dir: string) {
+  if (engine === "claude") return join(dir, `claude${ext}`);
+  const vendor = join(dir, "vendor", triple);
+  const bin = join(vendor, "bin", `codex${ext}`);
+  return existsSync(bin) ? bin : join(vendor, "codex", `codex${ext}`);
+}
+export function rgPath(bin: string) {
+  const vendor = dirname(dirname(bin));
+  return ["codex-path", "path"].map((d) => join(vendor, d, `rg${ext}`)).find((p) => existsSync(p));
+}
+
+export interface Bundle {
+  binaryPath: string;
+  version: string;
+  adapter: string;
+}
+export function locateBundle(engine: NativeEngine): Bundle {
+  const here = createRequire(import.meta.url);
+  let req = here;
+  // 開発時は pnpm の workspace、配布時は app/server の親から解決する。
+  try {
+    req = createRequire(here.resolve("@anyprojects/acp-adapters"));
+  } catch {
+    /* 配布版 */
+  }
+  const name = engine === "claude" ? "claude-agent-acp" : "codex-acp";
+  const manifest = req.resolve(`@agentclientprotocol/${name}/package.json`);
+  const adapter = join(dirname(manifest), "dist", "index.js");
+  const sdk = createRequire(manifest).resolve(
+    engine === "claude" ? "@anthropic-ai/claude-agent-sdk" : "@openai/codex/package.json",
+  );
+  const pkg =
+    engine === "claude"
+      ? `@anthropic-ai/claude-agent-sdk-${suffix.claude}`
+      : `@openai/codex-${suffix.codex}`;
+  const file = createRequire(sdk).resolve(`${pkg}/package.json`);
+  const { version } = JSON.parse(readFileSync(file, "utf8"));
+  return {
+    adapter,
+    binaryPath: packageBinary(engine, dirname(file)),
+    version: engine === "codex" ? version.split("-")[0] : version,
+  };
+}
+
+export function semver(text: string) {
+  const parts =
+    /^(?:codex-cli )?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?: \(Claude Code\))?$/.exec(
+      text.trim(),
+    )?.[1];
+  if (!parts?.split(".").every((v) => Number.isSafeInteger(Number(v))))
+    throw new Error("Invalid CLI version");
+  return parts;
+}
+export function compare(a: string, b: string) {
+  const left = a.split(".").map(Number),
+    right = b.split(".").map(Number);
+  for (const [i, value] of left.entries()) {
+    const diff = value - Number(right[i]);
+    if (diff) return diff;
+  }
+  return 0;
+}
+export function compatible(engine: NativeEngine, version: string, baseline: string) {
+  return (
+    version.split(".")[0] === baseline.split(".")[0] &&
+    compare(version, baseline) >= 0 &&
+    (engine !== "claude" || compare(version, "2.1.328") >= 0)
+  );
+}
+
+export async function sha256(path: string) {
+  const hash = createHash("sha256");
+  for await (const data of createReadStream(path)) hash.update(data);
+  return hash.digest("hex");
+}
+export async function atomicJson(file: string, value: unknown) {
+  const tmp = `${file}.${randomUUID()}`;
+  try {
+    await writeFile(tmp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+    await rename(tmp, file);
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+function identity(path: string) {
+  const info = statSync(path, { bigint: true });
+  if (!info.isFile()) throw new Error("Not a file");
+  return `${realpathSync(path)}:${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+function trusted(path: string) {
+  const info = statSync(path);
+  return (info.uid === 0 || info.uid === process.getuid?.()) && (info.mode & 0o022) === 0;
+}
+async function nativeHeader(path: string) {
+  const file = await open(path, "r");
+  try {
+    const bytes = Buffer.alloc(4);
+    await file.read(bytes);
+    if (windows) return bytes.toString("hex").startsWith("4d5a");
+    return process.platform === "linux"
+      ? bytes.toString("hex") === "7f454c46"
+      : ["cffaedfe", "feedfacf", "cafebabe", "cafebabf"].includes(bytes.toString("hex"));
+  } finally {
+    await file.close();
+  }
+}
+
+export interface BinaryLease {
+  source: "explicit" | "bundled" | "managed" | "local_cli" | "unresolved";
+  envOverrides: NodeJS.ProcessEnv;
+  commandOverride?: string;
+  commandArgs?: readonly string[];
+  executablePath?: string;
+  generationKey: string;
+  release(): void;
+}
+interface Candidate {
+  path: string;
+  key: string;
+  version: string;
+  source: "managed" | "bundled" | "local_cli";
+}
+export interface ResolverOptions {
+  env?: NodeJS.ProcessEnv;
+  bundle?: (engine: NativeEngine) => Bundle;
+  probe?: (path: string) => Promise<string>;
+  localDirs?: readonly string[];
+}
+export const slotPattern = /^slot-[a-f0-9-]{36}$/;
+export interface Pointer {
+  version: string;
+  cliVersion: string;
+  binaryPath: string;
+  sha256: string;
+  verifiedAt: string;
+  previous?: string;
+}
+export class EngineBinaryResolver {
+  readonly root: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly bundle: (engine: NativeEngine) => Bundle;
+  private readonly refs = new Map<string, number>();
+  private readonly versions = new Map<string, { until: number; value: Promise<string> }>();
+  private readonly excluded = new Set<string>();
+  private loadExclusions?: Promise<void>;
+  private saving = Promise.resolve();
+  constructor(
+    dataDir: string,
+    private readonly options: ResolverOptions = {},
+  ) {
+    this.root = join(dataDir, "adapters");
+    this.env = options.env ?? process.env;
+    this.bundle = options.bundle ?? locateBundle;
+  }
+  automatic(engine: NativeEngine) {
+    return this.env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] !== "1" && !this.env[override[engine]];
+  }
+  async directory(engine: NativeEngine, checkOnly = false) {
+    const dir = join(this.root, engine);
+    await ensurePrivateDir(this.root, { checkOnly });
+    await ensurePrivateDir(dir, { checkOnly });
+    return dir;
+  }
+  async current(engine: NativeEngine) {
+    try {
+      const dir = await this.directory(engine, true);
+      const file = join(dir, "current.json");
+      if (!(await lstat(file)).isFile()) return;
+      const value: Pointer = JSON.parse(await readFile(file, "utf8"));
+      const slot = relative(dir, value.binaryPath).split(sep)[0];
+      if (
+        !slot ||
+        !slotPattern.test(slot) ||
+        value.binaryPath !== packageBinary(engine, join(dir, slot)) ||
+        !/^[a-f0-9]{64}$/.test(value.sha256) ||
+        semver(value.cliVersion) !== value.cliVersion ||
+        semver(value.version) !== value.version
+      )
+        return;
+      const slotPath = join(dir, slot);
+      await ensurePrivateDir(slotPath, { checkOnly: true });
+      if ((await realpath(value.binaryPath)) !== value.binaryPath) return;
+      if (engine === "codex") {
+        const rg = rgPath(value.binaryPath);
+        if (!rg || (await realpath(rg)) !== rg || !(await lstat(rg)).isFile()) return;
+      }
+      return { ...value, slot: slotPath };
+    } catch {
+      return;
+    }
+  }
+  inUse(slot: string) {
+    return (this.refs.get(slot) ?? 0) > 0;
+  }
+  private retain(slot: string) {
+    this.refs.set(slot, (this.refs.get(slot) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const n = (this.refs.get(slot) ?? 1) - 1;
+      if (n) this.refs.set(slot, n);
+      else this.refs.delete(slot);
+    };
+  }
+  loadQuarantine() {
+    this.loadExclusions ??= (async () => {
+      try {
+        await ensurePrivateDir(this.root, { checkOnly: true });
+        const path = join(this.root, "quarantine.json");
+        if (!(await lstat(path)).isFile()) return;
+        const entries: unknown = JSON.parse(await readFile(path, "utf8"));
+        if (Array.isArray(entries))
+          for (const key of entries) if (typeof key === "string") this.excluded.add(key);
+      } catch {
+        /* 初回起動 */
+      }
+    })();
+    return this.loadExclusions;
+  }
+  async quarantine(lease: BinaryLease) {
+    if (!lease.executablePath || !(lease.source === "managed" || lease.source === "local_cli"))
+      return;
+    await this.loadQuarantine();
+    this.excluded.add(lease.generationKey);
+    this.versions.delete(lease.generationKey);
+    const path = lease.executablePath;
+    this.saving = this.saving
+      .catch(() => undefined)
+      .then(async () => {
+        await ensurePrivateDir(this.root);
+        try {
+          if (identity(path) === lease.generationKey)
+            this.excluded.add(`${path}:${await sha256(path)}`);
+        } catch {
+          /* 起動時に削除されたものは世代キーだけを残す。 */
+        }
+        await atomicJson(join(this.root, "quarantine.json"), [...this.excluded]);
+      });
+    await this.saving;
+  }
+  isQuarantined(slot: string) {
+    return [...this.excluded].some((key) => key.startsWith(slot + sep));
+  }
+  private *dirs(name: string, cwd?: string) {
+    const dirs = this.options.localDirs ?? [
+      ...(this.env.PATH ?? this.env.Path ?? "").split(delimiter),
+      ...(windows
+        ? this.env.LOCALAPPDATA
+          ? [
+              join(this.env.LOCALAPPDATA, "Programs", name),
+              join(this.env.LOCALAPPDATA, "Programs", name, "bin"),
+            ]
+          : []
+        : [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]),
+    ];
+    const result = new Set<string>();
+    for (const dir of dirs) {
+      if (
+        !isAbsolute(dir) ||
+        (windows && (!/^[a-z]:[\\/]/i.test(dir) || isUnsafeWindowsPath(dir, true)))
+      )
+        continue;
+      try {
+        const path = realpathSync(dir);
+        if (path === process.cwd() || path === cwd || (!windows && !trusted(path))) continue;
+        if (!result.has(path)) {
+          result.add(path);
+          yield path;
+        }
+      } catch {
+        /* 未導入 */
+      }
+    }
+  }
+  host(engine: "antigravity" | "grok", cwd?: string): BinaryLease {
+    const name = engine === "antigravity" ? "agy" : "grok";
+    const dirs = this.dirs(name, cwd);
+    const empty = { release() {}, envOverrides: {} };
+    for (const dir of dirs) {
+      try {
+        const cmd = windows
+          ? resolveWindowsCommand(name, { PATH: dir })
+          : { command: join(dir, name), args: [] };
+        if (!cmd) continue;
+        const path = realpathSync(cmd.args[0] ?? cmd.command);
+        if (
+          dirname(path) === cwd ||
+          dirname(path) === process.cwd() ||
+          (!windows && (!trusted(path) || !trusted(dirname(path))))
+        )
+          continue;
+        accessSync(path, constants.X_OK);
+        return {
+          ...empty,
+          source: "local_cli",
+          executablePath: path,
+          commandOverride: cmd.args.length ? cmd.command : path,
+          commandArgs: cmd.args.length ? [path] : [],
+          envOverrides: {
+            ...cmd.env,
+            ...(windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
+          },
+          generationKey: identity(path),
+        };
+      } catch {
+        /* 次の PATH 候補へ */
+      }
+    }
+    return { ...empty, source: "unresolved", generationKey: "unresolved" };
+  }
+  private async candidate(
+    path: string,
+    source: Candidate["source"],
+    digest?: string,
+  ): Promise<Candidate> {
+    const key = identity(path);
+    if (this.excluded.has(key)) throw new Error("Quarantined");
+    let probe = this.versions.get(key);
+    if (!probe || probe.until <= Date.now()) {
+      for (const [k, v] of this.versions) if (v.until <= Date.now()) this.versions.delete(k);
+      const value = (async () => {
+        if (source === "local_cli" && !(await nativeHeader(path)))
+          throw new Error("Not a native CLI");
+        if (digest || [...this.excluded].some((k) => k.startsWith(`${path}:`))) {
+          const hash = await sha256(path);
+          if (digest && hash !== digest) throw new Error("Managed binary changed");
+          if (this.excluded.has(`${path}:${hash}`)) throw new Error("Quarantined");
+        }
+        if (this.options.probe) return semver(await this.options.probe(path));
+        const { stdout } = await execCliUsageCommand(path, ["--version"], {
+          cwd: homedir(),
+          ...(windows ? { envOverrides: { NoDefaultCurrentDirectoryInExePath: "1" } } : {}),
+          timeoutMs: 3000,
+          maxBuffer: 4096,
+        });
+        return semver(stdout);
+      })();
+      probe = { until: Date.now() + 30000, value };
+      this.versions.set(key, probe);
+    }
+    const version = await probe.value;
+    if (identity(path) !== key || this.excluded.has(key)) throw new Error("Stale CLI");
+    return { key, path, source, version };
+  }
+  async version(path: string) {
+    return (await this.candidate(path, "bundled")).version;
+  }
+  overrides(engine: NativeEngine, path: string) {
+    const rg = engine === "codex" ? rgPath(path) : undefined;
+    return {
+      [override[engine]]: path,
+      ...(rg
+        ? {
+            PATH: [dirname(rg), this.env.PATH ?? this.env.Path ?? ""]
+              .filter(Boolean)
+              .join(delimiter),
+          }
+        : {}),
+      ...(windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
+    };
+  }
+  async getGenerationKey(engine: EngineId) {
+    const lease = await this.resolveForSession(engine);
+    lease.release();
+    return lease.generationKey;
+  }
+  async resolveForSession(
+    engine: EngineId,
+    opts: { bundledOnly?: boolean; cwd?: string } = {},
+  ): Promise<BinaryLease> {
+    if (engine === "antigravity" || engine === "grok") return this.host(engine, opts.cwd);
+    const explicit = this.env[override[engine]];
+    if (explicit) {
+      let key = explicit;
+      try {
+        key = identity(explicit);
+      } catch {
+        /* 明示指定はそのまま渡す。 */
+      }
+      return {
+        source: "explicit",
+        generationKey: key,
+        executablePath: explicit,
+        envOverrides: {
+          [override[engine]]: explicit,
+          ...(windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
+        },
+        release() {},
+      };
+    }
+    const bundle = this.bundle(engine);
+    const baseline: BinaryLease = {
+      source: "bundled",
+      envOverrides: windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {},
+      executablePath: bundle.binaryPath,
+      generationKey: identity(bundle.binaryPath),
+      release() {},
+    };
+    if (opts.bundledOnly || !this.automatic(engine)) return baseline;
+    await this.loadQuarantine();
+    const pointer = await this.current(engine);
+    const current =
+      pointer?.version.split(".")[0] === bundle.version.split(".")[0] ? pointer : undefined;
+    const release = current ? this.retain(current.slot) : () => {};
+    let held = false;
+    try {
+      const local = new Set<string>();
+      for (const dir of this.dirs(engine, opts.cwd)) {
+        try {
+          const path = realpathSync(join(dir, engine + ext));
+          if (
+            dirname(path) === process.cwd() ||
+            dirname(path) === opts.cwd ||
+            (!isAbsolute(relative(this.root, path)) &&
+              relative(this.root, path).split(sep)[0] !== "..")
+          )
+            continue;
+          if (windows ? !/\.exe$/i.test(path) : !trusted(path) || !trusted(dirname(path))) continue;
+          accessSync(path, constants.X_OK);
+          local.add(path);
+        } catch {
+          /* 未導入 */
+        }
+      }
+      const [base, managed, ...others] = await Promise.all([
+        this.candidate(bundle.binaryPath, "bundled").catch(() => undefined),
+        current
+          ? this.candidate(current.binaryPath, "managed", current.sha256).catch(() => undefined)
+          : undefined,
+        ...[...local].map((path) => this.candidate(path, "local_cli").catch(() => undefined)),
+      ]);
+      if (!base) return baseline;
+      let best = base;
+      for (const item of [managed, ...others]) {
+        if (
+          item &&
+          compatible(engine, item.version, base.version) &&
+          (compare(item.version, best.version) > 0 ||
+            (item.source === "managed" && item.version === best.version))
+        )
+          best = item;
+      }
+      if (best === base) return baseline;
+      const envOverrides =
+        best.source === "managed"
+          ? this.overrides(engine, best.path)
+          : { ...baseline.envOverrides, [override[engine]]: best.path };
+      held = best.source === "managed";
+      return {
+        source: best.source,
+        envOverrides,
+        executablePath: best.path,
+        generationKey: best.key,
+        release: held ? release : () => {},
+      };
+    } finally {
+      if (!held) release();
+    }
+  }
+}

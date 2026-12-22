@@ -50,7 +50,10 @@ function normalizeNonEmpty(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function baseSpec(engine: EngineId, options?: EngineSpawnOptions): EngineSpawnSpec {
+export function buildUnresolvedEngineSpawnSpec(
+  engine: EngineId,
+  options?: EngineSpawnOptions,
+): EngineSpawnSpec {
   switch (engine) {
     case "claude":
       return {
@@ -123,7 +126,7 @@ export function buildEngineSpawnSpec(
   options?: EngineSpawnOptions,
   env?: NodeJS.ProcessEnv,
 ): EngineSpawnSpec {
-  return resolveEngineSpawnSpec(baseSpec(engine, options), env);
+  return resolveEngineSpawnSpec(buildUnresolvedEngineSpawnSpec(engine, options), env);
 }
 
 export function resolveEngineSpawnSpec(
