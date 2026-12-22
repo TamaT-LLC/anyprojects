@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   CHAT_SCOPE,
   type Decision,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type ServerFrame,
 } from "@anyprojects/contracts";
+import { resolveMcpBridgeCliPath } from "@anyprojects/mcp-bridge";
+import { forwardUdsRequest } from "@anyprojects/mcp-bridge/cli";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
@@ -20,8 +22,9 @@ import {
 } from "../src/git/pr.js";
 import { hasInflightVerificationForThread } from "../src/orchestrator/evidence.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
-import { buildVerifyScopeRoot, isOsSandboxAvailable } from "../src/verification/sandbox.js";
+import { buildVerifyScopeRoot, resolveSandboxBackend } from "../src/verification/sandbox.js";
 
+const sandboxBackend = await resolveSandboxBackend();
 const tempDirs: string[] = [];
 const activeServers: AnyProjectsServerHandle[] = [];
 
@@ -82,7 +85,7 @@ function writePhase7MockAcpScript(dir: string): string {
   const scriptPath = join(dir, "mock-p7-acp.mjs");
   const script = `
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import {forwardUdsRequest} from ${JSON.stringify(pathToFileURL(resolveMcpBridgeCliPath()).href)};
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -97,34 +100,7 @@ function callMcpTool(name, args) {
   if (!mcpSock || !mcpToken) {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
-    const sock = createConnection(mcpSock);
-    let buf = "";
-    const id = rpcCounter++;
-    sock.setEncoding("utf8");
-    sock.on("connect", () => {
-      sock.write(JSON.stringify({
-        id,
-        token: mcpToken,
-        method: "tools/call",
-        params: { name, arguments: args },
-      }) + "\\n");
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf("\\n");
-      if (nl >= 0) {
-        const line = buf.slice(0, nl);
-        sock.end();
-        try {
-          resolve(JSON.parse(line));
-        } catch {
-          resolve(null);
-        }
-      }
-    });
-    sock.on("error", () => resolve(null));
-  });
+  return forwardUdsRequest(mcpSock,{id:rpcCounter++,token:mcpToken,method:"tools/call",params:{name,arguments:args}}).catch(()=>null);
 }
 
 async function waitForFile(filePath, timeoutMs = 8000) {
@@ -355,18 +331,15 @@ async function waitFor<T>(
 }
 
 /**
- * On hosts without macOS `sandbox-exec`, verification intentionally blocks on an explicit
- * `permission` decision (`reason === "os_sandbox_unavailable"`). Approve only that exact reason
- * over the local operator WS so E2E tests exercise the full flow on Linux CI without relaxing
- * `verification_surface_touched`, `untrusted_thread`, or `full_network_requested` gates.
+ * OS サンドボックスが使えない場合だけ、単独の os_sandbox_unavailable を
+ * ローカルの WebSocket 経由で承認する。他の承認条件は変更しない。
  */
 function attachUnsandboxedAutoApprover(
   server: AnyProjectsServerHandle,
   client: WsClient,
   projectId: string,
-  enabled = !isOsSandboxAvailable(),
 ): () => void {
-  if (!enabled) {
+  if (sandboxBackend !== "unsandboxed") {
     return () => undefined;
   }
   let stopped = false;
@@ -446,53 +419,22 @@ async function expectWsRejected(url: string, headers?: Record<string, string>): 
   });
 }
 
-function callUdsMcpTool(
+async function callUdsMcpTool(
   sockPath: string,
   token: string,
   name: string,
   args: Record<string, unknown>,
 ): Promise<{ readonly isError: boolean; readonly payload: Record<string, unknown> }> {
-  return new Promise((resolve, reject) => {
-    const sock = createConnection(sockPath);
-    let buf = "";
-    sock.setEncoding("utf8");
-    sock.on("connect", () => {
-      sock.write(
-        `${JSON.stringify({
-          id: 1,
-          token,
-          method: "tools/call",
-          params: { name, arguments: args },
-        })}\n`,
-      );
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf("\n");
-      if (nl >= 0) {
-        const parsed = JSON.parse(buf.slice(0, nl)) as {
-          readonly result?: {
-            readonly isError?: boolean;
-            readonly structuredContent?: Record<string, unknown>;
-          };
-          readonly error?: { readonly code: number; readonly message: string };
-        };
-        sock.end();
-        if (parsed.error) {
-          resolve({
-            isError: true,
-            payload: { error: String(parsed.error.code), message: parsed.error.message },
-          });
-          return;
-        }
-        resolve({
-          isError: parsed.result?.isError === true,
-          payload: parsed.result?.structuredContent ?? {},
-        });
-      }
-    });
-    sock.on("error", reject);
+  const { result, error } = await forwardUdsRequest(sockPath, {
+    id: 1,
+    token,
+    method: "tools/call",
+    params: { name, arguments: args },
   });
+  if (error)
+    return { isError: true, payload: { error: String(error.code), message: error.message } };
+  const response = result as { isError?: boolean; structuredContent?: Record<string, unknown> };
+  return { isError: response?.isError === true, payload: response?.structuredContent ?? {} };
 }
 
 afterEach(async () => {
@@ -990,6 +932,9 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       );
       expect(runA1.adoptable).toBe(true);
       expect(runB1.adoptable).toBe(true);
+      expect(runB1.sandboxMode).toBe(
+        sandboxBackend === "unsandboxed" ? "human_approved_unsandboxed" : "os_sandbox",
+      );
 
       const adoptDecA = await waitFor(
         () =>
@@ -1063,9 +1008,8 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       const newMainSha = runGit(repoPath, ["rev-parse", "refs/heads/main"]);
       expect(newMainSha).not.toBe(runA2.baseSha);
 
-      // Sibling Worker B automatically re-verifies against newMainSha when os_sandbox is available!
-      if (!isOsSandboxAvailable()) {
-        // ObserveRepositoryBase intentionally restricts automatic re-verification to os_sandbox runs.
+      // ObserveRepositoryBase は前回の sandboxMode が os_sandbox なら自動で再検証する。
+      if (runB1.sandboxMode === "human_approved_unsandboxed") {
         const reverifyAck = await client.sendCommand("cmd-reverify-b-unsandboxed", {
           type: "RunVerification",
           projectId: "proj-702",
@@ -1079,9 +1023,13 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
             .listVerificationRuns({ threadId: "wb-702", status: "passed" })
             .find((r) => r.baseSha === newMainSha),
         10_000,
-        "Worker B auto-reverify against advanced main",
+        "Worker B re-verification against advanced main",
       );
       expect(runB2.adoptable).toBe(true);
+      // 合格済みだけを数えると、重複してキューに入った手動検証を見落とす。
+      expect(
+        server.mainDb.listVerificationRuns({ threadId: "wb-702" }).map((run) => run.id),
+      ).toEqual([runB1.id, runB2.id]);
 
       // Push `main` to bare `origin` so remote base matches Worker B's verified baseSha, then create & update PR
       runGit(repoPath, ["push", "origin", "main"]);
@@ -1096,7 +1044,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         title: "Worker B PR",
         body: "First PR push",
       });
-      expect(prAck1.t).toBe("command.ack");
+      expect(prAck1.t, JSON.stringify(prAck1)).toBe("command.ack");
       expect(ghCalls.filter((c) => c[0] === "pr" && c[1] === "create")).toHaveLength(1);
       // Local worker branch ref was NOT moved!
       expect(runGit(repoPath, ["rev-parse", `refs/heads/${wtB?.branchName}`])).toBe(
@@ -1129,7 +1077,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         title: "Worker B PR",
         body: "Second PR push",
       });
-      expect(prAck2.t).toBe("command.ack");
+      expect(prAck2.t, JSON.stringify(prAck2)).toBe("command.ack");
       expect(ghCalls.filter((c) => c[0] === "pr" && c[1] === "create")).toHaveLength(1);
       const prHead2 = runGit(repoPath, ["rev-parse", "refs/anyprojects/pr-heads/wb-702"]);
       expect(prHead2).not.toBe(prHead1);
@@ -1142,7 +1090,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
     }
   }, 45_000);
 
-  it.skipIf(!isOsSandboxAvailable())(
+  it.skipIf(sandboxBackend !== "macos-seatbelt")(
     "AC-703: enforces sandbox-exec isolation (blocks local-ws.token & daemon WS port), monorepo surface guard, error non-repair, superseded silence, steer_worker non-reset, and human reset",
     async () => {
       const dataDir = makeShortTempDir("ap7-703-");

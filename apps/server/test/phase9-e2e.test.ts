@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   type ClientFrame,
   COMPANION_E2EE_PROTOCOL,
@@ -13,6 +14,7 @@ import {
   type MediaArtifact,
   type ServerFrame,
 } from "@anyprojects/contracts";
+import { resolveMcpBridgeCliPath } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { createIsolatedGitEnv } from "../src/git/index.js";
@@ -111,7 +113,7 @@ function writePhase9MockAcpScript(dir: string): string {
   const scriptPath = join(dir, "mock-p9-acp.mjs");
   const script = `
 import { mkdirSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import {forwardUdsRequest} from ${JSON.stringify(pathToFileURL(resolveMcpBridgeCliPath()).href)};
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -126,34 +128,7 @@ function callMcpTool(name, args) {
   if (!mcpSock || !mcpToken) {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
-    const sock = createConnection(mcpSock);
-    let buf = "";
-    const id = rpcCounter++;
-    sock.setEncoding("utf8");
-    sock.on("connect", () => {
-      sock.write(JSON.stringify({
-        id,
-        token: mcpToken,
-        method: "tools/call",
-        params: { name, arguments: args },
-      }) + "\\n");
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf("\\n");
-      if (nl >= 0) {
-        const line = buf.slice(0, nl);
-        sock.end();
-        try {
-          resolve(JSON.parse(line));
-        } catch {
-          resolve(null);
-        }
-      }
-    });
-    sock.on("error", () => resolve(null));
-  });
+  return forwardUdsRequest(mcpSock,{id:rpcCounter++,token:mcpToken,method:"tools/call",params:{name,arguments:args}}).catch(()=>null);
 }
 
 rl.on("line", async (line) => {

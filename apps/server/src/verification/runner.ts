@@ -33,7 +33,11 @@ import {
 import { GitHubPrService } from "../git/pr.js";
 import { normalizeBranchName } from "../git/worktree.js";
 import { MediaCasStore } from "../media/cas-store.js";
-import { isOsSandboxAvailable, runCommandsInVerificationSandbox } from "./sandbox.js";
+import {
+  resolveSandboxBackend,
+  runCommandsInVerificationSandbox,
+  sandboxApprovalReason,
+} from "./sandbox.js";
 import { computeTestDeltaSummary } from "./test-delta.js";
 
 const execFileAsync = promisify(execFile);
@@ -848,7 +852,8 @@ export class VerificationRunner {
     }
 
     // Step 4: Check approval gate BEFORE running any command
-    const osSandboxAvailable = isOsSandboxAvailable(options.osSandboxAvailableOverride);
+    const backend = await resolveSandboxBackend(options.osSandboxAvailableOverride);
+    const osSandboxAvailable = backend !== "unsandboxed";
     const sandboxMode: VerificationSandboxMode = osSandboxAvailable
       ? "os_sandbox"
       : "human_approved_unsandboxed";
@@ -884,12 +889,11 @@ export class VerificationRunner {
         approvedSnapshot.baseSha === null ||
         approvedSnapshot.baseSha === baseSha);
 
-    const reason = approvalReasons.join(",");
+    const reason = sandboxApprovalReason(backend, approvalReasons);
     const approvalSatisfied =
       approvalMatchesSnapshot &&
-      (approvedSnapshot.reasons === undefined ||
-        approvedSnapshot.reasons === null ||
-        approvedSnapshot.reasons === reason);
+      (approvedSnapshot.reasons === reason ||
+        (backend === "unsandboxed" && approvedSnapshot.reasons == null));
 
     if (approvalReasons.length > 0 && !approvalSatisfied) {
       await options.onApprovalRequired?.({

@@ -277,7 +277,7 @@ rl.on("line", async (line) => {
       event: "session_new",
       mcpServerNames: servers.map((s) => s.name),
       hasCapToken: Boolean(
-        capturedMcpServer?.env?.some((e) => e.name === "ANYPROJECTS_CAP_TOKEN" && e.value.length === 64),
+        capturedMcpServer?.env?.some((e) => e.name === "ANYPROJECTS_CAP_TOKEN" && /^[a-f0-9]{32}.[a-f0-9]{64}$/.test(e.value)),
       ),
     });
     send({

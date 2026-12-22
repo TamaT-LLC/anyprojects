@@ -14,6 +14,7 @@ import {
   type InboxNotificationPointer,
   inferModelFamily,
   isAvailabilityErrorKind,
+  isWindowsNamedPipePath,
   MAX_ARTIFACTS_PER_SOURCE,
   MAX_SOURCE_TOTAL_ARTIFACT_BYTES,
   type McpUdsRequest,
@@ -39,6 +40,7 @@ import {
   type WorkerIntentRole,
   type WorkerWorkClass,
 } from "@anyprojects/contracts";
+import { AUTH_LINE_BYTES, ServerHandshake } from "@anyprojects/contracts/ipc-auth";
 import {
   ANYPROJECTS_MCP_PROTOCOL_VERSION,
   ANYPROJECTS_MCP_SERVER_NAME,
@@ -75,6 +77,7 @@ import {
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
 import { ensurePrivateDir } from "../security/private-dir.js";
+import { isControlKeyName, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 
 const JSONRPC_INVALID_REQUEST = -32600;
 const JSONRPC_METHOD_NOT_FOUND = -32601;
@@ -132,6 +135,8 @@ export interface PendingWorkerLaunchRequest {
 }
 
 export interface UdsMcpServerOptions {
+  readonly authTimeoutMs?: number;
+  readonly platform?: NodeJS.Platform;
   readonly sockPath: string;
   readonly mainDb: MainDb;
   readonly commandQueue: CommandQueue;
@@ -210,8 +215,8 @@ function optionalBoundedInt(
   return val;
 }
 
-function hasGitSegment(relativePath: string): boolean {
-  return relativePath.split("/").includes(".git");
+function hasProtectedSegment(relativePath: string): boolean {
+  return relativePath.split("/").some((part) => part === ".git" || isControlKeyName(part));
 }
 
 function hasHiddenSegment(relativePath: string): boolean {
@@ -504,7 +509,7 @@ export function validateUdsSocketPathLength(
   sockPath: string,
   platform: NodeJS.Platform = process.platform,
 ): void {
-  if (platform === "win32") {
+  if (isWindowsNamedPipePath(sockPath) || platform === "win32") {
     return;
   }
   const maxBytes = platform === "darwin" ? 103 : 107;
@@ -539,6 +544,9 @@ export class UdsMcpServer {
   private readonly nextId: () => string;
   private readonly now: () => number;
 
+  private readonly legacyAllowed: boolean;
+  private readonly authTimeoutMs: number | undefined;
+  private readonly grantsById = new Map<string, CapabilityTokenGrant>();
   private readonly tokens = new Map<string, CapabilityTokenGrant>();
   private readonly tokensByThread = new Map<string, Set<string>>();
   private readonly activeSockets = new Set<Socket>();
@@ -547,6 +555,11 @@ export class UdsMcpServer {
 
   constructor(options: UdsMcpServerOptions) {
     this.sockPath = options.sockPath;
+    this.legacyAllowed =
+      process.platform !== "win32" &&
+      options.platform !== "win32" &&
+      !isWindowsNamedPipePath(options.sockPath);
+    this.authTimeoutMs = options.authTimeoutMs;
     this.mainDb = options.mainDb;
     this.commandQueue = options.commandQueue;
     this.gitWorktree = options.gitWorktree;
@@ -613,7 +626,8 @@ export class UdsMcpServer {
     readonly trustLevel?: TrustLevel;
     readonly turnId?: string | null;
   }): CapabilityTokenGrant {
-    const token = randomBytes(32).toString("hex");
+    const id = randomBytes(16).toString("hex");
+    const token = `${id}.${randomBytes(32).toString("hex")}`;
     const inferredIntentRole =
       params.workerIntentRole ??
       (params.role === "worker" &&
@@ -630,6 +644,7 @@ export class UdsMcpServer {
       turnId: params.turnId ?? null,
       createdAt: this.now(),
     };
+    this.grantsById.set(id, grant);
     this.tokens.set(token, grant);
     const set = this.tokensByThread.get(params.threadId) ?? new Set<string>();
     set.add(token);
@@ -685,6 +700,7 @@ export class UdsMcpServer {
     if (!grant) {
       return;
     }
+    this.grantsById.delete(token.slice(0, 32));
     this.tokens.delete(token);
     const set = this.tokensByThread.get(grant.threadId);
     if (set) {
@@ -701,6 +717,7 @@ export class UdsMcpServer {
       return;
     }
     for (const token of set) {
+      this.grantsById.delete(token.slice(0, 32));
       this.tokens.delete(token);
     }
     this.tokensByThread.delete(threadId);
@@ -711,7 +728,7 @@ export class UdsMcpServer {
       return;
     }
     validateUdsSocketPathLength(this.sockPath);
-    if (existsSync(this.sockPath)) {
+    if (!isWindowsNamedPipePath(this.sockPath) && existsSync(this.sockPath)) {
       await rm(this.sockPath, { force: true });
     }
 
@@ -727,7 +744,7 @@ export class UdsMcpServer {
       });
     });
 
-    await chmod(this.sockPath, 0o600);
+    if (!isWindowsNamedPipePath(this.sockPath)) await chmod(this.sockPath, 0o600);
     this.server = server;
   }
 
@@ -736,6 +753,7 @@ export class UdsMcpServer {
       return;
     }
     this.closed = true;
+    this.grantsById.clear();
     this.tokens.clear();
     this.tokensByThread.clear();
     for (const socket of this.activeSockets) {
@@ -750,7 +768,7 @@ export class UdsMcpServer {
         srv.close(() => resolve());
       });
     }
-    if (existsSync(this.sockPath)) {
+    if (!isWindowsNamedPipePath(this.sockPath) && existsSync(this.sockPath)) {
       await rm(this.sockPath, { force: true });
     }
   }
@@ -869,6 +887,19 @@ export class UdsMcpServer {
       }
     };
 
+    let boundToken: string | undefined;
+    const auth = new ServerHandshake({
+      channel: "mcp",
+      lookup: (id) => {
+        const grant = this.grantsById.get(id);
+        return grant ? Buffer.from(grant.token.slice(33), "hex") : undefined;
+      },
+      write: (line) => socket.write(line),
+      expire: () => socket.destroy(),
+      timeoutMs: this.authTimeoutMs,
+    });
+    socket.once("close", () => auth.close());
+    const limit = () => (boundToken ? MAX_LINE_BYTES : AUTH_LINE_BYTES);
     const processLine = async (rawLine: string): Promise<void> => {
       const line = rawLine.trim();
       if (line.length === 0) {
@@ -893,7 +924,9 @@ export class UdsMcpServer {
       if (
         !isPlainRecord(parsed) ||
         typeof parsed["method"] !== "string" ||
-        typeof parsed["token"] !== "string"
+        (boundToken
+          ? "token" in parsed
+          : typeof parsed["token"] !== "string" || parsed["token"].includes("."))
       ) {
         writeLine({
           id: isPlainRecord(parsed) ? (parsed["id"] ?? null) : null,
@@ -909,7 +942,7 @@ export class UdsMcpServer {
           parsed["id"] === null
             ? parsed["id"]
             : null,
-        token: parsed["token"],
+        token: boundToken ?? String(parsed["token"]),
         method: parsed["method"] as McpUdsRequest["method"],
         ...(isPlainRecord(parsed["params"]) ? { params: parsed["params"] } : {}),
       };
@@ -926,7 +959,7 @@ export class UdsMcpServer {
         if (nl === -1) {
           const tail = offset === 0 ? chunk : chunk.subarray(offset);
           pendingBytes += tail.byteLength;
-          if (pendingBytes > MAX_LINE_BYTES) {
+          if (pendingBytes > limit()) {
             pendingChunks.length = 0;
             pendingBytes = 0;
             writeLine({
@@ -942,7 +975,7 @@ export class UdsMcpServer {
         const seg = chunk.subarray(offset, nl);
         let line: string;
         if (pendingChunks.length === 0) {
-          if (seg.byteLength > MAX_LINE_BYTES) {
+          if (seg.byteLength > limit()) {
             writeLine({
               id: null,
               error: { code: JSONRPC_INVALID_REQUEST, message: "Request frame exceeds max size" },
@@ -953,7 +986,7 @@ export class UdsMcpServer {
           line = seg.toString("utf8");
         } else {
           const totalLen = pendingBytes + seg.byteLength;
-          if (totalLen > MAX_LINE_BYTES) {
+          if (totalLen > limit()) {
             pendingChunks.length = 0;
             pendingBytes = 0;
             writeLine({
@@ -969,6 +1002,22 @@ export class UdsMcpServer {
           pendingBytes = 0;
         }
         offset = nl + 1;
+        if (!boundToken) {
+          const result = auth.receive(line);
+          if (result === "denied" || (result === "legacy" && !this.legacyAllowed)) {
+            writeLine({
+              kind: "auth.error",
+              v: 2,
+              error: { code: JSONRPC_UNAUTHORIZED, message: "Unauthorized" },
+            });
+            socket.destroySoon();
+            return;
+          }
+          if (result !== "legacy") {
+            if (result !== "pending") boundToken = this.grantsById.get(result.keyId)?.token;
+            continue;
+          }
+        }
         void processLine(line);
       }
     });
@@ -2451,6 +2500,9 @@ export class UdsMcpServer {
 
     const normalizedSubpath = normalizeVerifiedRelativePath(trimmedSubpath);
     if (!normalizedSubpath) {
+      if (trimmedSubpath.split("/").some(isControlKeyName)) {
+        throw new OrchestratorError("FORBIDDEN", SECRET_PATH_DENIAL);
+      }
       throw new Error(
         `Invalid argument "path": expected repository-relative path without traversal`,
       );
@@ -2557,7 +2609,7 @@ export class UdsMcpServer {
       const fullRel = target.normalizedSubpath
         ? `${target.normalizedSubpath}/${entry.relativePath}`
         : entry.relativePath;
-      if (hasGitSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+      if (hasProtectedSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
         continue;
       }
       if (files.length >= maxEntries) {
@@ -2628,7 +2680,7 @@ export class UdsMcpServer {
         const fullRel = target.normalizedSubpath
           ? `${target.normalizedSubpath}/${entry.relativePath}`
           : entry.relativePath;
-        if (hasGitSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+        if (hasProtectedSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
           continue;
         }
         candidateRelPaths.push(fullRel);
@@ -3178,6 +3230,9 @@ export class UdsMcpServer {
     }
     const normalizedRelPath = normalizeVerifiedRelativePath(rawPath);
     if (!normalizedRelPath) {
+      if (rawPath.split("/").some(isControlKeyName)) {
+        throw new OrchestratorError("FORBIDDEN", SECRET_PATH_DENIAL);
+      }
       return {
         ok: false,
         errorCode: "INVALID_REQUEST",

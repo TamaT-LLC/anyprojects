@@ -14,6 +14,7 @@ import { isCurrentLocalFolder } from "../git/worktree.js";
 import { detectVerifiedMediaMime, extractImageDimensionsFromBuffer } from "../media/magic-mime.js";
 import { resolveThreadTrustLevel } from "../orchestrator/evidence.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
+import { isWithinDirectory } from "../security/secret-paths.js";
 
 type OpenAction = Extract<FilePreviewAction, { kind: "open" }>;
 type PreviewState = Pick<OrchestratorState, "repositories" | "threads" | "worktrees" | "turns">;
@@ -310,6 +311,8 @@ export async function readProjectFile(
     if ((await lstat(root)).isSymbolicLink()) return forbidden;
     const rootReal = await realpath(root);
     const candidate = join(rootReal, relativePath);
+    if (dataDir && isWithinDirectory(candidate, join(await realpath(dataDir), "secrets")))
+      return { kind: "unavailable", reason: "protected" };
     const before = await lstat(candidate, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || (await realpath(candidate)) !== candidate)
       return forbidden;

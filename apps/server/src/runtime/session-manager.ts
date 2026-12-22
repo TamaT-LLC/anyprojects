@@ -131,6 +131,11 @@ import {
   type RehydrationReason,
   type SlashCommandClassificationOptions,
 } from "../prompt/composer.js";
+import {
+  isControlKeyName,
+  isWithinDirectory,
+  SECRET_PATH_DENIAL,
+} from "../security/secret-paths.js";
 import { type ApprovedVerificationSnapshot, VerificationRunner } from "../verification/runner.js";
 import { resolveRealpathOrAncestor } from "../verification/sandbox.js";
 import type { WsGateway } from "../ws/gateway.js";
@@ -526,14 +531,18 @@ const CANDIDATE_PATH_KEYS: readonly string[] = [
   "sourcePath",
   "destPath",
 ];
+const PROTECTED_PATH_KEYS = [...CANDIDATE_PATH_KEYS, "TargetFile", "AbsolutePath", "SearchPath"];
 
-function extractCandidatePathsFromRawInput(rawInput: unknown): string[] {
+function extractCandidatePathsFromRawInput(
+  rawInput: unknown,
+  keys = CANDIDATE_PATH_KEYS,
+): string[] {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
     return [];
   }
   const rec = rawInput as Record<string, unknown>;
   const paths: string[] = [];
-  for (const key of CANDIDATE_PATH_KEYS) {
+  for (const key of keys) {
     const val = rec[key];
     if (typeof val === "string") {
       const trimmed = val.trim();
@@ -698,7 +707,11 @@ function areCommandRawInputPathsWithinWorktree(rawInput: unknown, worktreePath: 
   return true;
 }
 
-export type PermissionPolicyOutcome = "auto_allow" | "deny_coordinator" | "escalate";
+export type PermissionPolicyOutcome =
+  | "deny_secret"
+  | "auto_allow"
+  | "deny_coordinator"
+  | "escalate";
 
 function isLocalWorktreeCommand(rawInput: unknown, worktree: string): boolean {
   const inspection = inspectCommandForAutoWorktree(rawInput);
@@ -736,30 +749,104 @@ function isLocalWorktreeCommand(rawInput: unknown, worktree: string): boolean {
   }
 }
 
-/** 担当外フォルダだけを保護する。外部通信や他の作業領域へのアクセスは制限しない。 */
+// grep/rg の検索式はファイル名と同じ文字列でもパスではない。-f の引数はファイル。
+function commandPathOperands(words: readonly string[]): readonly string[] {
+  const [command, ...args] = words;
+  if (!command) return words;
+  const name = basename(command);
+  if (name === "echo" || name === "printf") return [command];
+  if (name === "git" && args[0] === "grep") return [command, ...commandPathOperands(args)];
+  if (!["grep", "egrep", "fgrep", "rg"].includes(name)) return words;
+  let needsPattern = true;
+  let options = true;
+  const paths: string[] = [command];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === undefined) continue;
+    if (options && arg === "--files") {
+      needsPattern = false;
+      continue;
+    }
+    if (options && arg === "--") {
+      options = false;
+      continue;
+    }
+    if (
+      options &&
+      /^(?:-[ABCm]|--(?:before-context|after-context|context|max-count|include|exclude|exclude-dir))$/.test(
+        arg,
+      )
+    ) {
+      i++;
+      continue;
+    }
+    if (options && name === "rg" && /^(?:-[gtT]|--(?:glob|iglob|type|type-not))$/.test(arg)) {
+      i++;
+      continue;
+    }
+    if (options && (arg === "-e" || arg === "--regexp")) {
+      needsPattern = false;
+      i++;
+      continue;
+    }
+    if (options && (arg.startsWith("--regexp=") || arg.startsWith("-e"))) {
+      needsPattern = false;
+      continue;
+    }
+    if (options && (arg === "-f" || arg === "--file")) {
+      needsPattern = false;
+      const file = args[++i];
+      if (file) paths.push(file);
+      continue;
+    }
+    if (options && (arg.startsWith("--file=") || arg.startsWith("-f"))) {
+      needsPattern = false;
+      paths.push(arg.slice(arg.startsWith("--file=") ? 7 : 2));
+      continue;
+    }
+    if (options && arg.startsWith("-")) {
+      paths.push(arg);
+      continue;
+    }
+    if (needsPattern) {
+      needsPattern = false;
+      continue;
+    }
+    paths.push(arg);
+  }
+  return paths;
+}
+
+/** 明示されたファイル・コマンドのパスだけを調べ、編集本文や検索語には触れない。 */
 function targetsProtectedFolder(
   rawInput: unknown,
   execute: boolean,
   worktreePath: string | null,
   roots: readonly string[],
+  protectControlKey = false,
 ): boolean {
   const cache = new Map<string, string>();
   const protectedPaths = roots.map((root) => canonicalizeForBoundaryCheck(root, cache));
   const targetPath = (path: string, base: string | null) => {
     if (path === "~" || path.startsWith("~/")) return join(homedir(), path.slice(1));
-    return base ? resolve(base, path) : isAbsolute(path) ? resolve(path) : null;
+    return base
+      ? resolve(base, path)
+      : isAbsolute(path) || (protectControlKey && isControlKeyName(basename(path)))
+        ? resolve(path)
+        : null;
   };
   const protectedTarget = (path: string | null) => {
     if (!path) return false;
     // シンボリックリンクそのものの移動・削除と、リンク経由の書き込みの両方を検査する。
     const entry = join(canonicalizeForBoundaryCheck(dirname(path), cache), basename(path));
     const canonical = canonicalizeForBoundaryCheck(path, cache);
+    if (
+      protectControlKey &&
+      (isControlKeyName(basename(entry)) || isControlKeyName(basename(canonical)))
+    )
+      return true;
     return protectedPaths.some(
-      (root) =>
-        entry === root ||
-        entry.startsWith(`${root}/`) ||
-        canonical === root ||
-        canonical.startsWith(`${root}/`),
+      (root) => isWithinDirectory(entry, root) || isWithinDirectory(canonical, root),
     );
   };
   const { cwds, segments } = execute ? explicitCommandPaths(rawInput) : { cwds: [], segments: [] };
@@ -769,13 +856,14 @@ function targetsProtectedFolder(
     if (protectedTarget(cwd)) return true;
   }
   if (
-    extractCandidatePathsFromRawInput(rawInput).some((path) =>
+    extractCandidatePathsFromRawInput(rawInput, PROTECTED_PATH_KEYS).some((path) =>
       protectedTarget(targetPath(path, cwd)),
     )
   )
     return true;
   for (const { words, redirects } of segments) {
-    for (const arg of [...words, ...redirects]) {
+    const operands = protectControlKey ? commandPathOperands(words) : words;
+    for (const arg of [...operands, ...redirects]) {
       const path = arg.replace(/^(?:--?[\w-]+|\w+)=|^-[a-zA-Z](?=\/)/, "");
       if (!path || /^[a-z][a-z0-9+.-]*:\/\//i.test(path)) continue;
       if (protectedTarget(targetPath(path, cwd))) return true;
@@ -796,6 +884,8 @@ export function evaluatePermissionPolicy(params: {
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
   readonly protectedFolderRoots?: readonly string[];
+  readonly secretsDir?: string;
+  readonly toolCwd?: string;
   readonly readOnly?: boolean;
   /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
   readonly trustLevel?: TrustLevel;
@@ -809,6 +899,17 @@ export function evaluatePermissionPolicy(params: {
     ...(params.mcpServer !== undefined ? { mcpServer: params.mcpServer } : {}),
     hasExplicitToolName,
   });
+
+  if (
+    targetsProtectedFolder(
+      params.rawInput,
+      params.toolKind === "execute",
+      params.toolCwd ?? params.worktreePath,
+      params.secretsDir ? [params.secretsDir] : [],
+      true,
+    )
+  )
+    return "deny_secret";
 
   if (isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName)) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
@@ -1318,7 +1419,7 @@ export class SessionManager {
     workspaceDir: string,
   ): Promise<string | null> {
     try {
-      const live = await computeLiveWorkspaceManifest(workspaceDir);
+      const live = await computeLiveWorkspaceManifest(workspaceDir, this.dataDir);
       this.updateLiveManifestSha256(threadId, live.manifestSha256);
       return live.manifestSha256;
     } catch {
@@ -7411,6 +7512,8 @@ export class SessionManager {
         const policy = attachmentViolation
           ? "deny_coordinator"
           : evaluatePermissionPolicy({
+              secretsDir: join(this.dataDir, "secrets"),
+              toolCwd: session.cwd,
               permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
               role,
               toolName: event.toolName,
@@ -7438,7 +7541,7 @@ export class SessionManager {
           break;
         }
 
-        if (policy === "deny_coordinator") {
+        if (policy === "deny_coordinator" || policy === "deny_secret") {
           session.client.resolvePermission(event.requestId, { decision: "denied" });
           const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
           await this.commandQueue.enqueue({
@@ -7450,7 +7553,10 @@ export class SessionManager {
               threadId,
               turnId,
               kind: "disallowed_tool",
-              detail: `Mechanically denied ${subject} tool "${event.toolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput)}`,
+              detail:
+                policy === "deny_secret"
+                  ? SECRET_PATH_DENIAL
+                  : `Mechanically denied ${subject} tool "${event.toolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput)}`,
             },
           });
           break;

@@ -4,6 +4,7 @@ import { type FileHandle, lstat, mkdir, open, readdir, realpath, unlink } from "
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { MAX_VIDEO_ARTIFACT_BYTES, type MediaKind } from "@anyprojects/contracts";
 import { ulid } from "ulid";
+import { isControlKeyName, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import { detectVerifiedMediaMime, extractImageDimensionsFromHandle } from "./magic-mime.js";
 
 export const DEFAULT_TRAVERSAL_MAX_DEPTH = 8;
@@ -116,7 +117,14 @@ export function normalizeVerifiedRelativePath(rawPath: string): string | null {
   }
   const segments = trimmed.split("/");
   if (
-    segments.some((seg) => seg.length === 0 || seg === "." || seg === ".." || seg.includes("\0"))
+    segments.some(
+      (seg) =>
+        isControlKeyName(seg) ||
+        seg.length === 0 ||
+        seg === "." ||
+        seg === ".." ||
+        seg.includes("\0"),
+    )
   ) {
     return null;
   }
@@ -168,7 +176,9 @@ export async function openVerifiedFile(options: {
     return {
       ok: false,
       reason: "invalid_path",
-      message: `Invalid relative artifact path: ${JSON.stringify(options.relativePath)}`,
+      message: options.relativePath.split("/").some(isControlKeyName)
+        ? SECRET_PATH_DENIAL
+        : `Invalid relative artifact path: ${JSON.stringify(options.relativePath)}`,
     };
   }
 

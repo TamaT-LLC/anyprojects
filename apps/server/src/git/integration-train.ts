@@ -17,8 +17,14 @@ import {
   type VerificationSandboxMode,
 } from "@anyprojects/contracts";
 import { MediaCasStore } from "../media/cas-store.js";
+import { overlapsDaemonSecrets, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import type { ApprovedVerificationSnapshot } from "../verification/runner.js";
-import { isOsSandboxAvailable, runCommandsInVerificationSandbox } from "../verification/sandbox.js";
+import {
+  resolveRealpathOrAncestor,
+  resolveSandboxBackend,
+  runCommandsInVerificationSandbox,
+  sandboxApprovalReason,
+} from "../verification/sandbox.js";
 import { computeTestDeltaSummary } from "../verification/test-delta.js";
 import {
   buildPrHeadRefName,
@@ -395,6 +401,29 @@ export class IntegrationTrainService {
         conflictingThreadId: null,
         conflictingFiles: [],
         errorKind: "no_commands_for_stage",
+      };
+    }
+
+    const realDataDir = resolveRealpathOrAncestor(input.dataDir);
+    const roots = [repoPath, ...input.members.map((member) => member.worktreePath)];
+    if (
+      roots.some(
+        (root) => root && overlapsDaemonSecrets(resolveRealpathOrAncestor(root), realDataDir),
+      )
+    ) {
+      return {
+        status: "error",
+        adoptable: false,
+        trainRef: null,
+        baseRef: null,
+        baseSha: null,
+        combinedTreeHash: null,
+        verifiedCommitSha: null,
+        verificationRun: null,
+        conflictingThreadId: null,
+        conflictingFiles: [],
+        errorKind: "protected_secret_path",
+        detail: SECRET_PATH_DENIAL,
       };
     }
 
@@ -920,7 +949,8 @@ export class IntegrationTrainService {
     }
 
     const { testDelta } = deltaRes;
-    const osSandboxAvailable = isOsSandboxAvailable(input.osSandboxAvailableOverride);
+    const backend = await resolveSandboxBackend(input.osSandboxAvailableOverride);
+    const osSandboxAvailable = backend !== "unsandboxed";
     const sandboxMode: VerificationSandboxMode = osSandboxAvailable
       ? "os_sandbox"
       : "human_approved_unsandboxed";
@@ -953,12 +983,11 @@ export class IntegrationTrainService {
         approvedSnapshot.baseSha === null ||
         approvedSnapshot.baseSha === baseSha);
 
-    const reason = approvalReasons.join(",");
+    const reason = sandboxApprovalReason(backend, approvalReasons);
     const approvalSatisfied =
       approvalMatchesSnapshot &&
-      (approvedSnapshot.reasons === undefined ||
-        approvedSnapshot.reasons === null ||
-        approvedSnapshot.reasons === reason);
+      (approvedSnapshot.reasons === reason ||
+        (backend === "unsandboxed" && approvedSnapshot.reasons == null));
 
     if (approvalReasons.length > 0 && !approvalSatisfied) {
       await input.onApprovalRequired?.({
@@ -1076,6 +1105,7 @@ export class IntegrationTrainService {
       conflictingThreadId: null,
       conflictingFiles: [],
       errorKind: execRes.errorKind,
+      ...(execRes.errorKind === "protected_secret_path" ? { detail: SECRET_PATH_DENIAL } : {}),
       ...(harvestedMedia.length > 0 ? { harvestedMedia } : {}),
       ...(harvestWarnings.length > 0 ? { harvestWarnings } : {}),
     };
