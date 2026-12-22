@@ -19,6 +19,14 @@ import path from "node:path";
 import { build } from "esbuild";
 
 export const REQUIRED_ACP_BINS = ["claude-agent-acp", "codex-acp"];
+export const DESKTOP_BUNDLE_FILES = [
+  "server/cli.js",
+  "server/bridge-cli.js",
+  "desktop/main.js",
+  "desktop/preload.cjs",
+];
+export const ESM_REQUIRE_BANNER =
+  'import { createRequire as __anyprojectsBannerCreateRequire } from "node:module"; const require = __anyprojectsBannerCreateRequire(import.meta.url);';
 const MIN_ADAPTER_NODE_MAJOR = 22;
 
 function quotePosixSingle(value) {
@@ -245,6 +253,57 @@ function stageAcpAdapters(run, tmpDir, appDir, platform) {
   renameSync(deployedNodeModules, path.join(appDir, "node_modules"));
 }
 
+export function verifyDesktopBundles(dir, stdio = "inherit") {
+  const pkgJsonPath = path.join(dir, "package.json");
+  if (!existsSync(pkgJsonPath)) {
+    writeFileSync(pkgJsonPath, JSON.stringify({ type: "module" }));
+  } else {
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+    if (pkg.type !== "module") {
+      throw new Error(
+        `デスクトップバンドル出力先は type="module" である必要があります: ${pkgJsonPath}`,
+      );
+    }
+  }
+  for (const file of DESKTOP_BUNDLE_FILES) {
+    execFileSync(process.execPath, ["--check", path.join(dir, file)], { stdio });
+  }
+}
+
+export async function bundleDesktop(dir, rootDir = process.cwd()) {
+  const options = {
+    bundle: true,
+    platform: "node",
+    target: "node24",
+    external: ["electron", "better-sqlite3"],
+    absWorkingDir: rootDir,
+  };
+  await build({
+    ...options,
+    entryPoints: {
+      "desktop/main": "apps/desktop/src/electron-main.ts",
+      "server/cli": "apps/server/src/cli.ts",
+      "server/bridge-cli": "apps/mcp-bridge/src/bridge-cli.ts",
+    },
+    outdir: dir,
+    format: "esm",
+    banner: {
+      js: ESM_REQUIRE_BANNER,
+    },
+  });
+  await build({
+    ...options,
+    stdin: {
+      contents:
+        'import { exposeDesktopBridge } from "./apps/desktop/src/preload.ts"; const { contextBridge, ipcRenderer } = require("electron"); exposeDesktopBridge(contextBridge, ipcRenderer);',
+      resolveDir: rootDir,
+    },
+    format: "cjs",
+    outfile: path.join(dir, "desktop/preload.cjs"),
+  });
+  verifyDesktopBundles(dir);
+}
+
 export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
   const copy = (src, dest) =>
     cpSync(src, path.join(dir, dest), {
@@ -269,35 +328,7 @@ export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
   );
   const { version: pkgVersion } = JSON.parse(readFileSync("apps/desktop/package.json", "utf8"));
   const version = process.env.RELEASE_VERSION?.trim() || pkgVersion;
-  const options = {
-    bundle: true,
-    platform: "node",
-    target: "node24",
-    external: ["electron", "better-sqlite3"],
-  };
-  await build({
-    ...options,
-    entryPoints: {
-      "desktop/main": "apps/desktop/src/electron-main.ts",
-      "server/cli": "apps/server/src/cli.ts",
-      "server/bridge-cli": "apps/mcp-bridge/src/bridge-cli.ts",
-    },
-    outdir: dir,
-    format: "esm",
-    banner: {
-      js: 'import {createRequire} from "node:module"; const require=createRequire(import.meta.url);',
-    },
-  });
-  await build({
-    ...options,
-    stdin: {
-      contents:
-        'import { exposeDesktopBridge } from "./apps/desktop/src/preload.ts"; const { contextBridge, ipcRenderer } = require("electron"); exposeDesktopBridge(contextBridge, ipcRenderer);',
-      resolveDir: process.cwd(),
-    },
-    format: "cjs",
-    outfile: path.join(dir, "desktop/preload.cjs"),
-  });
+  await bundleDesktop(dir, process.cwd());
   const hash = createHash("sha256");
   if (platform === "linux") hash.update(version).update("\0").update(process.arch).update("\0");
   if (platform === "win32") {
@@ -315,7 +346,7 @@ export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
     .filter((entry) => entry.isFile())
     .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)))
     .sort();
-  for (const file of ["server/cli.js", "desktop/main.js", "desktop/preload.cjs", ...webFiles]) {
+  for (const file of [...DESKTOP_BUNDLE_FILES, ...webFiles]) {
     hash.update(file).update("\0");
     hash.update(
       createHash("sha256")

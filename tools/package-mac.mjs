@@ -188,6 +188,18 @@ async function smokeTest(app, packagedAppDir, { requireHardenedRuntime = false }
     stdio: "inherit",
     timeout: 30000,
   });
+  const serverHelp = execFileSync(
+    path.join(app, "Contents", "MacOS", "AnyProjects"),
+    [path.join(packagedAppDir, "server", "cli.js"), "--help"],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      encoding: "utf8",
+      timeout: 30000,
+    },
+  );
+  if (!serverHelp.includes("AnyProjects server")) {
+    throw new Error(`server/cli.js --help の実行に失敗しました: ${serverHelp}`);
+  }
   const shim = path.join(packagedAppDir, "native-bin", "process-shim");
   const child = spawn(shim, ["--lifeline-fd", "3", "--", "/usr/bin/true"], {
     stdio: ["ignore", "inherit", "inherit", "pipe"],

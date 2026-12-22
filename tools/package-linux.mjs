@@ -132,6 +132,11 @@ Terminal=false
       ],
       { cwd: root, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: "inherit" },
     );
+    execFileSync(
+      path.join(root, "AnyProjects"),
+      [path.join(root, "resources/app/server/cli.js"), "--help"],
+      { cwd: root, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: "inherit" },
+    );
     const base = path.resolve("release", `AnyProjects-${version}-linux-${arch}`);
     run("tar", "-czf", base + ".tar.gz", "-C", tmp, "AnyProjects");
     if (appImage) {
