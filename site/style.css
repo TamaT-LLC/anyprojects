@@ -1,0 +1,191 @@
+:root {
+  color-scheme: dark;
+  font:
+    106% / 1.8 system-ui,
+    sans-serif;
+  color: #c7d0df;
+  background: #090d14;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: auto;
+  background: radial-gradient(ellipse 65rem 36rem at 75% 0, #12233c, transparent);
+  min-height: 100vh;
+  overflow-wrap: anywhere;
+}
+header,
+footer,
+nav,
+.brand,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 1.4rem;
+  flex-wrap: wrap;
+}
+header,
+footer,
+main {
+  margin: auto;
+  width: min(90%, 65rem);
+}
+header,
+footer {
+  justify-content: space-between;
+  padding: 1.3rem 0;
+  font-size: 0.9rem;
+}
+header {
+  border-bottom: 1px solid #a9ccff26;
+}
+footer {
+  border-top: 1px solid #a9ccff26;
+  color: #94a5bc;
+}
+a {
+  color: #8edcff;
+  text-underline-offset: 0.22em;
+}
+.brand {
+  gap: 0.55rem;
+  color: #fff;
+  text-decoration: none;
+  font-size: 1.08rem;
+  letter-spacing: -0.04em;
+  font-weight: 700;
+}
+nav a {
+  color: #cdddf0;
+  text-decoration: none;
+}
+a:hover {
+  color: white;
+}
+a:focus-visible {
+  outline: 3px solid #f9ba71;
+  outline-offset: 4px;
+}
+nav a:hover {
+  text-decoration: underline;
+}
+article {
+  max-width: 43rem;
+  margin: 4rem auto 6rem;
+}
+h1,
+h2,
+h3 {
+  line-height: 1.32;
+  color: #f5f8ff;
+  text-wrap: balance;
+  letter-spacing: -0.03em;
+}
+h1 {
+  font-size: clamp(1.8rem, 5vw, 3rem);
+  margin: 0.35em 0;
+}
+h2 {
+  margin: 2.3em 0 0.7em;
+  font-size: 1.42rem;
+}
+h3 {
+  font-size: 1.05rem;
+  margin: 1.8rem 0 0.2rem;
+}
+p {
+  margin: 0.6em 0 1.2em;
+}
+li + li {
+  margin-top: 0.6rem;
+}
+ol,
+ul {
+  padding-left: 1.45em;
+}
+li::marker,
+.kicker {
+  color: #79cfff;
+}
+.kicker {
+  font:
+    600 0.82rem ui-monospace,
+    monospace;
+  letter-spacing: 0.09em;
+}
+.hero {
+  display: grid;
+  grid-template-columns: 3fr 2fr;
+  gap: 4%;
+  align-items: center;
+  padding: clamp(3rem, 9vw, 7rem) 0;
+}
+.hero h1 {
+  font-size: clamp(2.2rem, 5vw, 3.8rem);
+  line-height: 1.21;
+  letter-spacing: -0.055em;
+}
+.hero h1 span {
+  color: #8fdaff;
+}
+.hero p {
+  max-width: 32rem;
+}
+.actions {
+  margin-top: 2rem;
+  font-size: 0.96rem;
+}
+.primary {
+  background: #9ddfff;
+  color: #071a28;
+  padding: 0.65rem 1.15rem;
+  border-radius: 10px;
+  text-decoration: none;
+  font-weight: 700;
+}
+.primary:hover {
+  background: white;
+  color: #071a28;
+}
+.map {
+  background: radial-gradient(#688db447 1px, transparent 1px) center / 20px 20px;
+  width: 100%;
+}
+.steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2rem;
+  margin-bottom: 4rem;
+}
+.steps section {
+  border-top: 1px solid #344258;
+  padding-top: 1.4rem;
+}
+.steps h2 {
+  margin: 0.6rem 0;
+  font-size: 1.15rem;
+}
+.steps p {
+  font-size: 0.95rem;
+}
+@media (max-width: 760px) {
+  header,
+  nav,
+  footer,
+  .actions {
+    gap: 0.9rem;
+  }
+  .steps,
+  .hero {
+    grid-template-columns: 1fr;
+    gap: 1rem;
+  }
+  .map {
+    max-width: 19rem;
+    margin: 1rem auto 0;
+  }
+  article {
+    margin-top: 2.8rem;
+  }
+}

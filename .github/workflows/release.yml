@@ -23,6 +23,7 @@ name: Release
 #     IOS_PROVISIONING_PROFILE_BASE64 (base64-encoded .mobileprovision)
 #     IOS_TEAM_ID
 #     IOS_EXPORT_METHOD              (optional: "app-store-connect" | "ad-hoc" | "development", default: "ad-hoc")
+#     app-store-connect と上記の Apple API キー 3 項目が揃う場合は TestFlight にも送信する。
 #
 # Fallback behavior:
 #   If macOS signing/notarization secrets are absent, the workflow builds an ad-hoc signed
@@ -653,10 +654,38 @@ jobs:
           cp "${IPA_FILE}" "dist-release/${ASSET_NAME}"
           echo "asset_name=${ASSET_NAME}" >> "${GITHUB_OUTPUT}"
 
+      - name: Upload iOS IPA to TestFlight
+        if: steps.build.outputs.asset_name != ''
+        shell: bash
+        env:
+          ASSET_NAME: ${{ steps.build.outputs.asset_name }}
+          IOS_EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [[ "${IOS_EXPORT_METHOD}" != app-store-connect || -z "${APPLE_API_KEY_BASE64}" || -z "${APPLE_API_KEY_ID}" || -z "${APPLE_API_ISSUER_ID}" ]]; then
+            echo "::notice::TestFlight への送信をスキップします"
+            exit 0
+          fi
+          [[ "${APPLE_API_KEY_ID}" =~ ^[A-Za-z0-9]{10}$ ]]
+          umask 077
+          mkdir -p "${HOME}/.appstoreconnect/private_keys"
+          KEY_PATH="${HOME}/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8"
+          [[ ! -e "${KEY_PATH}" && ! -L "${KEY_PATH}" ]]
+          echo "TESTFLIGHT_KEY_PATH=${KEY_PATH}" >> "${GITHUB_ENV}"
+          node tools/decode-release-secret.mjs "${KEY_PATH}" APPLE_API_KEY_BASE64
+          xcrun altool --upload-app --type ios -f "dist-release/${ASSET_NAME}" \
+            --apiKey "${APPLE_API_KEY_ID}" --apiIssuer "${APPLE_API_ISSUER_ID}"
+
       - name: Cleanup iOS signing artifacts
         if: always()
         shell: bash
         run: |
+          if [[ -n "${TESTFLIGHT_KEY_PATH:-}" ]]; then
+            rm -f "${TESTFLIGHT_KEY_PATH}"
+          fi
           security delete-keychain "${RUNNER_TEMP}/anyprojects-ios.keychain-db" 2>/dev/null || true
           rm -f "${RUNNER_TEMP}/ios-dist.p12" "${RUNNER_TEMP}/ios-dist.mobileprovision" "${RUNNER_TEMP}/ExportOptions.plist"
 

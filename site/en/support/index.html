@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Support · AnyProjects</title>
+<link rel="icon" href="../../anyprojects.svg">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="../"><img src="../../anyprojects.svg" alt="" width="36" height="36">AnyProjects</a>
+<nav>
+<a href="../support/">Support</a>
+<a href="../privacy/">Privacy</a>
+<a href="../../support/" hreflang="ja" lang="ja">日本語</a>
+</nav>
+</header>
+<main>
+<article>
+<div class="kicker">ANYPROJECTS / MOBILE</div>
+<h1>Support</h1>
+<p>AnyProjects mobile lets you check on coding agents working on your desktop. Start with a local simulation to explore the controls.</p>
+<h2>Try it offline</h2>
+<ol>
+<li>On first launch or under Hosts, tap Try Demo Workspace. No account, desktop, camera or internet connection is required.</li>
+<li>In Projects, open the acme-shop Coordinator and ask for an update. In Inbox, approve or deny the cart test. No real command runs.</li>
+<li>Open Work for Tasks and Context. Select Cart quantity limit, then Work → Changes → src/cart.ts to inspect a diff.</li>
+<li>Choose Hosts → Exit Demo to return to pairing.</li>
+</ol>
+<h2>Pair your desktop</h2>
+<ol>
+<li>Start <a href="https://github.com/TamaT-LLC/anyprojects/releases">AnyProjects on your desktop</a>. Open Remote Access in settings and enable a route.</li>
+<li>Use LAN Direct on the same Wi-Fi. Away from home, connect both devices to the same Tailscale network or use a Cloudflare Tunnel configured on your desktop.</li>
+<li>Choose Pair Mobile App (QR), name the device and select its scope. Supervisor allows reading and approval decisions. Choose Full to send prompts.</li>
+<li>In Hosts, tap Scan Pairing QR and scan your own desktop screen. To skip the camera, choose Paste pairing link or code. Keep pairing details private.</li>
+</ol>
+<h2>Frequently asked questions</h2>
+<h3>Why is my host missing?</h3>
+<p>Keep the desktop awake and check that the route is reachable. On iOS, allow local network access. Generate a fresh QR if the previous one expired. The pairing screen may say Paired Macs even when connecting to another desktop platform.</p>
+<h3>Why am I missing notifications?</h3>
+<p>Check OS permission, the host’s push settings and event filters. Push requires a configured delivery service and relay. You can still check Inbox while connected.</p>
+<h3>What if I lose my device?</h3>
+<p>Revoke it in Remote Access on your desktop. Reconnecting requires a fresh QR code.</p>
+<h2>Get help or report a bug</h2>
+<p>Check <a href="https://github.com/TamaT-LLC/anyprojects/issues">known issues</a> or <a href="https://github.com/TamaT-LLC/anyprojects/issues/new">open an issue</a> with TamaT, LLC. Include the app version, OS and steps to reproduce. Posts are public. Leave out QR codes, tokens, host addresses, code and personal information.</p>
+</article>
+</main>
+<footer>
+<span>© TamaT, LLC</span>
+<nav>
+<a href="../support/">Support</a>
+<a href="../privacy/">Privacy</a>
+<a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a>
+</nav>
+</footer>
+</body>
+</html>
