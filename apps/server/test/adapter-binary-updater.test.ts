@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -390,4 +391,77 @@ it("current.json が欠落・破損していても利用中以外の孤立 slot-
   writeFileSync(join(dir, "current.json"), "{corrupted-json");
   await updater.update("claude");
   expect(existsSync(orphan2)).toBe(false);
+
+  // Case 3: current.json points to a missing binary (dangling pointer) -> gc reclaims orphaned slot-*
+  const orphan3 = join(dir, "slot-33333333-3333-4333-8333-333333333333");
+  mkdirSync(orphan3, { mode: 0o700 });
+  writeFileSync(
+    join(dir, "current.json"),
+    JSON.stringify({
+      ...pointer,
+      binaryPath: packageBinary("claude", orphan3),
+    }),
+  );
+  await updater.update("claude");
+  expect(existsSync(orphan3)).toBe(false);
+});
+
+it("隔離ロールバックで有効な前世代がなく current.json が削除された場合も未利用の孤立 slot-* を回収する", async () => {
+  await updater.update("claude");
+  const lease = await resolver.resolveForSession("claude");
+  const pointer = await resolver.current("claude");
+  if (!pointer) throw new Error("missing pointer");
+  const dir = dirname(pointer.slot);
+  const orphan = join(dir, "slot-44444444-4444-4444-8444-444444444444");
+  mkdirSync(orphan, { mode: 0o700 });
+
+  await resolver.quarantine(lease);
+  lease.release();
+  bad = "major";
+  await updater.update("claude");
+
+  expect(await resolver.current("claude")).toBeUndefined();
+  expect(existsSync(pointer.slot)).toBe(false);
+  expect(existsSync(orphan)).toBe(false);
+});
+
+it("current.json が有効だが一時的な解決失敗や読み取りエラーで current が取得できない場合は非隔離スロットを保持する", async () => {
+  await updater.update("claude");
+  const first = await resolver.current("claude");
+  if (!first) throw new Error("missing first pointer");
+  release++;
+  await updater.update("claude");
+  const second = await resolver.current("claude");
+  if (!second) throw new Error("missing second pointer");
+  const dir = dirname(second.slot);
+  const currentFile = join(dir, "current.json");
+
+  // Case 1: resolver.current() transiently returns undefined while valid current.json & targets exist
+  bad = "major";
+  const currentSpy = vi.spyOn(resolver, "current").mockResolvedValueOnce(undefined);
+  try {
+    await updater.update("claude");
+  } finally {
+    currentSpy.mockRestore();
+  }
+  expect(existsSync(second.slot)).toBe(true);
+  expect(existsSync(first.slot)).toBe(true);
+  expect(await resolver.current("claude")).toEqual(second);
+
+  // Case 2: POSIX non-root EACCES when reading current.json -> fail-safe, keep non-quarantined slots
+  if (
+    process.platform !== "win32" &&
+    typeof process.getuid === "function" &&
+    process.getuid() !== 0
+  ) {
+    chmodSync(currentFile, 0o000);
+    try {
+      await updater.update("claude");
+      expect(existsSync(second.slot)).toBe(true);
+      expect(existsSync(first.slot)).toBe(true);
+    } finally {
+      chmodSync(currentFile, 0o600);
+    }
+    expect(await resolver.current("claude")).toEqual(second);
+  }
 });

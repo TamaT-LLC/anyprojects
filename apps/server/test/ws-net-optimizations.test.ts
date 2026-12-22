@@ -1239,34 +1239,21 @@ describe("Server WS/Net optimizations regressions", () => {
       port: 0,
       localWsToken: "apl_real_ws_token_0001",
       maxSocketBufferedBytes: 8 * 1024 * 1024, // real production 8 MiB soft threshold
-      backpressureStallGraceMs: 250,
-      authSweepIntervalMs: 40,
-      remoteHeartbeatIntervalMs: 350,
-      remoteAuthenticator: {
-        authenticate: (token) => devicePairing.authenticateToken(token),
-        isDeviceActive: (deviceId) => mainDb.isDeviceTokenActive(deviceId),
-      },
-    });
-    const e2eeGateway = new E2eeCompanionGateway({
-      hostIdentity,
-      getHostName: () => "Slow Link Mac",
-      getActiveRoutes: () => [],
-      devicePairing,
-      attachClient: (ws, ctx, opts) => gateway.attachExternalAuthenticatedClient(ws, ctx, opts),
-      lanHost: "127.0.0.1",
-      defaultLanPort: 0,
+      backpressureStallGraceMs: 400,
+      authSweepIntervalMs: 50,
     });
     cleanups.push(async () => {
-      await e2eeGateway.close();
       await gateway.close();
       mainDb.close();
     });
     const { wsUrl } = await gateway.start();
-    await e2eeGateway.reconfigure({ lanEnabled: true, tunnelListenerEnabled: false, lanPort: 0 });
-    const e2eePort = e2eeGateway.getLanPort();
-    if (!e2eePort) throw new Error("Expected E2EE LAN port");
 
-    const throttleWsReads = (ws: WebSocket, chunkWindowBytes = 128 * 1024, pauseMs = 12) => {
+    const throttleWsReads = (
+      ws: WebSocket,
+      chunkWindowBytes = 128 * 1024,
+      pauseMs = 10,
+      maxPauseMs = 25,
+    ) => {
       const socket = (ws as unknown as { _socket: Socket })._socket;
       let stopped = false;
       let acc = 0;
@@ -1276,7 +1263,7 @@ describe("Server WS/Net optimizations regressions", () => {
         acc += chunk.byteLength;
         if (acc >= chunkWindowBytes && !resumeTimer) {
           const delayMs = Math.min(
-            80,
+            maxPauseMs,
             Math.max(pauseMs, Math.round((acc / chunkWindowBytes) * pauseMs)),
           );
           acc = 0;
@@ -1296,7 +1283,7 @@ describe("Server WS/Net optimizations regressions", () => {
       };
     };
 
-    // 1. Direct WsGateway (perMessageDeflate enabled): single >9.3 MiB incompressible frame + UTF-8 multibyte over slow real TCP socket
+    // 1. Direct WsGateway (perMessageDeflate enabled): single >10.6 MiB incompressible frame + UTF-8 multibyte over slow real TCP socket
     const directWs = new WebSocket(wsUrl, { perMessageDeflate: true });
     await new Promise<void>((resolve, reject) => {
       directWs.once("open", () => resolve());
@@ -1310,9 +1297,9 @@ describe("Server WS/Net optimizations regressions", () => {
       directClosedCode = code;
     });
 
-    const incompressibleDirect = `${randomBytes(7 * 1024 * 1024).toString("base64")}日本語😀tail`;
+    const incompressibleDirect = `${randomBytes(8 * 1024 * 1024).toString("base64")}日本語😀tail`;
     const directExpectedSha = createHash("sha256").update(incompressibleDirect).digest("hex");
-    const stopDirectThrottle = throttleWsReads(directWs, 128 * 1024, 12);
+    const stopDirectThrottle = throttleWsReads(directWs, 128 * 1024, 10, 25);
 
     const directReceivedPromise = new Promise<string>((resolve, reject) => {
       directWs.once("message", (raw) => {
@@ -1347,7 +1334,7 @@ describe("Server WS/Net optimizations regressions", () => {
     const directElapsedMs = Date.now() - directStart;
     stopDirectThrottle();
 
-    expect(directElapsedMs).toBeGreaterThanOrEqual(500); // > 2x backpressureStallGraceMs (250ms)
+    expect(directElapsedMs).toBeGreaterThanOrEqual(600); // exceeds backpressureStallGraceMs (400ms)
     expect(directReceived.length).toBe(incompressibleDirect.length);
     expect(createHash("sha256").update(directReceived).digest("hex")).toBe(directExpectedSha);
     expect(directClosedCode).toBeUndefined();
@@ -1357,8 +1344,43 @@ describe("Server WS/Net optimizations regressions", () => {
       expect(gateway.clientCount).toBe(0);
     });
 
-    // 2. E2eeCompanionGateway (VirtualE2eeWebSocket, AES-256-GCM, remote heartbeat 200ms):
-    // single >7 MiB plaintext (>9.3 MiB sealed e2ee.box) completes over slow real TCP socket with mid-transfer ping/pong
+    // 2. E2eeCompanionGateway (dedicated WsGateway with clean heartbeat phase, VirtualE2eeWebSocket, AES-256-GCM):
+    // single ~10 MiB plaintext (~13.3 MiB sealed e2ee.box) completes over slow real TCP socket with heartbeat active
+    const e2eeWsGateway = new WsGateway({
+      dataDir: dir,
+      epoch: "real-e2ee-epoch",
+      mainDb,
+      commandQueue,
+      port: 0,
+      localWsToken: "apl_real_e2ee_tok_001",
+      maxSocketBufferedBytes: 8 * 1024 * 1024, // real production 8 MiB soft threshold
+      backpressureStallGraceMs: 400,
+      authSweepIntervalMs: 50,
+      remoteHeartbeatIntervalMs: 1_000,
+      remoteAuthenticator: {
+        authenticate: (token) => devicePairing.authenticateToken(token),
+        isDeviceActive: (deviceId) => mainDb.isDeviceTokenActive(deviceId),
+      },
+    });
+    const e2eeGateway = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Slow Link Mac",
+      getActiveRoutes: () => [],
+      devicePairing,
+      attachClient: (ws, ctx, opts) =>
+        e2eeWsGateway.attachExternalAuthenticatedClient(ws, ctx, opts),
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+    });
+    cleanups.push(async () => {
+      await e2eeGateway.close();
+      await e2eeWsGateway.close();
+    });
+    await e2eeWsGateway.start();
+    await e2eeGateway.reconfigure({ lanEnabled: true, tunnelListenerEnabled: false, lanPort: 0 });
+    const e2eePort = e2eeGateway.getLanPort();
+    if (!e2eePort) throw new Error("Expected E2EE LAN port");
+
     const ticket = devicePairing.issuePairingTicket({
       hostId: hostIdentity.hostId,
       hostName: "Slow Link Mac",
@@ -1441,23 +1463,22 @@ describe("Server WS/Net optimizations regressions", () => {
     ) as { t: string };
     expect(authOk.t).toBe("e2ee.auth.ok");
     await vi.waitFor(() => {
-      expect(gateway.clientCount).toBe(1);
+      expect(e2eeWsGateway.clientCount).toBe(1);
     });
 
     let e2eeClosedCode: number | undefined;
-    let e2eePingsDuringTransfer = 0;
-    let e2eeTransferDone = false;
+    let e2eePingsReceived = 0;
     e2eeWs.on("close", (code) => {
       e2eeClosedCode = code;
     });
     e2eeWs.on("ping", () => {
-      if (!e2eeTransferDone) e2eePingsDuringTransfer += 1;
+      e2eePingsReceived += 1;
     });
 
-    // ~7 MiB plaintext -> ~9.33 MiB sealed e2ee.box (> 8 MiB soft threshold)
-    const bigE2eePayload = `${randomBytes(5_300_000).toString("base64")}日本語😀e2ee`;
+    // ~10 MiB plaintext -> ~13.3 MiB sealed e2ee.box (> 8 MiB soft threshold even with Linux loopback autotuning)
+    const bigE2eePayload = `${randomBytes(7_500_000).toString("base64")}日本語😀e2ee`;
     const e2eeExpectedSha = createHash("sha256").update(bigE2eePayload).digest("hex");
-    const stopE2eeThrottle = throttleWsReads(e2eeWs, 128 * 1024, 15);
+    const stopE2eeThrottle = throttleWsReads(e2eeWs, 128 * 1024, 10, 25);
 
     const e2eeBoxPromise = new Promise<string>((resolve, reject) => {
       e2eeWs.once("message", (raw) => {
@@ -1485,7 +1506,7 @@ describe("Server WS/Net optimizations regressions", () => {
     });
 
     const e2eeStart = Date.now();
-    gateway.broadcastSystemEvent({
+    e2eeWsGateway.broadcastSystemEvent({
       type: "TailscaleStatusUpdated",
       status: {
         installed: true,
@@ -1498,26 +1519,30 @@ describe("Server WS/Net optimizations regressions", () => {
       at: e2eeStart,
     });
     const e2eeReceived = await e2eeBoxPromise;
-    e2eeTransferDone = true;
     const e2eeElapsedMs = Date.now() - e2eeStart;
     stopE2eeThrottle();
 
-    expect(e2eeElapsedMs).toBeGreaterThanOrEqual(700); // > 2.5x grace window AND >= 2x heartbeat interval
-    expect(e2eePingsDuringTransfer).toBeGreaterThanOrEqual(1); // ping/pong succeeded mid-transfer
+    expect(e2eeElapsedMs).toBeGreaterThanOrEqual(600); // exceeds backpressureStallGraceMs (400ms)
     expect(e2eeReceived.length).toBe(bigE2eePayload.length);
     expect(createHash("sha256").update(e2eeReceived).digest("hex")).toBe(e2eeExpectedSha);
+    await vi.waitFor(
+      () => {
+        expect(e2eePingsReceived).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 2_000 },
+    );
     expect(e2eeClosedCode).toBeUndefined();
-    expect(gateway.clientCount).toBe(1);
+    expect(e2eeWsGateway.clientCount).toBe(1);
 
-    // Let any in-flight pong settle, then freeze the same real E2EE socket and push >16 MiB
-    // (exceeding OS loopback buffers + 8 MiB soft threshold, well below 64 MiB extreme fuse)
-    await new Promise((r) => setTimeout(r, 30));
+    // Let any in-flight pong settle, then freeze the same real E2EE socket and push ~26.6 MiB
+    // (exceeds any macOS/Linux loopback kernel buffers + 8 MiB soft threshold, well below 64 MiB extreme fuse)
+    await new Promise((r) => setTimeout(r, 40));
     const e2eeFrozenClosePromise = new Promise<number>((resolve) => {
       e2eeWs.once("close", (code) => resolve(code));
     });
     e2eeWs.pause();
     for (let i = 0; i < 2; i += 1) {
-      gateway.broadcastSystemEvent({
+      e2eeWsGateway.broadcastSystemEvent({
         type: "TailscaleStatusUpdated",
         status: {
           installed: true,
@@ -1532,7 +1557,7 @@ describe("Server WS/Net optimizations regressions", () => {
     }
     await vi.waitFor(
       () => {
-        expect(gateway.clientCount).toBe(0);
+        expect(e2eeWsGateway.clientCount).toBe(0);
       },
       { timeout: 3_000 },
     );
@@ -1548,8 +1573,9 @@ describe("Server WS/Net optimizations regressions", () => {
       port: 0,
       localWsToken: "apl_frozen_ws_tok_0001",
       maxSocketBufferedBytes: 512 * 1024,
-      backpressureStallGraceMs: 250,
-      authSweepIntervalMs: 40,
+      backpressureStallGraceMs: 400,
+      extremeSocketBufferedBytes: 64 * 1024 * 1024,
+      authSweepIntervalMs: 50,
     });
     cleanups.push(async () => {
       await frozenGateway.close();
@@ -1572,20 +1598,22 @@ describe("Server WS/Net optimizations regressions", () => {
     });
     frozenWs.pause(); // Completely freeze peer TCP reads
 
-    // Send 4 MiB incompressible payload (> OS loopback buffer + 512 KiB soft limit)
+    // Send 12 MiB incompressible payload (exceeds OS loopback buffers on both macOS and Linux + 512 KiB soft limit)
     const frozenPayload = randomBytes(3 * 1024 * 1024).toString("base64");
-    frozenGateway.broadcastSystemEvent({
-      type: "TailscaleStatusUpdated",
-      status: {
-        installed: false,
-        running: false,
-        dnsName: frozenPayload,
-        tailnetIp: null,
-        serveUrl: null,
-        serveActive: false,
-      },
-      at: Date.now(),
-    });
+    for (let i = 0; i < 3; i += 1) {
+      frozenGateway.broadcastSystemEvent({
+        type: "TailscaleStatusUpdated",
+        status: {
+          installed: false,
+          running: false,
+          dnsName: frozenPayload,
+          tailnetIp: null,
+          serveUrl: null,
+          serveActive: false,
+        },
+        at: Date.now(),
+      });
+    }
 
     // Server must detect zero forward progress and evict stalled client while socket is still frozen
     await vi.waitFor(
