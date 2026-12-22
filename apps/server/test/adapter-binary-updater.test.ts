@@ -1,0 +1,360 @@
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, relative, sep } from "node:path";
+import { gzipSync } from "node:zlib";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  AdapterBinaryUpdater,
+  checkSignature,
+  developerRequirement,
+  smokeAdapter,
+} from "../src/runtime/adapter-binary-updater.js";
+import {
+  EngineBinaryResolver,
+  type NativeEngine,
+  packageBinary,
+  rgPath,
+  suffix,
+} from "../src/runtime/engine-binary-resolver.js";
+
+function entry(path: string, body: string, type = "0") {
+  const block = Buffer.alloc(512);
+  block.write(path);
+  block.write("0000755", 100);
+  block.write(body.length.toString(8).padStart(11, "0"), 124);
+  block.fill(32, 148, 156);
+  block.write(type, 156);
+  block.write("ustar", 257);
+  block.write(
+    `${block
+      .reduce((s, n) => s + n, 0)
+      .toString(8)
+      .padStart(6, "0")}\0 `,
+    148,
+  );
+  return Buffer.concat([block, Buffer.from(body), Buffer.alloc((512 - (body.length % 512)) % 512)]);
+}
+const registry = "https://registry.npmjs.org";
+let root: string;
+let bad: string;
+let release: number;
+let resolver: EngineBinaryResolver;
+let updater: AdapterBinaryUpdater;
+const routes: string[] = [];
+const verify = vi.fn(async () => {
+  if (bad === "signature") throw new Error(bad);
+});
+const smoke = vi.fn(async () => {
+  if (bad === "initialize") throw new Error(bad);
+});
+const server = createServer((req, res) => {
+  const route = req.url ?? "";
+  routes.push(route);
+  const engine: NativeEngine = route.includes("codex") ? "codex" : "claude";
+  const version = bad === "major" ? "1.0.0" : `0.3.${release}`;
+  const name =
+    engine === "codex" ? "@openai/codex" : `@anthropic-ai/claude-agent-sdk-${suffix.claude}`;
+  const alias = `${version}-${suffix.codex}`;
+  if (route === "/@openai%2fcodex/latest") {
+    res.end(
+      JSON.stringify({
+        name,
+        version,
+        optionalDependencies: { [`@openai/codex-${suffix.codex}`]: `npm:@openai/codex@${alias}` },
+      }),
+    );
+    return;
+  }
+  const target = engine === "claude" ? version : alias;
+  const tarball = `${registry}/${name}/-/${name.split("/")[1]}-${target}.tgz`;
+  const bin = relative(root, packageBinary(engine, root)).split(sep).join("/");
+  const files = [
+    entry(
+      `package/${bin}`,
+      engine === "claude" ? `2.1.${328 + (bad === "duplicate" ? 1 : release)}` : version,
+    ),
+  ];
+  if (engine === "codex")
+    files.push(entry(`package/${bin.replace("/codex/codex", "/path/rg")}`, "rg"));
+  if (bad === "traversal") files.push(entry("package/../../escape", "bad"));
+  if (bad === "symlink") files.push(entry("package/link", "", "2"));
+  const tgz = gzipSync(Buffer.concat([...files, Buffer.alloc(1024)]));
+  if (route.endsWith(".tgz")) {
+    res.end(tgz);
+    return;
+  }
+  const integrity =
+    "sha512-" +
+    createHash("sha512")
+      .update(bad === "integrity" ? "bad" : tgz)
+      .digest("base64");
+  res.end(JSON.stringify({ name, version: target, dist: { integrity, tarball } }));
+});
+beforeEach(async () => {
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "ap-updater-")));
+  bad = "";
+  release = 1;
+  routes.length = 0;
+  verify.mockClear();
+  smoke.mockClear();
+  for (const engine of ["claude", "codex"])
+    writeFileSync(join(root, engine), engine === "claude" ? "2.1.328" : "0.3.0");
+  resolver = new EngineBinaryResolver(root, {
+    env: {},
+    localDirs: [],
+    bundle: (engine) => ({ binaryPath: join(root, engine), version: "0.3.0", adapter: "unused" }),
+    probe: async (path) => readFileSync(path, "utf8"),
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("listen failed");
+  updater = new AdapterBinaryUpdater(resolver, {
+    request: (url, init) =>
+      fetch(String(url).replace(registry, `http://127.0.0.1:${addr.port}`), init),
+    verify,
+    smoke,
+  });
+});
+afterEach(async () => {
+  await updater.shutdown();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  rmSync(root, { recursive: true, force: true });
+});
+it.each(["claude", "codex"] as const)(
+  "公式 %s パッケージを検証し、利用中の世代を GC から保護する",
+  async (engine) => {
+    await Promise.all([updater.update(engine), updater.update(engine)]);
+    expect(verify).toHaveBeenCalledTimes(engine === "codex" ? 2 : 1);
+    expect(smoke).toHaveBeenCalledTimes(1);
+    expect(routes[0]).toBe(
+      engine === "codex"
+        ? "/@openai%2fcodex/latest"
+        : `/@anthropic-ai%2fclaude-agent-sdk-${suffix.claude}/latest`,
+    );
+    if (engine === "codex") expect(routes[1]).toBe(`/@openai%2fcodex/0.3.1-${suffix.codex}`);
+    const first = await resolver.resolveForSession(engine);
+    const second = await resolver.resolveForSession(engine);
+    expect(first.source).toBe("managed");
+    const path = first.executablePath ?? "";
+    if (engine === "codex")
+      expect(first.envOverrides.PATH?.split(delimiter)[0]).toBe(dirname(rgPath(path) ?? ""));
+    release = 2;
+    await updater.update(engine);
+    const previous = await resolver.current(engine);
+    release = 3;
+    await updater.update(engine);
+    expect(await resolver.getGenerationKey(engine)).not.toBe(first.generationKey);
+    first.release();
+    first.release();
+    await updater.update(engine);
+    expect(existsSync(path)).toBe(true);
+    second.release();
+    await updater.update(engine);
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(previous?.binaryPath ?? "")).toBe(true);
+    expect((await resolver.current(engine))?.version).toBe("0.3.3");
+  },
+);
+it.each(["integrity", "signature", "initialize", "symlink", "traversal"])(
+  "%s 失敗時に現行ポインタを保持する",
+  async (issue) => {
+    await updater.update("claude");
+    const current = await resolver.current("claude");
+    expect(current).toBeDefined();
+    release++;
+    bad = issue;
+    await expect(updater.update("claude")).rejects.toThrow();
+    expect(await resolver.current("claude")).toEqual(current);
+    expect(smoke).toHaveBeenCalledTimes(issue === "initialize" ? 2 : 1);
+  },
+);
+it("macOS の Team ID、署名時刻、Hardened Runtime をすべて必須にする", () => {
+  for (const engine of ["claude", "codex"] as const) {
+    const requirement = developerRequirement(engine);
+    expect(requirement).toContain(
+      "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6]",
+    );
+    expect(requirement).toContain("certificate leaf[field.1.2.840.113635.100.6.1.13]");
+    expect(requirement).toContain(
+      `certificate leaf[subject.OU] = "${engine === "claude" ? "Q6L2SF6YDW" : "2DC432GLL2"}"`,
+    );
+  }
+  const details = "TeamIdentifier=Q6L2SF6YDW\nTimestamp=2026\nflags=0x10000(runtime)";
+  checkSignature("claude", details);
+  expect(() => checkSignature("codex", details)).toThrow();
+  for (const line of details.split("\n"))
+    expect(() => checkSignature("claude", details.replace(line, ""))).toThrow();
+  expect(() => checkSignature("claude", `${details}\nSignature=adhoc`)).toThrow();
+});
+it("ACP initialize の応答を検証して子プロセスを閉じる", async () => {
+  const adapter = join(root, "adapter.mjs");
+  for (const protocolVersion of [1, 2]) {
+    writeFileSync(
+      adapter,
+      `process.stdin.once("data",data=>console.log(JSON.stringify({jsonrpc:"2.0",id:JSON.parse(data).id,result:{protocolVersion:${protocolVersion}}})));`,
+    );
+    const result = smokeAdapter("claude", adapter, root, {}, new AbortController().signal);
+    if (protocolVersion === 1) await result;
+    else await expect(result).rejects.toThrow("Invalid ACP");
+  }
+});
+it("停止で実行中の取得を中断し、重複チェックを抑止する", async () => {
+  const request = vi.fn<typeof fetch>(
+    (_, init) =>
+      new Promise((_, reject) =>
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))),
+      ),
+  );
+  const background = new AdapterBinaryUpdater(resolver, { request, startupDelayMs: 1 });
+  background.start();
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+  background.triggerIfStale(0);
+  await background.shutdown();
+  expect(request).toHaveBeenCalledTimes(1);
+});
+it("同版なら管理版を選び、より新しいローカル版の隔離と管理版の改変を検知する", async () => {
+  await updater.update("claude");
+  const dir = join(root, "local");
+  mkdirSync(dir, { mode: 0o700 });
+  const file = join(dir, process.platform === "win32" ? "claude.exe" : "claude");
+  const magic =
+    process.platform === "win32"
+      ? "4d5a0000"
+      : process.platform === "linux"
+        ? "7f454c46"
+        : "cffaedfe";
+  const set = (v: string) =>
+    writeFileSync(file, Buffer.concat([Buffer.from(magic, "hex"), Buffer.from(v)]), {
+      mode: 0o755,
+    });
+  const pick = new EngineBinaryResolver(root, {
+    env: {},
+    localDirs: [dir],
+    bundle: resolver.bundle,
+    probe: async (path) =>
+      readFileSync(path)
+        .subarray(path === file ? 4 : 0)
+        .toString(),
+  });
+  set("2.1.329");
+  const managed = await pick.resolveForSession("claude");
+  expect(managed.source).toBe("managed");
+  managed.release();
+  set("2.1.330");
+  const local = await pick.resolveForSession("claude");
+  expect(local.source).toBe("local_cli");
+  await pick.quarantine(local);
+  expect(await pick.getGenerationKey("claude")).toBe(managed.generationKey);
+  writeFileSync(managed.executablePath ?? "", "2.9.999");
+  expect((await pick.resolveForSession("claude")).source).toBe("bundled");
+});
+it("管理領域外へのポインタを拒否する", async () => {
+  await updater.update("claude");
+  const pointer = await resolver.current("claude");
+  writeFileSync(
+    join(root, "adapters", "claude", "current.json"),
+    JSON.stringify({ ...pointer, binaryPath: join(root, "claude") }),
+  );
+  expect(await resolver.current("claude")).toBeUndefined();
+});
+it("npm メジャーが変わったらアーカイブを取得しない", async () => {
+  bad = "major";
+  await updater.update("claude");
+  expect(routes).toHaveLength(1);
+  expect(await resolver.current("claude")).toBeUndefined();
+});
+
+it("ステージング版を独立した cwd で直接検査し、起動不能や最小版未満なら ACP を開始しない", async () => {
+  const probe = vi.spyOn(resolver, "probeVersion");
+  await updater.update("claude");
+  const first = await resolver.current("claude");
+  expect(
+    probe.mock.calls.some(
+      ([path, cwd]) =>
+        path.includes(".staging-") &&
+        dirname(cwd) === dirname(dirname(path)) &&
+        cwd.includes("smoke-"),
+    ),
+  ).toBe(true);
+  release++;
+  probe.mockRejectedValueOnce(new Error("native exit 1"));
+  await expect(updater.update("claude")).rejects.toThrow("native exit 1");
+  probe.mockResolvedValueOnce("2.1.327");
+  await expect(updater.update("claude")).rejects.toThrow("Incompatible CLI");
+  expect(smoke).toHaveBeenCalledTimes(1);
+  expect(await resolver.current("claude")).toEqual(first);
+});
+it("隔離メタデータを残し、リースの切れた不良版と1時間以上前の残骸だけを回収する", async () => {
+  await updater.update("claude");
+  const lease = await resolver.resolveForSession("claude");
+  const pointer = await resolver.current("claude");
+  if (!pointer) throw new Error("missing pointer");
+  const dir = dirname(pointer.slot);
+  const stale = join(dir, ".staging-stale");
+  const recent = join(dir, ".staging-recent");
+  mkdirSync(stale);
+  mkdirSync(recent);
+  const past = new Date(Date.now() - 3601000);
+  utimesSync(stale, past, past);
+  await resolver.quarantine(lease);
+  routes.length = 0;
+  await updater.update("claude");
+  expect(existsSync(stale)).toBe(false);
+  expect(existsSync(recent)).toBe(true);
+  expect(existsSync(pointer.slot)).toBe(true);
+  lease.release();
+  await updater.update("claude");
+  expect(existsSync(pointer.slot)).toBe(false);
+  expect(routes.some((path) => path.endsWith(".tgz"))).toBe(false);
+  const next = new EngineBinaryResolver(root);
+  await next.loadQuarantine();
+  expect(next.blockedRelease("claude", pointer.version)).toBe(true);
+  expect(next.blockedRelease("claude", "0.3.2", pointer.sha256)).toBe(true);
+  release++;
+  bad = "duplicate";
+  await updater.update("claude");
+  expect(await resolver.current("claude")).toBeUndefined();
+  expect(smoke).toHaveBeenCalledTimes(1);
+  routes.length = 0;
+  await updater.update("claude");
+  expect(routes.some((path) => path.endsWith(".tgz"))).toBe(false);
+});
+it("現行版を隔離した場合は直前の正常な世代を保持する", async () => {
+  await updater.update("codex");
+  const previous = await resolver.current("codex");
+  release++;
+  await updater.update("codex");
+  const lease = await resolver.resolveForSession("codex");
+  await resolver.quarantine(lease);
+  lease.release();
+  await updater.update("codex");
+  expect(await resolver.current("codex")).toEqual(previous);
+  expect(existsSync(lease.executablePath ?? "")).toBe(false);
+});
+
+it.each(["claude", "codex"] as const)(
+  "%s の同梱 CLI がなくても既知のメジャー内の検証済み管理版を利用する",
+  async (engine) => {
+    rmSync(join(root, engine));
+    bad = "major";
+    await updater.update(engine);
+    expect(await resolver.current(engine)).toBeUndefined();
+    bad = "";
+    await updater.update(engine);
+    expect(smoke).toHaveBeenCalledOnce();
+    const lease = await resolver.resolveForSession(engine);
+    expect(lease.source).toBe("managed");
+    lease.release();
+  },
+);

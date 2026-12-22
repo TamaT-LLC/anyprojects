@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCliUsageCommand } from "@anyprojects/acp-adapters";
 import type { EngineId, ModelCatalog, ModelOption } from "@anyprojects/contracts";
+import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
 
 const LIMIT = 128;
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i;
@@ -285,24 +286,36 @@ class BusyCliDeferredError extends Error {
 async function readCliModels(
   engine: "codex" | "antigravity" | "grok",
   runCli: typeof execCliUsageCommand = execCliUsageCommand,
+  binary?: BinaryLease,
 ) {
   try {
+    if (binary?.source === "unresolved") return [];
     if (engine === "codex") {
-      const { stdout } = await runCli("codex", ["debug", "models", "--bundled"], {
-        cwd: homedir(),
-        timeoutMs: 4_000,
-        maxBuffer: 4 * 1024 * 1024,
-        sigkillGraceMs: 500,
-      });
+      const { stdout } = await runCli(
+        binary?.executablePath ?? "codex",
+        ["debug", "models", "--bundled"],
+        {
+          cwd: homedir(),
+          ...(binary ? { envOverrides: binary.envOverrides } : {}),
+          timeoutMs: 4_000,
+          maxBuffer: 4 * 1024 * 1024,
+          sigkillGraceMs: 500,
+        },
+      );
       return codexModels(JSON.parse(stdout));
     }
-    const { stdout } = await runCli(engine === "antigravity" ? "agy" : "grok", ["models"], {
-      cwd: homedir(),
-      // Keep strictly below apps/web ws-client loadModels 8,000ms deadline.
-      timeoutMs: 6_500,
-      maxBuffer: 128 * 1024,
-      sigkillGraceMs: 500,
-    });
+    const { stdout } = await runCli(
+      binary?.commandOverride ?? (engine === "antigravity" ? "agy" : "grok"),
+      [...(binary?.commandArgs ?? []), "models"],
+      {
+        cwd: homedir(),
+        // Keep strictly below apps/web ws-client loadModels 8,000ms deadline.
+        ...(binary ? { envOverrides: binary.envOverrides } : {}),
+        timeoutMs: 6_500,
+        maxBuffer: 128 * 1024,
+        sigkillGraceMs: 500,
+      },
+    );
     return cliModels(engine, stdout);
   } catch {
     // CLI がない場合や未ログインでも、他のエンジンの選択を妨げない。
@@ -311,6 +324,7 @@ async function readCliModels(
 }
 
 export interface CreateModelCatalogOptions {
+  readonly binaryResolver?: EngineBinaryResolver;
   readonly isEngineBusy?: (engine: EngineId) => boolean;
   readonly ttlMs?: number;
   readonly runCli?: typeof execCliUsageCommand;
@@ -324,30 +338,44 @@ export function createModelCatalog(
   const ttlMs = options?.ttlMs ?? 60_000;
   const isEngineBusy = options?.isEngineBusy;
   const runCli = options?.runCli ?? execCliUsageCommand;
-  const cache = new Map<EngineId, { expires: number; pending: Promise<ModelCatalog> }>();
+  const cache = new Map<
+    EngineId,
+    { key: string | undefined; expires: number; pending: Promise<ModelCatalog> }
+  >();
   const lastNonEmpty = new Map<EngineId, ModelCatalog>();
-  return (engine: EngineId): Promise<ModelCatalog> => {
+  function lookup(engine: EngineId, binary?: BinaryLease): Promise<ModelCatalog> {
     if (engine === "claude") return EMPTY_CATALOG_PROMISE;
     const now = Date.now();
     const cached = cache.get(engine);
-    if (cached && cached.expires > now) return cached.pending;
+    const key = binary?.generationKey;
+    if (cached && cached.key === key && cached.expires > now) return cached.pending;
+    if (cached?.key !== key) lastNonEmpty.delete(engine);
 
     const pending = (async (): Promise<ModelOption[]> => {
       if (load === undefined && engine === "codex") {
         const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
         const cachedModels = await readCodexCacheFile(join(home, "models_cache.json"));
         if (cachedModels.length > 0) {
-          return cachedModels;
+          if (!binary) return cachedModels;
+          if (isEngineBusy?.(engine)) {
+            if (cache.get(engine)?.key === key) cache.delete(engine);
+            return cachedModels;
+          }
+          // ローカルキャッシュには旧版由来の候補やアカウント固有の候補が混在する。
+          const fresh = await readCliModels(engine, runCli, binary);
+          const merged = new Map(fresh.map((model) => [model.id, model]));
+          for (const model of cachedModels) if (!merged.has(model.id)) merged.set(model.id, model);
+          return [...merged.values()].slice(0, LIMIT);
         }
       }
       if (isEngineBusy?.(engine)) {
         throw new BusyCliDeferredError();
       }
-      return load ? load(engine) : readCliModels(engine, runCli);
+      return load ? load(engine) : readCliModels(engine, runCli, binary);
     })().then(
       (models) => {
         const result: ModelCatalog = { [engine]: { models } };
-        if (models.length > 0) {
+        if (models.length > 0 && cache.get(engine)?.pending === pending) {
           lastNonEmpty.set(engine, result);
         }
         return result;
@@ -362,7 +390,13 @@ export function createModelCatalog(
         throw err;
       },
     );
-    cache.set(engine, { expires: now + ttlMs, pending });
+    cache.set(engine, { key, expires: now + ttlMs, pending });
     return pending;
+  }
+  return (engine: EngineId, binary?: BinaryLease) => {
+    if (!options?.binaryResolver || binary || engine === "claude") return lookup(engine, binary);
+    return options.binaryResolver
+      .resolveForSession(engine)
+      .then((lease) => lookup(engine, lease).finally(lease.release));
   };
 }

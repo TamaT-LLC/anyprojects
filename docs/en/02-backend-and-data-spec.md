@@ -57,6 +57,12 @@ Use a few hundred lines of C or Rust in a macOS universal binary to avoid tens o
 
 On archive revoke the MCP token and dispose of the ACP session regardless of Worktree removal. Sessions without active turns, pending approvals or deferred Worker nudges expire by default after three idle minutes for Workers and 15 for Coordinators and Chats. Keep at most four idle sessions, evicting least recently used first. Resume via `session/load` or Rehydration on the next turn.
 
+#### 1.2.1 Evergreen CLI updates for four engines
+
+* For Claude and Codex, `EngineBinaryResolver` respects explicit overrides (`CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH`) and bundled-only mode (`ANYPROJECTS_BUNDLED_ADAPTERS_ONLY=1`). Otherwise it compares actual `--version` output from trusted local, managed and bundled binaries and selects the newest compatible CLI within the bundled major. External Claude candidates must be at least 2.1.328. Antigravity (`agy`) and Grok track host CLI installations and upgrades. Model catalogs follow binary generations.
+* `AdapterBinaryUpdater` fetches platform archives from the official npm registry over HTTPS in the background without running install scripts. Atomic replacement of `adapters/<engine>/current.json` requires SHA-512 verification, safe extraction, platform checks (Apple-anchored Developer ID Application signature on macOS, Team ID, timestamp and Hardened Runtime, Windows Authenticode, Linux provenance metadata when published), a successful native `--version` probe in an isolated working directory, and a successful bundled ACP `initialize`. The current, previous healthy and leased generations are retained. GC keeps the version and SHA-256 of quarantined releases, removes their files once leases expire, and clears staging directories at least one hour old.
+* Only binary startup failures while a turn is `requested` trigger quarantine and one bundled startup attempt. Authentication, quota and network failures are excluded. Never automatically resend `session/prompt` after dispatch.
+
 ### 1.3 Seven ordered startup recovery steps
 1. Acquire `flock(server.lock, LOCK_EX | LOCK_NB)`. On failure assume another instance and exit immediately.
 2. **Reap** leftover groups matching `processes` records by `(pid, pgid, start_time)` against the OS process table. Environment scans additionally require the same `ANYPROJECTS_PROCESS_SCOPE` and valid `ANYPROJECTS_THREAD_ID`. Recheck PID, group and start time immediately before signaling. Legacy processes require a DB match because thread ID alone cannot prove ownership.

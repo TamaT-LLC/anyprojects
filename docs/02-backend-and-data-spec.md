@@ -57,6 +57,12 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 
 アーカイブ時は Worktree 削除の有無を問わず MCP トークンを失効させ、ACP セッションを破棄する。実行中ターン、承認待ち、保留中の Worker への催促がないセッションは既定で Worker が3分、Coordinator と Chat が15分で解放する。アイドル状態は最大4件とし、古いものから解放する。次のターンは `session/load` または Rehydration で再開する。
 
+#### 1.2.1 4 エンジンの CLI 自動更新
+
+* `EngineBinaryResolver` は Claude と Codex で明示指定（`CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH`）と同梱限定（`ANYPROJECTS_BUNDLED_ADAPTERS_ONLY=1`）を優先する。通常は信頼できるローカル CLI・管理版・同梱版の実行結果（`--version`）を比較し、同梱版と同じメジャーの最新版を選ぶ。Claude の外部候補は 2.1.328 以上とする。Antigravity（`agy`）と Grok はホスト CLI の導入・更新を追跡する。モデル一覧は実行ファイルの世代ごとに取得する。
+* `AdapterBinaryUpdater` は起動を待たせず公式 npm のプラットフォーム別アーカイブを HTTPS で取得する。インストールスクリプトは実行しない。SHA-512、安全な展開、OS 別検証（macOS の Apple ルートに連なる Developer ID Application 署名・Team ID・署名時刻・Hardened Runtime、Windows の Authenticode、Linux の公開時の provenance 情報）、隔離した作業ディレクトリでの CLI の `--version` と同梱 ACP の `initialize` に成功してから `adapters/<engine>/current.json` を原子的に更新する。現行・直前の正常版と使用中の世代を保持する。隔離版はバージョンと SHA-256 を記録し、利用終了後の GC で実体を削除する。1 時間以上経過した作業用ディレクトリも回収する。
+* `requested` 中のバイナリ起因の起動失敗だけを隔離対象とし、同梱版で一度だけ起動し直す。認証・クォータ・通信エラーは隔離しない。`dispatched` 以降、`session/prompt` は自動再送しない。
+
 ### 1.3 起動時リカバリの厳格な7ステップ
 1. `flock(server.lock, LOCK_EX | LOCK_NB)` を取得。取得失敗時は既に別インスタンスが稼働中とみなして即 exit する。
 2. Reaper 実行では `processes` テーブルの `(pid, pgid, start_time)` を OS のプロセステーブルと照合し、一致した残存グループを回収する。環境変数による追加の走査では、自分と同じ `ANYPROJECTS_PROCESS_SCOPE` と有効な `ANYPROJECTS_THREAD_ID` を持つプロセスに限定し、終了シグナルを送る直前にも PID、グループ、開始時刻を再確認する。旧バージョンで起動したプロセスは、スレッド ID だけでは所有者を特定できないため、DB の記録と照合できるものだけを回収する。

@@ -66,11 +66,13 @@ import { MdnsAdvertiser } from "./remote/mdns.js";
 import { DevicePairingService } from "./remote/pairing.js";
 import { type PushFetchFn, PushNotificationDispatcher } from "./remote/push-dispatcher.js";
 import { TailscaleService } from "./remote/tailscale.js";
+import { AdapterBinaryUpdater, type UpdaterOptions } from "./runtime/adapter-binary-updater.js";
 import { CaffeinateService } from "./runtime/caffeinate.js";
 import { createCommandCatalog, withSessionCommands } from "./runtime/command-catalog.js";
 import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
+import { EngineBinaryResolver, type ResolverOptions } from "./runtime/engine-binary-resolver.js";
 import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import type { ChildProcessSpawner } from "./runtime/managed-child.js";
@@ -156,6 +158,7 @@ export function detectInstalledEngines(
 
 export function createCachedInstalledEnginesDetector(
   options: Pick<StartServerOptions, "createSpawner" | "engineSpecFactory" | "engineSpecs" | "env">,
+  resolver?: EngineBinaryResolver,
 ): () => Partial<Record<EngineId, boolean>> {
   let cached: {
     readonly pathEnv: string;
@@ -164,6 +167,13 @@ export function createCachedInstalledEnginesDetector(
     readonly value: Partial<Record<EngineId, boolean>>;
   } | null = null;
   return () => {
+    const available = (value: Partial<Record<EngineId, boolean>>) => {
+      if (!resolver || options.createSpawner || options.engineSpecFactory) return value;
+      const live = { ...value };
+      for (const id of ["antigravity", "grok"] as const)
+        if (!options.engineSpecs?.[id]) live[id] = resolver.hostInstalled(id);
+      return live;
+    };
     const nowMonotonic = performance.now();
     const nowWall = Date.now();
     const pathEnv =
@@ -174,7 +184,7 @@ export function createCachedInstalledEnginesDetector(
       nowMonotonic < cached.expiresAtMonotonic &&
       nowWall < cached.expiresAtWall
     ) {
-      return cached.value;
+      return available(cached.value);
     }
     const value = detectInstalledEngines(options);
     cached = {
@@ -183,7 +193,7 @@ export function createCachedInstalledEnginesDetector(
       expiresAtWall: nowWall + INSTALLED_ENGINES_CACHE_TTL_MS,
       value,
     };
-    return value;
+    return available(value);
   };
 }
 
@@ -198,6 +208,8 @@ export class ServerAlreadyRunningError extends Error {
 }
 
 export interface StartServerOptions {
+  readonly enableEvergreenAdapters?: boolean;
+  readonly evergreenAdapters?: UpdaterOptions & ResolverOptions;
   /** Base directory for main.db, journal.db, server.lock, control.sock, crash-history.json. */
   readonly dataDir?: string;
   readonly host?: string;
@@ -377,6 +389,18 @@ export async function startAnyProjectsServer(
     }
   }
   const canonicalDataDir = await realpath(dataDir);
+  const test = process.env["VITEST"] !== undefined || process.env["NODE_ENV"] === "test";
+  const binaryResolver =
+    !test || options.evergreenAdapters
+      ? new EngineBinaryResolver(canonicalDataDir, { env, ...options.evergreenAdapters })
+      : undefined;
+  const adapterUpdater =
+    binaryResolver &&
+    env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] !== "1" &&
+    (options.enableEvergreenAdapters ?? !test)
+      ? new AdapterBinaryUpdater(binaryResolver, options.evergreenAdapters)
+      : undefined;
+  const resolverOptions = binaryResolver ? { binaryResolver } : {};
   await resolveSandboxBackend(options.osSandboxAvailableOverride);
   const controlSecret = await loadOrCreateControlSecret(canonicalDataDir);
   const processScope = createHash("sha256").update(canonicalDataDir).digest("hex");
@@ -591,7 +615,7 @@ export async function startAnyProjectsServer(
         let sessionManagerRef: SessionManager | null = null;
         const isEngineBusy = (engine: EngineId): boolean =>
           sessionManagerRef?.hasActiveTurnForEngine(engine) ?? false;
-        const catalog = createModelCatalog(undefined, { isEngineBusy });
+        const catalog = createModelCatalog(undefined, { isEngineBusy, ...resolverOptions });
         const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
         const engineUsageService = new EngineUsageService({
@@ -617,13 +641,20 @@ export async function startAnyProjectsServer(
               allowSubprocessProbe,
             }),
           getModelCatalog: async (engine, threadId) => {
-            const base = await catalog(engine);
-            const ownLive = threadId ? sessionManager.getSessionModelOptions(threadId) : undefined;
+            adapterUpdater?.triggerIfStale(30 * 60_000);
+            const lease = await binaryResolver?.resolveForSession(engine);
+            const base = await catalog(engine, lease).finally(() => lease?.release());
+            const ownLive = threadId
+              ? sessionManager.getSessionModelOptions(threadId, lease?.generationKey)
+              : undefined;
             if (ownLive?.engine === engine) {
               return withSessionModels(base, ownLive);
             }
             if ((base[engine]?.models.length ?? 0) === 0 && isEngineBusy(engine)) {
-              const fallbackLive = sessionManager.getAnySessionModelOptionsForEngine(engine);
+              const fallbackLive = sessionManager.getAnySessionModelOptionsForEngine(
+                engine,
+                lease?.generationKey,
+              );
               if (fallbackLive?.engine === engine) {
                 return withSessionModels(base, {
                   engine: fallbackLive.engine,
@@ -902,7 +933,8 @@ export async function startAnyProjectsServer(
             mediaCasStore,
             canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
             installedEngines:
-              options.installedEngines ?? createCachedInstalledEnginesDetector(options),
+              options.installedEngines ??
+              createCachedInstalledEnginesDetector(options, binaryResolver),
             getHealth: () => ({
               ok: true,
               epoch,
@@ -915,6 +947,7 @@ export async function startAnyProjectsServer(
         }
 
         const sessionManager: SessionManager = new SessionManager({
+          ...resolverOptions,
           mainDb,
           journalDb,
           commandQueue,
@@ -1254,6 +1287,7 @@ export async function startAnyProjectsServer(
 
     const stop = async (mode: "shutdown" | "crash"): Promise<void> => {
       if (mode === "shutdown") finalDaemonLifecycle.markShuttingDown();
+      await adapterUpdater?.shutdown();
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
       finalInboxScheduler.close();
@@ -1279,6 +1313,7 @@ export async function startAnyProjectsServer(
       await endpoints?.publish();
     }
 
+    if (!stopPromise) adapterUpdater?.start();
     const simulateCrashForTest = (): Promise<void> => {
       stopPromise ??= stop("crash");
       return stopPromise;
@@ -1329,6 +1364,7 @@ export async function startAnyProjectsServer(
       simulateCrashForTest,
     };
   } catch (err) {
+    await adapterUpdater?.shutdown();
     runtimeRefs.unwirePhase5?.();
     runtimeRefs.pushDispatcher?.close();
     await runtimeRefs.companionManager?.close().catch(() => undefined);

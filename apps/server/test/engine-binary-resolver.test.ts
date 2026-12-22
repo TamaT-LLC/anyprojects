@@ -1,0 +1,369 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  atomicJson,
+  EngineBinaryResolver,
+  packageBinary,
+  type ResolverOptions,
+  sha256,
+} from "../src/runtime/engine-binary-resolver.js";
+import { createModelCatalog } from "../src/runtime/model-catalog.js";
+import { binaryStartupFailure } from "../src/runtime/session-manager.js";
+import { createCachedInstalledEnginesDetector, startAnyProjectsServer } from "../src/server.js";
+
+let dir: string;
+let base: string;
+const windows = process.platform === "win32";
+const exe = windows ? ".exe" : "";
+const magic = windows ? "4d5a0000" : process.platform === "linux" ? "7f454c46" : "cffaedfe";
+function native(name: string, version: string) {
+  const file = join(dir, name + exe);
+  writeFileSync(file, Buffer.concat([Buffer.from(magic, "hex"), Buffer.from(version)]), {
+    mode: 0o755,
+  });
+  return file;
+}
+function options(): ResolverOptions {
+  return {
+    env: {},
+    bundle: () => ({ binaryPath: base, version: "0.3.328", adapter: "unused" }),
+    localDirs: [".", dir],
+    probe: async (file) => readFileSync(file).subarray(4).toString(),
+  };
+}
+beforeEach(() => {
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "evergreen-")));
+  base = native("baseline", "2.1.328 (Claude Code)");
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(dir, { recursive: true, force: true });
+});
+it.each(["探索", "stat", "版取得"])(
+  "同梱版の%sに失敗しても既知の範囲内でローカル版を選択する",
+  async (failure) => {
+    const settings = options();
+    if (failure === "探索")
+      settings.bundle = () => {
+        throw new Error("missing optional dependency");
+      };
+    else if (failure === "stat") rmSync(base);
+    else native("baseline", "invalid");
+    const resolver = new EngineBinaryResolver(dir, settings);
+    vi.stubEnv("CODEX_HOME", dir);
+    const runCli = vi.fn(async () => ({ stdout: "" }));
+    const catalog = createModelCatalog(undefined, { binaryResolver: resolver, runCli });
+    for (const engine of ["claude", "codex"] as const) {
+      expect(await resolver.resolveForSession(engine)).toMatchObject({
+        source: "unresolved",
+        executablePath: null,
+        envOverrides: {},
+      });
+      expect(await catalog(engine)).toEqual(engine === "claude" ? {} : { codex: { models: [] } });
+      for (const invalid of engine === "claude" ? ["2.1.327", "3.0.0"] : ["1.0.0"]) {
+        native(engine, invalid);
+        expect((await resolver.resolveForSession(engine)).source).toBe("unresolved");
+      }
+      const path = native(engine, engine === "claude" ? "2.1.328" : "codex-cli 0.182.0");
+      expect(await resolver.resolveForSession(engine)).toMatchObject({
+        source: "local_cli",
+        executablePath: path,
+      });
+      expect((await resolver.resolveForSession(engine, { bundledOnly: true })).source).toBe(
+        "unresolved",
+      );
+    }
+    expect(runCli).not.toHaveBeenCalled();
+  },
+);
+it("同梱版がなくても管理版を選び、スロットから外へのリンクは拒否する", async () => {
+  rmSync(base);
+  let dataDir = dir;
+  if (!windows) {
+    const target = join(dir, "data");
+    mkdirSync(target, { mode: 0o700 });
+    dataDir = join(dir, "alias");
+    symlinkSync(target, dataDir);
+  }
+  const resolver = new EngineBinaryResolver(dataDir, options());
+  const root = await resolver.directory("claude");
+  const slot = join(root, `slot-${randomUUID()}`);
+  mkdirSync(slot, { mode: 0o700 });
+  const binaryPath = packageBinary("claude", slot);
+  writeFileSync(binaryPath, "test2.1.400", { mode: 0o755 });
+  await atomicJson(join(root, "current.json"), {
+    version: "0.3.400",
+    cliVersion: "2.1.400",
+    binaryPath,
+    sha256: await sha256(binaryPath),
+    verifiedAt: new Date().toISOString(),
+  });
+  const lease = await resolver.resolveForSession("claude");
+  expect(lease).toMatchObject({ source: "managed", executablePath: binaryPath });
+  expect(resolver.inUse(slot)).toBe(true);
+  lease.release();
+  expect(resolver.inUse(slot)).toBe(false);
+  if (!windows) {
+    rmSync(binaryPath);
+    const other = join(dir, "other");
+    writeFileSync(other, "test2.1.400");
+    symlinkSync(other, binaryPath);
+    expect(await resolver.current("claude")).toBeUndefined();
+  }
+});
+it("明示した CLI と同梱限定モードを優先する", async () => {
+  native("claude", "2.2.0");
+  const env = { CLAUDE_CODE_EXECUTABLE: "my-claude", CODEX_PATH: "my-codex" };
+  const resolver = new EngineBinaryResolver(dir, { ...options(), env });
+  expect((await resolver.resolveForSession("claude")).executablePath).toBe("my-claude");
+  expect((await resolver.resolveForSession("codex")).executablePath).toBe("my-codex");
+  const bundled = new EngineBinaryResolver(dir, {
+    ...options(),
+    env: { ANYPROJECTS_BUNDLED_ADAPTERS_ONLY: "1" },
+  });
+  expect((await bundled.resolveForSession("claude")).source).toBe("bundled");
+});
+it("実行ファイルの CLI 版だけを比較し最小版・メジャー・cwd・権限を検査する", async () => {
+  const resolver = new EngineBinaryResolver(dir, options());
+  const source = async () => (await resolver.resolveForSession("claude")).source;
+  for (const version of ["2.1.327", "3.0.0", "2.1.328", "2.1.400-beta"]) {
+    native("claude", version);
+    expect(await source()).toBe("bundled");
+  }
+  const file = native("claude", "2.1.400");
+  expect(await source()).toBe("local_cli");
+  expect((await resolver.resolveForSession("claude", { cwd: dir })).source).toBe("bundled");
+  if (!windows) {
+    chmodSync(file, 0o777);
+    expect(await source()).toBe("bundled");
+    chmodSync(file, 0o755);
+    chmodSync(dir, 0o775);
+    expect(await source()).toBe("bundled");
+  }
+});
+it("バッチとスクリプトをネイティブ CLI として使わない", async () => {
+  for (const name of ["claude.cmd", "claude.bat", `claude${exe}`])
+    writeFileSync(join(dir, name), "#!/bin/sh\necho 2.1.400", { mode: 0o755 });
+  expect((await new EngineBinaryResolver(dir, options()).resolveForSession("claude")).source).toBe(
+    "bundled",
+  );
+});
+it("隔離を再起動後も維持し、更新版は直ちに許可する", async () => {
+  native("claude", "2.1.400");
+  const resolver = new EngineBinaryResolver(dir, options());
+  await resolver.quarantine(await resolver.resolveForSession("claude"));
+  const next = new EngineBinaryResolver(dir, options());
+  expect((await next.resolveForSession("claude")).source).toBe("bundled");
+  native("claude", "2.1.401");
+  expect((await next.resolveForSession("claude")).source).toBe("local_cli");
+});
+it.each(["codex", "antigravity", "grok"] as const)(
+  "%s のインストールと更新を TTL 内に検知する",
+  async (engine) => {
+    base = native("baseline", "codex-cli 0.100.0");
+    const resolver = new EngineBinaryResolver(dir, options());
+    const installed = createCachedInstalledEnginesDetector({}, resolver);
+    if (engine !== "codex") expect(installed()[engine]).toBe(false);
+    const name = engine === "antigravity" ? "agy" : engine;
+    const path = native(name, "codex-cli 0.101.0");
+    if (engine !== "codex") expect(installed()[engine]).toBe(true);
+    let calls = 0;
+    vi.stubEnv("CODEX_HOME", dir);
+    writeFileSync(
+      join(dir, "models_cache.json"),
+      JSON.stringify({ client_version: "0.99.0", models: [{ slug: "old", visibility: "list" }] }),
+    );
+    const catalog = createModelCatalog(undefined, {
+      binaryResolver: resolver,
+      runCli: async (command) => {
+        expect(command).toBe(path);
+        const id = `next${++calls}`;
+        return {
+          stdout:
+            engine === "codex"
+              ? JSON.stringify({ models: [{ slug: id, visibility: "list" }] })
+              : engine === "grok"
+                ? `- ${id}`
+                : `${id}\tModel`,
+        };
+      },
+    });
+    const ids = async () => (await catalog(engine))[engine]?.models.map((model) => model.id);
+    expect(await ids()).toContain("next1");
+    expect(await ids()).toContain("next1");
+    native(name, "codex-cli 0.102.0");
+    expect(await ids()).toContain("next2");
+    if (engine === "codex") expect(await ids()).toContain("old");
+  },
+);
+it("ローカル Codex では既存の PATH の末尾に同梱 rg を補完する", async () => {
+  const vendor = join(dir, "vendor", "triple");
+  const bin = join(vendor, "bin");
+  const rg = join(vendor, "codex-path");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(rg);
+  base = join(bin, `codex${exe}`);
+  writeFileSync(base, Buffer.concat([Buffer.from(magic, "hex"), Buffer.from("codex-cli 0.100.0")]));
+  writeFileSync(join(rg, `rg${exe}`), "rg");
+  const path = native("codex", "codex-cli 0.101.0");
+  const resolver = new EngineBinaryResolver(dir, { ...options(), env: { PATH: dir } });
+  const lease = await resolver.resolveForSession("codex");
+  expect(lease.source).toBe("local_cli");
+  expect(lease.envOverrides.CODEX_PATH).toBe(path);
+  expect(lease.envOverrides.PATH?.split(delimiter)).toEqual([dir, rg]);
+});
+it("installedEngines は結果を再利用し CLI の導入・削除を検知する", () => {
+  const resolver = new EngineBinaryResolver(dir, options());
+  const spy = vi.spyOn(resolver, "host");
+  const installed = createCachedInstalledEnginesDetector({}, resolver);
+  expect(installed().grok).toBe(false);
+  installed();
+  expect(spy).toHaveBeenCalledTimes(2);
+  const file = native("grok", "1.0.0");
+  expect(installed().grok).toBe(true);
+  spy.mockClear();
+  expect(installed().grok).toBe(true);
+  expect(spy).not.toHaveBeenCalled();
+  rmSync(file);
+  expect(installed().grok).toBe(false);
+});
+it("認証、上限、通信失敗、キャンセルは起動中でも隔離しない", () => {
+  for (const reason of [
+    "auth expired",
+    "quota",
+    "network error",
+    "rate limit",
+    "cancelled",
+    "API error",
+    "ECONNRESET",
+    "not logged in",
+    "aborted by user",
+  ]) {
+    for (const init of [true, false])
+      expect(
+        binaryStartupFailure(new Error(`ACP subprocess exited unexpectedly ${reason}`), init),
+      ).toBe(false);
+  }
+  for (const message of [
+    "ACP subprocess exited unexpectedly",
+    "spawn claude ENOENT",
+    "spawn claude EACCES",
+    "Claude Code process terminated by signal SIGKILL",
+    "JSON-RPC connection closed",
+    "Transport closed before it connected",
+    "Query closed before response received",
+  ])
+    expect(binaryStartupFailure(new Error(message), false)).toBe(true);
+  expect(binaryStartupFailure(new Error("OUTDATED_CLI"), false)).toBe(true);
+});
+it.each([
+  "unresolved",
+  "missing-fallback",
+  "initialize",
+  "session/new",
+  "session/prompt",
+  "auth",
+  "quota",
+  "crash",
+  "Claude Code process exited with code 1",
+  "network error",
+  "cancelled",
+])(
+  "%s では利用可能な同梱版に限り起動を再試行し、プロンプトを再送しない",
+  async (failure) => {
+    const unresolved = failure === "unresolved";
+    if (!unresolved) native("claude", "2.1.400");
+    if (unresolved || failure === "missing-fallback") rmSync(base);
+    const log = join(dir, "calls");
+    const script = join(dir, "acp.mjs");
+    writeFileSync(
+      script,
+      `
+ import {appendFileSync} from "node:fs";
+ import {createInterface} from "node:readline";
+ const mode=${JSON.stringify(failure)};
+ createInterface({input:process.stdin}).on("line",line=>{
+ const {id,method}=JSON.parse(line);
+ const local=!!process.env.CLAUDE_CODE_EXECUTABLE;
+ appendFileSync(${JSON.stringify(log)},(local?"local":"base")+" "+method+"\\n");
+ if(local&&(mode==="initialize"||mode==="missing-fallback"||(mode==="crash"&&method==="session/new")))process.exit(1);
+ if(local&&mode==="session/prompt"&&method===mode)process.exit(1);
+ const result=method==="initialize"?{protocolVersion:1,agentCapabilities:{}}:method==="session/new"?{sessionId:"s"}:{stopReason:"end_turn"};
+ const error=local&&method==="session/new"&&mode!=="session/prompt"?{code:mode==="auth"?401:mode==="quota"?429:-32603,message:mode==="session/new"?"OUTDATED_CLI":mode}:undefined;
+ console.log(JSON.stringify({jsonrpc:"2.0",id,...(error?{error}:{result})}));
+ });`,
+    );
+    const dataDir = join(dir, "data");
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      env: { CLAUDE_CODE_EXECUTABLE: "" },
+      evergreenAdapters: options(),
+      ...(unresolved
+        ? {
+            createSpawner: () => (spec, env, cwd) => {
+              expect(spec.engine).toBe("claude");
+              expect(env.CLAUDE_CODE_EXECUTABLE).toBeFalsy();
+              return spawn(process.execPath, [script], { cwd, env });
+            },
+          }
+        : {
+            engineSpecs: {
+              claude: { engine: "claude" as const, command: process.execPath, args: [script] },
+            },
+          }),
+    });
+    try {
+      const queue = server.commandQueue;
+      await queue.enqueueClientCommand("create", {
+        type: "CreateProject",
+        projectId: "p",
+        primaryThreadId: "t",
+        name: "Test",
+      });
+      await queue.enqueueClientCommand("prompt", {
+        type: "SendPrompt",
+        projectId: "p",
+        threadId: "t",
+        turnId: "turn",
+        userMessageId: "msg",
+        text: "test",
+      });
+      const retry = [
+        "initialize",
+        "session/new",
+        "crash",
+        "Claude Code process exited with code 1",
+      ].includes(failure);
+      await expect
+        .poll(() => queue.getState().turns.turn?.status, { timeout: 8000 })
+        .toBe(retry || unresolved ? "completed" : "failed");
+      const calls = readFileSync(log, "utf8");
+      expect(calls.match(/initialize/g)?.length).toBe(retry ? 2 : 1);
+      expect(calls.match(/session\/prompt/g)?.length ?? 0).toBe(
+        retry || unresolved || failure === "session/prompt" ? 1 : 0,
+      );
+      expect(existsSync(join(dataDir, "adapters", "quarantine.json"))).toBe(
+        retry || failure === "missing-fallback",
+      );
+    } finally {
+      await server.shutdown();
+    }
+  },
+  15000,
+);
