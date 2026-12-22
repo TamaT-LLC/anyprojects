@@ -102,7 +102,7 @@ const server = createServer((req, res) => {
   res.end(JSON.stringify({ name, version: target, dist: { integrity, tarball } }));
 });
 beforeEach(async () => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "ap-updater-")));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "ap-updater-")));
   bad = "";
   release = 1;
   routes.length = 0;
@@ -342,3 +342,19 @@ it("現行版を隔離した場合は直前の正常な世代を保持する", a
   expect(await resolver.current("codex")).toEqual(previous);
   expect(existsSync(lease.executablePath ?? "")).toBe(false);
 });
+
+it.each(["claude", "codex"] as const)(
+  "%s の同梱 CLI がなくても既知のメジャー内の検証済み管理版を利用する",
+  async (engine) => {
+    rmSync(join(root, engine));
+    bad = "major";
+    await updater.update(engine);
+    expect(await resolver.current(engine)).toBeUndefined();
+    bad = "";
+    await updater.update(engine);
+    expect(smoke).toHaveBeenCalledOnce();
+    const lease = await resolver.resolveForSession(engine);
+    expect(lease.source).toBe("managed");
+    lease.release();
+  },
+);

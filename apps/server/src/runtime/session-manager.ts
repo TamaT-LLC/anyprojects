@@ -6565,8 +6565,8 @@ export class SessionManager {
 
   private async ensureSession(thread: Thread, cwd: string, turnId: string): Promise<SessionHandle> {
     const engine = thread.preferredEngine;
-    for (const bundledOnly of [false, true]) {
-      const binary = await this.binaryResolver?.resolveForSession(engine, { bundledOnly, cwd });
+    let binary = await this.binaryResolver?.resolveForSession(engine, { cwd });
+    for (;;) {
       let startupFailure = false;
       try {
         const session = await this.ensureSessionAttempt(thread, cwd, turnId, binary, () => {
@@ -6579,7 +6579,6 @@ export class SessionManager {
         if (
           !this.binaryResolver ||
           !binary ||
-          bundledOnly ||
           !startupFailure ||
           (engine !== "claude" && engine !== "codex") ||
           (binary.source !== "local_cli" && binary.source !== "managed") ||
@@ -6589,9 +6588,18 @@ export class SessionManager {
         )
           throw error;
         await this.binaryResolver.quarantine(binary).catch(() => undefined);
+        const fallback = await this.binaryResolver.resolveForSession(engine, {
+          bundledOnly: true,
+          cwd,
+        });
+        if (fallback.source !== "bundled") {
+          fallback.release();
+          throw error;
+        }
+        // 次の失敗時は source が bundled のため、上の条件で必ず終了する。
+        binary = fallback;
       }
     }
-    throw new Error("Session startup exhausted");
   }
 
   private async ensureSessionAttempt(
@@ -7157,7 +7165,11 @@ export class SessionManager {
 
     const dynamicSpec = this.engineSpecFactory?.(engine, spawnOptions);
     let specOverride = dynamicSpec ?? this.engineSpecs[engine];
-    if (!specOverride && binary?.source === "unresolved")
+    if (
+      !specOverride &&
+      binary?.source === "unresolved" &&
+      (engine === "antigravity" || engine === "grok")
+    )
       throw new Error("Engine CLI not installed");
     if (!specOverride && binary?.commandOverride) {
       const spec = buildUnresolvedEngineSpawnSpec(engine, spawnOptions);

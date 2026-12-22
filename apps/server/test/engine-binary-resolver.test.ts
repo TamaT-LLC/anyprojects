@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -6,14 +8,18 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  atomicJson,
   EngineBinaryResolver,
+  packageBinary,
   type ResolverOptions,
+  sha256,
 } from "../src/runtime/engine-binary-resolver.js";
 import { createModelCatalog } from "../src/runtime/model-catalog.js";
 import { binaryStartupFailure } from "../src/runtime/session-manager.js";
@@ -46,6 +52,78 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
+});
+it.each(["探索", "stat", "版取得"])(
+  "同梱版の%sに失敗しても既知の範囲内でローカル版を選択する",
+  async (failure) => {
+    const settings = options();
+    if (failure === "探索")
+      settings.bundle = () => {
+        throw new Error("missing optional dependency");
+      };
+    else if (failure === "stat") rmSync(base);
+    else native("baseline", "invalid");
+    const resolver = new EngineBinaryResolver(dir, settings);
+    vi.stubEnv("CODEX_HOME", dir);
+    const runCli = vi.fn(async () => ({ stdout: "" }));
+    const catalog = createModelCatalog(undefined, { binaryResolver: resolver, runCli });
+    for (const engine of ["claude", "codex"] as const) {
+      expect(await resolver.resolveForSession(engine)).toMatchObject({
+        source: "unresolved",
+        executablePath: null,
+        envOverrides: {},
+      });
+      expect(await catalog(engine)).toEqual(engine === "claude" ? {} : { codex: { models: [] } });
+      for (const invalid of engine === "claude" ? ["2.1.327", "3.0.0"] : ["1.0.0"]) {
+        native(engine, invalid);
+        expect((await resolver.resolveForSession(engine)).source).toBe("unresolved");
+      }
+      const path = native(engine, engine === "claude" ? "2.1.328" : "codex-cli 0.182.0");
+      expect(await resolver.resolveForSession(engine)).toMatchObject({
+        source: "local_cli",
+        executablePath: path,
+      });
+      expect((await resolver.resolveForSession(engine, { bundledOnly: true })).source).toBe(
+        "unresolved",
+      );
+    }
+    expect(runCli).not.toHaveBeenCalled();
+  },
+);
+it("同梱版がなくても管理版を選び、スロットから外へのリンクは拒否する", async () => {
+  rmSync(base);
+  let dataDir = dir;
+  if (!windows) {
+    const target = join(dir, "data");
+    mkdirSync(target, { mode: 0o700 });
+    dataDir = join(dir, "alias");
+    symlinkSync(target, dataDir);
+  }
+  const resolver = new EngineBinaryResolver(dataDir, options());
+  const root = await resolver.directory("claude");
+  const slot = join(root, `slot-${randomUUID()}`);
+  mkdirSync(slot, { mode: 0o700 });
+  const binaryPath = packageBinary("claude", slot);
+  writeFileSync(binaryPath, "test2.1.400", { mode: 0o755 });
+  await atomicJson(join(root, "current.json"), {
+    version: "0.3.400",
+    cliVersion: "2.1.400",
+    binaryPath,
+    sha256: await sha256(binaryPath),
+    verifiedAt: new Date().toISOString(),
+  });
+  const lease = await resolver.resolveForSession("claude");
+  expect(lease).toMatchObject({ source: "managed", executablePath: binaryPath });
+  expect(resolver.inUse(slot)).toBe(true);
+  lease.release();
+  expect(resolver.inUse(slot)).toBe(false);
+  if (!windows) {
+    rmSync(binaryPath);
+    const other = join(dir, "other");
+    writeFileSync(other, "test2.1.400");
+    symlinkSync(other, binaryPath);
+    expect(await resolver.current("claude")).toBeUndefined();
+  }
 });
 it("明示した CLI と同梱限定モードを優先する", async () => {
   native("claude", "2.2.0");
@@ -193,6 +271,8 @@ it("認証、上限、通信失敗、キャンセルは起動中でも隔離し�
   expect(binaryStartupFailure(new Error("OUTDATED_CLI"), false)).toBe(true);
 });
 it.each([
+  "unresolved",
+  "missing-fallback",
   "initialize",
   "session/new",
   "session/prompt",
@@ -203,9 +283,11 @@ it.each([
   "network error",
   "cancelled",
 ])(
-  "%s 失敗時に起動だけを一度再試行しプロンプトを再送しない",
+  "%s では利用可能な同梱版に限り起動を再試行し、プロンプトを再送しない",
   async (failure) => {
-    native("claude", "2.1.400");
+    const unresolved = failure === "unresolved";
+    if (!unresolved) native("claude", "2.1.400");
+    if (unresolved || failure === "missing-fallback") rmSync(base);
     const log = join(dir, "calls");
     const script = join(dir, "acp.mjs");
     writeFileSync(
@@ -218,7 +300,7 @@ it.each([
  const {id,method}=JSON.parse(line);
  const local=!!process.env.CLAUDE_CODE_EXECUTABLE;
  appendFileSync(${JSON.stringify(log)},(local?"local":"base")+" "+method+"\\n");
- if(local&&(mode==="initialize"||(mode==="crash"&&method==="session/new")))process.exit(1);
+ if(local&&(mode==="initialize"||mode==="missing-fallback"||(mode==="crash"&&method==="session/new")))process.exit(1);
  if(local&&mode==="session/prompt"&&method===mode)process.exit(1);
  const result=method==="initialize"?{protocolVersion:1,agentCapabilities:{}}:method==="session/new"?{sessionId:"s"}:{stopReason:"end_turn"};
  const error=local&&method==="session/new"&&mode!=="session/prompt"?{code:mode==="auth"?401:mode==="quota"?429:-32603,message:mode==="session/new"?"OUTDATED_CLI":mode}:undefined;
@@ -232,7 +314,19 @@ it.each([
       enableControlSocket: false,
       env: { CLAUDE_CODE_EXECUTABLE: "" },
       evergreenAdapters: options(),
-      engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [script] } },
+      ...(unresolved
+        ? {
+            createSpawner: () => (spec, env, cwd) => {
+              expect(spec.engine).toBe("claude");
+              expect(env.CLAUDE_CODE_EXECUTABLE).toBeFalsy();
+              return spawn(process.execPath, [script], { cwd, env });
+            },
+          }
+        : {
+            engineSpecs: {
+              claude: { engine: "claude" as const, command: process.execPath, args: [script] },
+            },
+          }),
     });
     try {
       const queue = server.commandQueue;
@@ -258,13 +352,15 @@ it.each([
       ].includes(failure);
       await expect
         .poll(() => queue.getState().turns.turn?.status, { timeout: 8000 })
-        .toBe(retry ? "completed" : "failed");
+        .toBe(retry || unresolved ? "completed" : "failed");
       const calls = readFileSync(log, "utf8");
       expect(calls.match(/initialize/g)?.length).toBe(retry ? 2 : 1);
       expect(calls.match(/session\/prompt/g)?.length ?? 0).toBe(
-        retry || failure === "session/prompt" ? 1 : 0,
+        retry || unresolved || failure === "session/prompt" ? 1 : 0,
       );
-      expect(existsSync(join(dataDir, "adapters", "quarantine.json"))).toBe(retry);
+      expect(existsSync(join(dataDir, "adapters", "quarantine.json"))).toBe(
+        retry || failure === "missing-fallback",
+      );
     } finally {
       await server.shutdown();
     }

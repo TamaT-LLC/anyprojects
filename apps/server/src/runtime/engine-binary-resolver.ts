@@ -49,7 +49,7 @@ export interface Bundle {
   version: string;
   adapter: string;
 }
-export function locateBundle(engine: NativeEngine): Bundle {
+function adapterManifest(engine: NativeEngine) {
   const here = createRequire(import.meta.url);
   let req = here;
   // 開発時は pnpm の workspace、配布時は app/server の親から解決する。
@@ -59,7 +59,10 @@ export function locateBundle(engine: NativeEngine): Bundle {
     /* 配布版 */
   }
   const name = engine === "claude" ? "claude-agent-acp" : "codex-acp";
-  const manifest = req.resolve(`@agentclientprotocol/${name}/package.json`);
+  return req.resolve(`@agentclientprotocol/${name}/package.json`);
+}
+export function locateBundle(engine: NativeEngine): Bundle {
+  const manifest = adapterManifest(engine);
   const adapter = join(dirname(manifest), "dist", "index.js");
   const sdk = createRequire(manifest).resolve(
     engine === "claude" ? "@anthropic-ai/claude-agent-sdk" : "@openai/codex/package.json",
@@ -145,7 +148,7 @@ export interface BinaryLease {
   envOverrides: NodeJS.ProcessEnv;
   commandOverride?: string;
   commandArgs?: readonly string[];
-  executablePath?: string;
+  executablePath?: string | null;
   generationKey: string;
   managed?: { engine: NativeEngine; version: string; sha256: string };
   release(): void;
@@ -220,10 +223,16 @@ export class EngineBinaryResolver {
         return;
       const slotPath = join(dir, slot);
       await ensurePrivateDir(slotPath, { checkOnly: true });
-      if ((await realpath(value.binaryPath)) !== value.binaryPath) return;
+      // Windows では TEMP が短縮名のことがある。検証済みのスロットを基点に
+      // 同じ realpath API で比較し、スロット以下のリンクによる転送は拒否する。
+      const canonicalSlot = await realpath(slotPath);
+      const regularFile = async (path: string) =>
+        (await lstat(path)).isFile() &&
+        (await realpath(path)) === join(canonicalSlot, relative(slotPath, path));
+      if (!(await regularFile(value.binaryPath))) return;
       if (engine === "codex") {
         const rg = rgPath(value.binaryPath);
-        if (!rg || (await realpath(rg)) !== rg || !(await lstat(rg)).isFile()) return;
+        if (!rg || !(await regularFile(rg))) return;
       }
       return { ...value, slot: slotPath };
     } catch {
@@ -464,11 +473,34 @@ export class EngineBinaryResolver {
     });
     return semver(stdout);
   }
-  async version(path: string) {
-    return (await this.candidate(path, "bundled")).version;
+  // ネイティブの optional dependency がない場合も JS アダプターは利用できる。
+  async baseline(engine: NativeEngine) {
+    let adapter: string | null = null;
+    try {
+      const bundle = this.bundle(engine);
+      adapter = bundle.adapter;
+      const packageVersion = semver(bundle.version);
+      const bundled = await this.candidate(bundle.binaryPath, "bundled");
+      return { adapter, bundled, packageVersion, cliVersion: bundled.version };
+    } catch {
+      if (!adapter) {
+        try {
+          adapter = join(dirname(adapterManifest(engine)), "dist", "index.js");
+        } catch {
+          /* アダプター自体も未導入 */
+        }
+      }
+      return {
+        adapter,
+        bundled: null,
+        packageVersion: "0.0.0",
+        cliVersion: engine === "claude" ? "2.1.328" : "0.0.0",
+      };
+    }
   }
-  overrides(engine: NativeEngine, path: string, bundledFallback?: string) {
-    const rg = engine === "codex" ? rgPath(bundledFallback ?? path) : undefined;
+  overrides(engine: NativeEngine, path: string, bundledFallback?: string | null) {
+    const rg =
+      engine === "codex" && bundledFallback !== null ? rgPath(bundledFallback ?? path) : undefined;
     const search = this.env.PATH ?? this.env.Path ?? "";
     return {
       [override[engine]]: path,
@@ -511,20 +543,28 @@ export class EngineBinaryResolver {
         release() {},
       };
     }
-    const bundle = this.bundle(engine);
-    const baseline: BinaryLease = {
-      source: "bundled",
-      envOverrides: windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {},
-      executablePath: bundle.binaryPath,
-      generationKey: identity(bundle.binaryPath),
-      release() {},
-    };
-    if (opts.bundledOnly || !this.automatic(engine)) return baseline;
+    const { bundled, packageVersion, cliVersion } = await this.baseline(engine);
+    const fallback: BinaryLease = bundled
+      ? {
+          source: "bundled",
+          envOverrides: windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {},
+          executablePath: bundled.path,
+          generationKey: bundled.key,
+          release() {},
+        }
+      : {
+          source: "unresolved",
+          executablePath: null,
+          envOverrides: {},
+          generationKey: "unresolved",
+          release() {},
+        };
+    if (opts.bundledOnly || !this.automatic(engine)) return fallback;
     await this.loadQuarantine();
     const pointer = await this.current(engine);
     const current =
       pointer &&
-      pointer.version.split(".")[0] === bundle.version.split(".")[0] &&
+      pointer.version.split(".")[0] === packageVersion.split(".")[0] &&
       !this.blockedRelease(engine, pointer.version, pointer.sha256)
         ? pointer
         : undefined;
@@ -549,29 +589,28 @@ export class EngineBinaryResolver {
           /* 未導入 */
         }
       }
-      const [base, managed, ...others] = await Promise.all([
-        this.candidate(bundle.binaryPath, "bundled").catch(() => undefined),
+      const [managed, ...others] = await Promise.all([
         current
           ? this.candidate(current.binaryPath, "managed", current.sha256).catch(() => undefined)
           : undefined,
         ...[...local].map((path) => this.candidate(path, "local_cli").catch(() => undefined)),
       ]);
-      if (!base) return baseline;
-      let best = base;
+      let best = bundled;
       for (const item of [managed, ...others]) {
         if (
           item &&
-          compatible(engine, item.version, base.version) &&
-          (compare(item.version, best.version) > 0 ||
+          compatible(engine, item.version, cliVersion) &&
+          (!best ||
+            compare(item.version, best.version) > 0 ||
             (item.source === "managed" && item.version === best.version))
         )
           best = item;
       }
-      if (best === base) return baseline;
+      if (!best || best === bundled) return fallback;
       const envOverrides =
         best.source === "managed"
           ? this.overrides(engine, best.path)
-          : this.overrides(engine, best.path, bundle.binaryPath);
+          : this.overrides(engine, best.path, bundled?.path ?? null);
       held = best.source === "managed";
       return {
         source: best.source,

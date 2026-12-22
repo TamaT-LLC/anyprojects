@@ -253,13 +253,14 @@ export class AdapterBinaryUpdater {
     await this.resolver.loadQuarantine();
     const dir = await this.resolver.directory(engine);
     await this.gc(engine, dir);
-    const bundle = this.resolver.bundle(engine);
+    const { adapter, packageVersion, cliVersion: baseline } = await this.resolver.baseline(engine);
+    if (!adapter) return;
     const { meta, version } = await this.metadata(engine, signal);
     const current = await this.resolver.current(engine);
     if (
       this.resolver.blockedRelease(engine, version) ||
-      version.split(".")[0] !== bundle.version.split(".")[0] ||
-      compare(version, bundle.version) <= 0 ||
+      version.split(".")[0] !== packageVersion.split(".")[0] ||
+      compare(version, packageVersion) <= 0 ||
       (current && compare(version, current.version) <= 0)
     ) {
       return;
@@ -283,7 +284,6 @@ export class AdapterBinaryUpdater {
       const hash = await sha256(bin);
       if (await this.resolver.rejectKnownBinary(engine, version, hash)) return;
       const cwd = await mkdtemp(join(staging, "smoke-"));
-      const baseline = await this.resolver.version(bundle.binaryPath);
       const cliVersion = await this.resolver.probeVersion(bin, cwd);
       if (
         !compatible(engine, cliVersion, baseline) ||
@@ -292,7 +292,7 @@ export class AdapterBinaryUpdater {
         throw new Error("Incompatible CLI");
       await (this.options.smoke ?? smokeAdapter)(
         engine,
-        bundle.adapter,
+        adapter,
         cwd,
         this.resolver.overrides(engine, bin),
         signal,
