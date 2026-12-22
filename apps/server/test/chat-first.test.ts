@@ -958,10 +958,10 @@ it("添付のみの発話を投影し、履歴と再起動で保持して未参�
   const staged = store.stagePath(file);
   expect(existsSync(staged)).toBe(true);
   utimesSync(join(staged, ".."), new Date(0), new Date(0));
-  store.collect();
+  await store.collect();
   expect(existsSync(staged)).toBe(false);
   expect(existsSync(store.stagePath(orphan))).toBe(true);
-  store.collect(Date.now() + 90000000);
+  await store.collect(Date.now() + 90000000);
   expect(existsSync(store.stagePath(orphan))).toBe(false);
   expect(() => store.lookup(CHAT_SCOPE, "chat", orphan.id)).toThrow();
   expect(store.read(file).toString()).toBe("hello");

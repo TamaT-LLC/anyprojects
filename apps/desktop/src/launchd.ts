@@ -14,6 +14,7 @@ import { DEFAULT_APP_DATA_DIR_NAME, MACOS_LAUNCHD_LABEL } from "./constants.js";
 export const LAUNCHCTL_PATH = "/bin/launchctl";
 export const PLIST_FILE_MODE = 0o644;
 export const LAUNCH_AGENT_DIR_MODE = 0o755;
+export const DEFAULT_DAEMON_MAX_OLD_SPACE_SIZE_MB = 512;
 const DEFAULT_LAUNCHCTL_TIMEOUT_MS = 15_000;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const TAB = 0x09;
@@ -38,6 +39,8 @@ export interface LaunchAgentConfig {
   /** `PATH` captured from the login shell (see `resolveLoginShellPath`). */
   readonly resolvedPath: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
+  /** Optional V8 old-space heap cap (MiB) passed as `--max-old-space-size=<N>` before `serverEntryPath` so child processes do not inherit it (default `512`; `null` or `0` disables). */
+  readonly maxOldSpaceSizeMb?: number | null;
   readonly stdoutPath: string;
   readonly stderrPath: string;
   readonly workingDirectory?: string;
@@ -170,6 +173,21 @@ function plistKey(key: string, indent: string): string {
   return `${indent}<key>${escapePlistXml(key)}</key>`;
 }
 
+function resolveDaemonMaxOldSpaceSizeMb(
+  maxOldSpaceSizeMb: number | null | undefined,
+): number | null {
+  if (maxOldSpaceSizeMb === undefined) {
+    return DEFAULT_DAEMON_MAX_OLD_SPACE_SIZE_MB;
+  }
+  if (maxOldSpaceSizeMb === null || maxOldSpaceSizeMb === 0) {
+    return null;
+  }
+  if (!Number.isInteger(maxOldSpaceSizeMb) || maxOldSpaceSizeMb < 0) {
+    throw new PlistValueError(`invalid maxOldSpaceSizeMb: ${String(maxOldSpaceSizeMb)}`);
+  }
+  return maxOldSpaceSizeMb;
+}
+
 /** Final daemon environment: `ELECTRON_RUN_AS_NODE=1` and the login `PATH` always win. */
 export function buildLaunchAgentEnvironment(config: LaunchAgentConfig): Record<string, string> {
   const env: Record<string, string> = {};
@@ -188,8 +206,10 @@ export function buildLaunchAgentProgramArguments(config: LaunchAgentConfig): str
   if (!Number.isInteger(config.wsPort) || config.wsPort < 0 || config.wsPort > 65_535) {
     throw new PlistValueError(`invalid wsPort: ${config.wsPort}`);
   }
+  const maxOldSpaceSizeMb = resolveDaemonMaxOldSpaceSizeMb(config.maxOldSpaceSizeMb);
   return [
     config.electronExecutablePath,
+    ...(maxOldSpaceSizeMb !== null ? [`--max-old-space-size=${maxOldSpaceSizeMb}`] : []),
     config.serverEntryPath,
     "--data-dir",
     config.dataDir,
@@ -369,9 +389,10 @@ export class LaunchdAgentManager {
     return this.runner(this.launchctlPath, args, { timeoutMs: this.timeoutMs });
   }
 
-  /** Writes the plist (`0644`) and creates its directory and log directories (`0755`). */
-  async writePlist(config: LaunchAgentConfig): Promise<{ readonly changed: boolean }> {
-    const contents = buildLaunchAgentPlist({ ...config, label: this.label });
+  private async writePlistContents(
+    config: LaunchAgentConfig,
+    contents: string,
+  ): Promise<{ readonly changed: boolean }> {
     const dirs = new Set([
       path.dirname(this.plistPath),
       path.dirname(config.stdoutPath),
@@ -391,6 +412,12 @@ export class LaunchdAgentManager {
     }
     await this.fs.writeFile(this.plistPath, contents, PLIST_FILE_MODE);
     return { changed: true };
+  }
+
+  /** Writes the plist (`0644`) and creates its directory and log directories (`0755`). */
+  async writePlist(config: LaunchAgentConfig): Promise<{ readonly changed: boolean }> {
+    const contents = buildLaunchAgentPlist({ ...config, label: this.label });
+    return this.writePlistContents(config, contents);
   }
 
   async print(): Promise<LaunchdServiceInfo> {
@@ -442,8 +469,11 @@ export class LaunchdAgentManager {
    * daemon is never restarted here (that would interrupt turns; use the drain updater instead).
    */
   async ensureRunning(config: LaunchAgentConfig): Promise<LaunchdServiceInfo> {
-    const { changed } = await this.writePlist(config);
-    const info = await this.print();
+    const contents = buildLaunchAgentPlist({ ...config, label: this.label });
+    const [{ changed }, info] = await Promise.all([
+      this.writePlistContents(config, contents),
+      this.print(),
+    ]);
     if (info.loaded && info.running) {
       return info;
     }

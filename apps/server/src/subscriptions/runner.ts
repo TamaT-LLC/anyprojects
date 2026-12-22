@@ -227,6 +227,7 @@ export class SubscriptionRunner {
   private readonly slackRetryDroppedCounts = new Map<string, number>();
   private slackQueue: Promise<void> = Promise.resolve();
   private tickTimer: NodeJS.Timeout | null = null;
+  private started = false;
   private abortController = new AbortController();
   private stopped = false;
 
@@ -245,26 +246,21 @@ export class SubscriptionRunner {
   }
 
   start(): void {
-    if (this.tickTimer) {
+    if (this.started) {
       return;
     }
+    this.started = true;
     this.stopped = false;
     if (this.abortController.signal.aborted) {
       this.abortController = new AbortController();
     }
-    this.tickTimer = setInterval(() => {
-      void this.tick().catch(() => undefined);
-    }, this.tickIntervalMs);
-    this.tickTimer.unref();
     void this.tick().catch(() => undefined);
   }
 
   async stop(): Promise<void> {
+    this.started = false;
     this.stopped = true;
-    if (this.tickTimer) {
-      clearInterval(this.tickTimer);
-      this.tickTimer = null;
-    }
+    this.disarmTickTimer();
     this.abortController.abort();
     this.closeSlack();
     await Promise.allSettled([
@@ -272,6 +268,31 @@ export class SubscriptionRunner {
       this.slackQueue,
       ...(this.slack.connecting ? [this.slack.connecting] : []),
     ]);
+  }
+
+  private armTickTimer(): void {
+    if (!this.started || this.stopped || this.tickTimer !== null) {
+      return;
+    }
+    this.tickTimer = setInterval(() => {
+      void this.tick().catch(() => undefined);
+    }, this.tickIntervalMs);
+    this.tickTimer.unref();
+  }
+
+  private disarmTickTimer(): void {
+    if (this.tickTimer !== null) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private syncTickTimer(enabledCount: number): void {
+    if (this.started && !this.stopped && (enabledCount > 0 || this.slackRetryQueue.length > 0)) {
+      this.armTickTimer();
+    } else {
+      this.disarmTickTimer();
+    }
   }
 
   /** Re-reads subscriptions after CRUD: resets poll timers of changed configs, reconciles Slack. */
@@ -295,8 +316,9 @@ export class SubscriptionRunner {
         this.lastPolledAt.delete(id);
       }
     }
+    this.syncTickTimer(enabled.length);
     void this.reconcileSlack(enabled);
-    if (this.tickTimer && !this.stopped) {
+    if (this.started && !this.stopped && (enabled.length > 0 || this.slackRetryQueue.length > 0)) {
       void this.tick().catch(() => undefined);
     }
   }
@@ -307,12 +329,13 @@ export class SubscriptionRunner {
       return;
     }
     const now = nowMs ?? this.now();
+    const enabled = this.enabledSubscriptions();
+    this.syncTickTimer(enabled.length);
     if (this.deps.isSafeMode()) {
       this.closeSlack();
       await this.slackQueue;
       return;
     }
-    const enabled = this.enabledSubscriptions();
     const work: Promise<unknown>[] = [this.reconcileSlack(enabled)];
     if (this.canFire() && this.slackRetryQueue.length > 0) {
       this.slackQueue = this.slackQueue.then(() => this.flushSlackRetries());

@@ -89,9 +89,11 @@ it.each(["scheduler", "blocked", "dev", "timeout", "run-blocked", "ambiguous"])(
         if (args[0] === "/Run" && mode === "scheduler") up = true;
         return { exitCode: mode === "blocked" ? 1 : 0, stdout: "", stderr: "", timedOut: false };
       });
-      const start = vi.fn(async () => {
-        up = true;
-      });
+      const start = vi.fn(
+        async (_command: string, _args: string[], _cwd: string, _env: Record<string, string>) => {
+          up = true;
+        },
+      );
       const manager = new WindowsDaemonManager(control, run, start, 1);
       if (mode === "timeout" || mode === "ambiguous") {
         await expect(manager.ensureRunning(config)).rejects.toThrow("timed out");
@@ -113,6 +115,7 @@ it.each(["scheduler", "blocked", "dev", "timeout", "run-blocked", "ambiguous"])(
           "PATH=C:\\工具\n",
         );
         const lines = await fs.readFile(path.join(dataDir, "run/daemon.env"), "utf8");
+        expect(lines).not.toContain("NODE_OPTIONS=");
         expect(lines.match(/^NoDefaultCurrentDirectoryInExePath=.*$/gim)).toEqual([
           "NoDefaultCurrentDirectoryInExePath=1",
         ]);
@@ -120,10 +123,19 @@ it.each(["scheduler", "blocked", "dev", "timeout", "run-blocked", "ambiguous"])(
         if (mode !== "blocked") expect(actions[1]).toBe("/Run /TN AnyProjects\\Daemon");
       } else expect(run).not.toHaveBeenCalled();
       if (mode === "scheduler") expect(start).not.toHaveBeenCalled();
-      else
+      else {
         expect(start).toHaveBeenCalledWith(
           mode === "dev" ? config.electronExecutablePath : host,
-          expect.any(Array),
+          mode === "dev"
+            ? [
+                "--max-old-space-size=512",
+                config.serverEntryPath,
+                "--data-dir",
+                dataDir,
+                "--port",
+                "4000",
+              ]
+            : expect.any(Array),
           dataDir,
           expect.objectContaining({
             NoDefaultCurrentDirectoryInExePath: "1",
@@ -131,6 +143,8 @@ it.each(["scheduler", "blocked", "dev", "timeout", "run-blocked", "ambiguous"])(
             ANYPROJECTS_PORT: "4000",
           }),
         );
+        expect(start.mock.calls[0]?.[3]).not.toHaveProperty("NODE_OPTIONS");
+      }
       control.beginDrain = async () =>
         makeStatus({ phase: "draining", pid: 0, activeTurnCount: 1 });
       await expect(manager.bootout()).rejects.toThrow("busy");

@@ -9,7 +9,12 @@ import {
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { createWorkspaceStore } from "../src/store.js";
+import {
+  createWorkspaceStore,
+  MAX_HYDRATED_ARCHIVED_THREADS,
+  MAX_REMEMBERED_PROJECT_THREADS,
+  MOBILE_MAX_HYDRATED_ARCHIVED_THREADS,
+} from "../src/store.js";
 
 function makeProject(id = "proj-1"): Project {
   return {
@@ -846,5 +851,450 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       setTimeoutSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("defers requestBody on message.completed mismatch for background threads, requests immediately for selected thread or selected arena worker, and clears on body/history/snapshot/reset", () => {
+    const requestBody = vi.fn();
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody });
+
+    const coord = makeThread("thread-coord", "proj-1", "coordinator");
+    const bgWorker = makeThread("thread-bg", "proj-1", "worker");
+    const arenaWorker = makeThread("thread-arena-w", "proj-1", "worker");
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 1,
+      state: makeSnapshot({
+        threads: {
+          [coord.id]: coord,
+          [bgWorker.id]: bgWorker,
+          [arenaWorker.id]: arenaWorker,
+        },
+        arenas: {
+          "arena-1": {
+            id: "arena-1",
+            projectId: "proj-1",
+            repoId: "repo-1",
+            title: "Arena",
+            prompt: "compare",
+            baseCommit: "abc",
+            contextVersion: 1,
+            sourceThreadId: coord.id,
+            sourceSeq: 1,
+            engines: ["codex"],
+            status: "running",
+            workerThreadIds: [arenaWorker.id],
+            winnerThreadId: null,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        },
+        timeline: {
+          [coord.id]: ["m-sel"],
+          [bgWorker.id]: ["m-bg-1", "m-bg-2"],
+          [arenaWorker.id]: ["m-arena"],
+        },
+        items: {
+          "m-sel": makeStreamingMessage("m-sel", "short", coord.id),
+          "m-bg-1": makeStreamingMessage("m-bg-1", "part", bgWorker.id),
+          "m-bg-2": makeStreamingMessage("m-bg-2", "part2", bgWorker.id),
+          "m-arena": makeStreamingMessage("m-arena", "half", arenaWorker.id),
+        },
+      }),
+    });
+
+    // Selected thread (thread-coord) immediately calls requestBody and is NOT deferred
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        { op: "message.completed", id: "m-sel", len: 25 },
+        { op: "message.completed", id: "m-bg-1", len: 30 },
+        { op: "message.completed", id: "m-bg-2", len: 40 },
+        // Duplicate completion op for same background message must not duplicate stale entry
+        { op: "message.completed", id: "m-bg-1", len: 30 },
+      ],
+    });
+
+    expect(requestBody).toHaveBeenCalledTimes(1);
+    expect(requestBody).toHaveBeenCalledWith("m-sel");
+    expect(store.state.staleBodyMessagesByThread[coord.id]).toBeUndefined();
+    expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-1", "m-bg-2"]);
+
+    // Selecting an arena causes its worker threads to immediately call requestBody on mismatch
+    store.selectArena("arena-1");
+    store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [{ op: "message.completed", id: "m-arena", len: 50 }],
+    });
+    expect(requestBody).toHaveBeenCalledTimes(2);
+    expect(requestBody).toHaveBeenLastCalledWith("m-arena");
+    expect(store.state.staleBodyMessagesByThread[arenaWorker.id]).toBeUndefined();
+
+    // onBody clears the delivered message ID and repairs text, keeping remaining stale IDs
+    store.onBody({ t: "body", mid: "m-bg-1", text: "full text for background message 1" });
+    expect((store.state.items["m-bg-1"] as MessageItem).text).toBe(
+      "full text for background message 1",
+    );
+    expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-2"]);
+
+    // Clearing the final message removes the thread key cleanly
+    store.onBody({ t: "body", mid: "m-bg-2", text: "full text for background message 2" });
+    expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toBeUndefined();
+
+    // Record another stale background message and verify onSnapshot clears staleBodyMessagesByThread
+    store.onDelta({
+      t: "delta",
+      prevSeq: 3,
+      seq: 4,
+      ops: [
+        { op: "message.started", item: makeStreamingMessage("m-bg-3", "x", bgWorker.id) },
+        { op: "message.completed", id: "m-bg-3", len: 100 },
+      ],
+    });
+    expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-3"]);
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 5,
+      state: makeSnapshot({
+        threads: { [coord.id]: coord, [bgWorker.id]: bgWorker },
+        timeline: { [coord.id]: [], [bgWorker.id]: ["m-bg-3"] },
+        items: {
+          "m-bg-3": {
+            ...makeStreamingMessage("m-bg-3", "x".repeat(100), bgWorker.id),
+            status: "complete",
+          },
+        },
+      }),
+    });
+    expect(store.state.staleBodyMessagesByThread).toEqual({});
+
+    // Verify resetForHostSwitch also clears staleBodyMessagesByThread
+    store.onDelta({
+      t: "delta",
+      prevSeq: 5,
+      seq: 6,
+      ops: [
+        { op: "message.started", item: makeStreamingMessage("m-bg-4", "y", bgWorker.id) },
+        { op: "message.completed", id: "m-bg-4", len: 50 },
+      ],
+    });
+    expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-4"]);
+    store.resetForHostSwitch();
+    expect(store.state.staleBodyMessagesByThread).toEqual({});
+
+    store.dispose();
+  });
+
+  it("keeps threadSummaries.worktreeBranch in sync on worktree.created, worktree.removed, and subsequent thread ops", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const worker = makeThread("w-1", "proj-1", "worker");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 1,
+      state: makeSnapshot({
+        threads: { [worker.id]: worker },
+        worktrees: {},
+      }),
+    });
+    expect(store.state.threadSummaries[worker.id]?.worktreeBranch).toBeNull();
+
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        {
+          op: "worktree.created",
+          worktree: {
+            threadId: worker.id,
+            repoId: "repo-1",
+            worktreePath: "/tmp/wt/w-1",
+            branchName: "ap/feat-sync",
+            baseBranch: "main",
+            baseCommit: "abc123",
+          },
+        },
+      ],
+    });
+    expect(store.state.threadSummaries[worker.id]?.worktreeBranch).toBe("ap/feat-sync");
+
+    // Subsequent thread.upserted must preserve worktreeBranch from state.worktrees
+    store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [{ op: "thread.upserted", thread: { ...worker, title: "Renamed Worker" } }],
+    });
+    expect(store.state.threadSummaries[worker.id]?.title).toBe("Renamed Worker");
+    expect(store.state.threadSummaries[worker.id]?.worktreeBranch).toBe("ap/feat-sync");
+
+    // worktree.removed clears worktreeBranch back to null
+    store.onDelta({
+      t: "delta",
+      prevSeq: 3,
+      seq: 4,
+      ops: [{ op: "worktree.removed", threadId: worker.id, repoId: "repo-1" }],
+    });
+    expect(store.state.threadSummaries[worker.id]?.worktreeBranch).toBeNull();
+
+    store.dispose();
+  });
+
+  it("evicts oldest non-selected hydrated archived thread histories via LRU (desktop 5, mobile 3) and marks them omitted again", () => {
+    expect(MAX_HYDRATED_ARCHIVED_THREADS).toBe(5);
+    expect(MOBILE_MAX_HYDRATED_ARCHIVED_THREADS).toBe(3);
+
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const coord = makeThread("coord", "proj-1", "coordinator");
+    const threads: Record<string, Thread> = { [coord.id]: coord };
+    const timeline: Record<string, string[]> = { [coord.id]: [] };
+    const omittedIds: string[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      const id = `arch-${i}`;
+      threads[id] = { ...makeThread(id, "proj-1", "worker"), status: "archived" };
+      timeline[id] = [];
+      omittedIds.push(id);
+    }
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-arch",
+      seq: 1,
+      state: makeSnapshot({
+        threads,
+        timeline,
+        omittedHistoryThreadIds: omittedIds,
+        arenas: {
+          "arena-arch": {
+            id: "arena-arch",
+            projectId: "proj-1",
+            repoId: "repo-1",
+            title: "Archived Arena",
+            prompt: "compare",
+            baseCommit: "abc",
+            contextVersion: 1,
+            sourceThreadId: coord.id,
+            sourceSeq: 1,
+            engines: ["codex"],
+            status: "ready",
+            workerThreadIds: ["arch-1"],
+            winnerThreadId: null,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        },
+      }),
+    });
+
+    const hydrate = (idx: number) => {
+      const tid = `arch-${idx}`;
+      const mid = `msg-${idx}`;
+      store.onThreadHistory({
+        t: "threadHistory",
+        requestId: `req-${idx}`,
+        threadId: tid,
+        timeline: [mid],
+        items: {
+          [mid]: { ...makeStreamingMessage(mid, `History ${idx}`, tid), status: "complete" },
+        },
+      });
+    };
+
+    // Hydrate 5 archived threads (desktop cap = 5)
+    for (let i = 0; i < 5; i += 1) {
+      hydrate(i);
+    }
+    for (let i = 0; i < 5; i += 1) {
+      expect(store.state.omittedHistoryThreads[`arch-${i}`]).toBeUndefined();
+      expect(store.state.items[`msg-${i}`]).toBeDefined();
+    }
+
+    // Protect arch-0 by selecting it, and protect arch-1 by selecting arena-arch;
+    // touching arch-2 promotes it to MRU before hydrating arch-5 and arch-6.
+    store.selectThread("arch-2");
+    store.selectThread("arch-0");
+    store.selectArena("arena-arch");
+
+    hydrate(5);
+    hydrate(6);
+
+    // arch-0 (selectedThreadId), arch-1 (selectedArenaId), and arch-2 (LRU touched) stay hydrated;
+    // oldest unprotected arch-3 and arch-4 are evicted and marked omitted again.
+    expect(store.state.items["msg-0"]).toBeDefined();
+    expect(store.state.items["msg-1"]).toBeDefined();
+    expect(store.state.items["msg-2"]).toBeDefined();
+    expect(store.state.items["msg-3"]).toBeUndefined();
+    expect(store.state.timeline["arch-3"]).toEqual([]);
+    expect(store.state.omittedHistoryThreads["arch-3"]).toBe(true);
+    expect(store.state.items["msg-4"]).toBeUndefined();
+    expect(store.state.timeline["arch-4"]).toEqual([]);
+    expect(store.state.omittedHistoryThreads["arch-4"]).toBe(true);
+    expect(store.state.items["msg-5"]).toBeDefined();
+    expect(store.state.items["msg-6"]).toBeDefined();
+
+    // Verify mobile shell tightens cap to 3
+    const g = globalThis as { __ANYPROJECTS_MOBILE__?: unknown };
+    const prevBridge = g.__ANYPROJECTS_MOBILE__;
+    g.__ANYPROJECTS_MOBILE__ = {
+      platform: "ios",
+      getHosts: () => [],
+      getActiveHostId: () => null,
+      getActiveRouteLabel: () => null,
+      selectHost: () => {},
+      scanPairingQr: async () => null,
+      removeHost: () => {},
+      updateHostSettings: () => {},
+      haptic: async () => {},
+      onDeepLink: () => () => {},
+      onHostStateChanged: () => () => {},
+      getPushSettings: async () => ({
+        enabled: false,
+        permissions: true,
+        taskCompleted: true,
+        errors: true,
+      }),
+      updatePushSettings: async () => {},
+    };
+    try {
+      store.selectThread(coord.id);
+      hydrate(7);
+      // Only 3 most-recently-hydrated/touched archived threads remain hydrated on mobile
+      const remainingHydrated = [0, 1, 2, 3, 4, 5, 6, 7].filter(
+        (i) => store.state.items[`msg-${i}`] !== undefined,
+      );
+      expect(remainingHydrated).toEqual([5, 6, 7]);
+      expect(store.state.omittedHistoryThreads["arch-0"]).toBe(true);
+      expect(store.state.omittedHistoryThreads["arch-2"]).toBe(true);
+    } finally {
+      if (prevBridge === undefined) {
+        delete g.__ANYPROJECTS_MOBILE__;
+      } else {
+        g.__ANYPROJECTS_MOBILE__ = prevBridge;
+      }
+      store.dispose();
+    }
+  });
+
+  it("evicts foreign diffReceivedCount and inboxPendingByThread on project switch and bounds lastSelectedThreadByProject to 32", () => {
+    expect(MAX_REMEMBERED_PROJECT_THREADS).toBe(32);
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+
+    const repo1 = {
+      id: "repo-1",
+      projectId: "proj-0",
+      rootPath: "/repo-0",
+      defaultBaseBranch: "main",
+      isPrimary: true,
+    };
+    const p0Coord = makeThread("p0-coord", "proj-0", "coordinator");
+    const p0Worker = { ...makeThread("p0-worker", "proj-0", "worker"), repoId: "repo-1" };
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-bound",
+      seq: 1,
+      state: makeSnapshot({
+        projectId: "proj-0",
+        projects: { "proj-0": makeProject("proj-0") },
+        repositories: { "repo-1": repo1 },
+        threads: { [p0Coord.id]: p0Coord, [p0Worker.id]: p0Worker },
+        timeline: { [p0Coord.id]: [], [p0Worker.id]: [] },
+      }),
+    });
+    store.selectThread(p0Worker.id);
+    store.onDiff({
+      t: "diff",
+      diff: {
+        threadId: p0Worker.id,
+        repoId: "repo-1",
+        baseCommit: "abc",
+        headRef: "HEAD",
+        truncated: false,
+        files: [],
+      },
+    });
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [{ op: "inbox.summaryUpdated", threadId: p0Worker.id, pendingCount: 3 }],
+    });
+    expect(store.state.diffReceivedCount[p0Worker.id]).toBe(1);
+    expect(store.state.inboxPendingByThread[p0Worker.id]).toBe(3);
+
+    // Visit 34 more projects (total 35 > 32), selecting each project's worker thread
+    for (let i = 1; i <= MAX_REMEMBERED_PROJECT_THREADS + 2; i += 1) {
+      const pid = `proj-${i}`;
+      const c = makeThread(`p${i}-coord`, pid, "coordinator");
+      const w = makeThread(`p${i}-worker`, pid, "worker");
+      store.onSnapshot({
+        t: "snapshot",
+        epoch: "ep-bound",
+        seq: i + 2,
+        state: makeSnapshot({
+          projectId: pid,
+          projects: { [pid]: makeProject(pid) },
+          threads: { [c.id]: c, [w.id]: w },
+          timeline: { [c.id]: [], [w.id]: [] },
+        }),
+      });
+      if (i === 1) {
+        // Switching from proj-0 -> proj-1 evicted foreign diffReceivedCount & inboxPendingByThread
+        expect(store.state.diffReceivedCount[p0Worker.id]).toBeUndefined();
+        expect(store.state.inboxPendingByThread[p0Worker.id]).toBeUndefined();
+      }
+      store.selectThread(w.id);
+    }
+
+    // Returning to proj-0 (evicted from 32-project LRU) falls back to coordinator default
+    store.selectProject("proj-0");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-bound",
+      seq: 100,
+      state: makeSnapshot({
+        projectId: "proj-0",
+        projects: { "proj-0": makeProject("proj-0") },
+        threads: { [p0Coord.id]: p0Coord, [p0Worker.id]: p0Worker },
+        timeline: { [p0Coord.id]: [], [p0Worker.id]: [] },
+      }),
+    });
+    expect(store.state.selectedThreadId).toBe(p0Coord.id);
+
+    // Returning to a recent project (proj-34) still remembers its selected worker thread
+    const recentPid = `proj-${MAX_REMEMBERED_PROJECT_THREADS + 2}`;
+    const recentC = makeThread(
+      `p${MAX_REMEMBERED_PROJECT_THREADS + 2}-coord`,
+      recentPid,
+      "coordinator",
+    );
+    const recentW = makeThread(
+      `p${MAX_REMEMBERED_PROJECT_THREADS + 2}-worker`,
+      recentPid,
+      "worker",
+    );
+    store.selectProject(recentPid);
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-bound",
+      seq: 101,
+      state: makeSnapshot({
+        projectId: recentPid,
+        projects: { [recentPid]: makeProject(recentPid) },
+        threads: { [recentC.id]: recentC, [recentW.id]: recentW },
+        timeline: { [recentC.id]: [], [recentW.id]: [] },
+      }),
+    });
+    expect(store.state.selectedThreadId).toBe(recentW.id);
+
+    store.dispose();
   });
 });

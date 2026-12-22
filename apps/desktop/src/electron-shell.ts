@@ -99,7 +99,7 @@ export interface PreventableEvent {
   preventDefault(): void;
 }
 
-export const DEFAULT_HIDDEN_WINDOW_UNLOAD_MS = 10 * 60_000;
+export const DEFAULT_HIDDEN_WINDOW_UNLOAD_MS = 3 * 60_000;
 const MAX_HIDDEN_WINDOW_UNLOAD_MS = 2_147_483_647;
 
 export interface WebContentsLike {
@@ -255,6 +255,74 @@ function extractOrigin(wsUrl: string): string[] {
   }
 }
 
+function isSameDaemonStatus(
+  a: DaemonStatusSnapshot | null,
+  b: DaemonStatusSnapshot | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  return (
+    a.phase === b.phase &&
+    a.pid === b.pid &&
+    a.buildId === b.buildId &&
+    a.version === b.version &&
+    a.protocolVersion === b.protocolVersion &&
+    a.startedAt === b.startedAt &&
+    a.wsPort === b.wsPort &&
+    a.safeMode === b.safeMode &&
+    a.activeTurnCount === b.activeTurnCount &&
+    a.pendingPermissionCount === b.pendingPermissionCount &&
+    (a.pendingElicitationCount ?? 0) === (b.pendingElicitationCount ?? 0) &&
+    a.activeWorkerCount === b.activeWorkerCount &&
+    a.drainReason === b.drainReason &&
+    a.drainStartedAt === b.drainStartedAt &&
+    a.pendingUpdateVersion === b.pendingUpdateVersion
+  );
+}
+
+function isSameDesktopUpdateStatus(a: TrayUpdateState, b: TrayUpdateState): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a.kind !== b.kind ||
+    a.source !== b.source ||
+    a.buildId !== b.buildId ||
+    a.bootBuildId !== b.bootBuildId ||
+    a.bootVersion !== b.bootVersion ||
+    a.checking !== b.checking ||
+    a.lastCheckedAt !== b.lastCheckedAt ||
+    a.error !== b.error ||
+    a.autoApplyLocalBuilds !== b.autoApplyLocalBuilds ||
+    a.manualUpdate !== b.manualUpdate
+  ) {
+    return false;
+  }
+  if (a.kind === "none") {
+    return true;
+  }
+  if (a.kind === "available" && b.kind === "available") {
+    return a.version === b.version;
+  }
+  if (a.kind === "in_progress" && b.kind === "in_progress") {
+    return a.version === b.version && a.stage === b.stage;
+  }
+  return false;
+}
+
+function isSameDesktopStatusPayload(a: DesktopStatusPayload, b: DesktopStatusPayload): boolean {
+  return (
+    a.online === b.online &&
+    a.localePreference === b.localePreference &&
+    isSameDaemonStatus(a.daemon, b.daemon) &&
+    isSameDesktopUpdateStatus(a.update, b.update)
+  );
+}
+
 export class AnyProjectsDesktopShell {
   private window: BrowserWindowLike | null = null;
   private localePreference: UiLocalePreference = "system";
@@ -287,6 +355,8 @@ export class AnyProjectsDesktopShell {
   private readonly sshTunnel: SshTunnelManager | null;
   private readonly defaultWsPort: number;
   private loadedRendererUrl: string | null = null;
+  private lastBroadcastWindow: BrowserWindowLike | null = null;
+  private lastBroadcastStatus: DesktopStatusPayload | null = null;
   private lastDockBadge: string | null = null;
   private wakeReconnect: (() => void) | null = null;
   private connectLoop: Promise<void> | null = null;
@@ -345,15 +415,34 @@ export class AnyProjectsDesktopShell {
       app.quit();
       return false;
     }
+    const readyPromise = app.whenReady();
     // 更新処理中の別インスタンスが保持する退避版を消さないよう、ロック取得後に初期化する。
-    await this.options.auto?.initialize();
+    try {
+      await this.options.auto?.initialize();
+    } catch (error) {
+      void readyPromise.catch(() => undefined);
+      throw error;
+    }
     const next = this.options.auto?.windowsExecutable;
     if (next && app.relaunch) {
+      void readyPromise.catch(() => undefined);
       app.relaunch({ execPath: next, args: [] });
       app.quit();
       return false;
     }
-    await app.whenReady();
+
+    const trayAvailablePromise = this.options.host.trayAvailable
+      ? this.options.host.trayAvailable()
+      : undefined;
+    const ensureDaemonPromise = !this.isRemoteHostActive() ? this.runEnsureDaemon() : null;
+
+    const [, hasTray] = await Promise.all([
+      readyPromise,
+      trayAvailablePromise ?? Promise.resolve(true),
+    ]);
+    if (this.stopped) {
+      return true;
+    }
 
     if (this.options.localeFile) {
       try {
@@ -374,7 +463,7 @@ export class AnyProjectsDesktopShell {
     app.on("window-all-closed", () => {
       if (!this.tray && !this.options.host.trayAvailable && !this.quitting) app.quit();
     });
-    if ((await this.options.host.trayAvailable?.()) ?? true) {
+    if (hasTray) {
       try {
         this.tray = new TrayController(
           this.options.host.createTray(),
@@ -408,7 +497,10 @@ export class AnyProjectsDesktopShell {
       }
       return true;
     }
-    await this.ensureDaemon();
+    const ensureResult = await (ensureDaemonPromise ?? this.runEnsureDaemon());
+    if (!ensureResult.ok) {
+      this.tray?.setOffline(`daemon: ${ensureResult.error}`);
+    }
     if (this.stopped || this.isRemoteHostActive()) {
       return true;
     }
@@ -427,16 +519,27 @@ export class AnyProjectsDesktopShell {
     return true;
   }
 
-  /** 実行中のターンを中断せずにデーモンを起動する。 */
-  async ensureDaemon(): Promise<boolean> {
+  private async runEnsureDaemon(): Promise<
+    { readonly ok: true } | { readonly ok: false; readonly error: string }
+  > {
     try {
       await this.options.daemon.ensureRunning(await this.options.buildLaunchConfig());
-      return true;
+      return { ok: true };
     } catch (error) {
-      this.logger.error(`failed to start daemon: ${describeError(error)}`);
-      this.tray?.setOffline(`daemon: ${describeError(error)}`);
+      const message = describeError(error);
+      this.logger.error(`failed to start daemon: ${message}`);
+      return { ok: false, error: message };
+    }
+  }
+
+  /** 実行中のターンを中断せずにデーモンを起動する。 */
+  async ensureDaemon(): Promise<boolean> {
+    const result = await this.runEnsureDaemon();
+    if (!result.ok) {
+      this.tray?.setOffline(`daemon: ${result.error}`);
       return false;
     }
+    return true;
   }
 
   openWindow(): void {
@@ -466,6 +569,8 @@ export class AnyProjectsDesktopShell {
     });
     this.window = window;
     this.loadedRendererUrl = rendererUrl;
+    this.lastBroadcastWindow = null;
+    this.lastBroadcastStatus = null;
     this.hasUnsavedRendererDrafts = false;
     this.clearPendingWindowMessages();
     window.loadURL(rendererUrl).catch((error: unknown) => {
@@ -506,6 +611,8 @@ export class AnyProjectsDesktopShell {
       }
       this.window = null;
       this.loadedRendererUrl = null;
+      this.lastBroadcastWindow = null;
+      this.lastBroadcastStatus = null;
       this.hasUnsavedRendererDrafts = false;
       this.clearPendingWindowMessages();
       targetWindow.destroy?.();
@@ -775,6 +882,7 @@ export class AnyProjectsDesktopShell {
     if (!result.ok) {
       return { ok: false, message: result.error };
     }
+    this.sshTunnel?.invalidateCachedToken(result.host.id);
     return this.enqueueHostTransition(async () => {
       if (this.stopped) {
         return { ok: false, message: "Desktop shell is shutting down." };
@@ -800,6 +908,7 @@ export class AnyProjectsDesktopShell {
     if (!result.ok) {
       return { ok: false, message: result.error };
     }
+    this.sshTunnel?.invalidateCachedToken(hostId);
     return this.enqueueHostTransition(async () => {
       if (this.stopped) {
         return { ok: false, message: "Desktop shell is shutting down." };
@@ -835,7 +944,7 @@ export class AnyProjectsDesktopShell {
         this.broadcastHosts();
         return { ok: true, hostId: activeHostId, snapshot: this.getHostsSnapshot() };
       }
-      await this.activateActiveRemoteHost();
+      await this.activateActiveRemoteHost({ forceRefreshToken: true });
       return { ok: true, hostId: activeHostId, snapshot: this.getHostsSnapshot() };
     });
   }
@@ -911,7 +1020,9 @@ export class AnyProjectsDesktopShell {
   }
 
   applyStatus(status: DaemonStatusSnapshot): void {
-    const previousPort = this.status?.wsPort;
+    const previousStatus = this.status;
+    const wasOnline = this.online;
+    const previousPort = previousStatus?.wsPort;
     this.status = status;
     this.online = true;
     if (this.isRemoteHostActive()) {
@@ -934,7 +1045,9 @@ export class AnyProjectsDesktopShell {
         });
       }
     }
-    this.broadcastStatus();
+    if (!wasOnline || !isSameDaemonStatus(previousStatus, status)) {
+      this.broadcastStatus();
+    }
     if (previousPort !== status.wsPort) {
       this.hostSnapshotSeq += 1;
       this.broadcastHosts();
@@ -949,6 +1062,8 @@ export class AnyProjectsDesktopShell {
     clearInterval(this.updateTimer);
     this.clearHiddenWindowUnloadTimer();
     this.clearPendingWindowMessages();
+    this.lastBroadcastWindow = null;
+    this.lastBroadcastStatus = null;
     this.settleInitialStatusWait();
     await this.stopLocalConnectLoop();
     await this.sshTunnel?.dispose().catch(() => undefined);
@@ -1094,7 +1209,9 @@ export class AnyProjectsDesktopShell {
     this.broadcastHosts();
   }
 
-  private async activateActiveRemoteHost(): Promise<void> {
+  private async activateActiveRemoteHost(
+    options: { readonly forceRefreshToken?: boolean } = {},
+  ): Promise<void> {
     if (!this.hostStore) {
       return;
     }
@@ -1118,6 +1235,7 @@ export class AnyProjectsDesktopShell {
       this.broadcastHosts();
       await this.sshTunnel.activate(creds.host.id, creds.host.transport, {
         needAutoLocalToken: creds.token === null && creds.host.transport.fetchRemoteLocalToken,
+        ...(options.forceRefreshToken ? { forceRefreshToken: true } : {}),
       });
       return;
     }
@@ -1218,24 +1336,42 @@ export class AnyProjectsDesktopShell {
   }
 
   private setOffline(reason: string): void {
+    const wasOnline = this.online;
     this.online = false;
     if (!this.isRemoteHostActive()) {
       this.tray?.setOffline(reason);
-      this.broadcastStatus();
+      if (wasOnline) {
+        this.broadcastStatus();
+      }
     }
   }
 
   private setUpdateState(update: TrayUpdateState): void {
-    this.update = { ...update, ...this.options.auto?.details };
+    const next: TrayUpdateState = { ...update, ...this.options.auto?.details };
+    if (isSameDesktopUpdateStatus(this.update, next)) {
+      return;
+    }
+    this.update = next;
     this.tray?.setUpdate(this.update);
     this.broadcastStatus();
   }
 
   private broadcastStatus(): void {
     const window = this.window;
-    if (window && !window.isDestroyed()) {
-      window.webContents.send(DESKTOP_IPC_CHANNELS.status, this.statusPayload);
+    if (!window || window.isDestroyed()) {
+      return;
     }
+    const payload = this.statusPayload;
+    if (
+      this.lastBroadcastWindow === window &&
+      this.lastBroadcastStatus !== null &&
+      isSameDesktopStatusPayload(this.lastBroadcastStatus, payload)
+    ) {
+      return;
+    }
+    this.lastBroadcastWindow = window;
+    this.lastBroadcastStatus = payload;
+    window.webContents.send(DESKTOP_IPC_CHANNELS.status, payload);
   }
 
   private navigateTo(target: NotificationNavigationTarget): void {

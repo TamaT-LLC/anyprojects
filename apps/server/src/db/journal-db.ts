@@ -37,6 +37,7 @@ interface PendingInflightEntry {
 
 export class JournalDb {
   private readonly db: Database.Database;
+  private readonly dbPath: string;
   private readonly flushIntervalMs: number;
   private readonly now: () => number;
   private pending = new Map<string, PendingInflightEntry>();
@@ -64,16 +65,17 @@ export class JournalDb {
     }
     this.flushIntervalMs = requestedInterval;
     this.now = options.now ?? (() => Date.now());
+    this.dbPath = dbPath;
 
     this.db = new Database(dbPath);
     if (dbPath !== ":memory:") {
       this.db.pragma("journal_mode = WAL");
-      this.db.pragma("journal_size_limit = 16777216");
+      this.db.pragma("journal_size_limit = 8388608");
     }
     this.db.pragma("synchronous = NORMAL");
     this.db.pragma("busy_timeout = 5000");
     this.db.pragma("temp_store = MEMORY");
-    this.db.pragma("cache_size = -4000");
+    this.db.pragma("cache_size = -2000");
     this.db.exec(JOURNAL_DB_SCHEMA_SQL);
 
     this.stmtUpsert = this.db.prepare(`
@@ -308,6 +310,44 @@ export class JournalDb {
     }
     this.persistedMessages.clear();
     this.persistedByTurn.clear();
+  }
+
+  /** Returns true when no in-flight messages are buffered or persisted. */
+  isIdle(): boolean {
+    return this.pending.size === 0 && this.persistedMessages.size === 0;
+  }
+
+  /**
+   * Runs a non-blocking SQLite WAL checkpoint and shrinks idle page-cache memory.
+   * Safe to invoke during periodic idle maintenance without blocking active writes.
+   */
+  checkpointWal(
+    mode: "PASSIVE" | "TRUNCATE" = "TRUNCATE",
+  ): { readonly busy: number; readonly log: number; readonly checkpointed: number } | null {
+    if (this.closed || this.dbPath === ":memory:" || this.db.inTransaction) {
+      return null;
+    }
+    this.db.pragma("busy_timeout = 0");
+    try {
+      const rows = this.db.pragma(`wal_checkpoint(${mode})`) as Array<{
+        busy: number;
+        log: number;
+        checkpointed: number;
+      }>;
+      const row = rows[0];
+      if (this.isIdle()) {
+        this.db.pragma("shrink_memory");
+      }
+      return row
+        ? {
+            busy: Number(row.busy ?? 0),
+            log: Number(row.log ?? 0),
+            checkpointed: Number(row.checkpointed ?? 0),
+          }
+        : null;
+    } finally {
+      this.db.pragma("busy_timeout = 5000");
+    }
   }
 
   close(): void {

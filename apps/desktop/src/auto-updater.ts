@@ -439,6 +439,26 @@ async function stageRelease(
   }
 }
 
+interface AutoUpdaterSnapshot {
+  readonly version: string | null;
+  readonly details: UpdateDetails;
+}
+
+function isSameAutoUpdaterSnapshot(a: AutoUpdaterSnapshot, b: AutoUpdaterSnapshot): boolean {
+  return (
+    a.version === b.version &&
+    a.details.bootVersion === b.details.bootVersion &&
+    a.details.bootBuildId === b.details.bootBuildId &&
+    a.details.autoApplyLocalBuilds === b.details.autoApplyLocalBuilds &&
+    a.details.checking === b.details.checking &&
+    a.details.lastCheckedAt === b.details.lastCheckedAt &&
+    a.details.error === b.details.error &&
+    a.details.manualUpdate === b.details.manualUpdate &&
+    a.details.source === b.details.source &&
+    a.details.buildId === b.details.buildId
+  );
+}
+
 export class AutoUpdater {
   private candidate: Candidate | null = null;
   private enabled = true;
@@ -575,12 +595,21 @@ export class AutoUpdater {
     changed: () => void,
   ) {
     if (this.checking) return false;
+    const capture = (): AutoUpdaterSnapshot => ({ version: this.version, details: this.details });
+    let lastNotified = capture();
+    const notifyIfChanged = (): void => {
+      const current = capture();
+      if (!isSameAutoUpdaterSnapshot(lastNotified, current)) {
+        lastNotified = current;
+        changed();
+      }
+    };
     this.checking = true;
     try {
       if (github) {
         this.checked = this.io.now();
         if (manual) this.error = null;
-        changed();
+        notifyIfChanged();
       }
       const disk = await readBuild(this.opts.root, this.io, this.platform);
       if (this.installKind === "appimage") {
@@ -635,7 +664,7 @@ export class AutoUpdater {
       throw e;
     } finally {
       this.checking = false;
-      changed();
+      notifyIfChanged();
     }
   }
   matchesBuild(status: DaemonStatusSnapshot) {

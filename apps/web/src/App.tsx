@@ -14,6 +14,7 @@ import {
   type SharedContextSection,
   type TaskStatus,
   type Turn,
+  type VerificationReply,
 } from "@anyprojects/contracts";
 import {
   batch,
@@ -29,6 +30,7 @@ import {
 import { ulid } from "ulid";
 import { type ArenaAdoptionStrategy, matchesArenaDraft } from "./arena-review.js";
 import type { CommandCatalogSource } from "./command-options.js";
+import { AttachmentHttpContext, type AttachmentHttpTransport } from "./components/Attachments.js";
 import {
   type AppliedEngineConfig,
   type ArenaSlashSubmitInput,
@@ -131,6 +133,7 @@ import {
   type RemoteAuthState,
 } from "./remote-auth.js";
 import { isLiveTurn } from "./running-turn.js";
+import { releaseSharedShikiResources } from "./shiki-client.js";
 import { createWorkspaceStore } from "./store.js";
 import {
   loadDesktopModelPreferences,
@@ -140,6 +143,7 @@ import {
   saveDesktopModelPreferences,
   saveMobileModelPreferences,
   savePersistedUiSession,
+  UI_SESSION_STORAGE_KEY,
 } from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
 
@@ -161,6 +165,332 @@ const RemotePairingGate = lazy(() =>
 
 const EMPTY_REPOSITORIES: readonly ProjectRepository[] = [];
 const EMPTY_HISTORY_LOADING: Readonly<Record<string, boolean>> = {};
+const MAX_VERIFICATION_CACHE_ENTRIES = 256;
+export const DESKTOP_HOST_UI_SESSION_KEY_PREFIX = "anyprojects.desktop.ui.session.v1:";
+
+export function buildDesktopHostUiSessionKey(hostId: string): string {
+  return `${DESKTOP_HOST_UI_SESSION_KEY_PREFIX}${hostId.trim()}`;
+}
+
+function createHostScopedStorage(storage: Storage, scopedKey: string): Storage {
+  const mapKey = (key: string) => (key === UI_SESSION_STORAGE_KEY ? scopedKey : key);
+  return {
+    get length() {
+      return storage.length;
+    },
+    clear() {
+      storage.clear();
+    },
+    getItem(key: string) {
+      return storage.getItem(mapKey(key));
+    },
+    key(index: number) {
+      return storage.key(index);
+    },
+    removeItem(key: string) {
+      storage.removeItem(mapKey(key));
+    },
+    setItem(key: string, value: string) {
+      storage.setItem(mapKey(key), value);
+    },
+  };
+}
+
+export function resolveDesktopLocalStorage(hasDesktopBridge: boolean): Storage | null {
+  if (!hasDesktopBridge || typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveDesktopSessionStorage(hasDesktopBridge: boolean): Storage | null {
+  if (!hasDesktopBridge || typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.sessionStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearDesktopHostUiState(
+  hostId: string,
+  desktopLocalStorage: Storage | null,
+  fallbackSessionStorage?: Storage | null,
+): void {
+  const normalizedHostId = hostId.trim();
+  if (!normalizedHostId) {
+    return;
+  }
+  const scopedKey = buildDesktopHostUiSessionKey(normalizedHostId);
+  if (desktopLocalStorage) {
+    try {
+      desktopLocalStorage.removeItem(scopedKey);
+    } catch {
+      // Ignore storage removal errors
+    }
+  }
+  const sessionTarget =
+    fallbackSessionStorage !== undefined
+      ? fallbackSessionStorage
+      : resolveDesktopSessionStorage(true);
+  if (sessionTarget) {
+    try {
+      sessionTarget.removeItem(scopedKey);
+    } catch {
+      // Ignore storage removal errors
+    }
+  }
+}
+
+export function loadDesktopOrSessionUiState(
+  desktopLocalStorage: Storage | null,
+  hostId?: string | null,
+  fallbackSessionStorage?: Storage | null,
+): PersistedUiSessionState {
+  const normalizedHostId = hostId?.trim() ?? "";
+  if (!desktopLocalStorage) {
+    if (normalizedHostId && fallbackSessionStorage) {
+      return loadPersistedUiSession(
+        createHostScopedStorage(
+          fallbackSessionStorage,
+          buildDesktopHostUiSessionKey(normalizedHostId),
+        ),
+      );
+    }
+    return loadPersistedUiSession();
+  }
+  if (!normalizedHostId) {
+    return {};
+  }
+  const scopedKey = buildDesktopHostUiSessionKey(normalizedHostId);
+  const sessionTarget =
+    fallbackSessionStorage !== undefined
+      ? fallbackSessionStorage
+      : resolveDesktopSessionStorage(true);
+  if (sessionTarget) {
+    // A host-scoped sessionStorage entry is only written when localStorage.setItem fails;
+    // prefer it over any stale localStorage entry even if localStorage.removeItem also failed.
+    const fromSession = loadPersistedUiSession(createHostScopedStorage(sessionTarget, scopedKey));
+    if (Object.keys(fromSession).length > 0) {
+      return fromSession;
+    }
+  }
+  return loadPersistedUiSession(createHostScopedStorage(desktopLocalStorage, scopedKey));
+}
+
+export function persistUiSessionWithFallback(
+  state: PersistedUiSessionState,
+  desktopLocalStorage: Storage | null,
+  hostId?: string | null,
+  fallbackSessionStorage?: Storage | null,
+): boolean {
+  const normalizedHostId = hostId?.trim() ?? "";
+  const sessionTarget =
+    fallbackSessionStorage !== undefined
+      ? fallbackSessionStorage
+      : desktopLocalStorage
+        ? resolveDesktopSessionStorage(true)
+        : null;
+  if (!desktopLocalStorage) {
+    if (normalizedHostId && sessionTarget) {
+      savePersistedUiSession(
+        state,
+        createHostScopedStorage(sessionTarget, buildDesktopHostUiSessionKey(normalizedHostId)),
+      );
+      return false;
+    }
+    savePersistedUiSession(state);
+    return false;
+  }
+  if (!normalizedHostId) {
+    return false;
+  }
+  const scopedKey = buildDesktopHostUiSessionKey(normalizedHostId);
+  const scopedLocal = createHostScopedStorage(desktopLocalStorage, scopedKey);
+  let wroteLocal = false;
+  const trackedStorage: Storage = {
+    get length() {
+      return scopedLocal.length;
+    },
+    clear() {
+      scopedLocal.clear();
+    },
+    getItem(key: string) {
+      return scopedLocal.getItem(key);
+    },
+    key(index: number) {
+      return scopedLocal.key(index);
+    },
+    removeItem(key: string) {
+      scopedLocal.removeItem(key);
+    },
+    setItem(key: string, value: string) {
+      scopedLocal.setItem(key, value);
+      wroteLocal = true;
+    },
+  };
+  savePersistedUiSession(state, trackedStorage);
+  if (wroteLocal) {
+    if (sessionTarget) {
+      try {
+        sessionTarget.removeItem(scopedKey);
+      } catch {
+        // Ignore fallback cleanup errors
+      }
+    }
+    return true;
+  }
+  // Remove any stale localStorage entry before falling back to host-scoped sessionStorage.
+  try {
+    desktopLocalStorage.removeItem(scopedKey);
+  } catch {
+    // Ignore removal errors; loadDesktopOrSessionUiState still prefers fallbackSessionStorage.
+  }
+  if (sessionTarget) {
+    savePersistedUiSession(state, createHostScopedStorage(sessionTarget, scopedKey));
+  } else {
+    savePersistedUiSession(state);
+  }
+  return false;
+}
+
+export function mergeInitialUiSession(
+  desktopModelPreferences: Pick<PersistedUiSessionState, "chatOptions" | "recentModels">,
+  persistedUiSession: PersistedUiSessionState,
+): PersistedUiSessionState {
+  return {
+    ...persistedUiSession,
+    ...(desktopModelPreferences.chatOptions !== undefined
+      ? { chatOptions: desktopModelPreferences.chatOptions }
+      : {}),
+    ...(desktopModelPreferences.recentModels !== undefined
+      ? { recentModels: desktopModelPreferences.recentModels }
+      : {}),
+  };
+}
+
+export function shouldReportDesktopUnsavedDrafts(input: {
+  readonly hasAnyUnsavedDraft: boolean;
+  readonly hasPendingAttachments?: boolean;
+  readonly draftsPersistedToDurableStorage: boolean;
+}): boolean {
+  if (input.hasPendingAttachments) {
+    return true;
+  }
+  return input.hasAnyUnsavedDraft && !input.draftsPersistedToDurableStorage;
+}
+
+export interface MediaPlaybackElementLike {
+  readonly paused: boolean;
+  readonly ended: boolean;
+  readonly currentTime: number;
+}
+
+export function hasActiveOrPausedMediaElements(
+  elements: Iterable<MediaPlaybackElementLike>,
+): boolean {
+  for (const media of elements) {
+    if (media.ended) {
+      continue;
+    }
+    if (!media.paused || (Number.isFinite(media.currentTime) && media.currentTime > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function shouldDisposeMediaOnDocumentHidden(input: {
+  readonly isMobile: boolean;
+  readonly hasActiveOrPausedMedia: boolean;
+  readonly hasOpenPreview: boolean;
+  readonly hasRevealedUntrustedMedia: boolean;
+}): boolean {
+  if (input.isMobile) {
+    return true;
+  }
+  return !(input.hasActiveOrPausedMedia || input.hasOpenPreview || input.hasRevealedUntrustedMedia);
+}
+
+function hasActiveOrPausedDocumentMedia(): boolean {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
+    return false;
+  }
+  return hasActiveOrPausedMediaElements(
+    document.querySelectorAll("video, audio") as Iterable<HTMLMediaElement>,
+  );
+}
+
+export function createVerificationHarnessTracker(maxEntries = MAX_VERIFICATION_CACHE_ENTRIES) {
+  const verifiedRepos = new Set<string>();
+
+  function keyOf(projectId: string, repoId: string): string {
+    return `${projectId}\0${repoId}`;
+  }
+
+  function markVerified(projectId: string, repoId: string): void {
+    const key = keyOf(projectId, repoId);
+    if (verifiedRepos.has(key)) {
+      verifiedRepos.delete(key);
+    } else if (verifiedRepos.size >= maxEntries) {
+      const oldestKey = verifiedRepos.keys().next().value;
+      if (oldestKey !== undefined) {
+        verifiedRepos.delete(oldestKey);
+      }
+    }
+    verifiedRepos.add(key);
+  }
+
+  function hasCachedHarness(projectId: string, repoIds: readonly string[]): boolean {
+    for (const repoId of repoIds) {
+      if (verifiedRepos.has(keyOf(projectId, repoId))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function checkProjectRepos(
+    projectId: string,
+    repoIds: readonly string[],
+    requestVerification: (target: { readonly repoId: string }) => Promise<VerificationReply | null>,
+    onVerified: () => void,
+  ): Promise<boolean> {
+    if (!projectId || repoIds.length === 0) {
+      return false;
+    }
+    if (hasCachedHarness(projectId, repoIds)) {
+      onVerified();
+      return true;
+    }
+    let found = false;
+    await Promise.all(
+      repoIds.map(async (repoId) => {
+        const reply = await requestVerification({ repoId });
+        if (reply?.t === "verificationCatalog" && reply.catalog.hasHarness) {
+          markVerified(projectId, repoId);
+          if (!found) {
+            found = true;
+            onVerified();
+          }
+        }
+      }),
+    );
+    return found;
+  }
+
+  return {
+    hasCachedHarness,
+    checkProjectRepos,
+    clear: () => verifiedRepos.clear(),
+  };
+}
 
 function arePersistedUiSnapshotsEqual(
   a: PersistedUiSessionState | null,
@@ -393,9 +723,25 @@ export function App() {
   initializeLocale();
   let wsClient: WorkspaceWsClient | null = null;
   const mobileBridge = getMobileBridge();
+  const desktopHostsBridge = mobileBridge === null ? getDesktopHostsBridge() : null;
+  const desktopRemoteBootPending = desktopHostsBridge !== null && hasDesktopRemoteBootParam();
+  const desktopLocalStorage = resolveDesktopLocalStorage(desktopHostsBridge !== null);
+  const desktopFallbackSessionStorage = resolveDesktopSessionStorage(desktopHostsBridge !== null);
+  const initialDesktopHostId =
+    desktopHostsBridge === null ? null : desktopRemoteBootPending ? null : "local";
+  const [activeDesktopHostId, setActiveDesktopHostId] = createSignal<string | null>(
+    initialDesktopHostId,
+  );
   const desktopModelPreferences = loadDesktopModelPreferences();
-  const persistedUiSession = loadPersistedUiSession();
-  const initialSession = { ...desktopModelPreferences, ...persistedUiSession };
+  const persistedUiSession =
+    desktopHostsBridge !== null && initialDesktopHostId === null
+      ? {}
+      : loadDesktopOrSessionUiState(
+          desktopLocalStorage,
+          initialDesktopHostId,
+          desktopFallbackSessionStorage,
+        );
+  const initialSession = mergeInitialUiSession(desktopModelPreferences, persistedUiSession);
   const needsInitialDesktopModelSync =
     (desktopModelPreferences.chatOptions === undefined &&
       persistedUiSession.chatOptions !== undefined) ||
@@ -483,9 +829,21 @@ export function App() {
   const [pendingSetupScriptCountsByProject, setPendingSetupScriptCountsByProject] = createSignal<
     Record<string, number>
   >({});
+  const [savedSelection, setSavedSelection] = createSignal<{
+    readonly selectedProjectId?: string;
+    readonly selectedThreadId?: string;
+  }>({
+    ...(initialSession.selectedProjectId
+      ? { selectedProjectId: initialSession.selectedProjectId }
+      : {}),
+    ...(initialSession.selectedThreadId
+      ? { selectedThreadId: initialSession.selectedThreadId }
+      : {}),
+  });
   const [restoredSavedSelection, setRestoredSavedSelection] = createSignal(
     !initialSession.selectedProjectId,
   );
+  const [hasPendingAttachments, setHasPendingAttachments] = createSignal(false);
 
   const [startingChat, setStartingChat] = createSignal(false);
   const [movingChat, setMovingChat] = createSignal(false);
@@ -809,7 +1167,10 @@ export function App() {
   const [mobileScanningQr, setMobileScanningQr] = createSignal(false);
   const [mobileScanError, setMobileScanError] = createSignal<string | null>(null);
   const [pendingDeepLink, setPendingDeepLink] = createSignal<MobileDeepLinkEvent | null>(null);
-  const desktopHostsBridge = mobileBridge === null ? getDesktopHostsBridge() : null;
+  const [previewTarget, setPreviewTarget] = createSignal<FilePreviewTarget | null>(null);
+  const verificationHarnessTracker = createVerificationHarnessTracker();
+  const requestedStaleBodyByThread = new Map<string, Set<string>>();
+  let preparePersistedSessionForHostSwitch: (() => void) | null = null;
   const [desktopHostsSnapshot, setDesktopHostsSnapshot] = createSignal<DesktopHostsSnapshot | null>(
     null,
   );
@@ -844,7 +1205,6 @@ export function App() {
     const raw = mobileBridge?.getActiveWsUrl?.();
     return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
   })();
-  const desktopRemoteBootPending = desktopHostsBridge !== null && hasDesktopRemoteBootParam();
   const shouldAutoConnectWs =
     !desktopRemoteBootPending && shouldAutoConnectMobileWs(mobileBridge, initialBridgeWsUrl);
   if (!shouldAutoConnectWs) {
@@ -896,6 +1256,12 @@ export function App() {
     },
   });
   const unregisterMediaLifecycle = registerMediaSessionLifecycle(mediaSession);
+  const attachmentHttpTransport: AttachmentHttpTransport = {
+    getConfig: () => wsClient?.getAttachmentHttpTarget() ?? null,
+    markUnavailable: (endpointUrl) => {
+      wsClient?.markAttachmentHttpUnavailable(endpointUrl);
+    },
+  };
 
   createEffect(() => {
     if (wsClient?.status() === "connected") {
@@ -1013,6 +1379,10 @@ export function App() {
           }
           store.resetForHostSwitch();
           mediaSession.disposeAll();
+          releaseSharedShikiResources({ clearCache: true });
+          verificationHarnessTracker.clear();
+          requestedStaleBodyByThread.clear();
+          setHasPendingAttachments(false);
           setDraftsByThread({});
           setGoalDraftsByProject({});
           setArchNewByProject({});
@@ -1080,7 +1450,33 @@ export function App() {
 
   if (desktopHostsBridge) {
     let receivedDesktopHostEvent = false;
-    let lastDesktopHostId: string | null = null;
+
+    const hydrateDesktopHostUiSession = (hostId: string): PersistedUiSessionState => {
+      const restored = loadDesktopOrSessionUiState(
+        desktopLocalStorage,
+        hostId,
+        desktopFallbackSessionStorage,
+      );
+      setDraftsByThread(restored.draftsByThread ?? {});
+      setGoalDraftsByProject(restored.goalDraftsByProject ?? {});
+      setArchNewByProject(restored.archNewByProject ?? {});
+      setArchEditByProject(restored.archEditByProject ?? {});
+      setEntryDraftsByKey(restored.entryDraftsByKey ?? {});
+      setPrDraftsByKey(restored.prDraftsByKey ?? {});
+      setSetupScriptDraftsByProject(restored.setupScriptDraftsByProject ?? {});
+      setModelDraftsByKey(restored.modelDraftsByKey ?? {});
+      setAppliedConfigByKey(restored.appliedConfigByKey ?? {});
+      setRightTab(restored.rightTab ?? "inspector");
+      setSelectedContextDoc(restored.selectedContextDoc ?? "goal");
+      setTaskViewMode(restored.taskViewMode ?? "list");
+      setTaskShowCancelled(restored.taskShowCancelled ?? false);
+      setSavedSelection({
+        ...(restored.selectedProjectId ? { selectedProjectId: restored.selectedProjectId } : {}),
+        ...(restored.selectedThreadId ? { selectedThreadId: restored.selectedThreadId } : {}),
+      });
+      setRestoredSavedSelection(!restored.selectedProjectId);
+      return restored;
+    };
 
     const resetWorkspaceForDesktopHostSwitch = () => {
       appliedScopeLanding = false;
@@ -1088,6 +1484,7 @@ export function App() {
       setMovingChat(false);
       setMoveSource(undefined);
       setMoveError(undefined);
+      setHasPendingAttachments(false);
       for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
         if (settlement.kind === "chat" || settlement.kind === "move") {
           pendingDraftSettlements.delete(cmdId);
@@ -1098,6 +1495,9 @@ export function App() {
       }
       store.resetForHostSwitch();
       mediaSession.disposeAll();
+      releaseSharedShikiResources({ clearCache: true });
+      verificationHarnessTracker.clear();
+      requestedStaleBodyByThread.clear();
       setDraftsByThread({});
       setGoalDraftsByProject({});
       setArchNewByProject({});
@@ -1110,8 +1510,12 @@ export function App() {
     };
 
     const applyDesktopHostsSnapshot = (snapshot: DesktopHostsSnapshot, isInitial: boolean) => {
-      const hostChanged = lastDesktopHostId !== null && snapshot.activeHostId !== lastDesktopHostId;
-      lastDesktopHostId = snapshot.activeHostId;
+      const previousHostId = activeDesktopHostId();
+      const resolvedPendingRemoteHost = previousHostId === null;
+      const hostChanged = previousHostId !== null && snapshot.activeHostId !== previousHostId;
+      if (hostChanged) {
+        preparePersistedSessionForHostSwitch?.();
+      }
       const endpoint = snapshot.endpoint;
       const nextSignature = JSON.stringify([
         endpoint.hostId,
@@ -1122,11 +1526,18 @@ export function App() {
         endpoint.allowTailscaleWss,
       ]);
 
-      batch(() => {
+      const hydratedSession: PersistedUiSessionState | null = batch(() => {
         setDesktopHostsSnapshot(snapshot);
         if (hostChanged) {
+          setActiveDesktopHostId(snapshot.activeHostId);
           resetWorkspaceForDesktopHostSwitch();
+          return hydrateDesktopHostUiSession(snapshot.activeHostId);
         }
+        if (resolvedPendingRemoteHost) {
+          setActiveDesktopHostId(snapshot.activeHostId);
+          return hydrateDesktopHostUiSession(snapshot.activeHostId);
+        }
+        return null;
       });
 
       if (!wsClient) {
@@ -1138,6 +1549,7 @@ export function App() {
         const alreadyOnMatchingLocalBoot =
           isInitial &&
           !desktopRemoteBootPending &&
+          !hostChanged &&
           endpoint.isLocal &&
           !disconnectedForMissingUrl &&
           endpoint.wsUrl === wsClient.wsUrl;
@@ -1158,6 +1570,9 @@ export function App() {
             trustedWsOrigins: endpoint.trustedWsOrigins,
             allowTailscaleWss: endpoint.allowTailscaleWss,
             resetSubscription,
+            ...(hydratedSession?.selectedProjectId
+              ? { initialProjectId: hydratedSession.selectedProjectId }
+              : {}),
           });
         }
       } else {
@@ -1208,7 +1623,7 @@ export function App() {
     }
     const landing = resolveRemoteScopeLanding({
       authContext: store.state.authContext,
-      hasSavedProject: Boolean(initialSession.selectedProjectId),
+      hasSavedProject: Boolean(savedSelection().selectedProjectId),
     });
     if (landing === "inbox") {
       openPanel("inspector");
@@ -1220,6 +1635,7 @@ export function App() {
   onCleanup(() => {
     unregisterMediaLifecycle();
     mediaSession.disposeAll();
+    releaseSharedShikiResources({ clearCache: true });
     wsClient?.dispose();
   });
 
@@ -1497,7 +1913,8 @@ export function App() {
     if (mobileActiveHostId() === DEMO_HOST_ID || restoredSavedSelection()) {
       return;
     }
-    const savedProjectId = initialSession.selectedProjectId;
+    const targetSelection = savedSelection();
+    const savedProjectId = targetSelection.selectedProjectId;
     if (!savedProjectId) {
       setRestoredSavedSelection(true);
       return;
@@ -1507,7 +1924,7 @@ export function App() {
       return;
     }
     setRestoredSavedSelection(true);
-    const savedThreadId = initialSession.selectedThreadId;
+    const savedThreadId = targetSelection.selectedThreadId;
     const moved = savedThreadId ? store.state.threadSummaries[savedThreadId] : undefined;
     if (moved?.role === "chat" && moved.projectId !== savedProjectId) {
       store.selectProjectThread(moved.projectId, moved.id);
@@ -1534,9 +1951,17 @@ export function App() {
     }
   });
 
-  // Persist active UI location and unsaved drafts across same-tab reloads.
+  // Persist active UI location and unsaved drafts across reloads (and across hidden Electron
+  // BrowserWindow unloads via host-scoped localStorage on Desktop).
   // Debounce bursty typing/tab updates (300ms via AbortSignal.timeout) while flushing synchronously on unload/hide.
-  let pendingPersistState: PersistedUiSessionState | null = null;
+  const [desktopDraftsPersisted, setDesktopDraftsPersisted] = createSignal(
+    desktopLocalStorage !== null,
+  );
+  let pendingPersistEntry: {
+    readonly hostId: string | null;
+    readonly state: PersistedUiSessionState;
+  } | null = null;
+  let lastSavedPersistHostId: string | null = null;
   let lastSavedPersistState: PersistedUiSessionState | null = null;
   let persistDebounceController: AbortController | null = null;
   const cancelPendingPersistTimer = () => {
@@ -1545,23 +1970,51 @@ export function App() {
       persistDebounceController = null;
     }
   };
+  const writePersistedUiSession = (hostId: string | null, toSave: PersistedUiSessionState) => {
+    if (
+      lastSavedPersistHostId === hostId &&
+      arePersistedUiSnapshotsEqual(lastSavedPersistState, toSave)
+    ) {
+      return;
+    }
+    lastSavedPersistHostId = hostId;
+    lastSavedPersistState = toSave;
+    const persistedDurably = persistUiSessionWithFallback(
+      toSave,
+      desktopLocalStorage,
+      hostId,
+      desktopFallbackSessionStorage,
+    );
+    if (desktopLocalStorage !== null) {
+      setDesktopDraftsPersisted(persistedDurably);
+    }
+  };
   const flushPersistedUiSession = () => {
     cancelPendingPersistTimer();
-    if (pendingPersistState !== null) {
-      const toSave = pendingPersistState;
-      pendingPersistState = null;
-      if (arePersistedUiSnapshotsEqual(lastSavedPersistState, toSave)) {
-        return;
-      }
-      lastSavedPersistState = toSave;
-      savePersistedUiSession(toSave);
+    if (pendingPersistEntry !== null) {
+      const entry = pendingPersistEntry;
+      pendingPersistEntry = null;
+      writePersistedUiSession(entry.hostId, entry.state);
     }
+  };
+  preparePersistedSessionForHostSwitch = () => {
+    flushPersistedUiSession();
+    lastSavedPersistHostId = null;
+    lastSavedPersistState = null;
   };
   if (typeof window !== "undefined") {
     const onVisibilityChange = () => {
       if (typeof document !== "undefined" && document.hidden) {
         flushPersistedUiSession();
-        if (isMobileShell()) {
+        releaseSharedShikiResources({ clearCache: true });
+        if (
+          shouldDisposeMediaOnDocumentHidden({
+            isMobile: isMobileShell(),
+            hasActiveOrPausedMedia: hasActiveOrPausedDocumentMedia(),
+            hasOpenPreview: previewTarget() !== null,
+            hasRevealedUntrustedMedia: mediaSession.hasRevealedArtifacts(),
+          })
+        ) {
           mediaSession.disposeAll();
         }
       }
@@ -1585,10 +2038,21 @@ export function App() {
 
   createEffect(() => {
     if (mobileActiveHostId() === DEMO_HOST_ID) return;
+    const desktopHostId = desktopHostsBridge !== null ? activeDesktopHostId() : null;
+    if (desktopHostsBridge !== null && desktopHostId === null) {
+      return;
+    }
     const restored = restoredSavedSelection();
-    const pid = store.state.projectId || (restored ? "" : (initialSession.selectedProjectId ?? ""));
+    const targetSelection = savedSelection();
+    const pid =
+      store.state.projectId || (restored ? "" : (targetSelection.selectedProjectId ?? ""));
     const tid =
-      store.state.selectedThreadId ?? (restored ? null : (initialSession.selectedThreadId ?? null));
+      store.state.selectedThreadId ??
+      (restored ? null : (targetSelection.selectedThreadId ?? null));
+    const omitGlobalDesktopModelPrefs =
+      desktopHostsBridge !== null &&
+      typeof window !== "undefined" &&
+      window.location?.protocol === "file:";
     const snapshot: PersistedUiSessionState = {
       ...(pid ? { selectedProjectId: pid } : {}),
       ...(tid ? { selectedThreadId: tid } : {}),
@@ -1597,8 +2061,12 @@ export function App() {
       taskViewMode: taskViewMode(),
       taskShowCancelled: taskShowCancelled(),
       draftsByThread: draftsByThread(),
-      chatOptions: chatOptions(),
-      recentModels: recentModels(),
+      ...(!omitGlobalDesktopModelPrefs
+        ? {
+            chatOptions: chatOptions(),
+            recentModels: recentModels(),
+          }
+        : {}),
       goalDraftsByProject: goalDraftsByProject(),
       prDraftsByKey: prDraftsByKey(),
       archNewByProject: archNewByProject(),
@@ -1609,13 +2077,10 @@ export function App() {
       appliedConfigByKey: appliedConfigByKey(),
     };
     if (typeof requestAnimationFrame !== "function" || typeof AbortSignal.timeout !== "function") {
-      if (!arePersistedUiSnapshotsEqual(lastSavedPersistState, snapshot)) {
-        lastSavedPersistState = snapshot;
-        savePersistedUiSession(snapshot);
-      }
+      writePersistedUiSession(desktopHostId, snapshot);
       return;
     }
-    pendingPersistState = snapshot;
+    pendingPersistEntry = { hostId: desktopHostId, state: snapshot };
     cancelPendingPersistTimer();
     const controller = new AbortController();
     persistDebounceController = controller;
@@ -1705,6 +2170,18 @@ export function App() {
     return out ?? EMPTY_HISTORY_LOADING;
   });
 
+  createEffect(
+    on(
+      () => store.state.projectId,
+      (next, prev) => {
+        if (prev && next !== prev) {
+          releaseSharedShikiResources({ clearCache: true });
+        }
+      },
+      { defer: true },
+    ),
+  );
+
   // Hydrate archived thread history on demand whenever a selected thread or any archived worker
   // inside the active Arena comparison view was omitted from a compact snapshot.
   createEffect(() => {
@@ -1719,6 +2196,56 @@ export function App() {
       for (const wid of arena.workerThreadIds) {
         if (store.state.omittedHistoryThreads[wid]) {
           wsClient?.requestThreadHistory(wid);
+        }
+      }
+    }
+  });
+
+  // Flush deferred requestBody fetches for any completed background-thread messages whose
+  // streamed length differed once the user selects that thread or views an Arena containing it.
+  createEffect(() => {
+    const connected = wsClient?.status() === "connected";
+    if (!connected) {
+      requestedStaleBodyByThread.clear();
+      return;
+    }
+    const activeThreads: string[] = [];
+    const selectedTid = store.state.selectedThreadId;
+    if (selectedTid) activeThreads.push(selectedTid);
+    const arena = selectedArena();
+    if (arena) {
+      for (const wid of arena.workerThreadIds) {
+        if (wid !== selectedTid) activeThreads.push(wid);
+      }
+    }
+    const activeSet = new Set(activeThreads);
+    for (const tid of requestedStaleBodyByThread.keys()) {
+      if (!activeSet.has(tid)) {
+        requestedStaleBodyByThread.delete(tid);
+      }
+    }
+    for (const tid of activeThreads) {
+      const stale = store.state.staleBodyMessagesByThread[tid];
+      if (!stale || stale.length === 0) {
+        requestedStaleBodyByThread.delete(tid);
+        continue;
+      }
+      let requested = requestedStaleBodyByThread.get(tid);
+      if (requested) {
+        for (const mid of requested) {
+          if (!stale.includes(mid)) {
+            requested.delete(mid);
+          }
+        }
+      }
+      for (const mid of stale) {
+        if (requested?.has(mid)) continue;
+        if (wsClient?.requestBody(mid)) {
+          if (!requested) {
+            requested = new Set<string>();
+            requestedStaleBodyByThread.set(tid, requested);
+          }
+          requested.add(mid);
         }
       }
     }
@@ -1895,7 +2422,11 @@ export function App() {
 
   let lastReportedUnsavedDraftState: boolean | null = null;
   createEffect(() => {
-    const dirty = hasAnyUnsavedDraft();
+    const dirty = shouldReportDesktopUnsavedDrafts({
+      hasAnyUnsavedDraft: hasAnyUnsavedDraft(),
+      hasPendingAttachments: hasPendingAttachments(),
+      draftsPersistedToDurableStorage: desktopDraftsPersisted(),
+    });
     if (lastReportedUnsavedDraftState === dirty) {
       return;
     }
@@ -2167,32 +2698,53 @@ export function App() {
 
   const isConnected = () => wsClient?.status() === "connected";
   const [verifiedProject, setVerifiedProject] = createSignal<string>();
-  const verificationKey = createMemo(() =>
-    isConnected()
-      ? repositories()
-          .map((r) => r.id)
-          .join(",")
-      : "",
-  );
+  const verificationKey = createMemo(() => {
+    const pid = store.state.projectId;
+    if (!pid) return "";
+    const repoIds = repositories()
+      .map((r) => r.id)
+      .join(",");
+    return repoIds ? `${pid}\0${repoIds}` : "";
+  });
   createEffect(() => {
     const key = verificationKey();
+    const connected = isConnected();
+    if (!key) {
+      setVerifiedProject(undefined);
+      return;
+    }
+    const sepIndex = key.indexOf("\0");
+    const pid = sepIndex >= 0 ? key.slice(0, sepIndex) : "";
+    const repoIds = sepIndex >= 0 ? key.slice(sepIndex + 1).split(",") : [];
+    if (!pid || repoIds.length === 0) {
+      setVerifiedProject(undefined);
+      return;
+    }
+    if (verificationHarnessTracker.hasCachedHarness(pid, repoIds)) {
+      setVerifiedProject(pid);
+      return;
+    }
+    if (!connected) {
+      if (verifiedProject() !== pid) {
+        setVerifiedProject(undefined);
+      }
+      return;
+    }
     setVerifiedProject(undefined);
-    if (!key) return;
-    const pid = store.state.projectId;
     let disposed = false;
     onCleanup(() => {
       disposed = true;
     });
-    void (async () => {
-      for (const repoId of key.split(",")) {
-        if (disposed) return;
-        const reply = await wsClient.requestVerification({ repoId });
-        if (reply?.t === "verificationCatalog" && reply.catalog.hasHarness) {
-          if (!disposed && pid) setVerifiedProject(pid);
-          break;
+    void verificationHarnessTracker.checkProjectRepos(
+      pid,
+      repoIds,
+      (target) => wsClient.requestVerification(target),
+      () => {
+        if (!disposed && store.state.projectId === pid) {
+          setVerifiedProject(pid);
         }
-      }
-    })();
+      },
+    );
   });
   const isWorkspaceCurrent = () => isConnected() && (wsClient?.isMobileWorkspaceCurrent() ?? false);
   const mobileSyncNotice = () =>
@@ -2239,7 +2791,6 @@ export function App() {
       .sort((a, b) => a.createdAt - b.createdAt);
   });
   const pairedDevicesList = createMemo(() => Object.values(store.state.pairedDevices));
-  const [previewTarget, setPreviewTarget] = createSignal<FilePreviewTarget | null>(null);
   const canPreviewFile = createMemo(() => {
     const ctx = store.state.authContext;
     return (
@@ -3234,800 +3785,823 @@ export function App() {
   };
 
   const workspace = () => (
-    <MediaUiContext.Provider
-      value={{
-        mediaArtifacts: () => store.state.mediaArtifacts,
-        mediaDeliveryMode: () => store.state.mediaDeliveryMode,
-        mediaSession,
-      }}
-    >
-      <div
-        data-pending-failover-ids={projectPendingFailoverIds()}
-        class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
+    <AttachmentHttpContext.Provider value={attachmentHttpTransport}>
+      <MediaUiContext.Provider
+        value={{
+          mediaArtifacts: () => store.state.mediaArtifacts,
+          mediaDeliveryMode: () => store.state.mediaDeliveryMode,
+          mediaSession,
+        }}
       >
-        <Show when={textOnlyPreview()}>
-          <div role="alert" class="shrink-0 bg-amber-950 px-4 py-2 text-sm text-amber-100">
-            {tr(
-              "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.",
-            )}
-          </div>
-        </Show>
-        <Show when={canPreviewFile() && previewTarget()} keyed>
-          {(target) => (
-            <SharedFilePreview
-              target={target}
-              projectId={store.state.projectId}
-              status={isWorkspaceCurrent() ? "ready" : isConnected() ? "syncing" : "offline"}
-              onOpen={(action) => wsClient.requestFilePreview(action)}
-              onClose={closePreview}
-            />
-          )}
-        </Show>
-        <Show when={tourOpen()}>
-          <Tour
-            onClose={() => setTourOpen(false)}
-            onCreate={
-              store.isCommandAllowed("CreateProject") ? () => requestNewProject(false) : undefined
-            }
-          />
-        </Show>
-        <SystemStatusBar
-          desktopUpdate={desktopUpdate()}
-          isRemoteSupervisor={isRemoteSupervisor()}
-          remoteDeviceName={remoteDeviceName()}
-          daemonStatus={store.state.daemonStatus}
-          isConnected={isConnected()}
-          canCancelDrain={store.isCommandAllowed("CancelDaemonDrain")}
-          canForceInterrupt={store.isCommandAllowed("ForceInterruptAndDrain")}
-          onCancelDrain={() => wsClient?.cancelDaemonDrain()}
-          onForceInterrupt={() =>
-            wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
-          }
-        />
         <div
-          class="ap-workspace"
-          inert={!!pendingAuthGate() || mobileHostsOpen() || desktopHostsOpen()}
-          data-details-open={panels.right()}
+          data-pending-failover-ids={projectPendingFailoverIds()}
+          class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
         >
-          <Show when={panels.overlay()}>
-            <button
-              type="button"
-              aria-label={tr("Close overlay")}
-              class="ap-backdrop"
-              tabindex="-1"
-              onClick={panels.close}
+          <Show when={textOnlyPreview()}>
+            <div role="alert" class="shrink-0 bg-amber-950 px-4 py-2 text-sm text-amber-100">
+              {tr(
+                "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.",
+              )}
+            </div>
+          </Show>
+          <Show when={canPreviewFile() && previewTarget()} keyed>
+            {(target) => (
+              <SharedFilePreview
+                target={target}
+                projectId={store.state.projectId}
+                status={isWorkspaceCurrent() ? "ready" : isConnected() ? "syncing" : "offline"}
+                onOpen={(action) => wsClient.requestFilePreview(action)}
+                onClose={closePreview}
+              />
+            )}
+          </Show>
+          <Show when={tourOpen()}>
+            <Tour
+              onClose={() => setTourOpen(false)}
+              onCreate={
+                store.isCommandAllowed("CreateProject") ? () => requestNewProject(false) : undefined
+              }
             />
           </Show>
-          <Show when={moveSource()} keyed>
-            {(source) => (
-              <LazyPanelBoundary
-                modal
-                title={tr("Couldn't load Move Chat dialog.")}
-                onDismiss={() => {
-                  if (!movingChat()) setMoveSource(undefined);
-                }}
-              >
-                <MoveChatDialog
-                  source={source}
-                  projects={projectsList()}
-                  busy={movingChat()}
-                  error={moveError()}
-                  connected={isConnected()}
-                  onClose={() => {
+          <SystemStatusBar
+            desktopUpdate={desktopUpdate()}
+            isRemoteSupervisor={isRemoteSupervisor()}
+            remoteDeviceName={remoteDeviceName()}
+            daemonStatus={store.state.daemonStatus}
+            isConnected={isConnected()}
+            canCancelDrain={store.isCommandAllowed("CancelDaemonDrain")}
+            canForceInterrupt={store.isCommandAllowed("ForceInterruptAndDrain")}
+            onCancelDrain={() => wsClient?.cancelDaemonDrain()}
+            onForceInterrupt={() =>
+              wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
+            }
+          />
+          <div
+            class="ap-workspace"
+            inert={!!pendingAuthGate() || mobileHostsOpen() || desktopHostsOpen()}
+            data-details-open={panels.right()}
+          >
+            <Show when={panels.overlay()}>
+              <button
+                type="button"
+                aria-label={tr("Close overlay")}
+                class="ap-backdrop"
+                tabindex="-1"
+                onClick={panels.close}
+              />
+            </Show>
+            <Show when={moveSource()} keyed>
+              {(source) => (
+                <LazyPanelBoundary
+                  modal
+                  title={tr("Couldn't load Move Chat dialog.")}
+                  onDismiss={() => {
                     if (!movingChat()) setMoveSource(undefined);
                   }}
-                  onMove={(dest) => moveChat(source, dest)}
-                />
-              </LazyPanelBoundary>
-            )}
-          </Show>
-          <LeftSidebar
-            onOpenTour={openTour}
-            onOpenUsage={openUsagePopover}
-            engineUsage={store.state.engineUsage}
-            engineCircuits={store.state.engineCircuits}
-            usageNowMs={store.circuitNowMs()}
-            modelHistory={modelHistory}
-            onNewChat={handleNewChat}
-            onMoveChat={requestMove}
-            libraryItems={store.state.libraryItems}
-            onManage={(command, settle) => {
-              const result = wsClient?.sendChatCommand(command);
-              if (!result?.sent) {
-                settle(tr("Unable to send. Check your connection and try again."));
-                return;
-              }
-              pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
-            }}
-            movingChat={movingChat()}
-            visible={panels.left()}
-            onClose={panels.toggleLeft}
-            onOpenPanel={openPanel}
-            canEdit={!isRemoteSupervisor()}
-            unsavedSettings={currentSetupScriptDraft() !== undefined}
-            connectionStatus={wsClient.status()}
-            projects={projectsList()}
-            activeProjectId={store.state.projectId}
-            loadedProjectId={store.state.loadedProjectId}
-            threads={projectThreads()}
-            threadsById={store.state.threads}
-            threadSummaries={store.state.threadSummaries}
-            arenas={projectArenas()}
-            selectedThreadId={store.state.selectedThreadId}
-            selectedArenaId={store.state.selectedArenaId}
-            pendingPermissionCountByThread={pendingPermissionCountByThread()}
-            conflictsByThread={store.state.conflicts}
-            worktreesByThread={store.state.worktrees}
-            isConnected={isConnected()}
-            openNewProjectTick={openNewProjectTick()}
-            startWithRepository={startWithRepository()}
-            repositories={projectFolders()}
-            projectCreateReset={projectCreateReset()}
-            creatingProject={creatingProject()}
-            projectCreateError={projectCreateError()}
-            onSelectProject={handleSelectProject}
-            onSelectProjectThread={handleSelectProjectThread}
-            onSelectPermissionTarget={handleSelectPermissionTarget}
-            onSelectArena={handleSelectArena}
-            onCancelReminder={handleCancelReminder}
-            listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
-            pickDirectories={(options) => {
-              if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
-                return Promise.resolve({ supported: false, cancelled: true, paths: [] });
-              }
-              return (
-                wsClient?.pickRepositoryDirectories(options) ??
-                Promise.resolve({ supported: false, cancelled: true, paths: [] })
-              );
-            }}
-            onCreateProject={handleCreateProject}
-            onCreateThread={handleCreateThread}
-            runningNowMs={store.circuitNowMs()}
-            latestTurnsByThread={latestTurnsByThread()}
-            adoptedWorkerIds={adoptedWorkerIds()}
-            canArchiveWorkers={store.isCommandAllowed("ArchiveWorkers")}
-            onArchiveWorkers={(projectId, threadIds) => {
-              if (projectId && threadIds.length > 0) {
-                wsClient?.archiveWorkers({ projectId, threadIds });
-              }
-            }}
-            subscriptions={projectSubscriptions()}
-            connectionModeLabel={connectionModeLabel()}
-            isDraining={isDraining()}
-            onOpenSubscriptions={() => openPanel("subs")}
-            desktopHostsSnapshot={desktopHostsSnapshot()}
-            onOpenDesktopHosts={() => setDesktopHostsOpen(true)}
-          />
-
-          <main
-            class="ap-main"
-            inert={panels.overlay()}
-            aria-label={
-              selectedArena()
-                ? tr("Arena Split Comparison")
-                : activeProject()
-                  ? tr("Project chat")
-                  : tr("Chat")
-            }
-            data-thread-id={selectedThread()?.id}
-            data-arena-view={selectedArena()?.id}
-            data-arena-status={selectedArena()?.status}
-          >
-            <WorkspaceHeader
-              hasFormalVerification={
-                !!verifiedProject() && verifiedProject() === store.state.projectId
-              }
-              panels={panels}
-              usageSummary={usageFooterSummary()}
-              onOpenUsage={openUsagePopover}
-              projectGoal={projectContext().docs.goal?.sections[0]}
-              onOpenGoal={() => {
-                setSelectedContextDoc("goal");
-                openPanel("context");
-              }}
-              projectName={activeProject()?.name}
-              thread={composerThread()}
-              onNewChat={handleNewChat}
-              canEdit={canControlThread()}
-              movingChat={movingChat()}
-              onMoveChat={
-                selectedThread()?.role === "chat"
-                  ? () => {
-                      const t = selectedThread();
-                      if (t)
-                        requestMove({
-                          id: t.id,
-                          projectId: t.projectId,
-                          title: t.title,
-                          revision: t.revision,
-                        });
-                    }
-                  : undefined
-              }
-              coordinator={coordinatorThread()}
-              arenaTitle={selectedArena()?.title}
-              tab={rightTab()}
-              attention={activity().attention}
-              connected={isConnected()}
-              unsavedContext={hasUnsavedContextDraft()}
-              unsavedPr={hasUnsavedPrDraft()}
-              conflicts={selectedConflicts().length > 0}
-              onOpenPanel={openPanel}
-              onSelectThread={handleSelectThread}
-            />
-            <Show
-              when={selectedArena()}
-              fallback={
-                <ChatTimeline
-                  modelHistory={modelHistory}
-                  commandCatalog={commandCatalog}
-                  switchingModel={isSwitchingModel()}
-                  activity={activity()}
-                  onOpenPanel={openPanel}
-                  onOpenUsage={openUsagePopover}
-                  engineUsage={store.state.engineUsage}
-                  onSelectArena={handleSelectArena}
-                  onOpenDiff={openThreadDiff}
-                  startingComparison={startingComparison()}
-                  showApprovalNotice={(!mobileBridge || isWorkspaceCurrent()) && !panels.right()}
-                  onReconnect={reconnectWorkspace}
-                  projectCount={projectsList().length}
-                  worktreePath={selectedWorktree()?.worktreePath}
-                  subscriptionsById={store.state.subscriptions}
-                  canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
-                  onResolvePermission={handleResolvePermission}
-                  onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
-                  onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
-                  worktreeBranch={selectedWorktree()?.branchName ?? undefined}
-                  thread={composerThread()}
-                  newChat={store.state.composingChat}
-                  startingChat={startingChat()}
-                  projectName={activeProject()?.name}
-                  threads={store.state.threads}
-                  activeTurn={activeTurn()}
-                  itemIds={activeTimelineIds()}
-                  items={store.state.items}
-                  timelineVersion={store.timelineVersion()}
-                  historyLoading={activeHistoryLoading()}
-                  pendingMessageIds={pendingMessageIds()}
-                  safeMode={store.state.safeMode}
-                  engineCircuits={store.state.engineCircuits}
-                  circuitNowMs={store.circuitNowMs()}
-                  autonomousPaused={store.state.autonomousPaused}
-                  autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-                  autonomousPauseReason={store.state.autonomousPauseReason}
-                  coordinatorViolations={store.state.coordinatorViolations}
-                  onDismissCoordinatorViolation={(id) => store.dismissCoordinatorViolation(id)}
-                  lastError={store.state.lastError}
-                  isConnected={isWorkspaceCurrent()}
-                  mobileSyncNotice={mobileSyncNotice()}
-                  focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
-                  onComposerFocused={() => setFocusThreadId(undefined)}
-                  hasProjectGoal={!!projectContext().docs.goal?.sections.length}
-                  loadingProject={
-                    !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
-                  }
-                  repositories={projectFolders()}
-                  resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
-                  onPreviewFile={canPreviewFile() ? setPreviewTarget : undefined}
-                  onOpenTour={openTour}
-                  onRequestCreateProject={requestNewProject}
-                  draft={currentThreadDraft()}
-                  onDraftChange={handleDraftChange}
-                  modelDraftsByKey={modelDraftsByKey()}
-                  onModelDraftChange={(key, next) => {
-                    setModelDraftsByKey((prev) => {
-                      if (next === null) {
-                        if (!(key in prev)) {
-                          return prev;
-                        }
-                        const copy = { ...prev };
-                        delete copy[key];
-                        return copy;
-                      }
-                      return { ...prev, [key]: next };
-                    });
-                  }}
-                  appliedConfigByKey={appliedConfigByKey()}
-                  onAppliedConfigChange={(key, next) => {
-                    setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
-                    const engine = composerThread()?.preferredEngine;
-                    if (engine && next.model)
-                      setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
-                  }}
-                  onSendPrompt={handleSendPrompt}
-                  transfer={wsClient?.transferAttachment}
-                  uploadThreadId={uploadThreadId()}
-                  onBtwRequested={handleBtwRequested}
-                  onForkThread={handleForkThread}
-                  onStartArena={handleStartArena}
-                  onCancelTurn={handleCancelTurn}
-                  onSwitchEngine={handleSwitchEngine}
-                  project={activeProject()}
-                  canUpdateProjectSettings={store.isCommandAllowed("UpdateProjectSettings")}
-                  canUpdateThreadPermissionMode={store.isCommandAllowed(
-                    "UpdateThreadPermissionMode",
-                  )}
-                  onUpdateProjectSettings={handleUpdateProjectSettings}
-                  onUpdateThreadPermissionMode={(threadId, permissionMode) => {
-                    const projectId = store.state.projectId;
-                    if (projectId && threadId === store.state.selectedThreadId)
-                      wsClient?.updateThreadPermissionMode({
-                        projectId,
-                        threadId,
-                        permissionMode,
-                      });
-                  }}
-                  onSelectThread={handleSelectThread}
-                  onResumeAutonomousLoop={handleResumeAutonomousLoop}
-                  onDismissError={() => store.clearError()}
-                  canControlThread={canControlThread()}
-                  composerBlockedReason={composerBlockedReason()}
-                  mediaArtifacts={store.state.mediaArtifacts}
-                  mediaDeliveryMode={store.state.mediaDeliveryMode}
-                  mediaSession={mediaSession}
-                  elicitations={allElicitations()}
-                  authContext={authContext()}
-                  isSubmittingElicitation={isSubmittingElicitation()}
-                  onResolveElicitation={handleResolveElicitation}
-                />
-              }
-            >
-              {(arena) => (
-                <LazyPanelBoundary
-                  label={tr("Loading comparison view…")}
-                  title={tr("Couldn't load comparison view.")}
                 >
-                  <ArenaSplitView
-                    pendingPermissions={allPermissions().filter(
-                      (p) => p.status === "pending" && arena().workerThreadIds.includes(p.threadId),
-                    )}
-                    project={activeProject()}
-                    authContext={authContext()}
-                    nowMs={store.circuitNowMs()}
-                    canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
-                    canUpdateThreadPermissionMode={store.isCommandAllowed(
-                      "UpdateThreadPermissionMode",
-                    )}
-                    onResolvePermission={handleResolvePermission}
-                    onBatchResolve={handleBatchResolvePermissions}
-                    onApproveArenaAndEnableAutoTrusted={(workers, ids) => {
-                      if (
-                        !isWorkspaceCurrent() ||
-                        !store.isCommandAllowed("UpdateThreadPermissionMode") ||
-                        !store.isCommandAllowed("ResolvePermission") ||
-                        arena().projectId !== store.state.loadedProjectId
-                      )
-                        return;
-                      for (const threadId of workers)
-                        wsClient?.updateThreadPermissionMode({
-                          projectId: arena().projectId,
-                          threadId,
-                          permissionMode: "auto_trusted",
-                        });
-                      handleBatchResolvePermissions(ids, "approved");
+                  <MoveChatDialog
+                    source={source}
+                    projects={projectsList()}
+                    busy={movingChat()}
+                    error={moveError()}
+                    connected={isConnected()}
+                    onClose={() => {
+                      if (!movingChat()) setMoveSource(undefined);
                     }}
-                    repositories={repositories()}
-                    arena={arena()}
-                    threads={store.state.threads}
-                    turns={store.state.turns}
-                    diffs={store.state.diffs}
-                    diffLoading={store.state.diffLoading}
-                    diffError={store.state.diffError}
-                    diffReceivedCount={store.state.diffReceivedCount}
-                    worktrees={store.state.worktrees}
-                    safeMode={store.state.safeMode}
-                    lastError={store.state.lastError}
-                    isConnected={isConnected()}
-                    canManage={store.isCommandAllowed("AdoptArenaWinner")}
-                    items={store.state.items}
-                    timeline={store.state.timeline}
-                    historyLoadingByThread={arenaHistoryLoadingByThread()}
-                    canPreview={wsClient?.canPreview() ?? false}
-                    observePreviews={(id, receive) =>
-                      wsClient?.observePreviews(id, receive) ?? (() => {})
-                    }
-                    wsUrl={wsClient?.wsUrl ?? ""}
-                    onOpenInbox={() => openPanel("inspector")}
-                    onPreparePreview={preparePreview}
-                    onBackToChat={handleBackToChat}
-                    onSelectThread={handleSelectThread}
-                    onRequestDiff={handleRequestDiffForThread}
-                    onAdoptWinner={handleAdoptArenaWinner}
-                    onDiscardArena={handleDiscardArena}
-                    onDismissError={() => store.clearError()}
-                    verificationSpecs={store.state.verificationSpecs}
-                    verificationRuns={store.state.verificationRuns}
-                    reviewVerdicts={store.state.reviewVerdicts}
-                    canRunVerification={store.isCommandAllowed("RunVerification")}
-                    onRunVerification={handleRunVerification}
+                    onMove={(dest) => moveChat(source, dest)}
                   />
                 </LazyPanelBoundary>
               )}
             </Show>
-          </main>
-          <RightInspector
-            desktopUpdate={desktopUpdate()}
-            requestVerification={wsClient.requestVerification}
-            onHarnessDetected={() => setVerifiedProject(activeProject()?.id)}
-            visible={panels.right()}
-            onClose={panels.close}
-            onOpenUsage={openUsagePopover}
-            activity={activity()}
-            onSelectArena={handleSelectArena}
-            onAcceptFailover={handleAcceptFailover}
-            onDismissFailover={handleDismissFailover}
-            connectionStatus={wsClient.status()}
-            reconnectAttempt={wsClient.reconnectAttempt()}
-            wsUrl={wsClient.wsUrl}
-            epoch={store.state.epoch}
-            seq={store.state.seq}
-            activeProject={activeProject()}
-            repositories={projectFolders()}
-            onRepositoryChange={handleRepositoryChange}
-            pickRepositoryDirectory={(options) => {
-              if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
-                return Promise.resolve({ supported: false, cancelled: true, paths: [] });
-              }
-              return (
-                wsClient?.pickRepositoryDirectories(options) ??
-                Promise.resolve({ supported: false, cancelled: true, paths: [] })
-              );
-            }}
-            listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
-            activeTurn={activeTurn()}
-            selectedThreadId={store.state.selectedThreadId}
-            threads={store.state.threads}
-            threadSummaries={store.state.threadSummaries}
-            permissions={allPermissions()}
-            tasks={projectTasks()}
-            sharedContext={projectContext()}
-            engineCircuits={store.state.engineCircuits}
-            circuitNowMs={store.circuitNowMs()}
-            inboxPendingCount={store.state.inboxPendingCount}
-            autonomousPaused={store.state.autonomousPaused}
-            autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-            worktree={selectedWorktree()}
-            localProjectsPath={store.state.localProjectsPath}
-            localChatsPath={store.state.localChatsPath}
-            reviewThread={reviewThread()}
-            reviewWorktree={reviewWorktree()}
-            onOpenThreadDiff={openThreadDiff}
-            diffError={store.state.diffError[reviewThread()?.id ?? ""]}
-            diff={selectedDiff()}
-            diffLoading={selectedDiffLoading()}
-            conflicts={selectedConflicts()}
-            conflictsByThread={store.state.conflicts}
-            prs={selectedPrs()}
-            prsByThread={store.state.prs}
-            defaultBaseBranch={reviewRepository()?.defaultBaseBranch ?? "main"}
-            isConnected={isWorkspaceCurrent()}
-            mobileSyncNotice={mobileSyncNotice()}
-            onReconnectWorkspace={reconnectWorkspace}
-            isCreatingPr={isCreatingPr()}
-            reviewProposals={reviewProposals()}
-            onToggleProposals={() => openPanel("context", !reviewProposals())}
-            activeTab={rightTab()}
-            onActiveTabChange={openPanel}
-            selectedContextDoc={selectedContextDoc()}
-            onSelectedContextDocChange={setSelectedContextDoc}
-            goalDraft={currentGoalDraft()}
-            onGoalDraftChange={handleGoalDraftChange}
-            archNewSectionDraft={currentArchNewDraft()}
-            onArchNewSectionDraftChange={handleArchNewDraftChange}
-            archEditSectionDraft={currentArchEditDraft()}
-            onArchEditSectionDraftChange={handleArchEditDraftChange}
-            entryDraftsByDoc={currentEntryDraftsByDoc()}
-            pendingEntryDocs={currentPendingEntryDocs()}
-            onEntryDraftChange={handleEntryDraftChange}
-            prDraft={currentPrDraft()}
-            onPrDraftChange={handlePrDraftChange}
-            setupScriptDraft={currentSetupScriptDraft()}
-            isSavingSetupScript={isSavingCurrentSetupScript()}
-            onSetupScriptDraftChange={handleSetupScriptDraftChange}
-            taskViewMode={taskViewMode()}
-            onTaskViewModeChange={setTaskViewMode}
-            taskShowCancelled={taskShowCancelled()}
-            onTaskShowCancelledChange={setTaskShowCancelled}
-            manualWorkerCount={activity().manualWorkerCount}
-            hasUnsavedContextDraft={hasUnsavedContextDraft()}
-            hasUnsavedPrDraft={hasUnsavedPrDraft()}
-            onSelectThread={handleSelectThread}
-            onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
-            onResolvePermission={handleResolvePermission}
-            onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
-            onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
-            canUpdateThreadPermissionMode={store.isCommandAllowed("UpdateThreadPermissionMode")}
-            worktreesByThread={store.state.worktrees}
-            onReconnect={() => {
-              if (!disconnectedForMissingUrl) {
-                wsClient?.connect();
-              }
-            }}
-            onRequestDiff={handleRequestDiff}
-            onCreatePullRequest={handleCreatePullRequest}
-            onUpdateTaskStatus={handleUpdateTaskStatus}
-            onUpdateGoalDocument={handleUpdateGoalDocument}
-            onReplaceContextSection={handleReplaceContextSection}
-            onAppendContextEntry={handleAppendContextEntry}
-            curation={{
-              get pending() {
-                return Object.values(store.state.pendingCommands).some(
-                  (c) => c.type === "ReviewContextCuration" || c.type === "RevertContextCuration",
-                );
-              },
-              get canRequest() {
-                return !!coordinatorThread() && isWorkspaceCurrent();
-              },
-              request: () => {
-                const coord = coordinatorThread();
-                if (
-                  coord &&
-                  wsClient?.sendPrompt({
-                    projectId: store.state.projectId,
-                    threadId: coord.id,
-                    text: tr(
-                      "Review Shared Context and use curate_shared_context to propose durable architecture rules and retire shipped decisions.",
-                    ),
-                  }).sent
-                ) {
-                  store.selectThread(coord.id);
-                  panels.close();
-                }
-              },
-              review: (proposalId, decision) =>
-                wsClient?.sendCuration({
-                  type: "ReviewContextCuration",
-                  projectId: store.state.projectId,
-                  proposalId,
-                  decision,
-                }),
-              undo: (curationId) =>
-                wsClient?.sendCuration({
-                  type: "RevertContextCuration",
-                  projectId: store.state.projectId,
-                  curationId,
-                }),
-            }}
-            onReviewContextProposal={handleReviewContextProposal}
-            onScheduleReminder={handleScheduleReminder}
-            onCancelReminder={handleCancelReminder}
-            onUpdateProjectSettings={handleUpdateProjectSettings}
-            authContext={authContext()}
-            subscriptions={projectSubscriptions()}
-            subscriptionsById={store.state.subscriptions}
-            pairedDevices={pairedDevicesList()}
-            tailscaleStatus={store.state.tailscaleStatus}
-            companionStatus={store.state.companionStatus}
-            daemonStatus={store.state.daemonStatus}
-            issuedDeviceToken={store.state.issuedDeviceToken}
-            issuedPairingTicket={store.state.issuedPairingTicket}
-            onBatchResolvePermissions={handleBatchResolvePermissions}
-            onCreateSubscription={handleCreateSubscription}
-            onToggleSubscription={handleToggleSubscription}
-            onPollSubscription={handlePollSubscription}
-            onDeleteSubscription={handleDeleteSubscription}
-            onConfigureTailscaleServe={(enabled) => wsClient?.configureTailscaleServe({ enabled })}
-            onConfigureCompanionTransports={(input) =>
-              wsClient?.configureCompanionTransports(input)
-            }
-            onIssueDeviceToken={handleIssueDeviceToken}
-            onIssueMobilePairingTicket={(input) =>
-              wsClient?.issueMobilePairingTicket(input).sent ?? false
-            }
-            onRevokeDeviceToken={(deviceId) => wsClient?.revokeDeviceToken({ deviceId })}
-            onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
-            onDismissPairingTicket={() => wsClient?.dismissPairingTicket()}
-            onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
-            desktopHostsSnapshot={desktopHostsSnapshot()}
-            onSelectDesktopHost={(hostId) => {
-              void desktopHostsBridge?.selectHost(hostId);
-            }}
-            onReconnectDesktopHost={() => {
-              void desktopHostsBridge?.reconnectHost();
-            }}
-            onOpenDesktopHosts={() => setDesktopHostsOpen(true)}
-            turns={store.state.turns}
-            verificationSpecs={store.state.verificationSpecs}
-            verificationRuns={store.state.verificationRuns}
-            reviewVerdicts={store.state.reviewVerdicts}
-            decisions={projectDecisions()}
-            elicitations={store.state.elicitations}
-            executionPlans={store.state.executionPlans}
-            executionPlanNodes={store.state.executionPlanNodes}
-            integrationTrains={store.state.integrationTrains}
-            workspaceVerificationRuns={store.state.workspaceVerificationRuns}
-            liveManifestSha256ByThread={store.state.liveManifestSha256ByThread}
-            onUpdateVerificationSpec={handleUpdateVerificationSpec}
-            onRunVerification={handleRunVerification}
-            onResolveDecision={handleResolveDecision}
-          />
-        </div>
-
-        <MobileBottomNav
-          activeTab={activeMobileNavTab()}
-          attentionCount={activity().attention}
-          showHostsTab={mobileBridge !== null}
-          workDisabled={store.state.projectId === CHAT_SCOPE}
-          onSelectTab={handleSelectMobileTab}
-        />
-
-        <Show when={mobileBridge !== null && mobileHostsOpen()}>
-          <LazyPanelBoundary
-            modal
-            title={tr("Couldn't load Hosts sheet.")}
-            onDismiss={() => setMobileHostsOpen(false)}
-          >
-            <MobileHostsSheet
-              open={mobileHostsOpen()}
-              hosts={mobileHosts()}
-              activeHostId={mobileActiveHostId()}
-              activeRouteLabel={mobileActiveRouteLabel()}
-              pushSettings={mobilePushSettings()}
-              scanningQr={mobileScanningQr()}
-              scanError={mobileScanError()}
-              onClose={() => setMobileHostsOpen(false)}
-              onSelectHost={(hostId) => {
-                triggerMobileHaptic("light");
-                Promise.resolve(mobileBridge?.selectHost(hostId)).catch(() => {});
-                setMobileHostsOpen(false);
-              }}
-              onRemoveHost={(hostId) => {
-                triggerMobileHaptic("warning");
-                Promise.resolve(mobileBridge?.removeHost(hostId)).catch(() => {});
-              }}
-              onScanPairingQr={handleMobileScanQr}
-              onPairWithInput={
-                mobileBridge?.pairWithInput
-                  ? async (raw) => {
-                      setMobileScanError(null);
-                      try {
-                        await mobileBridge.pairWithInput?.(raw);
-                        setMobileHostsOpen(false);
-                        return true;
-                      } catch (error) {
-                        setMobileScanError(
-                          error instanceof Error && !(error instanceof SyntaxError) && error.message
-                            ? error.message
-                            : tr("Check the pairing link or code and try again."),
-                        );
-                        return false;
-                      }
-                    }
-                  : undefined
-              }
-              onStartDemo={
-                mobileBridge?.startDemoWorkspace
-                  ? async () => {
-                      await mobileBridge.startDemoWorkspace?.();
-                      setMobileHostsOpen(false);
-                      panels.close();
-                    }
-                  : undefined
-              }
-              onExitDemo={mobileBridge?.exitDemoWorkspace}
-              onReconnectNow={() => {
-                if (!disconnectedForMissingUrl) {
-                  wsClient?.reconnectNow();
-                }
-              }}
-              onSelectPreferredTransport={(hostId, preferredTransport) => {
-                triggerMobileHaptic("light");
-                Promise.resolve(
-                  mobileBridge?.updateHostSettings(hostId, { preferredTransport }),
-                ).catch((err: unknown) => {
-                  setMobileScanError(
-                    err instanceof Error && err.message
-                      ? err.message
-                      : tr("Failed to update preferred route."),
-                  );
-                });
-              }}
-              onToggleBiometrics={(hostId, enabled) => {
-                triggerMobileHaptic("light");
-                Promise.resolve(
-                  mobileBridge?.updateHostSettings(hostId, { biometricsEnabled: enabled }),
-                ).catch((err: unknown) => {
-                  setMobileScanError(
-                    err instanceof Error && err.message
-                      ? err.message
-                      : tr(
-                          "Biometric verification required. Remove and re-pair this host if biometrics are unavailable.",
-                        ),
-                  );
-                });
-              }}
-              onOpenNotificationSettings={mobileBridge?.openNotificationSettings}
-              onUpdatePushSettings={handleMobileUpdatePushSettings}
-            />
-          </LazyPanelBoundary>
-        </Show>
-
-        <Show when={usagePopoverAnchor()}>
-          {(anchor) => (
-            <EngineUsagePopover
-              anchor={anchor()}
-              usage={store.state.engineUsage}
+            <LeftSidebar
+              onOpenTour={openTour}
+              onOpenUsage={openUsagePopover}
+              engineUsage={store.state.engineUsage}
               engineCircuits={store.state.engineCircuits}
-              nowMs={store.circuitNowMs()}
+              usageNowMs={store.circuitNowMs()}
+              modelHistory={modelHistory}
+              onNewChat={handleNewChat}
+              onMoveChat={requestMove}
+              libraryItems={store.state.libraryItems}
+              onManage={(command, settle) => {
+                const result = wsClient?.sendChatCommand(command);
+                if (!result?.sent) {
+                  settle(tr("Unable to send. Check your connection and try again."));
+                  return;
+                }
+                pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
+              }}
+              movingChat={movingChat()}
+              visible={panels.left()}
+              onClose={panels.toggleLeft}
+              onOpenPanel={openPanel}
+              canEdit={!isRemoteSupervisor()}
+              unsavedSettings={currentSetupScriptDraft() !== undefined}
+              connectionStatus={wsClient.status()}
+              projects={projectsList()}
+              activeProjectId={store.state.projectId}
+              loadedProjectId={store.state.loadedProjectId}
+              threads={projectThreads()}
+              threadsById={store.state.threads}
+              threadSummaries={store.state.threadSummaries}
+              arenas={projectArenas()}
+              selectedThreadId={store.state.selectedThreadId}
+              selectedArenaId={store.state.selectedArenaId}
+              pendingPermissionCountByThread={pendingPermissionCountByThread()}
+              conflictsByThread={store.state.conflicts}
+              worktreesByThread={store.state.worktrees}
               isConnected={isConnected()}
-              canRefresh={!isRemoteSupervisor()}
-              onRefresh={handleRefreshEngineUsage}
-              onClose={() => setUsagePopoverAnchor(null)}
+              openNewProjectTick={openNewProjectTick()}
+              startWithRepository={startWithRepository()}
+              repositories={projectFolders()}
+              projectCreateReset={projectCreateReset()}
+              creatingProject={creatingProject()}
+              projectCreateError={projectCreateError()}
+              onSelectProject={handleSelectProject}
+              onSelectProjectThread={handleSelectProjectThread}
+              onSelectPermissionTarget={handleSelectPermissionTarget}
+              onSelectArena={handleSelectArena}
+              onCancelReminder={handleCancelReminder}
+              listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
+              pickDirectories={(options) => {
+                if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
+                  return Promise.resolve({ supported: false, cancelled: true, paths: [] });
+                }
+                return (
+                  wsClient?.pickRepositoryDirectories(options) ??
+                  Promise.resolve({ supported: false, cancelled: true, paths: [] })
+                );
+              }}
+              onCreateProject={handleCreateProject}
+              onCreateThread={handleCreateThread}
+              runningNowMs={store.circuitNowMs()}
+              latestTurnsByThread={latestTurnsByThread()}
+              adoptedWorkerIds={adoptedWorkerIds()}
+              canArchiveWorkers={store.isCommandAllowed("ArchiveWorkers")}
+              onArchiveWorkers={(projectId, threadIds) => {
+                if (projectId && threadIds.length > 0) {
+                  wsClient?.archiveWorkers({ projectId, threadIds });
+                }
+              }}
+              subscriptions={projectSubscriptions()}
+              connectionModeLabel={connectionModeLabel()}
+              isDraining={isDraining()}
+              onOpenSubscriptions={() => openPanel("subs")}
+              desktopHostsSnapshot={desktopHostsSnapshot()}
+              onOpenDesktopHosts={() => setDesktopHostsOpen(true)}
             />
-          )}
-        </Show>
 
-        <Show when={desktopHostsBridge !== null && desktopHostsOpen() && desktopHostsSnapshot()}>
-          {(snapshot) => (
+            <main
+              class="ap-main"
+              inert={panels.overlay()}
+              aria-label={
+                selectedArena()
+                  ? tr("Arena Split Comparison")
+                  : activeProject()
+                    ? tr("Project chat")
+                    : tr("Chat")
+              }
+              data-thread-id={selectedThread()?.id}
+              data-arena-view={selectedArena()?.id}
+              data-arena-status={selectedArena()?.status}
+            >
+              <WorkspaceHeader
+                hasFormalVerification={
+                  !!verifiedProject() && verifiedProject() === store.state.projectId
+                }
+                panels={panels}
+                usageSummary={usageFooterSummary()}
+                onOpenUsage={openUsagePopover}
+                projectGoal={projectContext().docs.goal?.sections[0]}
+                onOpenGoal={() => {
+                  setSelectedContextDoc("goal");
+                  openPanel("context");
+                }}
+                projectName={activeProject()?.name}
+                thread={composerThread()}
+                onNewChat={handleNewChat}
+                canEdit={canControlThread()}
+                movingChat={movingChat()}
+                onMoveChat={
+                  selectedThread()?.role === "chat"
+                    ? () => {
+                        const t = selectedThread();
+                        if (t)
+                          requestMove({
+                            id: t.id,
+                            projectId: t.projectId,
+                            title: t.title,
+                            revision: t.revision,
+                          });
+                      }
+                    : undefined
+                }
+                coordinator={coordinatorThread()}
+                arenaTitle={selectedArena()?.title}
+                tab={rightTab()}
+                attention={activity().attention}
+                connected={isConnected()}
+                unsavedContext={hasUnsavedContextDraft()}
+                unsavedPr={hasUnsavedPrDraft()}
+                conflicts={selectedConflicts().length > 0}
+                onOpenPanel={openPanel}
+                onSelectThread={handleSelectThread}
+              />
+              <Show
+                when={selectedArena()}
+                fallback={
+                  <ChatTimeline
+                    modelHistory={modelHistory}
+                    commandCatalog={commandCatalog}
+                    switchingModel={isSwitchingModel()}
+                    activity={activity()}
+                    onOpenPanel={openPanel}
+                    onOpenUsage={openUsagePopover}
+                    engineUsage={store.state.engineUsage}
+                    onSelectArena={handleSelectArena}
+                    onOpenDiff={openThreadDiff}
+                    startingComparison={startingComparison()}
+                    showApprovalNotice={(!mobileBridge || isWorkspaceCurrent()) && !panels.right()}
+                    onReconnect={reconnectWorkspace}
+                    projectCount={projectsList().length}
+                    worktreePath={selectedWorktree()?.worktreePath}
+                    subscriptionsById={store.state.subscriptions}
+                    canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
+                    onResolvePermission={handleResolvePermission}
+                    onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+                    onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
+                    worktreeBranch={selectedWorktree()?.branchName ?? undefined}
+                    thread={composerThread()}
+                    newChat={store.state.composingChat}
+                    startingChat={startingChat()}
+                    projectName={activeProject()?.name}
+                    threads={store.state.threads}
+                    activeTurn={activeTurn()}
+                    itemIds={activeTimelineIds()}
+                    items={store.state.items}
+                    timelineVersion={store.timelineVersion()}
+                    historyLoading={activeHistoryLoading()}
+                    pendingMessageIds={pendingMessageIds()}
+                    safeMode={store.state.safeMode}
+                    engineCircuits={store.state.engineCircuits}
+                    circuitNowMs={store.circuitNowMs()}
+                    autonomousPaused={store.state.autonomousPaused}
+                    autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+                    autonomousPauseReason={store.state.autonomousPauseReason}
+                    coordinatorViolations={store.state.coordinatorViolations}
+                    onDismissCoordinatorViolation={(id) => store.dismissCoordinatorViolation(id)}
+                    lastError={store.state.lastError}
+                    isConnected={isWorkspaceCurrent()}
+                    mobileSyncNotice={mobileSyncNotice()}
+                    focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
+                    onComposerFocused={() => setFocusThreadId(undefined)}
+                    hasProjectGoal={!!projectContext().docs.goal?.sections.length}
+                    loadingProject={
+                      !!store.state.projectId &&
+                      store.state.loadedProjectId !== store.state.projectId
+                    }
+                    repositories={projectFolders()}
+                    resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
+                    onPreviewFile={canPreviewFile() ? setPreviewTarget : undefined}
+                    onOpenTour={openTour}
+                    onRequestCreateProject={requestNewProject}
+                    draft={currentThreadDraft()}
+                    onDraftChange={handleDraftChange}
+                    modelDraftsByKey={modelDraftsByKey()}
+                    onModelDraftChange={(key, next) => {
+                      setModelDraftsByKey((prev) => {
+                        if (next === null) {
+                          if (!(key in prev)) {
+                            return prev;
+                          }
+                          const copy = { ...prev };
+                          delete copy[key];
+                          return copy;
+                        }
+                        return { ...prev, [key]: next };
+                      });
+                    }}
+                    appliedConfigByKey={appliedConfigByKey()}
+                    onAppliedConfigChange={(key, next) => {
+                      setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
+                      const engine = composerThread()?.preferredEngine;
+                      if (engine && next.model)
+                        setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
+                    }}
+                    onSendPrompt={handleSendPrompt}
+                    transfer={wsClient?.transferAttachment}
+                    uploadThreadId={uploadThreadId()}
+                    onPendingAttachmentsChange={setHasPendingAttachments}
+                    onBtwRequested={handleBtwRequested}
+                    onForkThread={handleForkThread}
+                    onStartArena={handleStartArena}
+                    onCancelTurn={handleCancelTurn}
+                    onSwitchEngine={handleSwitchEngine}
+                    project={activeProject()}
+                    canUpdateProjectSettings={store.isCommandAllowed("UpdateProjectSettings")}
+                    canUpdateThreadPermissionMode={store.isCommandAllowed(
+                      "UpdateThreadPermissionMode",
+                    )}
+                    onUpdateProjectSettings={handleUpdateProjectSettings}
+                    onUpdateThreadPermissionMode={(threadId, permissionMode) => {
+                      const projectId = store.state.projectId;
+                      if (projectId && threadId === store.state.selectedThreadId)
+                        wsClient?.updateThreadPermissionMode({
+                          projectId,
+                          threadId,
+                          permissionMode,
+                        });
+                    }}
+                    onSelectThread={handleSelectThread}
+                    onResumeAutonomousLoop={handleResumeAutonomousLoop}
+                    onDismissError={() => store.clearError()}
+                    canControlThread={canControlThread()}
+                    composerBlockedReason={composerBlockedReason()}
+                    mediaArtifacts={store.state.mediaArtifacts}
+                    mediaDeliveryMode={store.state.mediaDeliveryMode}
+                    mediaSession={mediaSession}
+                    elicitations={allElicitations()}
+                    authContext={authContext()}
+                    isSubmittingElicitation={isSubmittingElicitation()}
+                    onResolveElicitation={handleResolveElicitation}
+                  />
+                }
+              >
+                {(arena) => (
+                  <LazyPanelBoundary
+                    label={tr("Loading comparison view…")}
+                    title={tr("Couldn't load comparison view.")}
+                  >
+                    <ArenaSplitView
+                      pendingPermissions={allPermissions().filter(
+                        (p) =>
+                          p.status === "pending" && arena().workerThreadIds.includes(p.threadId),
+                      )}
+                      project={activeProject()}
+                      authContext={authContext()}
+                      nowMs={store.circuitNowMs()}
+                      canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
+                      canUpdateThreadPermissionMode={store.isCommandAllowed(
+                        "UpdateThreadPermissionMode",
+                      )}
+                      onResolvePermission={handleResolvePermission}
+                      onBatchResolve={handleBatchResolvePermissions}
+                      onApproveArenaAndEnableAutoTrusted={(workers, ids) => {
+                        if (
+                          !isWorkspaceCurrent() ||
+                          !store.isCommandAllowed("UpdateThreadPermissionMode") ||
+                          !store.isCommandAllowed("ResolvePermission") ||
+                          arena().projectId !== store.state.loadedProjectId
+                        )
+                          return;
+                        for (const threadId of workers)
+                          wsClient?.updateThreadPermissionMode({
+                            projectId: arena().projectId,
+                            threadId,
+                            permissionMode: "auto_trusted",
+                          });
+                        handleBatchResolvePermissions(ids, "approved");
+                      }}
+                      repositories={repositories()}
+                      arena={arena()}
+                      threads={store.state.threads}
+                      turns={store.state.turns}
+                      diffs={store.state.diffs}
+                      diffLoading={store.state.diffLoading}
+                      diffError={store.state.diffError}
+                      diffReceivedCount={store.state.diffReceivedCount}
+                      worktrees={store.state.worktrees}
+                      safeMode={store.state.safeMode}
+                      lastError={store.state.lastError}
+                      isConnected={isConnected()}
+                      canManage={store.isCommandAllowed("AdoptArenaWinner")}
+                      items={store.state.items}
+                      timeline={store.state.timeline}
+                      historyLoadingByThread={arenaHistoryLoadingByThread()}
+                      canPreview={wsClient?.canPreview() ?? false}
+                      observePreviews={(id, receive) =>
+                        wsClient?.observePreviews(id, receive) ?? (() => {})
+                      }
+                      wsUrl={wsClient?.wsUrl ?? ""}
+                      onOpenInbox={() => openPanel("inspector")}
+                      onPreparePreview={preparePreview}
+                      onBackToChat={handleBackToChat}
+                      onSelectThread={handleSelectThread}
+                      onRequestDiff={handleRequestDiffForThread}
+                      onAdoptWinner={handleAdoptArenaWinner}
+                      onDiscardArena={handleDiscardArena}
+                      onDismissError={() => store.clearError()}
+                      verificationSpecs={store.state.verificationSpecs}
+                      verificationRuns={store.state.verificationRuns}
+                      reviewVerdicts={store.state.reviewVerdicts}
+                      canRunVerification={store.isCommandAllowed("RunVerification")}
+                      onRunVerification={handleRunVerification}
+                    />
+                  </LazyPanelBoundary>
+                )}
+              </Show>
+            </main>
+            <RightInspector
+              desktopUpdate={desktopUpdate()}
+              requestVerification={wsClient.requestVerification}
+              onHarnessDetected={() => {
+                const pid = activeProject()?.id;
+                if (pid) {
+                  setVerifiedProject(pid);
+                }
+              }}
+              visible={panels.right()}
+              onClose={panels.close}
+              onOpenUsage={openUsagePopover}
+              activity={activity()}
+              onSelectArena={handleSelectArena}
+              onAcceptFailover={handleAcceptFailover}
+              onDismissFailover={handleDismissFailover}
+              connectionStatus={wsClient.status()}
+              reconnectAttempt={wsClient.reconnectAttempt()}
+              wsUrl={wsClient.wsUrl}
+              epoch={store.state.epoch}
+              seq={store.state.seq}
+              activeProject={activeProject()}
+              repositories={projectFolders()}
+              onRepositoryChange={handleRepositoryChange}
+              pickRepositoryDirectory={(options) => {
+                if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
+                  return Promise.resolve({ supported: false, cancelled: true, paths: [] });
+                }
+                return (
+                  wsClient?.pickRepositoryDirectories(options) ??
+                  Promise.resolve({ supported: false, cancelled: true, paths: [] })
+                );
+              }}
+              listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
+              activeTurn={activeTurn()}
+              selectedThreadId={store.state.selectedThreadId}
+              threads={store.state.threads}
+              threadSummaries={store.state.threadSummaries}
+              permissions={allPermissions()}
+              tasks={projectTasks()}
+              sharedContext={projectContext()}
+              engineCircuits={store.state.engineCircuits}
+              circuitNowMs={store.circuitNowMs()}
+              inboxPendingCount={store.state.inboxPendingCount}
+              autonomousPaused={store.state.autonomousPaused}
+              autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+              worktree={selectedWorktree()}
+              localProjectsPath={store.state.localProjectsPath}
+              localChatsPath={store.state.localChatsPath}
+              reviewThread={reviewThread()}
+              reviewWorktree={reviewWorktree()}
+              onOpenThreadDiff={openThreadDiff}
+              diffError={store.state.diffError[reviewThread()?.id ?? ""]}
+              diff={selectedDiff()}
+              diffLoading={selectedDiffLoading()}
+              conflicts={selectedConflicts()}
+              conflictsByThread={store.state.conflicts}
+              prs={selectedPrs()}
+              prsByThread={store.state.prs}
+              defaultBaseBranch={reviewRepository()?.defaultBaseBranch ?? "main"}
+              isConnected={isWorkspaceCurrent()}
+              mobileSyncNotice={mobileSyncNotice()}
+              onReconnectWorkspace={reconnectWorkspace}
+              isCreatingPr={isCreatingPr()}
+              reviewProposals={reviewProposals()}
+              onToggleProposals={() => openPanel("context", !reviewProposals())}
+              activeTab={rightTab()}
+              onActiveTabChange={openPanel}
+              selectedContextDoc={selectedContextDoc()}
+              onSelectedContextDocChange={setSelectedContextDoc}
+              goalDraft={currentGoalDraft()}
+              onGoalDraftChange={handleGoalDraftChange}
+              archNewSectionDraft={currentArchNewDraft()}
+              onArchNewSectionDraftChange={handleArchNewDraftChange}
+              archEditSectionDraft={currentArchEditDraft()}
+              onArchEditSectionDraftChange={handleArchEditDraftChange}
+              entryDraftsByDoc={currentEntryDraftsByDoc()}
+              pendingEntryDocs={currentPendingEntryDocs()}
+              onEntryDraftChange={handleEntryDraftChange}
+              prDraft={currentPrDraft()}
+              onPrDraftChange={handlePrDraftChange}
+              setupScriptDraft={currentSetupScriptDraft()}
+              isSavingSetupScript={isSavingCurrentSetupScript()}
+              onSetupScriptDraftChange={handleSetupScriptDraftChange}
+              taskViewMode={taskViewMode()}
+              onTaskViewModeChange={setTaskViewMode}
+              taskShowCancelled={taskShowCancelled()}
+              onTaskShowCancelledChange={setTaskShowCancelled}
+              manualWorkerCount={activity().manualWorkerCount}
+              hasUnsavedContextDraft={hasUnsavedContextDraft()}
+              hasUnsavedPrDraft={hasUnsavedPrDraft()}
+              onSelectThread={handleSelectThread}
+              onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
+              onResolvePermission={handleResolvePermission}
+              onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+              onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
+              canUpdateThreadPermissionMode={store.isCommandAllowed("UpdateThreadPermissionMode")}
+              worktreesByThread={store.state.worktrees}
+              onReconnect={() => {
+                if (!disconnectedForMissingUrl) {
+                  wsClient?.connect();
+                }
+              }}
+              onRequestDiff={handleRequestDiff}
+              onCreatePullRequest={handleCreatePullRequest}
+              onUpdateTaskStatus={handleUpdateTaskStatus}
+              onUpdateGoalDocument={handleUpdateGoalDocument}
+              onReplaceContextSection={handleReplaceContextSection}
+              onAppendContextEntry={handleAppendContextEntry}
+              curation={{
+                get pending() {
+                  return Object.values(store.state.pendingCommands).some(
+                    (c) => c.type === "ReviewContextCuration" || c.type === "RevertContextCuration",
+                  );
+                },
+                get canRequest() {
+                  return !!coordinatorThread() && isWorkspaceCurrent();
+                },
+                request: () => {
+                  const coord = coordinatorThread();
+                  if (
+                    coord &&
+                    wsClient?.sendPrompt({
+                      projectId: store.state.projectId,
+                      threadId: coord.id,
+                      text: tr(
+                        "Review Shared Context and use curate_shared_context to propose durable architecture rules and retire shipped decisions.",
+                      ),
+                    }).sent
+                  ) {
+                    store.selectThread(coord.id);
+                    panels.close();
+                  }
+                },
+                review: (proposalId, decision) =>
+                  wsClient?.sendCuration({
+                    type: "ReviewContextCuration",
+                    projectId: store.state.projectId,
+                    proposalId,
+                    decision,
+                  }),
+                undo: (curationId) =>
+                  wsClient?.sendCuration({
+                    type: "RevertContextCuration",
+                    projectId: store.state.projectId,
+                    curationId,
+                  }),
+              }}
+              onReviewContextProposal={handleReviewContextProposal}
+              onScheduleReminder={handleScheduleReminder}
+              onCancelReminder={handleCancelReminder}
+              onUpdateProjectSettings={handleUpdateProjectSettings}
+              authContext={authContext()}
+              subscriptions={projectSubscriptions()}
+              subscriptionsById={store.state.subscriptions}
+              pairedDevices={pairedDevicesList()}
+              tailscaleStatus={store.state.tailscaleStatus}
+              companionStatus={store.state.companionStatus}
+              daemonStatus={store.state.daemonStatus}
+              issuedDeviceToken={store.state.issuedDeviceToken}
+              issuedPairingTicket={store.state.issuedPairingTicket}
+              onBatchResolvePermissions={handleBatchResolvePermissions}
+              onCreateSubscription={handleCreateSubscription}
+              onToggleSubscription={handleToggleSubscription}
+              onPollSubscription={handlePollSubscription}
+              onDeleteSubscription={handleDeleteSubscription}
+              onConfigureTailscaleServe={(enabled) =>
+                wsClient?.configureTailscaleServe({ enabled })
+              }
+              onConfigureCompanionTransports={(input) =>
+                wsClient?.configureCompanionTransports(input)
+              }
+              onIssueDeviceToken={handleIssueDeviceToken}
+              onIssueMobilePairingTicket={(input) =>
+                wsClient?.issueMobilePairingTicket(input).sent ?? false
+              }
+              onRevokeDeviceToken={(deviceId) => wsClient?.revokeDeviceToken({ deviceId })}
+              onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
+              onDismissPairingTicket={() => wsClient?.dismissPairingTicket()}
+              onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
+              desktopHostsSnapshot={desktopHostsSnapshot()}
+              onSelectDesktopHost={(hostId) => {
+                void desktopHostsBridge?.selectHost(hostId);
+              }}
+              onReconnectDesktopHost={() => {
+                void desktopHostsBridge?.reconnectHost();
+              }}
+              onOpenDesktopHosts={() => setDesktopHostsOpen(true)}
+              turns={store.state.turns}
+              verificationSpecs={store.state.verificationSpecs}
+              verificationRuns={store.state.verificationRuns}
+              reviewVerdicts={store.state.reviewVerdicts}
+              decisions={projectDecisions()}
+              elicitations={store.state.elicitations}
+              executionPlans={store.state.executionPlans}
+              executionPlanNodes={store.state.executionPlanNodes}
+              integrationTrains={store.state.integrationTrains}
+              workspaceVerificationRuns={store.state.workspaceVerificationRuns}
+              liveManifestSha256ByThread={store.state.liveManifestSha256ByThread}
+              onUpdateVerificationSpec={handleUpdateVerificationSpec}
+              onRunVerification={handleRunVerification}
+              onResolveDecision={handleResolveDecision}
+            />
+          </div>
+
+          <MobileBottomNav
+            activeTab={activeMobileNavTab()}
+            attentionCount={activity().attention}
+            showHostsTab={mobileBridge !== null}
+            workDisabled={store.state.projectId === CHAT_SCOPE}
+            onSelectTab={handleSelectMobileTab}
+          />
+
+          <Show when={mobileBridge !== null && mobileHostsOpen()}>
             <LazyPanelBoundary
               modal
-              title={tr("Couldn't load Hosts dialog.")}
-              onDismiss={() => setDesktopHostsOpen(false)}
+              title={tr("Couldn't load Hosts sheet.")}
+              onDismiss={() => setMobileHostsOpen(false)}
             >
-              <DesktopHostsDialog
-                open={desktopHostsOpen()}
-                snapshot={snapshot()}
-                wsStatus={wsClient.status()}
-                onClose={() => setDesktopHostsOpen(false)}
-                onSelectHost={(hostId) =>
-                  desktopHostsBridge
-                    ? desktopHostsBridge.selectHost(hostId)
-                    : Promise.resolve({
-                        ok: false,
-                        get message() {
-                          return tr("Desktop bridge unavailable.");
-                        },
-                      })
+              <MobileHostsSheet
+                open={mobileHostsOpen()}
+                hosts={mobileHosts()}
+                activeHostId={mobileActiveHostId()}
+                activeRouteLabel={mobileActiveRouteLabel()}
+                pushSettings={mobilePushSettings()}
+                scanningQr={mobileScanningQr()}
+                scanError={mobileScanError()}
+                onClose={() => setMobileHostsOpen(false)}
+                onSelectHost={(hostId) => {
+                  triggerMobileHaptic("light");
+                  Promise.resolve(mobileBridge?.selectHost(hostId)).catch(() => {});
+                  setMobileHostsOpen(false);
+                }}
+                onRemoveHost={(hostId) => {
+                  triggerMobileHaptic("warning");
+                  Promise.resolve(mobileBridge?.removeHost(hostId)).catch(() => {});
+                }}
+                onScanPairingQr={handleMobileScanQr}
+                onPairWithInput={
+                  mobileBridge?.pairWithInput
+                    ? async (raw) => {
+                        setMobileScanError(null);
+                        try {
+                          await mobileBridge.pairWithInput?.(raw);
+                          setMobileHostsOpen(false);
+                          return true;
+                        } catch (error) {
+                          setMobileScanError(
+                            error instanceof Error &&
+                              !(error instanceof SyntaxError) &&
+                              error.message
+                              ? error.message
+                              : tr("Check the pairing link or code and try again."),
+                          );
+                          return false;
+                        }
+                      }
+                    : undefined
                 }
-                onUpsertHost={(input) =>
-                  desktopHostsBridge
-                    ? desktopHostsBridge.upsertHost(input)
-                    : Promise.resolve({
-                        ok: false,
-                        get message() {
-                          return tr("Desktop bridge unavailable.");
-                        },
-                      })
+                onStartDemo={
+                  mobileBridge?.startDemoWorkspace
+                    ? async () => {
+                        await mobileBridge.startDemoWorkspace?.();
+                        setMobileHostsOpen(false);
+                        panels.close();
+                      }
+                    : undefined
                 }
-                onRemoveHost={(hostId) =>
-                  desktopHostsBridge
-                    ? desktopHostsBridge.removeHost(hostId)
-                    : Promise.resolve({
-                        ok: false,
-                        get message() {
-                          return tr("Desktop bridge unavailable.");
-                        },
-                      })
-                }
-                onReconnectHost={() =>
-                  desktopHostsBridge
-                    ? desktopHostsBridge.reconnectHost()
-                    : Promise.resolve({
-                        ok: false,
-                        get message() {
-                          return tr("Desktop bridge unavailable.");
-                        },
-                      })
-                }
+                onExitDemo={mobileBridge?.exitDemoWorkspace}
+                onReconnectNow={() => {
+                  if (!disconnectedForMissingUrl) {
+                    wsClient?.reconnectNow();
+                  }
+                }}
+                onSelectPreferredTransport={(hostId, preferredTransport) => {
+                  triggerMobileHaptic("light");
+                  Promise.resolve(
+                    mobileBridge?.updateHostSettings(hostId, { preferredTransport }),
+                  ).catch((err: unknown) => {
+                    setMobileScanError(
+                      err instanceof Error && err.message
+                        ? err.message
+                        : tr("Failed to update preferred route."),
+                    );
+                  });
+                }}
+                onToggleBiometrics={(hostId, enabled) => {
+                  triggerMobileHaptic("light");
+                  Promise.resolve(
+                    mobileBridge?.updateHostSettings(hostId, { biometricsEnabled: enabled }),
+                  ).catch((err: unknown) => {
+                    setMobileScanError(
+                      err instanceof Error && err.message
+                        ? err.message
+                        : tr(
+                            "Biometric verification required. Remove and re-pair this host if biometrics are unavailable.",
+                          ),
+                    );
+                  });
+                }}
+                onOpenNotificationSettings={mobileBridge?.openNotificationSettings}
+                onUpdatePushSettings={handleMobileUpdatePushSettings}
               />
             </LazyPanelBoundary>
-          )}
-        </Show>
+          </Show>
 
-        <Show when={pendingAuthGate()}>
-          {(state) => (
-            <LazyPanelBoundary modal title={tr("Couldn't load pairing screen.")}>
-              <RemotePairingGate
-                authState={state()}
-                hadToken={wsClient?.hasPairingToken() ?? false}
-                onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
+          <Show when={usagePopoverAnchor()}>
+            {(anchor) => (
+              <EngineUsagePopover
+                anchor={anchor()}
+                usage={store.state.engineUsage}
+                engineCircuits={store.state.engineCircuits}
+                nowMs={store.circuitNowMs()}
+                isConnected={isConnected()}
+                canRefresh={!isRemoteSupervisor()}
+                onRefresh={handleRefreshEngineUsage}
+                onClose={() => setUsagePopoverAnchor(null)}
               />
-            </LazyPanelBoundary>
-          )}
-        </Show>
-      </div>
-    </MediaUiContext.Provider>
+            )}
+          </Show>
+
+          <Show when={desktopHostsBridge !== null && desktopHostsOpen() && desktopHostsSnapshot()}>
+            {(snapshot) => (
+              <LazyPanelBoundary
+                modal
+                title={tr("Couldn't load Hosts dialog.")}
+                onDismiss={() => setDesktopHostsOpen(false)}
+              >
+                <DesktopHostsDialog
+                  open={desktopHostsOpen()}
+                  snapshot={snapshot()}
+                  wsStatus={wsClient.status()}
+                  onClose={() => setDesktopHostsOpen(false)}
+                  onSelectHost={(hostId) =>
+                    desktopHostsBridge
+                      ? desktopHostsBridge.selectHost(hostId)
+                      : Promise.resolve({
+                          ok: false,
+                          get message() {
+                            return tr("Desktop bridge unavailable.");
+                          },
+                        })
+                  }
+                  onUpsertHost={(input) =>
+                    desktopHostsBridge
+                      ? desktopHostsBridge.upsertHost(input)
+                      : Promise.resolve({
+                          ok: false,
+                          get message() {
+                            return tr("Desktop bridge unavailable.");
+                          },
+                        })
+                  }
+                  onRemoveHost={(hostId) =>
+                    desktopHostsBridge
+                      ? desktopHostsBridge.removeHost(hostId).then((res) => {
+                          if (res.ok) {
+                            clearDesktopHostUiState(
+                              hostId,
+                              desktopLocalStorage,
+                              desktopFallbackSessionStorage,
+                            );
+                          }
+                          return res;
+                        })
+                      : Promise.resolve({
+                          ok: false,
+                          get message() {
+                            return tr("Desktop bridge unavailable.");
+                          },
+                        })
+                  }
+                  onReconnectHost={() =>
+                    desktopHostsBridge
+                      ? desktopHostsBridge.reconnectHost()
+                      : Promise.resolve({
+                          ok: false,
+                          get message() {
+                            return tr("Desktop bridge unavailable.");
+                          },
+                        })
+                  }
+                />
+              </LazyPanelBoundary>
+            )}
+          </Show>
+
+          <Show when={pendingAuthGate()}>
+            {(state) => (
+              <LazyPanelBoundary modal title={tr("Couldn't load pairing screen.")}>
+                <RemotePairingGate
+                  authState={state()}
+                  hadToken={wsClient?.hasPairingToken() ?? false}
+                  onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
+                />
+              </LazyPanelBoundary>
+            )}
+          </Show>
+        </div>
+      </MediaUiContext.Provider>
+    </AttachmentHttpContext.Provider>
   );
   return (
     <ResumeContext.Provider

@@ -34,12 +34,12 @@ export interface ShikiHighlightClientOptions {
   readonly idleWorkerTimeoutMs?: number | undefined;
 }
 
-const DEFAULT_MAX_CACHE_ENTRIES = 160;
-const DEFAULT_MAX_CACHE_CHARS = 2_000_000;
-const DEFAULT_IDLE_WORKER_TIMEOUT_MS = 30_000;
-const MOBILE_MAX_CACHE_ENTRIES = 40;
-const MOBILE_MAX_CACHE_CHARS = 300_000;
-const MOBILE_IDLE_WORKER_TIMEOUT_MS = 15_000;
+export const DEFAULT_MAX_CACHE_ENTRIES = 80;
+export const DEFAULT_MAX_CACHE_CHARS = 800_000;
+export const DEFAULT_IDLE_WORKER_TIMEOUT_MS = 20_000;
+export const MOBILE_MAX_CACHE_ENTRIES = 40;
+export const MOBILE_MAX_CACHE_CHARS = 300_000;
+export const MOBILE_IDLE_WORKER_TIMEOUT_MS = 15_000;
 
 /**
  * Computes a compact 128-bit collision-resistant cache fingerprint and exact character budget

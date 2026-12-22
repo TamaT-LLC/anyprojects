@@ -168,6 +168,9 @@ export interface PendingFailoverHandover {
 /** Maximum keys kept in each generation of a subscription's bounded dedupe window. */
 export const MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS = 256;
 
+/** Maximum in-memory `spawnDedupKeys` entries retained across active/recent coordinator turns. */
+export const MAX_SPAWN_DEDUP_KEYS = 512;
+
 export interface SubscriptionDedupeState {
   readonly current: Readonly<Record<string, string>>;
   readonly currentCount: number;
@@ -362,7 +365,7 @@ export function isTurnActive(status: TurnStatus): boolean {
   return status === "requested" || status === "dispatched" || status === "streaming";
 }
 
-interface StateIndex {
+export interface OrchestratorStateIndex {
   readonly activeTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly maxTurnOrdinalByThread: ReadonlyMap<string, number>;
   readonly threadIdsWithTurns: ReadonlySet<string>;
@@ -387,6 +390,8 @@ interface StateIndex {
   readonly arenaIdByProjectDedupKey: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly reviewThreadsByTarget: ReadonlyMap<string, ReadonlySet<string>>;
 }
+
+type StateIndex = OrchestratorStateIndex;
 
 const stateIndexCache = new WeakMap<OrchestratorState, StateIndex>();
 
@@ -617,6 +622,112 @@ function getStateIndex(state: OrchestratorState): StateIndex {
     stateIndexCache.set(state, index);
   }
   return index;
+}
+
+/** Exposes the cached secondary index for an immutable `OrchestratorState` to runtime consumers. */
+export function getOrchestratorStateIndex(state: OrchestratorState): OrchestratorStateIndex {
+  return getStateIndex(state);
+}
+
+/**
+ * Returns true when a thread's durable messages/toolCalls should be omitted from
+ * in-memory `OrchestratorState` (archived workers, archived/trashed threads, or
+ * threads inside archived/trashed projects). SQLite remains authoritative for
+ * snapshot & on-demand thread history reads.
+ */
+export function isThreadHistoryPruned(
+  thread: Thread | undefined,
+  projects: Readonly<Record<string, Project>>,
+): boolean {
+  if (!thread) {
+    return false;
+  }
+  if (thread.status === "archived" || isHidden(thread)) {
+    return true;
+  }
+  if (thread.projectId !== CHAT_SCOPE && isHidden(projects[thread.projectId])) {
+    return true;
+  }
+  return false;
+}
+
+function hasOwnEntries(record: Readonly<Record<string, unknown>>): boolean {
+  for (const _ in record) {
+    return true;
+  }
+  return false;
+}
+
+function pruneSpawnDedupKeys(
+  record: Readonly<Record<string, SpawnDedupEntry>>,
+  shouldDelete: (key: string, entry: SpawnDedupEntry) => boolean,
+): Readonly<Record<string, SpawnDedupEntry>> {
+  if (!hasOwnEntries(record)) {
+    return record;
+  }
+  let next: Record<string, SpawnDedupEntry> | null = null;
+  for (const key in record) {
+    const entry = record[key];
+    if (!entry || !shouldDelete(key, entry)) {
+      continue;
+    }
+    if (!next) {
+      next = { ...record };
+    }
+    delete next[key];
+  }
+  return next ?? record;
+}
+
+function parseSpawnDedupTurnId(key: string): string | null {
+  const firstSep = key.indexOf("::");
+  if (firstSep === -1) {
+    return null;
+  }
+  const secondSep = key.indexOf("::", firstSep + 2);
+  if (secondSep === -1) {
+    return null;
+  }
+  return key.slice(firstSep + 2, secondSep);
+}
+
+function recordSpawnDedupKeyBounded(
+  state: Pick<OrchestratorState, "spawnDedupKeys" | "threads" | "projects" | "turns">,
+  dedupKey: string,
+  entry: SpawnDedupEntry,
+): Readonly<Record<string, SpawnDedupEntry>> {
+  let keys = Object.keys(state.spawnDedupKeys);
+  let base: Readonly<Record<string, SpawnDedupEntry>> = state.spawnDedupKeys;
+  if (keys.length >= MAX_SPAWN_DEDUP_KEYS) {
+    base = pruneSpawnDedupKeys(base, (key, existing) => {
+      const worker = state.threads[existing.workerThreadId];
+      if (!worker || isThreadHistoryPruned(worker, state.projects)) {
+        return true;
+      }
+      const turnId = parseSpawnDedupTurnId(key);
+      if (turnId) {
+        const turn = state.turns[turnId];
+        if (turn && !isTurnActive(turn.status)) {
+          return true;
+        }
+      }
+      return false;
+    });
+    keys = Object.keys(base);
+  }
+  const next: Record<string, SpawnDedupEntry> = {};
+  const dropCount = Math.max(0, keys.length - (MAX_SPAWN_DEDUP_KEYS - 1));
+  for (let i = dropCount; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (k !== undefined && k !== dedupKey) {
+      const existing = base[k];
+      if (existing) {
+        next[k] = existing;
+      }
+    }
+  }
+  next[dedupKey] = entry;
+  return next;
 }
 
 class SetMapDraft {
@@ -1584,6 +1695,12 @@ class IndexDraft {
     return this._threadIdsByProject;
   }
 
+  getThreadIdsForProject(projectId: string): ReadonlySet<string> | undefined {
+    return this._threadIdsByProject
+      ? this._threadIdsByProject.get(projectId)
+      : this.prev.threadIdsByProject.get(projectId);
+  }
+
   get repoIdsByProject(): SetMapDraft {
     this.dirty = true;
     if (!this._repoIdsByProject) {
@@ -1969,6 +2086,7 @@ function applyEventsToState(
   let autonomousTurnsCloned = false;
   let autonomousPausedByProject = state.autonomousPausedByProject;
   let autonomousPausedCloned = false;
+  let spawnDedupKeys = state.spawnDedupKeys;
   let violations = state.violations;
   let violationsCloned = false;
   let btwChips = state.btwChips;
@@ -2418,6 +2536,49 @@ function applyEventsToState(
     }
   };
 
+  const pruneHistoryForThread = (threadId: string): void => {
+    for (const msgId in messages) {
+      const msg = messages[msgId];
+      if (msg && msg.threadId === threadId && msg.status !== "streaming") {
+        delete mutMessages()[msgId];
+      }
+    }
+    for (const tcId in toolCalls) {
+      const tc = toolCalls[tcId];
+      if (tc && tc.threadId === threadId && tc.status !== "running") {
+        delete mutToolCalls()[tcId];
+      }
+    }
+  };
+
+  const pruneHistoryForProject = (projectId: string): void => {
+    let projectThreadIds: ReadonlySet<string> | undefined = idx?.getThreadIdsForProject(projectId);
+    if (!projectThreadIds) {
+      const collected = new Set<string>();
+      for (const tid in threads) {
+        if (threads[tid]?.projectId === projectId) {
+          collected.add(tid);
+        }
+      }
+      projectThreadIds = collected;
+    }
+    if (projectThreadIds.size === 0) {
+      return;
+    }
+    for (const msgId in messages) {
+      const msg = messages[msgId];
+      if (msg && projectThreadIds.has(msg.threadId) && msg.status !== "streaming") {
+        delete mutMessages()[msgId];
+      }
+    }
+    for (const tcId in toolCalls) {
+      const tc = toolCalls[tcId];
+      if (tc && projectThreadIds.has(tc.threadId) && tc.status !== "running") {
+        delete mutToolCalls()[tcId];
+      }
+    }
+  };
+
   for (const event of events) {
     switch (event.eventType) {
       case "ProjectCreated": {
@@ -2529,12 +2690,22 @@ function applyEventsToState(
 
       case "LibraryItemChanged": {
         const { target, library, name } = event.payload;
+        const hidden = isHidden(event.payload);
         if (target.kind === "project") {
           const project = projects[event.projectId];
           if (!project) {
             break;
           }
           mutProjects()[project.id] = { ...project, name, library, updatedAt: event.createdAt };
+          if (hidden) {
+            pruneHistoryForProject(project.id);
+            const prefix = `${project.id}::`;
+            const nextDedup = pruneSpawnDedupKeys(spawnDedupKeys, (key) => key.startsWith(prefix));
+            if (nextDedup !== spawnDedupKeys) {
+              spawnDedupKeys = nextDedup;
+              changed = true;
+            }
+          }
           break;
         }
         if (target.kind === "arena") {
@@ -2554,6 +2725,19 @@ function applyEventsToState(
           revision: thread.revision + 1,
           updatedAt: event.createdAt,
         };
+        if (hidden) {
+          pruneHistoryForThread(thread.id);
+          if (target.kind === "worker") {
+            const nextDedup = pruneSpawnDedupKeys(
+              spawnDedupKeys,
+              (_key, entry) => entry.workerThreadId === thread.id,
+            );
+            if (nextDedup !== spawnDedupKeys) {
+              spawnDedupKeys = nextDedup;
+              changed = true;
+            }
+          }
+        }
         break;
       }
 
@@ -2805,6 +2989,17 @@ function applyEventsToState(
           updatedAt: event.createdAt,
         };
         updateWorkerRunningIndex(existing, existing.status, event.payload.status);
+        if (event.payload.status === "archived") {
+          pruneHistoryForThread(existing.id);
+          const nextDedup = pruneSpawnDedupKeys(
+            spawnDedupKeys,
+            (_key, entry) => entry.workerThreadId === existing.id,
+          );
+          if (nextDedup !== spawnDedupKeys) {
+            spawnDedupKeys = nextDedup;
+            changed = true;
+          }
+        }
         break;
       }
 
@@ -2900,6 +3095,14 @@ function applyEventsToState(
         if (idx) {
           idx.activeTurnIdsByThread.delete(existing.threadId, existing.id);
         }
+        {
+          const prefix = `${event.projectId}::${existing.id}::`;
+          const nextDedup = pruneSpawnDedupKeys(spawnDedupKeys, (key) => key.startsWith(prefix));
+          if (nextDedup !== spawnDedupKeys) {
+            spawnDedupKeys = nextDedup;
+            changed = true;
+          }
+        }
         break;
       }
 
@@ -2936,6 +3139,14 @@ function applyEventsToState(
         if (idx) {
           idx.activeTurnIdsByThread.delete(existing.threadId, existing.id);
         }
+        {
+          const prefix = `${event.projectId}::${existing.id}::`;
+          const nextDedup = pruneSpawnDedupKeys(spawnDedupKeys, (key) => key.startsWith(prefix));
+          if (nextDedup !== spawnDedupKeys) {
+            spawnDedupKeys = nextDedup;
+            changed = true;
+          }
+        }
         break;
       }
 
@@ -2968,20 +3179,33 @@ function applyEventsToState(
         if (idx) {
           idx.activeTurnIdsByThread.delete(existing.threadId, existing.id);
         }
+        {
+          const prefix = `${event.projectId}::${existing.id}::`;
+          const nextDedup = pruneSpawnDedupKeys(spawnDedupKeys, (key) => key.startsWith(prefix));
+          if (nextDedup !== spawnDedupKeys) {
+            spawnDedupKeys = nextDedup;
+            changed = true;
+          }
+        }
         break;
       }
 
       case "MessageStarted": {
         const { item, ordinal } = event.payload;
         const currentNext = nextOrdinalByThread[item.threadId] ?? 0;
-        mutMessages()[item.id] = {
-          ...item,
-          ordinal,
-          createdAt: item.createdAt ?? event.createdAt,
-        };
         mutNextOrdinal()[item.threadId] = Math.max(currentNext, ordinal + 1);
-        if (idx && item.status === "streaming") {
-          idx.streamingMessagesByTurn.add(item.turnId, item.id);
+        if (
+          item.status === "streaming" ||
+          !isThreadHistoryPruned(threads[item.threadId], projects)
+        ) {
+          mutMessages()[item.id] = {
+            ...item,
+            ordinal,
+            createdAt: item.createdAt ?? event.createdAt,
+          };
+          if (idx && item.status === "streaming") {
+            idx.streamingMessagesByTurn.add(item.turnId, item.id);
+          }
         }
         break;
       }
@@ -2991,13 +3215,17 @@ function applyEventsToState(
         if (!existing) {
           break;
         }
-        mutMessages()[existing.id] = {
-          ...existing,
-          status: "complete",
-          text: event.payload.text,
-        };
         if (idx && existing.status === "streaming") {
           idx.streamingMessagesByTurn.delete(existing.turnId, existing.id);
+        }
+        if (isThreadHistoryPruned(threads[existing.threadId], projects)) {
+          delete mutMessages()[existing.id];
+        } else {
+          mutMessages()[existing.id] = {
+            ...existing,
+            status: "complete",
+            text: event.payload.text,
+          };
         }
         break;
       }
@@ -3007,13 +3235,17 @@ function applyEventsToState(
         if (!existing) {
           break;
         }
-        mutMessages()[existing.id] = {
-          ...existing,
-          status: "interrupted",
-          text: event.payload.text,
-        };
         if (idx && existing.status === "streaming") {
           idx.streamingMessagesByTurn.delete(existing.turnId, existing.id);
+        }
+        if (isThreadHistoryPruned(threads[existing.threadId], projects)) {
+          delete mutMessages()[existing.id];
+        } else {
+          mutMessages()[existing.id] = {
+            ...existing,
+            status: "interrupted",
+            text: event.payload.text,
+          };
         }
         break;
       }
@@ -3021,20 +3253,24 @@ function applyEventsToState(
       case "ToolCallStarted": {
         const { item, ordinal } = event.payload;
         const currentNext = nextOrdinalByThread[item.threadId] ?? 0;
+        mutNextOrdinal()[item.threadId] = Math.max(currentNext, ordinal + 1);
         const prev = toolCalls[item.id];
         if (idx && prev) {
           idx.runningToolCallsByTurn.delete(prev.turnId, prev.id);
         }
-        if (idx && item.status === "running") {
-          idx.runningToolCallsByTurn.add(item.turnId, item.id);
+        if (item.status === "running" || !isThreadHistoryPruned(threads[item.threadId], projects)) {
+          if (idx && item.status === "running") {
+            idx.runningToolCallsByTurn.add(item.turnId, item.id);
+          }
+          mutToolCalls()[item.id] = {
+            ...item,
+            outputSummary: item.outputSummary ?? null,
+            ordinal,
+            createdAt: item.createdAt ?? event.createdAt,
+          };
+        } else if (prev) {
+          delete mutToolCalls()[item.id];
         }
-        mutToolCalls()[item.id] = {
-          ...item,
-          outputSummary: item.outputSummary ?? null,
-          ordinal,
-          createdAt: item.createdAt ?? event.createdAt,
-        };
-        mutNextOrdinal()[item.threadId] = Math.max(currentNext, ordinal + 1);
         break;
       }
 
@@ -3060,17 +3296,21 @@ function applyEventsToState(
           break;
         }
         idx?.runningToolCallsByTurn.delete(existing.turnId, existing.id);
-        mutToolCalls()[existing.id] = {
-          ...existing,
-          status: event.payload.status,
-          outputSummary: event.payload.outputSummary ?? null,
-          outputBlobSha256: event.payload.outputBlobSha256,
-          ...(event.payload.toolName !== undefined ? { toolName: event.payload.toolName } : {}),
-          ...(event.payload.toolKind !== undefined ? { toolKind: event.payload.toolKind } : {}),
-          ...(event.payload.inputSummary !== undefined
-            ? { inputSummary: event.payload.inputSummary }
-            : {}),
-        };
+        if (isThreadHistoryPruned(threads[existing.threadId], projects)) {
+          delete mutToolCalls()[existing.id];
+        } else {
+          mutToolCalls()[existing.id] = {
+            ...existing,
+            status: event.payload.status,
+            outputSummary: event.payload.outputSummary ?? null,
+            outputBlobSha256: event.payload.outputBlobSha256,
+            ...(event.payload.toolName !== undefined ? { toolName: event.payload.toolName } : {}),
+            ...(event.payload.toolKind !== undefined ? { toolKind: event.payload.toolKind } : {}),
+            ...(event.payload.inputSummary !== undefined
+              ? { inputSummary: event.payload.inputSummary }
+              : {}),
+          };
+        }
         break;
       }
 
@@ -4012,7 +4252,7 @@ function applyEventsToState(
     inboxItems,
     autonomousTurnsSinceUserByProject,
     autonomousPausedByProject,
-    spawnDedupKeys: state.spawnDedupKeys,
+    spawnDedupKeys,
     violations,
     btwChips,
     arenas,
@@ -10512,15 +10752,12 @@ export function decide(
       const decided = finalizeDecision(state, events, outboxEffects);
       const nextState: OrchestratorState = {
         ...decided.nextState,
-        spawnDedupKeys: {
-          ...decided.nextState.spawnDedupKeys,
-          [dedupKey]: {
-            workerThreadId: workerThread.id,
-            taskId: task.id,
-            status: workerStatus,
-            permissionId,
-          },
-        },
+        spawnDedupKeys: recordSpawnDedupKeyBounded(decided.nextState, dedupKey, {
+          workerThreadId: workerThread.id,
+          taskId: task.id,
+          status: workerStatus,
+          permissionId,
+        }),
       };
       const decidedIdx = stateIndexCache.get(decided.nextState);
       if (decidedIdx) {

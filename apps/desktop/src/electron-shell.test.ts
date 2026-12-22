@@ -48,6 +48,7 @@ import {
   buildRendererUrl,
   type ConfirmRequest,
   createAnyProjectsDesktopShell,
+  DEFAULT_HIDDEN_WINDOW_UNLOAD_MS,
   type DesktopDaemonService,
   type ElectronHost,
   LOCAL_WS_TOKEN_FILE_NAME,
@@ -2196,5 +2197,157 @@ describe("hidden window idle unload", () => {
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(first?.destroyed).toBe(false);
     await h.shell.dispose();
+  });
+
+  it("defaults hidden-window unload grace period to 3 minutes", () => {
+    expect(DEFAULT_HIDDEN_WINDOW_UNLOAD_MS).toBe(3 * 60_000);
+  });
+});
+
+describe("desktop shell efficiency & startup parallelism", () => {
+  it("suppresses redundant status IPC broadcasts across unchanged 15s update checks", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "ap-shell-diff-"));
+    const dir = path.join(root, "Contents/Resources/app");
+    const boot = { version: "1.0.0", buildId: "same" };
+    for (const name of ["server/cli.js", "desktop/main.js"]) {
+      mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      writeFileSync(path.join(dir, name), "code");
+    }
+    writeFileSync(path.join(dir, "package.json"), JSON.stringify(boot));
+    const auto = new AutoUpdater({
+      root,
+      platform: "darwin",
+      dataDir: root,
+      repo: "test/repo",
+      arch: "arm64",
+      boot,
+    });
+    const h = createHarness({
+      auto,
+      initialStatus: makeStatus({ buildId: "same", wsPort: 43125 }),
+    });
+    try {
+      await h.shell.start();
+      const win = h.windows[0];
+      expect(win).toBeDefined();
+      const statusCountBefore = win?.sent.filter(
+        (msg) => msg.channel === DESKTOP_IPC_CHANNELS.status,
+      ).length;
+
+      // Repeated unchanged local checks and identical status pushes must not emit redundant IPC frames.
+      expect(await h.shell.checkUpdates(false)).toEqual({ ok: true });
+      expect(await h.shell.checkUpdates(false)).toEqual({ ok: true });
+      h.shell.setAvailableUpdate(null);
+      h.pushStatus(makeStatus({ buildId: "same", wsPort: 43125 }));
+
+      const statusCountAfter = win?.sent.filter(
+        (msg) => msg.channel === DESKTOP_IPC_CHANNELS.status,
+      ).length;
+      expect(statusCountAfter).toBe(statusCountBefore);
+
+      // A real change (activeTurnCount 0 -> 1) does emit a status IPC broadcast.
+      h.pushStatus(makeStatus({ buildId: "same", wsPort: 43125, activeTurnCount: 1 }));
+      const statusCountChanged = win?.sent.filter(
+        (msg) => msg.channel === DESKTOP_IPC_CHANNELS.status,
+      ).length;
+      expect(statusCountChanged).toBe((statusCountBefore ?? 0) + 1);
+    } finally {
+      await h.shell.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("overlaps app.whenReady(), trayAvailable(), and ensureDaemon() during startup", async () => {
+    const events: string[] = [];
+    let resolveReady: (() => void) | undefined;
+    let resolveTray: ((value: boolean) => void) | undefined;
+    let resolveDaemon: (() => void) | undefined;
+
+    const base = createHarness();
+    const host: ElectronHost = {
+      ...base.host,
+      app: {
+        ...base.host.app,
+        whenReady: () => {
+          events.push("whenReady:start");
+          return new Promise<void>((resolve) => {
+            resolveReady = () => {
+              events.push("whenReady:done");
+              resolve();
+            };
+          });
+        },
+      },
+      trayAvailable: () => {
+        events.push("trayAvailable:start");
+        return new Promise<boolean>((resolve) => {
+          resolveTray = (value) => {
+            events.push("trayAvailable:done");
+            resolve(value);
+          };
+        });
+      },
+    };
+    const daemon: DesktopDaemonService = {
+      ensureRunning: () => {
+        events.push("ensureRunning:start");
+        return new Promise<void>((resolve) => {
+          resolveDaemon = () => {
+            events.push("ensureRunning:done");
+            resolve();
+          };
+        });
+      },
+      kickstart: async () => undefined,
+      bootout: async () => undefined,
+    };
+    const control: DaemonControl = {
+      getStatus: async () => makeStatus({ wsPort: 43125 }),
+      beginDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+      cancelDrain: async () => makeStatus({ wsPort: 43125 }),
+      forceInterruptAndDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+      shutdown: async () => ({ accepted: true }),
+      pollNotifications: async () => ({ events: [], cursor: null }),
+      subscribeNotifications: async () => {
+        let closeResolve: ((error: ControlClientError | null) => void) | null = null;
+        return {
+          closed: new Promise<ControlClientError | null>((resolve) => {
+            closeResolve = resolve;
+          }),
+          close: async () => {
+            closeResolve?.(null);
+          },
+        };
+      },
+    };
+    const shell = new AnyProjectsDesktopShell({
+      host,
+      control,
+      daemon,
+      buildLaunchConfig: async () => launchConfig,
+      updater: new DrainSafeUpdateCoordinator({
+        control,
+        service: { waitForExit: async () => true, restart: async () => undefined },
+        applyUpdate: async () => undefined,
+        useStatusSubscription: false,
+      }),
+      preloadPath: "/app/preload.cjs",
+      resolveRendererUrl: (status) =>
+        buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
+    });
+
+    const startPromise = shell.start();
+    // All three startup operations must kick off before any of them resolves.
+    await expect.poll(() => events.includes("ensureRunning:start")).toBe(true);
+    expect(events).toContain("whenReady:start");
+    expect(events).toContain("trayAvailable:start");
+    expect(events).not.toContain("whenReady:done");
+
+    resolveReady?.();
+    resolveTray?.(true);
+    resolveDaemon?.();
+    await expect(startPromise).resolves.toBe(true);
+    expect(base.windows).toHaveLength(1);
+    await shell.dispose();
   });
 });

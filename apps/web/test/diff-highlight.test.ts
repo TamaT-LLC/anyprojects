@@ -1,12 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyBoundedRecordUpdate,
+  MAX_CACHED_COMMAND_CATALOG_KEYS,
+  touchLruKeyOrder,
+} from "../src/components/ChatTimeline.js";
+import { MAX_LOCAL_PR_DRAFTS, upsertBoundedPrDraft } from "../src/components/DiffViewer.js";
+import {
   createPlainTokens,
   detectShikiLang,
   parseUnifiedPatch,
   type ShikiWorkerRequest,
   type ShikiWorkerResponse,
 } from "../src/diff-parser.js";
-import { createShikiHighlightClient, type ShikiWorkerLike } from "../src/shiki-client.js";
+import {
+  createShikiHighlightClient,
+  DEFAULT_IDLE_WORKER_TIMEOUT_MS,
+  DEFAULT_MAX_CACHE_CHARS,
+  DEFAULT_MAX_CACHE_ENTRIES,
+  MOBILE_IDLE_WORKER_TIMEOUT_MS,
+  MOBILE_MAX_CACHE_CHARS,
+  MOBILE_MAX_CACHE_ENTRIES,
+  type ShikiWorkerLike,
+} from "../src/shiki-client.js";
 import { highlightLinesWithShiki } from "../src/workers/shiki-worker.js";
 
 class MockShikiWorker implements ShikiWorkerLike {
@@ -250,10 +265,19 @@ describe("Diff parser & Shiki Web Worker highlighting", () => {
     expect(r2).toEqual(r3);
     expect(client.getCachedHighlight?.("typescript", sharedLines)).toEqual(r1);
 
-    // Populate beyond cache capacity (160) while refreshing sharedLines via LRU touch
-    for (let i = 0; i < 165; i += 1) {
-      if (i === 100) {
-        // Touch sharedLines so it moves to MRU and survives eviction
+    // Desktop & mobile cache defaults stay tightened for memory hygiene
+    expect(DEFAULT_MAX_CACHE_ENTRIES).toBe(80);
+    expect(DEFAULT_MAX_CACHE_CHARS).toBe(800_000);
+    expect(DEFAULT_IDLE_WORKER_TIMEOUT_MS).toBe(20_000);
+    expect(MOBILE_MAX_CACHE_ENTRIES).toBe(40);
+    expect(MOBILE_MAX_CACHE_CHARS).toBe(300_000);
+    expect(MOBILE_IDLE_WORKER_TIMEOUT_MS).toBe(15_000);
+
+    // Populate beyond desktop cache capacity (80) while refreshing sharedLines via LRU touch
+    const totalEntries = DEFAULT_MAX_CACHE_ENTRIES + 5;
+    for (let i = 0; i < totalEntries; i += 1) {
+      if (i === 50) {
+        // Touch sharedLines before capacity is reached so it moves to MRU and survives eviction
         expect(client.getCachedHighlight?.("typescript", sharedLines)).toEqual(r1);
       }
       const l = [`const item_${i} = ${i};`];
@@ -267,11 +291,109 @@ describe("Diff parser & Shiki Web Worker highlighting", () => {
       await p;
     }
 
-    // Oldest untouched entry (item_0) was evicted; refreshed sharedLines remains cached
+    // Oldest untouched entries (item_0..item_4) were evicted; refreshed sharedLines and newest remain cached
     expect(client.getCachedHighlight?.("typescript", ["const item_0 = 0;"])).toBeUndefined();
+    expect(client.getCachedHighlight?.("typescript", ["const item_4 = 4;"])).toBeUndefined();
     expect(client.getCachedHighlight?.("typescript", sharedLines)).toEqual(r1);
+    expect(
+      client.getCachedHighlight?.("typescript", [
+        `const item_${totalEntries - 1} = ${totalEntries - 1};`,
+      ]),
+    ).toBeDefined();
 
     client.dispose();
+  });
+
+  it("enforces default 800_000-char cache budget by skipping oversized entries and evicting oldest", async () => {
+    const mockWorker = new MockShikiWorker();
+    const client = createShikiHighlightClient(() => mockWorker);
+
+    const chunk300k = ["a".repeat(300_000)];
+    const chunk300kB = ["b".repeat(300_000)];
+    const chunk300kC = ["c".repeat(300_000)];
+    const oversized = ["x".repeat(DEFAULT_MAX_CACHE_CHARS + 10)];
+
+    for (const lines of [chunk300k, chunk300kB, chunk300kC, oversized]) {
+      const p = client.highlightLines("typescript", lines);
+      const latest = mockWorker.requests.at(-1);
+      if (!latest) throw new Error("Expected worker request");
+      mockWorker.respond({
+        id: latest.id,
+        tokens: [[{ content: lines[0] ?? "", color: "#e6edf3" }]],
+      });
+      await p;
+    }
+
+    // chunk300k + chunk300kB + chunk300kC = 900k > 800k, so chunk300k was evicted; oversized is never cached
+    expect(client.getCachedHighlight?.("typescript", chunk300k)).toBeUndefined();
+    expect(client.getCachedHighlight?.("typescript", chunk300kB)).toBeDefined();
+    expect(client.getCachedHighlight?.("typescript", chunk300kC)).toBeDefined();
+    expect(client.getCachedHighlight?.("typescript", oversized)).toBeUndefined();
+
+    client.dispose();
+  });
+
+  it("caps ChatTimeline command catalog keys and DiffViewer local PR drafts with LRU max 16", () => {
+    expect(MAX_CACHED_COMMAND_CATALOG_KEYS).toBe(16);
+    expect(MAX_LOCAL_PR_DRAFTS).toBe(16);
+
+    const order = new Set<string>();
+    let catalogs: Record<string, readonly string[]> = {};
+    let epochs: Record<string, number> = {};
+    for (let i = 0; i < MAX_CACHED_COMMAND_CATALOG_KEYS + 4; i += 1) {
+      const key = `proj:th-${i}:codex`;
+      if (i === MAX_CACHED_COMMAND_CATALOG_KEYS) {
+        // Touch th-0 as MRU before inserting beyond capacity
+        order.delete("proj:th-0:codex");
+        order.add("proj:th-0:codex");
+      }
+      const evicted = touchLruKeyOrder(order, key, MAX_CACHED_COMMAND_CATALOG_KEYS);
+      catalogs = applyBoundedRecordUpdate<readonly string[]>(catalogs, key, [`cmd-${i}`], evicted);
+      epochs = applyBoundedRecordUpdate(epochs, key, i, evicted);
+    }
+    expect(Object.keys(catalogs)).toHaveLength(MAX_CACHED_COMMAND_CATALOG_KEYS);
+    expect(Object.keys(epochs)).toHaveLength(MAX_CACHED_COMMAND_CATALOG_KEYS);
+    expect(catalogs["proj:th-0:codex"]).toEqual(["cmd-0"]);
+    expect(epochs["proj:th-0:codex"]).toBe(0);
+    expect(catalogs["proj:th-1:codex"]).toBeUndefined();
+    expect(epochs["proj:th-1:codex"]).toBeUndefined();
+    expect(catalogs["proj:th-4:codex"]).toBeUndefined();
+    expect(catalogs[`proj:th-${MAX_CACHED_COMMAND_CATALOG_KEYS + 3}:codex`]).toEqual([
+      `cmd-${MAX_CACHED_COMMAND_CATALOG_KEYS + 3}`,
+    ]);
+
+    let drafts: Record<
+      string,
+      { title: string; body: string; baseBranch: string; draft: boolean }
+    > = {};
+    for (let i = 0; i < MAX_LOCAL_PR_DRAFTS + 3; i += 1) {
+      if (i === MAX_LOCAL_PR_DRAFTS) {
+        // Re-edit key-0 to promote it to MRU before capacity overflows
+        drafts = upsertBoundedPrDraft(drafts, "proj:t-0", {
+          title: "Updated 0",
+          body: "",
+          baseBranch: "main",
+          draft: false,
+        });
+      }
+      drafts = upsertBoundedPrDraft(drafts, `proj:t-${i}`, {
+        title: `Title ${i}`,
+        body: "",
+        baseBranch: "main",
+        draft: false,
+      });
+    }
+    expect(Object.keys(drafts)).toHaveLength(MAX_LOCAL_PR_DRAFTS);
+    expect(drafts["proj:t-0"]?.title).toBe("Updated 0");
+    expect(drafts["proj:t-1"]).toBeUndefined();
+    expect(drafts["proj:t-3"]).toBeUndefined();
+    expect(drafts[`proj:t-${MAX_LOCAL_PR_DRAFTS + 2}`]?.title).toBe(
+      `Title ${MAX_LOCAL_PR_DRAFTS + 2}`,
+    );
+    // Clearing an entry deletes it without adding new keys
+    drafts = upsertBoundedPrDraft(drafts, "proj:t-0", null);
+    expect(drafts["proj:t-0"]).toBeUndefined();
+    expect(Object.keys(drafts)).toHaveLength(MAX_LOCAL_PR_DRAFTS - 1);
   });
 
   it("releases idle worker without dropping cache and lazily restarts on next cache miss", async () => {

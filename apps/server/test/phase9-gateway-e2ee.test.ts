@@ -1416,7 +1416,19 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     expect(fullRes.headers["x-content-type-options"]).toBe("nosniff");
     expect(fullRes.headers["content-security-policy"]).toBe(EXPECTED_CSP);
     expect(fullRes.headers["referrer-policy"]).toBe("no-referrer");
-    expect(fullRes.headers["cache-control"]).toBe("private, no-store");
+    expect(fullRes.headers["cache-control"]).toBe("private, max-age=31536000, immutable");
+    expect(fullRes.headers["etag"]).toBe(`"${videoSha}"`);
+
+    // Conditional If-None-Match -> 304 Not Modified for immutable CAS target
+    const notModifiedRes = await sendHttpRequest({
+      port,
+      path: vidPathWithQuery,
+      headers: { "If-None-Match": `"${videoSha}"` },
+    });
+    expect(notModifiedRes.status).toBe(304);
+    expect(notModifiedRes.headers["etag"]).toBe(`"${videoSha}"`);
+    expect(notModifiedRes.headers["cache-control"]).toBe("private, max-age=31536000, immutable");
+    expect(notModifiedRes.body.byteLength).toBe(0);
 
     // HEAD request -> 206 with empty body
     const headRangeRes = await sendHttpRequest({
@@ -1738,7 +1750,7 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     const mediaSha = sha256Hex(payload);
 
     let activeRetainers = 0;
-    let delayedReadResolve: ((buf: Uint8Array) => void) | null = null;
+    const delayedReadResolves: Array<(buf: Uint8Array) => void> = [];
 
     const backend: MediaGatewayBackend = {
       resolveTarget: (_auth, target, opts) => {
@@ -1757,7 +1769,7 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
             threadId: "coord-1",
             readRange: () =>
               new Promise<Uint8Array>((resolve) => {
-                delayedReadResolve = resolve;
+                delayedReadResolves.push(resolve);
               }),
             retain: () => () => {
               if (!released) {
@@ -1895,7 +1907,7 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     );
     expect(busyOpen).toMatchObject({ t: "mediaError", requestId: "open-5", code: "TRANSFER_BUSY" });
 
-    // Close one transfer and open slow transfer for max-1-in-flight check
+    // Close one transfer and open slow transfer for max-4-in-flight check
     const transferToClose = openedIds[0];
     if (!transferToClose) throw new Error("Expected openedIds[0]");
     e2ee.sendFrame({ t: "media.close", transferId: transferToClose });
@@ -1908,31 +1920,37 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     );
     if (openedSlow.t !== "mediaOpened") throw new Error("Expected mediaOpened");
 
+    for (let i = 0; i < 4; i += 1) {
+      e2ee.sendFrame({
+        t: "media.readChunk",
+        requestId: `slow-${i + 1}`,
+        transferId: openedSlow.transferId,
+        offset: i * 256,
+        length: 256,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(delayedReadResolves).toHaveLength(4);
+    // 5th concurrent read on same connection MUST be rejected with TRANSFER_BUSY
     e2ee.sendFrame({
       t: "media.readChunk",
-      requestId: "slow-1",
+      requestId: "slow-5",
       transferId: openedSlow.transferId,
       offset: 0,
-      length: 512,
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    // Concurrent read on same connection MUST be rejected with TRANSFER_BUSY
-    e2ee.sendFrame({
-      t: "media.readChunk",
-      requestId: "slow-2",
-      transferId: openedSlow.transferId,
-      offset: 512,
-      length: 512,
+      length: 256,
     });
     const busyRead = await e2ee.waitForFrame(
-      (f) => f.t === "mediaError" && f.requestId === "slow-2",
+      (f) => f.t === "mediaError" && f.requestId === "slow-5",
     );
-    expect(busyRead).toMatchObject({ t: "mediaError", requestId: "slow-2", code: "TRANSFER_BUSY" });
+    expect(busyRead).toMatchObject({ t: "mediaError", requestId: "slow-5", code: "TRANSFER_BUSY" });
 
-    // Unblock slow-1
-    if (!delayedReadResolve) throw new Error("Expected delayedReadResolve");
-    (delayedReadResolve as (buf: Uint8Array) => void)(Buffer.alloc(512, 7));
-    await e2ee.waitForFrame((f) => f.t === "mediaChunk" && f.requestId === "slow-1");
+    // Unblock all 4 in-flight reads in parallel
+    while (delayedReadResolves.length > 0) {
+      delayedReadResolves.shift()?.(Buffer.alloc(256, 7));
+    }
+    for (let i = 1; i <= 4; i += 1) {
+      await e2ee.waitForFrame((f) => f.t === "mediaChunk" && f.requestId === `slow-${i}`);
+    }
 
     // 3. media.listHistory pagination
     e2ee.sendFrame({

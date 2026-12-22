@@ -24,17 +24,15 @@ function quote(value: string) {
 }
 
 export function linuxLaunch(config: LaunchAgentConfig, image?: string) {
-  const env = buildLaunchAgentEnvironment(config);
-  const args = buildLaunchAgentProgramArguments(config);
-  if (image) {
-    const root = currentRuntime(config.dataDir);
-    args.splice(
-      0,
-      2,
-      path.join(root, "AnyProjects"),
-      path.join(root, "resources/app/server/cli.js"),
-    );
-  }
+  const effectiveConfig: LaunchAgentConfig = image
+    ? {
+        ...config,
+        electronExecutablePath: path.join(currentRuntime(config.dataDir), "AnyProjects"),
+        serverEntryPath: path.join(currentRuntime(config.dataDir), "resources/app/server/cli.js"),
+      }
+    : config;
+  const env = buildLaunchAgentEnvironment(effectiveConfig);
+  const args = buildLaunchAgentProgramArguments(effectiveConfig);
   const executable = args[0];
   if (!executable || !path.isAbsolute(executable)) throw new Error("Invalid executable path");
   // ConditionPathExists は ExecStart と違い空白や引用符をそのまま読む。

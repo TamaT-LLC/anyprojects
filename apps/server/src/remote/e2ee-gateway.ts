@@ -42,6 +42,7 @@ import {
   signTranscript,
   verifyTranscript,
 } from "./e2ee-crypto.js";
+import { type PacedProgressSocket, PacedWebSocketSender } from "./paced-ws-sender.js";
 import type { DevicePairingService } from "./pairing.js";
 
 const DEFAULT_LAN_PORT = 43121;
@@ -116,8 +117,9 @@ function measureRawDataBytes(raw: WebSocket.RawData): number {
   return raw.byteLength;
 }
 
-class VirtualE2eeWebSocket extends EventEmitter {
+class VirtualE2eeWebSocket extends EventEmitter implements PacedProgressSocket {
   private readonly rawWs: WebSocket;
+  private readonly pacedSender: PacedWebSocketSender;
   private readonly channel: E2eeBoxChannel;
   private readonly hostId: string;
   private readonly deviceId: string;
@@ -125,6 +127,7 @@ class VirtualE2eeWebSocket extends EventEmitter {
   constructor(rawWs: WebSocket, channel: E2eeBoxChannel, hostId: string, deviceId: string) {
     super();
     this.rawWs = rawWs;
+    this.pacedSender = new PacedWebSocketSender(rawWs);
     this.channel = channel;
     this.hostId = hostId;
     this.deviceId = deviceId;
@@ -135,7 +138,19 @@ class VirtualE2eeWebSocket extends EventEmitter {
   }
 
   get bufferedAmount(): number {
-    return this.rawWs.bufferedAmount;
+    return this.pacedSender.bufferedAmount;
+  }
+
+  get pacedFlushedBytes(): number {
+    return this.pacedSender.flushedBytes;
+  }
+
+  setOnPacedProgress(listener: (() => void) | null): void {
+    this.pacedSender.setOnProgress(listener);
+  }
+
+  clearPendingSends(): void {
+    this.pacedSender.clear();
   }
 
   send(data: string | Uint8Array): void {
@@ -143,11 +158,17 @@ class VirtualE2eeWebSocket extends EventEmitter {
       return;
     }
     const box = this.channel.seal(data, E2EE_BOX_AAD);
-    this.rawWs.send(serializeBoxFrame(box.seq, box.iv, box.ct));
+    this.pacedSender.send(serializeBoxFrame(box.seq, box.iv, box.ct));
   }
 
   close(code?: number, reason?: string): void {
-    if (code === WS_CLOSE_DEVICE_TOKEN_REVOKED && this.rawWs.readyState === 1) {
+    const canSendRevoked =
+      code === WS_CLOSE_DEVICE_TOKEN_REVOKED &&
+      this.rawWs.readyState === 1 &&
+      !this.pacedSender.isMidFragment &&
+      !this.pacedSender.hasQueuedMessages;
+    this.pacedSender.clear();
+    if (canSendRevoked) {
       const revokedPayload: E2eeServerRevokedPayload = {
         t: "e2ee.revoked",
         hostId: this.hostId,
@@ -155,7 +176,8 @@ class VirtualE2eeWebSocket extends EventEmitter {
         reason: reason ?? WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
       };
       try {
-        this.send(JSON.stringify(revokedPayload));
+        const box = this.channel.seal(JSON.stringify(revokedPayload), E2EE_BOX_AAD);
+        this.rawWs.send(serializeBoxFrame(box.seq, box.iv, box.ct));
       } catch {
         // Best-effort encrypted revocation notice before closing the WebSocket.
       }
@@ -170,6 +192,7 @@ class VirtualE2eeWebSocket extends EventEmitter {
   }
 
   terminate(): void {
+    this.pacedSender.clear();
     this.rawWs.terminate();
   }
 }
@@ -507,6 +530,8 @@ export class E2eeCompanionGateway {
     const wss = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_AUTHENTICATED_FRAME_BYTES,
+      // E2EE boxes carry high-entropy AES-256-GCM ciphertext; keep deflate disabled.
+      perMessageDeflate: false,
     });
     const sockets = new Set<WebSocket>();
 
@@ -702,6 +727,7 @@ export class E2eeCompanionGateway {
       clearTimeout(handshakeTimer);
       this.activeSockets.delete(rawWs);
       if (state.phase === "authenticated") {
+        state.virtualWs.clearPendingSends();
         state.virtualWs.emit("close", code, reason);
       }
       detachGatewayClient?.();
@@ -714,6 +740,7 @@ export class E2eeCompanionGateway {
       clearTimeout(handshakeTimer);
       this.activeSockets.delete(rawWs);
       if (state.phase === "authenticated") {
+        state.virtualWs.clearPendingSends();
         state.virtualWs.emit("error", err);
       }
       detachGatewayClient?.();

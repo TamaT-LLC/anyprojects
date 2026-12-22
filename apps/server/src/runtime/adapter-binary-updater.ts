@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { AcpSessionClient } from "@anyprojects/acp-adapters";
 import { extractAdapter } from "./adapter-archive.js";
@@ -25,6 +35,11 @@ const run = promisify(execFile);
 const registry = "https://registry.npmjs.org";
 const teams = { claude: "Q6L2SF6YDW", codex: "2DC432GLL2" };
 const interval = 6 * 60 * 60_000;
+
+function isMissingPathError(error: unknown) {
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  return error.code === "ENOENT" || error.code === "ENOTDIR";
+}
 interface Metadata {
   name: string;
   version: string;
@@ -329,6 +344,61 @@ export class AdapterBinaryUpdater {
       await rm(staging, { recursive: true, force: true });
     }
   }
+  // current.json が存在しない・破損・参照先欠落のいずれかであることを確認できた場合のみ、
+  // 孤立した非利用 slot-* の回収を許可する。EACCES/EBUSY などの一時的な I/O 失敗時は
+  // 稼働中の正常スロットを誤削除しないよう安全側 (false) に倒す。
+  private async canReclaimOrphanSlots(engine: NativeEngine, dir: string) {
+    const file = join(dir, "current.json");
+    let raw: string;
+    try {
+      if (!(await lstat(file)).isFile()) return true;
+      raw = await readFile(file, "utf8");
+    } catch (error) {
+      return isMissingPathError(error);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return true;
+    }
+    if (typeof parsed !== "object" || parsed === null) return true;
+    const value = parsed as Partial<Pointer>;
+    if (
+      typeof value.binaryPath !== "string" ||
+      typeof value.sha256 !== "string" ||
+      typeof value.cliVersion !== "string" ||
+      typeof value.version !== "string"
+    ) {
+      return true;
+    }
+    const slot = relative(dir, value.binaryPath).split(sep)[0];
+    try {
+      if (
+        !slot ||
+        !slotPattern.test(slot) ||
+        value.binaryPath !== packageBinary(engine, join(dir, slot)) ||
+        !/^[a-f0-9]{64}$/.test(value.sha256) ||
+        semver(value.cliVersion) !== value.cliVersion ||
+        semver(value.version) !== value.version
+      ) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+    const slotPath = join(dir, slot);
+    const rg = engine === "codex" ? rgPath(value.binaryPath) : undefined;
+    if (engine === "codex" && !rg) return true;
+    try {
+      if (!(await lstat(slotPath)).isDirectory()) return true;
+      if (!(await lstat(value.binaryPath)).isFile()) return true;
+      if (rg && !(await lstat(rg)).isFile()) return true;
+    } catch (error) {
+      return isMissingPathError(error);
+    }
+    return false;
+  }
   private async gc(engine: NativeEngine, dir: string) {
     let current = await this.resolver.current(engine);
     if (current && this.resolver.isQuarantined(current.slot)) {
@@ -346,6 +416,11 @@ export class AdapterBinaryUpdater {
       } else await rm(file, { force: true });
       current = await this.resolver.current(engine);
     }
+    // current.json が欠落・破損・参照先欠落で current が確定しない場合、どの slot-* も
+    // resolver から再解決されない孤立ディレクトリとなるため、ディスク肥大化を防ぐ目的で
+    // 利用中 (inUse) 以外を回収する。一方、current.json の確認が一時的な I/O エラー等で
+    // 不確定な場合は非隔離スロットを保持して安全側に倒す。
+    const preserveUnreferencedSlots = !current && !(await this.canReclaimOrphanSlots(engine, dir));
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const path = join(dir, entry.name);
@@ -356,7 +431,7 @@ export class AdapterBinaryUpdater {
         if (bad) await this.resolver.quarantinePersisted();
         if (
           path === current?.slot ||
-          (!bad && (!current || path === current.previous)) ||
+          (!bad && (preserveUnreferencedSlots || path === current?.previous)) ||
           this.resolver.inUse(path)
         )
           continue;

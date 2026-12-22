@@ -11,7 +11,10 @@ import { describe, expect, it } from "vitest";
 import type { CommandResult, CommandRunner } from "./command-runner.js";
 import { MACOS_LAUNCHD_LABEL } from "./constants.js";
 import {
+  buildLaunchAgentEnvironment,
   buildLaunchAgentPlist,
+  buildLaunchAgentProgramArguments,
+  DEFAULT_DAEMON_MAX_OLD_SPACE_SIZE_MB,
   defaultAppDataDir,
   defaultLaunchAgentPaths,
   escapePlistXml,
@@ -95,6 +98,7 @@ describe("buildLaunchAgentPlist", () => {
       [
         "\t<array>",
         `\t\t<string>${baseConfig.electronExecutablePath}</string>`,
+        `\t\t<string>--max-old-space-size=${DEFAULT_DAEMON_MAX_OLD_SPACE_SIZE_MB}</string>`,
         `\t\t<string>${baseConfig.serverEntryPath}</string>`,
         "\t\t<string>--data-dir</string>",
         `\t\t<string>${baseConfig.dataDir}</string>`,
@@ -104,6 +108,7 @@ describe("buildLaunchAgentPlist", () => {
       ].join("\n"),
     );
     expect(xml).toContain("<key>ELECTRON_RUN_AS_NODE</key>\n\t\t<string>1</string>");
+    expect(xml).not.toContain("<key>NODE_OPTIONS</key>");
     expect(xml).toContain(`<key>PATH</key>\n\t\t<string>${baseConfig.resolvedPath}</string>`);
     expect(xml).toContain(
       "<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>",
@@ -137,6 +142,61 @@ describe("buildLaunchAgentPlist", () => {
     expect(xml).toContain("<key>ELECTRON_RUN_AS_NODE</key>\n\t\t<string>1</string>");
     expect(xml).not.toContain("/evil");
     expect(xml).toContain("<key>ANYPROJECTS_PORT</key>");
+  });
+
+  it("passes --max-old-space-size as a CLI arg before serverEntryPath without setting NODE_OPTIONS in env", () => {
+    expect(buildLaunchAgentEnvironment(baseConfig)).not.toHaveProperty("NODE_OPTIONS");
+    expect(
+      buildLaunchAgentEnvironment({
+        ...baseConfig,
+        extraEnv: { NODE_OPTIONS: "--enable-source-maps" },
+      })["NODE_OPTIONS"],
+    ).toBe("--enable-source-maps");
+
+    expect(buildLaunchAgentProgramArguments(baseConfig)).toEqual([
+      baseConfig.electronExecutablePath,
+      `--max-old-space-size=${DEFAULT_DAEMON_MAX_OLD_SPACE_SIZE_MB}`,
+      baseConfig.serverEntryPath,
+      "--data-dir",
+      baseConfig.dataDir,
+      "--port",
+      "43120",
+    ]);
+    expect(
+      buildLaunchAgentProgramArguments({
+        ...baseConfig,
+        maxOldSpaceSizeMb: 768,
+      }),
+    ).toEqual([
+      baseConfig.electronExecutablePath,
+      "--max-old-space-size=768",
+      baseConfig.serverEntryPath,
+      "--data-dir",
+      baseConfig.dataDir,
+      "--port",
+      "43120",
+    ]);
+    for (const disabled of [null, 0] as const) {
+      expect(
+        buildLaunchAgentProgramArguments({
+          ...baseConfig,
+          maxOldSpaceSizeMb: disabled,
+        }),
+      ).toEqual([
+        baseConfig.electronExecutablePath,
+        baseConfig.serverEntryPath,
+        "--data-dir",
+        baseConfig.dataDir,
+        "--port",
+        "43120",
+      ]);
+    }
+    expect(() =>
+      buildLaunchAgentProgramArguments({ ...baseConfig, maxOldSpaceSizeMb: -1 }),
+    ).toThrow(PlistValueError);
+    expect(() =>
+      buildLaunchAgentProgramArguments({ ...baseConfig, maxOldSpaceSizeMb: 128.5 }),
+    ).toThrow(PlistValueError);
   });
 
   it("rejects invalid env names, control characters and ports", () => {

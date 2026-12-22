@@ -13,6 +13,7 @@ import {
   type FormalVerificationCatalog,
   isClientFrameAllowedForAuthContext,
   isFilePreviewResult,
+  LOCAL_WS_TOKEN_HEADER,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   type MaxRepairAttempts,
   type MediaErrorCode,
@@ -56,6 +57,7 @@ import {
   appendPairingTokenToWsUrl,
   consumeLocalWsTokenFromWindow,
   consumePairingTokenFromWindow,
+  isDirectLoopbackHostname,
   isLoopbackHostname,
   isPlausibleLocalWsToken,
   isTrustedPairingTokenWsUrl,
@@ -456,6 +458,11 @@ function resolveConfiguredWsTrustOptions(options: WorkspaceWsClientOptions): WsT
   };
 }
 
+export interface AttachmentHttpTarget {
+  readonly endpointUrl: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
 export interface SwitchEndpointOptions {
   readonly url: string;
   readonly pairingToken?: string | null;
@@ -531,6 +538,24 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   let activeLiveThreads: string[] = [];
   let skipStoreFallbackOnNextSubscribe = false;
   let hasDisconnectedOnce = false;
+  let lastSentSubscriptionSocket: WebSocketLike | null = null;
+  let lastSentSubscriptionKey: string | null = null;
+  const unavailableAttachmentHttpEndpoints = new Set<string>();
+
+  function normalizeSubscriptionKey(projectId: string, liveThreads: readonly string[]): string {
+    if (liveThreads.length === 0) {
+      return `${projectId}\0`;
+    }
+    if (liveThreads.length === 1) {
+      return `${projectId}\0${liveThreads[0] ?? ""}`;
+    }
+    return `${projectId}\0${Array.from(new Set(liveThreads)).sort().join("\0")}`;
+  }
+
+  function resetSentSubscriptionState(): void {
+    lastSentSubscriptionSocket = null;
+    lastSentSubscriptionKey = null;
+  }
 
   type MutableStreamFrame = { t: "stream"; mid: string; off: number; text: string };
   const pendingStreamQueue: MutableStreamFrame[] = [];
@@ -656,9 +681,17 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function sendSubscribe(forceFullSnapshot = false, requestId?: string): boolean {
-    const sent = sendFrame(buildSubscribeFrame(forceFullSnapshot, requestId));
+    const frame = buildSubscribeFrame(forceFullSnapshot, requestId);
+    const sent = sendFrame(frame);
     if (sent) {
       skipStoreFallbackOnNextSubscribe = false;
+      if (frame.t === "subscribe") {
+        lastSentSubscriptionSocket = socket;
+        lastSentSubscriptionKey = normalizeSubscriptionKey(
+          frame.projectId,
+          frame.liveThreads ?? [],
+        );
+      }
     }
     return sent;
   }
@@ -669,6 +702,24 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     forceFullSnapshot = false,
   ): void {
     const previous = activeProjectId || store.state.loadedProjectId;
+    const effectiveProjectId = skipStoreFallbackOnNextSubscribe
+      ? projectId || CHAT_SCOPE
+      : projectId || store.state.projectId;
+    const effectiveLiveThreads =
+      liveThreads.length > 0
+        ? liveThreads
+        : !skipStoreFallbackOnNextSubscribe && store.state.selectedThreadId
+          ? [store.state.selectedThreadId]
+          : [];
+    const nextKey = normalizeSubscriptionKey(effectiveProjectId, effectiveLiveThreads);
+    const isRedundant =
+      !forceFullSnapshot &&
+      previous === projectId &&
+      !skipStoreFallbackOnNextSubscribe &&
+      socket !== null &&
+      socket.readyState === WS_OPEN &&
+      lastSentSubscriptionSocket === socket &&
+      lastSentSubscriptionKey === nextKey;
     if (previous !== projectId) {
       clearResumeVerify();
       forgetPreview(true);
@@ -679,11 +730,33 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     activeProjectId = projectId;
     activeLiveThreads = [...liveThreads];
+    if (isRedundant) {
+      return;
+    }
     sendSubscribe(forceFullSnapshot || previous !== projectId);
   }
 
   function setLiveThreads(liveThreads: readonly string[]): void {
+    const effectiveProjectId = skipStoreFallbackOnNextSubscribe
+      ? activeProjectId || CHAT_SCOPE
+      : activeProjectId || store.state.projectId;
+    const effectiveLiveThreads =
+      liveThreads.length > 0
+        ? liveThreads
+        : !skipStoreFallbackOnNextSubscribe && store.state.selectedThreadId
+          ? [store.state.selectedThreadId]
+          : [];
+    const nextKey = normalizeSubscriptionKey(effectiveProjectId, effectiveLiveThreads);
+    const isRedundant =
+      !skipStoreFallbackOnNextSubscribe &&
+      socket !== null &&
+      socket.readyState === WS_OPEN &&
+      lastSentSubscriptionSocket === socket &&
+      lastSentSubscriptionKey === nextKey;
     activeLiveThreads = [...liveThreads];
+    if (isRedundant) {
+      return;
+    }
     sendSubscribe(false);
   }
 
@@ -1023,6 +1096,54 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (!sendFrame(request)) finish();
     });
   }
+  function getAttachmentHttpTarget(): AttachmentHttpTarget | null {
+    if (store.state.mediaDeliveryMode !== "direct_http" || !isMobileWorkspaceCurrent()) {
+      return null;
+    }
+    if (store.state.authContext.mode === "remote" && store.state.authContext.scope !== "full") {
+      return null;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(activeWsUrl);
+    } catch {
+      return null;
+    }
+    if (
+      (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    const endpointUrl = `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}/api/attachments`;
+    if (unavailableAttachmentHttpEndpoints.has(endpointUrl)) {
+      return null;
+    }
+    if (pairingToken !== null) {
+      if (!isTrustedPairingTokenWsUrl(activeWsUrl, activeWsTrustOptions)) {
+        return null;
+      }
+      return {
+        endpointUrl,
+        headers: { Authorization: `Bearer ${pairingToken}` },
+      };
+    }
+    if (
+      localToken !== null &&
+      isDirectLoopbackHostname(parsed.hostname) &&
+      isPlausibleLocalWsToken(localToken)
+    ) {
+      return {
+        endpointUrl,
+        headers: { [LOCAL_WS_TOKEN_HEADER]: localToken },
+      };
+    }
+    return null;
+  }
+  function markAttachmentHttpUnavailable(endpointUrl: string): void {
+    unavailableAttachmentHttpEndpoints.add(endpointUrl);
+  }
   function clearPendingQueries() {
     for (const finish of transfers.values()) finish();
     for (const finish of directoryRequests.values()) finish(null);
@@ -1210,6 +1331,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       socket = null;
     }
+    resetSentSubscriptionState();
 
     batch(() => {
       clearPendingStreams();
@@ -1339,6 +1461,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         if (parsed.redirectedFrom) {
           activeProjectId = parsed.state.projectId;
           activeLiveThreads = [];
+          resetSentSubscriptionState();
         }
       }
       if (parsed.t === "repositoryDirectory") {
@@ -1475,6 +1598,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearResumeVerify();
       flushPendingStreams();
       socket = null;
+      resetSentSubscriptionState();
       releaseChatCommands();
       clearPendingQueries();
       forgetPreview(false);
@@ -1529,6 +1653,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
                     : null;
                 if (trimmed !== null && trimmed !== localToken) {
                   localToken = trimmed;
+                  unavailableAttachmentHttpEndpoints.clear();
                   connect();
                   return;
                 }
@@ -1564,6 +1689,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       return false;
     }
     pairingToken = trimmed;
+    unavailableAttachmentHttpEndpoints.clear();
     batch(() => {
       setHasPairingToken(true);
       setAuthState("ok");
@@ -1655,6 +1781,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     desktopTokenRefreshedForAttempt = false;
     connectGeneration += 1;
+    resetSentSubscriptionState();
+    unavailableAttachmentHttpEndpoints.clear();
 
     batch(() => {
       if (next.resetSubscription === true) {
@@ -1722,6 +1850,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         // ignore
       }
     }
+    resetSentSubscriptionState();
     batch(() => {
       clearPendingStreams();
       setStatus("disconnected");
@@ -2963,6 +3092,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     changeRepository,
     createThread,
     transferAttachment,
+    getAttachmentHttpTarget,
+    markAttachmentHttpUnavailable,
     sendPrompt,
     resolvePermission,
     resolveElicitation,

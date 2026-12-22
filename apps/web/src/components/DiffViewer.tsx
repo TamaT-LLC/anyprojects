@@ -55,6 +55,51 @@ const DIFF_TAB_SIZE = 2; // Matches `.ap-diff-line { tab-size: 2 }` in styles.cs
 const DIFF_VIRTUALIZE_THRESHOLD = 120;
 const DIFF_OVERSCAN_ROWS = 16;
 const DEFAULT_DIFF_VIEWPORT_PX = 640;
+export const MAX_LOCAL_PR_DRAFTS = 16;
+
+export function upsertBoundedPrDraft(
+  prev: Readonly<Record<string, PullRequestDraftState>>,
+  key: string,
+  nextValue: PullRequestDraftState | null,
+  maxEntries = MAX_LOCAL_PR_DRAFTS,
+): Record<string, PullRequestDraftState> {
+  if (nextValue === null) {
+    if (!Object.hasOwn(prev, key)) {
+      return prev as Record<string, PullRequestDraftState>;
+    }
+    const copy = { ...prev };
+    delete copy[key];
+    return copy;
+  }
+  const next: Record<string, PullRequestDraftState> = {};
+  const keys = Object.keys(prev);
+  const keepExistingCount = Math.max(0, maxEntries - 1);
+  let existingOtherCount = 0;
+  for (let i = 0; i < keys.length; i += 1) {
+    if (keys[i] !== key) {
+      existingOtherCount += 1;
+    }
+  }
+  let skip = Math.max(0, existingOtherCount - keepExistingCount);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i] as string;
+    if (k === key) {
+      continue;
+    }
+    if (skip > 0) {
+      skip -= 1;
+      continue;
+    }
+    const existing = prev[k];
+    if (existing !== undefined) {
+      next[k] = existing;
+    }
+  }
+  if (maxEntries > 0) {
+    next[key] = nextValue;
+  }
+  return next;
+}
 
 const DIFF_MEDIA_EXT_TO_KIND: Readonly<Record<string, MediaKind>> = {
   png: "image",
@@ -302,6 +347,20 @@ function DiffBlobPane(props: {
       });
   });
 
+  createEffect(() => {
+    const session = props.mediaSession;
+    void props.threadId;
+    void props.blobOid;
+    const isRevealedUntrusted = props.trustLevel === "untrusted" && revealed() && !disposed();
+    if (!isRevealedUntrusted) {
+      return;
+    }
+    const release = session.trackRevealedDiffMedia?.();
+    if (release) {
+      onCleanup(release);
+    }
+  });
+
   const handleReveal = () => {
     batch(() => {
       setDisposed(false);
@@ -547,6 +606,7 @@ export function UnifiedFilePatch(props: {
     let cancelled = false;
     onCleanup(() => {
       cancelled = true;
+      setAsyncHighlighted(null);
     });
     void props.highlightClient.highlightLines(l, lines).then((tokens) => {
       if (!cancelled) {
@@ -599,6 +659,7 @@ export function UnifiedFilePatch(props: {
   );
 
   onCleanup(() => {
+    setAsyncHighlighted(null);
     if (scrollRafId !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(scrollRafId);
       scrollRafId = null;
@@ -958,17 +1019,7 @@ export function DiffViewer(props: DiffViewerProps) {
       props.onPrDraftChange(key, nextValue);
       return;
     }
-    setLocalPrDraftsByKey((prev) => {
-      if (nextValue === null) {
-        if (!(key in prev)) {
-          return prev;
-        }
-        const copy = { ...prev };
-        delete copy[key];
-        return copy;
-      }
-      return { ...prev, [key]: nextValue };
-    });
+    setLocalPrDraftsByKey((prev) => upsertBoundedPrDraft(prev, key, nextValue));
   };
 
   const files = createMemo(() => props.diff?.files ?? []);

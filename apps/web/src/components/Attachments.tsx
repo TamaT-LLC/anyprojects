@@ -6,12 +6,32 @@ import {
   type PromptAttachment,
   validateAttachments,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import {
+  createContext,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  Show,
+  useContext,
+} from "solid-js";
 import { ulid } from "ulid";
 import { t as tr } from "../i18n/index.js";
 import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
 export type Transfer = (request: AttachmentRequest) => Promise<AttachmentReply>;
+export interface AttachmentHttpConfig {
+  readonly endpointUrl: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+export interface AttachmentHttpTransport {
+  readonly getConfig: () => AttachmentHttpConfig | null;
+  readonly markUnavailable?: ((endpointUrl: string) => void) | undefined;
+  readonly fetch?: typeof fetch | undefined;
+}
+export const AttachmentHttpContext = createContext<AttachmentHttpTransport | undefined>(undefined);
 export interface Target {
   projectId: string;
   threadId: string;
@@ -34,7 +54,29 @@ const size = (n: number) =>
     : n < 1048576
       ? `${Math.ceil(n / 1024)} KB`
       : `${(n / 1048576).toFixed(1)} MB`;
-export async function upload(file: File, target: Target, transfer: Transfer) {
+function buildAttachmentHttpUrl(
+  endpointUrl: string,
+  params: Readonly<Record<string, string>>,
+): string {
+  const url = new URL(endpointUrl);
+  for (const [k, v] of Object.entries(params)) {
+    url.searchParams.set(k, v);
+  }
+  return url.toString();
+}
+function isPromptAttachment(value: unknown): value is PromptAttachment {
+  if (!value || typeof value !== "object") return false;
+  const obj = value as Partial<PromptAttachment>;
+  return (
+    typeof obj.id === "string" &&
+    typeof obj.name === "string" &&
+    typeof obj.sha256 === "string" &&
+    typeof obj.mimeType === "string" &&
+    typeof obj.byteLength === "number" &&
+    (obj.kind === "image" || obj.kind === "file")
+  );
+}
+async function uploadViaWs(file: File, target: Target, transfer: Transfer) {
   const id = ulid();
   const send = (op: AttachmentRequest["op"], offset: number, data?: string) =>
     transfer({
@@ -58,12 +100,67 @@ export async function upload(file: File, target: Target, transfer: Transfer) {
   if (!item) throw new Error(tr("Upload failed"));
   return item;
 }
+export async function upload(
+  file: File,
+  target: Target,
+  transfer: Transfer,
+  httpTransport?: AttachmentHttpTransport,
+) {
+  const httpConfig = httpTransport?.getConfig();
+  const fetchFn = httpTransport?.fetch ?? (typeof fetch === "function" ? fetch : undefined);
+  if (httpConfig && fetchFn) {
+    const mimeType = file.type || "application/octet-stream";
+    const endpoint = buildAttachmentHttpUrl(httpConfig.endpointUrl, {
+      projectId: target.projectId,
+      threadId: target.threadId,
+      filename: file.name,
+      mimeType,
+    });
+    let shouldFallbackToWs = false;
+    try {
+      const response = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          ...httpConfig.headers,
+          "content-type": mimeType,
+        },
+        body: file,
+      });
+      if (response.ok) {
+        const parsed: unknown = await response.json();
+        if (!isPromptAttachment(parsed)) throw new Error(tr("Upload failed"));
+        return parsed;
+      }
+      if (response.status === 401 || response.status === 403) {
+        shouldFallbackToWs = true;
+      } else {
+        const detail = await response.text().catch(() => "");
+        throw new Error(detail.trim() || tr("Upload failed"));
+      }
+    } catch (error) {
+      if (error instanceof TypeError) {
+        shouldFallbackToWs = true;
+      } else {
+        throw error;
+      }
+    }
+    if (shouldFallbackToWs) {
+      const item = await uploadViaWs(file, target, transfer);
+      httpTransport?.markUnavailable?.(httpConfig.endpointUrl);
+      return item;
+    }
+  }
+  return uploadViaWs(file, target, transfer);
+}
 export function createAttachments(
   target: () => Target | undefined,
   transfer: () => Transfer | undefined,
   enabled: () => boolean,
   ready: () => boolean = enabled,
+  http?: () => AttachmentHttpTransport | undefined,
 ) {
+  const contextHttp = useContext(AttachmentHttpContext);
+  const resolveHttp = () => http?.() ?? contextHttp;
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const [error, setError] = createSignal("");
   const [over, setOver] = createSignal(false);
@@ -102,7 +199,7 @@ export function createAttachments(
         if (entry.scopeKey !== scopeKey) break;
         const current = () => entries().includes(entry) && key() === scopeKey;
         try {
-          const uploaded = await upload(entry.file, scope, send);
+          const uploaded = await upload(entry.file, scope, send, resolveHttp());
           if (!current()) continue;
           entry.item = uploaded;
           setEntries((all) => [...all]);
@@ -280,14 +377,17 @@ export function createAttachments(
     over,
     items: () => entries().flatMap((e) => e.item ?? []),
     busy: () => entries().some((e) => !e.item),
+    hasEntries: () => entries().length > 0,
   };
 }
 export function SentAttachment(props: {
   item: PromptAttachment;
   target: Target;
   transfer: Transfer;
+  http?: AttachmentHttpTransport | undefined;
 }) {
   if (textOnlyPreview()) return <TextOnlyPreview path={props.item.name} />;
+  const contextHttp = useContext(AttachmentHttpContext);
   const [url, setUrl] = createSignal("");
   const [failed, setFailed] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
@@ -302,6 +402,25 @@ export function SentAttachment(props: {
     a.download = props.item.name;
     a.click();
   }
+  async function loadViaWs(item: PromptAttachment, expectedType: string): Promise<Blob | null> {
+    const parts: BlobPart[] = [];
+    for (let offset = 0; offset < item.byteLength; offset += chunk) {
+      const { data } = await props.transfer({
+        ...props.target,
+        t: "attachment",
+        op: "read",
+        requestId: ulid(),
+        id: item.id,
+        offset,
+      });
+      if (disposed) return null;
+      if (!data) throw new Error();
+      parts.push(Uint8Array.from(atob(data), (s) => s.charCodeAt(0)));
+    }
+    const blob = new Blob(parts, { type: expectedType });
+    if (blob.size !== item.byteLength) throw new Error();
+    return blob;
+  }
   async function load(download: boolean) {
     if (loading()) return;
     const existing = url();
@@ -313,25 +432,57 @@ export function SentAttachment(props: {
     setLoading(true);
     try {
       const item = props.item;
-      const parts: BlobPart[] = [];
-      for (let offset = 0; offset < item.byteLength; offset += chunk) {
-        const { data } = await props.transfer({
-          ...props.target,
-          t: "attachment",
-          op: "read",
-          requestId: ulid(),
+      const expectedType = item.kind === "image" ? item.mimeType : "application/octet-stream";
+      const httpTransport = props.http ?? contextHttp;
+      const httpConfig = httpTransport?.getConfig();
+      const fetchFn = httpTransport?.fetch ?? (typeof fetch === "function" ? fetch : undefined);
+      let blob: Blob | null = null;
+      if (httpConfig && fetchFn) {
+        const endpoint = buildAttachmentHttpUrl(httpConfig.endpointUrl, {
+          projectId: props.target.projectId,
+          threadId: props.target.threadId,
           id: item.id,
-          offset,
         });
-        if (disposed) return;
-        if (!data) throw new Error();
-        parts.push(Uint8Array.from(atob(data), (s) => s.charCodeAt(0)));
+        let shouldFallbackToWs = false;
+        try {
+          const response = await fetchFn(endpoint, {
+            method: "GET",
+            headers: { ...httpConfig.headers },
+          });
+          if (disposed) return;
+          if (response.ok) {
+            const rawBlob = await response.blob();
+            if (disposed) return;
+            if (rawBlob.size !== item.byteLength) throw new Error();
+            blob =
+              rawBlob.type === expectedType
+                ? rawBlob
+                : rawBlob.slice(0, rawBlob.size, expectedType);
+          } else if (response.status === 401 || response.status === 403) {
+            shouldFallbackToWs = true;
+          } else {
+            throw new Error();
+          }
+        } catch (error) {
+          if (error instanceof TypeError) {
+            shouldFallbackToWs = true;
+          } else {
+            throw error;
+          }
+        }
+        if (shouldFallbackToWs) {
+          blob = await loadViaWs(item, expectedType);
+          if (blob) httpTransport?.markUnavailable?.(httpConfig.endpointUrl);
+        }
+      } else {
+        blob = await loadViaWs(item, expectedType);
       }
-      const blob = new Blob(parts, {
-        type: item.kind === "image" ? item.mimeType : "application/octet-stream",
-      });
-      if (blob.size !== item.byteLength) throw new Error();
+      if (!blob || disposed) return;
       const link = URL.createObjectURL(blob);
+      if (disposed) {
+        URL.revokeObjectURL(link);
+        return;
+      }
       setUrl(link);
       if (download) downloadFile(link);
     } catch {

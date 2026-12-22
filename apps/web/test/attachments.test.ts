@@ -1,9 +1,13 @@
 import { resolve } from "node:path";
-import type { AttachmentReply, AttachmentRequest } from "@anyprojects/contracts";
+import type { AttachmentReply, AttachmentRequest, PromptAttachment } from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
-import type { createAttachments, Transfer } from "../src/components/Attachments.js";
+import type {
+  AttachmentHttpTransport,
+  createAttachments,
+  Transfer,
+} from "../src/components/Attachments.js";
 import {
   collectNodes,
   findOne,
@@ -19,7 +23,16 @@ interface Harness {
   setThread(value: string): void;
   dispose(): void;
 }
-let mount: (send: Transfer, legacy?: boolean) => Harness;
+interface SentHarness {
+  root: TestNode;
+  dispose(): void;
+}
+let mount: (send: Transfer, legacy?: boolean, http?: AttachmentHttpTransport) => Harness;
+let mountSent: (
+  item: PromptAttachment,
+  send: Transfer,
+  http?: AttachmentHttpTransport,
+) => SentHarness;
 let batch: (fn: () => void) => void;
 let locale: (language: string) => void;
 
@@ -31,21 +44,39 @@ beforeAll(async () => {
     export { batch } from "solid-js";
     import { createSignal } from "solid-js";
     import { createElement, render } from "${renderer}";
-    import { createAttachments } from "/src/components/Attachments.tsx";
+    import { AttachmentHttpContext, createAttachments, SentAttachment } from "/src/components/Attachments.tsx";
     export { resetLocaleForTests as locale } from "/src/i18n/index.ts";
-    export function mount(send, legacy) {
+    export function mount(send, legacy, http) {
       const root = createElement("div");
       const [ready, setReady] = createSignal(false);
       const [thread, setThread] = createSignal("first");
       const target = () => ({ projectId: "project", threadId: thread() });
       let attachments;
       const dispose = render(() => {
-        attachments = legacy
-          ? createAttachments(target, () => send, ready)
-          : createAttachments(target, () => send, () => true, ready);
-        return [attachments.Picker(), attachments.Tray()];
+        const content = () => {
+          attachments = legacy
+            ? createAttachments(target, () => send, ready)
+            : createAttachments(target, () => send, () => true, ready);
+          return [attachments.Picker(), attachments.Tray()];
+        };
+        if (http) {
+          return AttachmentHttpContext.Provider({ value: http, get children() { return content(); } });
+        }
+        return content();
       }, root);
       return { root, attachments, setReady, setThread, dispose };
+    }
+    export function mountSent(item, send, http) {
+      const root = createElement("div");
+      const target = { projectId: "project", threadId: "first" };
+      const dispose = render(() => {
+        const content = () => SentAttachment({ item, target, transfer: send });
+        if (http) {
+          return AttachmentHttpContext.Provider({ value: http, get children() { return content(); } });
+        }
+        return content();
+      }, root);
+      return { root, dispose };
     }
   `;
   const built = await build({
@@ -75,7 +106,7 @@ beforeAll(async () => {
   const output = Array.isArray(built) ? built[0] : built;
   const chunk = output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
   if (chunk?.type !== "chunk") throw new Error("添付 UI をビルドできません");
-  ({ mount, locale, batch } = await import(
+  ({ mount, mountSent, locale, batch } = await import(
     `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
   ));
 });
@@ -108,9 +139,9 @@ function finishGate() {
 
 const photo = new File(["a"], "photo.png", { type: "image/png" });
 let ui: Harness;
-function setup(legacy = false) {
+function setup(legacy = false, http?: AttachmentHttpTransport) {
   const send = vi.fn<Transfer>(async (request) => reply(request));
-  ui = mount(send, legacy);
+  ui = mount(send, legacy, http);
   const revoke = vi.spyOn(URL, "revokeObjectURL");
   const select = (...files: File[]) => {
     const input = findOne(ui.root, (n) => n.tag === "input");
@@ -145,11 +176,13 @@ it("ピッカー復帰時に画像を保持し、再同期後もサムネイル�
   locale("ja-JP");
   expect(roles("status")).toEqual(["同期完了を待機中…"]);
   expect(attachments.busy()).toBe(true);
+  expect(attachments.hasEntries()).toBe(true);
   expect(attachments.items()).toEqual([]);
   expect(ops()).toEqual([]);
   setReady(true);
   expect(roles("status")).toEqual(["転送中…"]);
   await vi.waitFor(() => expect(attachments.busy()).toBe(false));
+  expect(attachments.hasEntries()).toBe(true);
   expect(ops()).toEqual(["begin", "chunk", "finish"]);
   expect(attachments.items()).toMatchObject([
     { id: send.mock.calls[2]?.[0].id, name: "photo.png" },
@@ -206,6 +239,7 @@ it("同期済みの拒否は一度で終了し、URL を解放してエラーを
   expect(revoke).toHaveBeenCalledWith(url);
   expect(images()).toHaveLength(0);
   expect(attachments.busy()).toBe(false);
+  expect(attachments.hasEntries()).toBe(false);
 });
 
 it("個別削除・スレッド変更・破棄時に URL を解放し旧スレッドの完了を無視する", async () => {
@@ -269,4 +303,194 @@ it("同期前でも MIME が空の画像に画像上限を適用し、SVG はプ
   expect(attachments.busy()).toBe(true);
   expect(images()).toHaveLength(0);
   expect(send).not.toHaveBeenCalled();
+});
+
+it("direct_http モードでは HTTP POST で添付をアップロードし WS チャンクを使わない", async () => {
+  const uploadedItem: PromptAttachment = {
+    id: "http-att-1",
+    name: "photo.png",
+    byteLength: 1,
+    mimeType: "image/png",
+    kind: "image",
+    sha256: "b".repeat(64),
+  };
+  const fetchMock = vi.fn<typeof fetch>(
+    async () =>
+      new Response(JSON.stringify(uploadedItem), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      }),
+  );
+  const markUnavailable = vi.fn();
+  const { select, setReady, attachments, send } = setup(false, {
+    getConfig: () => ({
+      endpointUrl: "http://127.0.0.1:43120/api/attachments",
+      headers: { "x-anyprojects-local-token": "apl_test_token" },
+    }),
+    markUnavailable,
+    fetch: fetchMock,
+  });
+
+  setReady(true);
+  select(photo);
+  await vi.waitFor(() => expect(attachments.items()).toHaveLength(1));
+
+  expect(send).not.toHaveBeenCalled();
+  expect(markUnavailable).not.toHaveBeenCalled();
+  expect(attachments.items()).toEqual([uploadedItem]);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  const [calledUrl, init] = fetchMock.mock.calls[0] ?? [];
+  const parsed = new URL(String(calledUrl));
+  expect(parsed.origin + parsed.pathname).toBe("http://127.0.0.1:43120/api/attachments");
+  expect(parsed.searchParams.get("projectId")).toBe("project");
+  expect(parsed.searchParams.get("threadId")).toBe("first");
+  expect(parsed.searchParams.get("filename")).toBe("photo.png");
+  expect(parsed.searchParams.get("mimeType")).toBe("image/png");
+  expect(init?.method).toBe("POST");
+  expect(init?.headers).toMatchObject({
+    "x-anyprojects-local-token": "apl_test_token",
+    "content-type": "image/png",
+  });
+  expect(init?.body).toBe(photo);
+});
+
+it("HTTP アップロードが CORS/401 で失敗したら WS 転送へフォールバックしエンドポイントを無効化する", async () => {
+  const fetchMock = vi.fn<typeof fetch>(async () => {
+    throw new TypeError("Failed to fetch");
+  });
+  const markUnavailable = vi.fn();
+  const { select, setReady, attachments, ops } = setup(false, {
+    getConfig: () => ({
+      endpointUrl: "http://127.0.0.1:43120/api/attachments",
+      headers: { "x-anyprojects-local-token": "apl_test_token" },
+    }),
+    markUnavailable,
+    fetch: fetchMock,
+  });
+
+  setReady(true);
+  select(photo);
+  await vi.waitFor(() => expect(attachments.items()).toHaveLength(1));
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(ops()).toEqual(["begin", "chunk", "finish"]);
+  expect(markUnavailable).toHaveBeenCalledWith("http://127.0.0.1:43120/api/attachments");
+});
+
+it("HTTP アップロードの 400/413 拒否は WS へフォールバックせずエラー表示する", async () => {
+  const fetchMock = vi.fn<typeof fetch>(
+    async () => new Response("Invalid attachment", { status: 400 }),
+  );
+  const markUnavailable = vi.fn();
+  const { select, setReady, roles, send } = setup(false, {
+    getConfig: () => ({
+      endpointUrl: "http://127.0.0.1:43120/api/attachments",
+      headers: { "x-anyprojects-local-token": "apl_test_token" },
+    }),
+    markUnavailable,
+    fetch: fetchMock,
+  });
+
+  setReady(true);
+  select(photo);
+  await vi.waitFor(() =>
+    expect(roles("alert")).toEqual(["Failed to transfer photo.png. Invalid attachment"]),
+  );
+  expect(send).not.toHaveBeenCalled();
+  expect(markUnavailable).not.toHaveBeenCalled();
+});
+
+it("SentAttachment は direct_http モードで HTTP GET ダウンロードし、CORS 失敗時は WS へフォールバックする", async () => {
+  const clicked: Array<{ href: string; download: string }> = [];
+  vi.stubGlobal("document", {
+    createElement: () => ({
+      href: "",
+      download: "",
+      click(this: { href: string; download: string }) {
+        clicked.push({ href: this.href, download: this.download });
+      },
+    }),
+  });
+  const createdBlobs: Blob[] = [];
+  const createUrl = vi.spyOn(URL, "createObjectURL").mockImplementation((blob) => {
+    createdBlobs.push(blob as Blob);
+    return `blob:mock-${createdBlobs.length}`;
+  });
+  const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+
+  const svgItem: PromptAttachment = {
+    id: "att-svg",
+    name: "diagram.svg",
+    byteLength: 6,
+    mimeType: "image/svg+xml",
+    kind: "file",
+    sha256: "c".repeat(64),
+  };
+  const send = vi.fn<Transfer>(async (req) => ({
+    t: "attachment.result",
+    requestId: req.requestId,
+    data: btoa("<svg/>"),
+  }));
+  const fetchMock = vi.fn<typeof fetch>(
+    async () =>
+      new Response("<svg/>", {
+        status: 200,
+        headers: {
+          "content-type": "image/svg+xml",
+          etag: `"${svgItem.sha256}"`,
+          "cache-control": "private, max-age=31536000, immutable",
+        },
+      }),
+  );
+  const markUnavailable = vi.fn();
+
+  const sentHttp = mountSent(svgItem, send, {
+    getConfig: () => ({
+      endpointUrl: "https://host.tail.ts.net/api/attachments",
+      headers: { Authorization: "Bearer apd_token" },
+    }),
+    markUnavailable,
+    fetch: fetchMock,
+  });
+  try {
+    const button = findOne(sentHttp.root, (n) => n.tag === "button");
+    (button.props.onClick as () => void)();
+    await vi.waitFor(() => expect(clicked).toHaveLength(1));
+
+    expect(send).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [calledUrl, init] = fetchMock.mock.calls[0] ?? [];
+    const parsed = new URL(String(calledUrl));
+    expect(parsed.origin + parsed.pathname).toBe("https://host.tail.ts.net/api/attachments");
+    expect(parsed.searchParams.get("id")).toBe("att-svg");
+    expect(init?.headers).toMatchObject({ Authorization: "Bearer apd_token" });
+    // Non-image files (including SVG) are forced to application/octet-stream
+    expect(createdBlobs[0]?.type).toBe("application/octet-stream");
+    expect(clicked[0]).toEqual({ href: "blob:mock-1", download: "diagram.svg" });
+  } finally {
+    sentHttp.dispose();
+  }
+  expect(revokeUrl).toHaveBeenCalledWith("blob:mock-1");
+
+  // Fallback to WS when HTTP fetch fails with CORS/network TypeError
+  fetchMock.mockRejectedValueOnce(new TypeError("CORS blocked"));
+  const sentFallback = mountSent(svgItem, send, {
+    getConfig: () => ({
+      endpointUrl: "http://127.0.0.1:43120/api/attachments",
+      headers: { "x-anyprojects-local-token": "apl_local" },
+    }),
+    markUnavailable,
+    fetch: fetchMock,
+  });
+  try {
+    const button = findOne(sentFallback.root, (n) => n.tag === "button");
+    (button.props.onClick as () => void)();
+    await vi.waitFor(() => expect(clicked).toHaveLength(2));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ op: "read", id: "att-svg", offset: 0 });
+    expect(markUnavailable).toHaveBeenCalledWith("http://127.0.0.1:43120/api/attachments");
+  } finally {
+    sentFallback.dispose();
+  }
+  expect(createUrl).toHaveBeenCalledTimes(2);
 });

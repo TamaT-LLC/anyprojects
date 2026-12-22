@@ -122,6 +122,8 @@ export interface MediaSessionManagerOptions {
   readonly maxVideoBytes?: number;
   readonly maxChunkBytes?: number;
   readonly autoLoadImageMaxBytes?: number;
+  readonly maxUncachedBlobUrls?: number;
+  readonly maxConcurrentChunkReads?: number;
 }
 
 interface TransferState {
@@ -140,6 +142,7 @@ interface TransferState {
   inFlight: Promise<MediaLoadOutcome> | null;
   progressListeners: Set<(progress: MediaLoadProgress) => void>;
   transcoded: boolean;
+  needsChunks: boolean;
 }
 
 interface CachedBlobEntry {
@@ -214,13 +217,24 @@ export function decodeBase64Url(input: string): Uint8Array {
   return bytes;
 }
 
+function toTightArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
 async function defaultVerifySha256(bytes: Uint8Array, expectedHex: string): Promise<boolean> {
   if (typeof globalThis.crypto?.subtle?.digest !== "function") {
     throw new Error("WebCrypto subtle.digest is unavailable for media SHA-256 verification.");
   }
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", copy.buffer);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", toTightArrayBuffer(bytes));
   const actual = new Uint8Array(digest);
   let hex = "";
   for (let i = 0; i < actual.length; i += 1) {
@@ -254,15 +268,23 @@ function createAbortError(): Error {
   return err;
 }
 
-function concatUint8Arrays(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
-  const actualTotal = chunks.reduce((sum, c) => sum + c.byteLength, 0);
-  const out = new Uint8Array(Math.max(totalBytes, actualTotal));
+function concatUint8Arrays(chunks: readonly Uint8Array[]): Uint8Array {
+  if (chunks.length === 1 && chunks[0]) {
+    return chunks[0];
+  }
+  let actualTotal = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    actualTotal += chunks[i]?.byteLength ?? 0;
+  }
+  const out = new Uint8Array(actualTotal);
   let offset = 0;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i];
+    if (!chunk) continue;
     out.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return offset === out.byteLength ? out : out.subarray(0, offset);
+  return out;
 }
 
 const activeSessions = new Set<MediaSessionManager>();
@@ -302,25 +324,45 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
   const maxVideoBytes = options.maxVideoBytes ?? MAX_MOBILE_VIDEO_BYTES;
   const maxChunkBytes = options.maxChunkBytes ?? MAX_E2EE_MEDIA_CHUNK_BYTES;
   const autoLoadImageMaxBytes = options.autoLoadImageMaxBytes ?? E2EE_AUTO_LOAD_IMAGE_MAX_BYTES;
+  const maxUncachedBlobUrls = Math.max(1, options.maxUncachedBlobUrls ?? 4);
+  const configuredMaxConcurrentChunkReads = Math.max(1, options.maxConcurrentChunkReads ?? 4);
 
   const revealedIds = new Set<string>();
+  const revealedDiffTokens = new Set<symbol>();
   const transfers = new Map<string, TransferState>();
   const imageCache = new Map<string, CachedBlobEntry>();
   let imageCacheBytes = 0;
   let activeVideoCache: CachedBlobEntry | null = null;
   let activeAudioCache: CachedBlobEntry | null = null;
-  const uncachedBlobUrls = new Set<string>();
+  const uncachedBlobUrls = new Map<string, string>();
+  const previewBlobUrls = new Set<string>();
   const mountedViews = new Set<MountedViewEntry>();
   const activeVideoMetadataCleanups = new Set<() => void>();
   let disposeGeneration = 0;
-  function createAsyncSemaphore(maxConcurrent: number): {
+  function createAsyncSemaphore(initialLimit: number): {
     readonly acquire: (signal: AbortSignal) => Promise<() => void>;
+    readonly getActive: () => number;
+    readonly getLimit: () => number;
+    readonly setLimit: (nextLimit: number) => void;
   } {
+    let maxConcurrent = Math.max(1, initialLimit);
     let active = 0;
     const waiters: Array<{
       readonly resolve: (release: () => void) => void;
       readonly cleanup: () => void;
     }> = [];
+
+    const drainWaiters = () => {
+      while (active < maxConcurrent && waiters.length > 0) {
+        const next = waiters.shift();
+        if (!next) {
+          break;
+        }
+        next.cleanup();
+        active += 1;
+        next.resolve(makeRelease());
+      }
+    };
 
     const makeRelease = (): (() => void) => {
       let released = false;
@@ -330,16 +372,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         }
         released = true;
         active = Math.max(0, active - 1);
-        while (active < maxConcurrent && waiters.length > 0) {
-          const next = waiters.shift();
-          if (!next) {
-            break;
-          }
-          next.cleanup();
-          active += 1;
-          next.resolve(makeRelease());
-          return;
-        }
+        drainWaiters();
       };
     };
 
@@ -370,6 +403,12 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
           waiters.push(entry);
         });
       },
+      getActive: () => active,
+      getLimit: () => maxConcurrent,
+      setLimit(nextLimit: number) {
+        maxConcurrent = Math.max(1, nextLimit);
+        drainWaiters();
+      },
     };
   }
 
@@ -379,8 +418,8 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
   const MAX_CONCURRENT_PREFER_MP4_OPENS = 2;
   const transferSemaphore = createAsyncSemaphore(MAX_CONCURRENT_E2EE_TRANSFERS);
   const preferMp4OpenSemaphore = createAsyncSemaphore(MAX_CONCURRENT_PREFER_MP4_OPENS);
+  const readChunkSemaphore = createAsyncSemaphore(configuredMaxConcurrentChunkReads);
   let directHttpAbortController = new AbortController();
-  let e2eeChunkReadChain: Promise<void> = Promise.resolve();
 
   function createAbortPromise(signal: AbortSignal): Promise<never> {
     if (signal.aborted) {
@@ -391,13 +430,13 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
     });
   }
 
-  function enqueueE2eeReadChunk<T>(fn: () => Promise<T>): Promise<T> {
-    const run = e2eeChunkReadChain.then(fn, fn);
-    e2eeChunkReadChain = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+  async function runPipelinedReadChunk<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+    const release = await readChunkSemaphore.acquire(signal);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   async function waitAbortableBackoff(attempt: number, signal: AbortSignal): Promise<void> {
@@ -449,6 +488,16 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
     } catch {
       // Ignore cleanup errors when closing an E2EE media transfer.
     }
+  }
+
+  function countChunkReadingTransfers(): number {
+    let count = 0;
+    for (const entry of transfers.values()) {
+      if (entry.needsChunks) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   function makeTransferKey(hostId: string, artifactId: string, sha256: string): string {
@@ -519,10 +568,34 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
       }
     }
     if (evictOldestImageIfNeeded(byteLength)) {
+      const staleUncached = uncachedBlobUrls.get(key);
+      if (staleUncached !== undefined) {
+        uncachedBlobUrls.delete(key);
+        if (staleUncached !== blobUrl) {
+          revokeObjectUrl(staleUncached);
+        }
+      }
       imageCache.set(key, { key, url: blobUrl, byteLength, mimeType });
       imageCacheBytes += byteLength;
     } else {
-      uncachedBlobUrls.add(blobUrl);
+      const prevUncached = uncachedBlobUrls.get(key);
+      if (prevUncached !== undefined) {
+        uncachedBlobUrls.delete(key);
+        if (prevUncached !== blobUrl) {
+          notifyViewsForKey(key);
+          revokeObjectUrl(prevUncached);
+        }
+      }
+      while (uncachedBlobUrls.size >= maxUncachedBlobUrls) {
+        const oldest = uncachedBlobUrls.entries().next().value;
+        if (!oldest) {
+          break;
+        }
+        uncachedBlobUrls.delete(oldest[0]);
+        notifyViewsForKey(oldest[0]);
+        revokeObjectUrl(oldest[1]);
+      }
+      uncachedBlobUrls.set(key, blobUrl);
     }
   }
 
@@ -577,6 +650,14 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
 
   function reveal(artifactId: string): void {
     revealedIds.add(artifactId);
+  }
+
+  function trackRevealedDiffMedia(): () => void {
+    const token = Symbol("revealed-diff-media");
+    revealedDiffTokens.add(token);
+    return () => {
+      revealedDiffTokens.delete(token);
+    };
   }
 
   function canAutoLoad(
@@ -737,42 +818,163 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                     outcome: { status: "error", message: "Media transfer disposed." },
                   };
                 }
-                const remaining = transfer.totalBytes - transfer.receivedOffset;
-                const requestLen = Math.min(maxChunkBytes, remaining);
-                let chunkAttempt = 0;
-                let chunk: MediaChunkResult | null = null;
-                while (chunk === null) {
-                  if (controller.signal.aborted || startGen !== disposeGeneration) {
-                    closeTransferSafely(transfer);
-                    return {
-                      done: true,
-                      outcome: { status: "error", message: "Media transfer disposed." },
-                    };
-                  }
-                  const activeTransferId = transfer.transferId;
-                  if (activeTransferId === null) {
-                    return { done: false };
-                  }
-                  const currentOffset = transfer.receivedOffset;
-                  try {
-                    chunk = await enqueueE2eeReadChunk(() => {
-                      if (controller.signal.aborted || startGen !== disposeGeneration) {
-                        throw createAbortError();
-                      }
-                      return Promise.race([
-                        options.readMediaChunk(activeTransferId, currentOffset, requestLen),
-                        abortPromise,
-                      ]);
-                    });
-                  } catch (readErr: unknown) {
-                    if (getErrorCode(readErr) === "TRANSFER_BUSY" && chunkAttempt < 3) {
-                      chunkAttempt += 1;
-                      await waitAbortableBackoff(chunkAttempt - 1, controller.signal);
-                      continue;
+                const activeTransferId = transfer.transferId;
+                if (activeTransferId === null) {
+                  return { done: false };
+                }
+
+                const passStartOffset = transfer.receivedOffset;
+                let nextScheduleOffset = transfer.receivedOffset;
+                let reachedEof = false;
+                let stopScheduling = false;
+                let firstError: unknown = null;
+                let hasError = false;
+                const completedByOffset = new Map<
+                  number,
+                  { readonly bytes: Uint8Array; readonly eof: boolean }
+                >();
+
+                const drainContiguousChunks = () => {
+                  while (true) {
+                    const readyChunk = completedByOffset.get(transfer.receivedOffset);
+                    if (!readyChunk) {
+                      break;
                     }
-                    throw readErr;
+                    completedByOffset.delete(transfer.receivedOffset);
+                    if (readyChunk.bytes.byteLength > 0) {
+                      transfer.chunks.push(readyChunk.bytes);
+                      transfer.receivedOffset += readyChunk.bytes.byteLength;
+                      notifyProgress();
+                    }
+                    if (readyChunk.eof) {
+                      reachedEof = true;
+                      stopScheduling = true;
+                      break;
+                    }
+                  }
+                };
+
+                const readSingleChunk = async (
+                  chunkOffset: number,
+                  requestLen: number,
+                ): Promise<void> => {
+                  let chunkAttempt = 0;
+                  let chunk: MediaChunkResult | null = null;
+                  while (chunk === null) {
+                    if (
+                      stopScheduling ||
+                      controller.signal.aborted ||
+                      startGen !== disposeGeneration
+                    ) {
+                      return;
+                    }
+                    let concurrentAtStart = false;
+                    try {
+                      const fetched = await runPipelinedReadChunk(controller.signal, () => {
+                        if (
+                          stopScheduling ||
+                          controller.signal.aborted ||
+                          startGen !== disposeGeneration
+                        ) {
+                          return Promise.resolve(null);
+                        }
+                        concurrentAtStart = readChunkSemaphore.getActive() > 1;
+                        return Promise.race([
+                          options.readMediaChunk(activeTransferId, chunkOffset, requestLen),
+                          abortPromise,
+                        ]);
+                      });
+                      if (fetched === null) {
+                        return;
+                      }
+                      chunk = fetched;
+                    } catch (readErr: unknown) {
+                      if (getErrorCode(readErr) === "TRANSFER_BUSY" && chunkAttempt < 3) {
+                        // Legacy 1-in-flight daemons reject pipelined reads with TRANSFER_BUSY:
+                        // dynamically downgrade to serial reads on this session and retry cleanly.
+                        if (concurrentAtStart && readChunkSemaphore.getLimit() > 1) {
+                          readChunkSemaphore.setLimit(1);
+                        }
+                        chunkAttempt += 1;
+                        await waitAbortableBackoff(chunkAttempt - 1, controller.signal);
+                        continue;
+                      }
+                      throw readErr;
+                    }
+                  }
+                  if (controller.signal.aborted || startGen !== disposeGeneration) {
+                    return;
+                  }
+                  if (chunk.offset !== chunkOffset) {
+                    throw new Error(
+                      `Chunk offset mismatch: expected ${chunkOffset}, got ${chunk.offset}`,
+                    );
+                  }
+                  const decoded = decodeBase64Url(chunk.dataBase64Url);
+                  if (decoded.byteLength === 0 && !chunk.eof) {
+                    throw new Error("Received empty media chunk before EOF.");
+                  }
+                  completedByOffset.set(chunkOffset, { bytes: decoded, eof: chunk.eof });
+                  drainContiguousChunks();
+                };
+
+                // Share the connection's 4-chunk pipeline fairly across concurrently active transfers
+                // so a multi-chunk video cannot starve small images, while ramping back to full
+                // concurrency as soon as other transfers finish.
+                const inFlightTasks = new Set<Promise<void>>();
+                const getPerTransferLimit = (): number => {
+                  const limit = readChunkSemaphore.getLimit();
+                  const activeTransfers = Math.max(
+                    1,
+                    Math.min(MAX_CONCURRENT_E2EE_TRANSFERS, countChunkReadingTransfers()),
+                  );
+                  return Math.max(1, Math.floor(limit / activeTransfers));
+                };
+                const launchAvailable = (): void => {
+                  const perTransferLimit = getPerTransferLimit();
+                  while (
+                    !stopScheduling &&
+                    !controller.signal.aborted &&
+                    startGen === disposeGeneration &&
+                    nextScheduleOffset < transfer.totalBytes &&
+                    inFlightTasks.size < perTransferLimit
+                  ) {
+                    const chunkOffset = nextScheduleOffset;
+                    const requestLen = Math.min(maxChunkBytes, transfer.totalBytes - chunkOffset);
+                    nextScheduleOffset += requestLen;
+                    let settled = false;
+                    let task: Promise<void> | null = null;
+                    task = (async () => {
+                      try {
+                        await readSingleChunk(chunkOffset, requestLen);
+                      } catch (err: unknown) {
+                        stopScheduling = true;
+                        if (!hasError) {
+                          hasError = true;
+                          firstError = err;
+                        }
+                      } finally {
+                        settled = true;
+                        if (task !== null) {
+                          inFlightTasks.delete(task);
+                        }
+                      }
+                    })();
+                    if (!settled) {
+                      inFlightTasks.add(task);
+                    }
+                  }
+                };
+
+                launchAvailable();
+                while (inFlightTasks.size > 0) {
+                  await Promise.race(inFlightTasks);
+                  if (!stopScheduling) {
+                    launchAvailable();
                   }
                 }
+                completedByOffset.clear();
+
                 if (controller.signal.aborted || startGen !== disposeGeneration) {
                   closeTransferSafely(transfer);
                   return {
@@ -780,26 +982,19 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                     outcome: { status: "error", message: "Media transfer disposed." },
                   };
                 }
-                if (chunk.offset !== transfer.receivedOffset) {
-                  throw new Error(
-                    `Chunk offset mismatch: expected ${transfer.receivedOffset}, got ${chunk.offset}`,
-                  );
+                if (hasError) {
+                  throw firstError;
                 }
-                const decoded = decodeBase64Url(chunk.dataBase64Url);
-                if (decoded.byteLength > 0) {
-                  transfer.chunks.push(decoded);
-                  transfer.receivedOffset += decoded.byteLength;
-                  notifyProgress();
-                }
-                if (chunk.eof) {
+                if (reachedEof) {
                   break;
                 }
-                if (decoded.byteLength === 0) {
-                  throw new Error("Received empty media chunk before EOF.");
+                if (transfer.receivedOffset === passStartOffset) {
+                  throw new Error("Media chunk transfer made no progress.");
                 }
               }
 
               closeTransferSafely(transfer);
+              transfer.needsChunks = false;
               completedChunks = true;
             } catch (err: unknown) {
               if (isConnectionLostError(err)) {
@@ -817,7 +1012,8 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
               return { done: false };
             }
 
-            const assembled = concatUint8Arrays(transfer.chunks, transfer.totalBytes);
+            const assembled = concatUint8Arrays(transfer.chunks);
+            transfer.chunks = [];
             const validHash = await verifySha256(assembled, transfer.expectedSha256);
             if (!validHash) {
               transfers.delete(transfer.key);
@@ -829,24 +1025,26 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                 },
               };
             }
-            if (controller.signal.aborted || startGen !== disposeGeneration) {
+            if (
+              controller.signal.aborted ||
+              startGen !== disposeGeneration ||
+              transfer.previewSignal?.aborted
+            ) {
               transfers.delete(transfer.key);
               return {
                 done: true,
                 outcome: { status: "error", message: "Media transfer disposed." },
               };
             }
-            const copy = new Uint8Array(assembled.byteLength);
-            copy.set(assembled);
-            const blob = new Blob([copy.buffer], { type: transfer.mimeType });
+            const blob = new Blob([toTightArrayBuffer(assembled)], { type: transfer.mimeType });
             const blobUrl = createObjectUrl(blob);
             if (transfer.previewSignal) {
               // プレビュー専用 URL をタイムラインのキャッシュと共有しない。
-              uncachedBlobUrls.add(blobUrl);
+              previewBlobUrls.add(blobUrl);
               transfer.previewSignal.addEventListener(
                 "abort",
                 () => {
-                  if (uncachedBlobUrls.delete(blobUrl)) revokeObjectUrl(blobUrl);
+                  if (previewBlobUrls.delete(blobUrl)) revokeObjectUrl(blobUrl);
                 },
                 { once: true },
               );
@@ -1029,6 +1227,9 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
 
     const hostId = getHostId();
     const previewSignal = loadOptions.previewSignal;
+    if (previewSignal?.aborted) {
+      return { status: "error", message: "Media transfer disposed." };
+    }
     const cacheKey = previewSignal
       ? `preview:${++previewSequence}`
       : makeTransferKey(hostId, artifact.id, artifact.sha256);
@@ -1064,6 +1265,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         inFlight: null,
         progressListeners: new Set(),
         transcoded: false,
+        needsChunks: true,
       };
       transfers.set(cacheKey, transfer);
       previewSignal?.addEventListener(
@@ -1173,6 +1375,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         inFlight: null,
         progressListeners: new Set(),
         transcoded: false,
+        needsChunks: true,
       };
       transfers.set(cacheKey, transfer);
     }
@@ -1297,6 +1500,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
     // Clear session-owned reveal flags and object-URL caches BEFORE notifying mounted views
     // so synchronous reactive callbacks observe wiped state (INV-MED-003).
     revealedIds.clear();
+    revealedDiffTokens.clear();
 
     for (const entry of imageCache.values()) {
       revokeObjectUrl(entry.url);
@@ -1312,10 +1516,15 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
       revokeObjectUrl(activeAudioCache.url);
       activeAudioCache = null;
     }
-    for (const url of uncachedBlobUrls) {
+    for (const url of uncachedBlobUrls.values()) {
       revokeObjectUrl(url);
     }
     uncachedBlobUrls.clear();
+    for (const url of previewBlobUrls) {
+      revokeObjectUrl(url);
+    }
+    previewBlobUrls.clear();
+    readChunkSemaphore.setLimit(configuredMaxConcurrentChunkReads);
 
     for (const view of Array.from(mountedViews)) {
       view.clearSrc();
@@ -1325,6 +1534,8 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
   return {
     isRevealed,
     reveal,
+    trackRevealedDiffMedia,
+    hasRevealedArtifacts: () => revealedIds.size > 0 || revealedDiffTokens.size > 0,
     canAutoLoad,
     loadArtifact,
     loadDiffBlob,
