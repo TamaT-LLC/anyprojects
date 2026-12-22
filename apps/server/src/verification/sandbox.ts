@@ -30,6 +30,7 @@ import {
 import { spawnWithShim } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
 import { createIsolatedGitEnv } from "../git/checkpoint.js";
+import { execGit } from "../git/git-command.js";
 import type { MediaCasStore } from "../media/cas-store.js";
 import {
   hashVerifiedFileForManifest,
@@ -220,12 +221,27 @@ export function buildSanitizedSandboxEnv(options: {
   const env: NodeJS.ProcessEnv = {};
 
   for (const baseKey of ["PATH", "LANG", "LC_ALL"] as const) {
-    const val = hostEnv[baseKey];
+    const val = baseKey === "PATH" ? (hostEnv.PATH ?? hostEnv.Path) : hostEnv[baseKey];
     if (typeof val === "string") {
       env[baseKey] = val;
     }
   }
 
+  if (process.platform === "win32") {
+    for (const key of [
+      "SystemRoot",
+      "WINDIR",
+      "ComSpec",
+      "PATHEXT",
+      "USERPROFILE",
+      "APPDATA",
+      "LOCALAPPDATA",
+    ]) {
+      const actual = Object.keys(hostEnv).find((name) => name.toLowerCase() === key.toLowerCase());
+      const value = actual && hostEnv[actual];
+      if (value !== undefined) env[key] = value;
+    }
+  }
   for (const key of options.envAllowlist ?? []) {
     if (!key || isSecretEnvKey(key)) {
       continue;
@@ -481,7 +497,7 @@ export async function materializeMergedTree(params: {
   readonly signal?: AbortSignal;
 }): Promise<void> {
   const repoPath = resolve(params.repoPath);
-  const gitCommonRes = await execFileAsync("git", ["rev-parse", "--git-common-dir"], {
+  const gitCommonRes = await execGit(["rev-parse", "--git-common-dir"], {
     cwd: repoPath,
     env: createIsolatedGitEnv(),
     ...(params.signal ? { signal: params.signal } : {}),
@@ -501,24 +517,20 @@ export async function materializeMergedTree(params: {
       GIT_DIR: realCommonDir,
       GIT_INDEX_FILE: tmpIdxPath,
     };
-    await execFileAsync("git", ["read-tree", params.mergedTreeHash], {
+    await execGit(["read-tree", params.mergedTreeHash], {
       cwd: repoPath,
       env,
       ...(params.signal ? { signal: params.signal } : {}),
     });
     // 統合ツリーや通常の検証ツリーに含まれる鍵を展開前に拒否する。
-    const protectedFiles = await execFileAsync(
-      "git",
-      ["ls-files", "-z", "--", ":(icase,glob)**/control.key"],
-      {
-        cwd: repoPath,
-        env,
-        ...(params.signal ? { signal: params.signal } : {}),
-      },
-    );
+    const protectedFiles = await execGit(["ls-files", "-z", "--", ":(icase,glob)**/control.key"], {
+      cwd: repoPath,
+      env,
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
     if (protectedFiles.stdout)
       throw new SandboxConfigurationError("protected_secret_path", SECRET_PATH_DENIAL);
-    await execFileAsync("git", ["checkout-index", "-a", "-f", `--prefix=${realTargetDir}/`], {
+    await execGit(["checkout-index", "-a", "-f", `--prefix=${realTargetDir}/`], {
       cwd: repoPath,
       env,
       ...(params.signal ? { signal: params.signal } : {}),

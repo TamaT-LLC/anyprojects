@@ -12,6 +12,13 @@ export function defaultVerifyRoot(
   env: NodeJS.ProcessEnv,
   platform = process.platform,
 ): string {
+  if (platform === "win32")
+    return join(
+      env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"),
+      "anyprojects-cache",
+      "verify",
+      scope.slice(0, 16),
+    );
   const base =
     platform === "linux"
       ? join(

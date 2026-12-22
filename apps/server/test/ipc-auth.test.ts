@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { authenticateClient } from "@anyprojects/contracts/ipc-auth";
@@ -15,12 +16,16 @@ import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import { loadOrCreateControlSecret } from "../src/security/control-secret.js";
 import { SECRET_PATH_DENIAL } from "../src/security/secret-paths.js";
 
+const windows = process.platform === "win32";
+const posix = it.skipIf(windows);
 let dir: string;
 let path: string;
 const cleanups: Array<() => Promise<unknown>> = [];
 beforeEach(async () => {
-  dir = await mkdtemp("/tmp/ap-auth-");
-  path = join(dir, "test.sock");
+  dir = await mkdtemp(windows ? join(tmpdir(), "ap-auth-") : "/tmp/ap-auth-");
+  path = windows
+    ? `\\\\.\\pipe\\ap-auth-${randomBytes(16).toString("hex")}`
+    : join(dir, "test.sock");
 });
 afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
@@ -86,13 +91,16 @@ it("鍵は同時起動・再起動で共有し、不正な権限やリンク・�
   expect(a.equals(b)).toBe(true);
   expect(await loadOrCreateControlSecret(dir)).toEqual(a);
   const key = join(dir, "secrets/control.key");
-  expect((await stat(key)).mode & 0o777).toBe(0o600);
-  await chmod(key, 0o644);
-  await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
-  await chmod(key, 0o600);
+  if (!windows) {
+    expect((await stat(key)).mode & 0o777).toBe(0o600);
+    await chmod(key, 0o644);
+    await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
+    await chmod(key, 0o600);
+  }
   await writeFile(key, "!".repeat(64));
   await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
   await unlink(key);
+  if (windows) return;
   await symlink("missing", key);
   await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
 });
@@ -117,7 +125,7 @@ it("信頼済みでも鍵と secrets ディレクトリの参照を許可しな�
   ).not.toThrow();
 });
 
-it("編集本文や検索パターンに鍵名や絶対パスが含まれても、対象パスだけを判定する", async () => {
+posix("編集本文や検索パターンに鍵名や絶対パスが含まれても、対象パスだけを判定する", async () => {
   const secretsDir = join(dir, "secrets");
   const worktreePath = join(dir, "worktrees", "worker");
   const key = join(secretsDir, "control.key");
@@ -180,7 +188,7 @@ it("成果物とマニフェストは鍵を読み込む前に保護理由を返�
   ).toMatchObject({ ok: false, message: SECRET_PATH_DENIAL });
   await expect(computeLiveWorkspaceManifest(dir)).rejects.toThrow(SECRET_PATH_DENIAL);
   const link = join(dir, "linked");
-  await symlink(join(dir, "secrets"), link);
+  await symlink(join(dir, "secrets"), link, "junction");
   await expect(computeLiveWorkspaceManifest(link, dir)).rejects.toThrow(SECRET_PATH_DENIAL);
   const worktree = join(dir, "worker");
   await mkdir(worktree);
@@ -188,7 +196,7 @@ it("成果物とマニフェストは鍵を読み込む前に保護理由を返�
   expect((await computeLiveWorkspaceManifest(worktree, dir)).fileCount).toBe(1);
 });
 
-it("同じ POSIX サーバーで認証済み接続と旧クライアントの要求を処理する", async () => {
+posix("同じ POSIX サーバーで認証済み接続と旧クライアントの要求を処理する", async () => {
   const key = await loadOrCreateControlSecret(dir);
   await start("control", "linux", 5000, key);
   for (const legacy of [true, false]) {

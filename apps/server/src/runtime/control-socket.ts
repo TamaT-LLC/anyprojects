@@ -390,7 +390,7 @@ export class ControlSocketServer {
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(sockPath, () => {
+      server.listen({ path: sockPath, exclusive: true }, () => {
         server.off("error", reject);
         resolve();
       });

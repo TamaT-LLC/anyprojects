@@ -4,6 +4,7 @@ import {
   type MediaTicketTarget,
   maxBytesForMediaKind,
 } from "./media.js";
+import { isAbsolutePreviewPath } from "./windows-path.js";
 export const MAX_SHARED_FILE_BYTES = 12 * 1024;
 export const SHARED_FILE_GRACE_MS = 30_000;
 export const SHARED_FILE_LEASE_MS = 5 * 60_000;
@@ -145,7 +146,12 @@ export function isMediaTicketTarget(value: unknown): value is MediaTicketTarget 
     );
   if (t.preferMp4 !== undefined && typeof t.preferMp4 !== "boolean") return false;
   if (t.kind === "artifact") return validId(t.artifactId);
-  return t.kind === "project_file" && isId(t.projectId) && isPath(t.path) && t.path.startsWith("/");
+  return (
+    t.kind === "project_file" &&
+    isId(t.projectId) &&
+    isPath(t.path) &&
+    isAbsolutePreviewPath(t.path)
+  );
 }
 
 function isPreviewArtifact(value: unknown): value is MediaArtifact {
@@ -204,7 +210,7 @@ export function isFilePreviewResult(value: unknown): value is FilePreviewResult 
       const f = data.file as Record<string, unknown>;
       return (
         isPath(f.path) &&
-        f.path.startsWith("/") &&
+        isAbsolutePreviewPath(f.path) &&
         isPath(f.relativePath) &&
         !f.relativePath.startsWith("/") &&
         typeof f.text === "string" &&

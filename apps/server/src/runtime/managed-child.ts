@@ -49,6 +49,7 @@ export function defaultChildSpawner(
   options: ChildSpawnerOptions,
 ): ManagedChildProcess {
   return spawn(command, [...args], {
+    windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
     env: options.env,
   });

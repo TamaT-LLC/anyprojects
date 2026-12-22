@@ -130,10 +130,15 @@ it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ�
     });
     const outside = join(data, "outside");
     await writeFile(outside, "private");
-    await symlink(outside, join(root, "link"));
-    await symlink(data, join(root, "escape"));
+    if (process.platform !== "win32") await symlink(outside, join(root, "link"));
+    await symlink(data, join(root, "escape"), "junction");
     for (const path of [
       outside,
+      "//server/share/file",
+      "\\\\?\\UNC\\host\\share",
+      join(root, ".env::$DATA"),
+      join(root, ".env."),
+      join(root, "NUL.txt"),
       `${root}/../outside`,
       join(root, "link"),
       join(root, "escape", "outside"),

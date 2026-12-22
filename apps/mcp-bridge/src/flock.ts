@@ -91,6 +91,7 @@ export async function acquireFileLock(
 
   const helper = spawn(shimPath, ["--flock", absLockPath, "--owner-pid", String(ownerPid)], {
     detached: false,
+    windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
 

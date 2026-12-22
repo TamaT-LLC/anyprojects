@@ -44,3 +44,25 @@ describe("Linux UDS", () => {
       expect(parseDaemonEndpoints(raw)).toBeNull();
   });
 });
+
+it("Windows の同一世代のローカル Named Pipe ペアだけを受け付ける", () => {
+  const prefix = "\\\\.\\pipe\\anyprojects-0123456789ab-0123456789abcdef-";
+  const data = {
+    version: 1,
+    pid: 123,
+    epoch: "e",
+    controlSocketPath: `${prefix}control`,
+    mcpSocketPath: `${prefix}mcp`,
+    updatedAt: 1,
+    tempSocketDir: null,
+  };
+  expect(parseDaemonEndpoints(JSON.stringify(data))).toEqual(data);
+  for (const mcpSocketPath of [
+    "/mcp.sock",
+    `${prefix}control`,
+    `${prefix.replace("0123", "4567")}mcp`,
+    `${prefix.replace(".", "host")}mcp`,
+  ]) {
+    expect(parseDaemonEndpoints(JSON.stringify({ ...data, mcpSocketPath }))).toBeNull();
+  }
+});

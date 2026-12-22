@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { lstat, mkdtemp, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
@@ -115,27 +115,62 @@ export async function prepareLinuxEndpoints(
       ...options,
       fileName: MCP_SOCKET_FILE_NAME,
     }).socketPath;
-    const publish = async () => {
-      const record: DaemonEndpointsRecord = {
-        version: 1,
-        pid: process.pid,
-        epoch,
-        controlSocketPath,
-        mcpSocketPath,
-        tempSocketDir,
-        updatedAt: Date.now(),
-      };
-      const tmp = `${file}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(tmp, JSON.stringify(record), { mode: 0o600, flag: "wx" });
-        await rename(tmp, file);
-      } finally {
-        await rm(tmp, { force: true });
-      }
-    };
+    const publish = publishEndpoints(file, epoch, controlSocketPath, mcpSocketPath, tempSocketDir);
     return { controlSocketPath, mcpSocketPath, publish, cleanup };
   } catch (error) {
     await cleanup();
     throw error;
   }
+}
+
+function publishEndpoints(
+  file: string,
+  epoch: string,
+  controlSocketPath: string,
+  mcpSocketPath: string,
+  tempSocketDir: string | null,
+) {
+  return async () => {
+    const record: DaemonEndpointsRecord = {
+      version: 1,
+      pid: process.pid,
+      epoch,
+      controlSocketPath,
+      mcpSocketPath,
+      tempSocketDir,
+      updatedAt: Date.now(),
+    };
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(record), { mode: 0o600, flag: "wx" });
+      await rename(tmp, file);
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  };
+}
+
+export async function prepareWindowsEndpoints(
+  dataDir: string,
+  epoch: string,
+  serverLock: FileLockHandle,
+  scope: string,
+) {
+  if (serverLock.released || serverLock.lockPath !== join(dataDir, "server.lock"))
+    throw new Error("Missing server.lock");
+  const file = daemonEndpointsPath({ dataDir });
+  await ensurePrivateDir(dirname(file));
+  if (!(await lstat(dirname(file))).isDirectory()) throw new Error("Invalid endpoint directory");
+  await rm(file, { force: true });
+  const prefix = `\\\\.\\pipe\\anyprojects-${scope.slice(0, 12)}-${randomBytes(8).toString("hex")}`;
+  const controlSocketPath = `${prefix}-control`;
+  const mcpSocketPath = `${prefix}-mcp`;
+  return {
+    controlSocketPath,
+    mcpSocketPath,
+    publish: publishEndpoints(file, epoch, controlSocketPath, mcpSocketPath, null),
+    async cleanup(crash = false) {
+      if (!crash) await rm(file, { force: true });
+    },
+  };
 }

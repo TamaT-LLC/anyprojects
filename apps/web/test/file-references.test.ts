@@ -77,3 +77,22 @@ describe("chat file references", () => {
     ).toBeNull();
   });
 });
+
+it("Windows の file URL とドライブ付きリポジトリを端末 OS に依存せず照合する", () => {
+  const file = parseLocalFileReference("file:///C:/Users/alice/repo/src/index.ts#L10");
+  expect(file).toEqual({ path: "C:/Users/alice/repo/src/index.ts", line: "L10" });
+  const resolve = createGithubFileResolver(
+    [{ ...repo, rootPath: "c:\\Users\\alice\\repo" }],
+    [pull],
+  );
+  if (!file) throw new Error("missing file");
+  expect(resolve(file)).toBe("https://github.com/tamat-llc/anyprojects/blob/HEAD/src/index.ts#L10");
+  for (const href of [
+    "file:////attacker/share",
+    "file://attacker/share",
+    "file:///C:/repo/.env%20",
+    "file:///C:/repo/NUL.txt",
+    "file:///C:/repo/.env::$DATA",
+  ])
+    expect(parseLocalFileReference(href)).toBeNull();
+});

@@ -1,7 +1,11 @@
 import { spawn } from "node:child_process";
 import type { EngineCaps, EngineId } from "@anyprojects/contracts";
 import { deriveEngineCaps } from "./caps.js";
-import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
+import {
+  type EngineSpawnSpec,
+  getDefaultEngineSpawnSpec,
+  resolveEngineSpawnSpec,
+} from "./specs.js";
 import {
   attachNdjsonLineSplitter,
   classifyAcpStdoutLine,
@@ -31,7 +35,9 @@ export async function probeEngineInitialize(
     readonly maxStdoutLineLength?: number;
   },
 ): Promise<EngineProbeReport> {
-  const spec = options?.spec ?? getDefaultEngineSpawnSpec(engine);
+  const spec = options?.spec
+    ? resolveEngineSpawnSpec(options.spec)
+    : getDefaultEngineSpawnSpec(engine);
   const timeoutMs = options?.timeoutMs ?? 8000;
   const maxStdoutLineLength = options?.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
   const startedAt = Date.now();
@@ -43,8 +49,9 @@ export async function probeEngineInitialize(
     let nonJsonLineCount = 0;
 
     const child = spawn(spec.command, [...spec.args], {
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env },
+      env: { ...process.env, ...spec.env },
     });
 
     const stderrChunks: string[] = [];

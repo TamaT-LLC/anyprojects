@@ -738,7 +738,7 @@ export class UdsMcpServer {
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(this.sockPath, () => {
+      server.listen({ path: this.sockPath, exclusive: true }, () => {
         server.off("error", reject);
         resolve();
       });

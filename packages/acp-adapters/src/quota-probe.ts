@@ -8,7 +8,12 @@ import {
   type EngineQuotaSource,
   inferQuotaPoolModelHint,
 } from "@anyprojects/contracts";
-import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
+import {
+  type EngineSpawnSpec,
+  getDefaultEngineSpawnSpec,
+  resolveEngineSpawnSpec,
+  resolveWindowsCommand,
+} from "./specs.js";
 import {
   attachNdjsonLineSplitter,
   classifyAcpStdoutLine,
@@ -47,10 +52,16 @@ export async function execCliUsageCommand(
       readonly signal: NodeJS.Signals | null;
     } | null = null;
 
-    const child = spawn(command, [...args], {
+    const bin =
+      process.platform === "win32"
+        ? resolveWindowsCommand(command)
+        : { command, args: [], env: undefined };
+    if (!bin) throw new Error(`Executable not found: ${command}`);
+    const child = spawn(bin.command, [...bin.args, ...args], {
+      windowsHide: true,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env },
+      env: { ...process.env, ...bin.env },
       ...(useProcessGroup ? { detached: true } : {}),
     });
 
@@ -738,7 +749,9 @@ async function probeAcpEngineQuota(
     readonly maxStdoutLineLength?: number;
   },
 ): Promise<EngineQuotaProbeResult> {
-  const baseSpec = options?.spec ?? getDefaultEngineSpawnSpec(engine);
+  const baseSpec = options?.spec
+    ? resolveEngineSpawnSpec(options.spec)
+    : getDefaultEngineSpawnSpec(engine);
   const spec: EngineSpawnSpec =
     options?.spec === undefined &&
     engine === "antigravity" &&
@@ -760,9 +773,10 @@ async function probeAcpEngineQuota(
     let detectedPlanLabel: string | null = null;
 
     const child = spawn(spec.command, [...spec.args], {
+      windowsHide: true,
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env },
+      env: { ...process.env, ...spec.env },
       ...(useProcessGroup ? { detached: true } : {}),
     });
 

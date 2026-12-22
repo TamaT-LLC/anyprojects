@@ -120,3 +120,31 @@ describe("Linux /proc", () => {
     }
   });
 });
+
+it.runIf(process.platform === "win32")(
+  "同じハンドルで開始時刻を再検査し、再利用された PID を停止しない",
+  async () => {
+    const { spawn, spawnSync } = await import("node:child_process");
+    const { resolveProcessShimPath } = await import("../src/shim.js");
+    const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    try {
+      if (!child.pid) throw new Error("起動失敗");
+      const start = getProcessStartTimeSync(child.pid);
+      expect(start).toMatch(/^win32:\d+$/);
+      expect(await getProcessStartTime(child.pid)).toBe(start);
+      const kill = (expected: string) =>
+        spawnSync(resolveProcessShimPath(), ["--kill-verified", String(child.pid), expected], {
+          windowsHide: true,
+        }).status;
+      expect(kill("win32:0")).toBe(4);
+      expect((await inspectProcess(child.pid))?.startTime).toBe(start);
+      expect(kill(start)).toBe(0);
+      expect(await inspectProcess(child.pid)).toBeNull();
+    } finally {
+      child.kill();
+    }
+  },
+);

@@ -22,7 +22,12 @@ import {
   parseTimestampMs,
 } from "./quota-probe.js";
 import type { EngineSpawnStagger } from "./spawn-stagger.js";
-import { buildEngineSpawnSpec, type EngineSpawnOptions, type EngineSpawnSpec } from "./specs.js";
+import {
+  buildEngineSpawnSpec,
+  type EngineSpawnOptions,
+  type EngineSpawnSpec,
+  resolveEngineSpawnSpec,
+} from "./specs.js";
 import {
   attachNdjsonLineSplitter,
   classifyAcpStdoutLine,
@@ -1131,6 +1136,7 @@ function defaultProcessSpawner(
   cwd: string,
 ): ChildProcess {
   return spawn(spec.command, [...spec.args], {
+    windowsHide: true,
     cwd,
     env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -1198,8 +1204,13 @@ export class AcpSessionClient {
   public constructor(options: AcpSessionClientOptions) {
     this.engine = options.engine;
     this.cwd = options.cwd;
-    this.spec = options.spec ?? buildEngineSpawnSpec(options.engine, options.spawnOptions);
-    this.env = options.env ? { ...process.env, ...options.env } : { ...process.env };
+    const searchEnv = {
+      PATH: options.env?.PATH ?? options.env?.Path ?? process.env.PATH ?? process.env.Path ?? "",
+    };
+    this.spec = options.spec
+      ? resolveEngineSpawnSpec(options.spec, searchEnv)
+      : buildEngineSpawnSpec(options.engine, options.spawnOptions, searchEnv);
+    this.env = { ...process.env, ...options.env, ...this.spec.env };
     this.spawner = options.spawner ?? defaultProcessSpawner;
     this.spawnStagger = options.spawnStagger;
     this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.1.1" };

@@ -1,17 +1,26 @@
 import { createHash } from "node:crypto";
-import { type BigIntStats, constants } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, relative } from "node:path";
 import {
   type FilePreviewAction,
   type FilePreviewResult,
   isHidden,
+  isUnsafeWindowsPath,
   MAX_DIRECT_FILE_PREVIEW_BYTES,
   type MediaArtifact,
+  normalizeDrivePath,
 } from "@anyprojects/contracts";
 import type { MainDb } from "../db/main-db.js";
 import { isCurrentLocalFolder } from "../git/worktree.js";
 import { detectVerifiedMediaMime, extractImageDimensionsFromBuffer } from "../media/magic-mime.js";
+import {
+  checkWindowsParents,
+  insideRoot,
+  previewOpenFlags,
+  protectedSegment,
+  samePreviewFile,
+} from "../media/preview-path.js";
 import { resolveThreadTrustLevel } from "../orchestrator/evidence.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import { isWithinDirectory } from "../security/secret-paths.js";
@@ -36,19 +45,14 @@ function hasUntrustedFolderWriter(state: PreviewState, projectId: string, repoId
   return false;
 }
 
-function protectedSegment(segment: string) {
-  const name = segment.toLowerCase();
-  return (
-    [".git", ".ssh", ".aws", ".gnupg", ".npmrc", ".netrc", ".pypirc"].includes(name) ||
-    (/^\.env(?:\.|$)/.test(name) && !/^\.env\.(example|sample|template)$/.test(name)) ||
-    /\.(pem|key|p8|p12|pfx|jks|keystore|token|db|sqlite.*)$/.test(name) ||
-    /^id_(rsa|ed25519|ecdsa)/.test(name) ||
-    /(credentials|service-account|secret).*\.json$/.test(name)
-  );
+function rootName(path: string) {
+  return normalizeDrivePath(path).replace(/\/+$/, "");
 }
 
 async function exists(path: string) {
+  if (isUnsafeWindowsPath(path)) return false;
   try {
+    await checkWindowsParents(path);
     await lstat(path);
     return true;
   } catch (error) {
@@ -62,8 +66,10 @@ async function resolveTarget(
   { projectId, path }: OpenAction,
   dataDir: string | undefined,
 ) {
-  const repos = Object.values(state.repositories).filter((repo) => repo.projectId === projectId);
-  const managed = dataDir && `${join(dataDir, "worktrees", projectId)}/`;
+  const repos = Object.values(state.repositories).filter(
+    (repo) => repo.projectId === projectId && !isUnsafeWindowsPath(repo.rootPath),
+  );
+  const managed = dataDir && `${normalizeDrivePath(join(dataDir, "worktrees", projectId))}/`;
   const trees = Object.values(state.worktrees).filter(
     (tree) => state.repositories[tree.repoId]?.projectId === projectId,
   );
@@ -72,7 +78,7 @@ async function resolveTarget(
     if (!slot || !parts.length) return missing;
     const relativePath = parts.join("/");
     const coordinator = slot.startsWith("coordinator-ro-");
-    const tree = trees.find((t) => t.worktreePath === managed + slot);
+    const tree = trees.find((t) => rootName(t.worktreePath) === managed + slot);
     if (coordinator || !(await exists(path))) {
       const owner = state.threads[slot];
       const repoId = coordinator
@@ -88,7 +94,7 @@ async function resolveTarget(
       const threadId =
         tree?.threadId ??
         (owner?.projectId === projectId && owner.role === "worker" ? slot : undefined);
-      return { root, relativePath, threadId };
+      return { root: rootName(root), relativePath, threadId };
     }
     if (!tree || isHidden(state.threads[tree.threadId])) return missing;
   }
@@ -102,14 +108,15 @@ async function resolveTarget(
     ...repos.map((repo) => repo.rootPath),
   ];
   const root = roots
-    .map((r) => r.replace(/\/+$/, ""))
+    .map(rootName)
     .sort((a, b) => b.length - a.length)
     .find((r) => r && path.startsWith(`${r}/`));
-  if (!root) return trees.some((t) => path.startsWith(`${t.worktreePath}/`)) ? missing : null;
+  if (!root)
+    return trees.some((t) => path.startsWith(`${rootName(t.worktreePath)}/`)) ? missing : null;
   return {
     root,
     relativePath: path.slice(root.length + 1),
-    threadId: trees.find((t) => t.worktreePath.replace(/\/+$/, "") === root)?.threadId,
+    threadId: trees.find((t) => rootName(t.worktreePath) === root)?.threadId,
   };
 }
 
@@ -286,10 +293,12 @@ export async function readProjectFile(
   | Extract<FilePreviewResult, { kind: "direct" | "unavailable" }>
   | { kind: "media"; artifact: MediaArtifact; file: ProjectMediaFile | null }
 > {
-  const { path } = action;
-  const parts = path.slice(1).split("/");
+  const path = normalizeDrivePath(action.path);
+  const windows = process.platform === "win32";
+  const parts = path.slice(windows ? 3 : 1).split("/");
   if (
-    !path.startsWith("/") ||
+    isUnsafeWindowsPath(path) ||
+    (windows ? !/^[A-Z]:\//.test(path) : !path.startsWith("/")) ||
     path.length > 4096 ||
     /[\\\p{Cc}\p{Cs}]/u.test(path) ||
     parts.some((p) => !p || p === "." || p === "..")
@@ -297,7 +306,8 @@ export async function readProjectFile(
     return forbidden;
   if (parts.some(protectedSegment)) return { kind: "unavailable", reason: "protected" };
   try {
-    const match = await resolveTarget(state, action, dataDir);
+    if (dataDir && isUnsafeWindowsPath(dataDir)) return forbidden;
+    const match = await resolveTarget(state, { ...action, path }, dataDir);
     if (!match) return { kind: "unavailable", reason: "outside_project" };
     if ("kind" in match) return match;
     const { root, relativePath, threadId } = match;
@@ -305,39 +315,41 @@ export async function readProjectFile(
       (repo) =>
         repo.projectId === action.projectId &&
         repo.kind === "folder" &&
-        repo.rootPath.replace(/\/+$/, "") === root.replace(/\/+$/, ""),
+        rootName(repo.rootPath) === root,
     );
+    await checkWindowsParents(root);
     if (folder?.checkoutIdentity && !isCurrentLocalFolder(folder)) return forbidden;
-    if ((await lstat(root)).isSymbolicLink()) return forbidden;
+    if (isUnsafeWindowsPath(root) || (await lstat(root)).isSymbolicLink()) return forbidden;
     const rootReal = await realpath(root);
     const candidate = join(rootReal, relativePath);
     if (dataDir && isWithinDirectory(candidate, join(await realpath(dataDir), "secrets")))
       return { kind: "unavailable", reason: "protected" };
+    await checkWindowsParents(candidate, rootReal);
     const before = await lstat(candidate, { bigint: true });
-    if (!before.isFile() || before.nlink !== 1n || (await realpath(candidate)) !== candidate)
+    if (
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      relative(candidate, await realpath(candidate)) !== ""
+    )
       return forbidden;
-    const fh = await open(
-      candidate,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
+    const fh = await open(candidate, previewOpenFlags);
     let handedOff = false;
     try {
       const actual = await realpath(candidate);
       if (
-        !actual.startsWith(`${rootReal}/`) ||
-        actual !== candidate ||
-        actual.split("/").some(protectedSegment)
+        !insideRoot(rootReal, actual) ||
+        relative(candidate, actual) !== "" ||
+        isUnsafeWindowsPath(actual) ||
+        normalizeDrivePath(actual).split("/").some(protectedSegment)
       )
         return forbidden;
       const stat = await fh.stat({ bigint: true });
-      const check = await lstat(actual, { bigint: true });
+      const check = await lstat(candidate, { bigint: true });
       if (
-        !stat.isFile() ||
         stat.nlink !== 1n ||
-        stat.dev !== before.dev ||
-        stat.ino !== before.ino ||
-        stat.dev !== check.dev ||
-        stat.ino !== check.ino
+        check.nlink !== 1n ||
+        !samePreviewFile(stat, before) ||
+        !samePreviewFile(stat, check)
       )
         return forbidden;
       const size = Number(stat.size);
@@ -358,12 +370,12 @@ export async function readProjectFile(
         );
         if (!metadata) return unsupported;
         const tree = Object.values(state.worktrees).find(
-          (t) => t.worktreePath === root && t.threadId === threadId,
+          (t) => rootName(t.worktreePath) === root && t.threadId === threadId,
         );
         const repoId =
           tree?.repoId ??
           Object.values(state.repositories).find(
-            (r) => r.projectId === action.projectId && r.rootPath.replace(/\/+$/, "") === root,
+            (r) => r.projectId === action.projectId && rootName(r.rootPath) === root,
           )?.id ??
           null;
         const id =
