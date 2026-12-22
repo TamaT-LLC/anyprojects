@@ -127,6 +127,30 @@ export function buildHost(tmp) {
   }
   throw new AggregateError(failures, "Windows ホストをビルドできません");
 }
+
+export function windowsPackagerOptions({ dir, version, arch, tmp }) {
+  return {
+    dir,
+    name: "AnyProjects",
+    executableName: "AnyProjects",
+    appVersion: version,
+    electronVersion,
+    tmpdir: tmp,
+    platform: "win32",
+    win32metadata: {
+      CompanyName: "TamaT, LLC",
+      FileDescription: "AnyProjects",
+      OriginalFilename: "AnyProjects.exe",
+      ProductName: "AnyProjects",
+      InternalName: "AnyProjects",
+    },
+    arch,
+    asar: false,
+    prune: false,
+    out: path.join(tmp, "out"),
+  };
+}
+
 async function main({ arch, installer }) {
   if (process.platform !== "win32" || process.arch !== arch)
     throw new Error("Run on a matching Windows host");
@@ -143,19 +167,7 @@ async function main({ arch, installer }) {
     const dir = path.join(tmp, "app");
     const version = await stageDesktop(run, tmp, dir, "win32", rebuildSqlite(tmp, arch));
     const script = installerScript(version, arch);
-    const [output] = await packager({
-      dir,
-      name: "AnyProjects",
-      executableName: "AnyProjects",
-      appVersion: version,
-      electronVersion,
-      tmpdir: tmp,
-      platform: "win32",
-      arch,
-      asar: false,
-      prune: false,
-      out: path.join(tmp, "out"),
-    });
+    const [output] = await packager(windowsPackagerOptions({ dir, version, arch, tmp }));
     const root = path.join(tmp, "AnyProjects");
     renameSync(output, root);
     assertCleanSymlinks(root);

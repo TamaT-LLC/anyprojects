@@ -4,7 +4,12 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildHost, windowsOptions, installerScript } from "./package-win.mjs";
+import {
+  buildHost,
+  installerScript,
+  windowsOptions,
+  windowsPackagerOptions,
+} from "./package-win.mjs";
 import { windowsAdapterBins, REQUIRED_ACP_BINS } from "./package-desktop.mjs";
 
 test("Windows の対象とユーザー別セットアップ", () => {
@@ -29,6 +34,27 @@ test("Windows の対象とユーザー別セットアップ", () => {
   ])
     assert.ok(iss.includes(expected));
 });
+
+test("Windows の実行ファイル情報は package.json の author に依存しない", async () => {
+  const { getMetadataFromPackageJSON } = await import(
+    new URL("./infer.js", import.meta.resolve("@electron/packager"))
+  );
+  const tmp = mkdtempSync(path.join(tmpdir(), "win metadata "));
+  try {
+    const opts = windowsPackagerOptions({ dir: tmp, version: "1.2.3", arch: "x64", tmp });
+    assert.deepEqual(await getMetadataFromPackageJSON(["win32"], opts, tmp), {});
+    assert.deepEqual(opts.win32metadata, {
+      CompanyName: "TamaT, LLC",
+      FileDescription: "AnyProjects",
+      OriginalFilename: "AnyProjects.exe",
+      ProductName: "AnyProjects",
+      InternalName: "AnyProjects",
+    });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("ACP パッケージの bin を維持し、同梱 Electron だけで起動する", () => {
   const modules = mkdtempSync(path.join(tmpdir(), "win adapters "));
   try {
