@@ -5,6 +5,7 @@ import { connect, createServer, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
 import { authenticateClient } from "@anyprojects/contracts/ipc-auth";
 import { forwardUdsRequest, PersistentUdsTransport } from "@anyprojects/mcp-bridge/cli";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -105,18 +106,27 @@ it("鍵は同時起動・再起動で共有し、不正な権限やリンク・�
   await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
 });
 
+function shellPolicy(
+  command: string,
+  secretsDir: string,
+  options: { worktreePath?: string; cwd?: string; toolCwd?: string } = {},
+) {
+  return evaluatePermissionPolicy({
+    role: "worker",
+    toolName: "shell",
+    toolKind: "execute",
+    worktreePath: options.worktreePath ?? dir,
+    trustLevel: "trusted",
+    permissionMode: "auto_trusted",
+    rawInput: { command, cwd: options.cwd },
+    ...(options.toolCwd ? { toolCwd: options.toolCwd } : {}),
+    secretsDir,
+  });
+}
+
 it("信頼済みでも鍵と secrets ディレクトリの参照を許可しない", () => {
   const check = (command: string, secretsDir: string, worktreePath = dir) => {
-    const outcome = evaluatePermissionPolicy({
-      role: "worker",
-      toolName: "shell",
-      toolKind: "execute",
-      worktreePath,
-      trustLevel: "trusted",
-      permissionMode: "auto_trusted",
-      rawInput: { command },
-      secretsDir,
-    });
+    const outcome = shellPolicy(command, secretsDir, { worktreePath });
     expect([command, outcome]).toEqual([command, "deny_secret"]);
   };
   for (const command of ["cat control.key", "ls /data/secrets", "cat /data/secrets/other"]) {
@@ -136,6 +146,43 @@ it("信頼済みでも鍵と secrets ディレクトリの参照を許可しな�
   expect(() =>
     validateUdsSocketPathLength(`\\\\.\\pipe\\${"a".repeat(256)}`, "linux"),
   ).not.toThrow();
+});
+
+it("file URL の参照先を復号し、鍵と secrets 配下を保護する", () => {
+  for (const command of [
+    "curl file:///data/secrets/other",
+    "curl file:///data/%73ecrets/other",
+    "curl file:///elsewhere/control.key",
+    "curl file:///data%2Fsecrets/other",
+    "curl FILE:///C:/elsewhere/control%2Ekey",
+  ]) {
+    expect(shellPolicy(command, "/data/secrets"), command).toBe("deny_secret");
+  }
+  const secrets = join(dir, "private data", "secrets");
+  const url = pathToFileURL(join(secrets, "other")).href;
+  expect(shellPolicy(`curl --url=${url}`, secrets)).toBe("deny_secret");
+  expect(shellPolicy("curl file:///data/secrets-public/other", "/data/secrets")).toBe("auto_allow");
+  expect(shellPolicy("curl https://example.com/control.key", secrets)).toBe("auto_allow");
+});
+
+it.runIf(windows)("MSYS の cwd を cd・入力・toolCwd から後続の相対パスへ引き継ぐ", () => {
+  const secrets = "C:\\data\\secrets";
+  const command = "cat secrets/other";
+  expect(shellPolicy(`cd /c/data && ${command}`, secrets)).toBe("deny_secret");
+  expect(shellPolicy(command, secrets, { cwd: "/c/data" })).toBe("deny_secret");
+  expect(shellPolicy(command, secrets, { toolCwd: "/c/data" })).toBe("deny_secret");
+  expect(shellPolicy(command, secrets, { cwd: "\\c\\data" })).toBe("deny_secret");
+  expect(shellPolicy("cd sub && cat ../secrets/other", secrets, { cwd: "/c/data" })).toBe(
+    "deny_secret",
+  );
+  expect(shellPolicy("cat public/other", secrets, { cwd: "/c/data" })).toBe("auto_allow");
+  expect(shellPolicy("curl file:///C:/data/secrets/other", secrets)).toBe("deny_secret");
+  const otherDrive = /^c:/i.test(process.cwd()) ? "D:" : "C:";
+  expect(
+    shellPolicy(`cd ${otherDrive}\\data && ${command}`, "/data/secrets", {
+      toolCwd: process.cwd(),
+    }),
+  ).toBe("deny_secret");
 });
 
 posix("編集本文や検索パターンに鍵名や絶対パスが含まれても、対象パスだけを判定する", async () => {

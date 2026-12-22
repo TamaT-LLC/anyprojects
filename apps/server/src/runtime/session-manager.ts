@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdtempSync, realpathSync, statSync } from "node
 import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   AcpEngineError,
   type AcpProcessSpawner,
@@ -814,6 +815,25 @@ function commandPathOperands(words: readonly string[]): readonly string[] {
   return paths;
 }
 
+function localFileUrlPath(value: string): string | null {
+  try {
+    const url = new URL(value);
+    // リモートホストや UNC を realpath で問い合わせない。
+    if (url.hostname) return null;
+    let path: string;
+    try {
+      path = fileURLToPath(url);
+    } catch {
+      // Windows の file:///data/... など、ホストと異なる形式も検査する。
+      path = decodeURIComponent(url.pathname);
+      if (process.platform === "win32" && /^\/[a-z]:[\\/]/i.test(path)) path = path.slice(1);
+    }
+    return /^[\\/]{2}/.test(path) || path.includes("\0") ? null : path;
+  } catch {
+    return null;
+  }
+}
+
 /** 明示されたファイル・コマンドのパスだけを調べ、編集本文や検索語には触れない。 */
 function targetsProtectedFolder(
   rawInput: unknown,
@@ -824,14 +844,8 @@ function targetsProtectedFolder(
 ): boolean {
   const cache = new Map<string, string>();
   const windows = process.platform === "win32";
-  const protectedPaths = new Set<string>();
-  for (const root of roots) {
-    protectedPaths.add(canonicalizeForBoundaryCheck(root, cache));
-    // ドライブ省略時はデーモンと Worker のドライブが異なる場合がある。
-    if (windows && worktreePath && /^[\\/](?![\\/])/.test(root)) {
-      protectedPaths.add(canonicalizeForBoundaryCheck(resolve(worktreePath, root), cache));
-    }
-  }
+  const protectedPaths = new Set(roots.map((root) => canonicalizeForBoundaryCheck(root, cache)));
+  const driveLessRoots = windows ? roots.filter((root) => /^[\\/](?![\\/])/.test(root)) : [];
   const targetPath = (path: string, base: string | null) => {
     if (path === "~" || path.startsWith("~/") || (windows && path.startsWith("~\\")))
       return join(homedir(), path.slice(1));
@@ -851,26 +865,41 @@ function targetsProtectedFolder(
       (isControlKeyName(basename(entry)) || isControlKeyName(basename(canonical)))
     )
       return true;
+    // cd でドライブが切り替わった後も、そのドライブ上の保護パスを照合する。
+    for (const root of driveLessRoots) {
+      protectedPaths.add(canonicalizeForBoundaryCheck(resolve(path, root), cache));
+    }
     for (const root of protectedPaths) {
       if (isWithinDirectory(entry, root) || isWithinDirectory(canonical, root)) return true;
     }
     return false;
   };
-  const isProtectedPath = (path: string, base: string | null) => {
-    if (protectedTarget(targetPath(path, base))) return true;
-    // Git Bash / MSYS2 は /c/... を C:\... として扱う。
-    const msys = windows && /^\/([a-zA-Z])(?:\/(.*))?$/.exec(path);
-    return !!msys && protectedTarget(resolve(`${msys[1]}:/${msys[2] ?? ""}`));
+  const resolveTargetCandidates = (rawPath: string, bases: readonly (string | null)[]) => {
+    const path = /^file:\/\//i.test(rawPath) ? localFileUrlPath(rawPath) : rawPath;
+    if (path === null) return [];
+    const candidates = new Set(bases.map((base) => targetPath(path, base)));
+    // 通常のルート相対パスと MSYS のドライブ指定を、後続の相対パスにも引き継ぐ。
+    const msys = windows ? /^[\\/]([a-zA-Z])(?:[\\/](.*))?$/.exec(path) : null;
+    if (msys?.[1]) {
+      candidates.add(
+        resolve(`${msys[1].toUpperCase()}:\\${(msys[2] ?? "").replace(/[\\/]+/g, "\\")}`),
+      );
+    }
+    // 解釈を切り捨てて許可しない。候補が多すぎる場合は URL 変換失敗と同様に拒否する。
+    return candidates.size > 4 ? [] : [...candidates];
   };
+  const blocked = (paths: readonly (string | null)[]) =>
+    !paths.length || paths.some(protectedTarget);
   const { cwds, segments } = execute ? explicitCommandPaths(rawInput) : { cwds: [], segments: [] };
-  let cwd = worktreePath;
+  let currentCwds = worktreePath ? resolveTargetCandidates(worktreePath, [resolve(".")]) : [null];
+  if (blocked(currentCwds)) return true;
   for (const dir of cwds) {
-    if (isProtectedPath(dir, worktreePath)) return true;
-    cwd = targetPath(dir, worktreePath);
+    currentCwds = resolveTargetCandidates(dir, currentCwds);
+    if (blocked(currentCwds)) return true;
   }
   if (
     extractCandidatePathsFromRawInput(rawInput, PROTECTED_PATH_KEYS).some((path) =>
-      isProtectedPath(path, cwd),
+      blocked(resolveTargetCandidates(path, currentCwds)),
     )
   )
     return true;
@@ -888,16 +917,18 @@ function targetsProtectedFolder(
     }
   }
   for (const group of commands) {
-    let commandCwd = cwd;
+    let commandCwds = currentCwds;
     for (const { words, redirects } of group) {
       const operands = protectControlKey ? commandPathOperands(words) : words;
       for (const arg of [...operands, ...redirects]) {
         const path = arg.replace(/^(?:--?[\w-]+|\w+)=|^-[a-zA-Z](?=\/)/, "");
-        if (!path || /^[a-z][a-z0-9+.-]+:\/\//i.test(path)) continue;
-        if (isProtectedPath(path, commandCwd)) return true;
+        if (!path || (/^[a-z][a-z0-9+.-]+:\/\//i.test(path) && !/^file:\/\//i.test(path))) continue;
+        if (blocked(resolveTargetCandidates(path, commandCwds))) return true;
       }
-      if (words[0] === "cd" && words[1])
-        commandCwd = targetPath(words.at(-1) ?? words[1], commandCwd);
+      if (words[0] === "cd" && words[1]) {
+        commandCwds = resolveTargetCandidates(words.at(-1) ?? words[1], commandCwds);
+        if (blocked(commandCwds)) return true;
+      }
     }
   }
   return false;
