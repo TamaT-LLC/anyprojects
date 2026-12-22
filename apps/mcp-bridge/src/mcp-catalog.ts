@@ -2,7 +2,7 @@ import type { ThreadRole, WorkerIntentRole } from "@anyprojects/contracts";
 
 export const ANYPROJECTS_MCP_SERVER_NAME = "anyprojects" as const;
 export const ANYPROJECTS_MCP_PROTOCOL_VERSION = "2024-11-05" as const;
-export const ANYPROJECTS_MCP_SERVER_VERSION = "0.1.1" as const;
+export const ANYPROJECTS_MCP_SERVER_VERSION = "0.2.0" as const;
 
 export type McpFlatScalarType = "string" | "number" | "integer" | "boolean";
 
