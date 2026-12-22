@@ -243,5 +243,6 @@ node tools/capture-store-screenshots.mjs release/store-assets release/store-asse
 
 - [ ] Pages の Source を GitHub Actions にし、main への反映後に上記 HTTPS URL をログインなしで確認。後から有効にした場合は Store website を main で実行。公開先の事業者名・連絡先を確認する。「ホスト」下部のポリシーリンクから日英それぞれのページを開けることを確認する。
 - [ ] 署名済み AAB と IPA で通知、ペアリング、権限の拒否、デモ、鍵削除を確認。実機と掲載画像の相違、Play の SDK 一覧、iOS の APNs 本番 entitlement、プライバシー集計、ストア側の年齢・暗号・データ申告を確認する。
-- [ ] バージョン 0.2.0、ビルド番号 3 の重複がないか確認。iOS は Release の署名済み IPA 作成後、IOS_EXPORT_METHOD が app-store-connect で APPLE_API_KEY_BASE64・APPLE_API_KEY_ID・APPLE_API_ISSUER_ID がすべて設定済みなら TestFlight に自動送信される。ドラフト設定だけでは止まらない。送信前に権限と輸出申告を確認する。
+- [ ] バージョン 0.2.0、ビルド番号 3 の重複がないか確認。送信前に権限と輸出申告を確認する。
+- [ ] [TestFlight の自動送信条件](../07-mobile-store-release-guide.md#testflight-への自動送信)を確認。`IOS_EXPORT_METHOD=app-store-connect` で署名済み IPA と API キー設定が揃うと、`upload-ios-testflight` は非ドラフト指定時に自動送信する。ドラフト指定時は手動実行で `upload_testflight=true` を選んだ場合だけ送信する。`publish-release` とは独立しており、macOS の公証状況に伴うドラフト化は送信条件に影響しない。
 - [ ] Xcode の Validate App、Play の事前チェック、[Apple 入力制限](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information/) を確認する。アイコンを再生成したときは全 18 枚を再度 `sips -g hasAlpha` で点検する。
