@@ -92,7 +92,7 @@ jobs:
       - name: Visual Studio 2026 対応の node-gyp を設定
         shell: bash
         run: |
-          npm install --global 'node-gyp@^12.1.0'
+          npm install -g "node-gyp@12.1.0"
           node_gyp="$(npm root -g)/node-gyp/bin/node-gyp.js"
           test -f "$node_gyp"
           echo "npm_config_node_gyp=$node_gyp" >> "$GITHUB_ENV"

@@ -823,9 +823,18 @@ function targetsProtectedFolder(
   protectControlKey = false,
 ): boolean {
   const cache = new Map<string, string>();
-  const protectedPaths = roots.map((root) => canonicalizeForBoundaryCheck(root, cache));
+  const windows = process.platform === "win32";
+  const protectedPaths = new Set<string>();
+  for (const root of roots) {
+    protectedPaths.add(canonicalizeForBoundaryCheck(root, cache));
+    // ドライブ省略時はデーモンと Worker のドライブが異なる場合がある。
+    if (windows && worktreePath && /^[\\/](?![\\/])/.test(root)) {
+      protectedPaths.add(canonicalizeForBoundaryCheck(resolve(worktreePath, root), cache));
+    }
+  }
   const targetPath = (path: string, base: string | null) => {
-    if (path === "~" || path.startsWith("~/")) return join(homedir(), path.slice(1));
+    if (path === "~" || path.startsWith("~/") || (windows && path.startsWith("~\\")))
+      return join(homedir(), path.slice(1));
     return base
       ? resolve(base, path)
       : isAbsolute(path) || (protectControlKey && isControlKeyName(basename(path)))
@@ -842,30 +851,54 @@ function targetsProtectedFolder(
       (isControlKeyName(basename(entry)) || isControlKeyName(basename(canonical)))
     )
       return true;
-    return protectedPaths.some(
-      (root) => isWithinDirectory(entry, root) || isWithinDirectory(canonical, root),
-    );
+    for (const root of protectedPaths) {
+      if (isWithinDirectory(entry, root) || isWithinDirectory(canonical, root)) return true;
+    }
+    return false;
+  };
+  const isProtectedPath = (path: string, base: string | null) => {
+    if (protectedTarget(targetPath(path, base))) return true;
+    // Git Bash / MSYS2 は /c/... を C:\... として扱う。
+    const msys = windows && /^\/([a-zA-Z])(?:\/(.*))?$/.exec(path);
+    return !!msys && protectedTarget(resolve(`${msys[1]}:/${msys[2] ?? ""}`));
   };
   const { cwds, segments } = execute ? explicitCommandPaths(rawInput) : { cwds: [], segments: [] };
   let cwd = worktreePath;
   for (const dir of cwds) {
+    if (isProtectedPath(dir, worktreePath)) return true;
     cwd = targetPath(dir, worktreePath);
-    if (protectedTarget(cwd)) return true;
   }
   if (
     extractCandidatePathsFromRawInput(rawInput, PROTECTED_PATH_KEYS).some((path) =>
-      protectedTarget(targetPath(path, cwd)),
+      isProtectedPath(path, cwd),
     )
   )
     return true;
-  for (const { words, redirects } of segments) {
-    const operands = protectControlKey ? commandPathOperands(words) : words;
-    for (const arg of [...operands, ...redirects]) {
-      const path = arg.replace(/^(?:--?[\w-]+|\w+)=|^-[a-zA-Z](?=\/)/, "");
-      if (!path || /^[a-z][a-z0-9+.-]*:\/\//i.test(path)) continue;
-      if (protectedTarget(targetPath(path, cwd))) return true;
+  const commands = [segments];
+  if (windows && execute) {
+    // POSIX の字句解析では \ がエスケープとして消えるため、Windows の区切りとしても調べる。
+    const input = typeof rawInput === "string" ? { command: rawInput } : rawInput;
+    if (input && typeof input === "object") {
+      const normalized: Record<string, string> = {};
+      for (const [key, value] of Object.entries(input)) {
+        if (typeof value === "string" && value.includes("\\"))
+          normalized[key] = value.replaceAll("\\", "/");
+      }
+      if (Object.keys(normalized).length) commands.push(explicitCommandPaths(normalized).segments);
     }
-    if (words[0] === "cd" && words[1]) cwd = targetPath(words.at(-1) ?? words[1], cwd);
+  }
+  for (const group of commands) {
+    let commandCwd = cwd;
+    for (const { words, redirects } of group) {
+      const operands = protectControlKey ? commandPathOperands(words) : words;
+      for (const arg of [...operands, ...redirects]) {
+        const path = arg.replace(/^(?:--?[\w-]+|\w+)=|^-[a-zA-Z](?=\/)/, "");
+        if (!path || /^[a-z][a-z0-9+.-]+:\/\//i.test(path)) continue;
+        if (isProtectedPath(path, commandCwd)) return true;
+      }
+      if (words[0] === "cd" && words[1])
+        commandCwd = targetPath(words.at(-1) ?? words[1], commandCwd);
+    }
   }
   return false;
 }

@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { authenticateClient } from "@anyprojects/contracts/ipc-auth";
@@ -106,19 +106,32 @@ it("鍵は同時起動・再起動で共有し、不正な権限やリンク・�
 });
 
 it("信頼済みでも鍵と secrets ディレクトリの参照を許可しない", () => {
+  const check = (command: string, secretsDir: string, worktreePath = dir) => {
+    const outcome = evaluatePermissionPolicy({
+      role: "worker",
+      toolName: "shell",
+      toolKind: "execute",
+      worktreePath,
+      trustLevel: "trusted",
+      permissionMode: "auto_trusted",
+      rawInput: { command },
+      secretsDir,
+    });
+    expect([command, outcome]).toEqual([command, "deny_secret"]);
+  };
   for (const command of ["cat control.key", "ls /data/secrets", "cat /data/secrets/other"]) {
-    expect(
-      evaluatePermissionPolicy({
-        role: "worker",
-        toolName: "shell",
-        toolKind: "execute",
-        worktreePath: dir,
-        trustLevel: "trusted",
-        permissionMode: "auto_trusted",
-        rawInput: { command },
-        secretsDir: "/data/secrets",
-      }),
-    ).toBe("deny_secret");
+    check(command, "/data/secrets");
+  }
+  const secretsDir = join(dir, "secrets");
+  check(`cat "${join(secretsDir, "other")}"`, secretsDir);
+  if (windows) {
+    const otherDrive = /^c:/i.test(process.cwd()) ? "D:" : "C:";
+    check("ls /data/secrets", "/data/secrets", `${otherDrive}\\worktree`);
+    check("cat c://data/secrets/other", "C:\\data\\secrets");
+    check(`cat "${join(dir, "SECRETS", "other")}"`, secretsDir);
+    check("cat ~\\secrets\\other", join(homedir(), "secrets"));
+    const msys = `/${dir.charAt(0).toLowerCase()}${dir.slice(2).replaceAll("\\", "/")}`;
+    check(`bash -lc "cat '${msys}/secrets/other'"`, secretsDir);
   }
   expect(() =>
     validateUdsSocketPathLength(`\\\\.\\pipe\\${"a".repeat(256)}`, "linux"),
