@@ -30,6 +30,8 @@ const aliases: readonly ModelOption[] = ["Opus", "Sonnet", "Haiku", "Fable"].map
   id: label.toLowerCase(),
   label,
 }));
+const opus56: ModelOption = { id: "claude-opus-5-6", label: "Claude Opus 5.6", efforts: [] };
+const claudeDefaultModels: readonly ModelOption[] = [opus56, ...aliases];
 const commonEfforts: readonly string[] = ["low", "medium", "high", "xhigh"];
 const claudeCommonEfforts: readonly string[] = [...commonEfforts, "max"];
 const VARIANT_EFFORTS: readonly string[] = ["none", ...commonEfforts, "max"];
@@ -159,7 +161,7 @@ export function rememberModel(history: readonly ModelChoice[], choice: ModelChoi
 
 export function choicesFor(catalog: ModelCatalog, engine: EngineId) {
   const available = catalog[engine]?.models;
-  return available?.length ? available : engine === "claude" ? aliases : [];
+  return available?.length ? available : engine === "claude" ? claudeDefaultModels : [];
 }
 
 export function effortName(id: string | null) {
@@ -232,10 +234,12 @@ export function modelChoice(
 ): ModelChoice {
   const next = { engine, model, effort: null };
   if (!model || modelVariant(engine, model)) return next;
+  const validateEffort =
+    catalog[engine] !== undefined || (engine === "claude" && model === opus56.id);
   return {
     ...next,
     effort:
-      effort && (!catalog[engine] || effortsFor(catalog, engine, model).includes(effort))
+      effort && (!validateEffort || effortsFor(catalog, engine, model).includes(effort))
         ? effort
         : null,
   };

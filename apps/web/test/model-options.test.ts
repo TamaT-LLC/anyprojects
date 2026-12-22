@@ -82,6 +82,32 @@ describe("モデル選択", () => {
       ),
     ).toBe(true);
   });
+  it("Claude の初回一覧から Opus 5.6 を選べ、ライブ一覧と履歴に同じ ID があっても重複しない", () => {
+    const id = "claude-opus-5-6";
+    const option = { id, label: "Claude Opus 5.6", efforts: [] };
+    expect(choicesFor({}, "claude").map((item) => item.id)).toEqual([
+      id,
+      "opus",
+      "sonnet",
+      "haiku",
+      "fable",
+    ]);
+    const choice = modelChoice({}, "claude", id, "high");
+    expect(choice).toEqual({ engine: "claude", model: id, effort: null });
+    const live = {
+      claude: { models: [option, { id: "opus", label: "Opus 5.5" }], efforts: ["high"] },
+    };
+    expect(choicesFor(live, "claude")).toBe(live.claude.models);
+    for (const source of [{}, live]) {
+      expect(effortsFor(source, "claude", id)).toEqual([]);
+      for (const query of ["opus 5.6", "5.6", "opus56", id]) {
+        for (const history of [[], [choice]]) {
+          const ids = modelRows(source, "claude", query, selected, history).map((row) => row.id);
+          expect(ids).toEqual([id]);
+        }
+      }
+    }
+  });
   it("一覧がない場合にも既定値とカスタムIDを選び直せる", () => {
     expect(
       modelRows({}, "codex", "", { ...selected, model: "custom" }, []).map((r) => r.id),

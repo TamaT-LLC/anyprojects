@@ -8,8 +8,21 @@ const LIMIT = 128;
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i;
 const CONTROL_CHAR_RE = /\p{C}/u;
 const GROK_LINE_RE = /^\s*[-*]\s+(\S+)(?: \(default\))?\s*$/;
-const EMPTY_CATALOG: ModelCatalog = Object.freeze({});
-const EMPTY_CATALOG_PROMISE: Promise<ModelCatalog> = Promise.resolve(EMPTY_CATALOG);
+// SDK 0.3.353 は明示 ID を受け付けるが、未掲載のモデルでは effort を受け付けない。
+const OPUS_56: ModelOption = { id: "claude-opus-5-6", label: "Claude Opus 5.6", efforts: [] };
+// セッションを起動せずに選べる候補。会話ごとの ACP の一覧を優先する。
+const CLAUDE_CATALOG = Promise.resolve<ModelCatalog>({
+  claude: {
+    models: [
+      OPUS_56,
+      { id: "opus", label: "Opus" },
+      { id: "sonnet", label: "Sonnet" },
+      { id: "haiku", label: "Haiku" },
+      { id: "fable", label: "Fable" },
+    ],
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+  },
+});
 
 let cachedCodexFile:
   | {
@@ -171,6 +184,18 @@ export function withSessionModels(
   if (!models.length && !efforts.length) return base;
 
   const baseModels = base[engine]?.models;
+  if (
+    engine === "claude" &&
+    models.some((item) => item.id === "opus" && item.label === "Opus 5.5")
+  ) {
+    // 旧 SDK は選択後にだけ明示 ID をそのまま表示名にして返す。
+    const index = models.findIndex((model) => model.id === OPUS_56.id);
+    if (index >= 0 && models[index]?.label === OPUS_56.id) {
+      models[index] = OPUS_56;
+    } else if (index < 0 && models.length < LIMIT) {
+      models.unshift(OPUS_56);
+    }
+  }
   const hasCodexCurrentEfforts =
     engine === "codex" && efforts.length > 0 && typeof session.currentModel === "string";
 
@@ -193,7 +218,7 @@ export function withSessionModels(
     }
   } else {
     let baseEffortsById: Map<string, readonly string[]> | undefined;
-    if (baseModels && baseModels.length > 0) {
+    if (engine !== "claude" && baseModels && baseModels.length > 0) {
       for (const other of baseModels) {
         if (other.efforts) {
           baseEffortsById ??= new Map();
@@ -327,7 +352,7 @@ export function createModelCatalog(
   const cache = new Map<EngineId, { expires: number; pending: Promise<ModelCatalog> }>();
   const lastNonEmpty = new Map<EngineId, ModelCatalog>();
   return (engine: EngineId): Promise<ModelCatalog> => {
-    if (engine === "claude") return EMPTY_CATALOG_PROMISE;
+    if (engine === "claude") return CLAUDE_CATALOG;
     const now = Date.now();
     const cached = cache.get(engine);
     if (cached && cached.expires > now) return cached.pending;

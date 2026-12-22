@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { inferModelFamily } from "./routing.js";
 import {
   computeRemainingPercent,
   createEmptyEngineUsageSnapshot,
@@ -34,6 +35,13 @@ describe("usage contracts helpers", () => {
     expect(inferQuotaPoolModelHint("seven_day_fable", "Fable weekly")).toBe("fable");
     expect(inferQuotaPoolModelHint("seven_day_opus", "Opus weekly")).toBe("opus");
     expect(inferQuotaPoolModelHint("seven_day_sonnet", "Sonnet weekly")).toBe("sonnet");
+  });
+
+  it("Opus 5.6 の ID と表示名を Anthropic の Opus 利用枠に対応付ける", () => {
+    expect(inferModelFamily("claude", "claude-opus-5-6")).toBe("anthropic");
+    for (const model of ["claude-opus-5-6", "Claude Opus 5.6"]) {
+      expect(doesQuotaPoolMatchModel({ modelHint: "opus" }, model)).toBe(true);
+    }
   });
 
   it("matches model hints on token boundaries", () => {

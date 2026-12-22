@@ -97,10 +97,45 @@ describe("モデル一覧の取得", () => {
       base,
     );
   });
+  it("Claude のライブ一覧に未掲載の Opus 5.6 も一度だけ表示し、別モデルの強度を引き継がない", async () => {
+    const catalog = createModelCatalog();
+    const base = await catalog("claude");
+    const id = "claude-opus-5-6";
+    const opus = { value: "opus", name: "Opus 5.5" };
+    const explicit = { value: id, name: id };
+    for (const models of [[opus], [explicit, opus, explicit]]) {
+      const live = withSessionModels(base, {
+        engine: "claude",
+        models,
+        efforts: [{ value: "high" }, { value: "max" }],
+      });
+      expect(live.claude).toEqual({
+        models: [
+          { id, label: "Claude Opus 5.6", efforts: [] },
+          { id: "opus", label: "Opus 5.5" },
+        ],
+        efforts: ["high", "max"],
+      });
+    }
+    const advertised = withSessionModels(base, {
+      engine: "claude",
+      models: [{ value: id, name: "Opus 5.6" }],
+      efforts: [{ value: "xhigh" }],
+    });
+    expect(advertised.claude).toEqual({ models: [{ id, label: "Opus 5.6" }], efforts: ["xhigh"] });
+    expect((await catalog("claude")).claude?.models).toHaveLength(5);
+  });
   it("同じCLIへの同時要求をまとめ、他のCLIは要求が来るまで実行しない", async () => {
     const load = vi.fn(async () => [{ id: "m", label: "M" }]);
     const catalog = createModelCatalog(load);
-    expect(await catalog("claude")).toEqual({});
+    const claude = await catalog("claude");
+    expect(claude.claude?.models.map((model) => model.id)).toEqual([
+      "claude-opus-5-6",
+      "opus",
+      "sonnet",
+      "haiku",
+      "fable",
+    ]);
     expect(load).not.toHaveBeenCalled();
     const a = catalog("grok");
     expect(catalog("grok")).toBe(a);
