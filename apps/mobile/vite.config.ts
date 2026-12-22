@@ -201,7 +201,7 @@ export default async function createMobileViteConfig(): Promise<UserConfig> {
     build: {
       target: "esnext",
       outDir: "dist",
-      sourcemap: true,
+      sourcemap: process.env["MOBILE_SOURCEMAP"] === "true",
       assetsInlineLimit: 0,
       rollupOptions: {
         treeshake: {

@@ -34,6 +34,7 @@ import type {
   MobilePushSettingsPatch,
   MobileScannedPairingQr,
 } from "@anyprojects/web/mobile-bridge.js";
+import { releaseSharedShikiResources } from "@anyprojects/web/shiki-client.js";
 import { render } from "solid-js/web";
 import { ulid } from "ulid";
 import { createDemoWorkspace, DEMO_HOST_ID, demoHost } from "./demo-workspace.js";
@@ -202,6 +203,33 @@ export function extractMobileWorkspaceSummaryFromSnapshot(
     integrationTrains,
     decisions,
   };
+}
+
+const SUMMARY_SNAPSHOT_STATE_KEYS = [
+  "executionPlans",
+  "executionPlanNodes",
+  "decisions",
+  "verificationRuns",
+  "reviewVerdicts",
+  "workspaceVerificationRuns",
+  "integrationTrains",
+  "liveManifestSha256ByThread",
+] as const;
+
+export function extractSummarySnapshotSlice(
+  snapshotFrame: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const rawState = snapshotFrame["state"];
+  if (!isPlainRecord(rawState)) {
+    return { state: {} };
+  }
+  const slimState: Record<string, unknown> = {};
+  for (const key of SUMMARY_SNAPSHOT_STATE_KEYS) {
+    if (key in rawState) {
+      slimState[key] = rawState[key];
+    }
+  }
+  return { state: slimState };
 }
 
 function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -632,6 +660,7 @@ export async function createMobileShellRuntime(
           vault.touchBiometricUnlockIfWithinGrace(activeHostId);
         }
         disposeAllMedia();
+        releaseSharedShikiResources({ clearCache: false });
       }
       sendClientFrame({ t: "clientPresence", foreground: isActive });
     },
@@ -671,6 +700,7 @@ export async function createMobileShellRuntime(
     lastEmittedHostId = activeId;
     if (hostSwitched) {
       disposeAllMedia();
+      releaseSharedShikiResources({ clearCache: true });
     }
     snapshotSeq += 1;
 
@@ -1000,8 +1030,9 @@ export async function createMobileShellRuntime(
         }
       } else if (parsed["t"] === "snapshot") {
         attentionCountByHostId.set(target.hostId, countPendingPermissionsFromSnapshot(parsed));
-        latestSnapshotByHostId.set(target.hostId, parsed);
-        const snapState = isPlainRecord(parsed["state"]) ? parsed["state"] : null;
+        const summarySlice = extractSummarySnapshotSlice(parsed);
+        latestSnapshotByHostId.set(target.hostId, summarySlice);
+        const snapState = isPlainRecord(summarySlice["state"]) ? summarySlice["state"] : null;
         const snapLiveHashes =
           snapState && isPlainRecord(snapState["liveManifestSha256ByThread"])
             ? (snapState["liveManifestSha256ByThread"] as Record<string, string>)
@@ -1011,7 +1042,10 @@ export async function createMobileShellRuntime(
           ...snapLiveHashes,
         };
         liveManifestByHostAndThread.set(target.hostId, mergedManifests);
-        latestWorkspaceSummary = extractMobileWorkspaceSummaryFromSnapshot(parsed, mergedManifests);
+        latestWorkspaceSummary = extractMobileWorkspaceSummaryFromSnapshot(
+          summarySlice,
+          mergedManifests,
+        );
         emitHostStateSnapshot();
       }
       return parsed;
@@ -1055,7 +1089,10 @@ export async function createMobileShellRuntime(
     },
     onRemoteRevoked: (hostId) => {
       disposeAllMedia();
+      releaseSharedShikiResources({ clearCache: true });
       attentionCountByHostId.delete(hostId);
+      latestSnapshotByHostId.delete(hostId);
+      liveManifestByHostAndThread.delete(hostId);
       routeManager.setHostConnected(hostId, false);
       const wasActiveConnected = activeHostConnectedId === hostId;
       if (wasActiveConnected) {
@@ -1250,8 +1287,12 @@ export async function createMobileShellRuntime(
           }
           cleanupWarning = err.message;
         }
+        attentionCountByHostId.delete(hostId);
+        latestSnapshotByHostId.delete(hostId);
+        liveManifestByHostAndThread.delete(hostId);
         if (wasActive) {
           disposeAllMedia();
+          releaseSharedShikiResources({ clearCache: true });
           pushClient.resetSyncState();
         }
         const pushWarning =
@@ -1446,6 +1487,11 @@ export async function createMobileShellRuntime(
       if (typeof document !== "undefined")
         document.documentElement.removeAttribute("data-keyboard-open");
       disposeAllMedia();
+      releaseSharedShikiResources({ clearCache: true });
+      latestSnapshotByHostId.clear();
+      liveManifestByHostAndThread.clear();
+      attentionCountByHostId.clear();
+      latestWorkspaceSummary = null;
       await Promise.all([pushClient.stop(), routeManager.stop()]);
     },
   };

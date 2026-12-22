@@ -27,11 +27,24 @@ function detectLanguage() {
     return "en-US";
   return navigator.languages?.[0] ?? navigator.language;
 }
-const [systemLanguage, setSystemLanguage] = createSignal(detectLanguage());
+let currentSystemLanguage: string | undefined = detectLanguage();
 const [localePreference, updatePreferenceInternal] = createSignal(readPreference());
+const [resolvedLocale, setResolvedLocale] = createSignal(
+  resolveUiLocale(localePreference(), currentSystemLanguage),
+);
+
+function setSystemLanguage(value: string | undefined) {
+  currentSystemLanguage = value;
+  setResolvedLocale(resolveUiLocale(localePreference(), currentSystemLanguage));
+}
+
+function setPreferenceState(value: UiLocalePreference) {
+  updatePreferenceInternal(value);
+  setResolvedLocale(resolveUiLocale(value, currentSystemLanguage));
+}
 
 export { localePreference };
-export const locale = () => resolveUiLocale(localePreference(), systemLanguage());
+export const locale = resolvedLocale;
 function syncDocument() {
   if (typeof document !== "undefined") document.documentElement.lang = locale();
 }
@@ -57,7 +70,7 @@ export function initializeLocale() {
     ?.getStatus?.()
     .then((status) => {
       if (current !== revision || !isUiLocalePreference(status?.localePreference)) return;
-      updatePreferenceInternal(status.localePreference);
+      setPreferenceState(status.localePreference);
       syncDocument();
     })
     .catch(() => {
@@ -71,7 +84,7 @@ export function initializeLocale() {
 }
 export function setLocalePreference(value: UiLocalePreference) {
   revision++;
-  updatePreferenceInternal(value);
+  setPreferenceState(value);
   try {
     localStorage.setItem(storageKey, value);
   } catch {
@@ -87,7 +100,7 @@ export function setLocalePreference(value: UiLocalePreference) {
 export function resetLocaleForTests(language = "en-US") {
   revision++;
   setSystemLanguage(language);
-  updatePreferenceInternal("system");
+  setPreferenceState("system");
   if (typeof localStorage !== "undefined") localStorage.removeItem(storageKey);
   syncDocument();
 }

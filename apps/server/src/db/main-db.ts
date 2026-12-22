@@ -1264,6 +1264,11 @@ function ensureColumns(
   return added;
 }
 
+export interface ReadWorkspaceSnapshotOptions {
+  readonly excludeArchivedHistory?: boolean;
+  readonly includeThreadIds?: ReadonlySet<string>;
+}
+
 export class MainDb {
   readonly writer: Database.Database;
   readonly reader: Database.Database;
@@ -1286,7 +1291,14 @@ export class MainDb {
       projectId: string,
       liveInflightText?: ReadonlyMap<string, string>,
       safeMode?: SafeModeState,
+      options?: ReadWorkspaceSnapshotOptions,
     ) => { readonly seq: number; readonly state: WorkspaceProjectionSnapshot }
+  >;
+  private readonly txReadThreadHistory: Database.Transaction<
+    (
+      threadId: string,
+      liveInflightText?: ReadonlyMap<string, string>,
+    ) => { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } | null
   >;
   private readonly txReadAllThreadSummaries: Database.Transaction<
     () => Record<string, ProjectThreadSummary>
@@ -1507,7 +1519,12 @@ export class MainDb {
         projectId: string,
         liveInflightText?: ReadonlyMap<string, string>,
         safeMode?: SafeModeState,
-      ) => this.readWorkspaceSnapshotImpl(projectId, liveInflightText, safeMode),
+        options?: ReadWorkspaceSnapshotOptions,
+      ) => this.readWorkspaceSnapshotImpl(projectId, liveInflightText, safeMode, options),
+    );
+    this.txReadThreadHistory = this.reader.transaction(
+      (threadId: string, liveInflightText?: ReadonlyMap<string, string>) =>
+        this.readThreadHistoryImpl(threadId, liveInflightText),
     );
     this.txReadAllThreadSummaries = this.reader.transaction(() =>
       this.readAllThreadSummariesImpl(),
@@ -2456,14 +2473,97 @@ export class MainDb {
     projectId: string,
     liveInflightText?: ReadonlyMap<string, string>,
     safeMode?: SafeModeState,
+    options?: ReadWorkspaceSnapshotOptions,
   ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
-    return this.txReadWorkspaceSnapshot(projectId, liveInflightText, safeMode);
+    return this.txReadWorkspaceSnapshot(projectId, liveInflightText, safeMode, options);
+  }
+
+  /**
+   * Reads timeline item IDs and item payloads for a single visible thread on demand
+   * (used to hydrate archived threads omitted from compact workspace snapshots).
+   */
+  readThreadHistory(
+    threadId: string,
+    liveInflightText?: ReadonlyMap<string, string>,
+  ): { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } | null {
+    return this.txReadThreadHistory(threadId, liveInflightText);
+  }
+
+  private readSingleThreadTimeline(
+    threadId: string,
+    liveInflightText?: ReadonlyMap<string, string>,
+  ): { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } {
+    const entries: Array<{ id: string; ordinal: number }> = [];
+    const items: Record<string, TimelineItem> = {};
+    let unsorted = false;
+    const pushEntry = (id: string, ordinal: number): void => {
+      const prev = entries[entries.length - 1];
+      if (prev !== undefined && ordinal < prev.ordinal) {
+        unsorted = true;
+      }
+      entries.push({ id, ordinal });
+    };
+
+    const msgRows = this.prepareRead(`SELECT * FROM messages WHERE thread_id = ?`).all(
+      threadId,
+    ) as RawMessageRow[];
+    for (const row of msgRows) {
+      const mapped = mapMessage(row);
+      const liveText = mapped.status === "streaming" ? liveInflightText?.get(mapped.id) : undefined;
+      const merged: MessageItem = liveText !== undefined ? { ...mapped, text: liveText } : mapped;
+      items[merged.id] = merged;
+      pushEntry(merged.id, row.ordinal);
+    }
+
+    const toolCallRows = this.prepareRead(`SELECT * FROM tool_calls WHERE thread_id = ?`).all(
+      threadId,
+    ) as RawToolCallRow[];
+    for (const row of toolCallRows) {
+      const mapped = mapToolCall(row);
+      items[mapped.id] = mapped;
+      pushEntry(mapped.id, row.ordinal);
+    }
+
+    const btwRows = this.prepareRead(`SELECT * FROM btw_chips WHERE thread_id = ?`).all(
+      threadId,
+    ) as RawBtwChipRow[];
+    for (const row of btwRows) {
+      const mapped = mapBtwChipRow(row);
+      items[mapped.id] = mapped;
+      pushEntry(mapped.id, row.ordinal);
+    }
+
+    if (unsorted && entries.length > 1) {
+      entries.sort((a, b) => a.ordinal - b.ordinal);
+    }
+    const timeline = new Array<string>(entries.length);
+    for (let i = 0; i < entries.length; i += 1) {
+      timeline[i] = (entries[i] as { id: string; ordinal: number }).id;
+    }
+    return { timeline, items };
+  }
+
+  private readThreadHistoryImpl(
+    threadId: string,
+    liveInflightText?: ReadonlyMap<string, string>,
+  ): { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } | null {
+    const visible = this.prepareRead(
+      `SELECT th.id
+       FROM threads th
+       ${VISIBLE_THREAD_JOIN}
+       WHERE th.id = ? AND ${VISIBLE_THREAD_WHERE}`,
+    ).get(threadId) as { id: string } | undefined;
+    if (!visible) {
+      return null;
+    }
+    return this.readSingleThreadTimeline(threadId, liveInflightText);
   }
 
   private readWorkspaceSnapshotImpl(
     requestedProjectId: string,
     liveInflightText?: ReadonlyMap<string, string>,
     safeMode?: SafeModeState,
+    options?: ReadWorkspaceSnapshotOptions,
   ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
     const { projects, libraryItems, threadSummaries, hiddenProjects } = this.readSidebarInternal();
     let projectId = requestedProjectId;
@@ -2527,6 +2627,10 @@ export class MainDb {
       list.push({ id, ordinal });
     };
     const coordThreadIds = new Set<string>();
+    const excludeArchived = options?.excludeArchivedHistory === true;
+    const includeThreadIds = options?.includeThreadIds;
+    const omittedHistoryThreadIds: string[] = [];
+    const includedArchivedThreadIds: string[] = [];
     let primaryCoord: Thread | undefined;
     let threadCount = 0;
 
@@ -2535,6 +2639,13 @@ export class MainDb {
       threads[t.id] = t;
       timelineEntries[t.id] = [];
       threadCount += 1;
+      if (excludeArchived && t.status === "archived") {
+        if (includeThreadIds?.has(t.id)) {
+          includedArchivedThreadIds.push(t.id);
+        } else {
+          omittedHistoryThreadIds.push(t.id);
+        }
+      }
       if (t.role === "coordinator") {
         coordThreadIds.add(t.id);
         if (!primaryCoord) {
@@ -2619,20 +2730,21 @@ export class MainDb {
         elicitations[elicitation.id] = elicitation;
       }
 
+      const archivedFilterSql = excludeArchived ? " AND th.status <> 'archived'" : "";
       const msgRows = (
         projectId
           ? this.prepareRead(
               `SELECT m.*
                FROM messages m
                INNER JOIN threads th ON th.id = m.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'`,
+               WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
             ).all(threadProjectParam)
           : this.prepareRead(
               `SELECT m.*
                FROM messages m
                INNER JOIN threads th ON th.id = m.thread_id
                ${VISIBLE_THREAD_JOIN}
-               WHERE ${VISIBLE_THREAD_WHERE}`,
+               WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
             ).all()
       ) as RawMessageRow[];
       for (const row of msgRows) {
@@ -2650,14 +2762,14 @@ export class MainDb {
               `SELECT tc.*
                FROM tool_calls tc
                INNER JOIN threads th ON th.id = tc.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'`,
+               WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
             ).all(threadProjectParam)
           : this.prepareRead(
               `SELECT tc.*
                FROM tool_calls tc
                INNER JOIN threads th ON th.id = tc.thread_id
                ${VISIBLE_THREAD_JOIN}
-               WHERE ${VISIBLE_THREAD_WHERE}`,
+               WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
             ).all()
       ) as RawToolCallRow[];
       for (const row of toolCallRows) {
@@ -2673,14 +2785,14 @@ export class MainDb {
                 `SELECT b.*
                  FROM btw_chips b
                  INNER JOIN threads th ON th.id = b.thread_id
-                 WHERE th.project_id IS ? AND th.library_status = 'active'`,
+                 WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
               ).all(threadProjectParam)
             : this.prepareRead(
                 `SELECT b.*
                  FROM btw_chips b
                  INNER JOIN threads th ON th.id = b.thread_id
                  ${VISIBLE_THREAD_JOIN}
-                 WHERE ${VISIBLE_THREAD_WHERE}`,
+                 WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
               ).all()
         ) as RawBtwChipRow[];
         for (const row of btwRows) {
@@ -2708,6 +2820,14 @@ export class MainDb {
               ).all()
         ) as Array<RawWorktreeRow & { _is_primary: number }>;
         worktrees = selectPreferredWorktrees(wtRows);
+      }
+
+      for (const tid of includedArchivedThreadIds) {
+        const hydrated = this.readSingleThreadTimeline(tid, liveInflightText);
+        for (const [itemId, item] of Object.entries(hydrated.items)) {
+          items[itemId] = item;
+        }
+        timelineEntries[tid] = hydrated.timeline.map((id, idx) => ({ id, ordinal: idx }));
       }
     }
 
@@ -2842,6 +2962,7 @@ export class MainDb {
       elicitations,
       timeline,
       items,
+      ...(omittedHistoryThreadIds.length > 0 ? { omittedHistoryThreadIds } : {}),
       worktrees,
       conflicts,
       prs,

@@ -203,6 +203,18 @@ describe("remote scope gating", () => {
     ).toBe(true);
     expect(isClientFrameAllowedForAuthContext({ t: "requestBody", mid: "m1" }, remote)).toBe(true);
     expect(
+      isClientFrameAllowedForAuthContext(
+        { t: "requestThreadHistory", requestId: "req-h1", threadId: "th-archived" },
+        remote,
+      ),
+    ).toBe(true);
+    expect(
+      isClientFrameAllowedForAuthContext(
+        { t: "requestThreadHistory", requestId: "req-h2", threadId: "th-archived" },
+        LOCAL_AUTH_CONTEXT,
+      ),
+    ).toBe(true);
+    expect(
       isClientFrameAllowedForAuthContext({ t: "clientPresence", foreground: true }, remote),
     ).toBe(true);
     expect(

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it, vi } from "vitest";
-import { resolveShikiLang } from "../src/diff-parser.js";
+import { type HighlightedLines, resolveShikiLang } from "../src/diff-parser.js";
 import type { LocalFileReference } from "../src/file-references.js";
 import {
   getAllMarkdownBlocks,
@@ -1100,6 +1100,53 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
           Reflect.deleteProperty(globalThis, "navigator");
         }
       }
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("updates highlighted code block DOM when cached Shiki tokens switch directly from A to B", async () => {
+    const cache = new Map<string, HighlightedLines>([
+      ["typescript:const a = 1;", [[{ content: "const a = 1;", color: "#ff7b72" }]]],
+      ["typescript:const b = 2;", [[{ content: "const b = 2;", color: "#7ee787" }]]],
+    ]);
+    const mockHighlightClient: ShikiHighlightClient = {
+      getCachedHighlight: (lang, lines) => cache.get(`${lang}:${lines.join("\n")}`),
+      highlightLines: async (lang, lines) =>
+        cache.get(`${lang}:${lines.join("\n")}`) ??
+        lines.map((line) => [{ content: line, color: "#79c0ff" }]),
+      dispose: () => {},
+    };
+
+    const harness = await mountMarkdownRendererInSolid(
+      "```ts\nconst a = 1;\n```",
+      true,
+      mockHighlightClient,
+    );
+    try {
+      // Simulate `message.completed` finishing a streamed message whose closing fence had no
+      // trailing newline (leaving the code block in the tail slot while streaming mode stays latched).
+      harness.setStreaming(false);
+      const codeEl = collectElementsByTag(harness.root, "code")[0];
+      expect(codeEl).toBeDefined();
+      if (!codeEl) throw new Error("Expected code element");
+      expect(getTextContent(codeEl)).toBe("const a = 1;");
+      expect(
+        collectElementsByTag(codeEl, "span").map(
+          (s) => (s.props["style"] as { color?: string } | undefined)?.color,
+        ),
+      ).toEqual(["#ff7b72"]);
+
+      // Replace the tail code block with another already-cached snippet so highlightedTokens()
+      // transitions directly from non-null array A to non-null array B without passing through null.
+      harness.setText("```ts\nconst b = 2;\n```");
+      expect(collectElementsByTag(harness.root, "code")[0]).toBe(codeEl);
+      expect(getTextContent(codeEl)).toBe("const b = 2;");
+      expect(
+        collectElementsByTag(codeEl, "span").map(
+          (s) => (s.props["style"] as { color?: string } | undefined)?.color,
+        ),
+      ).toEqual(["#7ee787"]);
     } finally {
       harness.dispose();
     }

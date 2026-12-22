@@ -5,6 +5,7 @@ import {
   type ShikiWorkerResponse,
   type SupportedShikiLang,
 } from "./diff-parser.js";
+import { isMobileShell } from "./mobile-bridge.js";
 
 export interface ShikiWorkerLike {
   onmessage: ((ev: MessageEvent<ShikiWorkerResponse>) => void) | null;
@@ -22,11 +23,23 @@ export interface ShikiHighlightClient {
   ): HighlightedLines | undefined;
   /** Terminates the background worker when no highlight requests are in flight; preserves cache. */
   releaseIdleWorker?(): void;
+  /** Clears cached highlight token trees while leaving the client usable. */
+  clearCache?(): void;
   dispose(): void;
 }
 
-const MAX_CACHE_ENTRIES = 160;
-const MAX_CACHE_CHARS = 2_000_000;
+export interface ShikiHighlightClientOptions {
+  readonly maxCacheEntries?: number | undefined;
+  readonly maxCacheChars?: number | undefined;
+  readonly idleWorkerTimeoutMs?: number | undefined;
+}
+
+const DEFAULT_MAX_CACHE_ENTRIES = 160;
+const DEFAULT_MAX_CACHE_CHARS = 2_000_000;
+const DEFAULT_IDLE_WORKER_TIMEOUT_MS = 30_000;
+const MOBILE_MAX_CACHE_ENTRIES = 40;
+const MOBILE_MAX_CACHE_CHARS = 300_000;
+const MOBILE_IDLE_WORKER_TIMEOUT_MS = 15_000;
 
 /**
  * Computes a compact 128-bit collision-resistant cache fingerprint and exact character budget
@@ -79,11 +92,48 @@ function defaultCreateWorker(): ShikiWorkerLike | null {
 
 export function createShikiHighlightClient(
   createWorker: () => ShikiWorkerLike | null = defaultCreateWorker,
+  options: ShikiHighlightClientOptions = {},
 ): ShikiHighlightClient {
+  const maxCacheEntries = options.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES;
+  const maxCacheChars = options.maxCacheChars ?? DEFAULT_MAX_CACHE_CHARS;
+  const idleWorkerTimeoutMs = options.idleWorkerTimeoutMs ?? DEFAULT_IDLE_WORKER_TIMEOUT_MS;
   let worker: ShikiWorkerLike | null = null;
   let workerInitialized = false;
   let workerBroken = false;
   let nextRequestId = 1;
+  let idleTimeoutSignal: AbortSignal | null = null;
+  let idleTimeoutHandler: (() => void) | null = null;
+
+  const cancelIdleTimer = (): void => {
+    if (idleTimeoutSignal && idleTimeoutHandler) {
+      idleTimeoutSignal.removeEventListener("abort", idleTimeoutHandler);
+    }
+    idleTimeoutSignal = null;
+    idleTimeoutHandler = null;
+  };
+
+  const scheduleIdleRelease = (): void => {
+    cancelIdleTimer();
+    if (
+      idleWorkerTimeoutMs <= 0 ||
+      !worker ||
+      pending.size > 0 ||
+      inFlight.size > 0 ||
+      typeof AbortSignal === "undefined" ||
+      typeof AbortSignal.timeout !== "function"
+    ) {
+      return;
+    }
+    const signal = AbortSignal.timeout(idleWorkerTimeoutMs);
+    const onAbort = (): void => {
+      idleTimeoutSignal = null;
+      idleTimeoutHandler = null;
+      releaseIdleWorker();
+    };
+    idleTimeoutSignal = signal;
+    idleTimeoutHandler = onAbort;
+    signal.addEventListener("abort", onAbort, { once: true });
+  };
 
   const pending = new Map<
     number,
@@ -106,10 +156,10 @@ export function createShikiHighlightClient(
       totalCachedChars -= existing.chars;
       cache.delete(key);
     }
-    if (chars > MAX_CACHE_CHARS) {
+    if (chars > maxCacheChars) {
       return;
     }
-    while (cache.size >= MAX_CACHE_ENTRIES || totalCachedChars + chars > MAX_CACHE_CHARS) {
+    while (cache.size >= maxCacheEntries || totalCachedChars + chars > maxCacheChars) {
       const oldest = cache.entries().next().value;
       if (!oldest) {
         break;
@@ -166,13 +216,12 @@ export function createShikiHighlightClient(
         const tokens = Array.isArray(res.tokens) ? res.tokens : createPlainTokens(entry.lines);
         setCache(entry.cacheKey, entry.cacheChars, tokens);
         entry.resolve(tokens);
-        if (
-          pending.size === 0 &&
-          inFlight.size === 0 &&
-          typeof document !== "undefined" &&
-          document.visibilityState === "hidden"
-        ) {
-          releaseIdleWorker();
+        if (pending.size === 0 && inFlight.size === 0) {
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            releaseIdleWorker();
+          } else {
+            scheduleIdleRelease();
+          }
         }
       };
       worker.onerror = () => {
@@ -224,6 +273,7 @@ export function createShikiHighlightClient(
     if (!activeWorker) {
       return Promise.resolve(createPlainTokens(lines));
     }
+    cancelIdleTimer();
 
     const id = nextRequestId;
     nextRequestId += 1;
@@ -247,6 +297,7 @@ export function createShikiHighlightClient(
   }
 
   function releaseIdleWorker(): void {
+    cancelIdleTimer();
     if (pending.size > 0 || inFlight.size > 0 || !worker) {
       return;
     }
@@ -261,6 +312,11 @@ export function createShikiHighlightClient(
     workerInitialized = false;
   }
 
+  function clearCache(): void {
+    cache.clear();
+    totalCachedChars = 0;
+  }
+
   const onVisibilityChange = (): void => {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
       releaseIdleWorker();
@@ -273,6 +329,7 @@ export function createShikiHighlightClient(
   }
 
   function dispose(): void {
+    cancelIdleTimer();
     if (hasVisibilityTarget && typeof document.removeEventListener === "function") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
@@ -297,6 +354,7 @@ export function createShikiHighlightClient(
     highlightLines,
     getCachedHighlight,
     releaseIdleWorker,
+    clearCache,
     dispose,
   };
 }
@@ -305,7 +363,26 @@ let sharedClient: ShikiHighlightClient | null = null;
 
 export function getSharedShikiHighlightClient(): ShikiHighlightClient {
   if (!sharedClient) {
-    sharedClient = createShikiHighlightClient();
+    sharedClient = createShikiHighlightClient(
+      defaultCreateWorker,
+      isMobileShell()
+        ? {
+            maxCacheEntries: MOBILE_MAX_CACHE_ENTRIES,
+            maxCacheChars: MOBILE_MAX_CACHE_CHARS,
+            idleWorkerTimeoutMs: MOBILE_IDLE_WORKER_TIMEOUT_MS,
+          }
+        : undefined,
+    );
   }
   return sharedClient;
+}
+
+export function releaseSharedShikiResources(options?: { readonly clearCache?: boolean }): void {
+  if (!sharedClient) {
+    return;
+  }
+  sharedClient.releaseIdleWorker?.();
+  if (options?.clearCache) {
+    sharedClient.clearCache?.();
+  }
 }

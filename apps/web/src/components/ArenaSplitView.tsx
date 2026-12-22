@@ -130,6 +130,7 @@ export interface ArenaSplitViewProps {
   readonly onPreparePreview: (threadId: string) => void;
   readonly items: Readonly<Record<string, TimelineItem>>;
   readonly timeline?: Readonly<Record<string, readonly string[]>>;
+  readonly historyLoadingByThread?: Readonly<Record<string, boolean>> | undefined;
   readonly wsUrl: string;
   readonly onOpenInbox: () => void;
   readonly lastError: CommandErrorNotice | null;
@@ -351,6 +352,7 @@ const modes = [
 function CandidateSummary(props: {
   entry: ArenaWorkerEntry;
   checks: ReturnType<typeof recordedChecks>;
+  historyLoading?: boolean | undefined;
   evidence?: ThreadEvidenceState | undefined;
   isConnected?: boolean | undefined;
   canRunVerification?: boolean | undefined;
@@ -386,7 +388,16 @@ function CandidateSummary(props: {
       <h3>{tr("Checks in this run")}</h3>
       <Show
         when={props.checks.length}
-        fallback={<p class="ap-secondary">{tr("No check commands recorded.")}</p>}
+        fallback={
+          <Show
+            when={props.historyLoading}
+            fallback={<p class="ap-secondary">{tr("No check commands recorded.")}</p>}
+          >
+            <p class="ap-secondary" role="status" data-history-loading="true">
+              {tr("Loading history…")}
+            </p>
+          </Show>
+        }
       >
         <For each={props.checks}>
           {(check) => (
@@ -1257,6 +1268,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                       <CandidateSummary
                         entry={entry()}
                         checks={checks()}
+                        historyLoading={Boolean(props.historyLoadingByThread?.[workerId])}
                         evidence={workerEvidence()}
                         isConnected={props.isConnected}
                         canRunVerification={props.canRunVerification}

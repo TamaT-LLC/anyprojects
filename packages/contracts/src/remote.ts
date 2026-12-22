@@ -272,6 +272,7 @@ export function isClientFrameAllowedForAuthContext(
     case "requestEngineUsage":
     case "subscribe":
     case "requestBody":
+    case "requestThreadHistory":
     case "requestVerificationCatalog":
     case "requestVerificationArtifact":
     case "requestDiff":

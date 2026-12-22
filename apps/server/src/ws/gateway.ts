@@ -691,8 +691,11 @@ interface SnapshotBroadcastCache {
   liveTextMap?: ReadonlyMap<string, string>;
   extras?: SnapshotExtras;
   readonly dbSnapshots: Map<string, CachedDbSnapshot>;
+  readonly compactDbSnapshots?: Map<string, CachedDbSnapshot>;
   readonly localDirectFrames: Map<string, string>;
   localRedirectedFrames?: Map<string, Map<string, string>>;
+  readonly compactLocalDirectFrames?: Map<string, string>;
+  compactLocalRedirectedFrames?: Map<string, Map<string, string>>;
 }
 
 interface LiveStreamEntry {
@@ -866,6 +869,7 @@ interface ClientSubscriptionState {
   alive: boolean;
   preview: ArenaPreviewSession | null;
   subscribed: boolean;
+  excludeArchivedHistory: boolean;
   projectId: string;
   liveThreads: Set<string>;
   sentOff: Map<string, number>;
@@ -1249,7 +1253,21 @@ function isClientFrame(value: unknown): value is ClientFrame {
     return typeof obj.commandId === "string";
   }
   if (obj.t === "subscribe") {
-    return obj.requestId === undefined || isValidMediaRequestId(obj.requestId);
+    const excludeArchived = (value as { readonly excludeArchivedHistory?: unknown })
+      .excludeArchivedHistory;
+    return (
+      (obj.requestId === undefined || isValidMediaRequestId(obj.requestId)) &&
+      (excludeArchived === undefined || typeof excludeArchived === "boolean")
+    );
+  }
+  if (obj.t === "requestThreadHistory") {
+    const threadId = (value as { readonly threadId?: unknown }).threadId;
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      typeof threadId === "string" &&
+      threadId.length > 0 &&
+      threadId.length <= 256
+    );
   }
   return obj.t === "requestBody";
 }
@@ -1941,6 +1959,7 @@ export class WsGateway {
       alive: true,
       preview: null,
       subscribed: false,
+      excludeArchivedHistory: false,
       projectId: "",
       liveThreads: new Set(),
       sentOff: new Map(),
@@ -2240,7 +2259,9 @@ export class WsGateway {
   private createSnapshotBroadcastCache(): SnapshotBroadcastCache {
     return {
       dbSnapshots: new Map(),
+      compactDbSnapshots: new Map(),
       localDirectFrames: new Map(),
+      compactLocalDirectFrames: new Map(),
     };
   }
 
@@ -2298,6 +2319,7 @@ export class WsGateway {
             t: "subscribe",
             projectId: client.projectId,
             liveThreads,
+            ...(client.excludeArchivedHistory ? { excludeArchivedHistory: true } : {}),
           },
           { snapshotCache },
         );
@@ -2570,7 +2592,15 @@ export class WsGateway {
           }
         } else if (client.lastSentSeq < projSeq) {
           snapshotCache ??= this.createSnapshotBroadcastCache();
-          const snap = this.buildSerializedSnapshotFrame(client, projId, undefined, snapshotCache);
+          const snap = this.buildSerializedSnapshotFrame(
+            client,
+            projId,
+            undefined,
+            snapshotCache,
+            undefined,
+            client.excludeArchivedHistory === true,
+            client.liveThreads,
+          );
           if (!this.sendSerializedFrame(client, snap.json)) {
             continue;
           }
@@ -2854,6 +2884,9 @@ export class WsGateway {
         break;
       case "requestBody":
         this.handleRequestBody(client, parsed.mid);
+        break;
+      case "requestThreadHistory":
+        this.handleRequestThreadHistory(client, parsed);
         break;
       case "requestVerificationCatalog":
       case "requestVerificationArtifact":
@@ -3196,6 +3229,10 @@ export class WsGateway {
     if (redirected) targetProjectId = CHAT_SCOPE;
 
     if (targetProjectId !== prevProjectId) this.releasePreview(client);
+    if (frame.excludeArchivedHistory !== undefined) {
+      client.excludeArchivedHistory = frame.excludeArchivedHistory;
+    }
+    const excludeArchivedHistory = client.excludeArchivedHistory === true;
     const nextLiveThreads = new Set<string>(redirected ? [] : frame.liveThreads);
     const sameEpoch = !redirected && frame.epoch === this.epoch;
     const sameProject =
@@ -3263,6 +3300,8 @@ export class WsGateway {
       redirected ? frame.projectId : undefined,
       options?.snapshotCache,
       frame.requestId,
+      excludeArchivedHistory,
+      nextLiveThreads,
     );
 
     this.updateClientSubscription(client, true, targetProjectId, nextLiveThreads);
@@ -3371,6 +3410,54 @@ export class WsGateway {
       t: "body",
       mid,
       text: body,
+    });
+  }
+
+  private handleRequestThreadHistory(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "requestThreadHistory" }>,
+  ): void {
+    if (this.hiddenThread(frame.threadId)) {
+      this.sendFrame(client.ws, {
+        t: "threadHistory",
+        requestId: frame.requestId,
+        threadId: frame.threadId,
+        timeline: [],
+        items: {},
+      });
+      return;
+    }
+    const thread = this.commandQueue.getState().threads[frame.threadId];
+    if (
+      client.subscribed &&
+      client.projectId !== "" &&
+      thread &&
+      thread.projectId !== client.projectId
+    ) {
+      this.sendFrame(client.ws, {
+        t: "threadHistory",
+        requestId: frame.requestId,
+        threadId: frame.threadId,
+        timeline: [],
+        items: {},
+      });
+      return;
+    }
+    const liveTextMap = this.getLiveTextMap();
+    const history = this.mainDb.readThreadHistory(frame.threadId, liveTextMap);
+    if (history) {
+      for (const item of Object.values(history.items)) {
+        if (item.kind === "message" && item.status === "streaming") {
+          client.sentOff.set(item.id, item.text.length);
+        }
+      }
+    }
+    this.sendFrame(client.ws, {
+      t: "threadHistory",
+      requestId: frame.requestId,
+      threadId: frame.threadId,
+      timeline: history?.timeline ?? [],
+      items: history?.items ?? {},
     });
   }
 
@@ -4154,10 +4241,35 @@ export class WsGateway {
     return false;
   }
 
-  private getCachedDbSnapshot(projectId: string, cache?: SnapshotBroadcastCache): CachedDbSnapshot {
-    const cached = cache?.dbSnapshots.get(projectId);
-    if (cached) {
-      return cached;
+  private hasIncludedArchivedThreads(includeThreadIds?: ReadonlySet<string>): boolean {
+    if (!includeThreadIds || includeThreadIds.size === 0) {
+      return false;
+    }
+    const threads = this.commandQueue.getState().threads;
+    for (const tid of includeThreadIds) {
+      if (threads[tid]?.status === "archived") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getCachedDbSnapshot(
+    projectId: string,
+    cache?: SnapshotBroadcastCache,
+    excludeArchivedHistory = false,
+    includeThreadIds?: ReadonlySet<string>,
+    hasIncludedArchived?: boolean,
+  ): CachedDbSnapshot {
+    const includesArchived =
+      hasIncludedArchived ??
+      (excludeArchivedHistory && this.hasIncludedArchivedThreads(includeThreadIds));
+    const snapshotMap = excludeArchivedHistory ? cache?.compactDbSnapshots : cache?.dbSnapshots;
+    if (!includesArchived) {
+      const cached = snapshotMap?.get(projectId);
+      if (cached) {
+        return cached;
+      }
     }
     let liveTextMap: ReadonlyMap<string, string>;
     if (cache) {
@@ -4168,7 +4280,17 @@ export class WsGateway {
     } else {
       liveTextMap = this.getLiveTextMap();
     }
-    const snap = this.mainDb.readWorkspaceSnapshot(projectId, liveTextMap, this.safeMode);
+    const snap = this.mainDb.readWorkspaceSnapshot(
+      projectId,
+      liveTextMap,
+      this.safeMode,
+      excludeArchivedHistory
+        ? {
+            excludeArchivedHistory: true,
+            ...(includeThreadIds ? { includeThreadIds } : {}),
+          }
+        : undefined,
+    );
     const streamingLengths: Array<readonly [string, number]> = [];
     for (const itemId in snap.state.items) {
       const item = snap.state.items[itemId];
@@ -4181,7 +4303,9 @@ export class WsGateway {
       state: snap.state,
       streamingLengths,
     };
-    cache?.dbSnapshots.set(projectId, entry);
+    if (!includesArchived) {
+      snapshotMap?.set(projectId, entry);
+    }
     return entry;
   }
 
@@ -4191,12 +4315,22 @@ export class WsGateway {
     redirectedFrom: string | undefined,
     cache?: SnapshotBroadcastCache,
     requestId?: string,
+    excludeArchivedHistory = false,
+    includeThreadIds?: ReadonlySet<string>,
   ): {
     readonly seq: number;
     readonly streamingLengths: readonly (readonly [string, number])[];
     readonly json: string;
   } {
-    const baseSnap = this.getCachedDbSnapshot(projectId, cache);
+    const hasIncludedArchived =
+      excludeArchivedHistory && this.hasIncludedArchivedThreads(includeThreadIds);
+    const baseSnap = this.getCachedDbSnapshot(
+      projectId,
+      cache,
+      excludeArchivedHistory,
+      includeThreadIds,
+      hasIncludedArchived,
+    );
     // Test stubs calling private `handleSubscribe` directly may omit `authContext` / `deliveryTransport`.
     const authContext: RemoteAuthContext =
       (client as { readonly authContext?: RemoteAuthContext }).authContext ?? LOCAL_AUTH_CONTEXT;
@@ -4206,11 +4340,23 @@ export class WsGateway {
       (isLocal ? "local" : "direct_remote");
     const mediaDeliveryMode: MediaDeliveryMode =
       deliveryTransport === "e2ee" ? "e2ee_chunk" : "direct_http";
-    if (isLocal && mediaDeliveryMode === "direct_http" && cache && requestId === undefined) {
+    const canUseLocalFrameCache =
+      isLocal &&
+      mediaDeliveryMode === "direct_http" &&
+      cache !== undefined &&
+      requestId === undefined &&
+      (!excludeArchivedHistory || !hasIncludedArchived);
+    if (canUseLocalFrameCache) {
+      const directMap = excludeArchivedHistory
+        ? cache.compactLocalDirectFrames
+        : cache.localDirectFrames;
+      const redirectedMap = excludeArchivedHistory
+        ? cache.compactLocalRedirectedFrames
+        : cache.localRedirectedFrames;
       const cachedJson =
         redirectedFrom === undefined
-          ? cache.localDirectFrames.get(projectId)
-          : cache.localRedirectedFrames?.get(projectId)?.get(redirectedFrom);
+          ? directMap?.get(projectId)
+          : redirectedMap?.get(projectId)?.get(redirectedFrom);
       if (cachedJson !== undefined) {
         return {
           seq: baseSnap.seq,
@@ -4261,9 +4407,20 @@ export class WsGateway {
       seq: baseSnap.seq,
       state,
     });
-    if (isLocal && mediaDeliveryMode === "direct_http" && cache && requestId === undefined) {
+    if (canUseLocalFrameCache) {
       if (redirectedFrom === undefined) {
-        cache.localDirectFrames.set(projectId, json);
+        const directMap = excludeArchivedHistory
+          ? cache.compactLocalDirectFrames
+          : cache.localDirectFrames;
+        directMap?.set(projectId, json);
+      } else if (excludeArchivedHistory) {
+        cache.compactLocalRedirectedFrames ??= new Map();
+        let byRedirect = cache.compactLocalRedirectedFrames.get(projectId);
+        if (!byRedirect) {
+          byRedirect = new Map();
+          cache.compactLocalRedirectedFrames.set(projectId, byRedirect);
+        }
+        byRedirect.set(redirectedFrom, json);
       } else {
         cache.localRedirectedFrames ??= new Map();
         let byRedirect = cache.localRedirectedFrames.get(projectId);
