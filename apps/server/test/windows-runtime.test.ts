@@ -1,10 +1,15 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { daemonEndpointsPath, parseDaemonEndpoints } from "@anyprojects/contracts";
-import { resolveMcpBridgeLaunchSpec } from "@anyprojects/mcp-bridge";
+import { resolveMcpBridgeLaunchSpec, spawnWithShim } from "@anyprojects/mcp-bridge";
 import { expect, it } from "vitest";
+import { execGit, gitExecutable } from "../src/git/git-command.js";
+import { defaultExecFileRunner } from "../src/git/pr.js";
+import { systemTool } from "../src/runtime/windows-tools.js";
+import { ensurePrivateDir } from "../src/security/private-dir.js";
 import { detectInstalledEngines, startAnyProjectsServer } from "../src/server.js";
 import { buildSanitizedSandboxEnv } from "../src/verification/sandbox.js";
 
@@ -114,6 +119,7 @@ windows("Path と OS の初期化に必要な環境変数だけを引き継ぎ�
     const env = buildSanitizedSandboxEnv({ homeDir: dir, tmpDir: dir, hostEnv });
     expect(env).toMatchObject({
       PATH: dir,
+      NoDefaultCurrentDirectoryInExePath: "1",
       SystemRoot: hostEnv.SystemRoot,
       WINDIR: hostEnv.WINDIR,
       ComSpec: "cmd.exe",
@@ -133,3 +139,65 @@ windows("Path と OS の初期化に必要な環境変数だけを引き継ぎ�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+windows(
+  "リポジトリ内の git.exe・git.com を Git 操作、PR とネイティブ shim が起動しない",
+  async () => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "ap-git-decoy-")));
+    try {
+      for (const name of ["git.exe", "git.com"])
+        await copyFile(systemTool("whoami"), join(cwd, name));
+      expect(gitExecutable()).toMatch(/^[a-z]:[\\/].*[\\/]git\.(exe|com)$/i);
+      await execGit(["init", "--quiet"], { cwd });
+      expect((await execGit(["rev-parse", "--is-inside-work-tree"], { cwd })).stdout.trim()).toBe(
+        "true",
+      );
+      expect(
+        await defaultExecFileRunner("git", ["rev-parse", "--is-inside-work-tree"], { cwd }),
+      ).toMatchObject({ exitCode: 0, stdout: "true" });
+      const shim = spawnWithShim({
+        command: "git",
+        args: ["rev-parse", "--is-inside-work-tree"],
+        cwd,
+        env: { ...process.env, PATH: `;.;relative;${process.env.PATH}` },
+        threadId: "git-decoy",
+      });
+      try {
+        let output = "";
+        for await (const chunk of shim.child.stdout) output += chunk;
+        expect((await shim.exited).code).toBe(0);
+        expect(output.trim()).toBe("true");
+      } finally {
+        await shim.stop();
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
+    }
+  },
+);
+
+windows(
+  "専用ディレクトリの ACL から親の Users 読み取り権限を外し、ジャンクションを拒否する",
+  async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "ap-acl-")));
+    const dir = join(base, "data");
+    const run = promisify(execFile);
+    const icacls = systemTool("icacls");
+    try {
+      await run(icacls, [base, "/grant", "*S-1-5-32-545:(OI)(CI)R"], { windowsHide: true });
+      await ensurePrivateDir(dir);
+      const acl = join(base, "acl.txt");
+      await run(icacls, [dir, "/save", acl], { windowsHide: true });
+      const dacl = (await readFile(acl, "utf16le")).split(/\r?\n/)[1];
+      expect(dacl).toContain("D:P");
+      expect(dacl).not.toMatch(/;;;(?:BU|WD|AU|S-1-5-32-545)\)/);
+      expect(dacl?.match(/\(A;/g)).toHaveLength(3);
+      const alias = join(base, "alias");
+      await symlink(dir, alias, "junction");
+      await expect(ensurePrivateDir(alias)).rejects.toThrow("リンク");
+      await ensurePrivateDir(alias, { allowTrustedSymlinkLeaf: true });
+    } finally {
+      await rm(base, { recursive: true, force: true, maxRetries: 3 });
+    }
+  },
+);

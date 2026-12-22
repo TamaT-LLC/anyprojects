@@ -44,7 +44,8 @@ export function parseLocalFileReference(href: string): LocalFileReference | null
     return null;
   }
   if (/^\/[a-z]:\//i.test(path)) path = path.slice(1);
-  if (isUnsafeWindowsPath(path)) return null;
+  // 接続先とブラウザーの OS は異なるため、パスの形式で判定する。
+  if (isUnsafeWindowsPath(path, false)) return null;
   const fragment = match[2] ?? "";
   return { path, line: /^L[1-9]\d*(?:-L[1-9]\d*)?$/.test(fragment) ? fragment : "" };
 }
@@ -78,7 +79,7 @@ export function createGithubFileResolver(
     const paths =
       worktree?.repoId === repo.id ? [worktree.worktreePath, repo.rootPath] : [repo.rootPath];
     return paths.flatMap((root) => {
-      if (isUnsafeWindowsPath(root)) return [];
+      if (isUnsafeWindowsPath(root, false)) return [];
       const normalized = normalizeDrivePath(root).replace(/\/+$/, "");
       return normalized.startsWith("/") || /^[A-Z]:\//.test(`${normalized}/`)
         ? [{ prefix: `${normalized}/`, slug }]
@@ -87,7 +88,7 @@ export function createGithubFileResolver(
   });
   roots.sort((a, b) => b.prefix.length - a.prefix.length);
   return (file) => {
-    if (isUnsafeWindowsPath(file.path)) return null;
+    if (isUnsafeWindowsPath(file.path, false)) return null;
     const path = normalizeDrivePath(file.path);
     const hit = roots.find((root) => path.startsWith(root.prefix));
     if (!hit?.slug || roots.some((root) => root.prefix === hit.prefix && root.slug !== hit.slug)) {

@@ -18,7 +18,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { execGit, gitArgs } from "./git-command.js";
+import { childEnv } from "../runtime/windows-tools.js";
+import { execGit, gitArgs, gitExecutable } from "./git-command.js";
 
 const SAFE_REF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
@@ -108,7 +109,7 @@ export function createIsolatedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): 
     }
     cleanEnv[key] = baseEnv[key];
   }
-  return cleanEnv;
+  return childEnv(cleanEnv);
 }
 
 export async function runWithConcurrency<T>(
@@ -223,7 +224,7 @@ export function chunkPathsByByteBudget(
 
 async function hashBufferWithGit(worktreePath: string, content: Buffer): Promise<string | null> {
   return new Promise<string | null>((resolvePromise) => {
-    const child = spawn("git", gitArgs(["hash-object", "--stdin"]), {
+    const child = spawn(gitExecutable(), gitArgs(["hash-object", "--stdin"]), {
       windowsHide: true,
       cwd: worktreePath,
       env: createIsolatedGitEnv(),
@@ -608,7 +609,7 @@ async function readStagedBlobSha256(
   gitEnv?: NodeJS.ProcessEnv,
 ): Promise<string> {
   return new Promise<string>((resolvePromise, rejectPromise) => {
-    const child = spawn("git", gitArgs(["cat-file", "blob", entry.oid]), {
+    const child = spawn(gitExecutable(), gitArgs(["cat-file", "blob", entry.oid]), {
       windowsHide: true,
       cwd: worktreePath,
       env: createIsolatedGitEnv(gitEnv ?? process.env),

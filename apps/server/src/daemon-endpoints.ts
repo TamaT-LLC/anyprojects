@@ -1,5 +1,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { lstat, mkdtemp, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
   CONTROL_SOCKET_FILE_NAME,
@@ -158,7 +168,7 @@ export async function prepareWindowsEndpoints(
 ) {
   if (serverLock.released || serverLock.lockPath !== join(dataDir, "server.lock"))
     throw new Error("Missing server.lock");
-  const file = daemonEndpointsPath({ dataDir });
+  const file = daemonEndpointsPath({ dataDir: await realpath(dataDir) });
   await ensurePrivateDir(dirname(file));
   if (!(await lstat(dirname(file))).isDirectory()) throw new Error("Invalid endpoint directory");
   await rm(file, { force: true });

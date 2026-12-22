@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   DEFAULT_VERIFICATION_NETWORK_MODE,
   EMPTY_TEST_DELTA_SUMMARY,
@@ -37,6 +35,7 @@ import {
   stageCleanWorktreeTreeUnlocked,
   VerificationAdoptGateError,
 } from "./checkpoint.js";
+import { execGit } from "./git-command.js";
 import {
   type CommandRunner,
   defaultExecFileRunner,
@@ -45,8 +44,6 @@ import {
   parsePullRequestUrl,
 } from "./pr.js";
 import { assertSafeGitRefArg, assertSafeSegment, normalizeBranchName } from "./worktree.js";
-
-const execFileAsync = promisify(execFile);
 
 export const TRAIN_REF_PREFIX = "refs/anyprojects/trains";
 
@@ -85,7 +82,7 @@ async function runGit(
   readonly execFailed?: boolean;
 }> {
   try {
-    const { stdout, stderr } = await execFileAsync("git", [...args], {
+    const { stdout, stderr } = await execGit(args, {
       cwd,
       env: options?.env ?? createIsolatedGitEnv(),
       maxBuffer: 32 * 1024 * 1024,

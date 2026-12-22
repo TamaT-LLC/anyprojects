@@ -29,7 +29,7 @@ import {
   type RepoSemaphorePool,
   resolvePhysicalRepoLockKey,
 } from "../git/checkpoint.js";
-import { execGit, gitArgs } from "../git/git-command.js";
+import { execGit, gitArgs, gitExecutable } from "../git/git-command.js";
 import { GitHubPrService } from "../git/pr.js";
 import { normalizeBranchName } from "../git/worktree.js";
 import { MediaCasStore } from "../media/cas-store.js";
@@ -136,7 +136,7 @@ async function runGitUpdateIndexInfo(
   }
   const payload = `${records.join("\0")}\0`;
   await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn("git", gitArgs(["update-index", "-z", "--index-info"]), {
+    const child = spawn(gitExecutable(), gitArgs(["update-index", "-z", "--index-info"]), {
       windowsHide: true,
       cwd,
       env,

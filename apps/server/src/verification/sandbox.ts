@@ -30,12 +30,13 @@ import {
 import { spawnWithShim } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
 import { createIsolatedGitEnv } from "../git/checkpoint.js";
-import { execGit } from "../git/git-command.js";
+import { execGit, gitExecutable } from "../git/git-command.js";
 import type { MediaCasStore } from "../media/cas-store.js";
 import {
   hashVerifiedFileForManifest,
   traverseDirectoryNoSymlinks,
 } from "../media/verified-open.js";
+import { resolveHostCommand, childEnv as safeChildEnv } from "../runtime/windows-tools.js";
 import { SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import {
   BWRAP_PATH,
@@ -261,7 +262,7 @@ export function buildSanitizedSandboxEnv(options: {
   env.TMPDIR = options.tmpDir;
   env.TMP = options.tmpDir;
   env.TEMP = options.tmpDir;
-  return env;
+  return safeChildEnv(env);
 }
 
 const DOCKER_SOCKET_ABS_PATHS = ["/var/run/docker.sock", "/private/var/run/docker.sock"] as const;
@@ -542,7 +543,8 @@ export async function materializeMergedTree(params: {
 
 async function resolveHostPnpmStoreDir(hostEnv?: NodeJS.ProcessEnv): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("pnpm", ["store", "path"], {
+    const { stdout } = await execFileAsync(resolveHostCommand("pnpm", hostEnv), ["store", "path"], {
+      windowsHide: true,
       env: createIsolatedGitEnv(hostEnv ?? process.env),
       timeout: 10_000,
     });
@@ -806,7 +808,13 @@ export async function runCommandsInVerificationSandbox(
             args: ["-p", buildMacOsSbplProfile(policy), executable, ...args],
           };
         case "unsandboxed":
-          return { executable, args: [...args] };
+          return {
+            executable:
+              process.platform === "win32" && /^git(?:\.exe|\.com)?$/i.test(executable)
+                ? gitExecutable()
+                : executable,
+            args: [...args],
+          };
       }
     };
 
@@ -837,7 +845,8 @@ export async function runCommandsInVerificationSandbox(
       ];
       const { executable: installExecutable, args: installArgs } = wrap("pnpm", pnpmArgs, "none");
       try {
-        await execFileAsync(installExecutable, installArgs, {
+        await execFileAsync(resolveHostCommand(installExecutable, pnpmEnv), installArgs, {
+          windowsHide: true,
           cwd: realWorkspaceDir,
           env: pnpmEnv,
           maxBuffer: 16 * 1024 * 1024,

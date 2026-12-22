@@ -111,6 +111,8 @@ jobs:
           apps/server/test/verified-open.test.ts
           apps/server/test/windows-endpoints.test.ts
           apps/server/test/windows-runtime.test.ts
+          apps/server/test/windows-tools.test.ts
+          apps/server/test/windows-acl.test.ts
 
       - name: 一時インデックスと Worktree の作成・再利用・削除
         run: >-

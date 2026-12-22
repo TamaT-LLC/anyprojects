@@ -41,3 +41,19 @@ it("通常ファイルだけを開き、UNC、デバイス、ADS、別名、ジ�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("POSIX のファイル名を開き、Windows ではアクセス前に拒否する", async () => {
+  const rootDir = await realpath(await mkdtemp(join(tmpdir(), "ap-posix-")));
+  try {
+    for (const relativePath of ["aux.ts", "2026-12-22T09:00:00.log", "end."]) {
+      if (process.platform !== "win32") await writeFile(join(rootDir, relativePath), "data");
+      const result = await openVerifiedFile({ rootDir, relativePath, maxBytes: 128 });
+      if (result.ok) await result.handle.close();
+      if (process.platform === "win32")
+        expect(result).toMatchObject({ ok: false, reason: "invalid_path" });
+      else expect(result.ok).toBe(true);
+    }
+  } finally {
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});

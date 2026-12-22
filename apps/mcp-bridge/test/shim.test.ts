@@ -1141,9 +1141,7 @@ it.runIf(process.platform === "win32")(
     });
     try {
       expect(await readFirstJsonLine(shim.child.stdout)).toBe("grace");
-      shim.closeLifeline();
-      shim.child.stdin.end();
-      expect((await shim.exited).code).toBe(42);
+      expect((await shim.stop()).code).toBe(42);
     } finally {
       await shim.stop();
     }

@@ -24,6 +24,7 @@ import type {
   VerificationRun,
 } from "@anyprojects/contracts";
 import { isUnsafeWindowsPath, projectRootConflict } from "@anyprojects/contracts";
+import { childEnv, systemTool } from "../runtime/windows-tools.js";
 import {
   BASE_COMMIT_MARKER,
   type CleanupThreadVerificationRefsOptions,
@@ -55,7 +56,7 @@ import {
   VerificationAdoptGateError,
   type VerificationAdoptGateErrorCode,
 } from "./checkpoint.js";
-import { execGit, gitArgs } from "./git-command.js";
+import { execGit, gitArgs, gitExecutable } from "./git-command.js";
 
 export {
   type CleanupThreadVerificationRefsOptions,
@@ -1199,7 +1200,7 @@ export class GitWorktreeService {
         Math.floor(timeoutMs ?? DEFAULT_SETUP_SCRIPT_TIMEOUT_MS),
       ),
     );
-    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+    const shell = process.platform === "win32" ? systemTool("cmd") : "/bin/sh";
     const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", script] : ["-c", script];
     const env: NodeJS.ProcessEnv = {
       ...createIsolatedGitEnv(),
@@ -1210,6 +1211,7 @@ export class GitWorktreeService {
     return new Promise((resolvePromise) => {
       const useDetachedGroup = process.platform !== "win32";
       const child = spawn(shell, shellArgs, {
+        windowsHide: true,
         cwd: worktreePath,
         env,
         detached: useDetachedGroup,
@@ -1275,7 +1277,8 @@ export class GitWorktreeService {
         const pid = child.pid;
         win32KillPromise = new Promise<void>((resolveKill) => {
           try {
-            const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+            const killer = spawn(systemTool("taskkill"), ["/pid", String(pid), "/T", "/F"], {
+              env: childEnv(process.env),
               stdio: "ignore",
               windowsHide: true,
             });
@@ -1817,7 +1820,7 @@ export class GitWorktreeService {
   ): Promise<{ readonly stdout: string; readonly truncated: boolean }> {
     this.onGitCommand?.(args, cwd);
     return new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn("git", gitArgs(args), {
+      const child = spawn(gitExecutable(), gitArgs(args), {
         windowsHide: true,
         cwd,
         env: createIsolatedGitEnv(),
@@ -3931,7 +3934,7 @@ export class GitWorktreeService {
   }> {
     this.onGitCommand?.(args, cwd);
     return new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn("git", gitArgs(args), {
+      const child = spawn(gitExecutable(), gitArgs(args), {
         windowsHide: true,
         cwd,
         env: createIsolatedGitEnv(),

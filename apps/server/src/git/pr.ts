@@ -8,6 +8,7 @@ import type {
   RepositoryVerificationSpec,
   VerificationRun,
 } from "@anyprojects/contracts";
+import { childEnv, resolveHostCommand } from "../runtime/windows-tools.js";
 import {
   buildPrHeadRefName,
   chunkPathsByByteBudget,
@@ -24,6 +25,7 @@ import {
   stageCleanWorktreeTreeUnlocked,
   VerificationAdoptGateError,
 } from "./checkpoint.js";
+import { execGit } from "./git-command.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -282,13 +284,21 @@ export async function defaultExecFileRunner(
   options: CommandRunnerOptions,
 ): Promise<CommandRunnerResult> {
   try {
-    const { stdout, stderr } = await execFileAsync(file, [...args], {
+    const opts = {
       cwd: options.cwd,
       env: options.env ?? createIsolatedGitEnv(),
       maxBuffer: 16 * 1024 * 1024,
       signal: options.signal,
       timeout: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
-    });
+      windowsHide: true,
+    };
+    const { stdout, stderr } =
+      file === "git"
+        ? await execGit(args, opts)
+        : await execFileAsync(resolveHostCommand(file, opts.env), [...args], {
+            ...opts,
+            env: childEnv(opts.env),
+          });
     return {
       stdout: stdout.trimEnd(),
       stderr: stderr.trimEnd(),

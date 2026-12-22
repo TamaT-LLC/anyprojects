@@ -1,6 +1,11 @@
 import { type ExecFileOptions, execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { childEnv, resolveHostCommand } from "../runtime/windows-tools.js";
+
+export function gitExecutable() {
+  return resolveHostCommand("git");
+}
 
 const run = promisify(execFile);
 export function gitArgs(args: readonly string[]) {
@@ -12,7 +17,12 @@ export function gitArgs(args: readonly string[]) {
 export async function execGit(args: readonly string[], options: ExecFileOptions) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await run("git", gitArgs(args), { ...options, encoding: "utf8", windowsHide: true });
+      return await run(gitExecutable(), gitArgs(args), {
+        ...options,
+        env: childEnv(options.env ?? process.env),
+        encoding: "utf8",
+        windowsHide: true,
+      });
     } catch (error) {
       const { code, stderr, killed } = error as {
         code?: unknown;

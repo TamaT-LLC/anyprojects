@@ -148,3 +148,40 @@ it.runIf(process.platform === "win32")(
     }
   },
 );
+
+it("Windows でアクセス拒否された PID と終了直前に所有者が変わった PID をスキップする", async () => {
+  const { promisify } = await import("node:util");
+  vi.resetModules();
+  const invoke = vi.fn(async (_file: string, [mode, pid]: string[]) => {
+    if (pid === "99101" || mode === "--kill-verified") {
+      throw Object.assign(new Error("ERROR_ACCESS_DENIED"), { code: mode === "--inspect" ? 3 : 4 });
+    }
+    return { stdout: "win32:123\n" };
+  });
+  vi.doMock("node:child_process", async () => ({
+    ...(await vi.importActual<typeof import("node:child_process")>("node:child_process")),
+    execFile: Object.assign(vi.fn(), { [promisify.custom]: invoke }),
+  }));
+  try {
+    const { reapOrphanProcesses } = await import("../src/reaper.js");
+    const { PROCESS_SHIM_ENV } = await import("../src/shim.js");
+    vi.stubEnv(PROCESS_SHIM_ENV, process.execPath);
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    const recorded = [99101, 99102].map((pid) => ({ pid, pgid: pid, startTime: "win32:123" }));
+    const result = await reapOrphanProcesses({ recorded });
+    expect(result.recorded).toMatchObject([
+      { status: "skipped", reason: "not_found" },
+      { status: "skipped", reason: "identity_mismatch" },
+    ]);
+    expect(
+      invoke.mock.calls
+        .filter(([, args]) => args[0] === "--kill-verified")
+        .map(([, args]) => args[1]),
+    ).toEqual(["99102"]);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.doUnmock("node:child_process");
+    vi.resetModules();
+  }
+});

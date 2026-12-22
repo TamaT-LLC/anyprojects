@@ -240,6 +240,11 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
     if (hasExited) {
       return exited;
     }
+    if (process.platform === "win32" && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      // Windows では SIGTERM の代わりに ACP の標準入力を閉じて終了を促す。
+      child.stdin.once("error", () => undefined);
+      child.stdin.end();
+    }
     closeLifeline();
     const linux = process.platform === "linux";
     // Linux は lifeline EOF を受けた shim だけが SIGTERM を送る。

@@ -40,6 +40,7 @@ it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ�
       readDirectFilePreview(state, { kind: "open", projectId: "p", path, line }, data);
     for (const name of [
       "local-token.ts",
+      ...(process.platform === "win32" ? [] : ["aux.ts", "2026-12-22T09:00:00.log", "end."]),
       ".github/workflows/release.yml",
       ".env.example",
       "package.json",

@@ -96,3 +96,9 @@ it("Windows の file URL とドライブ付きリポジトリを端末 OS に依
   ])
     expect(parseLocalFileReference(href)).toBeNull();
 });
+
+it("POSIX の予約されていない名前や時刻を含むファイルを参照できる", () => {
+  for (const name of ["aux.ts", "2026-12-22T09:00:00.log", "end."]) {
+    expect(parseLocalFileReference(`file:///repo/${name}`)?.path).toBe(`/repo/${name}`);
+  }
+});

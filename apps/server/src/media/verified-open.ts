@@ -22,7 +22,7 @@ export const DEFAULT_TRAVERSAL_MAX_DEPTH = 8;
 export const DEFAULT_TRAVERSAL_MAX_ENTRIES = 2000;
 export const DEFAULT_TRAVERSAL_TIMEOUT_MS = 5000;
 const STREAM_CHUNK_BYTES = 64 * 1024;
-const DISALLOWED_PATH_CHARS_RE = /[\\?#:]/;
+const DISALLOWED_PATH_CHARS_RE = /[\\?#]/;
 
 export type OpenVerifiedRejectionReason =
   | "invalid_root"

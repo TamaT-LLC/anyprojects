@@ -1,10 +1,8 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   AcpEngineError,
   type AcpProcessSpawner,
@@ -82,6 +80,7 @@ import { ulid } from "ulid";
 import type { JournalDb } from "../db/journal-db.js";
 import type { EngineSessionRow, MainDb, OutboxRow } from "../db/main-db.js";
 import { createIsolatedGitEnv, type GitCheckpointService } from "../git/checkpoint.js";
+import { execGit } from "../git/git-command.js";
 import {
   type IntegrationTrainAdoptMemberInput,
   type IntegrationTrainMemberInput,
@@ -148,8 +147,6 @@ import {
 } from "./command-queue.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
-
-const execFileAsync = promisify(execFile);
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
@@ -1048,7 +1045,7 @@ function summarizeInput(title: string, rawInput: unknown): string {
 
 async function runReadOnlyGit(cwd: string, args: readonly string[]): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("git", [...args], {
+    const { stdout } = await execGit(args, {
       cwd,
       env: createIsolatedGitEnv(),
       maxBuffer: 4 * 1024 * 1024,

@@ -20,14 +20,28 @@ static DWORD number(const wchar_t *s) {
 }
 
 static int inspect(DWORD pid, const wchar_t *expected) {
-    DWORD access = PROCESS_QUERY_LIMITED_INFORMATION;
-    if (expected) access |= PROCESS_TERMINATE | SYNCHRONIZE;
+    DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    if (expected) access |= PROCESS_TERMINATE;
     HANDLE proc = OpenProcess(access, FALSE, pid);
-    if (!proc) return GetLastError() == ERROR_INVALID_PARAMETER ? 3 : 1;
-    DWORD code;
+    if (!proc && !expected && GetLastError() == ERROR_ACCESS_DENIED) {
+        access = PROCESS_QUERY_LIMITED_INFORMATION;
+        proc = OpenProcess(access, FALSE, pid);
+    }
+    if (!proc) {
+        DWORD error = GetLastError();
+        if (error == ERROR_ACCESS_DENIED) return expected ? 4 : 3;
+        return error == ERROR_INVALID_PARAMETER ? 3 : 1;
+    }
+    /* 終了コード 259 は STILL_ACTIVE と同じ値なので、可能な限りハンドルで判定する。 */
+    if (access & SYNCHRONIZE) {
+        DWORD state = WaitForSingleObject(proc, 0);
+        if (state != WAIT_TIMEOUT) return state == WAIT_OBJECT_0 ? 3 : 1;
+    } else {
+        DWORD code;
+        if (!GetExitCodeProcess(proc, &code)) return 1;
+        if (code != STILL_ACTIVE) return 3;
+    }
     FILETIME created, exited, kernel, user;
-    if (!GetExitCodeProcess(proc, &code)) return 1;
-    if (code != STILL_ACTIVE) return 3;
     if (!GetProcessTimes(proc, &created, &exited, &kernel, &user)) return 1;
     ULONGLONG ticks = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
     wchar_t identity[40];
@@ -117,7 +131,50 @@ static BOOL wait_empty(HANDLE job, DWORD ms) {
     }
 }
 
+/* 空要素やドライブ相対パスを検索対象にせず、実行ファイル名を確定してから起動する。 */
+static const wchar_t *application_path(const wchar_t *name, wchar_t *out, size_t capacity) {
+    if (wcspbrk(name, L"\\/")) return name;
+    if (!*name || wcspbrk(name, L":\"*?")) return NULL;
+    const wchar_t *ext = wcsrchr(name, L'.');
+    int exact = ext && (!_wcsicmp(ext, L".exe") || !_wcsicmp(ext, L".com"));
+    DWORD size = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    if (!size) return NULL;
+    wchar_t *path = calloc(size, sizeof(wchar_t));
+    if (!path) return NULL;
+    DWORD len = GetEnvironmentVariableW(L"PATH", path, size);
+    const wchar_t *found = NULL;
+    wchar_t *next = NULL;
+    for (wchar_t *dir = len && len < size ? path : NULL; dir && !found; dir = next) {
+        next = wcschr(dir, L';');
+        if (next) *next++ = 0;
+        size_t n = wcslen(dir);
+        if (n >= 2 && dir[0] == L'"' && dir[n - 1] == L'"') {
+            dir[n - 1] = 0;
+            ++dir;
+        }
+        if (!((*dir >= L'A' && *dir <= L'Z') || (*dir >= L'a' && *dir <= L'z')) ||
+            dir[1] != L':' || (dir[2] != L'\\' && dir[2] != L'/') ||
+            wcspbrk(dir + 2, L":\"*?")) continue;
+        for (int i = 0; i < (exact ? 1 : 2); ++i) {
+            const wchar_t *suffix = exact ? L"" : (i ? L".com" : L".exe");
+            int written = swprintf(out, capacity, L"%ls\\%ls%ls", dir, name, suffix);
+            if (written < 0 || (size_t)written >= capacity) continue;
+            DWORD attr = GetFileAttributesW(out);
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                found = out;
+                break;
+            }
+        }
+    }
+    free(path);
+    return found;
+}
+
 static int wrap(int argc, wchar_t **argv, int fd, DWORD grace) {
+    if (!SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1")) return 1;
+    wchar_t resolved[32768];
+    const wchar_t *app = application_path(argv[0], resolved, 32768);
+    if (!app) return 1;
     HANDLE life = (HANDLE)_get_osfhandle(fd);
     if (!SetHandleInformation(life, HANDLE_FLAG_INHERIT, 0)) return 1;
     HANDLE job = CreateJobObjectW(NULL, NULL);
@@ -167,7 +224,7 @@ static int wrap(int argc, wchar_t **argv, int fd, DWORD grace) {
     PROCESS_INFORMATION pi = {0};
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
                   CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, count != 0, flags, NULL, NULL, &si.StartupInfo, &pi)) {
+    if (!CreateProcessW(app, cmd, NULL, NULL, count != 0, flags, NULL, NULL, &si.StartupInfo, &pi)) {
         fprintf(stderr, "CreateProcessW: %lu\n", GetLastError());
         return 1;
     }
