@@ -387,7 +387,7 @@ async function releaseFixture(image: boolean, externalLink = false, mode = "vali
         "resources/app/node_modules/better-sqlite3/build/Release/better_sqlite3.node",
       ]) {
         await fs.mkdir(path.dirname(path.join(dir, file)), { recursive: true });
-        await fs.writeFile(path.join(dir, file), "bin");
+        await fs.writeFile(path.join(dir, file), file.endsWith(".exe") ? "MZbin" : "bin");
       }
     } else await fs.writeFile(path.join(dir, "AnyProjects"), "bin", { mode: 0o755 });
   };

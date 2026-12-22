@@ -335,6 +335,20 @@ jobs:
           node-version: "24"
           cache: pnpm
 
+      - name: Windows のネイティブビルド環境を設定
+        shell: pwsh
+        run: |
+          npm install -g "node-gyp@^12.1.0"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $gyp = Join-Path (npm root -g) "node-gyp/bin/node-gyp.js"
+          if (!(Test-Path $gyp)) { throw "Missing node-gyp" }
+          "npm_config_node_gyp=$gyp" >> $env:GITHUB_ENV
+          npm prefix -g >> $env:GITHUB_PATH
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "Missing Visual Studio C++ tools" }
+          "VCVARS64=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
+
       - name: Install dependencies
         run: |
           git config --global core.longpaths true
@@ -346,7 +360,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
           CC: cl
         run: |
-          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          call "%VCVARS64%" || exit /b 1
           call pnpm exec vitest run apps/desktop/src/windows- || exit /b 1
           node --test tools/package-win.test.mjs || exit /b 1
           call pnpm package:win -- --arch x64 || exit /b 1

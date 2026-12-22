@@ -26,8 +26,19 @@ async function metadata(root: string) {
     "resources/app/desktop/main.js",
     "resources/app/native-bin/anyprojects-daemon-host.exe",
   ]) {
-    if (!(await fs.lstat(path.join(root, file))).isFile())
-      throw new Error("Incomplete Windows runtime");
+    const target = path.join(root, file);
+    const info = await fs.lstat(target);
+    if (!info.isFile() || info.size === 0) throw new Error("Incomplete Windows runtime");
+    if (file.endsWith(".exe")) {
+      const handle = await fs.open(target, "r");
+      try {
+        const magic = Buffer.alloc(2);
+        await handle.read(magic);
+        if (magic.toString("hex") !== "4d5a") throw new Error("Invalid Windows executable");
+      } finally {
+        await handle.close();
+      }
+    }
   }
   return { buildId, appVersion: version };
 }
@@ -43,6 +54,7 @@ async function readPointer(dataDir: string): Promise<Pointer | null> {
   const p: Pointer = JSON.parse(raw);
   if (
     p.version !== 1 ||
+    typeof p.appVersion !== "string" ||
     typeof p.buildId !== "string" ||
     !validId.test(p.buildId) ||
     (p.previousBuildId !== undefined &&
@@ -114,19 +126,28 @@ export async function stageWindowsRuntime(dataDir: string, source: string, expec
   const base = baseDir(dataDir);
   await fs.mkdir(base, { recursive: true });
   if (!(await fs.lstat(base)).isDirectory()) throw new Error("Invalid runtime root");
-  const previous = await readPointer(dataDir);
   const build = await metadata(source);
   if (expectedId && build.buildId !== expectedId) throw new Error("Unexpected release build");
-  const repair = previous?.buildId === build.buildId && previous.appVersion === build.appVersion;
+  // 起動時だけ破損を復旧する。通常の参照やロールバックでは検証を緩めない。
+  let previous: Pointer | null = null;
+  let repair: Pointer | null = null;
+  try {
+    const pointer = await readPointer(dataDir);
+    if (pointer) {
+      if (await matchesBuild(pointer.runtimeDir, pointer)) previous = pointer;
+      else if (pointer.buildId === build.buildId && pointer.appVersion === build.appVersion)
+        repair = pointer;
+      else console.warn("Windows の現行世代が破損しているため配布物から復旧します");
+    }
+  } catch (error) {
+    console.warn("Windows の現行世代を読み込めないため配布物から復旧します", error);
+  }
   if (previous) {
-    const intact = await matchesBuild(previous.runtimeDir, previous);
-    if (!intact && !repair) throw new Error("Windows runtime mismatch");
     if (compareSemver(build.appVersion, previous.appVersion) <= 0) {
       if (expectedId) throw new Error("Newer runtime already installed");
-      if (intact) return previous;
+      return previous;
     }
-    if (previous.buildId === build.buildId && !repair)
-      throw new Error("Conflicting runtime version");
+    if (previous.buildId === build.buildId) throw new Error("Conflicting runtime version");
   }
   const runtimeDir = path.join(base, build.buildId);
   if (path.resolve(source) !== path.resolve(runtimeDir)) {
@@ -173,7 +194,7 @@ export async function stageWindowsRuntime(dataDir: string, source: string, expec
   const actual = await metadata(runtimeDir);
   if (actual.buildId !== build.buildId || actual.appVersion !== build.appVersion)
     throw new Error("Unexpected runtime generation");
-  if (repair && previous) return previous;
+  if (repair) return repair;
   const current: Pointer = {
     version: 1,
     ...build,

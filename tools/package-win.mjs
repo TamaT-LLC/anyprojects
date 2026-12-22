@@ -73,17 +73,15 @@ function rebuildSqlite(tmp, arch) {
     path.join(cwd, "node_modules/node-addon-api"),
     { recursive: true },
   );
-  run(
-    "pnpm",
-    "--dir",
-    cwd,
-    "dlx",
-    "node-gyp@11.5.0",
+  const args = [
     "rebuild",
     "--target=" + electronVersion,
     "--arch=" + arch,
     "--dist-url=https://electronjs.org/headers",
-  );
+  ];
+  const gyp = process.env.npm_config_node_gyp;
+  if (gyp) execFileSync(process.execPath, [gyp, ...args], { cwd, stdio: "inherit" });
+  else run("pnpm", "--dir", cwd, "dlx", "node-gyp@^12.1.0", ...args);
   return path.join(cwd, "build/Release/better_sqlite3.node");
 }
 export function buildHost(tmp) {

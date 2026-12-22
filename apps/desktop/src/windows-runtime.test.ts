@@ -14,7 +14,7 @@ async function fixture(data: string) {
   ]) {
     const dest = path.join(source, file);
     await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.writeFile(dest, "code");
+    await fs.writeFile(dest, file.endsWith(".exe") ? "MZcode" : "code");
   }
   const stage = async (n: number) => {
     await fs.writeFile(
@@ -82,9 +82,48 @@ it.each(["missing", "broken", "mismatch"])(
           mode === "broken" ? "{" : JSON.stringify({ buildId: "wrong", version: "2.0.0" }),
         );
       await expect(windowsCurrent(data)).rejects.toThrow();
-      await expect(stage(1)).rejects.toThrow("mismatch");
       expect(await stage(2)).toEqual(current);
       expect(await windowsCurrent(data)).toMatchObject({ buildId: "id2", previousBuildId: "id1" });
+    } finally {
+      await fs.rm(data, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(["manifest", "missing-exe", "corrupt-exe", "pointer", "missing-pointer", "missing-dir"])(
+  "現行世代の破損時は古い版の正常な別世代からも復旧できる %s",
+  async (mode) => {
+    const data = await fs.mkdtemp(path.join(tmpdir(), "runtime-recover-"));
+    try {
+      const stage = await fixture(data);
+      const current = await stage(2);
+      const pointer = path.join(data, "runtime/current.json");
+      const exe = path.join(current.runtimeDir, "AnyProjects.exe");
+      switch (mode) {
+        case "manifest":
+          await fs.writeFile(path.join(current.runtimeDir, "resources/app/package.json"), "{");
+          break;
+        case "missing-exe":
+          await fs.unlink(exe);
+          break;
+        case "corrupt-exe":
+          await fs.writeFile(exe, "bad");
+          break;
+        case "pointer":
+          await fs.writeFile(pointer, "{");
+          break;
+        case "missing-pointer":
+          await fs.unlink(pointer);
+          break;
+        case "missing-dir":
+          await fs.rm(current.runtimeDir, { recursive: true });
+          break;
+      }
+      const recovered = await stage(1);
+      expect(recovered.buildId).toBe("id1");
+      expect(recovered.previousBuildId).toBeUndefined();
+      expect(await windowsCurrent(data)).toEqual(recovered);
+      expect(JSON.parse(await fs.readFile(pointer, "utf8"))).toEqual(recovered);
     } finally {
       await fs.rm(data, { recursive: true, force: true });
     }
