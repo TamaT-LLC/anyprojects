@@ -126,13 +126,7 @@ export function windowsAdapterBins(modules) {
     const wrapper = [
       "@echo off",
       "setlocal DisableDelayedExpansion",
-      "node.exe -e \"process.exit(Number(process.versions.node.split('.')[0]) >= " +
-        parseMinNodeMajor(pkg.engines?.node) +
-        ' ? 0 : 1)" >nul 2>&1',
-      "if errorlevel 1 goto bundled",
-      "node.exe " + script + " %*",
-      "exit /b %errorlevel%",
-      ":bundled",
+      'set "NoDefaultCurrentDirectoryInExePath=1"',
       'set "ELECTRON_RUN_AS_NODE=1"',
       '"%~dp0..\\..\\..\\..\\AnyProjects.exe" ' + script + " %*",
       "exit /b %errorlevel%",

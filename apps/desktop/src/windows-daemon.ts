@@ -48,10 +48,21 @@ export function windowsTask(user: string, host: string, args: string[], cwd: str
 <Actions Context="Author"><Exec><Command>${xml(host)}</Command><Arguments>${xml(params)}</Arguments><WorkingDirectory>${xml(cwd)}</WorkingDirectory></Exec></Actions>
 </Task>`;
 }
+class SchedulerTimeout extends Error {}
+
+function daemonEnvironment(input: NodeJS.ProcessEnv) {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== undefined && key.toLowerCase() !== "nodefaultcurrentdirectoryinexepath")
+      env[key] = value;
+  }
+  env["NoDefaultCurrentDirectoryInExePath"] = "1";
+  return env;
+}
 async function detached(command: string, args: string[], cwd: string, env: Record<string, string>) {
   const child = spawn(command, args, {
     cwd,
-    env: { ...process.env, ...env },
+    env: daemonEnvironment({ ...process.env, ...env }),
     windowsHide: true,
     detached: true,
     stdio: "ignore",
@@ -79,6 +90,7 @@ export class WindowsDaemonManager implements DesktopDaemonService, DaemonService
       "schtasks.exe",
     );
     const result = await this.run(file, [action, "/TN", task, ...args], { timeoutMs: 15000 });
+    if (result.timedOut) throw new SchedulerTimeout("schtasks timed out");
     if (result.exitCode !== 0) throw new Error(`schtasks ${action}: ${result.stderr}`);
   }
   private async status() {
@@ -151,11 +163,11 @@ export class WindowsDaemonManager implements DesktopDaemonService, DaemonService
       path.dirname(config.serverEntryPath),
       "../native-bin/anyprojects-daemon-host.exe",
     );
-    const env = {
+    const env = daemonEnvironment({
       ...buildLaunchAgentEnvironment(config),
       ANYPROJECTS_DATA_DIR: dataDir,
       ANYPROJECTS_PORT: String(wsPort),
-    };
+    });
     const lines = Object.entries(env)
       .map(([k, v]) => {
         if (/[\r\n]/.test(v) || v.includes("\0")) throw new Error("Invalid daemon environment");
@@ -178,13 +190,19 @@ export class WindowsDaemonManager implements DesktopDaemonService, DaemonService
         const tmp = path.join(temp, "daemon.env");
         await writeFile(tmp, lines, { mode: 0o600 });
         await rename(tmp, file);
-        const scheduled = await this.scheduler("/Create", "/XML", xmlFile, "/F")
-          .then(() => this.scheduler("/Run"))
-          .then(
-            () => true,
-            () => false,
-          );
-        if (scheduled && (await this.ready())) return;
+        let scheduled = false;
+        try {
+          await this.scheduler("/Create", "/XML", xmlFile, "/F");
+          await this.scheduler("/Run");
+          scheduled = true;
+        } catch (error) {
+          // 実行要求の成否が不明な場合も二重起動を防ぐ。
+          if (error instanceof SchedulerTimeout) throw error;
+        }
+        if (scheduled) {
+          if (!(await this.ready())) throw new Error("Scheduled Windows daemon startup timed out");
+          return;
+        }
       } finally {
         await rm(temp, { recursive: true, force: true });
       }
@@ -194,6 +212,7 @@ export class WindowsDaemonManager implements DesktopDaemonService, DaemonService
     if (!(await this.ready())) throw new Error("Windows daemon startup timed out");
   }
   async bootout() {
+    await this.pending?.catch(() => undefined);
     if (await this.status()) {
       const status = await this.control.beginDrain({ reason: "restart" });
       try {
@@ -206,6 +225,8 @@ export class WindowsDaemonManager implements DesktopDaemonService, DaemonService
       if (!(await this.waitForExit(15000, status.pid)))
         throw new Error("Daemon shutdown timed out");
     }
+    // 独立ホストがクラッシュ後の再起動待ちでも旧設定で起動させない。
+    if (this.config) await rm(path.join(this.config.dataDir, "run", "daemon.env"), { force: true });
     await this.scheduler("/End").catch(() => undefined);
     await this.scheduler("/Delete", "/F").catch(() => undefined);
   }

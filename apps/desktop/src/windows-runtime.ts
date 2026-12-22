@@ -31,7 +31,7 @@ async function metadata(root: string) {
   }
   return { buildId, appVersion: version };
 }
-export async function windowsCurrent(dataDir: string): Promise<Pointer | null> {
+async function readPointer(dataDir: string): Promise<Pointer | null> {
   const base = baseDir(dataDir);
   const raw = await fs
     .readFile(path.join(base, "current.json"), "utf8")
@@ -51,6 +51,24 @@ export async function windowsCurrent(dataDir: string): Promise<Pointer | null> {
     p.runtimeDir !== path.join(base, p.buildId)
   )
     throw new Error("Invalid Windows runtime pointer");
+  semver(p.appVersion);
+  return p;
+}
+
+async function matchesBuild(dir: string, build: Pick<Pointer, "buildId" | "appVersion">) {
+  try {
+    const actual = await metadata(dir);
+    return actual.buildId === build.buildId && actual.appVersion === build.appVersion;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code && code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    return false;
+  }
+}
+
+export async function windowsCurrent(dataDir: string): Promise<Pointer | null> {
+  const p = await readPointer(dataDir);
+  if (!p) return null;
   const actual = await metadata(p.runtimeDir);
   if (actual.buildId !== p.buildId || actual.appVersion !== p.appVersion)
     throw new Error("Windows runtime mismatch");
@@ -96,13 +114,19 @@ export async function stageWindowsRuntime(dataDir: string, source: string, expec
   const base = baseDir(dataDir);
   await fs.mkdir(base, { recursive: true });
   if (!(await fs.lstat(base)).isDirectory()) throw new Error("Invalid runtime root");
-  const previous = await windowsCurrent(dataDir);
+  const previous = await readPointer(dataDir);
   const build = await metadata(source);
   if (expectedId && build.buildId !== expectedId) throw new Error("Unexpected release build");
-  if (previous && compareSemver(build.appVersion, previous.appVersion) <= 0) {
-    if (expectedId) throw new Error("Newer runtime already installed");
-
-    return previous;
+  const repair = previous?.buildId === build.buildId && previous.appVersion === build.appVersion;
+  if (previous) {
+    const intact = await matchesBuild(previous.runtimeDir, previous);
+    if (!intact && !repair) throw new Error("Windows runtime mismatch");
+    if (compareSemver(build.appVersion, previous.appVersion) <= 0) {
+      if (expectedId) throw new Error("Newer runtime already installed");
+      if (intact) return previous;
+    }
+    if (previous.buildId === build.buildId && !repair)
+      throw new Error("Conflicting runtime version");
   }
   const runtimeDir = path.join(base, build.buildId);
   if (path.resolve(source) !== path.resolve(runtimeDir)) {
@@ -122,14 +146,26 @@ export async function stageWindowsRuntime(dataDir: string, source: string, expec
           return true;
         },
       });
-      try {
-        await fs.rename(tmp, runtimeDir);
-      } catch (e) {
-        if (!["EEXIST", "ENOTEMPTY", "EPERM"].includes((e as NodeJS.ErrnoException).code ?? ""))
-          throw e;
-        // 署名検証済みの更新では既存の同名ディレクトリを信用しない。
-        if (expectedId) throw e;
-      }
+      // 旧ディレクトリを消す前にコピーを検証する。使用中で移動できなければ中断する。
+      if (!(await matchesBuild(tmp, build))) throw new Error("Incomplete staged runtime");
+      const existing = await fs.lstat(runtimeDir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!existing) await fs.rename(tmp, runtimeDir);
+      else if (!existing.isDirectory()) throw new Error("Invalid runtime directory");
+      else if (!(await matchesBuild(runtimeDir, build))) {
+        const quarantine = await fs.mkdtemp(path.join(base, ".broken-"));
+        const broken = path.join(quarantine, "runtime");
+        await fs.rename(runtimeDir, broken);
+        try {
+          await fs.rename(tmp, runtimeDir);
+        } catch (error) {
+          await fs.rename(broken, runtimeDir);
+          throw error;
+        }
+        await fs.rm(quarantine, { recursive: true, force: true }).catch(() => undefined);
+      } else if (expectedId) throw new Error("Release directory already exists");
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
@@ -137,6 +173,7 @@ export async function stageWindowsRuntime(dataDir: string, source: string, expec
   const actual = await metadata(runtimeDir);
   if (actual.buildId !== build.buildId || actual.appVersion !== build.appVersion)
     throw new Error("Unexpected runtime generation");
+  if (repair && previous) return previous;
   const current: Pointer = {
     version: 1,
     ...build,

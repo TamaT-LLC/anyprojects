@@ -26,7 +26,7 @@ Electron main (apps/desktop) ── control.sock ──▶ apps/server (親子�
 ```
 
 * Windows は `%LOCALAPPDATA%\anyprojects` に状態を保存する。相対パスと未設定時にはユーザーホーム配下の `AppData\Local\anyprojects` を使う。Desktop は接続ごとに `run/endpoints.json` を読み、制御専用のローカル名前付きパイプで `secrets\control.key` による HMAC v2 相互認証を行う。
-* ログオン時にタスク スケジューラの `AnyProjects\Daemon` を対話ユーザーの通常権限で起動する。実行時間は無制限で、異常終了時は 1 分間隔で最大 5 回再起動する。GUI サブシステムのホストが `run/daemon.env` を読み、Electron を Node モードで起動し、出力を logs に追記して終了コードを返す。タスクが利用できない場合は独立プロセスを起動し、認証済みの応答を待つ。
+* ログオン時にタスク スケジューラの `AnyProjects\Daemon` を対話ユーザーの通常権限で起動する。実行時間は無制限で、タスクの起動失敗時は 1 分間隔で最大 5 回再試行する。GUI サブシステムのホストが `run/daemon.env` を読み、Electron を Node モードで起動し、出力を logs に追記する。正常終了時は停止し、異常終了時は 3 秒後に再起動する。5 分間に 10 回異常終了した場合や実行ファイルがなくなった場合は終了コードを返して停止する。タスクの登録・実行に失敗した場合のみ独立起動に切り替え、応答待ちのタイムアウトでは二重起動しない。
 * Windows のセットアップ版と ZIP 版では、`runtime/<buildId>` に世代を並置し、`runtime/current.json` の原子的な置換で切り替える。古い配布物を起動しても降格しない。現行・直前・稼働中のデーモンの世代は保持し、ロックされた旧世代の削除は次回に再試行する。自動更新は Linux と同じ版指定付き Ed25519 署名と ZIP の SHA-256 を検証し、ドレイン後に再検証する。鍵が未登録、失効済み、または署名が不正な場合は手動更新を案内する。
 * Linux は `$XDG_DATA_HOME/anyprojects`（既定は `~/.local/share/anyprojects`）に状態を保存する。Desktop は所有者と権限を検証し、`run/endpoints.json` の制御ソケット、`$XDG_RUNTIME_DIR/anyprojects/control.sock`、従来の共通解決処理の順で接続先を探す。
 * `systemctl --user show-environment` が成功すれば `~/.config/systemd/user/anyprojects-daemon.service`（0644）と環境ファイル（0600）を使う。`KillMode=mixed` と停止猶予 35 秒でデーモンに中断の記録を任せ、異常終了時は 3 秒後に再起動する（300 秒に 10 回まで）。ユーザーバスがなければ稼働を確認してから独立プロセスを起動する。

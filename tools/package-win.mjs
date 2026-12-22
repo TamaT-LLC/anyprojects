@@ -49,6 +49,7 @@ export function installerScript(version, arch) {
     'Name: "{userprograms}\\AnyProjects"; Filename: "{app}\\AnyProjects.exe"; AppUserModelID: "com.tamat.anyprojects"',
     'Name: "{userdesktop}\\AnyProjects"; Filename: "{app}\\AnyProjects.exe"; Tasks: desktopicon',
     "[UninstallRun]",
+    'Filename: "{sys}\\schtasks.exe"; Parameters: "/End /TN ""AnyProjects\\Daemon"""; Flags: runhidden waituntilterminated',
     'Filename: "{sys}\\schtasks.exe"; Parameters: "/Delete /TN ""AnyProjects\\Daemon"" /F"; Flags: runhidden waituntilterminated',
     "",
   ].join("\r\n");
@@ -85,7 +86,7 @@ function rebuildSqlite(tmp, arch) {
   );
   return path.join(cwd, "build/Release/better_sqlite3.node");
 }
-function buildHost(tmp) {
+export function buildHost(tmp) {
   const source = "apps/desktop/native/win-daemon-host.c";
   const exe = path.join(tmp, "anyprojects-daemon-host.exe");
   const failures = [];
@@ -103,6 +104,7 @@ function buildHost(tmp) {
           "/Fe" + exe,
           source,
           "shell32.lib",
+          "user32.lib",
           "/link",
           "/SUBSYSTEM:WINDOWS",
         );
@@ -116,6 +118,7 @@ function buildHost(tmp) {
           "-mwindows",
           source,
           "-lshell32",
+          "-luser32",
           "-o",
           exe,
         );

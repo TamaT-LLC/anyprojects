@@ -4,27 +4,31 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { collectWindowsRuntimes, stageWindowsRuntime, windowsCurrent } from "./windows-runtime.js";
 
+async function fixture(data: string) {
+  const source = path.join(data, "source");
+  for (const file of [
+    "AnyProjects.exe",
+    "resources/app/server/cli.js",
+    "resources/app/desktop/main.js",
+    "resources/app/native-bin/anyprojects-daemon-host.exe",
+  ]) {
+    const dest = path.join(source, file);
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    await fs.writeFile(dest, "code");
+  }
+  const stage = async (n: number) => {
+    await fs.writeFile(
+      path.join(source, "resources/app/package.json"),
+      JSON.stringify({ version: `${n}.0.0`, buildId: `id${n}` }),
+    );
+    return stageWindowsRuntime(data, source);
+  };
+  return stage;
+}
 it("世代の巻き戻しを防ぎ、使用中の世代を保護してロック解除後に掃除する", async () => {
   const data = await fs.mkdtemp(path.join(tmpdir(), "runtime-"));
   try {
-    const source = path.join(data, "source");
-    for (const file of [
-      "AnyProjects.exe",
-      "resources/app/server/cli.js",
-      "resources/app/desktop/main.js",
-      "resources/app/native-bin/anyprojects-daemon-host.exe",
-    ]) {
-      const dest = path.join(source, file);
-      await fs.mkdir(path.dirname(dest), { recursive: true });
-      await fs.writeFile(dest, "code");
-    }
-    const stage = async (n: number) => {
-      await fs.writeFile(
-        path.join(source, "resources/app/package.json"),
-        JSON.stringify({ version: `${n}.0.0`, buildId: `id${n}` }),
-      );
-      return stageWindowsRuntime(data, source);
-    };
+    const stage = await fixture(data);
     for (let n = 1; n <= 5; n++) await stage(n);
     const active = await stage(2);
     expect(active).toMatchObject({
@@ -50,10 +54,39 @@ it("世代の巻き戻しを防ぎ、使用中の世代を保護してロック�
     ]);
     await fs.writeFile(
       path.join(data, "runtime/current.json"),
-      JSON.stringify({ ...active, runtimeDir: source }),
+      JSON.stringify({ ...active, runtimeDir: path.join(data, "source") }),
     );
     await expect(windowsCurrent(data)).rejects.toThrow("pointer");
   } finally {
     await fs.rm(data, { recursive: true, force: true });
   }
 });
+
+it.each(["missing", "broken", "mismatch"])(
+  "破損した同一世代を配布物から再構築する %s",
+  async (mode) => {
+    const data = await fs.mkdtemp(path.join(tmpdir(), "runtime-repair-"));
+    try {
+      const stage = await fixture(data);
+      const dir = path.join(data, "runtime/id2");
+      await stage(1);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, "incomplete"), "partial");
+      const current = await stage(2);
+      await expect(fs.stat(path.join(dir, "incomplete"))).rejects.toMatchObject({ code: "ENOENT" });
+      const manifest = path.join(dir, "resources/app/package.json");
+      if (mode === "missing") await fs.unlink(manifest);
+      else
+        await fs.writeFile(
+          manifest,
+          mode === "broken" ? "{" : JSON.stringify({ buildId: "wrong", version: "2.0.0" }),
+        );
+      await expect(windowsCurrent(data)).rejects.toThrow();
+      await expect(stage(1)).rejects.toThrow("mismatch");
+      expect(await stage(2)).toEqual(current);
+      expect(await windowsCurrent(data)).toMatchObject({ buildId: "id2", previousBuildId: "id1" });
+    } finally {
+      await fs.rm(data, { recursive: true, force: true });
+    }
+  },
+);
