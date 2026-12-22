@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -8,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   EngineBinaryResolver,
@@ -131,7 +132,38 @@ it.each(["codex", "antigravity", "grok"] as const)(
     if (engine === "codex") expect(await ids()).toContain("old");
   },
 );
-it("認証、上限、通信失敗、キャンセル、初期化後の終了は隔離しない", () => {
+it("ローカル Codex では既存の PATH の末尾に同梱 rg を補完する", async () => {
+  const vendor = join(dir, "vendor", "triple");
+  const bin = join(vendor, "bin");
+  const rg = join(vendor, "codex-path");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(rg);
+  base = join(bin, `codex${exe}`);
+  writeFileSync(base, Buffer.concat([Buffer.from(magic, "hex"), Buffer.from("codex-cli 0.100.0")]));
+  writeFileSync(join(rg, `rg${exe}`), "rg");
+  const path = native("codex", "codex-cli 0.101.0");
+  const resolver = new EngineBinaryResolver(dir, { ...options(), env: { PATH: dir } });
+  const lease = await resolver.resolveForSession("codex");
+  expect(lease.source).toBe("local_cli");
+  expect(lease.envOverrides.CODEX_PATH).toBe(path);
+  expect(lease.envOverrides.PATH?.split(delimiter)).toEqual([dir, rg]);
+});
+it("installedEngines は結果を再利用し CLI の導入・削除を検知する", () => {
+  const resolver = new EngineBinaryResolver(dir, options());
+  const spy = vi.spyOn(resolver, "host");
+  const installed = createCachedInstalledEnginesDetector({}, resolver);
+  expect(installed().grok).toBe(false);
+  installed();
+  expect(spy).toHaveBeenCalledTimes(2);
+  const file = native("grok", "1.0.0");
+  expect(installed().grok).toBe(true);
+  spy.mockClear();
+  expect(installed().grok).toBe(true);
+  expect(spy).not.toHaveBeenCalled();
+  rmSync(file);
+  expect(installed().grok).toBe(false);
+});
+it("認証、上限、通信失敗、キャンセルは起動中でも隔離しない", () => {
   for (const reason of [
     "auth expired",
     "quota",
@@ -140,14 +172,37 @@ it("認証、上限、通信失敗、キャンセル、初期化後の終了は�
     "cancelled",
     "API error",
     "ECONNRESET",
+    "not logged in",
+    "aborted by user",
+  ]) {
+    for (const init of [true, false])
+      expect(
+        binaryStartupFailure(new Error(`ACP subprocess exited unexpectedly ${reason}`), init),
+      ).toBe(false);
+  }
+  for (const message of [
+    "ACP subprocess exited unexpectedly",
+    "spawn claude ENOENT",
+    "spawn claude EACCES",
+    "Claude Code process terminated by signal SIGKILL",
+    "JSON-RPC connection closed",
+    "Transport closed before it connected",
+    "Query closed before response received",
   ])
-    expect(
-      binaryStartupFailure(new Error(`ACP subprocess exited unexpectedly ${reason}`), true),
-    ).toBe(false);
-  expect(binaryStartupFailure(new Error("ACP subprocess exited unexpectedly"), false)).toBe(false);
+    expect(binaryStartupFailure(new Error(message), false)).toBe(true);
   expect(binaryStartupFailure(new Error("OUTDATED_CLI"), false)).toBe(true);
 });
-it.each(["initialize", "session/new", "session/prompt", "auth", "quota"])(
+it.each([
+  "initialize",
+  "session/new",
+  "session/prompt",
+  "auth",
+  "quota",
+  "crash",
+  "Claude Code process exited with code 1",
+  "network error",
+  "cancelled",
+])(
   "%s 失敗時に起動だけを一度再試行しプロンプトを再送しない",
   async (failure) => {
     native("claude", "2.1.400");
@@ -163,7 +218,7 @@ it.each(["initialize", "session/new", "session/prompt", "auth", "quota"])(
  const {id,method}=JSON.parse(line);
  const local=!!process.env.CLAUDE_CODE_EXECUTABLE;
  appendFileSync(${JSON.stringify(log)},(local?"local":"base")+" "+method+"\\n");
- if(local&&mode==="initialize")process.exit(1);
+ if(local&&(mode==="initialize"||(mode==="crash"&&method==="session/new")))process.exit(1);
  if(local&&mode==="session/prompt"&&method===mode)process.exit(1);
  const result=method==="initialize"?{protocolVersion:1,agentCapabilities:{}}:method==="session/new"?{sessionId:"s"}:{stopReason:"end_turn"};
  const error=local&&method==="session/new"&&mode!=="session/prompt"?{code:mode==="auth"?401:mode==="quota"?429:-32603,message:mode==="session/new"?"OUTDATED_CLI":mode}:undefined;
@@ -195,7 +250,12 @@ it.each(["initialize", "session/new", "session/prompt", "auth", "quota"])(
         userMessageId: "msg",
         text: "test",
       });
-      const retry = failure === "initialize" || failure === "session/new";
+      const retry = [
+        "initialize",
+        "session/new",
+        "crash",
+        "Claude Code process exited with code 1",
+      ].includes(failure);
       await expect
         .poll(() => queue.getState().turns.turn?.status, { timeout: 8000 })
         .toBe(retry ? "completed" : "failed");

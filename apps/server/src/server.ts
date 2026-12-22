@@ -171,7 +171,7 @@ export function createCachedInstalledEnginesDetector(
       if (!resolver || options.createSpawner || options.engineSpecFactory) return value;
       const live = { ...value };
       for (const id of ["antigravity", "grok"] as const)
-        if (!options.engineSpecs?.[id]) live[id] = resolver.host(id).source === "local_cli";
+        if (!options.engineSpecs?.[id]) live[id] = resolver.hostInstalled(id);
       return live;
     };
     const nowMonotonic = performance.now();

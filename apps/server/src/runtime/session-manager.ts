@@ -1207,7 +1207,7 @@ export function binaryStartupFailure(error: unknown, initializing: boolean) {
       ? [error.message, error.stderr, JSON.stringify(error.rpcData)].join("\n")
       : error.message;
   if (
-    /auth|login|log in|sign in|quota|rate.?limit|network|api[ _-]?(error|key)|fetch failed|socket hang up|connection (?:refused|reset)|\bHTTP(S)?\b|cancel|timed? ?out|ECONN|ENOTFOUND|EAI_AGAIN|EHOST|ENET|TLS|certificate/i.test(
+    /auth|log[ -]?(?:in|ged in)|sign[ -]?(?:in|ed in)|credentials|quota|rate.?limit|\b(?:401|403|429)\b|network|api[ _-]?(error|key)|fetch failed|socket hang up|connection (?:refused|reset)|\bHTTP(S)?\b|cancel|abort|timed? ?out|ECONN|ENOTFOUND|EAI_AGAIN|EHOST|ENET|TLS|certificate/i.test(
       detail,
     )
   )
@@ -1218,13 +1218,23 @@ export function binaryStartupFailure(error: unknown, initializing: boolean) {
     )
   )
     return true;
+  // Claude のネイティブ CLI は JS アダプターの initialize 後、session/new で起動する。
+  if (
+    /Transport closed before it connected|Query closed before (?:initialize was sent|response received)|^Stream closed$/im.test(
+      detail,
+    )
+  )
+    return true;
+  if (
+    /ACP subprocess exited unexpectedly|(?:claude(?: code| cli)?|codex|native)(?: process)? (?:crashed|exited (?:unexpectedly|with (?:code [1-9]\d*|signal))|terminated by signal)|(?:ACP|JSON-RPC|protocol|stdio) (?:connection |stream )?(?:closed|disconnected|ended)|invalid (?:ACP initialize|JSON-RPC)|unsupported protocol version|oversized stdout line/i.test(
+      detail,
+    )
+  )
+    return true;
   return (
     initializing &&
-    (/ACP subprocess exited unexpectedly|invalid (?:ACP initialize|JSON-RPC)|unsupported protocol version|oversized stdout line/i.test(
-      detail,
-    ) ||
-      (error instanceof AcpEngineError &&
-        (error.rpcCode === -32601 || error.rpcCode === -32600 || error.rpcCode === -32700)))
+    error instanceof AcpEngineError &&
+    (error.rpcCode === -32601 || error.rpcCode === -32600 || error.rpcCode === -32700)
   );
 }
 

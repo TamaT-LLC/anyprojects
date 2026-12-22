@@ -147,6 +147,7 @@ export interface BinaryLease {
   commandArgs?: readonly string[];
   executablePath?: string;
   generationKey: string;
+  managed?: { engine: NativeEngine; version: string; sha256: string };
   release(): void;
 }
 interface Candidate {
@@ -158,7 +159,7 @@ interface Candidate {
 export interface ResolverOptions {
   env?: NodeJS.ProcessEnv;
   bundle?: (engine: NativeEngine) => Bundle;
-  probe?: (path: string) => Promise<string>;
+  probe?: (path: string, cwd: string) => Promise<string>;
   localDirs?: readonly string[];
 }
 export const slotPattern = /^slot-[a-f0-9-]{36}$/;
@@ -169,11 +170,16 @@ export interface Pointer {
   sha256: string;
   verifiedAt: string;
   previous?: string;
+  previousRelease?: Omit<Pointer, "previous" | "previousRelease">;
 }
 export class EngineBinaryResolver {
   readonly root: string;
   readonly env: NodeJS.ProcessEnv;
   readonly bundle: (engine: NativeEngine) => Bundle;
+  private readonly installed = new Map<
+    "antigravity" | "grok",
+    { until: number; pathEnv: string; file?: string; missing?: Map<string, bigint | undefined> }
+  >();
   private readonly refs = new Map<string, number>();
   private readonly versions = new Map<string, { until: number; value: Promise<string> }>();
   private readonly excluded = new Set<string>();
@@ -259,25 +265,56 @@ export class EngineBinaryResolver {
     await this.loadQuarantine();
     this.excluded.add(lease.generationKey);
     this.versions.delete(lease.generationKey);
+    if (lease.managed) {
+      const { engine, version, sha256 } = lease.managed;
+      this.excluded.add(this.releaseKey(engine, version));
+      this.excluded.add(`sha256:${sha256}`);
+    }
     const path = lease.executablePath;
+    if (!lease.managed) {
+      try {
+        if (identity(path) === lease.generationKey)
+          this.excluded.add(`${path}:${await sha256(path)}`);
+      } catch {
+        /* 起動時に削除されたものは世代キーだけを残す。 */
+      }
+    }
+    await this.saveQuarantine();
+  }
+  private saveQuarantine() {
     this.saving = this.saving
       .catch(() => undefined)
       .then(async () => {
         await ensurePrivateDir(this.root);
-        try {
-          if (identity(path) === lease.generationKey)
-            this.excluded.add(`${path}:${await sha256(path)}`);
-        } catch {
-          /* 起動時に削除されたものは世代キーだけを残す。 */
-        }
         await atomicJson(join(this.root, "quarantine.json"), [...this.excluded]);
       });
+    return this.saving;
+  }
+  // 別バージョン名で再配布された同一バイナリも、次回から取得前に除外する。
+  async rejectKnownBinary(engine: NativeEngine, version: string, hash: string) {
+    if (!this.blockedRelease(engine, version, hash)) return false;
+    if (!this.blockedRelease(engine, version)) {
+      this.excluded.add(this.releaseKey(engine, version));
+      await this.saveQuarantine();
+    }
+    return true;
+  }
+  private releaseKey(engine: NativeEngine, version: string) {
+    return `npm:${engine}:${suffix[engine]}:${version}`;
+  }
+  blockedRelease(engine: NativeEngine, version: string, hash?: string) {
+    return (
+      this.excluded.has(this.releaseKey(engine, version)) ||
+      (hash !== undefined && this.excluded.has(`sha256:${hash}`))
+    );
+  }
+  async quarantinePersisted() {
     await this.saving;
   }
   isQuarantined(slot: string) {
     return [...this.excluded].some((key) => key.startsWith(slot + sep));
   }
-  private *dirs(name: string, cwd?: string) {
+  private searchDirs(name: string) {
     const dirs = this.options.localDirs ?? [
       ...(this.env.PATH ?? this.env.Path ?? "").split(delimiter),
       ...(windows
@@ -289,13 +326,15 @@ export class EngineBinaryResolver {
           : []
         : [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]),
     ];
+    return dirs.filter(
+      (dir) =>
+        isAbsolute(dir) &&
+        (!windows || (/^[a-z]:[\\/]/i.test(dir) && !isUnsafeWindowsPath(dir, true))),
+    );
+  }
+  private *dirs(name: string, cwd?: string) {
     const result = new Set<string>();
-    for (const dir of dirs) {
-      if (
-        !isAbsolute(dir) ||
-        (windows && (!/^[a-z]:[\\/]/i.test(dir) || isUnsafeWindowsPath(dir, true)))
-      )
-        continue;
+    for (const dir of this.searchDirs(name)) {
       try {
         const path = realpathSync(dir);
         if (path === process.cwd() || path === cwd || (!windows && !trusted(path))) continue;
@@ -307,6 +346,49 @@ export class EngineBinaryResolver {
         /* 未導入 */
       }
     }
+  }
+  // 導入済み判定は解決済みの1ファイルで済ませる。未導入時は探索先の変更で負のキャッシュを破棄する。
+  hostInstalled(engine: "antigravity" | "grok") {
+    const pathEnv = this.env.PATH ?? this.env.Path ?? "";
+    const cached = this.installed.get(engine);
+    const now = Date.now();
+    const stamp = (path: string) => {
+      try {
+        return statSync(path, { bigint: true, throwIfNoEntry: false })?.mtimeNs;
+      } catch {
+        return undefined;
+      }
+    };
+    if (cached && cached.until > now && cached.pathEnv === pathEnv) {
+      if (cached.file) {
+        try {
+          accessSync(cached.file, constants.X_OK);
+          if (
+            statSync(cached.file).isFile() &&
+            (windows || (trusted(cached.file) && trusted(dirname(cached.file))))
+          )
+            return true;
+        } catch {
+          /* 削除・移動されたため再解決する。 */
+        }
+      } else if (
+        cached.missing &&
+        [...cached.missing].every(([dir, mtime]) => stamp(dir) === mtime)
+      )
+        return false;
+    }
+    const file = this.host(engine).executablePath;
+    const until = now + 10000;
+    if (file) this.installed.set(engine, { until, pathEnv, file });
+    else {
+      const dirs = this.searchDirs(engine === "antigravity" ? "agy" : "grok");
+      this.installed.set(engine, {
+        until,
+        pathEnv,
+        missing: new Map(dirs.map((path) => [path, stamp(path)])),
+      });
+    }
+    return file !== undefined;
   }
   host(engine: "antigravity" | "grok", cwd?: string): BinaryLease {
     const name = engine === "antigravity" ? "agy" : "grok";
@@ -362,14 +444,7 @@ export class EngineBinaryResolver {
           if (digest && hash !== digest) throw new Error("Managed binary changed");
           if (this.excluded.has(`${path}:${hash}`)) throw new Error("Quarantined");
         }
-        if (this.options.probe) return semver(await this.options.probe(path));
-        const { stdout } = await execCliUsageCommand(path, ["--version"], {
-          cwd: homedir(),
-          ...(windows ? { envOverrides: { NoDefaultCurrentDirectoryInExePath: "1" } } : {}),
-          timeoutMs: 3000,
-          maxBuffer: 4096,
-        });
-        return semver(stdout);
+        return this.probeVersion(path, homedir());
       })();
       probe = { until: Date.now() + 30000, value };
       this.versions.set(key, probe);
@@ -378,16 +453,28 @@ export class EngineBinaryResolver {
     if (identity(path) !== key || this.excluded.has(key)) throw new Error("Stale CLI");
     return { key, path, source, version };
   }
+  // 昇格前はキャッシュを経由せず、隔離した cwd で実行可否も検査する。
+  async probeVersion(path: string, cwd: string) {
+    if (this.options.probe) return semver(await this.options.probe(path, cwd));
+    const { stdout } = await execCliUsageCommand(path, ["--version"], {
+      cwd,
+      ...(windows ? { envOverrides: { NoDefaultCurrentDirectoryInExePath: "1" } } : {}),
+      timeoutMs: 3000,
+      maxBuffer: 4096,
+    });
+    return semver(stdout);
+  }
   async version(path: string) {
     return (await this.candidate(path, "bundled")).version;
   }
-  overrides(engine: NativeEngine, path: string) {
-    const rg = engine === "codex" ? rgPath(path) : undefined;
+  overrides(engine: NativeEngine, path: string, bundledFallback?: string) {
+    const rg = engine === "codex" ? rgPath(bundledFallback ?? path) : undefined;
+    const search = this.env.PATH ?? this.env.Path ?? "";
     return {
       [override[engine]]: path,
       ...(rg
         ? {
-            PATH: [dirname(rg), this.env.PATH ?? this.env.Path ?? ""]
+            PATH: (bundledFallback ? [search, dirname(rg)] : [dirname(rg), search])
               .filter(Boolean)
               .join(delimiter),
           }
@@ -436,7 +523,11 @@ export class EngineBinaryResolver {
     await this.loadQuarantine();
     const pointer = await this.current(engine);
     const current =
-      pointer?.version.split(".")[0] === bundle.version.split(".")[0] ? pointer : undefined;
+      pointer &&
+      pointer.version.split(".")[0] === bundle.version.split(".")[0] &&
+      !this.blockedRelease(engine, pointer.version, pointer.sha256)
+        ? pointer
+        : undefined;
     const release = current ? this.retain(current.slot) : () => {};
     let held = false;
     try {
@@ -480,10 +571,13 @@ export class EngineBinaryResolver {
       const envOverrides =
         best.source === "managed"
           ? this.overrides(engine, best.path)
-          : { ...baseline.envOverrides, [override[engine]]: best.path };
+          : this.overrides(engine, best.path, bundle.binaryPath);
       held = best.source === "managed";
       return {
         source: best.source,
+        ...(held && current
+          ? { managed: { engine, version: current.version, sha256: current.sha256 } }
+          : {}),
         envOverrides,
         executablePath: best.path,
         generationKey: best.key,

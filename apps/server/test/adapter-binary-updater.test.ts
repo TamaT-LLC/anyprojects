@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -16,6 +17,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   AdapterBinaryUpdater,
   checkSignature,
+  developerRequirement,
   smokeAdapter,
 } from "../src/runtime/adapter-binary-updater.js";
 import {
@@ -77,7 +79,12 @@ const server = createServer((req, res) => {
   const target = engine === "claude" ? version : alias;
   const tarball = `${registry}/${name}/-/${name.split("/")[1]}-${target}.tgz`;
   const bin = relative(root, packageBinary(engine, root)).split(sep).join("/");
-  const files = [entry(`package/${bin}`, engine === "claude" ? `2.1.${328 + release}` : version)];
+  const files = [
+    entry(
+      `package/${bin}`,
+      engine === "claude" ? `2.1.${328 + (bad === "duplicate" ? 1 : release)}` : version,
+    ),
+  ];
   if (engine === "codex")
     files.push(entry(`package/${bin.replace("/codex/codex", "/path/rg")}`, "rg"));
   if (bad === "traversal") files.push(entry("package/../../escape", "bad"));
@@ -173,6 +180,16 @@ it.each(["integrity", "signature", "initialize", "symlink", "traversal"])(
   },
 );
 it("macOS の Team ID、署名時刻、Hardened Runtime をすべて必須にする", () => {
+  for (const engine of ["claude", "codex"] as const) {
+    const requirement = developerRequirement(engine);
+    expect(requirement).toContain(
+      "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6]",
+    );
+    expect(requirement).toContain("certificate leaf[field.1.2.840.113635.100.6.1.13]");
+    expect(requirement).toContain(
+      `certificate leaf[subject.OU] = "${engine === "claude" ? "Q6L2SF6YDW" : "2DC432GLL2"}"`,
+    );
+  }
   const details = "TeamIdentifier=Q6L2SF6YDW\nTimestamp=2026\nflags=0x10000(runtime)";
   checkSignature("claude", details);
   expect(() => checkSignature("codex", details)).toThrow();
@@ -256,4 +273,72 @@ it("npm メジャーが変わったらアーカイブを取得しない", async 
   await updater.update("claude");
   expect(routes).toHaveLength(1);
   expect(await resolver.current("claude")).toBeUndefined();
+});
+
+it("ステージング版を独立した cwd で直接検査し、起動不能や最小版未満なら ACP を開始しない", async () => {
+  const probe = vi.spyOn(resolver, "probeVersion");
+  await updater.update("claude");
+  const first = await resolver.current("claude");
+  expect(
+    probe.mock.calls.some(
+      ([path, cwd]) =>
+        path.includes(".staging-") &&
+        dirname(cwd) === dirname(dirname(path)) &&
+        cwd.includes("smoke-"),
+    ),
+  ).toBe(true);
+  release++;
+  probe.mockRejectedValueOnce(new Error("native exit 1"));
+  await expect(updater.update("claude")).rejects.toThrow("native exit 1");
+  probe.mockResolvedValueOnce("2.1.327");
+  await expect(updater.update("claude")).rejects.toThrow("Incompatible CLI");
+  expect(smoke).toHaveBeenCalledTimes(1);
+  expect(await resolver.current("claude")).toEqual(first);
+});
+it("隔離メタデータを残し、リースの切れた不良版と1時間以上前の残骸だけを回収する", async () => {
+  await updater.update("claude");
+  const lease = await resolver.resolveForSession("claude");
+  const pointer = await resolver.current("claude");
+  if (!pointer) throw new Error("missing pointer");
+  const dir = dirname(pointer.slot);
+  const stale = join(dir, ".staging-stale");
+  const recent = join(dir, ".staging-recent");
+  mkdirSync(stale);
+  mkdirSync(recent);
+  const past = new Date(Date.now() - 3601000);
+  utimesSync(stale, past, past);
+  await resolver.quarantine(lease);
+  routes.length = 0;
+  await updater.update("claude");
+  expect(existsSync(stale)).toBe(false);
+  expect(existsSync(recent)).toBe(true);
+  expect(existsSync(pointer.slot)).toBe(true);
+  lease.release();
+  await updater.update("claude");
+  expect(existsSync(pointer.slot)).toBe(false);
+  expect(routes.some((path) => path.endsWith(".tgz"))).toBe(false);
+  const next = new EngineBinaryResolver(root);
+  await next.loadQuarantine();
+  expect(next.blockedRelease("claude", pointer.version)).toBe(true);
+  expect(next.blockedRelease("claude", "0.3.2", pointer.sha256)).toBe(true);
+  release++;
+  bad = "duplicate";
+  await updater.update("claude");
+  expect(await resolver.current("claude")).toBeUndefined();
+  expect(smoke).toHaveBeenCalledTimes(1);
+  routes.length = 0;
+  await updater.update("claude");
+  expect(routes.some((path) => path.endsWith(".tgz"))).toBe(false);
+});
+it("現行版を隔離した場合は直前の正常な世代を保持する", async () => {
+  await updater.update("codex");
+  const previous = await resolver.current("codex");
+  release++;
+  await updater.update("codex");
+  const lease = await resolver.resolveForSession("codex");
+  await resolver.quarantine(lease);
+  lease.release();
+  await updater.update("codex");
+  expect(await resolver.current("codex")).toEqual(previous);
+  expect(existsSync(lease.executablePath ?? "")).toBe(false);
 });

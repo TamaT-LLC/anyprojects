@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { AcpSessionClient } from "@anyprojects/acp-adapters";
@@ -45,10 +45,17 @@ export function checkSignature(engine: NativeEngine, details: string) {
   )
     throw new Error("Untrusted Developer ID signature");
 }
+export function developerRequirement(engine: NativeEngine) {
+  return `=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "${teams[engine]}"`;
+}
 async function verifySignature(engine: NativeEngine, path: string, signal: AbortSignal) {
   const opts = { signal, timeout: 30000, windowsHide: true };
   if (process.platform === "darwin") {
-    await run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", path], opts);
+    await run(
+      "/usr/bin/codesign",
+      ["--verify", "--strict", "--verbose=2", "-R", developerRequirement(engine), path],
+      opts,
+    );
     const { stderr } = await run("/usr/bin/codesign", ["-dv", "--verbose=4", path], opts);
     checkSignature(engine, stderr);
   } else if (process.platform === "win32") {
@@ -244,18 +251,19 @@ export class AdapterBinaryUpdater {
     const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(5 * 60_000)]);
     signal.throwIfAborted();
     await this.resolver.loadQuarantine();
+    const dir = await this.resolver.directory(engine);
+    await this.gc(engine, dir);
     const bundle = this.resolver.bundle(engine);
     const { meta, version } = await this.metadata(engine, signal);
     const current = await this.resolver.current(engine);
     if (
+      this.resolver.blockedRelease(engine, version) ||
       version.split(".")[0] !== bundle.version.split(".")[0] ||
       compare(version, bundle.version) <= 0 ||
       (current && compare(version, current.version) <= 0)
     ) {
-      if (current) await this.gc(engine);
       return;
     }
-    const dir = await this.resolver.directory(engine);
     const staging = await mkdtemp(join(dir, ".staging-"));
     const slot = join(dir, `slot-${randomUUID()}`);
     let moved = false;
@@ -272,17 +280,16 @@ export class AdapterBinaryUpdater {
         await chmod(file, 0o755);
         await (this.options.verify ?? verifySignature)(engine, file, signal);
       }
-      const [baseline, cliVersion] = await Promise.all([
-        this.resolver.version(bundle.binaryPath),
-        this.resolver.version(bin),
-      ]);
+      const hash = await sha256(bin);
+      if (await this.resolver.rejectKnownBinary(engine, version, hash)) return;
+      const cwd = await mkdtemp(join(staging, "smoke-"));
+      const baseline = await this.resolver.version(bundle.binaryPath);
+      const cliVersion = await this.resolver.probeVersion(bin, cwd);
       if (
         !compatible(engine, cliVersion, baseline) ||
         (current && compare(cliVersion, current.cliVersion) < 0)
       )
         throw new Error("Incompatible CLI");
-      const hash = await sha256(bin);
-      const cwd = await mkdtemp(join(staging, "smoke-"));
       await (this.options.smoke ?? smokeAdapter)(
         engine,
         bundle.adapter,
@@ -291,6 +298,7 @@ export class AdapterBinaryUpdater {
         signal,
       );
       signal.throwIfAborted();
+      if (await this.resolver.rejectKnownBinary(engine, version, hash)) return;
       await rename(pkg, slot);
       moved = true;
       const pointer: Pointer = {
@@ -301,33 +309,59 @@ export class AdapterBinaryUpdater {
         verifiedAt: new Date().toISOString(),
         ...(current
           ? {
-              previous: this.resolver.isQuarantined(current.slot) ? current.previous : current.slot,
+              previous: current.slot,
+              previousRelease: {
+                binaryPath: current.binaryPath,
+                version: current.version,
+                cliVersion: current.cliVersion,
+                verifiedAt: current.verifiedAt,
+                sha256: current.sha256,
+              },
             }
           : {}),
       };
       signal.throwIfAborted();
       await atomicJson(join(dir, "current.json"), pointer);
       moved = false;
-      await this.gc(engine);
+      await this.gc(engine, dir);
     } finally {
       if (moved) await rm(slot, { recursive: true, force: true });
       await rm(staging, { recursive: true, force: true });
     }
   }
-  private async gc(engine: NativeEngine) {
-    const current = await this.resolver.current(engine);
-    if (!current) return;
-    const dir = dirname(current.slot);
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !slotPattern.test(entry.name)) continue;
-      const path = join(dir, entry.name);
+  private async gc(engine: NativeEngine, dir: string) {
+    let current = await this.resolver.current(engine);
+    if (current && this.resolver.isQuarantined(current.slot)) {
+      // 不良版の識別子を永続化してからポインタを戻す。利用中の実体は最後の解放まで残す。
+      await this.resolver.quarantinePersisted();
+      const previous = current.previousRelease;
+      const file = join(dir, "current.json");
       if (
-        path !== current.slot &&
-        path !== current.previous &&
-        !this.resolver.inUse(path) &&
-        !this.resolver.isQuarantined(path)
-      )
-        await rm(path, { recursive: true, force: true });
+        previous &&
+        current.previous &&
+        !this.resolver.isQuarantined(current.previous) &&
+        !this.resolver.blockedRelease(engine, previous.version, previous.sha256)
+      ) {
+        await atomicJson(file, previous);
+      } else await rm(file, { force: true });
+      current = await this.resolver.current(engine);
+    }
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const path = join(dir, entry.name);
+      if (/^\.staging-[a-zA-Z0-9_-]+$/.test(entry.name)) {
+        if (Date.now() - (await lstat(path)).mtimeMs < 60 * 60_000) continue;
+      } else if (slotPattern.test(entry.name)) {
+        const bad = this.resolver.isQuarantined(path);
+        if (bad) await this.resolver.quarantinePersisted();
+        if (
+          path === current?.slot ||
+          (!bad && (!current || path === current.previous)) ||
+          this.resolver.inUse(path)
+        )
+          continue;
+      } else continue;
+      await rm(path, { recursive: true, force: true });
     }
   }
 }

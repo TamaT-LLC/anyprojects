@@ -124,6 +124,8 @@ jobs:
           apps/server/test/windows-runtime.test.ts
           apps/server/test/windows-tools.test.ts
           apps/server/test/windows-acl.test.ts
+          apps/server/test/engine-binary-resolver.test.ts
+          apps/server/test/adapter-binary-updater.test.ts
 
       - name: 一時インデックスと Worktree の作成・再利用・削除
         run: >-
