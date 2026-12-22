@@ -146,6 +146,7 @@ export interface WorkspaceStoreState {
   items: Record<string, TimelineItem>;
   omittedHistoryThreads: Record<string, boolean>;
   loadingThreadHistory: Record<string, boolean>;
+  staleBodyMessagesByThread: Record<string, string[]>;
   worktrees: Record<string, ThreadWorktreeInfo>;
   conflicts: Record<string, ThreadConflictInfo[]>;
   prs: Record<string, PullRequestInfo[]>;
@@ -764,8 +765,11 @@ function cloneElicitationsRecord(
 }
 
 const MAX_RETAINED_VIOLATIONS = 20;
-export const MAX_CACHED_DIFFS = 12;
+export const MAX_CACHED_DIFFS = 8;
 export const MOBILE_MAX_CACHED_DIFFS = 4;
+export const MAX_HYDRATED_ARCHIVED_THREADS = 5;
+export const MOBILE_MAX_HYDRATED_ARCHIVED_THREADS = 3;
+export const MAX_REMEMBERED_PROJECT_THREADS = 32;
 
 function setOwnRecordEntry<T>(target: Record<string, T>, key: string, value: T): void {
   if (key === "__proto__") {
@@ -852,6 +856,7 @@ function createInitialState(): WorkspaceStoreState {
     items: {},
     omittedHistoryThreads: {},
     loadingThreadHistory: {},
+    staleBodyMessagesByThread: {},
     worktrees: {},
     conflicts: {},
     prs: {},
@@ -1071,6 +1076,10 @@ export function createWorkspaceStore(
   const timelineSetsByThread = new Map<string, Set<string>>();
   // Tracks cached thread diffs in LRU order (oldest first, most-recently-used last)
   const diffAccessOrder = new Set<string>();
+  // Tracks hydrated archived threads in LRU order (oldest first, most-recently-used last)
+  const hydratedArchivedThreadOrder = new Set<string>();
+  // Reverse index of deferred stale body message ID -> threadId for O(1) cleanup in onBody
+  const staleBodyThreadByMessageId = new Map<string, string>();
   let pinnedDiffThreadId: string | null = null;
   let pendingThreadSelection: { readonly projectId: string; readonly threadId: string } | null =
     null;
@@ -1078,17 +1087,245 @@ export function createWorkspaceStore(
   // スナップショットによる選択補正と、操作による移動を区別する。
   let selectionVersion = 0;
 
+  function rememberSelectedThreadForProject(projectId: string, threadId: string): void {
+    if (!projectId || !threadId) {
+      return;
+    }
+    lastSelectedThreadByProject.delete(projectId);
+    lastSelectedThreadByProject.set(projectId, threadId);
+    while (lastSelectedThreadByProject.size > MAX_REMEMBERED_PROJECT_THREADS) {
+      const oldestProjectId = lastSelectedThreadByProject.keys().next().value;
+      if (oldestProjectId === undefined) {
+        break;
+      }
+      lastSelectedThreadByProject.delete(oldestProjectId);
+    }
+  }
+
+  function isThreadCurrentlyViewed(threadId: string): boolean {
+    if (state.selectedThreadId === threadId) {
+      return true;
+    }
+    if (state.selectedArenaId !== null) {
+      const arena = state.arenas[state.selectedArenaId];
+      if (arena?.workerThreadIds.includes(threadId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clearStaleBodyMessage(messageId: string, fallbackThreadId?: string): void {
+    const threadId = staleBodyThreadByMessageId.get(messageId) ?? fallbackThreadId;
+    staleBodyThreadByMessageId.delete(messageId);
+    if (!threadId) {
+      return;
+    }
+    const existingList = state.staleBodyMessagesByThread[threadId];
+    if (!existingList?.includes(messageId)) {
+      return;
+    }
+    const nextList = existingList.filter((id) => id !== messageId);
+    if (nextList.length === 0) {
+      setState(
+        "staleBodyMessagesByThread",
+        produce((draft) => {
+          delete draft[threadId];
+        }),
+      );
+    } else {
+      setState("staleBodyMessagesByThread", threadId, nextList);
+    }
+  }
+
+  function recordStaleBodyMessage(threadId: string, messageId: string): void {
+    const prevTid = staleBodyThreadByMessageId.get(messageId);
+    if (prevTid === threadId) {
+      return;
+    }
+    if (prevTid !== undefined) {
+      clearStaleBodyMessage(messageId, prevTid);
+    }
+    staleBodyThreadByMessageId.set(messageId, threadId);
+    const existingList = state.staleBodyMessagesByThread[threadId];
+    if (!existingList) {
+      setState("staleBodyMessagesByThread", threadId, [messageId]);
+    } else if (!existingList.includes(messageId)) {
+      setState("staleBodyMessagesByThread", threadId, existingList.length, messageId);
+    }
+  }
+
+  function clearStaleBodyMessagesForThread(threadId: string, onlyIds?: ReadonlySet<string>): void {
+    const existingList = state.staleBodyMessagesByThread[threadId];
+    if (!existingList || existingList.length === 0) {
+      return;
+    }
+    if (!onlyIds) {
+      for (const mid of existingList) {
+        staleBodyThreadByMessageId.delete(mid);
+      }
+      setState(
+        "staleBodyMessagesByThread",
+        produce((draft) => {
+          delete draft[threadId];
+        }),
+      );
+      return;
+    }
+    const nextList: string[] = [];
+    let changed = false;
+    for (const mid of existingList) {
+      if (onlyIds.has(mid)) {
+        staleBodyThreadByMessageId.delete(mid);
+        changed = true;
+      } else {
+        nextList.push(mid);
+      }
+    }
+    if (!changed) {
+      return;
+    }
+    if (nextList.length === 0) {
+      setState(
+        "staleBodyMessagesByThread",
+        produce((draft) => {
+          delete draft[threadId];
+        }),
+      );
+    } else {
+      setState("staleBodyMessagesByThread", threadId, nextList);
+    }
+  }
+
+  function touchHydratedArchivedThread(threadId: string): void {
+    hydratedArchivedThreadOrder.delete(threadId);
+    hydratedArchivedThreadOrder.add(threadId);
+  }
+
+  function pruneHydratedArchivedThreads(protectedThreadId?: string): void {
+    const maxHydrated = isMobileShell()
+      ? MOBILE_MAX_HYDRATED_ARCHIVED_THREADS
+      : MAX_HYDRATED_ARCHIVED_THREADS;
+    if (hydratedArchivedThreadOrder.size <= maxHydrated) {
+      return;
+    }
+    const protectedIds = new Set<string>();
+    if (protectedThreadId) {
+      protectedIds.add(protectedThreadId);
+    }
+    if (state.selectedThreadId) {
+      protectedIds.add(state.selectedThreadId);
+    }
+    const selectedArena = state.selectedArenaId ? state.arenas[state.selectedArenaId] : undefined;
+    if (selectedArena) {
+      for (const wid of selectedArena.workerThreadIds) {
+        protectedIds.add(wid);
+      }
+    }
+    const toEvict: string[] = [];
+    let remaining = hydratedArchivedThreadOrder.size;
+    for (const candidate of hydratedArchivedThreadOrder) {
+      if (remaining <= maxHydrated) {
+        break;
+      }
+      if (protectedIds.has(candidate)) {
+        continue;
+      }
+      const thread = state.threads[candidate];
+      if (thread && thread.status !== "archived" && thread.library?.status !== "archived") {
+        hydratedArchivedThreadOrder.delete(candidate);
+        remaining -= 1;
+        continue;
+      }
+      toEvict.push(candidate);
+      remaining -= 1;
+    }
+    if (toEvict.length === 0) {
+      return;
+    }
+    const evictedItemIds: string[] = [];
+    const staleThreadsToDelete: string[] = [];
+    for (const evictedTid of toEvict) {
+      hydratedArchivedThreadOrder.delete(evictedTid);
+      timelineSetsByThread.delete(evictedTid);
+      const list = state.timeline[evictedTid];
+      if (list) {
+        for (const itemId of list) {
+          const item = state.items[itemId];
+          if (!item || item.threadId === evictedTid) {
+            evictedItemIds.push(itemId);
+            confirmedMessageIds.delete(itemId);
+            hiddenStreamBuffer.delete(itemId);
+            staleBodyThreadByMessageId.delete(itemId);
+          }
+        }
+      }
+      const staleIds = state.staleBodyMessagesByThread[evictedTid];
+      if (staleIds) {
+        for (const mid of staleIds) {
+          staleBodyThreadByMessageId.delete(mid);
+        }
+        staleThreadsToDelete.push(evictedTid);
+      }
+    }
+    if (evictedItemIds.length > 0) {
+      setState(
+        "items",
+        produce((draft) => {
+          for (const itemId of evictedItemIds) {
+            delete draft[itemId];
+          }
+        }),
+      );
+    }
+    setState(
+      "timeline",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          draft[evictedTid] = [];
+        }
+      }),
+    );
+    setState(
+      "omittedHistoryThreads",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          draft[evictedTid] = true;
+        }
+      }),
+    );
+    if (staleThreadsToDelete.length > 0) {
+      setState(
+        "staleBodyMessagesByThread",
+        produce((draft) => {
+          for (const evictedTid of staleThreadsToDelete) {
+            delete draft[evictedTid];
+          }
+        }),
+      );
+    }
+  }
+
   function buildThreadSummaryFromState(
     thread: Thread,
     pendingPermissionCount: number,
     pendingElicitationCount: number,
     conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>,
+    worktreesByThread: Readonly<Record<string, ThreadWorktreeInfo>>,
     previous: ProjectThreadSummary | undefined,
+    hasWorktreesSnapshot = true,
   ): ProjectThreadSummary {
     const conflictCount =
       conflictsByThread[thread.id]?.length ??
       thread.conflictDetails?.length ??
       thread.conflictThreadIds.length;
+    const rawBranch = worktreesByThread[thread.id]?.branchName;
+    const worktreeBranch =
+      rawBranch && rawBranch.length > 0
+        ? rawBranch
+        : hasWorktreesSnapshot
+          ? null
+          : (previous?.worktreeBranch ?? null);
     return {
       id: thread.id,
       projectId: thread.projectId,
@@ -1100,6 +1337,7 @@ export function createWorkspaceStore(
       status: thread.status,
       ...(thread.readOnly ? { readOnly: true } : {}),
       remindAt: thread.remindAt,
+      worktreeBranch,
       ...(thread.status === "idle" && previous?.interruptedByRestart
         ? { interruptedByRestart: true }
         : {}),
@@ -1150,7 +1388,9 @@ export function createWorkspaceStore(
       countPendingPermissionsForThread(threadId, state.permissions),
       countPendingElicitationsForThread(threadId, state.elicitations),
       state.conflicts,
+      state.worktrees,
       state.threadSummaries[threadId],
+      true,
     );
     setState("threadSummaries", threadId, reconcile(nextSummary, { merge: true }));
   }
@@ -1416,6 +1656,18 @@ export function createWorkspaceStore(
         staleErrorIds.push(id);
       }
     }
+    const staleReceivedCountIds: string[] = [];
+    for (const id in state.diffReceivedCount) {
+      if (Object.hasOwn(state.diffReceivedCount, id) && !Object.hasOwn(nextThreads, id)) {
+        staleReceivedCountIds.push(id);
+      }
+    }
+    const staleInboxIds: string[] = [];
+    for (const id in state.inboxPendingByThread) {
+      if (Object.hasOwn(state.inboxPendingByThread, id) && !Object.hasOwn(nextThreads, id)) {
+        staleInboxIds.push(id);
+      }
+    }
     if (staleDiffIds.length > 0) {
       for (const id of staleDiffIds) {
         diffAccessOrder.delete(id);
@@ -1444,6 +1696,26 @@ export function createWorkspaceStore(
         "diffError",
         produce((draft) => {
           for (const id of staleErrorIds) {
+            delete draft[id];
+          }
+        }),
+      );
+    }
+    if (staleReceivedCountIds.length > 0) {
+      setState(
+        "diffReceivedCount",
+        produce((draft) => {
+          for (const id of staleReceivedCountIds) {
+            delete draft[id];
+          }
+        }),
+      );
+    }
+    if (staleInboxIds.length > 0) {
+      setState(
+        "inboxPendingByThread",
+        produce((draft) => {
+          for (const id of staleInboxIds) {
             delete draft[id];
           }
         }),
@@ -1497,8 +1769,13 @@ export function createWorkspaceStore(
           setMessageField(op.id, "status", "complete");
           bumpTimelineVersion();
         }
-        if (!lengthMatches) {
+        if (lengthMatches) {
+          clearStaleBodyMessage(op.id, existing.threadId);
+        } else if (isThreadCurrentlyViewed(existing.threadId)) {
+          clearStaleBodyMessage(op.id, existing.threadId);
           callbacks.requestBody(op.id);
+        } else {
+          recordStaleBodyMessage(existing.threadId, op.id);
         }
         break;
       }
@@ -1566,6 +1843,9 @@ export function createWorkspaceStore(
         ) {
           setState("selectedThreadId", op.thread.id);
         }
+        if (op.thread.status !== "archived" && op.thread.library?.status !== "archived") {
+          hydratedArchivedThreadOrder.delete(op.thread.id);
+        }
         syncActiveThreadSummary(op.thread.id);
         break;
       }
@@ -1614,6 +1894,7 @@ export function createWorkspaceStore(
 
       case "worktree.created": {
         setState("worktrees", op.worktree.threadId, { ...op.worktree });
+        syncActiveThreadSummary(op.worktree.threadId);
         break;
       }
 
@@ -1624,6 +1905,7 @@ export function createWorkspaceStore(
             delete draft[op.threadId];
           }),
         );
+        syncActiveThreadSummary(op.threadId);
         break;
       }
 
@@ -2009,13 +2291,16 @@ export function createWorkspaceStore(
         );
       }
     }
+    const hasWorktreesSnapshot = snap.worktrees !== undefined;
     for (const thread of Object.values(nextThreads)) {
       nextThreadSummaries[thread.id] = buildThreadSummaryFromState(
         thread,
         pendingPermCountsByThread.get(thread.id) ?? 0,
         pendingElicitCountsByThread.get(thread.id) ?? 0,
         nextConflicts,
+        nextWorktrees,
         nextThreadSummaries[thread.id],
+        hasWorktreesSnapshot,
       );
     }
     const nextSubscriptions = cloneSubscriptionsRecord(snap.subscriptions);
@@ -2079,6 +2364,19 @@ export function createWorkspaceStore(
 
     // Rebuild membership index lazily per thread on first delta append.
     timelineSetsByThread.clear();
+    staleBodyThreadByMessageId.clear();
+    hydratedArchivedThreadOrder.clear();
+    if (snap.omittedHistoryThreadIds && snap.omittedHistoryThreadIds.length > 0) {
+      for (const thread of Object.values(nextThreads)) {
+        if (
+          (thread.status === "archived" || thread.library?.status === "archived") &&
+          !nextOmittedHistoryThreads[thread.id] &&
+          (nextTimeline[thread.id]?.length ?? 0) > 0
+        ) {
+          hydratedArchivedThreadOrder.add(thread.id);
+        }
+      }
+    }
 
     let requestedThread: string | null = isEpochReset ? null : state.selectedThreadId;
     if (
@@ -2113,7 +2411,7 @@ export function createWorkspaceStore(
       ? null
       : pickDefaultThreadId(snap.projectId, nextThreads, requestedThread);
     if (snap.projectId && nextSelectedThread) {
-      lastSelectedThreadByProject.set(snap.projectId, nextSelectedThread);
+      rememberSelectedThreadForProject(snap.projectId, nextSelectedThread);
     }
     const nextSelectedArena =
       !isEpochReset &&
@@ -2147,6 +2445,7 @@ export function createWorkspaceStore(
         | "items"
         | "omittedHistoryThreads"
         | "loadingThreadHistory"
+        | "staleBodyMessagesByThread"
         | "worktrees"
         | "conflicts"
         | "prs"
@@ -2206,6 +2505,7 @@ export function createWorkspaceStore(
       applyRecord("items", nextItems);
       applyRecord("omittedHistoryThreads", nextOmittedHistoryThreads);
       applyRecord("loadingThreadHistory", {});
+      applyRecord("staleBodyMessagesByThread", {});
       bumpTimelineVersion();
       applyRecord("worktrees", nextWorktrees);
       applyRecord("conflicts", nextConflicts);
@@ -2373,16 +2673,25 @@ export function createWorkspaceStore(
   function onBody(frame: Extract<ServerFrame, { t: "body" }>): void {
     hiddenStreamBuffer.delete(frame.mid);
     const existing = state.items[frame.mid];
-    if (existing?.kind !== "message") {
-      return;
-    }
-    if (existing.text !== frame.text) {
-      setMessageField(frame.mid, "text", frame.text);
-    }
+    const fallbackThreadId = existing?.kind === "message" ? existing.threadId : undefined;
+    batch(() => {
+      clearStaleBodyMessage(frame.mid, fallbackThreadId);
+      if (existing?.kind !== "message") {
+        return;
+      }
+      if (existing.text !== frame.text) {
+        setMessageField(frame.mid, "text", frame.text);
+      }
+    });
   }
 
   function onThreadHistory(frame: Extract<ServerFrame, { t: "threadHistory" }>): void {
     const tid = frame.threadId;
+    const wasOmitted = Boolean(state.omittedHistoryThreads[tid]);
+    const thread = state.threads[tid];
+    const isArchivedThread =
+      thread?.status === "archived" || thread?.library?.status === "archived";
+    const hydratedItemIds = new Set(Object.keys(frame.items));
     batch(() => {
       setState(
         "items",
@@ -2430,6 +2739,11 @@ export function createWorkspaceStore(
           delete draft[tid];
         }),
       );
+      clearStaleBodyMessagesForThread(tid, hydratedItemIds);
+      if (wasOmitted || isArchivedThread) {
+        touchHydratedArchivedThread(tid);
+        pruneHydratedArchivedThreads(tid);
+      }
       bumpTimelineVersion();
     });
   }
@@ -2685,10 +2999,13 @@ export function createWorkspaceStore(
     selectionVersion++;
     pendingThreadSelection = null;
     if (state.projectId && threadId) {
-      lastSelectedThreadByProject.set(state.projectId, threadId);
+      rememberSelectedThreadForProject(state.projectId, threadId);
     }
     if (threadId && state.diffs[threadId]) {
       touchDiffAccess(threadId);
+    }
+    if (threadId && hydratedArchivedThreadOrder.has(threadId)) {
+      touchHydratedArchivedThread(threadId);
     }
     batch(() => {
       setState("composingChat", false);
@@ -2706,6 +3023,9 @@ export function createWorkspaceStore(
           if (state.diffs[wid]) {
             touchDiffAccess(wid);
           }
+          if (hydratedArchivedThreadOrder.has(wid)) {
+            touchHydratedArchivedThread(wid);
+          }
         }
       }
     }
@@ -2715,6 +3035,9 @@ export function createWorkspaceStore(
   function selectProject(projectId: string): void {
     selectionVersion++;
     const remembered = lastSelectedThreadByProject.get(projectId) ?? null;
+    if (remembered !== null) {
+      rememberSelectedThreadForProject(projectId, remembered);
+    }
     const isRememberedLoaded =
       remembered !== null &&
       state.loadedProjectId === projectId &&
@@ -2803,6 +3126,8 @@ export function createWorkspaceStore(
     confirmedMessageIds.clear();
     timelineSetsByThread.clear();
     diffAccessOrder.clear();
+    hydratedArchivedThreadOrder.clear();
+    staleBodyThreadByMessageId.clear();
     pinnedDiffThreadId = null;
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
@@ -2823,6 +3148,8 @@ export function createWorkspaceStore(
     scheduledTrashFireAt = null;
     timelineSetsByThread.clear();
     diffAccessOrder.clear();
+    hydratedArchivedThreadOrder.clear();
+    staleBodyThreadByMessageId.clear();
     pinnedDiffThreadId = null;
   }
 

@@ -356,7 +356,7 @@ export class AdapterBinaryUpdater {
         if (bad) await this.resolver.quarantinePersisted();
         if (
           path === current?.slot ||
-          (!bad && (!current || path === current.previous)) ||
+          (!bad && path === current?.previous) ||
           this.resolver.inUse(path)
         )
           continue;

@@ -56,6 +56,7 @@ import {
   REMOTE_COMMAND_ACCESS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteAuthContext,
+  type RemoteScope,
   type SafeModeState,
   type ServerFrame,
   type SystemClientCommandPayload,
@@ -73,6 +74,11 @@ import type { MainDb } from "../db/main-db.js";
 import { runWithConcurrency } from "../git/checkpoint.js";
 import { assertSafeSegment, resolveProjectFolderOrRepository } from "../git/worktree.js";
 import { OrchestratorError, type OrchestratorState } from "../orchestrator/state-machine.js";
+import {
+  DEFAULT_WS_FRAGMENT_BYTES,
+  type PacedProgressSocket,
+  PacedWebSocketSender,
+} from "../remote/paced-ws-sender.js";
 import {
   type CommandQueue,
   CommandQueueError,
@@ -114,19 +120,76 @@ import { isAllowedSharedFilePath, SharedFileStore } from "./shared-file-store.js
 
 const DEFAULT_FLUSH_INTERVAL_MS = 16;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
+const DEFAULT_MAX_SOCKET_BUFFERED_BYTES = 8 * 1024 * 1024;
+const DEFAULT_BACKPRESSURE_STALL_GRACE_MS = 15_000;
+const DEFAULT_EXTREME_BUFFERED_MULTIPLIER = 8;
 const DEFAULT_AUTH_SWEEP_INTERVAL_MS = 15_000;
 const DEFAULT_REMOTE_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_MEDIA_STREAM_IDLE_TIMEOUT_MS = 60_000;
 const MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT = 4;
+const MAX_IN_FLIGHT_MEDIA_READS_PER_CLIENT = 4;
 const E2EE_MEDIA_BACKPRESSURE_WATERMARK_BYTES = MAX_E2EE_MEDIA_CHUNK_BYTES;
 const HTTP_MEDIA_READ_CHUNK_BYTES = 64 * 1024;
 const MEDIA_CSP_HEADER = "default-src 'none'; img-src 'self'; media-src 'self'; sandbox";
+const IMMUTABLE_MEDIA_CACHE_CONTROL = "private, max-age=31536000, immutable";
 const MAX_DELTA_REPLAY_BATCH = 200;
+const MAX_DELTA_HISTORY_PROJECTS = 12;
 const MAX_COMPLETED_MESSAGES = 10_000;
+const DEVICE_CONTEXT_CACHE_TTL_MS = 5_000;
+const MAX_DEVICE_CONTEXT_CACHE_ENTRIES = 256;
 const VALID_ENGINE_IDS: ReadonlySet<unknown> = new Set(ALL_ENGINE_IDS);
 const VALID_ROUTING_SLOTS: ReadonlySet<unknown> = new Set(ALL_ROUTING_SLOTS);
 const VALID_PROOF_MODES: ReadonlySet<unknown> = new Set(["standard", "red_green"]);
 const VALID_NETWORK_MODES: ReadonlySet<unknown> = new Set(["none", "loopback", "full"]);
+
+function stringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) {
+    return false;
+  }
+  for (const value of a) {
+    if (!b.has(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function ifNoneMatchMatches(header: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return false;
+  }
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (token === "*" || token === etag || token === `W/${etag}`) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildAttachmentCorsHeaders(
+  origin: string | string[] | undefined,
+): Record<string, string> | null {
+  const raw = Array.isArray(origin) ? origin[0] : origin;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!isAllowedLocalOrigin(trimmed)) {
+    return null;
+  }
+  return {
+    "Access-Control-Allow-Origin": trimmed,
+    Vary: "Origin",
+    "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+    "Access-Control-Allow-Headers":
+      "Authorization, Content-Type, X-AnyProjects-Local-Token, If-None-Match, Range",
+    "Access-Control-Expose-Headers":
+      "ETag, Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
+    "Access-Control-Max-Age": "600",
+  };
+}
 
 function buildMediaSecurityHeaders(
   extra: Record<string, string | number> = {},
@@ -827,6 +890,7 @@ interface OpenE2eeMediaTransfer {
   readonly sha256: string;
   readonly release: () => void;
   handle: FileHandle | null;
+  handlePromise: Promise<FileHandle> | null;
   ttlTimer: ReturnType<typeof setTimeout> | null;
   closed: boolean;
   released: boolean;
@@ -864,7 +928,7 @@ interface ClientSubscriptionState {
   readonly mediaTransfers: Map<string, OpenE2eeMediaTransfer>;
   pendingMediaOpens: number;
   pendingFilePreviews: number;
-  inFlightMediaRead: InFlightE2eeMediaRead | null;
+  readonly inFlightMediaReads: Set<InFlightE2eeMediaRead>;
   foreground: boolean;
   alive: boolean;
   preview: ArenaPreviewSession | null;
@@ -874,6 +938,11 @@ interface ClientSubscriptionState {
   liveThreads: Set<string>;
   sentOff: Map<string, number>;
   lastSentSeq: number;
+  readonly pacedSender: PacedWebSocketSender | null;
+  backpressureOverSince: number | null;
+  backpressureMinBufferedBytes: number;
+  backpressureLastFlushedBytes: number;
+  heartbeatLastFlushedBytes: number;
 }
 
 interface DeltaHistoryEntry {
@@ -1025,6 +1094,12 @@ export interface WsGatewayOptions {
   readonly streamFlushIntervalMs?: number;
   /** Backpressure threshold on ws.bufferedAmount for pull-conflation (default: 64KB). */
   readonly bufferedAmountHighWaterMark?: number;
+  /** Soft stall threshold on ws.bufferedAmount before tracking sustained drain stall (default: 8MB). */
+  readonly maxSocketBufferedBytes?: number;
+  /** Grace window in ms a socket may remain above maxSocketBufferedBytes without draining (default: 15_000ms). */
+  readonly backpressureStallGraceMs?: number;
+  /** Hard OOM fuse on ws.bufferedAmount closing immediately regardless of grace window (default: 8x maxSocketBufferedBytes = 64MB). */
+  readonly extremeSocketBufferedBytes?: number;
   /** Optional max UTF-16 code units per stream frame (used to test I4 surrogate boundary safety). */
   readonly maxStreamChunkChars?: number;
   /** Optional handler serving `{ t: "requestDiff" }` frames via `GitWorktreeService.extractDiff`. */
@@ -1290,6 +1365,9 @@ export class WsGateway {
   private readonly requestedPort: number;
   private readonly streamFlushIntervalMs: number;
   private readonly bufferedAmountHighWaterMark: number;
+  private readonly maxSocketBufferedBytes: number;
+  private readonly backpressureStallGraceMs: number;
+  private readonly extremeSocketBufferedBytes: number;
   private readonly maxStreamChunkChars: number | undefined;
   private readonly authSweepIntervalMs: number;
   private readonly remoteHeartbeatIntervalMs: number;
@@ -1355,6 +1433,15 @@ export class WsGateway {
   private readonly completedMessages = new Set<string>();
   private readonly deltaHistory = new Map<string, DeltaHistoryEntry[]>();
   private readonly lastSeqByProject = new Map<string, number>();
+  private readonly deviceContextCache = new Map<
+    string,
+    {
+      readonly scope: RemoteScope;
+      readonly deviceName: string;
+      readonly expiresAt: number | null;
+      readonly cachedAt: number;
+    }
+  >();
   private unsubscribeQueue: (() => void) | null = null;
 
   readonly attachments?: AttachmentStore;
@@ -1367,14 +1454,15 @@ export class WsGateway {
     if (options.dataDir) {
       const store = options.commandQueue.getAttachmentStore(options.dataDir);
       this.attachments = store;
-      store.collect();
-      this.attachmentTimer = setInterval(() => {
-        try {
-          store.collect();
-        } catch (error) {
-          console.error("添付の回収に失敗しました", error);
-        }
-      }, 300000);
+      const runCollect = () => {
+        void store.collect().catch((error) => {
+          if (!this.closed) {
+            console.error("添付の回収に失敗しました", error);
+          }
+        });
+      };
+      runCollect();
+      this.attachmentTimer = setInterval(runCollect, 300000);
       this.attachmentTimer.unref();
     }
     this.getModelCatalog = options.getModelCatalog;
@@ -1397,6 +1485,13 @@ export class WsGateway {
     this.streamFlushIntervalMs = options.streamFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     this.bufferedAmountHighWaterMark =
       options.bufferedAmountHighWaterMark ?? DEFAULT_HIGH_WATER_MARK_BYTES;
+    this.maxSocketBufferedBytes =
+      options.maxSocketBufferedBytes ?? DEFAULT_MAX_SOCKET_BUFFERED_BYTES;
+    this.backpressureStallGraceMs =
+      options.backpressureStallGraceMs ?? DEFAULT_BACKPRESSURE_STALL_GRACE_MS;
+    this.extremeSocketBufferedBytes =
+      options.extremeSocketBufferedBytes ??
+      this.maxSocketBufferedBytes * DEFAULT_EXTREME_BUFFERED_MULTIPLIER;
     this.maxStreamChunkChars = options.maxStreamChunkChars;
     this.getThreadDiffHandler = options.getThreadDiff;
     this.createPullRequestHandler = options.createPullRequest;
@@ -1587,6 +1682,8 @@ export class WsGateway {
     code = WS_CLOSE_DEVICE_TOKEN_REVOKED,
     reason = WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
   ): number {
+    this.deviceContextCache.delete(deviceId);
+    this.mainDb.invalidateDeviceTokenCache?.(deviceId);
     this.sharedFiles.revokeDevice(deviceId);
     const deviceStreams = this.mediaStreamsByDeviceId.get(deviceId);
     if (deviceStreams) {
@@ -1792,6 +1889,23 @@ export class WsGateway {
         void this.handleMediaHttpRequest(req, res, url);
         return;
       }
+      const isAttachmentsPath = url.pathname === "/api/attachments" && Boolean(this.attachments);
+      if (isAttachmentsPath) {
+        const corsHeaders = buildAttachmentCorsHeaders(req.headers.origin);
+        if (req.method === "OPTIONS") {
+          if (corsHeaders) {
+            res.writeHead(204, corsHeaders).end();
+          } else {
+            res.writeHead(403).end();
+          }
+          return;
+        }
+        if (corsHeaders) {
+          for (const [key, value] of Object.entries(corsHeaders)) {
+            res.setHeader(key, value);
+          }
+        }
+      }
       const auth = this.authenticateRequest(req);
       if (!auth.ok) {
         res.writeHead(401, {
@@ -1801,7 +1915,7 @@ export class WsGateway {
         res.end(JSON.stringify({ ok: false, error: WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON }));
         return;
       }
-      if (url.pathname === "/api/attachments" && this.attachments) {
+      if (isAttachmentsPath && this.attachments) {
         if (auth.context.mode !== "local" && auth.context.scope !== "full") {
           res.writeHead(403).end();
           return;
@@ -1825,7 +1939,13 @@ export class WsGateway {
       res.end("Not Found");
     });
 
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new WebSocketServer({
+      noServer: true,
+      perMessageDeflate: {
+        threshold: 1024,
+        zlibDeflateOptions: { level: 1 },
+      },
+    });
     this.httpServer = httpServer;
     this.wss = wss;
 
@@ -1889,7 +2009,14 @@ export class WsGateway {
         if (client.authContext.mode !== "remote" || client.ws.readyState !== WebSocket.OPEN) {
           continue;
         }
+        const flushed = this.getClientFlushedBytes(client.ws, client);
         if (!client.alive) {
+          // Do not terminate a healthy slow remote client while multi-fragment outbound data
+          // (>= 1 fragment) is actively draining through the OS TCP buffer ahead of the pending ping.
+          if (flushed - client.heartbeatLastFlushedBytes >= DEFAULT_WS_FRAGMENT_BYTES) {
+            client.heartbeatLastFlushedBytes = flushed;
+            continue;
+          }
           this.removeClient(client);
           try {
             client.ws.terminate();
@@ -1900,6 +2027,7 @@ export class WsGateway {
         }
         if (typeof client.ws.ping === "function") {
           client.alive = false;
+          client.heartbeatLastFlushedBytes = flushed;
           try {
             client.ws.ping();
           } catch {
@@ -1923,8 +2051,16 @@ export class WsGateway {
     this.authSweepTimer = setInterval(() => {
       this.sharedFiles.pruneExpired();
       for (const client of Array.from(this.clients.values())) {
-        if (client.authContext.mode === "remote") {
-          this.isClientStillAuthorized(client);
+        if (client.authContext.mode === "remote" && !this.isClientStillAuthorized(client)) {
+          continue;
+        }
+        if (
+          client.ws.readyState === WebSocket.OPEN &&
+          (client.backpressureOverSince !== null ||
+            (this.maxSocketBufferedBytes > 0 &&
+              this.getClientBufferedAmount(client.ws, client) > this.maxSocketBufferedBytes))
+        ) {
+          this.enforceHardBackpressure(client.ws, client);
         }
       }
       for (const deviceId of Array.from(this.mediaStreamsByDeviceId.keys())) {
@@ -1946,6 +2082,7 @@ export class WsGateway {
   ): ClientSubscriptionState {
     this.ensureAuthSweepTimer();
     this.ensureRemoteHeartbeatTimer();
+    const pacedSender = ws instanceof WebSocket ? new PacedWebSocketSender(ws) : null;
     const client: ClientSubscriptionState = {
       ws,
       authContext,
@@ -1954,7 +2091,7 @@ export class WsGateway {
       mediaTransfers: new Map(),
       pendingMediaOpens: 0,
       pendingFilePreviews: 0,
-      inFlightMediaRead: null,
+      inFlightMediaReads: new Set(),
       foreground: false,
       alive: true,
       preview: null,
@@ -1964,7 +2101,21 @@ export class WsGateway {
       liveThreads: new Set(),
       sentOff: new Map(),
       lastSentSeq: 0,
+      pacedSender,
+      backpressureOverSince: null,
+      backpressureMinBufferedBytes: 0,
+      backpressureLastFlushedBytes: 0,
+      heartbeatLastFlushedBytes: 0,
     };
+    const onSendProgress = () => {
+      this.onClientSendProgress(client);
+    };
+    if (pacedSender) {
+      pacedSender.setOnProgress(onSendProgress);
+    } else {
+      const progressSocket = ws as unknown as PacedProgressSocket;
+      progressSocket.setOnPacedProgress?.(onSendProgress);
+    }
     this.clients.set(ws, client);
     if (authContext.mode === "remote") {
       let deviceSet = this.clientsByDeviceId.get(authContext.deviceId);
@@ -2044,6 +2195,9 @@ export class WsGateway {
     this.clientsByLiveThread.clear();
     this.previewClients.clear();
     this.dirtyLiveBuffers.clear();
+    this.deltaHistory.clear();
+    this.lastSeqByProject.clear();
+    this.deviceContextCache.clear();
 
     if (this.wss) {
       const wss = this.wss;
@@ -2092,6 +2246,9 @@ export class WsGateway {
   }
 
   private removeClient(client: ClientSubscriptionState): void {
+    client.pacedSender?.clear();
+    const progressSocket = client.ws as unknown as PacedProgressSocket;
+    progressSocket.setOnPacedProgress?.(null);
     this.closeAllClientMediaTransfers(client);
     this.releasePreview(client);
     this.unindexClientSubscription(client);
@@ -2160,6 +2317,134 @@ export class WsGateway {
     }
   }
 
+  private closeStalledClient(ws: WebSocket, client?: ClientSubscriptionState): false {
+    const target = client ?? this.clients.get(ws);
+    if (target && this.clients.has(ws)) {
+      this.removeClient(target);
+    }
+    try {
+      ws.close(1008, "Slow consumer backpressure limit exceeded");
+    } catch {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore terminate failure
+      }
+    }
+    return false;
+  }
+
+  private getClientBufferedAmount(ws: WebSocket, client?: ClientSubscriptionState): number {
+    const target = client ?? this.clients.get(ws);
+    if (target?.pacedSender) {
+      return target.pacedSender.bufferedAmount;
+    }
+    return typeof ws.bufferedAmount === "number" ? ws.bufferedAmount : 0;
+  }
+
+  private getClientFlushedBytes(ws: WebSocket, client?: ClientSubscriptionState): number {
+    const target = client ?? this.clients.get(ws);
+    if (target?.pacedSender) {
+      return target.pacedSender.flushedBytes;
+    }
+    const progressSocket = ws as unknown as PacedProgressSocket;
+    return typeof progressSocket.pacedFlushedBytes === "number"
+      ? progressSocket.pacedFlushedBytes
+      : 0;
+  }
+
+  private onClientSendProgress(client: ClientSubscriptionState): void {
+    if (!this.clients.has(client.ws)) {
+      return;
+    }
+    const flushed = this.getClientFlushedBytes(client.ws, client);
+    if (client.backpressureOverSince !== null) {
+      const buffered = this.getClientBufferedAmount(client.ws, client);
+      if (this.maxSocketBufferedBytes <= 0 || buffered <= this.maxSocketBufferedBytes) {
+        client.backpressureOverSince = null;
+        client.backpressureMinBufferedBytes = 0;
+      } else {
+        client.backpressureOverSince = this.now();
+        client.backpressureMinBufferedBytes = buffered;
+      }
+    }
+    client.backpressureLastFlushedBytes = flushed;
+  }
+
+  private writeToClientSocket(
+    ws: WebSocket,
+    serialized: string,
+    client?: ClientSubscriptionState,
+  ): void {
+    const target = client ?? this.clients.get(ws);
+    if (target?.pacedSender) {
+      target.pacedSender.send(serialized);
+    } else {
+      ws.send(serialized);
+    }
+    this.notePostSendBackpressure(ws, target);
+  }
+
+  private enforceHardBackpressure(ws: WebSocket, client?: ClientSubscriptionState): boolean {
+    if (this.maxSocketBufferedBytes <= 0 || typeof ws.bufferedAmount !== "number") {
+      return true;
+    }
+    const target = client ?? this.clients.get(ws);
+    const buffered = this.getClientBufferedAmount(ws, target);
+    const flushed = this.getClientFlushedBytes(ws, target);
+    if (buffered <= this.maxSocketBufferedBytes) {
+      if (target) {
+        target.backpressureOverSince = null;
+        target.backpressureMinBufferedBytes = 0;
+        target.backpressureLastFlushedBytes = flushed;
+      }
+      return true;
+    }
+    if (this.extremeSocketBufferedBytes > 0 && buffered > this.extremeSocketBufferedBytes) {
+      return this.closeStalledClient(ws, target);
+    }
+    if (!target) {
+      return true;
+    }
+    const nowMs = this.now();
+    if (target.backpressureOverSince === null) {
+      target.backpressureOverSince = nowMs;
+      target.backpressureMinBufferedBytes = buffered;
+      target.backpressureLastFlushedBytes = flushed;
+      return true;
+    }
+    if (
+      flushed > target.backpressureLastFlushedBytes ||
+      buffered < target.backpressureMinBufferedBytes
+    ) {
+      // Socket is actively flushing fragments or draining buffered bytes; reset stall clock.
+      target.backpressureOverSince = nowMs;
+      target.backpressureMinBufferedBytes = buffered;
+      target.backpressureLastFlushedBytes = flushed;
+      return true;
+    }
+    if (nowMs - target.backpressureOverSince >= this.backpressureStallGraceMs) {
+      return this.closeStalledClient(ws, target);
+    }
+    return true;
+  }
+
+  private notePostSendBackpressure(ws: WebSocket, client?: ClientSubscriptionState): void {
+    if (this.maxSocketBufferedBytes <= 0 || typeof ws.bufferedAmount !== "number") {
+      return;
+    }
+    const target = client ?? this.clients.get(ws);
+    if (!target) {
+      return;
+    }
+    const buffered = this.getClientBufferedAmount(ws, target);
+    if (buffered > this.maxSocketBufferedBytes && target.backpressureOverSince === null) {
+      target.backpressureOverSince = this.now();
+      target.backpressureMinBufferedBytes = buffered;
+      target.backpressureLastFlushedBytes = this.getClientFlushedBytes(ws, target);
+    }
+  }
+
   private sendSerializedFrame(client: ClientSubscriptionState, serialized: string): boolean {
     if (!this.isClientStillAuthorized(client)) {
       return false;
@@ -2167,7 +2452,10 @@ export class WsGateway {
     if (client.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    client.ws.send(serialized);
+    if (!this.enforceHardBackpressure(client.ws, client)) {
+      return false;
+    }
+    this.writeToClientSocket(client.ws, serialized, client);
     return true;
   }
 
@@ -2179,7 +2467,10 @@ export class WsGateway {
     if (ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    ws.send(JSON.stringify(frame));
+    if (!this.enforceHardBackpressure(ws, client)) {
+      return;
+    }
+    this.writeToClientSocket(ws, JSON.stringify(frame), client);
   }
 
   /**
@@ -2209,7 +2500,10 @@ export class WsGateway {
       }
 
       // Invariant I2: Pull conflation when ws.bufferedAmount exceeds high-water mark
-      if (!forceIgnoreBackpressure && client.ws.bufferedAmount > this.bufferedAmountHighWaterMark) {
+      if (
+        !forceIgnoreBackpressure &&
+        this.getClientBufferedAmount(client.ws, client) > this.bufferedAmountHighWaterMark
+      ) {
         if (this.isClientStillAuthorized(client)) {
           anyDeferred = true;
         }
@@ -2245,7 +2539,7 @@ export class WsGateway {
         if (
           !forceIgnoreBackpressure &&
           cursor < totalLen &&
-          client.ws.bufferedAmount > this.bufferedAmountHighWaterMark
+          this.getClientBufferedAmount(client.ws, client) > this.bufferedAmountHighWaterMark
         ) {
           anyDeferred = true;
           break;
@@ -2510,7 +2804,12 @@ export class WsGateway {
           : this.mainDb.readLatestSeqBefore(projId, firstCommitSeq);
 
       if (projPrevSeq !== undefined && projPrevSeq < projSeq) {
-        const history = this.deltaHistory.get(projId) ?? [];
+        let history = this.deltaHistory.get(projId);
+        if (history) {
+          this.deltaHistory.delete(projId);
+        } else {
+          history = [];
+        }
         history.push({
           projectId: projId,
           prevSeq: projPrevSeq,
@@ -2521,6 +2820,13 @@ export class WsGateway {
           history.splice(0, history.length - MAX_DELTA_REPLAY_BATCH);
         }
         this.deltaHistory.set(projId, history);
+        while (this.deltaHistory.size > MAX_DELTA_HISTORY_PROJECTS) {
+          const oldestProjectId = this.deltaHistory.keys().next().value;
+          if (oldestProjectId === undefined) {
+            break;
+          }
+          this.deltaHistory.delete(oldestProjectId);
+        }
       }
       this.lastSeqByProject.set(projId, Math.max(trackedPrevSeq ?? 0, projSeq));
 
@@ -2621,44 +2927,122 @@ export class WsGateway {
       return;
     }
 
-    const summaryThreadIds = new Set<string>();
+    const summaryThreadIdsByProject = new Map<string, Set<string>>();
+    const addSummaryThread = (projectId: string, threadId: string) => {
+      let set = summaryThreadIdsByProject.get(projectId);
+      if (!set) {
+        set = new Set();
+        summaryThreadIdsByProject.set(projectId, set);
+      }
+      set.add(threadId);
+    };
     const upsertedProjects = new Map<string, Project>();
     for (const op of ops) {
       if (op.op === "thread.upserted") {
-        summaryThreadIds.add(op.thread.id);
+        addSummaryThread(op.thread.projectId, op.thread.id);
       } else if (op.op === "permission.upserted") {
-        summaryThreadIds.add(op.permission.threadId);
+        addSummaryThread(
+          result.state.threads[op.permission.threadId]?.projectId ?? defaultProjectId,
+          op.permission.threadId,
+        );
       } else if (op.op === "elicitation.upserted") {
-        summaryThreadIds.add(op.elicitation.threadId);
+        addSummaryThread(
+          result.state.threads[op.elicitation.threadId]?.projectId ?? defaultProjectId,
+          op.elicitation.threadId,
+        );
       } else if (op.op === "conflicts.updated") {
-        summaryThreadIds.add(op.threadId);
+        addSummaryThread(
+          result.state.threads[op.threadId]?.projectId ?? defaultProjectId,
+          op.threadId,
+        );
       } else if (op.op === "worktree.created") {
-        summaryThreadIds.add(op.worktree.threadId);
+        addSummaryThread(
+          result.state.threads[op.worktree.threadId]?.projectId ?? defaultProjectId,
+          op.worktree.threadId,
+        );
       } else if (op.op === "worktree.removed") {
-        summaryThreadIds.add(op.threadId);
+        addSummaryThread(
+          result.state.threads[op.threadId]?.projectId ?? defaultProjectId,
+          op.threadId,
+        );
       } else if (op.op === "project.upserted") {
         upsertedProjects.set(op.project.id, op.project);
       }
     }
 
-    if (summaryThreadIds.size > 0 || upsertedProjects.size > 0) {
-      const summaries = this.mainDb.readThreadSummariesByIds(Array.from(summaryThreadIds));
+    if (summaryThreadIdsByProject.size > 0 || upsertedProjects.size > 0) {
+      const affectedProjectIds = new Set<string>([
+        ...summaryThreadIdsByProject.keys(),
+        ...upsertedProjects.keys(),
+      ]);
+      const recipientClients: ClientSubscriptionState[] = [];
+      const neededProjects = new Set<string>();
+      for (const client of this.subscribedClients) {
+        if (client.ws.readyState !== WebSocket.OPEN) {
+          continue;
+        }
+        let clientNeedsCrossProjectUpdate = false;
+        for (const affectedProjId of affectedProjectIds) {
+          if (client.projectId !== affectedProjId) {
+            clientNeedsCrossProjectUpdate = true;
+            neededProjects.add(affectedProjId);
+          }
+        }
+        if (clientNeedsCrossProjectUpdate) {
+          recipientClients.push(client);
+        }
+      }
+      if (recipientClients.length === 0) {
+        return;
+      }
+
+      const neededThreadIds: string[] = [];
+      for (const projId of neededProjects) {
+        const ids = summaryThreadIdsByProject.get(projId);
+        if (ids) {
+          for (const id of ids) {
+            neededThreadIds.push(id);
+          }
+        }
+      }
+      const summaries =
+        neededThreadIds.length > 0 ? this.mainDb.readThreadSummariesByIds(neededThreadIds) : [];
       const projects = Array.from(upsertedProjects.values());
       if (summaries.length > 0 || projects.length > 0) {
-        let serializedSummaries: string | null = null;
-        for (const client of this.subscribedClients) {
-          if (client.ws.readyState !== WebSocket.OPEN) {
-            continue;
+        if (affectedProjectIds.size === 1) {
+          const onlyAffectedProjectId = affectedProjectIds.values().next().value;
+          const serializedSummaries = JSON.stringify({
+            t: "threadSummaries",
+            summaries,
+            ...(projects.length > 0 ? { projects } : {}),
+          } satisfies ServerFrame);
+          for (const client of recipientClients) {
+            if (client.projectId !== onlyAffectedProjectId) {
+              this.sendSerializedFrame(client, serializedSummaries);
+            }
           }
-          if (serializedSummaries === null) {
-            const frame: ServerFrame = {
-              t: "threadSummaries",
-              summaries,
-              ...(projects.length > 0 ? { projects } : {}),
-            };
-            serializedSummaries = JSON.stringify(frame);
+        } else {
+          const serializedByExcludedProject = new Map<string, string | null>();
+          for (const client of recipientClients) {
+            const excludedProj = client.projectId;
+            let serialized = serializedByExcludedProject.get(excludedProj);
+            if (serialized === undefined) {
+              const filteredSummaries = summaries.filter((s) => s.projectId !== excludedProj);
+              const filteredProjects = projects.filter((p) => p.id !== excludedProj);
+              serialized =
+                filteredSummaries.length > 0 || filteredProjects.length > 0
+                  ? JSON.stringify({
+                      t: "threadSummaries",
+                      summaries: filteredSummaries,
+                      ...(filteredProjects.length > 0 ? { projects: filteredProjects } : {}),
+                    } satisfies ServerFrame)
+                  : null;
+              serializedByExcludedProject.set(excludedProj, serialized);
+            }
+            if (serialized !== null) {
+              this.sendSerializedFrame(client, serialized);
+            }
           }
-          this.sendSerializedFrame(client, serializedSummaries);
         }
       }
     }
@@ -3204,6 +3588,7 @@ export class WsGateway {
       readonly snapshotCache?: SnapshotBroadcastCache;
     },
   ): void {
+    const wasSubscribed = client.subscribed;
     const prevProjectId = client.projectId;
     const prevLiveThreads = new Set(client.liveThreads);
 
@@ -3282,9 +3667,16 @@ export class WsGateway {
           }
         }
 
-        // Complement reconnect delta catch-up with fresh cross-project summaries & projects
-        // without altering per-project seq cursors.
-        this.sendFrame(client.ws, this.sidebarFrame());
+        // Skip redundant cross-project sidebar reload on pure liveThreads updates (thread switches),
+        // while keeping reconnect catch-up and explicit re-subscribes synchronized.
+        const isPureLiveThreadsUpdate =
+          wasSubscribed &&
+          prevProjectId === targetProjectId &&
+          catchUpDeltas.length === 0 &&
+          !stringSetsEqual(prevLiveThreads, nextLiveThreads);
+        if (!isPureLiveThreadsUpdate) {
+          this.sendFrame(client.ws, this.sidebarFrame());
+        }
         return;
       }
     }
@@ -3363,6 +3755,8 @@ export class WsGateway {
     if (!history || history.length === 0) {
       return null;
     }
+    this.deltaHistory.delete(projectId);
+    this.deltaHistory.set(projectId, history);
     const matching: DeltaHistoryEntry[] = [];
     let expectedPrev = lastSeq;
     const startIdx = Math.max(0, history.length - MAX_DELTA_REPLAY_BATCH);
@@ -3403,7 +3797,11 @@ export class WsGateway {
 
   private handleRequestBody(client: ClientSubscriptionState, mid: string): void {
     const live = this.liveBuffers.get(mid);
-    const threadId = live?.threadId ?? this.commandQueue.getState().messages[mid]?.threadId;
+    const threadId =
+      live?.threadId ??
+      this.commandQueue.getState().messages[mid]?.threadId ??
+      this.mainDb.readMessageThreadId?.(mid) ??
+      undefined;
     if (threadId && this.hiddenThread(threadId)) return;
     const body = live ? getLiveEntryText(live) : (this.mainDb.readMessageBody(mid) ?? "");
     this.sendFrame(client.ws, {
@@ -3712,6 +4110,12 @@ export class WsGateway {
       );
     }
     const outcome = await this.systemCommandHandler(commandId, payload, client.authContext);
+    if (payload.type === "RevokeDeviceToken") {
+      this.deviceContextCache.delete(payload.deviceId);
+      this.mainDb.invalidateDeviceTokenCache?.(payload.deviceId);
+    } else if (outcome.issued) {
+      this.deviceContextCache.delete(outcome.issued.device.id);
+    }
     if (outcome.issued) {
       // The raw token goes ONLY to the issuing client, strictly before its ack.
       this.sendFrame(client.ws, { t: "device.tokenIssued", commandId, issued: outcome.issued });
@@ -4539,14 +4943,43 @@ export class WsGateway {
 
   private resolveActiveRemoteContext(deviceId: string): RemoteAuthContext | null {
     if (!this.remoteAuthenticator?.isDeviceActive(deviceId)) {
+      this.deviceContextCache.delete(deviceId);
       return null;
     }
     const nowMs = this.now();
+    const cached = this.deviceContextCache.get(deviceId);
+    if (
+      cached &&
+      nowMs - cached.cachedAt < DEVICE_CONTEXT_CACHE_TTL_MS &&
+      (cached.expiresAt === null || nowMs < cached.expiresAt)
+    ) {
+      return {
+        mode: "remote",
+        scope: cached.scope,
+        deviceId,
+        deviceName: cached.deviceName,
+      };
+    }
     const row = this.mainDb.getDeviceToken?.(deviceId);
     if (row) {
       if (row.revokedAt !== null || (row.expiresAt !== null && nowMs >= row.expiresAt)) {
+        this.deviceContextCache.delete(deviceId);
         return null;
       }
+      if (this.deviceContextCache.has(deviceId)) {
+        this.deviceContextCache.delete(deviceId);
+      } else if (this.deviceContextCache.size >= MAX_DEVICE_CONTEXT_CACHE_ENTRIES) {
+        const oldest = this.deviceContextCache.keys().next().value;
+        if (oldest !== undefined) {
+          this.deviceContextCache.delete(oldest);
+        }
+      }
+      this.deviceContextCache.set(deviceId, {
+        scope: row.scope,
+        deviceName: row.deviceName,
+        expiresAt: row.expiresAt,
+        cachedAt: nowMs,
+      });
       return {
         mode: "remote",
         scope: row.scope,
@@ -4927,6 +5360,20 @@ export class WsGateway {
         return;
       }
 
+      const isImmutableCasTarget = target.kind === "artifact" || target.kind === "diff_blob";
+      const etag = isImmutableCasTarget ? `"${resolved.sha256}"` : undefined;
+      const cacheHeaders: Record<string, string> = isImmutableCasTarget
+        ? {
+            ETag: etag as string,
+            "Cache-Control": IMMUTABLE_MEDIA_CACHE_CONTROL,
+          }
+        : {};
+      if (etag !== undefined && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+        res.writeHead(304, buildMediaSecurityHeaders(cacheHeaders));
+        res.end();
+        return;
+      }
+
       const totalBytes = resolved.byteLength;
       const rangeHeader = req.headers.range;
       let statusCode = 200;
@@ -4960,6 +5407,7 @@ export class WsGateway {
 
       const contentLength = totalBytes === 0 ? 0 : end - start + 1;
       const headers = buildMediaSecurityHeaders({
+        ...cacheHeaders,
         "Content-Type": resolved.mimeType,
         "Accept-Ranges": "bytes",
         "Content-Length": contentLength,
@@ -5176,21 +5624,23 @@ export class WsGateway {
       transfer.ttlTimer = null;
     }
     transfer.client.mediaTransfers.delete(transfer.transferId);
-    const inflight = transfer.client.inFlightMediaRead;
-    if (inflight && inflight.transferId === transfer.transferId) {
-      inflight.cancelled = true;
-      transfer.client.inFlightMediaRead = null;
-      if (errorForInFlight && transfer.client.ws.readyState === WebSocket.OPEN) {
-        this.sendMediaError(
-          transfer.client,
-          inflight.requestId,
-          errorForInFlight.code,
-          errorForInFlight.message,
-        );
+    for (const inflight of Array.from(transfer.client.inFlightMediaReads)) {
+      if (inflight.transferId === transfer.transferId) {
+        inflight.cancelled = true;
+        transfer.client.inFlightMediaReads.delete(inflight);
+        if (errorForInFlight && transfer.client.ws.readyState === WebSocket.OPEN) {
+          this.sendMediaError(
+            transfer.client,
+            inflight.requestId,
+            errorForInFlight.code,
+            errorForInFlight.message,
+          );
+        }
       }
     }
     const handle = transfer.handle;
     transfer.handle = null;
+    transfer.handlePromise = null;
     if (handle) {
       void handle.close().catch(() => undefined);
     }
@@ -5205,10 +5655,10 @@ export class WsGateway {
   }
 
   private closeAllClientMediaTransfers(client: ClientSubscriptionState): void {
-    if (client.inFlightMediaRead) {
-      client.inFlightMediaRead.cancelled = true;
-      client.inFlightMediaRead = null;
+    for (const inflight of client.inFlightMediaReads) {
+      inflight.cancelled = true;
     }
+    client.inFlightMediaReads.clear();
     for (const transfer of Array.from(client.mediaTransfers.values())) {
       this.closeMediaTransfer(transfer);
     }
@@ -5329,6 +5779,7 @@ export class WsGateway {
         sha256: resolved.sha256,
         release: transferRelease,
         handle: null,
+        handlePromise: null,
         ttlTimer: null,
         closed: false,
         released: false,
@@ -5401,12 +5852,12 @@ export class WsGateway {
       this.sendMediaError(client, frame.requestId, "INVALID_REQUEST", "Invalid chunk length");
       return;
     }
-    if (client.inFlightMediaRead !== null) {
+    if (client.inFlightMediaReads.size >= MAX_IN_FLIGHT_MEDIA_READS_PER_CLIENT) {
       this.sendMediaError(
         client,
         frame.requestId,
         "TRANSFER_BUSY",
-        "Another media chunk read is already in flight on this connection",
+        `Maximum concurrent media chunk reads (${MAX_IN_FLIGHT_MEDIA_READS_PER_CLIENT}) reached on this connection`,
       );
       return;
     }
@@ -5414,6 +5865,14 @@ export class WsGateway {
     const clampedLength = Math.min(Math.floor(frame.length), MAX_E2EE_MEDIA_CHUNK_BYTES);
     const bytesToRead = Math.min(clampedLength, transfer.totalBytes - frame.offset);
     this.touchMediaTransfer(transfer);
+
+    let hasDeferredAlready = false;
+    for (const existing of client.inFlightMediaReads) {
+      if (existing.deferred && !existing.cancelled) {
+        hasDeferredAlready = true;
+        break;
+      }
+    }
 
     const inFlight: InFlightE2eeMediaRead = {
       requestId: frame.requestId,
@@ -5424,10 +5883,11 @@ export class WsGateway {
       executing: false,
       cancelled: false,
     };
-    client.inFlightMediaRead = inFlight;
+    client.inFlightMediaReads.add(inFlight);
 
     if (
-      client.ws.bufferedAmount > this.getE2eeMediaHighWaterMark() ||
+      hasDeferredAlready ||
+      this.getClientBufferedAmount(client.ws, client) > this.getE2eeMediaHighWaterMark() ||
       this.hasPendingStreamForClient(client)
     ) {
       inFlight.deferred = true;
@@ -5442,30 +5902,37 @@ export class WsGateway {
     let anyDeferred = false;
     const mediaHighWater = this.getE2eeMediaHighWaterMark();
     for (const client of Array.from(this.clients.values())) {
-      const inFlight = client.inFlightMediaRead;
-      if (!inFlight?.deferred || inFlight.executing || inFlight.cancelled) {
+      if (client.inFlightMediaReads.size === 0) {
         continue;
       }
-      if (client.ws.readyState !== WebSocket.OPEN || !this.isClientStillAuthorized(client)) {
-        continue;
+      for (const inFlight of Array.from(client.inFlightMediaReads)) {
+        if (!inFlight.deferred || inFlight.executing || inFlight.cancelled) {
+          continue;
+        }
+        if (client.ws.readyState !== WebSocket.OPEN || !this.isClientStillAuthorized(client)) {
+          break;
+        }
+        if (
+          !forceIgnoreBackpressure &&
+          this.getClientBufferedAmount(client.ws, client) > mediaHighWater
+        ) {
+          anyDeferred = true;
+          break;
+        }
+        const transfer = client.mediaTransfers.get(inFlight.transferId);
+        if (!transfer || transfer.closed) {
+          client.inFlightMediaReads.delete(inFlight);
+          this.sendMediaError(
+            client,
+            inFlight.requestId,
+            "NOT_FOUND",
+            `Media transfer ${inFlight.transferId} is not open`,
+          );
+          continue;
+        }
+        inFlight.deferred = false;
+        void this.executeMediaChunkRead(client, transfer, inFlight);
       }
-      if (!forceIgnoreBackpressure && client.ws.bufferedAmount > mediaHighWater) {
-        anyDeferred = true;
-        continue;
-      }
-      const transfer = client.mediaTransfers.get(inFlight.transferId);
-      if (!transfer || transfer.closed) {
-        client.inFlightMediaRead = null;
-        this.sendMediaError(
-          client,
-          inFlight.requestId,
-          "NOT_FOUND",
-          `Media transfer ${inFlight.transferId} is not open`,
-        );
-        continue;
-      }
-      inFlight.deferred = false;
-      void this.executeMediaChunkRead(client, transfer, inFlight);
     }
     return anyDeferred;
   }
@@ -5486,23 +5953,42 @@ export class WsGateway {
       return Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength);
     }
     if (transfer.resolved.openHandle || transfer.resolved.filePath) {
-      if (!transfer.handle) {
-        const opened = transfer.resolved.openHandle
-          ? await transfer.resolved.openHandle()
-          : await open(
-              transfer.resolved.filePath as string,
-              fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
-            );
-        if (transfer.closed) {
-          await opened.close().catch(() => undefined);
-          throw new Error("Media transfer closed while opening handle");
+      let handle = transfer.handle;
+      if (!handle) {
+        if (!transfer.handlePromise) {
+          const openPromise = (
+            transfer.resolved.openHandle
+              ? transfer.resolved.openHandle()
+              : open(
+                  transfer.resolved.filePath as string,
+                  fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+                )
+          ).then(
+            async (opened) => {
+              if (transfer.closed) {
+                await opened.close().catch(() => undefined);
+                throw new Error("Media transfer closed while opening handle");
+              }
+              transfer.handle = opened;
+              transfer.handlePromise = null;
+              return opened;
+            },
+            (err) => {
+              transfer.handlePromise = null;
+              throw err;
+            },
+          );
+          transfer.handlePromise = openPromise;
         }
-        transfer.handle = opened;
+        handle = await transfer.handlePromise;
+      }
+      if (transfer.closed) {
+        throw new Error("Media transfer closed while reading chunk");
       }
       const buf = Buffer.allocUnsafe(length);
       let totalRead = 0;
       while (totalRead < length) {
-        const { bytesRead } = await transfer.handle.read(
+        const { bytesRead } = await handle.read(
           buf,
           totalRead,
           length - totalRead,
@@ -5572,9 +6058,7 @@ export class WsGateway {
         this.sendMediaError(client, inFlight.requestId, "FORBIDDEN", "Project file access denied");
         return;
       }
-      if (client.inFlightMediaRead === inFlight) {
-        client.inFlightMediaRead = null;
-      }
+      client.inFlightMediaReads.delete(inFlight);
       this.touchMediaTransfer(transfer);
       const eof = inFlight.offset + chunk.byteLength >= transfer.totalBytes;
       this.sendFrame(client.ws, {
@@ -5586,9 +6070,7 @@ export class WsGateway {
         eof,
       });
     } catch (err) {
-      if (client.inFlightMediaRead === inFlight) {
-        client.inFlightMediaRead = null;
-      }
+      client.inFlightMediaReads.delete(inFlight);
       if (
         !inFlight.cancelled &&
         !transfer.closed &&
@@ -5604,8 +6086,8 @@ export class WsGateway {
         );
       }
     } finally {
-      if (client.inFlightMediaRead === inFlight && !inFlight.deferred) {
-        client.inFlightMediaRead = null;
+      if (!inFlight.deferred) {
+        client.inFlightMediaReads.delete(inFlight);
       }
     }
   }

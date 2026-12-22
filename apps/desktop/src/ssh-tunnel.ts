@@ -18,6 +18,8 @@ export const REMOTE_LOCAL_TOKEN_READ_COMMAND =
 const DEFAULT_READY_TIMEOUT_MS = 12_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_TOKEN_FETCH_TIMEOUT_MS = 10_000;
+export const DEFAULT_TOKEN_CACHE_TTL_MS = 5 * 60_000;
+const MAX_TOKEN_CACHE_ENTRIES = 32;
 const DEFAULT_RECONNECT_BASE_MS = 2_000;
 const DEFAULT_RECONNECT_MAX_MS = 15_000;
 const KILL_GRACE_MS = 1_500;
@@ -43,6 +45,10 @@ export interface SshTunnelManagerOptions {
   readonly pollIntervalMs?: number;
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
+  /** In-memory TTL (ms) for reusing a fetched `local-ws.token` across reconnects (`<= 0` disables caching). */
+  readonly tokenCacheTtlMs?: number;
+  /** Test seam: clock used for token cache TTL checks. */
+  readonly now?: () => number;
   readonly onStateChange: (update: SshTunnelStatusUpdate) => void;
   /** Test seam: reserve an ephemeral local port on 127.0.0.1. */
   readonly reservePort?: () => Promise<number>;
@@ -93,9 +99,11 @@ export function buildSshTunnelArgs(config: SshTransportConfig, localPort: number
     "-o",
     "ExitOnForwardFailure=yes",
     "-o",
+    "Compression=yes",
+    "-o",
     "ConnectTimeout=10",
     "-o",
-    "ServerAliveInterval=30",
+    "ServerAliveInterval=10",
     "-o",
     "ServerAliveCountMax=3",
     "-L",
@@ -198,12 +206,30 @@ function summarizeStderr(raw: string): string {
   return last ? last.slice(0, 240) : "";
 }
 
+function buildSshTargetCacheKey(config: SshTransportConfig): string {
+  const identityFile = config.identityFile?.trim();
+  return JSON.stringify([
+    config.sshTarget.trim(),
+    config.sshPort ?? null,
+    identityFile && identityFile.length > 0 ? identityFile : null,
+    config.remotePort,
+  ]);
+}
+
+interface CachedLocalToken {
+  readonly configKey: string;
+  readonly token: string;
+  readonly expiresAt: number;
+}
+
 export class SshTunnelManager {
   private readonly sshBinary: string;
   private readonly readyTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly tokenCacheTtlMs: number;
+  private readonly now: () => number;
   private readonly reservePort: () => Promise<number>;
   private readonly probePort: (port: number) => Promise<boolean>;
   private readonly spawnProcess: (
@@ -226,6 +252,7 @@ export class SshTunnelManager {
   } | null = null;
   private reconnectAttempt = 0;
   private disposed = false;
+  private readonly tokenCache = new Map<string, CachedLocalToken>();
 
   constructor(private readonly options: SshTunnelManagerOptions) {
     this.sshBinary = options.sshBinary ?? "ssh";
@@ -233,20 +260,34 @@ export class SshTunnelManager {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.tokenCacheTtlMs = options.tokenCacheTtlMs ?? DEFAULT_TOKEN_CACHE_TTL_MS;
+    this.now = options.now ?? Date.now;
     this.reservePort = options.reservePort ?? defaultReservePort;
     this.probePort = options.probePort ?? defaultProbePort;
     this.spawnProcess = options.spawnProcess ?? defaultSpawnProcess;
     this.execFetchToken = options.execFetchToken ?? defaultExecFetchToken;
   }
 
+  /** Clears the cached remote `local-ws.token` for one host (or all hosts when omitted). */
+  invalidateCachedToken(hostId?: string): void {
+    if (hostId === undefined) {
+      this.tokenCache.clear();
+      return;
+    }
+    this.tokenCache.delete(hostId);
+  }
+
   /** Starts (or restarts) a managed SSH tunnel for the given host. */
   async activate(
     hostId: string,
     config: SshTransportConfig,
-    options: { readonly needAutoLocalToken: boolean },
+    options: { readonly needAutoLocalToken: boolean; readonly forceRefreshToken?: boolean },
   ): Promise<void> {
     if (this.disposed) {
       return;
+    }
+    if (!options.needAutoLocalToken || options.forceRefreshToken) {
+      this.invalidateCachedToken(hostId);
     }
     await this.stop();
     this.activeSpec = { hostId, config, needAutoLocalToken: options.needAutoLocalToken };
@@ -273,7 +314,46 @@ export class SshTunnelManager {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.tokenCache.clear();
     await this.stop();
+  }
+
+  private getCachedToken(hostId: string, config: SshTransportConfig): string | null {
+    if (!Number.isFinite(this.tokenCacheTtlMs) || this.tokenCacheTtlMs <= 0) {
+      return null;
+    }
+    const entry = this.tokenCache.get(hostId);
+    if (!entry) {
+      return null;
+    }
+    if (
+      entry.configKey !== buildSshTargetCacheKey(config) ||
+      this.now() >= entry.expiresAt ||
+      classifyDesktopHostToken(entry.token) !== "local_token"
+    ) {
+      this.tokenCache.delete(hostId);
+      return null;
+    }
+    return entry.token;
+  }
+
+  private setCachedToken(hostId: string, config: SshTransportConfig, token: string): void {
+    if (!Number.isFinite(this.tokenCacheTtlMs) || this.tokenCacheTtlMs <= 0 || this.disposed) {
+      return;
+    }
+    if (this.tokenCache.has(hostId)) {
+      this.tokenCache.delete(hostId);
+    } else if (this.tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+      const oldest = this.tokenCache.keys().next();
+      if (!oldest.done) {
+        this.tokenCache.delete(oldest.value);
+      }
+    }
+    this.tokenCache.set(hostId, {
+      configKey: buildSshTargetCacheKey(config),
+      token,
+      expiresAt: this.now() + this.tokenCacheTtlMs,
+    });
   }
 
   private async terminateProcess(child: SpawnedSshProcessLike): Promise<void> {
@@ -361,24 +441,30 @@ export class SshTunnelManager {
 
     let fetchedLocalToken: string | null = null;
     if (needAutoLocalToken) {
-      try {
-        fetchedLocalToken = await this.fetchRemoteLocalToken(config);
-      } catch (error) {
+      const cachedToken = this.getCachedToken(hostId, config);
+      if (cachedToken !== null) {
+        fetchedLocalToken = cachedToken;
+      } else {
+        try {
+          fetchedLocalToken = await this.fetchRemoteLocalToken(config);
+        } catch (error) {
+          if (gen !== this.generation || this.disposed) {
+            return;
+          }
+          this.options.onStateChange({
+            hostId,
+            state: "error",
+            wsUrl: null,
+            fetchedLocalToken: null,
+            errorMessage: error instanceof Error ? error.message : String(error),
+          });
+          this.scheduleReconnect(gen);
+          return;
+        }
         if (gen !== this.generation || this.disposed) {
           return;
         }
-        this.options.onStateChange({
-          hostId,
-          state: "error",
-          wsUrl: null,
-          fetchedLocalToken: null,
-          errorMessage: error instanceof Error ? error.message : String(error),
-        });
-        this.scheduleReconnect(gen);
-        return;
-      }
-      if (gen !== this.generation || this.disposed) {
-        return;
+        this.setCachedToken(hostId, config, fetchedLocalToken);
       }
     }
 

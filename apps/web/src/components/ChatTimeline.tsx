@@ -128,6 +128,42 @@ const CompareDialog = lazy(() =>
 export const INITIAL_VISIBLE_TIMELINE_ITEMS = 80;
 export const MOBILE_INITIAL_VISIBLE_TIMELINE_ITEMS = 60;
 export const LOAD_OLDER_TIMELINE_STEP = 80;
+export const MAX_CACHED_COMMAND_CATALOG_KEYS = 16;
+
+export function touchLruKeyOrder(
+  order: Set<string>,
+  key: string,
+  maxKeys = MAX_CACHED_COMMAND_CATALOG_KEYS,
+): string[] {
+  order.delete(key);
+  order.add(key);
+  const evicted: string[] = [];
+  while (order.size > maxKeys) {
+    const oldest = order.values().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    order.delete(oldest);
+    evicted.push(oldest);
+  }
+  return evicted;
+}
+
+export function applyBoundedRecordUpdate<T>(
+  prev: Readonly<Record<string, T>>,
+  key: string,
+  value: T,
+  evictedKeys: readonly string[],
+): Record<string, T> {
+  const next: Record<string, T> = { ...prev, [key]: value };
+  for (let i = 0; i < evictedKeys.length; i += 1) {
+    const evicted = evictedKeys[i];
+    if (evicted !== undefined && evicted !== key) {
+      delete next[evicted];
+    }
+  }
+  return next;
+}
 
 const EMPTY_ELICITATIONS: readonly Elicitation[] = [];
 const EMPTY_ELICIT_MAP: ReadonlyMap<string, readonly Elicitation[]> = new Map();
@@ -451,6 +487,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   readonly transfer?: Transfer | undefined;
   readonly uploadThreadId?: string | undefined;
+  readonly onPendingAttachmentsChange?: ((hasPending: boolean) => void) | undefined;
   readonly onSendPrompt: (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
@@ -1374,6 +1411,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     Record<string, readonly EngineCommandOption[]>
   >({});
   const [loadedTurnEpochByKey, setLoadedTurnEpochByKey] = createSignal<Record<string, number>>({});
+  const commandCatalogKeyOrder = new Set<string>();
   const [commandsLoading, setCommandsLoading] = createSignal(false);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [commandSheet, setCommandSheet] = createSignal(false);
@@ -1631,7 +1669,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
       setCommandsLoading(false);
       return;
     }
-    if (loadedTurnEpochByKey()[key] === turnEpoch && key in commandCatalogByKey()) {
+    if (loadedTurnEpochByKey()[key] === turnEpoch && Object.hasOwn(commandCatalogByKey(), key)) {
+      commandCatalogKeyOrder.delete(key);
+      commandCatalogKeyOrder.add(key);
       setCommandsLoading(false);
       return;
     }
@@ -1646,9 +1686,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
         if (cancelled) return;
         const group = result[engine];
         if (!group) return;
+        const evictedKeys = touchLruKeyOrder(
+          commandCatalogKeyOrder,
+          key,
+          MAX_CACHED_COMMAND_CATALOG_KEYS,
+        );
         batch(() => {
-          setCommandCatalogByKey((prev) => ({ ...prev, [key]: group.commands }));
-          setLoadedTurnEpochByKey((prev) => ({ ...prev, [key]: turnEpoch }));
+          setCommandCatalogByKey((prev) =>
+            applyBoundedRecordUpdate(prev, key, group.commands, evictedKeys),
+          );
+          setLoadedTurnEpochByKey((prev) =>
+            applyBoundedRecordUpdate(prev, key, turnEpoch, evictedKeys),
+          );
         });
       })
       .finally(() => {
@@ -1861,6 +1910,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
       !props.startingChat,
     () => props.isConnected,
   );
+  const hasPendingAttachments = createMemo(() => attachments.hasEntries());
+  createEffect(() => {
+    props.onPendingAttachmentsChange?.(hasPendingAttachments());
+  });
+  onCleanup(() => {
+    props.onPendingAttachmentsChange?.(false);
+  });
   createEffect(
     on(
       () => props.newChat,

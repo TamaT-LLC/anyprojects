@@ -135,7 +135,7 @@ class ControlConnection {
       const timer = setTimeout(
         () => fail(`connect to ${options.socketPath} timed out`),
         options.connectTimeoutMs,
-      );
+      ).unref();
       socket.once("error", (error) => fail(`connect to ${options.socketPath}: ${error.message}`));
       socket.once("connect", () => {
         clearTimeout(timer);
@@ -145,6 +145,7 @@ class ControlConnection {
     });
     if (secret) {
       await authenticateClient(socket, "control", { keyId: "control", secret }).catch(() => {
+        socket.destroy();
         throw new ControlClientError("UNAUTHORIZED", "Control authentication failed");
       });
     }
@@ -211,10 +212,13 @@ class ControlConnection {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
-      this.onClose(() => resolve());
-      this.socket.end();
       // Half-closed peers that never close their side must not keep us waiting.
-      setTimeout(() => this.socket.destroy(), 1_000).unref();
+      const destroyTimer = setTimeout(() => this.socket.destroy(), 1_000).unref();
+      this.onClose(() => {
+        clearTimeout(destroyTimer);
+        resolve();
+      });
+      this.socket.end();
     });
   }
 
@@ -410,7 +414,15 @@ export class ControlClient implements DaemonControl {
   private sharedConnection(): Promise<ControlConnection> {
     const current = this.connection;
     if (current) {
-      return current.then((conn) => (conn.isOpen ? conn : this.reconnect()));
+      return current.then((conn) => {
+        if (conn.isOpen) {
+          return conn;
+        }
+        if (this.connection && this.connection !== current) {
+          return this.sharedConnection();
+        }
+        return this.reconnect();
+      });
     }
     return this.reconnect();
   }
@@ -418,11 +430,20 @@ export class ControlClient implements DaemonControl {
   private reconnect(): Promise<ControlConnection> {
     const next = ControlConnection.open(this.options, this.createSocket);
     this.connection = next;
-    next.catch(() => {
-      if (this.connection === next) {
-        this.connection = null;
-      }
-    });
+    next.then(
+      (conn) => {
+        conn.onClose(() => {
+          if (this.connection === next) {
+            this.connection = null;
+          }
+        });
+      },
+      () => {
+        if (this.connection === next) {
+          this.connection = null;
+        }
+      },
+    );
     return next;
   }
 

@@ -395,7 +395,21 @@ async function buildPhase9UiHarness() {
     export function mountDiffViewer(props) {
       const root = createElement("div");
       const [state, setState] = createSignal(props);
-      const dispose = render(() => createComponent(DiffViewer, state()), root);
+      const reactiveProps = new Proxy({}, {
+        get(_target, key) {
+          return state()[key];
+        },
+        has(_target, key) {
+          return key in state();
+        },
+        ownKeys() {
+          return Reflect.ownKeys(state());
+        },
+        getOwnPropertyDescriptor(_target, key) {
+          return { enumerable: true, configurable: true, value: state()[key] };
+        },
+      });
+      const dispose = render(() => createComponent(DiffViewer, reactiveProps), root);
       return { root, setState, dispose };
     }
   `;
@@ -689,9 +703,11 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     });
 
     const untrusted = makeArtifact({ id: "art-untrusted", trustLevel: "untrusted" });
+    expect(session.hasRevealedArtifacts()).toBe(false);
     expect(session.canAutoLoad(untrusted)).toBe(false);
     const gatedOutcome = await session.loadArtifact(untrusted);
     expect(gatedOutcome).toEqual({ status: "gated" });
+    expect(session.hasRevealedArtifacts()).toBe(false);
     expect(requestMediaTicket).not.toHaveBeenCalled();
     expect(openMediaTransfer).not.toHaveBeenCalled();
 
@@ -701,6 +717,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       status: "ready",
       url: "http://127.0.0.1:43120/media/art-v?ticket=fresh",
     });
+    expect(session.hasRevealedArtifacts()).toBe(true);
     expect(requestMediaTicket).toHaveBeenCalledTimes(1);
 
     // Direct HTTP video ticket expiry refresh preserves currentTime & !paused
@@ -1815,35 +1832,18 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     const harness = await buildPhase9UiHarness();
 
     // 1. DiffViewer untrusted trustLevel gates DiffBlobPane until user click (INV-MED-003)
-    const loadDiffSpy = vi.fn(async () => ({
-      status: "ready" as const,
-      url: "https://127.0.0.1:4321/blob",
-      mimeType: "image/png",
-    }));
-    const registeredViews: Array<() => void> = [];
-    const untrustedSession = {
-      isRevealed: () => false,
-      reveal: vi.fn(),
-      canAutoLoad: () => true,
-      loadArtifact: vi.fn(async () => ({
-        status: "ready" as const,
-        url: "https://127.0.0.1:4321/art",
+    const untrustedSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket: async () => ({
+        url: "https://127.0.0.1:4321/blob",
+        expiresAt: Date.now() + 60_000,
         mimeType: "image/png",
-      })),
-      loadDiffBlob: loadDiffSpy,
-      refreshVideoTicketOnExpiry: vi.fn(async () => null),
-      registerMountedView: vi.fn((cb: () => void) => {
-        registeredViews.push(cb);
-        return () => undefined;
       }),
-      getActiveTransferOffset: () => 0,
-      getCachedImageBytes: () => 0,
-      getCachedImageCount: () => 0,
-      hasCachedVideo: () => false,
-      disposeAll: vi.fn(() => {
-        for (const cb of registeredViews) cb();
-      }),
-    };
+      openMediaTransfer: vi.fn(),
+      readMediaChunk: vi.fn(),
+      closeMediaTransfer: vi.fn(),
+    });
+    const loadDiffSpy = vi.spyOn(untrustedSession, "loadDiffBlob");
 
     const thread: Thread = {
       id: "th-u1",
@@ -1890,7 +1890,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       ],
     };
 
-    const untrustedView = harness.mountDiffViewer({
+    const untrustedViewProps = {
       thread,
       worktree: undefined,
       diff: untrustedDiff,
@@ -1905,7 +1905,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       onRequestDiff: vi.fn(),
       onCreatePullRequest: vi.fn(),
       mediaSession: untrustedSession,
-    });
+    };
+    const untrustedView = harness.mountDiffViewer(untrustedViewProps);
     const fileBtn = collectNodes(
       untrustedView.root,
       (n) => n.props["data-review-file"] === "assets/new.png",
@@ -1916,6 +1917,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
 
     // Must NOT load diff blob automatically when trustLevel === "untrusted"
     expect(loadDiffSpy).not.toHaveBeenCalled();
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(false);
     const diffGateBtn = collectNodes(
       untrustedView.root,
       (n) => n.props["data-untrusted-media-gate"] === "true",
@@ -1924,6 +1926,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     if (!diffGateBtn) throw new Error("Expected untrusted diff media gate");
     invokePropOrEvent(diffGateBtn, "onClick");
     await flushMicrotasks(6);
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(true);
     expect(loadDiffSpy).toHaveBeenCalledTimes(1);
     expect(loadDiffSpy).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1933,13 +1936,48 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       }),
     );
 
-    // Dispose mounted diff view -> renders reload button instead of stuck "Loading..."
+    // Dispose mounted diff view -> clears revealed diff token & renders confirmation gate again
     untrustedSession.disposeAll();
     await flushMicrotasks(4);
-    expect(
-      collectNodes(untrustedView.root, (n) => n.props["data-untrusted-media-gate"] === "true"),
-    ).toHaveLength(1);
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(false);
+    const gateAfterDispose = collectNodes(
+      untrustedView.root,
+      (n) => n.props["data-untrusted-media-gate"] === "true",
+    );
+    expect(gateAfterDispose).toHaveLength(1);
+
+    // Re-reveal untrusted diff media -> switching blobOid releases tracked token back to false
+    invokePropOrEvent(gateAfterDispose[0] as TestNode, "onClick");
+    await flushMicrotasks(6);
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(true);
+
+    untrustedView.setState({
+      ...untrustedViewProps,
+      diff: {
+        ...untrustedDiff,
+        files: [
+          {
+            ...untrustedDiff.files[0],
+            newBlobOid: "oid-untrusted-2",
+          },
+        ],
+      },
+    });
+    await flushMicrotasks(6);
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(false);
+
+    // Reveal second untrusted blob, then unmount DiffViewer -> releases tracked token back to false
+    const secondGate = collectNodes(
+      untrustedView.root,
+      (n) => n.props["data-untrusted-media-gate"] === "true",
+    )[0];
+    if (!secondGate) throw new Error("Expected untrusted diff media gate for second blob");
+    invokePropOrEvent(secondGate, "onClick");
+    await flushMicrotasks(6);
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(true);
+
     untrustedView.dispose();
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(false);
 
     // Trusted DiffBlobPane after disposeAll renders [data-diff-media-reload="true"] and reloads on click
     const trustedDiffView = harness.mountDiffViewer({
@@ -1965,6 +2003,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     if (!trustedBtn) throw new Error("Expected trusted diff file button");
     invokePropOrEvent(trustedBtn, "onClick");
     await flushMicrotasks(6);
+    expect(untrustedSession.hasRevealedArtifacts()).toBe(false);
     const loadsBeforeDispose = loadDiffSpy.mock.calls.length;
     untrustedSession.disposeAll();
     await flushMicrotasks(4);
@@ -2165,7 +2204,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     }
   });
 
-  it("Round 2 (#6 & #7): terminates broken video error refresh after 1 attempt, honors disposed state cleanly, and multiplexes <= 4 open E2EE transfers with 1-in-flight readMediaChunk", async () => {
+  it("Round 2 (#6 & #7): terminates broken video error refresh after 1 attempt, honors disposed state cleanly, and multiplexes <= 4 open E2EE transfers with <= 4 pipelined readMediaChunk", async () => {
     // 1. Playback error loop termination (#6)
     const harness = await buildPhase9UiHarness();
     let refreshRequests = 0;
@@ -2349,7 +2388,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     expect(resBig.status).toBe("ready");
     expect(resBusy.status).toBe("ready");
     expect(maxOpenCount).toBeLessThanOrEqual(4);
-    expect(maxReadInFlight).toBe(1);
+    expect(maxReadInFlight).toBeGreaterThan(1);
+    expect(maxReadInFlight).toBeLessThanOrEqual(4);
     // Small 1-chunk image finishes before multi-chunk video completes!
     expect(completionOrder.indexOf("small")).toBeLessThan(completionOrder.indexOf("big"));
 
@@ -2385,7 +2425,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     const settled = await Promise.all([...holdPromises, q5Promise]);
     expect(settled.every((o) => o.status === "error")).toBe(true);
     expect(maxOpenCount).toBeLessThanOrEqual(4);
-    expect(maxReadInFlight).toBe(1);
+    expect(maxReadInFlight).toBeLessThanOrEqual(4);
   });
 
   it("Round 3 (#2, #4, #5): unblocks stalled readMediaChunk on disposeAll, ignores stale dispose-race refresh, blocks decode error loops, and throttles iOS preferMp4 opens <= 2 / maps TRANSFER_BUSY to tap_to_load", async () => {
@@ -2427,7 +2467,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     const pStall1 = stallSession.loadArtifact(s1, { userInitiated: true });
     const pStall2 = stallSession.loadArtifact(s2, { userInitiated: true });
     await flushMicrotasks(8);
-    expect(readInvocations).toBe(1);
+    expect(readInvocations).toBe(2);
     stallSession.disposeAll();
     const [o1, o2] = await Promise.all([pStall1, pStall2]);
     expect(o1.status).toBe("error");
@@ -3184,5 +3224,314 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     clearMediaElementSrc(htmlMediaDouble);
     expect(assignedEmptySrc).toBe(false);
     expect(callOrder).toEqual(["removeAttribute:src", "load"]);
+  });
+
+  it("pipelines up to 4 E2EE chunks with out-of-order reassembly, zero-copy completion, legacy TRANSFER_BUSY fallback, and bounded uncachedBlobUrls eviction", async () => {
+    // 1. Out-of-order pipelined chunk assembly + zero-copy verification
+    const multiPayload = new Uint8Array(MAX_E2EE_MEDIA_CHUNK_BYTES * 4 + 321);
+    for (let i = 0; i < multiPayload.byteLength; i += 1) {
+      multiPayload[i] = (i * 31 + 7) & 0xff;
+    }
+    const multiSha = sha256Hex(multiPayload);
+    const pendingReads: Array<{
+      offset: number;
+      resolve: (res: {
+        transferId: string;
+        offset: number;
+        dataBase64Url: string;
+        eof: boolean;
+      }) => void;
+    }> = [];
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let verifiedTightBuffer = false;
+    let createdBlobSize = 0;
+
+    const pipeSession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      requestMediaTicket: vi.fn(),
+      openMediaTransfer: async () => ({
+        transferId: "tr-pipe",
+        mimeType: "video/mp4",
+        totalBytes: multiPayload.byteLength,
+        sha256: multiSha,
+      }),
+      readMediaChunk: async (transferId, offset, length = MAX_E2EE_MEDIA_CHUNK_BYTES) => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        const slice = multiPayload.subarray(offset, offset + length);
+        const result = {
+          transferId,
+          offset,
+          dataBase64Url: toBase64Url(slice),
+          eof: offset + slice.byteLength >= multiPayload.byteLength,
+        };
+        if (offset < MAX_E2EE_MEDIA_CHUNK_BYTES * 4) {
+          return await new Promise((resolve) => {
+            pendingReads.push({
+              offset,
+              resolve: (val) => {
+                inFlight -= 1;
+                resolve(val);
+              },
+            });
+            // Once 4 chunks are in flight, resolve them in REVERSE order to prove in-order reassembly
+            if (pendingReads.length === 4) {
+              const reversed = pendingReads.splice(0, 4).reverse();
+              for (const entry of reversed) {
+                const s = multiPayload.subarray(
+                  entry.offset,
+                  entry.offset + MAX_E2EE_MEDIA_CHUNK_BYTES,
+                );
+                entry.resolve({
+                  transferId,
+                  offset: entry.offset,
+                  dataBase64Url: toBase64Url(s),
+                  eof: entry.offset + s.byteLength >= multiPayload.byteLength,
+                });
+              }
+            }
+          });
+        }
+        inFlight -= 1;
+        return result;
+      },
+      closeMediaTransfer: vi.fn(),
+      verifySha256: async (bytes, expected) => {
+        verifiedTightBuffer =
+          bytes.buffer instanceof ArrayBuffer &&
+          bytes.byteOffset === 0 &&
+          bytes.byteLength === bytes.buffer.byteLength;
+        return sha256Hex(bytes) === expected;
+      },
+      createObjectUrl: (blob) => {
+        createdBlobSize = blob.size;
+        return "blob:pipelined";
+      },
+      revokeObjectUrl: vi.fn(),
+    });
+
+    const pipeArt = makeArtifact({
+      id: "art-pipe",
+      kind: "video",
+      mimeType: "video/mp4",
+      byteLength: multiPayload.byteLength,
+      sha256: multiSha,
+    });
+    const pipeOutcome = await pipeSession.loadArtifact(pipeArt, { userInitiated: true });
+    expect(pipeOutcome).toMatchObject({ status: "ready", url: "blob:pipelined" });
+    expect(peakInFlight).toBe(4);
+    expect(verifiedTightBuffer).toBe(true);
+    expect(createdBlobSize).toBe(multiPayload.byteLength);
+    pipeSession.disposeAll();
+
+    // 2. Legacy 1-in-flight server rejecting concurrent reads with TRANSFER_BUSY downgrades cleanly
+    let legacyActive = 0;
+    let legacyBusyRejects = 0;
+    const legacySession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      requestMediaTicket: vi.fn(),
+      openMediaTransfer: async () => ({
+        transferId: "tr-legacy",
+        mimeType: "video/mp4",
+        totalBytes: multiPayload.byteLength,
+        sha256: multiSha,
+      }),
+      readMediaChunk: async (transferId, offset, length = MAX_E2EE_MEDIA_CHUNK_BYTES) => {
+        if (legacyActive > 0) {
+          legacyBusyRejects += 1;
+          const err = new Error("busy") as Error & { code: string };
+          err.code = "TRANSFER_BUSY";
+          throw err;
+        }
+        legacyActive += 1;
+        try {
+          await Promise.resolve();
+          const slice = multiPayload.subarray(offset, offset + length);
+          return {
+            transferId,
+            offset,
+            dataBase64Url: toBase64Url(slice),
+            eof: offset + slice.byteLength >= multiPayload.byteLength,
+          };
+        } finally {
+          legacyActive -= 1;
+        }
+      },
+      closeMediaTransfer: vi.fn(),
+      createObjectUrl: () => "blob:legacy",
+      revokeObjectUrl: vi.fn(),
+    });
+    const legacyOutcome = await legacySession.loadArtifact(pipeArt, { userInitiated: true });
+    expect(legacyOutcome).toMatchObject({ status: "ready", url: "blob:legacy" });
+    expect(legacyBusyRejects).toBeGreaterThan(0);
+    legacySession.disposeAll();
+
+    // 3. uncachedBlobUrls revokes superseded same-key URLs and LRU-evicts oldest past maxUncachedBlobUrls
+    const bigImgBytes = new Uint8Array(128).fill(5);
+    const bigImgSha = sha256Hex(bigImgBytes);
+    const revokedUncached: string[] = [];
+    let uncachedSeq = 0;
+    const uncachedSession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      maxImageCacheBytes: 64, // Force every 128B image into uncachedBlobUrls
+      maxUncachedBlobUrls: 2,
+      requestMediaTicket: vi.fn(),
+      openMediaTransfer: async (artifactId) => ({
+        transferId: `tr-${artifactId}`,
+        mimeType: "image/png",
+        totalBytes: bigImgBytes.byteLength,
+        sha256: bigImgSha,
+      }),
+      readMediaChunk: async (transferId, offset, length = MAX_E2EE_MEDIA_CHUNK_BYTES) => {
+        const slice = bigImgBytes.subarray(offset, offset + length);
+        return {
+          transferId,
+          offset,
+          dataBase64Url: toBase64Url(slice),
+          eof: true,
+        };
+      },
+      closeMediaTransfer: vi.fn(),
+      createObjectUrl: () => `blob:uncached-${++uncachedSeq}`,
+      revokeObjectUrl: (url) => {
+        revokedUncached.push(url);
+      },
+    });
+    const mkOversizedImg = (id: string) =>
+      makeArtifact({
+        id,
+        kind: "image",
+        mimeType: "image/png",
+        byteLength: bigImgBytes.byteLength,
+        sha256: bigImgSha,
+      });
+
+    // Load img-1 twice -> first blob URL is superseded and immediately revoked
+    const first1 = await uncachedSession.loadArtifact(mkOversizedImg("oversized-1"), {
+      userInitiated: true,
+    });
+    expect(first1).toMatchObject({ status: "ready", url: "blob:uncached-1" });
+    const second1 = await uncachedSession.loadArtifact(mkOversizedImg("oversized-1"), {
+      userInitiated: true,
+    });
+    expect(second1).toMatchObject({ status: "ready", url: "blob:uncached-2" });
+    expect(revokedUncached).toEqual(["blob:uncached-1"]);
+
+    // Load img-2 and img-3 -> cap of 2 evicts oldest (blob:uncached-2)
+    await uncachedSession.loadArtifact(mkOversizedImg("oversized-2"), { userInitiated: true });
+    expect(revokedUncached).toEqual(["blob:uncached-1"]);
+    await uncachedSession.loadArtifact(mkOversizedImg("oversized-3"), { userInitiated: true });
+    expect(revokedUncached).toEqual(["blob:uncached-1", "blob:uncached-2"]);
+
+    // Pre-aborted previewSignal never creates or leaks a blob URL
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedOutcome = await uncachedSession.loadArtifact(mkOversizedImg("oversized-4"), {
+      userInitiated: true,
+      previewSignal: preAborted.signal,
+    });
+    expect(abortedOutcome.status).toBe("error");
+    expect(uncachedSeq).toBe(4);
+
+    uncachedSession.disposeAll();
+    expect(revokedUncached).toEqual([
+      "blob:uncached-1",
+      "blob:uncached-2",
+      "blob:uncached-3",
+      "blob:uncached-4",
+    ]);
+
+    // 4. Fair-share E2EE scheduling: an 8-chunk video does not starve a concurrently started 1-chunk image,
+    //    and ramps back up to 4-way pipelining once the small image finishes reading its chunk.
+    const eightChunkVideo = new Uint8Array(MAX_E2EE_MEDIA_CHUNK_BYTES * 8).fill(11);
+    const eightChunkSha = sha256Hex(eightChunkVideo);
+    const tinyImg = new Uint8Array(64).fill(13);
+    const tinyImgSha = sha256Hex(tinyImg);
+    const fairOrder: string[] = [];
+    let fairInFlight = 0;
+    let fairPeakWhileVideoAlone = 0;
+    let smallChunksRead = false;
+
+    const fairSession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      requestMediaTicket: vi.fn(),
+      openMediaTransfer: async (artifactId) =>
+        artifactId === "fair-vid"
+          ? {
+              transferId: "tr-fair-vid",
+              mimeType: "video/mp4",
+              totalBytes: eightChunkVideo.byteLength,
+              sha256: eightChunkSha,
+            }
+          : {
+              transferId: "tr-fair-img",
+              mimeType: "image/png",
+              totalBytes: tinyImg.byteLength,
+              sha256: tinyImgSha,
+            },
+      readMediaChunk: async (transferId, offset, length = MAX_E2EE_MEDIA_CHUNK_BYTES) => {
+        fairInFlight += 1;
+        if (smallChunksRead && transferId === "tr-fair-vid") {
+          fairPeakWhileVideoAlone = Math.max(fairPeakWhileVideoAlone, fairInFlight);
+        }
+        try {
+          await Promise.resolve();
+          const source = transferId === "tr-fair-vid" ? eightChunkVideo : tinyImg;
+          const slice = source.subarray(offset, offset + length);
+          const eof = offset + slice.byteLength >= source.byteLength;
+          if (transferId === "tr-fair-img" && eof) {
+            smallChunksRead = true;
+          }
+          return {
+            transferId,
+            offset,
+            dataBase64Url: toBase64Url(slice),
+            eof,
+          };
+        } finally {
+          fairInFlight -= 1;
+        }
+      },
+      closeMediaTransfer: vi.fn(),
+      createObjectUrl: () => "blob:fair",
+      revokeObjectUrl: vi.fn(),
+    });
+    const pFairVid = fairSession
+      .loadArtifact(
+        makeArtifact({
+          id: "fair-vid",
+          kind: "video",
+          mimeType: "video/mp4",
+          byteLength: eightChunkVideo.byteLength,
+          sha256: eightChunkSha,
+        }),
+        { userInitiated: true },
+      )
+      .then((res) => {
+        fairOrder.push("vid");
+        return res;
+      });
+    const pFairImg = fairSession
+      .loadArtifact(
+        makeArtifact({
+          id: "fair-img",
+          kind: "image",
+          mimeType: "image/png",
+          byteLength: tinyImg.byteLength,
+          sha256: tinyImgSha,
+        }),
+        { userInitiated: true },
+      )
+      .then((res) => {
+        fairOrder.push("img");
+        return res;
+      });
+    const [fairVidRes, fairImgRes] = await Promise.all([pFairVid, pFairImg]);
+    expect(fairVidRes.status).toBe("ready");
+    expect(fairImgRes.status).toBe("ready");
+    expect(fairOrder).toEqual(["img", "vid"]);
+    expect(fairPeakWhileVideoAlone).toBe(4);
+    fairSession.disposeAll();
   });
 });

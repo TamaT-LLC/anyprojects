@@ -1,11 +1,23 @@
 import {
   CHAT_SCOPE,
   type ClientFrame,
+  LOCAL_WS_TOKEN_HEADER,
   newConversation,
   type ServerFrame,
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  buildDesktopHostUiSessionKey,
+  clearDesktopHostUiState,
+  createVerificationHarnessTracker,
+  hasActiveOrPausedMediaElements,
+  loadDesktopOrSessionUiState,
+  mergeInitialUiSession,
+  persistUiSessionWithFallback,
+  shouldDisposeMediaOnDocumentHidden,
+  shouldReportDesktopUnsavedDrafts,
+} from "../src/App.js";
 import { createWorkspaceStore } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
 
@@ -1724,5 +1736,560 @@ describe("Native repository directory picker", () => {
 
     client.dispose();
     store.dispose();
+  });
+
+  it("deduplicates redundant setSubscription and setLiveThreads frames on the same open socket", () => {
+    const sockets: MockWebSocket[] = [];
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      initialProjectId: "proj-1",
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      const ws1 = sockets[0];
+      if (!ws1) throw new Error("Expected initial socket");
+      ws1.simulateOpen();
+      expect(ws1.sent.filter((f) => f.t === "subscribe")).toHaveLength(1);
+
+      // Identical (projectId, liveThreads) right after onopen is skipped
+      client.setSubscription("proj-1", []);
+      expect(ws1.sent.filter((f) => f.t === "subscribe")).toHaveLength(1);
+
+      // Snapshot arrives, then setting new liveThreads sends once
+      ws1.simulateMessage({
+        t: "snapshot",
+        epoch: "ep-1",
+        seq: 1,
+        state: {
+          projectId: "proj-1",
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+        },
+      });
+      client.setSubscription("proj-1", ["th-1", "th-2"]);
+      expect(ws1.sent.filter((f) => f.t === "subscribe")).toHaveLength(2);
+
+      // Order-insensitive and duplicate-insensitive repeats on same open socket are skipped
+      client.setSubscription("proj-1", ["th-2", "th-1"]);
+      client.setSubscription("proj-1", ["th-1", "th-2", "th-1"]);
+      client.setLiveThreads(["th-2", "th-1"]);
+      expect(ws1.sent.filter((f) => f.t === "subscribe")).toHaveLength(2);
+
+      // forceFullSnapshot=true bypasses deduplication and omits epoch/lastSeq
+      client.setSubscription("proj-1", ["th-1", "th-2"], true);
+      const forced = ws1.sent.at(-1);
+      expect(forced).toEqual({
+        t: "subscribe",
+        projectId: "proj-1",
+        liveThreads: ["th-1", "th-2"],
+      });
+      expect(ws1.sent.filter((f) => f.t === "subscribe")).toHaveLength(3);
+
+      // After reconnect (new socket), subscription state resets and sends fresh subscribe on open
+      client.reconnectNow();
+      const ws2 = sockets[1];
+      if (!ws2) throw new Error("Expected reconnected socket");
+      ws2.simulateOpen();
+      expect(ws2.sent.filter((f) => f.t === "subscribe")).toHaveLength(1);
+
+      // And subsequent redundant call on ws2 is skipped again
+      client.setSubscription("proj-1", ["th-2", "th-1"]);
+      expect(ws2.sent.filter((f) => f.t === "subscribe")).toHaveLength(1);
+
+      // Switching liveThreads sends once
+      client.setSubscription("proj-1", ["th-3"]);
+      expect(ws2.sent.filter((f) => f.t === "subscribe")).toHaveLength(2);
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("exposes direct_http attachment endpoint/auth config and respects e2ee_chunk, scope, and unavailability", () => {
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const sockets: MockWebSocket[] = [];
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      localToken: "apl_local_secret_123",
+      pairingToken: null,
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      const ws1 = sockets[0];
+      if (!ws1) throw new Error("Expected initial socket");
+      ws1.simulateOpen();
+
+      // Default local direct_http returns loopback /api/attachments + local token header
+      expect(client.getAttachmentHttpTarget()).toEqual({
+        endpointUrl: "http://127.0.0.1:43120/api/attachments",
+        headers: { [LOCAL_WS_TOKEN_HEADER]: "apl_local_secret_123" },
+      });
+
+      // Marking endpoint unavailable suppresses HTTP until endpoint switch
+      client.markAttachmentHttpUnavailable("http://127.0.0.1:43120/api/attachments");
+      expect(client.getAttachmentHttpTarget()).toBeNull();
+
+      // Switching to remote Tailscale wss with pairingToken resets unavailable set and uses Bearer header
+      client.switchEndpoint({
+        url: "wss://box.tail.ts.net/ws",
+        pairingToken: "apd_remote_token_456",
+        localToken: null,
+        allowTailscaleWss: true,
+      });
+      const ws2 = sockets[1];
+      if (!ws2) throw new Error("Expected switched socket");
+      ws2.simulateOpen();
+      ws2.simulateMessage({
+        t: "snapshot",
+        epoch: "ep-r",
+        seq: 1,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+          authContext: { mode: "remote", scope: "full", deviceId: "d1", deviceName: "Laptop" },
+          mediaDeliveryMode: "direct_http",
+        },
+      });
+      expect(client.getAttachmentHttpTarget()).toEqual({
+        endpointUrl: "https://box.tail.ts.net/api/attachments",
+        headers: { Authorization: "Bearer apd_remote_token_456" },
+      });
+
+      // e2ee_chunk delivery mode disables direct HTTP
+      ws2.simulateMessage({
+        t: "snapshot",
+        epoch: "ep-r",
+        seq: 2,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+          authContext: { mode: "remote", scope: "full", deviceId: "d1", deviceName: "Laptop" },
+          mediaDeliveryMode: "e2ee_chunk",
+        },
+      });
+      expect(client.getAttachmentHttpTarget()).toBeNull();
+
+      // supervisor scope also disables direct HTTP
+      ws2.simulateMessage({
+        t: "snapshot",
+        epoch: "ep-r",
+        seq: 3,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+          authContext: {
+            mode: "remote",
+            scope: "supervisor",
+            deviceId: "d1",
+            deviceName: "Laptop",
+          },
+          mediaDeliveryMode: "direct_http",
+        },
+      });
+      expect(client.getAttachmentHttpTarget()).toBeNull();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+describe("Desktop durable draft persistence helpers (M3)", () => {
+  function makeMemoryStorage(options?: {
+    throwOnWrite?: boolean;
+    throwOnRemove?: boolean;
+  }): Storage & { setThrowOnWrite(v: boolean): void; setThrowOnRemove(v: boolean): void } {
+    let throwOnWrite = options?.throwOnWrite ?? false;
+    let throwOnRemove = options?.throwOnRemove ?? false;
+    const map = new Map<string, string>();
+    return {
+      setThrowOnWrite(v: boolean) {
+        throwOnWrite = v;
+      },
+      setThrowOnRemove(v: boolean) {
+        throwOnRemove = v;
+      },
+      get length() {
+        return map.size;
+      },
+      clear() {
+        map.clear();
+      },
+      getItem(key: string) {
+        return map.get(key) ?? null;
+      },
+      key(index: number) {
+        return Array.from(map.keys())[index] ?? null;
+      },
+      removeItem(key: string) {
+        if (throwOnRemove) throw new Error("RemoveBlocked");
+        map.delete(key);
+      },
+      setItem(key: string, value: string) {
+        if (throwOnWrite) throw new Error("QuotaExceededError");
+        map.set(key, value);
+      },
+    };
+  }
+
+  it("scopes Desktop persisted drafts by hostId so Host A -> unload -> Host B never leaks drafts (Opus #2)", () => {
+    const local = makeMemoryStorage();
+    const sessionA = makeMemoryStorage();
+
+    // Host A saves a shared new-chat draft (`@draft/__chats__`) before hidden-window unload
+    expect(
+      persistUiSessionWithFallback(
+        {
+          selectedProjectId: CHAT_SCOPE,
+          draftsByThread: { [`@draft/${CHAT_SCOPE}`]: "secret draft for Host A" },
+        },
+        local,
+        "host-a",
+        sessionA,
+      ),
+    ).toBe(true);
+
+    // After hidden-window destroy + tray switch to Host B, a fresh renderer has empty sessionStorage
+    const freshSessionB = makeMemoryStorage();
+    // Before getHosts() resolves hostId (null), nothing is restored from localStorage
+    expect(loadDesktopOrSessionUiState(local, null, freshSessionB)).toEqual({});
+    // Once Host B resolves, Host A's draft is NOT restored into Host B
+    expect(loadDesktopOrSessionUiState(local, "host-b", freshSessionB)).toEqual({});
+    // Switching back to Host A still restores Host A's own draft
+    expect(loadDesktopOrSessionUiState(local, "host-a", freshSessionB).draftsByThread).toEqual({
+      [`@draft/${CHAT_SCOPE}`]: "secret draft for Host A",
+    });
+
+    // Clearing a removed host deletes its scoped entry without touching other hosts
+    expect(
+      persistUiSessionWithFallback(
+        { draftsByThread: { [`@draft/${CHAT_SCOPE}`]: "draft for Host B" } },
+        local,
+        "host-b",
+        freshSessionB,
+      ),
+    ).toBe(true);
+    clearDesktopHostUiState("host-a", local, freshSessionB);
+    expect(loadDesktopOrSessionUiState(local, "host-a", freshSessionB)).toEqual({});
+    expect(loadDesktopOrSessionUiState(local, "host-b", freshSessionB).draftsByThread).toEqual({
+      [`@draft/${CHAT_SCOPE}`]: "draft for Host B",
+    });
+  });
+
+  it("clears stale localStorage entry and prefers sessionStorage fallback when setItem fails (Opus #7)", () => {
+    const local = makeMemoryStorage();
+    const session = makeMemoryStorage();
+
+    // 1. Initial durable save succeeds in localStorage
+    expect(
+      persistUiSessionWithFallback(
+        { draftsByThread: { "th-1": "stale old draft" } },
+        local,
+        "local",
+        session,
+      ),
+    ).toBe(true);
+    expect(local.getItem(buildDesktopHostUiSessionKey("local"))).toContain("stale old draft");
+
+    // 2. Subsequent localStorage.setItem fails (QuotaExceeded) -> falls back to sessionStorage
+    //    and removes the stale localStorage entry so reload restores the newer draft
+    local.setThrowOnWrite(true);
+    expect(
+      persistUiSessionWithFallback(
+        { draftsByThread: { "th-1": "fresh newer draft" } },
+        local,
+        "local",
+        session,
+      ),
+    ).toBe(false);
+    expect(local.getItem(buildDesktopHostUiSessionKey("local"))).toBeNull();
+    expect(loadDesktopOrSessionUiState(local, "local", session).draftsByThread).toEqual({
+      "th-1": "fresh newer draft",
+    });
+
+    // 3. Even if localStorage.removeItem ALSO fails, reload still prefers sessionStorage fallback
+    local.setThrowOnWrite(false);
+    expect(
+      persistUiSessionWithFallback(
+        { draftsByThread: { "th-1": "older persisted" } },
+        local,
+        "local",
+        session,
+      ),
+    ).toBe(true);
+    expect(session.getItem(buildDesktopHostUiSessionKey("local"))).toBeNull();
+    local.setThrowOnWrite(true);
+    local.setThrowOnRemove(true);
+    expect(
+      persistUiSessionWithFallback(
+        { draftsByThread: { "th-1": "newest fallback" } },
+        local,
+        "local",
+        session,
+      ),
+    ).toBe(false);
+    expect(loadDesktopOrSessionUiState(local, "local", session).draftsByThread).toEqual({
+      "th-1": "newest fallback",
+    });
+  });
+
+  it("blocks hidden Electron window unload whenever unsent/uploading attachments exist or durable persistence fails (Opus #3)", () => {
+    // Persisted text draft alone allows hidden-window unload
+    expect(
+      shouldReportDesktopUnsavedDrafts({
+        hasAnyUnsavedDraft: true,
+        hasPendingAttachments: false,
+        draftsPersistedToDurableStorage: true,
+      }),
+    ).toBe(false);
+
+    // Any composer attachment (uploaded or uploading) ALWAYS blocks unload even when localStorage succeeds
+    expect(
+      shouldReportDesktopUnsavedDrafts({
+        hasAnyUnsavedDraft: false,
+        hasPendingAttachments: true,
+        draftsPersistedToDurableStorage: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldReportDesktopUnsavedDrafts({
+        hasAnyUnsavedDraft: true,
+        hasPendingAttachments: true,
+        draftsPersistedToDurableStorage: true,
+      }),
+    ).toBe(true);
+
+    // Unpersisted text draft blocks unload when localStorage fails
+    expect(
+      shouldReportDesktopUnsavedDrafts({
+        hasAnyUnsavedDraft: true,
+        hasPendingAttachments: false,
+        draftsPersistedToDurableStorage: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldReportDesktopUnsavedDrafts({
+        hasAnyUnsavedDraft: false,
+        hasPendingAttachments: false,
+        draftsPersistedToDurableStorage: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("prefers global desktopModelPreferences over stale host-scoped chatOptions and recentModels (Opus Round 2 #2)", () => {
+    const local = makeMemoryStorage();
+    const session = makeMemoryStorage();
+
+    // Host A persisted an older host-scoped session containing older model choices
+    persistUiSessionWithFallback(
+      {
+        selectedProjectId: CHAT_SCOPE,
+        draftsByThread: { [`@draft/${CHAT_SCOPE}`]: "Host A draft" },
+        chatOptions: { [CHAT_SCOPE]: { engine: "claude", model: "claude-old", effort: "low" } },
+        recentModels: [{ engine: "claude", model: "claude-old", effort: "low" }],
+      },
+      local,
+      "local",
+      session,
+    );
+
+    // User switched to Host B and updated global desktop model preferences before unload
+    const globalDesktopPrefs = {
+      chatOptions: { [CHAT_SCOPE]: { engine: "codex" as const, model: "gpt-5.4", effort: "high" } },
+      recentModels: [
+        { engine: "codex" as const, model: "gpt-5.4", effort: "high" },
+        { engine: "claude" as const, model: "claude-old", effort: "low" },
+      ],
+    };
+
+    // Returning to local after unload must keep Host A's drafts while preserving Host B's newer global model preferences
+    const reloadedHostA = loadDesktopOrSessionUiState(local, "local", makeMemoryStorage());
+    const merged = mergeInitialUiSession(globalDesktopPrefs, reloadedHostA);
+    expect(merged.draftsByThread).toEqual({ [`@draft/${CHAT_SCOPE}`]: "Host A draft" });
+    expect(merged.chatOptions).toEqual(globalDesktopPrefs.chatOptions);
+    expect(merged.recentModels).toEqual(globalDesktopPrefs.recentModels);
+
+    // When global desktop model preferences are absent (e.g. non-file: browser or first upgrade), fallback to session values
+    const fallbackMerged = mergeInitialUiSession({}, reloadedHostA);
+    expect(fallbackMerged.chatOptions).toEqual(reloadedHostA.chatOptions);
+    expect(fallbackMerged.recentModels).toEqual(reloadedHostA.recentModels);
+  });
+
+  it("preserves paused mid-playback media and revealed untrusted media on desktop/browser tab switch while always disposing on mobile (Opus Round 2 #3)", () => {
+    expect(hasActiveOrPausedMediaElements([{ paused: true, ended: false, currentTime: 0 }])).toBe(
+      false,
+    );
+    expect(hasActiveOrPausedMediaElements([{ paused: true, ended: false, currentTime: 120 }])).toBe(
+      true,
+    );
+    expect(hasActiveOrPausedMediaElements([{ paused: false, ended: false, currentTime: 0 }])).toBe(
+      true,
+    );
+    expect(hasActiveOrPausedMediaElements([{ paused: true, ended: true, currentTime: 120 }])).toBe(
+      false,
+    );
+
+    // Desktop/browser: idle, unrevealed, no preview -> dispose cleanly on hide
+    expect(
+      shouldDisposeMediaOnDocumentHidden({
+        isMobile: false,
+        hasActiveOrPausedMedia: false,
+        hasOpenPreview: false,
+        hasRevealedUntrustedMedia: false,
+      }),
+    ).toBe(true);
+
+    // Desktop/browser: paused at 2:00 -> keep media intact across tab switch
+    expect(
+      shouldDisposeMediaOnDocumentHidden({
+        isMobile: false,
+        hasActiveOrPausedMedia: true,
+        hasOpenPreview: false,
+        hasRevealedUntrustedMedia: false,
+      }),
+    ).toBe(false);
+
+    // Desktop/browser: user revealed untrusted media -> keep revealed state across tab switch
+    expect(
+      shouldDisposeMediaOnDocumentHidden({
+        isMobile: false,
+        hasActiveOrPausedMedia: false,
+        hasOpenPreview: false,
+        hasRevealedUntrustedMedia: true,
+      }),
+    ).toBe(false);
+
+    // Desktop/browser: file preview open -> keep preview intact across tab switch
+    expect(
+      shouldDisposeMediaOnDocumentHidden({
+        isMobile: false,
+        hasActiveOrPausedMedia: false,
+        hasOpenPreview: true,
+        hasRevealedUntrustedMedia: false,
+      }),
+    ).toBe(false);
+
+    // Mobile shell: ALWAYS dispose on hide (INV-MED-003 RAM-only protection)
+    expect(
+      shouldDisposeMediaOnDocumentHidden({
+        isMobile: true,
+        hasActiveOrPausedMedia: true,
+        hasOpenPreview: true,
+        hasRevealedUntrustedMedia: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("caches hasHarness=true in parallel verification checks without caching hasHarness=false across project switches/reconnects (Opus #8)", async () => {
+    const tracker = createVerificationHarnessTracker(4);
+    const resolvers = new Map<string, (hasHarness: boolean) => void>();
+    const calls: string[] = [];
+
+    const requestVerification = vi.fn(
+      ({ repoId }: { readonly repoId: string }) =>
+        new Promise<
+          Extract<import("@anyprojects/contracts").VerificationReply, { t: "verificationCatalog" }>
+        >((resolve) => {
+          calls.push(repoId);
+          resolvers.set(repoId, (hasHarness) =>
+            resolve({
+              t: "verificationCatalog",
+              requestId: `req-${repoId}`,
+              catalog: {
+                repoId,
+                source: "main",
+                hasHarness,
+                tla: [],
+                lean: [],
+                ui: [],
+                boundaries: [],
+              },
+            }),
+          );
+        }),
+    );
+
+    // 1. Checks multiple repos in parallel and does NOT cache hasHarness=false
+    const onVerified1 = vi.fn();
+    const pending1 = tracker.checkProjectRepos(
+      "proj-1",
+      ["repo-a", "repo-b"],
+      requestVerification,
+      onVerified1,
+    );
+    expect(calls).toEqual(["repo-a", "repo-b"]);
+    resolvers.get("repo-a")?.(false);
+    resolvers.get("repo-b")?.(false);
+    expect(await pending1).toBe(false);
+    expect(onVerified1).not.toHaveBeenCalled();
+    expect(tracker.hasCachedHarness("proj-1", ["repo-a", "repo-b"])).toBe(false);
+
+    // 2. After project switch or reconnect, re-queries and picks up a newly added harness
+    calls.length = 0;
+    const onVerified2 = vi.fn();
+    const pending2 = tracker.checkProjectRepos(
+      "proj-1",
+      ["repo-a", "repo-b"],
+      requestVerification,
+      onVerified2,
+    );
+    expect(calls).toEqual(["repo-a", "repo-b"]);
+    resolvers.get("repo-a")?.(false);
+    resolvers.get("repo-b")?.(true);
+    expect(await pending2).toBe(true);
+    expect(onVerified2).toHaveBeenCalledTimes(1);
+    expect(tracker.hasCachedHarness("proj-1", ["repo-a", "repo-b"])).toBe(true);
+
+    // 3. Subsequent visits/reconnects hit cache with zero verification RPCs
+    calls.length = 0;
+    const onVerified3 = vi.fn();
+    expect(
+      await tracker.checkProjectRepos(
+        "proj-1",
+        ["repo-a", "repo-b"],
+        requestVerification,
+        onVerified3,
+      ),
+    ).toBe(true);
+    expect(calls).toEqual([]);
+    expect(onVerified3).toHaveBeenCalledTimes(1);
+
+    // 4. clear() (host switch) drops cached true entries
+    tracker.clear();
+    expect(tracker.hasCachedHarness("proj-1", ["repo-a", "repo-b"])).toBe(false);
   });
 });

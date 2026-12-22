@@ -1,7 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { type FileHandle, realpath } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { ArenaPreviewResult } from "@anyprojects/contracts";
 import { openVerifiedFile } from "../media/verified-open.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
@@ -43,6 +46,10 @@ const CONTENT_TYPES = new Map(
 const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_SESSIONS = 12;
+const DISCOVER_HTML_CHUNK_BYTES = 64 * 1024;
+const DISCOVER_HTML_OVERLAP_CHARS = 512;
+const DISCOVER_IMAGE_HEADER_BYTES = 64;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 const DISALLOWED_PATH_CHARS_RE = /[\\?#:]/;
 const UNBUILT_SOURCE_SCRIPT_RE =
   /<script\b[^>]*\bsrc\s*=\s*["']?(?:\.?\/?src\/|[^"'\s>]*\.(?:tsx?|jsx|vue|svelte)\b)/i;
@@ -139,6 +146,17 @@ async function openVerifiedArtifact(root: string, path: string, maxBytes = MAX_B
   return { ok: true as const, handle: res.handle, stat: res.stat };
 }
 
+async function readHandleExact(handle: FileHandle, size: number): Promise<Buffer | null> {
+  const body = Buffer.allocUnsafe(size);
+  let offset = 0;
+  while (offset < body.length) {
+    const { bytesRead } = await handle.read(body, offset, body.length - offset, offset);
+    if (bytesRead === 0) return null;
+    offset += bytesRead;
+  }
+  return body;
+}
+
 async function readArtifact(root: string, path: string, maxBytes = MAX_BYTES) {
   const opened = await openVerifiedArtifact(root, path, maxBytes);
   if (!opened.ok) {
@@ -146,32 +164,48 @@ async function readArtifact(root: string, path: string, maxBytes = MAX_BYTES) {
   }
   const { handle, stat } = opened;
   try {
-    const body = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < body.length) {
-      const { bytesRead } = await handle.read(body, offset, body.length - offset, offset);
-      if (bytesRead === 0) return { ok: false as const, missing: false };
-      offset += bytesRead;
-    }
+    const body = await readHandleExact(handle, stat.size);
+    if (!body) return { ok: false as const, missing: false };
     return { ok: true as const, body, modifiedAt: stat.mtimeMs };
   } finally {
     await handle.close();
   }
 }
 
-async function statArtifact(root: string, path: string) {
-  const opened = await openVerifiedArtifact(root, path);
-  if (!opened.ok) return null;
-  const { handle, stat } = opened;
-  await handle.close();
-  return { modifiedAt: stat.mtimeMs };
+async function containsUnbuiltSourceScript(handle: FileHandle, size: number): Promise<boolean> {
+  const buf = Buffer.allocUnsafe(Math.min(size, DISCOVER_HTML_CHUNK_BYTES));
+  let offset = 0;
+  let carry = "";
+  while (offset < size) {
+    const toRead = Math.min(buf.byteLength, size - offset);
+    const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+    if (bytesRead === 0) break;
+    const chunk = buf.toString("utf8", 0, bytesRead);
+    const window = carry + chunk;
+    if (UNBUILT_SOURCE_SCRIPT_RE.test(window)) return true;
+    carry = window.slice(-DISCOVER_HTML_OVERLAP_CHARS);
+    offset += bytesRead;
+  }
+  return false;
+}
+
+function buildAssetEtag(stat: Stats, isHtml: boolean): string {
+  const prefix = isHtml ? "h" : "a";
+  return `"${prefix}-${stat.ino.toString(36)}-${stat.size.toString(36)}-${Math.trunc(stat.mtimeMs).toString(36)}-${Math.trunc(stat.ctimeMs).toString(36)}"`;
+}
+
+function ifNoneMatchMatches(header: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  if (typeof raw !== "string" || raw.trim().length === 0) return false;
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (token === "*" || token === etag || token === `W/${etag}`) return true;
+  }
+  return false;
 }
 
 type Unavailable = Extract<ArenaPreviewResult, { kind: "unavailable" }>;
-async function discover(
-  { threadId, worktreePath }: Candidate,
-  inline = false,
-): Promise<(Site & { body: Buffer }) | Unavailable> {
+async function discoverSite({ threadId, worktreePath }: Candidate): Promise<Site | Unavailable> {
   const unavailable = (reason: Unavailable["reason"]): Unavailable => ({
     threadId,
     kind: "unavailable",
@@ -190,9 +224,68 @@ async function discover(
     for (const entry of ENTRY_POINTS) {
       try {
         const kind = entry.endsWith(".html") ? "site" : "image";
-        const artifact = await readArtifact(root, entry, inline ? INLINE_LIMIT : MAX_BYTES);
+        const opened = await openVerifiedArtifact(root, entry, MAX_BYTES);
+        if (!opened.ok) {
+          if (!opened.missing) {
+            reason = "unreadable";
+          }
+          continue;
+        }
+        const { handle, stat } = opened;
+        try {
+          if (kind === "site") {
+            if (await containsUnbuiltSourceScript(handle, stat.size)) {
+              reason = "build";
+              continue;
+            }
+          } else {
+            const probeLen = Math.min(stat.size, DISCOVER_IMAGE_HEADER_BYTES);
+            const probe = Buffer.allocUnsafe(probeLen);
+            const { bytesRead } = await handle.read(probe, 0, probeLen, 0);
+            if (bytesRead === 0) {
+              reason = "unreadable";
+              continue;
+            }
+          }
+          return { kind, root, entry, modifiedAt: stat.mtimeMs };
+        } finally {
+          await handle.close().catch(() => undefined);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") reason = "unreadable";
+      }
+    }
+    return unavailable(reason);
+  } catch {
+    return unavailable("unreadable");
+  }
+}
+
+async function discoverInline({
+  threadId,
+  worktreePath,
+}: Candidate): Promise<(Site & { body: Buffer }) | Unavailable> {
+  const unavailable = (reason: Unavailable["reason"]): Unavailable => ({
+    threadId,
+    kind: "unavailable",
+    reason,
+  });
+  if (!worktreePath) return unavailable("no-worktree");
+  try {
+    const projectRoot = dirname(worktreePath);
+    const root = resolve(
+      await realpath(dirname(projectRoot)),
+      basename(projectRoot),
+      basename(worktreePath),
+    );
+    if ((await realpath(worktreePath)) !== root) return unavailable("unreadable");
+    let reason: Unavailable["reason"] = "missing";
+    for (const entry of ENTRY_POINTS) {
+      try {
+        const kind = entry.endsWith(".html") ? "site" : "image";
+        const artifact = await readArtifact(root, entry, INLINE_LIMIT);
         if (!artifact.ok) {
-          if (inline && artifact.tooLarge) return unavailable("too-large");
+          if (artifact.tooLarge) return unavailable("too-large");
           if (!artifact.missing) {
             reason = "unreadable";
           }
@@ -268,47 +361,150 @@ function fail(res: ServerResponse, status = 404): void {
   res.end("Preview unavailable");
 }
 
+const BRIDGE_BYTE_LENGTH = Buffer.byteLength(BRIDGE, "utf8");
+
+function createHandleReadStream(handle: FileHandle, totalBytes: number): Readable {
+  let cursor = 0;
+  let reading = false;
+  let activeHandle: FileHandle | null = handle;
+  return new Readable({
+    async read() {
+      if (reading || !activeHandle || this.destroyed) return;
+      if (cursor >= totalBytes) {
+        this.push(null);
+        return;
+      }
+      reading = true;
+      const currentHandle = activeHandle;
+      try {
+        const toRead = Math.min(STREAM_CHUNK_BYTES, totalBytes - cursor);
+        const buf = Buffer.allocUnsafe(toRead);
+        const { bytesRead } = await currentHandle.read(buf, 0, toRead, cursor);
+        reading = false;
+        if (!activeHandle || this.destroyed) return;
+        if (bytesRead === 0) {
+          this.destroy(new Error("Unexpected EOF while streaming preview asset"));
+          return;
+        }
+        cursor += bytesRead;
+        this.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+      } catch (err) {
+        reading = false;
+        if (!this.destroyed) {
+          this.destroy(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    },
+    destroy(err, cb) {
+      const current = activeHandle;
+      activeHandle = null;
+      if (current) {
+        void current.close().then(
+          () => cb(err),
+          () => cb(err),
+        );
+      } else {
+        cb(err);
+      }
+    },
+  });
+}
+
+function isClientDisconnected(req: IncomingMessage, res: ServerResponse): boolean {
+  return res.closed || res.destroyed || res.writableEnded || req.socket?.destroyed === true;
+}
+
 async function respond(req: IncomingMessage, res: ServerResponse, site: Site, host: string) {
   const path = resolveAsset(site, req.url ?? "");
   if (!path) return fail(res);
-  const isHead = req.method === "HEAD";
-  let body: Buffer | null | undefined;
-  if (isHead) {
-    body = (await statArtifact(site.root, path)) ? null : undefined;
-  } else {
-    const readRes = await readArtifact(site.root, path);
-    body = readRes.ok ? readRes.body : undefined;
+  if (isClientDisconnected(req, res)) return;
+  const opened = await openVerifiedArtifact(site.root, path);
+  if (!opened.ok) {
+    if (!isClientDisconnected(req, res)) fail(res);
+    return;
   }
-  if (body === undefined) return fail(res);
-  const origin = `http://${host}`;
-  const type = CONTENT_TYPES.get(extname(path).toLowerCase()) ?? "application/octet-stream";
-  const policy = [
-    "sandbox allow-scripts",
-    "default-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-    "frame-ancestors http://localhost:* http://127.0.0.1:* file:",
-    `script-src 'unsafe-inline' ${origin}`,
-    `style-src 'unsafe-inline' ${origin}`,
-    `img-src data: blob: ${origin}`,
-    `font-src data: ${origin}`,
-    `connect-src ${origin}`,
-  ];
-  res.writeHead(200, {
-    "Content-Type": type,
-    "Content-Security-Policy": policy.join("; "),
-    "Access-Control-Allow-Origin": "null",
-    "Cross-Origin-Resource-Policy": "cross-origin",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-  });
-  if (body === null) return res.end();
-  if (type.startsWith("text/html")) {
-    const html = body.toString("utf8");
-    res.end(html.replace(DOCTYPE_PREFIX_RE, (_, prefix: string) => prefix + BRIDGE));
-  } else {
-    res.end(body);
+  const { handle, stat } = opened;
+  let handedOff = false;
+  try {
+    if (isClientDisconnected(req, res)) return;
+    const isHead = req.method === "HEAD";
+    const origin = `http://${host}`;
+    const type = CONTENT_TYPES.get(extname(path).toLowerCase()) ?? "application/octet-stream";
+    const isHtml = type.startsWith("text/html");
+    const etag = buildAssetEtag(stat, isHtml);
+    const policy = [
+      "sandbox allow-scripts",
+      "default-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors http://localhost:* http://127.0.0.1:* file:",
+      `script-src 'unsafe-inline' ${origin}`,
+      `style-src 'unsafe-inline' ${origin}`,
+      `img-src data: blob: ${origin}`,
+      `font-src data: ${origin}`,
+      `connect-src ${origin}`,
+    ];
+    const baseHeaders: Record<string, string | number> = {
+      "Content-Security-Policy": policy.join("; "),
+      "Access-Control-Allow-Origin": "null",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+      "Cache-Control": "private, no-cache",
+      ETag: etag,
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    };
+    if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+      res.writeHead(304, baseHeaders);
+      res.end();
+      return;
+    }
+    if (isHtml) {
+      if (isHead) {
+        res.writeHead(200, {
+          ...baseHeaders,
+          "Content-Type": type,
+          "Content-Length": stat.size + BRIDGE_BYTE_LENGTH,
+        });
+        res.end();
+        return;
+      }
+      const body = await readHandleExact(handle, stat.size);
+      if (isClientDisconnected(req, res)) return;
+      if (!body) return fail(res);
+      const html = body.toString("utf8");
+      const injected = Buffer.from(
+        html.replace(DOCTYPE_PREFIX_RE, (_, prefix: string) => prefix + BRIDGE),
+        "utf8",
+      );
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Type": type,
+        "Content-Length": injected.byteLength,
+      });
+      res.end(injected);
+      return;
+    }
+    const headers: Record<string, string | number> = {
+      ...baseHeaders,
+      "Content-Type": type,
+      "Content-Length": stat.size,
+    };
+    if (isHead) {
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+    const stream = createHandleReadStream(handle, stat.size);
+    handedOff = true;
+    res.writeHead(200, headers);
+    try {
+      await pipeline(stream, res);
+    } catch {
+      if (!stream.destroyed) stream.destroy();
+      if (!res.destroyed) res.destroy();
+    }
+  } finally {
+    if (!handedOff) await handle.close().catch(() => undefined);
   }
 }
 
@@ -347,7 +543,7 @@ export class ArenaPreviewSession {
   }
 
   async start(): Promise<(Unavailable | Extract<ArenaPreviewResult, { url: string }>)[]> {
-    const results = await Promise.all(this.candidates.map((candidate) => discover(candidate)));
+    const results = await Promise.all(this.candidates.map((candidate) => discoverSite(candidate)));
     if (this.closed) return [];
     if (results.every((entry): entry is Unavailable => entry.kind === "unavailable"))
       return results;
@@ -368,6 +564,7 @@ export class ArenaPreviewSession {
       inFlight++;
       void respond(req, res, site, host)
         .catch(() => {
+          if (isClientDisconnected(req, res)) return;
           if (!res.headersSent) fail(res);
           else res.destroy();
         })
@@ -547,7 +744,7 @@ async function collectInlinePreviews(
     const { threadId } = candidate;
     const large = { threadId, kind: "unavailable", reason: "too-large" } as const;
     try {
-      const site = await discover(candidate, true);
+      const site = await discoverInline(candidate);
       if (site.kind === "unavailable") {
         results.push(site);
         continue;

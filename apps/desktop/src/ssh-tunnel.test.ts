@@ -42,6 +42,9 @@ describe("SSH tunnel helpers and manager", () => {
     expect(args).toContain("-T");
     expect(args).toContain("BatchMode=yes");
     expect(args).toContain("ExitOnForwardFailure=yes");
+    expect(args).toContain("Compression=yes");
+    expect(args).toContain("ServerAliveInterval=10");
+    expect(args).toContain("ServerAliveCountMax=3");
     expect(args).toContain("127.0.0.1:54321:127.0.0.1:43120");
     expect(args).toContain("-p");
     expect(args).toContain("2222");
@@ -205,5 +208,90 @@ describe("SSH tunnel helpers and manager", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]?.errorMessage).toContain("Timed out waiting for SSH tunnel");
     expect(spawnCount).toBe(1);
+  });
+
+  it("reuses cached local-ws.token across automatic reconnects and invalidates on expiry, config change, forceRefresh, or explicit clear", async () => {
+    const updates: SshTunnelStatusUpdate[] = [];
+    const spawned: FakeChildProcess[] = [];
+    let fetchCount = 0;
+    let currentTime = 1_000;
+
+    const manager = new SshTunnelManager({
+      readyTimeoutMs: 1_000,
+      pollIntervalMs: 5,
+      reconnectBaseMs: 20,
+      reconnectMaxMs: 40,
+      tokenCacheTtlMs: 60_000,
+      now: () => currentTime,
+      onStateChange: (u) => updates.push(u),
+      reservePort: async () => 55_400 + spawned.length,
+      probePort: async () => true,
+      execFetchToken: async () => {
+        fetchCount += 1;
+        return {
+          stdout: `apl_cached_token_${fetchCount}\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      },
+      spawnProcess: () => {
+        const child = new FakeChildProcess();
+        spawned.push(child);
+        return child;
+      },
+    });
+
+    const baseTransport = {
+      kind: "ssh" as const,
+      sshTarget: "tanakamac-mini",
+      remotePort: 43_120,
+      fetchRemoteLocalToken: true,
+    };
+
+    await manager.activate("host_cache", baseTransport, { needAutoLocalToken: true });
+    await expect.poll(() => updates.filter((u) => u.state === "connected").length).toBe(1);
+    expect(fetchCount).toBe(1);
+    expect(updates.at(-1)?.fetchedLocalToken).toBe("apl_cached_token_1");
+
+    // Drop the active tunnel: automatic reconnect within TTL must reuse the cached token (no 2nd SSH token fetch).
+    spawned[0]?.emit("exit", 255, null);
+    await expect.poll(() => updates.filter((u) => u.state === "connected").length).toBe(2);
+    expect(fetchCount).toBe(1);
+    expect(updates.at(-1)?.fetchedLocalToken).toBe("apl_cached_token_1");
+
+    // forceRefreshToken bypasses cache (e.g. explicit user reconnect after remote token rotation).
+    await manager.activate("host_cache", baseTransport, {
+      needAutoLocalToken: true,
+      forceRefreshToken: true,
+    });
+    await expect.poll(() => updates.filter((u) => u.state === "connected").length).toBe(3);
+    expect(fetchCount).toBe(2);
+    expect(updates.at(-1)?.fetchedLocalToken).toBe("apl_cached_token_2");
+
+    // Config change (remotePort changed) invalidates cached token.
+    await manager.activate(
+      "host_cache",
+      { ...baseTransport, remotePort: 43_121 },
+      { needAutoLocalToken: true },
+    );
+    await expect.poll(() => updates.filter((u) => u.state === "connected").length).toBe(4);
+    expect(fetchCount).toBe(3);
+    expect(updates.at(-1)?.fetchedLocalToken).toBe("apl_cached_token_3");
+
+    // Advancing clock past TTL forces a fresh fetch on reconnect.
+    currentTime += 61_000;
+    spawned.at(-1)?.emit("exit", 255, null);
+    await expect.poll(() => updates.filter((u) => u.state === "connected").length).toBe(5);
+    expect(fetchCount).toBe(4);
+    expect(updates.at(-1)?.fetchedLocalToken).toBe("apl_cached_token_4");
+
+    // Explicit invalidateCachedToken clears entry for the host.
+    manager.invalidateCachedToken("host_cache");
+    spawned.at(-1)?.emit("exit", 255, null);
+    await expect.poll(() => updates.filter((u) => u.state === "connected").length).toBe(6);
+    expect(fetchCount).toBe(5);
+    expect(updates.at(-1)?.fetchedLocalToken).toBe("apl_cached_token_5");
+
+    await manager.dispose();
   });
 });

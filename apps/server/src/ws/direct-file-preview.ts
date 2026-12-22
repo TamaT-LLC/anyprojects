@@ -226,12 +226,14 @@ function projectMediaFile(fh: FileHandle, stat: BigIntStats, version: string): P
     async readRange(offset, length) {
       if (offset < 0 || length < 0 || offset + length > Number(stat.size))
         throw new RangeError("Invalid media range");
-      await assertCurrent();
       const result = Buffer.allocUnsafe(length);
       let read = 0;
       while (read < length) {
         const part = await fh.read(result, read, length - read, offset + read);
-        if (!part.bytesRead) throw new Error("Unexpected end of project media");
+        if (!part.bytesRead) {
+          await assertCurrent();
+          throw new Error("Unexpected end of project media");
+        }
         read += part.bytesRead;
       }
       await assertCurrent();

@@ -238,8 +238,8 @@ async function commentEvents(
   cursor?: StreamCursor,
 ): Promise<Array<ExternalEvent & { readonly prNumber: number }>> {
   const endpoint = kind === "review_comment" ? "pulls/comments" : "issues/comments";
-  const pageUrl = (page: number) =>
-    `repos/${repo}/${endpoint}?sort=created&direction=desc&per_page=${COMMENTS_PAGE_SIZE}&page=${page}`;
+  const pageUrl = (page: number, perPage = COMMENTS_PAGE_SIZE) =>
+    `repos/${repo}/${endpoint}?sort=created&direction=desc&per_page=${perPage}&page=${page}`;
   const events: Array<ExternalEvent & { readonly prNumber: number }> = [];
   const pageRowIds: Array<Set<number>> = [];
   let reachedBoundary = false;
@@ -345,19 +345,25 @@ async function commentEvents(
     }
   }
   if (pageRowIds.length > 1) {
-    const laterIds = new Set<number>();
-    for (let pageIndex = pageRowIds.length - 1; pageIndex >= 1; pageIndex -= 1) {
-      const currentIds = pageRowIds[pageIndex];
-      if (currentIds) {
-        for (const id of currentIds) {
-          laterIds.add(id);
-        }
-      }
-      const prevIds = pageRowIds[pageIndex - 1];
-      if (!prevIds) {
-        continue;
-      }
-      const verifyRows = await runGhJsonArray(ctx, ["api", pageUrl(pageIndex)]);
+    // Keep already-fetched pages in memory and verify prior pages in paired per_page=100 batches
+    // (bounded concurrency) instead of N-1 serial per_page=50 re-fetches.
+    const verifyCount = pageRowIds.length - 1;
+    const batches: Array<{
+      readonly startIdx: number;
+      readonly endIdx: number;
+      readonly url: string;
+    }> = [];
+    for (let startIdx = 0; startIdx < verifyCount; startIdx += 2) {
+      const hasPair = startIdx + 1 < verifyCount;
+      const endIdx = hasPair ? startIdx + 1 : startIdx;
+      const url = hasPair
+        ? pageUrl(startIdx / 2 + 1, COMMENTS_PAGE_SIZE * 2)
+        : pageUrl(startIdx + 1, COMMENTS_PAGE_SIZE);
+      batches.push({ startIdx, endIdx, url });
+    }
+    const verifiedByBatch = new Map<number, Set<number>>();
+    await runWithConcurrency(batches, 4, async (batch, batchIdx) => {
+      const verifyRows = await runGhJsonArray(ctx, ["api", batch.url]);
       const verifyIds = new Set<number>();
       for (const row of verifyRows) {
         if (!isRecord(row)) {
@@ -368,9 +374,39 @@ async function commentEvents(
           verifyIds.add(id);
         }
       }
-      for (const id of prevIds) {
-        if (!verifyIds.has(id) && !laterIds.has(id)) {
-          throw new Error("comment pagination shifted between pages; retrying next poll");
+      verifiedByBatch.set(batchIdx, verifyIds);
+    });
+    // Scan backward over already-fetched pages in memory without additional gh api calls.
+    const laterIds = new Set<number>();
+    const lastIds = pageRowIds[pageRowIds.length - 1];
+    if (lastIds) {
+      for (const id of lastIds) {
+        laterIds.add(id);
+      }
+    }
+    for (let batchIdx = batches.length - 1; batchIdx >= 0; batchIdx -= 1) {
+      const batch = batches[batchIdx];
+      const verifyIds = verifiedByBatch.get(batchIdx);
+      if (!batch || !verifyIds) {
+        continue;
+      }
+      for (let idx = batch.endIdx; idx >= batch.startIdx; idx -= 1) {
+        const prevIds = pageRowIds[idx];
+        if (!prevIds) {
+          continue;
+        }
+        for (const id of prevIds) {
+          if (!verifyIds.has(id) && !laterIds.has(id)) {
+            throw new Error("comment pagination shifted between pages; retrying next poll");
+          }
+        }
+      }
+      for (let idx = batch.endIdx; idx >= batch.startIdx; idx -= 1) {
+        const coveredIds = pageRowIds[idx];
+        if (coveredIds) {
+          for (const id of coveredIds) {
+            laterIds.add(id);
+          }
         }
       }
     }

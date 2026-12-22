@@ -24,6 +24,12 @@ interface RightInspectorHarness {
   readonly getPickerOptions: () => object;
   readonly getRepositoryActions: () => readonly unknown[];
   readonly getLastTaskComparisonsCount: () => number;
+  readonly getEvidenceMemoReads: () => {
+    readonly runs: number;
+    readonly verdicts: number;
+    readonly workspaceRuns: number;
+  };
+  readonly bumpVerificationData: () => void;
   readonly dispose: () => void;
 }
 
@@ -149,6 +155,10 @@ async function mountRightInspectorInSolid(
       let pickerOptions;
       const actions = [];
       let lastTaskComparisonsCount = -1;
+      let runsReadCount = 0;
+      let verdictsReadCount = 0;
+      let workspaceRunsReadCount = 0;
+      const [verificationTick, setVerificationTick] = createSignal(0);
 
       const deferreds = new Map();
       const loadCounts = new Map();
@@ -369,6 +379,24 @@ async function mountRightInspectorInSolid(
             onScheduleReminder: () => {},
             onCancelReminder: () => {},
             onUpdateProjectSettings: () => {},
+            get verificationSpecs() {
+              return {};
+            },
+            get verificationRuns() {
+              runsReadCount += 1;
+              void verificationTick();
+              return {};
+            },
+            get reviewVerdicts() {
+              verdictsReadCount += 1;
+              void verificationTick();
+              return {};
+            },
+            get workspaceVerificationRuns() {
+              workspaceRunsReadCount += 1;
+              void verificationTick();
+              return {};
+            },
           }),
         );
       });
@@ -391,6 +419,12 @@ async function mountRightInspectorInSolid(
         getPickerOptions:()=>pickerOptions,
         getRepositoryActions: () => actions,
         getLastTaskComparisonsCount: () => lastTaskComparisonsCount,
+        getEvidenceMemoReads: () => ({
+          runs: runsReadCount,
+          verdicts: verdictsReadCount,
+          workspaceRuns: workspaceRunsReadCount,
+        }),
+        bumpVerificationData: () => setVerificationTick((n) => n + 1),
         dispose: () => {
           delete globalThis.__rightInspectorLazyLoader;
           dispose();
@@ -536,15 +570,29 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
       harness.setVisible(true);
       expect(harness.getLastTaskComparisonsCount()).toBe(1);
 
-      // reviewThreadsList still returns empty when !visible while mounted
+      // reviewThreadsList returns empty and DiffViewer unmounts while !visible (freeing diff DOM/tokens
+      // without re-fetching its lazy chunk on reopen)
       harness.setActiveTab("diff");
       const optionCount = () =>
         collectNodes(harness.root, (n) => n.kind === "element" && n.tag === "option").length;
       expect(optionCount()).toBe(1);
+      expect(getText(harness.root)).toContain("loaded:DiffViewer");
+      expect(harness.getLoadCount("DiffViewer")).toBe(1);
       harness.setVisible(false);
       expect(optionCount()).toBe(0);
+      expect(getText(harness.root)).not.toContain("loaded:DiffViewer");
+
+      // Background verification store updates while !visible must not churn allRunsList/allVerdictsList/allWorkspaceRunsList
+      const readsWhileHidden = harness.getEvidenceMemoReads();
+      harness.bumpVerificationData();
+      harness.bumpVerificationData();
+      expect(harness.getEvidenceMemoReads()).toEqual(readsWhileHidden);
+
       harness.setVisible(true);
       expect(optionCount()).toBe(1);
+      expect(getText(harness.root)).toContain("loaded:DiffViewer");
+      expect(harness.getLoadCount("DiffViewer")).toBe(1);
+      expect(harness.getEvidenceMemoReads().runs).toBeGreaterThan(readsWhileHidden.runs);
 
       // 2. General settings tab shows role="status" loading fallbacks while SettingsPanels loads
       harness.setActiveTab("settings");

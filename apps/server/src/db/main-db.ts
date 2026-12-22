@@ -38,6 +38,7 @@ import type {
   Project,
   ProjectRepository,
   ProjectThreadSummary,
+  PromptAttachment,
   PullRequestInfo,
   PushPlatform,
   PushPrivacyMode,
@@ -1269,6 +1270,36 @@ export interface ReadWorkspaceSnapshotOptions {
   readonly includeThreadIds?: ReadonlySet<string>;
 }
 
+export interface WalCheckpointResult {
+  readonly busy: number;
+  readonly log: number;
+  readonly checkpointed: number;
+}
+
+export interface MainDbMaintenanceOptions {
+  readonly now?: number;
+  readonly blobMaxAgeMs?: number;
+  readonly receiptMaxAgeMs?: number;
+  readonly receiptKeepRecent?: number;
+  readonly outboxMaxAgeMs?: number;
+  readonly batchLimit?: number;
+}
+
+export interface MainDbMaintenanceResult {
+  readonly prunedBlobs: number;
+  readonly prunedReceipts: number;
+  readonly prunedOutbox: number;
+  readonly walCheckpoint: WalCheckpointResult | null;
+}
+
+const DEFAULT_BLOB_ORPHAN_GRACE_MS = 24 * 60 * 60_000;
+const DEFAULT_COMMAND_RECEIPT_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
+const DEFAULT_COMMAND_RECEIPT_KEEP_RECENT = 1_000;
+const DEFAULT_OUTBOX_COMPLETED_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+const DEFAULT_MAINTENANCE_BATCH_LIMIT = 1_000;
+const DEVICE_TOKEN_ACTIVE_CACHE_TTL_MS = 5_000;
+const MAX_DEVICE_TOKEN_ACTIVE_CACHE_ENTRIES = 256;
+
 export class MainDb {
   readonly writer: Database.Database;
   readonly reader: Database.Database;
@@ -1278,6 +1309,14 @@ export class MainDb {
   private readonly readerStmts = new Map<string, Database.Statement>();
   private readonly writerStmts = new Map<string, Database.Statement>();
   private readonly engineSessionSyncStmts = new Map<number, Database.Statement>();
+  private readonly deviceTokenActiveCache = new Map<
+    string,
+    {
+      readonly revokedAt: number | null;
+      readonly expiresAt: number | null;
+      readonly cachedAt: number;
+    }
+  >();
   private readonly txReadOrchestratorState: Database.Transaction<() => OrchestratorState>;
   private readonly txReadSidebar: Database.Transaction<
     (now: number) => {
@@ -1321,14 +1360,14 @@ export class MainDb {
     this.writer = new Database(dbPath);
     if (dbPath !== ":memory:") {
       this.writer.pragma("journal_mode = WAL");
-      this.writer.pragma("mmap_size = 67108864");
-      this.writer.pragma("journal_size_limit = 67108864");
+      this.writer.pragma("mmap_size = 33554432");
+      this.writer.pragma("journal_size_limit = 33554432");
     }
     this.writer.pragma("synchronous = NORMAL");
     this.writer.pragma("foreign_keys = ON");
     this.writer.pragma("busy_timeout = 5000");
     this.writer.pragma("temp_store = MEMORY");
-    this.writer.pragma("cache_size = -16000");
+    this.writer.pragma("cache_size = -8000");
 
     const currentSchemaVersion = Number(this.writer.pragma("user_version", { simple: true }) ?? 0);
     const hasRequiredSchema =
@@ -1504,8 +1543,8 @@ export class MainDb {
       this.reader.pragma("busy_timeout = 5000");
       this.reader.pragma("query_only = ON");
       this.reader.pragma("temp_store = MEMORY");
-      this.reader.pragma("cache_size = -16000");
-      this.reader.pragma("mmap_size = 67108864");
+      this.reader.pragma("cache_size = -4000");
+      this.reader.pragma("mmap_size = 33554432");
       this.hasDedicatedReader = true;
     } else {
       this.reader = this.writer;
@@ -1897,6 +1936,31 @@ export class MainDb {
     return row ? row.text : null;
   }
 
+  readMessageThreadId(messageId: string): string | null {
+    const row = this.prepareRead(`SELECT thread_id FROM messages WHERE id = ?`).get(messageId) as
+      | { thread_id: string }
+      | undefined;
+    return row ? row.thread_id : null;
+  }
+
+  listMessageAttachmentsForThread(threadId: string): PromptAttachment[] {
+    const rows = this.prepareRead(
+      `SELECT attachments_json FROM messages WHERE thread_id = ? AND attachments_json IS NOT NULL`,
+    ).all(threadId) as Array<{ attachments_json: string }>;
+    const out: PromptAttachment[] = [];
+    for (const row of rows) {
+      try {
+        const parsed: unknown = JSON.parse(row.attachments_json);
+        if (Array.isArray(parsed)) {
+          out.push(...(parsed as PromptAttachment[]));
+        }
+      } catch {
+        // Ignore malformed attachment JSON
+      }
+    }
+    return out;
+  }
+
   readOrchestratorState(): OrchestratorState {
     return this.txReadOrchestratorState();
   }
@@ -2049,24 +2113,53 @@ export class MainDb {
       turns[turn.id] = turn;
     }
 
-    const messages: Record<string, MessageItem> = {};
-    for (const row of this.prepareRead(`SELECT * FROM messages`).all() as RawMessageRow[]) {
-      const m = mapMessage(row);
-      messages[m.id] = m;
-      const cur = nextOrdinalByThread[m.threadId] ?? 0;
-      if (row.ordinal + 1 > cur) {
-        nextOrdinalByThread[m.threadId] = row.ordinal + 1;
+    // Preserve exact nextOrdinalByThread for every thread (including archived/trashed threads
+    // that may later be restored) using covering (thread_id, ordinal) indexes without loading
+    // heavy historical text/tool payloads into OrchestratorState RAM.
+    for (const row of this.prepareRead(
+      `SELECT thread_id, MAX(ordinal) + 1 AS next_ord FROM messages GROUP BY thread_id`,
+    ).all() as Array<{ thread_id: string; next_ord: number }>) {
+      const cur = nextOrdinalByThread[row.thread_id] ?? 0;
+      if (row.next_ord > cur) {
+        nextOrdinalByThread[row.thread_id] = row.next_ord;
+      }
+    }
+    for (const row of this.prepareRead(
+      `SELECT thread_id, MAX(ordinal) + 1 AS next_ord FROM tool_calls GROUP BY thread_id`,
+    ).all() as Array<{ thread_id: string; next_ord: number }>) {
+      const cur = nextOrdinalByThread[row.thread_id] ?? 0;
+      if (row.next_ord > cur) {
+        nextOrdinalByThread[row.thread_id] = row.next_ord;
       }
     }
 
+    // Omit durable messages/toolCalls of archived or hidden/trashed threads (and hidden projects)
+    // from in-memory OrchestratorState while keeping SQLite authoritative for snapshots & history.
+    // Always include streaming messages / running tool calls so startup recovery never misses them.
+    const messages: Record<string, MessageItem> = {};
+    for (const row of this.prepareRead(
+      `SELECT m.*
+       FROM messages m
+       INNER JOIN threads th ON th.id = m.thread_id
+       ${VISIBLE_THREAD_JOIN}
+       WHERE m.status = 'streaming'
+          OR (th.status <> 'archived' AND ${VISIBLE_THREAD_WHERE})`,
+    ).all() as RawMessageRow[]) {
+      const m = mapMessage(row);
+      messages[m.id] = m;
+    }
+
     const toolCalls: Record<string, ToolCallItem> = {};
-    for (const row of this.prepareRead(`SELECT * FROM tool_calls`).all() as RawToolCallRow[]) {
+    for (const row of this.prepareRead(
+      `SELECT tc.*
+       FROM tool_calls tc
+       INNER JOIN threads th ON th.id = tc.thread_id
+       ${VISIBLE_THREAD_JOIN}
+       WHERE tc.status = 'running'
+          OR (th.status <> 'archived' AND ${VISIBLE_THREAD_WHERE})`,
+    ).all() as RawToolCallRow[]) {
       const tc = mapToolCall(row);
       toolCalls[tc.id] = tc;
-      const cur = nextOrdinalByThread[tc.threadId] ?? 0;
-      if (row.ordinal + 1 > cur) {
-        nextOrdinalByThread[tc.threadId] = row.ordinal + 1;
-      }
     }
 
     const permissions: Record<string, Permission> = {};
@@ -4284,6 +4377,7 @@ export class MainDb {
       row.lastUsedAt,
       row.revokedAt,
     );
+    this.deviceTokenActiveCache.delete(row.id);
   }
 
   getDeviceToken(id: string): DeviceTokenRow | null {
@@ -4293,15 +4387,50 @@ export class MainDb {
     return row ? mapDeviceTokenRow(row) : null;
   }
 
-  /** Lightweight active check on the WAL reader connection for hot-path per-frame WS auth. */
+  /** Lightweight active check on the WAL reader connection with bounded 5s TTL cache for hot-path per-frame WS auth. */
   isDeviceTokenActive(id: string, nowMs: number = Date.now()): boolean {
+    const wallNow = Date.now();
+    const cached = this.deviceTokenActiveCache.get(id);
+    if (cached && wallNow - cached.cachedAt < DEVICE_TOKEN_ACTIVE_CACHE_TTL_MS) {
+      if (cached.revokedAt !== null) {
+        return false;
+      }
+      return cached.expiresAt === null || nowMs < cached.expiresAt;
+    }
     const row = this.prepareRead(
       `SELECT revoked_at, expires_at FROM device_tokens WHERE id = ?`,
     ).get(id) as { revoked_at: number | null; expires_at: number | null } | undefined;
-    if (!row || row.revoked_at !== null) {
+    if (!row) {
+      this.deviceTokenActiveCache.delete(id);
+      return false;
+    }
+    if (
+      !this.deviceTokenActiveCache.has(id) &&
+      this.deviceTokenActiveCache.size >= MAX_DEVICE_TOKEN_ACTIVE_CACHE_ENTRIES
+    ) {
+      const oldestKey = this.deviceTokenActiveCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.deviceTokenActiveCache.delete(oldestKey);
+      }
+    }
+    this.deviceTokenActiveCache.set(id, {
+      revokedAt: row.revoked_at,
+      expiresAt: row.expires_at,
+      cachedAt: wallNow,
+    });
+    if (row.revoked_at !== null) {
       return false;
     }
     return row.expires_at === null || nowMs < row.expires_at;
+  }
+
+  /** Clears cached device-token active entries (e.g. after out-of-band DB changes). */
+  invalidateDeviceTokenCache(id?: string): void {
+    if (id === undefined) {
+      this.deviceTokenActiveCache.clear();
+    } else {
+      this.deviceTokenActiveCache.delete(id);
+    }
   }
 
   /** Exact-match lookup by SHA-256 hex; callers re-verify with a timing-safe comparison. */
@@ -4336,6 +4465,7 @@ export class MainDb {
 
   revokeDeviceToken(id: string, revokedAt: number): void {
     this.txRevokeDeviceToken(id, revokedAt);
+    this.deviceTokenActiveCache.delete(id);
   }
 
   upsertPushSubscription(input: {
@@ -5618,6 +5748,180 @@ export class MainDb {
     return rows.map((row) => row.sha256);
   }
 
+  /**
+   * Runs a non-blocking SQLite WAL checkpoint (`PASSIVE` or `TRUNCATE`) and optionally
+   * shrinks idle page-cache memory on both writer and reader connections.
+   */
+  checkpointWal(
+    mode: "PASSIVE" | "TRUNCATE" = "TRUNCATE",
+    options?: { readonly shrinkMemory?: boolean },
+  ): WalCheckpointResult | null {
+    if (this.closed || this.dbPath === ":memory:" || this.writer.inTransaction) {
+      return null;
+    }
+    this.writer.pragma("busy_timeout = 0");
+    try {
+      const rows = this.writer.pragma(`wal_checkpoint(${mode})`) as Array<{
+        busy: number;
+        log: number;
+        checkpointed: number;
+      }>;
+      const row = rows[0];
+      if (options?.shrinkMemory !== false) {
+        this.writer.pragma("shrink_memory");
+        if (this.hasDedicatedReader) {
+          this.reader.pragma("shrink_memory");
+        }
+      }
+      return row
+        ? {
+            busy: Number(row.busy ?? 0),
+            log: Number(row.log ?? 0),
+            checkpointed: Number(row.checkpointed ?? 0),
+          }
+        : null;
+    } finally {
+      this.writer.pragma("busy_timeout = 5000");
+    }
+  }
+
+  /**
+   * Prunes old unreferenced rows from `blobs` across all 5 referencing tables
+   * (`turns`, `tool_calls`, `verification_runs`, `workspace_verification_runs`, `arenas`).
+   */
+  pruneOrphanedBlobs(options?: {
+    readonly olderThanMs?: number;
+    readonly now?: number;
+    readonly limit?: number;
+  }): number {
+    if (this.closed || this.writer.inTransaction) {
+      return 0;
+    }
+    const now = options?.now ?? Date.now();
+    const olderThanMs = Math.max(0, options?.olderThanMs ?? DEFAULT_BLOB_ORPHAN_GRACE_MS);
+    const limit = Math.max(1, Math.floor(options?.limit ?? DEFAULT_MAINTENANCE_BATCH_LIMIT));
+    const cutoff = now - olderThanMs;
+    const res = this.prepareWrite(
+      `DELETE FROM blobs
+       WHERE rowid IN (
+         SELECT b.rowid
+         FROM blobs b
+         WHERE b.created_at < ?
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.preamble_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.output_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM verification_runs vr WHERE vr.log_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM workspace_verification_runs wvr WHERE wvr.log_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM arenas a WHERE a.context_snapshot_sha256 = b.sha256)
+         ORDER BY b.created_at ASC
+         LIMIT ?
+       )`,
+    ).run(cutoff, limit);
+    return res.changes;
+  }
+
+  /**
+   * Prunes aged `command_receipts` older than `olderThanMs` while preserving at least
+   * the `keepRecent` most recent receipts for idempotent retry safety.
+   */
+  pruneOldCommandReceipts(options?: {
+    readonly olderThanMs?: number;
+    readonly keepRecent?: number;
+    readonly now?: number;
+    readonly limit?: number;
+  }): number {
+    if (this.closed || this.writer.inTransaction) {
+      return 0;
+    }
+    const now = options?.now ?? Date.now();
+    const olderThanMs = Math.max(0, options?.olderThanMs ?? DEFAULT_COMMAND_RECEIPT_MAX_AGE_MS);
+    const keepRecent = Math.max(
+      0,
+      Math.floor(options?.keepRecent ?? DEFAULT_COMMAND_RECEIPT_KEEP_RECENT),
+    );
+    const limit = Math.max(1, Math.floor(options?.limit ?? DEFAULT_MAINTENANCE_BATCH_LIMIT));
+    const cutoff = now - olderThanMs;
+    const res = this.prepareWrite(
+      `DELETE FROM command_receipts
+       WHERE rowid IN (
+         SELECT rowid
+         FROM command_receipts
+         WHERE created_at < ?
+           AND rowid NOT IN (
+             SELECT rowid
+             FROM command_receipts
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?
+           )
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?
+       )`,
+    ).run(cutoff, keepRecent, limit);
+    return res.changes;
+  }
+
+  /**
+   * Prunes aged terminal `outbox` rows (`done`, `failed`, `abandoned`) without ever
+   * touching `pending` or `processing` rows or `event_log`.
+   */
+  pruneCompletedOutbox(options?: {
+    readonly olderThanMs?: number;
+    readonly now?: number;
+    readonly limit?: number;
+  }): number {
+    if (this.closed || this.writer.inTransaction) {
+      return 0;
+    }
+    const now = options?.now ?? Date.now();
+    const olderThanMs = Math.max(0, options?.olderThanMs ?? DEFAULT_OUTBOX_COMPLETED_MAX_AGE_MS);
+    const limit = Math.max(1, Math.floor(options?.limit ?? DEFAULT_MAINTENANCE_BATCH_LIMIT));
+    const cutoff = now - olderThanMs;
+    const res = this.prepareWrite(
+      `DELETE FROM outbox
+       WHERE rowid IN (
+         SELECT rowid
+         FROM outbox
+         WHERE status IN ('done', 'failed', 'abandoned')
+           AND updated_at < ?
+         ORDER BY updated_at ASC, rowid ASC
+         LIMIT ?
+       )`,
+    ).run(cutoff, limit);
+    return res.changes;
+  }
+
+  /**
+   * Runs bounded idle maintenance: prunes aged orphaned blobs, aged command receipts,
+   * and aged terminal outbox rows, then executes a non-blocking WAL truncate checkpoint
+   * and shrinks idle SQLite page-cache memory.
+   */
+  runPeriodicMaintenance(options?: MainDbMaintenanceOptions): MainDbMaintenanceResult {
+    if (this.closed || this.writer.inTransaction) {
+      return { prunedBlobs: 0, prunedReceipts: 0, prunedOutbox: 0, walCheckpoint: null };
+    }
+    const now = options?.now ?? Date.now();
+    const batchLimit = options?.batchLimit ?? DEFAULT_MAINTENANCE_BATCH_LIMIT;
+    const prunedBlobs = this.pruneOrphanedBlobs({
+      now,
+      ...(options?.blobMaxAgeMs !== undefined ? { olderThanMs: options.blobMaxAgeMs } : {}),
+      limit: batchLimit,
+    });
+    const prunedReceipts = this.pruneOldCommandReceipts({
+      now,
+      ...(options?.receiptMaxAgeMs !== undefined ? { olderThanMs: options.receiptMaxAgeMs } : {}),
+      ...(options?.receiptKeepRecent !== undefined
+        ? { keepRecent: options.receiptKeepRecent }
+        : {}),
+      limit: batchLimit,
+    });
+    const prunedOutbox = this.pruneCompletedOutbox({
+      now,
+      ...(options?.outboxMaxAgeMs !== undefined ? { olderThanMs: options.outboxMaxAgeMs } : {}),
+      limit: batchLimit,
+    });
+    const walCheckpoint = this.checkpointWal("TRUNCATE", { shrinkMemory: true });
+    return { prunedBlobs, prunedReceipts, prunedOutbox, walCheckpoint };
+  }
+
   close(): void {
     if (this.closed) {
       return;
@@ -5626,6 +5930,7 @@ export class MainDb {
     this.readerStmts.clear();
     this.writerStmts.clear();
     this.engineSessionSyncStmts.clear();
+    this.deviceTokenActiveCache.clear();
     if (this.hasDedicatedReader) {
       this.reader.close();
     }

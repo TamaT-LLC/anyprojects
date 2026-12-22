@@ -625,3 +625,34 @@ it("Windows で検証後に変更された ZIP をドレイン後に拒否する
   await expect(auto.apply(next.version)).rejects.toThrow("SHA256 mismatch");
   expect((await windowsCurrent(dataDir))?.buildId).toBe(boot.buildId);
 });
+
+it("notifies changed() only when update status meaningfully changes across idle polls", async () => {
+  const { auto, root } = await fixture();
+  const changed = vi.fn();
+  const currentStatus = async () => makeStatus({ buildId: boot.buildId });
+
+  // Local 15s poll with no changes must not fire changed().
+  expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
+  expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
+  expect(changed).not.toHaveBeenCalled();
+
+  // When a new local bundle appears on disk, changed() fires once.
+  await bundle(root, next);
+  expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
+  expect(changed).toHaveBeenCalledTimes(1);
+
+  // Subsequent local poll while the same local candidate is unchanged does not re-fire changed().
+  await auto.setEnabled(false);
+  expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
+  expect(changed).toHaveBeenCalledTimes(1);
+
+  // Reverting disk bundle back to boot clears candidate and fires changed() once.
+  await bundle(root, boot);
+  expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
+  expect(changed).toHaveBeenCalledTimes(2);
+
+  // GitHub check transitions checking false -> true -> false, notifying on both transitions.
+  changed.mockClear();
+  expect(await auto.check(currentStatus, true, false, changed)).toBe(false);
+  expect(changed).toHaveBeenCalledTimes(2);
+});

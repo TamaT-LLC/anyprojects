@@ -242,13 +242,32 @@ export class CompanionTransportManager {
       this.cachedLanAddress = null;
       this.settings = this.options.mainDb.getCompanionSettings();
       const expectedTailscaleProxyUrls = this.collectExpectedTailscaleProxyUrls(this.settings);
-      const staleServe8443 =
-        !this.settings.tailscaleEnabled &&
-        expectedTailscaleProxyUrls.length > 0 &&
-        (await this.options.tailscale
-          .isServeProxyingTo?.(COMPANION_TAILSCALE_HTTPS_PORT, expectedTailscaleProxyUrls)
-          .catch(() => false)) === true;
-      await this.applySettings(this.settings, this.settings.tailscaleEnabled || staleServe8443);
+      let staleServe8443 = false;
+      let preverifiedDisableOwnership = false;
+      if (!this.settings.tailscaleEnabled && expectedTailscaleProxyUrls.length > 0) {
+        if (typeof this.options.tailscale.inspectServePortOwnership === "function") {
+          const probe = await this.options.tailscale
+            .inspectServePortOwnership(COMPANION_TAILSCALE_HTTPS_PORT, expectedTailscaleProxyUrls)
+            .catch(() => ({ ownership: "unknown" as const, status: undefined }));
+          if (probe.status) {
+            this.options.setCachedTailscaleStatus(probe.status);
+          }
+          if (probe.ownership === "owned") {
+            staleServe8443 = true;
+            preverifiedDisableOwnership = true;
+          }
+        } else if (typeof this.options.tailscale.isServeProxyingTo === "function") {
+          staleServe8443 =
+            (await this.options.tailscale
+              .isServeProxyingTo(COMPANION_TAILSCALE_HTTPS_PORT, expectedTailscaleProxyUrls)
+              .catch(() => false)) === true;
+        }
+      }
+      await this.applySettings(
+        this.settings,
+        this.settings.tailscaleEnabled || staleServe8443,
+        preverifiedDisableOwnership,
+      );
       this.lastCaffeinateActive = this.options.caffeinate.isActive();
       return this.emitChanges(true);
     });
@@ -438,6 +457,7 @@ export class CompanionTransportManager {
   private async applySettings(
     settings: CompanionSettingsRecord,
     forceTailscaleSync: boolean,
+    preverifiedDisableOwnership = false,
   ): Promise<void> {
     if (this.closed) {
       return;
@@ -505,6 +525,7 @@ export class CompanionTransportManager {
     const disableTailscaleCompanionServe = async (): Promise<void> => {
       const expectedUrls = this.collectExpectedTailscaleProxyUrls(settings, prevTunnelPort);
       if (
+        !preverifiedDisableOwnership &&
         expectedUrls.length > 0 &&
         typeof this.options.tailscale.inspectServePortOwnership === "function"
       ) {
@@ -590,13 +611,21 @@ export class CompanionTransportManager {
   ): Promise<void> {
     if (typeof this.options.tailscale.inspectServePortOwnership === "function") {
       const expectedUrls = this.collectExpectedTailscaleProxyUrls(settings, prevPort);
+      const targetProxyUrl = `http://127.0.0.1:${port}`;
       const probe = await this.options.tailscale
-        .inspectServePortOwnership(COMPANION_TAILSCALE_HTTPS_PORT, expectedUrls)
+        .inspectServePortOwnership(COMPANION_TAILSCALE_HTTPS_PORT, expectedUrls, targetProxyUrl)
         .catch(() => ({
           ownership: "unknown" as const,
           portActive: undefined,
+          exactTargetActive: undefined,
           status: undefined,
         }));
+      if (probe.ownership === "owned" && probe.exactTargetActive === true && probe.status) {
+        this.options.setCachedTailscaleStatus(probe.status);
+        this.tailscaleCompanionActive = true;
+        this.tailscaleCompanionPort = port;
+        return;
+      }
       if (probe.ownership === "unowned" && probe.portActive === true) {
         if (probe.status) {
           this.options.setCachedTailscaleStatus({

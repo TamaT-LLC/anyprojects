@@ -150,6 +150,9 @@ const SettingsTelemetrySections = lazy(() =>
 
 const EMPTY_ARENAS: readonly ArenaGroup[] = [];
 const EMPTY_THREADS: readonly Thread[] = [];
+const EMPTY_VERIFICATION_RUNS: readonly VerificationRun[] = [];
+const EMPTY_REVIEW_VERDICTS: readonly ReviewVerdict[] = [];
+const EMPTY_WORKSPACE_VERIFICATION_RUNS: readonly WorkspaceVerificationRun[] = [];
 
 const PROJECT_TABS = [
   {
@@ -600,10 +603,16 @@ export function RightInspector(props: RightInspectorProps) {
     return t ? (props.conflictsByThread[t.id] ?? t.conflictDetails ?? []) : [];
   };
 
-  const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
-  const allVerdictsList = createMemo(() => Object.values(props.reviewVerdicts ?? {}));
-  const allWorkspaceRunsList = createMemo(() =>
-    Object.values(props.workspaceVerificationRuns ?? {}),
+  const allRunsList = createMemo<readonly VerificationRun[]>(() =>
+    props.visible ? Object.values(props.verificationRuns ?? {}) : EMPTY_VERIFICATION_RUNS,
+  );
+  const allVerdictsList = createMemo<readonly ReviewVerdict[]>(() =>
+    props.visible ? Object.values(props.reviewVerdicts ?? {}) : EMPTY_REVIEW_VERDICTS,
+  );
+  const allWorkspaceRunsList = createMemo<readonly WorkspaceVerificationRun[]>(() =>
+    props.visible
+      ? Object.values(props.workspaceVerificationRuns ?? {})
+      : EMPTY_WORKSPACE_VERIFICATION_RUNS,
   );
   const reviewThreadEvidence = createMemo<ThreadEvidenceState | undefined>(() => {
     if (!props.visible || activeTab() !== "diff") return undefined;
@@ -1040,52 +1049,54 @@ export function RightInspector(props: RightInspectorProps) {
                   </div>
                 }
               >
-                <LazyPanelBoundary label={tr("Loading changes…")}>
-                  <DiffViewer
-                    onOpenFormalVerification={() => setActiveTab("verify")}
-                    projectId={props.activeProject?.id}
-                    projectName={props.activeProject?.name}
-                    thread={props.reviewThread}
-                    worktree={props.reviewWorktree}
-                    diff={props.diff}
-                    diffLoading={props.diffLoading}
-                    diffError={props.diffError}
-                    conflicts={reviewConflicts()}
-                    threads={props.threads}
-                    prs={props.prs}
-                    defaultBaseBranch={props.defaultBaseBranch}
-                    isConnected={props.isConnected}
-                    isCreatingPr={props.isCreatingPr}
-                    canCreatePr={isAllowed("CreatePullRequest")}
-                    writableCheckout={
-                      props.reviewThread?.role === "worker" &&
-                      !props.reviewThread.readOnly &&
-                      (props.reviewWorktree
-                        ? Boolean(props.reviewWorktree.branchName)
-                        : !props.reviewThread.requiresWorktree)
-                    }
-                    prDraft={props.prDraft}
-                    onPrDraftChange={props.onPrDraftChange}
-                    onRequestDiff={props.onRequestDiff}
-                    onCreatePullRequest={props.onCreatePullRequest}
-                    evidence={reviewThreadEvidence()}
-                    canRunVerification={isAllowed("RunVerification")}
-                    isTurnActive={
-                      props.reviewThread?.status === "running" ||
-                      props.reviewThread?.status === "queued"
-                    }
-                    onRunVerification={
-                      props.reviewThread && props.onRunVerification
-                        ? (baseTarget) => {
-                            const thread = props.reviewThread;
-                            if (thread) {
-                              props.onRunVerification?.(thread.id, baseTarget);
+                <Show when={props.visible}>
+                  <LazyPanelBoundary label={tr("Loading changes…")}>
+                    <DiffViewer
+                      onOpenFormalVerification={() => setActiveTab("verify")}
+                      projectId={props.activeProject?.id}
+                      projectName={props.activeProject?.name}
+                      thread={props.reviewThread}
+                      worktree={props.reviewWorktree}
+                      diff={props.diff}
+                      diffLoading={props.diffLoading}
+                      diffError={props.diffError}
+                      conflicts={reviewConflicts()}
+                      threads={props.threads}
+                      prs={props.prs}
+                      defaultBaseBranch={props.defaultBaseBranch}
+                      isConnected={props.isConnected}
+                      isCreatingPr={props.isCreatingPr}
+                      canCreatePr={isAllowed("CreatePullRequest")}
+                      writableCheckout={
+                        props.reviewThread?.role === "worker" &&
+                        !props.reviewThread.readOnly &&
+                        (props.reviewWorktree
+                          ? Boolean(props.reviewWorktree.branchName)
+                          : !props.reviewThread.requiresWorktree)
+                      }
+                      prDraft={props.prDraft}
+                      onPrDraftChange={props.onPrDraftChange}
+                      onRequestDiff={props.onRequestDiff}
+                      onCreatePullRequest={props.onCreatePullRequest}
+                      evidence={reviewThreadEvidence()}
+                      canRunVerification={isAllowed("RunVerification")}
+                      isTurnActive={
+                        props.reviewThread?.status === "running" ||
+                        props.reviewThread?.status === "queued"
+                      }
+                      onRunVerification={
+                        props.reviewThread && props.onRunVerification
+                          ? (baseTarget) => {
+                              const thread = props.reviewThread;
+                              if (thread) {
+                                props.onRunVerification?.(thread.id, baseTarget);
+                              }
                             }
-                          }
-                        : undefined
-                    }
-                  />
-                </LazyPanelBoundary>
+                          : undefined
+                      }
+                    />
+                  </LazyPanelBoundary>
+                </Show>
               </Show>
             </Match>
 

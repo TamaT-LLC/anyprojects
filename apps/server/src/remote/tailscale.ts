@@ -3,6 +3,7 @@ import { type CommandRunner, type CommandRunnerResult, defaultExecFileRunner } f
 
 const DEFAULT_TAILSCALE_BINARY = "tailscale";
 const DEFAULT_TAILSCALE_TIMEOUT_MS = 15_000;
+const DEFAULT_STATUS_CACHE_TTL_MS = 2_000;
 const COMMAND_NOT_FOUND_EXIT_CODE = 127;
 const RUNNING_BACKEND_STATE = "Running";
 const LOOPBACK_HOST = "127.0.0.1";
@@ -14,6 +15,15 @@ export interface TailscaleServiceOptions {
   readonly runner?: CommandRunner;
   readonly binary?: string;
   readonly timeoutMs?: number;
+  readonly statusCacheTtlMs?: number;
+  readonly now?: () => number;
+}
+
+interface TailscaleSnapshot {
+  readonly status: TailscaleStatus;
+  readonly serveRecord: Readonly<Record<string, unknown>> | null;
+  readonly portError?: string;
+  readonly fetchedAt: number;
 }
 
 interface ParsedTailscaleSelf {
@@ -180,16 +190,23 @@ export class TailscaleService {
   private readonly runner: CommandRunner;
   private readonly binary: string;
   private readonly timeoutMs: number;
+  private readonly statusCacheTtlMs: number;
+  private readonly now: () => number;
+  private lastSnapshot: TailscaleSnapshot | null = null;
+  private inFlightSnapshot: Promise<TailscaleSnapshot> | null = null;
 
   constructor(options: TailscaleServiceOptions = {}) {
     this.runner = options.runner ?? defaultExecFileRunner;
     this.binary = options.binary ?? DEFAULT_TAILSCALE_BINARY;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TAILSCALE_TIMEOUT_MS;
+    this.statusCacheTtlMs = Math.max(0, options.statusCacheTtlMs ?? DEFAULT_STATUS_CACHE_TTL_MS);
+    this.now = options.now ?? Date.now;
   }
 
-  async getStatus(): Promise<TailscaleStatus> {
+  async getStatus(options?: { readonly fresh?: boolean }): Promise<TailscaleStatus> {
     try {
-      return await this.readStatus();
+      const snap = await this.fetchSnapshot(options?.fresh === true);
+      return snap.status;
     } catch (err) {
       return missingStatus(errorMessage(err));
     }
@@ -205,7 +222,7 @@ export class TailscaleService {
   /** Returns whether Tailscale Serve is currently active on `httpsPort`, failing closed to `false`. */
   async isServePortActive(httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT): Promise<boolean> {
     try {
-      const { status, portActive } = await this.readStatusWithServePort(httpsPort);
+      const { status, portActive } = await this.readStatusWithServePort(httpsPort, true);
       return status.running ? portActive : false;
     } catch {
       return false;
@@ -224,7 +241,7 @@ export class TailscaleService {
       return false;
     }
     try {
-      const { status, serveRecord } = await this.readStatusWithServePort(httpsPort);
+      const { status, serveRecord } = await this.readStatusWithServePort(httpsPort, true);
       if (!status.running) {
         return false;
       }
@@ -243,28 +260,36 @@ export class TailscaleService {
   async inspectServePortOwnership(
     httpsPort: number,
     expectedProxyUrls: readonly string[],
+    exactTargetUrl?: string,
   ): Promise<{
     readonly ownership: "owned" | "unowned" | "unknown";
     readonly portActive?: boolean;
+    readonly exactTargetActive?: boolean;
     readonly status?: TailscaleStatus;
   }> {
     if (expectedProxyUrls.length === 0) {
       return { ownership: "unknown" };
     }
     try {
-      const { status, portActive, serveRecord, portError } =
-        await this.readStatusWithServePort(httpsPort);
+      const { status, portActive, serveRecord, portError } = await this.readStatusWithServePort(
+        httpsPort,
+        true,
+      );
       if (!status.running || portError !== undefined || serveRecord === null) {
         return { ownership: "unknown", status };
       }
       if (!portActive) {
         return { ownership: "unowned", portActive: false, status };
       }
+      const owned = isServePortProxyingOnlyToInRecord(serveRecord, httpsPort, expectedProxyUrls);
+      const exactTargetActive =
+        owned && exactTargetUrl !== undefined
+          ? isServePortProxyingOnlyToInRecord(serveRecord, httpsPort, [exactTargetUrl])
+          : undefined;
       return {
-        ownership: isServePortProxyingOnlyToInRecord(serveRecord, httpsPort, expectedProxyUrls)
-          ? "owned"
-          : "unowned",
+        ownership: owned ? "owned" : "unowned",
         portActive: true,
+        ...(exactTargetActive !== undefined ? { exactTargetActive } : {}),
         status,
       };
     } catch {
@@ -286,6 +311,7 @@ export class TailscaleService {
     readonly portStatusConfirmed?: boolean;
     readonly error?: string;
   }> {
+    this.lastSnapshot = null;
     let failure: string | null = null;
     try {
       failure = enabled
@@ -299,7 +325,7 @@ export class TailscaleService {
     let portStatusError: string | undefined;
     let serveRecord: Readonly<Record<string, unknown>> | null = null;
     try {
-      const read = await this.readStatusWithServePort(httpsPort);
+      const read = await this.readStatusWithServePort(httpsPort, true);
       status = read.status;
       portActive = read.portActive;
       portStatusError = read.portError;
@@ -320,27 +346,69 @@ export class TailscaleService {
     };
   }
 
-  private async readStatus(): Promise<TailscaleStatus> {
-    const { status } = await this.readStatusWithServePort(DEFAULT_TAILSCALE_HTTPS_PORT);
-    return status;
+  private async fetchSnapshot(forceFresh: boolean): Promise<TailscaleSnapshot> {
+    if (
+      !forceFresh &&
+      this.statusCacheTtlMs > 0 &&
+      this.lastSnapshot !== null &&
+      this.now() - this.lastSnapshot.fetchedAt < this.statusCacheTtlMs
+    ) {
+      return this.lastSnapshot;
+    }
+    if (!forceFresh && this.inFlightSnapshot !== null) {
+      return this.inFlightSnapshot;
+    }
+    const pending = this.probeSnapshot().then((snap) => {
+      this.lastSnapshot = snap;
+      return snap;
+    });
+    if (!forceFresh) {
+      this.inFlightSnapshot = pending;
+      const clearInFlight = () => {
+        if (this.inFlightSnapshot === pending) {
+          this.inFlightSnapshot = null;
+        }
+      };
+      pending.then(clearInFlight, clearInFlight);
+    }
+    return pending;
   }
 
   /**
    * Reads `tailscale status --json` and (when running) a single `tailscale serve status --json`,
    * parsing both port 443 and `httpsPort` from the same JSON payload to avoid duplicate subprocess spawns.
    */
-  private async readStatusWithServePort(httpsPort: number): Promise<{
+  private async readStatusWithServePort(
+    httpsPort: number,
+    forceFresh = true,
+  ): Promise<{
     readonly status: TailscaleStatus;
     readonly portActive: boolean;
     readonly serveRecord: Readonly<Record<string, unknown>> | null;
     readonly portError?: string;
   }> {
+    const snap = await this.fetchSnapshot(forceFresh);
+    const portActive =
+      snap.serveRecord === null
+        ? false
+        : httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
+          ? snap.status.serveActive
+          : isServePortActiveInRecord(snap.serveRecord, httpsPort);
+    return {
+      status: snap.status,
+      portActive,
+      serveRecord: snap.serveRecord,
+      ...(snap.portError !== undefined ? { portError: snap.portError } : {}),
+    };
+  }
+
+  private async probeSnapshot(): Promise<TailscaleSnapshot> {
     const statusResult = await this.run(["status", "--json"]);
     if (isMissingBinary(statusResult)) {
       return {
         status: missingStatus(describeFailure(statusResult)),
-        portActive: false,
         serveRecord: null,
+        fetchedAt: this.now(),
       };
     }
     const self = parseTailscaleSelf(statusResult.stdout);
@@ -355,13 +423,12 @@ export class TailscaleService {
           serveActive: false,
           error: describeFailure(statusResult),
         },
-        portActive: false,
         serveRecord: null,
+        fetchedAt: this.now(),
       };
     }
     const running = self.backendState === RUNNING_BACKEND_STATE;
     let serveActive = false;
-    let portActive = false;
     let serveRecord: Readonly<Record<string, unknown>> | null = null;
     let serveError: string | undefined;
     if (running) {
@@ -378,10 +445,6 @@ export class TailscaleService {
             }
           } else {
             serveActive = isServePortActiveInRecord(serveRecord, DEFAULT_TAILSCALE_HTTPS_PORT);
-            portActive =
-              httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
-                ? serveActive
-                : isServePortActiveInRecord(serveRecord, httpsPort);
           }
         }
       } catch (err) {
@@ -400,9 +463,9 @@ export class TailscaleService {
         serveActive,
         ...(error !== undefined ? { error } : {}),
       },
-      portActive,
       serveRecord,
       ...(serveError !== undefined ? { portError: serveError } : {}),
+      fetchedAt: this.now(),
     };
   }
 

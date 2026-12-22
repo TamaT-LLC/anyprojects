@@ -11,7 +11,7 @@ import type {
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { collectConflictFiles, formatConflictSummary } from "../src/components/EngineBadge.js";
-import { createWorkspaceStore, MAX_CACHED_DIFFS } from "../src/store.js";
+import { createWorkspaceStore, MAX_CACHED_DIFFS, MOBILE_MAX_CACHED_DIFFS } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
 
 class MockWebSocket implements WebSocketLike {
@@ -453,6 +453,8 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
   });
 
   it("caps cached diffs with LRU eviction while preserving selected thread, active arena workers, and clearing foreign project diffs on project switch", () => {
+    expect(MAX_CACHED_DIFFS).toBe(8);
+    expect(MOBILE_MAX_CACHED_DIFFS).toBe(4);
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const repo = {
       id: "repo-1",

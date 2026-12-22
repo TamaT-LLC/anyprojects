@@ -91,6 +91,12 @@ it("systemd ユニットは一時マウントを参照せず環境変数を分�
   const unit = await readFile(`${base}.service`, "utf8");
   expect(unit).toContain("runtime/current/AnyProjects");
   expect(unit).toContain("runtime/current/resources/app/server/cli.js");
+  expect(unit).toContain('"--max-old-space-size=512"');
+  expect(linuxLaunch(config, "/tmp/.mount_abc").args.slice(0, 3)).toEqual([
+    path.join(home, "runtime/current/AnyProjects"),
+    "--max-old-space-size=512",
+    path.join(home, "runtime/current/resources/app/server/cli.js"),
+  ]);
   for (const line of [
     "KillMode=mixed",
     "TimeoutStopSec=35",
@@ -104,7 +110,9 @@ it("systemd ユニットは一時マウントを参照せず環境変数を分�
     expect(unit).toContain(line);
   expect(linuxLaunch({ ...config, dataDir: '/test "%$' }).service).toContain("%%$");
   expect(unit).not.toMatch(/TOKEN|mount_abc/);
-  expect(await readFile(`${base}.env`, "utf8")).toContain("ELECTRON_RUN_AS_NODE");
+  const envFile = await readFile(`${base}.env`, "utf8");
+  expect(envFile).toContain("ELECTRON_RUN_AS_NODE");
+  expect(envFile).not.toContain("NODE_OPTIONS");
   expect((await stat(`${base}.env`)).mode & 0o777).toBe(0o600);
   expect(start).not.toHaveBeenCalled();
   expect(() => linuxLaunch({ ...config, dataDir: "/x\nExecStart=/bin/sh" })).toThrow();

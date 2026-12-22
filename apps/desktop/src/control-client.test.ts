@@ -253,7 +253,11 @@ describe("ControlClient over a real Unix domain socket", () => {
     const client = new ControlClient({ socketPath: daemon.socketPath });
     try {
       await expect(client.getStatus()).rejects.toMatchObject({ code: "DISCONNECTED" });
-      await expect(client.getStatus()).resolves.toMatchObject({ pid: 7 });
+      // Concurrent requests after disconnect must coalesce onto a single shared reconnect socket.
+      const [first, second] = await Promise.all([client.getStatus(), client.getStatus()]);
+      expect(first).toMatchObject({ pid: 7 });
+      expect(second).toMatchObject({ pid: 7 });
+      expect(daemon.sockets.size).toBe(1);
     } finally {
       await client.close();
       await daemon.close();

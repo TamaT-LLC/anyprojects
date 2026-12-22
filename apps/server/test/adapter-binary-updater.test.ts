@@ -358,3 +358,36 @@ it.each(["claude", "codex"] as const)(
     lease.release();
   },
 );
+
+it("current.json が欠落・破損していても利用中以外の孤立 slot-* を回収する", async () => {
+  await updater.update("claude");
+  const lease = await resolver.resolveForSession("claude");
+  const pointer = await resolver.current("claude");
+  if (!pointer) throw new Error("missing pointer");
+  const dir = dirname(pointer.slot);
+  const orphan1 = join(dir, "slot-11111111-1111-4111-8111-111111111111");
+  const orphan2 = join(dir, "slot-22222222-2222-4222-8222-222222222222");
+  const freshStaging = join(dir, ".staging-fresh");
+  mkdirSync(orphan1, { mode: 0o700 });
+  mkdirSync(freshStaging, { mode: 0o700 });
+
+  // Case 1: current.json missing -> gc must remove unused orphan slot, keep in-use slot & fresh staging
+  rmSync(join(dir, "current.json"), { force: true });
+  bad = "major";
+  await updater.update("claude");
+  expect(existsSync(orphan1)).toBe(false);
+  expect(existsSync(pointer.slot)).toBe(true);
+  expect(existsSync(freshStaging)).toBe(true);
+
+  // Release the in-use slot -> now gc must reclaim it too when current.json is still missing
+  lease.release();
+  await updater.update("claude");
+  expect(existsSync(pointer.slot)).toBe(false);
+  expect(existsSync(freshStaging)).toBe(true);
+
+  // Case 2: current.json corrupted -> gc must still reclaim orphaned non-quarantined slot-*
+  mkdirSync(orphan2, { mode: 0o700 });
+  writeFileSync(join(dir, "current.json"), "{corrupted-json");
+  await updater.update("claude");
+  expect(existsSync(orphan2)).toBe(false);
+});

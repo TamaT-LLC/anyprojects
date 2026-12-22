@@ -432,6 +432,7 @@ function resolveBtwMentions(
 export const DEFAULT_WORKER_IDLE_SESSION_TTL_MS = 60_000;
 export const DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS = 10 * 60_000;
 export const DEFAULT_MAX_IDLE_SESSIONS = 2;
+export const DEFAULT_DB_MAINTENANCE_INTERVAL_MS = 15 * 60_000;
 
 export interface SessionManagerOptions {
   readonly binaryResolver?: EngineBinaryResolver;
@@ -480,6 +481,7 @@ export interface SessionManagerOptions {
   readonly workerIdleSessionTtlMs?: number;
   readonly interactiveIdleSessionTtlMs?: number;
   readonly maxIdleSessions?: number;
+  readonly dbMaintenanceIntervalMs?: number;
   readonly processScope?: string;
   readonly getDaemonPorts?: () => readonly number[];
   readonly getBlockedSocketPaths?: () => readonly string[];
@@ -1288,6 +1290,7 @@ export class SessionManager {
   private readonly folderWriters = new Map<string, Promise<void>>();
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
   private readonly conflictDetectionGen = new Map<string, number>();
+  private conflictDetectionSeq = 0;
   private readonly inFlightConflictDetections = new Set<string>();
   private readonly pendingPermissions = new Map<string, PendingPermissionRoute>();
   private readonly pendingElicitations = new Map<string, PendingElicitationRoute>();
@@ -1331,9 +1334,11 @@ export class SessionManager {
   private readonly unsubscribeQueue: () => void;
   private readonly shutdownAbortController = new AbortController();
   private idleTimer: NodeJS.Timeout | undefined;
+  private dbMaintenanceTimer: NodeJS.Timeout | undefined;
   private readonly workerIdleSessionTtlMs: number;
   private readonly interactiveIdleSessionTtlMs: number;
   private readonly maxIdleSessions: number;
+  private readonly dbMaintenanceIntervalMs: number;
   private shuttingDown = false;
   private abortedForCrashTest = false;
 
@@ -1345,6 +1350,10 @@ export class SessionManager {
     this.maxIdleSessions = Math.max(
       0,
       Math.floor(options.maxIdleSessions ?? DEFAULT_MAX_IDLE_SESSIONS),
+    );
+    this.dbMaintenanceIntervalMs = Math.max(
+      0,
+      Math.floor(options.dbMaintenanceIntervalMs ?? DEFAULT_DB_MAINTENANCE_INTERVAL_MS),
     );
     this.mainDb = options.mainDb;
     this.binaryResolver = options.binaryResolver;
@@ -1470,6 +1479,42 @@ export class SessionManager {
     this.commandQueue.setBeforeCommitValidator((events) =>
       this.claimPermissionsBeforeCommit(events),
     );
+    this.scheduleDbMaintenance();
+  }
+
+  private clearDbMaintenanceTimer(): void {
+    if (this.dbMaintenanceTimer !== undefined) {
+      clearTimeout(this.dbMaintenanceTimer);
+      this.dbMaintenanceTimer = undefined;
+    }
+  }
+
+  private scheduleDbMaintenance(): void {
+    this.clearDbMaintenanceTimer();
+    if (this.shuttingDown || this.dbMaintenanceIntervalMs <= 0) {
+      return;
+    }
+    this.dbMaintenanceTimer = setTimeout(() => {
+      this.dbMaintenanceTimer = undefined;
+      if (this.shuttingDown) {
+        return;
+      }
+      if (this.activeTurns.size === 0 && this.commandQueue.getActiveTurnCount() === 0) {
+        try {
+          this.mainDb.runPeriodicMaintenance({ now: this.now() });
+        } catch {
+          // Best-effort idle maintenance must never interrupt daemon operation
+        }
+        try {
+          if (this.journalDb.isIdle()) {
+            this.journalDb.checkpointWal("TRUNCATE");
+          }
+        } catch {
+          // Best-effort journal checkpoint
+        }
+      }
+      this.scheduleDbMaintenance();
+    }, this.dbMaintenanceIntervalMs).unref();
   }
 
   getMediaCasStore(): MediaCasStore {
@@ -1511,6 +1556,17 @@ export class SessionManager {
   }
 
   private updateLiveManifestSha256(threadId: string, manifestSha256: string): void {
+    const state = this.commandQueue.getState();
+    const thread = state.threads[threadId];
+    if (
+      !thread ||
+      thread.status === "archived" ||
+      isHidden(thread) ||
+      (thread.projectId !== CHAT_SCOPE && isHidden(state.projects[thread.projectId]))
+    ) {
+      this.liveManifestSha256ByThread.delete(threadId);
+      return;
+    }
     const prev = this.liveManifestSha256ByThread.get(threadId);
     this.liveManifestSha256ByThread.set(threadId, manifestSha256);
     if (prev !== manifestSha256) {
@@ -1552,8 +1608,17 @@ export class SessionManager {
       }
       seenThreadIds.add(run.threadId);
       const thread = state.threads[run.threadId];
-      const folder = thread?.repoId ? state.repositories[thread.repoId] : undefined;
-      if (!thread || (thread.repoId !== null && folder?.kind !== "folder")) {
+      if (
+        !thread ||
+        thread.status === "archived" ||
+        isHidden(thread) ||
+        (thread.projectId !== CHAT_SCOPE && isHidden(state.projects[thread.projectId]))
+      ) {
+        this.liveManifestSha256ByThread.delete(run.threadId);
+        continue;
+      }
+      const folder = thread.repoId ? state.repositories[thread.repoId] : undefined;
+      if (thread.repoId !== null && folder?.kind !== "folder") {
         continue;
       }
       if (folder && !isCurrentLocalFolder(folder)) {
@@ -2819,6 +2884,7 @@ export class SessionManager {
     }
     this.shuttingDown = true;
     this.clearIdleTimer();
+    this.clearDbMaintenanceTimer();
 
     for (const timer of this.queuedPromotionRetryTimers.values()) {
       clearTimeout(timer);
@@ -2980,6 +3046,24 @@ export class SessionManager {
       ]);
     }
     await this.commandQueue.drain().catch(() => undefined);
+    this.conflictDetectionGen.clear();
+    this.inFlightConflictDetections.clear();
+    this.liveManifestSha256ByThread.clear();
+    this.btwLaunchMetaByThread.clear();
+    this.workerFinishCalledThreads.clear();
+    this.workerFinishCalledTurns.clear();
+    try {
+      this.mainDb.checkpointWal("TRUNCATE");
+    } catch {
+      // Best-effort WAL truncate on clean shutdown
+    }
+    try {
+      if (this.journalDb.isIdle()) {
+        this.journalDb.checkpointWal("TRUNCATE");
+      }
+    } catch {
+      // Best-effort journal WAL truncate on clean shutdown
+    }
     await this.mediaTranscoder.close().catch(() => undefined);
     await this.diffBlobRegistry.close().catch(() => undefined);
     this.unsubscribeQueue();
@@ -2993,8 +3077,15 @@ export class SessionManager {
   async abortAllSessionsForTest(): Promise<void> {
     this.shuttingDown = true;
     this.clearIdleTimer();
+    this.clearDbMaintenanceTimer();
     this.abortedForCrashTest = true;
     this.unsubscribeQueue();
+    this.conflictDetectionGen.clear();
+    this.inFlightConflictDetections.clear();
+    this.liveManifestSha256ByThread.clear();
+    this.btwLaunchMetaByThread.clear();
+    this.workerFinishCalledThreads.clear();
+    this.workerFinishCalledTurns.clear();
     this.commandQueue.setBeforeCommitValidator(undefined);
     for (const turnCtx of this.activeTurns.values()) {
       turnCtx.cancelled = true;
@@ -3224,10 +3315,25 @@ export class SessionManager {
                 : [event.payload.target.threadId];
         for (const id of ids) {
           this.udsMcpServer?.revokeThreadTokens(id);
+          if (event.eventType === "LibraryItemChanged") {
+            this.workerFinishCalledThreads.delete(id);
+            this.btwLaunchMetaByThread.delete(id);
+            this.liveManifestSha256ByThread.delete(id);
+            this.deferredWorkerNudges.delete(id);
+          }
           const previous = this.sessions.get(id);
           if (previous) {
             this.sessions.delete(id);
             void this.trackSessionDisposal(previous);
+          }
+        }
+        if (event.eventType === "LibraryItemChanged" && event.payload.target.kind === "project") {
+          const prefix = `${event.projectId}\0`;
+          for (const key of this.conflictDetectionGen.keys()) {
+            if (key.startsWith(prefix)) {
+              this.conflictDetectionGen.delete(key);
+              this.inFlightConflictDetections.delete(key);
+            }
           }
         }
         continue;
@@ -3238,6 +3344,11 @@ export class SessionManager {
         event.eventType !== "PrimaryRepositoryChanged"
       )
         continue;
+      if (event.eventType === "RepositoryDetached") {
+        const genKey = `${event.projectId}\0${event.payload.repository.id}`;
+        this.conflictDetectionGen.delete(genKey);
+        this.inFlightConflictDetections.delete(genKey);
+      }
       const ids = new Set(event.payload.resetCoordinatorIds);
       if (event.eventType === "RepositoryDetached") {
         // Only live sessions need disposal/token revocation
@@ -3518,10 +3629,16 @@ export class SessionManager {
         const st = event.payload.status;
         if (st === "archived" || st === "completed" || st === "failed") {
           const tid = event.payload.threadId;
+          this.btwLaunchMetaByThread.delete(tid);
           if (st === "archived") {
             this.workerFinishCalledThreads.delete(tid);
-            this.btwLaunchMetaByThread.delete(tid);
+            this.liveManifestSha256ByThread.delete(tid);
             this.deferredWorkerNudges.delete(tid);
+          } else if (st === "failed" || !this.activeTurns.has(tid)) {
+            this.workerFinishCalledThreads.delete(tid);
+            if (st === "failed") {
+              this.deferredWorkerNudges.delete(tid);
+            }
           }
           const qIdx = this.queuedWorkers.findIndex((w) => w.workerThreadId === tid);
           if (qIdx !== -1) {
@@ -4934,6 +5051,7 @@ export class SessionManager {
         this.clearPendingElicitationsForTurn(turnId);
         if (this.deferredWorkerNudges.get(threadId)?.turnId !== turnId) {
           this.workerFinishCalledTurns.delete(turnId);
+          this.workerFinishCalledThreads.delete(threadId);
         }
         const deferredHandles = this.deferredSessionDisposals.get(turnId);
         if (deferredHandles && deferredHandles.length > 0) {
@@ -5546,6 +5664,7 @@ export class SessionManager {
         session.needsRehydration = false;
         session.rehydrationReason = null;
         session.needsParentHistory = false;
+        this.btwLaunchMetaByThread.delete(threadId);
 
         this.mainDb.updateEngineSessionSync(session.engineSessionId, {
           syncedThroughSeq: completeRes.seq,
@@ -5800,8 +5919,13 @@ export class SessionManager {
         thread.status === "archived" ||
         this.commandQueue.hasActiveTurnForThread(thread.id) ||
         findLatestTurnForThread(state, thread.id)?.id !== nudge.turnId
-      )
+      ) {
+        this.workerFinishCalledTurns.delete(nudge.turnId);
+        if (!this.activeTurns.has(nudge.threadId)) {
+          this.workerFinishCalledThreads.delete(nudge.threadId);
+        }
         continue;
+      }
       void this.handleWorkerEndTurnFinishCheck(
         nudge.projectId,
         thread.id,
@@ -5830,6 +5954,7 @@ export class SessionManager {
 
     if (finishCalled) {
       this.workerFinishCalledTurns.delete(turnId);
+      this.workerFinishCalledThreads.delete(threadId);
       return;
     }
 
@@ -5908,7 +6033,7 @@ export class SessionManager {
     repo: ProjectRepository,
   ): Promise<void> {
     const genKey = `${projectId}\0${repo.id}`;
-    const gen = (this.conflictDetectionGen.get(genKey) ?? 0) + 1;
+    const gen = ++this.conflictDetectionSeq;
     this.conflictDetectionGen.set(genKey, gen);
     this.inFlightConflictDetections.add(genKey);
     try {
@@ -6003,6 +6128,7 @@ export class SessionManager {
     } finally {
       if (this.conflictDetectionGen.get(genKey) === gen) {
         this.inFlightConflictDetections.delete(genKey);
+        this.conflictDetectionGen.delete(genKey);
       }
     }
   }
@@ -7654,17 +7780,19 @@ export class SessionManager {
           (paths.some((p) => p === store.root || p.startsWith(`${store.root}/`)) ||
             (event.toolKind === "execute" && JSON.stringify(event.rawInput)?.includes(store.root)))
         ) {
-          const allowed =
+          const stagedAttachmentPaths =
             event.toolKind === "read" &&
             thread?.projectId === projectId &&
             activeTurnTrust === "trusted" &&
-            !resolvedMcpServer &&
-            paths.every((p) =>
-              Object.values(state.messages).some(
-                (m) =>
-                  m.threadId === threadId && m.attachments?.some((a) => store.stagePath(a) === p),
-              ),
-            );
+            !resolvedMcpServer
+              ? new Set(
+                  this.mainDb
+                    .listMessageAttachmentsForThread(threadId)
+                    .map((a) => store.stagePath(a)),
+                )
+              : null;
+          const allowed =
+            stagedAttachmentPaths !== null && paths.every((p) => stagedAttachmentPaths.has(p));
           attachmentViolation =
             (role === "coordinator" || thread?.readOnly === true) &&
             !COORDINATOR_ALLOWED_TOOL_KINDS.has(event.toolKind);
