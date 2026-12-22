@@ -2,7 +2,12 @@ import { execFile } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { readProcStat } from "./proc.js";
-import { DEFAULT_SHIM_GRACE_MS, PROCESS_SCOPE_ENV, THREAD_MARKER_ENV } from "./shim.js";
+import {
+  DEFAULT_SHIM_GRACE_MS,
+  PROCESS_SCOPE_ENV,
+  resolveProcessShimPath,
+  THREAD_MARKER_ENV,
+} from "./shim.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -199,6 +204,16 @@ async function inspectProcessDetailed(pid: number): Promise<InspectProcessResult
   }
   for (let attempt = 0; attempt <= MAX_INSPECT_SPAWN_RETRIES; attempt += 1) {
     try {
+      if (process.platform === "win32") {
+        const { stdout } = await execFileAsync(
+          resolveProcessShimPath(),
+          ["--inspect", String(pid)],
+          { windowsHide: true },
+        );
+        const startTime = stdout.trim();
+        if (!/^win32:\d+$/.test(startTime)) throw new Error("Invalid process identity");
+        return { kind: "found", info: { pid, pgid: pid, ppid: 0, startTime } };
+      }
       if (process.platform === "linux") {
         return { kind: "found", info: await readProcStat(pid) };
       }
@@ -237,7 +252,9 @@ async function inspectProcessDetailed(pid: number): Promise<InspectProcessResult
       if (
         process.platform === "linux"
           ? ["ENOENT", "ESRCH"].includes(getErrnoCode(error) ?? "")
-          : isPsProcessMissingError(error)
+          : process.platform === "win32"
+            ? (error as { code?: unknown }).code === 3
+            : isPsProcessMissingError(error)
       ) {
         return { kind: "not_found" };
       }
@@ -303,7 +320,7 @@ export function verifyProcessIdentity(
  * so ancestor protection walking and recorded-PID verification avoid N+M serial `ps` spawns.
  */
 async function snapshotOsProcesses(): Promise<Map<number, OsProcessInfo> | null> {
-  if (process.platform === "linux") return null;
+  if (process.platform === "linux" || process.platform === "win32") return null;
   const psArgs =
     process.platform === "darwin"
       ? ["-ax", "-o", "pid=,pgid=,ppid=,lstart="]
@@ -505,7 +522,7 @@ async function readProcEnvironThreadId(
 }
 
 async function fetchMarkerPsStdout(): Promise<string | null> {
-  if (process.platform === "linux") return null;
+  if (process.platform === "linux" || process.platform === "win32") return null;
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : undefined;
   const isDarwin = process.platform === "darwin";
   const psArgs = isDarwin
@@ -717,6 +734,7 @@ async function scanThreadMarkerProcessesWithProtected(
 export async function scanThreadMarkerProcesses(
   options?: ScanThreadMarkersOptions,
 ): Promise<ThreadMarkerProcess[]> {
+  if (process.platform === "win32") return [];
   if (process.platform === "darwin") {
     const markerStdout = await fetchMarkerPsStdout();
     if (markerStdout === null || !hasDarwinMarkerHit(markerStdout, options?.processScope)) {
@@ -885,6 +903,7 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
   const dryRun = options?.dryRun ?? false;
   const recorded = options?.recorded ?? [];
   const scanMarkers =
+    process.platform !== "win32" &&
     options?.scanThreadMarkers !== false &&
     Boolean(options?.processScope || options?.matchThreadId);
 
@@ -1017,6 +1036,27 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
             status: "skipped",
             reason: "identity_mismatch",
           };
+          return;
+        }
+        if (process.platform === "win32") {
+          try {
+            await runRecordedInspect(() =>
+              execFileAsync(
+                resolveProcessShimPath(),
+                ["--kill-verified", String(record.pid), live.info.startTime],
+                { windowsHide: true },
+              ),
+            );
+            recordedOutcomes[outcomeIndex] = { record, status: "killed", signal: "SIGKILL" };
+          } catch (error) {
+            const code = (error as { code?: unknown }).code;
+            if (code !== 3 && code !== 4) throw error;
+            recordedOutcomes[outcomeIndex] = {
+              record,
+              status: "skipped",
+              reason: code === 3 ? "not_found" : "identity_mismatch",
+            };
+          }
           return;
         }
         const signal = await killProcessTarget(

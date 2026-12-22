@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import {
@@ -13,8 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { promisify } from "node:util";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type {
   DiffFileEntry,
   DiffFileStatus,
@@ -24,7 +23,8 @@ import type {
   ThreadDiffPayload,
   VerificationRun,
 } from "@anyprojects/contracts";
-import { projectRootConflict } from "@anyprojects/contracts";
+import { isUnsafeWindowsPath, projectRootConflict } from "@anyprojects/contracts";
+import { childEnv, systemTool } from "../runtime/windows-tools.js";
 import {
   BASE_COMMIT_MARKER,
   type CleanupThreadVerificationRefsOptions,
@@ -56,6 +56,7 @@ import {
   VerificationAdoptGateError,
   type VerificationAdoptGateErrorCode,
 } from "./checkpoint.js";
+import { execGit, gitArgs, gitExecutable } from "./git-command.js";
 
 export {
   type CleanupThreadVerificationRefsOptions,
@@ -72,8 +73,6 @@ export {
   VerificationAdoptGateError,
   type VerificationAdoptGateErrorCode,
 };
-
-const execFileAsync = promisify(execFile);
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DEFAULT_MAX_PATCH_BYTES = 512 * 1024;
@@ -345,7 +344,8 @@ export async function resolveLocalFolderRoot(
   connectedRoots: readonly string[] = [],
   disallowedRoots: readonly string[] = [],
 ) {
-  if (!isAbsolute(rawPath)) throw new Error("Enter the absolute path to a local folder");
+  if (!isAbsolute(rawPath) || (process.platform === "win32" && isUnsafeWindowsPath(rawPath)))
+    throw new Error("Enter the absolute path to a local folder");
   const rootPath = await realpath(rawPath);
   const info = await stat(rootPath, { bigint: true });
   if (!info.isDirectory() || dirname(rootPath) === rootPath)
@@ -354,8 +354,8 @@ export async function resolveLocalFolderRoot(
     const reserved = await realpath(path);
     if (
       rootPath === reserved ||
-      rootPath.startsWith(`${reserved}/`) ||
-      reserved.startsWith(`${rootPath}/`)
+      rootPath.startsWith(`${reserved}${sep}`) ||
+      reserved.startsWith(`${rootPath}${sep}`)
     )
       throw new Error("Local folders cannot overlap AnyProjects internal storage");
   }
@@ -378,7 +378,7 @@ export async function resolveProjectFolderOrRepository(
   connectedRoots: readonly string[],
   options: { disallowedRoots?: readonly string[] } = {},
 ) {
-  if (!isAbsolute(rawPath))
+  if (!isAbsolute(rawPath) || (process.platform === "win32" && isUnsafeWindowsPath(rawPath)))
     throw new Error("Enter the absolute path to a local Git repository or folder");
 
   const root = await realpath(rawPath).catch(() => {
@@ -390,7 +390,7 @@ export async function resolveProjectFolderOrRepository(
   const git = await lstat(join(root, ".git")).then(
     () => true,
     async () =>
-      execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+      execGit(["rev-parse", "--show-toplevel"], {
         cwd: root,
         env: { ...createIsolatedGitEnv(), LC_ALL: "C" },
         timeout: 5000,
@@ -416,7 +416,8 @@ export async function resolveRepositoryRoot(
   baseBranch: string,
   connectedRoots: readonly string[] = [],
 ): Promise<{ rootPath: string; checkoutIdentity: string }> {
-  if (!isAbsolute(path)) throw new Error("Enter the absolute path to a local Git repository");
+  if (!isAbsolute(path) || (process.platform === "win32" && isUnsafeWindowsPath(path)))
+    throw new Error("Enter the absolute path to a local Git repository");
   assertSafeGitRefArg("baseBranch", baseBranch);
   let root: string;
   try {
@@ -459,8 +460,7 @@ export async function resolveRepositoryRoot(
   // Fast path: resolve top-level, git-dir, and local/HEAD commit in one git invocation.
   if (directCommitSpec !== null && !root.includes("\n") && !root.includes("\r")) {
     try {
-      const { stdout } = await execFileAsync(
-        "git",
+      const { stdout } = await execGit(
         ["rev-parse", "--show-toplevel", "--absolute-git-dir", directCommitSpec, "--"],
         { cwd: root, env: gitEnv, timeout: 5000 },
       );
@@ -491,7 +491,7 @@ export async function resolveRepositoryRoot(
   if (topLevel === undefined || gitDir === undefined) {
     try {
       const gitPath = async (flag: string) => {
-        const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
+        const { stdout } = await execGit(["rev-parse", flag], {
           cwd: root,
           env: gitEnv,
           timeout: 5000,
@@ -865,7 +865,7 @@ async function resolveSystemGitEtcDirs(): Promise<readonly string[] | null> {
   if (pending === undefined) {
     pending = (async () => {
       try {
-        const { stdout } = await execFileAsync("git", ["--exec-path"], {
+        const { stdout } = await execGit(["--exec-path"], {
           env: createIsolatedGitEnv(),
           timeout: 5_000,
         });
@@ -1111,7 +1111,7 @@ export class GitWorktreeService {
   ): Promise<GitExecResult> {
     this.onGitCommand?.(args, cwd);
     try {
-      const { stdout, stderr } = await execFileAsync("git", [...args], {
+      const { stdout, stderr } = await execGit(args, {
         cwd,
         env: env ?? createIsolatedGitEnv(),
         maxBuffer: 32 * 1024 * 1024,
@@ -1200,7 +1200,7 @@ export class GitWorktreeService {
         Math.floor(timeoutMs ?? DEFAULT_SETUP_SCRIPT_TIMEOUT_MS),
       ),
     );
-    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+    const shell = process.platform === "win32" ? systemTool("cmd") : "/bin/sh";
     const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", script] : ["-c", script];
     const env: NodeJS.ProcessEnv = {
       ...createIsolatedGitEnv(),
@@ -1211,6 +1211,7 @@ export class GitWorktreeService {
     return new Promise((resolvePromise) => {
       const useDetachedGroup = process.platform !== "win32";
       const child = spawn(shell, shellArgs, {
+        windowsHide: true,
         cwd: worktreePath,
         env,
         detached: useDetachedGroup,
@@ -1276,7 +1277,8 @@ export class GitWorktreeService {
         const pid = child.pid;
         win32KillPromise = new Promise<void>((resolveKill) => {
           try {
-            const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+            const killer = spawn(systemTool("taskkill"), ["/pid", String(pid), "/T", "/F"], {
+              env: childEnv(process.env),
               stdio: "ignore",
               windowsHide: true,
             });
@@ -1818,7 +1820,8 @@ export class GitWorktreeService {
   ): Promise<{ readonly stdout: string; readonly truncated: boolean }> {
     this.onGitCommand?.(args, cwd);
     return new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn("git", [...args], {
+      const child = spawn(gitExecutable(), gitArgs(args), {
+        windowsHide: true,
         cwd,
         env: createIsolatedGitEnv(),
         stdio: ["ignore", "pipe", "pipe"],
@@ -3931,7 +3934,8 @@ export class GitWorktreeService {
   }> {
     this.onGitCommand?.(args, cwd);
     return new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn("git", [...args], {
+      const child = spawn(gitExecutable(), gitArgs(args), {
+        windowsHide: true,
         cwd,
         env: createIsolatedGitEnv(),
         stdio: ["ignore", "pipe", "pipe"],

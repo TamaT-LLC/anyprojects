@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
@@ -18,9 +18,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { childEnv } from "../runtime/windows-tools.js";
+import { execGit, gitArgs, gitExecutable } from "./git-command.js";
 
 const SAFE_REF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
@@ -100,16 +99,17 @@ export function createIsolatedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): 
     if (!Object.hasOwn(baseEnv, key)) {
       continue;
     }
+    const name = process.platform === "win32" ? key.toUpperCase() : key;
     if (
-      ISOLATED_GIT_ENV_KEY_SET.has(key) ||
-      key.startsWith("GIT_CONFIG_KEY_") ||
-      key.startsWith("GIT_CONFIG_VALUE_")
+      ISOLATED_GIT_ENV_KEY_SET.has(name) ||
+      name.startsWith("GIT_CONFIG_KEY_") ||
+      name.startsWith("GIT_CONFIG_VALUE_")
     ) {
       continue;
     }
     cleanEnv[key] = baseEnv[key];
   }
-  return cleanEnv;
+  return childEnv(cleanEnv);
 }
 
 export async function runWithConcurrency<T>(
@@ -224,7 +224,8 @@ export function chunkPathsByByteBudget(
 
 async function hashBufferWithGit(worktreePath: string, content: Buffer): Promise<string | null> {
   return new Promise<string | null>((resolvePromise) => {
-    const child = spawn("git", ["hash-object", "--stdin"], {
+    const child = spawn(gitExecutable(), gitArgs(["hash-object", "--stdin"]), {
+      windowsHide: true,
       cwd: worktreePath,
       env: createIsolatedGitEnv(),
       stdio: ["pipe", "pipe", "pipe"],
@@ -608,7 +609,8 @@ async function readStagedBlobSha256(
   gitEnv?: NodeJS.ProcessEnv,
 ): Promise<string> {
   return new Promise<string>((resolvePromise, rejectPromise) => {
-    const child = spawn("git", ["cat-file", "blob", entry.oid], {
+    const child = spawn(gitExecutable(), gitArgs(["cat-file", "blob", entry.oid]), {
+      windowsHide: true,
       cwd: worktreePath,
       env: createIsolatedGitEnv(gitEnv ?? process.env),
       stdio: ["ignore", "pipe", "pipe"],
@@ -1352,7 +1354,7 @@ async function runGit(
   timeoutMs?: number,
 ): Promise<GitExecResult> {
   try {
-    const { stdout, stderr } = await execFileAsync("git", [...args], {
+    const { stdout, stderr } = await execGit(args, {
       cwd,
       env: env ?? createIsolatedGitEnv(),
       maxBuffer: 32 * 1024 * 1024,
@@ -1659,7 +1661,7 @@ export async function resolvePhysicalRepoLockKey(
     return fastPaths.commonDirRealpath;
   }
   try {
-    const { stdout } = await execFileAsync("git", ["rev-parse", "--git-common-dir"], {
+    const { stdout } = await execGit(["rev-parse", "--git-common-dir"], {
       cwd: gitPath,
       env: createIsolatedGitEnv(),
       maxBuffer: 16 * 1024 * 1024,

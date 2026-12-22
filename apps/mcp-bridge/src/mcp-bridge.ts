@@ -59,7 +59,7 @@ let cachedPath: string | undefined;
 const nodes = new Map<number, string | null>();
 
 function findSystemNode(cliPath: string): string | null {
-  const searchPath = process.env.PATH ?? "";
+  const searchPath = process.env.PATH ?? process.env.Path ?? "";
   if (cachedPath !== searchPath) {
     nodes.clear();
     cachedPath = searchPath;
@@ -75,6 +75,7 @@ function findSystemNode(cliPath: string): string | null {
       candidate,
       ["-e", 'process.stdout.write(process.version + "\\n" + process.execPath)'],
       {
+        windowsHide: true,
         encoding: "utf8",
         timeout: 1500,
         killSignal: "SIGKILL",

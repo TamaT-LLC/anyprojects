@@ -82,7 +82,7 @@ function CheckIcon() {
 type FileChipKind = "video" | "image" | "audio" | "file";
 
 function classifyFileChipKind(path: string): FileChipKind {
-  const fileName = path.split("/").at(-1) ?? "";
+  const fileName = path.split(/[/\\]/).at(-1) ?? "";
   const dotIdx = fileName.lastIndexOf(".");
   if (dotIdx <= 0) {
     return "file";
@@ -160,7 +160,7 @@ function FileReferenceView(props: {
     null,
   );
   const target = () => props.reference.path;
-  const fileName = () => target().split("/").at(-1) || target();
+  const fileName = () => target().split(/[/\\]/).at(-1) || target();
   const lineSuffix = () => (props.reference.line ? `#${props.reference.line}` : "");
   const fileKind = () => classifyFileChipKind(target());
   createEffect(

@@ -55,7 +55,12 @@ export interface ShimmedProcess extends ProcessIdentity {
 }
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-const defaultShimBinaryPath = path.resolve(moduleDir, "..", "native-bin", "process-shim");
+const defaultShimBinaryPath = path.resolve(
+  moduleDir,
+  "..",
+  "native-bin",
+  process.platform === "win32" ? "process-shim.exe" : "process-shim",
+);
 
 /**
  * Resolves the compiled native `process-shim` binary path.
@@ -76,12 +81,17 @@ export function resolveProcessShimPath(overridePath?: string): string {
  * Queries the OS process start time synchronously.
  * Returns an empty string if the process has already exited or cannot be inspected.
  */
-export function getProcessStartTimeSync(pid: number): string {
+export function getProcessStartTimeSync(pid: number, shimPath?: string): string {
   if (!Number.isInteger(pid) || pid <= 0) {
     return "";
   }
   try {
     if (process.platform === "linux") return readProcStatSync(pid).startTime;
+    if (process.platform === "win32")
+      return execFileSync(resolveProcessShimPath(shimPath), ["--inspect", String(pid)], {
+        windowsHide: true,
+        encoding: "utf8",
+      }).trim();
     const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
       env: { ...process.env, LC_ALL: "C" },
       encoding: "utf8",
@@ -96,12 +106,18 @@ export function getProcessStartTimeSync(pid: number): string {
 /**
  * Queries the OS process start time asynchronously.
  */
-export async function getProcessStartTime(pid: number): Promise<string | null> {
+export async function getProcessStartTime(pid: number, shimPath?: string): Promise<string | null> {
   if (!Number.isInteger(pid) || pid <= 0) {
     return null;
   }
   try {
     if (process.platform === "linux") return (await readProcStat(pid)).startTime;
+    if (process.platform === "win32")
+      return (
+        await execFileAsync(resolveProcessShimPath(shimPath), ["--inspect", String(pid)], {
+          windowsHide: true,
+        })
+      ).stdout.trim();
     const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
       env: { ...process.env, LC_ALL: "C" },
       encoding: "utf8",
@@ -149,6 +165,7 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
   const rawChild = spawn(shimPath, shimArgs, {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
     env,
+    windowsHide: true,
     detached: false,
     stdio: ["pipe", "pipe", "pipe", "pipe"],
   });
@@ -176,7 +193,7 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
   const child = rawChild as ChildProcessByStdio<Writable, Readable, Readable>;
   const pid = rawChild.pid;
   const pgid = pid;
-  const startTime = getProcessStartTimeSync(pid);
+  const startTime = getProcessStartTimeSync(pid, shimPath);
 
   let hasExited = false;
   let lifelineClosed = false;
@@ -223,10 +240,15 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
     if (hasExited) {
       return exited;
     }
+    if (process.platform === "win32" && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      // Windows では SIGTERM の代わりに ACP の標準入力を閉じて終了を促す。
+      child.stdin.once("error", () => undefined);
+      child.stdin.end();
+    }
     closeLifeline();
     const linux = process.platform === "linux";
     // Linux は lifeline EOF を受けた shim だけが SIGTERM を送る。
-    if (!linux) {
+    if (!linux && process.platform !== "win32") {
       try {
         process.kill(-pgid, "SIGTERM");
       } catch {
@@ -240,14 +262,18 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
 
     // 短い stop 指定でも subreaper の猶予期間と最終回収 (300ms + 余裕) を確保する。
     const requestedTimeout = timeoutMs ?? graceMs + 2_000;
-    const effectiveTimeout = linux ? Math.max(requestedTimeout, graceMs + 750) : requestedTimeout;
+    const effectiveTimeout =
+      linux || process.platform === "win32"
+        ? Math.max(requestedTimeout, graceMs + 750)
+        : requestedTimeout;
     let timer: NodeJS.Timeout | undefined;
     try {
       return await new Promise<ShimmedProcessExit>((resolve) => {
         timer = setTimeout(() => {
           if (!hasExited) {
             try {
-              process.kill(-pgid, "SIGKILL");
+              if (process.platform === "win32") child.kill("SIGKILL");
+              else process.kill(-pgid, "SIGKILL");
             } catch {
               try {
                 child.kill("SIGKILL");
@@ -275,7 +301,7 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
     threadId: options.threadId,
     lifeline,
     exited,
-    getStartTime: () => getProcessStartTime(pid),
+    getStartTime: () => getProcessStartTime(pid, shimPath),
     closeLifeline,
     stop,
   };

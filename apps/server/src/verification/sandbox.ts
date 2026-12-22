@@ -30,11 +30,13 @@ import {
 import { spawnWithShim } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
 import { createIsolatedGitEnv } from "../git/checkpoint.js";
+import { execGit, gitExecutable } from "../git/git-command.js";
 import type { MediaCasStore } from "../media/cas-store.js";
 import {
   hashVerifiedFileForManifest,
   traverseDirectoryNoSymlinks,
 } from "../media/verified-open.js";
+import { resolveHostCommand, childEnv as safeChildEnv } from "../runtime/windows-tools.js";
 import { SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import {
   BWRAP_PATH,
@@ -220,12 +222,27 @@ export function buildSanitizedSandboxEnv(options: {
   const env: NodeJS.ProcessEnv = {};
 
   for (const baseKey of ["PATH", "LANG", "LC_ALL"] as const) {
-    const val = hostEnv[baseKey];
+    const val = baseKey === "PATH" ? (hostEnv.PATH ?? hostEnv.Path) : hostEnv[baseKey];
     if (typeof val === "string") {
       env[baseKey] = val;
     }
   }
 
+  if (process.platform === "win32") {
+    for (const key of [
+      "SystemRoot",
+      "WINDIR",
+      "ComSpec",
+      "PATHEXT",
+      "USERPROFILE",
+      "APPDATA",
+      "LOCALAPPDATA",
+    ]) {
+      const actual = Object.keys(hostEnv).find((name) => name.toLowerCase() === key.toLowerCase());
+      const value = actual && hostEnv[actual];
+      if (value !== undefined) env[key] = value;
+    }
+  }
   for (const key of options.envAllowlist ?? []) {
     if (!key || isSecretEnvKey(key)) {
       continue;
@@ -245,7 +262,7 @@ export function buildSanitizedSandboxEnv(options: {
   env.TMPDIR = options.tmpDir;
   env.TMP = options.tmpDir;
   env.TEMP = options.tmpDir;
-  return env;
+  return safeChildEnv(env);
 }
 
 const DOCKER_SOCKET_ABS_PATHS = ["/var/run/docker.sock", "/private/var/run/docker.sock"] as const;
@@ -481,7 +498,7 @@ export async function materializeMergedTree(params: {
   readonly signal?: AbortSignal;
 }): Promise<void> {
   const repoPath = resolve(params.repoPath);
-  const gitCommonRes = await execFileAsync("git", ["rev-parse", "--git-common-dir"], {
+  const gitCommonRes = await execGit(["rev-parse", "--git-common-dir"], {
     cwd: repoPath,
     env: createIsolatedGitEnv(),
     ...(params.signal ? { signal: params.signal } : {}),
@@ -501,24 +518,20 @@ export async function materializeMergedTree(params: {
       GIT_DIR: realCommonDir,
       GIT_INDEX_FILE: tmpIdxPath,
     };
-    await execFileAsync("git", ["read-tree", params.mergedTreeHash], {
+    await execGit(["read-tree", params.mergedTreeHash], {
       cwd: repoPath,
       env,
       ...(params.signal ? { signal: params.signal } : {}),
     });
     // 統合ツリーや通常の検証ツリーに含まれる鍵を展開前に拒否する。
-    const protectedFiles = await execFileAsync(
-      "git",
-      ["ls-files", "-z", "--", ":(icase,glob)**/control.key"],
-      {
-        cwd: repoPath,
-        env,
-        ...(params.signal ? { signal: params.signal } : {}),
-      },
-    );
+    const protectedFiles = await execGit(["ls-files", "-z", "--", ":(icase,glob)**/control.key"], {
+      cwd: repoPath,
+      env,
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
     if (protectedFiles.stdout)
       throw new SandboxConfigurationError("protected_secret_path", SECRET_PATH_DENIAL);
-    await execFileAsync("git", ["checkout-index", "-a", "-f", `--prefix=${realTargetDir}/`], {
+    await execGit(["checkout-index", "-a", "-f", `--prefix=${realTargetDir}/`], {
       cwd: repoPath,
       env,
       ...(params.signal ? { signal: params.signal } : {}),
@@ -530,7 +543,8 @@ export async function materializeMergedTree(params: {
 
 async function resolveHostPnpmStoreDir(hostEnv?: NodeJS.ProcessEnv): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("pnpm", ["store", "path"], {
+    const { stdout } = await execFileAsync(resolveHostCommand("pnpm", hostEnv), ["store", "path"], {
+      windowsHide: true,
       env: createIsolatedGitEnv(hostEnv ?? process.env),
       timeout: 10_000,
     });
@@ -794,7 +808,13 @@ export async function runCommandsInVerificationSandbox(
             args: ["-p", buildMacOsSbplProfile(policy), executable, ...args],
           };
         case "unsandboxed":
-          return { executable, args: [...args] };
+          return {
+            executable:
+              process.platform === "win32" && /^git(?:\.exe|\.com)?$/i.test(executable)
+                ? gitExecutable()
+                : executable,
+            args: [...args],
+          };
       }
     };
 
@@ -825,7 +845,8 @@ export async function runCommandsInVerificationSandbox(
       ];
       const { executable: installExecutable, args: installArgs } = wrap("pnpm", pnpmArgs, "none");
       try {
-        await execFileAsync(installExecutable, installArgs, {
+        await execFileAsync(resolveHostCommand(installExecutable, pnpmEnv), installArgs, {
+          windowsHide: true,
           cwd: realWorkspaceDir,
           env: pnpmEnv,
           maxBuffer: 16 * 1024 * 1024,

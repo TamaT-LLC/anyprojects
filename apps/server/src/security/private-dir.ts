@@ -1,6 +1,7 @@
 import { chmod, lstat, mkdir, readlink, realpath } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { ensureWindowsPrivateDir } from "./windows-acl.js";
 
 export function absoluteXdgPath(value: string | undefined): string | undefined {
   const path = value?.trim();
@@ -12,6 +13,13 @@ export function defaultVerifyRoot(
   env: NodeJS.ProcessEnv,
   platform = process.platform,
 ): string {
+  if (platform === "win32")
+    return join(
+      env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"),
+      "anyprojects-cache",
+      "verify",
+      scope.slice(0, 16),
+    );
   const base =
     platform === "linux"
       ? join(
@@ -29,8 +37,7 @@ export async function ensurePrivateDir(
   options: { readonly checkOnly?: boolean; readonly allowTrustedSymlinkLeaf?: boolean } = {},
 ): Promise<void> {
   if (process.platform === "win32") {
-    if (!options.checkOnly) await mkdir(dirPath, { recursive: true, mode: 0o700 });
-    return;
+    return ensureWindowsPrivateDir(dirPath, options);
   }
   const uid = process.getuid?.();
   const fail = (path: string, reason: string) =>

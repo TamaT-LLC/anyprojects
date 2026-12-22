@@ -3,6 +3,7 @@ import type { FileHandle } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import {
   CHAT_SCOPE,
+  isAbsolutePreviewPath,
   isHidden,
   MEDIA_TICKET_TTL_MS,
   type MediaArtifact,
@@ -194,7 +195,7 @@ function parseClaims(raw: unknown): MediaTicketClaims | null {
     targetKind === "project_file" &&
     (!isNonEmptyString(projectId) ||
       !isNonEmptyString(path) ||
-      !path.startsWith("/") ||
+      !isAbsolutePreviewPath(path) ||
       targetId !== getMediaTicketTargetId({ kind: "project_file", projectId, path }))
   )
     return null;

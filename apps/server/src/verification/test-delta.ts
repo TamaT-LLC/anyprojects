@@ -1,6 +1,4 @@
-import { execFile } from "node:child_process";
 import { resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
@@ -13,8 +11,7 @@ import {
   type RepoSemaphorePool,
   resolvePhysicalRepoLockKey,
 } from "../git/checkpoint.js";
-
-const execFileAsync = promisify(execFile);
+import { execGit } from "../git/git-command.js";
 
 const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
@@ -144,7 +141,7 @@ async function runGitCommand(
   readonly execFailed?: boolean;
 }> {
   try {
-    const { stdout, stderr } = await execFileAsync("git", [...args], {
+    const { stdout, stderr } = await execGit(args, {
       cwd,
       env: createIsolatedGitEnv(),
       maxBuffer: 32 * 1024 * 1024,

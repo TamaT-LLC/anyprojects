@@ -10,6 +10,7 @@ import {
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   EngineSpawnStagger,
+  resolveWindowsCommand,
 } from "@anyprojects/acp-adapters";
 import {
   ALL_ENGINE_IDS,
@@ -29,7 +30,7 @@ import {
   tryAcquireFileLock,
 } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
-import { prepareLinuxEndpoints } from "./daemon-endpoints.js";
+import { prepareLinuxEndpoints, prepareWindowsEndpoints } from "./daemon-endpoints.js";
 import { EventSink } from "./db/event-sink.js";
 import { JournalDb } from "./db/journal-db.js";
 import { MainDb } from "./db/main-db.js";
@@ -105,6 +106,8 @@ function checkExecutableFile(filePath: string): boolean {
 }
 
 function isCommandExecutable(command: string, pathDirs: readonly string[]): boolean {
+  if (process.platform === "win32")
+    return resolveWindowsCommand(command, { PATH: pathDirs.join(delimiter) }) !== null;
   if (command.includes("/") || command.includes("\\")) {
     return checkExecutableFile(command);
   }
@@ -126,7 +129,8 @@ export function detectInstalledEngines(
     }
     return availability;
   }
-  const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
+  const pathEnv =
+    options.env?.PATH ?? options.env?.Path ?? process.env.PATH ?? process.env.Path ?? "";
   const seenDirs = new Set<string>();
   const pathDirs: string[] = [];
   if (pathEnv) {
@@ -138,8 +142,14 @@ export function detectInstalledEngines(
     }
   }
   for (const engine of ALL_ENGINE_IDS) {
-    const spec = options.engineSpecs?.[engine] ?? buildEngineSpawnSpec(engine);
-    availability[engine] = isCommandExecutable(spec.command, pathDirs);
+    try {
+      const spec =
+        options.engineSpecs?.[engine] ?? buildEngineSpawnSpec(engine, undefined, { PATH: pathEnv });
+      availability[engine] = isCommandExecutable(spec.command, pathDirs);
+    } catch (error) {
+      if (process.platform !== "win32") throw error;
+      availability[engine] = false;
+    }
   }
   return availability;
 }
@@ -156,7 +166,8 @@ export function createCachedInstalledEnginesDetector(
   return () => {
     const nowMonotonic = performance.now();
     const nowWall = Date.now();
-    const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
+    const pathEnv =
+      options.env?.PATH ?? options.env?.Path ?? process.env.PATH ?? process.env.Path ?? "";
     if (
       cached &&
       cached.pathEnv === pathEnv &&
@@ -343,11 +354,12 @@ export async function startAnyProjectsServer(
 ): Promise<AnyProjectsServerHandle> {
   const dataDir = resolve(options.dataDir ?? join(homedir(), ".anyprojects"));
   const env = { ...process.env, ...options.env };
+  const windows = process.platform === "win32";
   const linux = process.platform === "linux";
   let endpoints: Awaited<ReturnType<typeof prepareLinuxEndpoints>> | undefined;
   let controlSockPath: string | null = null;
   let mcpSockPath: string | null = null;
-  if (linux) {
+  if (linux || windows) {
     await ensurePrivateDir(dataDir, { allowTrustedSymlinkLeaf: true });
   } else {
     await mkdir(dataDir, { recursive: true });
@@ -527,14 +539,16 @@ export async function startAnyProjectsServer(
           return { acquired: false };
         }
         runtimeRefs.fileLock = acquired;
-        if (linux && options.enableControlSocket !== false) {
-          endpoints = await prepareLinuxEndpoints(
-            dataDir,
-            epoch,
-            acquired,
-            env.XDG_RUNTIME_DIR,
-            options.shimPath,
-          );
+        if ((linux || windows) && options.enableControlSocket !== false) {
+          endpoints = windows
+            ? await prepareWindowsEndpoints(dataDir, epoch, acquired, processScope)
+            : await prepareLinuxEndpoints(
+                dataDir,
+                epoch,
+                acquired,
+                env.XDG_RUNTIME_DIR,
+                options.shimPath,
+              );
           controlSockPath = endpoints.controlSocketPath;
           mcpSockPath = endpoints.mcpSocketPath;
         }

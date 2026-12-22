@@ -1,10 +1,9 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import {
   AcpEngineError,
   type AcpProcessSpawner,
@@ -82,6 +81,7 @@ import { ulid } from "ulid";
 import type { JournalDb } from "../db/journal-db.js";
 import type { EngineSessionRow, MainDb, OutboxRow } from "../db/main-db.js";
 import { createIsolatedGitEnv, type GitCheckpointService } from "../git/checkpoint.js";
+import { execGit } from "../git/git-command.js";
 import {
   type IntegrationTrainAdoptMemberInput,
   type IntegrationTrainMemberInput,
@@ -148,8 +148,6 @@ import {
 } from "./command-queue.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
-
-const execFileAsync = promisify(execFile);
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
@@ -817,6 +815,25 @@ function commandPathOperands(words: readonly string[]): readonly string[] {
   return paths;
 }
 
+function localFileUrlPath(value: string): string | null {
+  try {
+    const url = new URL(value);
+    // リモートホストや UNC を realpath で問い合わせない。
+    if (url.hostname) return null;
+    let path: string;
+    try {
+      path = fileURLToPath(url);
+    } catch {
+      // Windows の file:///data/... など、ホストと異なる形式も検査する。
+      path = decodeURIComponent(url.pathname);
+      if (process.platform === "win32" && /^\/[a-z]:[\\/]/i.test(path)) path = path.slice(1);
+    }
+    return /^[\\/]{2}/.test(path) || path.includes("\0") ? null : path;
+  } catch {
+    return null;
+  }
+}
+
 /** 明示されたファイル・コマンドのパスだけを調べ、編集本文や検索語には触れない。 */
 function targetsProtectedFolder(
   rawInput: unknown,
@@ -826,9 +843,12 @@ function targetsProtectedFolder(
   protectControlKey = false,
 ): boolean {
   const cache = new Map<string, string>();
-  const protectedPaths = roots.map((root) => canonicalizeForBoundaryCheck(root, cache));
+  const windows = process.platform === "win32";
+  const protectedPaths = new Set(roots.map((root) => canonicalizeForBoundaryCheck(root, cache)));
+  const driveLessRoots = windows ? roots.filter((root) => /^[\\/](?![\\/])/.test(root)) : [];
   const targetPath = (path: string, base: string | null) => {
-    if (path === "~" || path.startsWith("~/")) return join(homedir(), path.slice(1));
+    if (path === "~" || path.startsWith("~/") || (windows && path.startsWith("~\\")))
+      return join(homedir(), path.slice(1));
     return base
       ? resolve(base, path)
       : isAbsolute(path) || (protectControlKey && isControlKeyName(basename(path)))
@@ -845,30 +865,71 @@ function targetsProtectedFolder(
       (isControlKeyName(basename(entry)) || isControlKeyName(basename(canonical)))
     )
       return true;
-    return protectedPaths.some(
-      (root) => isWithinDirectory(entry, root) || isWithinDirectory(canonical, root),
-    );
+    // cd でドライブが切り替わった後も、そのドライブ上の保護パスを照合する。
+    for (const root of driveLessRoots) {
+      protectedPaths.add(canonicalizeForBoundaryCheck(resolve(path, root), cache));
+    }
+    for (const root of protectedPaths) {
+      if (isWithinDirectory(entry, root) || isWithinDirectory(canonical, root)) return true;
+    }
+    return false;
   };
+  const resolveTargetCandidates = (rawPath: string, bases: readonly (string | null)[]) => {
+    const path = /^file:\/\//i.test(rawPath) ? localFileUrlPath(rawPath) : rawPath;
+    if (path === null) return [];
+    const candidates = new Set(bases.map((base) => targetPath(path, base)));
+    // 通常のルート相対パスと MSYS のドライブ指定を、後続の相対パスにも引き継ぐ。
+    const msys = windows ? /^[\\/]([a-zA-Z])(?:[\\/](.*))?$/.exec(path) : null;
+    if (msys?.[1]) {
+      candidates.add(
+        resolve(`${msys[1].toUpperCase()}:\\${(msys[2] ?? "").replace(/[\\/]+/g, "\\")}`),
+      );
+    }
+    // 解釈を切り捨てて許可しない。候補が多すぎる場合は URL 変換失敗と同様に拒否する。
+    return candidates.size > 4 ? [] : [...candidates];
+  };
+  const blocked = (paths: readonly (string | null)[]) =>
+    !paths.length || paths.some(protectedTarget);
   const { cwds, segments } = execute ? explicitCommandPaths(rawInput) : { cwds: [], segments: [] };
-  let cwd = worktreePath;
+  let currentCwds = worktreePath ? resolveTargetCandidates(worktreePath, [resolve(".")]) : [null];
+  if (blocked(currentCwds)) return true;
   for (const dir of cwds) {
-    cwd = targetPath(dir, worktreePath);
-    if (protectedTarget(cwd)) return true;
+    currentCwds = resolveTargetCandidates(dir, currentCwds);
+    if (blocked(currentCwds)) return true;
   }
   if (
     extractCandidatePathsFromRawInput(rawInput, PROTECTED_PATH_KEYS).some((path) =>
-      protectedTarget(targetPath(path, cwd)),
+      blocked(resolveTargetCandidates(path, currentCwds)),
     )
   )
     return true;
-  for (const { words, redirects } of segments) {
-    const operands = protectControlKey ? commandPathOperands(words) : words;
-    for (const arg of [...operands, ...redirects]) {
-      const path = arg.replace(/^(?:--?[\w-]+|\w+)=|^-[a-zA-Z](?=\/)/, "");
-      if (!path || /^[a-z][a-z0-9+.-]*:\/\//i.test(path)) continue;
-      if (protectedTarget(targetPath(path, cwd))) return true;
+  const commands = [segments];
+  if (windows && execute) {
+    // POSIX の字句解析では \ がエスケープとして消えるため、Windows の区切りとしても調べる。
+    const input = typeof rawInput === "string" ? { command: rawInput } : rawInput;
+    if (input && typeof input === "object") {
+      const normalized: Record<string, string> = {};
+      for (const [key, value] of Object.entries(input)) {
+        if (typeof value === "string" && value.includes("\\"))
+          normalized[key] = value.replaceAll("\\", "/");
+      }
+      if (Object.keys(normalized).length) commands.push(explicitCommandPaths(normalized).segments);
     }
-    if (words[0] === "cd" && words[1]) cwd = targetPath(words.at(-1) ?? words[1], cwd);
+  }
+  for (const group of commands) {
+    let commandCwds = currentCwds;
+    for (const { words, redirects } of group) {
+      const operands = protectControlKey ? commandPathOperands(words) : words;
+      for (const arg of [...operands, ...redirects]) {
+        const path = arg.replace(/^(?:--?[\w-]+|\w+)=|^-[a-zA-Z](?=\/)/, "");
+        if (!path || (/^[a-z][a-z0-9+.-]+:\/\//i.test(path) && !/^file:\/\//i.test(path))) continue;
+        if (blocked(resolveTargetCandidates(path, commandCwds))) return true;
+      }
+      if (words[0] === "cd" && words[1]) {
+        commandCwds = resolveTargetCandidates(words.at(-1) ?? words[1], commandCwds);
+        if (blocked(commandCwds)) return true;
+      }
+    }
   }
   return false;
 }
@@ -1048,7 +1109,7 @@ function summarizeInput(title: string, rawInput: unknown): string {
 
 async function runReadOnlyGit(cwd: string, args: readonly string[]): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("git", [...args], {
+    const { stdout } = await execGit(args, {
       cwd,
       env: createIsolatedGitEnv(),
       maxBuffer: 4 * 1024 * 1024,

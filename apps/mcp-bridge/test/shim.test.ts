@@ -91,8 +91,10 @@ afterEach(() => {
   }
 });
 
+const posix = it.skipIf(process.platform === "win32");
+
 describe("native process-shim", () => {
-  it("isolates pgid via setsid(), injects ANYPROJECTS_THREAD_ID, and passes stdio through", async () => {
+  posix("setsid で pgid を隔離し、スレッド ID と標準入出力を渡す", async () => {
     const threadId = `thr_stdio_${Date.now()}`;
     const script = `
       process.stderr.write("diag-stderr\\n");
@@ -148,7 +150,7 @@ describe("native process-shim", () => {
     }
   });
 
-  it("sets FD_CLOEXEC on lifeline fd 3 so neither child nor grandchild inherits it", async () => {
+  posix("FD_CLOEXEC で子と孫への fd 3 の継承を防ぐ", async () => {
     const threadId = `thr_cloexec_${Date.now()}`;
     const shimmed = spawnWithShim({
       command: "/bin/sh",
@@ -308,7 +310,8 @@ describe("native process-shim", () => {
       expect(isPidAlive(grandchildPid)).toBe(true);
 
       const gcOsInfo = await inspectProcess(grandchildPid);
-      expect(gcOsInfo?.pgid).toBe(shimmed.pgid);
+      if (process.platform === "win32") expect(gcOsInfo?.startTime).toMatch(/^win32:\d+$/);
+      else expect(gcOsInfo?.pgid).toBe(shimmed.pgid);
 
       shimmed.closeLifeline();
 
@@ -411,7 +414,7 @@ describe("native process-shim", () => {
     }
   });
 
-  it("escalates to SIGKILL after graceMs when a grandchild ignores SIGTERM", async () => {
+  posix("escalates to SIGKILL after graceMs when a grandchild ignores SIGTERM", async () => {
     const threadId = `thr_sigkill_escalate_${Date.now()}`;
     const stubbornGrandchild = `
       process.on("SIGTERM", () => {});
@@ -618,7 +621,7 @@ describe("startup orphan reaper", () => {
     }
   });
 
-  it("safely finds and kills escaped orphan processes carrying ANYPROJECTS_THREAD_ID", async () => {
+  posix("マーカーでグループ外の孤児を見つけて停止する", async () => {
     const uniqueThreadId = `thr_reaper_marker_${process.pid}_${Date.now()}`;
     const escapedOrphan = spawn(
       process.execPath,
@@ -673,7 +676,7 @@ describe("startup orphan reaper", () => {
     }
   });
 
-  it("fast-exits when recorded is empty and marker scanning is disabled, and isolates exact processScope tokens", async () => {
+  posix("走査不要なら即座に戻り、対象スコープだけを回収する", async () => {
     const emptyReport = await reapOrphanProcesses({
       recorded: [],
       scanThreadMarkers: false,
@@ -740,7 +743,7 @@ describe("startup orphan reaper", () => {
     }
   });
 
-  const test = it.skipIf(process.platform === "linux");
+  const test = it.skipIf(process.platform === "linux" || process.platform === "win32");
   test("re-verifies PID, PGID, and startTime via inspectProcess immediately before signaling on both recorded and marker paths", async () => {
     vi.resetModules();
     const perPidChecks: string[] = [];
@@ -1084,3 +1087,83 @@ describe("startup orphan reaper", () => {
     }
   });
 });
+
+it("引用符・空文字・末尾の区切りと UTF-16 を引数単位で保持する", async () => {
+  const args = ["", "a b", "a\tb", 'a\\"b', "日本語\\", "%VAR% & ^"];
+  const shim = spawnWithShim({
+    command: process.execPath,
+    args: ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", ...args],
+    threadId: "quoted",
+  });
+  try {
+    expect(await readFirstJsonLine(shim.child.stdout)).toEqual(args);
+    expect((await shim.exited).code).toBe(0);
+  } finally {
+    await shim.stop();
+  }
+});
+
+it.runIf(process.platform === "win32")(
+  "shim 自体が強制終了しても Job の全子孫を回収する",
+  async () => {
+    const shim = spawnWithShim({
+      command: process.execPath,
+      args: [
+        "-e",
+        "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); console.log(JSON.stringify([process.pid,c.pid]));setInterval(()=>{},1000)",
+      ],
+      threadId: "win-job",
+      graceMs: 0,
+    });
+    try {
+      const children = await readFirstJsonLine<number[]>(shim.child.stdout);
+      expect(shim.startTime).toMatch(/^win32:\d+$/);
+      shim.child.kill("SIGKILL");
+      await shim.exited;
+      for (const pid of children) expect(await waitForPidDead(pid)).toBe(true);
+    } finally {
+      await shim.stop();
+    }
+  },
+);
+
+it.runIf(process.platform === "win32")(
+  "猶予期間内に標準入力の終了を受けた子の終了コードを保持する",
+  async () => {
+    const shim = spawnWithShim({
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.stdin.resume();process.stdin.on('end',()=>process.exit(42));console.log(JSON.stringify(process.env.ANYPROJECTS_THREAD_ID))",
+      ],
+      threadId: "grace",
+      graceMs: 3000,
+    });
+    try {
+      expect(await readFirstJsonLine(shim.child.stdout)).toBe("grace");
+      expect((await shim.stop()).code).toBe(42);
+    } finally {
+      await shim.stop();
+    }
+  },
+);
+
+it.runIf(process.platform === "win32")(
+  "猶予ゼロで lifeline を失うと直ちに Job を停止する",
+  async () => {
+    const shim = spawnWithShim({
+      command: process.execPath,
+      args: ["-e", "console.log(process.pid);setInterval(()=>{},1000)"],
+      threadId: "no-grace",
+      graceMs: 0,
+    });
+    try {
+      const pid = await readFirstJsonLine<number>(shim.child.stdout);
+      shim.closeLifeline();
+      expect((await shim.exited).code).toBe(137);
+      expect(await waitForPidDead(pid)).toBe(true);
+    } finally {
+      await shim.stop();
+    }
+  },
+);

@@ -67,6 +67,70 @@ jobs:
         shell: bash
         run: pnpm graph:scan
 
+  windows-test:
+    name: Windows Native Shim & Runtime Tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Git の改行変換を無効にし、長いパスを許可
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Visual Studio 2026 対応の node-gyp を設定
+        shell: bash
+        run: |
+          npm install -g "node-gyp@12.1.0"
+          node_gyp="$(npm root -g)/node-gyp/bin/node-gyp.js"
+          test -f "$node_gyp"
+          echo "npm_config_node_gyp=$node_gyp" >> "$GITHUB_ENV"
+          npm prefix -g >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: |
+          node-gyp --version
+          pnpm install --frozen-lockfile
+
+      - name: Win32 shim のビルド
+        run: pnpm --filter @anyprojects/mcp-bridge run build:shim
+
+      - name: Job Object・ファイルロック・ACP・パス・Named Pipe の検証
+        run: >-
+          pnpm exec vitest run --testTimeout=30000
+          packages/contracts/src/daemon.test.ts
+          packages/contracts/src/windows-path.test.ts
+          packages/contracts/src/ipc-auth.test.ts
+          apps/mcp-bridge/test/shim.test.ts
+          apps/mcp-bridge/test/flock.test.ts
+          apps/mcp-bridge/test/reaper.test.ts
+          packages/acp-adapters/test/specs.test.ts
+          apps/web/test/file-references.test.ts
+          apps/server/test/ipc-auth.test.ts
+          apps/server/test/direct-file-preview.test.ts
+          apps/server/test/verified-open.test.ts
+          apps/server/test/windows-endpoints.test.ts
+          apps/server/test/windows-runtime.test.ts
+          apps/server/test/windows-tools.test.ts
+          apps/server/test/windows-acl.test.ts
+
+      - name: 一時インデックスと Worktree の作成・再利用・削除
+        run: >-
+          pnpm exec vitest run --testTimeout=30000
+          apps/server/test/git-checkpoint.test.ts apps/server/test/git-worktree.test.ts
+          -t "captures modified, deleted|creates isolated worktrees idempotently|creates detached read-only worktrees"
+
   verify-tla:
     name: Verify TLA+ Models
     runs-on: ubuntu-latest

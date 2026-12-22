@@ -243,6 +243,12 @@ export function resolveProjectRepairSettings(
   };
 }
 
+export function normalizeDrivePath(path: string): string {
+  return /^[a-z]:[\\/]/i.test(path)
+    ? path.slice(0, 1).toUpperCase() + path.slice(1).replaceAll("\\", "/")
+    : path;
+}
+
 export type ProjectRepositoryKind = "git" | "folder";
 
 export function isLocalFolder(repo: Pick<ProjectRepository, "kind"> | null | undefined): boolean {
@@ -254,8 +260,12 @@ export function projectRootConflict(
   a: Pick<ProjectRepository, "kind" | "rootPath">,
   b: Pick<ProjectRepository, "kind" | "rootPath">,
 ): string | undefined {
-  const left = a.rootPath.replace(/\/+$/, "");
-  const right = b.rootPath.replace(/\/+$/, "");
+  const key = (path: string) => {
+    const normalized = normalizeDrivePath(path).replace(/\/+$/, "");
+    return /^[A-Z]:/.test(normalized) ? normalized.toLowerCase() : normalized;
+  };
+  const left = key(a.rootPath);
+  const right = key(b.rootPath);
   if (left === right) return "This repository or folder is already connected";
   if (
     (isLocalFolder(a) || isLocalFolder(b)) &&

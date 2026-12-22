@@ -1,9 +1,8 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   DEFAULT_VERIFICATION_COMMAND_STAGES,
   DEFAULT_VERIFICATION_NETWORK_MODE,
@@ -30,6 +29,7 @@ import {
   type RepoSemaphorePool,
   resolvePhysicalRepoLockKey,
 } from "../git/checkpoint.js";
+import { execGit, gitArgs, gitExecutable } from "../git/git-command.js";
 import { GitHubPrService } from "../git/pr.js";
 import { normalizeBranchName } from "../git/worktree.js";
 import { MediaCasStore } from "../media/cas-store.js";
@@ -40,7 +40,6 @@ import {
 } from "./sandbox.js";
 import { computeTestDeltaSummary } from "./test-delta.js";
 
-const execFileAsync = promisify(execFile);
 const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
 async function runGit(
@@ -60,7 +59,7 @@ async function runGit(
   readonly execFailed?: boolean;
 }> {
   try {
-    const { stdout, stderr } = await execFileAsync("git", [...args], {
+    const { stdout, stderr } = await execGit(args, {
       cwd,
       env: options?.env ?? createIsolatedGitEnv(),
       maxBuffer: 32 * 1024 * 1024,
@@ -137,7 +136,8 @@ async function runGitUpdateIndexInfo(
   }
   const payload = `${records.join("\0")}\0`;
   await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn("git", ["update-index", "-z", "--index-info"], {
+    const child = spawn(gitExecutable(), gitArgs(["update-index", "-z", "--index-info"]), {
+      windowsHide: true,
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],

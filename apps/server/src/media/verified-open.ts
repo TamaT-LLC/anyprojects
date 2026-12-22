@@ -1,17 +1,28 @@
 import { createHash } from "node:crypto";
-import { constants, type Dirent, type Stats } from "node:fs";
+import { type BigIntStats, constants, type Dirent, type Stats } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readdir, realpath, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { MAX_VIDEO_ARTIFACT_BYTES, type MediaKind } from "@anyprojects/contracts";
+import {
+  isUnsafeWindowsPath,
+  MAX_VIDEO_ARTIFACT_BYTES,
+  type MediaKind,
+  normalizeDrivePath,
+} from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { isControlKeyName, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import { detectVerifiedMediaMime, extractImageDimensionsFromHandle } from "./magic-mime.js";
+import {
+  checkWindowsParents,
+  previewOpenFlags,
+  protectedSegment,
+  samePreviewFile,
+} from "./preview-path.js";
 
 export const DEFAULT_TRAVERSAL_MAX_DEPTH = 8;
 export const DEFAULT_TRAVERSAL_MAX_ENTRIES = 2000;
 export const DEFAULT_TRAVERSAL_TIMEOUT_MS = 5000;
 const STREAM_CHUNK_BYTES = 64 * 1024;
-const DISALLOWED_PATH_CHARS_RE = /[\\?#:]/;
+const DISALLOWED_PATH_CHARS_RE = /[\\?#]/;
 
 export type OpenVerifiedRejectionReason =
   | "invalid_root"
@@ -108,6 +119,7 @@ export function normalizeVerifiedRelativePath(rawPath: string): string | null {
   if (
     trimmed.length === 0 ||
     trimmed.length > 1024 ||
+    isUnsafeWindowsPath(trimmed) ||
     isAbsolute(trimmed) ||
     trimmed.startsWith("/") ||
     DISALLOWED_PATH_CHARS_RE.test(trimmed) ||
@@ -140,14 +152,17 @@ export async function resolveCanonicalRoot(
   options?: { readonly rejectSymlinkRoot?: boolean },
 ): Promise<string | null> {
   try {
+    if (isUnsafeWindowsPath(rootDir)) return null;
     const abs = resolve(rootDir);
-    if (options?.rejectSymlinkRoot) {
+    await checkWindowsParents(abs);
+    if (options?.rejectSymlinkRoot || process.platform === "win32") {
       const lst = await lstat(abs);
       if (lst.isSymbolicLink() || !lst.isDirectory()) {
         return null;
       }
     }
     const real = await realpath(abs);
+    if (isUnsafeWindowsPath(real)) return null;
     const st = await lstat(real);
     return st.isDirectory() ? real : null;
   } catch {
@@ -184,9 +199,17 @@ export async function openVerifiedFile(options: {
 
   let realRoot: string;
   try {
+    if (isUnsafeWindowsPath(options.rootDir))
+      return { ok: false, reason: "invalid_root", message: "Unsafe root" };
     const resolvedInputRoot = resolve(options.rootDir);
+    await checkWindowsParents(resolvedInputRoot);
+    if (process.platform === "win32" && (await lstat(resolvedInputRoot)).isSymbolicLink())
+      return { ok: false, reason: "invalid_root", message: "Unsafe root" };
     realRoot = await realpath(resolvedInputRoot);
-    if (options.requireCanonicalRoot !== false && realRoot !== resolvedInputRoot) {
+    if (
+      isUnsafeWindowsPath(realRoot) ||
+      (options.requireCanonicalRoot !== false && relative(realRoot, resolvedInputRoot) !== "")
+    ) {
       return {
         ok: false,
         reason: "invalid_root",
@@ -218,9 +241,22 @@ export async function openVerifiedFile(options: {
     };
   }
 
+  let before: BigIntStats;
   try {
+    await checkWindowsParents(absolute, realRoot);
+    before = await lstat(absolute, { bigint: true });
+    if (before.isSymbolicLink())
+      return { ok: false, reason: "symlink", message: "Refusing symbolic link" };
+    if (!before.isFile())
+      return { ok: false, reason: "not_regular_file", message: "Not a regular file" };
     const preReal = await realpath(absolute);
-    if (preReal !== absolute) {
+    if (
+      isUnsafeWindowsPath(preReal) ||
+      (process.platform === "win32" &&
+        normalizeDrivePath(preReal).split("/").some(protectedSegment))
+    )
+      return { ok: false, reason: "invalid_path", message: "Protected path" };
+    if (!isPathStrictlyInside(preReal, realRoot) || relative(preReal, absolute) !== "") {
       return {
         ok: false,
         reason: "symlink",
@@ -241,7 +277,7 @@ export async function openVerifiedFile(options: {
 
   let handle: FileHandle;
   try {
-    handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    handle = await open(absolute, previewOpenFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ELOOP") {
@@ -293,12 +329,18 @@ export async function openVerifiedFile(options: {
       };
     }
 
-    const postLstat = await lstat(absolute);
+    const postLstat = await lstat(absolute, { bigint: true });
+    const actual = await handle.stat({ bigint: true });
+    const postReal = await realpath(absolute);
     if (
-      postLstat.isSymbolicLink() ||
-      postLstat.dev !== stat.dev ||
-      postLstat.ino !== stat.ino ||
-      (await realpath(absolute)) !== absolute
+      !samePreviewFile(actual, postLstat) ||
+      !samePreviewFile(actual, before) ||
+      actual.nlink !== 1n ||
+      postLstat.nlink !== 1n ||
+      isUnsafeWindowsPath(postReal) ||
+      (process.platform === "win32" &&
+        normalizeDrivePath(postReal).split("/").some(protectedSegment)) ||
+      relative(absolute, postReal) !== ""
     ) {
       return {
         ok: false,

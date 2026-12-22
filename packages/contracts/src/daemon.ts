@@ -100,10 +100,24 @@ export function parseDaemonEndpoints(raw: string): DaemonEndpointsRecord | null 
       (record.tempSocketDir != null && typeof record.tempSocketDir !== "string") ||
       typeof record.controlSocketPath !== "string" ||
       typeof record.mcpSocketPath !== "string" ||
-      record.controlSocketPath === record.mcpSocketPath ||
-      [record.controlSocketPath, record.mcpSocketPath].some(
+      record.controlSocketPath === record.mcpSocketPath
+    )
+      return null;
+    const control = record.controlSocketPath;
+    const mcp = record.mcpSocketPath;
+    if (isWindowsNamedPipePath(control)) {
+      if (
+        !/^\\\\\.\\pipe\\anyprojects-[0-9a-f]{12}-[0-9a-f]{16}-control$/.test(control) ||
+        mcp !== control.replace(/-control$/, "-mcp") ||
+        !record.epoch ||
+        record.tempSocketDir !== null
+      )
+        return null;
+    } else if (
+      [control, mcp].some(
         (path) =>
           !path.startsWith("/") ||
+          path.startsWith("//") ||
           path.includes("\0") ||
           utf8ByteLength(path) > MAX_UNIX_SOCKET_PATH_BYTES_LINUX,
       )
@@ -146,6 +160,8 @@ export function resolveDaemonSocketPath(
 ): ResolvedDaemonSocketPath {
   const fileName = options.fileName ?? CONTROL_SOCKET_FILE_NAME;
   const platform = options.platform ?? "darwin";
+  if (platform === "win32")
+    throw new Error("Windows Named Pipe は run/endpoints.json を参照してください");
   const maxBytes = getMaxUnixSocketPathBytes(platform);
   if (platform === "linux" && options.runtimeDir?.trim()) {
     const socketDir = `${stripTrailingSlashes(options.runtimeDir)}/anyprojects`;

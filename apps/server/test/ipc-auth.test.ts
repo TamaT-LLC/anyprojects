@@ -2,8 +2,10 @@ import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
 import { authenticateClient } from "@anyprojects/contracts/ipc-auth";
 import { forwardUdsRequest, PersistentUdsTransport } from "@anyprojects/mcp-bridge/cli";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -15,12 +17,16 @@ import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import { loadOrCreateControlSecret } from "../src/security/control-secret.js";
 import { SECRET_PATH_DENIAL } from "../src/security/secret-paths.js";
 
+const windows = process.platform === "win32";
+const posix = it.skipIf(windows);
 let dir: string;
 let path: string;
 const cleanups: Array<() => Promise<unknown>> = [];
 beforeEach(async () => {
-  dir = await mkdtemp("/tmp/ap-auth-");
-  path = join(dir, "test.sock");
+  dir = await mkdtemp(windows ? join(tmpdir(), "ap-auth-") : "/tmp/ap-auth-");
+  path = windows
+    ? `\\\\.\\pipe\\ap-auth-${randomBytes(16).toString("hex")}`
+    : join(dir, "test.sock");
 });
 afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
@@ -86,38 +92,100 @@ it("鍵は同時起動・再起動で共有し、不正な権限やリンク・�
   expect(a.equals(b)).toBe(true);
   expect(await loadOrCreateControlSecret(dir)).toEqual(a);
   const key = join(dir, "secrets/control.key");
-  expect((await stat(key)).mode & 0o777).toBe(0o600);
-  await chmod(key, 0o644);
-  await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
-  await chmod(key, 0o600);
+  if (!windows) {
+    expect((await stat(key)).mode & 0o777).toBe(0o600);
+    await chmod(key, 0o644);
+    await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
+    await chmod(key, 0o600);
+  }
   await writeFile(key, "!".repeat(64));
   await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
   await unlink(key);
+  if (windows) return;
   await symlink("missing", key);
   await expect(loadOrCreateControlSecret(dir)).rejects.toThrow();
 });
 
+function shellPolicy(
+  command: string,
+  secretsDir: string,
+  options: { worktreePath?: string; cwd?: string; toolCwd?: string } = {},
+) {
+  return evaluatePermissionPolicy({
+    role: "worker",
+    toolName: "shell",
+    toolKind: "execute",
+    worktreePath: options.worktreePath ?? dir,
+    trustLevel: "trusted",
+    permissionMode: "auto_trusted",
+    rawInput: { command, cwd: options.cwd },
+    ...(options.toolCwd ? { toolCwd: options.toolCwd } : {}),
+    secretsDir,
+  });
+}
+
 it("信頼済みでも鍵と secrets ディレクトリの参照を許可しない", () => {
+  const check = (command: string, secretsDir: string, worktreePath = dir) => {
+    const outcome = shellPolicy(command, secretsDir, { worktreePath });
+    expect([command, outcome]).toEqual([command, "deny_secret"]);
+  };
   for (const command of ["cat control.key", "ls /data/secrets", "cat /data/secrets/other"]) {
-    expect(
-      evaluatePermissionPolicy({
-        role: "worker",
-        toolName: "shell",
-        toolKind: "execute",
-        worktreePath: dir,
-        trustLevel: "trusted",
-        permissionMode: "auto_trusted",
-        rawInput: { command },
-        secretsDir: "/data/secrets",
-      }),
-    ).toBe("deny_secret");
+    check(command, "/data/secrets");
+  }
+  const secretsDir = join(dir, "secrets");
+  check(`cat "${join(secretsDir, "other")}"`, secretsDir);
+  if (windows) {
+    const otherDrive = /^c:/i.test(process.cwd()) ? "D:" : "C:";
+    check("ls /data/secrets", "/data/secrets", `${otherDrive}\\worktree`);
+    check("cat c://data/secrets/other", "C:\\data\\secrets");
+    check(`cat "${join(dir, "SECRETS", "other")}"`, secretsDir);
+    check("cat ~\\secrets\\other", join(homedir(), "secrets"));
+    const msys = `/${dir.charAt(0).toLowerCase()}${dir.slice(2).replaceAll("\\", "/")}`;
+    check(`bash -lc "cat '${msys}/secrets/other'"`, secretsDir);
   }
   expect(() =>
     validateUdsSocketPathLength(`\\\\.\\pipe\\${"a".repeat(256)}`, "linux"),
   ).not.toThrow();
 });
 
-it("編集本文や検索パターンに鍵名や絶対パスが含まれても、対象パスだけを判定する", async () => {
+it("file URL の参照先を復号し、鍵と secrets 配下を保護する", () => {
+  for (const command of [
+    "curl file:///data/secrets/other",
+    "curl file:///data/%73ecrets/other",
+    "curl file:///elsewhere/control.key",
+    "curl file:///data%2Fsecrets/other",
+    "curl FILE:///C:/elsewhere/control%2Ekey",
+  ]) {
+    expect(shellPolicy(command, "/data/secrets"), command).toBe("deny_secret");
+  }
+  const secrets = join(dir, "private data", "secrets");
+  const url = pathToFileURL(join(secrets, "other")).href;
+  expect(shellPolicy(`curl --url=${url}`, secrets)).toBe("deny_secret");
+  expect(shellPolicy("curl file:///data/secrets-public/other", "/data/secrets")).toBe("auto_allow");
+  expect(shellPolicy("curl https://example.com/control.key", secrets)).toBe("auto_allow");
+});
+
+it.runIf(windows)("MSYS の cwd を cd・入力・toolCwd から後続の相対パスへ引き継ぐ", () => {
+  const secrets = "C:\\data\\secrets";
+  const command = "cat secrets/other";
+  expect(shellPolicy(`cd /c/data && ${command}`, secrets)).toBe("deny_secret");
+  expect(shellPolicy(command, secrets, { cwd: "/c/data" })).toBe("deny_secret");
+  expect(shellPolicy(command, secrets, { toolCwd: "/c/data" })).toBe("deny_secret");
+  expect(shellPolicy(command, secrets, { cwd: "\\c\\data" })).toBe("deny_secret");
+  expect(shellPolicy("cd sub && cat ../secrets/other", secrets, { cwd: "/c/data" })).toBe(
+    "deny_secret",
+  );
+  expect(shellPolicy("cat public/other", secrets, { cwd: "/c/data" })).toBe("auto_allow");
+  expect(shellPolicy("curl file:///C:/data/secrets/other", secrets)).toBe("deny_secret");
+  const otherDrive = /^c:/i.test(process.cwd()) ? "D:" : "C:";
+  expect(
+    shellPolicy(`cd ${otherDrive}\\data && ${command}`, "/data/secrets", {
+      toolCwd: process.cwd(),
+    }),
+  ).toBe("deny_secret");
+});
+
+posix("編集本文や検索パターンに鍵名や絶対パスが含まれても、対象パスだけを判定する", async () => {
   const secretsDir = join(dir, "secrets");
   const worktreePath = join(dir, "worktrees", "worker");
   const key = join(secretsDir, "control.key");
@@ -180,7 +248,7 @@ it("成果物とマニフェストは鍵を読み込む前に保護理由を返�
   ).toMatchObject({ ok: false, message: SECRET_PATH_DENIAL });
   await expect(computeLiveWorkspaceManifest(dir)).rejects.toThrow(SECRET_PATH_DENIAL);
   const link = join(dir, "linked");
-  await symlink(join(dir, "secrets"), link);
+  await symlink(join(dir, "secrets"), link, "junction");
   await expect(computeLiveWorkspaceManifest(link, dir)).rejects.toThrow(SECRET_PATH_DENIAL);
   const worktree = join(dir, "worker");
   await mkdir(worktree);
@@ -188,7 +256,7 @@ it("成果物とマニフェストは鍵を読み込む前に保護理由を返�
   expect((await computeLiveWorkspaceManifest(worktree, dir)).fileCount).toBe(1);
 });
 
-it("同じ POSIX サーバーで認証済み接続と旧クライアントの要求を処理する", async () => {
+posix("同じ POSIX サーバーで認証済み接続と旧クライアントの要求を処理する", async () => {
   const key = await loadOrCreateControlSecret(dir);
   await start("control", "linux", 5000, key);
   for (const legacy of [true, false]) {

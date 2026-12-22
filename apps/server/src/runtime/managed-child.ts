@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { childEnv, resolveHostCommand } from "./windows-tools.js";
 
 const DEFAULT_STOP_TIMEOUT_MS = 3_000;
 const FORCE_KILL_GRACE_MS = 250;
@@ -48,9 +49,10 @@ export function defaultChildSpawner(
   args: readonly string[],
   options: ChildSpawnerOptions,
 ): ManagedChildProcess {
-  return spawn(command, [...args], {
+  return spawn(resolveHostCommand(command, options.env), [...args], {
+    windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
-    env: options.env,
+    env: childEnv(options.env),
   });
 }
 

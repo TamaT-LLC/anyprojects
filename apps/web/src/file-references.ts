@@ -3,6 +3,7 @@ import type {
   PullRequestInfo,
   ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
+import { isUnsafeWindowsPath, normalizeDrivePath } from "@anyprojects/contracts";
 
 export interface LocalFileReference {
   readonly path: string;
@@ -14,7 +15,7 @@ export interface FilePreviewTarget extends LocalFileReference {
 }
 
 export function parseLocalFileReference(href: string): LocalFileReference | null {
-  const match = /^file:\/\/(\/[^?#]+)(?:#([^?]*))?$/i.exec(href.trim());
+  const match = /^file:\/\/(\/[^?#]+)(?:#([^?]*))?$/i.exec(href);
   if (!match?.[1] || /%(?:2f|5c)/i.test(match[1])) return null;
   let path: string;
   try {
@@ -42,6 +43,9 @@ export function parseLocalFileReference(href: string): LocalFileReference | null
   ) {
     return null;
   }
+  if (/^\/[a-z]:\//i.test(path)) path = path.slice(1);
+  // 接続先とブラウザーの OS は異なるため、パスの形式で判定する。
+  if (isUnsafeWindowsPath(path, false)) return null;
   const fragment = match[2] ?? "";
   return { path, line: /^L[1-9]\d*(?:-L[1-9]\d*)?$/.test(fragment) ? fragment : "" };
 }
@@ -75,17 +79,22 @@ export function createGithubFileResolver(
     const paths =
       worktree?.repoId === repo.id ? [worktree.worktreePath, repo.rootPath] : [repo.rootPath];
     return paths.flatMap((root) => {
-      const normalized = root.replace(/\/+$/, "");
-      return normalized.startsWith("/") ? [{ prefix: `${normalized}/`, slug }] : [];
+      if (isUnsafeWindowsPath(root, false)) return [];
+      const normalized = normalizeDrivePath(root).replace(/\/+$/, "");
+      return normalized.startsWith("/") || /^[A-Z]:\//.test(`${normalized}/`)
+        ? [{ prefix: `${normalized}/`, slug }]
+        : [];
     });
   });
   roots.sort((a, b) => b.prefix.length - a.prefix.length);
   return (file) => {
-    const hit = roots.find((root) => file.path.startsWith(root.prefix));
+    if (isUnsafeWindowsPath(file.path, false)) return null;
+    const path = normalizeDrivePath(file.path);
+    const hit = roots.find((root) => path.startsWith(root.prefix));
     if (!hit?.slug || roots.some((root) => root.prefix === hit.prefix && root.slug !== hit.slug)) {
       return null;
     }
-    const relative = file.path.slice(hit.prefix.length);
+    const relative = path.slice(hit.prefix.length);
     if (!relative) return null;
     // GitHub's HEAD shortcut shows its default branch, not the local checkout.
     const encoded = relative.split("/").map(encodeURIComponent).join("/");

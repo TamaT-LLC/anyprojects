@@ -3,6 +3,10 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { EngineId } from "@anyprojects/contracts";
 
+import { resolveWindowsCommand } from "./windows-command.js";
+
+export { resolveWindowsCommand };
+
 export interface EngineSpawnOptions {
   readonly model?: string;
   readonly effort?: string;
@@ -12,6 +16,7 @@ export interface EngineSpawnOptions {
 export interface EngineSpawnSpec {
   readonly engine: EngineId;
   readonly command: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly args: readonly string[];
 }
 
@@ -26,6 +31,7 @@ const DEFAULT_ANTIGRAVITY_ARGS: readonly string[] = Object.freeze([
 const DEFAULT_GROK_ARGS: readonly string[] = Object.freeze(["agent", "--no-leader", "stdio"]);
 
 function resolveLocalOrPathBin(binName: string): string {
+  if (process.platform === "win32") return binName;
   const cached = RESOLVED_BIN_CACHE.get(binName);
   if (cached !== undefined) {
     return cached;
@@ -44,10 +50,7 @@ function normalizeNonEmpty(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-export function buildEngineSpawnSpec(
-  engine: EngineId,
-  options?: EngineSpawnOptions,
-): EngineSpawnSpec {
+function baseSpec(engine: EngineId, options?: EngineSpawnOptions): EngineSpawnSpec {
   switch (engine) {
     case "claude":
       return {
@@ -113,4 +116,27 @@ export function buildEngineSpawnSpec(
 
 export function getDefaultEngineSpawnSpec(engine: EngineId): EngineSpawnSpec {
   return buildEngineSpawnSpec(engine);
+}
+
+export function buildEngineSpawnSpec(
+  engine: EngineId,
+  options?: EngineSpawnOptions,
+  env?: NodeJS.ProcessEnv,
+): EngineSpawnSpec {
+  return resolveEngineSpawnSpec(baseSpec(engine, options), env);
+}
+
+export function resolveEngineSpawnSpec(
+  spec: EngineSpawnSpec,
+  env?: NodeJS.ProcessEnv,
+): EngineSpawnSpec {
+  if (process.platform !== "win32") return spec;
+  const resolved = resolveWindowsCommand(spec.command, env);
+  if (!resolved) throw new Error(`Executable not found: ${spec.command}`);
+  return {
+    ...spec,
+    ...resolved,
+    args: [...resolved.args, ...spec.args],
+    ...(resolved.env ? { env: { ...spec.env, ...resolved.env } } : {}),
+  };
 }

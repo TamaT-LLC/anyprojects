@@ -1,11 +1,10 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, mkdtempSync } from "node:fs";
 import { chmod, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable } from "node:stream";
-import { promisify } from "node:util";
 import {
   type DiffFileEntry,
   MAX_VIDEO_ARTIFACT_BYTES,
@@ -14,9 +13,8 @@ import {
 } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { createIsolatedGitEnv } from "../git/checkpoint.js";
+import { execGit, gitArgs, gitExecutable } from "../git/git-command.js";
 import { detectVerifiedMediaMime } from "./magic-mime.js";
-
-const execFileAsync = promisify(execFile);
 
 const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const LFS_POINTER_PREFIX = Buffer.from("version https://git-lfs.github.com/spec/v1", "utf8");
@@ -268,7 +266,7 @@ export class DiffBlobRegistry {
     const env = createIsolatedGitEnv();
     let byteLength: number;
     try {
-      const { stdout } = await execFileAsync("git", ["cat-file", "-s", oid], {
+      const { stdout } = await execGit(["cat-file", "-s", oid], {
         cwd: resolve(repoPath),
         env,
         timeout: 10_000,
@@ -347,7 +345,8 @@ export class DiffBlobRegistry {
 
   private async readBlobHead(repoPath: string, oid: string, maxBytes: number): Promise<Buffer> {
     return new Promise<Buffer>((resolvePromise, rejectPromise) => {
-      const child = spawn("git", ["cat-file", "blob", oid], {
+      const child = spawn(gitExecutable(), gitArgs(["cat-file", "blob", oid]), {
+        windowsHide: true,
         cwd: repoPath,
         env: createIsolatedGitEnv(),
         stdio: ["ignore", "pipe", "pipe"],
@@ -402,7 +401,8 @@ export class DiffBlobRegistry {
     if (!HEX_OID_RE.test(oid) || /^0+$/.test(oid)) {
       throw new Error(`Invalid Git blob OID: ${blobOid}`);
     }
-    const child = spawn("git", ["cat-file", "blob", oid], {
+    const child = spawn(gitExecutable(), gitArgs(["cat-file", "blob", oid]), {
+      windowsHide: true,
       cwd: resolve(repoPath),
       env: createIsolatedGitEnv(),
       stdio: ["ignore", "pipe", "ignore"],
@@ -543,7 +543,8 @@ export class DiffBlobRegistry {
       let written = 0;
       try {
         await new Promise<void>((resolvePromise, rejectPromise) => {
-          const child = spawn("git", ["cat-file", "blob", oid], {
+          const child = spawn(gitExecutable(), gitArgs(["cat-file", "blob", oid]), {
+            windowsHide: true,
             cwd: repoPath,
             env: createIsolatedGitEnv(),
             stdio: ["ignore", "pipe", "pipe"],
