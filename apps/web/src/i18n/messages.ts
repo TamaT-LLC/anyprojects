@@ -1476,6 +1476,7 @@ export const en = {
   "Paired Hosts List": "Paired Hosts List",
   "Paired Mac Hosts": "Paired Mac Hosts",
   "Paired Macs": "Paired Macs",
+  "Privacy Policy": "Privacy Policy",
   "Paired device: {p0}. Prompts and project changes need a Full-scope token.":
     "Paired device: {p0}. Prompts and project changes need a Full-scope token.",
   "Pairing Token": "Pairing Token",
@@ -3449,6 +3450,7 @@ export const ja = {
   "Paired Hosts List": "ペアリング済みホスト一覧",
   "Paired Mac Hosts": "ペアリング済みの Mac ホスト",
   "Paired Macs": "ペアリング済みの Mac",
+  "Privacy Policy": "プライバシーポリシー",
   "Paired device: {p0}. Prompts and project changes need a Full-scope token.":
     "接続端末は {p0} です。送信やプロジェクトの変更にはフルアクセスのトークンが必要です。",
   "Pairing Token": "ペアリングトークン",

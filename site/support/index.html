@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>サポート · AnyProjects</title>
+<link rel="icon" href="../anyprojects.svg">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="../"><img src="../anyprojects.svg" alt="" width="36" height="36">AnyProjects</a>
+<nav>
+<a href="../support/">サポート</a>
+<a href="../privacy/">プライバシー</a>
+<a href="../en/support/" hreflang="en" lang="en">English</a>
+</nav>
+</header>
+<main>
+<article>
+<div class="kicker">ANYPROJECTS / MOBILE</div>
+<h1>サポート</h1>
+<p>AnyProjects モバイルでは、デスクトップ上で進む AI の作業を確認できます。初めての方はオフラインのデモからお試しください。</p>
+<h2>接続せずに試す</h2>
+<ol>
+<li>初回画面か画面下の「ホスト」で「デモワークスペースを試す」をタップします。アカウント、デスクトップ、カメラ、インターネット接続は不要です。</li>
+<li>「プロジェクト」から acme-shop の Coordinator を開いて質問します。「受信トレイ」でカートのテスト実行を承認・拒否できます。実際のコマンドは実行されません。</li>
+<li>「作業」で Tasks と Context を確認できます。「Cart quantity limit」を開き、「作業」→「変更」で src/cart.ts を選ぶと差分が表示されます。</li>
+<li>「ホスト」→「デモを終了」でペアリングに戻ります。</li>
+</ol>
+<h2>自分のデスクトップにつなぐ</h2>
+<ol>
+<li><a href="https://github.com/TamaT-LLC/anyprojects/releases">デスクトップ版</a>を起動し、「設定と状態」→「リモート接続」で接続経路を有効にします。</li>
+<li>同じ Wi-Fi では LAN 直接接続を選びます。外出先では同じ Tailscale ネットワークに両端末を接続するか、デスクトップで設定した Cloudflare Tunnel を使用します。</li>
+<li>「モバイルアプリをペアリング（QR）」で端末名と権限を設定します。閲覧と承認・拒否には Supervisor、指示の送信には Full を選びます。</li>
+<li>アプリの「ホスト」で「ペアリング用 QR を読み取る」を押し、自分の画面のコードを読み取ります。カメラを使わない場合はリンクまたはコードの貼り付けを選びます。ペアリング情報は他人に渡さないでください。</li>
+</ol>
+<h2>よくある質問</h2>
+<h3>ホストが見つかりません</h3>
+<p>デスクトップが起動中か、同じネットワークから接続できるかを確認してください。iOS ではローカルネットワークへのアクセスを許可します。QR の期限が切れた場合は再発行します。画面に「ペアリング済みの Mac」と表示される場合も、接続先はデスクトップの AnyProjects です。</p>
+<h3>通知が届きません</h3>
+<p>OS の通知許可、ホストのプッシュ通知設定、通知の種類を確認してください。通知には配信サービスと中継の設定が必要です。通知がなくても、接続中は受信トレイを確認できます。</p>
+<h3>端末を紛失しました</h3>
+<p>デスクトップの「リモート接続」で当該端末のアクセスを取り消してください。再接続には新しい QR が必要です。</p>
+<h2>お問い合わせ・不具合の報告</h2>
+<p>TamaT, LLC の <a href="https://github.com/TamaT-LLC/anyprojects/issues">既知の問題</a>を確認し、<a href="https://github.com/TamaT-LLC/anyprojects/issues/new">新しい Issue</a> にアプリのバージョン、OS、再現手順を記載してください。投稿は公開されます。QR、トークン、接続先、コード、個人情報は省いてください。</p>
+</article>
+</main>
+<footer>
+<span>© TamaT, LLC</span>
+<nav>
+<a href="../support/">サポート</a>
+<a href="../privacy/">プライバシー</a>
+<a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a>
+</nav>
+</footer>
+</body>
+</html>

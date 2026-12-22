@@ -13,7 +13,7 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import { t as tr } from "../i18n/index.js";
+import { locale, t as tr } from "../i18n/index.js";
 import {
   DEMO_HOST_ID,
   type MobileHostSummary,
@@ -870,6 +870,18 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                     </div>
                   )}
                 </Show>
+                <a
+                  class="block py-2 text-center text-xs text-sky-300 underline underline-offset-4"
+                  href={
+                    locale() === "ja"
+                      ? "https://tamat-llc.github.io/anyprojects/privacy/"
+                      : "https://tamat-llc.github.io/anyprojects/en/privacy/"
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {tr("Privacy Policy")}
+                </a>
               </div>
             </div>
           </dialog>

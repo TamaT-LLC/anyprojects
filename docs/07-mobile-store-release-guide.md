@@ -2,6 +2,8 @@
 
 # AnyProjects モバイル版のストア申請
 
+[日英の提出キット](./store/play-store-and-app-store.md)に掲載文、審査メモ、データ申告の記入例があります。GitHub Pages 公開後、[プライバシーポリシー](https://tamat-llc.github.io/anyprojects/privacy/)と[サポート](https://tamat-llc.github.io/anyprojects/support/)をログインなしで開けることを確認してください。
+
 ## 審査用の操作手順
 
 Google Play の「アプリのアクセス権」と App Store Connect の「App Review に関する情報」のメモ欄に、次の手順を記入します。英語の申請には[英語版の記入例](./en/07-mobile-store-release-guide.md)を使えます。
@@ -38,13 +40,21 @@ Apple Developer で明示的な App ID `com.tamat.anyprojects.mobile` に Push N
 
 Xcode と CocoaPods を用意し、`pnpm build:ios --sync-only` で同期します。最低対応は iOS 15.5 です。`pnpm build:ios` で端末向け、`pnpm build:ios --simulator` でシミュレーター向けに署名なしでコンパイルします。初版は 0.1.0（1）です。再提出時はビルド番号を増やします。
 
+`build-ios` はランナー上の最新の安定版 Xcode を選び、Xcode と iOS SDK のバージョンを記録します。アーカイブの Privacy Report で、[PrivacyInfo.xcprivacy](../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy) と各 SDK の宣言が実際のデータ収集・API 利用に一致するか確認してください。
+
 ### 署名用の Secrets
 
 GitHub Actions の Secrets に `IOS_CERTIFICATE_BASE64`（p12）、`IOS_CERTIFICATE_PASSWORD`、`IOS_PROVISIONING_PROFILE_BASE64`、`IOS_TEAM_ID` を登録します。`IOS_EXPORT_METHOD` は `app-store-connect` に設定します。既定の `ad-hoc` はストア提出に使えません。
 
+### TestFlight への自動送信
+
+`upload-ios-testflight` は `IOS_EXPORT_METHOD=app-store-connect` で署名済み IPA が生成され、`APPLE_API_KEY_BASE64`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER_ID` が揃っている場合に送信します。非ドラフト指定（`force_draft=false`）では自動送信し、ドラフト指定では手動実行時に `upload_testflight=true` を選んだ場合だけ送信します。
+
+`publish-release` は独立して実行されるため、送信失敗は GitHub Release の公開を止めません。macOS の公証状況によって後から GitHub Release がドラフトになっても、TestFlight の判定には影響しません。
+
 ### アップロードと審査
 
-App Store Connect で同じ Bundle ID のアプリを作成します。署名済み IPA を Transporter で[アップロード](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)するか、`apps/mobile/ios/App/App.xcworkspace` を開いて Archive し、Organizer から配信します。暗号化の輸出コンプライアンスに回答し、TestFlight でデモと実機接続を確認してください。バージョンにビルドを割り当て、画像、説明、サポート URL、プライバシー情報、審査メモを入力して提出します。
+App Store Connect で同じ Bundle ID のアプリを作成します。自動送信を使わない場合は、署名済み IPA を Transporter で[アップロード](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)するか、`apps/mobile/ios/App/App.xcworkspace` を開いて Archive し、Organizer から配信します。暗号化の輸出コンプライアンスに回答し、TestFlight でデモと実機接続を確認してください。バージョンにビルドを割り当て、画像、説明、サポート URL、プライバシー情報、審査メモを入力して提出します。
 
 ## データの申告
 

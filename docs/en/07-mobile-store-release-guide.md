@@ -2,6 +2,8 @@ English | [日本語](../07-mobile-store-release-guide.md)
 
 # Submitting AnyProjects mobile to the stores
 
+The [bilingual submission kit](../store/play-store-and-app-store.md) includes listing copy, review notes and data disclosure examples. After deploying GitHub Pages, check that the [privacy policy](https://tamat-llc.github.io/anyprojects/privacy/) and [support page](https://tamat-llc.github.io/anyprojects/support/) open without signing in. Select English on either page to check the localized version.
+
 ## Reviewer instructions
 
 Use the following in Google Play App access and App Store Connect under App Review Information → Notes.
@@ -38,13 +40,21 @@ Enable Push Notifications and Time Sensitive Notifications for the explicit Appl
 
 Install Xcode and CocoaPods, then run `pnpm build:ios --sync-only`. Minimum deployment is iOS 15.5. Compile unsigned with `pnpm build:ios` for devices or `pnpm build:ios --simulator` for Simulator. The initial version is 0.1.0 (1). Increment the build number for subsequent uploads.
 
+`build-ios` selects the latest stable Xcode installed on the runner and logs the Xcode and iOS SDK versions. Check the archive’s Privacy Report against [PrivacyInfo.xcprivacy](../../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy), SDK declarations, actual data collection and API use.
+
 ### Signing secrets
 
 Set GitHub Actions secrets `IOS_CERTIFICATE_BASE64` (p12), `IOS_CERTIFICATE_PASSWORD`, `IOS_PROVISIONING_PROFILE_BASE64` and `IOS_TEAM_ID`. Set `IOS_EXPORT_METHOD` to `app-store-connect`. The default `ad-hoc` export is ineligible for store submission.
 
+### Automatic TestFlight upload
+
+`upload-ios-testflight` requires a signed IPA exported with `IOS_EXPORT_METHOD=app-store-connect` and all three secrets `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`. Non-draft runs (`force_draft=false`) upload automatically. Draft runs upload only when you select `upload_testflight=true` during manual dispatch.
+
+The independent `publish-release` job can publish a GitHub Release even if the upload fails. A later change to draft status due to macOS notarization does not affect the TestFlight decision.
+
 ### Upload and review
 
-Create an App Store Connect record with the same Bundle ID. [Upload](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/) the signed IPA with Transporter or open `apps/mobile/ios/App/App.xcworkspace`, archive and distribute from Organizer. Answer encryption export compliance questions. Test the demo and paired operation in TestFlight. Assign the build to the version and submit with screenshots, description, support URL, privacy details and review notes.
+Create an App Store Connect record with the same Bundle ID. If you skip automatic upload, [upload](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/) the signed IPA with Transporter or open `apps/mobile/ios/App/App.xcworkspace`, archive and distribute from Organizer. Answer encryption export compliance questions. Test the demo and paired operation in TestFlight. Assign the build to the version and submit with screenshots, description, support URL, privacy details and review notes.
 
 ## Data disclosures
 

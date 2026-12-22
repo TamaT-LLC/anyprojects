@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy Policy · AnyProjects</title>
+<link rel="icon" href="../../anyprojects.svg">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="../"><img src="../../anyprojects.svg" alt="" width="36" height="36">AnyProjects</a>
+<nav>
+<a href="../support/">Support</a>
+<a href="../privacy/">Privacy</a>
+<a href="../../privacy/" hreflang="ja" lang="ja">日本語</a>
+</nav>
+</header>
+<main>
+<article>
+<div class="kicker">ANYPROJECTS / MOBILE</div>
+<h1>Privacy Policy</h1>
+<p>Updated December 22, 2026 · TamaT, LLC</p>
+<p>This policy covers the AnyProjects mobile app operated by TamaT, LLC and its notification relay software. We use no advertising SDKs, do not track you across other companies’ apps or sites, and do not sell personal data.</p>
+<h2>Your desktop connection</h2>
+<p>Conversations, files, diffs and approval actions travel directly between this device and your paired AnyProjects desktop on macOS, Linux or Windows. We use ECDH P-256 for key agreement and AES-256-GCM for end-to-end encryption, including over tunnels. TamaT, LLC does not run a central chat or code storage server.</p>
+<p>Your desktop keeps work history. Network providers may process connection metadata such as IP addresses. Data sent by your desktop to AI services you choose is subject to their settings and policies.</p>
+<h2>What stays on this device</h2>
+<ul>
+<li>The demo runs in memory. Demo messages are never sent to a host or AI service.</li>
+<li>Pairing QR frames are analyzed locally and never uploaded. The decoded connection details are used to authenticate with your desktop.</li>
+<li>Connection settings and device private keys are stored locally. Optional biometric unlock asks the OS to authenticate you using features such as Face ID or Android BiometricPrompt. The app never receives face or fingerprint data.</li>
+</ul>
+<h2>Optional push notifications</h2>
+<p>When enabled, your desktop stores a notification subscription. For delivery, the relay receives an APNs or FCM device token, platform, host ID, notification kind, privacy mode, title and body. It may also receive project and related entity IDs, trust level and an end-to-end encrypted route hint. It requests delivery through Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM).</p>
+<p>Notification titles and bodies are readable by delivery services. Summaries may include commands, work results or reminder notes. Hide details in Notification Privacy Mode to use generic text. The relay processes requests transiently without saving them in a database. To limit abuse it keeps in-memory counters keyed by source IP and a SHA-256 hash of the token. Delivery providers apply their own retention policies.</p>
+<h2>Google SDKs</h2>
+<p>On configured Android builds, <a href="https://firebase.google.com/docs/android/play-data-disclosure">Firebase Cloud Messaging</a> handles installation IDs and delivery tokens and may initialize before you allow notifications. Google ML Kit for QR scanning on <a href="https://developers.google.com/ml-kit/ios-data-disclosure">iOS</a> and <a href="https://developers.google.com/ml-kit/android-data-disclosure">Android</a> may send device and app details, installation identifiers, latency, feature events and errors to Google for diagnostics and usage analytics.</p>
+<h2>Controls and deletion</h2>
+<p>Turn notifications off in Hosts while connected to sync deregistration. You can also silence alerts in OS settings. Select Remove host to delete stored connection details and keys, and revoke the device on your desktop. Failed key deletions are retried on initialization.</p>
+<p>Choose Exit Demo to discard the demo session. Close and reopen the app to start fresh. Uninstalling removes the local app container. Remove hosts first because protected OS storage may persist. Manage desktop history and third-party records separately.</p>
+<h2>Contact</h2>
+<p>For privacy and deletion questions, contact TamaT, LLC through <a href="https://github.com/TamaT-LLC/anyprojects/issues">GitHub Issues</a>. Posts are public. Omit personal information, QR codes, keys and raw logs.</p>
+</article>
+</main>
+<footer>
+<span>© TamaT, LLC</span>
+<nav>
+<a href="../support/">Support</a>
+<a href="../privacy/">Privacy</a>
+<a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a>
+</nav>
+</footer>
+</body>
+</html>

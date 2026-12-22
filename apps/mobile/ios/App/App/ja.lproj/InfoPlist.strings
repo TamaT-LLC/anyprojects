@@ -1,0 +1,3 @@
+"NSLocalNetworkUsageDescription" = "プロジェクトの進捗を確認するため、同じネットワーク上でペアリング済みの AnyProjects デスクトップを探して接続します。";
+"NSCameraUsageDescription" = "デスクトップの AnyProjects に表示された QR コードを読み取り、この端末をペアリングします。";
+"NSFaceIDUsageDescription" = "ペアリング済みの AnyProjects デスクトップへの接続に使う鍵を Face ID でロック解除します。";

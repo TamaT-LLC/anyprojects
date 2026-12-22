@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>プライバシーポリシー · AnyProjects</title>
+<link rel="icon" href="../anyprojects.svg">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="../"><img src="../anyprojects.svg" alt="" width="36" height="36">AnyProjects</a>
+<nav>
+<a href="../support/">サポート</a>
+<a href="../privacy/">プライバシー</a>
+<a href="../en/privacy/" hreflang="en" lang="en">English</a>
+</nav>
+</header>
+<main>
+<article>
+<div class="kicker">ANYPROJECTS / MOBILE</div>
+<h1>プライバシーポリシー</h1>
+<p>2026年12月22日更新 · TamaT, LLC</p>
+<p>この方針は、TamaT, LLC が提供する AnyProjects モバイルアプリと通知の中継処理に適用されます。広告 SDK は使用せず、他社アプリやサイトを横断する追跡も、個人データの販売も行いません。</p>
+<h2>デスクトップとの通信</h2>
+<p>会話、ファイル、コード差分、承認操作は、お使いの端末とペアリングした AnyProjects デスクトップ（macOS、Linux、Windows）の間で直接やりとりします。鍵交換に ECDH P-256、暗号化に AES-256-GCM を使います。トンネルを経由しても両端の間で暗号化を維持します。TamaT, LLC は会話やコードを集約して保存するサーバーを運営していません。</p>
+<p>デスクトップには作業履歴が残ります。接続経路の事業者は IP アドレスなどの通信情報を処理する場合があります。デスクトップから選択した AI サービスに渡る情報には、そのサービスの設定と規約が適用されます。</p>
+<h2>端末内で扱う情報</h2>
+<ul>
+<li>デモの作業内容はメモリ内で処理します。デモで入力した会話をホストや AI サービスに送りません。</li>
+<li>カメラはペアリング用 QR コードの読み取りに使います。画像は端末内で解析し、外部に送信しません。読み取った接続情報を使ってホストを認証します。</li>
+<li>接続設定と端末の秘密鍵は端末内に保存します。生体認証を有効にすると、Face ID や Android の BiometricPrompt などを通じて OS に本人確認を依頼します。アプリは顔や指紋のデータを取得しません。</li>
+</ul>
+<h2>任意のプッシュ通知</h2>
+<p>通知を有効にすると、デスクトップは配信用の登録情報を保存します。配信時には、通知中継サービスが端末トークン（APNs または FCM）、プラットフォーム、ホスト ID、通知の種類、プライバシー設定、件名と本文を受け取り、Apple の APNs または Google の FCM に配信を依頼します。プロジェクトや関連項目の ID、信頼区分、暗号化された接続経路のヒントを含む場合があります。</p>
+<p>通知の件名や本文は中継先でも読めます。要約にはコマンド、作業結果、リマインダーのメモなどが含まれる場合があります。「通知のプライバシー」で詳細を隠すと、汎用文に切り替わります。中継プログラムは通知をデータベースに保存せず、配信のため一時的に処理します。不正利用を防ぐため、送信元 IP アドレスと端末トークンの SHA-256 ハッシュをキーに、メモリ上で送信頻度を制限します。配信事業者の保存期間は各社の方針に従います。</p>
+<h2>Google の SDK</h2>
+<p>Android の <a href="https://firebase.google.com/docs/android/play-data-disclosure">Firebase Cloud Messaging</a> は、設定済みのビルドでインストール ID や通知トークンなどを扱います。通知表示を許可する前に初期化される場合があります。QR 読み取りに使う Google ML Kit（<a href="https://developers.google.com/ml-kit/ios-data-disclosure">iOS</a>・<a href="https://developers.google.com/ml-kit/android-data-disclosure">Android</a>）は、診断と利用分析のため、端末・アプリ情報、インストール識別子、処理時間、機能の利用状況、エラーなどを Google に送信することがあります。</p>
+<h2>停止と削除</h2>
+<p>「ホスト」で通知をオフにし、接続中に登録解除を同期してください。OS の設定でも通知を停止できます。「ホストを削除」で保存した接続情報と鍵の削除を開始し、デスクトップ側でも端末のアクセスを取り消せます。削除に失敗した鍵は次回の初期化時に再試行します。</p>
+<p>デモの作業状態は「デモを終了」で破棄し、アプリを終了して開き直すと新しく始められます。アンインストールでアプリのローカル領域を削除できます。OS の保護領域に情報が残る場合があるため、先にホストを削除してください。デスクトップの履歴や第三者の記録は別途管理してください。</p>
+<h2>お問い合わせ</h2>
+<p>プライバシーや削除に関するお問い合わせは TamaT, LLC の <a href="https://github.com/TamaT-LLC/anyprojects/issues">GitHub Issues</a> へ。公開の場です。個人情報、QR コード、鍵、ログの原文は投稿しないでください。</p>
+</article>
+</main>
+<footer>
+<span>© TamaT, LLC</span>
+<nav>
+<a href="../support/">サポート</a>
+<a href="../privacy/">プライバシー</a>
+<a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a>
+</nav>
+</footer>
+</body>
+</html>
