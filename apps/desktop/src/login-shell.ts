@@ -38,6 +38,7 @@ export function clearLoginShellEnvCache(): void {
 export type EnvLike = Readonly<Record<string, string | undefined>>;
 
 export interface LoginShellEnvOptions {
+  readonly platform?: NodeJS.Platform;
   /** Environment of the current process; defaults to `process.env`. */
   readonly env?: EnvLike;
   /** Overrides `env.SHELL`. */
@@ -205,6 +206,17 @@ export async function resolveLoginShellEnv(
   options: LoginShellEnvOptions = {},
 ): Promise<LoginShellEnvResult> {
   const env = options.env ?? process.env;
+  if ((options.platform ?? process.platform) === "win32") {
+    const normalized = definedEntries(env);
+    let value = normalized["PATH"];
+    for (const key of Object.keys(normalized))
+      if (key.toUpperCase() === "PATH") {
+        value ||= normalized[key];
+        delete normalized[key];
+      }
+    normalized["PATH"] = value || `${env["SystemRoot"] || "C:\\Windows"}\\System32`;
+    return { source: "login_shell", shell: "", env: normalized };
+  }
   const shell = options.shell ?? env["SHELL"] ?? DEFAULT_LOGIN_SHELL;
   if (!isSafeShellPath(shell)) {
     return fallback(shell, env, "invalid_shell");

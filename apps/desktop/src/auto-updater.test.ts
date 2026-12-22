@@ -14,6 +14,7 @@ import {
 import { currentRuntime, stageRuntime } from "./linux-runtime.js";
 import { makeStatus } from "./test-fixtures.js";
 import { DrainSafeUpdateCoordinator } from "./updater.js";
+import { windowsCurrent } from "./windows-runtime.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -370,7 +371,7 @@ function signed(bytes: Buffer) {
     signature: sign(null, bytes, pair.privateKey).toString("base64"),
   });
 }
-async function linuxFixture(image: boolean, externalLink = false, mode = "valid") {
+async function releaseFixture(image: boolean, externalLink = false, mode = "valid", win = false) {
   const dataDir = await fs.mkdtemp(path.join(tmpdir(), "linux-update-"));
   dirs.push(dataDir);
   const root = path.join(dataDir, "AnyProjects");
@@ -378,7 +379,17 @@ async function linuxFixture(image: boolean, externalLink = false, mode = "valid"
   const write = async (dir: string, build: typeof boot) => {
     await bundle(dir, build);
     await fs.rename(path.join(dir, "Contents/Resources"), path.join(dir, "resources"));
-    await fs.writeFile(path.join(dir, "AnyProjects"), "bin", { mode: 0o755 });
+    if (win) {
+      for (const file of [
+        "AnyProjects.exe",
+        "resources/app/native-bin/anyprojects-daemon-host.exe",
+        "resources/app/native-bin/process-shim.exe",
+        "resources/app/node_modules/better-sqlite3/build/Release/better_sqlite3.node",
+      ]) {
+        await fs.mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+        await fs.writeFile(path.join(dir, file), "bin");
+      }
+    } else await fs.writeFile(path.join(dir, "AnyProjects"), "bin", { mode: 0o755 });
   };
   await write(root, boot);
   await fs.writeFile(appImagePath, "old");
@@ -391,7 +402,9 @@ async function linuxFixture(image: boolean, externalLink = false, mode = "valid"
     );
     await stageRuntime(dataDir, root);
   }
-  const asset = `AnyProjects-2.0.0-linux-x64.${image ? "AppImage" : "tar.gz"}`;
+  const asset = win
+    ? "AnyProjects-2.0.0-win32-x64.zip"
+    : `AnyProjects-2.0.0-linux-x64.${image ? "AppImage" : "tar.gz"}`;
   const sums = "SHA256SUMS.txt";
   const digest = createHash("sha256").update("new").digest("hex");
   const fetch = async (input: Parameters<fetchGlobal>[0]) => {
@@ -419,7 +432,7 @@ async function linuxFixture(image: boolean, externalLink = false, mode = "valid"
   };
   const auto = new AutoUpdater(
     {
-      platform: "linux",
+      platform: win ? "win32" : "linux",
       pinnedPublicKeys: mode === "empty" || mode === "current" ? {} : keys,
       ...(mode === "deb" ? { installKind: "deb" as const } : {}),
       arch: "x64",
@@ -451,10 +464,10 @@ async function linuxFixture(image: boolean, externalLink = false, mode = "valid"
     true,
     () => {},
   );
-  return { auto, root, appImagePath };
+  return { auto, root, appImagePath, dataDir };
 }
 it.each([true, false])("Linux 更新と復元 AppImage=%s", async (image) => {
-  const { auto, root, appImagePath } = await linuxFixture(image);
+  const { auto, root, appImagePath } = await releaseFixture(image);
   expect(bundleRoot(path.join(root, "AnyProjects"), "linux")).toBe(root);
   await auto.apply(next.version);
   if (image) {
@@ -470,13 +483,13 @@ it.each([true, false])("Linux 更新と復元 AppImage=%s", async (image) => {
   expect(await fs.readFile(appImagePath, "utf8")).toBe("old");
 });
 it.each([true, false])("Linux 外部リンクを拒否 AppImage=%s", async (image) => {
-  await expect(linuxFixture(image, true)).rejects.toThrow("External bundle symlink");
+  await expect(releaseFixture(image, true)).rejects.toThrow("External bundle symlink");
 });
 
 it.each([true, false])(
   "Linux ダウンロード後の改変を交換前に検出する AppImage=%s",
   async (image) => {
-    const { auto, root, appImagePath } = await linuxFixture(image);
+    const { auto, root, appImagePath } = await releaseFixture(image);
     const base = path.join(path.dirname(root), "updates", next.version);
     const [stage] = await fs.readdir(base);
     const archive = path.join(
@@ -498,7 +511,7 @@ it.each([
   ["readonly", "readonly"],
   ["deb", "apt"],
 ])("Linux の手動更新は定期確認でもエラーや自動適用にならない %s", async (mode, reason) => {
-  const { auto } = await linuxFixture(false, false, mode);
+  const { auto } = await releaseFixture(false, false, mode);
   for (const github of [false, true]) {
     expect(
       await auto.check(
@@ -516,7 +529,7 @@ it.each([
   }
 });
 it("同じ版なら署名鍵の設定がなくても更新を案内しない", async () => {
-  const { auto } = await linuxFixture(false, false, "current");
+  const { auto } = await releaseFixture(false, false, "current");
   expect(auto.version).toBeNull();
   expect(auto.details.manualUpdate).toBeUndefined();
   expect(auto.details.error).toBeNull();
@@ -549,7 +562,7 @@ it("署名鍵の切り替え、失効、改変、別バージョンの再利用�
     expect(check).toThrow("signature");
 });
 it("deb は自己更新せず、apt 差し替え時のみドレインを要求する", async () => {
-  const { auto, root } = await linuxFixture(false, false, "deb");
+  const { auto, root } = await releaseFixture(false, false, "deb");
   expect(auto.details.manualUpdate).toBe("apt");
   await fs.writeFile(path.join(root, "resources/app/package.json"), JSON.stringify(next));
   const check = () =>
@@ -570,4 +583,45 @@ it("deb は自己更新せず、apt 差し替え時のみドレインを要求�
   expect(auto.details.source).toBe("local_bundle");
   expect(auto.details.manualUpdate).toBeUndefined();
   await auto.validate(next.version);
+});
+
+it("Windows は署名検証後に別世代へ昇格しロールバック時にポインタを復元する", async () => {
+  const { auto, root, dataDir } = await releaseFixture(false, false, "valid", true);
+  expect(auto.installKind).toBe("win-portable");
+  await auto.initialize();
+  await auto.apply(next.version);
+  expect(auto.windowsExecutable).toBe(path.join(dataDir, "runtime", "new", "AnyProjects.exe"));
+  expect(await windowsCurrent(dataDir)).toMatchObject({ buildId: "new", previousBuildId: "old" });
+  expect(await readBuild(root, systemIO, "win32")).toEqual(boot);
+  await fs.writeFile(path.join(root, "unins000.exe"), "installer");
+  const older = new AutoUpdater({
+    root,
+    dataDir,
+    platform: "win32",
+    arch: "x64",
+    boot,
+    repo: "test/repo",
+  });
+  expect(older.installKind).toBe("win-installer");
+  await older.initialize();
+  expect(older.windowsExecutable).toBe(auto.windowsExecutable);
+  await auto.rollback();
+  expect(await windowsCurrent(dataDir)).toMatchObject({ buildId: "old" });
+});
+it.each(["missing", "empty", "invalid"])("Windows は未検証の更新を適用しない %s", async (mode) => {
+  const { auto, dataDir } = await releaseFixture(false, false, mode, true);
+  expect(auto.details.manualUpdate).toBe("signature");
+  await expect(auto.apply(next.version)).rejects.toThrow("signature");
+  expect(await windowsCurrent(dataDir)).toBeNull();
+});
+
+it("Windows で検証後に変更された ZIP をドレイン後に拒否する", async () => {
+  const { auto, dataDir } = await releaseFixture(false, false, "valid", true);
+  await auto.initialize();
+  const base = path.join(dataDir, "updates", next.version);
+  const [stage] = await fs.readdir(base);
+  if (!stage) throw new Error("Missing stage");
+  await fs.writeFile(path.join(base, stage, "AnyProjects-2.0.0-win32-x64.zip"), "tampered");
+  await expect(auto.apply(next.version)).rejects.toThrow("SHA256 mismatch");
+  expect((await windowsCurrent(dataDir))?.buildId).toBe(boot.buildId);
 });

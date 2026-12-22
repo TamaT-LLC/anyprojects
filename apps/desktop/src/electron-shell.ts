@@ -65,6 +65,8 @@ import {
   type UpdateProgress,
   type UpdateResult,
 } from "./updater.js";
+import { WindowsDaemonManager } from "./windows-daemon.js";
+import { windowsControlPath } from "./windows-endpoints.js";
 
 /**
  * Electron main-process wiring. Every Electron API is reached through the structural
@@ -345,6 +347,12 @@ export class AnyProjectsDesktopShell {
     }
     // 更新処理中の別インスタンスが保持する退避版を消さないよう、ロック取得後に初期化する。
     await this.options.auto?.initialize();
+    const next = this.options.auto?.windowsExecutable;
+    if (next && app.relaunch) {
+      app.relaunch({ execPath: next, args: [] });
+      app.quit();
+      return false;
+    }
     await app.whenReady();
 
     if (this.options.localeFile) {
@@ -602,7 +610,12 @@ export class AnyProjectsDesktopShell {
       this.setUpdateState({ kind: "none" });
       this.logger.info(`updated daemon to v${version}`);
       if (relaunch) {
-        const image = process.platform === "linux" ? process.env["APPIMAGE"] : undefined;
+        const image =
+          process.platform === "win32"
+            ? auto?.windowsExecutable
+            : process.platform === "linux"
+              ? process.env["APPIMAGE"]
+              : undefined;
         if (image) this.options.host.app.relaunch?.({ execPath: image, args: [] });
         else this.options.host.app.relaunch?.();
         await this.quitUi();
@@ -1456,7 +1469,7 @@ export interface CreateDesktopShellOptions {
 export interface DesktopShellComponents {
   readonly shell: AnyProjectsDesktopShell;
   readonly control: ControlClient;
-  readonly launchd: LaunchdAgentManager | LinuxDaemonManager;
+  readonly launchd: LaunchdAgentManager | LinuxDaemonManager | WindowsDaemonManager;
   readonly updater: DrainSafeUpdateCoordinator;
   readonly service: DaemonServiceController;
   readonly hostStore: DesktopHostStore;
@@ -1484,10 +1497,13 @@ export function createAnyProjectsDesktopShell(
   const control = new ControlClient({
     dataDir,
     socketPath: paths.controlSocketPath,
-    ...(process.platform === "linux"
+    ...(process.platform === "linux" || process.platform === "win32"
       ? {
           createSocket: (fallback: string) => {
-            const target = linuxControlPath(dataDir, env["XDG_RUNTIME_DIR"], options.uid, fallback);
+            const target =
+              process.platform === "win32"
+                ? windowsControlPath(dataDir)
+                : linuxControlPath(dataDir, env["XDG_RUNTIME_DIR"], options.uid, fallback);
             return target ? createConnection(target) : null;
           },
         }
@@ -1509,7 +1525,9 @@ export function createAnyProjectsDesktopShell(
             ? env["APPDIR"] || path.dirname(options.electronExecutablePath)
             : undefined,
         )
-      : new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath });
+      : process.platform === "win32"
+        ? new WindowsDaemonManager(control)
+        : new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath });
   const buildLaunchConfig = async (): Promise<LaunchAgentConfig> => ({
     electronExecutablePath: options.electronExecutablePath,
     serverEntryPath: options.serverEntryPath,
@@ -1521,7 +1539,7 @@ export function createAnyProjectsDesktopShell(
     extraEnv: { ...daemonEnv, ...options.extraDaemonEnv },
   });
   const service =
-    manager instanceof LinuxDaemonManager
+    manager instanceof LinuxDaemonManager || manager instanceof WindowsDaemonManager
       ? manager
       : createLaunchdServiceController({
           manager,

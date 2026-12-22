@@ -54,6 +54,7 @@ export const runCommand: CommandRunner = (command, args, options = {}) =>
   new Promise((resolve, reject) => {
     const useProcessGroup = options.killProcessGroup === true && process.platform !== "win32";
     const child = spawn(command, [...args], {
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       ...(useProcessGroup ? { detached: true } : {}),
       ...(options.env ? { env: { ...options.env } } : {}),

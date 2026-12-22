@@ -1,0 +1,158 @@
+import * as fs from "node:fs/promises";
+import path from "node:path";
+import { compareSemver, semver } from "./version.js";
+
+interface Pointer {
+  version: 1;
+  buildId: string;
+  appVersion: string;
+  runtimeDir: string;
+  previousBuildId?: string;
+  updatedAt: number;
+}
+const validId = /^(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$)[a-z0-9][a-z0-9_-]{0,127}$/i;
+const baseDir = (dataDir: string) => path.join(dataDir, "runtime");
+async function metadata(root: string) {
+  if (!(await fs.lstat(root)).isDirectory()) throw new Error("Invalid runtime directory");
+  const { buildId, version } = JSON.parse(
+    await fs.readFile(path.join(root, "resources/app/package.json"), "utf8"),
+  );
+  if (typeof buildId !== "string" || !validId.test(buildId) || typeof version !== "string")
+    throw new Error("Invalid Windows runtime");
+  semver(version);
+  for (const file of [
+    "AnyProjects.exe",
+    "resources/app/server/cli.js",
+    "resources/app/desktop/main.js",
+    "resources/app/native-bin/anyprojects-daemon-host.exe",
+  ]) {
+    if (!(await fs.lstat(path.join(root, file))).isFile())
+      throw new Error("Incomplete Windows runtime");
+  }
+  return { buildId, appVersion: version };
+}
+export async function windowsCurrent(dataDir: string): Promise<Pointer | null> {
+  const base = baseDir(dataDir);
+  const raw = await fs
+    .readFile(path.join(base, "current.json"), "utf8")
+    .catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    });
+  if (raw === null) return null;
+  const p: Pointer = JSON.parse(raw);
+  if (
+    p.version !== 1 ||
+    typeof p.buildId !== "string" ||
+    !validId.test(p.buildId) ||
+    (p.previousBuildId !== undefined &&
+      (typeof p.previousBuildId !== "string" || !validId.test(p.previousBuildId))) ||
+    !Number.isSafeInteger(p.updatedAt) ||
+    p.runtimeDir !== path.join(base, p.buildId)
+  )
+    throw new Error("Invalid Windows runtime pointer");
+  const actual = await metadata(p.runtimeDir);
+  if (actual.buildId !== p.buildId || actual.appVersion !== p.appVersion)
+    throw new Error("Windows runtime mismatch");
+  return p;
+}
+async function publish(dataDir: string, p: Pointer) {
+  const base = baseDir(dataDir);
+  const tmp = await fs.mkdtemp(path.join(base, ".switch-"));
+  try {
+    const file = path.join(tmp, "current.json.tmp");
+    await fs.writeFile(file, JSON.stringify(p), { flag: "wx" });
+    await fs.rename(file, path.join(base, "current.json"));
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+export async function collectWindowsRuntimes(
+  dataDir: string,
+  current: Pointer,
+  activeDaemonBuildId?: string,
+  remove = fs.rm,
+) {
+  const keep = new Set(
+    [current.buildId, current.previousBuildId, activeDaemonBuildId].map((id) => id?.toLowerCase()),
+  );
+  const base = baseDir(dataDir);
+  for (const item of await fs.readdir(base, { withFileTypes: true })) {
+    if (!item.isDirectory() || !validId.test(item.name) || keep.has(item.name.toLowerCase()))
+      continue;
+    try {
+      await remove(path.join(base, item.name), { recursive: true, force: true });
+    } catch (e) {
+      if (
+        !["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes((e as NodeJS.ErrnoException).code ?? "")
+      )
+        throw e;
+    }
+  }
+}
+
+// 呼び出し元は Electron の単一起動ロックを保持する。更新失敗時のみ明示的に旧版へ戻す。
+export async function stageWindowsRuntime(dataDir: string, source: string, expectedId?: string) {
+  const base = baseDir(dataDir);
+  await fs.mkdir(base, { recursive: true });
+  if (!(await fs.lstat(base)).isDirectory()) throw new Error("Invalid runtime root");
+  const previous = await windowsCurrent(dataDir);
+  const build = await metadata(source);
+  if (expectedId && build.buildId !== expectedId) throw new Error("Unexpected release build");
+  if (previous && compareSemver(build.appVersion, previous.appVersion) <= 0) {
+    if (expectedId) throw new Error("Newer runtime already installed");
+
+    return previous;
+  }
+  const runtimeDir = path.join(base, build.buildId);
+  if (path.resolve(source) !== path.resolve(runtimeDir)) {
+    const relative = path.relative(source, base);
+    if (
+      !relative ||
+      (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`))
+    )
+      throw new Error("Runtime directory inside application");
+    const tmp = await fs.mkdtemp(path.join(base, ".stage-"));
+    try {
+      await fs.cp(source, tmp, {
+        recursive: true,
+        filter: async (file) => {
+          if ((await fs.lstat(file)).isSymbolicLink())
+            throw new Error("Unexpected Windows runtime link");
+          return true;
+        },
+      });
+      try {
+        await fs.rename(tmp, runtimeDir);
+      } catch (e) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM"].includes((e as NodeJS.ErrnoException).code ?? ""))
+          throw e;
+        // 署名検証済みの更新では既存の同名ディレクトリを信用しない。
+        if (expectedId) throw e;
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  }
+  const actual = await metadata(runtimeDir);
+  if (actual.buildId !== build.buildId || actual.appVersion !== build.appVersion)
+    throw new Error("Unexpected runtime generation");
+  const current: Pointer = {
+    version: 1,
+    ...build,
+    runtimeDir,
+    updatedAt: Date.now(),
+    ...(previous ? { previousBuildId: previous.buildId } : {}),
+  };
+  await publish(dataDir, current);
+  return current;
+}
+export async function restoreWindowsRuntime(dataDir: string, failed: string) {
+  const p = await windowsCurrent(dataDir);
+  if (!p?.previousBuildId || p.buildId !== failed || !validId.test(p.previousBuildId))
+    throw new Error("Rollback unavailable");
+  const runtimeDir = path.join(baseDir(dataDir), p.previousBuildId);
+  const build = await metadata(runtimeDir);
+  if (build.buildId !== p.previousBuildId) throw new Error("Rollback mismatch");
+  await publish(dataDir, { version: 1, ...build, runtimeDir, updatedAt: Date.now() });
+}
