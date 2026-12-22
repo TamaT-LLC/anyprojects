@@ -12,14 +12,24 @@ interface Pointer {
 }
 const validId = /^(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$)[a-z0-9][a-z0-9_-]{0,127}$/i;
 const baseDir = (dataDir: string) => path.join(dataDir, "runtime");
+class RuntimeValidationError extends Error {}
+
+function validateVersion(version: string) {
+  try {
+    semver(version);
+  } catch (cause) {
+    throw new RuntimeValidationError("Invalid runtime version", { cause });
+  }
+}
+
 async function metadata(root: string) {
-  if (!(await fs.lstat(root)).isDirectory()) throw new Error("Invalid runtime directory");
-  const { buildId, version } = JSON.parse(
-    await fs.readFile(path.join(root, "resources/app/package.json"), "utf8"),
-  );
+  if (!(await fs.lstat(root)).isDirectory())
+    throw new RuntimeValidationError("Invalid runtime directory");
+  const { buildId, version } =
+    JSON.parse(await fs.readFile(path.join(root, "resources/app/package.json"), "utf8")) ?? {};
   if (typeof buildId !== "string" || !validId.test(buildId) || typeof version !== "string")
-    throw new Error("Invalid Windows runtime");
-  semver(version);
+    throw new RuntimeValidationError("Invalid Windows runtime");
+  validateVersion(version);
   for (const file of [
     "AnyProjects.exe",
     "resources/app/server/cli.js",
@@ -28,13 +38,15 @@ async function metadata(root: string) {
   ]) {
     const target = path.join(root, file);
     const info = await fs.lstat(target);
-    if (!info.isFile() || info.size === 0) throw new Error("Incomplete Windows runtime");
+    if (!info.isFile() || info.size === 0)
+      throw new RuntimeValidationError("Incomplete Windows runtime");
     if (file.endsWith(".exe")) {
       const handle = await fs.open(target, "r");
       try {
         const magic = Buffer.alloc(2);
         await handle.read(magic);
-        if (magic.toString("hex") !== "4d5a") throw new Error("Invalid Windows executable");
+        if (magic.toString("hex") !== "4d5a")
+          throw new RuntimeValidationError("Invalid Windows executable");
       } finally {
         await handle.close();
       }
@@ -53,7 +65,7 @@ async function readPointer(dataDir: string): Promise<Pointer | null> {
   if (raw === null) return null;
   const p: Pointer = JSON.parse(raw);
   if (
-    p.version !== 1 ||
+    p?.version !== 1 ||
     typeof p.appVersion !== "string" ||
     typeof p.buildId !== "string" ||
     !validId.test(p.buildId) ||
@@ -62,9 +74,17 @@ async function readPointer(dataDir: string): Promise<Pointer | null> {
     !Number.isSafeInteger(p.updatedAt) ||
     p.runtimeDir !== path.join(base, p.buildId)
   )
-    throw new Error("Invalid Windows runtime pointer");
-  semver(p.appVersion);
+    throw new RuntimeValidationError("Invalid Windows runtime pointer");
+  validateVersion(p.appVersion);
   return p;
+}
+
+// JSON・スキーマ・実行ファイルの検証失敗と、欠損・種別不一致だけを復旧対象にする。
+function isStructuralDamage(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === undefined)
+    return error instanceof SyntaxError || error instanceof RuntimeValidationError;
+  return code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR";
 }
 
 async function matchesBuild(dir: string, build: Pick<Pointer, "buildId" | "appVersion">) {
@@ -72,8 +92,7 @@ async function matchesBuild(dir: string, build: Pick<Pointer, "buildId" | "appVe
     const actual = await metadata(dir);
     return actual.buildId === build.buildId && actual.appVersion === build.appVersion;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code && code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    if (!isStructuralDamage(error)) throw error;
     return false;
   }
 }
@@ -131,16 +150,16 @@ export async function stageWindowsRuntime(dataDir: string, source: string, expec
   // 起動時だけ破損を復旧する。通常の参照やロールバックでは検証を緩めない。
   let previous: Pointer | null = null;
   let repair: Pointer | null = null;
-  try {
-    const pointer = await readPointer(dataDir);
-    if (pointer) {
-      if (await matchesBuild(pointer.runtimeDir, pointer)) previous = pointer;
-      else if (pointer.buildId === build.buildId && pointer.appVersion === build.appVersion)
-        repair = pointer;
-      else console.warn("Windows の現行世代が破損しているため配布物から復旧します");
-    }
-  } catch (error) {
-    console.warn("Windows の現行世代を読み込めないため配布物から復旧します", error);
+  const pointer = await readPointer(dataDir).catch((error: unknown) => {
+    if (!isStructuralDamage(error)) throw error;
+    console.warn("Windows の現行世代の記録が破損しているため配布物から復旧します", error);
+    return null;
+  });
+  if (pointer) {
+    if (await matchesBuild(pointer.runtimeDir, pointer)) previous = pointer;
+    else if (pointer.buildId === build.buildId && pointer.appVersion === build.appVersion)
+      repair = pointer;
+    else console.warn("Windows の現行世代が破損しているため配布物から復旧します");
   }
   if (previous) {
     if (compareSemver(build.appVersion, previous.appVersion) <= 0) {

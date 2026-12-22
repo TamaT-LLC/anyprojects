@@ -81,7 +81,7 @@ function rebuildSqlite(tmp, arch) {
   ];
   const gyp = process.env.npm_config_node_gyp;
   if (gyp) execFileSync(process.execPath, [gyp, ...args], { cwd, stdio: "inherit" });
-  else run("pnpm", "--dir", cwd, "dlx", "node-gyp@^12.1.0", ...args);
+  else run("pnpm", "--dir", cwd, "dlx", "node-gyp@12.1.0", ...args);
   return path.join(cwd, "build/Release/better_sqlite3.node");
 }
 export function buildHost(tmp) {

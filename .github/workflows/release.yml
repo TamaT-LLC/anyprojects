@@ -338,7 +338,7 @@ jobs:
       - name: Windows のネイティブビルド環境を設定
         shell: pwsh
         run: |
-          npm install -g "node-gyp@^12.1.0"
+          npm install -g "node-gyp@12.1.0"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $gyp = Join-Path (npm root -g) "node-gyp/bin/node-gyp.js"
           if (!(Test-Path $gyp)) { throw "Missing node-gyp" }

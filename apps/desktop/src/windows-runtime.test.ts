@@ -4,6 +4,8 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { collectWindowsRuntimes, stageWindowsRuntime, windowsCurrent } from "./windows-runtime.js";
 
+vi.mock("node:fs/promises", async (importOriginal) => ({ ...(await importOriginal<typeof fs>()) }));
+
 async function fixture(data: string) {
   const source = path.join(data, "source");
   for (const file of [
@@ -62,7 +64,7 @@ it("世代の巻き戻しを防ぎ、使用中の世代を保護してロック�
   }
 });
 
-it.each(["missing", "broken", "mismatch"])(
+it.each(["missing", "broken", "mismatch", "directory"])(
   "破損した同一世代を配布物から再構築する %s",
   async (mode) => {
     const data = await fs.mkdtemp(path.join(tmpdir(), "runtime-repair-"));
@@ -75,8 +77,10 @@ it.each(["missing", "broken", "mismatch"])(
       const current = await stage(2);
       await expect(fs.stat(path.join(dir, "incomplete"))).rejects.toMatchObject({ code: "ENOENT" });
       const manifest = path.join(dir, "resources/app/package.json");
-      if (mode === "missing") await fs.unlink(manifest);
-      else
+      if (mode === "missing" || mode === "directory") {
+        await fs.unlink(manifest);
+        if (mode === "directory") await fs.mkdir(manifest);
+      } else
         await fs.writeFile(
           manifest,
           mode === "broken" ? "{" : JSON.stringify({ buildId: "wrong", version: "2.0.0" }),
@@ -124,6 +128,47 @@ it.each(["manifest", "missing-exe", "corrupt-exe", "pointer", "missing-pointer",
       expect(recovered.previousBuildId).toBeUndefined();
       expect(await windowsCurrent(data)).toEqual(recovered);
       expect(JSON.parse(await fs.readFile(pointer, "utf8"))).toEqual(recovered);
+    } finally {
+      await fs.rm(data, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(["EACCES", "EBUSY", "EPERM", "EIO", "EMFILE", undefined])(
+  "現行世代の読み取りで %s が発生したら旧版を配置せず元のエラーを返す",
+  async (code) => {
+    const data = await fs.mkdtemp(path.join(tmpdir(), "runtime-io-"));
+    try {
+      const stage = await fixture(data);
+      const current = await stage(2);
+      const base = path.join(data, "runtime");
+      const pointer = path.join(base, "current.json");
+      const original = await fs.readFile(pointer, "utf8");
+      const readFile = fs.readFile;
+      for (const blocked of [
+        pointer,
+        path.join(current.runtimeDir, "resources/app/package.json"),
+      ]) {
+        const failure = Object.assign(new Error(code ?? "unknown read failure"), { code });
+        const spy = vi.spyOn(fs, "readFile").mockImplementation(async (file, options) => {
+          if (file === blocked) throw failure;
+          return readFile(file, options);
+        });
+        const rename = vi.spyOn(fs, "rename");
+        const remove = vi.spyOn(fs, "rm");
+        try {
+          await expect(stage(1)).rejects.toBe(failure);
+          expect(rename).not.toHaveBeenCalled();
+          expect(remove).not.toHaveBeenCalled();
+        } finally {
+          rename.mockRestore();
+          remove.mockRestore();
+          spy.mockRestore();
+        }
+        expect(await fs.readFile(pointer, "utf8")).toBe(original);
+        expect(await windowsCurrent(data)).toEqual(current);
+        expect((await fs.readdir(base)).sort()).toEqual(["current.json", "id2"]);
+      }
     } finally {
       await fs.rm(data, { recursive: true, force: true });
     }
