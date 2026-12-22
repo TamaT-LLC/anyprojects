@@ -191,4 +191,259 @@ describe("WsGateway subscribe requestId echo and broadcast cache isolation", () 
     ) as Extract<ServerFrame, { t: "snapshot" }>;
     expect(withReqAfterCache.requestId).toBe("req-after-cache");
   });
+
+  it("omits archived thread history on excludeArchivedHistory subscribe and serves it on demand via requestThreadHistory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ap-ws-arch-hist-"));
+    dirs.push(dir);
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db);
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink });
+    const gateway = new WsGateway({
+      dataDir: dir,
+      epoch: "test-epoch-arch",
+      mainDb: db,
+      commandQueue: queue,
+      port: 0,
+      localWsToken: "apl_test_archived_history_01",
+    });
+    cleanups.push(async () => {
+      await gateway.close();
+      db.close();
+    });
+
+    await queue.enqueueClientCommand("cmd-create-proj", {
+      type: "CreateProject",
+      name: "Arch Test",
+      rootPath: dir,
+    });
+    const projId = Object.keys(queue.getState().projects)[0];
+    if (!projId) throw new Error("Expected created project");
+    const coord = Object.values(queue.getState().threads).find((t) => t.role === "coordinator");
+    if (!coord) throw new Error("Expected coordinator thread");
+
+    const workerRes = await queue.enqueueClientCommand("cmd-create-worker", {
+      type: "CreateThread",
+      projectId: projId,
+      role: "worker",
+      title: "Archived Worker",
+    });
+    const worker = Object.values(workerRes.state.threads).find((t) => t.role === "worker");
+    if (!worker) throw new Error("Expected worker thread");
+
+    await queue.enqueueClientCommand("cmd-send-coord", {
+      type: "SendPrompt",
+      projectId: projId,
+      threadId: coord.id,
+      userMessageId: "msg-coord-1",
+      text: "Hello coordinator",
+    });
+    await queue.enqueueClientCommand("cmd-send-worker", {
+      type: "SendPrompt",
+      projectId: projId,
+      threadId: worker.id,
+      userMessageId: "msg-worker-1",
+      text: "Hello archived worker",
+    });
+    const workerTurn = Object.values(queue.getState().turns).find(
+      (tu) => tu.threadId === worker.id,
+    );
+    if (!workerTurn) throw new Error("Expected worker turn");
+    await queue.enqueueClientCommand("cmd-cancel-worker", {
+      type: "CancelTurn",
+      projectId: projId,
+      threadId: worker.id,
+      turnId: workerTurn.id,
+    });
+    await queue.enqueueClientCommand("cmd-archive-worker", {
+      type: "ArchiveWorkers",
+      projectId: projId,
+      threadIds: [worker.id],
+    });
+
+    // Direct MainDb check: legacy snapshot keeps archived history; compact omits it unless included
+    const fullSnap = db.readWorkspaceSnapshot(projId);
+    expect(fullSnap.state.timeline[worker.id]).toContain("msg-worker-1");
+    expect(fullSnap.state.omittedHistoryThreadIds).toBeUndefined();
+
+    const compactSnap = db.readWorkspaceSnapshot(projId, undefined, undefined, {
+      excludeArchivedHistory: true,
+    });
+    expect(compactSnap.state.timeline[coord.id]).toContain("msg-coord-1");
+    expect(compactSnap.state.timeline[worker.id]).toEqual([]);
+    expect(compactSnap.state.items["msg-worker-1"]).toBeUndefined();
+    expect(compactSnap.state.omittedHistoryThreadIds).toEqual([worker.id]);
+
+    const compactWithLive = db.readWorkspaceSnapshot(projId, undefined, undefined, {
+      excludeArchivedHistory: true,
+      includeThreadIds: new Set([worker.id]),
+    });
+    expect(compactWithLive.state.timeline[worker.id]).toContain("msg-worker-1");
+    expect(compactWithLive.state.omittedHistoryThreadIds).toBeUndefined();
+
+    // End-to-end WS check: compact subscribe omits archived worker, requestThreadHistory hydrates it
+    const { port } = await gateway.start();
+    const client = await TestWsClient.connect(`ws://127.0.0.1:${port}/ws`, {
+      headers: { [LOCAL_WS_TOKEN_HEADER]: "apl_test_archived_history_01" },
+    });
+    cleanups.push(() => client.close());
+
+    client.send({
+      t: "subscribe",
+      projectId: projId,
+      liveThreads: [coord.id],
+      excludeArchivedHistory: true,
+    });
+    const wsSnap = await client.waitFor((f) => f.t === "snapshot");
+    if (wsSnap.t !== "snapshot") throw new Error("Expected snapshot frame");
+    expect(wsSnap.state.omittedHistoryThreadIds).toEqual([worker.id]);
+    expect(wsSnap.state.items["msg-worker-1"]).toBeUndefined();
+    expect(wsSnap.state.items["msg-coord-1"]).toBeDefined();
+
+    client.send({
+      t: "requestThreadHistory",
+      requestId: "req-arch-1",
+      threadId: worker.id,
+    });
+    const histFrame = await client.waitFor(
+      (f) => f.t === "threadHistory" && f.requestId === "req-arch-1",
+    );
+    if (histFrame.t !== "threadHistory") throw new Error("Expected threadHistory frame");
+    expect(histFrame.threadId).toBe(worker.id);
+    expect(histFrame.timeline).toContain("msg-worker-1");
+    expect(histFrame.items["msg-worker-1"]).toMatchObject({ text: "Hello archived worker" });
+
+    // Broadcast frame cache isolation: compact local frames are cached separately from full frames,
+    // and never cached when includeThreadIds contains an archived thread.
+    const broadcastCache = {
+      dbSnapshots: new Map(),
+      compactDbSnapshots: new Map(),
+      localDirectFrames: new Map<string, string>(),
+      compactLocalDirectFrames: new Map<string, string>(),
+    };
+    const localClient = {
+      ws: {} as WebSocket,
+      subscribed: true,
+      excludeArchivedHistory: true,
+      projectId: projId,
+      liveThreads: new Set<string>([coord.id]),
+      lastSentSeq: 0,
+      sentOff: new Map<string, number>(),
+      authContext: { mode: "local" as const, scope: "local" as const },
+      deliveryTransport: "local" as const,
+    };
+    const buildFrame = (
+      gateway as unknown as {
+        buildSerializedSnapshotFrame: (
+          c: typeof localClient,
+          projectId: string,
+          redirectedFrom: string | undefined,
+          snapshotCache?: typeof broadcastCache,
+          requestId?: string,
+          excludeArchivedHistory?: boolean,
+          includeThreadIds?: ReadonlySet<string>,
+        ) => { readonly json: string };
+      }
+    ).buildSerializedSnapshotFrame.bind(gateway);
+
+    const compactRes1 = buildFrame(
+      localClient,
+      projId,
+      undefined,
+      broadcastCache,
+      undefined,
+      true,
+      new Set([coord.id]),
+    );
+    expect(broadcastCache.compactLocalDirectFrames.size).toBe(1);
+    expect(broadcastCache.localDirectFrames.size).toBe(0);
+    const compactRes2 = buildFrame(
+      localClient,
+      projId,
+      undefined,
+      broadcastCache,
+      undefined,
+      true,
+      new Set([coord.id]),
+    );
+    expect(compactRes2.json).toBe(compactRes1.json);
+
+    // Requesting an archived thread in includeThreadIds bypasses compactLocalDirectFrames
+    const withArchivedRes = JSON.parse(
+      buildFrame(
+        localClient,
+        projId,
+        undefined,
+        broadcastCache,
+        undefined,
+        true,
+        new Set([worker.id]),
+      ).json,
+    ) as Extract<ServerFrame, { t: "snapshot" }>;
+    expect(withArchivedRes.state.items["msg-worker-1"]).toBeDefined();
+    expect(
+      (
+        JSON.parse(broadcastCache.compactLocalDirectFrames.get(projId) ?? "{}") as Extract<
+          ServerFrame,
+          { t: "snapshot" }
+        >
+      ).state.items["msg-worker-1"],
+    ).toBeUndefined();
+
+    // Gap-recovery snapshot in handleCommittedCommand must preserve excludeArchivedHistory
+    // while hydrating archived threads present in client.liveThreads.
+    const clientWithArchivedLive = await TestWsClient.connect(`ws://127.0.0.1:${port}/ws`, {
+      headers: { [LOCAL_WS_TOKEN_HEADER]: "apl_test_archived_history_01" },
+    });
+    cleanups.push(() => clientWithArchivedLive.close());
+    clientWithArchivedLive.send({
+      t: "subscribe",
+      projectId: projId,
+      liveThreads: [worker.id],
+      excludeArchivedHistory: true,
+    });
+    const initArchLiveSnap = await clientWithArchivedLive.waitFor((f) => f.t === "snapshot");
+    if (initArchLiveSnap.t !== "snapshot") throw new Error("Expected initial snapshot");
+    expect(initArchLiveSnap.state.items["msg-worker-1"]).toBeDefined();
+
+    const coordTurn = Object.values(queue.getState().turns).find((tu) => tu.threadId === coord.id);
+    if (coordTurn) {
+      await queue.enqueueClientCommand("cmd-cancel-coord-gap", {
+        type: "CancelTurn",
+        projectId: projId,
+        threadId: coord.id,
+        turnId: coordTurn.id,
+      });
+    }
+
+    // Rewind lastSentSeq on both subscribed clients so the next commit triggers gap recovery.
+    const subscribedClients = (
+      gateway as unknown as { readonly subscribedClients: Set<{ lastSentSeq: number }> }
+    ).subscribedClients;
+    expect(subscribedClients.size).toBe(2);
+    for (const sub of subscribedClients) {
+      sub.lastSentSeq = 0;
+    }
+
+    await queue.enqueueClientCommand("cmd-send-coord-gap", {
+      type: "SendPrompt",
+      projectId: projId,
+      threadId: coord.id,
+      userMessageId: "msg-coord-gap",
+      text: "Trigger gap recovery",
+    });
+
+    const gapSnapCompact = await client.waitFor(
+      (f) => f.t === "snapshot" && f.state.items["msg-coord-gap"] !== undefined,
+    );
+    if (gapSnapCompact.t !== "snapshot") throw new Error("Expected compact gap snapshot");
+    expect(gapSnapCompact.state.omittedHistoryThreadIds).toEqual([worker.id]);
+    expect(gapSnapCompact.state.items["msg-worker-1"]).toBeUndefined();
+
+    const gapSnapWithLive = await clientWithArchivedLive.waitFor(
+      (f) => f.t === "snapshot" && f.state.items["msg-coord-gap"] !== undefined,
+    );
+    if (gapSnapWithLive.t !== "snapshot") throw new Error("Expected live-archived gap snapshot");
+    expect(gapSnapWithLive.state.omittedHistoryThreadIds).toBeUndefined();
+    expect(gapSnapWithLive.state.items["msg-worker-1"]).toBeDefined();
+  });
 });

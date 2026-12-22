@@ -1646,4 +1646,83 @@ describe("Native repository directory picker", () => {
     expect(socket.sent.filter((f) => f.t === "requestPickRepositoryDirectories")).toHaveLength(0);
     client.dispose();
   });
+
+  it("supports excludeArchivedHistory subscribe flag and on-demand requestThreadHistory hydration", () => {
+    const socket = new MockWebSocket("ws://127.0.0.1:43120/ws");
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const client = createWorkspaceWsClient({
+      url: "ws://127.0.0.1:43120/ws",
+      store,
+      initialProjectId: "proj-compact",
+      createSocket: () => socket,
+      excludeArchivedHistory: true,
+    });
+    socket.simulateOpen();
+
+    expect(socket.sent.find((f) => f.t === "subscribe")).toEqual({
+      t: "subscribe",
+      projectId: "proj-compact",
+      liveThreads: [],
+      excludeArchivedHistory: true,
+    });
+
+    socket.simulateMessage({
+      t: "snapshot",
+      epoch: "ep-compact",
+      seq: 5,
+      state: {
+        projectId: "proj-compact",
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: { "th-arch": [] },
+        items: {},
+        omittedHistoryThreadIds: ["th-arch"],
+      },
+    });
+    expect(store.state.omittedHistoryThreads["th-arch"]).toBe(true);
+    const versionBefore = store.timelineVersion();
+
+    // Deduplicates concurrent requests for the same archived thread
+    expect(client.requestThreadHistory("th-arch")).toBe(true);
+    expect(client.requestThreadHistory("th-arch")).toBe(false);
+    expect(store.state.loadingThreadHistory["th-arch"]).toBe(true);
+
+    const histReq = socket.sent.find((f) => f.t === "requestThreadHistory");
+    if (histReq?.t !== "requestThreadHistory") {
+      throw new Error("Expected requestThreadHistory frame");
+    }
+    expect(histReq.threadId).toBe("th-arch");
+
+    socket.simulateMessage({
+      t: "threadHistory",
+      requestId: histReq.requestId,
+      threadId: "th-arch",
+      timeline: ["msg-arch-1"],
+      items: {
+        "msg-arch-1": {
+          kind: "message",
+          id: "msg-arch-1",
+          threadId: "th-arch",
+          turnId: "turn-arch-1",
+          role: "assistant",
+          status: "complete",
+          text: "Archived summary",
+          ordinal: 0,
+          createdAt: 1000,
+        },
+      },
+    });
+
+    expect(store.state.omittedHistoryThreads["th-arch"]).toBeUndefined();
+    expect(store.state.loadingThreadHistory["th-arch"]).toBeUndefined();
+    expect(store.state.timeline["th-arch"]).toEqual(["msg-arch-1"]);
+    expect(store.state.items["msg-arch-1"]).toMatchObject({ text: "Archived summary" });
+    expect(store.timelineVersion()).toBeGreaterThan(versionBefore);
+
+    client.dispose();
+    store.dispose();
+  });
 });

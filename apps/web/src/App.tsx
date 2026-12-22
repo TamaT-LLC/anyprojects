@@ -160,6 +160,7 @@ const RemotePairingGate = lazy(() =>
 );
 
 const EMPTY_REPOSITORIES: readonly ProjectRepository[] = [];
+const EMPTY_HISTORY_LOADING: Readonly<Record<string, boolean>> = {};
 
 function arePersistedUiSnapshotsEqual(
   a: PersistedUiSessionState | null,
@@ -858,6 +859,7 @@ export function App() {
     initialProjectId: initialScope,
     autoConnect: shouldAutoConnectWs,
     requireFreshMobileSnapshot: mobileBridge !== null,
+    excludeArchivedHistory: true,
   });
 
   const mediaRestoreListeners = new Set<() => void>();
@@ -1629,14 +1631,39 @@ export function App() {
     );
   });
 
+  const selectedArena = createMemo(() => {
+    const aid = store.state.selectedArenaId;
+    return aid ? store.state.arenas[aid] : undefined;
+  });
+
+  const selectedArenaLiveKey = createMemo(() => {
+    const arena = selectedArena();
+    const projectId = store.state.projectId;
+    if (!arena || arena.projectId !== projectId) return "";
+    return arena.workerThreadIds.join(",");
+  });
+
   // One path drives both user selection and same-tab restoration. The socket
   // already subscribes on open and reconnect, so only react to a changed target.
   createEffect(
     on(
-      [restoredSavedSelection, () => store.state.projectId, () => store.state.selectedThreadId],
+      [
+        restoredSavedSelection,
+        () => store.state.projectId,
+        () => store.state.selectedThreadId,
+        selectedArenaLiveKey,
+      ],
       ([restored, projectId, threadId]) => {
         if (!restored || !projectId) return;
-        wsClient?.setSubscription(projectId, threadId ? [threadId] : []);
+        const live: string[] = [];
+        if (threadId) live.push(threadId);
+        const arena = selectedArena();
+        if (arena && arena.projectId === projectId) {
+          for (const wid of arena.workerThreadIds) {
+            if (wid !== threadId) live.push(wid);
+          }
+        }
+        wsClient?.setSubscription(projectId, live);
       },
     ),
   );
@@ -1665,9 +1692,36 @@ export function App() {
       .sort((a, b) => b.createdAt - a.createdAt);
   });
 
-  const selectedArena = createMemo(() => {
-    const aid = store.state.selectedArenaId;
-    return aid ? store.state.arenas[aid] : undefined;
+  const arenaHistoryLoadingByThread = createMemo<Readonly<Record<string, boolean>>>(() => {
+    const arena = selectedArena();
+    if (!arena) return EMPTY_HISTORY_LOADING;
+    let out: Record<string, boolean> | null = null;
+    for (const wid of arena.workerThreadIds) {
+      if (store.state.omittedHistoryThreads[wid] || store.state.loadingThreadHistory[wid]) {
+        if (!out) out = {};
+        out[wid] = true;
+      }
+    }
+    return out ?? EMPTY_HISTORY_LOADING;
+  });
+
+  // Hydrate archived thread history on demand whenever a selected thread or any archived worker
+  // inside the active Arena comparison view was omitted from a compact snapshot.
+  createEffect(() => {
+    const connected = wsClient?.status() === "connected";
+    if (!connected) return;
+    const threadId = store.state.selectedThreadId;
+    if (threadId && store.state.omittedHistoryThreads[threadId]) {
+      wsClient?.requestThreadHistory(threadId);
+    }
+    const arena = selectedArena();
+    if (arena) {
+      for (const wid of arena.workerThreadIds) {
+        if (store.state.omittedHistoryThreads[wid]) {
+          wsClient?.requestThreadHistory(wid);
+        }
+      }
+    }
   });
 
   const pendingFailovers = createMemo(() => {
@@ -1890,6 +1944,17 @@ export function App() {
       return [];
     }
     return store.state.timeline[tid] ?? [];
+  });
+
+  const activeHistoryLoading = createMemo(() => {
+    if (store.state.composingChat) {
+      return false;
+    }
+    const tid = store.state.selectedThreadId;
+    if (!tid) {
+      return false;
+    }
+    return Boolean(store.state.omittedHistoryThreads[tid] || store.state.loadingThreadHistory[tid]);
   });
 
   const activeTurn = createMemo<Turn | undefined>(() => {
@@ -3422,6 +3487,8 @@ export function App() {
                   activeTurn={activeTurn()}
                   itemIds={activeTimelineIds()}
                   items={store.state.items}
+                  timelineVersion={store.timelineVersion()}
+                  historyLoading={activeHistoryLoading()}
                   pendingMessageIds={pendingMessageIds()}
                   safeMode={store.state.safeMode}
                   engineCircuits={store.state.engineCircuits}
@@ -3555,6 +3622,7 @@ export function App() {
                     canManage={store.isCommandAllowed("AdoptArenaWinner")}
                     items={store.state.items}
                     timeline={store.state.timeline}
+                    historyLoadingByThread={arenaHistoryLoadingByThread()}
                     canPreview={wsClient?.canPreview() ?? false}
                     observePreviews={(id, receive) =>
                       wsClient?.observePreviews(id, receive) ?? (() => {})

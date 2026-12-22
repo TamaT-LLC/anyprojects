@@ -206,6 +206,8 @@ export interface WorkspaceProjectionSnapshot {
   readonly elicitations?: Readonly<Record<string, Elicitation>>;
   readonly timeline: Readonly<Record<string, readonly string[]>>;
   readonly items: Readonly<Record<string, TimelineItem>>;
+  /** Thread IDs whose timeline items were omitted from this snapshot (e.g. archived threads) and can be loaded on demand via `requestThreadHistory`. */
+  readonly omittedHistoryThreadIds?: readonly string[];
   readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly conflicts?: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prs?: Readonly<Record<string, readonly PullRequestInfo[]>>;
@@ -404,6 +406,13 @@ export type ServerFrame =
       readonly text: string;
     }
   | {
+      readonly t: "threadHistory";
+      readonly requestId: string;
+      readonly threadId: string;
+      readonly timeline: readonly string[];
+      readonly items: Readonly<Record<string, TimelineItem>>;
+    }
+  | {
       readonly t: "diff";
       readonly diff: ThreadDiffPayload;
       readonly requestId?: string;
@@ -540,10 +549,17 @@ export type ClientFrame =
       readonly lastSeq?: number;
       readonly liveThreads: readonly string[];
       readonly requestId?: string;
+      /** When `true`, omits timeline items for archived threads not listed in `liveThreads`; clients load them on demand via `requestThreadHistory`. */
+      readonly excludeArchivedHistory?: boolean;
     }
   | {
       readonly t: "requestBody";
       readonly mid: string;
+    }
+  | {
+      readonly t: "requestThreadHistory";
+      readonly requestId: string;
+      readonly threadId: string;
     }
   | {
       readonly t: "requestDiff";

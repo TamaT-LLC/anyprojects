@@ -8,6 +8,7 @@
     "./App.js": "./src/App.tsx",
     "./media-session.js": "./src/media-session.ts",
     "./mobile-bridge.js": "./src/mobile-bridge.ts",
+    "./shiki-client.js": "./src/shiki-client.ts",
     "./ws-client.js": "./src/ws-client.ts",
     "./styles.css": "./src/styles.css"
   },

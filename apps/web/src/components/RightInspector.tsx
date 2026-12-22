@@ -606,6 +606,7 @@ export function RightInspector(props: RightInspectorProps) {
     Object.values(props.workspaceVerificationRuns ?? {}),
   );
   const reviewThreadEvidence = createMemo<ThreadEvidenceState | undefined>(() => {
+    if (!props.visible || activeTab() !== "diff") return undefined;
     const thread = props.reviewThread;
     if (!thread) return undefined;
     if (

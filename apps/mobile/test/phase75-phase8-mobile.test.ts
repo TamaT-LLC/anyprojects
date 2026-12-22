@@ -18,6 +18,7 @@ import {
 import {
   createMobileShellRuntime,
   extractMobileWorkspaceSummaryFromSnapshot,
+  extractSummarySnapshotSlice,
 } from "../src/main.js";
 import {
   createInMemorySecureStorageFallback,
@@ -439,6 +440,38 @@ describe("Phase 7.5 & Phase 8 Mobile Evidence & 4-Point Plan Summary", () => {
     expect(runtime.getLatestWorkspaceSummary()?.nonGitEvidence[0]?.evidence.adoptAllowed).toBe(
       false,
     );
+
+    // Slim snapshot slice drops bulky history fields while preserving live manifest refresh support
+    const slimSlice = extractSummarySnapshotSlice({
+      ...snapshotFrame,
+      state: {
+        ...snapshotFrame.state,
+        items: { "msg-huge": { kind: "message", text: "x".repeat(50_000) } },
+        timeline: { "th-1": ["msg-huge"] },
+        threads: { "th-1": { id: "th-1" } },
+      },
+    });
+    const slimState = slimSlice["state"] as Record<string, unknown>;
+    expect(slimState["items"]).toBeUndefined();
+    expect(slimState["timeline"]).toBeUndefined();
+    expect(slimState["threads"]).toBeUndefined();
+    expect(slimState["executionPlans"]).toBeDefined();
+
+    await server.sessions[0]?.sendEncryptedFromServer(
+      JSON.stringify({
+        t: "system",
+        event: {
+          type: "LiveWorkspaceManifestUpdated",
+          threadId: wsRun.threadId,
+          manifestSha256: "0".repeat(64),
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(runtime.getLatestWorkspaceSummary()?.nonGitEvidence[0]?.evidence.badgeLabel).toBe(
+        "Manifest Stale (Non-Git)",
+      );
+    });
     await runtime.stop();
   });
 });

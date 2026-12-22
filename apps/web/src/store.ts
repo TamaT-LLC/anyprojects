@@ -61,6 +61,7 @@ import {
 import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
 import { t as tr } from "./i18n/index.js";
+import { isMobileShell } from "./mobile-bridge.js";
 
 export type StreamApplyResult =
   | { readonly action: "noop" }
@@ -143,6 +144,8 @@ export interface WorkspaceStoreState {
   elicitations: Record<string, Elicitation>;
   timeline: Record<string, string[]>;
   items: Record<string, TimelineItem>;
+  omittedHistoryThreads: Record<string, boolean>;
+  loadingThreadHistory: Record<string, boolean>;
   worktrees: Record<string, ThreadWorktreeInfo>;
   conflicts: Record<string, ThreadConflictInfo[]>;
   prs: Record<string, PullRequestInfo[]>;
@@ -762,6 +765,7 @@ function cloneElicitationsRecord(
 
 const MAX_RETAINED_VIOLATIONS = 20;
 export const MAX_CACHED_DIFFS = 12;
+export const MOBILE_MAX_CACHED_DIFFS = 4;
 
 function setOwnRecordEntry<T>(target: Record<string, T>, key: string, value: T): void {
   if (key === "__proto__") {
@@ -846,6 +850,8 @@ function createInitialState(): WorkspaceStoreState {
     elicitations: {},
     timeline: {},
     items: {},
+    omittedHistoryThreads: {},
+    loadingThreadHistory: {},
     worktrees: {},
     conflicts: {},
     prs: {},
@@ -983,6 +989,10 @@ export function createWorkspaceStore(
   }
 
   const [circuitNowMs, setCircuitNowMs] = createSignal<number>(now());
+  const [timelineVersion, setTimelineVersion] = createSignal<number>(0);
+  const bumpTimelineVersion = (): void => {
+    setTimelineVersion((v) => v + 1);
+  };
   let circuitCooldownTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   function clearCircuitCooldownTimer(): void {
@@ -1332,7 +1342,8 @@ export function createWorkspaceStore(
   }
 
   function pruneDiffCache(protectedThreadId?: string): void {
-    if (diffAccessOrder.size <= MAX_CACHED_DIFFS) {
+    const maxCachedDiffs = isMobileShell() ? MOBILE_MAX_CACHED_DIFFS : MAX_CACHED_DIFFS;
+    if (diffAccessOrder.size <= maxCachedDiffs) {
       return;
     }
     const protectedIds = new Set<string>();
@@ -1361,7 +1372,7 @@ export function createWorkspaceStore(
     const toEvict: string[] = [];
     let remaining = diffAccessOrder.size;
     for (const candidate of diffAccessOrder) {
-      if (remaining <= MAX_CACHED_DIFFS) {
+      if (remaining <= maxCachedDiffs) {
         break;
       }
       if (protectedIds.has(candidate)) {
@@ -1468,6 +1479,7 @@ export function createWorkspaceStore(
           setState("items", op.item.id, { ...op.item });
         }
         ensureTimelineContains(op.item.threadId, op.item.id);
+        bumpTimelineVersion();
         removeOptimisticCommandForMessage(op.item.id);
         break;
       }
@@ -1483,6 +1495,7 @@ export function createWorkspaceStore(
         // Zero-flicker invariant: NEVER touch `text` when length matches; only flip `status`.
         if (existing.status !== "complete") {
           setMessageField(op.id, "status", "complete");
+          bumpTimelineVersion();
         }
         if (!lengthMatches) {
           callbacks.requestBody(op.id);
@@ -1499,6 +1512,7 @@ export function createWorkspaceStore(
           }
           if (existing.status !== "interrupted") {
             setMessageField(op.id, "status", "interrupted");
+            bumpTimelineVersion();
           }
         }
         break;
@@ -1508,6 +1522,7 @@ export function createWorkspaceStore(
       case "btw.updated": {
         setState("items", op.chip.id, { ...op.chip });
         ensureTimelineContains(op.chip.threadId, op.chip.id);
+        bumpTimelineVersion();
         break;
       }
 
@@ -1570,6 +1585,7 @@ export function createWorkspaceStore(
       case "toolCall.upserted": {
         setState("items", op.item.id, { ...op.item, outputSummary: op.item.outputSummary ?? null });
         ensureTimelineContains(op.item.threadId, op.item.id);
+        bumpTimelineVersion();
         break;
       }
 
@@ -1941,6 +1957,12 @@ export function createWorkspaceStore(
     const nextPermissions = cloneRecordValues(snap.permissions);
     const nextElicitations = cloneElicitationsRecord(snap.elicitations);
     const nextTimeline = cloneTimeline(snap.timeline);
+    const nextOmittedHistoryThreads: Record<string, boolean> = {};
+    if (snap.omittedHistoryThreadIds) {
+      for (const tid of snap.omittedHistoryThreadIds) {
+        nextOmittedHistoryThreads[tid] = true;
+      }
+    }
     const nextItems: Record<string, TimelineItem> = {};
     for (const [id, item] of Object.entries(snap.items)) {
       nextItems[id] =
@@ -2123,6 +2145,8 @@ export function createWorkspaceStore(
         | "elicitations"
         | "timeline"
         | "items"
+        | "omittedHistoryThreads"
+        | "loadingThreadHistory"
         | "worktrees"
         | "conflicts"
         | "prs"
@@ -2180,6 +2204,9 @@ export function createWorkspaceStore(
       applyRecord("elicitations", nextElicitations);
       applyRecord("timeline", nextTimeline);
       applyRecord("items", nextItems);
+      applyRecord("omittedHistoryThreads", nextOmittedHistoryThreads);
+      applyRecord("loadingThreadHistory", {});
+      bumpTimelineVersion();
       applyRecord("worktrees", nextWorktrees);
       applyRecord("conflicts", nextConflicts);
       applyRecord("prs", nextPrs);
@@ -2354,6 +2381,78 @@ export function createWorkspaceStore(
     }
   }
 
+  function onThreadHistory(frame: Extract<ServerFrame, { t: "threadHistory" }>): void {
+    const tid = frame.threadId;
+    batch(() => {
+      setState(
+        "items",
+        produce((draft) => {
+          for (const [id, rawItem] of Object.entries(frame.items)) {
+            const existing = draft[id];
+            if (
+              existing?.kind === "message" &&
+              rawItem.kind === "message" &&
+              existing.status === "streaming" &&
+              existing.text.length > rawItem.text.length
+            ) {
+              continue;
+            }
+            draft[id] =
+              rawItem.kind === "toolCall"
+                ? { ...rawItem, outputSummary: rawItem.outputSummary ?? null }
+                : { ...rawItem };
+            if (rawItem.kind === "message") {
+              confirmedMessageIds.add(id);
+            }
+          }
+        }),
+      );
+      const existingList = state.timeline[tid] ?? [];
+      const mergedList: string[] = [...frame.timeline];
+      const mergedSet = new Set(mergedList);
+      for (const id of existingList) {
+        if (!mergedSet.has(id)) {
+          mergedSet.add(id);
+          mergedList.push(id);
+        }
+      }
+      timelineSetsByThread.set(tid, mergedSet);
+      setState("timeline", tid, mergedList);
+      setState(
+        "omittedHistoryThreads",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      setState(
+        "loadingThreadHistory",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      bumpTimelineVersion();
+    });
+  }
+
+  function markThreadHistoryLoading(threadId: string, loading = true): void {
+    setState(
+      "loadingThreadHistory",
+      produce((draft) => {
+        if (loading) {
+          draft[threadId] = true;
+        } else {
+          delete draft[threadId];
+        }
+      }),
+    );
+  }
+
+  function clearThreadHistoryLoading(): void {
+    if (Object.keys(state.loadingThreadHistory).length > 0) {
+      setState("loadingThreadHistory", reconcile({}, { merge: false }));
+    }
+  }
+
   function onDiff(frame: Extract<ServerFrame, { t: "diff" }>): void {
     batch(() => {
       const tid = frame.diff.threadId;
@@ -2444,6 +2543,7 @@ export function createWorkspaceStore(
               delete draft[mid];
             }),
           );
+          bumpTimelineVersion();
         }
       }
       setState("lastError", {
@@ -2472,6 +2572,9 @@ export function createWorkspaceStore(
         break;
       case "body":
         onBody(frame);
+        break;
+      case "threadHistory":
+        onThreadHistory(frame);
         break;
       case "diff":
         onDiff(frame);
@@ -2553,6 +2656,7 @@ export function createWorkspaceStore(
       };
       setState("items", input.userMessageId, optimisticItem);
       ensureTimelineContains(input.threadId, input.userMessageId);
+      bumpTimelineVersion();
       setState("pendingCommands", input.commandId, {
         commandId: input.commandId,
         type: "SendPrompt",
@@ -2707,6 +2811,7 @@ export function createWorkspaceStore(
     scheduledTrashExpiryAt = null;
     scheduledTrashFireAt = null;
     setState(reconcile(createInitialState(), { merge: false }));
+    bumpTimelineVersion();
   }
 
   function dispose(): void {
@@ -2728,6 +2833,7 @@ export function createWorkspaceStore(
   return {
     state,
     circuitNowMs,
+    timelineVersion,
     setTrackRunningTurns,
     applyFrame,
     onSnapshot,
@@ -2735,6 +2841,9 @@ export function createWorkspaceStore(
     onStream,
     onStreamReset,
     onBody,
+    onThreadHistory,
+    markThreadHistoryLoading,
+    clearThreadHistoryLoading,
     onDiff,
     markDiffLoading,
     markDiffError,

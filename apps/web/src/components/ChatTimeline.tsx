@@ -59,13 +59,13 @@ import {
   For,
   type JSX,
   lazy,
-  Match,
   on,
   onCleanup,
   onMount,
   Show,
-  Switch,
+  untrack,
 } from "solid-js";
+import { unwrap } from "solid-js/store";
 import {
   applyComposerCommandToDraft,
   applySlashHintToDraft,
@@ -84,6 +84,7 @@ import type { FilePreviewTarget, LocalFileReference } from "../file-references.j
 import { t as tr } from "../i18n/index.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
+import { isMobileShell } from "../mobile-bridge.js";
 import type { ModelHistory } from "../model-options.js";
 import { animateNavigation } from "../motion.js";
 import { nextProjectAction } from "../project-activity.js";
@@ -124,6 +125,22 @@ const CompareDialog = lazy(() =>
   import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
 );
 
+export const INITIAL_VISIBLE_TIMELINE_ITEMS = 80;
+export const MOBILE_INITIAL_VISIBLE_TIMELINE_ITEMS = 60;
+export const LOAD_OLDER_TIMELINE_STEP = 80;
+
+const EMPTY_ELICITATIONS: readonly Elicitation[] = [];
+const EMPTY_ELICIT_MAP: ReadonlyMap<string, readonly Elicitation[]> = new Map();
+
+interface TurnFooterData {
+  readonly turnId: string;
+  readonly media?: readonly MediaArtifact[] | undefined;
+  readonly elicitations?: readonly Elicitation[] | undefined;
+  readonly violations?: readonly CoordinatorViolation[] | undefined;
+}
+
+const EMPTY_TURN_FOOTER_MAP: ReadonlyMap<string, TurnFooterData> = new Map();
+
 function areStringListsEqual(a: readonly string[], b: readonly string[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -140,7 +157,7 @@ function areToolCallGroupsEqual(
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
+    if (a[i]?.id !== b[i]?.id) return false;
   }
   return true;
 }
@@ -407,6 +424,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly activeTurn: Turn | undefined;
   readonly itemIds: readonly string[];
   readonly items: Readonly<Record<string, TimelineItem>>;
+  readonly timelineVersion?: number | undefined;
+  readonly historyLoading?: boolean | undefined;
   readonly pendingMessageIds: ReadonlySet<string>;
   readonly safeMode: SafeModeState;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
@@ -707,24 +726,42 @@ function SettledElicitationCard(props: { readonly elicitation: Elicitation }) {
 function ToolCallCard(props: {
   item: ToolCallItem;
   group: readonly ToolCallItem[] | undefined;
+  items: Readonly<Record<string, TimelineItem>>;
+  defaultOpen?: boolean | undefined;
   settledByToolCallId?: ReadonlyMap<string, readonly Elicitation[]> | undefined;
 }) {
-  const entries = createMemo(() => props.group ?? [props.item]);
-  const linkedElicitations = createMemo(() => {
+  const [isOpen, setIsOpen] = createSignal(untrack(() => Boolean(props.defaultOpen)));
+  createEffect(
+    on(
+      () => props.defaultOpen,
+      (nextDefault) => {
+        if (nextDefault) {
+          setIsOpen(true);
+        }
+      },
+      { defer: true },
+    ),
+  );
+  const entryIds = createMemo(
+    () => (props.group ? props.group.map((g) => g.id) : [props.item.id]),
+    undefined,
+    { equals: areStringListsEqual },
+  );
+  const linkedElicitations = createMemo<readonly Elicitation[]>(() => {
     const map = props.settledByToolCallId;
-    if (!map) return [];
+    if (!map || map.size === 0) return EMPTY_ELICITATIONS;
     const out: Elicitation[] = [];
-    for (const call of entries()) {
-      const list = map.get(call.id);
+    for (const callId of entryIds()) {
+      const list = map.get(callId);
       if (list) {
         out.push(...list);
       }
     }
-    return out;
+    return out.length > 0 ? out : EMPTY_ELICITATIONS;
   });
   return (
     <>
-      <details class="ap-tool" open={props.item.status === "failed"}>
+      <details class="ap-tool" open={isOpen()} onToggle={(ev) => setIsOpen(ev.currentTarget.open)}>
         <summary>
           <Icon name={Terminal} size={15} />
           <Show
@@ -744,33 +781,43 @@ function ToolCallCard(props: {
           </Show>
           <Icon name={ChevronDown} class="ml-auto" size={15} />
         </summary>
-        <ol class="ap-scroll max-h-60 overflow-auto">
-          <For each={entries()}>
-            {(call) => (
-              <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
-                <strong>{call.toolName}</strong> · {call.toolKind}
-                <div class="break-all mt-1 text-zinc-400">{call.inputSummary}</div>
-                <Show when={call.outputSummary}>
-                  {(output) => (
-                    <pre
-                      class={`mt-2 rounded border p-2 whitespace-pre-wrap break-all ${
-                        call.status === "failed"
-                          ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
-                          : "border-zinc-700 bg-zinc-950/50 text-zinc-300"
-                      }`}
-                    >
-                      {output()}
-                    </pre>
-                  )}
-                </Show>
-              </li>
-            )}
-          </For>
-        </ol>
+        <Show when={isOpen()}>
+          <ol class="ap-scroll max-h-60 overflow-auto">
+            <For each={entryIds()}>
+              {(callId) => {
+                const call = () => {
+                  const live = props.items[callId];
+                  return live?.kind === "toolCall" ? live : props.item;
+                };
+                return (
+                  <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
+                    <strong>{call().toolName}</strong> · {call().toolKind}
+                    <div class="break-all mt-1 text-zinc-400">{call().inputSummary}</div>
+                    <Show when={call().outputSummary}>
+                      {(output) => (
+                        <pre
+                          class={`mt-2 rounded border p-2 whitespace-pre-wrap break-all ${
+                            call().status === "failed"
+                              ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                              : "border-zinc-700 bg-zinc-950/50 text-zinc-300"
+                          }`}
+                        >
+                          {output()}
+                        </pre>
+                      )}
+                    </Show>
+                  </li>
+                );
+              }}
+            </For>
+          </ol>
+        </Show>
       </details>
-      <For each={linkedElicitations()}>
-        {(elicit) => <SettledElicitationCard elicitation={elicit} />}
-      </For>
+      <Show when={linkedElicitations().length > 0}>
+        <For each={linkedElicitations()}>
+          {(elicit) => <SettledElicitationCard elicitation={elicit} />}
+        </For>
+      </Show>
     </>
   );
 }
@@ -939,9 +986,67 @@ export function ChatTimeline(props: ChatTimelineProps) {
       () => setComparing(false),
     ),
   );
-  const timeline = createMemo(() => groupCompletedSteps(props.itemIds, props.items));
+  const initialVisibleLimit = () =>
+    isMobileShell() ? MOBILE_INITIAL_VISIBLE_TIMELINE_ITEMS : INITIAL_VISIBLE_TIMELINE_ITEMS;
+  const [visibleLimit, setVisibleLimit] = createSignal(initialVisibleLimit());
+  // Anchor the top rendered item while scrolled away from bottom so live tail appends
+  // never evict older items out from under the reader.
+  const [pinnedStartId, setPinnedStartId] = createSignal<string | null>(null);
+  const resetTimelineWindow = () => {
+    batch(() => {
+      setPinnedStartId(null);
+      setVisibleLimit(initialVisibleLimit());
+    });
+  };
+
+  const timeline = createMemo(() => {
+    const ids = props.itemIds;
+    if (props.timelineVersion !== undefined) {
+      void props.timelineVersion;
+      return untrack(() => groupCompletedSteps(ids, unwrap(props.items)));
+    }
+    return groupCompletedSteps(ids, props.items);
+  });
   const visibleIds = createMemo(() => timeline().visible, undefined, {
     equals: areStringListsEqual,
+  });
+  const windowedIds = createMemo(
+    () => {
+      const ids = visibleIds();
+      const limit = visibleLimit();
+      let startIdx = Math.max(0, ids.length - limit);
+      const pinned = pinnedStartId();
+      if (pinned !== null) {
+        const pinnedIdx = ids.indexOf(pinned);
+        if (pinnedIdx !== -1 && pinnedIdx < startIdx) {
+          startIdx = pinnedIdx;
+        }
+      }
+      return startIdx === 0 ? ids : ids.slice(startIdx);
+    },
+    undefined,
+    { equals: areStringListsEqual },
+  );
+  const hiddenOlderCount = () => Math.max(0, visibleIds().length - windowedIds().length);
+  const latestTurnId = createMemo(() => {
+    if (props.activeTurn?.id) {
+      return props.activeTurn.id;
+    }
+    const ids = visibleIds();
+    const scan = (itemsMap: Readonly<Record<string, TimelineItem>>) => {
+      for (let i = ids.length - 1; i >= 0; i -= 1) {
+        const it = itemsMap[ids[i] ?? ""];
+        if (it && (it.kind === "message" || it.kind === "toolCall")) {
+          return it.turnId;
+        }
+      }
+      return undefined;
+    };
+    if (props.timelineVersion !== undefined) {
+      void props.timelineVersion;
+      return untrack(() => scan(unwrap(props.items)));
+    }
+    return scan(props.items);
   });
   const turnMediaByTurnId = createMemo(() => {
     const tid = props.thread?.id;
@@ -966,25 +1071,37 @@ export function ChatTimeline(props: ChatTimelineProps) {
     return map;
   });
   const lastVisibleItemIdByTurn = createMemo(() => {
-    const map = new Map<string, string>();
-    for (const id of visibleIds()) {
-      const item = props.items[id];
-      if (!item) {
-        continue;
-      }
-      if (item.kind === "message" || item.kind === "toolCall") {
-        if (item.kind === "message" && item.role === "thought" && map.has(item.turnId)) {
+    const ids = visibleIds();
+    const build = (itemsMap: Readonly<Record<string, TimelineItem>>) => {
+      const map = new Map<string, string>();
+      for (const id of ids) {
+        const item = itemsMap[id];
+        if (!item) {
           continue;
         }
-        map.set(item.turnId, id);
+        if (item.kind === "message" || item.kind === "toolCall") {
+          if (item.kind === "message" && item.role === "thought" && map.has(item.turnId)) {
+            continue;
+          }
+          map.set(item.turnId, id);
+        }
       }
+      return map;
+    };
+    if (props.timelineVersion !== undefined) {
+      void props.timelineVersion;
+      return untrack(() => build(unwrap(props.items)));
     }
-    return map;
+    return build(props.items);
   });
   const orphanTurnMediaEntries = createMemo(() => {
+    const mediaMap = turnMediaByTurnId();
+    if (mediaMap.size === 0) {
+      return [];
+    }
     const attached = lastVisibleItemIdByTurn();
     const entries: Array<readonly [string, readonly MediaArtifact[]]> = [];
-    for (const [turnId, artifacts] of turnMediaByTurnId().entries()) {
+    for (const [turnId, artifacts] of mediaMap.entries()) {
       if (!attached.has(turnId) && artifacts.length > 0) {
         entries.push([turnId, artifacts] as const);
       }
@@ -1023,24 +1140,38 @@ export function ChatTimeline(props: ChatTimelineProps) {
     pendingThreadElicitations().some((e) => e.delivery === "sync"),
   );
   const partitionedSettledElicitations = createMemo(() => {
+    const settled = threadElicitations().filter((e) => e.status !== "pending");
+    if (settled.length === 0) {
+      return {
+        byToolCallId: EMPTY_ELICIT_MAP,
+        byTurnId: EMPTY_ELICIT_MAP,
+        orphan: EMPTY_ELICITATIONS,
+      };
+    }
     const byToolCallId = new Map<string, Elicitation[]>();
     const byTurnId = new Map<string, Elicitation[]>();
     const orphan: Elicitation[] = [];
     const canonicalToolCallIdByRef = new Map<string, string>();
-    for (const id of props.itemIds) {
-      const item = props.items[id];
-      if (item?.kind === "toolCall") {
-        canonicalToolCallIdByRef.set(item.id, item.id);
-        if (item.acpToolCallId) {
-          canonicalToolCallIdByRef.set(item.acpToolCallId, item.id);
+    const ids = props.itemIds;
+    const indexToolCalls = (itemsMap: Readonly<Record<string, TimelineItem>>) => {
+      for (const id of ids) {
+        const item = itemsMap[id];
+        if (item?.kind === "toolCall") {
+          canonicalToolCallIdByRef.set(item.id, item.id);
+          if (item.acpToolCallId) {
+            canonicalToolCallIdByRef.set(item.acpToolCallId, item.id);
+          }
         }
       }
+    };
+    if (props.timelineVersion !== undefined) {
+      void props.timelineVersion;
+      untrack(() => indexToolCalls(unwrap(props.items)));
+    } else {
+      indexToolCalls(props.items);
     }
     const lastByTurn = lastVisibleItemIdByTurn();
-    for (const elicit of threadElicitations()) {
-      if (elicit.status === "pending") {
-        continue;
-      }
+    for (const elicit of settled) {
       const canonicalToolCallId = elicit.toolCallId
         ? canonicalToolCallIdByRef.get(elicit.toolCallId)
         : undefined;
@@ -1058,14 +1189,58 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
     return { byToolCallId, byTurnId, orphan };
   });
+  const turnFooterByItemId = createMemo<ReadonlyMap<string, TurnFooterData>>(() => {
+    const mediaMap = turnMediaByTurnId();
+    const elicitMap = partitionedSettledElicitations().byTurnId;
+    const violationMap = threadViolations().byTurnId;
+    if (mediaMap.size === 0 && elicitMap.size === 0 && violationMap.size === 0) {
+      return EMPTY_TURN_FOOTER_MAP;
+    }
+    const lastByTurn = lastVisibleItemIdByTurn();
+    const turnIds = new Set<string>([
+      ...mediaMap.keys(),
+      ...elicitMap.keys(),
+      ...violationMap.keys(),
+    ]);
+    const out = new Map<string, TurnFooterData>();
+    for (const turnId of turnIds) {
+      const anchorItemId = lastByTurn.get(turnId);
+      if (!anchorItemId) continue;
+      const media = mediaMap.get(turnId);
+      const elicitations = elicitMap.get(turnId);
+      const violations = violationMap.get(turnId);
+      if (
+        (media && media.length > 0) ||
+        (elicitations && elicitations.length > 0) ||
+        (violations && violations.length > 0)
+      ) {
+        out.set(anchorItemId, {
+          turnId,
+          ...(media && media.length > 0 ? { media } : {}),
+          ...(elicitations && elicitations.length > 0 ? { elicitations } : {}),
+          ...(violations && violations.length > 0 ? { violations } : {}),
+        });
+      }
+    }
+    return out.size > 0 ? out : EMPTY_TURN_FOOTER_MAP;
+  });
   const isChat = () => props.thread?.role === "chat";
   const contextBoundary = createMemo(() => {
     const start = props.thread?.chatContextStart;
     if (!start || !isChat()) return;
-    return visibleIds().findLast((id) => {
-      const item = props.items[id];
-      return item && item.kind !== "btwChip" && item.ordinal !== undefined && item.ordinal < start;
-    });
+    const ids = visibleIds();
+    const findBoundary = (itemsMap: Readonly<Record<string, TimelineItem>>) =>
+      ids.findLast((id) => {
+        const item = itemsMap[id];
+        return (
+          item && item.kind !== "btwChip" && item.ordinal !== undefined && item.ordinal < start
+        );
+      });
+    if (props.timelineVersion !== undefined) {
+      void props.timelineVersion;
+      return untrack(() => findBoundary(unwrap(props.items)));
+    }
+    return findBoundary(props.items);
   });
   const isContextBoundary = createSelector(contextBoundary);
   const suggestions = createMemo(() =>
@@ -1167,6 +1342,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const welcome = () =>
     props.newChat ||
     (isMain() &&
+      !props.historyLoading &&
       !props.itemIds.length &&
       !props.activity.tasks.length &&
       !props.activity.independent.length &&
@@ -1229,6 +1405,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
   let composerTextarea: HTMLTextAreaElement | undefined;
   let commandListbox: HTMLDivElement | undefined;
   let stickToBottom = true;
+  let expectedAutoScrollTop: number | null = null;
+  const snapToBottom = () => {
+    if (!scrollContainer) return;
+    const maxTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+    expectedAutoScrollTop = maxTop;
+    scrollContainer.scrollTop = maxTop;
+  };
 
   const currentEngine = () => props.thread?.preferredEngine;
   const commandThreadId = () => (props.newChat ? undefined : props.thread?.id);
@@ -1294,12 +1477,27 @@ export function ChatTimeline(props: ChatTimelineProps) {
         setShowCommands(undefined);
         setManualFilter("");
         setActiveCommandIndex(0);
+        resetTimelineWindow();
         stickToBottom = true;
         setAwayFromBottom(false);
-        if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
+        snapToBottom();
         setSlashError(null);
         const cancel = animateNavigation(scrollContainer);
         if (cancel) onCleanup(cancel);
+      },
+      { defer: true },
+    ),
+  );
+
+  // Re-anchor to the latest message once on-demand archived thread history finishes loading,
+  // unless the user has already scrolled away.
+  createEffect(
+    on(
+      () => [props.thread?.id, Boolean(props.historyLoading)] as const,
+      ([threadId, loading], prev) => {
+        if (prev && prev[0] === threadId && prev[1] && !loading && stickToBottom) {
+          snapToBottom();
+        }
       },
       { defer: true },
     ),
@@ -1394,15 +1592,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const isTurnActive = () => isLiveTurn(props.activeTurn);
   const runningTool = createMemo(() => {
     if (!isTurnActive() || props.thread?.status !== "running") return;
-    for (let i = props.itemIds.length - 1; i >= 0; i--) {
-      const item = props.items[props.itemIds[i] ?? ""];
-      if (
-        item?.kind === "toolCall" &&
-        item.turnId === props.activeTurn?.id &&
-        item.status === "running"
-      )
-        return item.toolName;
+    const ids = props.itemIds;
+    const turnId = props.activeTurn?.id;
+    const findRunning = (itemsMap: Readonly<Record<string, TimelineItem>>) => {
+      for (let i = ids.length - 1; i >= 0; i--) {
+        const item = itemsMap[ids[i] ?? ""];
+        if (item?.kind === "toolCall" && item.turnId === turnId && item.status === "running") {
+          return item.toolName;
+        }
+      }
+      return undefined;
+    };
+    if (props.timelineVersion !== undefined) {
+      void props.timelineVersion;
+      return untrack(() => findRunning(unwrap(props.items)));
     }
+    return findRunning(props.items);
   });
 
   let wasTurnActive = false;
@@ -1511,13 +1716,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
     (id, pending) => pending.has(id),
   );
 
-  let expectedAutoScrollTop: number | null = null;
   const toggleProgress = (details: HTMLDetailsElement) => {
     const viewport = scrollContainer;
     if (!viewport) return;
     // Pause before the native disclosure resizes the history. Otherwise the bottom
     // observer scrolls the summary off screen on short viewports.
     stickToBottom = false;
+    if (pinnedStartId() === null) {
+      setPinnedStartId(untrack(windowedIds)[0] ?? null);
+    }
     expectedAutoScrollTop = null;
     // Chrome can also anchor the history to the previous bottom on re-open.
     // Limit the opt-out to this layout change so streamed messages stay anchored.
@@ -1543,12 +1750,52 @@ export function ChatTimeline(props: ChatTimelineProps) {
           expectedAutoScrollTop = viewport.scrollTop;
         }
         stickToBottom = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 1;
+        if (stickToBottom && pinnedStartId() !== null) {
+          const currentRenderedCount = untrack(windowedIds).length;
+          batch(() => {
+            setPinnedStartId(null);
+            setVisibleLimit((prev) => Math.max(prev, currentRenderedCount));
+          });
+        }
       },
       { once: true },
     );
   };
+  let loadingOlderInProgress = false;
+  const loadOlderMessages = () => {
+    if (loadingOlderInProgress || hiddenOlderCount() <= 0) {
+      return;
+    }
+    const viewport = scrollContainer;
+    const prevScrollHeight = viewport ? viewport.scrollHeight : 0;
+    const prevScrollTop = viewport ? viewport.scrollTop : 0;
+    loadingOlderInProgress = true;
+    stickToBottom = false;
+    if (viewport) {
+      viewport.style.overflowAnchor = "none";
+    }
+    try {
+      const currentRenderedCount = untrack(windowedIds).length;
+      batch(() => {
+        setPinnedStartId(null);
+        setVisibleLimit(currentRenderedCount + LOAD_OLDER_TIMELINE_STEP);
+      });
+      setPinnedStartId(untrack(windowedIds)[0] ?? null);
+      if (viewport) {
+        const delta = viewport.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          const nextTop = prevScrollTop + delta;
+          expectedAutoScrollTop = nextTop;
+          viewport.scrollTop = nextTop;
+        }
+        viewport.style.removeProperty("overflow-anchor");
+      }
+    } finally {
+      loadingOlderInProgress = false;
+    }
+  };
   const handleScroll = () => {
-    if (!scrollContainer) {
+    if (!scrollContainer || props.historyLoading) {
       return;
     }
     if (
@@ -1562,7 +1809,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const distanceFromBottom =
       scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight;
     stickToBottom = distanceFromBottom < 80;
+    if (!stickToBottom) {
+      if (pinnedStartId() === null) {
+        setPinnedStartId(untrack(windowedIds)[0] ?? null);
+      }
+    } else if (pinnedStartId() !== null) {
+      const currentRenderedCount = untrack(windowedIds).length;
+      batch(() => {
+        setPinnedStartId(null);
+        setVisibleLimit((prev) => Math.max(prev, currentRenderedCount));
+      });
+    }
     setAwayFromBottom(!stickToBottom);
+    if (!stickToBottom && hiddenOlderCount() > 0 && scrollContainer.scrollTop < 240) {
+      loadOlderMessages();
+    }
   };
 
   // Observe both content and viewport. Deltas, progress updates, a growing draft
@@ -1634,6 +1895,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       if (!props.newChat) setDraft("");
       setShowCommands(undefined);
       setManualFilter("");
+      resetTimelineWindow();
       stickToBottom = true;
       setAwayFromBottom(false);
       return;
@@ -1693,6 +1955,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     setTarget(undefined);
     setShowCommands(undefined);
     setManualFilter("");
+    resetTimelineWindow();
     stickToBottom = true;
     setAwayFromBottom(false);
   };
@@ -2029,138 +2292,116 @@ export function ChatTimeline(props: ChatTimelineProps) {
           >
             <Show when={props.itemIds.length > 0}>
               <div class="ap-messages">
-                <For each={visibleIds()}>
+                <Show when={hiddenOlderCount() > 0}>
+                  <div class="flex justify-center pb-1">
+                    <button
+                      type="button"
+                      data-load-older-messages="true"
+                      onClick={loadOlderMessages}
+                      class="rounded-full border border-zinc-700/80 bg-zinc-900/75 px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      {tr("Show older messages ({count} hidden)", { count: hiddenOlderCount() })}
+                    </button>
+                  </div>
+                </Show>
+                <For each={windowedIds()}>
                   {(itemId) => {
                     const item = () => props.items[itemId];
+                    const initialKind = untrack(() => props.items[itemId]?.kind);
+                    const renderResolved = (resolved: () => TimelineItem) => {
+                      const kind = initialKind ?? resolved().kind;
+                      if (kind === "message") {
+                        return (
+                          <MessageCard
+                            transfer={props.transfer}
+                            target={attachmentTarget()}
+                            item={resolved() as MessageItem}
+                            isPendingAck={isPendingMessage(itemId)}
+                            resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+                            onPreviewFile={props.onPreviewFile}
+                            resolveMediaArtifact={(src) =>
+                              resolveTurnMediaArtifact(
+                                turnMediaByTurnId().get((resolved() as MessageItem).turnId),
+                                (resolved() as MessageItem).turnId,
+                                src,
+                              )
+                            }
+                            mediaSession={effectiveMediaSession()}
+                            mediaDeliveryMode={effectiveDeliveryMode()}
+                          />
+                        );
+                      }
+                      if (kind === "toolCall") {
+                        const toolGroup = createMemo(
+                          () => timeline().groups.get(itemId),
+                          undefined,
+                          { equals: areToolCallGroupsEqual },
+                        );
+                        return (
+                          <ToolCallCard
+                            item={resolved() as ToolCallItem}
+                            group={toolGroup()}
+                            items={props.items}
+                            defaultOpen={
+                              (resolved() as ToolCallItem).status === "failed" &&
+                              (resolved() as ToolCallItem).turnId === latestTurnId()
+                            }
+                            settledByToolCallId={partitionedSettledElicitations().byToolCallId}
+                          />
+                        );
+                      }
+                      const btwItem = () => resolved() as BtwChipItem;
+                      return (
+                        <BtwChipCard
+                          chip={btwItem()}
+                          workerThread={props.threads[btwItem().workerThreadId]}
+                          onSelectThread={props.onSelectThread}
+                        />
+                      );
+                    };
                     return (
                       <>
-                        <Show when={item()}>
-                          {(resolved) => (
-                            <Switch>
-                              <Match when={resolved().kind === "message" && resolved()}>
-                                {(msg) => (
-                                  <MessageCard
-                                    transfer={props.transfer}
-                                    target={attachmentTarget()}
-                                    item={msg() as MessageItem}
-                                    isPendingAck={isPendingMessage(itemId)}
-                                    resolveFileReferenceUrl={props.resolveFileReferenceUrl}
-                                    onPreviewFile={props.onPreviewFile}
-                                    resolveMediaArtifact={(src) =>
-                                      resolveTurnMediaArtifact(
-                                        turnMediaByTurnId().get((msg() as MessageItem).turnId),
-                                        (msg() as MessageItem).turnId,
-                                        src,
-                                      )
-                                    }
-                                    mediaSession={effectiveMediaSession()}
-                                    mediaDeliveryMode={effectiveDeliveryMode()}
-                                  />
+                        <Show when={item()}>{(resolved) => renderResolved(resolved)}</Show>
+                        <Show when={turnFooterByItemId().get(itemId)}>
+                          {(footer) => (
+                            <>
+                              <Show when={footer().media}>
+                                {(mediaList) => (
+                                  <section
+                                    aria-label={tr("Turn Media Strip")}
+                                    data-turn-media-strip={footer().turnId}
+                                    class="mt-1"
+                                  >
+                                    <MediaGallery
+                                      artifacts={mediaList()}
+                                      mediaSession={effectiveMediaSession()}
+                                      mediaDeliveryMode={effectiveDeliveryMode()}
+                                      label={tr("Turn media attachments")}
+                                    />
+                                  </section>
                                 )}
-                              </Match>
-                              <Match when={resolved().kind === "toolCall" && resolved()}>
-                                {(tc) => {
-                                  const toolGroup = createMemo(
-                                    () => timeline().groups.get(itemId),
-                                    undefined,
-                                    { equals: areToolCallGroupsEqual },
-                                  );
-                                  return (
-                                    <ToolCallCard
-                                      item={tc() as ToolCallItem}
-                                      group={toolGroup()}
-                                      settledByToolCallId={
-                                        partitionedSettledElicitations().byToolCallId
-                                      }
-                                    />
-                                  );
-                                }}
-                              </Match>
-                              <Match when={resolved().kind === "btwChip" && resolved()}>
-                                {(chip) => {
-                                  const btwItem = () => chip() as BtwChipItem;
-                                  return (
-                                    <BtwChipCard
-                                      chip={btwItem()}
-                                      workerThread={props.threads[btwItem().workerThreadId]}
-                                      onSelectThread={props.onSelectThread}
-                                    />
-                                  );
-                                }}
-                              </Match>
-                            </Switch>
-                          )}
-                        </Show>
-                        <Show
-                          when={(() => {
-                            const r = item();
-                            if (!r || (r.kind !== "message" && r.kind !== "toolCall")) {
-                              return undefined;
-                            }
-                            if (lastVisibleItemIdByTurn().get(r.turnId) !== itemId) {
-                              return undefined;
-                            }
-                            const list = turnMediaByTurnId().get(r.turnId);
-                            return list && list.length > 0 ? { turnId: r.turnId, list } : undefined;
-                          })()}
-                        >
-                          {(strip) => (
-                            <section
-                              aria-label={tr("Turn Media Strip")}
-                              data-turn-media-strip={strip().turnId}
-                              class="mt-1"
-                            >
-                              <MediaGallery
-                                artifacts={strip().list}
-                                mediaSession={effectiveMediaSession()}
-                                mediaDeliveryMode={effectiveDeliveryMode()}
-                                label={tr("Turn media attachments")}
-                              />
-                            </section>
-                          )}
-                        </Show>
-                        <Show
-                          when={(() => {
-                            const r = item();
-                            if (!r || (r.kind !== "message" && r.kind !== "toolCall")) {
-                              return undefined;
-                            }
-                            if (lastVisibleItemIdByTurn().get(r.turnId) !== itemId) {
-                              return undefined;
-                            }
-                            const list = partitionedSettledElicitations().byTurnId.get(r.turnId);
-                            return list && list.length > 0 ? list : undefined;
-                          })()}
-                        >
-                          {(settledList) => (
-                            <For each={settledList()}>
-                              {(elicit) => <SettledElicitationCard elicitation={elicit} />}
-                            </For>
-                          )}
-                        </Show>
-                        <Show
-                          when={(() => {
-                            const r = item();
-                            if (!r || (r.kind !== "message" && r.kind !== "toolCall")) {
-                              return undefined;
-                            }
-                            if (lastVisibleItemIdByTurn().get(r.turnId) !== itemId) {
-                              return undefined;
-                            }
-                            const list = threadViolations().byTurnId.get(r.turnId);
-                            return list && list.length > 0 ? list : undefined;
-                          })()}
-                        >
-                          {(violations) => (
-                            <For each={violations()}>
-                              {(violation) => (
-                                <CoordinatorViolationCard
-                                  violation={violation}
-                                  threadRole={props.thread?.role}
-                                  onDismiss={props.onDismissCoordinatorViolation}
-                                />
-                              )}
-                            </For>
+                              </Show>
+                              <Show when={footer().elicitations}>
+                                {(settledList) => (
+                                  <For each={settledList()}>
+                                    {(elicit) => <SettledElicitationCard elicitation={elicit} />}
+                                  </For>
+                                )}
+                              </Show>
+                              <Show when={footer().violations}>
+                                {(violations) => (
+                                  <For each={violations()}>
+                                    {(violation) => (
+                                      <CoordinatorViolationCard
+                                        violation={violation}
+                                        threadRole={props.thread?.role}
+                                        onDismiss={props.onDismissCoordinatorViolation}
+                                      />
+                                    )}
+                                  </For>
+                                )}
+                              </Show>
+                            </>
                           )}
                         </Show>
                         <Show when={isContextBoundary(itemId)}>
@@ -2215,7 +2456,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 </For>
               </div>
             </Show>
-            <Show when={!props.itemIds.length && props.thread?.role === "worker"}>
+            <Show when={props.historyLoading && !props.itemIds.length}>
+              <div class="ap-welcome" data-history-loading="true">
+                <span role="status">{tr("Loading history…")}</span>
+              </div>
+            </Show>
+            <Show
+              when={
+                !props.historyLoading && !props.itemIds.length && props.thread?.role === "worker"
+              }
+            >
               <div class="ap-welcome">
                 <h2>{props.thread?.title}</h2>
                 <p>
@@ -2427,9 +2677,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
               type="button"
               class="ap-jump"
               onClick={() => {
+                resetTimelineWindow();
                 stickToBottom = true;
                 setAwayFromBottom(false);
-                if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
+                snapToBottom();
               }}
             >
               <Icon name={ChevronDown} size={15} /> {tr("Latest")}

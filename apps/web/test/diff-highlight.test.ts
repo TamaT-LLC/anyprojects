@@ -322,4 +322,39 @@ describe("Diff parser & Shiki Web Worker highlighting", () => {
     client.dispose();
     expect(w2.terminated).toBe(true);
   });
+
+  it("respects custom cache limits, clearCache, and idle worker auto-termination", async () => {
+    const workers: MockShikiWorker[] = [];
+    const client = createShikiHighlightClient(
+      () => {
+        const w = new MockShikiWorker();
+        workers.push(w);
+        return w;
+      },
+      { maxCacheEntries: 2, maxCacheChars: 1000, idleWorkerTimeoutMs: 25 },
+    );
+
+    for (let i = 0; i < 3; i += 1) {
+      const line = `const k${i} = ${i};`;
+      const pending = client.highlightLines("typescript", [line]);
+      const active = workers.at(-1);
+      const req = active?.requests.at(-1);
+      if (!active || !req) throw new Error("Expected worker request");
+      active.respond({ id: req.id, tokens: [[{ content: line, color: "#79c0ff" }]] });
+      await pending;
+    }
+
+    expect(client.getCachedHighlight?.("typescript", ["const k0 = 0;"])).toBeUndefined();
+    expect(client.getCachedHighlight?.("typescript", ["const k2 = 2;"])).toBeDefined();
+
+    // Idle timer automatically terminates the background worker without clearing cache
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(workers[0]?.terminated).toBe(true);
+    expect(client.getCachedHighlight?.("typescript", ["const k2 = 2;"])).toBeDefined();
+
+    client.clearCache?.();
+    expect(client.getCachedHighlight?.("typescript", ["const k2 = 2;"])).toBeUndefined();
+
+    client.dispose();
+  });
 });

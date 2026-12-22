@@ -188,6 +188,12 @@ export interface WorkspaceWsClientOptions {
    * and zero-flicker length checks remain exact). Defaults to `true` when rAF is available.
    */
   readonly batchStreams?: boolean;
+  /**
+   * When `true`, sends `excludeArchivedHistory: true` on `subscribe` so the server omits
+   * timeline payloads for unselected archived threads; clients hydrate them on demand via
+   * `requestThreadHistory`. Defaults to `false`.
+   */
+  readonly excludeArchivedHistory?: boolean;
 }
 
 /**
@@ -318,6 +324,17 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   if (t === "diff" || t === "snapshot") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
+  }
+  if (t === "threadHistory") {
+    const frame = value as { threadId?: unknown; timeline?: unknown; items?: unknown };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.threadId === "string" &&
+      Array.isArray(frame.timeline) &&
+      typeof frame.items === "object" &&
+      frame.items !== null &&
+      !Array.isArray(frame.items)
+    );
   }
   if (t === "mobile.pairingTicketIssued") {
     const frame = value as { commandId?: unknown; qrPayload?: unknown };
@@ -464,6 +481,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const [awaitingMobileSnapshot, setAwaitingMobileSnapshot] = createSignal(true);
   const [mobileLastConfirmedAt, setMobileLastConfirmedAt] = createSignal<number | null>(null);
   const requireFreshMobileSnapshot = options.requireFreshMobileSnapshot === true;
+  const excludeArchivedHistory = options.excludeArchivedHistory === true;
+  const inFlightThreadHistoryRequests = new Map<string, string>();
   const isMobileWorkspaceCurrent = () =>
     !requireFreshMobileSnapshot ||
     (status() === "connected" &&
@@ -623,6 +642,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         lastSeq: store.state.seq,
         liveThreads,
         ...(requestId !== undefined ? { requestId } : {}),
+        ...(excludeArchivedHistory ? { excludeArchivedHistory: true } : {}),
       };
     }
 
@@ -631,6 +651,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       projectId,
       liveThreads,
       ...(requestId !== undefined ? { requestId } : {}),
+      ...(excludeArchivedHistory ? { excludeArchivedHistory: true } : {}),
     };
   }
 
@@ -1013,6 +1034,26 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     rejectPendingMediaRequests("WebSocket connection closed.");
     for (const finish of verificationRequests.values()) finish(null);
     for (const finish of filePreviewRequests.values()) finish(null);
+    inFlightThreadHistoryRequests.clear();
+  }
+
+  function requestThreadHistory(threadId: string): boolean {
+    if (!threadId || inFlightThreadHistoryRequests.has(threadId)) {
+      return false;
+    }
+    const requestId = ulid();
+    const frame: ClientFrame = { t: "requestThreadHistory", requestId, threadId };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return false;
+    }
+    inFlightThreadHistoryRequests.set(threadId, requestId);
+    store.markThreadHistoryLoading(threadId, true);
+    if (!sendFrame(frame)) {
+      inFlightThreadHistoryRequests.delete(threadId);
+      store.markThreadHistoryLoading(threadId, false);
+      return false;
+    }
+    return true;
   }
 
   function loadModels(engine: EngineId, threadId?: string): Promise<ModelCatalog> {
@@ -1389,6 +1430,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         }
         clearDiffTimer(tid);
       }
+      if (parsed.t === "threadHistory") {
+        const expectedReqId = inFlightThreadHistoryRequests.get(parsed.threadId);
+        if (expectedReqId === parsed.requestId) {
+          inFlightThreadHistoryRequests.delete(parsed.threadId);
+        }
+      }
       const previousSeq = store.state.seq;
       batch(() => {
         store.applyFrame(parsed);
@@ -1436,6 +1483,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (disposed) {
         batch(() => {
           store.clearDiffLoading();
+          store.clearThreadHistoryLoading();
           setStatus("disconnected");
         });
         return;
@@ -1446,6 +1494,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         // without showing the web pairing-token overlay; resume only on explicit user action.
         batch(() => {
           store.clearDiffLoading();
+          store.clearThreadHistoryLoading();
           setReconnectAttempt(0);
           setStatus("disconnected");
         });
@@ -1498,6 +1547,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       batch(() => {
         store.clearDiffLoading();
+        store.clearThreadHistoryLoading();
         scheduleReconnect();
       });
     };
@@ -1620,6 +1670,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
+      store.clearThreadHistoryLoading();
       setHasPairingToken(pairingToken !== null);
       setReconnectAttempt(0);
       setAuthState("ok");
@@ -2890,6 +2941,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    requestThreadHistory,
     requestVerification,
     requestFilePreview,
     requestMediaTicket,
