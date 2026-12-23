@@ -571,6 +571,8 @@ export const en = {
   "Draft a preview request": "Draft a preview request",
   "Use a different loopback port without credentials, query or fragment.":
     "Use a different loopback port without credentials, query or fragment.",
+  "IPv6 addresses are unsupported. Use localhost, a .localhost subdomain or 127.0.0.1.":
+    "IPv6 addresses are unsupported. Use localhost, a .localhost subdomain or 127.0.0.1.",
   "Use a trusted server for {p0}. It runs separately and may require browser features blocked here.":
     "Use a trusted server for {p0}. It runs separately and may require browser features blocked here.",
   "Confirm merge": "Confirm merge",
@@ -2701,6 +2703,8 @@ export const ja = {
   "Draft a preview request": "プレビュー依頼の下書きを作成",
   "Use a different loopback port without credentials, query or fragment.":
     "認証情報、クエリ、フラグメントを含まない別のループバックポートを使用してください。",
+  "IPv6 addresses are unsupported. Use localhost, a .localhost subdomain or 127.0.0.1.":
+    "IPv6 アドレスは使用できません。localhost、.localhost のサブドメイン、または 127.0.0.1 を指定してください。",
   "Use a trusted server for {p0}. It runs separately and may require browser features blocked here.":
     "{p0} には信頼できるサーバーを使用してください。別途起動が必要で、ここでは使えないブラウザ機能が必要な場合があります。",
   "Confirm merge": "マージを確定",

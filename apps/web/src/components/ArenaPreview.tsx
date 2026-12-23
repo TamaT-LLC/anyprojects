@@ -10,6 +10,8 @@ import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
 export { createPreviewBridge } from "./isolated-html.js";
 
+const IPV6_APP_URL = /^https?:\/\/\[[0-9a-f:.]+\]/i;
+
 function PreviewImage(props: { url: string; label: string; onRetry: () => void }) {
   const [failed, setFailed] = createSignal(false);
   return (
@@ -54,7 +56,7 @@ export function ArenaPreview(props: {
   onReload: () => void;
 }) {
   const [editing, setEditing] = createSignal(false);
-  const [invalid, setInvalid] = createSignal(false);
+  const [invalid, setInvalid] = createSignal<"ipv6" | "url">();
   const source = createMemo(() => {
     const result = props.result;
     return result && result.kind !== "unavailable" ? result : undefined;
@@ -156,7 +158,7 @@ export function ArenaPreview(props: {
                     type="button"
                     onClick={() => {
                       setEditing(true);
-                      setInvalid(false);
+                      setInvalid(undefined);
                     }}
                     aria-label={tr("Attach local app for {p0}", { p0: props.label })}
                     title={tr("Attach a local app")}
@@ -181,7 +183,7 @@ export function ArenaPreview(props: {
               const input = String(new FormData(ev.currentTarget).get("url") ?? "");
               const valid = localAppUrl(input, props.reserved);
               if (!valid) {
-                setInvalid(true);
+                setInvalid(IPV6_APP_URL.test(input.trim()) ? "ipv6" : "url");
                 return;
               }
               props.onAttach(valid);
@@ -201,8 +203,10 @@ export function ArenaPreview(props: {
               required
               aria-label={tr("Local app URL")}
               placeholder="http://localhost:3000"
-              aria-invalid={invalid()}
-              onInput={() => setInvalid(false)}
+              aria-invalid={!!invalid()}
+              onInput={(ev) =>
+                setInvalid(IPV6_APP_URL.test(ev.currentTarget.value.trim()) ? "ipv6" : undefined)
+              }
               ref={(input) => queueMicrotask(() => input.focus())}
             />
             <button type="submit">{tr("Attach")}</button>
@@ -211,7 +215,11 @@ export function ArenaPreview(props: {
             </button>
             <Show when={invalid()}>
               <p role="alert">
-                {tr("Use a different loopback port without credentials, query or fragment.")}
+                {invalid() === "ipv6"
+                  ? tr(
+                      "IPv6 addresses are unsupported. Use localhost, a .localhost subdomain or 127.0.0.1.",
+                    )
+                  : tr("Use a different loopback port without credentials, query or fragment.")}
               </p>
             </Show>
           </form>

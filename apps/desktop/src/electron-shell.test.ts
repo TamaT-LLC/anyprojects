@@ -1236,17 +1236,20 @@ describe("will-frame-navigate", () => {
         expect(navigate(frame, url)).toBe(false);
     }
   });
-  it("直下だけを loopback と about:blank に限定する", () => {
+  it("直下だけを親 CSP が許可する loopback と about:blank に限定する", () => {
     for (const url of [
       candidate,
       "https://localhost:4000",
       "http://127.0.0.1/",
-      "https://[::1]/",
+      "https://127.0.0.1:8080/",
       "about:blank",
     ])
       expect(navigate(child, url)).toBe(true);
     for (const url of [
       external,
+      "http://[::1]:3000/",
+      "https://[::1]:8080/",
+      "http://[0:0:0:0:0:0:0:1]:3000/",
       "http://localhost.example.org",
       "https://localhost@example.org",
       "ftp://localhost",

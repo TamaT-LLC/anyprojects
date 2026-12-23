@@ -147,10 +147,7 @@ export function allowFrameNavigation(details: FrameNavigation): boolean {
     const { protocol, hostname } = new URL(url);
     return (
       (protocol === "http:" || protocol === "https:") &&
-      (hostname === "localhost" ||
-        hostname.endsWith(".localhost") ||
-        hostname === "127.0.0.1" ||
-        hostname === "[::1]")
+      (hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "127.0.0.1")
     );
   } catch {
     return false;
