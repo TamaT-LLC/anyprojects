@@ -16,7 +16,13 @@ import { MainDb } from "../src/db/main-db.js";
 import { RepoSemaphorePool } from "../src/git/checkpoint.js";
 import * as gitCommand from "../src/git/git-command.js";
 import { isTurnInitiatingClientCommand } from "../src/phase5-wiring.js";
-import { localOutline, parseFiles, patchFor, snapshot } from "../src/review-guide/diff.js";
+import {
+  localOutline,
+  parseFiles,
+  patchFor,
+  pinGuide,
+  snapshot,
+} from "../src/review-guide/diff.js";
 import { GuideFailure } from "../src/review-guide/failure.js";
 import { buildInput, validateGuide } from "../src/review-guide/guide.js";
 import type { GuideJob } from "../src/review-guide/runner.js";
@@ -131,6 +137,8 @@ it("256 KiB / 32 KiB、生成物後回し、未送信でも全件補完", async 
   const many = await make(Array.from({ length: 4000 }, (_, i) => ({ ...sample, path: String(i) })));
   const guide = validateGuide(output({ id: "F1" }), many);
   expect(guide.unreferenced).toHaveLength(3999);
+  expect(many.entries[1]?.headerSent).toBe(true);
+  expect(guide.unreferenced[0]?.reason).toBe("not_sent");
   expect(guide.unreferenced.at(-1)?.reason).toBe("not_sent");
 });
 
@@ -454,5 +462,175 @@ it.skipIf(process.platform === "win32")(
       await gateway.close();
       db.close();
     }
+  },
+);
+
+it("ハンクの予算不足と取得不能、空ファイル、内容不変の改名を区別する", async () => {
+  const files = ["ref", "oversized", "binary", "error", "missing", "empty", "rename"].map(
+    (path): ReviewGuideFile => ({
+      path,
+      kind: path === "rename" ? "renamed" : "added",
+      additions: ["empty", "rename", "binary"].includes(path) ? 0 : 1,
+      deletions: 0,
+      binary: path === "binary",
+    }),
+  );
+  const input = await buildInput(
+    { outline: { ...revision, files, countMismatch: false }, title: "PR", body: "" },
+    "ja",
+    async (file) => {
+      if (file.path === "error") throw Error();
+      if (file.path === "missing") return "diff --git a/missing b/missing";
+      return `@@ -0,0 +1 @@ ${file.path === "oversized" ? "x".repeat(33000) : ""}\n+test\n`;
+    },
+  );
+  expect(validateGuide(output({ id: "F1H1" }), input).unreferenced).toEqual([
+    { path: "oversized", reason: "not_sent" },
+    { path: "binary", reason: "patch_unavailable" },
+    { path: "error", reason: "patch_unavailable" },
+    { path: "missing", reason: "patch_unavailable" },
+    { path: "empty", reason: "not_mentioned" },
+    { path: "rename", reason: "not_mentioned" },
+  ]);
+});
+
+it.skipIf(process.platform === "win32").each(["open", "merged"])(
+  "先端が進んだ %s PR は GitHub の base で比較し、GC 後も復元する",
+  async (state) => {
+    const { t, git, head, base, meta, dir, pool, signal } = fixture();
+    git("checkout", "-q", "main");
+    writeFileSync(join(t.root, "main-only"), "upstream");
+    git("add", ".");
+    git("commit", "-qm", "base at PR");
+    const reported = git("rev-parse", "HEAD");
+    writeFileSync(join(dir, "meta"), JSON.stringify({ ...meta, baseRefOid: reported }));
+    git("commit", "--allow-empty", "-qm", "advance");
+    if (state === "merged") git("merge", "--no-ff", "-qm", "merge", "topic");
+    expect(git("merge-base", "main", head)).toBe(state === "merged" ? head : base);
+    const { outline } = await snapshot(t, pool, signal);
+    expect(outline).toMatchObject({ baseSha: reported, mergeBaseSha: base, headSha: head });
+    expect(outline.files.map((f) => f.path)).toEqual(["big", "binary", "end", "後\n改名"]);
+    const ns = git("for-each-ref", "--format=%(refname)", "refs/anyprojects/review-guides")
+      .split("\n")
+      .find((r) => r.endsWith("/head"))
+      ?.slice(0, -5);
+    if (!ns) throw Error();
+    git("checkout", "-q", "topic");
+    git("update-ref", "refs/heads/main", base);
+    git("update-ref", `${ns}/base`, base);
+    git("reflog", "expire", "--expire=now", "--all");
+    git("gc", "--prune=now", "--quiet");
+    expect(await localOutline(t, signal)).toEqual(outline);
+    await pinGuide(t, pool, outline, signal);
+    expect(git("rev-parse", `${ns}/saved/${reported}`)).toBe(reported);
+  },
+);
+
+it.skipIf(process.platform === "win32")("base が先端の祖先でなければ拒否する", async () => {
+  const { t, head, meta, dir, pool, signal } = fixture();
+  writeFileSync(join(dir, "meta"), JSON.stringify({ ...meta, baseRefOid: head }));
+  await expect(snapshot(t, pool, signal)).rejects.toThrow("diff_unavailable");
+});
+
+it.skipIf(process.platform === "win32")(
+  "a と a/b の入れ替え、改名元の再利用でも対象パッチに他ファイルを含めない",
+  async () => {
+    const { t, git, signal } = fixture();
+    const path = (name: string) => join(t.root, name);
+    writeFileSync(path("a"), "single\n");
+    writeFileSync(path("old"), "preserved\noriginal\n");
+    git("add", ".");
+    git("commit", "-qm", "before");
+    const before = git("rev-parse", "HEAD");
+    git("rm", "-q", "a");
+    mkdirSync(path("a"));
+    writeFileSync(path("a/b"), "nested\n");
+    git("mv", "old", "new");
+    writeFileSync(path("new"), "preserved\nchanged\n");
+    writeFileSync(path("old"), "foreign\n");
+    git("add", ".");
+    git("commit", "-qm", "after");
+    const after = git("rev-parse", "HEAD");
+    for (const reverse of [false, true]) {
+      const rev = {
+        ...revision,
+        mergeBaseSha: reverse ? after : before,
+        headSha: reverse ? before : after,
+      };
+      const file: ReviewGuideFile = {
+        path: "a",
+        kind: reverse ? "added" : "deleted",
+        binary: false,
+        additions: 0,
+        deletions: 1,
+      };
+      const { patch } = await patchFor(t, rev, file, 4096, signal);
+      expect(patch).toContain(reverse ? "+single" : "-single");
+      expect(patch).not.toContain("nested");
+      expect(patch.match(/^diff --git /gm)).toHaveLength(1);
+    }
+    const { patch } = await patchFor(
+      t,
+      { ...revision, mergeBaseSha: before, headSha: after },
+      { path: "new", oldPath: "old", kind: "renamed", binary: false, additions: 1, deletions: 1 },
+      4096,
+      signal,
+    );
+    expect(patch).toContain("-original");
+    expect(patch).toContain("+changed");
+    expect(patch).not.toContain("foreign");
+    expect(patch.match(/^diff --git /gm)).toHaveLength(1);
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "DB が先に閉じても interrupt が完了して drain に通知する",
+  async () => {
+    const { t, pool } = fixture();
+    const db = new MainDb(":memory:");
+    const queue = await seed(db, t.root);
+    const store = new ReviewGuideStore(db);
+    const failed = vi.spyOn(store, "failure");
+    const service = new ReviewGuideService({
+      store,
+      pool,
+      state: () => queue.getState(),
+      changed: () => {},
+      generate: async () => {
+        throw Error();
+      },
+    });
+    const settled = vi.fn();
+    service.onSettled(settled);
+    await service.start(command, () => {});
+    db.close();
+    await expect(service.interrupt()).resolves.toBeUndefined();
+    expect(failed.mock.results[0]?.type).toBe("throw");
+    expect(service.activeCount).toBe(0);
+    expect(settled).toHaveBeenCalledOnce();
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "base コミット不足時だけ SHA 指定で補完し、取得後に存在を再確認する",
+  async () => {
+    const { t, pool, signal, base } = fixture();
+    const exec = vi.mocked(gitCommand.execGit);
+    const original = exec.getMockImplementation();
+    if (!original) throw Error();
+    let checks = 0;
+    exec.mockImplementation(async (args, opts) => {
+      if (args[0] === "cat-file" && ++checks === 1)
+        throw Object.assign(new Error("missing"), { code: 128 });
+      return original(args, opts);
+    });
+    const { outline } = await snapshot(t, pool, signal);
+    expect(outline.baseSha).toBe(base);
+    expect(checks).toBe(2);
+    const calls = exec.mock.calls.filter(([args]) => args[0] === "fetch");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.[0].at(-1)).toMatch(
+      new RegExp(`^\\+${base}:refs/anyprojects/review-guides/.+/candidate-base$`),
+    );
   },
 );

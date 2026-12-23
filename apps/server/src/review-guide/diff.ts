@@ -28,13 +28,21 @@ export interface Snapshot {
 const fields = "number,url,title,body,baseRefName,baseRefOid,headRefOid,changedFiles";
 const run = promisify(execFile);
 const sha = /^[0-9a-f]{40}$/;
+const fetchArgs = [
+  "fetch",
+  "--atomic",
+  "--no-tags",
+  "--no-write-fetch-head",
+  "--no-recurse-submodules",
+  "--refmap=",
+  "origin",
+];
 const flags = [
   "diff",
   "--no-ext-diff",
   "--no-textconv",
   "--no-color",
   "--no-relative",
-  "--find-renames",
   "--ignore-submodules=none",
   "--submodule=short",
 ];
@@ -111,8 +119,9 @@ export function parseFiles(names: string, stats: string): ReviewGuideFile[] {
 }
 export async function listFiles(t: Target, rev: ReviewGuideRevision, signal: AbortSignal) {
   const range = `${rev.mergeBaseSha}..${rev.headSha}`;
-  const names = await git(t, signal, ...flags, "--name-status", "-z", range, "--");
-  const counts = await git(t, signal, ...flags, "--numstat", "-z", range, "--");
+  const listFlags = [...flags, "--find-renames"];
+  const names = await git(t, signal, ...listFlags, "--name-status", "-z", range, "--");
+  const counts = await git(t, signal, ...listFlags, "--numstat", "-z", range, "--");
   return parseFiles(names, counts);
 }
 
@@ -177,20 +186,31 @@ export async function snapshot(
         await git(
           t,
           signal,
-          "fetch",
-          "--atomic",
-          "--no-tags",
-          "--no-write-fetch-head",
-          "--no-recurse-submodules",
-          "--refmap=",
-          "origin",
+          ...fetchArgs,
           `+${branch}:${ns}/base`,
           `+refs/pull/${t.number}/head:${ns}/head`,
         );
         const actual = (await git(t, signal, "rev-parse", "--verify", `${ns}/head`)).trim();
         const base = (await git(t, signal, "rev-parse", "--verify", `${ns}/base`)).trim();
-        if (actual !== headSha || base !== baseSha) return null;
-        const mergeBaseSha = (await git(t, signal, "merge-base", base, actual)).trim();
+        if (actual !== headSha) return null;
+        // 先端は履歴の確認だけに使う。マージ後の先端には PR head 自体が含まれ得る。
+        try {
+          await git(t, signal, "cat-file", "-e", `${baseSha}^{commit}`);
+        } catch (error) {
+          if (
+            !(error instanceof Error && "code" in error && (error.code === 1 || error.code === 128))
+          )
+            throw error;
+          await git(t, signal, ...fetchArgs, `+${baseSha}:${ns}/candidate-base`);
+          await git(t, signal, "cat-file", "-e", `${baseSha}^{commit}`);
+        }
+        try {
+          await git(t, signal, "merge-base", "--is-ancestor", baseSha, base);
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === 1) return null;
+          throw error;
+        }
+        const mergeBaseSha = (await git(t, signal, "merge-base", baseSha, actual)).trim();
         if (!sha.test(mergeBaseSha)) unavailable();
         return { baseSha, headSha, baseRefName, mergeBaseSha };
       },
@@ -212,6 +232,8 @@ export async function snapshot(
         const prefix = `${ns}/verified/`;
         const name = `${prefix}${baseSha}/${confirmed.count}/${baseRefName}`;
         const previous = await git(t, signal, "for-each-ref", "--format=%(refname)", prefix);
+        // ref 名に含めた SHA だけでは GC の到達点にならない。
+        await git(t, signal, "update-ref", "--no-deref", `${ns}/verified-base`, baseSha);
         await git(t, signal, "update-ref", "--no-deref", name, headSha);
         for (const ref of previous.split("\n")) {
           if (ref.startsWith(prefix) && ref !== name)
@@ -260,7 +282,7 @@ export async function pinGuide(
   return pool.runExclusive(
     lock,
     async () => {
-      for (const oid of [rev.headSha, rev.mergeBaseSha])
+      for (const oid of new Set([rev.headSha, rev.baseSha, rev.mergeBaseSha]))
         await git(t, signal, "update-ref", "--no-deref", `${namespace(t)}/saved/${oid}`, oid);
     },
     signal,
@@ -274,17 +296,26 @@ export async function patchFor(
   limit: number,
   signal: AbortSignal,
 ) {
-  const paths = file.oldPath ? [file.oldPath, file.path] : [file.path];
+  // 追加・削除では同名ディレクトリ下の逆側の変更を除外する。
+  // 改名時は旧パスの再利用に影響されないように、両端の blob を直接比較する。
+  const filter =
+    file.kind === "added"
+      ? ["--diff-filter=A"]
+      : file.kind === "deleted"
+        ? ["--diff-filter=D"]
+        : [];
+  const targets = file.oldPath
+    ? [`${rev.mergeBaseSha}:${file.oldPath}`, `${rev.headSha}:${file.path}`, "--"]
+    : [...filter, `${rev.mergeBaseSha}..${rev.headSha}`, "--", file.path];
   const args = [
     "--literal-pathspecs",
     ...flags,
+    "--no-renames",
     "--patch",
     "--unified=3",
     "--src-prefix=a/",
     "--dst-prefix=b/",
-    `${rev.mergeBaseSha}..${rev.headSha}`,
-    "--",
-    ...paths,
+    ...targets,
   ];
   let patch: string,
     truncated = false;

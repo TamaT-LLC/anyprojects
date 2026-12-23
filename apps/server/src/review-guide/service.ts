@@ -176,11 +176,15 @@ export class ReviewGuideService {
       store.success(t, id, source.outline, guide);
     } catch (error) {
       const failure = signal.aborted ? signal.reason : error;
-      store.failure(
-        t,
-        id,
-        failure instanceof GuideFailure ? failure.code : signal.aborted ? null : stage,
-      );
+      try {
+        store.failure(
+          t,
+          id,
+          failure instanceof GuideFailure ? failure.code : signal.aborted ? null : stage,
+        );
+      } catch {
+        // 終了時に DB が閉じていても drain を妨げない。残った generating は起動時に復旧する。
+      }
     }
   }
 

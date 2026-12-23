@@ -10,6 +10,7 @@ import { GuideFailure } from "./failure.js";
 
 const totalLimit = 256 * 1024;
 const fileLimit = 32 * 1024;
+const hunkHeader = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 interface Hunk {
   index: number;
   old: Set<number>;
@@ -18,8 +19,8 @@ interface Hunk {
 interface Entry {
   id: string;
   file: ReviewGuideFile;
-  sent: boolean;
-  unavailable: boolean;
+  headerSent: boolean;
+  patch: "omitted" | "unavailable" | "included";
   hunks: Map<string, Hunk>;
 }
 export interface GuideInput {
@@ -45,16 +46,18 @@ function appendPatch(entry: Entry, patch: string, budget: number) {
   let old = 0,
     next = 0;
   for (const line of patch.split("\n")) {
-    const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    const header = hunkHeader.exec(line);
     const id = `${entry.id}H${entry.hunks.size + 1}`;
     if (line.startsWith("diff --git ")) hunk = undefined;
     if (!header && !hunk) continue;
     const part = encode(header ? { id, header: line } : line);
+    if (header && !entry.hunks.size) entry.patch = "omitted";
     const size = Buffer.byteLength(part);
     if (size > budget) break;
     budget -= size;
     output += part;
     if (header) {
+      entry.patch = "included";
       old = Number(header[1]);
       next = Number(header[2]);
       hunk = { index: entry.hunks.size + 1, old: new Set(), new: new Set() };
@@ -77,8 +80,8 @@ export async function buildInput(
     (file, index): Entry => ({
       id: `F${index + 1}`,
       file,
-      sent: false,
-      unavailable: file.binary,
+      headerSent: false,
+      patch: "omitted",
       hunks: new Map(),
     }),
   );
@@ -98,13 +101,18 @@ Use only supplied file or hunk IDs, each file once. Never write paths. Omit side
     const header = encode({ id: entry.id, ...entry.file });
     const bytes = Buffer.byteLength(header);
     if (bytes > remaining || bytes > fileLimit) continue;
-    entry.sent = true;
+    entry.headerSent = true;
+    if (entry.file.binary) entry.patch = "unavailable";
+    else if (entry.file.additions === 0 && entry.file.deletions === 0) {
+      // 空ファイルや内容不変の改名は一覧の情報だけで変更を伝えられる。
+      entry.patch = "included";
+    }
     chunks.set(entry, header);
     remaining -= bytes;
   }
   for (const low of [false, true]) {
     const files = sorted.filter(
-      (e) => e.sent && !e.unavailable && lowPriority(e.file.path) === low,
+      (e) => e.headerSent && e.patch === "omitted" && lowPriority(e.file.path) === low,
     );
     // 同じ優先度の各ファイルに均等な枠を確保し、余りだけを生成物に回す。
     const share = Math.floor(remaining / Math.max(files.length, 1));
@@ -116,13 +124,13 @@ Use only supplied file or hunk IDs, each file once. Never write paths. Omit side
       try {
         const patch = await load(entry.file);
         signal?.throwIfAborted();
+        entry.patch = "unavailable";
         const body = appendPatch(entry, patch, budget);
-        if (!/^@@ -/m.test(patch)) entry.unavailable = true;
         chunks.set(entry, header + body);
         remaining -= Buffer.byteLength(body);
       } catch {
         signal?.throwIfAborted();
-        entry.unavailable = true;
+        entry.patch = "unavailable";
       }
     });
   }
@@ -161,7 +169,7 @@ export function validateGuide(raw: string, input: GuideInput): ReviewGuide {
     invalid();
   const ids = new Map<string, Entry>();
   for (const entry of input.entries) {
-    if (!entry.sent) continue;
+    if (!entry.headerSent) continue;
     ids.set(entry.id, entry);
     for (const id of entry.hunks.keys()) ids.set(id, entry);
   }
@@ -200,7 +208,12 @@ export function validateGuide(raw: string, input: GuideInput): ReviewGuide {
     if (seen.has(e.file.path)) continue;
     unreferenced.push({
       path: e.file.path,
-      reason: !e.sent ? "not_sent" : e.unavailable ? "patch_unavailable" : "not_mentioned",
+      reason:
+        e.patch === "omitted"
+          ? "not_sent"
+          : e.patch === "unavailable"
+            ? "patch_unavailable"
+            : "not_mentioned",
     });
     seen.add(e.file.path);
   }
