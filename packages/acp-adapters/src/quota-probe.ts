@@ -26,6 +26,7 @@ const MAX_CLI_STDERR_BYTES = 16 * 1024;
 
 export interface ExecCliUsageCommandOptions {
   readonly envOverrides?: NodeJS.ProcessEnv;
+  readonly assertCurrent?: (() => void) | undefined;
   readonly timeoutMs: number;
   readonly maxBuffer: number;
   readonly sigkillGraceMs?: number;
@@ -37,9 +38,24 @@ export async function execCliUsageCommand(
   args: readonly string[],
   options: ExecCliUsageCommandOptions,
 ): Promise<{ readonly stdout: string }> {
+  const { stdout } = await execProbeCommand(command, args, options);
+  return { stdout };
+}
+
+interface ProbeOutput {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number;
+}
+
+export async function execProbeCommand(
+  command: string,
+  args: readonly string[],
+  options: ExecCliUsageCommandOptions & { readonly statusOnly?: boolean },
+): Promise<ProbeOutput> {
   const sigkillGraceMs = options.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
   const useProcessGroup = process.platform !== "win32";
-  return new Promise<{ readonly stdout: string }>((resolveExec, rejectExec) => {
+  return new Promise<ProbeOutput>((resolveExec, rejectExec) => {
     let settled = false;
     let terminating = false;
     let stdoutBytes = 0;
@@ -58,6 +74,7 @@ export async function execCliUsageCommand(
         ? resolveWindowsCommand(command)
         : { command, args: [], env: undefined };
     if (!bin) throw new Error(`Executable not found: ${command}`);
+    options.assertCurrent?.();
     const child = spawn(bin.command, [...bin.args, ...args], {
       windowsHide: true,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
@@ -129,12 +146,12 @@ export async function execCliUsageCommand(
       }
     };
 
-    const finishOk = (stdout: string): void => {
+    const finishOk = (stdout: string, stderr: string, code: number): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
       clearPostExitDrainTimer();
-      resolveExec({ stdout });
+      resolveExec({ stdout, stderr, code });
     };
 
     const finishErr = (err: Error): void => {
@@ -149,8 +166,16 @@ export async function execCliUsageCommand(
       clearPostExitDrainTimer();
       clearKillTimerIfDone();
       if (settled) return;
-      if (code === 0 && signal === null) {
-        finishOk(Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"));
+      if ((code === 0 || (options.statusOnly && code === 1)) && signal === null) {
+        finishOk(
+          Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"),
+          options.statusOnly ? Buffer.concat(stderrChunks, stderrBytes).toString("utf8") : "",
+          code,
+        );
+        return;
+      }
+      if (options.statusOnly) {
+        finishErr(new Error("Status check failed"));
         return;
       }
       const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
@@ -697,17 +722,37 @@ export function extractTurnUsageMeta(
   return [];
 }
 
+interface QuotaLaunchOptions {
+  readonly cli?: EngineSpawnSpec;
+  readonly assertCurrent?: (() => void) | undefined;
+  readonly cwd?: string;
+}
+
+function readCliUsage(
+  command: string,
+  timeoutMs: number,
+  sigkillGraceMs: number,
+  options?: QuotaLaunchOptions,
+) {
+  const cli = options?.cli;
+  return execCliUsageCommand(cli?.command ?? command, [...(cli?.args ?? []), "usage", "--json"], {
+    timeoutMs,
+    maxBuffer: (command === "agy" ? 512 : 256) * 1024,
+    sigkillGraceMs,
+    assertCurrent: options?.assertCurrent,
+    ...(cli?.env ? { envOverrides: cli.env } : {}),
+    ...(options?.cwd ? { cwd: options.cwd } : {}),
+  });
+}
+
 async function probeGrokCliQuota(
   timeoutMs: number,
   sigkillGraceMs = DEFAULT_CLI_SIGKILL_GRACE_MS,
+  options?: QuotaLaunchOptions,
 ): Promise<EngineQuotaProbeResult> {
   const fetchedAt = Date.now();
   try {
-    const { stdout } = await execCliUsageCommand("grok", ["usage", "--json"], {
-      timeoutMs,
-      maxBuffer: 256 * 1024,
-      sigkillGraceMs,
-    });
+    const { stdout } = await readCliUsage("grok", timeoutMs, sigkillGraceMs, options);
     const parsed = parseGrokUsageJson(stdout);
     if (!parsed) {
       return {
@@ -743,15 +788,14 @@ async function probeGrokCliQuota(
 
 async function probeAcpEngineQuota(
   engine: Exclude<EngineId, "grok">,
-  options?: {
+  options?: QuotaLaunchOptions & {
     readonly spec?: EngineSpawnSpec;
-    readonly cwd?: string;
     readonly timeoutMs?: number;
     readonly maxStdoutLineLength?: number;
   },
 ): Promise<EngineQuotaProbeResult> {
   const baseSpec = options?.spec
-    ? resolveEngineSpawnSpec(options.spec)
+    ? resolveEngineSpawnSpec(options.spec, options.spec.env)
     : getDefaultEngineSpawnSpec(engine);
   const spec: EngineSpawnSpec =
     options?.spec === undefined &&
@@ -773,6 +817,7 @@ async function probeAcpEngineQuota(
     let latestNotifiedPools: readonly EngineQuotaPool[] = [];
     let detectedPlanLabel: string | null = null;
 
+    options?.assertCurrent?.();
     const child = spawn(spec.command, [...spec.args], {
       windowsHide: true,
       cwd,
@@ -1083,14 +1128,11 @@ async function probeAcpEngineQuota(
 async function probeAntigravityCliQuota(
   timeoutMs: number,
   sigkillGraceMs = DEFAULT_CLI_SIGKILL_GRACE_MS,
+  options?: QuotaLaunchOptions,
 ): Promise<EngineQuotaProbeResult> {
   const fetchedAt = Date.now();
   try {
-    const { stdout } = await execCliUsageCommand("agy", ["usage", "--json"], {
-      timeoutMs,
-      maxBuffer: 512 * 1024,
-      sigkillGraceMs,
-    });
+    const { stdout } = await readCliUsage("agy", timeoutMs, sigkillGraceMs, options);
     const parsed = parseAgyUsageJson(stdout);
     if (!parsed) {
       return {
@@ -1129,9 +1171,8 @@ async function probeAntigravityCliQuota(
  */
 export async function probeEngineQuota(
   engine: EngineId,
-  options?: {
+  options?: QuotaLaunchOptions & {
     readonly spec?: EngineSpawnSpec;
-    readonly cwd?: string;
     readonly timeoutMs?: number;
     readonly sigkillGraceMs?: number;
     readonly shouldAbortFallback?: () => boolean;
@@ -1139,12 +1180,17 @@ export async function probeEngineQuota(
 ): Promise<EngineQuotaProbeResult> {
   const sigkillGraceMs = options?.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
   if (engine === "grok") {
-    return probeGrokCliQuota(options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS, sigkillGraceMs);
+    return probeGrokCliQuota(
+      options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
+      sigkillGraceMs,
+      options,
+    );
   }
   if (engine === "antigravity") {
     const cliResult = await probeAntigravityCliQuota(
       options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
       sigkillGraceMs,
+      options,
     );
     if (cliResult.ok && cliResult.pools.length > 0) {
       return cliResult;

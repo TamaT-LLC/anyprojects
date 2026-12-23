@@ -1786,6 +1786,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
     batch(() => {
       if (next.resetSubscription === true) {
+        store.setEngineUsage(null);
         activeProjectId = next.initialProjectId ?? CHAT_SCOPE;
         activeLiveThreads = [];
         skipStoreFallbackOnNextSubscribe = true;

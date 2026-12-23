@@ -17,6 +17,7 @@ import {
   CHAT_SCOPE,
   CONTROL_SOCKET_FILE_NAME,
   type EngineId,
+  type EngineUsageSnapshot,
   isHidden,
   isWindowsNamedPipePath,
   MCP_SOCKET_FILE_NAME,
@@ -72,7 +73,9 @@ import { createCommandCatalog, withSessionCommands } from "./runtime/command-cat
 import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
+import { EngineAuthTracker, probeEngineAuth } from "./runtime/engine-auth.js";
 import { EngineBinaryResolver, type ResolverOptions } from "./runtime/engine-binary-resolver.js";
+import { probeResolvedQuota } from "./runtime/engine-launch.js";
 import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import type { ChildProcessSpawner } from "./runtime/managed-child.js";
@@ -618,28 +621,53 @@ export async function startAnyProjectsServer(
         const catalog = createModelCatalog(undefined, { isEngineBusy, ...resolverOptions });
         const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
+        const probeContext = binaryResolver
+          ? {
+              resolver: binaryResolver,
+              stagger: spawnStagger,
+              shimPath: options.shimPath,
+              cwd: join(canonicalDataDir, "engine-probes"),
+            }
+          : undefined;
+        if (probeContext) await ensurePrivateDir(probeContext.cwd);
+        const publishUsage = (usage: EngineUsageSnapshot) => {
+          wsGatewayRef?.broadcastSystemEvent({
+            type: "EngineUsageUpdated",
+            usage: engineAuth.snapshot(usage),
+            at: Date.now(),
+          });
+        };
+        const engineAuth: EngineAuthTracker = new EngineAuthTracker(
+          binaryResolver?.env ?? env,
+          (engine) =>
+            probeContext ? probeEngineAuth(engine, probeContext) : Promise.resolve(undefined),
+          () => publishUsage(engineUsageService.getSnapshot()),
+        );
         const engineUsageService = new EngineUsageService({
           mainDb,
           requestLiveQuota: (engine) =>
             sessionManagerRef?.requestLiveQuotaForEngine(engine) ?? Promise.resolve(null),
           isEngineBusy,
-          onUpdated: (usage) => {
-            wsGatewayRef?.broadcastSystemEvent({
-              type: "EngineUsageUpdated",
-              usage,
-              at: Date.now(),
-            });
-          },
+          ...(probeContext
+            ? {
+                probeQuota: (engine: EngineId) =>
+                  probeResolvedQuota(engine, probeContext, () => isEngineBusy(engine)),
+              }
+            : {}),
+          onUpdated: publishUsage,
         });
         const wsGateway = new WsGateway({
           dataDir,
-          getEngineUsageSnapshot: () => engineUsageService.getSnapshot(),
-          refreshEngineUsage: ({ force, engine, allowSubprocessProbe }) =>
-            engineUsageService.refresh({
+          getEngineUsageSnapshot: () => engineAuth.snapshot(engineUsageService.getSnapshot()),
+          refreshEngineUsage: async ({ force, engine, allowSubprocessProbe }) => {
+            const usage = engineUsageService.refresh({
               force: force === true,
               ...(engine ? { engine } : {}),
               allowSubprocessProbe,
-            }),
+            });
+            if (allowSubprocessProbe && probeContext) engineAuth.refresh(engine, force === true);
+            return engineAuth.snapshot(await usage);
+          },
           getModelCatalog: async (engine, threadId) => {
             adapterUpdater?.triggerIfStale(30 * 60_000);
             const lease = await binaryResolver?.resolveForSession(engine);
@@ -959,6 +987,7 @@ export async function startAnyProjectsServer(
           spawnStagger,
           inboxScheduler,
           engineUsageService,
+          engineAuth,
           canAcceptNewTurns: () => daemonLifecycle.canAcceptNewTurns(),
           ...(udsMcpServer !== null ? { udsMcpServer } : {}),
           ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
