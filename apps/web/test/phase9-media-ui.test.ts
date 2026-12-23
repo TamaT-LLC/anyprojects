@@ -3480,6 +3480,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
           const source = transferId === "tr-fair-vid" ? eightChunkVideo : tinyImg;
           const slice = source.subarray(offset, offset + length);
           const eof = offset + slice.byteLength >= source.byteLength;
+          // チャンク割り当ての公平性は、後続の非同期 WebCrypto 検証の完了順に依存しない。
+          if (eof) fairOrder.push(transferId === "tr-fair-img" ? "img" : "vid");
           if (transferId === "tr-fair-img" && eof) {
             smallChunksRead = true;
           }
@@ -3497,36 +3499,26 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       createObjectUrl: () => "blob:fair",
       revokeObjectUrl: vi.fn(),
     });
-    const pFairVid = fairSession
-      .loadArtifact(
-        makeArtifact({
-          id: "fair-vid",
-          kind: "video",
-          mimeType: "video/mp4",
-          byteLength: eightChunkVideo.byteLength,
-          sha256: eightChunkSha,
-        }),
-        { userInitiated: true },
-      )
-      .then((res) => {
-        fairOrder.push("vid");
-        return res;
-      });
-    const pFairImg = fairSession
-      .loadArtifact(
-        makeArtifact({
-          id: "fair-img",
-          kind: "image",
-          mimeType: "image/png",
-          byteLength: tinyImg.byteLength,
-          sha256: tinyImgSha,
-        }),
-        { userInitiated: true },
-      )
-      .then((res) => {
-        fairOrder.push("img");
-        return res;
-      });
+    const pFairVid = fairSession.loadArtifact(
+      makeArtifact({
+        id: "fair-vid",
+        kind: "video",
+        mimeType: "video/mp4",
+        byteLength: eightChunkVideo.byteLength,
+        sha256: eightChunkSha,
+      }),
+      { userInitiated: true },
+    );
+    const pFairImg = fairSession.loadArtifact(
+      makeArtifact({
+        id: "fair-img",
+        kind: "image",
+        mimeType: "image/png",
+        byteLength: tinyImg.byteLength,
+        sha256: tinyImgSha,
+      }),
+      { userInitiated: true },
+    );
     const [fairVidRes, fairImgRes] = await Promise.all([pFairVid, pFairImg]);
     expect(fairVidRes.status).toBe("ready");
     expect(fairImgRes.status).toBe("ready");

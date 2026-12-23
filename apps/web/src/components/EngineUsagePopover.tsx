@@ -540,6 +540,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
             <EngineLogin
               session={session}
               request={request}
+              ready={props.isConnected && !!client()?.canSendEngineAuth()}
               pending={!!client()?.authRequestId()}
               dismiss={() => client()?.clearEngineAuth()}
             />

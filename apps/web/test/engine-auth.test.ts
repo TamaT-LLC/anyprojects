@@ -82,6 +82,17 @@ it("接続先の切替後は古いソケットから遅れて届いた更新を�
     } as MessageEvent;
     receive?.(privateFrame);
     expect(client.engineAuth().session?.sessionId).toBe("s");
+    const original = client.engineAuth().session;
+    client.requestEngineAuth({ kind: "resume" });
+    receive?.({
+      data: JSON.stringify({
+        t: "engineAuth.result",
+        requestId: client.authRequestId(),
+        ok: true,
+        session: original,
+      }),
+    } as MessageEvent);
+    expect(client.engineAuth().session).toBe(original);
     client.requestEngineAuth({ kind: "submit", sessionId: "s", input: "private-marker" });
     expect(sent.filter((v) => v.includes("private-marker"))).toHaveLength(1);
     expect(JSON.stringify(store.state)).not.toContain("private-marker");
@@ -100,6 +111,50 @@ it("接続先の切替後は古いソケットから遅れて届いた更新を�
       }),
     } as MessageEvent);
     expect(store.state.engineUsage?.auth?.claude.profilePath).toBe("~/host-b");
+  } finally {
+    client.dispose();
+  }
+});
+
+it.each(["offline", "syncing"])("%s ではコードを送信・保存せず未送信を通知する", (mode) => {
+  const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+  const sent: string[] = [];
+  const socket: WebSocketLike = {
+    readyState: mode === "offline" ? 3 : 1,
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    send(frame) {
+      sent.push(String(frame));
+    },
+    close() {},
+  };
+  const client = createWorkspaceWsClient({
+    store,
+    url: "wss://a.ts.net/ws",
+    requireFreshMobileSnapshot: mode === "syncing",
+    createSocket: () => socket,
+  });
+  try {
+    if (mode === "syncing") socket.onopen?.(new Event("open"));
+    store.setEngineUsage({ ...usage(), authActions: { login: ["antigravity"], logout: [] } });
+    socket.onmessage?.({
+      data: JSON.stringify({
+        t: "engineAuth.session",
+        session: { state: "awaiting_input", sessionId: "s" },
+      }),
+    } as MessageEvent);
+    expect(client.canSendEngineAuth()).toBe(false);
+    client.requestEngineAuth({ kind: "submit", sessionId: "s", input: "private-marker" });
+    expect(client.engineAuth()).toMatchObject({
+      failure: "input_unavailable",
+      session: { sessionId: "s" },
+    });
+    expect(client.authRequestId()).toBeUndefined();
+    expect(JSON.stringify([store.state, client.engineAuth(), sent])).not.toContain(
+      "private-marker",
+    );
   } finally {
     client.dispose();
   }
@@ -176,12 +231,14 @@ it("日英で5状態、保存先、再作成時の条件、CLI 操作と再確�
       });
       expect(enabled).toContain('data-engine-login="antigravity"');
       expect(enabled).toContain('data-engine-logout="claude"');
-      const view = (authorizationUrl: string) =>
+      const view = (authorizationUrl: string, ready = true, committed = false) =>
         renderToString(() =>
           EngineLogin({
+            ready,
             session: {
+              committed,
               engine: "antigravity",
-              state: "awaiting_input",
+              state: committed ? "submitting" : "awaiting_input",
               authorizationUrl,
               hostName: "alpha",
               requestedBy: "phone",
@@ -189,9 +246,14 @@ it("日英で5状態、保存先、再作成時の条件、CLI 操作と再確�
           }),
         );
       expect(view("javascript:alert(1)")).not.toContain("data-login-open");
-      const html = view(
-        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&code_challenge=abc&code_challenge_method=S256&prompt=consent&redirect_uri=unused&response_type=code&scope=test&state=fixture",
-      );
+      const link =
+        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&code_challenge=abc&code_challenge_method=S256&prompt=consent&redirect_uri=unused&response_type=code&scope=test&state=fixture";
+      const offline = view(link, false);
+      expect(offline).toContain(ja ? "未送信です" : "Not sent.");
+      expect(offline).toMatch(/data-login-submit[^>]*disabled/);
+      expect(view(link, true, true)).toMatch(/data-login-cancel[^>]*disabled/);
+      const html = view(link);
+      expect(html).not.toContain("data-login-offline");
       expect(html).toContain(ja ? "認可コード" : "Authorization code");
       expect(html).toContain('type="password"');
       expect(html).toContain('autocomplete="off"');

@@ -22,6 +22,7 @@ interface LoginOptions extends ProbeContext {
   db: Pick<MainDb, "recordProcess" | "deleteProcess">;
   tracker: Pick<EngineAuthTracker, "recheck">;
   busy(engine: EngineId): boolean;
+  beginChange(engine: EngineId): (() => void) | undefined;
   running(): boolean;
   recycle(engine: EngineId): Promise<void>;
   notify(owner: string, view: EngineLoginView): void;
@@ -45,6 +46,7 @@ interface Operation {
   stop: (outcome: Outcome) => void;
   stopped: Promise<Outcome>;
   probe?: AbortController;
+  releaseChange?: () => void;
   outcome?: Outcome;
   done: Promise<EngineAuthResult>;
 }
@@ -80,14 +82,21 @@ export class EngineLoginService {
     if (action.kind === "cancel" || action.kind === "submit") {
       if (!login || login.view.sessionId !== action.sessionId) return failure("input_unavailable");
       if (action.kind === "cancel") {
-        login.stop({ state: "cancelled" });
+        if (!login.view.committed) login.stop({ state: "cancelled" });
         return login.done;
       }
       const blocked = this.unavailable("antigravity");
       if (blocked) return failure(blocked);
       if (login.view.state !== "awaiting_input" || !isValidEngineInput(action.input))
         return failure("input_unavailable");
+      const release = this.options.beginChange(login.view.engine);
+      if (!release) return failure("engine_busy");
+      login.releaseChange = release;
       const error = await this.broker.submit(this.binding(login), action.input);
+      if (error && login.view.state === "awaiting_input") {
+        release();
+        delete login.releaseChange;
+      }
       return error ? failure(error) : { ok: true };
     }
     const engine = action.engine;
@@ -115,6 +124,13 @@ export class EngineLoginService {
       },
       stop: (outcome) => {
         if (op.outcome) return;
+        // CLI 正常終了後は認証変更を取り消せない。確認の打ち切りだけを伝える。
+        if (
+          op.view.committed &&
+          outcome.state !== "succeeded" &&
+          outcome.failure !== "not_authenticated"
+        )
+          outcome = { state: "succeeded", verified: false };
         op.outcome = outcome;
         op.probe?.abort();
         this.broker.close(op.view.sessionId);
@@ -173,12 +189,15 @@ export class EngineLoginService {
       if (!op.login) {
         const blocked = this.unavailable(engine);
         if (blocked) return blocked;
+        const release = this.options.beginChange(engine);
+        if (!release) return "engine_busy";
+        op.releaseChange = release;
         await Promise.race([this.options.recycle(engine), op.stopped]);
         if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
       }
       if (op.outcome) return;
-      const blocked = this.unavailable(engine);
-      if (blocked) return blocked;
+      if (this.closed || !this.options.running()) return "daemon_draining";
+      if (!op.releaseChange && this.options.busy(engine)) return "engine_busy";
       lease.assertCurrent?.();
       const threadId = `engine-login:${op.view.sessionId}`;
       const proc = spawnWithShim({
@@ -208,6 +227,10 @@ export class EngineLoginService {
         if (!op.login) clearTimeout(op.timer);
         if (exit && (exit.code !== 0 || op.view.state !== "submitting"))
           return op.login ? "process_exited" : "logout_failed";
+        if (exit && op.login && !op.outcome) {
+          op.view = { ...op.view, committed: true };
+          this.options.notify(op.owner, op.view);
+        }
       } finally {
         await proc.stop();
         db.deleteProcess(proc.pid);
@@ -224,7 +247,7 @@ export class EngineLoginService {
     try {
       const error = await this.execute(op);
       if (error) fail(error);
-      if (!op.outcome && op.login) await Promise.race([this.options.recycle(engine), op.stopped]);
+      if (op.view.committed) await Promise.race([this.options.recycle(engine), op.stopped]);
       if (!op.outcome) {
         op.probe = new AbortController();
         const evidence = await Promise.race([
@@ -244,8 +267,10 @@ export class EngineLoginService {
             ? "process_exited"
             : "logout_failed",
       );
+    } finally {
+      op.releaseChange?.();
+      this.active.delete(engine);
     }
-    this.active.delete(engine);
     const outcome = await op.stopped;
     if (!op.login)
       return outcome.state === "succeeded"
@@ -300,7 +325,8 @@ export class EngineLoginService {
   }
 
   revoke(owner: string) {
-    for (const op of this.active.values()) if (op.owner === owner) op.stop({ state: "cancelled" });
+    for (const op of this.active.values())
+      if (op.owner === owner && !op.view.committed) op.stop({ state: "cancelled" });
   }
 
   checkOwners(active: (owner: string) => boolean) {

@@ -1291,6 +1291,8 @@ export const en = {
   "The CLI returned an invalid sign-in link.": "The CLI returned an invalid sign-in link.",
   "The sign-in process stopped.": "The sign-in process stopped.",
   "The engine still requires sign-in.": "The engine still requires sign-in.",
+  "Not sent. Wait for the host to reconnect and sync before sending.":
+    "Not sent. Wait for the host to reconnect and sync before sending.",
   "Unable to submit. Reopen usage to check the sign-in session.":
     "Unable to submit. Reopen usage to check the sign-in session.",
   "Could not confirm sign-out. Refresh the status.":
@@ -3357,6 +3359,8 @@ export const ja = {
   "The CLI returned an invalid sign-in link.": "CLI が返したログインリンクが無効です。",
   "The sign-in process stopped.": "ログイン処理が停止しました。",
   "The engine still requires sign-in.": "エンジンに再度ログインしてください。",
+  "Not sent. Wait for the host to reconnect and sync before sending.":
+    "未送信です。ホストへの再接続と同期が完了してから送信してください。",
   "Unable to submit. Reopen usage to check the sign-in session.":
     "送信できません。使用量を開き直してログイン状況を確認してください。",
   "Could not confirm sign-out. Refresh the status.":

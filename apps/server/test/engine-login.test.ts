@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
   existsSync,
   mkdtempSync,
@@ -52,7 +52,10 @@ fs.appendFileSync(HOME+"/args",JSON.stringify(args)+"\\n");
 const input=require("node:readline").createInterface({input:process.stdin});
 if (args.includes("logout")) {
   if(MODE==="hang") { process.on("SIGTERM",()=>{}); setInterval(()=>{},500); }
-  else process.exit(0);
+  else if(MODE==="pause") {
+    fs.writeFileSync(HOME+"/paused","1");
+    setInterval(()=>{ if(fs.existsSync(HOME+"/release")) { fs.unlinkSync(gate); process.exit(0); } },10);
+  } else process.exit(0);
 } else if(args.includes("--login")){
   process.on("SIGTERM",()=>{});
   if (MODE==="overflow") process.stdout.write("x".repeat(65537));
@@ -190,6 +193,8 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
   const pids: number[] = [];
   const views: EngineLoginView[] = [];
   const busy = vi.fn(() => false);
+  const releaseChange = vi.fn();
+  const beginChange = vi.fn(() => releaseChange);
   const recycle = vi.fn(async () => {});
   const recheck = vi.fn<EngineAuthTracker["recheck"]>().mockResolvedValue(undefined);
   const login = new EngineLoginService({
@@ -210,6 +215,7 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
       },
     },
     busy,
+    beginChange,
     recycle,
     tracker: { recheck },
     notify: (_, view) => views.push(view),
@@ -226,7 +232,20 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
     expect(release).toHaveBeenCalledOnce();
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
   }
-  return { login, env, request, wait, clean, resolve, busy, recycle, recheck, views };
+  return {
+    login,
+    env,
+    request,
+    wait,
+    clean,
+    resolve,
+    busy,
+    beginChange,
+    releaseChange,
+    recycle,
+    recheck,
+    views,
+  };
 }
 
 it.each([
@@ -297,6 +316,123 @@ it.each([
   expect(f.views.at(-1)?.authorizationUrl).toBeUndefined();
   f.clean();
 });
+
+it.each(["cancel", "revoke", "timeout", "rpc"] as const)(
+  "ログイン確定後の再確認中に %s が重なっても取消済みと通知しない",
+  async (mode) => {
+    const f = fixture("", url, { submitting: mode === "timeout" ? 1500 : 5000 });
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    f.recheck.mockImplementation(async () => {
+      await gate;
+      return mode === "rpc" ? "rpc_auth_required" : "session_new";
+    });
+    await f.request(start);
+    const sessionId = (await f.wait("awaiting_input"))?.sessionId ?? "";
+    expect(f.beginChange).not.toHaveBeenCalled();
+    await f.request({ kind: "submit", sessionId, input: secret });
+    await vi.waitFor(() => expect(f.recheck).toHaveBeenCalledOnce(), 4000);
+    expect(f.views.at(-1)).toMatchObject({ state: "submitting", committed: true });
+    expect(f.beginChange).toHaveBeenCalledOnce();
+    expect(f.releaseChange).not.toHaveBeenCalled();
+    if (mode === "revoke") f.login.revoke("local");
+    const cancel =
+      mode === "cancel" || mode === "rpc" ? f.request({ kind: "cancel", sessionId }) : undefined;
+    if (mode !== "timeout") resume();
+    const result = await f.wait(mode === "rpc" ? "failed" : "succeeded");
+    resume();
+    if (cancel) expect((await cancel).session).toEqual(result);
+    if (mode === "rpc") expect(result?.failure).toBe("not_authenticated");
+    else expect(result?.verified).toBe(mode !== "timeout");
+    expect(f.views.some((v) => v.state === "cancelled" || v.state === "timed_out")).toBe(false);
+    expect(f.releaseChange).toHaveBeenCalledOnce();
+    f.clean();
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "ログアウト CLI と再確認が完了するまで別スレッドの ACP 起動を待たせる",
+  async () => {
+    writeFileSync(
+      join(dir, "agy"),
+      `#!/bin/sh
+exec "${process.execPath}" "${script}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(join(dir, "gate"), "old");
+    const server = await startAnyProjectsServer({
+      port: 0,
+      dataDir: join(dir, "data"),
+      scanThreadMarkersOnStartup: false,
+      evergreenAdapters: { env: { HOME: dir, MODE: "pause" }, localDirs: [dir] },
+      spawnStagger: stagger,
+    });
+    const ws = new WebSocket(server.wsUrl);
+    const frames: ServerFrame[] = [];
+    ws.on("message", (data) => frames.push(JSON.parse(data.toString())));
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const recheck = vi
+      .spyOn(EngineAuthTracker.prototype, "recheck")
+      .mockImplementation(async () => {
+        await gate;
+        return "rpc_auth_required";
+      });
+    try {
+      await once(ws, "open");
+      ws.send(JSON.stringify({ t: "subscribe", projectId: "", liveThreads: [] }));
+      await vi.waitUntil(() => frames.some((f) => f.t === "snapshot"), 4000);
+      ws.send(
+        JSON.stringify({
+          t: "engineAuth.request",
+          requestId: "signout",
+          action: { kind: "logout", engine: "antigravity" },
+        }),
+      );
+      await vi.waitUntil(() => existsSync(join(dir, "paused")), 5000);
+      const resolve = vi.spyOn(EngineBinaryResolver.prototype, "resolveForSession");
+      const turn = () => server.commandQueue.getState().turns.first?.status;
+      await server.commandQueue.enqueueClientCommand("start", {
+        type: "StartChat",
+        threadId: "chat",
+        turnId: "first",
+        engine: "antigravity",
+        userMessageId: "m1",
+        text: "hello",
+      });
+      await vi.waitUntil(() => server.sessionManager.hasActiveTurnForEngine("antigravity"), 3000);
+      expect(turn()).toBe("requested");
+      expect(resolve).not.toHaveBeenCalled();
+      const other = server.sessionManager.tryBeginAuthChange("grok");
+      expect(other).toBeDefined();
+      other?.();
+      writeFileSync(join(dir, "release"), "go");
+      await vi.waitFor(
+        () => expect(recheck).toHaveBeenCalledWith("antigravity", true, expect.any(AbortSignal)),
+        5000,
+      );
+      expect(turn()).toBe("requested");
+      expect(resolve).not.toHaveBeenCalled();
+      resume();
+      await vi.waitUntil(
+        () => frames.some((f) => f.t === "engineAuth.result" && f.requestId === "signout" && f.ok),
+        5000,
+      );
+      await vi.waitFor(() => expect(turn()).toBe("failed"), 5000);
+      expect(resolve).toHaveBeenCalledWith("antigravity", expect.anything());
+    } finally {
+      resume();
+      ws.close();
+      await server.shutdown();
+    }
+  },
+  20000,
+);
 
 it.each(["antigravity", "claude", "codex", "grok"] as EngineId[])(
   "ログアウト引数と再確認 %s",

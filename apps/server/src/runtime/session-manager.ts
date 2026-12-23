@@ -1292,6 +1292,8 @@ export class SessionManager {
 
   private readonly sessions = new Map<string, SessionHandle>();
   private readonly folderWriters = new Map<string, Promise<void>>();
+  private readonly authChanges = new Map<EngineId, Promise<void>>();
+  private readonly sessionUsers = new Map<string, EngineId>();
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
   private readonly conflictDetectionGen = new Map<string, number>();
   private conflictDetectionSeq = 0;
@@ -1948,20 +1950,39 @@ export class SessionManager {
     return out;
   }
 
+  // 判定と予約は同期的に行う。予約後のターンは既存ハンドルの再利用も含めて待機する。
+  tryBeginAuthChange(engine: EngineId): (() => void) | undefined {
+    if (this.authChanges.has(engine) || this.hasActiveTurnForEngine(engine)) return;
+    for (const route of this.pendingPermissions.values()) {
+      if (route.sessionHandle.engine === engine) return;
+    }
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.authChanges.set(engine, promise);
+    return () => {
+      if (this.authChanges.get(engine) !== promise) return;
+      this.authChanges.delete(engine);
+      release();
+    };
+  }
+
   hasActiveTurnForEngine(engine: EngineId): boolean {
+    for (const used of this.sessionUsers.values()) if (used === engine) return true;
     const state = this.commandQueue.getState();
     for (const [threadId, turnCtx] of this.activeTurns.entries()) {
       if (turnCtx.finished) {
         continue;
       }
       const handleEngine = turnCtx.sessionHandle?.engine ?? this.sessions.get(threadId)?.engine;
-      if ((handleEngine ?? state.threads[threadId]?.preferredEngine) === engine) {
+      if (handleEngine === engine || state.threads[threadId]?.preferredEngine === engine) {
         return true;
       }
     }
     for (const turn of this.commandQueue.getActiveTurns()) {
       const handleEngine = this.sessions.get(turn.threadId)?.engine;
-      if ((handleEngine ?? state.threads[turn.threadId]?.preferredEngine) === engine) {
+      if (handleEngine === engine || state.threads[turn.threadId]?.preferredEngine === engine) {
         return true;
       }
     }
@@ -3162,7 +3183,9 @@ export class SessionManager {
 
   async recycleIdleSessions(engine: EngineId): Promise<void> {
     const disposals = [];
-    for (const handle of this.idleSessions()) {
+    // 排他中は新たに requested になったターンもまだセッションを使っていない。
+    const candidates = this.authChanges.has(engine) ? this.sessions.values() : this.idleSessions();
+    for (const handle of candidates) {
       if (handle.engine !== engine) continue;
       this.sessions.delete(handle.threadId);
       disposals.push(this.trackSessionDisposal(handle));
@@ -5059,6 +5082,7 @@ export class SessionManager {
     const run = () => this.runTurn(turnCtx, text, userMessageId);
     turnCtx.completionPromise = (previousWriter ? previousWriter.then(run, run) : run()).finally(
       () => {
+        this.sessionUsers.delete(turnId);
         if (folderId && this.folderWriters.get(folderId) === turnCtx.completionPromise)
           this.folderWriters.delete(folderId);
         turnCtx.finished = true;
@@ -5344,15 +5368,23 @@ export class SessionManager {
         }
       }
 
+      // 待機後も再取得を確認し、利用登録まで await を挟まない。
+      for (;;) {
+        const change = this.authChanges.get(thread.preferredEngine);
+        if (!change) break;
+        await change;
+      }
       if (
         turnCtx.cancelled ||
         this.shuttingDown ||
+        this.commandQueue.getState().turns[turnId]?.status !== "requested" ||
         this.commandQueue.getState().threads[threadId]?.status === "archived"
       ) {
         this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
         return;
       }
 
+      this.sessionUsers.set(turnId, thread.preferredEngine);
       const session = await this.ensureSession(thread, cwd, turnId);
       turnCtx.sessionHandle = session;
       dispatchedEngine = session.engine;

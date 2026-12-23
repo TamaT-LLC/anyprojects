@@ -1089,6 +1089,7 @@ export async function startAnyProjectsServer(
             db: mainDb,
             tracker: engineAuth,
             busy: isEngineBusy,
+            beginChange: (engine) => sessionManager.tryBeginAuthChange(engine),
             running: () => daemonLifecycle.getPhase() === "running",
             recycle: (engine) => sessionManager.recycleIdleSessions(engine),
             notify: (owner, view) => wsGateway.notifyEngineLogin(owner, view),

@@ -41,6 +41,7 @@ export interface EngineLoginView {
   readonly expiresAt: number;
   readonly authorizationUrl?: string;
   readonly failure?: EngineAuthFailure;
+  readonly committed?: boolean;
   readonly verified?: boolean;
 }
 

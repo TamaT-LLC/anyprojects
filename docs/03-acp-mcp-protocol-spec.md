@@ -42,9 +42,10 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 
 #### 専用のログイン入力とログアウト
 
-* `EngineUsageSnapshot.authActions` がある場合だけ対応操作を表示する。`engineAuth.request` は `requestId` と `action`（`start` / `submit` / `cancel` / `resume` / `logout`）を送り、`engineAuth.result` を要求元だけに返す。通常のコマンド・再送・MCP には載せない。ローカル接続と E2EE の Full 端末だけに許可し、受信時と送信直前に再評価する。`engineAuth.session` は所有者（ローカルまたは同じ端末 ID）限定。切断後も再開でき、端末失効で取り消す。
-* 実行中のターンがあるエンジンでは開始を拒否する。Antigravity は `agy acp --login` を起動し、開始 30 秒、入力待ち 10 分、送信処理 60 秒を上限とする。認可 URL は入力待ちの間だけ返す。両端で `https://accounts.google.com/o/oauth2/auth` と既知の OAuth パラメーター 9 個を検証し、重複や未知のキーを拒む。実行先、要求元、用途、エンジンを確認し、専用の非公開入力欄に認可コードかリダイレクト URL を貼る。前後の空白を除いて 1〜8192 バイトの空白なし印字可能 ASCII に限る。送信前とホスト切替時に欄を空にする。
+* `EngineUsageSnapshot.authActions` がある場合だけ対応操作を表示する。`engineAuth.request` は `requestId` と `action`（`start` / `submit` / `cancel` / `resume` / `logout`）を送り、`engineAuth.result` を要求元だけに返す。通常のコマンド・再送・MCP には載せない。ローカル接続と E2EE の Full 端末だけに許可し、受信時と送信直前に再評価する。`engineAuth.session` は所有者（ローカルまたは同じ端末 ID）限定。切断後も再開でき、確定前の操作は端末失効で取り消す。
+* 実行中のターンがあるエンジンでは開始を拒否する。Antigravity は `agy acp --login` を起動し、開始 30 秒、入力待ち 10 分、送信処理 60 秒を上限とする。認可 URL は入力待ちの間だけ返す。両端で `https://accounts.google.com/o/oauth2/auth` と既知の OAuth パラメーター 9 個を検証し、重複や未知のキーを拒む。実行先、要求元、用途、エンジンを確認し、専用の非公開入力欄に認可コードかリダイレクト URL を貼る。前後の空白を除いて 1〜8192 バイトの空白なし印字可能 ASCII に限る。再同期中は送信を無効にして未送信と表示する。送信前とホスト切替時に欄を空にする。
 * `submit.input` は、ホスト、セッション、所有者、エンジン、用途、期限が一致した受付枠を削除してから一度だけ CLI に渡す。入力と認可 URL は履歴、DB、ログに保存しない。書き込み後に専用バッファをゼロ化するが、JS 文字列、WebSocket 圧縮バッファ、OS パイプ、スワップからの消去は保証できない。
+* コード送信時またはログアウトの待機セッション破棄前から再確認完了まで、同じエンジンの新規ターンはセッション取得を待つ。ログイン CLI の正常終了で変更が確定する。以降の確認中は `committed: true` を通知して取消を無効にし、確認が時間切れになった場合は `succeeded` と `verified: false` を返す。
 * ログイン成功後と 4 エンジンのログアウト前に対象の待機セッションを破棄する。ログアウトの上限は 15 秒。操作後に再確認し、古い確認結果を破棄する。ログイン後も RPC が認証を要求した場合は失敗、確認不能なら `verified: false` とする。`session/load` と高速 fork では RPC が明示した認証拒否に限り保存済み世代を維持する。
 
 ### 1.3 ACP Form Elicitation（`elicitation/create`, `mode: "form"`）と Alignment vs Delegation 境界

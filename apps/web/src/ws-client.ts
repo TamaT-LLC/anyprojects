@@ -882,16 +882,24 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setAuthRequestId(undefined);
     setEngineAuth({ ok: true });
   }
-  function requestEngineAuth(action: EngineAuthAction) {
-    if (authRequestId()) return;
+  function canSendEngineAuth() {
     const context = store.state.authContext;
-    if (
-      !store.state.engineUsage?.authActions ||
-      !isMobileWorkspaceCurrent() ||
-      (context.mode === "remote" &&
-        (context.scope !== "full" || store.state.mediaDeliveryMode !== "e2ee_chunk"))
-    )
+    return (
+      !!store.state.engineUsage?.authActions &&
+      isMobileWorkspaceCurrent() &&
+      socket?.readyState === WS_OPEN &&
+      (context.mode === "local" ||
+        (context.scope === "full" && store.state.mediaDeliveryMode === "e2ee_chunk"))
+    );
+  }
+  function authSendFailed() {
+    setEngineAuth((previous) => ({ ...previous, ok: false, failure: "input_unavailable" }));
+  }
+  function requestEngineAuth(action: EngineAuthAction) {
+    if (authRequestId() || !canSendEngineAuth()) {
+      if (action.kind === "submit") authSendFailed();
       return;
+    }
     const requestId = ulid();
     setAuthRequestId(requestId);
     try {
@@ -900,7 +908,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       // 秘密を含むフレームを再送キューやエラーメッセージに渡さない。
     }
     setAuthRequestId(undefined);
-    setEngineAuth({ ok: false, failure: "input_unavailable" });
+    authSendFailed();
   }
 
   const filePreviewRequests = new Map<string, (value: FilePreviewResult | null) => void>();
@@ -1476,11 +1484,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         if (parsed.requestId !== authRequestId()) return;
         setAuthRequestId(undefined);
         const result = parsed;
-        setEngineAuth((previous) => ({
-          ok: result.ok,
-          ...(result.failure ? { failure: result.failure } : {}),
-          session: result.session === undefined ? (previous.session ?? null) : result.session,
-        }));
+        setEngineAuth((previous) => {
+          // 同じ入力待ちへの復帰では keyed Show の DOM を作り直さない。
+          const current = previous.session;
+          const next = result.session;
+          const unchanged =
+            current?.state === "awaiting_input" &&
+            next?.state === "awaiting_input" &&
+            current.sessionId === next.sessionId &&
+            current.authorizationUrl === next.authorizationUrl &&
+            current.expiresAt === next.expiresAt;
+          return {
+            ok: result.ok,
+            ...(result.failure ? { failure: result.failure } : {}),
+            session: next === undefined || unchanged ? (current ?? null) : next,
+          };
+        });
         return;
       }
       if (parsed.t === "attachment.result") {
@@ -3133,6 +3152,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     loadModels,
     loadCommands,
     requestEngineUsage,
+    canSendEngineAuth,
     requestEngineAuth,
     engineAuth,
     clearEngineAuth,

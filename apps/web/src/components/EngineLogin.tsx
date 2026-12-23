@@ -36,6 +36,7 @@ export function takeEngineInput(input: HTMLInputElement) {
 
 export function EngineLogin(props: {
   session: EngineLoginView;
+  ready: boolean;
   pending: boolean;
   request: (action: EngineAuthAction) => void;
   dismiss: () => void;
@@ -53,7 +54,7 @@ export function EngineLogin(props: {
     if (input) input.value = "";
   });
   const submit = () => {
-    if (!input || props.pending) return;
+    if (!input || props.pending || !props.ready) return;
     const value = takeEngineInput(input);
     setInvalid(!value);
     if (value) props.request({ kind: "submit", sessionId: session.sessionId, input: value });
@@ -118,6 +119,11 @@ export function EngineLogin(props: {
                 />
               </label>
               <div>{tr("Sent once to the host CLI. Never paste this in chat.")}</div>
+              <Show when={!props.ready}>
+                <p role="alert" data-login-offline="">
+                  {tr("Not sent. Wait for the host to reconnect and sync before sending.")}
+                </p>
+              </Show>
               <Show when={invalid()}>
                 <p role="alert">{tr("Enter a code or URL without spaces.")}</p>
               </Show>
@@ -137,7 +143,12 @@ export function EngineLogin(props: {
       </div>
       <div class="ap-login-actions">
         <Show when={url}>
-          <button type="button" data-login-submit="" disabled={props.pending} onClick={submit}>
+          <button
+            type="button"
+            data-login-submit=""
+            disabled={props.pending || !props.ready}
+            onClick={submit}
+          >
             {tr("Send")}
           </button>
         </Show>
@@ -152,7 +163,7 @@ export function EngineLogin(props: {
           <button
             type="button"
             data-login-cancel=""
-            disabled={props.pending}
+            disabled={props.pending || !props.ready || session.committed}
             onClick={() => props.request({ kind: "cancel", sessionId: session.sessionId })}
           >
             {tr("Cancel")}
