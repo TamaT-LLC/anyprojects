@@ -1,144 +1,14 @@
 import type { ArenaPreviewResult } from "@anyprojects/contracts";
 import { AppWindow, Link2, MessageSquarePlus, Unlink } from "lucide";
-import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
-import {
-  localAppUrl,
-  type PreviewMode,
-  previewGeometry,
-  previewUnavailableMessage,
-  scrollRatio,
-} from "../arena-preview.js";
+import { createMemo, createSignal, Show } from "solid-js";
+import { localAppUrl, type PreviewMode, previewUnavailableMessage } from "../arena-preview.js";
 import { tParts, t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
+import { ArenaPreviewFrame } from "./IsolatedHtmlFrame.js";
+import type { createPreviewBridge } from "./isolated-html.js";
 import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
-export function createPreviewBridge(sync: () => boolean) {
-  const frames = new Set<HTMLIFrameElement>();
-  // A phone shows one version at a time. The other frame may still be unloaded
-  // when a user scrolls, so align it when it first reports ready.
-  let position: number | undefined;
-  function align(frame: HTMLIFrameElement) {
-    if (position !== undefined && sync()) {
-      frame.contentWindow?.postMessage(
-        { type: "anyprojects.preview.scroll", ratio: position },
-        "*",
-      );
-    }
-  }
-  return (frame: HTMLIFrameElement, status: (value: "ready" | "error") => void) => {
-    frames.add(frame);
-    const receive = (event: MessageEvent) => {
-      if (event.source !== frame.contentWindow || event.origin !== "null") return;
-      if (event.data?.type === "anyprojects.preview.ready") {
-        status("ready");
-        align(frame);
-      }
-      if (event.data?.type === "anyprojects.preview.error") status("error");
-      const ratio = scrollRatio(event.data);
-      if (ratio === null || !sync()) return;
-      position = ratio;
-      for (const peer of frames) {
-        if (peer !== frame) align(peer);
-      }
-    };
-    window.addEventListener("message", receive);
-    return {
-      show: () => align(frame),
-      dispose() {
-        frames.delete(frame);
-        if (!frames.size) position = undefined;
-        window.removeEventListener("message", receive);
-      },
-    };
-  };
-}
-
-interface FrameProps {
-  url: string | undefined;
-  srcdoc: string | undefined;
-  title: string;
-  mode: PreviewMode;
-  managed: boolean;
-  bridge: ReturnType<typeof createPreviewBridge>;
-  onRetry: () => void;
-}
-
-function PreviewFrame(props: FrameProps) {
-  let holder!: HTMLDivElement;
-  let frame!: HTMLIFrameElement;
-  const [status, setStatus] = createSignal<"loading" | "ready" | "error" | "timeout">("loading");
-  const [bounds, setBounds] = createSignal({ width: 0, height: 0 });
-  const geometry = createMemo(() => previewGeometry(props.mode, bounds().width, bounds().height));
-  onMount(() => {
-    const bridge = props.managed
-      ? props.bridge(frame, (value) => setStatus((prev) => (prev === "error" ? prev : value)))
-      : undefined;
-    let visible = false;
-    let started = false;
-    let deadline: AbortSignal | undefined;
-    const check = () => setStatus((prev) => (prev === "loading" ? "timeout" : prev));
-    const resize = new ResizeObserver(([box]) => {
-      const rect = box?.contentRect;
-      if (!rect || rect.width < 1 || rect.height < 1) {
-        visible = false;
-        return;
-      }
-      setBounds({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
-      // Never start a hidden candidate at 0 × 0, or time it out before it's seen.
-      if (!visible && started) bridge?.show();
-      visible = true;
-      if (started) return;
-      started = true;
-      if (props.managed) {
-        deadline = AbortSignal.timeout(9000);
-        deadline.addEventListener("abort", check, { once: true });
-      }
-      if (props.srcdoc) frame.srcdoc = props.srcdoc;
-      else if (props.url) frame.src = props.url;
-    });
-    resize.observe(holder);
-    onCleanup(() => {
-      resize.disconnect();
-      bridge?.dispose();
-      deadline?.removeEventListener("abort", check);
-    });
-  });
-  return (
-    <div class="ap-preview-frame" data-preview-state={status()} ref={holder}>
-      <iframe
-        title={props.title}
-        ref={frame}
-        sandbox="allow-scripts"
-        referrerpolicy="no-referrer"
-        onLoad={() => {
-          if (!props.managed) setStatus("ready");
-        }}
-        style={{
-          width: `${geometry().width}px`,
-          height: `${geometry().height}px`,
-          transform: `translateX(-50%) scale(${geometry().scale})`,
-        }}
-      />
-      <Show when={status() === "loading" && props.managed}>
-        <div class="ap-preview-progress" role="status">
-          {tr("Opening preview…")}
-        </div>
-      </Show>
-      <Show when={status() === "error" || status() === "timeout"}>
-        <div class="ap-preview-warning" role="status">
-          <span>
-            {status() === "error"
-              ? tr("Some scripts or styles failed to load.")
-              : tr("This page didn’t respond.")}
-          </span>
-          <button type="button" onClick={props.onRetry}>
-            {tr("Retry")}
-          </button>
-        </div>
-      </Show>
-    </div>
-  );
-}
+export { createPreviewBridge } from "./isolated-html.js";
 
 function PreviewImage(props: { url: string; label: string; onRetry: () => void }) {
   const [failed, setFailed] = createSignal(false);
@@ -255,7 +125,7 @@ export function ArenaPreview(props: {
               onRetry={props.onReload}
             />
           ) : (
-            <PreviewFrame
+            <ArenaPreviewFrame
               url={item.url}
               srcdoc={item.kind === "site" ? item.srcdoc : undefined}
               title={tr("Preview of {p0}", { p0: props.label })}

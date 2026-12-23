@@ -103,10 +103,25 @@ export interface PreventableEvent {
 export const DEFAULT_HIDDEN_WINDOW_UNLOAD_MS = 3 * 60_000;
 const MAX_HIDDEN_WINDOW_UNLOAD_MS = 2_147_483_647;
 
+interface NavigationFrame {
+  readonly url: string;
+  readonly parent: NavigationFrame | null;
+}
+
+export interface FrameNavigation {
+  readonly isMainFrame: boolean;
+  readonly url: string;
+  readonly frame: NavigationFrame | null;
+}
+
 export interface WebContentsLike {
   send(channel: string, payload: unknown): void;
   isLoading?(): boolean;
   once?(event: "did-finish-load" | "did-fail-load", listener: () => void): void;
+  on?(
+    event: "will-frame-navigate",
+    listener: (details: PreventableEvent & FrameNavigation) => void,
+  ): void;
   on?(
     event: "will-navigate" | "will-redirect",
     listener: (event: PreventableEvent, url: string) => void,

@@ -9,6 +9,8 @@ import {
   type DesktopNavigateRequest,
   type DesktopStatusPayload,
   exposeDesktopBridge,
+  HTML_FRAME_GUARD_ARG,
+  htmlFrameGuarded,
   type IpcRendererLike,
   rendererSandboxed,
 } from "./preload.js";
@@ -190,4 +192,16 @@ it("レンダラーのサンドボックス無効化を検出する", () => {
     expect(rendererSandboxed({ ...runtime, env: { ELECTRON_DISABLE_SANDBOX: value } })).toBe(false);
   for (const value of ["0", " 0 ", "", "   "])
     expect(rendererSandboxed({ ...runtime, env: { ELECTRON_DISABLE_SANDBOX: value } })).toBe(true);
+});
+
+it("通知を受けた macOS のサンドボックス内だけで HTML 遷移防御を公開する", () => {
+  const runtime = { platform: "darwin", sandboxed: true, argv: [HTML_FRAME_GUARD_ARG], env: {} };
+  expect(htmlFrameGuarded(runtime)).toBe(true);
+  for (const platform of ["win32", "linux"])
+    expect(htmlFrameGuarded({ ...runtime, platform })).toBe(false);
+  expect(htmlFrameGuarded({ ...runtime, argv: [] })).toBe(false);
+  expect(htmlFrameGuarded({ ...runtime, sandboxed: false })).toBe(false);
+  expect(
+    htmlFrameGuarded({ ...runtime, argv: [HTML_FRAME_GUARD_ARG, "--anyprojects-unsafe-renderer"] }),
+  ).toBe(false);
 });

@@ -563,6 +563,9 @@ export const en = {
   "Couldn’t display this screenshot.": "Couldn’t display this screenshot.",
   "Reconnect to open this preview.": "Reconnect to open this preview.",
   "Opening preview…": "Opening preview…",
+  "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.":
+    "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
+  "Show HTML": "Show HTML",
   "Attach local app for {p0}": "Attach local app for {p0}",
   "Some scripts or styles failed to load.": "Some scripts or styles failed to load.",
   "Draft a preview request": "Draft a preview request",
@@ -2689,6 +2692,9 @@ export const ja = {
   "Couldn’t display this screenshot.": "スクリーンショットを表示できませんでした。",
   "Reconnect to open this preview.": "再接続してプレビューを開いてください。",
   "Opening preview…": "プレビューを開いています…",
+  "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.":
+    "この HTML は外部と通信できる場合があります（WebRTC など）。表示内容や入力内容が送信される可能性があります。",
+  "Show HTML": "HTML を表示",
   "Attach local app for {p0}": "{p0} にローカルアプリを接続",
   "Some scripts or styles failed to load.":
     "一部のスクリプトまたはスタイルを読み込めませんでした。",
