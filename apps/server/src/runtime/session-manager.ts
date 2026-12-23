@@ -5656,7 +5656,10 @@ export class SessionManager {
         },
       });
 
-      this.engineAuth?.record(session.engine, "turn_completed");
+      // ローカル専用コマンドはモデル認証なしでも完了できる。
+      if (!composed.skipFinishNudge) {
+        this.engineAuth?.record(session.engine, "turn_completed");
+      }
 
       // Advance engine_sessions sync cursor & injected versions on clean completion
       // (preserve injection/rehydration state when an engine-local slash command deferred the preamble)

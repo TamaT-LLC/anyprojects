@@ -93,6 +93,7 @@ export async function probeResolvedQuota(
         cli: { engine, command: acp.command, args: lease.commandArgs ?? [], env },
         assertCurrent: lease.assertCurrent,
         shouldAbortFallback: isBusy,
+        spawnStagger: stagger,
       });
       if (result.ok) return result;
     } finally {

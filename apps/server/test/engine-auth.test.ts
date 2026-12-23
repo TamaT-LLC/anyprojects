@@ -39,12 +39,17 @@ const fs = require("node:fs");
 const e = process.env;
 const args = process.argv.slice(2);
 fs.appendFileSync(e.TEST_LOG,JSON.stringify([args,e.CODEX_HOME,e.CLAUDE_CONFIG_DIR])+"\\n");
+if (e.TERM_LOG) {
+  process.on("SIGTERM", () => fs.writeFileSync(e.TERM_LOG, String(process.pid)));
+  setInterval(() => {},1000);
+  if (e.MODE === "overflow") process.stdout.write("x".repeat(65537));
+}
 if (args[0] === "usage") {
   if(e.FAIL) {console.error(e.TEST_PRIVATE); process.exit(2);}
   console.log('{"usedPercent":17}'); process.exit(0);
 }
 if (e.MODE === "timeout") setInterval(() => {},1000);
-else if (args[0] === "acp") {
+else if (args[0] === "acp" || e.MODE === "quota") {
   require("node:readline").createInterface({input:process.stdin}).on("line", line => {
     const {id,method,params}=JSON.parse(line);
     if(method==="initialize") return console.log(JSON.stringify({jsonrpc:"2.0",id,result:{protocolVersion:1,agentCapabilities:{}}}));
@@ -81,12 +86,12 @@ afterEach(() => {
   vi.restoreAllMocks();
   rmSync(dir, { recursive: true, force: true });
 });
-function fixture() {
+function fixture(source: "managed" | "local_cli" = "local_cli") {
   const resolver = new EngineBinaryResolver(dir, { env, localDirs: [] });
   const release = vi.fn();
   const assertCurrent = vi.fn();
   const resolve = vi.spyOn(resolver, "resolveForSession").mockResolvedValue({
-    source: "local_cli",
+    source,
     commandOverride: process.execPath,
     commandArgs: [script],
     envOverrides: {},
@@ -261,6 +266,78 @@ it("未解決・未ログイン・Claude の session/new をプローブ経由�
   });
 });
 
+it.each(["success", "busy", "stale"])(
+  "Antigravity の CLI 即失敗後、ACP 専用の起動枠を待ってから再検証する (%s)",
+  async (mode) => {
+    const { context, release, assertCurrent } = fixture();
+    env.FAIL = "1";
+    env.MODE = "success";
+    let busy = false;
+    const sleep = vi.fn(async () => {
+      await Promise.resolve();
+      busy = mode === "busy";
+      if (mode === "stale")
+        assertCurrent.mockImplementationOnce(() => {
+          throw new Error("generation changed");
+        });
+    });
+    const slots = new EngineSpawnStagger({
+      minSpacingMs: 250,
+      maxSpacingMs: 250,
+      now: () => 0,
+      sleep,
+    });
+    const result = probeResolvedQuota("antigravity", { ...context, stagger: slots }, () => busy);
+    if (mode === "success") await expect(result).resolves.toMatchObject({ ok: true });
+    else await expect(result).rejects.toThrow("Quota probe failed");
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(250);
+    expect(assertCurrent).toHaveBeenCalledTimes(mode === "busy" ? 1 : 2);
+    expect(assertCurrent).toHaveBeenCalledBefore(sleep);
+    expect(release).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledAfter(sleep);
+    const commands = readFileSync(join(dir, "args"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line)[0][0]);
+    expect(commands).toEqual(mode === "success" ? ["usage", "acp"] : ["usage"]);
+  },
+);
+
+it("起動に失敗し PID がない場合も各プローブの lease を一度だけ解放する", async () => {
+  const { context, release } = fixture("managed");
+  const missing = { ...context, cwd: join(dir, "missing-cwd") };
+  await expect(probeEngineAuth("claude", missing)).resolves.toBeUndefined();
+  expect(release).toHaveBeenCalledOnce();
+  release.mockClear();
+  await expect(probeResolvedQuota("claude", missing, () => false)).rejects.toThrow(
+    "Quota probe failed",
+  );
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it.skipIf(process.platform === "win32").each(["quota", "timeout", "overflow"])(
+  "SIGTERM を無視する子の回収後にだけ managed lease を一度解放する (%s)",
+  async (mode) => {
+    const { context, release } = fixture("managed");
+    env.MODE = mode;
+    const marker = join(dir, "term");
+    env.TERM_LOG = marker;
+    const result =
+      mode === "quota"
+        ? probeResolvedQuota("claude", context, () => false)
+        : probeEngineAuth("claude", { ...context, timeoutMs: mode === "timeout" ? 1000 : 8000 });
+    await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 5000 });
+    const pid = Number(readFileSync(marker, "utf8"));
+    expect(pid).toBeGreaterThan(0);
+    expect(process.kill(pid, 0)).toBe(true);
+    expect(release).not.toHaveBeenCalled();
+    if (mode === "quota") await expect(result).resolves.toMatchObject({ ok: true });
+    else await expect(result).resolves.toBeUndefined();
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    expect(release).toHaveBeenCalledOnce();
+  },
+);
+
 it("Antigravity のタイムアウトで lease を解放し、認証状態を変えない", async () => {
   const { context, release } = fixture();
   env.MODE = "timeout";
@@ -375,7 +452,7 @@ exec "${process.execPath}" "${script}" "$@"
   },
 );
 
-it("Claude の session/new 成功を無視し、初回 prompt 拒否・完了・再拒否をホスト内で共有する", async () => {
+it("Claude の session/new 成功を無視し、初回 prompt 拒否・ローカルコマンド・通常完了・再拒否をホスト内で共有する", async () => {
   const gate = join(dir, "signed-in");
   const server = await startAnyProjectsServer({
     port: 0,
@@ -408,10 +485,11 @@ it("Claude の session/new 成功を無視し、初回 prompt 拒否・完了・
     });
     for (const [id, expected] of [
       ["first", "login_required"],
+      ["local", "login_required"],
       ["second", "authenticated"],
       ["third", "reauth_required"],
     ] as const) {
-      if (id === "second") writeFileSync(gate, "");
+      if (id === "local") writeFileSync(gate, "");
       if (id === "third") rmSync(gate);
       await server.commandQueue.enqueueClientCommand(id, {
         type: "StartChat",
@@ -419,17 +497,25 @@ it("Claude の session/new 成功を無視し、初回 prompt 拒否・完了・
         engine: "claude",
         turnId: id,
         userMessageId: `msg-${id}`,
-        text: "テスト",
+        text: id === "local" ? "/status" : "テスト",
       });
       await vi.waitFor(() => expect(updates.at(-1)).toBe(expected), { timeout: 5000 });
       await vi.waitFor(
         () =>
           expect(server.commandQueue.getState().turns[id]?.status).toBe(
-            id === "second" ? "completed" : "failed",
+            id === "second" || id === "local" ? "completed" : "failed",
           ),
         { timeout: 5000 },
       );
-      if (id === "first") expect(updates).not.toContain("authenticated");
+      if (id === "local") {
+        ws.send(JSON.stringify({ t: "requestEngineUsage", requestId: id, refresh: false }));
+        await vi.waitFor(() =>
+          expect(frames.find((f) => f.t === "engineUsage" && f.requestId === id)).toMatchObject({
+            usage: { auth: { claude: { state: "login_required" } } },
+          }),
+        );
+      }
+      if (id === "first" || id === "local") expect(updates).not.toContain("authenticated");
     }
     expect(JSON.stringify(frames)).not.toContain(secret);
     expect(JSON.stringify(server.commandQueue.getState().turns)).not.toContain(secret);

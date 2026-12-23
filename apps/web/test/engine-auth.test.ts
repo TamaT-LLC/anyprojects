@@ -137,9 +137,9 @@ it("日英で5状態、保存先、再作成時の条件、CLI 操作と再確�
         expect(html).toContain("~/host-a/.claude");
         expect(html).toContain(ja ? "ホストやコンテナ" : "host or container");
         expect(html).toContain(ja ? "自動で取り込みません" : "never imports");
-        expect(html).toContain(
-          ja ? "使用量と認証状態を再確認" : "Refresh usage and sign-in status",
-        );
+        const refresh = ja ? "使用量と認証状態を再確認" : "Refresh usage and sign-in status";
+        expect(html).toContain(`aria-label="${refresh}"`);
+        expect(html).toContain(`title="${refresh}"`);
       }
       const login = render(usage({ state: "login_required", nextAction: "login" }));
       for (const command of ["claude auth login", "codex login", "agy acp --login", "Grok CLI"])
