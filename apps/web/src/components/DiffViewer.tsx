@@ -23,7 +23,9 @@ import {
   detectShikiLang,
   type HighlightedLines,
   type ParsedDiffLine,
+  type PatchTarget,
   parseUnifiedPatch,
+  resolvePatchTarget,
 } from "../diff-parser.js";
 import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidence.js";
 import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
@@ -38,6 +40,7 @@ import {
 import { ConflictBadge, collectConflictFiles } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
 import { useMediaContext } from "./MediaGallery.js";
+import { ReviewGuidePanel, type ReviewGuides } from "./ReviewGuidePanel.js";
 import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 
 export {
@@ -150,6 +153,8 @@ export interface DiffViewerProps {
   readonly isConnected: boolean;
   readonly isCreatingPr: boolean;
   readonly canCreatePr?: boolean;
+  readonly reviewGuides?: ReviewGuides | undefined;
+  readonly canGenerateGuide?: boolean;
   readonly writableCheckout?: boolean;
   readonly prDraft?: PullRequestDraftState | undefined;
   readonly onPrDraftChange?:
@@ -554,7 +559,10 @@ function BinaryMediaDiff(props: {
 }
 
 export function UnifiedFilePatch(props: {
-  readonly file: DiffFileEntry;
+  readonly file:
+    | DiffFileEntry
+    | { readonly binary: false; readonly path: string; readonly patch: string };
+  readonly revealTarget?: PatchTarget;
   readonly highlightClient: ShikiHighlightClient;
   readonly threadId?: string | undefined;
   readonly repoId?: string | null | undefined;
@@ -656,6 +664,23 @@ export function UnifiedFilePatch(props: {
         }
       },
     ),
+  );
+
+  const revealed = createMemo(() =>
+    props.revealTarget ? resolvePatchTarget(parsedLines(), props.revealTarget) : null,
+  );
+  // パッチ変更時の先頭リセット後に、仮想化で未描画の行にも移動する。
+  createEffect(
+    on([parsedLines, () => props.revealTarget], ([, target]) => {
+      if (!target || !scrollEl) return;
+      const index = revealed()?.index ?? 0;
+      scrollEl.scrollTop = Math.max(
+        0,
+        index * DIFF_ROW_HEIGHT_PX - Math.floor((scrollEl.clientHeight || 0) / 2),
+      );
+      setScrollTop(scrollEl.scrollTop);
+      scrollEl.scrollIntoView?.({ block: "nearest" });
+    }),
   );
 
   onCleanup(() => {
@@ -826,11 +851,12 @@ export function UnifiedFilePatch(props: {
 
   const binaryMediaContext = createMemo(() => {
     const kind = diffMediaKind();
-    if (kind === null || !props.threadId || !props.mediaSession) {
+    if (kind === null || !props.file.binary || !props.threadId || !props.mediaSession) {
       return null;
     }
     return {
       kind,
+      file: props.file,
       threadId: props.threadId,
       mediaSession: props.mediaSession,
     };
@@ -850,7 +876,7 @@ export function UnifiedFilePatch(props: {
         >
           {(ctx) => (
             <BinaryMediaDiff
-              file={props.file}
+              file={ctx().file}
               kind={ctx().kind}
               threadId={ctx().threadId}
               repoId={props.repoId}
@@ -870,7 +896,10 @@ export function UnifiedFilePatch(props: {
         }
       >
         <Show when={exceedsVirtualizeThreshold()}>
-          <div class="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1 text-[11px] text-zinc-400">
+          <div
+            data-patch-tools=""
+            class="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1 text-[11px] text-zinc-400"
+          >
             <span class="font-mono">
               {tr("{count} lines {mode}", {
                 count: parsedLines().length,
@@ -940,7 +969,12 @@ export function UnifiedFilePatch(props: {
                     : "text-zinc-400";
 
               return (
-                <div class={`ap-diff-line flex items-stretch px-2 ${rowClass}`}>
+                <div
+                  class={`ap-diff-line flex items-stretch px-2 ${rowClass}`}
+                  data-diff-revealed={
+                    revealed()?.index === lineIdx() ? revealed()?.kind : undefined
+                  }
+                >
                   <span class="w-8 shrink-0 select-none pr-1.5 text-right text-[10.5px] text-zinc-400">
                     {line.oldLineNumber ?? ""}
                   </span>
@@ -980,6 +1014,9 @@ export function DiffViewer(props: DiffViewerProps) {
   const effectiveMediaSession = () => props.mediaSession ?? mediaCtx?.mediaSession;
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
+  const [openGuide, setOpenGuide] = createSignal<Pick<PullRequestInfo, "repoId" | "prUrl"> | null>(
+    null,
+  );
   const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
   const isSelectedFile = createSelector(selectedFilePath);
   const [localPrDraftsByKey, setLocalPrDraftsByKey] = createSignal<
@@ -1039,7 +1076,12 @@ export function DiffViewer(props: DiffViewerProps) {
     return { additions, deletions };
   });
 
-  createEffect(on(activeDraftKey, () => setSelectedFilePath(null)));
+  createEffect(
+    on(activeDraftKey, () => {
+      setSelectedFilePath(null);
+      setOpenGuide(null);
+    }),
+  );
 
   const conflictingFiles = createMemo(() => collectConflictFiles(props.conflicts));
   const conflictThreadIds = createMemo(() => props.thread?.conflictThreadIds ?? []);
@@ -1279,6 +1321,8 @@ export function DiffViewer(props: DiffViewerProps) {
             <For each={props.prs}>
               {(pr) => {
                 const safeHref = () => sanitizeSafeHttpUrl(pr.prUrl);
+                const expanded = () =>
+                  openGuide()?.repoId === pr.repoId && openGuide()?.prUrl === pr.prUrl;
                 return (
                   <div class="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-2.5 py-2 space-y-1">
                     <div class="truncate text-[11.5px] font-medium text-zinc-100">{pr.title}</div>
@@ -1300,6 +1344,41 @@ export function DiffViewer(props: DiffViewerProps) {
                         )}
                       </Show>
                     </div>
+                    <Show when={props.reviewGuides}>
+                      {(client) => (
+                        <>
+                          <button
+                            type="button"
+                            data-open-guide={pr.prUrl}
+                            aria-expanded={expanded()}
+                            class="ap-guide-action"
+                            onClick={() =>
+                              setOpenGuide(
+                                expanded() ? null : { repoId: pr.repoId, prUrl: pr.prUrl },
+                              )
+                            }
+                          >
+                            {expanded() ? tr("Close review guide") : tr("Open review guide")}
+                          </button>
+                          <Show when={expanded()}>
+                            <ReviewGuidePanel
+                              pr={pr}
+                              projectId={props.projectId ?? props.thread?.projectId ?? ""}
+                              client={client()}
+                              connected={props.isConnected}
+                              canGenerate={props.canGenerateGuide === true}
+                              renderPatch={(path, patch, target) => (
+                                <UnifiedFilePatch
+                                  file={{ binary: false, path, patch }}
+                                  revealTarget={target}
+                                  highlightClient={highlightClient()}
+                                />
+                              )}
+                            />
+                          </Show>
+                        </>
+                      )}
+                    </Show>
                   </div>
                 );
               }}

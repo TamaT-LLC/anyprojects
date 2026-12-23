@@ -9,6 +9,7 @@ English | [日本語](./ja/diff-and-pr.md)
 - `diff-refresh`: Clicking `button` `"Refresh Diff"` (or opening **Changes** on a thread with no cached diff) sends `{ t: "requestDiff", threadId }` and updates `store.state.diffs[threadId]` on `{ t: "diff", diff }`.
 - `worktree-conflict-badges`: Displays a worker warning in `LeftSidebar`, a conflict summary in the Inbox (with a quick `"View Diff"` button), and as a full `Worktree Conflict Warning` banner in `DiffViewer` whenever `conflictThreadIds` or `conflictDetails` are present.
 - `create-pull-request`: Inline PR form (`textbox` `"PR Title"`, `textbox` `"PR Body"`, `textbox` `"Base Branch"`, `checkbox` `"Draft PR"`, submit `button[data-create-pr-button]` `"Create PR"`) dispatches `CreatePullRequest` and renders created PR cards with safe `https?://` `"Open PR ↗"` links on `pr.created`. Locate the form with `[data-pr-form]`.
+- `pr-review-guide` loads saved steps from a PR card via `[data-open-guide]` and `requestReviewGuide`. Check the repository, PR number, `headSha`, `baseSha`, `mergeBaseSha` and `baseRefName`. Generation requires local or full access. Unsupported hosts show recovery instructions and, when available, a separate **Changed files** list sorted by path (`[data-changed-files]`).
 - `evidence-card-and-gate`: `section[aria-label="Verification Evidence"]` (`[data-evidence-card]`) renders status badge `[data-evidence-badge][data-evidence-status]`, bound `baseSha` / `mergedTreeHash` / `headTreeHash`, `TestDeltaSummary` warnings (`[data-evidence-warning]`), flaky count (`[data-evidence-flaky]`), independent `ReviewVerdict` (`[data-evidence-verdict]`), and `button[data-run-verification]` (`"Run Verification"`). `Create PR` is disabled (`[data-pr-evidence-blocked]`) whenever evidence is `contract_partial`, `stale`, `failed`, `unmergeable`, `awaiting_approval`, `running`, or `unverifiable`. Read the status from `[data-evidence-status]`.
 
 ## How to get to it (user POV)
@@ -17,6 +18,7 @@ English | [日本語](./ja/diff-and-pr.md)
 2. Choose the target in **Review changes in**. The conversation stays on its current thread. Changing the active chat or project resets the review target.
 3. Read the summary, next steps and conflicted files when available. Inspect the changed files list (`+add / -del`) and click any file to view its syntax-highlighted unified diff; click `"Refresh Diff"` to re-query the latest checkpoint diff.
 4. Open **Prepare a pull request**. Fill `"PR Title"` (and optional `"PR Body"`, `"Base Branch"`, `"Draft PR"`) and click `"Create PR"` to dispatch `CreatePullRequest` and display the resulting PR link.
+5. Select **Open review guide**, then **Generate review guide** if none exists. Read the purpose, suggested order and rationale, decisions, test focus and files outside the steps with reasons. Select a path to see the PR diff at generation. Saved steps remain readable during regeneration and after failure or interruption. Use **Recheck PR** if freshness is unknown.
 
 ## Driving it with harness
 
@@ -30,10 +32,13 @@ English | [日本語](./ja/diff-and-pr.md)
 - **Scenario 2 — Create Pull Request**:
   1. Open **Prepare a pull request**. Fill `input[aria-label="PR Title"]` and `textarea[aria-label="PR Body"]`, then click `"Create PR"`.
   2. Confirm `harness-server.mjs` increments `prs_created`, broadcasts `pr.created`, and the UI renders an `"Open PR ↗"` link with a safe `http(s)://` href.
+- **Scenario 3 — Reopen a guide and check its original diff**
+  1. On PR #42 of `thread-worker-01`, click `[data-open-guide]` and `[data-generate-guide]`. After `GenerateReviewGuide`, `reviewGuide.changed` triggers a read. Close and reopen to check that generation does not run again.
+  2. Click `[data-refresh-guide]` to simulate a stale revision. Click `[data-guide-file]` to send `requestReviewGuideFile` and verify that deleted line 181 is visible at `[data-diff-revealed="old"]`.
 
 ## Invariants & Gotchas
 
-- **Bombadil properties**: `exercisesDiffAndPrTab`, `changesMatchReviewSelection`, `exercisesReviewAcrossThreads`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `exercisesDecisionQueueAndEvidenceCard`, `noJavascriptLinks`, `noConsoleErrors`, `noUncaughtExceptions`, `noUnexpectedHttp5xx`, `threePaneShellIntegrity`, `permissionButtonsSymmetric`.
+- **Bombadil properties**: `exercisesDiffAndPrTab`, `reviewGuideIsConsistent`, `changesMatchReviewSelection`, `exercisesReviewAcrossThreads`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `exercisesDecisionQueueAndEvidenceCard`, `noJavascriptLinks`, `noConsoleErrors`, `noUncaughtExceptions`, `noUnexpectedHttp5xx`, `threePaneShellIntegrity`, `permissionButtonsSymmetric`.
 - **Zero layout shift**: Every diff row uses `.ap-diff-line` (`line-height: 20px; min-height: 20px`) before and after Shiki tokens arrive, and `highlightLinesWithShiki` guarantees exact line-count parity with the input lines.
 - **Offline / test fallback**: When `Worker` is unavailable (e.g., Vitest node/jsdom) or encounters an error, `createShikiHighlightClient` falls back cleanly to plain monospace tokens without throwing.
-- **Safe PR links**: `DiffViewer` validates every `prUrl` against `/^https?:\/\//i` before rendering an anchor, preserving `noJavascriptLinks`. In `harness-server.mjs`, stub PR URLs point to `${origin}/#pr-<N>` so automated Bombadil clicks remain single-origin.
+- **Safe PR links**: `DiffViewer` validates every `prUrl` against `/^https?:\/\//i` before rendering an anchor, preserving `noJavascriptLinks`. In `harness-server.mjs`, the seed PR points to `${origin}/example/anyprojects/pull/42` and created PRs point to `${origin}/#pr-<N>` so automated Bombadil clicks remain single-origin.

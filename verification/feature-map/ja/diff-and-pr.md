@@ -9,6 +9,7 @@
 - `diff-refresh` では `button` の `"Refresh Diff"` を押すか、差分キャッシュのない会話で「変更」を開くと `{ t: "requestDiff", threadId }` を送信する。`store.state.diffs[threadId]` を更新するのは `{ t: "diff", diff }` を受け取ったときである。
 - `worktree-conflict-badges` は `LeftSidebar` に Worker の警告、受信トレイに競合の要約と `"View Diff"` ボタン、さらに `Worktree Conflict Warning` バナーを `DiffViewer` に表示する。表示条件は `conflictThreadIds` または `conflictDetails` があること。
 - `create-pull-request` のインラインフォームには `textbox` の `"PR Title"`、`textbox` の `"PR Body"`、`textbox` の `"Base Branch"`、`checkbox` の `"Draft PR"`、送信用の `button[data-create-pr-button]`（`"Create PR"`）がある。`CreatePullRequest` を送信し、安全な `https?://` の `"Open PR ↗"` リンクを持つ PR カードを `pr.created` の受信時に表示する。フォームの識別には `[data-pr-form]` を使う。
+- `pr-review-guide` は PR カードの `[data-open-guide]` から `requestReviewGuide` で保存済みの手順を取得する。リポジトリ、PR 番号、`headSha`、`baseSha`、`mergeBaseSha`、`baseRefName` を確認できる。生成はローカルまたはフルアクセスの端末でのみ実行できる。非対応の環境では対処方法と、取得できた場合はパス順の「変更ファイル一覧」`[data-changed-files]` を別枠で表示する。
 - `evidence-card-and-gate` の `section[aria-label="Verification Evidence"]`（`[data-evidence-card]`）には、状態バッジ `[data-evidence-badge][data-evidence-status]`、検証対象の `baseSha`／`mergedTreeHash`／`headTreeHash`、`TestDeltaSummary` の警告（`[data-evidence-warning]`）、結果が安定しない件数（`[data-evidence-flaky]`）、独立した `ReviewVerdict`（`[data-evidence-verdict]`）、`button[data-run-verification]`（`"Run Verification"`）が表示される。`Create PR` は検証結果が次のいずれかなら無効（`[data-pr-evidence-blocked]`）になる。`contract_partial`、`stale`、`failed`、`unmergeable`、`awaiting_approval`、`running`、`unverifiable`。状態の確認には `[data-evidence-status]` を使う。
 
 ## 利用者の操作手順
@@ -17,6 +18,7 @@
 2. 「変更の確認対象」を選ぶ。表示中の会話は変わらない。チャットまたはプロジェクトを切り替えると確認対象はリセットされる。
 3. 要約、次の作業、競合ファイルがあれば読み、変更一覧（`+add / -del`）からファイルを選んで色分けされた統一差分を確認する。`"Refresh Diff"` で最新チェックポイントの差分を再取得する。
 4. 「プルリクエストの準備」を開く。`"PR Title"` と任意の `"PR Body"`、`"Base Branch"`、`"Draft PR"` を設定し、`"Create PR"` で `CreatePullRequest` を送って PR リンクを表示する。
+5. 「レビューガイドを開く」を選び、未生成なら「レビューガイドを生成」を押す。変更の目的、読み順と理由、人の判断が必要な点、テスト観点、説明から漏れたファイルと理由を確認する。ファイル名から生成時の PR 差分を開く。古い本文は再生成中も失敗・中断後も読める。鮮度が未確認なら「PR を再確認」を押す。
 
 ## 検証環境での操作手順
 
@@ -30,10 +32,13 @@
 - シナリオ2: プルリクエストを作成する
   1. 「プルリクエストの準備」を開き、`input[aria-label="PR Title"]` と `textarea[aria-label="PR Body"]` を入力して `"Create PR"` を押す。
   2. `harness-server.mjs` が `prs_created` を増やして `pr.created` を配信し、画面の `"Open PR ↗"` リンクの href が安全な `http(s)://` であることを確認する。
+- シナリオ3 — 保存と生成時差分を確認する
+  1. `thread-worker-01` の PR #42 で `[data-open-guide]`、`[data-generate-guide]` を押す。`GenerateReviewGuide` 後の `reviewGuide.changed` で本文が表示される。閉じて再度開いても生成は走らない。
+  2. `[data-refresh-guide]` で古いコミットの警告を表示する。`[data-guide-file]` から `requestReviewGuideFile` を送り、削除行 181 の `[data-diff-revealed="old"]` が見えることを確認する。
 
 ## 不変条件と注意点
 
-- Bombadil の検査項目: `exercisesDiffAndPrTab`、`changesMatchReviewSelection`、`exercisesReviewAcrossThreads`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`exercisesDecisionQueueAndEvidenceCard`、`noJavascriptLinks`、`noConsoleErrors`、`noUncaughtExceptions`、`noUnexpectedHttp5xx`、`threePaneShellIntegrity`、`permissionButtonsSymmetric`。
+- Bombadil の検査項目: `exercisesDiffAndPrTab`、`reviewGuideIsConsistent`、`changesMatchReviewSelection`、`exercisesReviewAcrossThreads`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`exercisesDecisionQueueAndEvidenceCard`、`noJavascriptLinks`、`noConsoleErrors`、`noUncaughtExceptions`、`noUnexpectedHttp5xx`、`threePaneShellIntegrity`、`permissionButtonsSymmetric`。
 - レイアウトの安定性: Shiki のトークン受信前後とも全行に `.ap-diff-line`（`line-height: 20px; min-height: 20px`）を使う。`highlightLinesWithShiki` は入力と出力の行数を必ず一致させる。
 - オフラインとテスト時の代替表示: Vitest の Node や jsdom などで `Worker` が使えない場合やエラー時は、`createShikiHighlightClient` が例外を投げず、装飾のない等幅表示に戻す。
-- 安全な PR リンク: `DiffViewer` はリンクを描画する前に全 `prUrl` を `/^https?:\/\//i` で検査し、`noJavascriptLinks` を満たす。`harness-server.mjs` のスタブは PR の URL に `${origin}/#pr-<N>` を使い、Bombadil のクリック先を同一オリジンに限定する。
+- 安全な PR リンク: `DiffViewer` はリンクを描画する前に全 `prUrl` を `/^https?:\/\//i` で検査し、`noJavascriptLinks` を満たす。`harness-server.mjs` のスタブは初期 PR に `${origin}/example/anyprojects/pull/42`、新規 PR に `${origin}/#pr-<N>` を使い、Bombadil のクリック先を同一オリジンに限定する。

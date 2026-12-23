@@ -2870,6 +2870,13 @@ export function createWorkspaceStore(
     callbacks.onCommandSettled?.(frame.commandId, false);
   }
 
+  type GuideChange = Extract<ServerFrame, { t: "reviewGuide.changed" }>;
+  const guideListeners = new Set<(event: GuideChange) => void>();
+  function subscribeReviewGuide(listener: (event: GuideChange) => void) {
+    guideListeners.add(listener);
+    return () => guideListeners.delete(listener);
+  }
+
   function applyFrame(frame: ServerFrame): void {
     switch (frame.t) {
       case "snapshot":
@@ -2889,6 +2896,11 @@ export function createWorkspaceStore(
         break;
       case "threadHistory":
         onThreadHistory(frame);
+        break;
+      case "reviewGuide.changed":
+        if (frame.projectId === state.projectId) {
+          for (const listener of guideListeners) listener(frame);
+        }
         break;
       case "diff":
         onDiff(frame);
@@ -3140,6 +3152,7 @@ export function createWorkspaceStore(
   }
 
   function dispose(): void {
+    guideListeners.clear();
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
     globalThis.clearTimeout(trashExpiryTimer);
@@ -3163,6 +3176,7 @@ export function createWorkspaceStore(
     timelineVersion,
     setTrackRunningTurns,
     applyFrame,
+    subscribeReviewGuide,
     onSnapshot,
     onDelta,
     onStream,

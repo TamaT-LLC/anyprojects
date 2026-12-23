@@ -217,6 +217,57 @@ export const en = {
   "Prepare a task request in the main chat": "Prepare a task request in the main chat",
   "Individual tasks ({p0})": "Individual tasks ({p0})",
   "Open PR ↗": "Open PR ↗",
+  "Open review guide": "Open review guide",
+  "Close review guide": "Close review guide",
+  "Generate review guide": "Generate review guide",
+  Regenerate: "Regenerate",
+  "Recheck PR": "Recheck PR",
+  "Generating review guide…": "Generating review guide…",
+  "Sign in to Claude on the host and try again.": "Sign in to Claude on the host and try again.",
+  "The bundled Claude engine is missing. Install a complete AnyProjects build.":
+    "The bundled Claude engine is missing. Install a complete AnyProjects build.",
+  "This engine or OS has not been verified. Use a supported macOS build with the bundled Claude engine.":
+    "This engine or OS has not been verified. Use a supported macOS build with the bundled Claude engine.",
+  "Could not read the PR diff. Check GitHub access and the repository remote.":
+    "Could not read the PR diff. Check GitHub access and the repository remote.",
+  "The response contained no usable review steps. Try again.":
+    "The response contained no usable review steps. Try again.",
+  "Generation stopped because the engine tried to use a tool.":
+    "Generation stopped because the engine tried to use a tool.",
+  "Generation timed out. Try again.": "Generation timed out. Try again.",
+  "The engine failed. Check Claude on the host and try again.":
+    "The engine failed. Check Claude on the host and try again.",
+  Added: "Added",
+  Deleted: "Deleted",
+  Renamed: "Renamed",
+  Modified: "Modified",
+  "Type changed": "Type changed",
+  "Not mentioned": "Not mentioned",
+  "Not sent to the engine": "Not sent to the engine",
+  "Patch unavailable": "Patch unavailable",
+  "Purpose of the change": "Purpose of the change",
+  "Suggested reading order": "Suggested reading order",
+  "PR diff at generation": "PR diff at generation",
+  "The original diff is unavailable. Recheck the PR.":
+    "The original diff is unavailable. Recheck the PR.",
+  "Only part of the patch is available.": "Only part of the patch is available.",
+  "Decisions for reviewers": "Decisions for reviewers",
+  "Test focus": "Test focus",
+  "Files outside the steps": "Files outside the steps",
+  "Reconnect to check this PR.": "Reconnect to check this PR.",
+  "Could not load this PR.": "Could not load this PR.",
+  "Could not start generation. Check access and try again.":
+    "Could not start generation. Check access and try again.",
+  "Generation was interrupted.": "Generation was interrupted.",
+  "Generation failed.": "Generation failed.",
+  "Freshness unconfirmed. Recheck the PR before relying on these steps.":
+    "Freshness unconfirmed. Recheck the PR before relying on these steps.",
+  "Up to date": "Up to date",
+  "The PR changed after generation. These steps and diffs refer to an older revision.":
+    "The PR changed after generation. These steps and diffs refer to an older revision.",
+  "Read only. Generation requires full access.": "Read only. Generation requires full access.",
+  "Changed files": "Changed files",
+  "The file count differs from GitHub.": "The file count differs from GitHub.",
   Conversation: "Conversation",
   "Show cancelled ({p0})": "Show cancelled ({p0})",
   Empty: "Empty",
@@ -2283,6 +2334,59 @@ export const ja = {
   "Prepare a task request in the main chat": "メインチャットで作業依頼を準備",
   "Individual tasks ({p0})": "個別の Tasks（{p0}）",
   "Open PR ↗": "PR を開く ↗",
+  "Open review guide": "レビューガイドを開く",
+  "Close review guide": "レビューガイドを閉じる",
+  "Generate review guide": "レビューガイドを生成",
+  Regenerate: "再生成",
+  "Recheck PR": "PR を再確認",
+  "Generating review guide…": "レビューガイドを生成中…",
+  "Sign in to Claude on the host and try again.":
+    "ホストで Claude にログインしてから再試行してください。",
+  "The bundled Claude engine is missing. Install a complete AnyProjects build.":
+    "同梱の Claude が見つかりません。Claude を含む AnyProjects をインストールしてください。",
+  "This engine or OS has not been verified. Use a supported macOS build with the bundled Claude engine.":
+    "このエンジンまたは OS は動作未確認です。対応する macOS 版の同梱 Claude を使ってください。",
+  "Could not read the PR diff. Check GitHub access and the repository remote.":
+    "PR 差分を取得できませんでした。GitHub へのアクセスとリモート設定を確認してください。",
+  "The response contained no usable review steps. Try again.":
+    "有効なレビュー手順を取得できませんでした。再試行してください。",
+  "Generation stopped because the engine tried to use a tool.":
+    "エンジンがツールを使おうとしたため生成を停止しました。",
+  "Generation timed out. Try again.": "生成がタイムアウトしました。再試行してください。",
+  "The engine failed. Check Claude on the host and try again.":
+    "エンジンでエラーが発生しました。ホストの Claude を確認して再試行してください。",
+  Added: "追加",
+  Deleted: "削除",
+  Renamed: "名前変更",
+  Modified: "変更",
+  "Type changed": "種類変更",
+  "Not mentioned": "説明なし",
+  "Not sent to the engine": "エンジンに未送信",
+  "Patch unavailable": "差分を取得できず",
+  "Purpose of the change": "変更の目的",
+  "Suggested reading order": "推奨する読み順",
+  "PR diff at generation": "生成時の PR 差分",
+  "The original diff is unavailable. Recheck the PR.":
+    "生成時の差分を取得できません。PR を再確認してください。",
+  "Only part of the patch is available.": "差分は途中までの表示です。",
+  "Decisions for reviewers": "人の判断が必要な点",
+  "Test focus": "テスト観点",
+  "Files outside the steps": "説明から漏れたファイル",
+  "Reconnect to check this PR.": "再接続すると PR を確認できます。",
+  "Could not load this PR.": "PR の情報を取得できませんでした。",
+  "Could not start generation. Check access and try again.":
+    "生成を開始できませんでした。アクセス権を確認して再試行してください。",
+  "Generation was interrupted.": "生成が中断されました。",
+  "Generation failed.": "生成に失敗しました。",
+  "Freshness unconfirmed. Recheck the PR before relying on these steps.":
+    "対象コミットの鮮度は未確認です。手順を使う前に PR を再確認してください。",
+  "Up to date": "最新",
+  "The PR changed after generation. These steps and diffs refer to an older revision.":
+    "追加の push などで PR が更新されました。この手順と差分は古いコミット向けです。",
+  "Read only. Generation requires full access.":
+    "閲覧のみ可能です。生成にはフルアクセスが必要です。",
+  "Changed files": "変更ファイル一覧",
+  "The file count differs from GitHub.": "ファイル数が GitHub の表示と異なります。",
   Conversation: "会話",
   "Show cancelled ({p0})": "キャンセル済みを表示（{p0}）",
   Empty: "項目なし",

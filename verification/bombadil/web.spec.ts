@@ -63,6 +63,7 @@ type PageSnapshot = {
   readonly hasDiffViewer: boolean;
   readonly diffLineCount: number;
   readonly prLinkCount: number;
+  readonly guideConsistent: boolean;
   readonly hasConflictBadge: boolean;
   readonly hasTaskBoard: boolean;
   readonly taskCardCount: number;
@@ -405,9 +406,11 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const reviewingOtherThread = Boolean(
     reviewTarget && activeThreadId && reviewTarget !== activeThreadId,
   );
-  const diffLineCount = diffSection ? diffSection.querySelectorAll(".ap-diff-line").length : 0;
+  // 初期 PR とそのガイドの差分だけでは、既存の PR 作成と作業差分の検証を満たさない。
+  const diffLineCount =
+    diffSection?.querySelectorAll("[data-review-file] + div .ap-diff-line").length ?? 0;
   const prLinkCount = diffSection
-    ? Array.from(diffSection.querySelectorAll("a[href]")).filter((a) =>
+    ? Array.from(diffSection.querySelectorAll('a[href*="#pr-"]')).filter((a) =>
         ["Open PR ↗", "PR を開く ↗"].includes((a.textContent ?? "").trim()),
       ).length
     : 0;
@@ -751,6 +754,17 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasDiffViewer,
     diffLineCount,
     prLinkCount,
+    guideConsistent:
+      !diffSection?.querySelector(
+        "[data-changed-files] [data-guide-file], [data-guide-body] :is(a, img, iframe, script)",
+      ) &&
+      !Array.from(diffSection?.querySelectorAll("[data-review-guide]") ?? []).some(
+        (panel) =>
+          (panel.querySelector('[data-guide-status="generating"]') &&
+            panel.querySelector("[data-generate-guide]:enabled")) ||
+          panel.querySelectorAll("[data-diff-revealed]").length > 1 ||
+          panel.querySelectorAll("[data-guide-freshness]").length > 1,
+      ),
     hasConflictBadge,
     hasTaskBoard,
     taskCardCount,
@@ -1104,6 +1118,37 @@ const reviewAnotherThread = registerCustomAction("reviewAnotherThread", async (d
   if (!select || select.options.length < 2) return;
   select.selectedIndex = (select.selectedIndex + 1) % select.options.length;
   select.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
+const inspectGuide = registerCustomAction("inspectGuide", async (doc, win) => {
+  const select = doc.querySelector<HTMLSelectElement>(
+    '#ap-right select:has(option[value="thread-worker-01"])',
+  );
+  if (!select) return;
+  if (select.value !== "thread-worker-01") {
+    select.value = "thread-worker-01";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  // WS の応答を待つ間に別タブへ遷移せず、初回は生成、再訪時は保存済みの差分を開く。
+  let started = false;
+  for (let frame = 0; frame < 60; frame++) {
+    const open = doc.querySelector<HTMLButtonElement>('button[data-open-guide$="/pull/42"]');
+    if (!open) return;
+    if (open.getAttribute("aria-expanded") === "false") open.click();
+    const panel = doc.querySelector('[data-review-guide$="/pull/42"]');
+    const file = panel?.querySelector<HTMLButtonElement>("button[data-guide-file]");
+    if (file) {
+      if (file.getAttribute("aria-expanded") === "false") file.click();
+      else panel?.querySelector<HTMLButtonElement>("[data-refresh-guide]:enabled")?.click();
+      return;
+    }
+    const generate = panel?.querySelector<HTMLButtonElement>("button[data-generate-guide]:enabled");
+    if (generate && !started) {
+      started = true;
+      generate.click();
+    }
+    await new Promise<void>((resolve) => win.requestAnimationFrame(() => resolve()));
+  }
 });
 
 const refreshDiff = registerCustomAction("refreshDiff", async (doc) => {
@@ -1757,6 +1802,9 @@ const sharedContextActions = actions(() => [
   appendContextEntry("Phase 3 Verification Decision"),
 ]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasSharedContext);
 
+const guideActions = actions(() => [inspectGuide()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.hasDiffViewer,
+);
 const reviewThreadActions = actions(() => [reviewAnotherThread()]).when(
   () => pageSnapshot.current.isConnected && pageSnapshot.current.hasDiffViewer,
 );
@@ -1831,6 +1879,7 @@ const explorationActions = weighted([
   [32, sharedContextActions],
   [26, openDiffTabActions],
   [26, diffAndPrActions],
+  [130, guideActions],
   [24, reviewThreadActions],
   [22, openInspectorTabActions],
   [28, openSubscriptionsTabActions],
@@ -1879,6 +1928,7 @@ export const providerIconsMatchEngine = always(() => pageSnapshot.current.provid
 
 export const workerCountsMatchSidebar = always(() => pageSnapshot.current.workerCountsMatch);
 
+export const reviewGuideIsConsistent = always(() => pageSnapshot.current.guideConsistent);
 export const changesMatchReviewSelection = always(() => pageSnapshot.current.reviewTargetMatches);
 
 export const noJavascriptLinks = always(() => pageSnapshot.current.unsafeLinkCount === 0);

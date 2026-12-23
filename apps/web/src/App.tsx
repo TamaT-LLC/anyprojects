@@ -4253,6 +4253,7 @@ export function App() {
             </main>
             <RightInspector
               desktopUpdate={desktopUpdate()}
+              reviewGuides={wsClient.reviewGuides}
               requestVerification={wsClient.requestVerification}
               onStartVerificationOnboarding={onStartVerificationOnboarding}
               verificationOnboardingDisabledReason={verificationOnboardingDisabledReason()}

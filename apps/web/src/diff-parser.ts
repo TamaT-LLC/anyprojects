@@ -125,33 +125,6 @@ export function createPlainTokens(lines: readonly string[]): HighlightedLines {
   return out;
 }
 
-function isDiffMetaLine(line: string, firstCode: number): boolean {
-  switch (firstCode) {
-    case 100 /* d */:
-      return line.startsWith("diff --git ") || line.startsWith("deleted file mode ");
-    case 105 /* i */:
-      return line.startsWith("index ");
-    case 45 /* - */:
-      return line.startsWith("--- ");
-    case 43 /* + */:
-      return line.startsWith("+++ ");
-    case 110 /* n */:
-      return line.startsWith("new file mode ") || line.startsWith("new mode ");
-    case 111 /* o */:
-      return line.startsWith("old mode ");
-    case 114 /* r */:
-      return line.startsWith("rename from ") || line.startsWith("rename to ");
-    case 115 /* s */:
-      return line.startsWith("similarity index ");
-    case 66 /* B */:
-      return line.startsWith("Binary files ");
-    case 92 /* \ */:
-      return line.startsWith("\\ No newline");
-    default:
-      return false;
-  }
-}
-
 /**
  * Parses a git unified diff patch into structured lines with old/new line numbers
  * and stripped code content ready for Shiki highlighting.
@@ -191,9 +164,9 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
         oldRemaining = 0;
         newRemaining = 0;
       }
-      inHunk = true;
+      inHunk = Boolean(match);
       parsed.push({
-        kind: "hunk",
+        kind: match ? "hunk" : "meta",
         raw: line,
         code: line,
         oldLineNumber: null,
@@ -203,7 +176,7 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
     }
 
     if (inHunk) {
-      if (firstCode === 32 /* ' ' */) {
+      if (firstCode === 32 /* ' ' */ && oldRemaining > 0 && newRemaining > 0) {
         parsed.push({
           kind: "context",
           raw: line,
@@ -213,12 +186,12 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
         });
         oldLine += 1;
         newLine += 1;
-        if (oldRemaining > 0) oldRemaining -= 1;
-        if (newRemaining > 0) newRemaining -= 1;
+        oldRemaining -= 1;
+        newRemaining -= 1;
         continue;
       }
 
-      if (firstCode === 43 /* '+' */ && (newRemaining > 0 || !line.startsWith("+++ "))) {
+      if (firstCode === 43 /* '+' */ && newRemaining > 0) {
         parsed.push({
           kind: "add",
           raw: line,
@@ -227,11 +200,11 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
           newLineNumber: newLine,
         });
         newLine += 1;
-        if (newRemaining > 0) newRemaining -= 1;
+        newRemaining -= 1;
         continue;
       }
 
-      if (firstCode === 45 /* '-' */ && (oldRemaining > 0 || !line.startsWith("--- "))) {
+      if (firstCode === 45 /* '-' */ && oldRemaining > 0) {
         parsed.push({
           kind: "del",
           raw: line,
@@ -240,37 +213,51 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
           newLineNumber: null,
         });
         oldLine += 1;
-        if (oldRemaining > 0) oldRemaining -= 1;
+        oldRemaining -= 1;
         continue;
       }
     }
 
-    if (!inHunk || isDiffMetaLine(line, firstCode)) {
-      if (firstCode === 100 /* 'd' */ && line.startsWith("diff --git ")) {
-        inHunk = false;
-        oldRemaining = 0;
-        newRemaining = 0;
-      }
-      parsed.push({
-        kind: "meta",
-        raw: line,
-        code: line,
-        oldLineNumber: null,
-        newLineNumber: null,
-      });
-      continue;
-    }
-
+    // 省略記号やヘッダーはソース行を消費しない。改行なしの注記後には追加行が続き得る。
+    if (!line.startsWith("\\ No newline")) inHunk = false;
     parsed.push({
-      kind: "context",
+      kind: "meta",
       raw: line,
       code: line,
-      oldLineNumber: oldLine,
-      newLineNumber: newLine,
+      oldLineNumber: null,
+      newLineNumber: null,
     });
-    oldLine += 1;
-    newLine += 1;
   }
 
   return parsed;
+}
+
+export interface PatchTarget {
+  readonly hunk?: number;
+  readonly side?: "old" | "new";
+  readonly line?: number;
+}
+
+// サーバーのハンク番号は 1 始まり。範囲外の行を別ハンクで探さない。
+export function resolvePatchTarget(lines: readonly ParsedDiffLine[], target: PatchTarget) {
+  if (target.hunk === undefined && target.line === undefined) return null;
+  let hunk = 0;
+  let header = -1;
+  for (const [index, row] of lines.entries()) {
+    if (row.kind === "hunk") {
+      if (header >= 0) break;
+      hunk++;
+      if (hunk === target.hunk) header = index;
+    }
+    if (target.hunk !== undefined && header < 0) continue;
+    if (
+      target.side &&
+      target.line &&
+      target.line > 0 &&
+      (target.side === "old" ? row.oldLineNumber : row.newLineNumber) === target.line
+    ) {
+      return { index, kind: target.side };
+    }
+  }
+  return header >= 0 ? { index: header, kind: "hunk" as const } : null;
 }
