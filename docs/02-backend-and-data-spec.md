@@ -668,3 +668,11 @@ DB v15 で `messages.attachments_json` と `prompt_attachments` を追加する�
 本体は `<dataDir>/attachments/blobs/<先頭2桁>/<sha256>` に 0600 で原子的に保存し、読み取り時にハッシュを検査する。検査後にファイル識別子、時刻、サイズが変化した場合は再検査する。登録上限は 1 万件、論理サイズ合計 2 GiB。起動時と 5 分ごとに、24 時間以上経過した未参照の登録を回収する。同じハッシュの登録が残っている本体は保持する。読み取り専用コピーは登録ごとに 1 個、合計最大 2 GiB とし、登録消失時または作成から 24 時間経過後に回収する。進行中のターンがあるスレッドでは期限による回収を延期する。
 
 `POST /api/attachments?projectId=…&threadId=…&filename=…&mimeType=…` は生のファイルを受信し、確定したメタデータを返す。同じパスの GET は projectId、threadId、id で取得する。既存のローカルトークンまたは full 端末の認証が必要。配信時は nosniff と sandbox CSP を適用し、一般ファイルには attachment を指定する。
+
+## PR レビューガイドの保存と差分
+
+DB v16 で `main.db` に `pr_review_guides` を追加する。主キーは `(repo_id, repo_slug, pr_number)`。ホストを含む小文字の slug と `project_id` で対象を照合する。成功した本文と生成時の SHA、試行 ID、生成日時を、進行中または直近の失敗・中断の情報と分けて保持する。`attempt_status = 'generating'` かつ `attempt_id` が一致する成功だけが本文を置換する。起動時に生成中の行は `interrupted` として復旧し、再送しない。ガイドは専用テーブルで管理し、`event_log`、Outbox、Journal、スレッドの履歴には記録しない。
+
+登録済み PR と origin を照合し、`gh pr view` でメタデータを取得する。リポジトリの共通 Git ディレクトリ単位で排他し、`refs/anyprojects/review-guides/` に base と PR head を取得する。SHA が変化した場合の取り直しは1回まで。共通祖先がない場合や一覧を確定できない場合は `diff_unavailable` とする。差分の範囲は `mergeBaseSha..headSha` で、同一のリネーム検出条件で `--name-status -z` の全件に `--numstat -z` の行数を対応付ける。`changedFiles` との不一致は `countMismatch` で通知する。
+
+`outline` は照合済みの ref から計算し、`guide_json` に保存しない。エンジン確認より先に差分を取得するため、非対応環境でも変更ファイルを表示できる。鮮度の問い合わせは PR ごとに60秒間まとめ、head SHA、merge base SHA、base ブランチ名で比較する。確認できなければ `unknown` を返す。個別パッチは保存したガイドの SHA と一覧にあるパスに限定する。

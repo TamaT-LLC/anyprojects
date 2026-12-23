@@ -813,6 +813,7 @@ export function normalizeClientCommand(
       );
     }
 
+    case "GenerateReviewGuide":
     case "TriggerSubscriptionPoll":
     case "IssueDeviceToken":
     case "RevokeDeviceToken":

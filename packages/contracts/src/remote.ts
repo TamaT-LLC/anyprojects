@@ -127,6 +127,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   CreateSubscription: "full",
   UpdateSubscription: "full",
   DeleteSubscription: "full",
+  GenerateReviewGuide: "full",
   TriggerSubscriptionPoll: "full",
   BeginDaemonDrain: "full",
   CancelDaemonDrain: "full",
@@ -275,6 +276,8 @@ export function isClientFrameAllowedForAuthContext(
     case "requestThreadHistory":
     case "requestVerificationCatalog":
     case "requestVerificationArtifact":
+    case "requestReviewGuide":
+    case "requestReviewGuideFile":
     case "requestDiff":
     case "clientPresence":
     case "media.issueTicket":

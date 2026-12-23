@@ -12,6 +12,7 @@ import {
   resolvePermissionNotificationKind,
 } from "@anyprojects/contracts";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
+import type { ReviewGuideService } from "../review-guide/service.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 import {
   type ControlSocketDaemonController,
@@ -26,6 +27,7 @@ const DEFAULT_DRAIN_REASON = "Daemon drain requested";
 const NOTIFICATION_BODY_MAX_CHARS = 280;
 
 export interface DaemonLifecycleOptions {
+  readonly reviewGuides?: Pick<ReviewGuideService, "activeCount" | "interrupt" | "onSettled">;
   readonly commandQueue: CommandQueue;
   readonly notifications: DesktopNotificationHub;
   readonly buildId?: string;
@@ -77,6 +79,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
   private readonly options: DaemonLifecycleOptions;
   private readonly now: () => number;
   private readonly listeners = new Set<DaemonStatusListener>();
+  private readonly unsubscribeGuides: (() => void) | undefined;
   private readonly unsubscribeQueue: () => void;
   private phase: DaemonPhase = "running";
   private drainReason: string | undefined;
@@ -87,6 +90,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
 
   constructor(options: DaemonLifecycleOptions) {
     this.options = options;
+    this.unsubscribeGuides = options.reviewGuides?.onSettled(() => this.checkDrainReady());
     this.now = options.now ?? (() => Date.now());
     this.unsubscribeQueue = options.commandQueue.onCommitted((result) => {
       this.handleCommitted(result);
@@ -119,7 +123,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       startedAt: this.options.startedAt,
       wsPort: this.options.getWsPort(),
       safeMode: this.options.isSafeMode(),
-      activeTurnCount: queue.getActiveTurnCount(),
+      activeTurnCount: queue.getActiveTurnCount() + (this.options.reviewGuides?.activeCount ?? 0),
       pendingPermissionCount: queue.getPendingPermissionCount(),
       pendingElicitationCount: queue.getPendingElicitationCount(),
       activeWorkerCount: queue.getActiveWorkerCount(),
@@ -173,7 +177,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
     } else if (this.phase === "shutting_down") {
       throw new ControlSocketMethodError("INVALID_PHASE", "Daemon is already shutting down");
     }
-    await this.options.interruptActiveTurns(reason);
+    await Promise.all([this.options.interruptActiveTurns(reason), this.interruptReviewGuides()]);
     this.checkDrainReady();
     return this.getStatus();
   }
@@ -196,7 +200,11 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
     this.emit("phase");
   }
 
+  async interruptReviewGuides() {
+    await this.options.reviewGuides?.interrupt();
+  }
   close(): void {
+    this.unsubscribeGuides?.();
     this.unsubscribeQueue();
     this.listeners.clear();
   }

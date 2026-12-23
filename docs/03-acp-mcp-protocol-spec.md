@@ -180,3 +180,11 @@ Coordinator と readOnly スレッドの非読取ホスト操作は常に拒否�
 認証済み WebSocket と E2EE トンネルで `attachment` 要求と `attachment.result` 応答を requestId で対応付ける。local / full のみ利用できる。begin で送信先とファイル情報を指定し、chunk で先頭から最大 32 KiB ずつ Base64 にして渡す。finish で受信長を照合し、サーバー発行 ID を返す。read はその ID と送信先、バイト位置で取得する。
 
 SessionManager が画像対応エンジンに image ブロックを渡す。一般ファイルと画像非対応時は `attachments/staged/<id>/<安全な名前>` に 0444 でコピーし、絶対パスを通知する。embeddedContext に対応する場合、64 KiB 以下で NUL を含まない UTF-8 テキストを resource として渡す。添付領域へのファイル操作では当該スレッドのステージ済みファイルの読み取りだけを許す。
+
+## PR レビューガイドの単発生成
+
+購読中のプロジェクトで local と full は `GenerateReviewGuide { projectId, threadId, repoId, prUrl, model?, locale }` を送れる。Gateway は対象スレッドの登録済み PR とリモートを照合し、同一 PR の重複実行を拒否する。受理時に `command.ack` を返し、状態変更を `reviewGuide.changed` で通知する。全スコープで `requestReviewGuide { repoId, prUrl, refresh? }` と `requestReviewGuideFile { repoId, prUrl, path }` が使える。応答は `reviewGuide` と `reviewGuideFile` で、任意の `requestId` を引き継ぐ。購読外の結果は null。本文を Coordinator、Shared Context、GitHub へ渡さない。
+
+検証済みの darwin、同梱 claude-agent-acp 0.119.0、同梱 Claude CLI 2.1.354 の組み合わせで、空の一時ディレクトリと許可リストの環境変数を用いて shim 経由で起動する。スレッドは作らず、MCP、ツール、設定読み込み、セッション永続化を無効にする。権限、elicitation、ツール呼び出しの到達時は即時に中止して結果を破棄する。生成を drain の稼働数に含め、強制中断または10分の期限でプロセスグループを停止する。再試行や別エンジンへの切り替えは行わない。
+
+題名・本文・差分を信頼しないデータとして区切り、入力は合計256 KiB、各ファイル32 KiB 以内とする。JSON の `purpose`、`steps[{title, reason, refs[{id, side?, line?, note}]}]`、`humanDecisions[]`、`testFocus[]` を検証する。送信済みのファイル ID とハンク ID からパスを解決し、旧行・新行を照合する。不確かな行はハンクまたはファイル参照に降格し、未知の ID は捨てる。参照済みと未参照を重複なく合計して全件に一致させる。失敗理由は `auth_required`、`engine_unavailable`、`engine_version_unverified`、`diff_unavailable`、`invalid_output`、`tool_attempted`、`timeout`、`engine_error` に限る。

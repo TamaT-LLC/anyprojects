@@ -344,6 +344,7 @@ export type VerificationReply =
       readonly error?: string;
     };
 export type ServerFrame =
+  | import("./review-guide.js").ReviewGuideFrame
   | VerificationReply
   | import("./attachments.js").AttachmentReply
   | {
@@ -495,6 +496,7 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | import("./review-guide.js").ReviewGuideRequest
   | (VerificationTarget & { readonly t: "requestVerificationCatalog"; readonly requestId: string })
   | (VerificationTarget & {
       readonly t: "requestVerificationArtifact";
