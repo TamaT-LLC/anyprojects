@@ -57,6 +57,7 @@ import {
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteAuthContext,
   type RemoteScope,
+  type ReviewGuideRequest,
   type SafeModeState,
   type ServerFrame,
   type SystemClientCommandPayload,
@@ -79,6 +80,7 @@ import {
   type PacedProgressSocket,
   PacedWebSocketSender,
 } from "../remote/paced-ws-sender.js";
+import type { ReviewGuideService } from "../review-guide/service.js";
 import {
   type CommandQueue,
   CommandQueueError,
@@ -491,6 +493,18 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
     );
   }
   switch (payload.type) {
+    case "GenerateReviewGuide":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.threadId) ||
+        !isNonEmptyString(payload.repoId) ||
+        !isNonEmptyString(payload.prUrl) ||
+        (payload.locale !== "ja" && payload.locale !== "en") ||
+        (payload.model !== undefined &&
+          (!isNonEmptyString(payload.model) || payload.model.length > 256))
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid review guide command");
+      break;
     case "AttachRepository":
       if (
         !isNonEmptyString(payload.rootPath) ||
@@ -1070,6 +1084,7 @@ export interface SnapshotExtras {
 export type SnapshotExtrasProvider = () => SnapshotExtras;
 
 export interface WsGatewayOptions {
+  readonly reviewGuides?: ReviewGuideService;
   readonly dataDir?: string;
   readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
   readonly getCommandCatalog?: (
@@ -1254,6 +1269,18 @@ function isClientFrame(value: unknown): value is ClientFrame {
       (engine === undefined || VALID_ENGINE_IDS.has(engine))
     );
   }
+  if (obj.t === "requestReviewGuide" || obj.t === "requestReviewGuideFile") {
+    const f = value as ReviewGuideRequest;
+    return (
+      (obj.requestId === undefined || isValidMediaRequestId(obj.requestId)) &&
+      isValidMediaRequestId(f.repoId) &&
+      isNonEmptyString(f.prUrl) &&
+      f.prUrl.length <= 2048 &&
+      (f.t === "requestReviewGuide"
+        ? f.refresh === undefined || typeof f.refresh === "boolean"
+        : isNonEmptyString(f.path) && f.path.length <= 4096)
+    );
+  }
   if (obj.t === "requestDiff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
@@ -1360,6 +1387,7 @@ export class WsGateway {
   readonly epoch: string;
   readonly localWsToken: string;
   private readonly mainDb: MainDb;
+  private readonly reviewGuides: ReviewGuideService | undefined;
   private readonly commandQueue: CommandQueue;
   private readonly host: string;
   private readonly requestedPort: number;
@@ -1478,6 +1506,7 @@ export class WsGateway {
       this.localProjectsPath = resolve(dbDir, "projects");
       this.localChatsPath = resolve(dbDir, "chats");
     }
+    this.reviewGuides = options.reviewGuides;
     this.commandQueue = options.commandQueue;
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 43120;
@@ -3282,6 +3311,10 @@ export class WsGateway {
       case "releaseArenaPreview":
         if (client.preview?.requestId === parsed.requestId) this.releasePreview(client);
         break;
+      case "requestReviewGuide":
+      case "requestReviewGuideFile":
+        void this.handleReviewGuide(client, parsed);
+        return;
       case "requestDiff":
         void this.handleRequestDiff(client, parsed.threadId, parsed.requestId);
         break;
@@ -3859,6 +3892,59 @@ export class WsGateway {
     });
   }
 
+  broadcastReviewGuide({
+    projectId,
+    repoId,
+    prUrl,
+  }: {
+    projectId: string;
+    repoId: string;
+    prUrl: string;
+  }) {
+    for (const client of this.subscribedClients) {
+      if (client.subscribed && client.projectId === projectId)
+        this.sendFrame(client.ws, { t: "reviewGuide.changed", projectId, repoId, prUrl });
+    }
+  }
+  private async handleReviewGuide(client: ClientSubscriptionState, frame: ReviewGuideRequest) {
+    const { projectId } = client;
+    const { repoId, prUrl, requestId } = frame;
+    const address = { repoId, prUrl, ...(requestId === undefined ? {} : { requestId }) };
+    const service = this.reviewGuides;
+    const allowed = () =>
+      client.subscribed &&
+      client.projectId === projectId &&
+      projectId !== CHAT_SCOPE &&
+      !this.safeMode.active;
+    let response: ServerFrame =
+      frame.t === "requestReviewGuide"
+        ? { ...address, t: "reviewGuide", result: null }
+        : { ...address, t: "reviewGuideFile", path: frame.path, result: null };
+    try {
+      if (service && allowed()) {
+        const t = service.target(projectId, repoId, prUrl);
+        const result: ServerFrame =
+          frame.t === "requestReviewGuide"
+            ? {
+                ...address,
+                t: "reviewGuide",
+                result: await service.read(t, frame.refresh === true),
+              }
+            : {
+                ...address,
+                t: "reviewGuideFile",
+                path: frame.path,
+                result: await service.file(t, frame.path),
+              };
+        if (allowed() && service.target(projectId, repoId, prUrl).root === t.root)
+          response = result;
+      }
+    } catch {
+      // 対象の有無や別プロジェクトの情報を返さない。
+    }
+    this.sendFrame(client.ws, response);
+  }
+
   private async handleRequestDiff(
     client: ClientSubscriptionState,
     threadId: string,
@@ -4017,6 +4103,25 @@ export class WsGateway {
       let result: ExecutedCommandResult;
       if (isSystemClientCommand(payload)) {
         await this.executeSystemCommand(client, commandId, payload);
+        return;
+      }
+      if (payload.type === "GenerateReviewGuide") {
+        const command = payload;
+        const admit = () => {
+          this.commandAdmissionGuard?.(command);
+          if (this.safeMode.active || !client.subscribed || client.projectId !== command.projectId)
+            throw new CommandQueueError("INVALID_STATE", "Review guide unavailable");
+        };
+        admit();
+        if (!this.reviewGuides)
+          throw new CommandQueueError("UNSUPPORTED", "Review guides unavailable");
+        await this.reviewGuides.start(command, admit);
+        this.sendFrame(client.ws, {
+          t: "command.ack",
+          commandId,
+          seq: this.mainDb.readLatestSeq(command.projectId),
+          ok: true,
+        });
         return;
       }
       if (payload.type === "TriggerSubscriptionPoll") {

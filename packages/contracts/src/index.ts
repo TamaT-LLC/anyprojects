@@ -15,6 +15,7 @@ export * from "./media.js";
 export * from "./permission-envelope.js";
 export * from "./protocol.js";
 export * from "./remote.js";
+export * from "./review-guide.js";
 export * from "./routing.js";
 export * from "./subscriptions.js";
 export * from "./tool-display.js";

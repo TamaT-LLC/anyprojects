@@ -145,7 +145,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 15;
+const MAIN_DB_SCHEMA_VERSION = 16;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1406,7 +1406,7 @@ export class MainDb {
                     'repository_verification_specs', 'verification_runs', 'review_verdicts',
                     'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
                     'integration_trains', 'workspace_verification_runs', 'media_artifacts',
-                    'elicitations','shared_context_curations'
+                    'elicitations','shared_context_curations','pr_review_guides'
                   )) +
                  (SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
@@ -1417,7 +1417,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 59;
+      ) === 60;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);

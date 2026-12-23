@@ -445,6 +445,26 @@ CREATE TABLE IF NOT EXISTS project_repositories (
   attached INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS pr_review_guides (
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id) ON DELETE CASCADE,
+  repo_slug TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  pr_url TEXT NOT NULL,
+  guide_json TEXT,
+  guide_attempt_id TEXT,
+  head_sha TEXT,
+  base_sha TEXT,
+  merge_base_sha TEXT,
+  base_ref_name TEXT,
+  generated_at INTEGER,
+  attempt_id TEXT,
+  attempt_status TEXT CHECK (attempt_status IN ('generating','failed','interrupted')),
+  attempt_error TEXT,
+  attempt_started_at INTEGER,
+  PRIMARY KEY (repo_id, repo_slug, pr_number)
+);
+
 -- 3. Threads, Worktrees, Engine Sessions & Turns
 CREATE TABLE IF NOT EXISTS threads (${THREAD_COLUMNS_SQL}
 );

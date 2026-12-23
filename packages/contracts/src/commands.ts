@@ -1563,6 +1563,7 @@ export type ClientCommandPayload =
       readonly projectId: string;
       readonly subscriptionId: string;
     }
+  | import("./review-guide.js").GenerateReviewGuide
   | {
       /** Runtime-only (no domain event): ask the watcher to poll now. */
       readonly type: "TriggerSubscriptionPoll";

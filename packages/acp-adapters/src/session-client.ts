@@ -717,6 +717,8 @@ export interface AcpSessionClientOptions {
   readonly diagnosticCapacity?: number;
   readonly defaultRequestTimeoutMs?: number;
   readonly maxStdoutLineLength?: number;
+  /** 権限・質問・ツールの到達を、能力未広告などで拒否する前にも通知する。 */
+  readonly onInteractionAttempt?: () => void;
   readonly autoAllowMcpServers?: readonly string[];
   readonly onRpcAuthRequired?: () => void;
   readonly onEvent?: (event: AcpSessionEvent) => void;
@@ -1217,6 +1219,7 @@ export class AcpSessionClient {
   private readonly clientCapabilities: Record<string, unknown>;
   private readonly defaultRequestTimeoutMs: number;
   private readonly maxStdoutLineLength: number;
+  private readonly onInteractionAttempt: (() => void) | undefined;
   private readonly autoAllowMcpServers: readonly string[];
   private readonly diagnostics: DiagnosticRingBuffer;
 
@@ -1281,6 +1284,7 @@ export class AcpSessionClient {
     this.clientCapabilities = options.clientCapabilities ?? {};
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxStdoutLineLength = options.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
+    this.onInteractionAttempt = options.onInteractionAttempt;
     this.autoAllowMcpServers = options.autoAllowMcpServers ?? ["anyprojects"];
     this.diagnostics = new DiagnosticRingBuffer(options.diagnosticCapacity ?? 64);
 
@@ -2764,11 +2768,13 @@ export class AcpSessionClient {
       typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
 
     if (method === "session/request_permission" && jsonRpcId !== null) {
+      this.onInteractionAttempt?.();
       this.handlePermissionRequest(jsonRpcId, msg["params"]);
       return;
     }
 
     if (method === "elicitation/create" && jsonRpcId !== null) {
+      this.onInteractionAttempt?.();
       this.handleElicitationCreateRequest(jsonRpcId, msg["params"]);
       return;
     }
@@ -3112,6 +3118,7 @@ export class AcpSessionClient {
       }
 
       case "tool_call": {
+        this.onInteractionAttempt?.();
         const toolCallId = typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
         if (!toolCallId) {
           return;
@@ -3170,6 +3177,7 @@ export class AcpSessionClient {
       }
 
       case "tool_call_update": {
+        this.onInteractionAttempt?.();
         const toolCallId = typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
         if (!toolCallId) {
           return;

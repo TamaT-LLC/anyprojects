@@ -67,6 +67,9 @@ import { MdnsAdvertiser } from "./remote/mdns.js";
 import { DevicePairingService } from "./remote/pairing.js";
 import { type PushFetchFn, PushNotificationDispatcher } from "./remote/push-dispatcher.js";
 import { TailscaleService } from "./remote/tailscale.js";
+import { runGuide } from "./review-guide/runner.js";
+import { ReviewGuideService } from "./review-guide/service.js";
+import { ReviewGuideStore } from "./review-guide/store.js";
 import { AdapterBinaryUpdater, type UpdaterOptions } from "./runtime/adapter-binary-updater.js";
 import { CaffeinateService } from "./runtime/caffeinate.js";
 import { createCommandCatalog, withSessionCommands } from "./runtime/command-catalog.js";
@@ -656,7 +659,25 @@ export async function startAnyProjectsServer(
             : {}),
           onUpdated: publishUsage,
         });
+        const reviewGuides = new ReviewGuideService({
+          store: new ReviewGuideStore(mainDb),
+          pool: gitCheckpoint.semaphores,
+          state: () => commandQueue.getState(),
+          changed: (t) => wsGatewayRef?.broadcastReviewGuide(t),
+          generate: (job) =>
+            runGuide(
+              {
+                resolver: binaryResolver ?? new EngineBinaryResolver(canonicalDataDir, { env }),
+                db: mainDb,
+                scope: processScope,
+                env,
+                ...(options.shimPath ? { shimPath: options.shimPath } : {}),
+              },
+              job,
+            ),
+        });
         const wsGateway = new WsGateway({
+          reviewGuides,
           dataDir,
           getEngineUsageSnapshot: () => engineAuth.snapshot(engineUsageService.getSnapshot()),
           refreshEngineUsage: async ({ force, engine, allowSubprocessProbe }) => {
@@ -882,6 +903,7 @@ export async function startAnyProjectsServer(
           ...(options.pushFetch !== undefined ? { fetchFn: options.pushFetch } : {}),
         });
         const daemonLifecycle: DaemonLifecycle = new DaemonLifecycle({
+          reviewGuides,
           commandQueue,
           notifications: notificationHub,
           ...(options.buildId ? { buildId: options.buildId } : {}),
@@ -1316,6 +1338,7 @@ export async function startAnyProjectsServer(
 
     const stop = async (mode: "shutdown" | "crash"): Promise<void> => {
       if (mode === "shutdown") finalDaemonLifecycle.markShuttingDown();
+      await finalDaemonLifecycle.interruptReviewGuides();
       await adapterUpdater?.shutdown();
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
@@ -1393,6 +1416,8 @@ export async function startAnyProjectsServer(
       simulateCrashForTest,
     };
   } catch (err) {
+    runtimeRefs.daemonLifecycle?.markShuttingDown();
+    await runtimeRefs.daemonLifecycle?.interruptReviewGuides();
     await adapterUpdater?.shutdown();
     runtimeRefs.unwirePhase5?.();
     runtimeRefs.pushDispatcher?.close();

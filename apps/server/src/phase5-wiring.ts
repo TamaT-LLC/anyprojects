@@ -29,6 +29,7 @@ import type { MediaGatewayBackend } from "./ws/media-ticket.js";
 import type { RemoteAuthenticator } from "./ws/remote-auth.js";
 
 const TURN_INITIATING_COMMANDS: ReadonlySet<ClientCommandPayload["type"]> = new Set([
+  "GenerateReviewGuide",
   "StartChat",
   "SendPrompt",
   "BtwRequested",
