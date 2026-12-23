@@ -185,28 +185,34 @@ function desktopOptions(raw: unknown): Record<string, ModelChoice> {
   return out;
 }
 
-export function loadDesktopModelPreferences(): ModelPreferences {
-  if (globalThis.location?.protocol !== "file:") return {};
+export function loadDesktopModelPreferences(hostId: string): ModelPreferences {
+  if (globalThis.location?.protocol !== "file:" || !hostId) return {};
   try {
-    const data: unknown = JSON.parse(
-      globalThis.localStorage.getItem(MODEL_PREFERENCES_KEY) ?? "null",
-    );
+    const scoped = globalThis.localStorage.getItem(`${MODEL_PREFERENCES_KEY}:${hostId}`);
+    // 旧版へ戻せるよう、共通キーは local への初回コピー後も残す。
+    const legacy =
+      scoped === null && hostId === "local"
+        ? globalThis.localStorage.getItem(MODEL_PREFERENCES_KEY)
+        : null;
+    const data: unknown = JSON.parse(scoped ?? legacy ?? "null");
     if (!isPlainRecord(data)) return {};
-    return {
+    const preferences = {
       chatOptions: desktopOptions(data["chatOptions"]),
       recentModels: recentChoices(data["recentModels"]) ?? [],
     };
+    if (legacy !== null) saveDesktopModelPreferences(hostId, preferences);
+    return preferences;
   } catch {
     return {};
   }
 }
 
-export function saveDesktopModelPreferences(state: ModelPreferences) {
-  if (globalThis.location?.protocol !== "file:") return;
+export function saveDesktopModelPreferences(hostId: string, state: ModelPreferences) {
+  if (globalThis.location?.protocol !== "file:" || !hostId) return;
   try {
     // 入力中の文章や未確定のモデル ID は永続化しない。
     globalThis.localStorage.setItem(
-      MODEL_PREFERENCES_KEY,
+      `${MODEL_PREFERENCES_KEY}:${hostId}`,
       JSON.stringify({
         chatOptions: desktopOptions(state.chatOptions),
         recentModels: recentChoices(state.recentModels) ?? [],
@@ -214,6 +220,15 @@ export function saveDesktopModelPreferences(state: ModelPreferences) {
     );
   } catch {
     // 保存できない環境では、従来どおり画面セッション内でのみ保持する。
+  }
+}
+
+export function clearDesktopModelPreferences(hostId: string): void {
+  if (globalThis.location?.protocol !== "file:" || !hostId) return;
+  try {
+    globalThis.localStorage.removeItem(`${MODEL_PREFERENCES_KEY}:${hostId}`);
+  } catch {
+    // ストレージを利用できない場合もホストの削除は完了させる。
   }
 }
 

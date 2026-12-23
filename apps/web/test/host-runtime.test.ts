@@ -1,0 +1,367 @@
+import { CHAT_SCOPE, type DesktopHostsSnapshot } from "@anyprojects/contracts";
+import { createRoot, onCleanup } from "solid-js";
+import { afterEach, expect, it, vi } from "vitest";
+import { chatDraftKey } from "../src/components/chat-move.js";
+import {
+  buildDesktopHostUiSessionKey,
+  createHostRuntime,
+  type HostRuntime,
+} from "../src/host-runtime.js";
+import { disposeAllRegisteredMediaSessions } from "../src/media-session.js";
+import type { MobileHostStateSnapshot, MobilePlatformBridge } from "../src/mobile-bridge.js";
+import { loadDesktopModelPreferences } from "../src/ui-session-storage.js";
+
+// Node 版では createEffect が動かないため、実際のブラウザ用 root と signal で検証する。
+vi.mock("solid-js", () => vi.importActual("solid-js/dist/solid.js"));
+
+const legacyKey = "anyprojects.desktop.models.v1";
+const choice = { engine: "claude", model: "opus", effort: "high" } as const;
+const prefs = { chatOptions: { [CHAT_SCOPE]: choice }, recentModels: [choice] };
+const runtimes: HostRuntime[] = [];
+function start() {
+  const runtime = createHostRuntime();
+  runtimes.push(runtime);
+  return runtime;
+}
+afterEach(() => {
+  for (const runtime of runtimes.splice(0)) runtime.dispose();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+class Socket {
+  readyState = 0;
+  onopen = null;
+  onclose = null;
+  onerror = null;
+  onmessage = null;
+  send = vi.fn();
+  close = vi.fn();
+}
+
+function desktop(remoteBoot = false) {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    removeItem: (key: string) => values.delete(key),
+    setItem: (key: string, value: string) => values.set(key, value),
+  };
+  const location = new URL(
+    remoteBoot ? "file:///index.html?desktopRemote=1" : "file:///index.html",
+  );
+  let receive: (snapshot: DesktopHostsSnapshot) => void;
+  const unsubscribe = vi.fn();
+  const getLocalWsToken = vi.fn(async () => null);
+  let resolveHosts!: (snapshot: DesktopHostsSnapshot) => void;
+  const pending = new Promise<DesktopHostsSnapshot>((resolve) => {
+    resolveHosts = resolve;
+  });
+  const bridge = {
+    getHosts: () => pending,
+    getLocalWsToken,
+    selectHost: vi.fn(),
+    upsertHost: vi.fn(),
+    removeHost: vi.fn(),
+    reconnectHost: vi.fn(),
+    onOpenHostsManager: vi.fn(),
+    onHostsChanged(cb: typeof receive) {
+      receive = cb;
+      return unsubscribe;
+    },
+  };
+  const window = Object.assign(new EventTarget(), {
+    location,
+    localStorage: storage,
+    anyprojectsDesktop: bridge,
+  });
+  vi.stubGlobal("window", window);
+  vi.stubGlobal("document", new EventTarget());
+  vi.stubGlobal("location", location);
+  vi.stubGlobal("localStorage", storage);
+  vi.stubGlobal("WebSocket", Socket);
+  const snapshot = (hostId: string): DesktopHostsSnapshot => ({
+    activeHostId: hostId,
+    hosts: [],
+    snapshotSeq: 1,
+    endpoint: {
+      hostId,
+      hostName: hostId,
+      isLocal: hostId === "local",
+      wsUrl: hostId === "local" ? "ws://127.0.0.1:43120/ws" : "ws://127.0.0.1:43121/ws",
+      pairingToken: null,
+      localToken: null,
+      trustedWsOrigins: [],
+      allowTailscaleWss: false,
+      tunnelState: "not_applicable",
+    },
+  });
+  return {
+    values,
+    window,
+    unsubscribe,
+    getLocalWsToken,
+    switchTo: (id: string) => receive(snapshot(id)),
+    resolveInitial: (id: string) => resolveHosts(snapshot(id)),
+  };
+}
+
+it("画面の root を破棄しても保存を継続し、runtime の破棄で保存・購読・WS・メディアの後始末を一度だけ行う", async () => {
+  const env = desktop();
+  vi.stubGlobal("requestAnimationFrame", vi.fn());
+  const remove = vi.spyOn(env.window, "removeEventListener");
+  const removeDocument = vi.spyOn(document, "removeEventListener");
+  const { runtime, unmount } = createRoot((unmount) => ({ runtime: start(), unmount }));
+  const close = vi.spyOn(runtime.ws, "dispose");
+  const media = vi.spyOn(runtime.media.mediaSession, "disposeAll");
+  const switchEndpoint = vi.spyOn(runtime.ws, "switchEndpoint");
+  unmount();
+  expect(close).not.toHaveBeenCalled();
+  runtime.drafts.handleDraftChange("after unmount");
+  env.window.dispatchEvent(new Event("pagehide"));
+  const key = buildDesktopHostUiSessionKey("local");
+  expect(env.values.get(key)).toContain("after unmount");
+  runtime.drafts.handleDraftChange("final draft");
+  runtime.dispose();
+  runtime.dispose();
+  disposeAllRegisteredMediaSessions();
+  expect(env.values.get(key)).toContain("final draft");
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(media).toHaveBeenCalledTimes(1);
+  expect(env.unsubscribe).toHaveBeenCalledTimes(1);
+  expect(remove).toHaveBeenCalledWith("pagehide", expect.any(Function));
+  expect(remove).toHaveBeenCalledWith("beforeunload", expect.any(Function));
+  expect(removeDocument.mock.calls.filter(([event]) => event === "visibilitychange")).toHaveLength(
+    2,
+  );
+  runtime.models.setChatOptions(prefs.chatOptions);
+  expect(env.values.has(`${legacyKey}:local`)).toBe(false);
+  env.resolveInitial("other");
+  await Promise.resolve();
+  expect(switchEndpoint).not.toHaveBeenCalled();
+  expect(runtime.hostId()).toBe("local");
+});
+
+it("旧キーは local に一度だけコピーし、切替前後のモデルと下書きを分離する", async () => {
+  const env = desktop();
+  const legacy = JSON.stringify(prefs);
+  env.values.set(legacyKey, legacy);
+  const runtime = start();
+  await Promise.resolve();
+  expect(env.getLocalWsToken).toHaveBeenCalledWith("local");
+  expect(runtime.models.modelHistory.recent).toEqual([choice]);
+  expect(loadDesktopModelPreferences("local")).toEqual(prefs);
+  expect(env.values.get(`${legacyKey}:local`)).toBe(legacy);
+  const reset = vi.spyOn(runtime.store, "resetForHostSwitch");
+  const switchEndpoint = vi.spyOn(runtime.ws, "switchEndpoint");
+  runtime.drafts.handleDraftChange("local draft");
+  env.switchTo("ssh");
+  expect(runtime.hostId()).toBe("ssh");
+  expect(runtime.models.modelHistory.recent).toEqual([]);
+  expect(runtime.models.chatOptions()).toEqual({});
+  expect(runtime.drafts.draftsByThread()).toEqual({});
+  expect(reset).toHaveBeenCalledOnce();
+  expect(switchEndpoint).toHaveBeenCalledWith(
+    expect.objectContaining({ resetSubscription: true, url: "ws://127.0.0.1:43121/ws" }),
+  );
+  const other = { ...choice, model: "sonnet" };
+  runtime.models.setRecentModels([other]);
+  env.switchTo("local");
+  expect(runtime.models.modelHistory.recent).toEqual([choice]);
+  expect(runtime.drafts.draftsByThread()[chatDraftKey(CHAT_SCOPE)]).toBe("local draft");
+  runtime.models.setRecentModels([]);
+  env.switchTo("ssh");
+  expect(runtime.models.modelHistory.recent).toEqual([other]);
+  expect(loadDesktopModelPreferences("local").recentModels).toEqual([]);
+  expect(env.values.get(legacyKey)).toBe(legacy);
+});
+
+it("リモートホストの削除時にそのホストの UI セッションとモデル設定だけを消す", () => {
+  const env = desktop();
+  const legacy = JSON.stringify(prefs);
+  env.values.set(legacyKey, legacy);
+  const runtime = start();
+  env.switchTo("ssh");
+  runtime.models.setRecentModels([choice]);
+  env.switchTo("ssh-other");
+  runtime.models.setRecentModels([{ ...choice, model: "sonnet" }]);
+  const sessionKey = buildDesktopHostUiSessionKey("ssh");
+  expect(env.values.has(sessionKey)).toBe(true);
+  expect(env.values.has(`${legacyKey}:ssh`)).toBe(true);
+
+  runtime.persistence.clearHost("ssh");
+
+  expect(env.values.has(sessionKey)).toBe(false);
+  expect(env.values.has(`${legacyKey}:ssh`)).toBe(false);
+  expect(loadDesktopModelPreferences("ssh-other").recentModels).toEqual([
+    { ...choice, model: "sonnet" },
+  ]);
+  expect(env.values.get(`${legacyKey}:local`)).toBe(legacy);
+  expect(env.values.get(legacyKey)).toBe(legacy);
+});
+
+it("リモート起動が確定するまで local の設定やトークンに触れない", async () => {
+  const env = desktop(true);
+  env.values.set(legacyKey, JSON.stringify(prefs));
+  const runtime = start();
+  expect(runtime.hostId()).toBeNull();
+  expect(runtime.models.modelHistory.recent).toEqual([]);
+  env.resolveInitial("remote");
+  await Promise.resolve();
+  expect(runtime.hostId()).toBe("remote");
+  expect(runtime.models.chatOptions()).toEqual({});
+  expect(env.getLocalWsToken).not.toHaveBeenCalled();
+  expect(env.values.has(`${legacyKey}:local`)).toBe(false);
+});
+
+it("リモート起動では該当ホストの保存済み選択とモデルを初回接続から使う", async () => {
+  const env = desktop(true);
+  const remote = { ...choice, model: "sonnet" };
+  env.values.set(legacyKey, JSON.stringify(prefs));
+  env.values.set(`${legacyKey}:remote`, JSON.stringify({ recentModels: [remote] }));
+  env.values.set(
+    buildDesktopHostUiSessionKey("remote"),
+    JSON.stringify({ selectedProjectId: "p", recentModels: [choice], rightTab: "settings" }),
+  );
+  const runtime = start();
+  const change = vi.spyOn(runtime.ws, "switchEndpoint");
+  env.resolveInitial("remote");
+  await Promise.resolve();
+  expect(change).toHaveBeenCalledWith(
+    expect.objectContaining({ initialProjectId: "p", resetSubscription: true }),
+  );
+  expect(runtime.models.modelHistory.recent).toEqual([remote]);
+  expect(runtime.selection.rightTab()).toBe("settings");
+  expect(env.values.has(`${legacyKey}:local`)).toBe(false);
+});
+
+it("画面の解除後も ACK は送信時と同じ下書きだけを消し、失敗時や編集後は保持する", () => {
+  desktop();
+  const runtime = start();
+  const { store, drafts, commands } = runtime;
+  const focus = vi.fn();
+  const noop = () => {};
+  const closed = () => false;
+  const unmount = createRoot((dispose) => {
+    onCleanup(
+      runtime.attachView({
+        focusThread: focus,
+        closePanels: noop,
+        openInbox: noop,
+        settingsOpen: closed,
+        hasPreview: closed,
+        moveDialogOpen: closed,
+        closeMoveDialog: noop,
+        showMoveError: noop,
+        showProjectError: noop,
+        projectCreated: noop,
+        resetForHostSwitch: noop,
+        mobileHostsOpen: closed,
+        openMobileHosts: noop,
+        setMobileScanError: noop,
+      }),
+    );
+    return dispose;
+  });
+  const send = (commandId: string) => {
+    commands.setStartingChat(true);
+    store.trackPendingCommand({ commandId, type: "SendPrompt" });
+    commands.pendingDraftSettlements.set(commandId, {
+      kind: "chat",
+      selectionVersion: store.getSelectionVersion(),
+      projectId: CHAT_SCOPE,
+      threadId: "t",
+      submitted: "text",
+    });
+  };
+  drafts.handleDraftChange("text");
+  send("failed");
+  unmount();
+  store.onCommandError({
+    t: "command.error",
+    commandId: "failed",
+    code: "INVALID_STATE",
+    message: "failed",
+  });
+  expect(drafts.currentThreadDraft()).toBe("text");
+  expect(commands.startingChat()).toBe(false);
+  send("edited");
+  drafts.handleDraftChange("new");
+  store.onCommandAck({ t: "command.ack", commandId: "edited", ok: true, seq: 1 });
+  expect(drafts.draftsByThread()[chatDraftKey(CHAT_SCOPE)]).toBe("new");
+  store.newChat(CHAT_SCOPE);
+  drafts.handleDraftChange("text");
+  send("ok");
+  store.onCommandAck({ t: "command.ack", commandId: "ok", ok: true, seq: 2 });
+  expect(drafts.draftsByThread()).toEqual({});
+  expect(commands.pendingDraftSettlements.size).toBe(0);
+  expect(focus).not.toHaveBeenCalled();
+});
+
+it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホスト切替時だけ状態を消す", () => {
+  let receive!: (snapshot: MobileHostStateSnapshot) => void;
+  const unsubscribe = vi.fn();
+  const unsubReconnect = vi.fn();
+  const bridge: MobilePlatformBridge = {
+    platform: "ios",
+    getHosts: () => [],
+    getActiveHostId: () => null,
+    getActiveWsUrl: () => null,
+    getActiveRouteLabel: () => null,
+    createSocket: () => new Socket(),
+    selectHost: vi.fn(),
+    scanPairingQr: async () => null,
+    removeHost: vi.fn(),
+    updateHostSettings: vi.fn(),
+    haptic: vi.fn(),
+    onDeepLink: vi.fn(),
+    onHostStateChanged(cb) {
+      receive = cb;
+      return unsubscribe;
+    },
+    onReconnectRequested: () => unsubReconnect,
+    getPushSettings: vi.fn(),
+    updatePushSettings: vi.fn(),
+  };
+  vi.stubGlobal("window", Object.assign(new EventTarget(), { __ANYPROJECTS_MOBILE__: bridge }));
+  vi.stubGlobal("document", new EventTarget());
+  const runtime = start();
+  const snapshot = {
+    hosts: [],
+    activeHostId: "a",
+    activeRouteLabel: null,
+    activeWsUrl: "ws://127.0.0.1:43121/ws",
+  };
+  receive(snapshot);
+  const reset = vi.spyOn(runtime.store, "resetForHostSwitch");
+  const change = vi.spyOn(runtime.ws, "switchEndpoint");
+  const media = vi.spyOn(runtime.media.mediaSession, "disposeAll");
+  runtime.store.newChat(CHAT_SCOPE);
+  runtime.drafts.handleDraftChange("RAM only");
+  const { pendingDraftSettlements } = runtime.commands;
+  const settle = vi.fn();
+  pendingDraftSettlements.set("library", { kind: "library", settle });
+  pendingDraftSettlements.set("move", {
+    kind: "move",
+    projectId: CHAT_SCOPE,
+    threadId: "t",
+    followAtVersion: null,
+  });
+  const locked = { ...snapshot, biometricLocked: true, activeWsUrl: "ws://127.0.0.1:43122/ws" };
+  receive(locked);
+  expect(change).not.toHaveBeenCalled();
+  expect(reset).not.toHaveBeenCalled();
+  expect(runtime.drafts.currentThreadDraft()).toBe("RAM only");
+  receive({ ...locked, biometricLocked: false });
+  expect(change).toHaveBeenCalledWith({ url: locked.activeWsUrl, resetSubscription: false });
+  expect(runtime.drafts.currentThreadDraft()).toBe("RAM only");
+  receive({ ...locked, activeHostId: "b" });
+  expect(reset).toHaveBeenCalledOnce();
+  expect(change).toHaveBeenLastCalledWith({ url: locked.activeWsUrl, resetSubscription: true });
+  expect(runtime.drafts.draftsByThread()).toEqual({});
+  expect(pendingDraftSettlements.size).toBe(0);
+  expect(settle).toHaveBeenCalledOnce();
+  expect(media).toHaveBeenCalledOnce();
+  runtime.dispose();
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(unsubReconnect).toHaveBeenCalledOnce();
+});

@@ -10,6 +10,7 @@ import {
   variantsFor,
 } from "../src/model-options.js";
 import {
+  clearDesktopModelPreferences,
   loadDesktopModelPreferences,
   saveDesktopModelPreferences,
 } from "../src/ui-session-storage.js";
@@ -162,27 +163,46 @@ describe("モデル選択", () => {
           saved = text;
         },
       });
-      saveDesktopModelPreferences(input);
+      saveDesktopModelPreferences("local", input);
       expect(JSON.parse(saved)).toEqual(prefs);
-      expect(loadDesktopModelPreferences()).toEqual(prefs);
+      expect(loadDesktopModelPreferences("local")).toEqual(prefs);
       saved = JSON.stringify({
         chatOptions: { bad: { engine: "other" } },
         recentModels: [null, selected],
       });
-      expect(loadDesktopModelPreferences()).toEqual({ chatOptions: {}, recentModels: [selected] });
+      expect(loadDesktopModelPreferences("local")).toEqual({
+        chatOptions: {},
+        recentModels: [selected],
+      });
       // __proto__ keys from JSON must not mutate prototype chain of chatOptions
       saved =
         '{"chatOptions":{"__proto__":{"engine":"claude","model":"opus","effort":"high"}},"recentModels":[]}';
-      const protoLoaded = loadDesktopModelPreferences();
+      const protoLoaded = loadDesktopModelPreferences("local");
       expect(Object.getPrototypeOf(protoLoaded.chatOptions)).toBe(Object.prototype);
       expect(Object.hasOwn(protoLoaded.chatOptions ?? {}, "__proto__")).toBe(true);
       expect((protoLoaded.chatOptions as Record<string, unknown>)["engine"]).toBeUndefined();
       saved = "invalid";
-      expect(loadDesktopModelPreferences()).toEqual({});
+      expect(loadDesktopModelPreferences("local")).toEqual({});
       vi.stubGlobal("location", { protocol: "https:" });
-      saveDesktopModelPreferences(input);
+      saveDesktopModelPreferences("local", input);
       expect(saved).toBe("invalid");
-      expect(loadDesktopModelPreferences()).toEqual({});
+      expect(loadDesktopModelPreferences("local")).toEqual({});
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it("デスクトップのモデル設定は local でもホスト別キーだけを削除する", () => {
+    const removeItem = vi.fn();
+    try {
+      vi.stubGlobal("localStorage", { removeItem });
+      vi.stubGlobal("location", { protocol: "https:" });
+      clearDesktopModelPreferences("ssh");
+      vi.stubGlobal("location", { protocol: "file:" });
+      clearDesktopModelPreferences("");
+      expect(removeItem).not.toHaveBeenCalled();
+
+      clearDesktopModelPreferences("local");
+      expect(removeItem.mock.calls).toEqual([["anyprojects.desktop.models.v1:local"]]);
     } finally {
       vi.unstubAllGlobals();
     }
