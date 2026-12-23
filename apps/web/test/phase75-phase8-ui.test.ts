@@ -1179,6 +1179,8 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       }),
       repositories: [makeRepo()],
       verificationSpecs: {},
+      onOpenFormalVerification: vi.fn(),
+      onUpdateVerificationSpec: vi.fn(),
       engineCircuits: {},
       canEditProjectSettings: true,
       effectiveSetupScriptDraft: "",
@@ -1203,6 +1205,9 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     }
     const settingsMount = harness.mountSettingsFields(settingsProps);
     try {
+      const guide = findOne(settingsMount.root, (n) => hasProp(n, "data-settings-open-verify", ""));
+      (guide.props["onClick"] as () => void)();
+      expect(settingsProps.onOpenFormalVerification).toHaveBeenCalledOnce();
       const mode = findOne(settingsMount.root, (n) =>
         hasProp(n, "aria-label", "Default tool execution permissions"),
       );

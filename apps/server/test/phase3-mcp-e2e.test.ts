@@ -772,7 +772,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
   });
 
-  it("exercises all 11 Coordinator tools + 4 Worker tools over real control.sock (0600) + bridge-cli with capability auth and <2s latency", async () => {
+  it("exercises Coordinator and Worker tools over real mcp.sock (0600) + bridge-cli with capability auth and <2s latency", async () => {
     const { dir, repoPath, server, sockPath, udsMcpServer, coordBridge } = await setupProject();
     // 2. Invalid capability token is rejected with -32003 Unauthorized
     const invalidBridge = McpStdioClient.spawn(sockPath, "0".repeat(64));
@@ -780,7 +780,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect(invalidInit.error?.code).toBe(-32003);
     expect(invalidInit.error?.message).toMatch(/unauthorized/i);
 
-    // Initialize + tools/list -> must expose ALL 11 Coordinator tools & instructions
+    // Initialize + tools/list -> must expose all Coordinator tools & instructions
     const coordInit = await coordBridge.request("initialize");
     expect(coordInit.error).toBeUndefined();
     expect(String(coordInit.result?.["instructions"] ?? "")).toContain("COORDINATOR");
@@ -1078,14 +1078,28 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     });
     const workerBridge = McpStdioClient.spawn(sockPath, workerGrant.token);
 
-    // Worker tools/list -> MUST expose ONLY the 5 Worker tools
+    // Worker tools/list -> MUST expose only the Worker tools
     const workerInit = await workerBridge.request("initialize");
     expect(String(workerInit.result?.["instructions"] ?? "")).toContain("WORKER");
 
     const workerList = await workerBridge.request("tools/list");
     const workerTools = (workerList.result?.["tools"] as Array<{ name: string }>) ?? [];
     expect(workerTools.map((t) => t.name)).toEqual([...WORKER_TOOL_NAMES]);
-    expect(workerTools).toHaveLength(5);
+    expect(workerTools).toHaveLength(WORKER_TOOL_NAMES.length);
+    const guide = "get_verification_playbook";
+    for (const args of [
+      {},
+      { phase: "unknown" },
+      { phase: "implement" },
+      { phase: "implement", layer: "other" },
+      { phase: "assess", layer: null },
+      { phase: "assess", extra: true },
+    ]) {
+      expect((await workerBridge.callTool(guide, args)).raw.error?.code).toBe(-32602);
+    }
+    expect(
+      (await workerBridge.callTool(guide, { phase: "implement", layer: "ui" })).payload["playbook"],
+    ).toContain("Chromium");
 
     // Worker attempting a Coordinator tool (`spawn_worker`) -> forbidden (-32004)!
     const workerSpawnAttempt = await workerBridge.callTool("spawn_worker", {
@@ -1267,6 +1281,9 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       expect((await untrustedBridge.callTool(tool, {})).payload["error"]).toBe("FORBIDDEN");
       expect((await coordBridge.callTool(tool, {})).payload["error"]).toBe("FORBIDDEN");
     }
+    expect(
+      (await untrustedBridge.callTool(guide, { phase: "assess" })).payload["playbook"],
+    ).toContain("Phase 0");
     const untrustedSpawn = await untrustedBridge.callTool("spawn_worker", {
       taskTitle: "Untrusted Webhook Worker",
       prompt: "Run from external event",

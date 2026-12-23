@@ -220,6 +220,29 @@ export const ARCHIVE_WORKER_TOOL: McpToolDefinition = {
   },
 };
 
+const VERIFICATION_PLAYBOOK_TOOL: McpToolDefinition = {
+  name: "get_verification_playbook",
+  description:
+    "Read static guidance to assess verification layers or implement one confirmed layer. Does not inspect or change the repository.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      phase: {
+        type: "string",
+        enum: ["assess", "implement"],
+        description: "Read-only assessment or approved implementation guidance.",
+      },
+      layer: {
+        type: "string",
+        enum: ["boundaries", "tla", "lean", "ui"],
+        description: "Optional focus for assess, required for implement.",
+      },
+    },
+    required: ["phase"],
+    additionalProperties: false,
+  },
+};
+
 const READ_SHARED_CONTEXT_TOOL: McpToolDefinition = {
   name: "read_shared_context",
   description:
@@ -428,6 +451,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   LIST_FILES_TOOL,
   SEARCH_FILES_TOOL,
   READ_SHARED_CONTEXT_TOOL,
+  VERIFICATION_PLAYBOOK_TOOL,
   {
     name: "append_context_entry",
     description:
@@ -761,6 +785,7 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   READ_SHARED_CONTEXT_TOOL,
+  VERIFICATION_PLAYBOOK_TOOL,
   {
     name: "propose_context_update",
     description:
@@ -853,6 +878,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals. Use curate_shared_context to distill durable rules and retire shipped specs. Keep PR reports and SHAs in Git. Pull-only discoveries are for non-obvious traps.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
   "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
+  "8. Use get_verification_playbook to assess verification layers and guide implementation after user confirmation.",
 ].join("\n");
 
 const BASE_WORKER_INSTRUCTIONS = [

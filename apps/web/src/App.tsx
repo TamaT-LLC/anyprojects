@@ -68,7 +68,7 @@ import { MobileBottomNav, type MobileNavTab } from "./components/MobileBottomNav
 import type { MobileHostsSheetProps } from "./components/MobileHostsSheet.js";
 import { type ResumeActions, ResumeContext } from "./components/ProjectActivity.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
-import type { ChangeRepository } from "./components/RepositoryControls.js";
+import { type ChangeRepository, repositoryName } from "./components/RepositoryControls.js";
 import {
   type ProjectSettingsUpdateInput,
   RightInspector,
@@ -145,6 +145,11 @@ import {
   savePersistedUiSession,
   UI_SESSION_STORAGE_KEY,
 } from "./ui-session-storage.js";
+import {
+  onboardingDisabledReason,
+  type StartVerificationOnboarding,
+  verificationPrompt,
+} from "./verification-onboarding.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
 
 const ArenaSplitView = lazy(() =>
@@ -2929,6 +2934,37 @@ export function App() {
     store.selectThread(threadId);
   };
 
+  const verificationOnboardingDisabledReason = createMemo(() => {
+    const coordinator = coordinatorThread();
+    return onboardingDisabledReason({
+      synced: isWorkspaceCurrent() && store.state.loadedProjectId === store.state.projectId,
+      allowed: store.isCommandAllowed("SendPrompt"),
+      acceptsTurns: daemonAcceptsTurns(),
+      coordinator,
+      pendingQuestion: allElicitations().some(
+        (question) => question.threadId === coordinator?.id && question.status === "pending",
+      ),
+      sending: Object.values(store.state.pendingCommands).some(
+        (command) => command.threadId === coordinator?.id && command.type === "SendPrompt",
+      ),
+    });
+  });
+  const onStartVerificationOnboarding: StartVerificationOnboarding = ({ catalog, layer }) => {
+    const coordinator = coordinatorThread();
+    const repo = repositories().find((r) => r.id === catalog.repoId);
+    if (
+      !coordinator ||
+      !repo ||
+      catalog.source !== "main" ||
+      catalog.threadId ||
+      verificationOnboardingDisabledReason()
+    )
+      return;
+    const text = verificationPrompt(repositoryName(repo, repositories()), catalog, layer);
+    if (wsClient?.sendPrompt({ projectId: repo.projectId, threadId: coordinator.id, text }).sent)
+      handleSelectThread(coordinator.id);
+  };
+
   const handleSelectProjectThread = (projectId: string, threadId: string) => {
     if (store.state.projectId !== projectId) panels.close();
     else panels.closeOverlay();
@@ -4204,6 +4240,8 @@ export function App() {
             <RightInspector
               desktopUpdate={desktopUpdate()}
               requestVerification={wsClient.requestVerification}
+              onStartVerificationOnboarding={onStartVerificationOnboarding}
+              verificationOnboardingDisabledReason={verificationOnboardingDisabledReason()}
               onHarnessDetected={() => {
                 const pid = activeProject()?.id;
                 if (pid) {

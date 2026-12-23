@@ -292,11 +292,11 @@ afterEach(async () => {
 });
 
 describe("MCP tool catalog", () => {
-  it("defines 20 Coordinator tools and 5 Worker tools with structured arrays only for curation", () => {
+  it("defines Coordinator and Worker tools with structured arrays only for curation", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(20);
+    expect(coordTools).toHaveLength(21);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "spawn_worker",
       "fork_arena",
@@ -310,6 +310,7 @@ describe("MCP tool catalog", () => {
       "list_files",
       "search_files",
       "read_shared_context",
+      "get_verification_playbook",
       "append_context_entry",
       "replace_context_section",
       "curate_shared_context",
@@ -320,11 +321,12 @@ describe("MCP tool catalog", () => {
       "run_integration_train",
     ]);
 
-    expect(workerTools).toHaveLength(5);
+    expect(workerTools).toHaveLength(6);
     expect(WORKER_TOOL_NAMES).toEqual([
       "finish",
       "checkpoint",
       "read_shared_context",
+      "get_verification_playbook",
       "propose_context_update",
       "attach_artifact",
     ]);
@@ -351,6 +353,22 @@ describe("MCP tool catalog", () => {
       "git_summary",
       "read_shared_context",
     ]);
+    const guide = "get_verification_playbook";
+    expect(getServerInstructionsForRole("coordinator")).toContain(guide);
+    expect(isToolAllowedForRole("coordinator", guide)).toBe(true);
+    expect(isToolAllowedForRole("chat", guide)).toBe(false);
+    for (const intent of ["implement", "explore", "review"] as const) {
+      expect(isToolAllowedForRole("worker", guide, intent)).toBe(true);
+      expect(
+        getToolsForRole("worker", intent).find((t) => t.name === guide)?.inputSchema,
+      ).toMatchObject({
+        required: ["phase"],
+        properties: {
+          phase: { enum: ["assess", "implement"] },
+          layer: { enum: ["boundaries", "tla", "lean", "ui"] },
+        },
+      });
+    }
     expect(isToolAllowedForRole("coordinator", "spawn_worker")).toBe(true);
     expect(isToolAllowedForRole("worker", "spawn_worker")).toBe(false);
     expect(isToolAllowedForRole("worker", "finish")).toBe(true);
@@ -376,7 +394,7 @@ describe("MCP tool catalog", () => {
       "git_diff",
       "submit_review",
     ];
-    expect(reviewTools).toHaveLength(9);
+    expect(reviewTools).toHaveLength(10);
     expect(reviewTools.map((t) => t.name)).toEqual(expectedReviewToolNames);
     expect(REVIEW_WORKER_TOOL_NAMES).toEqual(expectedReviewToolNames);
     expect(ARCHIVE_WORKER_TOOL.inputSchema.additionalProperties).toBe(false);
@@ -626,7 +644,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     });
     const workerListReply = await workerClient.nextReply();
     const workerTools = workerListReply.result?.["tools"] as Array<{ name: string }>;
-    expect(workerTools).toHaveLength(5);
+    expect(workerTools).toHaveLength(6);
     expect(workerTools.map((t) => t.name)).toEqual(WORKER_TOOL_NAMES);
 
     workerClient.sendRaw({

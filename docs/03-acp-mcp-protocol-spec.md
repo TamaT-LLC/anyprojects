@@ -84,6 +84,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | Coordinator に `ls` / `find` を許さない代替として、シンボリックリンクを追跡せず接続リポジトリ（未接続時はプロジェクト Workspace）配下のファイル一覧を件数・深さ・時間上限付きで返す |
 | `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | Coordinator に `rg` / `grep` を許さない代替として、リテラル部分一致（バイナリ・256KB超・シンボリックリンク・ハードリンク除外）でテキスト検索し、`{ file, line, text }` を上限付きで返す |
 | `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在のバージョンと本文を返す |
+| `get_verification_playbook` | `{ phase, layer? }` | 診断と実装の静的な手順を返す。信頼されていないターンでも参照できる。実装時は層の指定が必須。引数が不正なら JSON-RPC の `-32602` を返す。 |
 | `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | ID 付きで追記し、新しい `contextVersion` を返す。`untrusted` ターンでは実行できない。 |
 | `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | `architecture` の文書版と `expectedVersion` を照合する。不一致なら `VERSION_CONFLICT` とともに `currentVersion` と `currentDoc` を返す。一致したら人の採用を待つ整理案として登録する。`goal` への書き込みと `untrusted` ターンでの実行は禁止する。 |
 | `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | 信頼済みの Coordinator ターンでは、信頼済み Worker の `decisions`・`discoveries` 提案を採用できる。`architecture` の提案、提案時の Decision または Worker の履歴が `untrusted` の提案は、人が UI で採用する。却下はどの提案でも可能。`untrusted` ターンでは採用も却下もできない。 |
@@ -98,6 +99,7 @@ Shared Context を変更する Coordinator ツールは権限トークンと現�
 | `finish` | `{ status: "done" \| "blocked" \| "needs_input", summary, nextSteps? }` | **Worker 必須ツール**。タスクの終端状態と要約を記録し、`coordinator_inbox` に通知を積む。Worker が `finish` を呼ばずに `end_turn` した場合、Server は1回だけ自動催促ターンを送り、それでも呼ばれなければ `status: "needs_input"` 相当として Coordinator にエスカレーションする |
 | `checkpoint` | `{ summary, nextSteps }` | 長時間作業の区切りごとに現在の進捗と次の一手を記録する（突然の Quota 枯渇時の Handoff Packet 原料になる） |
 | `read_shared_context` | `{ docName }` | Shared Context の参照 |
+| `get_verification_playbook` | `{ phase, layer? }` | 診断と実装の静的な手順を返す。信頼されていないターンでも参照できる。実装時は層の指定が必須。引数が不正なら JSON-RPC の `-32602` を返す。 |
 | `propose_context_update` | `{ targetDoc: "architecture" \| "decisions" \| "discoveries", title, body }` | 実装中に発見した仕様や決定事項を Coordinator へ提案する（直接書き込みによる競合を防止） |
 | `attach_artifact` | `{ path, label? }` | 自身の Worktree / Workspace 配下に生成した画像・動画・音声の相対パスを Media CAS へ登録し、`{ artifactId, kind, mimeType, byteLength }`（または容量超過・対象外形式の構造化エラー）を返す。`finish` の成否を阻害しないよう終端ツールとは分離し、最初の非同期 I/O 前に当ターンの `turnId` とサーバー導出 `trustLevel` を同期固定する。読み取り専用の `review` Worker には公開しない |
 | `list_files` / `search_files` / `git_summary` / `git_diff`（`review` Worker 専用） | Coordinator と同じ読み取り専用スキーマ | 読み取り専用 `review` Worker はシェル実行が機械拒否されるため、チェックポイント比較とコード調査を内蔵 MCP ツールで完結できるようにする |

@@ -66,6 +66,7 @@ import {
 import { localePreference, setLocalePreference, t as tr } from "../i18n/index.js";
 import { animateNavigation } from "../motion.js";
 import type { ProjectActivity } from "../project-activity.js";
+import type { StartVerificationOnboarding } from "../verification-onboarding.js";
 import type {
   ConnectionStatus,
   PickRepositoryDirectoriesOptions,
@@ -249,6 +250,8 @@ export type RightPaneTab =
 export interface RightInspectorProps {
   readonly desktopUpdate?: DesktopUpdateStatus | null;
   readonly requestVerification?: VerificationRequest;
+  readonly onStartVerificationOnboarding?: StartVerificationOnboarding;
+  readonly verificationOnboardingDisabledReason?: string | undefined;
   readonly onHarnessDetected?: () => void;
   readonly visible: boolean;
   readonly onClose: () => void;
@@ -935,6 +938,9 @@ export function RightInspector(props: RightInspectorProps) {
                   connected={props.isConnected}
                   repositories={gitRepositories()}
                   onDetected={props.onHarnessDetected}
+                  onStartOnboarding={props.onStartVerificationOnboarding}
+                  onboardingDisabledReason={props.verificationOnboardingDisabledReason}
+                  onOpenSettings={() => setActiveTab("settings")}
                   workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
                     if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId)) return [];
                     const thread = props.threads[tree.threadId] ?? props.reviewThread;
@@ -1297,6 +1303,9 @@ export function RightInspector(props: RightInspectorProps) {
                           hasUnsavedSetupScript={hasUnsavedSetupScript()}
                           onUpdateProjectSettings={props.onUpdateProjectSettings}
                           onUpdateVerificationSpec={props.onUpdateVerificationSpec}
+                          onOpenFormalVerification={
+                            props.requestVerification ? () => setActiveTab("verify") : undefined
+                          }
                           onSetupScriptInput={handleSetupScriptInput}
                           onSaveProjectSettings={handleSaveProjectSettings}
                         />

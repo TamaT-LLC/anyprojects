@@ -58,6 +58,8 @@ type PageSnapshot = {
   readonly http5xxCount: number;
   readonly canSendPrompt: boolean;
   readonly activeRightTab: string;
+  readonly canDiagnose: boolean;
+  readonly requestedDiagnosis: boolean;
   readonly hasDiffViewer: boolean;
   readonly diffLineCount: number;
   readonly prLinkCount: number;
@@ -740,6 +742,12 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     http5xxCount,
     canSendPrompt,
     activeRightTab,
+    canDiagnose: Boolean(rightAside?.querySelector("[data-verify-diagnose-all]:enabled")),
+    requestedDiagnosis: messageCards.some(
+      (card) =>
+        card.getAttribute("data-message-role") === "user" &&
+        card.textContent?.includes("get_verification_playbook"),
+    ),
     hasDiffViewer,
     diffLineCount,
     prLinkCount,
@@ -1663,6 +1671,21 @@ const openVerificationTabActions = actions(() => [switchRightTab("verify")]).whe
     pageSnapshot.current.hasActiveProject &&
     pageSnapshot.current.activeRightTab !== "verify",
 );
+const diagnoseVerification = registerCustomAction(
+  "diagnoseVerification",
+  async (doc, _win, focused: boolean) => {
+    const panel = doc.querySelector("#ap-right:not([hidden])");
+    if (focused)
+      panel?.querySelector<HTMLButtonElement>('[data-verify-layer="boundaries"]')?.click();
+    const target = focused ? "[data-verify-propose-layer]" : "[data-verify-diagnose-all]";
+    panel?.querySelector<HTMLButtonElement>(`${target}:enabled`)?.click();
+  },
+);
+const verificationActions = actions(() => [
+  diagnoseVerification(false),
+  diagnoseVerification(true),
+]).when(() => pageSnapshot.current.canDiagnose && !pageSnapshot.current.requestedDiagnosis);
+
 const openSharedContextTabActions = actions(() => [switchRightTab("context")]).when(
   () =>
     pageSnapshot.current.isConnected &&
@@ -1804,6 +1827,7 @@ const explorationActions = weighted([
   [30, taskBoardActions],
   [28, openSharedContextTabActions],
   [28, openVerificationTabActions],
+  [150, verificationActions],
   [32, sharedContextActions],
   [26, openDiffTabActions],
   [26, diffAndPrActions],
@@ -1966,6 +1990,10 @@ export const exercisesTaskBoardTab = eventually(
     pageSnapshot.current.hasTaskBoard &&
     pageSnapshot.current.taskCardCount >= 1 &&
     pageSnapshot.current.updatedTaskCount >= 1,
+);
+
+export const exercisesVerificationOnboarding = eventually(
+  () => pageSnapshot.current.requestedDiagnosis,
 );
 
 export const exercisesSharedContextProposals = eventually(

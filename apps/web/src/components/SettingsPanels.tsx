@@ -140,6 +140,7 @@ function RepositoryVerificationCommandsEditor(props: {
   readonly repositories: readonly ProjectRepository[];
   readonly verificationSpecs: Readonly<Record<string, RepositoryVerificationSpec>>;
   readonly editable: boolean;
+  readonly onOpenFormalVerification?: (() => void) | undefined;
   readonly onUpdateVerificationSpec: (input: UpdateVerificationSpecInput) => void;
 }) {
   const [selectedRepoId, setSelectedRepoId] = createSignal<string>("");
@@ -290,6 +291,18 @@ function RepositoryVerificationCommandsEditor(props: {
           <p class="text-[10px] text-zinc-400">
             {tr("Independent checks run in an OS sandbox before merging or opening PRs.")}
           </p>
+          <Show when={props.onOpenFormalVerification}>
+            {(open) => (
+              <button
+                type="button"
+                class="py-1 text-xs text-sky-300 hover:underline"
+                data-settings-open-verify=""
+                onClick={open()}
+              >
+                {tr("Open Verify guide →")}
+              </button>
+            )}
+          </Show>
         </div>
         <Show when={dirty()}>
           <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
@@ -540,6 +553,7 @@ export function ProjectSettingsExtraFields(props: {
   readonly serverSetupScript: string;
   readonly hasUnsavedSetupScript: boolean;
   readonly onUpdateProjectSettings: (input: ProjectSettingsUpdateInput) => void;
+  readonly onOpenFormalVerification?: (() => void) | undefined;
   readonly onUpdateVerificationSpec?: ((input: UpdateVerificationSpecInput) => void) | undefined;
   readonly onSetupScriptInput: (value: string) => void;
   readonly onSaveProjectSettings: (ev: SubmitEvent) => void;
@@ -832,6 +846,7 @@ export function ProjectSettingsExtraFields(props: {
             verificationSpecs={props.verificationSpecs ?? {}}
             editable={props.canEditVerificationSpec ?? props.canEditProjectSettings}
             onUpdateVerificationSpec={onUpdateSpec()}
+            onOpenFormalVerification={props.onOpenFormalVerification}
           />
         )}
       </Show>
