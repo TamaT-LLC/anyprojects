@@ -3,11 +3,10 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import {
   type DaemonStatusSnapshot,
-  type DesktopActiveEndpoint,
+  type DesktopHostEndpoint,
   type DesktopHostMutationResult,
   type DesktopHostsSnapshot,
   type DesktopNotificationEvent,
-  describeDesktopHostTransport,
   isUiLocalePreference,
   LOCAL_DESKTOP_HOST_ID,
   LOCAL_DESKTOP_HOST_NAME,
@@ -21,6 +20,7 @@ import {
 import type { AutoUpdater } from "./auto-updater.js";
 import { DEFAULT_DAEMON_WS_PORT } from "./constants.js";
 import { ControlClient, type ControlClientError, type DaemonControl } from "./control-client.js";
+import { HostConnectionManager } from "./host-connections.js";
 import {
   buildLocalDesktopHostSummary,
   createSafeStorageVault,
@@ -35,6 +35,7 @@ import {
 } from "./launchd.js";
 import { LinuxDaemonManager } from "./linux-daemon.js";
 import { linuxControlPath } from "./linux-endpoints.js";
+import { LocalPortAllocator } from "./local-port-allocator.js";
 import { type EnvLike, resolveLoginShellPath } from "./login-shell.js";
 import {
   type NotificationHost,
@@ -49,13 +50,13 @@ import {
   type DesktopNavigateRequest,
   type DesktopStatusPayload,
 } from "./preload.js";
-import { SshTunnelManager, type SshTunnelStatusUpdate } from "./ssh-tunnel.js";
+import type { SshTunnelManager, SshTunnelStatusUpdate } from "./ssh-tunnel.js";
 import {
+  buildTrayHostSwitcher,
   parseSelectHostTrayAction,
   type TrayActionId,
   TrayController,
   type TrayHost,
-  type TrayHostSwitcherState,
   type TrayUpdateState,
 } from "./tray.js";
 import {
@@ -132,7 +133,7 @@ export interface ElectronAppLike {
   whenReady(): Promise<unknown>;
   on(
     event: "before-quit" | "activate" | "window-all-closed" | "second-instance",
-    listener: () => void,
+    listener: (event: PreventableEvent) => void,
   ): void;
   relaunch?(options?: { args?: readonly string[]; execPath?: string }): void;
   quit(): void;
@@ -206,6 +207,7 @@ export interface AnyProjectsDesktopShellOptions {
   readonly hostStore?: DesktopHostStore;
   readonly createSshTunnelManager?: (
     onStateChange: (update: SshTunnelStatusUpdate) => void,
+    allocator: LocalPortAllocator,
   ) => SshTunnelManager;
   readonly defaultWsPort?: number;
   readonly startHidden?: boolean;
@@ -244,15 +246,6 @@ export function buildRemoteBootRendererUrl(baseUrl: string): string {
   url.searchParams.delete("token");
   url.searchParams.set(DESKTOP_REMOTE_BOOT_QUERY_PARAM, "1");
   return url.toString();
-}
-
-function extractOrigin(wsUrl: string): string[] {
-  try {
-    const parsed = new URL(wsUrl);
-    return parsed.origin && parsed.origin !== "null" ? [parsed.origin] : [];
-  } catch {
-    return [];
-  }
 }
 
 function isSameDaemonStatus(
@@ -352,7 +345,12 @@ export class AnyProjectsDesktopShell {
   private readonly router: NotificationRouter;
   private readonly logger: DesktopLogger;
   private readonly hostStore: DesktopHostStore | null;
-  private readonly sshTunnel: SshTunnelManager | null;
+  private readonly connections: HostConnectionManager | null;
+  private disposal: Promise<void> | null = null;
+  private quitPending: Promise<void> | null = null;
+  private canQuit = false;
+  private localToken: string | null = null;
+  private localGen = 0;
   private readonly defaultWsPort: number;
   private loadedRendererUrl: string | null = null;
   private lastBroadcastWindow: BrowserWindowLike | null = null;
@@ -364,18 +362,21 @@ export class AnyProjectsDesktopShell {
   private closeSubscription: (() => Promise<void>) | null = null;
   private resolveInitialStatusWait: (() => void) | null = null;
   private hostSnapshotSeq = 0;
-  private sshState: SshTunnelStatusUpdate | null = null;
   private hostTransitionQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: AnyProjectsDesktopShellOptions) {
     this.logger = options.logger ?? silentLogger;
     this.defaultWsPort = options.defaultWsPort ?? DEFAULT_DAEMON_WS_PORT;
     this.hostStore = options.hostStore ?? null;
-    this.sshTunnel = this.hostStore
-      ? (options.createSshTunnelManager?.((update) => this.handleSshTunnelUpdate(update)) ??
-        new SshTunnelManager({
-          onStateChange: (update) => this.handleSshTunnelUpdate(update),
-        }))
+    this.connections = this.hostStore
+      ? new HostConnectionManager({
+          store: this.hostStore,
+          allocator: new LocalPortAllocator(() => this.status?.wsPort ?? this.defaultWsPort),
+          changed: () => this.hostsChanged(),
+          ...(options.createSshTunnelManager
+            ? { createTunnel: options.createSshTunnelManager }
+            : {}),
+        })
       : null;
     this.router = new NotificationRouter({
       locale: () => this.locale,
@@ -434,7 +435,7 @@ export class AnyProjectsDesktopShell {
     const trayAvailablePromise = this.options.host.trayAvailable
       ? this.options.host.trayAvailable()
       : undefined;
-    const ensureDaemonPromise = !this.isRemoteHostActive() ? this.runEnsureDaemon() : null;
+    const ensureDaemonPromise = this.isLocalControlActive() ? this.runEnsureDaemon() : null;
 
     const [, hasTray] = await Promise.all([
       readyPromise,
@@ -454,9 +455,10 @@ export class AnyProjectsDesktopShell {
     }
     this.locale = this.resolveLanguage(this.localePreference);
 
-    app.on("before-quit", () => {
-      this.quitting = true;
-      this.clearHiddenWindowUnloadTimer();
+    app.on("before-quit", (event) => {
+      if (this.canQuit) return;
+      event.preventDefault();
+      void this.quitUi();
     });
     app.on("activate", () => this.openWindow());
     app.on("second-instance", () => this.openWindow());
@@ -490,8 +492,8 @@ export class AnyProjectsDesktopShell {
       }
     }
     this.syncTrayHostSwitcher();
-    if (this.isRemoteHostActive()) {
-      await this.activateActiveRemoteHost();
+    if (!this.isLocalControlActive()) {
+      await this.connections?.selectHost(this.getActiveHostId());
       if ((!this.tray || !this.options.startHidden) && !this.stopped) {
         this.openWindow();
       }
@@ -501,7 +503,7 @@ export class AnyProjectsDesktopShell {
     if (!ensureResult.ok) {
       this.tray?.setOffline(`daemon: ${ensureResult.error}`);
     }
-    if (this.stopped || this.isRemoteHostActive()) {
+    if (this.stopped || !this.isLocalControlActive()) {
       return true;
     }
     const initialStatusSettled = new Promise<void>((resolve) => {
@@ -510,7 +512,7 @@ export class AnyProjectsDesktopShell {
     this.startLocalConnectLoop();
     if (!this.tray || !this.options.startHidden) {
       await initialStatusSettled;
-      if (!this.stopped && !this.isRemoteHostActive()) {
+      if (!this.stopped && this.isLocalControlActive()) {
         this.openWindow();
       }
     } else if (this.options.auto && !this.options.disablePolling) {
@@ -552,7 +554,7 @@ export class AnyProjectsDesktopShell {
       return;
     }
     const baseUrl = this.options.resolveRendererUrl(this.status);
-    const rendererUrl = this.isRemoteHostActive() ? buildRemoteBootRendererUrl(baseUrl) : baseUrl;
+    const rendererUrl = !this.isLocalDisplayed() ? buildRemoteBootRendererUrl(baseUrl) : baseUrl;
     const window = this.options.host.createWindow({
       preloadPath: this.options.preloadPath,
       title: "AnyProjects",
@@ -568,16 +570,22 @@ export class AnyProjectsDesktopShell {
       }
     });
     this.window = window;
-    this.loadedRendererUrl = rendererUrl;
+    this.loadedRendererUrl = null;
     this.lastBroadcastWindow = null;
     this.lastBroadcastStatus = null;
     this.hasUnsavedRendererDrafts = false;
     this.clearPendingWindowMessages();
+    this.loadRenderer(window, rendererUrl);
+    window.show();
+    window.focus();
+  }
+
+  private loadRenderer(window: BrowserWindowLike, rendererUrl: string): void {
+    if (this.loadedRendererUrl === rendererUrl) return;
+    this.loadedRendererUrl = rendererUrl;
     window.loadURL(rendererUrl).catch((error: unknown) => {
       this.logger.error(`failed to load renderer: ${describeError(error)}`);
     });
-    window.show();
-    window.focus();
   }
 
   private clearHiddenWindowUnloadTimer(): void {
@@ -665,7 +673,7 @@ export class AnyProjectsDesktopShell {
     if (
       !auto ||
       this.stopped ||
-      this.isRemoteHostActive() ||
+      !this.isLocalControlActive() ||
       this.options.updater.busy ||
       auto.details.checking
     )
@@ -677,7 +685,12 @@ export class AnyProjectsDesktopShell {
         manual,
         () => this.setAvailableUpdate(auto.version),
       );
-      if (apply && !this.stopped && !this.isRemoteHostActive() && auto.details.autoApplyLocalBuilds)
+      if (
+        apply &&
+        !this.stopped &&
+        this.isLocalControlActive() &&
+        auto.details.autoApplyLocalBuilds
+      )
         await this.runUpdate(true);
       return { ok: true };
     } catch (error) {
@@ -700,7 +713,7 @@ export class AnyProjectsDesktopShell {
       !version ||
       this.options.updater.busy ||
       this.options.auto?.details.checking ||
-      this.isRemoteHostActive() ||
+      !this.isLocalControlActive() ||
       this.stopped
     ) {
       return null;
@@ -729,6 +742,10 @@ export class AnyProjectsDesktopShell {
       } else if (auto) {
         this.loadedRendererUrl = null;
         this.applyStatus(result.status);
+        const window = this.window;
+        if (window && !window.isDestroyed() && this.isLocalDisplayed()) {
+          this.loadRenderer(window, this.options.resolveRendererUrl(result.status));
+        }
       }
     } else {
       if (result.outcome === "cancelled" && result.reason === "no_longer_idle") {
@@ -782,10 +799,31 @@ export class AnyProjectsDesktopShell {
   }
 
   /** UI だけを終了し、デーモンは動かし続ける。 */
-  async quitUi(): Promise<void> {
+  quitUi(): Promise<void> {
     this.quitting = true;
-    await this.dispose();
-    this.options.host.app.quit();
+    this.quitPending ??= this.finishQuit();
+    return this.quitPending;
+  }
+
+  private async finishQuit(): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.dispose(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            this.logger.warn("Desktop cleanup timed out.");
+            resolve();
+          }, 5000);
+        }),
+      ]);
+    } catch (error) {
+      this.logger.warn(describeError(error));
+    } finally {
+      clearTimeout(timer);
+      this.canQuit = true;
+      this.options.host.app.quit();
+    }
   }
 
   /** Drains gracefully (never silently interrupting turns), stops the daemon, then quits. */
@@ -832,121 +870,78 @@ export class AnyProjectsDesktopShell {
       ? this.hostStore.listSummaries()
       : [buildLocalDesktopHostSummary()];
     const activeHostId = this.getActiveHostId();
-    const endpoint = this.resolveActiveEndpoint(activeHostId);
+    const endpoint =
+      this.connections && !this.isLocalDisplayed()
+        ? this.connections.displayEndpoint(activeHostId)
+        : this.localEndpoint();
     return {
       hosts,
       activeHostId,
       endpoint,
       snapshotSeq: this.hostSnapshotSeq,
+      connections: [
+        {
+          hostId: LOCAL_DESKTOP_HOST_ID,
+          phase: this.isLocalControlActive() && this.online ? "ready" : "disconnected",
+          connectionGen: this.localGen,
+        },
+        ...(this.connections?.list() ?? []),
+      ],
     };
   }
 
+  getHostEndpoint(id: string): DesktopHostEndpoint | null {
+    if (this.stopped) return null;
+    if (id === LOCAL_DESKTOP_HOST_ID)
+      return this.isLocalControlActive() && this.online ? this.localEndpoint() : null;
+    return this.connections?.getHostEndpoint(id) ?? null;
+  }
+
+  private async mutateHost(
+    action: (manager: HostConnectionManager) => Promise<DesktopHostMutationResult>,
+  ): Promise<DesktopHostMutationResult> {
+    if (this.stopped || !this.connections)
+      return { ok: false, message: "Remote hosts are not configured or the desktop is stopping." };
+    const wasLocal = this.isLocalDisplayed();
+    const result = await action(this.connections);
+    if (wasLocal !== this.isLocalDisplayed()) {
+      await this.enqueueHostTransition(() => this.transitionLocalControl());
+    }
+    if (!result.ok) return result;
+    return { ...result, snapshot: this.getHostsSnapshot() };
+  }
+
   async selectHost(hostId: string): Promise<DesktopHostMutationResult> {
-    if (!this.hostStore) {
-      if (hostId === LOCAL_DESKTOP_HOST_ID) {
-        return { ok: true, hostId, snapshot: this.getHostsSnapshot() };
-      }
-      return { ok: false, message: "Remote hosts are not configured in this desktop shell." };
-    }
-    const hostStore = this.hostStore;
-    const previousHostId = hostStore.getActiveHostId();
-    const result = hostStore.selectHost(hostId);
-    if (!result.ok) {
-      return { ok: false, message: result.error };
-    }
-    return this.enqueueHostTransition(async () => {
-      if (this.stopped) {
-        return { ok: false, message: "Desktop shell is shutting down." };
-      }
-      const currentActive = hostStore.getActiveHostId();
-      if (currentActive !== hostId) {
-        return { ok: true, hostId: currentActive, snapshot: this.getHostsSnapshot() };
-      }
-      if (hostId !== previousHostId || hostId !== LOCAL_DESKTOP_HOST_ID) {
-        await this.transitionActiveHost(hostId);
-      } else {
-        this.hostSnapshotSeq += 1;
-        this.syncTrayHostSwitcher();
-        this.broadcastHosts();
-      }
-      return { ok: true, hostId: hostStore.getActiveHostId(), snapshot: this.getHostsSnapshot() };
-    });
+    if (hostId === LOCAL_DESKTOP_HOST_ID && !this.connections)
+      return { ok: true, hostId, snapshot: this.getHostsSnapshot() };
+    const result = await this.mutateHost((manager) => manager.selectHost(hostId));
+    if (result.ok) this.hostsChanged();
+    return result;
   }
 
-  async upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult> {
-    if (!this.hostStore) {
-      return { ok: false, message: "Remote hosts are not configured in this desktop shell." };
-    }
-    const hostStore = this.hostStore;
-    const result = hostStore.upsertHost(input);
-    if (!result.ok) {
-      return { ok: false, message: result.error };
-    }
-    this.sshTunnel?.invalidateCachedToken(result.host.id);
-    return this.enqueueHostTransition(async () => {
-      if (this.stopped) {
-        return { ok: false, message: "Desktop shell is shutting down." };
-      }
-      const activeHostId = hostStore.getActiveHostId();
-      if (activeHostId === result.host.id) {
-        await this.transitionActiveHost(activeHostId);
-      } else {
-        this.hostSnapshotSeq += 1;
-        this.syncTrayHostSwitcher();
-        this.broadcastHosts();
-      }
-      return { ok: true, hostId: result.host.id, snapshot: this.getHostsSnapshot() };
-    });
+  connectHost(hostId: string): Promise<DesktopHostMutationResult> {
+    return this.mutateHost((manager) => manager.connectHost(hostId));
   }
 
-  async removeHost(hostId: string): Promise<DesktopHostMutationResult> {
-    if (!this.hostStore) {
-      return { ok: false, message: "Remote hosts are not configured in this desktop shell." };
-    }
-    const hostStore = this.hostStore;
-    const result = hostStore.removeHost(hostId);
-    if (!result.ok) {
-      return { ok: false, message: result.error };
-    }
-    this.sshTunnel?.invalidateCachedToken(hostId);
-    return this.enqueueHostTransition(async () => {
-      if (this.stopped) {
-        return { ok: false, message: "Desktop shell is shutting down." };
-      }
-      if (result.activeHostChanged && hostStore.getActiveHostId() === LOCAL_DESKTOP_HOST_ID) {
-        await this.transitionActiveHost(LOCAL_DESKTOP_HOST_ID);
-      } else {
-        this.hostSnapshotSeq += 1;
-        this.syncTrayHostSwitcher();
-        this.broadcastHosts();
-      }
-      return {
-        ok: true,
-        hostId: hostStore.getActiveHostId(),
-        snapshot: this.getHostsSnapshot(),
-      };
-    });
+  disconnectHost(hostId: string): Promise<DesktopHostMutationResult> {
+    return this.mutateHost((manager) => manager.disconnectHost(hostId));
   }
 
-  async reconnectHost(): Promise<DesktopHostMutationResult> {
-    return this.enqueueHostTransition(async () => {
-      if (this.stopped) {
-        return { ok: false, message: "Desktop shell is shutting down." };
-      }
-      const activeHostId = this.getActiveHostId();
-      if (activeHostId === LOCAL_DESKTOP_HOST_ID) {
-        await this.ensureDaemon();
-        if (this.stopped || this.isRemoteHostActive()) {
-          return { ok: true, hostId: this.getActiveHostId(), snapshot: this.getHostsSnapshot() };
-        }
-        this.wakeReconnect?.();
-        this.hostSnapshotSeq += 1;
-        this.broadcastHosts();
-        return { ok: true, hostId: activeHostId, snapshot: this.getHostsSnapshot() };
-      }
-      await this.activateActiveRemoteHost({ forceRefreshToken: true });
-      return { ok: true, hostId: activeHostId, snapshot: this.getHostsSnapshot() };
-    });
+  upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult> {
+    return this.mutateHost((manager) => manager.upsertHost(input));
+  }
+
+  removeHost(hostId: string): Promise<DesktopHostMutationResult> {
+    return this.mutateHost((manager) => manager.removeHost(hostId));
+  }
+
+  async reconnectHost(hostId = this.getActiveHostId()): Promise<DesktopHostMutationResult> {
+    if (hostId !== LOCAL_DESKTOP_HOST_ID)
+      return this.mutateHost((manager) => manager.reconnectHost(hostId));
+    if (!this.isLocalControlActive() || this.stopped)
+      return { ok: false, code: "invalid_host", message: "Local control is inactive." };
+    await this.enqueueHostTransition(() => this.transitionLocalControl());
+    return { ok: true, hostId, snapshot: this.getHostsSnapshot() };
   }
 
   async handleTrayAction(id: TrayActionId): Promise<void> {
@@ -1013,7 +1008,7 @@ export class AnyProjectsDesktopShell {
 
   /** Feeds one daemon notification (push or poll) through dedup + OS notification routing. */
   handleNotification(event: DesktopNotificationEvent): void {
-    if (this.isRemoteHostActive()) {
+    if (!this.isLocalControlActive()) {
       return;
     }
     this.router.route(event);
@@ -1025,7 +1020,7 @@ export class AnyProjectsDesktopShell {
     const previousPort = previousStatus?.wsPort;
     this.status = status;
     this.online = true;
-    if (this.isRemoteHostActive()) {
+    if (!this.isLocalControlActive()) {
       return;
     }
     this.tray?.setStatus(status);
@@ -1035,29 +1030,23 @@ export class AnyProjectsDesktopShell {
       this.lastDockBadge = nextBadge;
       this.options.host.app.dock?.setBadge(nextBadge);
     }
-    const window = this.window;
-    if (window && !window.isDestroyed()) {
-      const nextUrl = this.options.resolveRendererUrl(status);
-      if (this.loadedRendererUrl !== nextUrl) {
-        this.loadedRendererUrl = nextUrl;
-        window.loadURL(nextUrl).catch((error: unknown) => {
-          this.logger.error(`failed to reload renderer: ${describeError(error)}`);
-        });
-      }
-    }
     if (!wasOnline || !isSameDaemonStatus(previousStatus, status)) {
       this.broadcastStatus();
     }
-    if (previousPort !== status.wsPort) {
-      this.hostSnapshotSeq += 1;
-      this.broadcastHosts();
+    const token = this.options.getLocalWsToken?.() ?? null;
+    if (previousPort !== status.wsPort || token !== this.localToken) {
+      this.localToken = token;
+      this.localGen++;
+      this.hostsChanged();
     }
   }
 
-  async dispose(): Promise<void> {
-    if (this.stopped) {
-      return;
-    }
+  dispose(): Promise<void> {
+    this.disposal ??= this.disposeOnce();
+    return this.disposal;
+  }
+
+  private async disposeOnce(): Promise<void> {
     this.stopped = true;
     clearInterval(this.updateTimer);
     this.clearHiddenWindowUnloadTimer();
@@ -1065,8 +1054,7 @@ export class AnyProjectsDesktopShell {
     this.lastBroadcastWindow = null;
     this.lastBroadcastStatus = null;
     this.settleInitialStatusWait();
-    await this.stopLocalConnectLoop();
-    await this.sshTunnel?.dispose().catch(() => undefined);
+    const cleanup = Promise.all([this.stopLocalConnectLoop(), this.connections?.dispose()]);
     for (const channel of [
       DESKTOP_IPC_CHANNELS.checkForUpdates,
       DESKTOP_IPC_CHANNELS.setLocalePreference,
@@ -1075,6 +1063,9 @@ export class AnyProjectsDesktopShell {
       DESKTOP_IPC_CHANNELS.getStatus,
       DESKTOP_IPC_CHANNELS.getLocalWsToken,
       DESKTOP_IPC_CHANNELS.getHosts,
+      DESKTOP_IPC_CHANNELS.connectHost,
+      DESKTOP_IPC_CHANNELS.disconnectHost,
+      DESKTOP_IPC_CHANNELS.getHostEndpoint,
       DESKTOP_IPC_CHANNELS.selectHost,
       DESKTOP_IPC_CHANNELS.upsertHost,
       DESKTOP_IPC_CHANNELS.removeHost,
@@ -1086,6 +1077,7 @@ export class AnyProjectsDesktopShell {
     ]) {
       this.options.host.ipcMain.removeHandler(channel);
     }
+    await cleanup;
     await this.options.control.close?.().catch(() => undefined);
     this.tray?.dispose();
   }
@@ -1129,119 +1121,33 @@ export class AnyProjectsDesktopShell {
     return this.hostStore ? this.hostStore.getActiveHostId() : LOCAL_DESKTOP_HOST_ID;
   }
 
-  private isRemoteHostActive(): boolean {
-    return this.getActiveHostId() !== LOCAL_DESKTOP_HOST_ID;
+  private isLocalDisplayed(): boolean {
+    return this.getActiveHostId() === LOCAL_DESKTOP_HOST_ID;
   }
 
-  private resolveActiveEndpoint(activeHostId: string): DesktopActiveEndpoint {
-    if (activeHostId === LOCAL_DESKTOP_HOST_ID || !this.hostStore) {
-      const wsPort = this.status?.wsPort ?? this.defaultWsPort;
-      return {
-        hostId: LOCAL_DESKTOP_HOST_ID,
-        hostName: LOCAL_DESKTOP_HOST_NAME,
-        isLocal: true,
-        wsUrl: `ws://127.0.0.1:${wsPort}/ws`,
-        pairingToken: null,
-        localToken: this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
-        trustedWsOrigins: [],
-        allowTailscaleWss: false,
-        tunnelState: "not_applicable",
-      };
-    }
+  private isLocalControlActive(): boolean {
+    return this.isLocalDisplayed();
+  }
 
-    const creds = this.hostStore.resolveCredentials(activeHostId);
-    if (!creds) {
-      const wsPort = this.status?.wsPort ?? this.defaultWsPort;
-      return {
-        hostId: LOCAL_DESKTOP_HOST_ID,
-        hostName: LOCAL_DESKTOP_HOST_NAME,
-        isLocal: true,
-        wsUrl: `ws://127.0.0.1:${wsPort}/ws`,
-        pairingToken: null,
-        localToken: this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
-        trustedWsOrigins: [],
-        allowTailscaleWss: false,
-        tunnelState: "not_applicable",
-      };
-    }
-
-    const { host, token, tokenKind } = creds;
-    if (host.transport.kind === "ws") {
-      return {
-        hostId: host.id,
-        hostName: host.name,
-        isLocal: false,
-        wsUrl: host.transport.wsUrl,
-        pairingToken: tokenKind === "pairing_token" ? token : null,
-        localToken: tokenKind === "local_token" ? token : null,
-        trustedWsOrigins: extractOrigin(host.transport.wsUrl),
-        allowTailscaleWss: true,
-        tunnelState: "not_applicable",
-      };
-    }
-
-    const activeTunnel = this.sshState?.hostId === host.id ? this.sshState : null;
-    const pairingToken = tokenKind === "pairing_token" ? token : null;
-    const localToken =
-      tokenKind === "local_token" ? token : (activeTunnel?.fetchedLocalToken ?? null);
-
+  private localEndpoint(): DesktopHostEndpoint {
+    const wsPort = this.status?.wsPort ?? this.defaultWsPort;
     return {
-      hostId: host.id,
-      hostName: host.name,
-      isLocal: false,
-      wsUrl: activeTunnel?.wsUrl ?? null,
-      pairingToken,
-      localToken,
+      connectionGen: this.localGen,
+      hostId: LOCAL_DESKTOP_HOST_ID,
+      hostName: LOCAL_DESKTOP_HOST_NAME,
+      isLocal: true,
+      wsUrl: `ws://127.0.0.1:${wsPort}/ws`,
+      pairingToken: null,
+      localToken: this.options.getLocalWsToken?.() ?? null,
       trustedWsOrigins: [],
       allowTailscaleWss: false,
-      tunnelState: activeTunnel?.state ?? "starting",
-      ...(activeTunnel?.errorMessage ? { errorMessage: activeTunnel.errorMessage } : {}),
+      tunnelState: "not_applicable",
     };
   }
 
-  private handleSshTunnelUpdate(update: SshTunnelStatusUpdate): void {
-    if (this.stopped || this.getActiveHostId() !== update.hostId) {
-      return;
-    }
-    this.sshState = update;
-    this.hostSnapshotSeq += 1;
-    this.syncTrayHostSwitcher();
-    this.broadcastHosts();
-  }
-
-  private async activateActiveRemoteHost(
-    options: { readonly forceRefreshToken?: boolean } = {},
-  ): Promise<void> {
-    if (!this.hostStore) {
-      return;
-    }
-    const activeHostId = this.hostStore.getActiveHostId();
-    if (activeHostId === LOCAL_DESKTOP_HOST_ID) {
-      return;
-    }
-    const creds = this.hostStore.resolveCredentials(activeHostId);
-    if (!creds) {
-      return;
-    }
-    if (creds.host.transport.kind === "ssh" && this.sshTunnel) {
-      this.sshState = {
-        hostId: creds.host.id,
-        state: "starting",
-        wsUrl: null,
-        fetchedLocalToken: null,
-      };
-      this.hostSnapshotSeq += 1;
-      this.syncTrayHostSwitcher();
-      this.broadcastHosts();
-      await this.sshTunnel.activate(creds.host.id, creds.host.transport, {
-        needAutoLocalToken: creds.token === null && creds.host.transport.fetchRemoteLocalToken,
-        ...(options.forceRefreshToken ? { forceRefreshToken: true } : {}),
-      });
-      return;
-    }
-    this.sshState = null;
-    await this.sshTunnel?.stop();
-    this.hostSnapshotSeq += 1;
+  private hostsChanged(): void {
+    if (this.stopped) return;
+    this.hostSnapshotSeq++;
     this.syncTrayHostSwitcher();
     this.broadcastHosts();
   }
@@ -1255,56 +1161,29 @@ export class AnyProjectsDesktopShell {
     return next;
   }
 
-  private async transitionActiveHost(hostId: string): Promise<void> {
-    if (hostId === LOCAL_DESKTOP_HOST_ID) {
-      this.sshState = null;
-      await this.sshTunnel?.stop();
-      if (this.stopped || this.isRemoteHostActive()) {
-        return;
-      }
-      this.hostSnapshotSeq += 1;
-      this.syncTrayHostSwitcher();
-      if (this.status) {
-        this.tray?.setStatus(this.status);
-      }
+  private async transitionLocalControl(): Promise<void> {
+    if (this.stopped) return;
+    if (this.isLocalControlActive()) {
+      if (this.status) this.tray?.setStatus(this.status);
       await this.ensureDaemon();
-      if (this.stopped || this.isRemoteHostActive()) {
-        return;
-      }
+      if (this.stopped || !this.isLocalControlActive()) return;
+      this.wakeReconnect?.();
       this.startLocalConnectLoop();
-      this.broadcastHosts();
+      this.hostsChanged();
       return;
     }
     await this.stopLocalConnectLoop();
-    if (this.stopped || this.getActiveHostId() !== hostId) {
-      return;
-    }
-    if (this.lastDockBadge !== "") {
+    if (!this.stopped && !this.isLocalControlActive() && this.lastDockBadge !== "") {
       this.lastDockBadge = "";
       this.options.host.app.dock?.setBadge("");
     }
-    await this.activateActiveRemoteHost();
   }
 
   private syncTrayHostSwitcher(): void {
     if (!this.tray || !this.hostStore) {
       return;
     }
-    const snapshot = this.getHostsSnapshot();
-    const switcher: TrayHostSwitcherState = {
-      hosts: snapshot.hosts.map((host) => ({
-        id: host.id,
-        name: host.name,
-        isLocal: host.isLocal,
-        detail: describeDesktopHostTransport(host.transport),
-      })),
-      activeHostId: snapshot.activeHostId,
-      activeHostName: snapshot.endpoint.hostName,
-      isRemote: !snapshot.endpoint.isLocal,
-      tunnelState: snapshot.endpoint.tunnelState,
-      ...(snapshot.endpoint.errorMessage ? { errorMessage: snapshot.endpoint.errorMessage } : {}),
-    };
-    this.tray.setHostSwitcher(switcher);
+    this.tray.setHostSwitcher(buildTrayHostSwitcher(this.getHostsSnapshot()));
   }
 
   private broadcastHosts(): void {
@@ -1338,7 +1217,7 @@ export class AnyProjectsDesktopShell {
   private setOffline(reason: string): void {
     const wasOnline = this.online;
     this.online = false;
-    if (!this.isRemoteHostActive()) {
+    if (this.isLocalControlActive()) {
       this.tray?.setOffline(reason);
       if (wasOnline) {
         this.broadcastStatus();
@@ -1385,7 +1264,7 @@ export class AnyProjectsDesktopShell {
   }
 
   private async setAuto(enabled: unknown): Promise<DesktopActionResult> {
-    if (typeof enabled !== "boolean" || !this.options.auto || this.isRemoteHostActive())
+    if (typeof enabled !== "boolean" || !this.options.auto || !this.isLocalControlActive())
       return { ok: false, message: "Invalid update setting" };
     const result = await this.options.auto.setEnabled(enabled);
     this.setAvailableUpdate(this.options.auto.version);
@@ -1433,18 +1312,26 @@ export class AnyProjectsDesktopShell {
       },
     );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
-    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () => {
-      if (this.isRemoteHostActive()) {
-        return this.resolveActiveEndpoint(this.getActiveHostId()).localToken;
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, (_event, id) => {
+      if (typeof id !== "string") return null;
+      // 起動時は control の接続前に WS が 4401 を返すことがある。
+      if (id === LOCAL_DESKTOP_HOST_ID) {
+        if (this.stopped || !this.isLocalControlActive()) return null;
+        return this.options.getLocalWsToken?.() ?? null;
       }
-      return this.options.getLocalWsToken ? this.options.getLocalWsToken() : null;
+      return this.getHostEndpoint(id)?.localToken ?? null;
     });
-    ipcMain.handle(DESKTOP_IPC_CHANNELS.getHosts, () => this.getHostsSnapshot());
-    ipcMain.handle(DESKTOP_IPC_CHANNELS.selectHost, (_event, hostId) =>
-      typeof hostId === "string"
-        ? this.selectHost(hostId)
-        : ({ ok: false, message: "Invalid host ID." } satisfies DesktopHostMutationResult),
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getHostEndpoint, (_event, id) =>
+      typeof id === "string" ? this.getHostEndpoint(id) : null,
     );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getHosts, () => this.getHostsSnapshot());
+    for (const action of ["selectHost", "connectHost", "disconnectHost", "removeHost"] as const) {
+      ipcMain.handle(DESKTOP_IPC_CHANNELS[action], (_event, id) =>
+        typeof id === "string"
+          ? this[action](id)
+          : { ok: false, code: "invalid_host", message: "Invalid host ID." },
+      );
+    }
     ipcMain.handle(DESKTOP_IPC_CHANNELS.upsertHost, (_event, input) =>
       typeof input === "object" && input !== null
         ? this.upsertHost(input as UpsertDesktopHostInput)
@@ -1453,22 +1340,21 @@ export class AnyProjectsDesktopShell {
             message: "Invalid host configuration.",
           } satisfies DesktopHostMutationResult),
     );
-    ipcMain.handle(DESKTOP_IPC_CHANNELS.removeHost, (_event, hostId) =>
-      typeof hostId === "string"
-        ? this.removeHost(hostId)
-        : ({ ok: false, message: "Invalid host ID." } satisfies DesktopHostMutationResult),
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.reconnectHost, (_event, id) =>
+      id === undefined || typeof id === "string"
+        ? this.reconnectHost(id)
+        : { ok: false, code: "invalid_host", message: "Invalid host ID." },
     );
-    ipcMain.handle(DESKTOP_IPC_CHANNELS.reconnectHost, () => this.reconnectHost());
     ipcMain.handle(DESKTOP_IPC_CHANNELS.pickRepositoryDirectories, (_event, options) =>
       this.pickRepositoryDirectories(options),
     );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, (): DesktopActionResult => {
       const message = this.options.auto?.manualGuidance;
-      if (message && !this.isRemoteHostActive()) return { ok: false, message };
+      if (message && this.isLocalControlActive()) return { ok: false, message };
       if (
         !this.availableVersion ||
         this.options.auto?.details.checking ||
-        this.isRemoteHostActive()
+        !this.isLocalControlActive()
       ) {
         return { ok: false, message: "no update available" };
       }

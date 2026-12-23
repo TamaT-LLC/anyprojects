@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { LocalPortAllocator } from "./local-port-allocator.js";
 import {
   buildSshFetchLocalTokenArgs,
   buildSshTunnelArgs,
@@ -8,11 +9,29 @@ import {
   type SshTunnelStatusUpdate,
 } from "./ssh-tunnel.js";
 
+const listener = "debug1: channel 0: new port-listener [port listener] (inactive timeout: 0)\r\n";
+const session = "debug1: Entering interactive session.\r\n";
+const listening = "debug1: Local forwarding listening on 127.0.0.1 port 55123.\r\n";
+const config = {
+  kind: "ssh" as const,
+  sshTarget: "mini",
+  remotePort: 43120,
+  fetchRemoteLocalToken: false,
+};
+
 class FakeChildProcess extends EventEmitter implements SpawnedSshProcessLike {
   readonly stderr = new EventEmitter();
   exitCode: number | null = null;
   killed = false;
   signals: (NodeJS.Signals | number | undefined)[] = [];
+
+  constructor(log = listener + session) {
+    super();
+    queueMicrotask(() => {
+      this.stderr.emit("data", log.slice(0, 20));
+      this.stderr.emit("data", log.slice(20));
+    });
+  }
 
   kill(signal?: NodeJS.Signals | number): boolean {
     this.signals.push(signal);
@@ -38,6 +57,9 @@ describe("SSH tunnel helpers and manager", () => {
       },
       54_321,
     );
+    expect(args).toContain("-v");
+    expect(args).toContain("ControlMaster=no");
+    expect(args).toContain("ControlPath=none");
     expect(args).toContain("-N");
     expect(args).toContain("-T");
     expect(args).toContain("BatchMode=yes");
@@ -294,4 +316,162 @@ describe("SSH tunnel helpers and manager", () => {
 
     await manager.dispose();
   });
+});
+
+it.each([
+  ["OpenSSH 8.x", "debug1: channel 0: new [port listener]\r\n"],
+  ["OpenSSH 10.x", listener],
+  ["旧形式の別チャネル", "debug1: channel 12: new [port listener]\r\n"],
+  ["新形式の別チャネル", "debug1: channel 3: new port-listener [port listener]\r\n"],
+])("%s のリスナー生成とセッション開始を確認して接続する", async (_, line) => {
+  const updates: SshTunnelStatusUpdate[] = [];
+  const probePort = vi.fn(async () => true);
+  const manager = new SshTunnelManager({
+    onStateChange: (update) => updates.push(update),
+    reservePort: async () => 55123,
+    probePort,
+    spawnProcess: () => new FakeChildProcess(line + session),
+    pollIntervalMs: 2,
+  });
+  try {
+    await manager.activate("a", config, { needAutoLocalToken: false });
+    await expect.poll(() => updates.at(-1)?.state).toBe("connected");
+    expect(probePort).toHaveBeenCalledWith(55123);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+it.each([
+  ["Permission denied (publickey).\r\n", "SSH tunnel closed: Permission denied (publickey)."],
+  ["", "SSH tunnel exited (code 255)"],
+])("切断理由からデバッグ行を除外する %s", async (detail, expected) => {
+  const updates: SshTunnelStatusUpdate[] = [];
+  const manager = new SshTunnelManager({
+    onStateChange: (update) => updates.push(update),
+    reservePort: async () => 55123,
+    spawnProcess: () => {
+      const child = new FakeChildProcess(
+        `debug1: Connecting to mini\r\n${detail}debug2: channel cleanup\r\ndebug1: Exit status 255\r\n`,
+      );
+      queueMicrotask(() => child.emit("exit", 255, null));
+      return child;
+    },
+  });
+  try {
+    await manager.activate("a", config, { needAutoLocalToken: false });
+    await expect.poll(() => updates.at(-1)?.state).toBe("error");
+    expect(updates.at(-1)?.errorMessage).toBe(expected);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+it.each([
+  listening,
+  `${listening}${session}`,
+  "debug1: channel 8: new [port listener]\r\n",
+  listener,
+  session,
+  `${listening}bind [127.0.0.1]:55123: Address already in use`,
+  `debug1: channel 4: new [port listener]\r\n${session}bind [127.0.0.1]:55123: Address already in use`,
+  `${listener}${session}channel_setup_fwd_listener_tcpip: cannot listen to port: 55123`,
+  `${listener}${session}Could not request local forwarding.`,
+])("TCP が成功しても証拠不足・転送失敗では接続しない %s", async (log) => {
+  const updates: SshTunnelStatusUpdate[] = [];
+  const manager = new SshTunnelManager({
+    onStateChange: (u) => updates.push(u),
+    reservePort: async () => 55123,
+    probePort: async () => true,
+    spawnProcess: () => new FakeChildProcess(log),
+    pollIntervalMs: 2,
+    readyTimeoutMs: 20,
+  });
+  await manager.activate("a", config, { needAutoLocalToken: false });
+  await expect.poll(() => updates.at(-1)?.state).toBe("error");
+  await manager.dispose();
+  expect(updates.map((u) => u.state)).toEqual(["starting", "error"]);
+});
+
+it("SIGKILL 送信後も exit までは返却しない", async () => {
+  vi.useFakeTimers();
+  try {
+    const allocator = new LocalPortAllocator(undefined, async () => 55000);
+    const child = new FakeChildProcess();
+    const kill = vi.spyOn(child, "kill").mockReturnValue(true);
+    const manager = new SshTunnelManager({
+      allocator,
+      onStateChange: () => {},
+      probePort: async () => true,
+      spawnProcess: () => child,
+    });
+    await manager.activate("a", config, { needAutoLocalToken: false });
+    await vi.advanceTimersByTimeAsync(150);
+    const stopping = manager.dispose();
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(kill).toHaveBeenLastCalledWith("SIGKILL");
+    await expect(allocator.acquire()).rejects.toThrow();
+    child.emit("exit", null, "SIGKILL");
+    await stopping;
+    expect((await allocator.acquire()).port).toBe(55000);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("spawn の同期例外でも貸出を戻す", async () => {
+  const allocator = new LocalPortAllocator(undefined, async () => 55000);
+  const manager = new SshTunnelManager({
+    allocator,
+    onStateChange: () => {},
+    spawnProcess: () => {
+      throw new Error("spawn failed");
+    },
+  });
+  await manager.activate("a", config, { needAutoLocalToken: false });
+  await expect.poll(async () => (await allocator.acquire()).port).toBe(55000);
+  await manager.dispose();
+});
+
+it("probe 中に exit した子や転送エラーを検出した子を接続済みにしない", async () => {
+  for (const event of ["exit", "failure"]) {
+    let child: FakeChildProcess;
+    const changes: SshTunnelStatusUpdate[] = [];
+    const manager = new SshTunnelManager({
+      reservePort: async () => 55123,
+      pollIntervalMs: 2,
+      spawnProcess: () => {
+        child = new FakeChildProcess();
+        return child;
+      },
+      onStateChange: (update) => changes.push(update),
+      probePort: async () => {
+        if (event === "exit") child.emit("exit", 255, null);
+        else child.stderr.emit("data", "Could not request local forwarding.\n");
+        return true;
+      },
+    });
+    await manager.activate("a", config, { needAutoLocalToken: false });
+    await expect.poll(() => changes.at(-1)?.state).toBe("error");
+    expect(changes.some((change) => change.state === "connected")).toBe(false);
+    await manager.dispose();
+  }
+});
+
+it("非同期の spawn 失敗でも貸出を戻す", async () => {
+  const allocator = new LocalPortAllocator(undefined, async () => 55123);
+  const child = new FakeChildProcess("");
+  const changes: SshTunnelStatusUpdate[] = [];
+  const manager = new SshTunnelManager({
+    allocator,
+    onStateChange: (update) => changes.push(update),
+    spawnProcess: () => {
+      queueMicrotask(() => child.emit("error", new Error("spawn ENOENT")));
+      return child;
+    },
+  });
+  await manager.activate("a", config, { needAutoLocalToken: false });
+  await expect.poll(() => changes.at(-1)?.state).toBe("error");
+  expect((await allocator.acquire()).port).toBe(55123);
+  await manager.dispose();
 });

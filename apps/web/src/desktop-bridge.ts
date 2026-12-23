@@ -1,4 +1,5 @@
 import {
+  type DesktopHostEndpoint,
   type DesktopHostMutationResult,
   type DesktopHostsSnapshot,
   type DesktopHostTransport,
@@ -12,11 +13,15 @@ import { t as tr } from "./i18n/index.js";
 export const DESKTOP_REMOTE_BOOT_QUERY_PARAM = "desktopRemote";
 
 export interface DesktopHostsBridge {
+  getLocalWsToken(hostId: string): Promise<string | null>;
   getHosts(): Promise<DesktopHostsSnapshot>;
+  connectHost(hostId: string): Promise<DesktopHostMutationResult>;
+  disconnectHost(hostId: string): Promise<DesktopHostMutationResult>;
+  getHostEndpoint(hostId: string): Promise<DesktopHostEndpoint | null>;
   selectHost(hostId: string): Promise<DesktopHostMutationResult>;
   upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult>;
   removeHost(hostId: string): Promise<DesktopHostMutationResult>;
-  reconnectHost(): Promise<DesktopHostMutationResult>;
+  reconnectHost(hostId?: string): Promise<DesktopHostMutationResult>;
   onHostsChanged(listener: (snapshot: DesktopHostsSnapshot) => void): () => void;
   onOpenHostsManager(listener: () => void): () => void;
 }

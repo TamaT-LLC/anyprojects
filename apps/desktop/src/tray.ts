@@ -1,6 +1,8 @@
 import {
   type DaemonStatusSnapshot,
+  type DesktopHostsSnapshot,
   type DesktopTunnelState,
+  describeDesktopHostTransport,
   LOCAL_DESKTOP_HOST_ID,
   type UiLocale,
 } from "@anyprojects/contracts";
@@ -69,6 +71,23 @@ export interface TrayHostSwitcherState {
   readonly isRemote: boolean;
   readonly tunnelState: DesktopTunnelState;
   readonly errorMessage?: string;
+}
+
+/** 表示ホストの情報だけを取り出し、トレイに認証情報を保持しない。 */
+export function buildTrayHostSwitcher(snapshot: DesktopHostsSnapshot): TrayHostSwitcherState {
+  return {
+    hosts: snapshot.hosts.map((host) => ({
+      id: host.id,
+      name: host.name,
+      isLocal: host.isLocal,
+      detail: describeDesktopHostTransport(host.transport),
+    })),
+    activeHostId: snapshot.activeHostId,
+    activeHostName: snapshot.endpoint.hostName,
+    isRemote: !snapshot.endpoint.isLocal,
+    tunnelState: snapshot.endpoint.tunnelState,
+    ...(snapshot.endpoint.errorMessage ? { errorMessage: snapshot.endpoint.errorMessage } : {}),
+  };
 }
 
 export interface TrayState {

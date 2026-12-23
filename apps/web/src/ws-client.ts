@@ -133,7 +133,7 @@ export interface PickRepositoryDirectoriesResult {
 }
 
 interface DesktopBridgeSubset {
-  readonly getLocalWsToken?: () => Promise<string | null>;
+  readonly getLocalWsToken?: (hostId: string) => Promise<string | null>;
   readonly pickRepositoryDirectories?: (options?: PickRepositoryDirectoriesOptions) => Promise<{
     readonly cancelled: boolean;
     readonly paths: readonly string[];
@@ -148,10 +148,13 @@ function getDesktopBridge(): DesktopBridgeSubset | null {
   return (window as { anyprojectsDesktop?: DesktopBridgeSubset }).anyprojectsDesktop ?? null;
 }
 
-function getDesktopLocalWsTokenFetcher(): (() => Promise<string | null>) | null {
+function getDesktopLocalWsTokenFetcher(
+  hostId: string | undefined,
+): (() => Promise<string | null>) | null {
   const bridge = getDesktopBridge();
+  if (!hostId) return null;
   const fn = bridge?.getLocalWsToken;
-  return typeof fn === "function" ? () => fn.call(bridge) : null;
+  return typeof fn === "function" ? () => fn.call(bridge, hostId) : null;
 }
 
 function getDesktopDirectoryPicker():
@@ -167,6 +170,7 @@ function getDesktopDirectoryPicker():
 }
 
 export interface WorkspaceWsClientOptions {
+  readonly desktopTokenHostId?: string;
   readonly requireFreshMobileSnapshot?: boolean;
   readonly resumeVerifyTimeoutMs?: number;
   readonly store: WorkspaceStore;
@@ -1452,7 +1456,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       isLoopbackWsUrl(activeWsUrl) &&
       !desktopTokenRefreshedForAttempt
     ) {
-      const fetchToken = getDesktopLocalWsTokenFetcher();
+      const fetchToken = getDesktopLocalWsTokenFetcher(options.desktopTokenHostId);
       if (fetchToken) {
         desktopTokenRefreshedForAttempt = true;
         void Promise.resolve()
@@ -1770,7 +1774,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           isLoopbackWsUrl(activeWsUrl) &&
           !desktopTokenRefreshedForAttempt
         ) {
-          const fetchToken = getDesktopLocalWsTokenFetcher();
+          const fetchToken = getDesktopLocalWsTokenFetcher(options.desktopTokenHostId);
           if (fetchToken) {
             desktopTokenRefreshedForAttempt = true;
             const retryGen = ++connectGeneration;

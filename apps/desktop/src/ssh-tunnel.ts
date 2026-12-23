@@ -10,6 +10,8 @@ import {
   isValidSshTarget,
 } from "@anyprojects/contracts";
 
+import { LocalPortAllocator, type LocalPortLease } from "./local-port-allocator.js";
+
 export type SshTransportConfig = Extract<DesktopRemoteTransport, { readonly kind: "ssh" }>;
 
 export const REMOTE_LOCAL_TOKEN_READ_COMMAND =
@@ -25,6 +27,7 @@ const DEFAULT_RECONNECT_MAX_MS = 15_000;
 const KILL_GRACE_MS = 1_500;
 
 export interface SpawnedSshProcessLike extends EventEmitter {
+  readonly pid?: number | undefined;
   readonly stderr: EventEmitter | null;
   readonly exitCode: number | null;
   readonly killed: boolean;
@@ -50,6 +53,7 @@ export interface SshTunnelManagerOptions {
   /** Test seam: clock used for token cache TTL checks. */
   readonly now?: () => number;
   readonly onStateChange: (update: SshTunnelStatusUpdate) => void;
+  readonly allocator?: LocalPortAllocator;
   /** Test seam: reserve an ephemeral local port on 127.0.0.1. */
   readonly reservePort?: () => Promise<number>;
   /** Test seam: probe whether `127.0.0.1:<port>` accepts a TCP connection. */
@@ -92,7 +96,13 @@ export function buildSshTunnelArgs(config: SshTransportConfig, localPort: number
     throw new Error(`Invalid local port: ${String(localPort)}`);
   }
   const args = [
+    "-v",
     "-N",
+    // S1-5: 既存 master に転送が残るとホスト単位で切断できない。
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
     "-T",
     "-o",
     "BatchMode=yes",
@@ -120,29 +130,6 @@ export function buildSshFetchLocalTokenArgs(config: SshTransportConfig): string[
   appendValidatedSshOptions(args, config);
   args.push(config.sshTarget.trim(), REMOTE_LOCAL_TOKEN_READ_COMMAND);
   return args;
-}
-
-function defaultReservePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        server.close(() => reject(new Error("Failed to allocate local tunnel port")));
-        return;
-      }
-      const { port } = address;
-      server.close((closeErr) => {
-        if (closeErr) {
-          reject(closeErr);
-        } else {
-          resolve(port);
-        }
-      });
-    });
-  });
 }
 
 function defaultProbePort(port: number): Promise<boolean> {
@@ -174,9 +161,10 @@ function defaultExecFetchToken(
   command: string,
   args: readonly string[],
   timeoutMs: number,
+  track: (child: SpawnedSshProcessLike) => void,
 ): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       command,
       [...args],
       { encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 },
@@ -190,6 +178,7 @@ function defaultExecFetchToken(
         resolve({ stdout: stdout ?? "", stderr: stderr ?? "", exitCode });
       },
     );
+    track(child);
   });
 }
 
@@ -201,7 +190,7 @@ function summarizeStderr(raw: string): string {
   const lines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+    .filter((line) => line.length > 0 && !/^debug\d+:/.test(line));
   const last = lines[lines.length - 1];
   return last ? last.slice(0, 240) : "";
 }
@@ -230,7 +219,7 @@ export class SshTunnelManager {
   private readonly reconnectMaxMs: number;
   private readonly tokenCacheTtlMs: number;
   private readonly now: () => number;
-  private readonly reservePort: () => Promise<number>;
+  private readonly allocator: LocalPortAllocator;
   private readonly probePort: (port: number) => Promise<boolean>;
   private readonly spawnProcess: (
     command: string,
@@ -262,10 +251,21 @@ export class SshTunnelManager {
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.tokenCacheTtlMs = options.tokenCacheTtlMs ?? DEFAULT_TOKEN_CACHE_TTL_MS;
     this.now = options.now ?? Date.now;
-    this.reservePort = options.reservePort ?? defaultReservePort;
+    this.allocator = options.allocator ?? new LocalPortAllocator(undefined, options.reservePort);
     this.probePort = options.probePort ?? defaultProbePort;
     this.spawnProcess = options.spawnProcess ?? defaultSpawnProcess;
-    this.execFetchToken = options.execFetchToken ?? defaultExecFetchToken;
+    this.execFetchToken =
+      options.execFetchToken ??
+      ((command, args, timeoutMs) =>
+        defaultExecFetchToken(command, args, timeoutMs, (child) => {
+          // 自動取得中の終了でも、短命な ssh 子プロセスを残さない。
+          this.activeChild = child;
+          const clear = () => {
+            if (this.activeChild === child) this.activeChild = null;
+          };
+          child.once("exit", clear);
+          child.once("close", clear);
+        }));
   }
 
   /** Clears the cached remote `local-ws.token` for one host (or all hosts when omitted). */
@@ -289,7 +289,10 @@ export class SshTunnelManager {
     if (!options.needAutoLocalToken || options.forceRefreshToken) {
       this.invalidateCachedToken(hostId);
     }
-    await this.stop();
+    const stopping = this.stop();
+    const expected = this.generation;
+    await stopping;
+    if (this.disposed || this.generation !== expected) return;
     this.activeSpec = { hostId, config, needAutoLocalToken: options.needAutoLocalToken };
     this.reconnectAttempt = 0;
     const gen = ++this.generation;
@@ -306,7 +309,6 @@ export class SshTunnelManager {
       this.reconnectTimer = null;
     }
     const child = this.activeChild;
-    this.activeChild = null;
     if (child) {
       await this.terminateProcess(child);
     }
@@ -356,36 +358,31 @@ export class SshTunnelManager {
     });
   }
 
-  private async terminateProcess(child: SpawnedSshProcessLike): Promise<void> {
-    if (child.exitCode !== null || child.killed) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      let done = false;
-      const finish = (): void => {
-        if (done) {
-          return;
+  private readonly stopping = new WeakMap<SpawnedSshProcessLike, Promise<void>>();
+
+  private terminateProcess(child: SpawnedSshProcessLike): Promise<void> {
+    const pending = this.stopping.get(child);
+    if (pending) return pending;
+    // S1-7: SIGKILL 直後もポートは使用中。killed は送信済みを示すだけ。
+    const stopped = new Promise<void>((resolve) => {
+      const signal = (name: NodeJS.Signals) => {
+        try {
+          child.kill(name);
+        } catch {
+          // 送信失敗だけでは終了を確定できないので、引き続き exit を待つ。
         }
-        done = true;
-        clearTimeout(killTimer);
+      };
+      const timer = setTimeout(() => signal("SIGKILL"), KILL_GRACE_MS);
+      const finish = () => {
+        clearTimeout(timer);
         resolve();
       };
       child.once("exit", finish);
-      child.once("error", finish);
-      const killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore already exited child
-        }
-        finish();
-      }, KILL_GRACE_MS);
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        finish();
-      }
+      child.once("close", finish);
+      signal("SIGTERM");
     });
+    this.stopping.set(child, stopped);
+    return stopped;
   }
 
   private scheduleReconnect(gen: number): void {
@@ -468,12 +465,17 @@ export class SshTunnelManager {
       }
     }
 
-    let localPort: number;
-    let args: string[];
+    let lease: LocalPortLease | undefined;
+    let child: SpawnedSshProcessLike;
     try {
-      localPort = await this.reservePort();
-      args = buildSshTunnelArgs(config, localPort);
+      lease = await this.allocator.acquire();
+      if (gen !== this.generation || this.disposed) {
+        lease.release();
+        return;
+      }
+      child = this.spawnProcess(this.sshBinary, buildSshTunnelArgs(config, lease.port));
     } catch (error) {
+      lease?.release();
       if (gen !== this.generation || this.disposed) {
         return;
       }
@@ -488,26 +490,33 @@ export class SshTunnelManager {
       return;
     }
 
-    if (gen !== this.generation || this.disposed) {
-      return;
-    }
-
+    const { port: localPort, release } = lease;
     let stderrBuf = "";
     let exited = false;
     let timedOut = false;
-
-    const child = this.spawnProcess(this.sshBinary, args);
+    let listener = false;
+    let session = false;
+    let failed = false;
     this.activeChild = child;
 
+    // S1-3: OpenSSH 10.3p1 は bind 失敗時にも Local forwarding listening を出す。
+    // 分割された stderr を復元し、チャネル生成とセッション開始の両方を待つ。
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      if (stderrBuf.length > 4096) {
-        stderrBuf = stderrBuf.slice(-4096);
-      }
+      const log = stderrBuf + chunk.toString();
+      // 旧版は [port listener] のみを出力し、チャネル番号も 0 とは限らない。
+      listener ||= /^debug1: channel \d+: new (?:port-listener\b|\[port listener\])/m.test(log);
+      session ||= /^debug1: Entering interactive session\.?\s*$/m.test(log);
+      failed ||=
+        /cannot listen to port|could not request local forwarding|address already in use|bind .*failed|channel_setup_fwd_listener.*failed/i.test(
+          log,
+        );
+      stderrBuf = log.slice(-4096);
     });
 
     const onClosed = (reason: string): void => {
+      if (exited) return;
       exited = true;
+      release();
       if (this.activeChild === child) {
         this.activeChild = null;
       }
@@ -524,7 +533,8 @@ export class SshTunnelManager {
       this.scheduleReconnect(gen);
     };
 
-    child.once("error", (err: Error) => {
+    child.on("error", (err: Error) => {
+      if (child.pid !== undefined) return;
       onClosed(`Failed to start ssh: ${err.message}`);
     });
     child.once("exit", (code: number | null, signal: NodeJS.Signals | null) => {
@@ -537,7 +547,9 @@ export class SshTunnelManager {
 
     const deadline = Date.now() + this.readyTimeoutMs;
     while (!exited && gen === this.generation && !this.disposed && Date.now() < deadline) {
-      if (await this.probePort(localPort)) {
+      if (failed) break;
+      if (listener && session && (await this.probePort(localPort))) {
+        if (failed || child.exitCode !== null || child.killed) break;
         if (exited || gen !== this.generation || this.disposed) {
           return;
         }
@@ -572,7 +584,7 @@ export class SshTunnelManager {
       wsUrl: null,
       fetchedLocalToken: null,
       errorMessage:
-        summarizeStderr(stderrBuf) ||
+        (failed && summarizeStderr(stderrBuf)) ||
         `Timed out waiting for SSH tunnel to ${config.sshTarget}:${config.remotePort}`,
     });
     this.scheduleReconnect(gen);
