@@ -92,6 +92,7 @@ import type {
   IssueMobilePairingFormInput,
 } from "./RemoteAccessPanel.js";
 import { type ChangeRepository, threadTarget } from "./RepositoryControls.js";
+import type { ReviewGuides } from "./ReviewGuidePanel.js";
 import type { CurationActions } from "./SharedContextPanel.js";
 import type {
   AppendContextEntryInput,
@@ -250,6 +251,7 @@ export type RightPaneTab =
 
 export interface RightInspectorProps {
   readonly desktopUpdate?: DesktopUpdateStatus | null;
+  readonly reviewGuides?: ReviewGuides;
   readonly requestVerification?: VerificationRequest;
   readonly onStartVerificationOnboarding?: StartVerificationOnboarding;
   readonly verificationOnboardingDisabledReason?: string | undefined;
@@ -1074,6 +1076,8 @@ export function RightInspector(props: RightInspectorProps) {
                       defaultBaseBranch={props.defaultBaseBranch}
                       isConnected={props.isConnected}
                       isCreatingPr={props.isCreatingPr}
+                      reviewGuides={props.reviewGuides}
+                      canGenerateGuide={isAllowed("GenerateReviewGuide")}
                       canCreatePr={isAllowed("CreatePullRequest")}
                       writableCheckout={
                         props.reviewThread?.role === "worker" &&

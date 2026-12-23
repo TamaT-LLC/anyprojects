@@ -1540,7 +1540,18 @@ function createInitialState(origin) {
     conflicts: {
       [DEFAULT_FIXTURE.workerThreadId]: [workerConflict],
     },
-    prs: {},
+    prs: {
+      [workerThread.id]: [
+        {
+          threadId: workerThread.id,
+          repoId: workerThread.repoId,
+          prUrl: `${origin}/example/anyprojects/pull/42`,
+          title: "Validate streaming offsets",
+          branchName: workerWorktree.branchName,
+          createdAt: now,
+        },
+      ],
+    },
     tasks: {
       [seedTaskPrimary.id]: seedTaskPrimary,
       [seedTaskSecondary.id]: seedTaskSecondary,
@@ -1981,6 +1992,9 @@ export async function startHarnessServer(options = {}) {
     ws_subscribes: 0,
     ws_body_requests: 0,
     ws_diff_requests: 0,
+    review_guide_reads: 0,
+    review_guide_generations: 0,
+    review_guide_patches: 0,
     ws_errors: 0,
     projects_created: 0,
     threads_created: 0,
@@ -2079,6 +2093,35 @@ export async function startHarnessServer(options = {}) {
   let baseWsUrl = `ws://${host}:${port}/ws`;
   let wsUrl = `${baseWsUrl}?${LOCAL_WS_TOKEN_QUERY_PARAM}=${encodeURIComponent(localWsToken)}`;
   let state = createInitialState(origin);
+  const guides = new Map();
+  const guideRevision = {
+    headSha: "a7e9".repeat(10),
+    baseSha: "be52".repeat(10),
+    mergeBaseSha: "c6f8".repeat(10),
+    baseRefName: "main",
+  };
+  const guidePath = "src/stream.ts";
+  const guidePatch = [
+    "@@ -1,243 +1,243 @@",
+    ...Array.from({ length: 180 }, (_, i) => ` // offset ${i}`),
+    "-if (offset > length) return;",
+    "+if (offset !== length) return;",
+    ...Array.from({ length: 62 }, (_, i) => ` // next ${i}`),
+  ].join("\n");
+  function guideKey({ repoId, prUrl }) {
+    return JSON.stringify([repoId, prUrl]);
+  }
+  function registeredPr(projectId, { repoId, prUrl, threadId }) {
+    return Object.values(state.prs).some((prs) =>
+      prs.some(
+        (pr) =>
+          pr.repoId === repoId &&
+          pr.prUrl === prUrl &&
+          (!threadId || pr.threadId === threadId) &&
+          state.threads[pr.threadId]?.projectId === projectId,
+      ),
+    );
+  }
 
   const subscribedClients = new Set();
   const subscriptionsBySocket = new WeakMap();
@@ -3791,6 +3834,72 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "GenerateReviewGuide": {
+        const { projectId, repoId, prUrl, locale } = payload;
+        const key = guideKey(payload);
+        if (
+          subscriptionsBySocket.get(ws) !== projectId ||
+          !registeredPr(projectId, payload) ||
+          guides.get(key)?.attempt ||
+          state.daemonStatus.phase !== "running"
+        )
+          return rejectRepository();
+        const changed = () => {
+          for (const client of subscribedClients) {
+            if (subscriptionsBySocket.get(client) === projectId)
+              safeSend(client, { t: "reviewGuide.changed", projectId, repoId, prUrl });
+          }
+        };
+        counters.review_guide_generations += 1;
+        const previous = guides.get(key);
+        guides.set(key, {
+          guide: previous?.guide ?? null,
+          freshness: previous?.freshness ?? "unknown",
+          outline: null,
+          attempt: { id: commandId, status: "generating", error: null, startedAt: now },
+        });
+        changed();
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        trackTimer(() => {
+          const ja = locale === "ja";
+          const content = {
+            purpose: ja
+              ? "再接続時のメッセージ重複を防ぎます。"
+              : "Prevent duplicate messages after reconnecting.",
+            steps: [
+              {
+                title: ja ? "オフセットの判定" : "Check the offset",
+                reason: ja
+                  ? "重複を検出する条件が変わります。"
+                  : "This condition determines whether a chunk is a duplicate.",
+                refs: [
+                  {
+                    id: "F1H1",
+                    path: guidePath,
+                    hunk: 1,
+                    side: "old",
+                    line: 181,
+                    note: ja
+                      ? "変更前の比較条件を確認します。"
+                      : "Inspect the previous comparison.",
+                  },
+                ],
+              },
+            ],
+            humanDecisions: [ja ? "欠落時に再同期するか" : "Should a gap trigger a resync?"],
+            testFocus: [ja ? "再接続直後の重複送信" : "Replay the last chunk after reconnecting."],
+            unreferenced: [{ path: "README.md", reason: "not_mentioned" }],
+          };
+          guides.set(key, {
+            guide: { ...guideRevision, attemptId: commandId, generatedAt: Date.now(), content },
+            freshness: "current",
+            attempt: null,
+            outline: null,
+          });
+          changed();
+        }, 300);
+        return;
+      }
       case "CreatePullRequest": {
         const thread = state.threads[payload.threadId];
         const title = String(payload.title ?? "").trim();
@@ -6208,6 +6317,37 @@ export async function startHarnessServer(options = {}) {
               ? '---\ntitle: "Turn lifecycle"\n---\nstateDiagram-v2\ns0: Ready\ns1: Complete\n[*] --> s0\ns0 --> s1: Finish\nclass s1 teal'
               : "# Turn lifecycle\n\n## Rules that hold\nAtMostOnce",
           });
+          return;
+        }
+        if (frame.t === "requestReviewGuide" || frame.t === "requestReviewGuideFile") {
+          const { requestId, repoId, prUrl, path } = frame;
+          const allowed = registeredPr(subscriptionsBySocket.get(ws), frame);
+          const result = allowed
+            ? (guides.get(guideKey(frame)) ?? {
+                guide: null,
+                attempt: null,
+                outline: null,
+                freshness: "unknown",
+              })
+            : null;
+          if (frame.t === "requestReviewGuideFile") {
+            if (result?.guide && path === guidePath) counters.review_guide_patches += 1;
+            safeSend(ws, {
+              t: "reviewGuideFile",
+              requestId,
+              repoId,
+              prUrl,
+              path,
+              result:
+                result?.guide && path === guidePath
+                  ? { ...guideRevision, patch: guidePatch, truncated: false }
+                  : null,
+            });
+          } else {
+            if (result) counters.review_guide_reads += 1;
+            if (frame.refresh && result?.guide) result.freshness = "stale";
+            safeSend(ws, { t: "reviewGuide", requestId, repoId, prUrl, result });
+          }
           return;
         }
         if (frame.t === "requestDiff") {

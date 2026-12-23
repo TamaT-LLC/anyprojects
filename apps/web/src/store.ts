@@ -34,6 +34,7 @@ import {
   type RedGreenProof,
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
+  type ReviewGuideResult,
   type ReviewVerdict,
   type SafeModeState,
   type ServerFrame,
@@ -62,6 +63,26 @@ import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
 import { t as tr } from "./i18n/index.js";
 import { isMobileShell } from "./mobile-bridge.js";
+
+// 確認時刻は応答に含まれないため、受領から最大 60 秒だけ current を維持する。
+export function createReviewGuideResult() {
+  const [result, setResult] = createSignal<ReviewGuideResult>();
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+
+  function invalidate() {
+    globalThis.clearTimeout(timer);
+    timer = undefined;
+    setResult((last) => (last?.freshness === "current" ? { ...last, freshness: "unknown" } : last));
+  }
+
+  function receive(reply: ReviewGuideResult) {
+    globalThis.clearTimeout(timer);
+    timer = reply.freshness === "current" ? globalThis.setTimeout(invalidate, 60_000) : undefined;
+    setResult(reply);
+  }
+
+  return { result, receive, invalidate };
+}
 
 export type StreamApplyResult =
   | { readonly action: "noop" }
@@ -2870,6 +2891,13 @@ export function createWorkspaceStore(
     callbacks.onCommandSettled?.(frame.commandId, false);
   }
 
+  type GuideChange = Extract<ServerFrame, { t: "reviewGuide.changed" }>;
+  const guideListeners = new Set<(event: GuideChange) => void>();
+  function subscribeReviewGuide(listener: (event: GuideChange) => void) {
+    guideListeners.add(listener);
+    return () => guideListeners.delete(listener);
+  }
+
   function applyFrame(frame: ServerFrame): void {
     switch (frame.t) {
       case "snapshot":
@@ -2889,6 +2917,11 @@ export function createWorkspaceStore(
         break;
       case "threadHistory":
         onThreadHistory(frame);
+        break;
+      case "reviewGuide.changed":
+        if (frame.projectId === state.projectId) {
+          for (const listener of guideListeners) listener(frame);
+        }
         break;
       case "diff":
         onDiff(frame);
@@ -3140,6 +3173,7 @@ export function createWorkspaceStore(
   }
 
   function dispose(): void {
+    guideListeners.clear();
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
     globalThis.clearTimeout(trashExpiryTimer);
@@ -3163,6 +3197,7 @@ export function createWorkspaceStore(
     timelineVersion,
     setTrackRunningTurns,
     applyFrame,
+    subscribeReviewGuide,
     onSnapshot,
     onDelta,
     onStream,

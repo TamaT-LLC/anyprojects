@@ -9,6 +9,7 @@ import {
   createPlainTokens,
   detectShikiLang,
   parseUnifiedPatch,
+  resolvePatchTarget,
   type ShikiWorkerRequest,
   type ShikiWorkerResponse,
 } from "../src/diff-parser.js";
@@ -48,6 +49,42 @@ class MockShikiWorker implements ShikiWorkerLike {
 }
 
 describe("Diff parser & Shiki Web Worker highlighting", () => {
+  it.each(["", " "])("空のコンテキスト行 %j の後もハンクと両側の行番号を維持する", (blank) => {
+    const lines = parseUnifiedPatch(
+      ["@@ -10,4 +20,4 @@", " first", blank, "-removed", "+added", " last", ""].join("\n"),
+    );
+    expect(lines.slice(2)).toMatchObject([
+      { kind: "context", code: "", oldLineNumber: 11, newLineNumber: 21 },
+      { kind: "del", code: "removed", oldLineNumber: 12, newLineNumber: null },
+      { kind: "add", code: "added", oldLineNumber: null, newLineNumber: 22 },
+      { kind: "context", code: "last", oldLineNumber: 13, newLineNumber: 23 },
+    ]);
+    expect(resolvePatchTarget(lines, { hunk: 1, side: "old", line: 12 })).toEqual({
+      index: 3,
+      kind: "old",
+    });
+    expect(resolvePatchTarget(lines, { hunk: 1, side: "new", line: 22 })).toEqual({
+      index: 4,
+      kind: "new",
+    });
+  });
+
+  it("切り詰め直前の空行も末尾改行の後もソース行として数えない", () => {
+    const prefix = "@@ -1,4 +1,4 @@\n real\n";
+    const lines = parseUnifiedPatch(`${prefix}\n... (diff truncated)\n`);
+    const meta = { kind: "meta", oldLineNumber: null, newLineNumber: null };
+    expect(lines.slice(2)).toMatchObject([
+      { ...meta, raw: "" },
+      { ...meta, raw: "... (diff truncated)" },
+    ]);
+    const trailing = parseUnifiedPatch(prefix);
+    expect(trailing).toHaveLength(2);
+    for (const side of ["old", "new"] as const) {
+      expect(resolvePatchTarget(lines, { side, line: 2 })).toBeNull();
+      expect(resolvePatchTarget(trailing, { side, line: 2 })).toBeNull();
+    }
+  });
+
   it("parses unified diffs with accurate old/new line numbers and stripped code", () => {
     const patch = [
       "diff --git a/src/auth.ts b/src/auth.ts",

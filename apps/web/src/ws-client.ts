@@ -13,6 +13,7 @@ import {
   type FilePreviewAction,
   type FilePreviewResult,
   type FormalVerificationCatalog,
+  type GenerateReviewGuide,
   isClientFrameAllowedForAuthContext,
   isFilePreviewResult,
   LOCAL_WS_TOKEN_HEADER,
@@ -31,6 +32,8 @@ import {
   type RemoteScope,
   type RemoteSleepPolicy,
   type RepositoryDirectory,
+  type ReviewGuideFrame,
+  type ReviewGuideRequest,
   type RoutingPreset,
   type RoutingSlot,
   type ServerFrame,
@@ -328,6 +331,20 @@ function isServerFrame(value: unknown): value is ServerFrame {
       Array.isArray(frame.previews) &&
       frame.previews.length <= 4 &&
       frame.previews.every(isPreviewResult)
+    );
+  }
+  if (t === "reviewGuide.changed" || t === "reviewGuide" || t === "reviewGuideFile") {
+    const frame = value as Partial<ReviewGuideFrame>;
+    if (typeof frame.repoId !== "string" || typeof frame.prUrl !== "string") return false;
+    if (frame.t === "reviewGuide.changed") return typeof frame.projectId === "string";
+    return (
+      typeof obj.requestId === "string" &&
+      "result" in frame &&
+      (frame.result === null ||
+        (typeof frame.result === "object" &&
+          (frame.t === "reviewGuideFile"
+            ? typeof frame.path === "string" && typeof frame.result.patch === "string"
+            : "guide" in frame.result && "attempt" in frame.result && "freshness" in frame.result)))
     );
   }
   if (t === "diff" || t === "snapshot") {
@@ -850,6 +867,48 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
   const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
   const directoryPickRequests = new Map<string, (value: PickRepositoryDirectoriesResult) => void>();
+  type GuideReply =
+    | Exclude<ReviewGuideFrame, { t: "reviewGuide.changed" }>
+    | Extract<ServerFrame, { t: "command.ack" | "command.error" }>;
+  const guideRequests = new Map<string, (reply: GuideReply | null) => void>();
+  function queryGuide(input: ReviewGuideRequest | GenerateReviewGuide): Promise<GuideReply | null> {
+    const id = ulid();
+    return new Promise((resolve) => {
+      const timeout = AbortSignal.timeout("type" in input ? 20000 : 90000);
+      const cancel = () => finish(null);
+      function finish(reply: GuideReply | null) {
+        timeout.removeEventListener("abort", cancel);
+        guideRequests.delete(id);
+        resolve(reply);
+      }
+      timeout.addEventListener("abort", cancel);
+      guideRequests.set(id, finish);
+      if ("type" in input) {
+        if (!sendCommand(input, id).sent) cancel();
+      } else if (!sendFrame({ ...input, requestId: id })) cancel();
+    });
+  }
+  const reviewGuides = {
+    subscribe: store.subscribeReviewGuide,
+    async generate(command: GenerateReviewGuide) {
+      return (await queryGuide(command))?.t === "command.ack";
+    },
+    async read(repoId: string, prUrl: string, refresh = false) {
+      const reply = await queryGuide({ t: "requestReviewGuide", repoId, prUrl, refresh });
+      return reply?.t === "reviewGuide" && reply.repoId === repoId && reply.prUrl === prUrl
+        ? reply.result
+        : null;
+    },
+    async file(repoId: string, prUrl: string, path: string) {
+      const reply = await queryGuide({ t: "requestReviewGuideFile", repoId, prUrl, path });
+      return reply?.t === "reviewGuideFile" &&
+        reply.repoId === repoId &&
+        reply.prUrl === prUrl &&
+        reply.path === path
+        ? reply.result
+        : null;
+    },
+  };
   const verificationRequests = new Map<string, (reply: VerificationReply | null) => void>();
   function requestVerification(
     target: VerificationTarget,
@@ -1195,6 +1254,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     for (const id of catalogRequests.keys()) finishModels(id);
     for (const id of commandCatalogRequests.keys()) finishCommands(id);
     rejectPendingMediaRequests("WebSocket connection closed.");
+    for (const finish of guideRequests.values()) finish(null);
     for (const finish of verificationRequests.values()) finish(null);
     for (const finish of filePreviewRequests.values()) finish(null);
     inFlightThreadHistoryRequests.clear();
@@ -1531,6 +1591,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           activeLiveThreads = [];
           resetSentSubscriptionState();
         }
+      }
+      if (parsed.t === "reviewGuide" || parsed.t === "reviewGuideFile") {
+        if (parsed.requestId) guideRequests.get(parsed.requestId)?.(parsed);
+        return;
+      }
+      if (parsed.t === "command.ack" || parsed.t === "command.error") {
+        guideRequests.get(parsed.commandId)?.(parsed);
       }
       if (parsed.t === "repositoryDirectory") {
         directoryRequests.get(parsed.requestId)?.(parsed.directory);
@@ -3140,6 +3207,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     resubscribe,
     requestBody,
     requestThreadHistory,
+    reviewGuides,
     requestVerification,
     requestFilePreview,
     requestMediaTicket,
