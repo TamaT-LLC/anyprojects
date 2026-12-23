@@ -241,6 +241,169 @@ it("installedEngines は結果を再利用し CLI の導入・削除を検知す
   rmSync(file);
   expect(installed().grok).toBe(false);
 });
+it.skipIf(windows).each(["通常", "mise"])(
+  "%s の agy を process-shim 経由で呼び出し、ACP ターンを完了する",
+  async (kind) => {
+    const agy = join(dir, "agy");
+    const target = kind === "mise" ? join(dir, "mise") : agy;
+    const log = join(dir, "invocation");
+    writeFileSync(
+      target,
+      `#!/bin/sh
+echo "$0 $*" > "${log}"
+if [ "\${0##*/}" != agy ]; then
+  echo 'mise ERROR unknown command: acp' >&2
+  exit 1
+fi
+exec "${process.execPath}" -e '
+require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+  const {id, method} = JSON.parse(line);
+  const result = method === "initialize" ? {protocolVersion:1, agentCapabilities:{}}
+    : method === "session/new" ? {sessionId:"s"} : {stopReason:"end_turn"};
+  console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+});'
+`,
+      { mode: 0o755 },
+    );
+    if (target !== agy) symlinkSync(target, agy);
+    const resolver = new EngineBinaryResolver(dir, options());
+    const lease = await resolver.resolveForSession("antigravity");
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      enableControlSocket: false,
+      evergreenAdapters: options(),
+    });
+    try {
+      const queue = server.commandQueue;
+      await queue.enqueueClientCommand("create", {
+        type: "CreateProject",
+        projectId: "p",
+        primaryThreadId: "t",
+        name: "Test",
+        defaultCoordinatorEngine: "antigravity",
+        defaultWorkerEngine: "antigravity",
+      });
+      await queue.enqueueClientCommand("prompt", {
+        type: "SendPrompt",
+        projectId: "p",
+        threadId: "t",
+        turnId: "turn",
+        userMessageId: "msg",
+        text: "test",
+      });
+      await expect
+        .poll(() => queue.getState().turns.turn?.status, { timeout: 8000 })
+        .toBe("completed");
+      expect(readFileSync(log, "utf8").trim()).toBe(`${agy} acp --stdio --process-per-session`);
+      expect(lease).toMatchObject({
+        source: "local_cli",
+        commandOverride: agy,
+        commandArgs: [],
+        executablePath: target,
+      });
+    } finally {
+      await server.shutdown();
+    }
+  },
+);
+
+it.skipIf(windows)("リンクの付け替え・権限変更・削除を TTL 内でも検出する", async () => {
+  const resolver = new EngineBinaryResolver(dir, options());
+  const agy = join(dir, "agy");
+  const installed = () => resolver.hostInstalled("antigravity");
+  symlinkSync(base, agy);
+  expect(installed()).toBe(true);
+  const first = resolver.host("antigravity");
+  rmSync(agy);
+  expect(installed()).toBe(false);
+  const target = native("mise", "1.0.0");
+  symlinkSync(target, agy);
+  expect(installed()).toBe(true);
+  expect(() => first.assertCurrent?.()).toThrow("Stale CLI");
+  expect(await resolver.getGenerationKey("antigravity")).not.toBe(first.generationKey);
+  chmodSync(target, 0o777);
+  expect(installed()).toBe(false);
+  chmodSync(target, 0o755);
+  expect(installed()).toBe(true);
+  chmodSync(dir, 0o777);
+  expect(installed()).toBe(false);
+});
+
+it.skipIf(windows)("PATH のディレクトリが別の場所を指したら再探索する", () => {
+  const alias = join(dir, "current");
+  const before = join(dir, "before");
+  const after = join(dir, "after");
+  mkdirSync(before);
+  mkdirSync(after);
+  symlinkSync(before, alias);
+  symlinkSync(base, join(before, "agy"));
+  const resolver = new EngineBinaryResolver(dir, { localDirs: [alias] });
+  expect(resolver.hostInstalled("antigravity")).toBe(true);
+  rmSync(alias);
+  symlinkSync(after, alias);
+  expect(resolver.hostInstalled("antigravity")).toBe(false);
+});
+
+it.skipIf(windows)(
+  "同じ実体を指す shim を区別し、古い世代の隔離で新しい実体を除外しない",
+  async () => {
+    const resolver = new EngineBinaryResolver(dir, options());
+    const target = native("mise", "2.1.400");
+    const claude = join(dir, "claude");
+    symlinkSync(target, claude);
+    symlinkSync(target, join(dir, "agy"));
+    symlinkSync(target, join(dir, "grok"));
+    expect(resolver.host("antigravity").generationKey).not.toBe(
+      resolver.host("grok").generationKey,
+    );
+    const lease = await resolver.resolveForSession("claude");
+    expect(lease.envOverrides.CLAUDE_CODE_EXECUTABLE).toBe(claude);
+    rmSync(claude);
+    symlinkSync(native("new-mise", "2.1.401"), claude);
+    await resolver.quarantine(lease);
+    const updated = await resolver.resolveForSession("claude");
+    expect(updated.source).toBe("local_cli");
+    await resolver.quarantine(updated);
+    expect(
+      (await new EngineBinaryResolver(dir, options()).resolveForSession("claude")).source,
+    ).toBe("bundled");
+  },
+);
+
+it
+  .skipIf(windows)
+  .each([
+    "実体",
+    "実体の親",
+    "リンクの親",
+    "実行不可",
+    "リンク切れ",
+    "ディレクトリ",
+    "実体がcwd内",
+    "リンクがcwd内",
+  ])("安全でない shim を拒否する（%s）", async (reason) => {
+  const shims = join(dir, "shims", "nested");
+  const bin = join(dir, "bin", "nested");
+  mkdirSync(shims, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  const target = native("bin/nested/mise", "1.0.0");
+  symlinkSync(reason === "ディレクトリ" ? bin : target, join(shims, "agy"));
+  if (reason === "実体") chmodSync(target, 0o777);
+  if (reason === "実体の親") chmodSync(bin, 0o777);
+  if (reason === "リンクの親") chmodSync(shims, 0o777);
+  if (reason === "実行不可") chmodSync(target, 0o644);
+  if (reason === "リンク切れ") rmSync(target);
+  const resolver = new EngineBinaryResolver(dir, { localDirs: [shims] });
+  if (reason.includes("cwd")) {
+    const cwd = join(dir, reason === "実体がcwd内" ? "bin" : "shims");
+    expect((await resolver.resolveForSession("antigravity", { cwd })).source).toBe("unresolved");
+  } else {
+    expect(resolver.hostInstalled("antigravity")).toBe(false);
+    expect(resolver.host("antigravity").source).toBe("unresolved");
+  }
+});
+
 it("認証、上限、通信失敗、キャンセルは起動中でも隔離しない", () => {
   for (const reason of [
     "auth expired",

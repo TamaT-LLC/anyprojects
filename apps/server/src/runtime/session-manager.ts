@@ -1198,7 +1198,7 @@ function conflictsEqual(
   return leftKeys.every((val, idx) => val === rightKeys[idx]);
 }
 
-export function binaryStartupFailure(error: unknown, initializing: boolean) {
+export function binaryStartupFailure(error: unknown, initializing: boolean, stderr?: string) {
   if (
     !(error instanceof Error) ||
     /AuthExpired|QuotaExceeded|TurnCancelled|AbortError|TimeoutError/i.test(error.name)
@@ -1206,7 +1206,7 @@ export function binaryStartupFailure(error: unknown, initializing: boolean) {
     return false;
   const detail =
     error instanceof AcpEngineError
-      ? [error.message, error.stderr, JSON.stringify(error.rpcData)].join("\n")
+      ? [error.message, stderr ?? error.stderr, JSON.stringify(error.rpcData)].join("\n")
       : error.message;
   if (
     /auth|log[ -]?(?:in|ged in)|sign[ -]?(?:in|ed in)|credentials|quota|rate.?limit|\b(?:401|403|429)\b|network|api[ _-]?(error|key)|fetch failed|socket hang up|connection (?:refused|reset)|\bHTTP(S)?\b|cancel|abort|timed? ?out|ECONN|ENOTFOUND|EAI_AGAIN|EHOST|ENET|TLS|certificate/i.test(
@@ -7237,7 +7237,8 @@ export class SessionManager {
       if (capabilityToken) {
         this.udsMcpServer?.revokeToken(capabilityToken);
       }
-      if (phase && binaryStartupFailure(err, phase === "initialize")) onBinaryFailure();
+      if (phase && binaryStartupFailure(err, phase === "initialize", client.getStderr()))
+        onBinaryFailure();
       throw err;
     }
   }
@@ -7308,7 +7309,11 @@ export class SessionManager {
     const client = new AcpSessionClient({
       engine,
       cwd,
-      spawner,
+      spawner: (spec, env, spawnCwd) => {
+        // spawnStagger の待機中に PATH 上のリンクが差し替わっていないか再検査する。
+        binary?.assertCurrent?.();
+        return spawner(spec, env, spawnCwd);
+      },
       spawnOptions,
       spawnStagger: this.spawnStagger,
       defaultRequestTimeoutMs: this.initTimeoutMs,

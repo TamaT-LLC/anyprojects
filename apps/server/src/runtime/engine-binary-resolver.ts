@@ -4,6 +4,7 @@ import {
   constants,
   createReadStream,
   existsSync,
+  lstatSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -125,9 +126,56 @@ function identity(path: string) {
   if (!info.isFile()) throw new Error("Not a file");
   return `${realpathSync(path)}:${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
-function trusted(path: string) {
-  const info = statSync(path);
-  return (info.uid === 0 || info.uid === process.getuid?.()) && (info.mode & 0o022) === 0;
+function trusted(path: string, allowLink = false) {
+  const info = lstatSync(path);
+  // POSIX のリンク自体のモードは書き換え可否を表さない。差し替えを制御する親を別途検査する。
+  return (
+    (info.uid === 0 || info.uid === process.getuid?.()) &&
+    (info.isSymbolicLink() ? allowLink : (info.mode & 0o022) === 0)
+  );
+}
+function inside(path: string, root: string) {
+  const rel = relative(root, path);
+  return !isAbsolute(rel) && rel.split(sep)[0] !== "..";
+}
+function inspectLocalCommand(invocation: string, cwd?: string) {
+  const target = realpathSync(invocation);
+  const parent = dirname(invocation);
+  const daemon = process.cwd();
+  const workspace = cwd && realpathSync(cwd);
+  for (const file of [invocation, target]) {
+    // launchd と systemd の既定の作業場所（/ と HOME）はプロジェクトルートではない。
+    if (
+      (workspace && inside(file, workspace)) ||
+      dirname(file) === daemon ||
+      (dirname(daemon) !== daemon && daemon !== homedir() && inside(file, daemon))
+    )
+      throw new Error("CLI inside working directory");
+  }
+  if (
+    !windows &&
+    (realpathSync(parent) !== parent ||
+      !trusted(parent) ||
+      !trusted(invocation, true) ||
+      !trusted(dirname(target)) ||
+      !trusted(target))
+  )
+    throw new Error("Untrusted CLI");
+  accessSync(target, constants.X_OK);
+  const targetKey = identity(target);
+  if (identity(invocation) !== targetKey) throw new Error("Stale CLI");
+  const path = windows ? target : invocation;
+  const key = path === target ? targetKey : JSON.stringify([path, targetKey]);
+  return { path, target, key, targetKey };
+}
+function localCommand(invocation: string, cwd?: string) {
+  const cli = inspectLocalCommand(invocation, cwd);
+  return {
+    ...cli,
+    assertCurrent() {
+      if (inspectLocalCommand(invocation, cwd).key !== cli.key) throw new Error("Stale CLI");
+    },
+  };
 }
 async function nativeHeader(path: string) {
   const file = await open(path, "r");
@@ -150,6 +198,7 @@ export interface BinaryLease {
   commandArgs?: readonly string[];
   executablePath?: string | null;
   generationKey: string;
+  assertCurrent?: () => void;
   managed?: { engine: NativeEngine; version: string; sha256: string };
   release(): void;
 }
@@ -158,6 +207,7 @@ interface Candidate {
   key: string;
   version: string;
   source: "managed" | "bundled" | "local_cli";
+  assertCurrent?: () => void;
 }
 export interface ResolverOptions {
   env?: NodeJS.ProcessEnv;
@@ -181,7 +231,12 @@ export class EngineBinaryResolver {
   readonly bundle: (engine: NativeEngine) => Bundle;
   private readonly installed = new Map<
     "antigravity" | "grok",
-    { until: number; pathEnv: string; file?: string; missing?: Map<string, bigint | undefined> }
+    {
+      until: number;
+      pathEnv: string;
+      assertCurrent?: () => void;
+      missing?: Map<string, bigint | undefined>;
+    }
   >();
   private readonly refs = new Map<string, number>();
   private readonly versions = new Map<string, { until: number; value: Promise<string> }>();
@@ -282,8 +337,14 @@ export class EngineBinaryResolver {
     const path = lease.executablePath;
     if (!lease.managed) {
       try {
-        if (identity(path) === lease.generationKey)
-          this.excluded.add(`${path}:${await sha256(path)}`);
+        const cli = localCommand(
+          lease.commandOverride && !lease.commandArgs?.length ? lease.commandOverride : path,
+        );
+        if (cli.key === lease.generationKey) {
+          const hash = await sha256(cli.target);
+          cli.assertCurrent();
+          this.excluded.add(`${cli.target}:${hash}`);
+        }
       } catch {
         /* 起動時に削除されたものは世代キーだけを残す。 */
       }
@@ -349,14 +410,14 @@ export class EngineBinaryResolver {
         if (path === process.cwd() || path === cwd || (!windows && !trusted(path))) continue;
         if (!result.has(path)) {
           result.add(path);
-          yield path;
+          yield { path, searchDir: dir };
         }
       } catch {
         /* 未導入 */
       }
     }
   }
-  // 導入済み判定は解決済みの1ファイルで済ませる。未導入時は探索先の変更で負のキャッシュを破棄する。
+  // 導入済みなら選択した候補だけを再検証し、未導入時は探索先の変更で負のキャッシュを破棄する。
   hostInstalled(engine: "antigravity" | "grok") {
     const pathEnv = this.env.PATH ?? this.env.Path ?? "";
     const cached = this.installed.get(engine);
@@ -369,14 +430,10 @@ export class EngineBinaryResolver {
       }
     };
     if (cached && cached.until > now && cached.pathEnv === pathEnv) {
-      if (cached.file) {
+      if (cached.assertCurrent) {
         try {
-          accessSync(cached.file, constants.X_OK);
-          if (
-            statSync(cached.file).isFile() &&
-            (windows || (trusted(cached.file) && trusted(dirname(cached.file))))
-          )
-            return true;
+          cached.assertCurrent();
+          return true;
         } catch {
           /* 削除・移動されたため再解決する。 */
         }
@@ -386,48 +443,68 @@ export class EngineBinaryResolver {
       )
         return false;
     }
-    const file = this.host(engine).executablePath;
+    const { assertCurrent } = this.host(engine);
     const until = now + 10000;
-    if (file) this.installed.set(engine, { until, pathEnv, file });
+    if (assertCurrent) this.installed.set(engine, { until, pathEnv, assertCurrent });
     else {
-      const dirs = this.searchDirs(engine === "antigravity" ? "agy" : "grok");
+      const name = engine === "antigravity" ? "agy" : "grok";
+      const dirs = this.searchDirs(name);
+      // リンク先の復旧や chmod は探索ディレクトリの mtime に現れない。
+      if (
+        dirs.some((dir) => {
+          try {
+            return (windows ? [".exe", ".com", ".cmd"] : [""]).some(
+              (suffix) =>
+                lstatSync(join(dir, name + suffix), { throwIfNoEntry: false }) !== undefined,
+            );
+          } catch {
+            return true;
+          }
+        })
+      ) {
+        this.installed.delete(engine);
+        return false;
+      }
       this.installed.set(engine, {
         until,
         pathEnv,
         missing: new Map(dirs.map((path) => [path, stamp(path)])),
       });
     }
-    return file !== undefined;
+    return assertCurrent !== undefined;
   }
   host(engine: "antigravity" | "grok", cwd?: string): BinaryLease {
     const name = engine === "antigravity" ? "agy" : "grok";
     const dirs = this.dirs(name, cwd);
     const empty = { release() {}, envOverrides: {} };
-    for (const dir of dirs) {
+    for (const { path: dir, searchDir } of dirs) {
       try {
         const cmd = windows
           ? resolveWindowsCommand(name, { PATH: dir })
           : { command: join(dir, name), args: [] };
         if (!cmd) continue;
-        const path = realpathSync(cmd.args[0] ?? cmd.command);
-        if (
-          dirname(path) === cwd ||
-          dirname(path) === process.cwd() ||
-          (!windows && (!trusted(path) || !trusted(dirname(path))))
-        )
-          continue;
-        accessSync(path, constants.X_OK);
+        const cli = localCommand(cmd.args[0] ?? cmd.command, cwd);
         return {
           ...empty,
           source: "local_cli",
-          executablePath: path,
-          commandOverride: cmd.args.length ? cmd.command : path,
-          commandArgs: cmd.args.length ? [path] : [],
+          executablePath: cli.target,
+          commandOverride: cmd.args.length ? cmd.command : cli.path,
+          commandArgs: cmd.args.length ? [cli.target] : [],
           envOverrides: {
             ...cmd.env,
             ...(windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
           },
-          generationKey: identity(path),
+          generationKey: cli.key,
+          assertCurrent() {
+            if (searchDir !== dir && realpathSync(searchDir) !== dir) throw new Error("Stale CLI");
+            if (
+              windows &&
+              cmd.args.length &&
+              resolveWindowsCommand(name, { PATH: dir })?.args[0] !== cmd.args[0]
+            )
+              throw new Error("Stale CLI");
+            cli.assertCurrent();
+          },
         };
       } catch {
         /* 次の PATH 候補へ */
@@ -436,31 +513,37 @@ export class EngineBinaryResolver {
     return { ...empty, source: "unresolved", generationKey: "unresolved" };
   }
   private async candidate(
-    path: string,
+    file: string | ReturnType<typeof localCommand>,
     source: Candidate["source"],
     digest?: string,
   ): Promise<Candidate> {
-    const key = identity(path);
-    if (this.excluded.has(key)) throw new Error("Quarantined");
+    const path = typeof file === "string" ? file : file.path;
+    const local = typeof file === "string" ? undefined : file;
+    const key = local?.key ?? identity(path);
+    const target = local?.target ?? path;
+    if (this.excluded.has(key) || (local && this.excluded.has(local.targetKey)))
+      throw new Error("Quarantined");
     let probe = this.versions.get(key);
     if (!probe || probe.until <= Date.now()) {
       for (const [k, v] of this.versions) if (v.until <= Date.now()) this.versions.delete(k);
       const value = (async () => {
-        if (source === "local_cli" && !(await nativeHeader(path)))
+        if (source === "local_cli" && !(await nativeHeader(target)))
           throw new Error("Not a native CLI");
-        if (digest || [...this.excluded].some((k) => k.startsWith(`${path}:`))) {
-          const hash = await sha256(path);
+        if (digest || [...this.excluded].some((k) => k.startsWith(`${target}:`))) {
+          const hash = await sha256(target);
           if (digest && hash !== digest) throw new Error("Managed binary changed");
-          if (this.excluded.has(`${path}:${hash}`)) throw new Error("Quarantined");
+          if (this.excluded.has(`${target}:${hash}`)) throw new Error("Quarantined");
         }
+        local?.assertCurrent();
         return this.probeVersion(path, homedir());
       })();
       probe = { until: Date.now() + 30000, value };
       this.versions.set(key, probe);
     }
     const version = await probe.value;
-    if (identity(path) !== key || this.excluded.has(key)) throw new Error("Stale CLI");
-    return { key, path, source, version };
+    local?.assertCurrent();
+    if ((!local && identity(path) !== key) || this.excluded.has(key)) throw new Error("Stale CLI");
+    return { key, path, source, version, ...(local ? { assertCurrent: local.assertCurrent } : {}) };
   }
   // 昇格前はキャッシュを経由せず、隔離した cwd で実行可否も検査する。
   async probeVersion(path: string, cwd: string) {
@@ -571,20 +654,12 @@ export class EngineBinaryResolver {
     const release = current ? this.retain(current.slot) : () => {};
     let held = false;
     try {
-      const local = new Set<string>();
-      for (const dir of this.dirs(engine, opts.cwd)) {
+      const local = [];
+      for (const { path: dir } of this.dirs(engine, opts.cwd)) {
         try {
-          const path = realpathSync(join(dir, engine + ext));
-          if (
-            dirname(path) === process.cwd() ||
-            dirname(path) === opts.cwd ||
-            (!isAbsolute(relative(this.root, path)) &&
-              relative(this.root, path).split(sep)[0] !== "..")
-          )
-            continue;
-          if (windows ? !/\.exe$/i.test(path) : !trusted(path) || !trusted(dirname(path))) continue;
-          accessSync(path, constants.X_OK);
-          local.add(path);
+          const cli = localCommand(join(dir, engine + ext), opts.cwd);
+          if (inside(cli.target, this.root) || (windows && !/\.exe$/i.test(cli.target))) continue;
+          local.push(cli);
         } catch {
           /* 未導入 */
         }
@@ -593,7 +668,7 @@ export class EngineBinaryResolver {
         current
           ? this.candidate(current.binaryPath, "managed", current.sha256).catch(() => undefined)
           : undefined,
-        ...[...local].map((path) => this.candidate(path, "local_cli").catch(() => undefined)),
+        ...local.map((cli) => this.candidate(cli, "local_cli").catch(() => undefined)),
       ]);
       let best = bundled;
       for (const item of [managed, ...others]) {
@@ -620,6 +695,7 @@ export class EngineBinaryResolver {
         envOverrides,
         executablePath: best.path,
         generationKey: best.key,
+        ...(best.assertCurrent ? { assertCurrent: best.assertCurrent } : {}),
         release: held ? release : () => {},
       };
     } finally {

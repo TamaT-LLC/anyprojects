@@ -236,6 +236,10 @@ rl.on("line", (line) => {
     }
 
     case "session/new": {
+      if (scenario === "auth_required") {
+        send({jsonrpc:"2.0",id:msg.id,error:{code:-32000,message:"Authentication required"}});
+        return;
+      }
       recordedMcpServers = msg.params ? msg.params.mcpServers : null;
       const configOptions =
         scenario === "runtime_config_options"
@@ -869,6 +873,76 @@ afterEach(async () => {
 });
 
 describe("AcpSessionClient", () => {
+  it("起動診断には原因と終了コードだけを残し、環境変数や認証ヘッダーで誤分類しない", async () => {
+    const errors: AcpEngineError[] = [];
+    const stderr = [
+      "Authorization: Bearer secret-bearer",
+      "X-API-Key: secret-key",
+      "Cookie: session=secret-cookie",
+      "password='secret password'",
+      "https://example.invalid/?token=secret-token",
+      "XAI_API_KEY=secret-env",
+      "OTHER=secret-other",
+      "mise \u001b[31mERROR\u001b[0m unknown command: acp",
+    ].join("\n");
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: {
+          engine: "antigravity",
+          command: process.execPath,
+          args: ["-e", `console.error(${JSON.stringify(stderr)});process.exitCode=1;`],
+        },
+        onError: (error) => errors.push(error),
+      }),
+    );
+    await expect(client.initialize()).rejects.toBeInstanceOf(ProcessCrashedError);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({
+      kind: "ProcessCrashedError",
+      exitCode: 1,
+      message: expect.stringContaining("mise ERROR unknown command: acp"),
+    });
+    expect(errors[0]?.message).toContain("code=1");
+    expect(errors[0]?.message).toContain("initialize");
+    expect(errors[0]?.message).not.toMatch(/secret|Authorization|Cookie|API_KEY/);
+    expect(JSON.stringify(errors[0])).not.toMatch(/secret|Authorization|Cookie|API_KEY/);
+  });
+
+  it("spawn 失敗時は実行パスや引数を公開しない", async () => {
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: createMockSpec("antigravity"),
+        spawner: () => spawn("missing-connection-secret/agy", ["--password", "secret"]),
+      }),
+    );
+    await expect(client.initialize()).rejects.toMatchObject({
+      kind: "ProcessCrashedError",
+      message: "ACP spawn failed (antigravity, ENOENT)",
+      stderr: "",
+    });
+  });
+
+  it("initialize 後の session/new の認証要求は起動失敗と区別する", async () => {
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: createMockSpec("antigravity"),
+        env: { MOCK_SCENARIO: "auth_required" },
+      }),
+    );
+    await client.initialize();
+    await expect(client.newSession()).rejects.toMatchObject({
+      kind: "AuthExpiredError",
+      rpcCode: -32000,
+      message: "Authentication required",
+    });
+  });
+
   it("absorbs pre-initialize non-JSON banners and _x.ai/... vendor notifications without failing", async () => {
     const events: AcpSessionEvent[] = [];
     const client = trackClient(
