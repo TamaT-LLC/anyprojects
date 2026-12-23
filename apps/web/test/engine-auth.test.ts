@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import {
+  ALL_ENGINE_IDS,
   createEmptyEngineUsageSnapshot,
   type EngineAuthStatus,
   type EngineUsageSnapshot,
@@ -93,6 +94,31 @@ it("接続先の切替後は古いソケットから遅れて届いた更新を�
       }),
     } as MessageEvent);
     expect(client.engineAuth().session).toBe(original);
+    const browser = {
+      ...original,
+      engine: "codex",
+      state: "awaiting_browser",
+      userCode: "TEST-1234",
+    };
+    receive?.({
+      data: JSON.stringify({ t: "engineAuth.session", session: browser }),
+    } as MessageEvent);
+    const before = client.engineAuth().session;
+    for (const userCode of ["TEST-1234", "NEW-1234"]) {
+      client.requestEngineAuth({ kind: "resume" });
+      receive?.({
+        data: JSON.stringify({
+          t: "engineAuth.result",
+          requestId: client.authRequestId(),
+          ok: true,
+          session: { ...browser, userCode },
+        }),
+      } as MessageEvent);
+      if (userCode === browser.userCode) expect(client.engineAuth().session).toBe(before);
+      else expect(client.engineAuth().session?.userCode).toBe(userCode);
+    }
+    expect(JSON.stringify(store.state)).not.toContain("NEW-1234");
+    receive?.(privateFrame);
     client.requestEngineAuth({ kind: "submit", sessionId: "s", input: "private-marker" });
     expect(sent.filter((v) => v.includes("private-marker"))).toHaveLength(1);
     expect(JSON.stringify(store.state)).not.toContain("private-marker");
@@ -231,6 +257,63 @@ it("日英で5状態、保存先、再作成時の条件、CLI 操作と再確�
       });
       expect(enabled).toContain('data-engine-login="antigravity"');
       expect(enabled).toContain('data-engine-logout="claude"');
+      const actions = { login: ALL_ENGINE_IDS, logout: ALL_ENGINE_IDS };
+      const signIn = render({
+        ...usage({ state: "login_required", nextAction: "login" }),
+        authActions: actions,
+      });
+      for (const engine of ALL_ENGINE_IDS)
+        expect(signIn).toContain(`data-engine-login="${engine}"`);
+      expect(signIn).toContain(ja ? "新しい Codex ターン" : "New Codex turns");
+      expect(render({ ...usage(), authActions: actions })).not.toContain("data-engine-login");
+      const device = (
+        engine: string,
+        authorizationUrl: string,
+        userCode?: string,
+        state = "awaiting_browser",
+      ) =>
+        renderToString(() =>
+          EngineLogin({
+            ready: true,
+            session: {
+              engine,
+              state,
+              authorizationUrl,
+              userCode,
+              hostName: "test",
+              requestedBy: "local",
+            },
+          }),
+        );
+      const codex = "https://auth.openai.com/codex/device";
+      const grok =
+        "https://cursor.com/loginDeepControl?challenge=" +
+        "a".repeat(43) +
+        "&uuid=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa&mode=login&redirectTarget=cli&surface=grok-build&supportsSelectedTeamLogin=true";
+      const claude = `https://claude.ai/oauth/authorize?z-${"a".repeat(43)}`;
+      const browser = device("codex", codex, "Abc-123");
+      expect(browser).toContain("Abc-123");
+      expect(browser).toContain("data-login-copy-code");
+      expect(browser).toContain(ja ? "共有しない" : "Never share");
+      const linkOnly = device("grok", grok);
+      expect(linkOnly).not.toContain("data-login-code");
+      for (const content of [browser, linkOnly]) {
+        expect(content).toContain("data-login-open");
+        expect(content).not.toMatch(/data-login-(input|submit)/);
+      }
+      for (const invalid of [
+        device("codex", codex),
+        device("codex", codex, "a bcd"),
+        device("codex", `${codex}#`, "abcd"),
+        device("grok", codex),
+        device("claude", claude),
+        device("codex", codex, "abcd", "awaiting_input"),
+      ])
+        expect(invalid).not.toMatch(/data-login-(open|code|input|submit)/);
+      const paste = device("claude", claude, undefined, "awaiting_input");
+      expect(paste).toContain("data-login-input");
+      expect(paste).toContain("data-login-submit");
+      expect(paste).toContain(ja ? "ログインページを開く" : "Open sign-in page");
       const view = (authorizationUrl: string, ready = true, committed = false) =>
         renderToString(() =>
           EngineLogin({

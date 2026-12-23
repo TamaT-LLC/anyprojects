@@ -1545,12 +1545,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         setAuthRequestId(undefined);
         const result = parsed;
         setEngineAuth((previous) => {
-          // 同じ入力待ちへの復帰では keyed Show の DOM を作り直さない。
+          // 同じログイン待ちへの復帰では keyed Show の DOM を作り直さない。
           const current = previous.session;
           const next = result.session;
           const unchanged =
-            current?.state === "awaiting_input" &&
-            next?.state === "awaiting_input" &&
+            (current?.state === "awaiting_input" || current?.state === "awaiting_browser") &&
+            next?.state === current.state &&
+            current.engine === next.engine &&
+            current.userCode === next.userCode &&
             current.sessionId === next.sessionId &&
             current.authorizationUrl === next.authorizationUrl &&
             current.expiresAt === next.expiresAt;

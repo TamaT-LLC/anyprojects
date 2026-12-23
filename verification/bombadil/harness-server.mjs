@@ -57,6 +57,19 @@ registerHooks({
   },
 });
 
+const { ENGINE_LOGIN, isEngineAuthAction } = await import(
+  "../../packages/contracts/src/engine-login.ts"
+);
+const loginUrls = {
+  antigravity:
+    "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge=test&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fexample.invalid&response_type=code&scope=test&state=fixture",
+  claude: `https://claude.ai/oauth/authorize?z-${"A".repeat(43)}`,
+  codex: "https://auth.openai.com/codex/device",
+  grok:
+    "https://cursor.com/loginDeepControl?challenge=" +
+    "B".repeat(43) +
+    "&uuid=12345678-1234-1234-1234-123456789abc&mode=login&redirectTarget=cli&surface=grok-build&supportsSelectedTeamLogin=true",
+};
 const { ArenaPreviewSession } = await import("../../apps/server/src/ws/arena-preview.ts");
 
 // Only the two checked-in sample pages are reachable. No path comes from a WS frame.
@@ -1562,14 +1575,17 @@ function createInitialState(origin) {
     },
     engineCircuits,
     engineUsage: {
-      authActions: { login: ["antigravity"], logout: ["claude", "codex", "antigravity", "grok"] },
+      authActions: {
+        login: Object.keys(ENGINE_LOGIN),
+        logout: ["claude", "codex", "antigravity", "grok"],
+      },
       auth: Object.fromEntries(
         ["claude", "codex", "antigravity", "grok"].map((engine) => [
           engine,
           {
-            state: engine === "antigravity" ? "login_required" : "authenticated",
-            reason: engine === "antigravity" ? "rpc_auth_required" : "session_new",
-            nextAction: engine === "antigravity" ? "login" : "none",
+            state: engine === "codex" ? "reauth_required" : "login_required",
+            reason: engine === "antigravity" ? "rpc_auth_required" : "status_logged_out",
+            nextAction: "login",
             checking: false,
             profilePath: `~/.${engine}`,
             importsOtherClients: false,
@@ -6243,22 +6259,30 @@ export async function startHarnessServer(options = {}) {
             safeSend(ws, { ...reply, ok: false, failure: "forbidden" });
             return;
           }
-          const kind = frame.action?.kind;
+          if (!isEngineAuthAction(frame.action)) {
+            safeSend(ws, { ...reply, ok: false, failure: "unsupported" });
+            return;
+          }
+          const { kind, engine } = frame.action;
           if (kind === "start")
             login = {
               sessionId: "fixture",
-              engine: "antigravity",
-              state: "awaiting_input",
+              engine,
+              state: ENGINE_LOGIN[engine] === "input" ? "awaiting_input" : "awaiting_browser",
               purpose: "engine_login",
               hostName: "Test host",
               requestedBy: "local",
               startedAt: Date.now(),
               expiresAt: Date.now() + 600000,
-              authorizationUrl:
-                "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge=test&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fexample.invalid&response_type=code&scope=test&state=fixture",
+              authorizationUrl: loginUrls[engine],
+              ...(engine === "codex" ? { userCode: "DEMO-1234" } : {}),
             };
+          if (kind === "submit" && login?.state !== "awaiting_input") {
+            safeSend(ws, { ...reply, ok: false, failure: "input_unavailable" });
+            return;
+          }
           if (login && (kind === "submit" || kind === "cancel")) {
-            const { authorizationUrl: _url, ...view } = login;
+            const { authorizationUrl: _url, userCode: _code, ...view } = login;
             login = null;
             safeSend(ws, {
               ...reply,

@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import {
+  ENGINE_LOGIN,
   type EngineAuthAction,
   type EngineAuthFailure,
   type EngineAuthResult,
   type EngineId,
   type EngineLoginView,
   isEngineAuthorizationUrl,
+  isEngineUserCode,
   isValidEngineInput,
+  supportsEngineLogin,
 } from "@anyprojects/contracts";
 import { PROCESS_SCOPE_ENV, type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
 import type { MainDb } from "../db/main-db.js";
@@ -32,21 +35,23 @@ interface LoginOptions extends ProbeContext {
 const deadlines = {
   starting: 30000,
   awaiting_input: 600000,
+  awaiting_browser: 600000,
   submitting: 60000,
   logout: 15000,
   shutdown: 5000,
 };
-type Phase = "starting" | "awaiting_input" | "submitting";
+type Phase = "starting" | "awaiting_input" | "awaiting_browser" | "submitting";
 type Outcome = Pick<EngineLoginView, "state" | "failure" | "verified">;
 interface Operation {
   owner: string;
   login: boolean;
+  spawned?: boolean;
   view: EngineLoginView;
   timer?: NodeJS.Timeout;
   stop: (outcome: Outcome) => void;
   stopped: Promise<Outcome>;
   probe?: AbortController;
-  releaseChange?: () => void;
+  releaseChange?: (() => void) | undefined;
   outcome?: Outcome;
   done: Promise<EngineAuthResult>;
 }
@@ -75,9 +80,8 @@ export class EngineLoginService {
     requestedBy: string,
     action: EngineAuthAction,
   ): Promise<EngineAuthResult> {
-    const current = this.active.get("antigravity");
-    const login =
-      current?.login && current.owner === owner && !current.outcome ? current : undefined;
+    const current = [...this.active.values()].find((op) => op.login && op.owner === owner);
+    const login = current?.outcome ? undefined : current;
     if (action.kind === "resume") return { ok: true, session: login?.view ?? null };
     if (action.kind === "cancel" || action.kind === "submit") {
       if (!login || login.view.sessionId !== action.sessionId) return failure("input_unavailable");
@@ -85,10 +89,10 @@ export class EngineLoginService {
         if (!login.view.committed) login.stop({ state: "cancelled" });
         return login.done;
       }
-      const blocked = this.unavailable("antigravity");
-      if (blocked) return failure(blocked);
       if (login.view.state !== "awaiting_input" || !isValidEngineInput(action.input))
         return failure("input_unavailable");
+      const blocked = this.unavailable(login.view.engine);
+      if (blocked) return failure(blocked);
       const release = this.options.beginChange(login.view.engine);
       if (!release) return failure("engine_busy");
       login.releaseChange = release;
@@ -102,7 +106,8 @@ export class EngineLoginService {
     const engine = action.engine;
     const blocked = this.unavailable(engine);
     if (blocked) return failure(blocked);
-    if (this.active.has(engine)) return failure("in_progress");
+    if (this.active.has(engine) || (action.kind === "start" && current))
+      return failure("in_progress");
     const startedAt = Date.now();
     let resolveStop: (outcome: Outcome) => void;
     const stopped = new Promise<Outcome>((resolve) => {
@@ -145,15 +150,16 @@ export class EngineLoginService {
     return op.login ? { ok: true, session: op.view } : op.done;
   }
 
-  private arm(op: Operation, phase: Phase, authorizationUrl?: string) {
+  private arm(op: Operation, phase: Phase, authorizationUrl?: string, userCode?: string) {
     clearTimeout(op.timer);
     const ms = !op.login && phase === "submitting" ? this.limits.logout : this.limits[phase];
-    const { authorizationUrl: _url, ...base } = op.view;
+    const { authorizationUrl: _url, userCode: _code, ...base } = op.view;
     op.view = {
       ...base,
       state: phase,
       expiresAt: Date.now() + ms,
       ...(authorizationUrl ? { authorizationUrl } : {}),
+      ...(userCode ? { userCode } : {}),
     };
     op.timer = setTimeout(() => op.stop({ state: "timed_out" }), ms);
   }
@@ -186,7 +192,8 @@ export class EngineLoginService {
       if (!launch) return "binary_unresolved";
       await Promise.race([stagger.waitTurn(engine), op.stopped]);
       if (op.outcome) return;
-      if (!op.login) {
+      // Codex はログイン開始時点で既存認証を消すため、起動前から排他する。
+      if (!op.login || engine === "codex") {
         const blocked = this.unavailable(engine);
         if (blocked) return blocked;
         const release = this.options.beginChange(engine);
@@ -209,6 +216,7 @@ export class EngineLoginService {
         env: { ...launch.env, [PROCESS_SCOPE_ENV]: this.options.processScope },
       });
       try {
+        op.spawned = true;
         db.recordProcess({
           pid: proc.pid,
           pgid: proc.pgid,
@@ -225,11 +233,15 @@ export class EngineLoginService {
         }
         const exit = await Promise.race([proc.exited, op.stopped.then(() => undefined)]);
         if (!op.login) clearTimeout(op.timer);
-        if (exit && (exit.code !== 0 || op.view.state !== "submitting"))
+        if (exit && (exit.code !== 0 || op.view.state === "starting"))
           return op.login ? "process_exited" : "logout_failed";
         if (exit && op.login && !op.outcome) {
+          // Claude は貼り付け前にブラウザからのコールバックで完了することもある。
+          this.broker.close(op.view.sessionId);
+          if (op.view.state !== "submitting") this.arm(op, "submitting");
           op.view = { ...op.view, committed: true };
           this.options.notify(op.owner, op.view);
+          op.releaseChange ??= this.options.beginChange(engine);
         }
       } finally {
         await proc.stop();
@@ -254,10 +266,11 @@ export class EngineLoginService {
           tracker.recheck(engine, !op.login, op.probe.signal),
           op.stopped.then(() => undefined),
         ]);
-        if (op.login && evidence === "rpc_auth_required") fail("not_authenticated");
-        else if (!op.login && (evidence === "status_authenticated" || evidence === "session_new"))
-          fail("logout_failed");
-        else op.stop({ state: "succeeded", verified: evidence === "session_new" });
+        const verified = evidence === "session_new" || evidence === "status_authenticated";
+        if (op.login && (evidence === "rpc_auth_required" || evidence === "status_logged_out"))
+          fail("not_authenticated");
+        else if (!op.login && verified) fail("logout_failed");
+        else op.stop({ state: "succeeded", verified });
       }
     } catch {
       fail(
@@ -267,18 +280,28 @@ export class EngineLoginService {
             ? "process_exited"
             : "logout_failed",
       );
+    }
+    const outcome = await op.stopped;
+    const interrupted = op.login && op.spawned && !op.view.committed;
+    try {
+      if (interrupted && engine === "codex") await this.options.recycle(engine);
+    } catch {
+      // 回収に失敗しても排他を解放し、認証状態を再確認する。
     } finally {
       op.releaseChange?.();
       this.active.delete(engine);
     }
-    const outcome = await op.stopped;
     if (!op.login)
       return outcome.state === "succeeded"
         ? { ok: true }
         : failure(outcome.failure ?? "logout_failed");
-    const { authorizationUrl: _url, ...base } = op.view;
+    const { authorizationUrl: _url, userCode: _code, ...base } = op.view;
     const session = { ...base, ...outcome };
     this.options.notify(op.owner, session);
+    if (interrupted && !this.closed) {
+      // 世代管理は tracker 側。Codex は確認不能でも起動前の認証済み表示を残さない。
+      void tracker.recheck(engine, engine === "codex").catch(() => undefined);
+    }
     return { ok: true, session };
   }
 
@@ -286,23 +309,52 @@ export class EngineLoginService {
     const reject = () => op.stop({ state: "failed", failure: "unexpected_output" });
     const broken = () => op.stop({ state: "failed", failure: "process_exited" });
     child.stdin.on("error", broken);
+    const { engine } = op.view;
+    if (!supportsEngineLogin(engine)) return reject();
     let total = 0;
-    const output = ["", ""];
-    for (const [index, stream] of [child.stdout, child.stderr].entries()) {
+    let url: string | undefined;
+    let code: string | undefined;
+    let guideSeen = false;
+    for (const stream of [child.stdout, child.stderr]) {
       stream.on("error", broken);
+      let pending = "";
+      let expectCode = false;
       stream.on("data", (chunk: Buffer) => {
-        if (op.outcome || op.view.state !== "starting") return;
+        if (op.outcome || op.view.state === "submitting") return;
+        if (op.view.state !== "starting" && ENGINE_LOGIN[engine] === "input") return;
         total += chunk.length;
         if (total > 65536) return reject();
-        output[index] += chunk.toString("utf8");
-        const text = stripVTControlCharacters(output[index] ?? "");
-        const urls = text.match(/(?:[a-z][a-z\d+.-]{0,24}:\/\/|javascript:)\S*/gi);
-        if (!urls) return;
-        const url = urls[0];
-        if (urls.length !== 1 || !url) return reject();
-        if (text.endsWith(url)) return;
-        if (!isEngineAuthorizationUrl(url)) return reject();
-        output.fill("");
+        // URL は空白で確定する。Codex は案内文とコードを行単位で検証する。
+        const parts = (pending + chunk.toString("utf8")).split(
+          engine === "codex" ? /[\r\n]/ : /\s+/,
+        );
+        pending = parts.pop() ?? "";
+        for (const raw of parts) {
+          const line = stripVTControlCharacters(raw).trim();
+          if (!line) continue;
+          const urls = line.match(/(?:[a-z][a-z\d+.-]{0,24}:\/\/|javascript:)\S*/gi);
+          if (urls) {
+            if (url || urls.length !== 1 || !isEngineAuthorizationUrl(engine, urls[0]))
+              return reject();
+            url = urls[0];
+          }
+          if (engine !== "codex") continue;
+          if (expectCode) {
+            if (!isEngineUserCode(line)) return reject();
+            code = line;
+            expectCode = false;
+          } else if (/\bone-time code\b/i.test(line)) {
+            if (guideSeen) return reject();
+            guideSeen = true;
+            expectCode = true;
+          } else if (code && isEngineUserCode(line)) return reject();
+        }
+        if (op.view.state !== "starting" || !url || (engine === "codex" && !code)) return;
+        if (ENGINE_LOGIN[engine] === "browser") {
+          this.arm(op, "awaiting_browser", url, code);
+          this.options.notify(op.owner, op.view);
+          return;
+        }
         this.arm(op, "awaiting_input", url);
         this.broker.open(this.binding(op), async (bytes) => {
           this.arm(op, "submitting");

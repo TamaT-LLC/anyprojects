@@ -22,6 +22,7 @@ import {
   isWindowsNamedPipePath,
   MCP_SOCKET_FILE_NAME,
   resolveDaemonSocketPath,
+  supportsEngineLogin,
   type TailscaleStatus,
 } from "@anyprojects/contracts";
 import {
@@ -638,7 +639,12 @@ export async function startAnyProjectsServer(
         const authSnapshot = (usage: EngineUsageSnapshot): EngineUsageSnapshot => ({
           ...engineAuth.snapshot(usage),
           ...(engineLogin
-            ? { authActions: { login: ["antigravity"], logout: ALL_ENGINE_IDS } }
+            ? {
+                authActions: {
+                  login: ALL_ENGINE_IDS.filter(supportsEngineLogin),
+                  logout: ALL_ENGINE_IDS,
+                },
+              }
             : {}),
         });
         const publishUsage = (usage: EngineUsageSnapshot) => {

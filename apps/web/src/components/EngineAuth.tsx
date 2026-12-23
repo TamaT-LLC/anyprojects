@@ -1,9 +1,10 @@
-import type {
-  EngineAuthAction,
-  EngineAuthState,
-  EngineAuthStatus,
-  EngineId,
-  EngineUsageSnapshot,
+import {
+  type EngineAuthAction,
+  type EngineAuthState,
+  type EngineAuthStatus,
+  type EngineId,
+  type EngineUsageSnapshot,
+  supportsEngineLogin,
 } from "@anyprojects/contracts";
 import { Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
@@ -55,6 +56,27 @@ export function EngineAuthDetails(props: {
   readonly disabled?: boolean | undefined;
   readonly auth: EngineAuthStatus;
 }) {
+  const canLogin = () =>
+    props.request &&
+    supportsEngineLogin(props.engine) &&
+    props.actions?.login.includes(props.engine) &&
+    props.auth.state !== "authenticated" &&
+    props.auth.state !== "not_installed";
+  const start = () => {
+    const engine = props.engine;
+    if (!supportsEngineLogin(engine)) return;
+    if (
+      engine === "codex" &&
+      props.auth.state !== "login_required" &&
+      !window.confirm(
+        tr(
+          "Starting sign-in clears existing Codex credentials. Cancelling will not restore them. New Codex turns will wait until sign-in ends. Continue?",
+        ),
+      )
+    )
+      return;
+    props.request?.({ kind: "start", engine });
+  };
   return (
     <div class="ap-auth">
       <details>
@@ -71,18 +93,12 @@ export function EngineAuthDetails(props: {
       </details>
       <Show when={props.request && props.auth.state !== "not_installed"}>
         <div class="ap-login-actions">
-          <Show
-            when={
-              props.engine === "antigravity" &&
-              props.actions?.login.includes(props.engine) &&
-              props.auth.state !== "authenticated"
-            }
-          >
+          <Show when={canLogin()}>
             <button
               type="button"
               data-engine-login={props.engine}
               disabled={props.disabled}
-              onClick={() => props.request?.({ kind: "start", engine: "antigravity" })}
+              onClick={start}
             >
               {tr("Sign in")}
             </button>
@@ -103,7 +119,16 @@ export function EngineAuthDetails(props: {
           </Show>
         </div>
       </Show>
-      <Show when={!props.auth.checking && guidance(props.engine, props.auth)}>
+      <Show when={canLogin() && props.engine === "codex"}>
+        <p>{tr("New Codex turns will wait until sign-in ends.")}</p>
+      </Show>
+      <Show
+        when={
+          !props.auth.checking &&
+          !(canLogin() && props.auth.nextAction === "login") &&
+          guidance(props.engine, props.auth)
+        }
+      >
         {(message) => <p>{message()}</p>}
       </Show>
     </div>
