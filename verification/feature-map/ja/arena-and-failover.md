@@ -27,5 +27,6 @@
 
 - 検証環境では Grok が上限に達し、Codex への引き継ぎが保留になっている。「受信トレイ」で `[data-failover-action="accept"]` と `[data-failover-action="dismiss"]` を調べ、判断後に対応する提案と保留マークが消えることを確認する。両方の操作に共通する属性は `[data-failover-action]`。
 - 「左サイドバー下部 → 使用量」（`button[aria-label^="Engine usage"]`）には控えめな点が固定順で4つ並ぶ（`[data-usage-dot]`）。エンジンが上限に達した場合、過負荷の場合、残量が20%以下の場合に限り見出しが1件出る。押すと `dialog[aria-label="Engine usage"]` が開く（デスクトップはポップオーバー、モバイルは下部シート）。固定順の `[data-usage-engine]` カード、プロバイダーが報告した残量バー（`% left`）、展開できる AnyProjects のローカル使用量の行がある。左サイドバーを閉じると `WorkspaceHeader` に小さな `Engine usage` ボタンが `Toggle projects` の隣に現れる。
+- 接続先ホストの認証状態を設定と各使用量カードの `[data-auth-state]` に表示する。未導入・要ログイン・認証済み・再認証が必要・確認不能の5状態がある。「プロファイルの保存先」を開くとパス（`[data-auth-profile]`）と再作成時の保持条件を確認できる。案内に従って接続先で CLI を操作後、「使用量と認証状態を再確認」（`[data-refresh-engine-usage]`）を押す。ホストを切り替えると前の結果は消える。
 - ModelPicker はエンジンタブの下に選択中の使用量の要約（`.ap-model-usage-strip`）を1行で表示する。モデル専用の利用枠か横断検索の行には `.ap-model-quota` を付ける（`<span>` を使い、`<small>` は使わない）。
 - 「設定と状態 → 一般」には `[aria-label="Auto-failover"]`、折りたたんだ Worktree セットアップスクリプト、稼働状況（`[data-circuit-engine]` と `[data-circuit-state]`）、同じダイアログを開く `Open usage & quotas` ボタンがある。保存した振り分け設定は今後の割り当てに適用される。

@@ -9,7 +9,6 @@ import {
   type AcpProcessSpawner,
   AcpSessionClient,
   type AcpSessionEvent,
-  buildUnresolvedEngineSpawnSpec,
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   EngineSpawnStagger,
@@ -147,7 +146,9 @@ import {
   type ExecutedCommandResult,
   resolveArenaTarget,
 } from "./command-queue.js";
+import type { EngineAuthTracker } from "./engine-auth.js";
 import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
+import { engineLaunch } from "./engine-launch.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
 
@@ -444,6 +445,7 @@ export interface SessionManagerOptions {
   readonly gitWorktree?: GitWorktreeService;
   readonly gitHubPr?: GitHubPrService;
   readonly integrationTrainService?: IntegrationTrainService;
+  readonly engineAuth?: EngineAuthTracker;
   readonly engineUsageService?: EngineUsageService;
   readonly dataDir?: string;
   readonly worktreesRoot?: string;
@@ -1250,6 +1252,7 @@ export class SessionManager {
   private readonly gitWorktree: GitWorktreeService;
   private readonly gitHubPr: GitHubPrService;
   private readonly integrationTrainService: IntegrationTrainService;
+  private readonly engineAuth: EngineAuthTracker | undefined;
   private readonly engineUsageService: EngineUsageService | undefined;
   private readonly temporaryRoots: string[] = [];
   private readonly dataDir: string;
@@ -1378,6 +1381,7 @@ export class SessionManager {
         prs: this.gitHubPr,
         ...(options.now ? { now: options.now } : {}),
       });
+    this.engineAuth = options.engineAuth;
     this.engineUsageService = options.engineUsageService;
     this.dataDir =
       options.dataDir ??
@@ -5652,6 +5656,11 @@ export class SessionManager {
         },
       });
 
+      // ローカル専用コマンドはモデル認証なしでも完了できる。
+      if (!composed.skipFinishNudge) {
+        this.engineAuth?.record(session.engine, "turn_completed");
+      }
+
       // Advance engine_sessions sync cursor & injected versions on clean completion
       // (preserve injection/rehydration state when an engine-local slash command deferred the preamble)
       session.syncedThroughSeq = completeRes.seq;
@@ -7145,6 +7154,7 @@ export class SessionManager {
         timeoutMs: this.initTimeoutMs,
       });
       phase = undefined;
+      this.engineAuth?.record(engine, "session_new");
 
       const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
         client,
@@ -7282,10 +7292,15 @@ export class SessionManager {
         };
 
     // Layer 1 role profile env hints (Coordinator and read-only `/btw` are strictly read-only)
+    const launch = engineLaunch(
+      engine,
+      { ...this.binaryResolver?.env, ...this.extraEnv },
+      binary,
+      spawnOptions,
+    );
     const roleEnv: NodeJS.ProcessEnv = {
-      ...(this.extraEnv ?? {}),
+      ...launch.env,
       [PROCESS_SCOPE_ENV]: this.processScope,
-      ...binary?.envOverrides,
       ANYPROJECTS_ROLE: role,
       ...(role === "coordinator" || readOnly ? { ANYPROJECTS_READ_ONLY: "1" } : {}),
     };
@@ -7298,14 +7313,7 @@ export class SessionManager {
       (engine === "antigravity" || engine === "grok")
     )
       throw new Error("Engine CLI not installed");
-    if (!specOverride && binary?.commandOverride) {
-      const spec = buildUnresolvedEngineSpawnSpec(engine, spawnOptions);
-      specOverride = {
-        engine,
-        command: binary.commandOverride,
-        args: [...(binary.commandArgs ?? []), ...spec.args],
-      };
-    }
+    if (!specOverride && binary?.commandOverride) specOverride = launch.acp;
     const client = new AcpSessionClient({
       engine,
       cwd,
@@ -7320,6 +7328,7 @@ export class SessionManager {
       autoAllowMcpServers: [ANYPROJECTS_MCP_SERVER_NAME],
       ...(specOverride !== undefined ? { spec: specOverride } : {}),
       env: roleEnv,
+      onRpcAuthRequired: () => this.engineAuth?.record(engine, "rpc_auth_required"),
       onEvent: (event) => {
         if (event.type === "QuotaStatusUpdated") {
           this.engineUsageService?.recordLiveQuotaPools(event.engine, event.pools, "acp_quota");

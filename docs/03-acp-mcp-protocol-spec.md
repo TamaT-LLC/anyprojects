@@ -29,9 +29,16 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 
 ### 1.2 OAuth トークンリフレッシュ競合とエラー分類
 * 同一エンジンの複数 Worker を同時起動する際は、OAuth リフレッシュトークンのローテーション競合を避けるため spawn を 250〜500ms ずつスタッガリングする。
-* `EngineErrorKind` は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError` の5種に正規化する。`AuthExpiredError` 発生時はそのエンジンの新規起動を一時ポーズしてユーザーに再ログイン（例: `agy acp --login` 等）を案内する。
+* `EngineErrorKind` は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError` の5種に正規化する。認証エラー時も新規起動を一時停止しない。
 * ACP リクエストのタイマーが満了した場合は、過去の標準エラー出力にかかわらず `TimeoutError` とする。`session/prompt` の無通信タイムアウトは既定で20分、実効 `effort` が `high`・`xhigh`・`max` の場合は45分とする。`promptTimeoutMs` の明示指定を優先し、0以下で無効化する。`session/update`、ベンダー拡張通知・要求、`quota/status_update` の受信時と、対象スレッドで許可された AnyProjects MCP ツールの呼び出し時に計測をリセットする。承認待ちと同期フォーム入力待ちの間は計測を止め、すべて解決した時点から再び計測する。
 * タイムアウトは可用性エラーとして扱い、Circuit Breaker を開かず、プロンプトを自動再送しない。タイムラインの Retry では失敗したターンのユーザー入力を新しいターンとして送信する。
+
+#### ホスト別・エンジン別の認証状態
+
+* デーモンごとに各エンジンの直近の証拠をメモリで保持する。任意の `EngineUsageSnapshot.auth` の初期状態は `unknown` とする。再確認時は利用量を独立して返し、認証結果を `EngineUsageUpdated` で配信する。ホスト切替時には前のスナップショットを破棄する。利用量の取得は成否とも認証の証拠にしない。
+* バイナリ未解決なら `not_installed`、ターン完了・CLI の認証済み判定・Claude 以外の `session/new` 成功なら `authenticated` とする。Claude は未ログインでもセッションを作成できる。CLI の明確な未ログイン判定や `-32000 Authentication required` などの明確な RPC 認証拒否は `login_required`、認証済みからは `reauth_required` とする。標準エラー出力だけの一致、403 単独、タイムアウト、クラッシュ、設定エラー、解釈不能な結果では直前の状態を維持する。
+* ACP・利用量・認証確認でバイナリ解決規則とプロファイル環境を共有し、各呼び出し側が lease を解放する。`claude auth status` はログイン有無、`codex login status` はログイン判定、`grok whoami --format json` は認証フィールドだけを参照する。明示した `CODEX_HOME` がなければ作成もプローブも行わず、確認不能時の理由に `profile_dir_missing` を返す。Antigravity は保存先の引数を上書きせず、専用の `initialize` → `session/new` 後に即座に閉じる。
+* ログインは接続先ホストの公式 CLI で行う。ホストやコンテナの再作成時はプロファイルと OS の資格情報ストアを引き継ぐ。AnyProjects は他クライアントの認証情報を自動で取り込まず、この画面で秘密を入力させない。アカウント識別情報や認証確認の生出力を配信・永続化しない。
 
 ### 1.3 ACP Form Elicitation（`elicitation/create`, `mode: "form"`）と Alignment vs Delegation 境界
 Claude Code `AskUserQuestion`（`@agentclientprotocol/claude-agent-acp`）、OpenAI Codex `request_user_input` / `request_user_input_async`（`@agentclientprotocol/codex-acp`）、および MCP サーバーのフォーム入力要求は、すべて標準 ACP v1 クライアント要求 `elicitation/create`（`mode: "form"`）として正規化する。

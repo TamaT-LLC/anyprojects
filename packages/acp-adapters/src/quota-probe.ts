@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import {
   type EngineId,
   type EngineQuotaMeter,
@@ -8,6 +8,7 @@ import {
   type EngineQuotaSource,
   inferQuotaPoolModelHint,
 } from "@anyprojects/contracts";
+import type { EngineSpawnStagger } from "./spawn-stagger.js";
 import {
   type EngineSpawnSpec,
   getDefaultEngineSpawnSpec,
@@ -26,6 +27,7 @@ const MAX_CLI_STDERR_BYTES = 16 * 1024;
 
 export interface ExecCliUsageCommandOptions {
   readonly envOverrides?: NodeJS.ProcessEnv;
+  readonly assertCurrent?: (() => void) | undefined;
   readonly timeoutMs: number;
   readonly maxBuffer: number;
   readonly sigkillGraceMs?: number;
@@ -37,27 +39,89 @@ export async function execCliUsageCommand(
   args: readonly string[],
   options: ExecCliUsageCommandOptions,
 ): Promise<{ readonly stdout: string }> {
+  const { stdout } = await execProbeCommand(command, args, options);
+  return { stdout };
+}
+
+interface ProbeOutput {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number;
+}
+
+// プローブの結果を返すと呼び出し側が lease を解放する。シグナル送信だけで
+// 完了させず、子の回収とパイプの close、残ったプロセスグループの処理を待つ。
+function manageProbeChild(child: ChildProcess, graceMs: number) {
+  const group = process.platform !== "win32" && child.pid !== undefined ? -child.pid : undefined;
+  let stopping: Promise<void> | undefined;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const closed = new Promise<void>((resolve) => {
+    child.once("close", () => {
+      clearTimeout(drainTimer);
+      resolve();
+    });
+  });
+
+  const signal = (value: NodeJS.Signals | 0): boolean => {
+    if (child.pid === undefined) return false;
+    try {
+      if (group !== undefined) return process.kill(group, value);
+      return child.exitCode === null && child.signalCode === null && child.kill(value);
+    } catch {
+      return false;
+    }
+  };
+
+  const terminate = async (): Promise<void> => {
+    if (!signal("SIGTERM")) return closed;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const escalated = new Promise<void>((resolve) => {
+      killTimer = setTimeout(() => {
+        signal("SIGKILL");
+        resolve();
+      }, graceMs);
+    });
+    await closed;
+    // stdio を継承しない子孫が残っている場合も猶予期間を守る。
+    if (signal(0)) await escalated;
+    else clearTimeout(killTimer);
+  };
+  const stop = () => {
+    stopping ??= terminate();
+    return stopping;
+  };
+
+  child.once("exit", () => {
+    // 親が先に終了した場合も stdout/stderr を継承した子孫を回収する。
+    void stop();
+    drainTimer = setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }, graceMs + 250);
+    drainTimer.unref();
+  });
+  return stop;
+}
+
+export async function execProbeCommand(
+  command: string,
+  args: readonly string[],
+  options: ExecCliUsageCommandOptions & { readonly statusOnly?: boolean },
+): Promise<ProbeOutput> {
   const sigkillGraceMs = options.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
   const useProcessGroup = process.platform !== "win32";
-  return new Promise<{ readonly stdout: string }>((resolveExec, rejectExec) => {
+  return new Promise<ProbeOutput>((resolveExec, rejectExec) => {
     let settled = false;
-    let terminating = false;
     let stdoutBytes = 0;
     let stderrBytes = 0;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    let postExitDrainTimer: ReturnType<typeof setTimeout> | undefined;
-    let leaderExit: {
-      readonly code: number | null;
-      readonly signal: NodeJS.Signals | null;
-    } | null = null;
-
     const bin =
       process.platform === "win32"
         ? resolveWindowsCommand(command)
         : { command, args: [], env: undefined };
     if (!bin) throw new Error(`Executable not found: ${command}`);
+    options.assertCurrent?.();
     const child = spawn(bin.command, [...bin.args, ...args], {
       windowsHide: true,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
@@ -66,91 +130,34 @@ export async function execCliUsageCommand(
       ...(useProcessGroup ? { detached: true } : {}),
     });
 
-    const isAlive = (): boolean => child.exitCode === null && child.signalCode === null;
+    const stop = manageProbeChild(child, sigkillGraceMs);
 
-    const isGroupAlive = (): boolean => {
-      if (!useProcessGroup || child.pid === undefined) {
-        return isAlive();
-      }
-      try {
-        process.kill(-child.pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
-    const clearKillTimerIfDone = (): void => {
-      if (killTimer !== undefined && !isGroupAlive()) {
-        clearTimeout(killTimer);
-        killTimer = undefined;
-      }
-    };
-
-    const sendSignal = (signal: "SIGTERM" | "SIGKILL"): void => {
-      if (useProcessGroup && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, signal);
-          return;
-        } catch {
-          if (!isAlive()) {
-            return;
-          }
-        }
-      }
-      try {
-        child.kill(signal);
-      } catch {
-        // Process already exited.
-      }
-    };
-
-    const clearPostExitDrainTimer = (): void => {
-      if (postExitDrainTimer !== undefined) {
-        clearTimeout(postExitDrainTimer);
-        postExitDrainTimer = undefined;
-      }
-    };
-
-    const terminate = (): void => {
-      if (terminating || !isGroupAlive()) {
-        return;
-      }
-      terminating = true;
-      sendSignal("SIGTERM");
-      if (isGroupAlive()) {
-        killTimer = setTimeout(() => {
-          killTimer = undefined;
-          if (isGroupAlive()) {
-            sendSignal("SIGKILL");
-          }
-        }, sigkillGraceMs);
-        killTimer.unref();
-      }
-    };
-
-    const finishOk = (stdout: string): void => {
+    const finishOk = (stdout: string, stderr: string, code: number): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
-      clearPostExitDrainTimer();
-      resolveExec({ stdout });
+      void stop().then(() => resolveExec({ stdout, stderr, code }));
     };
 
     const finishErr = (err: Error): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
-      clearPostExitDrainTimer();
-      rejectExec(err);
+      void stop().then(() => rejectExec(err));
     };
 
     const settleFromExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-      clearPostExitDrainTimer();
-      clearKillTimerIfDone();
       if (settled) return;
-      if (code === 0 && signal === null) {
-        finishOk(Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"));
+      if ((code === 0 || (options.statusOnly && code === 1)) && signal === null) {
+        finishOk(
+          Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"),
+          options.statusOnly ? Buffer.concat(stderrChunks, stderrBytes).toString("utf8") : "",
+          code,
+        );
+        return;
+      }
+      if (options.statusOnly) {
+        finishErr(new Error("Status check failed"));
         return;
       }
       const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
@@ -164,7 +171,6 @@ export async function execCliUsageCommand(
     };
 
     const timeoutTimer = setTimeout(() => {
-      terminate();
       finishErr(new Error(`${command} ${args.join(" ")} timed out after ${options.timeoutMs}ms`));
     }, options.timeoutMs);
     timeoutTimer.unref();
@@ -173,7 +179,6 @@ export async function execCliUsageCommand(
       if (settled) return;
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > options.maxBuffer) {
-        terminate();
         finishErr(
           new Error(
             `${command} ${args.join(" ")} stdout exceeded maxBuffer (${options.maxBuffer} bytes)`,
@@ -192,34 +197,8 @@ export async function execCliUsageCommand(
       stderrBytes += slice.byteLength;
     });
 
-    child.once("exit", (code, signal) => {
-      leaderExit = { code, signal };
-      clearKillTimerIfDone();
-      if (settled) return;
-      // Reap any leftover process-group descendants (e.g. `agy` background MCP servers)
-      // that inherited stdout/stderr pipe descriptors so `close` is not held open until timeout.
-      if (isGroupAlive()) {
-        terminate();
-      }
-      if (postExitDrainTimer === undefined) {
-        postExitDrainTimer = setTimeout(() => {
-          postExitDrainTimer = undefined;
-          child.stdout.destroy();
-          child.stderr.destroy();
-          settleFromExit(code, signal);
-        }, sigkillGraceMs + 250);
-        postExitDrainTimer.unref();
-      }
-    });
-
-    child.once("error", (err) => {
-      terminate();
-      finishErr(err);
-    });
-
-    child.once("close", (code, signal) => {
-      settleFromExit(leaderExit ? leaderExit.code : code, leaderExit ? leaderExit.signal : signal);
-    });
+    child.once("error", finishErr);
+    child.once("close", settleFromExit);
   });
 }
 
@@ -697,17 +676,37 @@ export function extractTurnUsageMeta(
   return [];
 }
 
+interface QuotaLaunchOptions {
+  readonly cli?: EngineSpawnSpec;
+  readonly assertCurrent?: (() => void) | undefined;
+  readonly cwd?: string;
+}
+
+function readCliUsage(
+  command: string,
+  timeoutMs: number,
+  sigkillGraceMs: number,
+  options?: QuotaLaunchOptions,
+) {
+  const cli = options?.cli;
+  return execCliUsageCommand(cli?.command ?? command, [...(cli?.args ?? []), "usage", "--json"], {
+    timeoutMs,
+    maxBuffer: (command === "agy" ? 512 : 256) * 1024,
+    sigkillGraceMs,
+    assertCurrent: options?.assertCurrent,
+    ...(cli?.env ? { envOverrides: cli.env } : {}),
+    ...(options?.cwd ? { cwd: options.cwd } : {}),
+  });
+}
+
 async function probeGrokCliQuota(
   timeoutMs: number,
   sigkillGraceMs = DEFAULT_CLI_SIGKILL_GRACE_MS,
+  options?: QuotaLaunchOptions,
 ): Promise<EngineQuotaProbeResult> {
   const fetchedAt = Date.now();
   try {
-    const { stdout } = await execCliUsageCommand("grok", ["usage", "--json"], {
-      timeoutMs,
-      maxBuffer: 256 * 1024,
-      sigkillGraceMs,
-    });
+    const { stdout } = await readCliUsage("grok", timeoutMs, sigkillGraceMs, options);
     const parsed = parseGrokUsageJson(stdout);
     if (!parsed) {
       return {
@@ -743,15 +742,15 @@ async function probeGrokCliQuota(
 
 async function probeAcpEngineQuota(
   engine: Exclude<EngineId, "grok">,
-  options?: {
+  options?: QuotaLaunchOptions & {
     readonly spec?: EngineSpawnSpec;
-    readonly cwd?: string;
     readonly timeoutMs?: number;
     readonly maxStdoutLineLength?: number;
+    readonly sigkillGraceMs?: number;
   },
 ): Promise<EngineQuotaProbeResult> {
   const baseSpec = options?.spec
-    ? resolveEngineSpawnSpec(options.spec)
+    ? resolveEngineSpawnSpec(options.spec, options.spec.env)
     : getDefaultEngineSpawnSpec(engine);
   const spec: EngineSpawnSpec =
     options?.spec === undefined &&
@@ -773,6 +772,7 @@ async function probeAcpEngineQuota(
     let latestNotifiedPools: readonly EngineQuotaPool[] = [];
     let detectedPlanLabel: string | null = null;
 
+    options?.assertCurrent?.();
     const child = spawn(spec.command, [...spec.args], {
       windowsHide: true,
       cwd,
@@ -781,37 +781,7 @@ async function probeAcpEngineQuota(
       ...(useProcessGroup ? { detached: true } : {}),
     });
 
-    const isLeaderAlive = (): boolean => child.exitCode === null && child.signalCode === null;
-
-    const isGroupAlive = (): boolean => {
-      if (!useProcessGroup || child.pid === undefined) {
-        return isLeaderAlive();
-      }
-      try {
-        process.kill(-child.pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
-    const sendProbeSignal = (signal: "SIGTERM" | "SIGKILL"): void => {
-      if (useProcessGroup && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, signal);
-          return;
-        } catch {
-          if (!isLeaderAlive()) {
-            return;
-          }
-        }
-      }
-      try {
-        child.kill(signal);
-      } catch {
-        // Process already exited.
-      }
-    };
+    const stop = manageProbeChild(child, options?.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS);
 
     const stderrChunks: string[] = [];
     child.stderr.setEncoding("utf8");
@@ -838,23 +808,7 @@ async function probeAcpEngineQuota(
       clearTimeout(timer);
       detachStdout?.();
       detachStdout = undefined;
-      if (isGroupAlive()) {
-        sendProbeSignal("SIGTERM");
-        if (isGroupAlive()) {
-          const killTimer = setTimeout(() => {
-            if (isGroupAlive()) {
-              sendProbeSignal("SIGKILL");
-            }
-          }, 1_500);
-          killTimer.unref();
-          child.once("exit", () => {
-            if (!isGroupAlive()) {
-              clearTimeout(killTimer);
-            }
-          });
-        }
-      }
-      resolveProbe(result);
+      void stop().then(() => resolveProbe(result));
     };
 
     child.stdin.on("error", (err) => {
@@ -1083,14 +1037,11 @@ async function probeAcpEngineQuota(
 async function probeAntigravityCliQuota(
   timeoutMs: number,
   sigkillGraceMs = DEFAULT_CLI_SIGKILL_GRACE_MS,
+  options?: QuotaLaunchOptions,
 ): Promise<EngineQuotaProbeResult> {
   const fetchedAt = Date.now();
   try {
-    const { stdout } = await execCliUsageCommand("agy", ["usage", "--json"], {
-      timeoutMs,
-      maxBuffer: 512 * 1024,
-      sigkillGraceMs,
-    });
+    const { stdout } = await readCliUsage("agy", timeoutMs, sigkillGraceMs, options);
     const parsed = parseAgyUsageJson(stdout);
     if (!parsed) {
       return {
@@ -1129,22 +1080,27 @@ async function probeAntigravityCliQuota(
  */
 export async function probeEngineQuota(
   engine: EngineId,
-  options?: {
+  options?: QuotaLaunchOptions & {
     readonly spec?: EngineSpawnSpec;
-    readonly cwd?: string;
     readonly timeoutMs?: number;
     readonly sigkillGraceMs?: number;
     readonly shouldAbortFallback?: () => boolean;
+    readonly spawnStagger?: EngineSpawnStagger;
   },
 ): Promise<EngineQuotaProbeResult> {
   const sigkillGraceMs = options?.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
   if (engine === "grok") {
-    return probeGrokCliQuota(options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS, sigkillGraceMs);
+    return probeGrokCliQuota(
+      options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
+      sigkillGraceMs,
+      options,
+    );
   }
   if (engine === "antigravity") {
     const cliResult = await probeAntigravityCliQuota(
       options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
       sigkillGraceMs,
+      options,
     );
     if (cliResult.ok && cliResult.pools.length > 0) {
       return cliResult;
@@ -1153,6 +1109,10 @@ export async function probeEngineQuota(
       return cliResult;
     }
     // Fall back to ACP tier detection when `agy usage --json` is unavailable or returns no groups.
+    if (options?.spawnStagger) {
+      await options.spawnStagger.waitTurn(engine);
+      if (options.shouldAbortFallback?.()) return cliResult;
+    }
     const acpResult = await probeAcpEngineQuota("antigravity", options);
     return acpResult.ok ? acpResult : cliResult;
   }

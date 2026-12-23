@@ -63,7 +63,33 @@ export interface EngineUsageEntry {
   readonly consumption: EngineConsumptionSummary;
 }
 
+export type EngineAuthState =
+  | "not_installed"
+  | "login_required"
+  | "authenticated"
+  | "reauth_required"
+  | "unknown";
+
+export interface EngineAuthStatus {
+  readonly state: EngineAuthState;
+  readonly reason:
+    | "unchecked"
+    | "binary_unresolved"
+    | "profile_dir_missing"
+    | "status_authenticated"
+    | "status_logged_out"
+    | "session_new"
+    | "turn_completed"
+    | "rpc_auth_required";
+  readonly nextAction: "install" | "login" | "check_profile" | "refresh" | "none";
+  readonly profilePath: string;
+  readonly retention: "persist_profile_and_credential_store";
+  readonly importsOtherClients: false;
+  readonly checking: boolean;
+}
+
 export interface EngineUsageSnapshot {
+  readonly auth?: Readonly<Record<EngineId, EngineAuthStatus>>;
   readonly updatedAt: number;
   readonly refreshingEngines: readonly EngineId[];
   readonly engines: Readonly<Record<EngineId, EngineUsageEntry>>;

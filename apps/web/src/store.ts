@@ -3153,7 +3153,7 @@ export function createWorkspaceStore(
     pinnedDiffThreadId = null;
   }
 
-  function setEngineUsage(usage: EngineUsageSnapshot): void {
+  function setEngineUsage(usage: EngineUsageSnapshot | null): void {
     setState("engineUsage", reconcile(usage, { merge: false }));
   }
 

@@ -1,0 +1,106 @@
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve, sep } from "node:path";
+import {
+  buildUnresolvedEngineSpawnSpec,
+  type EngineSpawnOptions,
+  type EngineSpawnSpec,
+  type EngineSpawnStagger,
+  probeEngineQuota,
+} from "@anyprojects/acp-adapters";
+import type { EngineId } from "@anyprojects/contracts";
+import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
+
+export function engineProfile(engine: EngineId, env: NodeJS.ProcessEnv) {
+  const home = resolve((process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir());
+  const key =
+    engine === "claude" ? "CLAUDE_CONFIG_DIR" : engine === "codex" ? "CODEX_HOME" : undefined;
+  const explicit = key && env[key];
+  const path = explicit
+    ? resolve(explicit)
+    : join(home, engine === "antigravity" ? ".gemini/antigravity-cli" : `.${engine}`);
+  return {
+    path,
+    displayPath:
+      path === home ? "~" : path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path,
+    overrides: key && explicit ? { [key]: path } : {},
+  };
+}
+
+// lease はセッションまたは各プローブが所有する。shim の実体への置換は行わない。
+export function engineLaunch(
+  engine: EngineId,
+  env: NodeJS.ProcessEnv,
+  lease?: BinaryLease,
+  options?: EngineSpawnOptions,
+) {
+  const base = buildUnresolvedEngineSpawnSpec(engine, options);
+  const acp: EngineSpawnSpec = lease?.commandOverride
+    ? {
+        engine,
+        command: lease.commandOverride,
+        args: [...(lease.commandArgs ?? []), ...base.args],
+      }
+    : base;
+  return {
+    acp,
+    env: { ...env, ...engineProfile(engine, env).overrides, ...lease?.envOverrides },
+  };
+}
+
+export interface ProbeContext {
+  readonly resolver: EngineBinaryResolver;
+  readonly stagger: EngineSpawnStagger;
+  readonly cwd: string;
+  readonly timeoutMs?: number;
+  readonly shimPath?: string | undefined;
+}
+
+export async function missingCodexProfile(engine: EngineId, env: NodeJS.ProcessEnv) {
+  if (engine !== "codex" || !env["CODEX_HOME"]) return false;
+  try {
+    return !(await stat(engineProfile(engine, env).path)).isDirectory();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw err;
+  }
+}
+
+export async function probeResolvedQuota(
+  engine: EngineId,
+  context: ProbeContext,
+  isBusy: () => boolean,
+) {
+  const { resolver, cwd, stagger } = context;
+  try {
+    if (await missingCodexProfile(engine, resolver.env)) throw new Error();
+    const lease = await resolver.resolveForSession(engine, { cwd });
+    try {
+      if (lease.source === "unresolved") throw new Error();
+      const { acp, env } = engineLaunch(engine, resolver.env, lease);
+      await stagger.waitTurn(engine);
+      if (isBusy()) throw new Error();
+      const result = await probeEngineQuota(engine, {
+        cwd,
+        spec: {
+          ...acp,
+          env,
+          args:
+            engine === "antigravity"
+              ? [...acp.args, "--include-default-customizations=false"]
+              : acp.args,
+        },
+        cli: { engine, command: acp.command, args: lease.commandArgs ?? [], env },
+        assertCurrent: lease.assertCurrent,
+        shouldAbortFallback: isBusy,
+        spawnStagger: stagger,
+      });
+      if (result.ok) return result;
+    } finally {
+      lease.release();
+    }
+  } catch {
+    // CLI の stderr、RPC 本文、実行パスを利用量のエラーに含めない。
+  }
+  throw new Error("Quota probe failed");
+}

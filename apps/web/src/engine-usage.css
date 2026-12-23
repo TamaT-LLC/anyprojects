@@ -473,3 +473,60 @@
 .ap-model-quota[data-tone="limited"] {
   color: #fb7185;
 }
+
+.ap-auth {
+  color: #a1a1aa;
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.ap-auth summary {
+  cursor: pointer;
+  list-style: revert;
+}
+
+.ap-auth summary:hover {
+  color: #e4e4e7;
+}
+
+.ap-auth code {
+  display: block;
+  margin-top: 6px;
+  color: #e4e4e7;
+}
+
+.ap-auth p {
+  margin: 4px 0 0;
+}
+
+.ap-auth-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  background: #27272a;
+  color: #d4d4d8;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.ap-auth-badge[data-auth-state="authenticated"] {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.ap-auth-badge:is([data-auth-state="login_required"], [data-auth-state="reauth_required"]) {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.ap-usage-host {
+  font-size: 11px;
+  color: #a1a1aa;
+  overflow-wrap: anywhere;
+}
+
+.ap-auth summary .ap-auth-badge {
+  margin-right: 8px;
+}

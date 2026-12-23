@@ -9,6 +9,7 @@ import {
   type Elicitation,
   type EngineCircuitStatus,
   type EngineId,
+  type EngineUsageSnapshot,
   type ExecutionPlan,
   type ExecutionPlanNode,
   type IntegrationTrain,
@@ -360,6 +361,7 @@ export interface RightInspectorProps {
   readonly canUpdateThreadPermissionMode?: boolean | undefined;
   readonly worktreesByThread?: Readonly<Record<string, ThreadWorktreeInfo>> | undefined;
   readonly onReconnect: () => void;
+  readonly engineAuth?: EngineUsageSnapshot["auth"];
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
   readonly onRequestDiff: () => void;
   readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
@@ -1329,6 +1331,7 @@ export function RightInspector(props: RightInspectorProps) {
                     engineCircuits={props.engineCircuits}
                     circuitNowMs={props.circuitNowMs}
                     onReconnect={props.onReconnect}
+                    engineAuth={props.engineAuth}
                     onOpenUsage={props.onOpenUsage}
                   />
                 </Suspense>

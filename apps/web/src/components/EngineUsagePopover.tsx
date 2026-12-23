@@ -2,6 +2,7 @@ import {
   ALL_ENGINE_IDS,
   computeRemainingPercent,
   ENGINE_QUOTA_WARNING_USED_PERCENT,
+  type EngineAuthStatus,
   type EngineCircuitStatus,
   type EngineId,
   type EngineQuotaMeter,
@@ -23,6 +24,7 @@ import {
 } from "../engine-usage.js";
 import { t as tr } from "../i18n/index.js";
 import { dismissSheet } from "../motion.js";
+import { EngineAuthDetails } from "./EngineAuth.js";
 import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
@@ -48,6 +50,7 @@ export function formatConsumptionSummary(c: EngineUsageEntry["consumption"] | un
 }
 
 export interface EngineUsagePopoverProps {
+  readonly hostName?: string | undefined;
   readonly anchor: HTMLElement | null;
   readonly usage: EngineUsageSnapshot | null;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
@@ -173,6 +176,7 @@ function BalanceMeterRow(props: {
 
 function EngineUsageCard(props: {
   readonly engine: EngineId;
+  readonly auth: EngineAuthStatus | undefined;
   readonly entry: EngineUsageEntry | undefined;
   readonly circuit: EngineCircuitStatus | undefined;
   readonly refreshing: boolean;
@@ -282,6 +286,9 @@ function EngineUsageCard(props: {
         </div>
       </div>
 
+      <Show when={props.auth}>
+        {(auth) => <EngineAuthDetails engine={props.engine} auth={auth()} />}
+      </Show>
       <Show when={circuitResetNote()}>
         {(note) => <p class="ap-usage-circuit-note">{note()}</p>}
       </Show>
@@ -365,7 +372,9 @@ function EngineUsageCard(props: {
 
 export function EngineUsagePopover(props: EngineUsagePopoverProps) {
   let dialog!: HTMLDialogElement;
-  const isRefreshing = () => (props.usage?.refreshingEngines.length ?? 0) > 0;
+  const isRefreshing = () =>
+    (props.usage?.refreshingEngines.length ?? 0) > 0 ||
+    ALL_ENGINE_IDS.some((id) => props.usage?.auth?.[id]?.checking);
 
   onMount(() => {
     const place = () => {
@@ -457,8 +466,9 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
             <button
               type="button"
               class="ap-icon"
-              aria-label={tr("Refresh engine usage")}
-              title={tr("Refresh provider quotas")}
+              aria-label={tr("Refresh usage and sign-in status")}
+              data-refresh-engine-usage=""
+              title={tr("Refresh usage and sign-in status")}
               disabled={!props.isConnected || isRefreshing()}
               onClick={() => props.onRefresh()}
             >
@@ -478,10 +488,14 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
       </header>
 
       <div class="ap-usage-list ap-scroll">
+        <Show when={props.hostName}>
+          {(name) => <div class="ap-usage-host">{tr("Connected host: {p0}", { p0: name() })}</div>}
+        </Show>
         <For each={ALL_ENGINE_IDS}>
           {(engineId) => (
             <EngineUsageCard
               engine={engineId}
+              auth={props.usage?.auth?.[engineId]}
               entry={props.usage?.engines[engineId]}
               circuit={props.engineCircuits[engineId]}
               refreshing={props.usage?.refreshingEngines.includes(engineId) ?? false}

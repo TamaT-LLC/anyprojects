@@ -12,6 +12,7 @@ import {
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   type EngineCircuitStatus,
   type EngineId,
+  type EngineUsageSnapshot,
   isPermissionMode,
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
   type MaxRepairAttempts,
@@ -33,6 +34,7 @@ import { createEffect, createMemo, createSignal, For, Index, on, Show } from "so
 import { getUpdateBridge } from "../desktop-bridge.js";
 import { t as tr } from "../i18n/index.js";
 import type { ConnectionStatus } from "../ws-client.js";
+import { EngineAuthBadge } from "./EngineAuth.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import {
@@ -922,6 +924,7 @@ export function SettingsTelemetrySections(props: {
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly circuitNowMs?: number | undefined;
   readonly onReconnect: () => void;
+  readonly engineAuth?: EngineUsageSnapshot["auth"];
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
 }) {
   const statusBadgeClass = () => {
@@ -1142,11 +1145,14 @@ export function SettingsTelemetrySections(props: {
                   <div
                     data-circuit-engine={engineId}
                     data-circuit-state={circuitState()}
-                    class="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
+                    class="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
                   >
                     <span class="truncate text-xs text-zinc-300">
                       {ENGINE_META[engineId].label}
                     </span>
+                    <Show when={props.engineAuth?.[engineId]}>
+                      {(auth) => <EngineAuthBadge auth={auth()} />}
+                    </Show>
                     <span
                       title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
                       class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${circuitPillClass(

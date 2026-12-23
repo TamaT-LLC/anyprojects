@@ -450,6 +450,21 @@ const AUTH_PATTERNS: readonly RegExp[] = [
   /\bxai\b.*\b(?:auth|api[_\s-]?key|unauthorized|token|login)\b/i,
 ];
 
+function isRpcAuthRequired(code: number, message: string, data: unknown): boolean {
+  if (code === 401) return true;
+  if (
+    isRecord(data) &&
+    (data["kind"] === "AuthExpiredError" || data["name"] === "AuthExpiredError")
+  )
+    return true;
+  return (
+    (code === -32000 || code === 403) &&
+    /^(?:auth(?:entication)?[ _-](?:required|expired)|unauthenticated|not logged in|login required|token expired|invalid_grant)\b/i.test(
+      message.trim(),
+    )
+  );
+}
+
 const CRASH_PATTERNS: readonly RegExp[] = [
   /\bENOENT\b/,
   /\bEACCES\b/,
@@ -703,6 +718,7 @@ export interface AcpSessionClientOptions {
   readonly defaultRequestTimeoutMs?: number;
   readonly maxStdoutLineLength?: number;
   readonly autoAllowMcpServers?: readonly string[];
+  readonly onRpcAuthRequired?: () => void;
   readonly onEvent?: (event: AcpSessionEvent) => void;
   readonly onError?: (error: AcpEngineError) => void;
 }
@@ -1204,6 +1220,7 @@ export class AcpSessionClient {
   private readonly autoAllowMcpServers: readonly string[];
   private readonly diagnostics: DiagnosticRingBuffer;
 
+  private readonly onRpcAuthRequired: (() => void) | undefined;
   private readonly eventListeners = new Set<(event: AcpSessionEvent) => void>();
   private singleEventListener: ((event: AcpSessionEvent) => void) | null = null;
   private readonly errorListeners = new Set<(error: AcpEngineError) => void>();
@@ -1257,6 +1274,7 @@ export class AcpSessionClient {
       ? resolveEngineSpawnSpec(options.spec, searchEnv)
       : buildEngineSpawnSpec(options.engine, options.spawnOptions, searchEnv);
     this.env = { ...process.env, ...options.env, ...this.spec.env };
+    this.onRpcAuthRequired = options.onRpcAuthRequired;
     this.spawner = options.spawner ?? defaultProcessSpawner;
     this.spawnStagger = options.spawnStagger;
     this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.2.1" };
@@ -2702,6 +2720,29 @@ export class AcpSessionClient {
           typeof errObj["message"] === "string"
             ? errObj["message"]
             : `ACP JSON-RPC error in ${pending.method}`;
+        // stderr を含む一般のエラー分類は認証の証拠にしない。quota の RPC も対象外。
+        if (
+          rpcCode !== undefined &&
+          [
+            "initialize",
+            "session/new",
+            "session/load",
+            "session/resume",
+            "session/fork",
+            "session/prompt",
+          ].includes(pending.method) &&
+          isRpcAuthRequired(rpcCode, rpcMessage, errObj["data"])
+        ) {
+          pending.reject(
+            new AuthExpiredError({
+              engine: this.engine,
+              rpcCode,
+              message: "Authentication required",
+            }),
+          );
+          this.onRpcAuthRequired?.();
+          return;
+        }
         pending.reject(
           classifyAcpError({
             engine: this.engine,

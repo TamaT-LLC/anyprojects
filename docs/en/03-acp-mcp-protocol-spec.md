@@ -29,9 +29,16 @@ Always line-filter ACP child `stdout` before passing it to `@agentclientprotocol
 
 ### 1.2 OAuth refresh races and error classification
 * Stagger concurrent same-engine Worker launches by 250–500 ms to avoid refresh token rotation races.
-* Normalize `EngineErrorKind` to `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError`. On `AuthExpiredError` pause new launches for that engine and suggest signing in again, e.g. `agy acp --login`.
+* Normalize `EngineErrorKind` to `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError`. Authentication errors do not pause new launches.
 * Classify ACP request timer expiry as `TimeoutError` regardless of previous stderr. Default `session/prompt` inactivity timeout is 20 minutes, or 45 minutes when the effective `effort` is `high`, `xhigh`, or `max`. An explicit `promptTimeoutMs` takes precedence. Nonpositive values disable the timer. Reset it on `session/update`, vendor extension notifications and requests, `quota/status_update`, and authorized AnyProjects MCP tool calls from the corresponding thread. Pause during approvals and synchronous form input and restart measurement once all resolve.
 * Treat timeout as an availability error without opening the Circuit Breaker or resending prompts. Timeline Retry submits the failed turn's user input as a new turn.
+
+#### Host and engine sign-in status
+
+* Each daemon holds the latest evidence per engine in memory. The optional `EngineUsageSnapshot.auth` starts at `unknown`. Refresh returns usage independently and publishes status through `EngineUsageUpdated`. Switching hosts clears the previous snapshot. Quota success and failure never count as authentication evidence.
+* An unresolved binary means `not_installed`. A completed turn, a positive CLI status, or a successful non-Claude `session/new` means `authenticated`. Claude can create a session before sign-in. Explicit logged-out status or an unambiguous RPC rejection such as `-32000 Authentication required` means `login_required`, or `reauth_required` after authentication. Stderr alone, bare 403, timeouts, crashes, configuration errors and ambiguous results preserve the last state.
+* ACP, usage and status probes share the resolver lease rules and profile environment. Each caller releases its lease. Read only the sign-in flag from `claude auth status`, the result of `codex login status`, or the authentication fields from `grok whoami --format json`. If an explicit `CODEX_HOME` is missing, skip creation and probing and report `profile_dir_missing` for an unknown state. Antigravity uses a dedicated `initialize` and `session/new` pair, then closes immediately without overriding directory flags.
+* Sign in with the official CLI on the selected host. Preserve the profile and OS credential store when rebuilding a host or container. AnyProjects does not import other clients’ credentials, collect secrets here, or publish or persist account identifiers or raw status output.
 
 ### 1.3 ACP Form Elicitation (`elicitation/create`, `mode: "form"`) and the alignment/delegation boundary
 Normalize Claude Code `AskUserQuestion` (`@agentclientprotocol/claude-agent-acp`), OpenAI Codex `request_user_input` / `request_user_input_async` (`@agentclientprotocol/codex-acp`) and MCP server forms to standard ACP v1 client request **`elicitation/create` (`mode: "form"`)**.

@@ -1382,6 +1382,7 @@ export function App() {
               pendingDraftSettlements.delete(cmdId);
             }
           }
+          setUsagePopoverAnchor(null);
           store.resetForHostSwitch();
           mediaSession.disposeAll();
           releaseSharedShikiResources({ clearCache: true });
@@ -1498,6 +1499,7 @@ export function App() {
           pendingDraftSettlements.delete(cmdId);
         }
       }
+      setUsagePopoverAnchor(null);
       store.resetForHostSwitch();
       mediaSession.disposeAll();
       releaseSharedShikiResources({ clearCache: true });
@@ -2690,6 +2692,18 @@ export function App() {
       store.circuitNowMs(),
     ),
   );
+  const usageHostName = () => {
+    const name =
+      mobileHosts().find((host) => host.hostId === mobileActiveHostId())?.hostName ??
+      desktopHostsSnapshot()?.endpoint.hostName;
+    if (name || !wsClient) return name;
+    try {
+      // ブラウザ単体では接続 URL のホスト部分だけを使い、認証用クエリを表示しない。
+      return new URL(wsClient.wsUrl).host;
+    } catch {
+      return undefined;
+    }
+  };
   const openUsagePopover = (anchor: HTMLElement) => {
     setUsagePopoverAnchor(anchor);
     if (isConnected()) {
@@ -4251,6 +4265,7 @@ export function App() {
               visible={panels.right()}
               onClose={panels.close}
               onOpenUsage={openUsagePopover}
+              engineAuth={store.state.engineUsage?.auth}
               activity={activity()}
               onSelectArena={handleSelectArena}
               onAcceptFailover={handleAcceptFailover}
@@ -4548,6 +4563,7 @@ export function App() {
           <Show when={usagePopoverAnchor()}>
             {(anchor) => (
               <EngineUsagePopover
+                hostName={usageHostName()}
                 anchor={anchor()}
                 usage={store.state.engineUsage}
                 engineCircuits={store.state.engineCircuits}

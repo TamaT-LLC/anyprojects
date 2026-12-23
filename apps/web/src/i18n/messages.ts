@@ -1278,6 +1278,25 @@ export const en = {
   "Engine availability": "Engine availability",
   "Engine overloaded": "Engine overloaded",
   "Engine selection for new workers": "Engine selection for new workers",
+  "Not installed": "Not installed",
+  "Sign-in required": "Sign-in required",
+  Authenticated: "Authenticated",
+  "Sign in again": "Sign in again",
+  "Unable to verify": "Unable to verify",
+  "Profile storage": "Profile storage",
+  "Sign in with the official Grok CLI on this host, then refresh.":
+    "Sign in with the official Grok CLI on this host, then refresh.",
+  "Run {p0} on this host, then refresh.": "Run {p0} on this host, then refresh.",
+  "Install the CLI on this host and check its path.":
+    "Install the CLI on this host and check its path.",
+  "CODEX_HOME is missing. Check the directory on this host.":
+    "CODEX_HOME is missing. Check the directory on this host.",
+  "Check the CLI settings on this host and refresh.":
+    "Check the CLI settings on this host and refresh.",
+  "When rebuilding the host or container, preserve this profile and the OS credential store. AnyProjects never imports credentials from other clients.":
+    "When rebuilding the host or container, preserve this profile and the OS credential store. AnyProjects never imports credentials from other clients.",
+  "Connected host: {p0}": "Connected host: {p0}",
+  "Refresh usage and sign-in status": "Refresh usage and sign-in status",
   "Engine usage": "Engine usage",
   "Engine usage ({p0})": "Engine usage ({p0})",
   Engines: "Engines",
@@ -1579,8 +1598,6 @@ export const en = {
   "Reconnect to manage chats and projects.": "Reconnect to manage chats and projects.",
   Redacted: "Redacted",
   "Refine an idea": "Refine an idea",
-  "Refresh engine usage": "Refresh engine usage",
-  "Refresh provider quotas": "Refresh provider quotas",
   Reminders: "Reminders",
   Remote: "Remote",
   "Remote Access": "Remote Access",
@@ -3293,6 +3310,25 @@ export const ja = {
   "Engine availability": "エンジンの利用状況",
   "Engine overloaded": "エンジンが混雑しています",
   "Engine selection for new workers": "新規 Worker のエンジン選択",
+  "Not installed": "未導入",
+  "Sign-in required": "要ログイン",
+  Authenticated: "認証済み",
+  "Sign in again": "再認証が必要",
+  "Unable to verify": "確認不能",
+  "Profile storage": "プロファイルの保存先",
+  "Sign in with the official Grok CLI on this host, then refresh.":
+    "このホストの公式 Grok CLI でログイン後、再確認してください。",
+  "Run {p0} on this host, then refresh.": "このホストで {p0} を実行後、再確認してください。",
+  "Install the CLI on this host and check its path.":
+    "このホストに CLI をインストールし、パスを確認してください。",
+  "CODEX_HOME is missing. Check the directory on this host.":
+    "CODEX_HOME の保存先がありません。このホストの設定を確認してください。",
+  "Check the CLI settings on this host and refresh.":
+    "このホストの CLI 設定を確認してから、更新ボタンを押してください。",
+  "When rebuilding the host or container, preserve this profile and the OS credential store. AnyProjects never imports credentials from other clients.":
+    "ホストやコンテナを再作成する際は、このプロファイルと OS の資格情報ストアを引き継いでください。AnyProjects は他のクライアントから認証情報を自動で取り込みません。",
+  "Connected host: {p0}": "接続先ホスト：{p0}",
+  "Refresh usage and sign-in status": "使用量と認証状態を再確認",
   "Engine usage": "エンジン使用量",
   "Engine usage ({p0})": "エンジン使用量（{p0}）",
   Engines: "エンジン",
@@ -3596,8 +3632,6 @@ export const ja = {
     "チャットやプロジェクトを管理するには再接続してください。",
   Redacted: "内容を非表示",
   "Refine an idea": "返ってきた案を絞り込む",
-  "Refresh engine usage": "エンジン使用量を更新",
-  "Refresh provider quotas": "提供元の利用枠を更新",
   Reminders: "リマインダー",
   Remote: "リモート",
   "Remote Access": "リモート接続",
