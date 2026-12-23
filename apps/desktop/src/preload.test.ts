@@ -125,6 +125,19 @@ describe("preload desktop bridge", () => {
     fake.setNextResult({ hosts: [], activeHostId: "local", endpoint: {}, snapshotSeq: 1 });
     await bridge.getHosts();
     await bridge.selectHost("host_1");
+    for (const action of [
+      "getLocalWsToken",
+      "getHostEndpoint",
+      "connectHost",
+      "disconnectHost",
+      "reconnectHost",
+    ] as const) {
+      await bridge[action]("host_1");
+      expect(fake.invoked.at(-1)).toEqual({
+        channel: DESKTOP_IPC_CHANNELS[action],
+        args: ["host_1"],
+      });
+    }
     await bridge.upsertHost({
       name: "Mini",
       transport: { kind: "ws", wsUrl: "wss://mini.tail.ts.net/ws" },

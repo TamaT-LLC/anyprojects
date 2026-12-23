@@ -105,6 +105,7 @@ export interface DesktopHostStoreOptions {
 }
 
 export interface ResolvedHostCredentials {
+  readonly credentialState: "none" | "ok" | "unreadable";
   readonly host: StoredDesktopHost;
   readonly token: string | null;
   readonly tokenKind: DesktopTokenKind | null;
@@ -121,7 +122,11 @@ function resolveAuthKind(host: StoredDesktopHost): DesktopHostAuthKind {
   if (host.sealedToken && host.tokenKind === "local_token") {
     return "local_token";
   }
-  if (host.transport.kind === "ssh" && host.transport.fetchRemoteLocalToken) {
+  if (
+    host.sealedToken === undefined &&
+    host.transport.kind === "ssh" &&
+    host.transport.fetchRemoteLocalToken
+  ) {
     return "ssh_auto_local_token";
   }
   return "none";
@@ -171,10 +176,13 @@ function sanitizeStoredHost(raw: unknown): StoredDesktopHost | null {
   if (!validated.ok) {
     return null;
   }
+  // 保存値の破損も「未設定」と区別し、SSH 自動取得への切替を防ぐ。
   const sealedToken =
-    typeof raw["sealedToken"] === "string" && raw["sealedToken"].length > 0
+    typeof raw["sealedToken"] === "string"
       ? raw["sealedToken"]
-      : undefined;
+      : "sealedToken" in raw || "tokenKind" in raw
+        ? ""
+        : undefined;
   const rawTokenKind = raw["tokenKind"];
   const tokenKind: DesktopTokenKind | undefined =
     rawTokenKind === "pairing_token" || rawTokenKind === "local_token" ? rawTokenKind : undefined;
@@ -191,7 +199,8 @@ function sanitizeStoredHost(raw: unknown): StoredDesktopHost | null {
     id,
     name: validated.value.name,
     transport: validated.value.transport,
-    ...(sealedToken && tokenKind ? { sealedToken, tokenKind } : {}),
+    ...(sealedToken !== undefined ? { sealedToken } : {}),
+    ...(tokenKind ? { tokenKind } : {}),
     createdAt,
     updatedAt,
   };
@@ -230,18 +239,18 @@ export class DesktopHostStore {
     if (!host) {
       return null;
     }
-    if (!host.sealedToken) {
-      return { host, token: null, tokenKind: null };
+    if (host.sealedToken === undefined && host.tokenKind === undefined) {
+      return { host, credentialState: "none", token: null, tokenKind: null };
     }
-    const opened = this.vault.open(host.sealedToken);
-    if (!opened) {
-      return { host, token: null, tokenKind: null };
+    try {
+      const opened = host.sealedToken && this.vault.open(host.sealedToken);
+      if (opened && host.tokenKind && classifyDesktopHostToken(opened) === host.tokenKind) {
+        return { host, credentialState: "ok", token: opened.trim(), tokenKind: host.tokenKind };
+      }
+    } catch {
+      // OS の鍵保管庫が利用不能でも、未設定として自動取得しない。
     }
-    const verifiedKind = classifyDesktopHostToken(opened);
-    if (!verifiedKind) {
-      return { host, token: null, tokenKind: null };
-    }
-    return { host, token: opened.trim(), tokenKind: verifiedKind };
+    return { host, credentialState: "unreadable", token: null, tokenKind: null };
   }
 
   selectHost(
@@ -278,7 +287,7 @@ export class DesktopHostStore {
     } else if (typeof validated.value.token === "string" && validated.value.tokenKind) {
       sealedToken = this.vault.seal(validated.value.token);
       tokenKind = validated.value.tokenKind;
-    } else if (existing?.sealedToken && existing.tokenKind) {
+    } else if (existing?.sealedToken !== undefined) {
       sealedToken = existing.sealedToken;
       tokenKind = existing.tokenKind;
     }
@@ -287,7 +296,8 @@ export class DesktopHostStore {
       id: existing?.id ?? validated.value.id ?? this.generateId(),
       name: validated.value.name,
       transport: validated.value.transport,
-      ...(sealedToken && tokenKind ? { sealedToken, tokenKind } : {}),
+      ...(sealedToken !== undefined ? { sealedToken } : {}),
+      ...(tokenKind ? { tokenKind } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -345,10 +355,7 @@ export class DesktopHostStore {
       this.hosts = validHosts;
       const storedActive =
         typeof parsed["activeHostId"] === "string" ? parsed["activeHostId"].trim() : "";
-      this.activeHostId =
-        storedActive === LOCAL_DESKTOP_HOST_ID || seen.has(storedActive)
-          ? storedActive
-          : LOCAL_DESKTOP_HOST_ID;
+      this.activeHostId = storedActive || LOCAL_DESKTOP_HOST_ID;
     } catch {
       // Corrupt or unreadable host config falls back safely to local-only.
       this.hosts = [];

@@ -60,9 +60,35 @@ export interface DesktopActiveEndpoint {
   readonly allowTailscaleWss: boolean;
   readonly tunnelState: DesktopTunnelState;
   readonly errorMessage?: string;
+  readonly code?: DesktopHostErrorCode;
+  readonly connectionGen?: number;
+}
+
+export const MAX_REMOTE_HOST_CONNECTIONS = 4;
+
+export type DesktopConnectionPhase = "disconnected" | "connecting" | "ready" | "error";
+export type DesktopHostErrorCode =
+  | "unknown_host"
+  | "invalid_host"
+  | "connection_limit"
+  | "credentials_unavailable"
+  | "tunnel_failed"
+  | "disposed";
+
+/** 一覧には接続状態だけを載せ、認証情報は含めない。 */
+export interface DesktopHostConnection {
+  readonly hostId: string;
+  readonly phase: DesktopConnectionPhase;
+  readonly connectionGen: number;
+  readonly code?: DesktopHostErrorCode;
+}
+
+export interface DesktopHostEndpoint extends DesktopActiveEndpoint {
+  readonly connectionGen: number;
 }
 
 export interface DesktopHostsSnapshot {
+  readonly connections?: readonly DesktopHostConnection[];
   readonly hosts: readonly DesktopHostSummary[];
   readonly activeHostId: string;
   readonly endpoint: DesktopActiveEndpoint;
@@ -81,6 +107,7 @@ export interface UpsertDesktopHostInput {
 }
 
 export interface DesktopHostMutationResult {
+  readonly code?: DesktopHostErrorCode;
   readonly ok: boolean;
   readonly hostId?: string;
   readonly snapshot?: DesktopHostsSnapshot;

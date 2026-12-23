@@ -1218,6 +1218,7 @@ export function App() {
   }
 
   wsClient = createWorkspaceWsClient({
+    ...(initialDesktopHostId === "local" ? { desktopTokenHostId: "local" } : {}),
     store,
     ...(initialBridgeWsUrl ? { url: initialBridgeWsUrl } : {}),
     ...(mobileBridge?.createSocket ? { createSocket: mobileBridge.createSocket } : {}),

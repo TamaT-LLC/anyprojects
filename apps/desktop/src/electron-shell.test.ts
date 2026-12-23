@@ -59,6 +59,7 @@ import { DesktopHostStore } from "./host-store.js";
 import type { LaunchAgentConfig } from "./launchd.js";
 import type { NativeNotificationSpec } from "./notifications.js";
 import { DESKTOP_IPC_CHANNELS } from "./preload.js";
+import { SshTunnelManager } from "./ssh-tunnel.js";
 import { makeEvent, makeStatus } from "./test-fixtures.js";
 import type { TrayActionId, TrayHost, TrayPresentation } from "./tray.js";
 import {
@@ -106,7 +107,7 @@ function createHarness(
     readonly deferWindowLoad?: boolean;
   } = {},
 ) {
-  const appListeners = new Map<string, (() => void)[]>();
+  const appListeners = new Map<string, ((event: PreventableEvent) => void)[]>();
   const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
   const dockBadges: string[] = [];
   const trayRenders: TrayPresentation[] = [];
@@ -344,6 +345,7 @@ function createHarness(
     preloadPath: "/app/preload.cjs",
     resolveRendererUrl: (status) =>
       buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
+    getLocalWsToken: () => "apl_local",
     ...(options.hostStore ? { hostStore: options.hostStore } : {}),
     ...(options.hiddenWindowUnloadMs !== undefined
       ? { hiddenWindowUnloadMs: options.hiddenWindowUnloadMs }
@@ -366,9 +368,9 @@ function createHarness(
     getQuitCount: () => quitCount,
     getTrayDestroyed: () => trayDestroyed,
     triggerTrayAction: (id: TrayActionId) => trayAction?.(id),
-    emitApp: (event: string) => {
+    emitApp: (event: string, preventDefault = vi.fn()) => {
       for (const listener of appListeners.get(event) ?? []) {
-        listener();
+        listener({ preventDefault });
       }
     },
     pushNotification: (event: DesktopNotificationEvent) => pushEvent?.(event),
@@ -407,6 +409,121 @@ describe("buildRendererUrl", () => {
 });
 
 describe("AnyProjectsDesktopShell", () => {
+  it("IPC は指定された ready ホストのトークンだけを返し、終了時に登録を解除する", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "ap-host-ipc-"));
+    const hostStore = new DesktopHostStore({ dataDir });
+    const h = createHarness({ hostStore });
+    try {
+      hostStore.upsertHost({
+        id: "remote",
+        name: "remote",
+        transport: { kind: "ws", wsUrl: "ws://127.0.0.1:51000/ws" },
+        token: "apl_remote",
+      });
+      await h.shell.start();
+      const token = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.getLocalWsToken);
+      const endpoint = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.getHostEndpoint);
+      const disconnect = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.disconnectHost);
+      expect(await token?.({}, "local")).toBe("apl_local");
+      for (const id of [undefined, null, 1, true, {}, ["local"], "", "unknown", "remote"]) {
+        expect(await token?.({}, id)).toBeNull();
+        expect(await endpoint?.({}, id)).toBeNull();
+      }
+      expect(await token?.({})).toBeNull();
+      expect(await disconnect?.({}, "local")).toMatchObject({ ok: false });
+      expect(
+        await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.connectHost)?.({}, "remote"),
+      ).toMatchObject({ ok: true });
+      expect(await token?.({}, "remote")).toBe("apl_remote");
+      expect(await endpoint?.({}, "remote")).toMatchObject({
+        hostId: "remote",
+        localToken: "apl_remote",
+      });
+      expect(h.shell.getHostsSnapshot().activeHostId).toBe("local");
+      expect(JSON.stringify(h.shell.getHostsSnapshot().connections)).not.toMatch(/apl_|token/i);
+      await h.shell.selectHost("remote");
+      expect(await token?.({}, "local")).toBeNull();
+      expect(await token?.({})).toBeNull();
+      await disconnect?.({}, "remote");
+      expect(await token?.({}, "remote")).toBeNull();
+      expect(h.shell.getHostsSnapshot().activeHostId).toBe("local");
+    } finally {
+      await h.shell.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+    expect(h.ipcHandlers.size).toBe(0);
+  });
+
+  it("before-quit が重複しても全 SSH 回収後に一度だけ終了する", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "ap-host-quit-"));
+    const hostStore = new DesktopHostStore({ dataDir });
+    const h = createHarness({ hostStore });
+    const prevent = vi.fn();
+    let finish = () => {};
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const activate = vi.spyOn(SshTunnelManager.prototype, "activate").mockResolvedValue();
+    const dispose = vi.spyOn(SshTunnelManager.prototype, "dispose").mockReturnValue(gate);
+    try {
+      await h.shell.start();
+      for (const id of ["a", "b"]) {
+        hostStore.upsertHost({
+          id,
+          name: id,
+          transport: {
+            kind: "ssh",
+            sshTarget: id,
+            remotePort: 43120,
+            fetchRemoteLocalToken: false,
+          },
+        });
+        await h.shell.connectHost(id);
+      }
+      expect(activate).toHaveBeenCalledTimes(2);
+      h.emitApp("before-quit", prevent);
+      h.emitApp("before-quit", prevent);
+      await expect.poll(() => dispose.mock.calls.length).toBe(2);
+      expect(h.getQuitCount()).toBe(0);
+      finish();
+      await h.shell.quitUi();
+      h.emitApp("before-quit", prevent);
+      expect(prevent).toHaveBeenCalledTimes(2);
+      expect(h.getQuitCount()).toBe(1);
+    } finally {
+      finish();
+      await h.shell.dispose();
+      activate.mockRestore();
+      dispose.mockRestore();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("同一ビルドの更新完了時だけ明示的に再読込する", async () => {
+    const auto = new AutoUpdater({
+      root: "/unused",
+      dataDir: "/unused",
+      repo: "test/repo",
+      arch: "arm64",
+      boot: { version: "2.0.0", buildId: "same" },
+    });
+    vi.spyOn(auto, "initialize").mockResolvedValue(undefined);
+    vi.spyOn(auto, "apply").mockResolvedValue(undefined);
+    vi.spyOn(auto, "completed").mockResolvedValue(undefined);
+    vi.spyOn(auto, "details", "get").mockReturnValue({ ...auto.details, buildId: "same" });
+    const h = createHarness({ auto });
+    try {
+      await h.shell.start();
+      h.shell.setAvailableUpdate("2.0.0");
+      expect(await h.shell.runUpdate()).toMatchObject({ outcome: "completed" });
+      expect(h.windows[0]?.loadedUrls).toHaveLength(2);
+      h.shell.applyStatus(makeStatus({ wsPort: 43126 }));
+      expect(h.windows[0]?.loadedUrls).toHaveLength(2);
+    } finally {
+      await h.shell.dispose();
+    }
+  });
+
   it("apt 更新の定期確認は案内だけを出し、インストール操作でもドレインしない", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "ap-deb-"));
     const dir = path.join(root, "resources/app");
@@ -806,7 +923,7 @@ describe("AnyProjectsDesktopShell", () => {
     expect(lateCloses).toBe(1);
   });
 
-  it("reloads renderer URL if daemon comes online later with a different wsPort, and keeps pre-subscribe cursor on catch-up", async () => {
+  it("notifies renderer if daemon comes online later with a different wsPort, and keeps pre-subscribe cursor on catch-up", async () => {
     const h = createHarness();
     let statusAttempt = 0;
     const pollAfterIds: (string | null | undefined)[] = [];
@@ -889,11 +1006,16 @@ describe("AnyProjectsDesktopShell", () => {
     });
 
     await shell.start();
-    // Offline on boot opened with fallback port, then reloaded to daemon's actual port 43999.
+    // Offline on boot opened with fallback port, then received the actual port over IPC.
     expect(h.windows[0]?.loadedUrls[0]).toBe("file:///app/web/index.html?port=43120");
     await expect
-      .poll(() => h.windows[0]?.loadedUrls.includes("file:///app/web/index.html?port=43999"))
-      .toBe(true);
+      .poll(
+        () =>
+          h.windows[0]?.sent.find((msg) => msg.channel === DESKTOP_IPC_CHANNELS.hostsChanged)
+            ?.payload,
+      )
+      .toMatchObject({ endpoint: { wsUrl: "ws://127.0.0.1:43999/ws" } });
+    expect(h.windows[0]?.loadedUrls).toHaveLength(1);
     await expect.poll(() => pollAfterIds.length).toBe(1);
     expect(pushDuringSubscribe).not.toBeNull();
 
@@ -982,7 +1104,7 @@ describe("AnyProjectsDesktopShell", () => {
     }
   });
 
-  it("reloads the renderer URL when <dataDir>/local-ws.token rotates after daemon restart", async () => {
+  it("notifies the renderer without reload when <dataDir>/local-ws.token rotates after daemon restart", async () => {
     const h = createHarness();
     const dir = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-rotate-"));
     try {
@@ -1011,9 +1133,11 @@ describe("AnyProjectsDesktopShell", () => {
       // Simulate daemon restart writing a rotated local-ws.token
       writeFileSync(tokenPath, "apl_rotated_token_xyz\n", "utf8");
       composed.shell.applyStatus(makeStatus({ wsPort: 43125 }));
-      expect(h.windows[0]?.loadedUrls.at(-1)).toBe(
-        "file:///app/web/index.html?port=43125&localToken=apl_rotated_token_xyz",
-      );
+      expect(h.windows[0]?.loadedUrls).toHaveLength(1);
+      expect(
+        h.windows[0]?.sent.find((msg) => msg.channel === DESKTOP_IPC_CHANNELS.hostsChanged)
+          ?.payload,
+      ).toMatchObject({ endpoint: { localToken: "apl_rotated_token_xyz" } });
       await composed.shell.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });

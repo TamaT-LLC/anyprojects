@@ -854,8 +854,18 @@ describe("Phase 7 SolidJS Store & Evidence/Decision Helpers", () => {
     });
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const sockets: MockWebSocket[] = [];
+    const unscoped = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:55001/ws",
+      pairingToken: null,
+      createSocket: (url) => new MockWebSocket(url),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    unscoped.dispose();
+    expect(getLocalWsToken).not.toHaveBeenCalled();
     const client = createWorkspaceWsClient({
       store,
+      desktopTokenHostId: "local",
       url: "ws://127.0.0.1:43120/ws",
       pairingToken: null,
       createSocket: (url) => {
@@ -874,6 +884,7 @@ describe("Phase 7 SolidJS Store & Evidence/Decision Helpers", () => {
       currentDesktopToken = "apl_rotatedToken222";
       sockets[0]?.onclose?.({ code: 4401 } as CloseEvent);
       await new Promise((r) => setTimeout(r, 0));
+      expect(getLocalWsToken.mock.calls).toEqual([["local"], ["local"]]);
       expect(sockets).toHaveLength(2);
       expect(sockets[1]?.url).toBe("ws://127.0.0.1:43120/ws?localToken=apl_rotatedToken222");
 

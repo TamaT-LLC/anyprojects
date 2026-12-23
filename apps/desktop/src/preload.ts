@@ -1,5 +1,6 @@
 import type {
   DaemonStatusSnapshot,
+  DesktopHostEndpoint,
   DesktopHostMutationResult,
   DesktopHostsSnapshot,
   UpdateDetails as SharedUpdateDetails,
@@ -25,6 +26,9 @@ export const DESKTOP_IPC_CHANNELS = {
   getStatus: "anyprojects:desktop:get-status",
   getLocalWsToken: "anyprojects:desktop:get-local-ws-token",
   getHosts: "anyprojects:desktop:get-hosts",
+  connectHost: "anyprojects:desktop:connect-host",
+  disconnectHost: "anyprojects:desktop:disconnect-host",
+  getHostEndpoint: "anyprojects:desktop:get-host-endpoint",
   selectHost: "anyprojects:desktop:select-host",
   upsertHost: "anyprojects:desktop:upsert-host",
   removeHost: "anyprojects:desktop:remove-host",
@@ -81,12 +85,15 @@ export interface DesktopDirectoryPickerResult {
 export interface AnyProjectsDesktopBridge {
   readonly rendererSandboxed: boolean;
   getStatus(): Promise<DesktopStatusPayload>;
-  getLocalWsToken(): Promise<string | null>;
+  getLocalWsToken(hostId: string): Promise<string | null>;
   getHosts(): Promise<DesktopHostsSnapshot>;
+  connectHost(hostId: string): Promise<DesktopHostMutationResult>;
+  disconnectHost(hostId: string): Promise<DesktopHostMutationResult>;
+  getHostEndpoint(hostId: string): Promise<DesktopHostEndpoint | null>;
   selectHost(hostId: string): Promise<DesktopHostMutationResult>;
   upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult>;
   removeHost(hostId: string): Promise<DesktopHostMutationResult>;
-  reconnectHost(): Promise<DesktopHostMutationResult>;
+  reconnectHost(hostId?: string): Promise<DesktopHostMutationResult>;
   pickRepositoryDirectories(
     options?: DesktopDirectoryPickerOptions,
   ): Promise<DesktopDirectoryPickerResult>;
@@ -147,17 +154,23 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
   return {
     rendererSandboxed: rendererSandboxed(process),
     getStatus: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getStatus) as Promise<DesktopStatusPayload>,
-    getLocalWsToken: () =>
-      ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken) as Promise<string | null>,
+    getLocalWsToken: (hostId) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken, hostId) as Promise<string | null>,
     getHosts: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getHosts) as Promise<DesktopHostsSnapshot>,
+    connectHost: (id) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.connectHost, id) as Promise<DesktopHostMutationResult>,
+    disconnectHost: (id) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.disconnectHost, id) as Promise<DesktopHostMutationResult>,
+    getHostEndpoint: (id) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.getHostEndpoint, id) as Promise<DesktopHostEndpoint | null>,
     selectHost: (hostId) =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.selectHost, hostId) as Promise<DesktopHostMutationResult>,
     upsertHost: (input) =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.upsertHost, input) as Promise<DesktopHostMutationResult>,
     removeHost: (hostId) =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.removeHost, hostId) as Promise<DesktopHostMutationResult>,
-    reconnectHost: () =>
-      ipc.invoke(DESKTOP_IPC_CHANNELS.reconnectHost) as Promise<DesktopHostMutationResult>,
+    reconnectHost: (hostId) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.reconnectHost, hostId) as Promise<DesktopHostMutationResult>,
     pickRepositoryDirectories: (options) =>
       ipc.invoke(
         DESKTOP_IPC_CHANNELS.pickRepositoryDirectories,
