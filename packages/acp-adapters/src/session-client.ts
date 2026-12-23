@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { stripVTControlCharacters } from "node:util";
 import {
   type CancelSemantics,
   type ElicitationDeliveryMode,
@@ -573,6 +574,51 @@ function classifyQuotaLimitKind(rpcCode: number | undefined, combined: string): 
     return "rate_limit";
   }
   return "quota";
+}
+
+function isSensitiveStartupLine(line: string): boolean {
+  return (
+    /\b(?:authorization|x-api-key|cookie|(?:\w+[_-])?(?:password|key|token|secret))["']?\s*[:=]|\bbearer\s+/i.test(
+      line,
+    ) || /\b[A-Z_][A-Z0-9_]*=|[?&][\w.-]+=/.test(line)
+  );
+}
+
+// 起動時の stderr には環境変数や認証情報が混在する。診断には固定の文字列だけを返す。
+function startupDiagnostic(stderr: string): { message: string; limitKind?: EngineLimitKind } {
+  if (/mise\s+ERROR\s+unknown command:\s*acp\b/i.test(stderr))
+    return { message: "mise ERROR unknown command: acp" };
+  if (/permission denied|\bEACCES\b/i.test(stderr)) return { message: "Permission denied" };
+  if (/no such file or directory|command not found|\bENOENT\b/i.test(stderr))
+    return { message: "Executable or dependency not found" };
+  if (/exec format error|bad cpu type/i.test(stderr)) return { message: "Incompatible executable" };
+  if (/unknown (?:command|option|flag)|unrecognized (?:command|option|argument)/i.test(stderr))
+    return { message: "Unsupported CLI command or option" };
+  if (/\b(?:spawn|exec(?:vp|ve)?)\b.*\b(?:failed|error)\b|\bfailed to (?:spawn|exec)/i.test(stderr))
+    return { message: "CLI execution failed" };
+
+  // ヘッダーや環境変数の値に含まれる 401 / 429 などを CLI の診断と混同しない。
+  const lines = stderr
+    .split(/[\r\n]/)
+    // 「Invalid API key: 値」の詳細だけを捨て、ヘッダーや変数名の接頭辞は検査に残す。
+    .map((line) => line.replace(/\binvalid\s+api\s+key\b.*/i, "Invalid API key"))
+    .filter((line) => !isSensitiveStartupLine(line));
+  if (lines.some((line) => QUOTA_REGEX.test(line))) {
+    const limitKind = classifyQuotaLimitKind(undefined, lines.join("\n"));
+    const messages = {
+      quota: "Quota exceeded",
+      rate_limit: "Rate limit exceeded",
+      overloaded: "Model is overloaded",
+    };
+    return { message: messages[limitKind], limitKind };
+  }
+  if (
+    lines.some(
+      (line) => AUTH_REGEX.test(line) || /\b(?:please sign in|not authenticated)\b/i.test(line),
+    )
+  )
+    return { message: "Authentication required" };
+  return { message: "" };
 }
 
 export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
@@ -1373,8 +1419,19 @@ export class AcpSessionClient {
       },
     );
 
-    child.on("error", (err) => {
-      this.handleProcessFailure(`Spawn error: ${err.message}`, err);
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      // Node の spawn エラーには実行パスや spawnargs が含まれ得る。
+      const code =
+        err.code &&
+        ["ENOENT", "EACCES", "EPERM", "ENOEXEC", "E2BIG", "EMFILE", "ENOMEM"].includes(err.code)
+          ? err.code
+          : "unknown";
+      this.handleProcessFailure(
+        new ProcessCrashedError({
+          engine: this.engine,
+          message: `ACP spawn failed (${this.engine}, ${code})`,
+        }),
+      );
     });
 
     child.on("exit", (code, signal) => {
@@ -3433,7 +3490,7 @@ export class AcpSessionClient {
       exitCode: this.exitCode,
       signal: this.exitSignal,
     });
-    this.handleProcessFailure(message, undefined, error);
+    this.handleProcessFailure(error);
     const isChildAlive = (): boolean =>
       child !== undefined &&
       !this.processExited &&
@@ -3470,11 +3527,7 @@ export class AcpSessionClient {
     }
   }
 
-  private handleProcessFailure(
-    message: string,
-    cause: unknown,
-    explicitError?: AcpEngineError,
-  ): void {
+  private handleProcessFailure(error: AcpEngineError): void {
     if (this.processClosed) {
       return;
     }
@@ -3486,18 +3539,6 @@ export class AcpSessionClient {
     this.pendingElicitations.clear();
     this.pendingElicitationByRpcKey.clear();
 
-    const error =
-      explicitError ??
-      classifyAcpError({
-        engine: this.engine,
-        message,
-        stderr: this.getStderr(),
-        exitCode: this.exitCode,
-        signal: this.exitSignal,
-        crashed: true,
-        cause,
-      });
-
     this.rejectAllPendingRequests(error);
     if (!this.closing) {
       this.emitError(error);
@@ -3507,6 +3548,24 @@ export class AcpSessionClient {
       signal: this.exitSignal,
       ...(!this.closing ? { error } : {}),
     });
+  }
+
+  private unexpectedExitError(): AcpEngineError {
+    const details = { engine: this.engine, exitCode: this.exitCode, signal: this.exitSignal };
+    const message = `ACP subprocess exited unexpectedly (code=${String(this.exitCode)}, signal=${String(this.exitSignal)})`;
+    const stderr = this.getStderr();
+    if (this.caps) return classifyAcpError({ ...details, message, stderr, crashed: true });
+
+    // initialize 応答前の終了を stderr 中の API キー名や HTTP ステータスで誤分類しない。
+    const { message: diagnostic, limitKind } = startupDiagnostic(stripVTControlCharacters(stderr));
+    const failure = {
+      ...details,
+      message: `${message} before initialize completed (${this.engine})${diagnostic ? `: ${diagnostic}` : ""}`,
+      stderr: diagnostic,
+    };
+    if (diagnostic === "Authentication required") return new AuthExpiredError(failure);
+    if (limitKind) return new QuotaExceededError({ ...failure, limitKind });
+    return new ProcessCrashedError(failure);
   }
 
   private handleProcessClosed(): void {
@@ -3522,20 +3581,12 @@ export class AcpSessionClient {
     this.pendingElicitationByRpcKey.clear();
 
     const unexpected = !this.closing;
-    const stderr = this.getStderr();
     const error = unexpected
-      ? classifyAcpError({
-          engine: this.engine,
-          message: `ACP subprocess exited unexpectedly (code=${String(this.exitCode)}, signal=${String(this.exitSignal)})`,
-          stderr,
-          exitCode: this.exitCode,
-          signal: this.exitSignal,
-          crashed: true,
-        })
+      ? this.unexpectedExitError()
       : new ProcessCrashedError({
           engine: this.engine,
           message: "ACP session client closed",
-          stderr,
+          stderr: this.getStderr(),
           exitCode: this.exitCode,
           signal: this.exitSignal,
         });

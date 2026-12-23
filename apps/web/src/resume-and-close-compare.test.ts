@@ -109,7 +109,7 @@ document.querySelector('[data-confirm-arena="discard"]').click();
 document.body.textContent=sent.join(",");
 `;
 
-it.skipIf(!chrome)("Chrome で個別・一括再開と差分ゼロの比較終了をクリックする", async () => {
+async function runResumeFixture() {
   const temp = await mkdtemp(join(tmpdir(), "resume-chrome-"));
   onTestFinished(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
   const server = await createServer({
@@ -142,6 +142,9 @@ it.skipIf(!chrome)("Chrome で個別・一括再開と差分ゼロの比較終�
   });
   try {
     await server.listen();
+    // 空のキャッシュからの依存変換を Chrome の起動制限時間に含めない。
+    await server.transformRequest("/src/resume-fixture.tsx");
+    await server.waitForRequestsIdle();
     const { stdout } = await promisify(execFile)(
       chrome ?? "",
       [
@@ -152,10 +155,16 @@ it.skipIf(!chrome)("Chrome で個別・一括再開と差分ゼロの比較終�
         "--dump-dom",
         `${server.resolvedUrls?.local[0]}fixture`,
       ],
-      { timeout: 15000 },
+      { timeout: 30_000 },
     );
     expect(stdout.slice(stdout.indexOf("<body"))).toContain("<body>a,b,c,arena</body>");
   } finally {
     await server.close();
   }
-});
+}
+
+it.skipIf(!chrome)(
+  "Chrome で個別・一括再開と差分ゼロの比較終了をクリックする",
+  runResumeFixture,
+  60_000,
+);

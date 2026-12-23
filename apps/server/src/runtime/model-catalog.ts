@@ -290,6 +290,7 @@ async function readCliModels(
 ) {
   try {
     if (binary?.source === "unresolved") return [];
+    binary?.assertCurrent?.();
     if (engine === "codex") {
       const { stdout } = await runCli(
         binary?.executablePath ?? "codex",
