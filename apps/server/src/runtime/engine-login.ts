@@ -1,0 +1,328 @@
+import { randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
+import {
+  type EngineAuthAction,
+  type EngineAuthFailure,
+  type EngineAuthResult,
+  type EngineId,
+  type EngineLoginView,
+  isEngineAuthorizationUrl,
+  isValidEngineInput,
+} from "@anyprojects/contracts";
+import { PROCESS_SCOPE_ENV, type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
+import type { MainDb } from "../db/main-db.js";
+import type { EngineAuthTracker } from "./engine-auth.js";
+import { engineAuthLaunch, missingCodexProfile, type ProbeContext } from "./engine-launch.js";
+import { SecretInputBroker } from "./secret-input-broker.js";
+
+interface LoginOptions extends ProbeContext {
+  hostId: string;
+  hostName: string;
+  processScope: string;
+  db: Pick<MainDb, "recordProcess" | "deleteProcess">;
+  tracker: Pick<EngineAuthTracker, "recheck">;
+  busy(engine: EngineId): boolean;
+  running(): boolean;
+  recycle(engine: EngineId): Promise<void>;
+  notify(owner: string, view: EngineLoginView): void;
+  deadlines?: Partial<typeof deadlines>;
+}
+
+const deadlines = {
+  starting: 30000,
+  awaiting_input: 600000,
+  submitting: 60000,
+  logout: 15000,
+  shutdown: 5000,
+};
+type Phase = "starting" | "awaiting_input" | "submitting";
+type Outcome = Pick<EngineLoginView, "state" | "failure" | "verified">;
+interface Operation {
+  owner: string;
+  login: boolean;
+  view: EngineLoginView;
+  timer?: NodeJS.Timeout;
+  stop: (outcome: Outcome) => void;
+  stopped: Promise<Outcome>;
+  probe?: AbortController;
+  outcome?: Outcome;
+  done: Promise<EngineAuthResult>;
+}
+
+function failure(failure: EngineAuthFailure): EngineAuthResult {
+  return { ok: false, failure };
+}
+
+export class EngineLoginService {
+  private readonly active = new Map<EngineId, Operation>();
+  private readonly broker = new SecretInputBroker();
+  private readonly limits;
+  private closed = false;
+
+  constructor(private readonly options: LoginOptions) {
+    this.limits = { ...deadlines, ...options.deadlines };
+  }
+
+  private unavailable(engine: EngineId): EngineAuthFailure | undefined {
+    if (this.closed || !this.options.running()) return "daemon_draining";
+    if (this.options.busy(engine)) return "engine_busy";
+  }
+
+  async request(
+    owner: string,
+    requestedBy: string,
+    action: EngineAuthAction,
+  ): Promise<EngineAuthResult> {
+    const current = this.active.get("antigravity");
+    const login =
+      current?.login && current.owner === owner && !current.outcome ? current : undefined;
+    if (action.kind === "resume") return { ok: true, session: login?.view ?? null };
+    if (action.kind === "cancel" || action.kind === "submit") {
+      if (!login || login.view.sessionId !== action.sessionId) return failure("input_unavailable");
+      if (action.kind === "cancel") {
+        login.stop({ state: "cancelled" });
+        return login.done;
+      }
+      const blocked = this.unavailable("antigravity");
+      if (blocked) return failure(blocked);
+      if (login.view.state !== "awaiting_input" || !isValidEngineInput(action.input))
+        return failure("input_unavailable");
+      const error = await this.broker.submit(this.binding(login), action.input);
+      return error ? failure(error) : { ok: true };
+    }
+    const engine = action.engine;
+    const blocked = this.unavailable(engine);
+    if (blocked) return failure(blocked);
+    if (this.active.has(engine)) return failure("in_progress");
+    const startedAt = Date.now();
+    let resolveStop: (outcome: Outcome) => void;
+    const stopped = new Promise<Outcome>((resolve) => {
+      resolveStop = resolve;
+    });
+    const op: Operation = {
+      owner,
+      login: action.kind === "start",
+      stopped,
+      view: {
+        sessionId: randomUUID(),
+        engine,
+        state: "starting",
+        purpose: "engine_login",
+        hostName: this.options.hostName,
+        requestedBy,
+        startedAt,
+        expiresAt: startedAt + this.limits.starting,
+      },
+      stop: (outcome) => {
+        if (op.outcome) return;
+        op.outcome = outcome;
+        op.probe?.abort();
+        this.broker.close(op.view.sessionId);
+        clearTimeout(op.timer);
+        resolveStop(outcome);
+      },
+      done: Promise.resolve({ ok: false }),
+    };
+    this.active.set(engine, op);
+    this.arm(op, "starting");
+    op.done = this.run(op);
+    return op.login ? { ok: true, session: op.view } : op.done;
+  }
+
+  private arm(op: Operation, phase: Phase, authorizationUrl?: string) {
+    clearTimeout(op.timer);
+    const ms = !op.login && phase === "submitting" ? this.limits.logout : this.limits[phase];
+    const { authorizationUrl: _url, ...base } = op.view;
+    op.view = {
+      ...base,
+      state: phase,
+      expiresAt: Date.now() + ms,
+      ...(authorizationUrl ? { authorizationUrl } : {}),
+    };
+    op.timer = setTimeout(() => op.stop({ state: "timed_out" }), ms);
+  }
+
+  private binding({ view, owner }: Operation) {
+    return {
+      sessionId: view.sessionId,
+      hostId: this.options.hostId,
+      engine: view.engine,
+      purpose: view.purpose,
+      owner,
+      expiresAt: view.expiresAt,
+    };
+  }
+
+  private async execute(op: Operation): Promise<EngineAuthFailure | undefined> {
+    const { engine } = op.view;
+    const { resolver, cwd, stagger, db } = this.options;
+    if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
+    if (op.outcome) return;
+    const pending = resolver.resolveForSession(engine, { cwd });
+    const lease = await Promise.race([pending, op.stopped.then(() => undefined)]);
+    if (!lease) {
+      // 解決中の取消しでは、後から確定した lease も一度だけ解放する。
+      void pending.then((late) => late.release()).catch(() => undefined);
+      return;
+    }
+    try {
+      const launch = engineAuthLaunch(engine, resolver.env, lease, op.login);
+      if (!launch) return "binary_unresolved";
+      await Promise.race([stagger.waitTurn(engine), op.stopped]);
+      if (op.outcome) return;
+      if (!op.login) {
+        const blocked = this.unavailable(engine);
+        if (blocked) return blocked;
+        await Promise.race([this.options.recycle(engine), op.stopped]);
+        if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
+      }
+      if (op.outcome) return;
+      const blocked = this.unavailable(engine);
+      if (blocked) return blocked;
+      lease.assertCurrent?.();
+      const threadId = `engine-login:${op.view.sessionId}`;
+      const proc = spawnWithShim({
+        ...launch,
+        threadId,
+        cwd,
+        graceMs: 300,
+        shimPath: this.options.shimPath,
+        env: { ...launch.env, [PROCESS_SCOPE_ENV]: this.options.processScope },
+      });
+      try {
+        db.recordProcess({
+          pid: proc.pid,
+          pgid: proc.pgid,
+          startTime: proc.startTime,
+          threadId,
+          engine,
+          recordedAt: Date.now(),
+        });
+        if (op.login) this.readPrompt(op, proc);
+        else {
+          this.arm(op, "submitting");
+          proc.child.stdout.resume();
+          proc.child.stderr.resume();
+        }
+        const exit = await Promise.race([proc.exited, op.stopped.then(() => undefined)]);
+        if (!op.login) clearTimeout(op.timer);
+        if (exit && (exit.code !== 0 || op.view.state !== "submitting"))
+          return op.login ? "process_exited" : "logout_failed";
+      } finally {
+        await proc.stop();
+        db.deleteProcess(proc.pid);
+      }
+    } finally {
+      lease.release();
+    }
+  }
+
+  private async run(op: Operation): Promise<EngineAuthResult> {
+    const { engine } = op.view;
+    const fail = (failure: EngineAuthFailure) => op.stop({ state: "failed", failure });
+    const { tracker } = this.options;
+    try {
+      const error = await this.execute(op);
+      if (error) fail(error);
+      if (!op.outcome && op.login) await Promise.race([this.options.recycle(engine), op.stopped]);
+      if (!op.outcome) {
+        op.probe = new AbortController();
+        const evidence = await Promise.race([
+          tracker.recheck(engine, !op.login, op.probe.signal),
+          op.stopped.then(() => undefined),
+        ]);
+        if (op.login && evidence === "rpc_auth_required") fail("not_authenticated");
+        else if (!op.login && (evidence === "status_authenticated" || evidence === "session_new"))
+          fail("logout_failed");
+        else op.stop({ state: "succeeded", verified: evidence === "session_new" });
+      }
+    } catch {
+      fail(
+        op.view.state === "starting"
+          ? "binary_unresolved"
+          : op.login
+            ? "process_exited"
+            : "logout_failed",
+      );
+    }
+    this.active.delete(engine);
+    const outcome = await op.stopped;
+    if (!op.login)
+      return outcome.state === "succeeded"
+        ? { ok: true }
+        : failure(outcome.failure ?? "logout_failed");
+    const { authorizationUrl: _url, ...base } = op.view;
+    const session = { ...base, ...outcome };
+    this.options.notify(op.owner, session);
+    return { ok: true, session };
+  }
+
+  private readPrompt(op: Operation, { child }: ShimmedProcess) {
+    const reject = () => op.stop({ state: "failed", failure: "unexpected_output" });
+    const broken = () => op.stop({ state: "failed", failure: "process_exited" });
+    child.stdin.on("error", broken);
+    let total = 0;
+    const output = ["", ""];
+    for (const [index, stream] of [child.stdout, child.stderr].entries()) {
+      stream.on("error", broken);
+      stream.on("data", (chunk: Buffer) => {
+        if (op.outcome || op.view.state !== "starting") return;
+        total += chunk.length;
+        if (total > 65536) return reject();
+        output[index] += chunk.toString("utf8");
+        const text = stripVTControlCharacters(output[index] ?? "");
+        const urls = text.match(/(?:[a-z][a-z\d+.-]{0,24}:\/\/|javascript:)\S*/gi);
+        if (!urls) return;
+        const url = urls[0];
+        if (urls.length !== 1 || !url) return reject();
+        if (text.endsWith(url)) return;
+        if (!isEngineAuthorizationUrl(url)) return reject();
+        output.fill("");
+        this.arm(op, "awaiting_input", url);
+        this.broker.open(this.binding(op), async (bytes) => {
+          this.arm(op, "submitting");
+          this.options.notify(op.owner, op.view);
+          if (op.outcome) throw new Error("input_unavailable");
+          // 改行は別に書く。秘密のコピーや stdin の EOF は作らない。
+          await new Promise<void>((resolve, reject) => {
+            child.stdin.write(bytes, (error) => {
+              if (error) return reject();
+              child.stdin.write("\n", (error) => (error ? reject() : resolve()));
+            });
+          }).catch(() => {
+            broken();
+            throw new Error("input_unavailable");
+          });
+        });
+        this.options.notify(op.owner, op.view);
+      });
+    }
+  }
+
+  revoke(owner: string) {
+    for (const op of this.active.values()) if (op.owner === owner) op.stop({ state: "cancelled" });
+  }
+
+  checkOwners(active: (owner: string) => boolean) {
+    for (const op of this.active.values()) if (!active(op.owner)) this.revoke(op.owner);
+  }
+
+  drain() {
+    for (const op of this.active.values())
+      if (op.view.state !== "submitting") op.stop({ state: "cancelled" });
+  }
+
+  async shutdown() {
+    this.closed = true;
+    this.drain();
+    this.broker.closeAll();
+    const timer = setTimeout(() => {
+      for (const op of this.active.values()) op.stop({ state: "cancelled" });
+    }, this.limits.shutdown);
+    try {
+      await Promise.all([...this.active.values()].map((op) => op.done));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}

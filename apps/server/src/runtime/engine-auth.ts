@@ -55,15 +55,19 @@ const commands = {
 export async function probeEngineAuth(
   engine: EngineId,
   context: ProbeContext,
+  signal?: AbortSignal,
 ): Promise<ProbeResult> {
   const { resolver, stagger, cwd, timeoutMs = 8000 } = context;
   try {
     if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
+    signal?.throwIfAborted();
     const lease = await resolver.resolveForSession(engine, { cwd });
     try {
+      signal?.throwIfAborted();
       if (lease.source === "unresolved") return "binary_unresolved";
       const { acp, env } = engineLaunch(engine, resolver.env, lease);
       await stagger.waitTurn(engine);
+      signal?.throwIfAborted();
       if (engine !== "antigravity") {
         const command = lease.commandOverride ?? lease.executablePath;
         if (!command) return "binary_unresolved";
@@ -77,6 +81,7 @@ export async function probeEngineAuth(
             timeoutMs,
             maxBuffer: 64 * 1024,
             statusOnly: true,
+            ...(signal ? { signal } : {}),
           },
         );
         return parseStatus(engine, result.code, result.stdout, result.stderr);
@@ -91,6 +96,7 @@ export async function probeEngineAuth(
         spec: { ...acp, args: [...acp.args, "--include-default-customizations=false"] },
         autoAllowMcpServers: [],
         spawner: (spec, childEnv, childCwd) => {
+          signal?.throwIfAborted();
           lease.assertCurrent?.();
           processGroup = spawnWithShim({
             command: spec.command,
@@ -107,13 +113,17 @@ export async function probeEngineAuth(
           rejected = true;
         },
       });
+      const abort = () => processGroup?.closeLifeline();
+      signal?.addEventListener("abort", abort, { once: true });
       try {
         await client.initialize();
+        signal?.throwIfAborted();
         await client.newSession({ cwd });
         return "session_new";
       } catch {
         return rejected ? "rpc_auth_required" : undefined;
       } finally {
+        signal?.removeEventListener("abort", abort);
         // --process-per-session の子孫も lease の解放前に回収する。
         await Promise.all([
           client.close({ timeoutMs: 1500, escalateSigkill: false }),
@@ -142,6 +152,8 @@ function transition(
         : previous;
     case "binary_unresolved":
       return { ...previous, reason, state: "not_installed", nextAction: "install" };
+    case "logged_out":
+      return { ...previous, reason, state: "login_required", nextAction: "login" };
     case "rpc_auth_required":
     case "status_logged_out":
       return {
@@ -162,10 +174,11 @@ function transition(
 
 export class EngineAuthTracker {
   private readonly entries = {} as Record<EngineId, EngineAuthStatus>;
+  private readonly generations = new Map<EngineId, number>();
   private readonly lastAttempt = new Map<EngineId, number>();
   constructor(
     env: NodeJS.ProcessEnv,
-    private readonly probe: (engine: EngineId) => Promise<ProbeResult>,
+    private readonly probe: (engine: EngineId, signal?: AbortSignal) => Promise<ProbeResult>,
     private readonly notify: () => void,
   ) {
     for (const engine of ALL_ENGINE_IDS) {
@@ -198,19 +211,29 @@ export class EngineAuthTracker {
       const now = Date.now();
       const last = this.lastAttempt.get(id);
       if (current.checking || (last !== undefined && now - last < (force ? 3000 : 15000))) continue;
-      this.lastAttempt.set(id, now);
-      const started = { ...current, checking: true };
-      this.entries[id] = started;
-      void Promise.resolve()
-        .then(() => this.probe(id))
-        .catch(() => undefined)
-        .then((result) => {
-          // プローブ中に届いたセッションの証拠を古い結果で上書きしない。
-          const latest = this.entries[id];
-          const next = latest === started && result ? transition(id, latest, result) : latest;
-          this.entries[id] = { ...next, checking: false };
-          this.notify();
-        });
+      void this.recheck(id);
     }
+  }
+
+  async recheck(engine: EngineId, loggedOut = false, signal?: AbortSignal): Promise<ProbeResult> {
+    const generation = (this.generations.get(engine) ?? 0) + 1;
+    this.generations.set(engine, generation);
+    this.lastAttempt.set(engine, Date.now());
+    const previous = this.entries[engine];
+    const started = {
+      ...(loggedOut ? transition(engine, previous, "logged_out") : previous),
+      checking: true,
+    };
+    this.entries[engine] = started;
+    const result = await Promise.resolve()
+      .then(() => this.probe(engine, signal))
+      .catch(() => undefined);
+    if (this.generations.get(engine) !== generation) return;
+    const latest = this.entries[engine];
+    const evidence = latest === started && !signal?.aborted ? result : undefined;
+    const next = evidence ? transition(engine, latest, evidence) : latest;
+    this.entries[engine] = { ...next, checking: false };
+    this.notify();
+    return evidence;
   }
 }

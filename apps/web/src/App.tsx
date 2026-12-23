@@ -4565,6 +4565,12 @@ export function App() {
               <EngineUsagePopover
                 hostName={usageHostName()}
                 anchor={anchor()}
+                authClient={
+                  authContext().mode === "local" ||
+                  (!isRemoteSupervisor() && store.state.mediaDeliveryMode === "e2ee_chunk")
+                    ? (wsClient ?? undefined)
+                    : undefined
+                }
                 usage={store.state.engineUsage}
                 engineCircuits={store.state.engineCircuits}
                 nowMs={store.circuitNowMs()}

@@ -12,7 +12,7 @@ import {
   isMeterResetExpired,
 } from "@anyprojects/contracts";
 import { RefreshCw, X } from "lucide";
-import { createMemo, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, For, on, onCleanup, onMount, Show } from "solid-js";
 import {
   formatCompactTokens,
   formatCurrencyAmount,
@@ -24,8 +24,10 @@ import {
 } from "../engine-usage.js";
 import { t as tr } from "../i18n/index.js";
 import { dismissSheet } from "../motion.js";
+import type { WorkspaceWsClient } from "../ws-client.js";
 import { EngineAuthDetails } from "./EngineAuth.js";
 import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
+import { EngineLogin, loginError } from "./EngineLogin.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 
@@ -50,6 +52,7 @@ export function formatConsumptionSummary(c: EngineUsageEntry["consumption"] | un
 }
 
 export interface EngineUsagePopoverProps {
+  readonly authClient?: WorkspaceWsClient | undefined;
   readonly hostName?: string | undefined;
   readonly anchor: HTMLElement | null;
   readonly usage: EngineUsageSnapshot | null;
@@ -177,6 +180,9 @@ function BalanceMeterRow(props: {
 function EngineUsageCard(props: {
   readonly engine: EngineId;
   readonly auth: EngineAuthStatus | undefined;
+  readonly actions: EngineUsageSnapshot["authActions"];
+  readonly request: WorkspaceWsClient["requestEngineAuth"] | undefined;
+  readonly disabled: boolean;
   readonly entry: EngineUsageEntry | undefined;
   readonly circuit: EngineCircuitStatus | undefined;
   readonly refreshing: boolean;
@@ -287,7 +293,15 @@ function EngineUsageCard(props: {
       </div>
 
       <Show when={props.auth}>
-        {(auth) => <EngineAuthDetails engine={props.engine} auth={auth()} />}
+        {(auth) => (
+          <EngineAuthDetails
+            engine={props.engine}
+            auth={auth()}
+            actions={props.actions}
+            request={props.request}
+            disabled={props.disabled}
+          />
+        )}
       </Show>
       <Show when={circuitResetNote()}>
         {(note) => <p class="ap-usage-circuit-note">{note()}</p>}
@@ -372,6 +386,29 @@ function EngineUsageCard(props: {
 
 export function EngineUsagePopover(props: EngineUsagePopoverProps) {
   let dialog!: HTMLDialogElement;
+  const client = createMemo(() => (props.usage?.authActions ? props.authClient : undefined));
+  const result = () => client()?.engineAuth();
+  createEffect(
+    on(
+      () => props.isConnected && client()?.isMobileWorkspaceCurrent() && client(),
+      (connected) => {
+        if (connected) connected.requestEngineAuth({ kind: "resume" });
+      },
+    ),
+  );
+  const request: WorkspaceWsClient["requestEngineAuth"] = (action) => {
+    if (
+      action.kind === "logout" &&
+      !window.confirm(
+        tr("Sign out of {p0} on {p1}?", {
+          p0: ENGINE_META[action.engine].label,
+          p1: props.hostName ?? tr("Local"),
+        }),
+      )
+    )
+      return;
+    client()?.requestEngineAuth(action);
+  };
   const isRefreshing = () =>
     (props.usage?.refreshingEngines.length ?? 0) > 0 ||
     ALL_ENGINE_IDS.some((id) => props.usage?.auth?.[id]?.checking);
@@ -491,18 +528,40 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
         <Show when={props.hostName}>
           {(name) => <div class="ap-usage-host">{tr("Connected host: {p0}", { p0: name() })}</div>}
         </Show>
-        <For each={ALL_ENGINE_IDS}>
-          {(engineId) => (
-            <EngineUsageCard
-              engine={engineId}
-              auth={props.usage?.auth?.[engineId]}
-              entry={props.usage?.engines[engineId]}
-              circuit={props.engineCircuits[engineId]}
-              refreshing={props.usage?.refreshingEngines.includes(engineId) ?? false}
-              nowMs={props.nowMs}
+        <Show when={result()?.failure}>
+          {(failure) => (
+            <p class="ap-login-error" role="alert">
+              {loginError(failure())}
+            </p>
+          )}
+        </Show>
+        <Show when={result()?.session} keyed>
+          {(session) => (
+            <EngineLogin
+              session={session}
+              request={request}
+              pending={!!client()?.authRequestId()}
+              dismiss={() => client()?.clearEngineAuth()}
             />
           )}
-        </For>
+        </Show>
+        <Show when={!result()?.session}>
+          <For each={ALL_ENGINE_IDS}>
+            {(engineId) => (
+              <EngineUsageCard
+                engine={engineId}
+                actions={props.usage?.authActions}
+                request={client() ? request : undefined}
+                disabled={!props.isConnected || !!client()?.authRequestId()}
+                auth={props.usage?.auth?.[engineId]}
+                entry={props.usage?.engines[engineId]}
+                circuit={props.engineCircuits[engineId]}
+                refreshing={props.usage?.refreshingEngines.includes(engineId) ?? false}
+                nowMs={props.nowMs}
+              />
+            )}
+          </For>
+        </Show>
       </div>
     </dialog>
   );

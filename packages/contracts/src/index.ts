@@ -5,6 +5,7 @@ export * from "./daemon.js";
 export * from "./desktop-hosts.js";
 export * from "./domain.js";
 export * from "./elicitation.js";
+export * from "./engine-login.js";
 export * from "./engines.js";
 export * from "./events.js";
 export * from "./evidence.js";

@@ -6,6 +6,8 @@ import {
   type CommandCatalog,
   type ElicitationAction,
   type ElicitationResponseContent,
+  type EngineAuthAction,
+  type EngineAuthResult,
   type EngineId,
   type ExtraAllowedCommandRule,
   type FilePreviewAction,
@@ -244,6 +246,10 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
+  if (t === "engineAuth.result")
+    return typeof obj.requestId === "string" && "ok" in value && typeof value.ok === "boolean";
+  if (t === "engineAuth.session")
+    return "session" in value && !!value.session && typeof value.session === "object";
   if (t === "attachment.result") return typeof obj.requestId === "string";
   if (t === "verificationCatalog" || t === "verificationArtifact") {
     const f = value as {
@@ -870,6 +876,33 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         cancel();
     });
   }
+  const [engineAuth, setEngineAuth] = createSignal<EngineAuthResult>({ ok: true });
+  const [authRequestId, setAuthRequestId] = createSignal<string>();
+  function clearEngineAuth() {
+    setAuthRequestId(undefined);
+    setEngineAuth({ ok: true });
+  }
+  function requestEngineAuth(action: EngineAuthAction) {
+    if (authRequestId()) return;
+    const context = store.state.authContext;
+    if (
+      !store.state.engineUsage?.authActions ||
+      !isMobileWorkspaceCurrent() ||
+      (context.mode === "remote" &&
+        (context.scope !== "full" || store.state.mediaDeliveryMode !== "e2ee_chunk"))
+    )
+      return;
+    const requestId = ulid();
+    setAuthRequestId(requestId);
+    try {
+      if (sendFrame({ t: "engineAuth.request", requestId, action })) return;
+    } catch {
+      // 秘密を含むフレームを再送キューやエラーメッセージに渡さない。
+    }
+    setAuthRequestId(undefined);
+    setEngineAuth({ ok: false, failure: "input_unavailable" });
+  }
+
   const filePreviewRequests = new Map<string, (value: FilePreviewResult | null) => void>();
   function requestFilePreview(action: FilePreviewAction): Promise<FilePreviewResult> {
     const frame: Extract<ClientFrame, { t: "filePreview.request" }> = {
@@ -1145,6 +1178,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     unavailableAttachmentHttpEndpoints.add(endpointUrl);
   }
   function clearPendingQueries() {
+    clearEngineAuth();
     for (const finish of transfers.values()) finish();
     for (const finish of directoryRequests.values()) finish(null);
     for (const finish of directoryPickRequests.values()) {
@@ -1432,6 +1466,21 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         }
       }
       if (!isServerFrame(parsed)) {
+        return;
+      }
+      if (parsed.t === "engineAuth.session") {
+        setEngineAuth({ ok: true, session: parsed.session });
+        return;
+      }
+      if (parsed.t === "engineAuth.result") {
+        if (parsed.requestId !== authRequestId()) return;
+        setAuthRequestId(undefined);
+        const result = parsed;
+        setEngineAuth((previous) => ({
+          ok: result.ok,
+          ...(result.failure ? { failure: result.failure } : {}),
+          session: result.session === undefined ? (previous.session ?? null) : result.session,
+        }));
         return;
       }
       if (parsed.t === "attachment.result") {
@@ -3084,6 +3133,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     loadModels,
     loadCommands,
     requestEngineUsage,
+    requestEngineAuth,
+    engineAuth,
+    clearEngineAuth,
+    authRequestId,
     requestDiff,
     canPreview,
     observePreviews,

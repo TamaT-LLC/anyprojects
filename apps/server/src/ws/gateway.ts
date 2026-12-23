@@ -24,7 +24,9 @@ import {
   type DaemonStatusSnapshot,
   type Decision,
   type DeliveryTransport,
+  type EngineAuthResult,
   type EngineId,
+  type EngineLoginView,
   type EngineUsageSnapshot,
   type ExecutionPlan,
   type FilePreviewResult,
@@ -32,6 +34,7 @@ import {
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
   isElicitationAction,
+  isEngineAuthAction,
   isFilePreviewAction,
   isHidden,
   isMediaTicketTarget,
@@ -86,6 +89,7 @@ import {
   CommandQueueError,
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
+import type { EngineLoginService } from "../runtime/engine-login.js";
 import { readArtifact, scanCatalog, verificationRoot } from "../verification/catalog.js";
 import {
   ArenaPreviewSession,
@@ -1208,6 +1212,11 @@ function isClientFrame(value: unknown): value is ClientFrame {
         (typeof f.path === "string" && f.path.length <= 1024))
     );
   }
+  if (obj.t === "engineAuth.request") {
+    return (
+      isValidMediaRequestId(obj.requestId) && "action" in value && isEngineAuthAction(value.action)
+    );
+  }
   if (obj.t === "filePreview.request") {
     return (
       isValidMediaRequestId(obj.requestId) &&
@@ -1418,6 +1427,7 @@ export class WsGateway {
   private createLinkedPullRequestsHandler: AdoptWorktreeDecisionHandler | undefined;
   private resolveElicitationHandler: ResolveElicitationHandler | undefined;
   private readonly activeDecisionOps = new Set<string>();
+  private engineLogin?: EngineLoginService;
   private remoteAuthenticator: RemoteAuthenticator | null;
   private systemCommandHandler: SystemCommandHandler | undefined;
   private subscriptionPollHandler: SubscriptionPollHandler | undefined;
@@ -1713,6 +1723,7 @@ export class WsGateway {
   ): number {
     this.deviceContextCache.delete(deviceId);
     this.mainDb.invalidateDeviceTokenCache?.(deviceId);
+    this.engineLogin?.revoke(`device:${deviceId}`);
     this.sharedFiles.revokeDevice(deviceId);
     const deviceStreams = this.mediaStreamsByDeviceId.get(deviceId);
     if (deviceStreams) {
@@ -2079,6 +2090,9 @@ export class WsGateway {
     }
     this.authSweepTimer = setInterval(() => {
       this.sharedFiles.pruneExpired();
+      this.engineLogin?.checkOwners(
+        (owner) => owner === "local" || this.fullDevice(owner.slice("device:".length)),
+      );
       for (const client of Array.from(this.clients.values())) {
         if (client.authContext.mode === "remote" && !this.isClientStillAuthorized(client)) {
           continue;
@@ -3244,6 +3258,13 @@ export class WsGateway {
           requestId: parsed.requestId,
           error: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
         });
+      } else if (parsed.t === "engineAuth.request") {
+        this.sendFrame(client.ws, {
+          t: "engineAuth.result",
+          requestId: parsed.requestId,
+          ok: false,
+          failure: "forbidden",
+        });
       } else if (parsed.t === "filePreview.request") {
         this.sendFrame(client.ws, {
           t: "filePreview.result",
@@ -3272,6 +3293,9 @@ export class WsGateway {
             if (this.isClientStillAuthorized(client)) this.sendFrame(client.ws, reply);
           });
         break;
+      case "engineAuth.request":
+        void this.handleEngineAuth(client, parsed);
+        return;
       case "filePreview.request":
         this.handleFilePreview(client, parsed);
         break;
@@ -3340,6 +3364,52 @@ export class WsGateway {
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
         break;
     }
+  }
+
+  setEngineLogin(service: EngineLoginService) {
+    this.engineLogin = service;
+  }
+
+  private fullDevice(deviceId: string) {
+    this.deviceContextCache.delete(deviceId);
+    return this.resolveActiveRemoteContext(deviceId)?.scope === "full";
+  }
+
+  private engineOwner(client: ClientSubscriptionState) {
+    const ctx = client.authContext;
+    if (ctx.mode === "local") return client.deliveryTransport === "local" ? "local" : null;
+    if (client.deliveryTransport !== "e2ee" || ctx.scope !== "full") return null;
+    if (!this.fullDevice(ctx.deviceId)) {
+      this.engineLogin?.revoke(`device:${ctx.deviceId}`);
+      return null;
+    }
+    return `device:${ctx.deviceId}`;
+  }
+
+  notifyEngineLogin(owner: string, session: EngineLoginView) {
+    for (const target of this.clients.values()) {
+      if (this.engineOwner(target) === owner)
+        this.sendFrame(target.ws, { t: "engineAuth.session", session });
+    }
+  }
+
+  private async handleEngineAuth(
+    client: ClientSubscriptionState,
+    { requestId, action }: Extract<ClientFrame, { t: "engineAuth.request" }>,
+  ) {
+    const owner = this.engineOwner(client);
+    const ctx = client.authContext;
+    let result: EngineAuthResult = { ok: false, failure: "forbidden" };
+    if (owner && !this.safeMode.active) {
+      result = this.engineLogin
+        ? await this.engineLogin
+            .request(owner, ctx.mode === "local" ? "local" : ctx.deviceName, action)
+            .catch((): EngineAuthResult => ({ ok: false, failure: "input_unavailable" }))
+        : { ok: false, failure: "unsupported" };
+    }
+    if (this.clients.get(client.ws) !== client) return;
+    if (owner && this.engineOwner(client) !== owner) return;
+    this.sendFrame(client.ws, { t: "engineAuth.result", requestId, ...result });
   }
 
   private notifyFilePreviewRevoked(deviceId: string, id: string): void {

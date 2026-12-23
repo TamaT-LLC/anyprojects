@@ -9,6 +9,7 @@ import {
   type AcpProcessSpawner,
   AcpSessionClient,
   type AcpSessionEvent,
+  AuthExpiredError,
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   EngineSpawnStagger,
@@ -3159,11 +3160,17 @@ export class SessionManager {
     this.idleTimer = undefined;
   }
 
-  private refreshIdleSessions(): void {
-    this.clearIdleTimer();
-    if (this.shuttingDown || !this.sessions.size) return;
-    const now = this.now();
-    const state = this.commandQueue.getState();
+  async recycleIdleSessions(engine: EngineId): Promise<void> {
+    const disposals = [];
+    for (const handle of this.idleSessions()) {
+      if (handle.engine !== engine) continue;
+      this.sessions.delete(handle.threadId);
+      disposals.push(this.trackSessionDisposal(handle));
+    }
+    await Promise.all(disposals);
+  }
+
+  private idleSessions(): SessionHandle[] {
     const pendingThreads = new Set<string>();
     for (const route of this.pendingPermissions.values()) {
       pendingThreads.add(route.threadId);
@@ -3180,6 +3187,15 @@ export class SessionManager {
         continue;
       idle.push(handle);
     }
+    return idle;
+  }
+
+  private refreshIdleSessions(): void {
+    this.clearIdleTimer();
+    if (this.shuttingDown || !this.sessions.size) return;
+    const now = this.now();
+    const state = this.commandQueue.getState();
+    const idle = this.idleSessions();
     idle.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
     let next = Infinity;
     for (const [index, handle] of idle.entries()) {
@@ -6949,7 +6965,8 @@ export class SessionManager {
             systemPromptAppend,
             timeoutMs: this.initTimeoutMs,
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof AuthExpiredError && error.confirmedByRpc) throw error;
           // キャンセルや所属変更は、保存済みセッションの期限切れを意味しない。
           assertCurrentTurn();
           this.mainDb.updateEngineSessionStatus(latestDbSession.id, "expired");
@@ -7128,7 +7145,8 @@ export class SessionManager {
               previousEngine: parentSession.engine,
               capabilityToken,
             });
-          } catch {
+          } catch (error) {
+            if (error instanceof AuthExpiredError && error.confirmedByRpc) throw error;
             assertCurrentTurn();
             // Fast fork unsupported or expired -> fall back to deterministic Rehydration (`reason: "fork"`)
             explicitRehydrationReason = "fork";
