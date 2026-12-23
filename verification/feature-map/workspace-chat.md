@@ -12,6 +12,10 @@ English | [日本語](./ja/workspace-chat.md)
 
 ## How to get to it
 
+On Desktop, open `[data-desktop-hosts-dialog]` from `[data-desktop-host-switcher]`. **Connect** keeps the view and **Show** switches it. The limit is one local and four remote hosts. Only with multiple connections, check `section[data-host-attention-list]` inside the left pane, `.ap-host-label[data-host-id]`, the composer's `aria-describedby` and the permission card's host name. Select a row to review approvals, questions, failures and Worker completions on that host. Notification clicks never reconnect a disconnected host.
+
+Check that unsent attachments, Worker form input and ordinary question drafts survive a switch. New project dialog input, scroll position and expansion state reset. Version 1 excludes Decision, failover and Compare completion events from unsubscribed projects.
+
 1. Open `/` to start an unfiled draft. Use **Toggle projects** to open the sidebar.
 2. Enter text in **Message**. Shift+Enter adds a newline. Enter sends after IME composition ends.
 3. Scroll up while streaming. The timeline holds the reading position until **Latest** or scrolling to the bottom resumes following.

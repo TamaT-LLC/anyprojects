@@ -65,7 +65,14 @@ function CopyButton(props: { value: string; code?: boolean }) {
   );
 }
 
+export function engineLoginKey(hostId: string, sessionId: string) {
+  return JSON.stringify([hostId, sessionId]);
+}
+
 export function EngineLogin(props: {
+  hostId: string;
+  hostLabel?: string | undefined;
+  currentKey: () => string | null;
   session: EngineLoginView;
   ready: boolean;
   pending: boolean;
@@ -75,6 +82,9 @@ export function EngineLogin(props: {
   let input: HTMLInputElement | undefined;
   const [invalid, setInvalid] = createSignal(false);
   const session = props.session;
+  const key = engineLoginKey(props.hostId, session.sessionId);
+  let mounted = true;
+  const current = () => mounted && key === props.currentKey();
   const waiting = session.state === "awaiting_input" || session.state === "awaiting_browser";
   const inputMode = session.state === "awaiting_input";
   const code =
@@ -89,17 +99,22 @@ export function EngineLogin(props: {
       : null;
   const active = waiting || session.state === "starting" || session.state === "submitting";
   onCleanup(() => {
+    mounted = false;
     if (input) input.value = "";
   });
   const submit = () => {
-    if (!input || props.pending || !props.ready) return;
+    if (!current() || !input || props.pending || !props.ready) return;
     const value = takeEngineInput(input);
     setInvalid(!value);
-    if (value) props.request({ kind: "submit", sessionId: session.sessionId, input: value });
+    if (value && current())
+      props.request({ kind: "submit", sessionId: session.sessionId, input: value });
   };
   return (
     <section class="ap-usage-card ap-login" data-login-state={session.state}>
-      <strong>{tr("Sign in to {p0}", { p0: ENGINE_META[session.engine].label })}</strong>
+      <strong>
+        <Show when={props.hostLabel}>{(name) => <>{name()} · </>}</Show>
+        {tr("Sign in to {p0}", { p0: ENGINE_META[session.engine].label })}
+      </strong>
       <div>
         {tr("Host: {p0}", { p0: session.hostName })}
         <br />
@@ -197,7 +212,12 @@ export function EngineLogin(props: {
         <Show
           when={active}
           fallback={
-            <button type="button" onClick={props.dismiss}>
+            <button
+              type="button"
+              onClick={() => {
+                if (current()) props.dismiss();
+              }}
+            >
               {tr("Done")}
             </button>
           }
@@ -206,7 +226,10 @@ export function EngineLogin(props: {
             type="button"
             data-login-cancel=""
             disabled={props.pending || !props.ready || session.committed}
-            onClick={() => props.request({ kind: "cancel", sessionId: session.sessionId })}
+            onClick={() => {
+              if (current() && props.ready && !props.pending && !session.committed)
+                props.request({ kind: "cancel", sessionId: session.sessionId });
+            }}
           >
             {tr("Cancel")}
           </button>

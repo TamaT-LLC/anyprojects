@@ -1,5 +1,6 @@
 import {
   CHAT_SCOPE,
+  type DesktopActiveEndpoint,
   type DesktopHostsSnapshot,
   type ProjectRepository,
   type RemoteAuthContext,
@@ -17,8 +18,9 @@ import {
   onCleanup,
   onMount,
 } from "solid-js";
+import { ulid } from "ulid";
 import type { CommandCatalogSource } from "./command-options.js";
-import type { AttachmentHttpTransport } from "./components/Attachments.js";
+import { type AttachmentHttpTransport, createAttachmentState } from "./components/Attachments.js";
 import type {
   AppliedEngineConfig,
   EngineModelDraft,
@@ -42,6 +44,7 @@ import {
 } from "./components/shared-context-drafts.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { getDesktopHostsBridge, hasDesktopRemoteBootParam } from "./desktop-bridge.js";
+import { createElicitationDraftManager } from "./elicitation-form.js";
 import { t as tr } from "./i18n/index.js";
 import {
   createMediaSessionManager,
@@ -58,8 +61,9 @@ import {
   type MobilePushSettings,
 } from "./mobile-bridge.js";
 import type { ModelChoice, ModelHistory } from "./model-options.js";
+import { hasWorkerInput, type NewThreadDraft } from "./new-thread-draft.js";
 import { releaseSharedShikiResources } from "./shiki-client.js";
-import { createWorkspaceStore } from "./store.js";
+import { createWorkspaceStore, type WorkspaceStoreCallbacks } from "./store.js";
 import {
   clearDesktopModelPreferences,
   loadDesktopModelPreferences,
@@ -71,7 +75,7 @@ import {
   savePersistedUiSession,
   UI_SESSION_STORAGE_KEY,
 } from "./ui-session-storage.js";
-import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
+import { createWorkspaceWsClient, type EpochClaim, type WorkspaceWsClient } from "./ws-client.js";
 
 const EMPTY_REPOSITORIES: readonly ProjectRepository[] = [];
 const MAX_VERIFICATION_CACHE_ENTRIES = 256;
@@ -532,15 +536,33 @@ interface WorkspaceView {
 export type HostRuntime = ReturnType<typeof createHostRuntime>;
 
 // 接続と購読は画面から独立した root が所有し、呼び出し側が明示的に破棄する。
-export function createHostRuntime() {
-  return createRoot((dispose) => initializeHostRuntime(dispose), null);
+export interface HostRuntimeOptions {
+  readonly hostId?: string;
+  readonly endpoint?: DesktopActiveEndpoint | null;
+  readonly useWindowEndpoint?: boolean;
+  readonly foreground?: boolean;
+  readonly acceptEpoch?: (epoch: string) => EpochClaim;
 }
 
-function initializeHostRuntime(dispose: () => void) {
+export function createHostRuntime(options: HostRuntimeOptions = {}) {
+  return createRoot((dispose) => initializeHostRuntime(dispose, options), null);
+}
+
+function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions) {
+  const pooled = options.hostId !== undefined;
+  const [foreground, show] = createSignal(options.foreground ?? true);
+  let pendingOpenInbox = false;
+  const workerDrafts = createSignal<Record<string, NewThreadDraft>>({});
+  const elicitationDrafts = createElicitationDraftManager();
+  onCleanup(() => elicitationDrafts.clearAll());
   let disposed = false;
   let view: WorkspaceView | undefined;
   function attachView(next: WorkspaceView) {
     view = next;
+    if (pendingOpenInbox) {
+      pendingOpenInbox = false;
+      next.openInbox();
+    }
     return () => {
       if (view === next) view = undefined;
     };
@@ -548,18 +570,21 @@ function initializeHostRuntime(dispose: () => void) {
   let wsClient: WorkspaceWsClient | null = null;
   const mobileBridge = getMobileBridge();
   const desktopHostsBridge = mobileBridge === null ? getDesktopHostsBridge() : null;
-  const desktopRemoteBootPending = desktopHostsBridge !== null && hasDesktopRemoteBootParam();
+  const desktopRemoteBootPending =
+    !pooled && desktopHostsBridge !== null && hasDesktopRemoteBootParam();
   const desktopLocalStorage = resolveDesktopLocalStorage(desktopHostsBridge !== null);
   const desktopFallbackSessionStorage = resolveDesktopSessionStorage(desktopHostsBridge !== null);
   const initialDesktopHostId =
-    desktopHostsBridge === null ? null : desktopRemoteBootPending ? null : "local";
+    options.hostId ??
+    (desktopHostsBridge === null ? null : desktopRemoteBootPending ? null : "local");
   const [activeDesktopHostId, setActiveDesktopHostId] = createSignal<string | null>(
     initialDesktopHostId,
   );
 
   const [mobileActiveHostId, setMobileActiveHostId] = createSignal<string | null>(null);
   const hostId = () =>
-    mobileBridge ? mobileActiveHostId() : desktopHostsBridge ? activeDesktopHostId() : "local";
+    options.hostId ??
+    (mobileBridge ? mobileActiveHostId() : desktopHostsBridge ? activeDesktopHostId() : "local");
   const desktopModelHostId = () => (mobileBridge ? null : hostId());
   const initialModelHostId = desktopModelHostId();
   const desktopModelPreferences = initialModelHostId
@@ -677,7 +702,7 @@ function initializeHostRuntime(dispose: () => void) {
   const pendingDraftSettlements = new Map<string, PendingDraftSettlement>();
   let pushSettingsRequestSeq = 0;
 
-  const store = createWorkspaceStore({
+  const callbacks: WorkspaceStoreCallbacks = {
     resubscribe: () => {
       wsClient?.resubscribe();
     },
@@ -884,7 +909,8 @@ function initializeHostRuntime(dispose: () => void) {
         });
       }
     },
-  });
+  };
+  const store = createWorkspaceStore(callbacks, { isForeground: foreground });
 
   const initialScope = initialSession.selectedProjectId || CHAT_SCOPE;
   if (!initialSession.selectedThreadId) {
@@ -911,15 +937,28 @@ function initializeHostRuntime(dispose: () => void) {
     const raw = mobileBridge?.getActiveWsUrl?.();
     return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
   })();
-  const shouldAutoConnectWs =
-    !desktopRemoteBootPending && shouldAutoConnectMobileWs(mobileBridge, initialBridgeWsUrl);
+  const windowEndpoint = options.hostId === "local" && options.useWindowEndpoint === true;
+  const shouldAutoConnectWs = pooled
+    ? !!options.endpoint?.wsUrl || windowEndpoint
+    : !desktopRemoteBootPending && shouldAutoConnectMobileWs(mobileBridge, initialBridgeWsUrl);
   if (!shouldAutoConnectWs) {
     pendingHostWsReset = true;
     disconnectedForMissingUrl = true;
   }
 
   wsClient = createWorkspaceWsClient({
-    ...(initialDesktopHostId === "local" ? { desktopTokenHostId: "local" } : {}),
+    ...(initialDesktopHostId ? { desktopTokenHostId: initialDesktopHostId } : {}),
+    ...(options.acceptEpoch ? { acceptEpoch: options.acceptEpoch } : {}),
+    foreground: foreground(),
+    ...(pooled && !windowEndpoint
+      ? {
+          url: options.endpoint?.wsUrl ?? null,
+          pairingToken: options.endpoint?.pairingToken ?? null,
+          localToken: options.endpoint?.localToken ?? null,
+          trustedWsOrigins: options.endpoint?.trustedWsOrigins ?? [],
+          allowTailscaleWss: options.endpoint?.allowTailscaleWss ?? false,
+        }
+      : {}),
     store,
     ...(initialBridgeWsUrl ? { url: initialBridgeWsUrl } : {}),
     ...(mobileBridge?.createSocket ? { createSocket: mobileBridge.createSocket } : {}),
@@ -928,6 +967,37 @@ function initializeHostRuntime(dispose: () => void) {
     requireFreshMobileSnapshot: mobileBridge !== null,
     excludeArchivedHistory: true,
   });
+
+  const endpointSignature = (endpoint: DesktopActiveEndpoint | null) =>
+    endpoint &&
+    JSON.stringify([
+      endpoint.connectionGen,
+      endpoint.wsUrl,
+      endpoint.localToken,
+      endpoint.pairingToken,
+      endpoint.trustedWsOrigins,
+      endpoint.allowTailscaleWss,
+    ]);
+  let currentEndpoint = endpointSignature(options.endpoint ?? null);
+  function updateEndpoint(endpoint: DesktopActiveEndpoint | null) {
+    if (disposed || (endpoint && endpoint.hostId !== hostId())) return;
+    const signature = endpointSignature(endpoint);
+    if (signature === currentEndpoint) return;
+    currentEndpoint = signature;
+    disconnectedForMissingUrl = !endpoint?.wsUrl;
+    if (!endpoint?.wsUrl) wsClient?.disconnect();
+    else wsClient?.switchEndpoint({ ...endpoint, url: endpoint.wsUrl });
+  }
+  function setForeground(value: boolean) {
+    if (disposed || value === foreground()) return;
+    if (!value) {
+      store.setTrackRunningTurns(false);
+      store.setPinnedDiffThread(null);
+    }
+    wsClient?.setForeground(value);
+    show(value);
+    store.refreshDisplayClock();
+  }
 
   const mediaRestoreListeners = new Set<() => void>();
   const mediaSession = createMediaSessionManager({
@@ -994,7 +1064,6 @@ function initializeHostRuntime(dispose: () => void) {
     mediaRestoreListeners.clear();
     unregisterMediaLifecycle();
     mediaSession.disposeAll();
-    releaseSharedShikiResources({ clearCache: true });
     wsClient?.dispose();
   });
 
@@ -1004,6 +1073,9 @@ function initializeHostRuntime(dispose: () => void) {
     setMovingChat(false);
 
     view?.resetForHostSwitch();
+    workerDrafts[1]({});
+    elicitationDrafts.clearAll();
+    attachmentState.clear();
     for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
       if (settlement.kind === "chat" || settlement.kind === "move") {
         pendingDraftSettlements.delete(cmdId);
@@ -1184,7 +1256,7 @@ function initializeHostRuntime(dispose: () => void) {
     });
   }
 
-  if (desktopHostsBridge) {
+  if (desktopHostsBridge && !pooled) {
     let receivedDesktopHostEvent = false;
 
     const hydrateDesktopHostUiSession = (hostId: string): PersistedUiSessionState => {
@@ -1226,6 +1298,7 @@ function initializeHostRuntime(dispose: () => void) {
       const endpoint = snapshot.endpoint;
       const nextSignature = JSON.stringify([
         endpoint.hostId,
+        endpoint.connectionGen,
         endpoint.wsUrl,
         endpoint.pairingToken,
         endpoint.localToken,
@@ -1328,7 +1401,8 @@ function initializeHostRuntime(dispose: () => void) {
       hasSavedProject: Boolean(savedSelection().selectedProjectId),
     });
     if (landing === "inbox") {
-      view?.openInbox();
+      if (view && foreground()) view.openInbox();
+      else pendingOpenInbox = true;
     } else if (landing === "chat") {
       store.newChat(CHAT_SCOPE);
     }
@@ -1365,6 +1439,33 @@ function initializeHostRuntime(dispose: () => void) {
 
   const draftKey = () =>
     store.state.composingChat ? chatDraftKey(store.state.projectId) : store.state.selectedThreadId;
+  const uploadThreadId = createMemo(() => {
+    const thread = draftKey();
+    return store.state.composingChat && thread ? ulid() : (thread ?? undefined);
+  });
+  const attachmentState = createAttachmentState({
+    retainFailed: pooled,
+    target: () => {
+      const threadId = uploadThreadId();
+      return threadId ? { projectId: store.state.projectId, threadId } : undefined;
+    },
+    transfer: () => wsClient?.transferAttachment,
+    ready: () =>
+      foreground() &&
+      wsClient?.status() === "connected" &&
+      wsClient.workspaceVerified() &&
+      wsClient.isMobileWorkspaceCurrent(),
+    http: () => attachmentHttpTransport,
+  });
+  const [viewDirty, setViewDirty] = createSignal(false);
+  const hasVolatileInput = createMemo(
+    () =>
+      attachmentState.hasEntries() ||
+      hasWorkerInput(
+        workerDrafts[0](),
+        (id) => store.state.projects[id]?.defaultWorkerEngine ?? "codex",
+      ),
+  );
   const currentThreadDraft = () => {
     const tid = draftKey();
     return tid ? (draftsByThread()[tid] ?? "") : "";
@@ -1641,7 +1742,7 @@ function initializeHostRuntime(dispose: () => void) {
     const onVisibilityChange = () => {
       if (typeof document !== "undefined" && document.hidden) {
         flushPersistedUiSession();
-        releaseSharedShikiResources({ clearCache: true });
+        if (!pooled) releaseSharedShikiResources({ clearCache: true });
         if (
           shouldDisposeMediaOnDocumentHidden({
             isMobile: isMobileShell(),
@@ -1752,9 +1853,14 @@ function initializeHostRuntime(dispose: () => void) {
         () => store.state.projectId,
         () => store.state.selectedThreadId,
         selectedArenaLiveKey,
+        foreground,
       ],
       ([restored, projectId, threadId]) => {
         if (!restored || !projectId) return;
+        if (!foreground()) {
+          wsClient?.setSubscription(projectId, []);
+          return;
+        }
         const live: string[] = [];
         if (threadId) live.push(threadId);
         const arena = selectedArena();
@@ -1779,6 +1885,7 @@ function initializeHostRuntime(dispose: () => void) {
   // Hydrate archived thread history on demand whenever a selected thread or any archived worker
   // inside the active Arena comparison view was omitted from a compact snapshot.
   createEffect(() => {
+    if (!foreground() || !wsClient?.workspaceVerified()) return;
     const connected = wsClient?.status() === "connected";
     if (!connected) return;
     const threadId = store.state.selectedThreadId;
@@ -1798,11 +1905,11 @@ function initializeHostRuntime(dispose: () => void) {
   // Flush deferred requestBody fetches for any completed background-thread messages whose
   // streamed length differed once the user selects that thread or views an Arena containing it.
   createEffect(() => {
-    const connected = wsClient?.status() === "connected";
-    if (!connected) {
+    if (wsClient?.status() !== "connected") {
       requestedStaleBodyByThread.clear();
       return;
     }
+    if (!foreground() || !wsClient.workspaceVerified()) return;
     const activeThreads: string[] = [];
     const selectedTid = store.state.selectedThreadId;
     if (selectedTid) activeThreads.push(selectedTid);
@@ -1874,6 +1981,7 @@ function initializeHostRuntime(dispose: () => void) {
     return repoIds ? `${pid}\0${repoIds}` : "";
   });
   createEffect(() => {
+    if (!foreground() || !wsClient?.workspaceVerified()) return;
     const key = verificationKey();
     const connected = isConnected();
     if (!key) {
@@ -1964,6 +2072,16 @@ function initializeHostRuntime(dispose: () => void) {
     hostId,
     store,
     ws: wsClient,
+    foreground,
+    setForeground,
+    updateEndpoint,
+    restoredSavedSelection,
+    hasVolatileInput,
+    setViewDirty,
+    hasUnsaved: () =>
+      hasVolatileInput() ||
+      (!desktopDraftsPersisted() &&
+        (viewDirty() || Object.values(draftsByThread()).some((d) => d.trim()))),
     attachView,
     dispose,
     isConnected,
@@ -1979,6 +2097,10 @@ function initializeHostRuntime(dispose: () => void) {
       },
     },
     drafts: {
+      workerDrafts,
+      elicitationDrafts,
+      uploadThreadId,
+      attachmentState,
       draftsByThread,
       setDraftsByThread,
       goalDraftsByProject,

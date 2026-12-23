@@ -63,7 +63,12 @@ import type { NativeNotificationSpec } from "./notifications.js";
 import { DESKTOP_IPC_CHANNELS, HTML_FRAME_GUARD_ARG } from "./preload.js";
 import { SshTunnelManager } from "./ssh-tunnel.js";
 import { makeEvent, makeStatus } from "./test-fixtures.js";
-import type { TrayActionId, TrayHost, TrayPresentation } from "./tray.js";
+import {
+  formatSelectHostTrayAction,
+  type TrayActionId,
+  type TrayHost,
+  type TrayPresentation,
+} from "./tray.js";
 import {
   type ElectronNativeImageLike,
   TRAY_ICON_1X_PNG_BASE64,
@@ -89,6 +94,7 @@ interface FakeWindow extends BrowserWindowLike {
   focused: number;
   loadedUrls: string[];
   sent: { channel: string; payload: unknown }[];
+  events: EventEmitter;
   triggerClose(): boolean;
   finishLoad(): void;
 }
@@ -157,7 +163,9 @@ function createHarness(
     createWindow() {
       const closeListeners: ((event: PreventableEvent) => void)[] = [];
       const didFinishLoadListeners: (() => void)[] = [];
+      const events = new EventEmitter();
       const win: FakeWindow = {
+        events,
         visible: false,
         destroyed: false,
         loading: options.deferWindowLoad ?? false,
@@ -186,6 +194,7 @@ function createHarness(
           closeListeners.push(listener);
         },
         webContents: {
+          on: events.on.bind(events),
           send(channel, payload) {
             win.sent.push({ channel, payload });
           },
@@ -457,7 +466,7 @@ describe("AnyProjectsDesktopShell", () => {
     }
   });
 
-  it("IPC は接続済みのリモートだけにトークンを返し、リモート表示中はローカルの取得を拒否する", async () => {
+  it("IPC は接続済みのリモートだけにトークンを返し、リモート表示中もローカルを維持する", async () => {
     const dataDir = mkdtempSync(path.join(tmpdir(), "ap-host-ipc-"));
     const hostStore = new DesktopHostStore({ dataDir });
     const h = createHarness({ hostStore });
@@ -490,7 +499,7 @@ describe("AnyProjectsDesktopShell", () => {
       expect(h.shell.getHostsSnapshot().activeHostId).toBe("local");
       expect(JSON.stringify(h.shell.getHostsSnapshot().connections)).not.toMatch(/apl_|token/i);
       await h.shell.selectHost("remote");
-      expect(await token?.({}, "local")).toBeNull();
+      expect(await token?.({}, "local")).toBe("apl_local");
       expect(await token?.({})).toBeNull();
       await disconnect?.({}, "remote");
       expect(await token?.({}, "remote")).toBeNull();
@@ -637,12 +646,23 @@ describe("AnyProjectsDesktopShell", () => {
       },
       { ...systemIO, run },
     );
-    const h = createHarness({ auto });
+    const hostStore = new DesktopHostStore({ dataDir: root });
+    hostStore.upsertHost({
+      id: "studio",
+      name: "Studio",
+      transport: { kind: "ws", wsUrl: "ws://127.0.0.1:51200/ws" },
+    });
+    const h = createHarness({ auto, hostStore });
     try {
       await h.shell.start();
+      await h.shell.connectHost("studio");
       await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.checkForUpdates)?.({});
       expect(h.shell.statusPayload.update.kind).toBe("available");
       expect(h.appliedUpdates).toEqual([]);
+      await h.shell.checkUpdates(false);
+      expect(h.controlCalls).not.toContain("drain.begin:update");
+      expect(h.shell.statusPayload.update.kind).toBe("available");
+      await h.shell.disconnectHost("studio");
       await h.shell.checkUpdates(false);
       expect(h.controlCalls).toContain("drain.begin:update");
       expect(run).toHaveBeenCalledWith("/usr/bin/codesign", [
@@ -759,7 +779,12 @@ describe("AnyProjectsDesktopShell", () => {
     expect(h.windows[0]?.visible).toBe(true);
     expect(h.windows[0]?.sent.at(-1)).toEqual({
       channel: DESKTOP_IPC_CHANNELS.navigate,
-      payload: { projectId: "proj-7", threadId: "thread-9", notificationId: "n-untrusted" },
+      payload: {
+        hostId: "local",
+        projectId: "proj-7",
+        threadId: "thread-9",
+        notificationId: "n-untrusted",
+      },
     });
 
     h.pushStatus(makeStatus({ pendingPermissionCount: 4, wsPort: 43125 }));
@@ -2196,7 +2221,7 @@ describe("createElectronHost", () => {
     }
   });
 
-  it("supports switching to a remote WS host without starting the local daemon and exposes IPC/tray controls", async () => {
+  it("リモート表示起動でもローカル daemon を確保し IPC とトレイを維持する", async () => {
     const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-remote-"));
     try {
       const hostStore = new DesktopHostStore({
@@ -2215,8 +2240,7 @@ describe("createElectronHost", () => {
       const { shell } = h;
 
       await shell.start();
-      // Local daemon must NOT be started when booting directly into a remote host.
-      expect(h.daemonCalls).toEqual([]);
+      expect(h.daemonCalls).toEqual(["ensureRunning"]);
       expect(h.windows).toHaveLength(1);
       expect(h.windows[0]?.loadedUrls[0]).toBe(
         buildRemoteBootRendererUrl("file:///app/web/index.html?port=43120&localToken=apl_local"),
@@ -2242,7 +2266,7 @@ describe("createElectronHost", () => {
         h.windows[0]?.sent.some((msg) => msg.channel === DESKTOP_IPC_CHANNELS.openHostsManager),
       ).toBe(true);
 
-      // Switch back to local via tray starts the local daemon and broadcasts hostsChanged
+      // Switch back to local via tray broadcasts hostsChanged
       await shell.handleTrayAction("select_host:local");
       expect(h.daemonCalls).toContain("ensureRunning");
       expect(shell.getHostsSnapshot().activeHostId).toBe("local");
@@ -2256,7 +2280,7 @@ describe("createElectronHost", () => {
     }
   });
 
-  it("serializes concurrent local -> remote host switches so the local connect loop never leaks into remote mode", async () => {
+  it("ローカル起動待ちでもリモートを表示し切替後も control を維持する", async () => {
     const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-race-"));
     try {
       const hostStore = new DesktopHostStore({
@@ -2293,7 +2317,7 @@ describe("createElectronHost", () => {
       await shell.start();
       expect(shell.getHostsSnapshot().activeHostId).toBe("host_remote");
 
-      // Trigger switch to local (blocks inside ensureRunning), then immediately switch back to remote
+      expect(h.windows).toHaveLength(1);
       const localSwitch = shell.selectHost("local");
       await ensureStarted;
       const remoteSwitch = shell.selectHost("host_remote");
@@ -2301,8 +2325,7 @@ describe("createElectronHost", () => {
       await Promise.all([localSwitch, remoteSwitch]);
 
       expect(shell.getHostsSnapshot().activeHostId).toBe("host_remote");
-      // Local control.sock polling must never have been started while active host is remote.
-      expect(h.controlCalls).toEqual([]);
+      await expect.poll(() => h.controlCalls).toContain("notifications.subscribe");
 
       await shell.dispose();
     } finally {
@@ -2407,6 +2430,7 @@ describe("hidden window idle unload", () => {
       payload: {
         projectId: "proj-7",
         threadId: "thread-9",
+        hostId: "local",
         notificationId: "n-after-unload",
       },
     });
@@ -2596,4 +2620,93 @@ describe("desktop shell efficiency & startup parallelism", () => {
     expect(base.windows).toHaveLength(1);
     await shell.dispose();
   });
+});
+
+it("接続世代・項目を検証し Dock は合算、Tray は同じ合計でも内訳更新、切断後に非表示ウィンドウを回収する", async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), "ap-host-counts-"));
+  const hostStore = new DesktopHostStore({ dataDir });
+  hostStore.upsertHost({
+    id: "studio",
+    name: "Studio",
+    transport: { kind: "ws", wsUrl: "ws://127.0.0.1:51200/ws" },
+  });
+  const h = createHarness({
+    hostStore,
+    initialStatus: makeStatus({ pendingPermissionCount: 2, pendingElicitationCount: 1 }),
+  });
+  vi.useFakeTimers();
+  try {
+    await h.shell.start();
+    const win = h.windows[0];
+    win?.triggerClose();
+    await h.shell.connectHost("studio");
+    const connectionGen = h.shell.getHostEndpoint("studio")?.connectionGen;
+    const counts = { hostId: "studio", connectionGen, pendingApprovals: 2, pendingQuestions: 1 };
+    const report = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.reportHostAttention);
+    const notify = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.notifyHostEvent);
+    const event = {
+      hostId: "studio",
+      connectionGen,
+      eventId: "same",
+      kind: "question",
+      projectId: "p",
+      threadId: "t",
+      projectName: "project",
+      threadTitle: "thread",
+    };
+    for (const invalid of [
+      { hostId: "local" },
+      { hostId: "unknown" },
+      { connectionGen: -1 },
+      { pendingQuestions: -1 },
+      { pendingApprovals: 1.5 },
+      { pendingApprovals: Number.MAX_VALUE },
+      { input: "text" },
+    ])
+      expect(report?.({}, { ...counts, ...invalid })).toEqual({ ok: false });
+    for (const invalid of [
+      { kind: "blocked" },
+      { threadTitle: "X".repeat(257) },
+      { projectId: 42 },
+      { threadId: "" },
+      { hostId: "local" },
+      { untrusted: 1 },
+      { connectionGen: 0 },
+      { body: "text" },
+      { command: "cmd" },
+    ])
+      expect(notify?.({}, { ...event, ...invalid })).toEqual({ ok: false });
+    expect(notify?.({}, event)).toEqual({ ok: true });
+    expect(report?.({}, counts)).toEqual({ ok: true });
+    expect(h.dockBadges.at(-1)).toBe("6");
+    win?.events.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
+    win?.events.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+    expect(h.dockBadges.at(-1)).toBe("6");
+    win?.events.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+    expect(h.dockBadges.at(-1)).toBe("3");
+    expect(report?.({}, counts)).toEqual({ ok: true });
+    win?.events.emit("destroyed");
+    expect(h.dockBadges.at(-1)).toBe("3");
+    expect(report?.({}, counts)).toEqual({ ok: true });
+    expect(JSON.stringify(h.trayRenders.at(-1)?.menu)).toContain("2 approvals · 1 question");
+    report?.({}, { ...counts, pendingApprovals: 1, pendingQuestions: 2 });
+    expect(JSON.stringify(h.trayRenders.at(-1)?.menu)).toContain("1 approval · 2 questions");
+    await vi.advanceTimersByTimeAsync(181000);
+    expect(win?.destroyed).toBe(false);
+    await h.shell.reconnectHost("studio");
+    expect(h.dockBadges.at(-1)).toBe("3");
+    expect(report?.({}, counts)).toEqual({ ok: false });
+    expect(notify?.({}, event)).toEqual({ ok: false });
+    await h.shell.disconnectHost("studio");
+    await vi.advanceTimersByTimeAsync(181000);
+    expect(win?.destroyed).toBe(true);
+    await h.shell.handleTrayAction(formatSelectHostTrayAction("studio"));
+    expect(h.windows).toHaveLength(2);
+    expect(h.windows[1]?.visible).toBe(false);
+    expect(h.shell.getHostsSnapshot().activeHostId).toBe("studio");
+  } finally {
+    vi.useRealTimers();
+    await h.shell.dispose();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });

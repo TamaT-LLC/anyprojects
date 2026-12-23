@@ -6,6 +6,7 @@ import { isPlausiblePairingToken, type RemoteAuthState } from "../remote-auth.js
 export interface RemotePairingGateProps {
   readonly authState: Exclude<RemoteAuthState, "ok">;
   readonly hadToken: boolean;
+  readonly onManageHosts?: (() => void) | undefined;
   readonly onSubmitToken: (token: string) => void;
 }
 
@@ -88,6 +89,13 @@ export function RemotePairingGate(props: RemotePairingGateProps) {
             {tr("Connect with Pairing Token")}
           </button>
         </form>
+        <Show when={props.onManageHosts}>
+          {(manage) => (
+            <button type="button" class="text-sm text-sky-300 underline" onClick={() => manage()()}>
+              {tr("Manage hosts")}
+            </button>
+          )}
+        </Show>
         <p class="text-[10.5px] text-zinc-500">
           {tr(
             "The token is kept in memory for this tab only and is never saved to browser storage.",

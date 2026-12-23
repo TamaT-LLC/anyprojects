@@ -1,8 +1,11 @@
 import type {
   DaemonStatusSnapshot,
+  DesktopHostAttention,
   DesktopHostEndpoint,
+  DesktopHostEvent,
   DesktopHostMutationResult,
   DesktopHostsSnapshot,
+  DesktopNavigateRequest,
   UpdateDetails as SharedUpdateDetails,
   DesktopUpdateStatus as SharedUpdateStatus,
   UiLocalePreference,
@@ -25,6 +28,8 @@ export const DESKTOP_BRIDGE_GLOBAL = "anyprojectsDesktop";
 export const DESKTOP_IPC_CHANNELS = {
   getStatus: "anyprojects:desktop:get-status",
   getLocalWsToken: "anyprojects:desktop:get-local-ws-token",
+  notifyHostEvent: "anyprojects:desktop:notify-host-event",
+  reportHostAttention: "anyprojects:desktop:report-host-attention",
   getHosts: "anyprojects:desktop:get-hosts",
   connectHost: "anyprojects:desktop:connect-host",
   disconnectHost: "anyprojects:desktop:disconnect-host",
@@ -58,11 +63,7 @@ export interface DesktopStatusPayload {
   readonly update: DesktopUpdateStatus;
 }
 
-export interface DesktopNavigateRequest {
-  readonly projectId: string | null;
-  readonly threadId: string | null;
-  readonly notificationId: string;
-}
+export type { DesktopNavigateRequest };
 
 export interface DesktopActionResult {
   readonly ok: boolean;
@@ -87,6 +88,8 @@ export interface AnyProjectsDesktopBridge {
   readonly htmlFrameGuarded: boolean;
   getStatus(): Promise<DesktopStatusPayload>;
   getLocalWsToken(hostId: string): Promise<string | null>;
+  notifyHostEvent(event: DesktopHostEvent): Promise<DesktopActionResult>;
+  reportHostAttention(attention: DesktopHostAttention): Promise<DesktopActionResult>;
   getHosts(): Promise<DesktopHostsSnapshot>;
   connectHost(hostId: string): Promise<DesktopHostMutationResult>;
   disconnectHost(hostId: string): Promise<DesktopHostMutationResult>;
@@ -171,6 +174,13 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
     getStatus: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getStatus) as Promise<DesktopStatusPayload>,
     getLocalWsToken: (hostId) =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.getLocalWsToken, hostId) as Promise<string | null>,
+    notifyHostEvent: (event) =>
+      ipc.invoke(DESKTOP_IPC_CHANNELS.notifyHostEvent, event) as Promise<DesktopActionResult>,
+    reportHostAttention: (attention) =>
+      ipc.invoke(
+        DESKTOP_IPC_CHANNELS.reportHostAttention,
+        attention,
+      ) as Promise<DesktopActionResult>,
     getHosts: () => ipc.invoke(DESKTOP_IPC_CHANNELS.getHosts) as Promise<DesktopHostsSnapshot>,
     connectHost: (id) =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.connectHost, id) as Promise<DesktopHostMutationResult>,

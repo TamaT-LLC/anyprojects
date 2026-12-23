@@ -41,6 +41,7 @@ interface Entry {
   file: File;
   preview?: string;
   item?: PromptAttachment;
+  failed?: boolean;
 }
 const imageExtension = /\.(png|jpe?g|webp|gif|avif)$/i;
 function validationMimeType(file: File) {
@@ -160,11 +161,28 @@ export function createAttachments(
   http?: () => AttachmentHttpTransport | undefined,
 ) {
   const contextHttp = useContext(AttachmentHttpContext);
-  const resolveHttp = () => http?.() ?? contextHttp;
+  return createAttachmentView(
+    createAttachmentState({ target, transfer, ready, http: () => http?.() ?? contextHttp }),
+    enabled,
+  );
+}
+
+export function createAttachmentState({
+  target,
+  transfer,
+  ready,
+  http: resolveHttp,
+  retainFailed = false,
+}: {
+  target: () => Target | undefined;
+  transfer: () => Transfer | undefined;
+  ready: () => boolean;
+  http: () => AttachmentHttpTransport | undefined;
+  retainFailed?: boolean;
+}) {
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const [error, setError] = createSignal("");
-  const [over, setOver] = createSignal(false);
-  let depth = 0;
+
   let pumping = false;
   function remove(entry: Entry) {
     if (entry.preview) URL.revokeObjectURL(entry.preview);
@@ -177,8 +195,6 @@ export function createAttachments(
     }
     setEntries([]);
     setError("");
-    depth = 0;
-    setOver(false);
   }
   const key = createMemo(() => JSON.stringify(target()));
   createEffect(on(key, clear, { defer: true }));
@@ -189,7 +205,7 @@ export function createAttachments(
     pumping = true;
     try {
       while (ready()) {
-        const entry = entries().find((e) => !e.item);
+        const entry = entries().find((e) => !e.item && !e.failed);
         if (!entry) break;
         const scope = target();
         const send = transfer();
@@ -207,7 +223,10 @@ export function createAttachments(
           if (!current()) continue;
           // 同期復帰後、新しい ID で begin からやり直す。
           if (!ready()) break;
-          remove(entry);
+          if (retainFailed) {
+            entry.failed = true;
+            setEntries((all) => [...all]);
+          } else remove(entry);
           setError(
             tr("Failed to transfer {p0}. {p1}", {
               p0: entry.file.name,
@@ -226,7 +245,7 @@ export function createAttachments(
   function add(files: File[]) {
     const scope = target(),
       send = transfer();
-    if (!enabled() || !scope || !send || !files.length) return;
+    if (!scope || !send || !files.length) return;
     try {
       validateAttachments(
         [...entries().map((e) => e.file), ...files].map((f) => ({
@@ -255,6 +274,32 @@ export function createAttachments(
     }
     void pump();
   }
+  return {
+    entries,
+    error,
+    ready,
+    remove,
+    retry(entry: Entry) {
+      if (!entries().includes(entry) || !entry.failed) return;
+      entry.failed = false;
+      setError("");
+      setEntries((all) => [...all]);
+    },
+    add,
+    clear,
+    items: () => entries().flatMap((e) => e.item ?? []),
+    busy: () => entries().some((e) => !e.item),
+    hasEntries: () => entries().length > 0,
+  };
+}
+export type AttachmentState = ReturnType<typeof createAttachmentState>;
+export function createAttachmentView(state: AttachmentState, enabled: () => boolean) {
+  const { entries, error, ready, remove } = state;
+  const add = (files: File[]) => {
+    if (enabled()) state.add(files);
+  };
+  const [over, setOver] = createSignal(false);
+  let depth = 0;
   const files = (e: DragEvent) => e.dataTransfer?.types.includes("Files");
   const drag = {
     onDragEnter(e: DragEvent) {
@@ -352,7 +397,18 @@ export function createAttachments(
               <span class="truncate">{e.file.name}</span>
               <span class="shrink-0">{size(e.file.size)}</span>
               <Show when={!entries().find((x) => x === e)?.item}>
-                <span role="status">{ready() ? tr("Transferring…") : tr("Waiting for sync…")}</span>
+                <Show
+                  when={entries().find((x) => x === e)?.failed}
+                  fallback={
+                    <span role="status">
+                      {ready() ? tr("Transferring…") : tr("Waiting for sync…")}
+                    </span>
+                  }
+                >
+                  <button type="button" disabled={!ready()} onClick={() => state.retry(e)}>
+                    {tr("Retry")}
+                  </button>
+                </Show>
               </Show>
               <button
                 type="button"
@@ -373,11 +429,11 @@ export function createAttachments(
     paste,
     Picker,
     Tray,
-    clear,
     over,
-    items: () => entries().flatMap((e) => e.item ?? []),
-    busy: () => entries().some((e) => !e.item),
-    hasEntries: () => entries().length > 0,
+    clear: state.clear,
+    items: state.items,
+    busy: state.busy,
+    hasEntries: state.hasEntries,
   };
 }
 export function SentAttachment(props: {

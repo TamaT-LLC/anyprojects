@@ -13,8 +13,9 @@ import {
   SquarePen,
   Target,
 } from "lucide";
-import { batch, createSignal, For, onCleanup, Show } from "solid-js";
+import { batch, createSignal, For, onCleanup, Show, useContext } from "solid-js";
 import type { EngineUsageFooterSummary } from "../engine-usage.js";
+import { HostLabelContext } from "../host-label.js";
 import { t as tr } from "../i18n/index.js";
 import { chatMoveBlockedReason } from "./chat-move.js";
 import { Icon } from "./Icon.js";
@@ -159,6 +160,7 @@ export function WorkspaceHeader(props: {
   usageSummary?: EngineUsageFooterSummary;
   onOpenUsage?: (anchor: HTMLElement) => void;
 }) {
+  const hostLabel = useContext(HostLabelContext);
   const worker = () => props.thread?.role === "worker" && !props.arenaTitle;
   const chat = () => props.thread?.role === "chat" && !props.arenaTitle;
   const label = () =>
@@ -168,6 +170,13 @@ export function WorkspaceHeader(props: {
     selected(tab) ? props.panels.close() : props.onOpenPanel(tab);
   return (
     <header class="ap-header" data-chat={chat()}>
+      <Show when={hostLabel()}>
+        {(host) => (
+          <span class="ap-host-label" data-host-id={host().id} title={host().name}>
+            {host().name}
+          </span>
+        )}
+      </Show>
       <button
         type="button"
         class="ap-icon"

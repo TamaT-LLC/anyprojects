@@ -1,0 +1,64 @@
+import { For, Show } from "solid-js";
+import type { AttentionKind } from "../host-attention.js";
+import type { HostSessionPool } from "../host-session-pool.js";
+import { t as tr } from "../i18n/index.js";
+
+const titles = {
+  approval: "Approvals",
+  question: "Questions",
+  failed: "Failed",
+  completed: "Completed",
+  needs_input: "Needs input",
+  blocked: "Blocked",
+} as const satisfies Record<AttentionKind, string>;
+
+export function HostAttentionList(props: { pool: HostSessionPool }) {
+  return (
+    <section
+      aria-label={tr("Other hosts")}
+      data-host-attention-list=""
+      class="mb-3 space-y-1 border-b border-white/10 pb-3"
+    >
+      <h3 class="px-2 pb-1 text-[11px] font-semibold text-zinc-400">{tr("Other hosts")}</h3>
+      <For each={props.pool.otherHosts()}>
+        {(row) => {
+          const thread = row.item?.thread;
+          const detail =
+            row.issue ??
+            (row.item
+              ? `${tr(titles[row.item.kind])} · ${row.projectName} · ${row.item.thread.title}`
+              : tr("No action needed"));
+          return (
+            <button
+              type="button"
+              data-host-id={row.id}
+              title={`${row.name} · ${detail}`}
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-white/5 focus-visible:outline-sky-400"
+              onClick={() =>
+                props.pool.navigate({
+                  hostId: row.id,
+                  projectId: thread?.projectId ?? null,
+                  threadId: thread?.id ?? null,
+                })
+              }
+            >
+              <span class="min-w-0 flex-1">
+                <span class="block truncate font-medium text-zinc-200">{row.name}</span>
+                <span
+                  class={`block truncate text-[11px] ${row.issue || row.item?.kind === "failed" ? "text-rose-300" : row.item ? "text-amber-200" : "text-zinc-400"}`}
+                >
+                  {detail}
+                </span>
+              </span>
+              <Show when={row.item}>
+                <span aria-hidden="true" class="text-zinc-500">
+                  ›
+                </span>
+              </Show>
+            </button>
+          );
+        }}
+      </For>
+    </section>
+  );
+}

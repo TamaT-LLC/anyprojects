@@ -12,7 +12,7 @@ import {
   isMeterResetExpired,
 } from "@anyprojects/contracts";
 import { RefreshCw, X } from "lucide";
-import { createEffect, createMemo, For, on, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, For, on, onCleanup, onMount, Show, useContext } from "solid-js";
 import {
   formatCompactTokens,
   formatCurrencyAmount,
@@ -22,12 +22,13 @@ import {
   formatUpdatedTime,
   formatWindowShortLabel,
 } from "../engine-usage.js";
+import { HostLabelContext } from "../host-label.js";
 import { t as tr } from "../i18n/index.js";
 import { dismissSheet } from "../motion.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
 import { EngineAuthDetails } from "./EngineAuth.js";
 import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
-import { EngineLogin, loginError } from "./EngineLogin.js";
+import { EngineLogin, engineLoginKey, loginError } from "./EngineLogin.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 
@@ -53,6 +54,8 @@ export function formatConsumptionSummary(c: EngineUsageEntry["consumption"] | un
 
 export interface EngineUsagePopoverProps {
   readonly authClient?: WorkspaceWsClient | undefined;
+  readonly hostId?: string;
+  readonly activeHostId?: string;
   readonly hostName?: string | undefined;
   readonly anchor: HTMLElement | null;
   readonly usage: EngineUsageSnapshot | null;
@@ -388,9 +391,24 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
   let dialog!: HTMLDialogElement;
   const client = createMemo(() => (props.usage?.authActions ? props.authClient : undefined));
   const result = () => client()?.engineAuth();
+  const hostLabel = useContext(HostLabelContext);
+  const hostId = () => props.hostId ?? "local";
+  const active = () => hostId() === (props.activeHostId ?? hostId());
+  const session = () => result()?.session;
+  const currentKey = () => {
+    const current = session();
+    return current && active() && client()?.workspaceVerified()
+      ? engineLoginKey(hostId(), current.sessionId)
+      : null;
+  };
   createEffect(
     on(
-      () => props.isConnected && client()?.isMobileWorkspaceCurrent() && client(),
+      () =>
+        active() &&
+        props.isConnected &&
+        client()?.workspaceVerified() &&
+        client()?.isMobileWorkspaceCurrent() &&
+        client(),
       (connected) => {
         if (connected) connected.requestEngineAuth({ kind: "resume" });
       },
@@ -407,7 +425,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
       )
     )
       return;
-    client()?.requestEngineAuth(action);
+    if (active() && client()?.workspaceVerified()) client()?.requestEngineAuth(action);
   };
   const isRefreshing = () =>
     (props.usage?.refreshingEngines.length ?? 0) > 0 ||
@@ -535,10 +553,13 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
             </p>
           )}
         </Show>
-        <Show when={result()?.session} keyed>
+        <Show when={session()} keyed>
           {(session) => (
             <EngineLogin
               session={session}
+              hostId={hostId()}
+              currentKey={currentKey}
+              hostLabel={hostLabel()?.name}
               request={request}
               ready={props.isConnected && !!client()?.canSendEngineAuth()}
               pending={!!client()?.authRequestId()}

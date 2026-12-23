@@ -137,8 +137,14 @@ describe("NotificationRouter", () => {
       entry.onClick();
     }
     expect(targets).toEqual([
-      { eventId: "x", kind: "untrusted_approval", projectId: "p9", threadId: "t9" },
-      { eventId: "d", kind: "drain_ready", projectId: null, threadId: null },
+      {
+        hostId: "local",
+        eventId: "x",
+        kind: "untrusted_approval",
+        projectId: "p9",
+        threadId: "t9",
+      },
+      { hostId: "local", eventId: "d", kind: "drain_ready", projectId: null, threadId: null },
     ]);
   });
 
@@ -172,4 +178,48 @@ it("日本語の通知でも依頼の内容を保持する", () => {
     subtitle: event.title,
     body: event.body,
   });
+});
+
+it("リモートの質問・承認・完了・失敗をホストごとに重複排除して local の cursor を保つ", () => {
+  const { host, shown } = createHost();
+  const targets: NotificationNavigationTarget[] = [];
+  const router = new NotificationRouter({
+    host,
+    onNavigate: (target) => targets.push(target),
+    locale: () => "ja",
+    localHostLabel: () => "この Mac",
+  });
+  router.route(makeEvent({ id: "local-cursor" }));
+  const payload = {
+    hostId: "a",
+    connectionGen: 1,
+    eventId: "q",
+    kind: "question",
+    projectId: "p",
+    threadId: "t",
+    projectName: "One",
+    threadTitle: "Worker",
+  } as const;
+  const options = { hostName: "Studio", showHost: true };
+  expect(router.routeHostEvent(payload, options)).toBe("shown");
+  expect(router.routeHostEvent({ ...payload, connectionGen: 2 }, options)).toBe("duplicate");
+  expect(router.routeHostEvent({ ...payload, hostId: "b" }, options)).toBe("shown");
+  router.forgetHost("a");
+  expect(router.routeHostEvent(payload, options)).toBe("shown");
+  for (const kind of ["approval", "completed", "failed"] as const)
+    router.routeHostEvent({ ...payload, kind, untrusted: true, eventId: kind }, options);
+  expect(shown[0]?.spec.subtitle).toContain("この Mac");
+  expect(shown[1]?.spec).toMatchObject({
+    id: "a:q",
+    title: "質問への回答が必要です",
+    subtitle: "Studio · One",
+  });
+  expect(shown.slice(-3).map((n) => n.spec.kind)).toEqual([
+    "untrusted_approval",
+    "worker_finished",
+    "worker_failed",
+  ]);
+  shown[1]?.onClick();
+  expect(targets[0]).toMatchObject({ hostId: "a", projectId: "p", threadId: "t" });
+  expect(router.lastEventId).toBe("local-cursor");
 });

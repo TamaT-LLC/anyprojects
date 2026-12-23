@@ -68,12 +68,23 @@ import type { CreateSubscriptionInput } from "./components/subscription-meta.js"
 import { textOnlyPreview } from "./components/TextOnlyPreview.js";
 import { Tour } from "./components/Tour.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
-import { getUpdateBridge, reportDesktopUnsavedDraftState } from "./desktop-bridge.js";
+import {
+  getDesktopHostsBridge,
+  getUpdateBridge,
+  reportDesktopUnsavedDraftState,
+} from "./desktop-bridge.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
 import { createGithubFileResolver, type FilePreviewTarget } from "./file-references.js";
+import { HostLabelContext } from "./host-label.js";
 import { createHostRuntime, type HostRuntime } from "./host-runtime.js";
+import { createHostSessionPool, type HostSessionPool } from "./host-session-pool.js";
 import { initializeLocale, t as tr } from "./i18n/index.js";
-import { DEMO_HOST_ID, type MobileDeepLinkEvent, triggerMobileHaptic } from "./mobile-bridge.js";
+import {
+  DEMO_HOST_ID,
+  getMobileBridge,
+  type MobileDeepLinkEvent,
+  triggerMobileHaptic,
+} from "./mobile-bridge.js";
 import { rememberModel } from "./model-options.js";
 import { contextForProject, projectActivity } from "./project-activity.js";
 import {
@@ -316,12 +327,45 @@ export function createResumeActions(
 export function App() {
   initializeLocale();
 
+  const bridge = getMobileBridge() === null ? getDesktopHostsBridge() : null;
+  if (
+    bridge &&
+    typeof bridge.connectHost === "function" &&
+    typeof bridge.disconnectHost === "function" &&
+    typeof bridge.getHostEndpoint === "function"
+  ) {
+    const pool = createHostSessionPool(bridge);
+    onCleanup(pool.dispose);
+    return (
+      <HostLabelContext.Provider value={pool.currentLabel}>
+        <Show
+          when={pool.activeRuntime()}
+          keyed
+          fallback={<HostLoading failed={!!pool.problem()} />}
+        >
+          {(runtime) => <Workspace runtime={runtime} pool={pool} />}
+        </Show>
+      </HostLabelContext.Provider>
+    );
+  }
   const runtime = createHostRuntime();
-  onCleanup(runtime.dispose);
+  onCleanup(() => {
+    runtime.dispose();
+    releaseSharedShikiResources({ clearCache: true });
+  });
   return <Workspace runtime={runtime} />;
 }
 
-function Workspace(props: { readonly runtime: HostRuntime }) {
+function HostLoading(props: { failed: boolean }) {
+  return (
+    <div role="status" class="p-4 text-sm text-zinc-300">
+      {props.failed ? tr("Failed to load hosts.") : tr("Loading…")}
+    </div>
+  );
+}
+
+function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostSessionPool }) {
+  const pool = props.pool;
   const {
     store,
     ws: wsClient,
@@ -401,8 +445,9 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
       mobilePushSettings,
       handleMobileUpdatePushSettings,
     },
-    desktop: { desktopHostsBridge, desktopHostsSnapshot },
+    desktop: { desktopHostsBridge, desktopHostsSnapshot: legacySnapshot },
   } = props.runtime;
+  const desktopHostsSnapshot = pool?.snapshot ?? legacySnapshot;
   const panels = createWorkspacePanels();
   const [reviewProposals, setReviewProposals] = createSignal(false);
   const openPanel = (tab: RightPaneTab, proposals = false) => {
@@ -447,8 +492,12 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
       .catch(() => setUpdateStatus(null));
   }
   const desktopUpdate = () =>
-    desktopHostsBridge && desktopHostsSnapshot()?.activeHostId !== "local" ? null : updateStatus();
-  const [desktopHostsOpen, setDesktopHostsOpen] = createSignal(false);
+    !pool && desktopHostsBridge && desktopHostsSnapshot()?.activeHostId !== "local"
+      ? null
+      : updateStatus();
+  const [legacyOpen, setLegacyOpen] = createSignal(false);
+  const desktopHostsOpen = pool?.managerOpen ?? legacyOpen;
+  const setDesktopHostsOpen = pool?.setManagerOpen ?? setLegacyOpen;
 
   if (store.state.composingChat) setFocusThreadId(chatDraftKey(store.state.projectId));
   onCleanup(
@@ -479,7 +528,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
       setMobileScanError,
     }),
   );
-  if (desktopHostsBridge)
+  if (desktopHostsBridge && !pool)
     onCleanup(desktopHostsBridge.onOpenHostsManager(() => setDesktopHostsOpen(true)));
   // Reviewing work should not switch the live chat subscription or its composer.
   const [reviewTarget, setReviewTarget] = createSignal<string | null>(null);
@@ -574,7 +623,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
     on(
       () => store.state.projectId,
       (next, prev) => {
-        if (prev && next !== prev) {
+        if (!pool && prev && next !== prev) {
           releaseSharedShikiResources({ clearCache: true });
         }
       },
@@ -735,6 +784,10 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
 
   let lastReportedUnsavedDraftState: boolean | null = null;
   createEffect(() => {
+    if (pool) {
+      props.runtime.setViewDirty(hasAnyUnsavedDraft());
+      return;
+    }
     const dirty = shouldReportDesktopUnsavedDrafts({
       hasAnyUnsavedDraft: hasAnyUnsavedDraft(),
       hasPendingAttachments: hasPendingAttachments(),
@@ -828,7 +881,10 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
     ),
   );
   createEffect(() => store.setTrackRunningTurns(trackingTurns()));
-  onCleanup(() => store.setTrackRunningTurns(false));
+  onCleanup(() => {
+    store.setTrackRunningTurns(false);
+    store.setPinnedDiffThread(null);
+  });
 
   const adoptedWorkerIds = createMemo<ReadonlySet<string>>(() => {
     const projectId = store.state.projectId;
@@ -1001,6 +1057,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
   const usageHostName = () => {
     const name =
       mobileHosts().find((host) => host.hostId === mobileActiveHostId())?.hostName ??
+      pool?.currentLabel()?.name ??
       desktopHostsSnapshot()?.endpoint.hostName;
     if (name || !wsClient) return name;
     try {
@@ -1021,7 +1078,10 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
     wsClient?.requestEngineUsage({ refresh: true, force: true, ...(engine ? { engine } : {}) });
   };
 
-  const isWorkspaceCurrent = () => isConnected() && (wsClient?.isMobileWorkspaceCurrent() ?? false);
+  const isWorkspaceCurrent = () =>
+    isConnected() &&
+    wsClient.workspaceVerified() &&
+    (wsClient?.isMobileWorkspaceCurrent() ?? false);
   const mobileSyncNotice = () =>
     mobileBridge !== null && !isWorkspaceCurrent()
       ? {
@@ -1031,6 +1091,10 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
       : undefined;
 
   const reconnectWorkspace = () => {
+    if (pool && desktopHostsBridge) {
+      void desktopHostsBridge.reconnectHost(pool.activeId());
+      return;
+    }
     if (!disconnectedForMissingUrl()) wsClient?.reconnectNow();
     else if (mobileBridge) setMobileHostsOpen(true);
   };
@@ -1429,11 +1493,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
     }
   };
 
-  const composerId = createMemo(() => composerThread()?.id);
-  const uploadThreadId = createMemo(() => {
-    const thread = composerId();
-    return store.state.composingChat && thread ? ulid() : thread;
-  });
+  const { uploadThreadId } = props.runtime.drafts;
   const handleSendPrompt = (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
@@ -1510,6 +1570,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
   };
 
   const handleResolvePermission = (permissionId: string, decision: PermissionDecision) => {
+    if (!isWorkspaceCurrent()) return;
     const projectId = store.state.projectId;
     if (!projectId) {
       return;
@@ -2046,6 +2107,59 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
           data-pending-failover-ids={projectPendingFailoverIds()}
           class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
         >
+          <Show when={pool?.problem()}>
+            {(reason) => (
+              <div
+                role="alert"
+                class="flex items-center gap-3 bg-amber-950 px-4 py-2 text-sm text-amber-100"
+              >
+                {reason() === "missing"
+                  ? tr("This host has been removed.")
+                  : reason() === "disconnected"
+                    ? tr("This host is not connected.")
+                    : reason() === "target"
+                      ? tr("The project or thread is unavailable on this host.")
+                      : tr("Failed to switch host.")}
+                <button
+                  type="button"
+                  class="underline"
+                  onClick={() => {
+                    pool?.clearProblem();
+                    setDesktopHostsOpen(true);
+                  }}
+                >
+                  {tr("Manage hosts")}
+                </button>
+                <button type="button" class="underline" onClick={() => pool?.clearProblem()}>
+                  {tr("Close")}
+                </button>
+              </div>
+            )}
+          </Show>
+          <Show when={wsClient.duplicateOf()}>
+            {(owner) => (
+              <div
+                role="alert"
+                class="flex items-center gap-3 bg-amber-950 px-4 py-2 text-sm text-amber-100"
+              >
+                {tr("Connected to the same AnyProjects as {p1}.", {
+                  p1: pool?.label(owner()) ?? owner(),
+                })}
+                <button type="button" class="underline" onClick={reconnectWorkspace}>
+                  {tr("Retry")}
+                </button>
+                <Show when={pool && pool.activeId() !== "local"}>
+                  <button
+                    type="button"
+                    class="underline"
+                    onClick={() => pool?.disconnectHost(pool.activeId())}
+                  >
+                    {tr("Disconnect host")}
+                  </button>
+                </Show>
+              </div>
+            )}
+          </Show>
           <Show when={textOnlyPreview()}>
             <div role="alert" class="shrink-0 bg-amber-950 px-4 py-2 text-sm text-amber-100">
               {tr(
@@ -2123,6 +2237,8 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
               )}
             </Show>
             <LeftSidebar
+              pool={pool}
+              workerDrafts={props.runtime.drafts.workerDrafts}
               onOpenTour={openTour}
               onOpenUsage={openUsagePopover}
               engineUsage={store.state.engineUsage}
@@ -2173,7 +2289,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
               onCancelReminder={handleCancelReminder}
               listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
               pickDirectories={(options) => {
-                if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
+                if (desktopHostsBridge && props.runtime.hostId() !== "local") {
                   return Promise.resolve({ supported: false, cancelled: true, paths: [] });
                 }
                 return (
@@ -2260,6 +2376,8 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
                 when={selectedArena()}
                 fallback={
                   <ChatTimeline
+                    attachmentState={props.runtime.drafts.attachmentState}
+                    elicitationDrafts={props.runtime.drafts.elicitationDrafts}
                     modelHistory={modelHistory}
                     commandCatalog={commandCatalog}
                     switchingModel={isSwitchingModel()}
@@ -2479,7 +2597,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
               repositories={projectFolders()}
               onRepositoryChange={handleRepositoryChange}
               pickRepositoryDirectory={(options) => {
-                if (desktopHostsSnapshot()?.endpoint.isLocal === false) {
+                if (desktopHostsBridge && props.runtime.hostId() !== "local") {
                   return Promise.resolve({ supported: false, cancelled: true, paths: [] });
                 }
                 return (
@@ -2764,6 +2882,8 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
             {(anchor) => (
               <EngineUsagePopover
                 hostName={usageHostName()}
+                hostId={props.runtime.hostId() ?? "local"}
+                activeHostId={pool?.activeId() ?? props.runtime.hostId() ?? "local"}
                 anchor={anchor()}
                 authClient={
                   authContext().mode === "local" ||
@@ -2815,23 +2935,31 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
                         })
                   }
                   onRemoveHost={(hostId) =>
-                    desktopHostsBridge
-                      ? desktopHostsBridge.removeHost(hostId).then((res) => {
-                          if (res.ok) {
-                            clearHost(hostId);
-                          }
-                          return res;
-                        })
-                      : Promise.resolve({
-                          ok: false,
-                          get message() {
-                            return tr("Desktop bridge unavailable.");
-                          },
-                        })
+                    pool
+                      ? pool.removeHost(hostId)
+                      : desktopHostsBridge
+                        ? desktopHostsBridge.removeHost(hostId).then((res) => {
+                            if (res.ok) {
+                              clearHost(hostId);
+                            }
+                            return res;
+                          })
+                        : Promise.resolve({
+                            ok: false,
+                            get message() {
+                              return tr("Desktop bridge unavailable.");
+                            },
+                          })
                   }
-                  onReconnectHost={() =>
+                  pool={pool}
+                  onConnectHost={
+                    pool && desktopHostsBridge
+                      ? (id) => desktopHostsBridge.connectHost(id)
+                      : undefined
+                  }
+                  onReconnectHost={(id) =>
                     desktopHostsBridge
-                      ? desktopHostsBridge.reconnectHost()
+                      ? desktopHostsBridge.reconnectHost(id)
                       : Promise.resolve({
                           ok: false,
                           get message() {
@@ -2844,12 +2972,13 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
             )}
           </Show>
 
-          <Show when={pendingAuthGate()}>
+          <Show when={!(pool && desktopHostsOpen()) && pendingAuthGate()}>
             {(state) => (
               <LazyPanelBoundary modal title={tr("Couldn't load pairing screen.")}>
                 <RemotePairingGate
                   authState={state()}
                   hadToken={wsClient?.hasPairingToken() ?? false}
+                  onManageHosts={pool ? () => setDesktopHostsOpen(true) : undefined}
                   onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
                 />
               </LazyPanelBoundary>

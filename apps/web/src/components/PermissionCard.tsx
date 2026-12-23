@@ -8,7 +8,8 @@ import {
   type Thread,
 } from "@anyprojects/contracts";
 import { ArrowUpRight } from "lucide";
-import { createMemo, Show } from "solid-js";
+import { createMemo, Show, useContext } from "solid-js";
+import { HostLabelContext } from "../host-label.js";
 import { t as tr } from "../i18n/index.js";
 import { isRemoteSupervisorContext } from "../remote-auth.js";
 import { Icon } from "./Icon.js";
@@ -94,6 +95,7 @@ export function PermissionCard(props: {
     | ((permissionId: string, threadId: string) => void)
     | undefined;
 }) {
+  const hostLabel = useContext(HostLabelContext);
   const perm = props.permission;
   const untrusted = isUntrustedPermission(perm);
   const supervisor = () => !!props.authContext && isRemoteSupervisorContext(props.authContext);
@@ -114,6 +116,13 @@ export function PermissionCard(props: {
       class="ap-permission"
     >
       <header class="flex-wrap">
+        <Show when={hostLabel()}>
+          {(host) => (
+            <span class="ap-host-label" data-host-id={host().id} title={host().name}>
+              {host().name}
+            </span>
+          )}
+        </Show>
         <span
           class={`rounded-full px-2 py-0.5 text-xs font-medium tabular-nums ${wait().overdue ? "bg-amber-500/20 text-amber-200" : "bg-zinc-800 text-zinc-300"}`}
         >

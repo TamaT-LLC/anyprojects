@@ -64,6 +64,12 @@ Desktop (Electron WebView), development browsers, and Tailscale remote clients u
 
 ## 2. Zero-flicker SolidJS frontend
 
+### Per-host synchronization on Desktop
+
+`HostSessionPool` keeps a `HostRuntime` for each connection and mounts only the displayed workspace. Web and Mobile retain a single runtime. Desktop requests a full snapshot on every connection. State updates and commands wait for the `epoch` ownership check, including the initial default subscription. A duplicate stops the later connection and shows the first host's name with retry and disconnect controls.
+
+Background subscriptions keep the last project with `liveThreads: []` and `foreground: false`. Body repair and history retrieval resume on display. The current attachment transfer can finish. The rest wait for the foreground. After Desktop confirms host removal, dispose its runtime before clearing host-specific storage and model preferences.
+
 ### 2.1 `createStore` structure and application rules
 * **Single text field** — Store message content **only in `store.items[mid].text`**. Never split streaming buffers and finalized message arrays.
 * **`onDelta(frame)`**:
