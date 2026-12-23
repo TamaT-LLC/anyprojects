@@ -93,6 +93,46 @@ function makeStreamingMessage(id: string, text = "", threadId = "thread-coord"):
 }
 
 describe("Workspace SolidJS Store Sync Invariants", () => {
+  it("HTML の履歴再送では参照を維持し、信頼度が変わればカードを差し替える", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const item = {
+      kind: "htmlArtifact",
+      id: "card",
+      threadId: "thread-coord",
+      projectId: "proj-1",
+      turnId: "turn",
+      ordinal: 1,
+      title: "図",
+      byteLength: 10,
+      sha256: "a".repeat(64),
+      createdAt: 1,
+      untrusted: false,
+    } as const;
+    const history = (untrusted: boolean) =>
+      store.onThreadHistory({
+        t: "threadHistory",
+        requestId: "history",
+        threadId: item.threadId,
+        timeline: [item.id],
+        items: { [item.id]: { ...item, untrusted } },
+      });
+    store.onSnapshot({ t: "snapshot", epoch: "e", seq: 1, state: makeSnapshot() });
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [{ op: "htmlArtifact.presented", item }],
+    });
+    const original = store.state.items[item.id];
+    expect(original).toEqual(item);
+    history(false);
+    expect(store.state.items[item.id]).toBe(original);
+    history(true);
+    expect(store.state.items[item.id]).not.toBe(original);
+    expect(store.state.items[item.id]).toMatchObject({ untrusted: true });
+    expect(store.state.timeline[item.threadId]).toEqual([item.id]);
+  });
+
   it.each(["cancelled", "failed"] as const)(
     "ツールの %s への更新でタイムラインの行を維持する",
     (status) => {

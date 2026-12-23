@@ -52,6 +52,7 @@ import {
   CHAT_SCOPE,
   contextHygiene,
   explicitCommandPaths,
+  htmlToolDisplay,
   inferElicitationSourceKind,
   inspectCommandForAutoWorktree,
   isElicitationAction,
@@ -1128,8 +1129,9 @@ export function formatPermissionInputSummary(
   title: string,
   rawInput: unknown,
   mcpServer?: string,
+  html = htmlToolDisplay("", title, rawInput),
 ): string {
-  const base = summarizeInput(title, rawInput);
+  const base = summarizeInput(title, rawInput, html);
   const server = mcpServer?.trim();
   if (!server || base.includes(server)) {
     return base;
@@ -1137,7 +1139,12 @@ export function formatPermissionInputSummary(
   return base ? `[MCP: ${server}] ${base}` : `[MCP: ${server}]`;
 }
 
-function summarizeInput(title: string, rawInput: unknown): string {
+function summarizeInput(
+  title: string,
+  rawInput: unknown,
+  html: ReturnType<typeof htmlToolDisplay>,
+): string {
+  if (html) return html.inputSummary;
   if (rawInput === undefined || rawInput === null) {
     return title;
   }
@@ -7982,6 +7989,14 @@ export class SessionManager {
           break;
         }
 
+        // ACP は名前がない場合に、引数を含み得る表示タイトルを toolName に補う。
+        // 永続化する表示だけを整形し、上のポリシー判定には元の入力を使う。
+        const html = htmlToolDisplay(
+          hasExplicitToolName ? event.toolName : "unknown",
+          event.title,
+          event.rawInput,
+        );
+        const recordedToolName = html?.toolName ?? event.toolName;
         if (policy === "deny_coordinator" || policy === "deny_secret") {
           session.client.resolvePermission(event.requestId, { decision: "denied" });
           const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
@@ -7997,7 +8012,7 @@ export class SessionManager {
               detail:
                 policy === "deny_secret"
                   ? SECRET_PATH_DENIAL
-                  : `Mechanically denied ${subject} tool "${event.toolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput)}`,
+                  : `Mechanically denied ${subject} tool "${recordedToolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput, html)}`,
             },
           });
           break;
@@ -8005,7 +8020,7 @@ export class SessionManager {
 
         const inputSummary = privileged
           ? privilegedInputSummary(event.title, event.rawInput, resolvedMcpServer)
-          : formatPermissionInputSummary(event.title, event.rawInput, resolvedMcpServer);
+          : formatPermissionInputSummary(event.title, event.rawInput, resolvedMcpServer, html);
         if (
           inputSummary === null ||
           (privileged &&
@@ -8040,7 +8055,7 @@ export class SessionManager {
             permissionId,
             engineGeneration: session.generation,
             acpRequestId: event.requestId,
-            toolName: event.toolName,
+            toolName: recordedToolName,
             toolKind: event.toolKind,
             inputSummary,
             ...(privileged ? { privileged: true } : {}),

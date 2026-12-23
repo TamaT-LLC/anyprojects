@@ -34,6 +34,7 @@ import {
   createEmptyOrchestratorState,
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { formatPermissionInputSummary } from "../src/runtime/session-manager.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
 const dirs: string[] = [];
@@ -293,6 +294,9 @@ it("MCP は文字数・UTF-8 長・同時要求を含む件数とスレッド合
 });
 
 it("ACP の直接呼び出しとラッパーで表示用入力にソースを残さない", () => {
+  expect(formatPermissionInputSummary("present_html", { command: "echo test" })).toContain(
+    "echo test",
+  );
   for (const rawInput of [
     { title: "図", html },
     { ToolName: "present_html", Arguments: { title: "図", html } },
@@ -305,6 +309,9 @@ it("ACP の直接呼び出しとラッパーで表示用入力にソースを残
       rawInput,
     });
     expect(display.inputSummary).toEqual(`図 (${Buffer.byteLength(html)} B)`);
+    expect(formatPermissionInputSummary(html, rawInput, "anyprojects")).toBe(
+      `[MCP: anyprojects] 図 (${Buffer.byteLength(html)} B)`,
+    );
   }
 });
 
@@ -369,6 +376,21 @@ it.each([
       send(request);
       await vi.waitFor(() =>
         expect(frames.at(-1)).toMatchObject({ t: "htmlArtifact", ok: true, artifact: item, html }),
+      );
+      // 同一イベントループ内で読み取りを開始し、最初の8件が完了する前に上限を検証する。
+      for (let i = 0; i < 9; i++) send({ ...request, requestId: `burst-${i}` });
+      expect(frames.at(-1)).toEqual({
+        t: "htmlArtifact",
+        requestId: "burst-8",
+        ok: false,
+        code: "BUSY",
+      });
+      send({ ...request, threadId: "other" });
+      expect(frames.at(-1)).toMatchObject({ ok: false, code: "NOT_FOUND" });
+      await vi.waitFor(() =>
+        expect(
+          frames.filter((f) => f.t === "htmlArtifact" && f.ok && f.requestId.startsWith("burst-")),
+        ).toHaveLength(8),
       );
       // 正しい ID を持っていても、CAS 読み取り中の購読変更後は配信しない。
       const pending = { ...request, requestId: "changed" };

@@ -200,6 +200,19 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
   });
   let now = 0;
   vi.stubGlobal("performance", { now: () => now });
+  let nextFrame = 0;
+  const scheduled = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => {
+    scheduled.set(++nextFrame, fn);
+    return nextFrame;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => scheduled.delete(id));
+  const tick = (time: number) => {
+    now = time;
+    const callbacks = [...scheduled.values()];
+    scheduled.clear();
+    for (const callback of callbacks) callback(now);
+  };
   const observers = new Map<TestNode, (entries: { isIntersecting: boolean }[]) => void>();
   vi.stubGlobal(
     "IntersectionObserver",
@@ -247,11 +260,26 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
     expect(frame.props.sandbox).toBe("allow-scripts");
     (frame.props.onLoad as () => void)();
     expect(storage.size).toBe(0);
-    const panel = findOne(first, (n) => n.tag === "dialog");
-    const showModal = vi.fn();
-    Object.assign(panel, { close: vi.fn(), showModal });
+    expect(collectNodes(first, (n) => n.tag === "dialog" && "open" in n.props)).toHaveLength(0);
+    const panel = findOne(first, (n) => n.props["data-html-artifact"] === "first");
+    expect(panel.props.role).toBe("group");
+    const expandButton = findOne(panel, (n) => n.tag === "button" && getText(n) === "Expand");
+    const focus = vi.fn();
+    Object.assign(expandButton, { focus });
+    Object.assign(panel, { offsetHeight: 400 });
     click(first, "Expand");
-    expect(showModal).toHaveBeenCalledOnce();
+    expect(panel.props).toMatchObject({ role: "dialog", "aria-modal": "true" });
+    expect(frames(first)[0]).toBe(frame);
+    expect(focus).toHaveBeenCalledOnce();
+    (panel.props.onKeyDown as (e: unknown) => void)({
+      key: "Escape",
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    expect(panel.props.role).toBe("group");
+    expect(panel.props["aria-modal"]).toBeUndefined();
+    expect(focus).toHaveBeenCalledTimes(2);
+    click(first, "Expand");
     click(first, "Close");
     expect(frames(first)[0]).toBe(frame);
     const sender = {};
@@ -267,13 +295,23 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
     expect(height()).toBe("240px");
     report(10);
     expect(height()).toBe("120px");
-    now = 249;
-    report(3000);
+    report(310);
+    report(335.1);
+    expect(scheduled.size).toBe(1);
+    tick(249);
     expect(height()).toBe("120px");
-    now = 250;
+    tick(250);
+    expect(height()).toBe("336px");
+    expect(scheduled.size).toBe(0);
     report(3000);
+    tick(499);
+    expect(height()).toBe("336px");
+    tick(500);
     expect(height()).toBe("640px");
+    report(200);
+    expect(scheduled.size).toBe(1);
     click(first, "Reload preview");
+    expect(scheduled.size).toBe(0);
     expect(frames(first)[0]).not.toBe(frame);
     click(first, "Source");
     expect(frames(first)).toHaveLength(0);
@@ -285,7 +323,9 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
     click(second, "Show preview");
     click(third, "Show preview");
     expect([first, second, third].map((n) => frames(n).length)).toEqual([0, 1, 1]);
-    const observe = observers.get(findOne(second, (n) => n.tag === "dialog"));
+    const observe = observers.get(
+      findOne(second, (n) => n.props["data-html-artifact"] === "second"),
+    );
     observe?.([{ isIntersecting: false }]);
     observe?.([{ isIntersecting: true }]);
     expect(frames(second)).toHaveLength(0);

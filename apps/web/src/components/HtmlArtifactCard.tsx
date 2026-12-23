@@ -1,5 +1,5 @@
 import type { HtmlArtifactSummary } from "@anyprojects/contracts";
-import { createSignal, ErrorBoundary, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createSignal, ErrorBoundary, onCleanup, onMount, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { IsolatedHtmlFrame } from "./IsolatedHtmlFrame.js";
 
@@ -25,9 +25,11 @@ function CardBody(props: Props) {
   const [navigated, setNavigated] = createSignal(false);
   const [html, setHtml] = createSignal("");
   const [failed, setFailed] = createSignal(false);
-  const [expanded, setExpanded] = createSignal(false);
+  const [inlineHeight, setInlineHeight] = createSignal<number>();
+  const expanded = () => inlineHeight() !== undefined;
   const [copy, setCopy] = createSignal<"Copied" | "Copy failed" | "Copy HTML">("Copy HTML");
-  let panel!: HTMLDialogElement;
+  let panel!: HTMLDivElement;
+  let expandButton!: HTMLButtonElement;
   let stop: (() => void) | undefined;
   let disposed = false;
   let requested = false;
@@ -77,13 +79,42 @@ function CardBody(props: Props) {
     disposed = true;
   });
 
+  // iframe の親を変えず、元の高さを確保してタイムラインのスクロール位置を保つ。
   function toggle() {
-    // 同じ DOM のままトップレイヤーへ移す。拡大・縮小でスクリプトを再実行しない。
-    panel.close();
-    if (expanded()) panel.open = true;
-    else panel.showModal();
-    setExpanded(!expanded());
+    setInlineHeight(expanded() ? undefined : panel.offsetHeight);
+    expandButton.focus({ preventScroll: true });
   }
+  function closeOnEscape(event: KeyboardEvent) {
+    if (event.key !== "Escape" || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggle();
+  }
+  const panelProps = () =>
+    expanded()
+      ? ({
+          role: "dialog",
+          "aria-modal": "true",
+          "aria-label": item.title,
+          onKeyDown: closeOnEscape,
+        } as const)
+      : ({ role: "group", "aria-label": item.title } as const);
+  createEffect(() => {
+    if (!expanded()) return;
+    const background: HTMLElement[] = [];
+    for (let node: HTMLElement = panel; node.parentElement; node = node.parentElement) {
+      for (const sibling of node.parentElement.children) {
+        if (sibling !== node && sibling instanceof HTMLElement && !sibling.inert) {
+          sibling.inert = true;
+          background.push(sibling);
+        }
+      }
+      if (node.parentElement === document.body) break;
+    }
+    onCleanup(() => {
+      for (const sibling of background) sibling.inert = false;
+    });
+  });
   async function copyHtml() {
     try {
       await navigator.clipboard.writeText(html());
@@ -94,113 +125,105 @@ function CardBody(props: Props) {
   }
 
   return (
-    <dialog
-      open
-      ref={panel}
-      class="ap-html-card"
-      aria-label={item.title}
-      data-html-artifact={item.id}
-      onCancel={(event) => {
-        event.preventDefault();
-        if (expanded()) toggle();
-      }}
-    >
-      <header>
-        <strong>{item.title}</strong>
-        <span>HTML · {Math.ceil(item.byteLength / 1024)} KiB</span>
-        <button type="button" onClick={toggle}>
-          {expanded() ? tr("Close") : tr("Expand")}
-        </button>
-      </header>
-      <Show when={item.untrusted}>
-        <p class="ap-html-warning">
-          {tr("This HTML came from an untrusted source. Review the code before running it.")}
-        </p>
-      </Show>
-      <Show when={crashed()}>
-        <p class="ap-html-warning">{tr("The previous preview did not finish loading.")}</p>
-      </Show>
-      <Show when={navigated()}>
-        <p role="alert">{tr("Preview stopped after navigation.")}</p>
-      </Show>
-      <Show
-        when={html()}
-        fallback={
-          <Show when={failed()} fallback={<p role="status">{tr("Loading HTML…")}</p>}>
-            <p role="status">
-              {tr("Could not load HTML.")}{" "}
-              <button
-                type="button"
-                onClick={() => {
-                  requested = false;
-                  void load();
-                }}
-              >
-                {tr("Retry")}
-              </button>
-            </p>
-          </Show>
-        }
-      >
-        <IsolatedHtmlFrame
-          id={item.id}
-          title={item.title}
-          html={html()}
-          onStarting={() => {
-            setCrashed(false);
-            mark(true);
-          }}
-          onSettled={() => mark(false)}
-          onNavigation={() => setNavigated(true)}
-          controls={(controls) => {
-            stop = controls.stop;
-            const start = () => {
-              if (visible) controls.start();
-            };
-            return (
-              <>
-                <p>
-                  {controls.mode() === "click"
-                    ? tr(
-                        "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
-                      )
-                    : tr("Only the HTML source is available in this environment.")}
-                </p>
-                <div class="ap-html-actions">
-                  <Show when={controls.mode() === "click"}>
-                    <Show
-                      when={controls.running()}
-                      fallback={
-                        <button type="button" data-html-start onClick={start}>
-                          {crashed() ? tr("Retry preview") : tr("Show preview")}
+    <div class="ap-html-slot" style={{ height: expanded() ? `${inlineHeight()}px` : undefined }}>
+      <div ref={panel} class="ap-html-card" {...panelProps()} data-html-artifact={item.id}>
+        <header>
+          <strong>{item.title}</strong>
+          <span>HTML · {Math.ceil(item.byteLength / 1024)} KiB</span>
+          <button type="button" ref={expandButton} onClick={toggle}>
+            {expanded() ? tr("Close") : tr("Expand")}
+          </button>
+        </header>
+        <Show when={item.untrusted}>
+          <p class="ap-html-warning">
+            {tr("This HTML came from an untrusted source. Review the code before running it.")}
+          </p>
+        </Show>
+        <Show when={crashed()}>
+          <p class="ap-html-warning">{tr("The previous preview did not finish loading.")}</p>
+        </Show>
+        <Show when={navigated()}>
+          <p role="alert">{tr("Preview stopped after navigation.")}</p>
+        </Show>
+        <Show
+          when={html()}
+          fallback={
+            <Show when={failed()} fallback={<p role="status">{tr("Loading HTML…")}</p>}>
+              <p role="status">
+                {tr("Could not load HTML.")}{" "}
+                <button
+                  type="button"
+                  onClick={() => {
+                    requested = false;
+                    void load();
+                  }}
+                >
+                  {tr("Retry")}
+                </button>
+              </p>
+            </Show>
+          }
+        >
+          <IsolatedHtmlFrame
+            id={item.id}
+            title={item.title}
+            html={html()}
+            onStarting={() => {
+              setCrashed(false);
+              mark(true);
+            }}
+            onSettled={() => mark(false)}
+            onNavigation={() => setNavigated(true)}
+            controls={(controls) => {
+              stop = controls.stop;
+              const start = () => {
+                if (visible) controls.start();
+              };
+              return (
+                <>
+                  <p>
+                    {controls.mode() === "click"
+                      ? tr(
+                          "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
+                        )
+                      : tr("Only the HTML source is available in this environment.")}
+                  </p>
+                  <div class="ap-html-actions">
+                    <Show when={controls.mode() === "click"}>
+                      <Show
+                        when={controls.running()}
+                        fallback={
+                          <button type="button" data-html-start onClick={start}>
+                            {crashed() ? tr("Retry preview") : tr("Show preview")}
+                          </button>
+                        }
+                      >
+                        <button type="button" onClick={controls.stop}>
+                          {tr("Source")}
                         </button>
-                      }
-                    >
-                      <button type="button" onClick={controls.stop}>
-                        {tr("Source")}
-                      </button>
-                      <button type="button" onClick={start}>
-                        {tr("Reload preview")}
-                      </button>
-                      <button type="button" onClick={controls.stop}>
-                        {tr("Stop preview")}
-                      </button>
+                        <button type="button" onClick={start}>
+                          {tr("Reload preview")}
+                        </button>
+                        <button type="button" onClick={controls.stop}>
+                          {tr("Stop preview")}
+                        </button>
+                      </Show>
                     </Show>
-                  </Show>
-                  <button
-                    type="button"
-                    aria-live="polite"
-                    onClick={copyHtml}
-                    onBlur={() => setCopy("Copy HTML")}
-                  >
-                    {tr(copy())}
-                  </button>
-                </div>
-              </>
-            );
-          }}
-        />
-      </Show>
-    </dialog>
+                    <button
+                      type="button"
+                      aria-live="polite"
+                      onClick={copyHtml}
+                      onBlur={() => setCopy("Copy HTML")}
+                    >
+                      {tr(copy())}
+                    </button>
+                  </div>
+                </>
+              );
+            }}
+          />
+        </Show>
+      </div>
+    </div>
   );
 }

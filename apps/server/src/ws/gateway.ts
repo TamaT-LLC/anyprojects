@@ -3957,11 +3957,11 @@ export class WsGateway {
         : undefined;
     try {
       const artifact = lookup();
-      if (
-        artifact &&
-        this.dataDir &&
-        client.pendingHtmlReads < MAX_IN_FLIGHT_HTML_READS_PER_CLIENT
-      ) {
+      if (artifact && this.dataDir) {
+        if (client.pendingHtmlReads >= MAX_IN_FLIGHT_HTML_READS_PER_CLIENT) {
+          this.sendFrame(client.ws, { t: "htmlArtifact", requestId, ok: false, code: "BUSY" });
+          return;
+        }
         const store = this.commandQueue.getHtmlArtifactStore(this.dataDir);
         client.pendingHtmlReads++;
         const html = await store.read(artifact.sha256, artifact.byteLength).finally(() => {

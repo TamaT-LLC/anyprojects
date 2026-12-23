@@ -347,6 +347,42 @@ describe("composeRehydrationPacket", () => {
     expect(res.packet).toContain(INTERRUPTED_TURN_PREAMBLE);
   });
 
+  it("再水和時に直近25件を残し、プロンプトと退避先にHTMLの省略件数を記載する", () => {
+    const input = {
+      threadId: "th",
+      threadTitle: "図",
+      role: "worker",
+      generation: 2,
+      targetEngine: "claude",
+      previousEngine: "codex",
+      reason: "engine_switch",
+      contractVersion: 1,
+      contextVersion: 1,
+      contextSnapshotText: null,
+      taskDefinition: "続行",
+      messages: [],
+      htmlArtifacts: Array.from({ length: 60 }, (_, i) => ({
+        id: `card-${i}`,
+        title: "図".repeat(30),
+        byteLength: 10,
+        untrusted: i === 0,
+      })),
+      spillFilePath: "/tmp/rehydration.txt",
+    } as const;
+    const res = composeRehydrationPacket({ ...input, maxDigestChars: 2000 });
+    expect(res.spilled).toBe(true);
+    for (const text of [res.packet, res.spillContent]) {
+      expect(text).toContain("35 earlier HTML artifacts omitted");
+      expect(text).toContain("[card-35]");
+      expect(text).toContain("[card-59]");
+    }
+    expect(res.packet).not.toContain("[card-34]");
+    expect(res.spillContent).toContain("[card-0, untrusted]");
+    const full = composeRehydrationPacket(input);
+    expect(full.packet).toContain("[card-0, untrusted]");
+    expect(full.packet).not.toContain("earlier HTML artifacts omitted");
+  });
+
   it("spills oversized transcripts deterministically and includes spillFilePath in the packet", () => {
     const hugeChunk = "X".repeat(2_500);
     const messages = [

@@ -196,6 +196,74 @@ function summarizeRawInputForDisplay(
   }
 }
 
+function toolInputRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === "string" && value.trimStart().startsWith("{")) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      // 分割通知の途中では、名前で識別できる HTML の生の引数を表示しない。
+      return undefined;
+    }
+  }
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+// ツール名の同定と本文の非表示は別々に判定する。権限や信頼度の判断には使わない。
+export function htmlToolDisplay(
+  rawName: string,
+  rawTitle: string,
+  rawInput: unknown,
+): { toolName: string; inputSummary: string } | null {
+  const raw = toolInputRecord(rawInput) ?? {};
+  const named = [
+    rawName,
+    rawTitle,
+    raw["tool"],
+    raw["name"],
+    raw["ToolName"],
+    raw["toolName"],
+  ].some(
+    (value) =>
+      typeof value === "string" &&
+      /^(?:mcp__anyprojects__|anyprojects[./:]\s*)?present_html(?:$|[\s(:{])/i.test(value.trim()),
+  );
+  const nested = raw["arguments"] ?? raw["Arguments"] ?? raw["args"] ?? raw["input"];
+  const args = typeof raw["html"] === "string" ? raw : (toolInputRecord(nested) ?? raw);
+  const html = args["html"];
+  // 表示タイトルだけでシェル要求を HTML 扱いにして実行内容を隠さない。
+  const presentHtml =
+    named &&
+    !["command", "CommandLine", "cmd", "argv", "executable"].some(
+      (key) => key in raw || key in args,
+    );
+  if (!presentHtml && !(typeof html === "string" && "title" in args)) return null;
+  // 明示名がなく ACP が本文入りの表示タイトルを名前に転記した場合も本文を記録しない。
+  const copiedTitle =
+    rawName === rawTitle &&
+    typeof html === "string" &&
+    html.length > 0 &&
+    rawName.includes(html) &&
+    /[\s<>]/.test(rawName);
+  const toolName = presentHtml ? "present_html" : copiedTitle ? "unknown" : rawName;
+  const title = normalizeHtmlArtifactTitle(args["title"]) || "HTML";
+  const summary =
+    typeof html === "string" ? `${title} (${new TextEncoder().encode(html).length} B)` : title;
+  // 外部ツールでは宛先や実行コマンドなど、確認に必要な他の引数を隠さない。
+  if (!presentHtml) {
+    const fields = Object.entries(args).filter(([key]) => key !== "html" && key !== "title");
+    if (fields.length > 0) {
+      const details = summarizeRawInputForDisplay("", Object.fromEntries(fields));
+      return {
+        toolName,
+        inputSummary: truncateText(`${details} · ${summary}`, MAX_SUMMARY_LEN),
+      };
+    }
+  }
+  return { toolName, inputSummary: summary };
+}
+
 /**
  * Normalizes tool names and input summaries so timelines never render raw multi-hundred-character
  * shell commands as tool headings, excessive `../../../../` prefixes, or `Terminal: {}` noise
@@ -211,38 +279,8 @@ export function normalizeToolCallDisplay(params: {
   const rawName = params.toolName.trim() || "tool";
   const rawTitle = (params.title ?? "").trim();
 
-  // ACP の表示名やラッパーにも引数が含まれる。HTML は汎用の要約処理に渡さない。
-  const raw =
-    params.rawInput && typeof params.rawInput === "object"
-      ? (params.rawInput as Record<string, unknown>)
-      : {};
-  const nested = raw["arguments"] ?? raw["Arguments"] ?? raw["args"] ?? raw["input"];
-  let args = nested && typeof nested === "object" ? (nested as Record<string, unknown>) : raw;
-  if (
-    [rawName, rawTitle, raw["tool"], raw["name"], raw["ToolName"], raw["toolName"]].some(
-      (value) =>
-        typeof value === "string" &&
-        /^(?:mcp__anyprojects__|anyprojects[./:]\s*)?present_html(?:$|[\s(:{])/i.test(value),
-    ) ||
-    (params.toolKind !== "execute" && typeof args["html"] === "string" && "title" in args)
-  ) {
-    const serialized = nested ?? params.rawInput;
-    if (typeof serialized === "string") {
-      try {
-        const parsed: unknown = JSON.parse(serialized);
-        if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
-      } catch {
-        // 分割通知の途中では生の引数を表示しない。
-      }
-    }
-    const title = normalizeHtmlArtifactTitle(args["title"]) || "HTML";
-    const html = args["html"];
-    return {
-      toolName: "present_html",
-      inputSummary:
-        typeof html === "string" ? `${title} (${new TextEncoder().encode(html).length} B)` : title,
-    };
-  }
+  const html = htmlToolDisplay(rawName, rawTitle, params.rawInput);
+  if (html) return html;
 
   if (isRawCommandUsedAsToolName(rawName)) {
     const normalizedName =

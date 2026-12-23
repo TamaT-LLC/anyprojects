@@ -543,6 +543,8 @@ function summarizeToolLine(tc: RehydrationToolCallEntry): string {
 function formatFullTranscript(
   messages: readonly RehydrationMessageEntry[],
   summarizedTools: readonly string[],
+  htmlLines: readonly string[],
+  htmlNotice: string,
 ): string {
   const lines: string[] = ["# Full Conversation Transcript (Spilled)", ""];
   for (const msg of messages) {
@@ -554,6 +556,12 @@ function formatFullTranscript(
       `### ${msg.role.toUpperCase()} (turn=${msg.turnId}, ord=${msg.ordinal})${statusTag}`,
     );
     lines.push(msg.text);
+    lines.push("");
+  }
+  if (htmlLines.length > 0) {
+    lines.push("## HTML artifacts (metadata only)");
+    if (htmlNotice) lines.push(htmlNotice);
+    for (const line of htmlLines) lines.push(line);
     lines.push("");
   }
   if (summarizedTools.length > 0) {
@@ -678,6 +686,14 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     summarizedToolLines[i] = summarizeToolLine(sortedTools[i] as RehydrationToolCallEntry);
   }
 
+  const htmlLines = (input.htmlArtifacts ?? []).map(
+    (item) =>
+      `- [${item.id}${item.untrusted ? ", untrusted" : ""}] ${item.title} (${item.byteLength} B)`,
+  );
+  const omittedHtml = Math.max(0, htmlLines.length - 25);
+  const htmlNotice =
+    omittedHtml > 0 ? `(${omittedHtml} earlier HTML artifacts omitted from the inline list)` : "";
+
   const buildDigestText = (
     maxCharsPerMessage: number | null,
     spillNotice: string | null,
@@ -685,6 +701,8 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     const parts: string[] = [];
     if (spillNotice) {
       parts.push(spillNotice);
+      // 末尾を予算で切り詰めても省略件数が残るよう、冒頭に記載する。
+      if (htmlNotice) parts.push(htmlNotice);
     }
 
     // User messages: all verbatim (only trimmed if spill compaction is active)
@@ -722,12 +740,10 @@ function buildConversationDigest(input: RehydrationPacketInput): {
       }
     }
 
-    if (input.htmlArtifacts?.length) {
+    if (htmlLines.length > 0) {
       parts.push("", "### HTML artifacts (metadata only)");
-      for (const item of input.htmlArtifacts.slice(maxCharsPerMessage === null ? 0 : -25)) {
-        parts.push(
-          `- [${item.id}${item.untrusted ? ", untrusted" : ""}] ${item.title} (${item.byteLength} B)`,
-        );
+      for (let i = spillNotice ? omittedHtml : 0; i < htmlLines.length; i++) {
+        parts.push(htmlLines[i] as string);
       }
     }
 
@@ -766,7 +782,12 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     };
   }
 
-  const spillContent = formatFullTranscript(sortedMessages, summarizedToolLines);
+  const spillContent = formatFullTranscript(
+    sortedMessages,
+    summarizedToolLines,
+    htmlLines,
+    htmlNotice,
+  );
   const spillPath = input.spillFilePath ?? null;
   const spillNotice = spillPath
     ? `> Transcript exceeded inline budget (${fullDigest.length} > ${maxDigestChars} chars). Full transcript spilled to: ${spillPath}`

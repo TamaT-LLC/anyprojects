@@ -363,7 +363,7 @@ export type ServerFrame =
       readonly t: "htmlArtifact";
       readonly requestId: string;
       readonly ok: false;
-      readonly code: "NOT_FOUND";
+      readonly code: "NOT_FOUND" | "BUSY";
     }
   | {
       readonly t: "filePreview.result";

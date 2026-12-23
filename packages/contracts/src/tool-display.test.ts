@@ -9,6 +9,70 @@ import {
 } from "./tool-display.js";
 
 describe("tool-display normalization", () => {
+  it("HTML を受け取る外部ツールの名前を保ち、本文を要約に残さない", () => {
+    const args = { title: "下書き", html: "<b>図</b>" };
+    const toolName = "mcp__mail__create_draft";
+    for (const rawInput of [
+      args,
+      JSON.stringify(args),
+      { arguments: args },
+      { Arguments: JSON.stringify(args) },
+    ]) {
+      expect(
+        normalizeToolCallDisplay({ toolName, title: args.html, toolKind: "other", rawInput }),
+      ).toEqual({ toolName, inputSummary: "下書き (10 B)" });
+    }
+    for (const extra of [{ to: "example@example.org" }, { command: "echo test" }]) {
+      const display = normalizeToolCallDisplay({
+        toolName,
+        title: args.html,
+        toolKind: "other",
+        rawInput: { ...args, ...extra },
+      });
+      expect(display.toolName).toBe(toolName);
+      expect(display.inputSummary).toContain(Object.values(extra)[0]);
+      expect(display.inputSummary).not.toContain(args.html);
+    }
+  });
+
+  it("ACP のツール名または表示名で確認できた場合だけ present_html に統一する", () => {
+    const args = { title: "図", html: "<b>図</b>" };
+    for (const params of [
+      { toolName: "mcp__anyprojects__present_html", rawInput: args },
+      { toolName: "unknown", title: "anyprojects.present_html: <b>図</b>", rawInput: args },
+      ...["tool", "name", "ToolName", "toolName"].map((key) => ({
+        toolName: "call_mcp_tool",
+        rawInput: { [key]: "present_html", args: JSON.stringify(args) },
+      })),
+    ]) {
+      expect(normalizeToolCallDisplay({ ...params, toolKind: "other" })).toEqual({
+        toolName: "present_html",
+        inputSummary: "図 (10 B)",
+      });
+    }
+  });
+
+  it("本文を含む代替表示名は記録せず、表示名だけが一致する実行要求のコマンドを隠さない", () => {
+    const html = "<b>図</b>";
+    const title = `HTML: ${html}`;
+    expect(
+      normalizeToolCallDisplay({
+        toolName: title,
+        title,
+        toolKind: "other",
+        rawInput: { title: "図", html },
+      }),
+    ).toEqual({ toolName: "unknown", inputSummary: "図 (10 B)" });
+    expect(
+      normalizeToolCallDisplay({
+        toolName: "Bash",
+        title: "present_html",
+        toolKind: "execute",
+        rawInput: { command: "echo test" },
+      }).toolName,
+    ).toBe("Bash");
+  });
+
   it("detects empty placeholder tool summaries", () => {
     expect(isPlaceholderToolSummary("Bash", "")).toBe(true);
     expect(isPlaceholderToolSummary("Bash", "Terminal: {}")).toBe(true);

@@ -98,6 +98,7 @@ export interface WebSocketLike {
 }
 
 const WS_OPEN = 1;
+const MAX_CONCURRENT_HTML_REQUESTS = 4;
 const DEFAULT_SERVER_PORT = "43120";
 const INITIAL_RECONNECT_MS = 500;
 const PRE_PARSED_FRAME_SYMBOL = Symbol.for("anyprojects.ws.preParsedFrame");
@@ -764,7 +765,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       lastSentSubscriptionSocket === socket &&
       lastSentSubscriptionKey === nextKey;
     if (previous !== projectId) {
-      for (const finish of htmlRequests.values()) finish();
+      clearHtmlRequests();
       clearResumeVerify();
       forgetPreview(true);
       if (requireFreshMobileSnapshot) {
@@ -993,6 +994,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   type HtmlReply = Extract<ServerFrame, { t: "htmlArtifact" }>;
   const htmlRequests = new Map<string, (frame?: HtmlReply) => void>();
+  const htmlQueue: { start: () => void; cancel: () => void }[] = [];
+  function drainHtmlQueue() {
+    while (htmlRequests.size < MAX_CONCURRENT_HTML_REQUESTS && htmlQueue.length > 0) {
+      htmlQueue.shift()?.start();
+    }
+  }
+  function clearHtmlRequests() {
+    for (const job of htmlQueue.splice(0)) job.cancel();
+    for (const finish of htmlRequests.values()) finish();
+  }
   function requestHtmlArtifact(item: HtmlArtifactSummary): Promise<string> {
     const { projectId, threadId, id: artifactId, sha256, byteLength } = item;
     const requestId = ulid();
@@ -1005,11 +1016,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     };
     const current = () => (activeProjectId || store.state.projectId) === projectId;
     return new Promise((resolve, reject) => {
-      const deadline = AbortSignal.timeout(15000);
+      let deadline: AbortSignal | undefined;
       const cancel = () => finish();
       function finish(reply?: HtmlReply) {
         htmlRequests.delete(requestId);
-        deadline.removeEventListener("abort", cancel);
+        deadline?.removeEventListener("abort", cancel);
+        if (htmlQueue.length) queueMicrotask(drainHtmlQueue);
         if (
           reply?.ok &&
           current() &&
@@ -1024,16 +1036,33 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           new TextEncoder().encode(reply.html).length === byteLength
         )
           resolve(reply.html);
-        else reject(new Error("HTML を読み込めませんでした"));
+        else
+          reject(
+            new Error(
+              reply?.ok === false && reply.code === "BUSY"
+                ? "HTML の読み取りが混み合っています"
+                : "HTML を読み込めませんでした",
+            ),
+          );
       }
-      deadline.addEventListener("abort", cancel, { once: true });
-      htmlRequests.set(requestId, finish);
-      if (
-        !current() ||
-        !isClientFrameAllowedForAuthContext(frame, store.state.authContext) ||
-        !sendFrame(frame)
-      )
-        finish();
+      function start() {
+        // 待機時間は期限に含めず、送信直前に購読先と権限を再確認する。
+        if (!current() || !isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+          cancel();
+          return;
+        }
+        deadline = AbortSignal.timeout(15000);
+        deadline.addEventListener("abort", cancel, { once: true });
+        htmlRequests.set(requestId, finish);
+        try {
+          if (sendFrame(frame)) return;
+        } catch {
+          // 切断との競合でも枠を解放する。
+        }
+        cancel();
+      }
+      htmlQueue.push({ start, cancel });
+      drainHtmlQueue();
     });
   }
 
@@ -1323,7 +1352,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     rejectPendingMediaRequests("WebSocket connection closed.");
     for (const finish of guideRequests.values()) finish(null);
     for (const finish of verificationRequests.values()) finish(null);
-    for (const finish of htmlRequests.values()) finish();
+    clearHtmlRequests();
     for (const finish of filePreviewRequests.values()) finish(null);
     inFlightThreadHistoryRequests.clear();
   }

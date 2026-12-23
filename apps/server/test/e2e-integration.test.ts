@@ -86,7 +86,10 @@ function requestPermission(sessionId, toolName, scenario = "") {
     method: "session/request_permission",
     params: {
       sessionId,
-      toolCall: {
+      toolCall: scenario === "html" ? {
+        toolCallId, kind: "other", title: "HTML: <p>HTML_PRIVATE</p>",
+        rawInput: { title: "図", html: "<p>HTML_PRIVATE</p>" },
+      } : {
         toolCallId,
         title: "Run " + toolName,
         kind: "execute",
@@ -180,6 +183,12 @@ rl.on("line", async (line) => {
     if (split || promptText.includes("SCENARIO:PRIVILEGED")) {
       const scenarios = split ? [split[1]] : ["always", "missing-kind", "long", "once"];
       for (const scenario of scenarios) await requestPermission(sessionId, "bash", scenario);
+      activePromptRpcId = null;
+      send({jsonrpc:"2.0", id:msg.id, result:{stopReason:"end_turn"}});
+      return;
+    }
+    if (promptText.includes("SCENARIO:HTML_PERMISSION")) {
+      await requestPermission(sessionId, "", "html");
       activePromptRpcId = null;
       send({jsonrpc:"2.0", id:msg.id, result:{stopReason:"end_turn"}});
       return;
@@ -660,6 +669,70 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       await remote?.close();
       await local.close();
     }
+  });
+
+  it("明示名のない HTML の承認待ちと Coordinator の違反記録に本文を保存しない", async () => {
+    const dir = makeTempDir("ap-html-permission-");
+    const mock = writeMockAcpScript(dir, join(dir, "acp.log"));
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [mock] } },
+    });
+    activeServers.push(server);
+    const queue = server.commandQueue;
+    const text = "SCENARIO:HTML_PERMISSION";
+    await queue.enqueueClientCommand("project", {
+      type: "CreateProject",
+      projectId: "p",
+      primaryThreadId: "coord",
+      name: "Test",
+    });
+    await queue.enqueueClientCommand("deny", {
+      type: "SendPrompt",
+      projectId: "p",
+      threadId: "coord",
+      turnId: "t1",
+      userMessageId: "u1",
+      text,
+    });
+    const summary = `図 (${Buffer.byteLength("<p>HTML_PRIVATE</p>")} B)`;
+    await expect
+      .poll(() => queue.getState().violations.p?.[0]?.detail, { timeout: 8000 })
+      .toContain(summary);
+    await queue.enqueueClientCommand("chat", {
+      type: "StartChat",
+      threadId: "chat",
+      turnId: "t2",
+      userMessageId: "u2",
+      engine: "claude",
+      text,
+    });
+    const pending = () => server.mainDb.listPendingPermissions()[0]?.permission;
+    await expect.poll(pending, { timeout: 8000 }).toMatchObject({ inputSummary: summary });
+    const permission = pending();
+    assert.exists(permission);
+    await queue.enqueueClientCommand("resolve", {
+      type: "ResolvePermission",
+      projectId: CHAT_SCOPE,
+      permissionId: permission.id,
+      decision: "denied",
+    });
+    await expect.poll(() => queue.getState().turns.t2?.status, { timeout: 8000 }).toBe("completed");
+    const db = server.mainDb.writer;
+    expect(JSON.stringify(db.prepare("SELECT * FROM permissions").all())).not.toContain(
+      "HTML_PRIVATE",
+    );
+    const events = db.prepare("SELECT event_type, payload_json FROM event_log").all();
+    expect(events).toEqual(
+      expect.arrayContaining(
+        ["PermissionRequested", "CoordinatorViolationRecorded"].map((event_type) =>
+          expect.objectContaining({ event_type, payload_json: expect.stringContaining(summary) }),
+        ),
+      ),
+    );
+    expect(JSON.stringify(events)).not.toContain("HTML_PRIVATE");
   });
 
   it("未所属 Chat のモード変更を WS で保存し、次の ACP 実行要求を自動承認する", async () => {

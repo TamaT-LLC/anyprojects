@@ -95,7 +95,6 @@ export function IsolatedHtmlFrame(props: {
             <Show when={generation()} keyed fallback={<pre>{html}</pre>}>
               {(key) => {
                 let loaded = false;
-                let lastResize = -Infinity;
                 const [height, setHeight] = createSignal(240);
                 return (
                   <SandboxedFrame
@@ -103,6 +102,21 @@ export function IsolatedHtmlFrame(props: {
                     style={{ height: `${height()}px` }}
                     bind={(frame) => {
                       if (props.controls) {
+                        let lastResize = -Infinity;
+                        let pendingHeight: number | undefined;
+                        let resizeFrame: number | undefined;
+                        const applyHeight = () => {
+                          resizeFrame = undefined;
+                          if (key !== generation() || pendingHeight === undefined) return;
+                          const now = performance.now();
+                          if (now - lastResize < 1000 / HTML_ARTIFACT_RESIZE_MAX_PER_SEC) {
+                            resizeFrame = requestAnimationFrame(applyHeight);
+                            return;
+                          }
+                          lastResize = now;
+                          setHeight(pendingHeight);
+                          pendingHeight = undefined;
+                        };
                         const receive = (event: MessageEvent) => {
                           if (
                             key !== generation() ||
@@ -114,18 +128,17 @@ export function IsolatedHtmlFrame(props: {
                             return;
                           const value: unknown = event.data.height;
                           if (typeof value !== "number" || !Number.isFinite(value)) return;
-                          const now = performance.now();
-                          if (now - lastResize < 1000 / HTML_ARTIFACT_RESIZE_MAX_PER_SEC) return;
-                          lastResize = now;
-                          setHeight(
-                            Math.max(
-                              HTML_ARTIFACT_MIN_HEIGHT_PX,
-                              Math.min(HTML_ARTIFACT_MAX_HEIGHT_PX, Math.ceil(value)),
-                            ),
+                          pendingHeight = Math.max(
+                            HTML_ARTIFACT_MIN_HEIGHT_PX,
+                            Math.min(HTML_ARTIFACT_MAX_HEIGHT_PX, Math.ceil(value)),
                           );
+                          if (resizeFrame === undefined) applyHeight();
                         };
                         window.addEventListener("message", receive);
-                        onCleanup(() => window.removeEventListener("message", receive));
+                        onCleanup(() => {
+                          window.removeEventListener("message", receive);
+                          if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
+                        });
                       }
                       frame.srcdoc = isolatedSrcdoc(
                         props.controls ? htmlHeightReporter + html : html,
