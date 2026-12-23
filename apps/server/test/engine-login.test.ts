@@ -17,7 +17,9 @@ import {
   type EngineAuthAction,
   type EngineId,
   type EngineLoginView,
+  isEngineAuthAction,
   isEngineAuthorizationUrl,
+  isEngineUserCode,
   isValidEngineInput,
   type ServerFrame,
 } from "@anyprojects/contracts";
@@ -32,6 +34,12 @@ import { startAnyProjectsServer } from "../src/server.js";
 
 const url =
   "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&code_challenge=abc&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fexample.invalid&response_type=code&scope=test&state=private-marker";
+const deviceCode = "test-K3x9";
+const links = {
+  codex: "https://auth.openai.com/codex/device",
+  claude: "https://claude.ai/oauth/authorize?z-aB0_aB0_aB0_aB0_aB0_aB0_aB0_aB0_aB0_aB0_-ab",
+  grok: "https://cursor.com/loginDeepControl?challenge=aB0_aB0_aB0_aB0_aB0_aB0_aB0_aB0_aB0_aB0_-ab&uuid=aaaaaaaa-2222-3333-4444-555555555555&mode=login&redirectTarget=cli&surface=grok-build&supportsSelectedTeamLogin=true",
+};
 const secret = "test-only-authorization-code";
 const start = { kind: "start", engine: "antigravity" } as const;
 const stagger = new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 });
@@ -56,13 +64,41 @@ if (args.includes("logout")) {
     fs.writeFileSync(HOME+"/paused","1");
     setInterval(()=>{ if(fs.existsSync(HOME+"/release")) { fs.unlinkSync(gate); process.exit(0); } },10);
   } else process.exit(0);
+} else if(args.join(" ")==="login status"){
+  console.error("Not logged in");
+  process.exit(1);
+} else if(args.includes("login")){
+  const codex=!!process.env.CODEX_HOME;
+  if(codex) {
+    if(process.env.CODEX_HOME!==__dirname) process.exit(2);
+    fs.rmSync(__dirname+"/auth.json",{force:true});
+  }
+  if(MODE==="early") process.exit(0);
+  const url=process.env.URL;
+  const stream=MODE==="split"?process.stdout:process.stderr;
+  stream.write("\\x1b[36m"+url.slice(0,12));
+  setTimeout(()=>{
+    stream.write(url.slice(12)+"\\x1b[0m\\r\\n");
+    if(!codex) return;
+    if(MODE==="double-url") process.stderr.write(url+"\\n");
+    process.stderr.write("2. Enter this one-ti");
+    setTimeout(()=>{
+      process.stderr.write("me code (expires soon)\\n\\n");
+      if(MODE==="missing") return;
+      process.stderr.write("   \\x1b[1mtest-");
+      setTimeout(()=>process.stderr.write((MODE==="invalid"?"%":"K3x9")+"\\x1b[0m\\n"+(MODE==="duplicate"?"OTHER-1234\\n":"")),10);
+    },10);
+  },10);
+  process.stdin.on("end",()=>process.exit(2));
+  if (args[0]==="auth") input.on("line",line=>process.exit(line===${JSON.stringify(secret)}?0:1));
+  setInterval(()=>{if(fs.existsSync(HOME+"/release")) process.exit(MODE==="fail"?1:0)},10);
 } else if(args.includes("--login")){
   process.on("SIGTERM",()=>{});
   if (MODE==="overflow") process.stdout.write("x".repeat(65537));
   else if (MODE!=="hang") {
     const url=process.env.URL;
     process.stdout.write("\\x1b[36m"+url.slice(0,15));
-    setTimeout(()=>console.log(url.slice(15)+"\\x1b[0m"),10);
+    setTimeout(()=>process.stdout.write(url.slice(15)+"\\x1b[0m"+(MODE==="space"?" Enter code: ":"\\n")),10);
   }
   input.on("line",line=>{
     if(MODE==="wait") return;
@@ -132,7 +168,7 @@ it("受付枠の全属性、期限、同時送信、処理中の終了、消費�
 });
 
 it("URL と入力の境界を厳密に検証する", () => {
-  expect(isEngineAuthorizationUrl(url)).toBe(true);
+  expect(isEngineAuthorizationUrl("antigravity", url)).toBe(true);
   for (const bad of [
     `${url}#`,
     `${url}&state=b`,
@@ -144,7 +180,7 @@ it("URL と入力の境界を厳密に検証する", () => {
     url.replace("S256", "plain"),
     url + "x".repeat(4100),
   ])
-    expect(isEngineAuthorizationUrl(bad)).toBe(false);
+    expect(isEngineAuthorizationUrl("antigravity", bad)).toBe(false);
   expect(isValidEngineInput("~".repeat(8192))).toBe(true);
   for (const bad of ["", "  ", "x y", "x\ny", "x\0", "x\x7f", "あ", "a".repeat(8193)])
     expect(isValidEngineInput(bad)).toBe(false);
@@ -192,10 +228,10 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
   const rows = new Set<number>();
   const pids: number[] = [];
   const views: EngineLoginView[] = [];
-  const busy = vi.fn(() => false);
+  const busy = vi.fn<(engine: EngineId) => boolean>(() => false);
   const releaseChange = vi.fn();
-  const beginChange = vi.fn(() => releaseChange);
-  const recycle = vi.fn(async () => {});
+  const beginChange = vi.fn<() => (() => void) | undefined>(() => releaseChange);
+  const recycle = vi.fn<(engine: EngineId) => Promise<void>>(async () => {});
   const recheck = vi.fn<EngineAuthTracker["recheck"]>().mockResolvedValue(undefined);
   const login = new EngineLoginService({
     resolver,
@@ -218,7 +254,9 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
     beginChange,
     recycle,
     tracker: { recheck },
-    notify: (_, view) => views.push(view),
+    notify: (_, view) => {
+      views.push(view);
+    },
     running: () => true,
   });
   service = login;
@@ -258,6 +296,16 @@ it.each([
   const f = fixture(link === "overflow" ? link : "", link);
   await f.request(start);
   expect((await f.wait("failed"))?.failure).toBe("unexpected_output");
+  f.clean();
+});
+
+it("Antigravity は改行のない入力案内でも空白で URL を確定する", async () => {
+  const f = fixture("space");
+  await f.request(start);
+  const view = await f.wait("awaiting_input");
+  expect(view?.authorizationUrl).toBe(url);
+  await f.request({ kind: "cancel", sessionId: view?.sessionId ?? "" });
+  expect(f.recheck).toHaveBeenCalledWith("antigravity", false);
   f.clean();
 });
 
@@ -352,11 +400,13 @@ it.each(["cancel", "revoke", "timeout", "rpc"] as const)(
   },
 );
 
-it.skipIf(process.platform === "win32")(
-  "ログアウト CLI と再確認が完了するまで別スレッドの ACP 起動を待たせる",
-  async () => {
+it.skipIf(process.platform === "win32").each(["antigravity", "codex"] as const)(
+  "%s の認証変更と再確認が完了するまで別スレッドの ACP 起動を待たせる",
+  async (engine) => {
+    const codex = engine === "codex";
+    const cli = join(dir, "agy");
     writeFileSync(
-      join(dir, "agy"),
+      cli,
       `#!/bin/sh
 exec "${process.execPath}" "${script}" "$@"
 `,
@@ -367,7 +417,14 @@ exec "${process.execPath}" "${script}" "$@"
       port: 0,
       dataDir: join(dir, "data"),
       scanThreadMarkersOnStartup: false,
-      evergreenAdapters: { env: { HOME: dir, MODE: "pause" }, localDirs: [dir] },
+      evergreenAdapters: {
+        env: {
+          HOME: dir,
+          MODE: "pause",
+          ...(codex ? { CODEX_PATH: cli, CODEX_HOME: dir, URL: links.codex } : {}),
+        },
+        localDirs: [dir],
+      },
       spawnStagger: stagger,
     });
     const ws = new WebSocket(server.wsUrl);
@@ -390,22 +447,33 @@ exec "${process.execPath}" "${script}" "$@"
       ws.send(
         JSON.stringify({
           t: "engineAuth.request",
-          requestId: "signout",
-          action: { kind: "logout", engine: "antigravity" },
+          requestId: "change",
+          action: { kind: codex ? "start" : "logout", engine },
         }),
       );
-      await vi.waitUntil(() => existsSync(join(dir, "paused")), 5000);
-      const resolve = vi.spyOn(EngineBinaryResolver.prototype, "resolveForSession");
+      await vi.waitUntil(
+        () =>
+          codex
+            ? frames.some(
+                (f) => f.t === "engineAuth.session" && f.session.state === "awaiting_browser",
+              )
+            : existsSync(join(dir, "paused")),
+        5000,
+      );
+      // 解放後は解決までを観測し、実アダプターを起動しない。
+      const resolve = vi
+        .spyOn(EngineBinaryResolver.prototype, "resolveForSession")
+        .mockRejectedValue(new Error("fixture"));
       const turn = () => server.commandQueue.getState().turns.first?.status;
       await server.commandQueue.enqueueClientCommand("start", {
         type: "StartChat",
         threadId: "chat",
         turnId: "first",
-        engine: "antigravity",
+        engine,
         userMessageId: "m1",
         text: "hello",
       });
-      await vi.waitUntil(() => server.sessionManager.hasActiveTurnForEngine("antigravity"), 3000);
+      await vi.waitUntil(() => server.sessionManager.hasActiveTurnForEngine(engine), 3000);
       expect(turn()).toBe("requested");
       expect(resolve).not.toHaveBeenCalled();
       const other = server.sessionManager.tryBeginAuthChange("grok");
@@ -413,18 +481,23 @@ exec "${process.execPath}" "${script}" "$@"
       other?.();
       writeFileSync(join(dir, "release"), "go");
       await vi.waitFor(
-        () => expect(recheck).toHaveBeenCalledWith("antigravity", true, expect.any(AbortSignal)),
+        () => expect(recheck).toHaveBeenCalledWith(engine, !codex, expect.any(AbortSignal)),
         5000,
       );
       expect(turn()).toBe("requested");
       expect(resolve).not.toHaveBeenCalled();
       resume();
       await vi.waitUntil(
-        () => frames.some((f) => f.t === "engineAuth.result" && f.requestId === "signout" && f.ok),
+        () =>
+          frames.some((f) =>
+            codex
+              ? f.t === "engineAuth.session" && f.session.state === "failed" && f.session.committed
+              : f.t === "engineAuth.result" && f.requestId === "change" && f.ok,
+          ),
         5000,
       );
       await vi.waitFor(() => expect(turn()).toBe("failed"), 5000);
-      expect(resolve).toHaveBeenCalledWith("antigravity", expect.anything());
+      expect(resolve).toHaveBeenCalledWith(engine, expect.anything());
     } finally {
       resume();
       ws.close();
@@ -485,11 +558,20 @@ exec "${process.execPath}" "${script}" "$@"
 `,
       { mode: 0o755 },
     );
+    const fakeCodex = join(dir, "fake-codex");
+    writeFileSync(
+      fakeCodex,
+      `#!/bin/sh\nexport URL="${links.codex}"\nexec "${process.execPath}" "${script}" "$@"\n`,
+      { mode: 0o755 },
+    );
     const server = await startAnyProjectsServer({
       port: 0,
       dataDir,
       scanThreadMarkersOnStartup: false,
-      evergreenAdapters: { env: { HOME: dir, URL: url }, localDirs: [dir] },
+      evergreenAdapters: {
+        env: { HOME: dir, URL: url, CODEX_PATH: fakeCodex, CODEX_HOME: dir },
+        localDirs: [dir],
+      },
       spawnStagger: stagger,
     });
     const device = (scope: "full" | "supervisor") =>
@@ -614,7 +696,20 @@ exec "${process.execPath}" "${script}" "$@"
           ).toBe(true),
         5000,
       );
-      await resumed.request(start);
+      const deviceSession = (await resumed.request({ kind: "start", engine: "codex" })).session;
+      await vi.waitUntil(
+        () =>
+          resumed.frames.some(
+            (f) => f.t === "engineAuth.session" && f.session.userCode === deviceCode,
+          ),
+        5000,
+      );
+      expect((await other.request({ kind: "resume" })).session).toBeNull();
+      expect((await resumed.request({ kind: "resume" })).session).toMatchObject({
+        sessionId: deviceSession?.sessionId,
+        authorizationUrl: links.codex,
+        userCode: deviceCode,
+      });
       await vi.waitFor(() => expect(server.mainDb.listProcesses()).toHaveLength(1), 5000);
       server.devicePairing.revokeDevice(a.id);
       server.wsGateway.disconnectDevice(a.id);
@@ -629,8 +724,9 @@ exec "${process.execPath}" "${script}" "$@"
         ).toBe(false),
       );
       expect(revoked.frames).toHaveLength(count);
+      const markers = ["private-marker", links.codex, deviceCode];
       for (const observer of [other, local, supervisor, direct, revoked])
-        expect(JSON.stringify(observer.frames)).not.toContain("private-marker");
+        for (const marker of markers) expect(JSON.stringify(observer.frames)).not.toContain(marker);
       expect(JSON.stringify(all)).not.toContain(secret);
       const files = readdirSync(dataDir).filter((file) => /^(main|journal)\.db(-wal)?$/.test(file));
       expect(files).toEqual(
@@ -638,10 +734,10 @@ exec "${process.execPath}" "${script}" "$@"
       );
       for (const file of files) {
         const data = readFileSync(join(dataDir, file));
-        for (const value of [secret, "private-marker"]) expect(data.includes(value)).toBe(false);
+        for (const value of [secret, ...markers]) expect(data.includes(value)).toBe(false);
       }
       for (const log of logs)
-        for (const value of [secret, "private-marker"])
+        for (const value of [secret, ...markers])
           expect(JSON.stringify(log.mock.calls)).not.toContain(value);
     } finally {
       await server.shutdown();
@@ -720,3 +816,249 @@ it.each(["grok", "antigravity"] as const)(
     expect(release).toHaveBeenCalledOnce();
   },
 );
+
+it("ログイン対象、エンジン別 URL とデバイスコードの生文字列を検証する", () => {
+  for (const engine of ["claude", "grok", "codex"] as const) {
+    expect(isEngineAuthAction({ kind: "start", engine })).toBe(true);
+    const value = links[engine];
+    expect(isEngineAuthorizationUrl(engine, value)).toBe(true);
+    for (const bad of [
+      null,
+      url,
+      `${value}\n`,
+      ` ${value}`,
+      `${value}#`,
+      `${value}&mode=login`,
+      value.replace(".com/", ".com:443/").replace(".ai/", ".ai:443/"),
+      value.replace("https://", "https://me@"),
+      value.slice(0, -1),
+      `${value}/..`,
+    ])
+      expect(isEngineAuthorizationUrl(engine, bad)).toBe(false);
+  }
+  for (const engine of ["constructor", "toString", "__proto__", "unknown", ["claude"]])
+    expect(isEngineAuthAction({ kind: "start", engine })).toBe(false);
+  expect(isEngineAuthorizationUrl("claude", links.claude.replace("z-", "x-"))).toBe(false);
+  for (const bad of [
+    links.grok.replace("aaaa", "AAAA"),
+    links.grok.replace("mode=login", "mode=other"),
+    links.grok.replace("challenge=", "challenge=x"),
+  ])
+    expect(isEngineAuthorizationUrl("grok", bad)).toBe(false);
+  for (const code of ["a0-Z", "0000", "A".repeat(64)]) expect(isEngineUserCode(code)).toBe(true);
+  for (const bad of [
+    null,
+    1234,
+    "abc",
+    "-abc",
+    "xyz-",
+    "abcd\n",
+    "xy.z",
+    "a_b3",
+    "Ａbbb",
+    "a".repeat(65),
+  ])
+    expect(isEngineUserCode(bad)).toBe(false);
+});
+
+function deviceFixture(engine: keyof typeof links, mode: string) {
+  const f = fixture(
+    mode,
+    links[engine],
+    mode === "timeout"
+      ? { awaiting_browser: 300, awaiting_input: 300 }
+      : mode === "missing"
+        ? { starting: 800 }
+        : {},
+  );
+  if (engine === "codex") {
+    f.env.CODEX_HOME = dir;
+    writeFileSync(join(dir, "auth.json"), "initial");
+  }
+  return f;
+}
+
+for (const engine of ["codex", "grok", "claude"] as const) {
+  it.each([
+    "split",
+    "fail",
+    "cancel",
+    "timeout",
+    "revoke",
+    "drain",
+    "shutdown",
+    "logged-out",
+    "early",
+  ])(`${engine} ログイン %s`, async (mode) => {
+    const f = deviceFixture(engine, mode);
+    const open = vi.spyOn(SecretInputBroker.prototype, "open");
+    const codex = engine === "codex";
+    const tracker = new EngineAuthTracker(
+      f.env,
+      async () => undefined,
+      () => {},
+    );
+    tracker.record(engine, "turn_completed");
+    f.recheck.mockImplementation(tracker.recheck.bind(tracker));
+    const sessionId = (await f.request({ kind: "start", engine })).session?.sessionId ?? "";
+    const committed = mode === "split" || mode === "logged-out";
+    if (mode !== "early") {
+      const view = await f.wait(engine === "claude" ? "awaiting_input" : "awaiting_browser");
+      expect(view?.authorizationUrl).toBe(links[engine]);
+      expect(view?.userCode).toBe(codex ? deviceCode : undefined);
+      if (mode !== "timeout") expect((view?.expiresAt ?? 0) - Date.now()).toBeGreaterThan(590000);
+      expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))).toEqual(
+        engine === "claude" ? ["auth", "login"] : ["login", "--device-auth"],
+      );
+      expect(f.beginChange).toHaveBeenCalledTimes(codex ? 1 : 0);
+      expect(f.releaseChange).not.toHaveBeenCalled();
+      expect(f.recycle).toHaveBeenCalledTimes(codex ? 1 : 0);
+      expect(open).toHaveBeenCalledTimes(engine === "claude" ? 1 : 0);
+      if (codex) expect(existsSync(join(dir, "auth.json"))).toBe(false);
+      if (engine !== "claude")
+        expect(await f.request({ kind: "submit", sessionId, input: secret })).toEqual({
+          ok: false,
+          failure: "input_unavailable",
+        });
+      if (committed || mode === "fail") {
+        if (committed)
+          f.recheck.mockResolvedValue(
+            mode === "split" ? "status_authenticated" : "status_logged_out",
+          );
+        if (!codex) f.beginChange.mockReturnValue(undefined);
+        writeFileSync(join(dir, "release"), "go");
+      } else if (mode === "cancel") await f.request({ kind: "cancel", sessionId });
+      else if (mode === "revoke") f.login.revoke("local");
+      else if (mode === "drain") f.login.drain();
+      else if (mode === "shutdown") await f.login.shutdown();
+    }
+    const failed = mode === "fail" || mode === "early" || mode === "logged-out";
+    const result = await f.wait(
+      failed
+        ? "failed"
+        : mode === "split"
+          ? "succeeded"
+          : mode === "timeout"
+            ? "timed_out"
+            : "cancelled",
+    );
+    if (failed)
+      expect(result?.failure).toBe(mode === "logged-out" ? "not_authenticated" : "process_exited");
+    if (mode === "split") expect(result?.verified).toBe(true);
+    if (committed) {
+      expect(f.views.at(-2)).toMatchObject({ committed: true, state: "submitting" });
+      expect(f.beginChange).toHaveBeenCalledOnce();
+      expect(f.recheck).toHaveBeenCalledWith(engine, false, expect.any(AbortSignal));
+    } else if (mode === "shutdown") expect(f.recheck).not.toHaveBeenCalled();
+    else {
+      expect(f.recheck).toHaveBeenCalledWith(engine, codex);
+      expect(tracker.snapshot(createEmptyEngineUsageSnapshot()).auth?.[engine].state).toBe(
+        codex ? "login_required" : "authenticated",
+      );
+    }
+    expect(f.recycle).toHaveBeenCalledTimes(codex ? 2 : committed ? 1 : 0);
+    expect(f.releaseChange).toHaveBeenCalledTimes(codex ? 1 : 0);
+    if (codex)
+      expect(f.recycle.mock.invocationCallOrder[1]).toBeLessThan(
+        f.releaseChange.mock.invocationCallOrder[0] ?? 0,
+      );
+    for (const view of f.views.filter((v) => !v.state.startsWith("awaiting_"))) {
+      expect(view).not.toHaveProperty("authorizationUrl");
+      expect(view).not.toHaveProperty("userCode");
+    }
+    f.clean();
+  });
+}
+
+it.each(["invalid", "duplicate", "double-url", "missing"])(
+  "Codex の不完全な案内を公開しない %s",
+  async (mode) => {
+    const f = deviceFixture("codex", mode);
+    await f.request({ kind: "start", engine: "codex" });
+    if (mode === "missing") await f.wait("timed_out");
+    else expect((await f.wait("failed"))?.failure).toBe("unexpected_output");
+    expect(f.views).toHaveLength(1);
+    expect(f.recheck).toHaveBeenCalledWith("codex", true);
+    f.clean();
+  },
+);
+
+it("Claude は対象エンジンの使用中に入力を消費せず、空いてから一度送信できる", async () => {
+  const f = deviceFixture("claude", "paste");
+  await f.request({ kind: "start", engine: "claude" });
+  const sessionId = (await f.wait("awaiting_input"))?.sessionId ?? "";
+  const submit = { kind: "submit", sessionId, input: secret } as const;
+  f.busy.mockImplementation((id) => id === "claude");
+  expect((await f.request(submit)).failure).toBe("engine_busy");
+  f.busy.mockImplementation((id) => id === "antigravity");
+  f.recheck.mockResolvedValue("status_authenticated");
+  expect((await f.request(submit)).ok).toBe(true);
+  expect((await f.wait("succeeded"))?.verified).toBe(true);
+  expect(f.beginChange).toHaveBeenCalledOnce();
+  expect(f.releaseChange).toHaveBeenCalledOnce();
+  f.clean();
+});
+
+it.each(["missing", "non-directory", "removed", "busy", "reserved", "resolver"])(
+  "Codex 起動前の失敗は認証を変更しない %s",
+  async (mode) => {
+    const f = deviceFixture("codex", mode);
+    const missing = join(dir, "never-create");
+    if (mode === "missing") f.env.CODEX_HOME = missing;
+    if (mode === "non-directory") f.env.CODEX_HOME = join(script, "child");
+    if (mode === "removed")
+      f.recycle.mockImplementation(async () => {
+        f.env.CODEX_HOME = missing;
+      });
+    if (mode === "busy") f.busy.mockReturnValueOnce(false).mockReturnValue(true);
+    if (mode === "reserved") f.beginChange.mockReturnValue(undefined);
+    if (mode === "resolver") f.resolve.mockRejectedValue(new Error());
+    await f.request({ kind: "start", engine: "codex" });
+    expect((await f.wait("failed"))?.failure).toBe(
+      mode === "resolver"
+        ? "binary_unresolved"
+        : mode === "reserved" || mode === "busy"
+          ? "engine_busy"
+          : "profile_dir_missing",
+    );
+    expect(f.recheck).not.toHaveBeenCalled();
+    expect(existsSync(missing)).toBe(false);
+    expect(existsSync(join(dir, "args"))).toBe(false);
+    expect(readFileSync(join(dir, "auth.json"), "utf8")).toBe("initial");
+    expect(f.releaseChange).toHaveBeenCalledTimes(mode === "removed" ? 1 : 0);
+  },
+);
+
+it("別所有者と別エンジンで並行し、回収完了まで両方の枠を保持する", async () => {
+  const f = deviceFixture("codex", "split");
+  const other = (action: EngineAuthAction) => f.login.request("other", "device", action);
+  const codex = { kind: "start", engine: "codex" } as const;
+  await f.request(codex);
+  const sessionId = (await f.wait("awaiting_browser"))?.sessionId ?? "";
+  expect((await other(codex)).failure).toBe("in_progress");
+  expect((await other({ kind: "logout", engine: "codex" })).failure).toBe("in_progress");
+  expect((await f.request(start)).failure).toBe("in_progress");
+  expect((await other({ kind: "resume" })).session).toBeNull();
+  f.env.URL = url;
+  expect((await other(start)).ok).toBe(true);
+  await f.wait("awaiting_input");
+  expect((await other({ kind: "resume" })).session?.engine).toBe("antigravity");
+  expect((await f.request({ kind: "resume" })).session?.userCode).toBe(deviceCode);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.recycle.mockReturnValue(gate);
+  const cancel = f.request({ kind: "cancel", sessionId });
+  try {
+    await vi.waitFor(() => expect(f.recycle).toHaveBeenCalledTimes(2));
+    expect((await f.request({ kind: "start", engine: "grok" })).failure).toBe("in_progress");
+    expect((await other({ kind: "logout", engine: "codex" })).failure).toBe("in_progress");
+    expect((await f.request({ kind: "resume" })).session).toBeNull();
+    expect(f.releaseChange).not.toHaveBeenCalled();
+  } finally {
+    release();
+    await cancel;
+  }
+  expect(f.releaseChange).toHaveBeenCalledOnce();
+});

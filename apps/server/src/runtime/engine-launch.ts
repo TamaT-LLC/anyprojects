@@ -48,6 +48,13 @@ export function engineLaunch(
   };
 }
 
+const loginArgs = {
+  antigravity: ["acp", "--login"],
+  claude: ["auth", "login"],
+  codex: ["login", "--device-auth"],
+  grok: ["login", "--device-auth"],
+};
+
 export function engineAuthLaunch(
   engine: EngineId,
   env: NodeJS.ProcessEnv,
@@ -56,7 +63,7 @@ export function engineAuthLaunch(
 ) {
   const command = lease.commandOverride ?? lease.executablePath;
   if (!command || lease.source === "unresolved") return;
-  const args = login ? ["acp", "--login"] : engine === "claude" ? ["auth", "logout"] : ["logout"];
+  const args = login ? loginArgs[engine] : engine === "claude" ? ["auth", "logout"] : ["logout"];
   return {
     command,
     args: [...(lease.commandArgs ?? []), ...args],
@@ -77,7 +84,8 @@ export async function missingCodexProfile(engine: EngineId, env: NodeJS.ProcessE
   try {
     return !(await stat(engineProfile(engine, env).path)).isDirectory();
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return true;
     throw err;
   }
 }

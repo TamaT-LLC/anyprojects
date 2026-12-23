@@ -1,9 +1,12 @@
 import {
+  ENGINE_LOGIN,
   type EngineAuthAction,
   type EngineAuthFailure,
   type EngineLoginView,
   isEngineAuthorizationUrl,
+  isEngineUserCode,
   isValidEngineInput,
+  supportsEngineLogin,
 } from "@anyprojects/contracts";
 import { createSignal, onCleanup, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
@@ -17,7 +20,7 @@ const errors = {
   daemon_draining: "The host is shutting down.",
   binary_unresolved: "The host could not start the CLI.",
   profile_dir_missing: "CODEX_HOME is missing. Check the directory on this host.",
-  unexpected_output: "The CLI returned an invalid sign-in link.",
+  unexpected_output: "The CLI returned an invalid sign-in link or code.",
   process_exited: "The sign-in process stopped.",
   not_authenticated: "The engine still requires sign-in.",
   input_unavailable: "Unable to submit. Reopen usage to check the sign-in session.",
@@ -34,6 +37,34 @@ export function takeEngineInput(input: HTMLInputElement) {
   return isValidEngineInput(value) ? value : null;
 }
 
+function CopyButton(props: { value: string; code?: boolean }) {
+  const [status, setStatus] = createSignal<"ready" | "copied" | "failed">("ready");
+  return (
+    <>
+      <button
+        type="button"
+        data-login-copy={props.code ? undefined : ""}
+        data-login-copy-code={props.code ? "" : undefined}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(props.value);
+            setStatus("copied");
+          } catch {
+            setStatus("failed");
+          }
+        }}
+      >
+        {status() === "copied" ? tr("Copied") : props.code ? tr("Copy code") : tr("Copy link")}
+      </button>
+      <Show when={status() === "failed"}>
+        <span role="alert">
+          {props.code ? tr("Unable to copy the code.") : tr("Unable to copy the link.")}
+        </span>
+      </Show>
+    </>
+  );
+}
+
 export function EngineLogin(props: {
   session: EngineLoginView;
   ready: boolean;
@@ -43,13 +74,20 @@ export function EngineLogin(props: {
 }) {
   let input: HTMLInputElement | undefined;
   const [invalid, setInvalid] = createSignal(false);
-  const [copy, setCopy] = createSignal<"ready" | "copied" | "failed">("ready");
   const session = props.session;
+  const waiting = session.state === "awaiting_input" || session.state === "awaiting_browser";
+  const inputMode = session.state === "awaiting_input";
+  const code =
+    session.engine === "codex" && isEngineUserCode(session.userCode) ? session.userCode : null;
   const url =
-    session.state === "awaiting_input" && isEngineAuthorizationUrl(session.authorizationUrl)
+    waiting &&
+    supportsEngineLogin(session.engine) &&
+    ENGINE_LOGIN[session.engine] === (inputMode ? "input" : "browser") &&
+    (session.engine !== "codex" || code) &&
+    isEngineAuthorizationUrl(session.engine, session.authorizationUrl)
       ? session.authorizationUrl
       : null;
-  const active = ["starting", "awaiting_input", "submitting"].includes(session.state);
+  const active = waiting || session.state === "starting" || session.state === "submitting";
   onCleanup(() => {
     if (input) input.value = "";
   });
@@ -69,7 +107,10 @@ export function EngineLogin(props: {
           p0: session.requestedBy === "local" ? tr("Local") : session.requestedBy,
         })}
       </div>
-      <Show when={session.state === "awaiting_input"}>
+      <Show when={active && session.engine === "codex"}>
+        <div>{tr("New Codex turns will wait until sign-in ends.")}</div>
+      </Show>
+      <Show when={waiting}>
         <Show when={url} fallback={<p role="alert">{loginError("unexpected_output")}</p>}>
           {(link) => (
             <>
@@ -81,51 +122,52 @@ export function EngineLogin(props: {
                   rel="noopener noreferrer"
                   referrerpolicy="no-referrer"
                 >
-                  {tr("Open Google sign-in")}
+                  {tr("Open sign-in page")}
                 </a>
-                <button
-                  type="button"
-                  data-login-copy=""
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(link());
-                      setCopy("copied");
-                    } catch {
-                      setCopy("failed");
-                    }
-                  }}
-                >
-                  {copy() === "copied" ? tr("Copied") : tr("Copy link")}
-                </button>
+                <CopyButton value={link()} />
               </div>
-              <Show when={copy() === "failed"}>{tr("Unable to copy the link.")}</Show>
-              <label>
-                {tr("Authorization code or redirect URL")}
-                <input
-                  ref={input}
-                  type="password"
-                  data-login-input=""
-                  autocomplete="off"
-                  autocorrect="off"
-                  autocapitalize="off"
-                  spellcheck={false}
-                  disabled={props.pending}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.isComposing) {
-                      event.preventDefault();
-                      submit();
-                    }
-                  }}
-                />
-              </label>
-              <div>{tr("Sent once to the host CLI. Never paste this in chat.")}</div>
-              <Show when={!props.ready}>
-                <p role="alert" data-login-offline="">
-                  {tr("Not sent. Wait for the host to reconnect and sync before sending.")}
-                </p>
+              <Show when={code}>
+                {(value) => (
+                  <div>
+                    {tr(
+                      "Use this code only for a sign-in you started. Never share it with anyone.",
+                    )}
+                    <div class="ap-login-actions">
+                      <code data-login-code="">{value()}</code>
+                      <CopyButton value={value()} code />
+                    </div>
+                  </div>
+                )}
               </Show>
-              <Show when={invalid()}>
-                <p role="alert">{tr("Enter a code or URL without spaces.")}</p>
+              <Show when={inputMode}>
+                <label>
+                  {tr("Authorization code or redirect URL")}
+                  <input
+                    ref={input}
+                    type="password"
+                    data-login-input=""
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="off"
+                    spellcheck={false}
+                    disabled={props.pending}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.isComposing) {
+                        event.preventDefault();
+                        submit();
+                      }
+                    }}
+                  />
+                </label>
+                <div>{tr("Sent once to the host CLI. Never paste this in chat.")}</div>
+                <Show when={!props.ready}>
+                  <p role="alert" data-login-offline="">
+                    {tr("Not sent. Wait for the host to reconnect and sync before sending.")}
+                  </p>
+                </Show>
+                <Show when={invalid()}>
+                  <p role="alert">{tr("Enter a code or URL without spaces.")}</p>
+                </Show>
               </Show>
             </>
           )}
@@ -142,7 +184,7 @@ export function EngineLogin(props: {
         <Show when={session.failure}>{(failure) => loginError(failure())}</Show>
       </div>
       <div class="ap-login-actions">
-        <Show when={url}>
+        <Show when={url && inputMode}>
           <button
             type="button"
             data-login-submit=""

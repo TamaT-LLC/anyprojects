@@ -538,6 +538,14 @@
   overflow-wrap: anywhere;
   gap: 12px;
 }
+.ap-login [data-login-code] {
+  align-self: center;
+  min-width: 0;
+  font-size: 18px;
+  letter-spacing: 0.05em;
+  color: #fafafa;
+  user-select: all;
+}
 .ap-login strong {
   font-size: 14px;
   color: #fafafa;

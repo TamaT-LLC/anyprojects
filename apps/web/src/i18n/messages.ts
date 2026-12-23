@@ -1339,7 +1339,8 @@ export const en = {
     "Wait for the engine to finish its turn and try again.",
   "The host is shutting down.": "The host is shutting down.",
   "The host could not start the CLI.": "The host could not start the CLI.",
-  "The CLI returned an invalid sign-in link.": "The CLI returned an invalid sign-in link.",
+  "The CLI returned an invalid sign-in link or code.":
+    "The CLI returned an invalid sign-in link or code.",
   "The sign-in process stopped.": "The sign-in process stopped.",
   "The engine still requires sign-in.": "The engine still requires sign-in.",
   "Not sent. Wait for the host to reconnect and sync before sending.":
@@ -1354,7 +1355,14 @@ export const en = {
   "Sign in to {p0}": "Sign in to {p0}",
   "Host: {p0}": "Host: {p0}",
   "Requested by: {p0}": "Requested by: {p0}",
-  "Open Google sign-in": "Open Google sign-in",
+  "Open sign-in page": "Open sign-in page",
+  "Copy code": "Copy code",
+  "Unable to copy the code.": "Unable to copy the code.",
+  "Use this code only for a sign-in you started. Never share it with anyone.":
+    "Use this code only for a sign-in you started. Never share it with anyone.",
+  "New Codex turns will wait until sign-in ends.": "New Codex turns will wait until sign-in ends.",
+  "Starting sign-in clears existing Codex credentials. Cancelling will not restore them. New Codex turns will wait until sign-in ends. Continue?":
+    "Starting sign-in clears existing Codex credentials. Cancelling will not restore them. New Codex turns will wait until sign-in ends. Continue?",
   "Copy link": "Copy link",
   "Unable to copy the link.": "Unable to copy the link.",
   "Authorization code or redirect URL": "Authorization code or redirect URL",
@@ -3460,7 +3468,8 @@ export const ja = {
     "エンジンのターンが終わってから再試行してください。",
   "The host is shutting down.": "ホストが終了処理中です。",
   "The host could not start the CLI.": "ホストで CLI を起動できませんでした。",
-  "The CLI returned an invalid sign-in link.": "CLI が返したログインリンクが無効です。",
+  "The CLI returned an invalid sign-in link or code.":
+    "CLI が返したログインリンクまたはコードが無効です。",
   "The sign-in process stopped.": "ログイン処理が停止しました。",
   "The engine still requires sign-in.": "エンジンに再度ログインしてください。",
   "Not sent. Wait for the host to reconnect and sync before sending.":
@@ -3475,7 +3484,15 @@ export const ja = {
   "Sign in to {p0}": "{p0} にログイン",
   "Host: {p0}": "実行先ホスト：{p0}",
   "Requested by: {p0}": "要求元：{p0}",
-  "Open Google sign-in": "Google ログインを開く",
+  "Open sign-in page": "ログインページを開く",
+  "Copy code": "コードをコピー",
+  "Unable to copy the code.": "コードをコピーできませんでした。",
+  "Use this code only for a sign-in you started. Never share it with anyone.":
+    "このコードは自分で開始したログインにだけ使い、他の人と共有しないでください。",
+  "New Codex turns will wait until sign-in ends.":
+    "ログインが終了するまで、新しい Codex ターンは待機します。",
+  "Starting sign-in clears existing Codex credentials. Cancelling will not restore them. New Codex turns will wait until sign-in ends. Continue?":
+    "ログインを開始すると既存の Codex 認証情報が消え、取り消しても元に戻りません。ログインが終了するまで、新しい Codex ターンは待機します。続けますか？",
   "Copy link": "リンクをコピー",
   "Unable to copy the link.": "リンクをコピーできませんでした。",
   "Authorization code or redirect URL": "認可コードまたはリダイレクト URL",
