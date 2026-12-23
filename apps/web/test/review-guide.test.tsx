@@ -65,10 +65,21 @@ function saved(target: ReviewGuideRef = ref): ReviewGuideResult {
     },
   };
 }
-let mount: (client: ReviewGuides, canGenerate: boolean) => { root: TestNode; dispose: () => void };
+let mount: (
+  client: ReviewGuides,
+  canGenerate: boolean,
+) => {
+  root: TestNode;
+  dispose: () => void;
+  setConnected: (connected: boolean) => void;
+};
 let locale: (value: string) => void;
 let dispose: (() => void) | undefined;
-afterEach(() => dispose?.());
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  vi.useRealTimers();
+});
 
 beforeAll(async () => {
   const renderer = "virtual:guide-renderer";
@@ -76,15 +87,16 @@ beforeAll(async () => {
   const source = `
  import { createElement, render } from "${renderer}";
  import { DiffViewer } from "/src/components/DiffViewer.tsx";
- import { Suspense, createComponent } from "solid-js";
+ import { Suspense, createComponent, createSignal } from "solid-js";
  export { setLocalePreference as locale } from "/src/i18n/index.ts";
  export function mount(client, canGenerate) {
    const root=createElement("div");
-   const props={projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},isConnected:true,
+   const [connected,setConnected]=createSignal(true);
+   const props={projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},get isConnected(){return connected()},
      prs:[${JSON.stringify(first)},${JSON.stringify(second)}].map(prUrl=>({threadId:"w",repoId:"r",prUrl,title:prUrl,branchName:"dev"})),
      defaultBaseBranch:"main",canCreatePr:false,reviewGuides:client,canGenerateGuide:canGenerate,highlightClient:{}};
    const dispose=render(()=>createComponent(Suspense,{fallback:"suspended",get children(){return createComponent(DiffViewer,props)}}),root);
-   return {root,dispose};
+   return {root,dispose,setConnected};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -171,6 +183,7 @@ async function setup(initial: ReviewGuideResult, canGenerate = true) {
   };
   await click("data-open-guide", first);
   return {
+    setConnected: ui.setConnected,
     read,
     file,
     generate,
@@ -243,6 +256,126 @@ it("鮮度不明は最新と表示せず、再確認だけ refresh を指定す�
   await ui.click("data-refresh-guide");
   expect(ui.read).toHaveBeenLastCalledWith("r", first, true);
   expect(ui.generate).not.toHaveBeenCalled();
+});
+
+it("最新表示は受領から60秒で失効し、再確認と再取得で期限を更新する", async () => {
+  vi.useFakeTimers();
+  const ui = await setup(saved());
+  const freshness = () => ui.find("data-guide-freshness").props["data-guide-freshness"];
+  expect(freshness()).toBe("current");
+  vi.advanceTimersByTime(59_999);
+  expect(freshness()).toBe("current");
+  vi.advanceTimersByTime(1);
+  expect(freshness()).toBe("unknown");
+  expect(ui.text()).toContain("Freshness unconfirmed");
+  expect(ui.text()).not.toContain("Up to date");
+  await ui.click("data-refresh-guide");
+  expect(ui.read).toHaveBeenLastCalledWith("r", first, true);
+  expect(freshness()).toBe("current");
+  vi.advanceTimersByTime(60_000);
+  expect(freshness()).toBe("unknown");
+  await ui.click("data-refresh-guide");
+  vi.advanceTimersByTime(40_000);
+  await ui.change(saved());
+  vi.advanceTimersByTime(20_000);
+  expect(freshness()).toBe("current");
+  expect(vi.getTimerCount()).toBe(1);
+  dispose?.();
+  dispose = undefined;
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("PR 切替と切断でタイマーを破棄し、再接続後の応答まで最新扱いしない", async () => {
+  vi.useFakeTimers();
+  const ui = await setup(saved());
+  await ui.click("data-open-guide", second);
+  expect(vi.getTimerCount()).toBe(0);
+  await ui.click("data-open-guide", first);
+  expect(vi.getTimerCount()).toBe(1);
+  ui.setConnected(false);
+  expect(vi.getTimerCount()).toBe(0);
+  ui.setConnected(true);
+  expect(ui.text()).toContain("Freshness unconfirmed");
+  await Promise.resolve();
+  expect(ui.text()).toContain("Up to date");
+  expect(vi.getTimerCount()).toBe(1);
+});
+
+const sendError = "Could not start generation";
+it.each(["false", "reject"])("送信失敗 (%s) 後に Retry で再送できる", async (mode) => {
+  const ui = await setup(empty);
+  if (mode === "false") ui.generate.mockResolvedValueOnce(false);
+  else ui.generate.mockRejectedValueOnce(new Error("offline"));
+  await ui.click("data-generate-guide");
+  expect(ui.text()).toContain(sendError);
+  const retry = ui.find("data-generate-guide");
+  expect(getText(retry)).toBe("Retry");
+  expect(retry.props["disabled"]).toBeFalsy();
+  await ui.click("data-generate-guide");
+  expect(ui.generate).toHaveBeenCalledTimes(2);
+  expect(ui.text()).not.toContain(sendError);
+  expect(ui.text()).toContain("Generate review guide");
+});
+
+it("送信エラーは同じ本文の通知では維持し、生成開始・新本文・再確認・再接続で解消する", async () => {
+  const ui = await setup(saved());
+  ui.generate.mockResolvedValue(false);
+  const fail = async () => {
+    await ui.click("data-generate-guide");
+    expect(ui.text()).toContain(sendError);
+  };
+  await fail();
+  await ui.change(saved());
+  expect(ui.text()).toContain(sendError);
+  await ui.change({
+    ...saved(),
+    attempt: { id: "a", status: "generating", startedAt: 1, error: null },
+  });
+  expect(ui.text()).not.toContain(sendError);
+  expect(ui.text()).toContain("Generating review guide");
+  await ui.change(empty);
+  await fail();
+  await ui.change(saved());
+  expect(ui.text()).not.toContain(sendError);
+  await fail();
+  await ui.click("data-refresh-guide");
+  expect(ui.text()).not.toContain(sendError);
+  await fail();
+  ui.setConnected(false);
+  ui.setConnected(true);
+  await Promise.resolve();
+  expect(ui.text()).not.toContain(sendError);
+});
+
+it("切断前の送信失敗が再接続後の送信や表示を上書きしない", async () => {
+  const ui = await setup(empty);
+  let rejectOld!: (reason: Error) => void;
+  let resolveNext!: (ok: boolean) => void;
+  ui.generate
+    .mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectOld = reject;
+      }),
+    )
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveNext = resolve;
+      }),
+    );
+  await ui.click("data-generate-guide");
+  ui.setConnected(false);
+  ui.setConnected(true);
+  await Promise.resolve();
+  await ui.click("data-generate-guide");
+  rejectOld(new Error("disconnected"));
+  await Promise.resolve();
+  expect(ui.text()).not.toContain(sendError);
+  expect(ui.has("data-generate-guide")).toBe(false);
+  resolveNext(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(ui.text()).not.toContain(sendError);
+  expect(ui.text()).toContain("Generate review guide");
 });
 
 it.each(["failed", "interrupted"] as const)(

@@ -18,6 +18,7 @@ import {
   Show,
 } from "solid-js";
 import { locale, type TranslationKey, t as tr } from "../i18n/index.js";
+import { createReviewGuideResult } from "../store.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
 
 export type ReviewGuides = WorkspaceWsClient["reviewGuides"];
@@ -202,7 +203,7 @@ function SavedContent(props: PanelProps & { guide: SavedGuide }) {
 }
 
 export function ReviewGuidePanel(props: PanelProps) {
-  const [result, setResult] = createSignal<ReviewGuideResult>();
+  const { result, receive, invalidate } = createReviewGuideResult();
   const [loading, setLoading] = createSignal(false);
   const [sending, setSending] = createSignal(false);
   const [sendFailed, setSendFailed] = createSignal(false);
@@ -222,10 +223,28 @@ export function ReviewGuidePanel(props: PanelProps) {
   async function load(refresh = false) {
     const id = ++sequence;
     setLoading(true);
-    const reply = await props.client.read(props.pr.repoId, props.pr.prUrl, refresh);
+    if (refresh) setSendFailed(false);
+    let reply: ReviewGuideResult | null;
+    try {
+      reply = await props.client.read(props.pr.repoId, props.pr.prUrl, refresh);
+    } catch {
+      reply = null;
+    }
     if (sequence !== id) return;
     batch(() => {
-      if (reply) setResult(reply);
+      // 変更通知が送信応答より先に届いた場合も、読み込み結果を優先する。
+      setSending(false);
+      if (reply) {
+        if (
+          reply.attempt?.status === "generating" ||
+          (reply.guide && reply.guide.attemptId !== guide()?.attemptId)
+        ) {
+          setSendFailed(false);
+        }
+        receive(reply);
+      } else {
+        invalidate();
+      }
       setReadFailed(!reply);
       setLoading(false);
     });
@@ -249,7 +268,10 @@ export function ReviewGuidePanel(props: PanelProps) {
         onCleanup(() => {
           sequence++;
           unsubscribe();
+          invalidate();
           setLoading(false);
+          setSending(false);
+          setSendFailed(false);
         });
       },
     ),
@@ -260,18 +282,24 @@ export function ReviewGuidePanel(props: PanelProps) {
     setSending(true);
     setSendFailed(false);
     const { threadId, repoId, prUrl } = props.pr;
-    const id = sequence;
-    const ok = await props.client.generate({
-      type: "GenerateReviewGuide",
-      projectId: props.projectId,
-      threadId,
-      repoId,
-      prUrl,
-      locale: locale(),
-    });
-    setSendFailed(!ok);
-    if (sequence === id) void load();
-    setSending(false);
+    const id = ++sequence;
+    try {
+      const ok = await props.client.generate({
+        type: "GenerateReviewGuide",
+        projectId: props.projectId,
+        threadId,
+        repoId,
+        prUrl,
+        locale: locale(),
+      });
+      if (sequence !== id) return;
+      if (ok) void load();
+      else setSendFailed(true);
+    } catch {
+      if (sequence === id) setSendFailed(true);
+    } finally {
+      if (sequence === id) setSending(false);
+    }
   }
 
   return (

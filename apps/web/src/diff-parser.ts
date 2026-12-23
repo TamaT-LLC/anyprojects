@@ -176,7 +176,10 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
     }
 
     if (inHunk) {
-      if (firstCode === 32 /* ' ' */ && oldRemaining > 0 && newRemaining > 0) {
+      // diff.suppressBlankEmpty では空の context 行に先頭の空白が付かない。
+      // 末尾改行の後はループに入らず、切り詰めマーカー直前の空行も数えない。
+      const blankContext = line.length === 0 && !patch.startsWith("... (diff truncated)", pos);
+      if ((firstCode === 32 /* ' ' */ || blankContext) && oldRemaining > 0 && newRemaining > 0) {
         parsed.push({
           kind: "context",
           raw: line,
