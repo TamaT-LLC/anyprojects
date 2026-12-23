@@ -1167,6 +1167,7 @@ export class AnyProjectsDesktopShell {
       if (this.status) this.tray?.setStatus(this.status);
       await this.ensureDaemon();
       if (this.stopped || !this.isLocalControlActive()) return;
+      this.wakeReconnect?.();
       this.startLocalConnectLoop();
       this.hostsChanged();
       return;
@@ -1311,9 +1312,15 @@ export class AnyProjectsDesktopShell {
       },
     );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
-    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, (_event, id) =>
-      typeof id === "string" ? (this.getHostEndpoint(id)?.localToken ?? null) : null,
-    );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, (_event, id) => {
+      if (typeof id !== "string") return null;
+      // 起動時は control の接続前に WS が 4401 を返すことがある。
+      if (id === LOCAL_DESKTOP_HOST_ID) {
+        if (this.stopped || !this.isLocalControlActive()) return null;
+        return this.options.getLocalWsToken?.() ?? null;
+      }
+      return this.getHostEndpoint(id)?.localToken ?? null;
+    });
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getHostEndpoint, (_event, id) =>
       typeof id === "string" ? this.getHostEndpoint(id) : null,
     );

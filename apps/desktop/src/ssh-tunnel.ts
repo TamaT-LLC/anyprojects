@@ -190,7 +190,7 @@ function summarizeStderr(raw: string): string {
   const lines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+    .filter((line) => line.length > 0 && !/^debug\d+:/.test(line));
   const last = lines[lines.length - 1];
   return last ? last.slice(0, 240) : "";
 }
@@ -503,7 +503,8 @@ export class SshTunnelManager {
     // 分割された stderr を復元し、チャネル生成とセッション開始の両方を待つ。
     child.stderr?.on("data", (chunk: Buffer | string) => {
       const log = stderrBuf + chunk.toString();
-      listener ||= /^debug1: channel 0: new port-listener\b/m.test(log);
+      // 旧版は [port listener] のみを出力し、チャネル番号も 0 とは限らない。
+      listener ||= /^debug1: channel \d+: new (?:port-listener\b|\[port listener\])/m.test(log);
       session ||= /^debug1: Entering interactive session\.?\s*$/m.test(log);
       failed ||=
         /cannot listen to port|could not request local forwarding|address already in use|bind .*failed|channel_setup_fwd_listener.*failed/i.test(

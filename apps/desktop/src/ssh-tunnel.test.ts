@@ -319,10 +319,62 @@ describe("SSH tunnel helpers and manager", () => {
 });
 
 it.each([
+  ["OpenSSH 8.x", "debug1: channel 0: new [port listener]\r\n"],
+  ["OpenSSH 10.x", listener],
+  ["旧形式の別チャネル", "debug1: channel 12: new [port listener]\r\n"],
+  ["新形式の別チャネル", "debug1: channel 3: new port-listener [port listener]\r\n"],
+])("%s のリスナー生成とセッション開始を確認して接続する", async (_, line) => {
+  const updates: SshTunnelStatusUpdate[] = [];
+  const probePort = vi.fn(async () => true);
+  const manager = new SshTunnelManager({
+    onStateChange: (update) => updates.push(update),
+    reservePort: async () => 55123,
+    probePort,
+    spawnProcess: () => new FakeChildProcess(line + session),
+    pollIntervalMs: 2,
+  });
+  try {
+    await manager.activate("a", config, { needAutoLocalToken: false });
+    await expect.poll(() => updates.at(-1)?.state).toBe("connected");
+    expect(probePort).toHaveBeenCalledWith(55123);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+it.each([
+  ["Permission denied (publickey).\r\n", "SSH tunnel closed: Permission denied (publickey)."],
+  ["", "SSH tunnel exited (code 255)"],
+])("切断理由からデバッグ行を除外する %s", async (detail, expected) => {
+  const updates: SshTunnelStatusUpdate[] = [];
+  const manager = new SshTunnelManager({
+    onStateChange: (update) => updates.push(update),
+    reservePort: async () => 55123,
+    spawnProcess: () => {
+      const child = new FakeChildProcess(
+        `debug1: Connecting to mini\r\n${detail}debug2: channel cleanup\r\ndebug1: Exit status 255\r\n`,
+      );
+      queueMicrotask(() => child.emit("exit", 255, null));
+      return child;
+    },
+  });
+  try {
+    await manager.activate("a", config, { needAutoLocalToken: false });
+    await expect.poll(() => updates.at(-1)?.state).toBe("error");
+    expect(updates.at(-1)?.errorMessage).toBe(expected);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+it.each([
   listening,
+  `${listening}${session}`,
+  "debug1: channel 8: new [port listener]\r\n",
   listener,
   session,
   `${listening}bind [127.0.0.1]:55123: Address already in use`,
+  `debug1: channel 4: new [port listener]\r\n${session}bind [127.0.0.1]:55123: Address already in use`,
   `${listener}${session}channel_setup_fwd_listener_tcpip: cannot listen to port: 55123`,
   `${listener}${session}Could not request local forwarding.`,
 ])("TCP が成功しても証拠不足・転送失敗では接続しない %s", async (log) => {

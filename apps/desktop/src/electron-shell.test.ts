@@ -356,6 +356,7 @@ function createHarness(
   return {
     shell,
     host,
+    control,
     windows,
     dockBadges,
     trayRenders,
@@ -409,7 +410,52 @@ describe("buildRendererUrl", () => {
 });
 
 describe("AnyProjectsDesktopShell", () => {
-  it("IPC は指定された ready ホストのトークンだけを返し、終了時に登録を解除する", async () => {
+  it("起動時に control が未接続でも 4401 復帰用のローカルトークンを取得でき、停止後は取得できない", async () => {
+    const h = createHarness();
+    vi.spyOn(h.control, "getStatus").mockRejectedValueOnce(new Error("control not ready"));
+    try {
+      await h.shell.start();
+      const token = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.getLocalWsToken);
+      expect(h.shell.statusPayload.online).toBe(false);
+      expect(h.shell.getHostEndpoint("local")).toBeNull();
+      expect(await token?.({}, "local")).toBe("apl_local");
+      for (const id of [undefined, null, 1, true, {}, ["local"], "", "unknown"]) {
+        expect(await token?.({}, id)).toBeNull();
+      }
+      await h.shell.dispose();
+      expect(await token?.({}, "local")).toBeNull();
+    } finally {
+      await h.shell.dispose();
+    }
+  });
+
+  it("ローカル再接続はバックオフを待たずに control を再試行し、ホスト変更を通知する", async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    const status = vi.spyOn(h.control, "getStatus").mockRejectedValueOnce(new Error("offline"));
+    try {
+      await h.shell.start();
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(h.shell.statusPayload.online).toBe(false);
+      const reconnect = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.reconnectHost);
+      expect(await reconnect?.({}, "local")).toMatchObject({ ok: true });
+      expect(h.daemonCalls).toEqual(["ensureRunning", "ensureRunning"]);
+      expect(status).toHaveBeenCalledTimes(2);
+      expect(h.shell.statusPayload.online).toBe(true);
+      // 再試行成功時の applyStatus による通知と区別する。
+      const first = h.windows[0]?.sent.find(
+        (msg) => msg.channel === DESKTOP_IPC_CHANNELS.hostsChanged,
+      );
+      expect(first?.payload).toMatchObject({
+        connections: [{ hostId: "local", phase: "disconnected" }],
+      });
+    } finally {
+      await h.shell.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("IPC は接続済みのリモートだけにトークンを返し、リモート表示中はローカルの取得を拒否する", async () => {
     const dataDir = mkdtempSync(path.join(tmpdir(), "ap-host-ipc-"));
     const hostStore = new DesktopHostStore({ dataDir });
     const h = createHarness({ hostStore });
