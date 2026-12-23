@@ -73,6 +73,7 @@ export type EngineAuthState =
 export interface EngineAuthStatus {
   readonly state: EngineAuthState;
   readonly reason:
+    | "logged_out"
     | "unchecked"
     | "binary_unresolved"
     | "profile_dir_missing"
@@ -89,6 +90,10 @@ export interface EngineAuthStatus {
 }
 
 export interface EngineUsageSnapshot {
+  readonly authActions?: {
+    readonly login: readonly EngineId[];
+    readonly logout: readonly EngineId[];
+  };
   readonly auth?: Readonly<Record<EngineId, EngineAuthStatus>>;
   readonly updatedAt: number;
   readonly refreshingEngines: readonly EngineId[];

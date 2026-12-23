@@ -160,6 +160,15 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/load") {
     log({ event: "session_load", sessionId: msg.params?.sessionId, failLoad });
+    if (args.includes("--auth-load")) {
+      send({jsonrpc:"2.0",id:msg.id,error:{code:-32000,message:"Authentication required"}});
+      return;
+    }
+    if (args.includes("--stderr-load")) {
+      process.stderr.write("Authentication required\\n");
+      setTimeout(() => send({jsonrpc:"2.0",id:msg.id,error:{code:-32603,message:"failed"}}),50);
+      return;
+    }
     if (failLoad) {
       send({
         jsonrpc: "2.0",
@@ -1160,6 +1169,74 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       spy.mockRestore();
     }
   });
+
+  it.each(["--auth-load", "--stderr-load"])(
+    "認証拒否の根拠による再開世代の選択 %s",
+    async (flag) => {
+      const dir = makeTempDir("anyp-auth-load-");
+      const script = writeMultiEngineMockAcp(dir, join(dir, "mock.log"));
+      const start = (...args: string[]) =>
+        startAnyProjectsServer({
+          dataDir: join(dir, "data"),
+          port: 0,
+          scanThreadMarkersOnStartup: false,
+          spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+          engineSpecs: {
+            claude: { engine: "claude", command: process.execPath, args: [script, ...args] },
+          },
+        });
+      const first = await start();
+      try {
+        await first.commandQueue.enqueueClientCommand("start", {
+          type: "StartChat",
+          threadId: "chat",
+          turnId: "first",
+          userMessageId: "m1",
+          text: "開始",
+        });
+        await vi.waitFor(
+          () => expect(first.commandQueue.getState().turns.first?.status).toBe("completed"),
+          5000,
+        );
+      } finally {
+        await first.shutdown();
+      }
+      const send = async (server: AnyProjectsServerHandle, id: string, status: string) => {
+        await server.commandQueue.enqueueClientCommand(id, {
+          type: "SendPrompt",
+          projectId: CHAT_SCOPE,
+          threadId: "chat",
+          turnId: id,
+          userMessageId: `m${id}`,
+          text: "続き",
+        });
+        await vi.waitFor(
+          () => expect(server.commandQueue.getState().turns[id]?.status).toBe(status),
+          5000,
+        );
+      };
+      const second = await start(flag);
+      try {
+        await send(second, "second", flag === "--auth-load" ? "failed" : "completed");
+        const rows = second.mainDb.listEngineSessions("chat");
+        expect(rows).toHaveLength(flag === "--auth-load" ? 1 : 2);
+        expect(rows.find((row) => row.generation === 1)?.status).toBe(
+          flag === "--auth-load" ? "active" : "expired",
+        );
+      } finally {
+        await second.shutdown();
+      }
+      if (flag === "--auth-load") {
+        const third = await start();
+        try {
+          await send(third, "third", "completed");
+          expect(third.mainDb.listEngineSessions("chat")).toHaveLength(1);
+        } finally {
+          await third.shutdown();
+        }
+      }
+    },
+  );
 
   it("marks old engine_session expired and rehydrates next generation when session/load fails after restart", async () => {
     const baseDir = makeTempDir("anyprojects-load-fail-");

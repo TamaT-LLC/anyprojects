@@ -106,8 +106,12 @@ function manageProbeChild(child: ChildProcess, graceMs: number) {
 export async function execProbeCommand(
   command: string,
   args: readonly string[],
-  options: ExecCliUsageCommandOptions & { readonly statusOnly?: boolean },
+  options: ExecCliUsageCommandOptions & {
+    readonly statusOnly?: boolean;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<ProbeOutput> {
+  options.signal?.throwIfAborted();
   const sigkillGraceMs = options.sigkillGraceMs ?? DEFAULT_CLI_SIGKILL_GRACE_MS;
   const useProcessGroup = process.platform !== "win32";
   return new Promise<ProbeOutput>((resolveExec, rejectExec) => {
@@ -197,6 +201,9 @@ export async function execProbeCommand(
       stderrBytes += slice.byteLength;
     });
 
+    const abort = () => finishErr(new Error("Status check cancelled"));
+    options.signal?.addEventListener("abort", abort, { once: true });
+    child.once("close", () => options.signal?.removeEventListener("abort", abort));
     child.once("error", finishErr);
     child.once("close", settleFromExit);
   });

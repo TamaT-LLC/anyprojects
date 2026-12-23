@@ -38,7 +38,15 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 * デーモンごとに各エンジンの直近の証拠をメモリで保持する。任意の `EngineUsageSnapshot.auth` の初期状態は `unknown` とする。再確認時は利用量を独立して返し、認証結果を `EngineUsageUpdated` で配信する。ホスト切替時には前のスナップショットを破棄する。利用量の取得は成否とも認証の証拠にしない。
 * バイナリ未解決なら `not_installed`、ターン完了・CLI の認証済み判定・Claude 以外の `session/new` 成功なら `authenticated` とする。Claude は未ログインでもセッションを作成できる。CLI の明確な未ログイン判定や `-32000 Authentication required` などの明確な RPC 認証拒否は `login_required`、認証済みからは `reauth_required` とする。標準エラー出力だけの一致、403 単独、タイムアウト、クラッシュ、設定エラー、解釈不能な結果では直前の状態を維持する。
 * ACP・利用量・認証確認でバイナリ解決規則とプロファイル環境を共有し、各呼び出し側が lease を解放する。`claude auth status` はログイン有無、`codex login status` はログイン判定、`grok whoami --format json` は認証フィールドだけを参照する。明示した `CODEX_HOME` がなければ作成もプローブも行わず、確認不能時の理由に `profile_dir_missing` を返す。Antigravity は保存先の引数を上書きせず、専用の `initialize` → `session/new` 後に即座に閉じる。
-* ログインは接続先ホストの公式 CLI で行う。ホストやコンテナの再作成時はプロファイルと OS の資格情報ストアを引き継ぐ。AnyProjects は他クライアントの認証情報を自動で取り込まず、この画面で秘密を入力させない。アカウント識別情報や認証確認の生出力を配信・永続化しない。
+* 接続先ホストの公式 CLI が認証を管理する。ホストやコンテナの再作成時はプロファイルと OS の資格情報ストアを引き継ぐ。AnyProjects は他クライアントの認証情報を取り込まず、アカウント識別情報や認証確認の生出力を配信・永続化しない。
+
+#### 専用のログイン入力とログアウト
+
+* `EngineUsageSnapshot.authActions` がある場合だけ対応操作を表示する。`engineAuth.request` は `requestId` と `action`（`start` / `submit` / `cancel` / `resume` / `logout`）を送り、`engineAuth.result` を要求元だけに返す。通常のコマンド・再送・MCP には載せない。ローカル接続と E2EE の Full 端末だけに許可し、受信時と送信直前に再評価する。`engineAuth.session` は所有者（ローカルまたは同じ端末 ID）限定。切断後も再開でき、確定前の操作は端末失効で取り消す。
+* 実行中のターンがあるエンジンでは開始を拒否する。Antigravity は `agy acp --login` を起動し、開始 30 秒、入力待ち 10 分、送信処理 60 秒を上限とする。認可 URL は入力待ちの間だけ返す。両端で `https://accounts.google.com/o/oauth2/auth` と既知の OAuth パラメーター 9 個を検証し、重複や未知のキーを拒む。実行先、要求元、用途、エンジンを確認し、専用の非公開入力欄に認可コードかリダイレクト URL を貼る。前後の空白を除いて 1〜8192 バイトの空白なし印字可能 ASCII に限る。再同期中は送信を無効にして未送信と表示する。送信前とホスト切替時に欄を空にする。
+* `submit.input` は、ホスト、セッション、所有者、エンジン、用途、期限が一致した受付枠を削除してから一度だけ CLI に渡す。入力と認可 URL は履歴、DB、ログに保存しない。書き込み後に専用バッファをゼロ化するが、JS 文字列、WebSocket 圧縮バッファ、OS パイプ、スワップからの消去は保証できない。
+* コード送信時またはログアウトの待機セッション破棄前から再確認完了まで、同じエンジンの新規ターンはセッション取得を待つ。ログイン CLI の正常終了で変更が確定する。以降の確認中は `committed: true` を通知して取消を無効にし、確認が時間切れになった場合は `succeeded` と `verified: false` を返す。
+* ログイン成功後と 4 エンジンのログアウト前に対象の待機セッションを破棄する。ログアウトの上限は 15 秒。操作後に再確認し、古い確認結果を破棄する。ログイン後も RPC が認証を要求した場合は失敗、確認不能なら `verified: false` とする。`session/load` と高速 fork では RPC が明示した認証拒否に限り保存済み世代を維持する。
 
 ### 1.3 ACP Form Elicitation（`elicitation/create`, `mode: "form"`）と Alignment vs Delegation 境界
 Claude Code `AskUserQuestion`（`@agentclientprotocol/claude-agent-acp`）、OpenAI Codex `request_user_input` / `request_user_input_async`（`@agentclientprotocol/codex-acp`）、および MCP サーバーのフォーム入力要求は、すべて標準 ACP v1 クライアント要求 `elicitation/create`（`mode: "form"`）として正規化する。

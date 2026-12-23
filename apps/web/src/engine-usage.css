@@ -530,3 +530,64 @@
 .ap-auth summary .ap-auth-badge {
   margin-right: 8px;
 }
+
+.ap-login {
+  color: #d4d4d8;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  gap: 12px;
+}
+.ap-login strong {
+  font-size: 14px;
+  color: #fafafa;
+}
+.ap-login-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.ap-login-actions :is(a, button),
+.ap-login input {
+  border-radius: 7px;
+  background: #27272a;
+  border: 1px solid #3f3f46;
+  font-size: 12px;
+  color: #fafafa;
+  padding: 6px 10px;
+}
+.ap-login-actions :is(a, button) {
+  cursor: pointer;
+  text-decoration: none;
+}
+.ap-login-actions :is(a, button):hover {
+  border-color: #a1a1aa;
+}
+.ap-login-actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.ap-login-actions :is(a, [data-login-submit], [data-engine-login]) {
+  background: #e4e4e7;
+  color: #18181b;
+  font-weight: 600;
+}
+.ap-login input {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  background: #09090b;
+  font-size: 16px;
+}
+.ap-login-error,
+.ap-login [role="alert"] {
+  font-size: 12px;
+  color: #fda4af;
+}
+@media (max-width: 767px) {
+  .ap-login-actions :is(a, button) {
+    padding: 10px 12px;
+    font-size: 13px;
+  }
+}

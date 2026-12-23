@@ -48,6 +48,22 @@ export function engineLaunch(
   };
 }
 
+export function engineAuthLaunch(
+  engine: EngineId,
+  env: NodeJS.ProcessEnv,
+  lease: BinaryLease,
+  login: boolean,
+) {
+  const command = lease.commandOverride ?? lease.executablePath;
+  if (!command || lease.source === "unresolved") return;
+  const args = login ? ["acp", "--login"] : engine === "claude" ? ["auth", "logout"] : ["logout"];
+  return {
+    command,
+    args: [...(lease.commandArgs ?? []), ...args],
+    env: engineLaunch(engine, env, lease).env,
+  };
+}
+
 export interface ProbeContext {
   readonly resolver: EngineBinaryResolver;
   readonly stagger: EngineSpawnStagger;

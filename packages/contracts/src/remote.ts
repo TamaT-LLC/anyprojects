@@ -256,6 +256,8 @@ export function isClientFrameAllowedForAuthContext(
   context: RemoteAuthContext,
 ): boolean {
   switch (frame.t) {
+    case "engineAuth.request":
+      return context.mode === "local" || context.scope === "full";
     case "filePreview.request":
       if (frame.action.kind === "share" || frame.action.kind === "revoke") {
         return context.mode === "local";

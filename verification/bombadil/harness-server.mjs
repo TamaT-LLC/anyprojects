@@ -1551,6 +1551,21 @@ function createInitialState(origin) {
     },
     engineCircuits,
     engineUsage: {
+      authActions: { login: ["antigravity"], logout: ["claude", "codex", "antigravity", "grok"] },
+      auth: Object.fromEntries(
+        ["claude", "codex", "antigravity", "grok"].map((engine) => [
+          engine,
+          {
+            state: engine === "antigravity" ? "login_required" : "authenticated",
+            reason: engine === "antigravity" ? "rpc_auth_required" : "session_new",
+            nextAction: engine === "antigravity" ? "login" : "none",
+            checking: false,
+            profilePath: `~/.${engine}`,
+            importsOtherClients: false,
+            retention: "persist_profile_and_credential_store",
+          },
+        ]),
+      ),
       updatedAt: now,
       refreshingEngines: [],
       engines: {
@@ -5929,6 +5944,7 @@ export async function startHarnessServer(options = {}) {
     clientAuthContexts.set(ws, authContext);
 
     let projectId;
+    let login = null;
     ws.on("message", (raw) => {
       try {
         const text = typeof raw === "string" ? raw : raw.toString("utf8");
@@ -6110,6 +6126,40 @@ export async function startHarnessServer(options = {}) {
           if (item?.kind === "message" && canReadMessage(ws, item)) {
             safeSend(ws, { t: "body", mid: item.id, text: item.text });
           }
+          return;
+        }
+        if (frame.t === "engineAuth.request") {
+          const reply = { t: "engineAuth.result", requestId: frame.requestId, ok: true };
+          if (authContext.mode !== "local") {
+            safeSend(ws, { ...reply, ok: false, failure: "forbidden" });
+            return;
+          }
+          const kind = frame.action?.kind;
+          if (kind === "start")
+            login = {
+              sessionId: "fixture",
+              engine: "antigravity",
+              state: "awaiting_input",
+              purpose: "engine_login",
+              hostName: "Test host",
+              requestedBy: "local",
+              startedAt: Date.now(),
+              expiresAt: Date.now() + 600000,
+              authorizationUrl:
+                "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge=test&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fexample.invalid&response_type=code&scope=test&state=fixture",
+            };
+          if (login && (kind === "submit" || kind === "cancel")) {
+            const { authorizationUrl: _url, ...view } = login;
+            login = null;
+            safeSend(ws, {
+              ...reply,
+              session: {
+                ...view,
+                state: kind === "submit" ? "succeeded" : "cancelled",
+                verified: kind === "submit",
+              },
+            });
+          } else safeSend(ws, { ...reply, session: login });
           return;
         }
         if (frame.t === "requestEngineUsage") {

@@ -1,0 +1,175 @@
+import {
+  type EngineAuthAction,
+  type EngineAuthFailure,
+  type EngineLoginView,
+  isEngineAuthorizationUrl,
+  isValidEngineInput,
+} from "@anyprojects/contracts";
+import { createSignal, onCleanup, Show } from "solid-js";
+import { t as tr } from "../i18n/index.js";
+import { ENGINE_META } from "./EngineBadge.js";
+
+const errors = {
+  forbidden: "Sign-in changes are unavailable on this connection.",
+  unsupported: "This host does not support this action.",
+  in_progress: "An authentication operation is already in progress.",
+  engine_busy: "Wait for the engine to finish its turn and try again.",
+  daemon_draining: "The host is shutting down.",
+  binary_unresolved: "The host could not start the CLI.",
+  profile_dir_missing: "CODEX_HOME is missing. Check the directory on this host.",
+  unexpected_output: "The CLI returned an invalid sign-in link.",
+  process_exited: "The sign-in process stopped.",
+  not_authenticated: "The engine still requires sign-in.",
+  input_unavailable: "Unable to submit. Reopen usage to check the sign-in session.",
+  logout_failed: "Could not confirm sign-out. Refresh the status.",
+} as const satisfies Record<EngineAuthFailure, string>;
+
+export function loginError(failure: EngineAuthFailure) {
+  return tr(errors[failure]);
+}
+
+export function takeEngineInput(input: HTMLInputElement) {
+  const value = input.value.trim();
+  input.value = "";
+  return isValidEngineInput(value) ? value : null;
+}
+
+export function EngineLogin(props: {
+  session: EngineLoginView;
+  ready: boolean;
+  pending: boolean;
+  request: (action: EngineAuthAction) => void;
+  dismiss: () => void;
+}) {
+  let input: HTMLInputElement | undefined;
+  const [invalid, setInvalid] = createSignal(false);
+  const [copy, setCopy] = createSignal<"ready" | "copied" | "failed">("ready");
+  const session = props.session;
+  const url =
+    session.state === "awaiting_input" && isEngineAuthorizationUrl(session.authorizationUrl)
+      ? session.authorizationUrl
+      : null;
+  const active = ["starting", "awaiting_input", "submitting"].includes(session.state);
+  onCleanup(() => {
+    if (input) input.value = "";
+  });
+  const submit = () => {
+    if (!input || props.pending || !props.ready) return;
+    const value = takeEngineInput(input);
+    setInvalid(!value);
+    if (value) props.request({ kind: "submit", sessionId: session.sessionId, input: value });
+  };
+  return (
+    <section class="ap-usage-card ap-login" data-login-state={session.state}>
+      <strong>{tr("Sign in to {p0}", { p0: ENGINE_META[session.engine].label })}</strong>
+      <div>
+        {tr("Host: {p0}", { p0: session.hostName })}
+        <br />
+        {tr("Requested by: {p0}", {
+          p0: session.requestedBy === "local" ? tr("Local") : session.requestedBy,
+        })}
+      </div>
+      <Show when={session.state === "awaiting_input"}>
+        <Show when={url} fallback={<p role="alert">{loginError("unexpected_output")}</p>}>
+          {(link) => (
+            <>
+              <div class="ap-login-actions">
+                <a
+                  data-login-open=""
+                  href={link()}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  referrerpolicy="no-referrer"
+                >
+                  {tr("Open Google sign-in")}
+                </a>
+                <button
+                  type="button"
+                  data-login-copy=""
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(link());
+                      setCopy("copied");
+                    } catch {
+                      setCopy("failed");
+                    }
+                  }}
+                >
+                  {copy() === "copied" ? tr("Copied") : tr("Copy link")}
+                </button>
+              </div>
+              <Show when={copy() === "failed"}>{tr("Unable to copy the link.")}</Show>
+              <label>
+                {tr("Authorization code or redirect URL")}
+                <input
+                  ref={input}
+                  type="password"
+                  data-login-input=""
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="off"
+                  spellcheck={false}
+                  disabled={props.pending}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.isComposing) {
+                      event.preventDefault();
+                      submit();
+                    }
+                  }}
+                />
+              </label>
+              <div>{tr("Sent once to the host CLI. Never paste this in chat.")}</div>
+              <Show when={!props.ready}>
+                <p role="alert" data-login-offline="">
+                  {tr("Not sent. Wait for the host to reconnect and sync before sending.")}
+                </p>
+              </Show>
+              <Show when={invalid()}>
+                <p role="alert">{tr("Enter a code or URL without spaces.")}</p>
+              </Show>
+            </>
+          )}
+        </Show>
+      </Show>
+      <div role="status">
+        <Show when={session.state === "starting"}>{tr("Starting sign-in…")}</Show>
+        <Show when={session.state === "submitting"}>{tr("Checking sign-in…")}</Show>
+        <Show when={session.state === "succeeded"}>
+          {session.verified ? tr("Signed in.") : tr("Sign-in finished. Refresh to verify.")}
+        </Show>
+        <Show when={session.state === "timed_out"}>{tr("Sign-in timed out.")}</Show>
+        <Show when={session.state === "cancelled"}>{tr("Sign-in cancelled.")}</Show>
+        <Show when={session.failure}>{(failure) => loginError(failure())}</Show>
+      </div>
+      <div class="ap-login-actions">
+        <Show when={url}>
+          <button
+            type="button"
+            data-login-submit=""
+            disabled={props.pending || !props.ready}
+            onClick={submit}
+          >
+            {tr("Send")}
+          </button>
+        </Show>
+        <Show
+          when={active}
+          fallback={
+            <button type="button" onClick={props.dismiss}>
+              {tr("Done")}
+            </button>
+          }
+        >
+          <button
+            type="button"
+            data-login-cancel=""
+            disabled={props.pending || !props.ready || session.committed}
+            onClick={() => props.request({ kind: "cancel", sessionId: session.sessionId })}
+          >
+            {tr("Cancel")}
+          </button>
+        </Show>
+      </div>
+    </section>
+  );
+}

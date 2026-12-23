@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { accessSync, existsSync, constants as fsConstants, statSync } from "node:fs";
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import {
@@ -79,6 +79,7 @@ import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import { EngineAuthTracker, probeEngineAuth } from "./runtime/engine-auth.js";
 import { EngineBinaryResolver, type ResolverOptions } from "./runtime/engine-binary-resolver.js";
 import { probeResolvedQuota } from "./runtime/engine-launch.js";
+import { EngineLoginService } from "./runtime/engine-login.js";
 import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import type { ChildProcessSpawner } from "./runtime/managed-child.js";
@@ -448,6 +449,7 @@ export async function startAnyProjectsServer(
     ...(options.crashLoopThreshold !== undefined ? { threshold: options.crashLoopThreshold } : {}),
   });
 
+  let engineLogin: EngineLoginService | undefined;
   const runtimeRefs: {
     fileLock: FileLockHandle | null;
     udsMcpServer: UdsMcpServer | null;
@@ -633,17 +635,25 @@ export async function startAnyProjectsServer(
             }
           : undefined;
         if (probeContext) await ensurePrivateDir(probeContext.cwd);
+        const authSnapshot = (usage: EngineUsageSnapshot): EngineUsageSnapshot => ({
+          ...engineAuth.snapshot(usage),
+          ...(engineLogin
+            ? { authActions: { login: ["antigravity"], logout: ALL_ENGINE_IDS } }
+            : {}),
+        });
         const publishUsage = (usage: EngineUsageSnapshot) => {
           wsGatewayRef?.broadcastSystemEvent({
             type: "EngineUsageUpdated",
-            usage: engineAuth.snapshot(usage),
+            usage: authSnapshot(usage),
             at: Date.now(),
           });
         };
         const engineAuth: EngineAuthTracker = new EngineAuthTracker(
           binaryResolver?.env ?? env,
-          (engine) =>
-            probeContext ? probeEngineAuth(engine, probeContext) : Promise.resolve(undefined),
+          (engine, signal) =>
+            probeContext
+              ? probeEngineAuth(engine, probeContext, signal)
+              : Promise.resolve(undefined),
           () => publishUsage(engineUsageService.getSnapshot()),
         );
         const engineUsageService = new EngineUsageService({
@@ -679,7 +689,7 @@ export async function startAnyProjectsServer(
         const wsGateway = new WsGateway({
           reviewGuides,
           dataDir,
-          getEngineUsageSnapshot: () => engineAuth.snapshot(engineUsageService.getSnapshot()),
+          getEngineUsageSnapshot: () => authSnapshot(engineUsageService.getSnapshot()),
           refreshEngineUsage: async ({ force, engine, allowSubprocessProbe }) => {
             const usage = engineUsageService.refresh({
               force: force === true,
@@ -687,7 +697,7 @@ export async function startAnyProjectsServer(
               allowSubprocessProbe,
             });
             if (allowSubprocessProbe && probeContext) engineAuth.refresh(engine, force === true);
-            return engineAuth.snapshot(await usage);
+            return authSnapshot(await usage);
           },
           getModelCatalog: async (engine, threadId) => {
             adapterUpdater?.triggerIfStale(30 * 60_000);
@@ -1070,6 +1080,25 @@ export async function startAnyProjectsServer(
             : {}),
         });
         sessionManagerRef = sessionManager;
+        if (probeContext) {
+          engineLogin = new EngineLoginService({
+            ...probeContext,
+            hostId: hostIdentity.hostId,
+            hostName: options.hostName ?? hostname(),
+            processScope,
+            db: mainDb,
+            tracker: engineAuth,
+            busy: isEngineBusy,
+            beginChange: (engine) => sessionManager.tryBeginAuthChange(engine),
+            running: () => daemonLifecycle.getPhase() === "running",
+            recycle: (engine) => sessionManager.recycleIdleSessions(engine),
+            notify: (owner, view) => wsGateway.notifyEngineLogin(owner, view),
+          });
+          wsGateway.setEngineLogin(engineLogin);
+          daemonLifecycle.onStatusChanged((status) => {
+            if (status.phase !== "running") engineLogin?.drain();
+          });
+        }
 
         inboxScheduler.setWaitForTurnSettled((threadId, timeoutMs) =>
           sessionManager.waitForTurnSettled(threadId, timeoutMs),
@@ -1338,7 +1367,7 @@ export async function startAnyProjectsServer(
 
     const stop = async (mode: "shutdown" | "crash"): Promise<void> => {
       if (mode === "shutdown") finalDaemonLifecycle.markShuttingDown();
-      await finalDaemonLifecycle.interruptReviewGuides();
+      await Promise.all([finalDaemonLifecycle.interruptReviewGuides(), engineLogin?.shutdown()]);
       await adapterUpdater?.shutdown();
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
@@ -1426,6 +1455,7 @@ export async function startAnyProjectsServer(
     await runtimeRefs.subscriptionRunner?.stop().catch(() => undefined);
     runtimeRefs.reminderScheduler?.close();
     runtimeRefs.inboxScheduler?.close();
+    await engineLogin?.shutdown().catch(() => undefined);
     await runtimeRefs.sessionManager?.gracefulShutdown().catch(() => undefined);
     await runtimeRefs.controlSocketServer?.close().catch(() => undefined);
     runtimeRefs.daemonLifecycle?.close();

@@ -353,7 +353,10 @@ export class QuotaExceededError extends AcpEngineError {
 export class AuthExpiredError extends AcpEngineError {
   public readonly kind = "AuthExpiredError" as const;
 
-  public constructor(details: AcpErrorDetails) {
+  public constructor(
+    details: AcpErrorDetails,
+    public readonly confirmedByRpc = false,
+  ) {
     super("AuthExpiredError", details);
   }
 }
@@ -451,6 +454,7 @@ const AUTH_PATTERNS: readonly RegExp[] = [
 ];
 
 function isRpcAuthRequired(code: number, message: string, data: unknown): boolean {
+  if (code === -32002) return false;
   if (code === 401) return true;
   if (
     isRecord(data) &&
@@ -2738,11 +2742,14 @@ export class AcpSessionClient {
           isRpcAuthRequired(rpcCode, rpcMessage, errObj["data"])
         ) {
           pending.reject(
-            new AuthExpiredError({
-              engine: this.engine,
-              rpcCode,
-              message: "Authentication required",
-            }),
+            new AuthExpiredError(
+              {
+                engine: this.engine,
+                rpcCode,
+                message: "Authentication required",
+              },
+              true,
+            ),
           );
           this.onRpcAuthRequired?.();
           return;

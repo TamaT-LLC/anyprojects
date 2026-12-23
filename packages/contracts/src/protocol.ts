@@ -29,6 +29,7 @@ import type {
   Turn,
 } from "./domain.js";
 import type { Elicitation } from "./elicitation.js";
+import type { EngineAuthAction, EngineAuthResult, EngineLoginView } from "./engine-login.js";
 import type { CommandCatalog, EngineId, ModelCatalog } from "./engines.js";
 import type { SystemEvent } from "./events.js";
 import type {
@@ -345,6 +346,8 @@ export type VerificationReply =
     };
 export type ServerFrame =
   | import("./review-guide.js").ReviewGuideFrame
+  | ({ readonly t: "engineAuth.result"; readonly requestId: string } & EngineAuthResult)
+  | { readonly t: "engineAuth.session"; readonly session: EngineLoginView }
   | VerificationReply
   | import("./attachments.js").AttachmentReply
   | {
@@ -497,6 +500,11 @@ export type ServerFrame =
 
 export type ClientFrame =
   | import("./review-guide.js").ReviewGuideRequest
+  | {
+      readonly t: "engineAuth.request";
+      readonly requestId: string;
+      readonly action: EngineAuthAction;
+    }
   | (VerificationTarget & { readonly t: "requestVerificationCatalog"; readonly requestId: string })
   | (VerificationTarget & {
       readonly t: "requestVerificationArtifact";
