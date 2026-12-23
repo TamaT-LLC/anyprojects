@@ -1109,7 +1109,10 @@ export function privilegedInputSummary(
   server?: string,
 ): string | null {
   const input = typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput);
-  const text = [server ? `[MCP: ${server}]` : "", title !== input ? title : "", input]
+  const includesTitle =
+    title === input ||
+    (rawInput !== null && typeof rawInput === "object" && Object.values(rawInput).includes(title));
+  const text = [server ? `[MCP: ${server}]` : "", includesTitle ? "" : title, input]
     .filter(Boolean)
     .join(": ");
   if (text.length > 4000) return null;

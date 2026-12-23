@@ -66,6 +66,39 @@ describe("Permission Mode", () => {
     expect(evaluatePermissionPolicy({ ...args, toolKind: "read" })).toBe("auto_allow");
   });
 
+  it.each([
+    "bash -euo pipefail -c 'sudo id'",
+    "script /tmp/out -c 'sudo id'",
+    "xargs --replace sudo id",
+    "cat <<EOF | sh\nsudo id\nEOF",
+  ])("auto_trusted でも個別承認を求める %s", (command) => {
+    expect(
+      evaluatePermissionPolicy({
+        role: "worker",
+        trustLevel: "trusted",
+        permissionMode: "auto_trusted",
+        toolKind: "execute",
+        toolName: "bash",
+        worktreePath: fixture(),
+        rawInput: { command },
+      }),
+    ).toBe("escalate");
+  });
+
+  it("タイトルと同じ特権コマンドは一度だけ表示し、他の入力と表示上限を保持する", () => {
+    const command = `sudo ${"x".repeat(2495)}`;
+    expect(privilegedInputSummary(command, { command })).toBe(JSON.stringify({ command }));
+    const data = { cmd: command, cwd: "/tmp" };
+    expect(privilegedInputSummary(command, data, "tools")).toBe(
+      `[MCP: tools]: ${JSON.stringify(data)}`,
+    );
+    expect(privilegedInputSummary("実行", data)).toBe(`実行: ${JSON.stringify(data)}`);
+    const limit = command.padEnd(4000 - JSON.stringify({ command: "" }).length, "x");
+    expect(privilegedInputSummary(limit, { command: limit })).toHaveLength(4000);
+    const tooLong = command.padEnd(4001, "x");
+    expect(privilegedInputSummary(tooLong, { command: tooLong })).toBeNull();
+  });
+
   it("特権入力の末尾を保持し、不可視文字を明示して表示上限を超えたら拒否する", () => {
     const input = `sudo ${"x".repeat(3995)}`;
     expect(privilegedInputSummary("", input)).toBe(input);

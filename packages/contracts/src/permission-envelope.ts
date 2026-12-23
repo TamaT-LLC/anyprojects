@@ -1083,13 +1083,10 @@ const WRAPPER_ARGUMENTS = new Map<string, readonly string[]>([
   ["stdbuf", ["-i", "-o", "-e", "--input", "--output", "--error"]],
   ["setsid", []],
   ["caffeinate", ["-t", "-w"]],
-  [
-    "xargs",
-    ["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--max-args", "--max-procs", "--replace"],
-  ],
+  ["xargs", ["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--max-args", "--max-procs"]],
   ["watch", ["-n", "--interval"]],
   ["unbuffer", []],
-  ["script", ["-t", "-T", "-I", "-O", "--log-out", "--log-in"]],
+  ["script", ["-T", "-I", "-O", "--log-out", "--log-in"]],
 ]);
 const COMMAND_ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
 const MAX_COMMAND_DEPTH = 4;
@@ -1110,7 +1107,11 @@ function mayContainPrivilege(source: string): boolean {
 }
 
 // argv は引数の境界を保持し、シェルへ渡す箇所だけを再解析する。
-function privilegedWords(words: readonly string[], depth: number, hereInput?: string): boolean {
+function privilegedWords(
+  words: readonly string[],
+  depth: number,
+  onShellInput?: () => boolean,
+): boolean {
   const nested = (source: string) => scanPrivilege(source, depth + 1);
   let i = 0;
   while (i < words.length) {
@@ -1137,20 +1138,46 @@ function privilegedWords(words: readonly string[], depth: number, hereInput?: st
     const shell = COMMAND_SHELLS.has(name);
     const values = WRAPPER_ARGUMENTS.get(name);
     if (!shell && !values) return false;
+    let shellCommand = false;
+    let scriptFileSeen = false;
     while (i < words.length) {
       const flag = words[i] ?? "";
       if (name === "env" && (flag === "-" || COMMAND_ASSIGNMENT.test(flag))) {
         i++;
         continue;
       }
-      if (!flag.startsWith("-") || flag === "-") break;
+      if (shell && /^[-+][A-Za-z]+$/.test(flag)) {
+        // -euo や -oc でも o/O ごとに次の語を消費してからコマンドを読む。
+        i++;
+        for (const option of flag) if (option === "o" || option === "O") i++;
+        // -c の後にも -o pipefail や -- が続くため、オプションの末尾まで待つ。
+        if (flag.includes("c")) shellCommand = true;
+        continue;
+      }
+      if (shell && flag === "-") {
+        i++;
+        break;
+      }
+      if (!flag.startsWith("-") || flag === "-") {
+        // GNU ではファイル名の後にもオプションを置ける。BSD では次の語が実行位置。
+        if (name !== "script" || scriptFileSeen) break;
+        scriptFileSeen = true;
+        i++;
+        continue;
+      }
       i++;
       if (flag === "--") break;
       if (name === "command" && /^-[pVv]*[Vv]/.test(flag)) return false;
-      if (shell && (/^-[a-zA-Z]*c/.test(flag) || flag === "--command"))
-        return nested(words[i] ?? "");
-      if (name === "script" && (flag === "--command" || /^-[a-zA-Z]*c$/.test(flag)))
-        return nested(words[i] ?? "");
+      if (shell || name === "script") {
+        if (flag === "--command") return nested(words[i] ?? "");
+        if (flag.startsWith("--command=")) return nested(flag.slice("--command=".length));
+      }
+      if (name === "script" && /^-[a-zA-Z]*c$/.test(flag)) return nested(words[i] ?? "");
+      if (name === "script" && flag === "-t") {
+        // BSD の秒数だけを別引数として読み、GNU の省略可能な値とは区別する。
+        if (/^\d+(?:\.\d+)?$/.test(words[i] ?? "")) i++;
+        continue;
+      }
       if (
         name === "env" &&
         (flag.startsWith("-S") || flag.startsWith("--split-string=") || flag === "--split-string")
@@ -1161,7 +1188,7 @@ function privilegedWords(words: readonly string[], depth: number, hereInput?: st
             : flag.replace(/^(?:-S|--split-string=)/, "");
         return nested(["env", split, ...words.slice(i)].join(" "));
       }
-      if (values?.includes(flag) || (shell && ["-o", "-O", "--rcfile"].includes(flag))) {
+      if (values?.includes(flag) || (shell && ["--init-file", "--rcfile"].includes(flag))) {
         i++;
         continue;
       }
@@ -1171,7 +1198,6 @@ function privilegedWords(words: readonly string[], depth: number, hereInput?: st
       )
         continue;
       if (
-        (shell && /^-[A-Za-z]+$/.test(flag)) ||
         (name === "env" && /^-[iv0]+$/.test(flag)) ||
         (name === "time" && /^-[apv]+$/.test(flag)) ||
         (name === "unbuffer" && flag === "-p") ||
@@ -1179,7 +1205,11 @@ function privilegedWords(words: readonly string[], depth: number, hereInput?: st
         (name === "exec" && /^-[cl]+$/.test(flag)) ||
         (name === "command" && flag === "-p") ||
         (name === "caffeinate" && /^-[dimsu]+$/.test(flag)) ||
-        (name === "xargs" && /^-[0rtpx]+$/.test(flag)) ||
+        // xargs の任意引数は同じ語に連結される。次の語はコマンド候補のまま残す。
+        (name === "xargs" &&
+          (/^-[0rtpx]*[iel]/.test(flag) ||
+            /^--(?:replace|eof|max-lines)(?:=|$)/.test(flag) ||
+            /^-[0rtpx]+$/.test(flag))) ||
         (name === "script" && /^-[qae]+$/.test(flag)) ||
         (name === "stdbuf" && /^-[ioe].+/.test(flag))
       )
@@ -1193,8 +1223,9 @@ function privilegedWords(words: readonly string[], depth: number, hereInput?: st
             (/\s|=/.test(arg) && mayContainPrivilege(arg)),
         );
     }
-    if (shell) return hereInput !== undefined && nested(hereInput);
-    if (name === "timeout" || name === "script") i++;
+    if (shellCommand) return nested(words[i] ?? "");
+    if (shell) return onShellInput?.() ?? false;
+    if (name === "timeout" || (name === "script" && !scriptFileSeen)) i++;
     if (name === "watch") return nested(words.slice(i).join(" "));
   }
   return false;
@@ -1216,13 +1247,17 @@ function scanPrivilege(source: string, depth: number): boolean {
     let quoted = "";
     let started = false;
     let redirect = "";
-    let delimiter = "";
+    let heredoc: { delimiter: string; connected: boolean; shell: boolean } | undefined;
     let quotedDelimiter = false;
-    let heredocCommand: string[] | undefined;
     let hereInput: string | undefined;
+    const onShellInput = () => {
+      if (hereInput !== undefined) return scanPrivilege(hereInput, level + 1);
+      if (heredoc?.connected) heredoc.shell = true;
+      return false;
+    };
     const flush = () => {
       if (!started) return;
-      if (redirect === "<<") delimiter = word;
+      if (redirect === "<<") heredoc = { delimiter: word, connected: true, shell: false };
       else if (redirect === "<<<") hereInput = word;
       else if (!redirect) words.push(word);
       redirect = "";
@@ -1288,13 +1323,16 @@ function scanPrivilege(source: string, depth: number): boolean {
       const groupBrace = (ch === "{" || ch === "}") && !started && (!next || /[\s;&|]/.test(next));
       if (";&|\n()".includes(ch) || groupBrace) {
         flush();
-        if (delimiter && ch !== "\n" && !heredocCommand) heredocCommand = words;
-        if (delimiter && ch === "\n") {
+        if (privilegedWords(words, level, onShellInput)) return true;
+        // 本文は改行後に一度だけ解析する。| と |& だけが入力を後段へ渡す。
+        if (heredoc && (ch !== "|" || next === "|")) heredoc.connected = false;
+        if (ch === "|" && (next === "|" || next === "&")) pos++;
+        if (heredoc && ch === "\n") {
           const start = pos;
           while (pos < source.length) {
             const newline = source.indexOf("\n", pos);
             const stop = newline < 0 ? source.length : newline;
-            if (source.slice(pos, stop).replace(/^\t+/, "") === delimiter) {
+            if (source.slice(pos, stop).replace(/^\t+/, "") === heredoc.delimiter) {
               hereInput = source.slice(start, pos);
               pos = stop + 1;
               break;
@@ -1309,13 +1347,10 @@ function scanPrivilege(source: string, depth: number): boolean {
             scanPrivilege(`"${hereInput.replaceAll('"', '\\"')}"`, level + 1)
           )
             return true;
-          if (heredocCommand && privilegedWords(heredocCommand, level, hereInput)) return true;
-          if (heredocCommand) hereInput = undefined;
-          delimiter = "";
-          heredocCommand = undefined;
+          if (heredoc.shell && scanPrivilege(hereInput, level + 1)) return true;
+          heredoc = undefined;
           quotedDelimiter = false;
         }
-        if (privilegedWords(words, level, hereInput)) return true;
         words = [];
         hereInput = undefined;
         if (ch === "(" && scan(level + 1, ")")) return true;
@@ -1329,7 +1364,7 @@ function scanPrivilege(source: string, depth: number): boolean {
       started = true;
     }
     flush();
-    return privilegedWords(words, level, hereInput);
+    return privilegedWords(words, level, onShellInput);
   }
   return scan(depth);
 }
