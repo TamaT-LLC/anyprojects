@@ -873,6 +873,47 @@ afterEach(async () => {
 });
 
 describe("AcpSessionClient", () => {
+  it.each([
+    ["Unauthorized", "AuthExpiredError", "Authentication required"],
+    ["Please log in", "AuthExpiredError", "Authentication required"],
+    ["Please sign in", "AuthExpiredError", "Authentication required"],
+    ["Not authenticated", "AuthExpiredError", "Authentication required"],
+    ["Token expired", "AuthExpiredError", "Authentication required"],
+    ["Session expired", "AuthExpiredError", "Authentication required"],
+    ["Usage limit", "QuotaExceededError", "Quota exceeded"],
+    ["429 Too Many Requests", "QuotaExceededError", "Quota exceeded"],
+    ["rate_limit_exceeded", "QuotaExceededError", "Quota exceeded"],
+    ["unexpected failure", "ProcessCrashedError", ""],
+    ["spawn failed: Unauthorized", "ProcessCrashedError", "CLI execution failed"],
+    ["execvp failed: quota", "ProcessCrashedError", "CLI execution failed"],
+  ])("起動前の %s は秘密情報を含まない定型診断で分類する", async (reason, kind, diagnostic) => {
+    const stderr = [
+      "Authorization: Bearer secret-401",
+      "X-API-Key: secret-429",
+      "Cookie: session=Unauthorized",
+      "XAI_API_KEY=secret-429",
+      "password='Token expired'",
+      "https://example.invalid/?access_token=secret-429",
+      `[cli] ${reason} /secret/path`,
+    ].join("\n");
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: {
+          engine: "antigravity",
+          command: process.execPath,
+          args: ["-e", `console.error(${JSON.stringify(stderr)});process.exitCode=1;`],
+        },
+      }),
+    );
+    await expect(client.initialize()).rejects.toMatchObject({
+      kind,
+      stderr: diagnostic,
+      message: `ACP subprocess exited unexpectedly (code=1, signal=null) before initialize completed (antigravity)${diagnostic ? `: ${diagnostic}` : ""}`,
+    });
+  });
+
   it("起動診断には原因と終了コードだけを残し、環境変数や認証ヘッダーで誤分類しない", async () => {
     const errors: AcpEngineError[] = [];
     const stderr = [
@@ -883,6 +924,8 @@ describe("AcpSessionClient", () => {
       "https://example.invalid/?token=secret-token",
       "XAI_API_KEY=secret-env",
       "OTHER=secret-other",
+      "Unauthorized",
+      "429 Too Many Requests",
       "mise \u001b[31mERROR\u001b[0m unknown command: acp",
     ].join("\n");
     const client = trackClient(

@@ -308,6 +308,73 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
   },
 );
 
+it.skipIf(windows)("HOME がリンクでも配下の mise shim を許可し、直下の CLI は拒否する", () => {
+  const home = join(dir, "home");
+  const alias = join(dir, "home-link");
+  const shims = join(".local", "share", "mise", "shims");
+  mkdirSync(join(home, shims), { recursive: true });
+  symlinkSync(home, alias);
+  symlinkSync(base, join(home, "agy"));
+  symlinkSync(base, join(home, shims, "agy"));
+  vi.stubEnv("HOME", alias);
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(home);
+  try {
+    const resolve = (localDir: string) =>
+      new EngineBinaryResolver(dir, { localDirs: [localDir] }).host("antigravity");
+    expect(resolve(alias).source).toBe("unresolved");
+    expect(resolve(join(alias, shims)).commandOverride).toBe(join(home, shims, "agy"));
+  } finally {
+    cwd.mockRestore();
+  }
+});
+
+it.skipIf(windows)("未作成の cwd では外部 CLI を許可し、実体が cwd 内なら拒否する", () => {
+  const resolver = new EngineBinaryResolver(dir, options());
+  symlinkSync(base, join(dir, "agy"));
+  const cwd = join(dir, "workspace");
+  const lease = resolver.host("antigravity", cwd);
+  expect(lease.source).toBe("local_cli");
+  symlinkSync(dir, cwd);
+  expect(() => lease.assertCurrent?.()).toThrow(/^Stale CLI$/);
+  expect(resolver.host("antigravity", cwd).source).toBe("unresolved");
+});
+
+it.skipIf(windows)("中間リンクとその親を検証し、過剰なリンクを拒否する", () => {
+  const resolver = new EngineBinaryResolver(dir, options());
+  const middle = join(dir, "middle");
+  mkdirSync(middle);
+  symlinkSync("../baseline", join(middle, "link"));
+  symlinkSync("middle/link", join(dir, "agy"));
+  const lease = resolver.host("antigravity");
+  expect(lease.executablePath).toBe(base);
+  chmodSync(middle, 0o777);
+  expect(resolver.host("antigravity").source).toBe("unresolved");
+  expect(() => lease.assertCurrent?.()).toThrow(/^Stale CLI$/);
+  let dest = base;
+  for (let i = 0; i < 32; i++) {
+    const path = join(dir, `link-${i}`);
+    symlinkSync(dest, path);
+    dest = path;
+  }
+  symlinkSync(dest, join(dir, "grok"));
+  expect(resolver.host("grok").source).toBe("unresolved");
+});
+
+it.skipIf(windows)("バージョン取得中に隔離された実体を別名でも採用しない", async () => {
+  const target = native("grok", "2.1.400");
+  const shim = join(dir, "claude");
+  symlinkSync(target, shim);
+  const resolver = new EngineBinaryResolver(dir, {
+    ...options(),
+    probe: async (file) => {
+      if (file === shim) await resolver.quarantine(resolver.host("grok"));
+      return file === base ? "2.1.328" : "2.1.400";
+    },
+  });
+  expect((await resolver.resolveForSession("claude")).source).toBe("bundled");
+  expect(existsSync(join(dir, "adapters", "quarantine.json"))).toBe(true);
+});
+
 it.skipIf(windows)("リンクの付け替え・権限変更・削除を TTL 内でも検出する", async () => {
   const resolver = new EngineBinaryResolver(dir, options());
   const agy = join(dir, "agy");
@@ -316,12 +383,16 @@ it.skipIf(windows)("リンクの付け替え・権限変更・削除を TTL 内�
   expect(installed()).toBe(true);
   const first = resolver.host("antigravity");
   rmSync(agy);
+  expect(() => first.assertCurrent?.()).toThrow(/^Stale CLI$/);
   expect(installed()).toBe(false);
   const target = native("mise", "1.0.0");
   symlinkSync(target, agy);
   expect(installed()).toBe(true);
   expect(() => first.assertCurrent?.()).toThrow("Stale CLI");
   expect(await resolver.getGenerationKey("antigravity")).not.toBe(first.generationKey);
+  const second = resolver.host("antigravity");
+  chmodSync(target, 0o644);
+  expect(() => second.assertCurrent?.()).toThrow(/^Stale CLI$/);
   chmodSync(target, 0o777);
   expect(installed()).toBe(false);
   chmodSync(target, 0o755);
@@ -330,7 +401,7 @@ it.skipIf(windows)("リンクの付け替え・権限変更・削除を TTL 内�
   expect(installed()).toBe(false);
 });
 
-it.skipIf(windows)("PATH のディレクトリが別の場所を指したら再探索する", () => {
+it.skipIf(windows)("PATH のディレクトリが別の場所を指したら再探索する", async () => {
   const alias = join(dir, "current");
   const before = join(dir, "before");
   const after = join(dir, "after");
@@ -338,10 +409,16 @@ it.skipIf(windows)("PATH のディレクトリが別の場所を指したら再�
   mkdirSync(after);
   symlinkSync(before, alias);
   symlinkSync(base, join(before, "agy"));
-  const resolver = new EngineBinaryResolver(dir, { localDirs: [alias] });
+  native("before/claude", "2.1.400");
+  const resolver = new EngineBinaryResolver(dir, { ...options(), localDirs: [alias] });
   expect(resolver.hostInstalled("antigravity")).toBe(true);
+  const host = resolver.host("antigravity");
+  const local = await resolver.resolveForSession("claude");
+  expect(local.source).toBe("local_cli");
   rmSync(alias);
+  expect(() => host.assertCurrent?.()).toThrow(/^Stale CLI$/);
   symlinkSync(after, alias);
+  expect(() => local.assertCurrent?.()).toThrow(/^Stale CLI$/);
   expect(resolver.hostInstalled("antigravity")).toBe(false);
 });
 

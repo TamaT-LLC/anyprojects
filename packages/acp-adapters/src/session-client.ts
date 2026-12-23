@@ -576,6 +576,14 @@ function classifyQuotaLimitKind(rpcCode: number | undefined, combined: string): 
   return "quota";
 }
 
+function isSensitiveStartupLine(line: string): boolean {
+  return (
+    /\b(?:authorization|x-api-key|cookie|(?:\w+[_-])?(?:password|key|token|secret))["']?\s*[:=]|\bbearer\s+/i.test(
+      line,
+    ) || /\b[A-Z_][A-Z0-9_]*=|[?&][\w.-]+=/.test(line)
+  );
+}
+
 // 起動時の stderr には環境変数や認証情報が混在する。診断には固定の文字列だけを返す。
 function startupDiagnostic(stderr: string): string {
   if (/mise\s+ERROR\s+unknown command:\s*acp\b/i.test(stderr))
@@ -584,16 +592,20 @@ function startupDiagnostic(stderr: string): string {
   if (/no such file or directory|command not found|\bENOENT\b/i.test(stderr))
     return "Executable or dependency not found";
   if (/exec format error|bad cpu type/i.test(stderr)) return "Incompatible executable";
-  if (/unknown (?:command|option|flag)|unrecognized (?:option|argument)/i.test(stderr))
+  if (/unknown (?:command|option|flag)|unrecognized (?:command|option|argument)/i.test(stderr))
     return "Unsupported CLI command or option";
+  if (/\b(?:spawn|exec(?:vp|ve)?)\b.*\b(?:failed|error)\b|\bfailed to (?:spawn|exec)/i.test(stderr))
+    return "CLI execution failed";
+
+  // ヘッダーや環境変数の値に含まれる 401 / 429 などを CLI の診断と混同しない。
+  const lines = stderr.split(/[\r\n]/).filter((line) => !isSensitiveStartupLine(line));
+  if (lines.some((line) => QUOTA_REGEX.test(line))) return "Quota exceeded";
   if (
-    /^(?:error:\s*)?(?:authentication (?:required|failed)|not logged in|login required)\b/im.test(
-      stderr,
+    lines.some(
+      (line) => AUTH_REGEX.test(line) || /\b(?:please sign in|not authenticated)\b/i.test(line),
     )
   )
     return "Authentication required";
-  if (/^(?:error:\s*)?(?:quota exceeded|rate limit exceeded|too many requests)\b/im.test(stderr))
-    return "Quota exceeded";
   return "";
 }
 
@@ -3534,12 +3546,14 @@ export class AcpSessionClient {
 
     // initialize 応答前の終了を stderr 中の API キー名や HTTP ステータスで誤分類しない。
     const diagnostic = startupDiagnostic(stripVTControlCharacters(stderr));
-    return classifyAcpError({
+    const failure = {
       ...details,
-      crashed: true,
       message: `${message} before initialize completed (${this.engine})${diagnostic ? `: ${diagnostic}` : ""}`,
       stderr: diagnostic,
-    });
+    };
+    if (diagnostic === "Authentication required") return new AuthExpiredError(failure);
+    if (diagnostic === "Quota exceeded") return new QuotaExceededError(failure);
+    return new ProcessCrashedError(failure);
   }
 
   private handleProcessClosed(): void {

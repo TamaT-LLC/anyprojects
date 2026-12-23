@@ -6,13 +6,14 @@ import {
   existsSync,
   lstatSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   statSync,
 } from "node:fs";
 import { lstat, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execCliUsageCommand, resolveWindowsCommand } from "@anyprojects/acp-adapters";
 import { type EngineId, isUnsafeWindowsPath } from "@anyprojects/contracts";
 import { ensurePrivateDir } from "../security/private-dir.js";
@@ -138,29 +139,56 @@ function inside(path: string, root: string) {
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel.split(sep)[0] !== "..";
 }
+function comparisonPath(path: string) {
+  try {
+    return realpathSync(path);
+  } catch {
+    // セッションの作業場所はまだ作成されていないことがある。
+    return resolve(path);
+  }
+}
+
+// realpath だけでは途中のリンクを検査できない。相対リンクの .. は直前のリンク解決後に辿る。
+function checkedTarget(invocation: string, checkLocation: (file: string) => void) {
+  let parent = dirname(invocation);
+  if (realpathSync(parent) !== parent) throw new Error("Stale CLI");
+  const pending = [basename(invocation)];
+  let hops = 0;
+  while (pending.length) {
+    const segment = pending.pop();
+    if (!segment || segment === ".") continue;
+    const path = join(parent, segment);
+    if (lstatSync(path).isSymbolicLink()) {
+      checkLocation(path);
+      if (++hops > 32 || !trusted(parent) || !trusted(path, true)) throw new Error("Untrusted CLI");
+      const link = readlinkSync(path);
+      if (isAbsolute(link)) parent = "/";
+      pending.push(...link.split("/").reverse());
+    } else {
+      parent = path;
+    }
+  }
+  if (realpathSync(invocation) !== parent || !trusted(dirname(parent)) || !trusted(parent))
+    throw new Error("Untrusted CLI");
+  return parent;
+}
+
 function inspectLocalCommand(invocation: string, cwd?: string) {
-  const target = realpathSync(invocation);
-  const parent = dirname(invocation);
-  const daemon = process.cwd();
-  const workspace = cwd && realpathSync(cwd);
-  for (const file of [invocation, target]) {
+  const daemon = comparisonPath(process.cwd());
+  const home = comparisonPath(homedir());
+  const workspace = cwd && comparisonPath(cwd);
+  const checkLocation = (file: string) => {
     // launchd と systemd の既定の作業場所（/ と HOME）はプロジェクトルートではない。
     if (
       (workspace && inside(file, workspace)) ||
       dirname(file) === daemon ||
-      (dirname(daemon) !== daemon && daemon !== homedir() && inside(file, daemon))
+      (dirname(daemon) !== daemon && daemon !== home && inside(file, daemon))
     )
       throw new Error("CLI inside working directory");
-  }
-  if (
-    !windows &&
-    (realpathSync(parent) !== parent ||
-      !trusted(parent) ||
-      !trusted(invocation, true) ||
-      !trusted(dirname(target)) ||
-      !trusted(target))
-  )
-    throw new Error("Untrusted CLI");
+  };
+  checkLocation(invocation);
+  const target = windows ? realpathSync(invocation) : checkedTarget(invocation, checkLocation);
+  checkLocation(target);
   accessSync(target, constants.X_OK);
   const targetKey = identity(target);
   if (identity(invocation) !== targetKey) throw new Error("Stale CLI");
@@ -168,12 +196,21 @@ function inspectLocalCommand(invocation: string, cwd?: string) {
   const key = path === target ? targetKey : JSON.stringify([path, targetKey]);
   return { path, target, key, targetKey };
 }
-function localCommand(invocation: string, cwd?: string) {
+function localCommand(invocation: string, cwd?: string, searchCurrent?: () => boolean) {
   const cli = inspectLocalCommand(invocation, cwd);
   return {
     ...cli,
     assertCurrent() {
-      if (inspectLocalCommand(invocation, cwd).key !== cli.key) throw new Error("Stale CLI");
+      try {
+        if (
+          (!searchCurrent || searchCurrent()) &&
+          inspectLocalCommand(invocation, cwd).key === cli.key
+        )
+          return;
+      } catch {
+        // 再検査の FS エラーにはパスが含まれるため、永続化されるエラーには渡さない。
+      }
+      throw new Error("Stale CLI");
     },
   };
 }
@@ -410,7 +447,7 @@ export class EngineBinaryResolver {
         if (path === process.cwd() || path === cwd || (!windows && !trusted(path))) continue;
         if (!result.has(path)) {
           result.add(path);
-          yield { path, searchDir: dir };
+          yield { path, searchCurrent: () => dir === path || realpathSync(dir) === path };
         }
       } catch {
         /* 未導入 */
@@ -477,13 +514,21 @@ export class EngineBinaryResolver {
     const name = engine === "antigravity" ? "agy" : "grok";
     const dirs = this.dirs(name, cwd);
     const empty = { release() {}, envOverrides: {} };
-    for (const { path: dir, searchDir } of dirs) {
+    for (const { path: dir, searchCurrent } of dirs) {
       try {
         const cmd = windows
           ? resolveWindowsCommand(name, { PATH: dir })
           : { command: join(dir, name), args: [] };
         if (!cmd) continue;
-        const cli = localCommand(cmd.args[0] ?? cmd.command, cwd);
+        const cli = localCommand(
+          cmd.args[0] ?? cmd.command,
+          cwd,
+          () =>
+            searchCurrent() &&
+            (!windows ||
+              !cmd.args.length ||
+              resolveWindowsCommand(name, { PATH: dir })?.args[0] === cmd.args[0]),
+        );
         return {
           ...empty,
           source: "local_cli",
@@ -495,16 +540,7 @@ export class EngineBinaryResolver {
             ...(windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
           },
           generationKey: cli.key,
-          assertCurrent() {
-            if (searchDir !== dir && realpathSync(searchDir) !== dir) throw new Error("Stale CLI");
-            if (
-              windows &&
-              cmd.args.length &&
-              resolveWindowsCommand(name, { PATH: dir })?.args[0] !== cmd.args[0]
-            )
-              throw new Error("Stale CLI");
-            cli.assertCurrent();
-          },
+          assertCurrent: cli.assertCurrent,
         };
       } catch {
         /* 次の PATH 候補へ */
@@ -521,8 +557,8 @@ export class EngineBinaryResolver {
     const local = typeof file === "string" ? undefined : file;
     const key = local?.key ?? identity(path);
     const target = local?.target ?? path;
-    if (this.excluded.has(key) || (local && this.excluded.has(local.targetKey)))
-      throw new Error("Quarantined");
+    const excluded = () => this.excluded.has(key) || (local && this.excluded.has(local.targetKey));
+    if (excluded()) throw new Error("Quarantined");
     let probe = this.versions.get(key);
     if (!probe || probe.until <= Date.now()) {
       for (const [k, v] of this.versions) if (v.until <= Date.now()) this.versions.delete(k);
@@ -542,7 +578,7 @@ export class EngineBinaryResolver {
     }
     const version = await probe.value;
     local?.assertCurrent();
-    if ((!local && identity(path) !== key) || this.excluded.has(key)) throw new Error("Stale CLI");
+    if ((!local && identity(path) !== key) || excluded()) throw new Error("Stale CLI");
     return { key, path, source, version, ...(local ? { assertCurrent: local.assertCurrent } : {}) };
   }
   // 昇格前はキャッシュを経由せず、隔離した cwd で実行可否も検査する。
@@ -655,9 +691,9 @@ export class EngineBinaryResolver {
     let held = false;
     try {
       const local = [];
-      for (const { path: dir } of this.dirs(engine, opts.cwd)) {
+      for (const { path: dir, searchCurrent } of this.dirs(engine, opts.cwd)) {
         try {
-          const cli = localCommand(join(dir, engine + ext), opts.cwd);
+          const cli = localCommand(join(dir, engine + ext), opts.cwd, searchCurrent);
           if (inside(cli.target, this.root) || (windows && !/\.exe$/i.test(cli.target))) continue;
           local.push(cli);
         } catch {
