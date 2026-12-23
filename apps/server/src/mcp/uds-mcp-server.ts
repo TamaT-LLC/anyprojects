@@ -11,6 +11,9 @@ import {
   type EngineId,
   type ExecutionPlanNodeInput,
   type ExecutionPlanTemplate,
+  HTML_ARTIFACT_MAX_BYTES_PER_THREAD,
+  HTML_ARTIFACT_MAX_PER_TURN,
+  HTML_ARTIFACT_MAX_TITLE_CHARS,
   type InboxNotificationPointer,
   inferModelFamily,
   isAvailabilityErrorKind,
@@ -21,6 +24,7 @@ import {
   type McpUdsResponse,
   type MediaArtifact,
   type ModelFamily,
+  normalizeHtmlArtifactTitle,
   type PlanNodeStage,
   type ProofMode,
   type ResolvedDaemonSocketPath,
@@ -56,6 +60,7 @@ import {
   isCurrentLocalFolder,
   normalizeBranchName,
 } from "../git/worktree.js";
+import { htmlByteLength } from "../html-artifacts.js";
 import { MediaCasStore } from "../media/cas-store.js";
 import {
   isPathStrictlyInside,
@@ -783,10 +788,8 @@ export class UdsMcpServer {
       grant?.role === "chat" ? this.commandQueue.getState().threads[grant.threadId] : undefined;
     if (
       !grant ||
-      (grant.role === "chat" &&
-        (chat?.role !== "chat" ||
-          chat.projectId !== grant.projectId ||
-          grant.projectId === CHAT_SCOPE))
+      (grant.projectId === CHAT_SCOPE && grant.role !== "chat") ||
+      (grant.role === "chat" && (chat?.role !== "chat" || chat.projectId !== grant.projectId))
     ) {
       return {
         id: req.id,
@@ -797,6 +800,7 @@ export class UdsMcpServer {
       };
     }
 
+    const catalogRole = grant.projectId === CHAT_SCOPE ? "unfiled_chat" : grant.role;
     const effectiveIntentRole = this.resolveGrantWorkerIntentRole(grant);
 
     try {
@@ -813,7 +817,7 @@ export class UdsMcpServer {
                 name: ANYPROJECTS_MCP_SERVER_NAME,
                 version: ANYPROJECTS_MCP_SERVER_VERSION,
               },
-              instructions: getServerInstructionsForRole(grant.role, effectiveIntentRole),
+              instructions: getServerInstructionsForRole(catalogRole, effectiveIntentRole),
             },
           };
         }
@@ -822,7 +826,7 @@ export class UdsMcpServer {
           return {
             id: req.id,
             result: {
-              tools: getToolsForRole(grant.role, effectiveIntentRole),
+              tools: getToolsForRole(catalogRole, effectiveIntentRole),
             },
           };
         }
@@ -840,7 +844,7 @@ export class UdsMcpServer {
               },
             };
           }
-          if (!isToolAllowedForRole(grant.role, toolName, effectiveIntentRole)) {
+          if (!isToolAllowedForRole(catalogRole, toolName, effectiveIntentRole)) {
             return {
               id: req.id,
               error: {
@@ -1186,6 +1190,8 @@ export class UdsMcpServer {
         return this.handleProposeContextUpdate(grant, args);
       case "submit_review":
         return this.handleSubmitReview(grant, args);
+      case "present_html":
+        return this.handlePresentHtml(grant, args);
       case "attach_artifact":
         return this.handleAttachArtifact(grant, args);
       default:
@@ -3227,6 +3233,71 @@ export class UdsMcpServer {
       projectId,
       ...(role === "coordinator" ? ["workspace"] : ["workers", threadId]),
     );
+  }
+
+  private async handlePresentHtml(grant: CapabilityTokenGrant, args: Record<string, unknown>) {
+    const { projectId, threadId } = grant;
+    const thread = this.commandQueue.getState().threads[threadId];
+    const turn = this.commandQueue.getActiveTurnForThread(threadId);
+    if (
+      !this.dataDir ||
+      !thread ||
+      thread.projectId !== projectId ||
+      thread.role !== grant.role ||
+      this.resolveGrantWorkerIntentRole(grant) === "review"
+    ) {
+      throw new OrchestratorError("FORBIDDEN", "このスレッドには HTML を保存できません");
+    }
+    if (
+      !turn ||
+      (grant.turnId !== null && turn.id !== grant.turnId) ||
+      (turn.status !== "streaming" && turn.status !== "dispatched")
+    ) {
+      throw new OrchestratorError("INVALID_STATE", "実行中のターンが必要です");
+    }
+
+    const title = normalizeHtmlArtifactTitle(args["title"]);
+    if (!title)
+      throw new Error(`タイトルは 1〜${HTML_ARTIFACT_MAX_TITLE_CHARS} 文字にしてください`);
+    const html = args["html"];
+    if (typeof html !== "string") throw new Error("HTML の文字列が必要です");
+    const size = htmlByteLength(html);
+    const turnId = turn.id;
+    const untrusted =
+      turn.trustLevel !== "trusted" || this.resolveEffectiveTrustLevel(grant) !== "trusted";
+    const checkLimits = (additional: 0 | 1) => {
+      const usage = this.mainDb.htmlArtifactUsage(threadId, turnId);
+      if (usage.count + additional > HTML_ARTIFACT_MAX_PER_TURN)
+        throw new Error(`HTML は 1 ターンに ${HTML_ARTIFACT_MAX_PER_TURN} 件までです`);
+      if (usage.bytes + additional * size > HTML_ARTIFACT_MAX_BYTES_PER_THREAD)
+        throw new Error("HTML は 1 スレッド合計 20 MiB までです");
+    };
+    checkLimits(1);
+    const store = this.commandQueue.getHtmlArtifactStore(this.dataDir);
+    return store.save(html, async (sha256, byteLength) => {
+      const artifactId = this.nextId();
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordHtmlArtifact",
+          projectId,
+          threadId,
+          turnId,
+          artifactId,
+          title,
+          byteLength,
+          sha256,
+          untrusted,
+        },
+        // 同時呼び出しによる超過は投影後、同じトランザクション内でロールバックする。
+        beforeCommitHook: () => {
+          if (this.tokens.get(grant.token) !== grant || (grant.turnId && grant.turnId !== turnId))
+            throw new OrchestratorError("FORBIDDEN", "セッションが終了しました");
+          checkLimits(0);
+        },
+      });
+      return { artifactId, title, byteLength };
+    });
   }
 
   private async handleAttachArtifact(

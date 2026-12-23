@@ -352,6 +352,8 @@ CREATE INDEX IF NOT EXISTS idx_decisions_global_resolved
     ```
     With payload `{ readonly intake: ProjectIntakeRecord }`, emit `InboxItemEnqueued(kind: "user_message", refId: intake.id)` in the same command transaction. Also emit `AutonomousLoopResumed` in that transaction whenever `Boolean(state.autonomousPausedByProject[projectId]) || (state.autonomousTurnsSinceUserByProject[projectId] ?? 0) > 0`. At turn start, update `project_intakes.delivered_turn_id` in the same transaction as `StartIntakeTurn`’s `InboxBatchDelivered`.
 
+The `@global` projection excludes HTML cards and their bodies. Viewing one requires subscribing to its project or to `@chats` for an unfiled chat.
+
 ### 4.3 Bounded `GLOBAL_SCOPE ("@global")` snapshots and `I1`–`I5` delta delivery
 
 On `{ t: "subscribe", projectId: "@global", epoch?, lastSeq?, liveThreads: [] }`, `WsGateway` and `MainDb` must provide the bounded projection below without relaxing `I1`–`I5` ([04-frontend-sync-and-roadmap.md](./04-frontend-sync-and-roadmap.md)) or the client’s strict `prevSeq === state.seq` check ([store.ts](../../apps/web/src/store.ts#L1987)).

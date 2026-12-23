@@ -1,3 +1,9 @@
+import {
+  HTML_ARTIFACT_MAX_CONCURRENT_FRAMES,
+  HTML_ARTIFACT_MAX_HEIGHT_PX,
+  HTML_ARTIFACT_MIN_HEIGHT_PX,
+  HTML_ARTIFACT_RESIZE_MAX_PER_SEC,
+} from "@anyprojects/contracts";
 import { createMemo, createSignal, type JSX, onCleanup, onMount, Show } from "solid-js";
 import { type PreviewMode, previewGeometry } from "../arena-preview.js";
 import { t as tr } from "../i18n/index.js";
@@ -26,56 +32,137 @@ function SandboxedFrame(props: {
   );
 }
 
-export function IsolatedHtmlFrame(props: { id: string; html: string; title: string }) {
+const runningFrames = new Set<() => void>();
+
+interface FrameControls {
+  running: () => boolean;
+  mode: () => "source-only" | "click";
+  start: () => void;
+  stop: () => void;
+}
+
+export function IsolatedHtmlFrame(props: {
+  id: string;
+  html: string;
+  title: string;
+  controls?: (controls: FrameControls) => JSX.Element;
+  onStarting?: () => void;
+  onSettled?: () => void;
+  onNavigation?: () => void;
+}) {
   // 同じ HTML の別の項目や、同じ項目の更新にクリック許可を引き継がない。
   const item = createMemo(() => ({ id: props.id, html: props.html }));
   return (
     <Show when={item()} keyed>
       {({ html }) => {
-        const [state, setState] = createSignal<"source-only" | "click" | "open">(
-          currentHtmlRenderMode(),
-        );
-        let loaded = false;
+        const [mode, setMode] = createSignal(currentHtmlRenderMode());
+        const [generation, setGeneration] = createSignal(0);
+        let sequence = 0;
+        function stop() {
+          if (runningFrames.delete(stop)) props.onSettled?.();
+          setGeneration(0);
+        }
+        function start() {
+          stop();
+          if (mode() !== "click" || currentHtmlRenderMode() !== "click") {
+            setMode("source-only");
+            return;
+          }
+          if (runningFrames.size >= HTML_ARTIFACT_MAX_CONCURRENT_FRAMES)
+            runningFrames.values().next().value?.();
+          runningFrames.add(stop);
+          props.onStarting?.();
+          setGeneration(++sequence);
+        }
+        onCleanup(stop);
+        const running = () => generation() !== 0;
         return (
-          <Show
-            when={state() === "open"}
-            fallback={
-              <>
-                <Show when={state() === "click"}>
-                  <p>
-                    {tr(
-                      "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
-                    )}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setState(currentHtmlRenderMode() === "click" ? "open" : "source-only");
+          <>
+            {props.controls ? (
+              props.controls({ running, mode, start, stop })
+            ) : (
+              <Show when={mode() === "click" && !running()}>
+                <p>
+                  {tr(
+                    "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
+                  )}
+                </p>
+                <button type="button" onClick={start}>
+                  {tr("Show HTML")}
+                </button>
+              </Show>
+            )}
+            <Show when={generation()} keyed fallback={<pre>{html}</pre>}>
+              {(key) => {
+                let loaded = false;
+                let lastResize = -Infinity;
+                const [height, setHeight] = createSignal(240);
+                return (
+                  <SandboxedFrame
+                    title={props.title}
+                    style={{ height: `${height()}px` }}
+                    bind={(frame) => {
+                      if (props.controls) {
+                        const receive = (event: MessageEvent) => {
+                          if (
+                            key !== generation() ||
+                            !frame.contentWindow ||
+                            event.source !== frame.contentWindow ||
+                            event.origin !== "null" ||
+                            event.data?.type !== "anyprojects.html.height"
+                          )
+                            return;
+                          const value: unknown = event.data.height;
+                          if (typeof value !== "number" || !Number.isFinite(value)) return;
+                          const now = performance.now();
+                          if (now - lastResize < 1000 / HTML_ARTIFACT_RESIZE_MAX_PER_SEC) return;
+                          lastResize = now;
+                          setHeight(
+                            Math.max(
+                              HTML_ARTIFACT_MIN_HEIGHT_PX,
+                              Math.min(HTML_ARTIFACT_MAX_HEIGHT_PX, Math.ceil(value)),
+                            ),
+                          );
+                        };
+                        window.addEventListener("message", receive);
+                        onCleanup(() => window.removeEventListener("message", receive));
+                      }
+                      frame.srcdoc = isolatedSrcdoc(
+                        props.controls ? htmlHeightReporter + html : html,
+                      );
                     }}
-                  >
-                    {tr("Show HTML")}
-                  </button>
-                </Show>
-                <pre>{html}</pre>
-              </>
-            }
-          >
-            <SandboxedFrame
-              title={props.title}
-              bind={(frame) => {
-                frame.srcdoc = isolatedSrcdoc(html);
+                    onLoad={() => {
+                      if (key !== generation()) return;
+                      if (loaded) {
+                        stop();
+                        setMode("source-only");
+                        props.onNavigation?.();
+                      } else {
+                        loaded = true;
+                        props.onSettled?.();
+                      }
+                    }}
+                  />
+                );
               }}
-              onLoad={() => {
-                if (loaded) setState("source-only");
-                loaded = true;
-              }}
-            />
-          </Show>
+            </Show>
+          </>
         );
       }}
     </Show>
   );
 }
+
+// 子から親へは高さだけを通知する。親では送信元フレームと opaque origin を検証する。
+const htmlHeightReporter = `<script>
+addEventListener("DOMContentLoaded", () => {
+  const body = document.body;
+  if (!body) return;
+  new ResizeObserver(() => parent.postMessage({
+    type: "anyprojects.html.height", height: body.scrollHeight + 16
+  }, "*")).observe(body);
+}, {once:true});
+</script>`;
 
 interface FrameProps {
   url: string | undefined;

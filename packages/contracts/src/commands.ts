@@ -1238,6 +1238,17 @@ export type Command =
   | StartTurnStreamingCommand
   | StartMessageCommand
   | CompleteMessageCommand
+  | {
+      readonly type: "RecordHtmlArtifact";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly artifactId: string;
+      readonly title: string;
+      readonly sha256: string;
+      readonly byteLength: number;
+      readonly untrusted: boolean;
+    }
   | RecordToolCallStartedCommand
   | RecordToolCallUpdatedCommand
   | RecordToolCallCompletedCommand

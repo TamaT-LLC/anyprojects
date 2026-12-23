@@ -338,6 +338,8 @@ CREATE INDEX IF NOT EXISTS idx_decisions_global_resolved
     ```
     ペイロード `{ readonly intake: ProjectIntakeRecord }`（同一コマンドトランザクション内で既存の `InboxItemEnqueued(kind: "user_message", refId: intake.id)`、および `Boolean(state.autonomousPausedByProject[projectId]) || (state.autonomousTurnsSinceUserByProject[projectId] ?? 0) > 0` の場合は必ず `AutonomousLoopResumed` を同時発行し、ターン起動時の `StartIntakeTurn` が発行する `InboxBatchDelivered` と同一トランザクションで `project_intakes.delivered_turn_id` を更新する）。
 
+`@global` の投影には HTML カードも本文も含めない。閲覧には当該プロジェクトまたは未所属の `@chats` への購読切替が必要になる。
+
 ### 4.3 `GLOBAL_SCOPE ("@global")` 有界スナップショットと `I1`〜`I5` デルタ配信規約
 
 クライアントが `{ t: "subscribe", projectId: "@global", epoch?, lastSeq?, liveThreads: [] }` を送信した際、`WsGateway` と `MainDb` は既存の同期不変条件 `I1`〜`I5`（[04-frontend-sync-and-roadmap.md](./04-frontend-sync-and-roadmap.md)）およびクライアント側の厳密 `prevSeq === state.seq` 検査（[store.ts](../apps/web/src/store.ts#L1987)）を一切崩さずに以下の有界投影を返す。

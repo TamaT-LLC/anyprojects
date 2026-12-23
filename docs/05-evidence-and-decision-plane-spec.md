@@ -46,6 +46,8 @@ flowchart LR
 * `INV-PLN-001`（検証可能リポジトリ限定の浅い静的 Execution Plan）: Phase 7.5 の `ExecutionPlan` は任意深さの動的グラフや再帰的サブプランを禁止し、`VerificationSpec` 設定済み Git リポジトリを対象とする非巡回・単階層・ノード数上限（`MAX_PLAN_NODES = 8`, `MAX_PLAN_DEPTH = 3`）・単一先行チェックポイント継承の静的プランに限定する。
 * `INV-PLN-002`（Verified Fan-in Barrier）: 依存先 `dependsOn` を持つ後続ノードは、先行ノードが自己申告 `done` ではなく該当ステージの `verified`（`contract` なら `contract_partial` 以上の合格、`implement` なら `full_adoptable` 合格、`audit` なら `ReviewVerdictRecorded`）に到達するまで絶対に起動しない。
 
+チャットの HTML は検証証跡に含めない。`MediaKind` と Media CAS は従来の対象に限定し、HTML の保存量と実行可否は独立して扱う。
+
 #### Media Artifact 不変条件（`INV-MED`）
 * `INV-MED-001`（E2EE メディア境界のサーバー側強制）: [02-backend-and-data-spec.md §7](./02-backend-and-data-spec.md#7-media-artifact-cas-と成果物メディア配信) に従い、`deliveryTransport === "e2ee"` の接続に対して平文 HTTP 配信チケット（`media.issueTicket`）を発行してはならない。
 * `INV-MED-002`（検証メディアの実行中生成証明）: 検証サンドボックスから自動回収する `MediaArtifact` は、検証コマンド実行前のマニフェストと比較して実行中に新規生成または内容更新されたファイルのみに限定し、Worker があらかじめ Git ツリーにコミットした画像・動画を検証実行の証拠として混入させない。回収処理の警告・容量超過は検証の合否や `adoptable` 判定を一切変更しない。

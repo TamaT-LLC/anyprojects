@@ -834,7 +834,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       expect(calls).toHaveLength(3);
       expect(new Set(calls.map((c) => c.cwd)).size).toBe(1);
       expect(calls[0]?.cwd).toMatch(/chats\/c\/workspace$/);
-      expect(calls.map((c) => c.mcpCount)).toEqual([0, 1, 0]);
+      expect(calls.map((c) => c.mcpCount)).toEqual([1, 1, 1]);
       expect(calls.map((c) => c.model)).toEqual(["test-model", "test-model", "test-model"]);
       expect(calls[1]?.promptText).toContain("CHAT_TEST:begin");
       expect(calls[2]?.promptText).not.toContain("CHAT_TEST:project-private");

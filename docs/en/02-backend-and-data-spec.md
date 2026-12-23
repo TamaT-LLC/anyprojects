@@ -661,6 +661,12 @@ Preserve and serve Worker media and independent verification screenshots and rec
    * Only when iOS `WKWebView` requests `video/webm` with `preferMp4: true`, run `ffmpeg` from the host login PATH under minimal `sandbox-exec` (`(deny network*)`, read only one input CAS file and required system libraries, deny other `<dataDir>` and `$HOME` access, write only to dedicated temporary output) with `process-shim`.
    * Fix arguments to `-nostdin -protocol_whitelist file,pipe -f matroska -map 0:v:0 -map 0:a:0? -dn -sn`. Enforce single-flight per `sha256`, `Semaphore(1)`, two waiting jobs, 60-second timeout, ten-minute playback and 48 MiB output limits. On success publish to `<dataDir>/media-cache/<sha256>.h264.mp4` by atomic `rename`. If `sandbox-exec` or `ffmpeg` is missing return `transcode_unavailable` without an error.
 
+## Chat HTML storage and collection
+
+DB v18 stores `id`, `project_id`, `thread_id`, `turn_id`, `ordinal`, `title`, `byte_length`, `sha256`, `untrusted`, `created_at` in `html_artifacts`. `HtmlArtifactPresented` v1 records metadata only. History, replay and `/fork` restore order and metadata. `MoveChat` updates `project_id` in the same transaction, using `@chats` for unfiled chats. Thread and turn deletion cascade through foreign keys.
+
+The body lives at `<dataDir>/html-artifacts/<first two digits>/<sha256>` with directory mode `0700` and file mode `0600`. A per-hash lock covers the temporary write, sync, rename and DB commit. Reads reject links and verify length and SHA-256. The five-minute attachment collector checks references under the lock and removes orphaned bodies and temporary files at least an hour old.
+
 ## Prompt attachments and collection
 
 DB v15 adds `messages.attachments_json` and `prompt_attachments`. The latter tracks upload ID, project, thread, metadata, hash, size and update time. Sent attachments follow Chat moves. Restore previous messages without attachments. Record metadata only in `TurnRequested.userMessage` and `MessageStarted.item` and preserve it in history rebuilds.

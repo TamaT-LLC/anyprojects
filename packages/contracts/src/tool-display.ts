@@ -1,3 +1,5 @@
+import { normalizeHtmlArtifactTitle } from "./html-artifact.js";
+
 export type PermissionCommandCategory = "read_only" | "edit" | "network" | "execute" | "mcp";
 
 const GENERIC_TOOL_NAMES = new Set([
@@ -208,6 +210,39 @@ export function normalizeToolCallDisplay(params: {
 }): { readonly toolName: string; readonly inputSummary: string } {
   const rawName = params.toolName.trim() || "tool";
   const rawTitle = (params.title ?? "").trim();
+
+  // ACP の表示名やラッパーにも引数が含まれる。HTML は汎用の要約処理に渡さない。
+  const raw =
+    params.rawInput && typeof params.rawInput === "object"
+      ? (params.rawInput as Record<string, unknown>)
+      : {};
+  const nested = raw["arguments"] ?? raw["Arguments"] ?? raw["args"] ?? raw["input"];
+  let args = nested && typeof nested === "object" ? (nested as Record<string, unknown>) : raw;
+  if (
+    [rawName, rawTitle, raw["tool"], raw["name"], raw["ToolName"], raw["toolName"]].some(
+      (value) =>
+        typeof value === "string" &&
+        /^(?:mcp__anyprojects__|anyprojects[./:]\s*)?present_html(?:$|[\s(:{])/i.test(value),
+    ) ||
+    (params.toolKind !== "execute" && typeof args["html"] === "string" && "title" in args)
+  ) {
+    const serialized = nested ?? params.rawInput;
+    if (typeof serialized === "string") {
+      try {
+        const parsed: unknown = JSON.parse(serialized);
+        if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
+      } catch {
+        // 分割通知の途中では生の引数を表示しない。
+      }
+    }
+    const title = normalizeHtmlArtifactTitle(args["title"]) || "HTML";
+    const html = args["html"];
+    return {
+      toolName: "present_html",
+      inputSummary:
+        typeof html === "string" ? `${title} (${new TextEncoder().encode(html).length} B)` : title,
+    };
+  }
 
   if (isRawCommandUsedAsToolName(rawName)) {
     const normalizedName =

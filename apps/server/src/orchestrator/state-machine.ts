@@ -3250,6 +3250,12 @@ function applyEventsToState(
         break;
       }
 
+      case "HtmlArtifactPresented": {
+        const { threadId, ordinal } = event.payload.item;
+        mutNextOrdinal()[threadId] = Math.max(nextOrdinalByThread[threadId] ?? 0, ordinal + 1);
+        break;
+      }
+
       case "ToolCallStarted": {
         const { item, ordinal } = event.payload;
         const currentNext = nextOrdinalByThread[item.threadId] ?? 0;
@@ -7939,6 +7945,47 @@ export function decide(
           turnId: msg.turnId,
           text: command.text,
           length: command.text.length,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordHtmlArtifact": {
+      const { threadId, turnId, projectId, artifactId, title, sha256, byteLength } = command;
+      const turn = state.turns[turnId];
+      if (!turn || turn.threadId !== threadId || state.threads[threadId]?.projectId !== projectId) {
+        throw new OrchestratorError("NOT_FOUND", "HTML の保存先が見つかりません");
+      }
+      if (turn.status !== "streaming" && turn.status !== "dispatched") {
+        throw new OrchestratorError(
+          "INVALID_TURN_TRANSITION",
+          "実行中のターンにのみ HTML を保存できます",
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turnId,
+        eventType: "HtmlArtifactPresented",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          item: {
+            kind: "htmlArtifact",
+            id: artifactId,
+            projectId,
+            threadId,
+            turnId,
+            ordinal: getNextOrdinal(state, threadId),
+            title,
+            sha256,
+            byteLength,
+            untrusted: command.untrusted || turn.trustLevel !== "trusted",
+            createdAt: ctx.now,
+          },
         },
       });
       return finalizeDecision(state, events, outboxEffects);

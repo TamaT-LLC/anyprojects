@@ -575,6 +575,21 @@ export const en = {
   "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.":
     "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
   "Show HTML": "Show HTML",
+  "Show preview": "Show preview",
+  "Copy HTML": "Copy HTML",
+  "Copy failed": "Copy failed",
+  "Reload preview": "Reload preview",
+  "Stop preview": "Stop preview",
+  "Only the HTML source is available in this environment.":
+    "Only the HTML source is available in this environment.",
+  "This HTML came from an untrusted source. Review the code before running it.":
+    "This HTML came from an untrusted source. Review the code before running it.",
+  "The previous preview did not finish loading.": "The previous preview did not finish loading.",
+  "Retry preview": "Retry preview",
+  "Could not display this HTML card.": "Could not display this HTML card.",
+  "Could not load HTML.": "Could not load HTML.",
+  "Loading HTML…": "Loading HTML…",
+  "Preview stopped after navigation.": "Preview stopped after navigation.",
   "Attach local app for {p0}": "Attach local app for {p0}",
   "Some scripts or styles failed to load.": "Some scripts or styles failed to load.",
   "Draft a preview request": "Draft a preview request",
@@ -2715,6 +2730,21 @@ export const ja = {
   "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.":
     "この HTML は外部と通信できる場合があります（WebRTC など）。表示内容や入力内容が送信される可能性があります。",
   "Show HTML": "HTML を表示",
+  "Show preview": "プレビューを表示",
+  "Copy HTML": "HTML をコピー",
+  "Copy failed": "コピーできませんでした",
+  "Reload preview": "再読み込み",
+  "Stop preview": "停止",
+  "Only the HTML source is available in this environment.":
+    "この環境では、安全のため HTML ソースのみ表示します。",
+  "This HTML came from an untrusted source. Review the code before running it.":
+    "未信頼の入力から生成された HTML です。実行前にコードを確認してください。",
+  "The previous preview did not finish loading.": "前回のプレビューは読み込み中に終了しました。",
+  "Retry preview": "プレビューを再試行",
+  "Could not display this HTML card.": "この HTML カードを表示できませんでした。",
+  "Could not load HTML.": "HTML を読み込めませんでした。",
+  "Loading HTML…": "HTML を読み込んでいます…",
+  "Preview stopped after navigation.": "ページ遷移を検知したためプレビューを停止しました。",
   "Attach local app for {p0}": "{p0} にローカルアプリを接続",
   "Some scripts or styles failed to load.":
     "一部のスクリプトまたはスタイルを読み込めませんでした。",

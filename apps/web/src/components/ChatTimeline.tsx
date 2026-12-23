@@ -6,6 +6,7 @@ import type {
   EngineCommandOption,
   EngineId,
   EngineUsageSnapshot,
+  HtmlArtifactSummary,
   MediaArtifact,
   MediaDeliveryMode,
   MessageItem,
@@ -104,6 +105,7 @@ import {
   type ResolveElicitationDockInput,
 } from "./ElicitationPromptDock.js";
 import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
+import { HtmlArtifactCard } from "./HtmlArtifactCard.js";
 import { Icon } from "./Icon.js";
 import {
   type ProjectSettingsUpdateInput,
@@ -348,7 +350,7 @@ export function isEmptyCompletedTurn(
     if (!item || item.kind === "btwChip" || item.turnId !== turn.id) {
       continue;
     }
-    if (item.kind === "toolCall") {
+    if (item.kind !== "message") {
       return false;
     }
     if (item.role === "user") {
@@ -434,6 +436,7 @@ export function partitionThreadCoordinatorViolations(
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  readonly requestHtmlArtifact?: (item: HtmlArtifactSummary) => Promise<string>;
   readonly project?: Project | undefined;
   readonly canUpdateProjectSettings?: boolean;
   readonly canUpdateThreadPermissionMode?: boolean;
@@ -1073,7 +1076,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const scan = (itemsMap: Readonly<Record<string, TimelineItem>>) => {
       for (let i = ids.length - 1; i >= 0; i -= 1) {
         const it = itemsMap[ids[i] ?? ""];
-        if (it && (it.kind === "message" || it.kind === "toolCall")) {
+        if (it && it.kind !== "btwChip") {
           return it.turnId;
         }
       }
@@ -1116,7 +1119,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         if (!item) {
           continue;
         }
-        if (item.kind === "message" || item.kind === "toolCall") {
+        if (item.kind !== "btwChip") {
           if (item.kind === "message" && item.role === "thought" && map.has(item.turnId)) {
             continue;
           }
@@ -2384,6 +2387,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             }
                             mediaSession={effectiveMediaSession()}
                             mediaDeliveryMode={effectiveDeliveryMode()}
+                          />
+                        );
+                      }
+                      if (kind === "htmlArtifact") {
+                        return (
+                          <HtmlArtifactCard
+                            artifact={resolved() as HtmlArtifactSummary}
+                            request={props.requestHtmlArtifact}
                           />
                         );
                       }

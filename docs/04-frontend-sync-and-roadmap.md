@@ -15,6 +15,12 @@
 
 ### 1.2 ワイヤフレーム定義（`@anyprojects/contracts` 準拠）
 
+#### HTML カードの同期
+
+`snapshot`・`threadHistory`・`delta`（`htmlArtifact.presented`）には `kind: "htmlArtifact"` のメタデータだけを含める。表示時に `requestHtmlArtifact { requestId, projectId, threadId, artifactId }` で本文を取得し、`htmlArtifact` 応答をカード内で扱う。local・直接リモート・E2EE の supervisor / full で購読と所属の一致を読み取り前後に確認し、不一致と欠損は同じ `NOT_FOUND` にする。HTTP 配信は行わない。
+
+`IsolatedHtmlFrame` は `sandbox="allow-scripts"` と先頭 CSP 付き `srcdoc` を使う。高さ報告は送信元と `origin === "null"` を確認し、毎秒4回、120〜640 px に制限する。同時2件までで、3件目の起動時は最古のものを停止する。画面外と2回目の load でも破棄する。読み込み中だけ `sessionStorage` に ID のマーカーを置き、異常終了後は再試行を促す。
+
 #### 未所属チャットの開始と移動
 
 - 初回は `@chats` を購読し、下書きを表示する。`StartChat` は最初の本文、ID、エンジン設定を受け取り、`projectId` が未指定または `null` のときに未所属で開始する。成功通知を受けるまで下書きを保持する。

@@ -494,6 +494,12 @@ export interface RehydrationPacketInput {
   /** Historical checkpoint summaries for turns older than the verbatim assistant window. */
   readonly checkpointSummaries?: readonly RehydrationCheckpointEntry[];
   /** Chronologically ordered tool call records. */
+  readonly htmlArtifacts?: readonly {
+    readonly id: string;
+    readonly title: string;
+    readonly byteLength: number;
+    readonly untrusted: boolean;
+  }[];
   readonly toolCalls?: readonly RehydrationToolCallEntry[];
   /** Filesystem state captured via git diff --stat and git status --short. */
   readonly baseBranch?: string | null;
@@ -713,6 +719,15 @@ function buildConversationDigest(input: RehydrationPacketInput): {
             ? `${msg.text.slice(0, maxCharsPerMessage)}… [truncated; see spilled transcript]`
             : msg.text;
         parts.push(`- [turn=${msg.turnId}${statusTag}] ${content}`);
+      }
+    }
+
+    if (input.htmlArtifacts?.length) {
+      parts.push("", "### HTML artifacts (metadata only)");
+      for (const item of input.htmlArtifacts.slice(maxCharsPerMessage === null ? 0 : -25)) {
+        parts.push(
+          `- [${item.id}${item.untrusted ? ", untrusted" : ""}] ${item.title} (${item.byteLength} B)`,
+        );
       }
     }
 

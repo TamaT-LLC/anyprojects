@@ -612,7 +612,7 @@ describe("所属が任意のチャット", () => {
       getToolsForRole("chat")
         .map((t) => t.name)
         .sort(),
-    ).toEqual(["git_summary", "list_workers", "read_shared_context"]);
+    ).toEqual(["git_summary", "list_workers", "present_html", "read_shared_context"]);
   });
 
   it("未所属のみでもクールダウン後の試行と復帰でエンジンの状態を更新する", async () => {
@@ -913,7 +913,7 @@ it.each([13, 14])("v%i から添付列を冪等に移行する", (version) => {
   db.close();
   for (let i = 0; i < 2; i++) {
     const next = open(dir).db;
-    expect(next.writer.pragma("user_version", { simple: true })).toBe(17);
+    expect(next.writer.pragma("user_version", { simple: true })).toBe(18);
     expect(next.writer.prepare("SELECT attachments_json FROM messages").all()).toEqual([]);
     next.close();
   }

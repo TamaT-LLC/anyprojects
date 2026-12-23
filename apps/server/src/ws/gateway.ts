@@ -134,6 +134,7 @@ const DEFAULT_AUTH_SWEEP_INTERVAL_MS = 15_000;
 const DEFAULT_REMOTE_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_MEDIA_STREAM_IDLE_TIMEOUT_MS = 60_000;
 const MAX_OPEN_MEDIA_TRANSFERS_PER_CLIENT = 4;
+const MAX_IN_FLIGHT_HTML_READS_PER_CLIENT = 8;
 const MAX_IN_FLIGHT_MEDIA_READS_PER_CLIENT = 4;
 const E2EE_MEDIA_BACKPRESSURE_WATERMARK_BYTES = MAX_E2EE_MEDIA_CHUNK_BYTES;
 const HTTP_MEDIA_READ_CHUNK_BYTES = 64 * 1024;
@@ -947,6 +948,7 @@ interface ClientSubscriptionState {
   readonly mediaTransfers: Map<string, OpenE2eeMediaTransfer>;
   pendingMediaOpens: number;
   pendingFilePreviews: number;
+  pendingHtmlReads: number;
   readonly inFlightMediaReads: Set<InFlightE2eeMediaRead>;
   foreground: boolean;
   alive: boolean;
@@ -1372,6 +1374,16 @@ function isClientFrame(value: unknown): value is ClientFrame {
       (excludeArchived === undefined || typeof excludeArchived === "boolean")
     );
   }
+  if (obj.t === "requestHtmlArtifact") {
+    const frame = value as Record<string, unknown>;
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      ["projectId", "threadId", "artifactId"].every((key) => {
+        const id = frame[key];
+        return typeof id === "string" && id.length > 0 && id.length <= 256;
+      })
+    );
+  }
   if (obj.t === "requestThreadHistory") {
     const threadId = (value as { readonly threadId?: unknown }).threadId;
     return (
@@ -1492,8 +1504,14 @@ export class WsGateway {
     this.disallowedRoots = options.dataDir ? [options.dataDir] : [];
     if (options.dataDir) {
       const store = options.commandQueue.getAttachmentStore(options.dataDir);
+      const html = options.commandQueue.getHtmlArtifactStore(options.dataDir);
       this.attachments = store;
       const runCollect = () => {
+        void html
+          .collect((hash) => options.mainDb.referencesHtmlArtifact(hash))
+          .catch((error) => {
+            if (!this.closed) console.error("HTML の回収に失敗しました", error);
+          });
         void store.collect().catch((error) => {
           if (!this.closed) {
             console.error("添付の回収に失敗しました", error);
@@ -2135,6 +2153,7 @@ export class WsGateway {
       mediaTransfers: new Map(),
       pendingMediaOpens: 0,
       pendingFilePreviews: 0,
+      pendingHtmlReads: 0,
       inFlightMediaReads: new Set(),
       foreground: false,
       alive: true,
@@ -2741,6 +2760,7 @@ export class WsGateway {
             (msg ? result.state.threads[msg.threadId]?.projectId : undefined) ?? defaultProjectId
           );
         }
+        case "htmlArtifact.presented":
         case "toolCall.upserted":
           return result.state.threads[op.item.threadId]?.projectId ?? defaultProjectId;
         case "permission.upserted":
@@ -3322,6 +3342,9 @@ export class WsGateway {
         break;
       case "requestBody":
         this.handleRequestBody(client, parsed.mid);
+        break;
+      case "requestHtmlArtifact":
+        void this.handleHtmlArtifact(client, parsed);
         break;
       case "requestThreadHistory":
         this.handleRequestThreadHistory(client, parsed);
@@ -3913,6 +3936,48 @@ export class WsGateway {
       mid,
       text: body,
     });
+  }
+
+  private async handleHtmlArtifact(
+    client: ClientSubscriptionState,
+    {
+      requestId,
+      projectId,
+      threadId,
+      artifactId,
+    }: Extract<ClientFrame, { t: "requestHtmlArtifact" }>,
+  ) {
+    const lookup = () =>
+      client.subscribed &&
+      client.projectId === projectId &&
+      this.clients.has(client.ws) &&
+      this.isClientStillAuthorized(client) &&
+      !this.hiddenThread(threadId)
+        ? this.mainDb.readHtmlArtifact(projectId, threadId, artifactId)
+        : undefined;
+    try {
+      const artifact = lookup();
+      if (
+        artifact &&
+        this.dataDir &&
+        client.pendingHtmlReads < MAX_IN_FLIGHT_HTML_READS_PER_CLIENT
+      ) {
+        const store = this.commandQueue.getHtmlArtifactStore(this.dataDir);
+        client.pendingHtmlReads++;
+        const html = await store.read(artifact.sha256, artifact.byteLength).finally(() => {
+          client.pendingHtmlReads--;
+        });
+        // 読み取り中の MoveChat、購読変更、端末失効も反映する。
+        if (lookup()?.sha256 === artifact.sha256) {
+          this.sendFrame(client.ws, { t: "htmlArtifact", requestId, ok: true, artifact, html });
+          return;
+        }
+      }
+    } catch {
+      // 非公開の識別子、欠損、破損は区別しない。
+    }
+    if (this.clients.has(client.ws) && this.isClientStillAuthorized(client))
+      this.sendFrame(client.ws, { t: "htmlArtifact", requestId, ok: false, code: "NOT_FOUND" });
   }
 
   private handleRequestThreadHistory(

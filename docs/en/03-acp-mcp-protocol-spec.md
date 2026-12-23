@@ -80,7 +80,9 @@ Under Electron, `mcp-bridge` prefers a compatible `node` on PATH (22+ for JS, 24
 
 #### Chat tools and membership changes
 
-Give unfiled Chats no built-in MCP connection settings or token. After filing permit only `list_workers`, `git_summary` and `read_shared_context`. Check token membership against current membership on every request. Deny Worker launches and shared mutations.
+An unfiled Chat (`@chats`) receives a dedicated MCP capability for `initialize`, `tools/list` and `tools/call("present_html")` only. Direct calls to other tools return `FORBIDDEN`. A filed Chat also has `list_workers`, `git_summary` and `read_shared_context`. Every request checks the token against current membership.
+
+`present_html({ title, html })` accepts 1–160 normalized title characters and non-empty UTF-8 HTML up to 256 KiB. Limits are four cards per turn and 20 MiB per thread. Coordinator, Chat and Worker can present HTML, including read-only Workers. Review Workers cannot list or call the tool. Untrusted turns set `untrusted: true`. Input summaries contain only title and size. The result contains `{ artifactId, title, byteLength }`.
 
 Revoke the token on move and start the next turn in a new ACP session. Reconstruct only messages and tools from `chat_context_start` onward. Exclude previous titles and interruption reasons on departure. The conversation ID retains its folder and files.
 

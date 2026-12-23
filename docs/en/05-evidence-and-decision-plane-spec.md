@@ -49,6 +49,8 @@ Keep all six requirements in [AGENTS.md](../../AGENTS.md) intact. These cover th
 * **`INV-PLN-001` — Shallow static plans.** Phase 7.5 permits a flat, acyclic `ExecutionPlan` only for Git repositories with a `VerificationSpec`. Require `MAX_PLAN_NODES = 8`, `MAX_PLAN_DEPTH = 3` and inheritance from at most one predecessor checkpoint. Forbid recursive subplans and arbitrary dynamic graphs.
 * **`INV-PLN-002` — Verified fan-in.** No successor with `dependsOn` can start on a self-reported `done`. Wait for `verified` at the appropriate stage. A `contract` needs at least a `contract_partial` pass, `implement` needs a `full_adoptable` pass and `audit` needs `ReviewVerdictRecorded`.
 
+Chat HTML is excluded from verification evidence. `MediaKind` and Media CAS retain their existing scope. HTML storage limits and execution gates are independent.
+
 #### Media Artifact invariants (`INV-MED`)
 * **`INV-MED-001` — Server enforcement.** Under [02-backend-and-data-spec.md §7](./02-backend-and-data-spec.md), `media.issueTicket` must never issue a plaintext HTTP ticket when `deliveryTransport === "e2ee"`.
 * **`INV-MED-002` — Run provenance.** Compare against the pre-command manifest. Harvest only `MediaArtifact` files created or changed during verification. Exclude unchanged images and videos committed by the Worker. Neither warnings nor quota overruns may affect the verdict or `adoptable`.

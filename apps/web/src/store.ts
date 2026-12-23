@@ -1883,6 +1883,13 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "htmlArtifact.presented": {
+        setState("items", op.item.id, { ...op.item });
+        ensureTimelineContains(op.item.threadId, op.item.id);
+        bumpTimelineVersion();
+        break;
+      }
+
       case "toolCall.upserted": {
         setState("items", op.item.id, { ...op.item, outputSummary: op.item.outputSummary ?? null });
         ensureTimelineContains(op.item.threadId, op.item.id);

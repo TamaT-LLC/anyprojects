@@ -14,6 +14,8 @@ import {
   type FilePreviewResult,
   type FormalVerificationCatalog,
   type GenerateReviewGuide,
+  HTML_ARTIFACT_MAX_BYTES,
+  type HtmlArtifactSummary,
   isClientFrameAllowedForAuthContext,
   isFilePreviewResult,
   LOCAL_WS_TOKEN_HEADER,
@@ -273,6 +275,20 @@ function isServerFrame(value: unknown): value is ServerFrame {
           Array.isArray(f.catalog.ui) &&
           Array.isArray(f.catalog.boundaries)
         : typeof f.path === "string" && (typeof f.content === "string" || f.content === null))
+    );
+  }
+  if (t === "htmlArtifact") {
+    return (
+      typeof obj.requestId === "string" &&
+      "ok" in value &&
+      (value.ok === false ||
+        (value.ok === true &&
+          "artifact" in value &&
+          !!value.artifact &&
+          typeof value.artifact === "object" &&
+          "html" in value &&
+          typeof value.html === "string" &&
+          value.html.length <= HTML_ARTIFACT_MAX_BYTES))
     );
   }
   if (t === "filePreview.result") {
@@ -748,6 +764,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       lastSentSubscriptionSocket === socket &&
       lastSentSubscriptionKey === nextKey;
     if (previous !== projectId) {
+      for (const finish of htmlRequests.values()) finish();
       clearResumeVerify();
       forgetPreview(true);
       if (requireFreshMobileSnapshot) {
@@ -972,6 +989,52 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     setAuthRequestId(undefined);
     authSendFailed();
+  }
+
+  type HtmlReply = Extract<ServerFrame, { t: "htmlArtifact" }>;
+  const htmlRequests = new Map<string, (frame?: HtmlReply) => void>();
+  function requestHtmlArtifact(item: HtmlArtifactSummary): Promise<string> {
+    const { projectId, threadId, id: artifactId, sha256, byteLength } = item;
+    const requestId = ulid();
+    const frame: ClientFrame = {
+      t: "requestHtmlArtifact",
+      requestId,
+      projectId,
+      threadId,
+      artifactId,
+    };
+    const current = () => (activeProjectId || store.state.projectId) === projectId;
+    return new Promise((resolve, reject) => {
+      const deadline = AbortSignal.timeout(15000);
+      const cancel = () => finish();
+      function finish(reply?: HtmlReply) {
+        htmlRequests.delete(requestId);
+        deadline.removeEventListener("abort", cancel);
+        if (
+          reply?.ok &&
+          current() &&
+          reply.artifact.id === artifactId &&
+          reply.artifact.projectId === projectId &&
+          reply.artifact.threadId === threadId &&
+          reply.artifact.turnId === item.turnId &&
+          reply.artifact.untrusted === item.untrusted &&
+          reply.artifact.byteLength === byteLength &&
+          reply.artifact.sha256 === sha256 &&
+          byteLength <= HTML_ARTIFACT_MAX_BYTES &&
+          new TextEncoder().encode(reply.html).length === byteLength
+        )
+          resolve(reply.html);
+        else reject(new Error("HTML を読み込めませんでした"));
+      }
+      deadline.addEventListener("abort", cancel, { once: true });
+      htmlRequests.set(requestId, finish);
+      if (
+        !current() ||
+        !isClientFrameAllowedForAuthContext(frame, store.state.authContext) ||
+        !sendFrame(frame)
+      )
+        finish();
+    });
   }
 
   const filePreviewRequests = new Map<string, (value: FilePreviewResult | null) => void>();
@@ -1260,6 +1323,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     rejectPendingMediaRequests("WebSocket connection closed.");
     for (const finish of guideRequests.values()) finish(null);
     for (const finish of verificationRequests.values()) finish(null);
+    for (const finish of htmlRequests.values()) finish();
     for (const finish of filePreviewRequests.values()) finish(null);
     inFlightThreadHistoryRequests.clear();
   }
@@ -1620,6 +1684,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "verificationCatalog" || parsed.t === "verificationArtifact") {
         verificationRequests.get(parsed.requestId)?.(parsed);
+        return;
+      }
+      if (parsed.t === "htmlArtifact") {
+        htmlRequests.get(parsed.requestId)?.(parsed);
         return;
       }
       if (parsed.t === "filePreview.result") {
@@ -3215,6 +3283,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     requestThreadHistory,
     reviewGuides,
     requestVerification,
+    requestHtmlArtifact,
     requestFilePreview,
     requestMediaTicket,
     openMediaTransfer,

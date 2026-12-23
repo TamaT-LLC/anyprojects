@@ -6551,6 +6551,9 @@ export class SessionManager {
       let priorMessages = this.mainDb
         .listMessagesForThread(thread.id)
         .filter((m) => m.turnId !== turnId && (m.ordinal ?? 0) >= contextStart);
+      let priorHtml = this.mainDb
+        .listHtmlArtifactsForThread(thread.id)
+        .filter((item) => item.turnId !== turnId && item.ordinal >= contextStart);
       let priorTools = this.mainDb
         .listToolCallsForThread(thread.id)
         .filter((tc) => tc.turnId !== turnId && (tc.ordinal ?? 0) >= contextStart);
@@ -6568,9 +6571,14 @@ export class SessionManager {
           );
           parentMessages = history.messages;
           parentTools = history.toolCalls;
+          priorHtml = [...history.htmlArtifacts, ...priorHtml];
         } else {
           parentMessages = this.mainDb.listMessagesForThread(thread.parentThreadId);
           parentTools = this.mainDb.listToolCallsForThread(thread.parentThreadId);
+          priorHtml = [
+            ...this.mainDb.listHtmlArtifactsForThread(thread.parentThreadId),
+            ...priorHtml,
+          ];
         }
         if (priorMessages.length === 0) {
           priorMessages = parentMessages;
@@ -6651,6 +6659,7 @@ export class SessionManager {
               ],
             }
           : {}),
+        htmlArtifacts: priorHtml,
         toolCalls: priorTools.map((tc) => ({
           turnId: tc.turnId,
           toolName: tc.toolName,
@@ -6957,14 +6966,13 @@ export class SessionManager {
               : thread.repoId === null,
           );
 
-    // Inject built-in `"anyprojects"` stdio<->UDS MCP server for BOTH Coordinator & Worker
-    // on both `session/new` AND `session/load` (docs/03 §2.1).
+    // 未所属 Chat にもブリッジを注入し、UDS 側で専用の許可リストを照合する。
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
     let shimmedRef: ShimmedProcess | null = null;
     let phase: "initialize" | "new" | undefined;
     try {
-      if (this.udsMcpServer && thread.projectId !== CHAT_SCOPE) {
+      if (this.udsMcpServer && (thread.projectId !== CHAT_SCOPE || thread.role === "chat")) {
         assertCurrentTurn();
         const stateForRole = this.commandQueue.getState();
         const planNodeForRole =

@@ -372,6 +372,87 @@ describe("WorkspaceWsClient", () => {
     }
   });
 
+  it("HTML のデルタにはメタデータのみを保持し、要求と異なる応答や購読変更時は本文を破棄する", async () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost/ws");
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: "p",
+      createSocket: () => socket,
+    });
+    const artifact = {
+      kind: "htmlArtifact",
+      id: "a",
+      projectId: "p",
+      threadId: "w",
+      turnId: "t",
+      ordinal: 2,
+      title: "図",
+      sha256: "a".repeat(64),
+      createdAt: 1,
+      untrusted: true,
+      byteLength: 10,
+    } as const;
+    const html = "<b>図</b>";
+    function request() {
+      const pending = client.requestHtmlArtifact(artifact);
+      const frame = socket.sent.at(-1);
+      if (frame?.t !== "requestHtmlArtifact") throw new Error("要求がありません");
+      expect(frame).toMatchObject({ projectId: "p", threadId: "w", artifactId: "a" });
+      return { pending, requestId: frame.requestId };
+    }
+    try {
+      socket.simulateOpen();
+      socket.simulateMessage({
+        t: "snapshot",
+        epoch: "e",
+        seq: 1,
+        state: {
+          projectId: "p",
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: { w: [] },
+          items: {},
+        },
+      });
+      socket.simulateMessage({
+        t: "delta",
+        prevSeq: 1,
+        seq: 2,
+        ops: [{ op: "htmlArtifact.presented", item: artifact }],
+      });
+      expect(store.state.timeline.w).toEqual(["a"]);
+      expect(store.state.items.a).toEqual(artifact);
+      const first = request();
+      socket.simulateMessage({
+        t: "htmlArtifact",
+        requestId: first.requestId,
+        ok: true,
+        artifact,
+        html,
+      });
+      await expect(first.pending).resolves.toEqual(html);
+      expect(JSON.stringify(store.state)).not.toContain(html);
+      const wrong = request();
+      socket.simulateMessage({
+        t: "htmlArtifact",
+        requestId: wrong.requestId,
+        ok: true,
+        artifact: { ...artifact, threadId: "other" },
+        html,
+      });
+      await expect(wrong.pending).rejects.toThrow();
+      const stale = request();
+      client.setSubscription("other", []);
+      await expect(stale.pending).rejects.toThrow();
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("同一エンジンのモデル取得を要求ごとに処理し、切断時に待機を終える", async () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const socket = new MockWebSocket("ws://localhost/ws");

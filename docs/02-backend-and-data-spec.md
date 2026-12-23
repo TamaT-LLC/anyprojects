@@ -661,6 +661,12 @@ Worker の生成メディアおよび独立検証（Playwright 等）のスク�
    * iOS `WKWebView` クライアントが `video/webm` に対して `preferMp4: true` を要求した場合のみ、ホストのログインシェル PATH 上の `ffmpeg` を専用最小 `sandbox-exec` プロファイル（`(deny network*)`、読み取りは入力 CAS 1ファイルと実行に必要なシステムライブラリのみ、`<dataDir>` とユーザー `$HOME` 拒否、書き込みは専用一時出力先のみ）＋ `process-shim` で起動する。
    * 引数は `-nostdin -protocol_whitelist file,pipe -f matroska -map 0:v:0 -map 0:a:0? -dn -sn` に固定し、同一 `sha256` の single-flight・`Semaphore(1)`・待機キュー上限 2 件・60 秒タイムアウト・最大再生時間 10 分・出力上限 48 MiB を強制し、正常終了後に `<dataDir>/media-cache/<sha256>.h264.mp4` へ原子的 `rename` する。`sandbox-exec` または `ffmpeg` 不在時はエラーにせず `transcode_unavailable` を返す。
 
+## チャットの HTML 保存と回収
+
+DB v18 は `html_artifacts` に `id`, `project_id`, `thread_id`, `turn_id`, `ordinal`, `title`, `byte_length`, `sha256`, `untrusted`, `created_at` を保存する。`HtmlArtifactPresented` v1 はメタデータのみを記録する。履歴・再生・`/fork` は順序とメタデータを復元する。`MoveChat` で `project_id` を同時更新し、未所属は `@chats` を使う。スレッドとターンの削除は外部キーで連鎖する。
+
+本文は `<dataDir>/html-artifacts/<先頭2桁>/<sha256>` に保存する。ディレクトリは `0700`、ファイルは `0600`。ハッシュ単位で一時ファイルへの書き込み、同期、リネームから DB 確定までを直列化する。読み取り時はリンクを拒否し長さと SHA-256 を照合する。添付と同じ5分間隔でロック内で参照を再確認し、孤立した本文と1時間以上前の一時ファイルを回収する。
+
 ## 発話の添付と回収
 
 DB v15 で `messages.attachments_json` と `prompt_attachments` を追加する。後者はアップロードごとの ID、プロジェクト、スレッド、メタデータ、ハッシュ、サイズ、更新時刻を保持する。チャットを移動すると送信済み添付の所属も移る。既存発話は添付なしとして復元する。`TurnRequested.userMessage` と `MessageStarted.item` でメタデータだけを記録し、履歴再構築でも保持する。

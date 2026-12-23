@@ -2260,6 +2260,7 @@ function Workspace(props: { readonly runtime: HostRuntime }) {
                 when={selectedArena()}
                 fallback={
                   <ChatTimeline
+                    requestHtmlArtifact={wsClient.requestHtmlArtifact}
                     modelHistory={modelHistory}
                     commandCatalog={commandCatalog}
                     switchingModel={isSwitchingModel()}

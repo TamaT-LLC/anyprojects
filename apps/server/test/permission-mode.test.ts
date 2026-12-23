@@ -552,7 +552,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(17);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(18);
       expect(
         db.writer
           .prepare("SELECT * FROM pragma_table_info('permissions') WHERE name='privileged'")
@@ -563,7 +563,7 @@ describe("Permission Mode", () => {
     }
   });
 
-  it.each([11, 12])("v%i → v17 で既存行を移行し、再起動後も設定を復元する", (version) => {
+  it.each([11, 12])("v%i → v18 で既存行を移行し、再起動後も設定を復元する", (version) => {
     const path = join(fixture(), "main.db");
     let db = new MainDb(path);
     let state = createEmptyOrchestratorState();
@@ -610,7 +610,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(17);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(18);
       expect(db.writer.pragma("foreign_key_check")).toEqual([]);
       const initial = db.readWorkspaceSnapshot("p").state;
       expect(initial.projects["p"]?.permissionMode).toBe("standard");
