@@ -1213,6 +1213,9 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       true,
     );
 
+    const assessment = await coordBridge.callTool(guide, { phase: "assess" });
+    expect(assessment.payload["_pendingNotifications"]).toEqual(piggybacked);
+
     // Coordinator Tool 9: review_context_proposals (accept Worker proposal -> lands in Shared Context!)
     const reviewRes = await coordBridge.callTool("review_context_proposals", {
       proposalId,

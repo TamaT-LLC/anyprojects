@@ -120,10 +120,10 @@ export function FormalVerificationPanel(props: {
     return reply.catalog;
   });
   const current = createMemo(() => {
+    // 読み込み中にリソースを読むと外側の Suspense がダイアログごと置き換える。
+    if (!target() || catalog.loading) return undefined;
     const cat = catalog();
-    return !catalog.loading && cat && cat.repoId === repoId() && cat.threadId === threadId()
-      ? cat
-      : undefined;
+    return cat && cat.repoId === repoId() && cat.threadId === threadId() ? cat : undefined;
   });
   createEffect(
     on([repoId, threadId], () => {
@@ -154,7 +154,7 @@ export function FormalVerificationPanel(props: {
   const item = createMemo(() => items().find((m) => m.id === model()) ?? index() ?? items()[0]);
   const tabs = createMemo(() => views(item(), lemma() && !!item()?.lemmasChartPath));
   const view = () => (tabs().has(mode()) ? mode() : (tabs().keys().next().value ?? ""));
-  const [content] = createResource(
+  const [artifact] = createResource(
     () => {
       const path = tabs().get(view()),
         t = target();
@@ -165,15 +165,34 @@ export function FormalVerificationPanel(props: {
       return reply?.t === "verificationArtifact" && reply.path === path ? reply.content : null;
     },
   );
+  const content = createMemo(() => (!target() || artifact.loading ? undefined : artifact()));
   const map = createMemo(() =>
-    index() === item() && index() && !content.loading && content()
-      ? buildUiMap(content() ?? "", items())
-      : undefined,
+    index() === item() && index() && content() ? buildUiMap(content() ?? "", items()) : undefined,
   );
   function select(id: string) {
     setModel(id);
     setMode("");
     setLemma(false);
+  }
+  function Diagnosis() {
+    return (
+      <div data-verify-onboarding-callout="" class="fv-callout">
+        <button
+          type="button"
+          data-verify-diagnose-all=""
+          disabled={!!disabledReason()}
+          onClick={() => {
+            const cat = current();
+            if (cat) start(cat);
+          }}
+        >
+          {tr("Diagnose & recommend layers")}
+        </button>
+        <Show when={disabledReason()}>
+          {(reason) => <p data-verify-onboarding-disabled-reason="">{reason()}</p>}
+        </Show>
+      </div>
+    );
   }
   function body(cat: FormalVerificationCatalog) {
     if (cat.hasHarness) props.onDetected?.();
@@ -191,19 +210,7 @@ export function FormalVerificationPanel(props: {
               </div>
             }
           >
-            <div data-verify-onboarding-callout="" class="fv-callout">
-              <button
-                type="button"
-                data-verify-diagnose-all=""
-                disabled={!!disabledReason()}
-                onClick={() => start(cat)}
-              >
-                {tr("Diagnose & recommend layers")}
-              </button>
-              <Show when={disabledReason()}>
-                {(reason) => <p data-verify-onboarding-disabled-reason="">{reason()}</p>}
-              </Show>
-            </div>
+            <Diagnosis />
           </Show>
         </Show>
         <div class="fv-layers">
@@ -361,7 +368,7 @@ export function FormalVerificationPanel(props: {
                           </For>
                         </div>
                       </Show>
-                      <Show when={!content.loading} fallback={<p>{tr("Loading…")}</p>}>
+                      <Show when={!artifact.loading} fallback={<p>{tr("Loading…")}</p>}>
                         <Show
                           when={content() != null}
                           fallback={<p>{tr("File unavailable or over 512 KiB.")}</p>}
@@ -425,7 +432,7 @@ export function FormalVerificationPanel(props: {
             </div>
           }
         >
-          <Show when={!content.loading} fallback={<p>{tr("Loading…")}</p>}>
+          <Show when={!artifact.loading} fallback={<p>{tr("Loading…")}</p>}>
             <Show
               when={map()?.screens.size ? map() : undefined}
               fallback={
@@ -545,12 +552,17 @@ export function FormalVerificationPanel(props: {
             keyed
             fallback={
               <Show
-                when={!props.connected && props.onboardingDisabledReason}
+                when={!props.connected}
                 fallback={
                   <p>{catalog.loading ? tr("Loading…") : tr("Verification unavailable.")}</p>
                 }
               >
-                <p data-verify-onboarding-disabled-reason="">{props.onboardingDisabledReason}</p>
+                <Show
+                  when={!threadId()}
+                  fallback={<p data-verify-onboarding-disabled-reason="">{disabledReason()}</p>}
+                >
+                  <Diagnosis />
+                </Show>
               </Show>
             }
           >

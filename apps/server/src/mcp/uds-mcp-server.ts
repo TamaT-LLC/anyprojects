@@ -852,7 +852,7 @@ export class UdsMcpServer {
 
           this.onToolActivity?.(grant.threadId);
           switch (toolName) {
-            case "get_verification_playbook":
+            case "get_verification_playbook": {
               if (!isPlaybookInput(rawArgs)) {
                 return {
                   id: req.id,
@@ -863,10 +863,12 @@ export class UdsMcpServer {
                   },
                 };
               }
+              const payload = { playbook: getVerificationPlaybook(rawArgs) };
               return {
                 id: req.id,
-                result: makeToolResult({ playbook: getVerificationPlaybook(rawArgs) }),
+                result: makeToolResult(this.attachCoordinatorNotifications(grant, payload), false),
               };
+            }
             default:
               return { id: req.id, result: await this.dispatchToolCall(grant, toolName, rawArgs) };
           }

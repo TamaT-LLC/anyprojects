@@ -149,3 +149,71 @@ it("Git 未接続なら設定へ移動できる", () => {
     panel.dispose();
   }
 });
+
+it("更新・リポジトリ変更・Worker 切替で Suspense に戻らず、対象変更時だけ選択を初期化する", async () => {
+  const start = vi.fn<StartVerificationOnboarding>();
+  const panel = mount(
+    { "biome.json": "first config", "Proof.lean": "second proof" },
+    {
+      catalog: partial,
+      secondCatalog: {
+        ...empty,
+        hasHarness: true,
+        lean: [{ id: "proof", title: "Proof", sourcePath: "Proof.lean" }],
+      },
+      start,
+    },
+  );
+  const selected = (layer: string) => panel.find("data-verify-layer", layer)?.["aria-pressed"];
+  const loading = () => {
+    expect(panel.fallbacks()).toBe(0);
+    expect(panel.find("aria-label", "Refresh")?.disabled).toBe(true);
+    expect(panel.text()).toContain("Loading…");
+  };
+  try {
+    await vi.waitFor(() => expect(panel.text()).toContain("first config"));
+    expect(selected("boundaries")).toBe(true);
+    panel.find("data-verify-layer", "tla")?.onClick();
+    panel.find("aria-label", "Refresh")?.onClick();
+    loading();
+    await vi.waitFor(() => expect(selected("tla")).toBe(true));
+    panel.repository("other");
+    loading();
+    await vi.waitFor(() => expect(panel.text()).toContain("second proof"));
+    expect(selected("lean")).toBe(true);
+    expect(panel.text()).not.toContain("first config");
+    panel.find("data-verify-diagnose-all", "")?.onClick();
+    expect(start).toHaveBeenCalledWith({
+      catalog: expect.objectContaining({ repoId: "other", boundaries: [] }),
+      layer: undefined,
+    });
+    panel.repository("r");
+    loading();
+    await vi.waitFor(() => expect(panel.text()).toContain("first config"));
+    panel.source("w");
+    loading();
+    await vi.waitFor(() => expect(panel.find("data-verify-switch-main", "")).toBeDefined());
+    panel.find("data-verify-switch-main", "")?.onClick();
+    loading();
+    await vi.waitFor(() => expect(panel.text()).toContain("first config"));
+    expect(panel.fallbacks()).toBe(0);
+  } finally {
+    panel.dispose();
+  }
+});
+
+it("未接続なら診断を無効にし、接続と同期を待つ理由を表示する", () => {
+  const start = vi.fn();
+  const panel = mount({}, { connected: false, start });
+  try {
+    const button = panel.find("data-verify-diagnose-all", "");
+    expect(button?.disabled).toBe(true);
+    expect(panel.find("data-verify-onboarding-disabled-reason", "")).toBeDefined();
+    expect(panel.text()).toContain("Wait for the workspace to connect and finish syncing.");
+    button?.onClick();
+    expect(start).not.toHaveBeenCalled();
+    expect(panel.fallbacks()).toBe(0);
+  } finally {
+    panel.dispose();
+  }
+});

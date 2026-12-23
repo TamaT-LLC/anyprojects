@@ -25,6 +25,10 @@ const fit = {
   ui: "UI Map と Bombadil は画面遷移や操作の組み合わせによる表示崩れ・操作不能を調べる。Web UI がなければ見送る。",
 };
 
+const statechartSetup = `tools/statechart/statechart は一般のリポジトリには標準搭載されない。まず既存の検証・生成スクリプトと README を確認し、利用できればその手順を優先する。
+新たに同梱する場合は、上流の cursor/plugins でコミットを固定し、pstack/skills/statechart/scripts/ 一式を取得する。出典と MIT ライセンスを残し、tools/statechart/ に配置する。
+以下の実行例では入力を実際のパス・定理名に置き換え、--out に新規の一時ディレクトリを指定する。検査器や生成器が使えなければ out/* を未検証と明記し、CI 等で成功するまで生成済みとして扱わない。`;
+
 const guides = {
   boundaries: {
     tools: "@tamat-llc/depgraph、Biome、Oxlint",
@@ -34,13 +38,17 @@ biome.json（または biome.jsonc）で境界を、apps/web/.oxlintrc.json ま�
   },
   tla: {
     tools: "Java、TLC、tools/statechart",
-    steps: `verification/tla/<model>/ に <Model>.tla、<Model>.cfg、<Model>.view.mjs を置く。実装の状態と操作を Init / Next に対応付け、有限の小さな範囲で競合・中断・再試行を探索する。
-.cfg に不変条件を列挙し、終端以外のデッドロック検出を有効にする。TLC と statechart で out/chart.mmd と out/report.md を生成する。状態数・遷移数と ## Rules that hold を保持し、再生成差分を検査する。`,
+    steps: `${statechartSetup}
+Java と TLC は mise または JAVA と TLA2TOOLS で解決できるか確認する。
+verification/tla/<model>/ に <Model>.tla、<Model>.cfg、<Model>.view.mjs を置く。実装の状態と操作を Init / Next に対応付け、有限の小さな範囲で競合・中断・再試行を探索する。
+.cfg に不変条件を列挙し、終端以外のデッドロック検出を有効にする。tools/statechart/statechart Model.tla --config Model.cfg --view Model.view.mjs --out TMP を実行し、終了コード 0 を確認してから out/chart.mmd と out/report.md に反映する。状態数・遷移数と ## Rules that hold を保持し、再生成差分を検査する。`,
   },
   lean: {
     tools: "Lean 4、tools/statechart",
-    steps: `verification/lean/ に <Module>.lean と <Module>.view.mjs を置く。実装と同じ入力範囲・境界値を定義し、明示した前提から主定理を補題に分けて証明する。
-全宣言の sorry と非標準公理を監査する。statechart で out/<module>/{lemmas.mmd,proof.mmd,report.md} を生成し、File 行が元の .lean ファイルを指すことと再生成差分を検査する。`,
+    steps: `${statechartSetup}
+Lean 4 は LEAN_SYSROOT、PATH または mise で必要な版を解決できるか確認する。
+verification/lean/ に <Module>.lean と <Module>.view.mjs を置く。実装と同じ入力範囲・境界値を定義し、明示した前提から主定理を補題に分けて証明する。
+全宣言の sorry と非標準公理を監査する。tools/statechart/statechart Module.lean THEOREM --view Module.view.mjs --out TMP を実行し、終了コード 0 を確認してから out/<module>/{lemmas.mmd,proof.mmd,report.md} に反映する。File 行が元の .lean ファイルを指すことと再生成差分を検査する。`,
   },
   ui: {
     tools: "Bombadil、Chromium",

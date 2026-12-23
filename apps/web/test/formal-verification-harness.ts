@@ -1,8 +1,11 @@
 import { resolve } from "node:path";
+import type { FormalVerificationCatalog } from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { mapIndex } from "../src/ui-map.js";
 import type { StartVerificationOnboarding } from "../src/verification-onboarding.js";
+
+type TestCatalog = Omit<FormalVerificationCatalog, "repoId" | "source">;
 
 export async function buildVerificationPanel() {
   const webRoot = resolve(import.meta.dirname, "..");
@@ -72,6 +75,7 @@ export async function buildVerificationPanel() {
           }
           if (id === entryId) {
             return `
+              import { Suspense } from "solid-js";
               import { render, createComponent, createElement } from "virtual:fv-universal";
               import { FormalVerificationPanel } from ${JSON.stringify(resolve(webRoot, "src/components/FormalVerificationPanel.tsx"))};
               import { setLocalePreference } from ${JSON.stringify(resolve(webRoot, "src/i18n/index.ts"))};
@@ -87,21 +91,32 @@ export async function buildVerificationPanel() {
                   titleJa: "機能一覧",
                 }];
                 const catalog = options.catalog ?? { hasHarness: true, tla: [], lean: [], boundaries: [], ui };
-                const dispose = render(() => createComponent(FormalVerificationPanel, {
-                  repositories: options.noRepo ? [] : [{ id: "r" }],
-                  workers: [{ repoId: "r", threadId: "w", title: "Test" }],
-                  onStartOnboarding: options.start,
-                  onOpenSettings: options.settings,
-                  onboardingDisabledReason: options.reason,
-                  connected: true,
-                  request: async (target, path) => path
-                    ? { t: "verificationArtifact", path, content: files[path] }
-                    : { t: "verificationCatalog", catalog: {...catalog, ...target, source: target.threadId ? "worker" : "main"} },
+                let fallbacks = 0;
+                const repos = options.secondCatalog ? ["r", "other"] : ["r"];
+                const dispose = render(() => createComponent(Suspense, {
+                  get fallback() { fallbacks++; return "Suspense fallback"; },
+                  get children() {
+                    return createComponent(FormalVerificationPanel, {
+                      repositories: options.noRepo ? [] : repos.map(id => ({id, rootPath: "/" + id})),
+                      workers: [{ repoId: "r", threadId: "w", title: "Test" }],
+                      onStartOnboarding: options.start,
+                      onOpenSettings: options.settings,
+                      onboardingDisabledReason: options.reason,
+                      connected: options.connected ?? true,
+                      request: async (target, path) => {
+                        if (path) return { t: "verificationArtifact", path, content: files[path] };
+                        const data = target.repoId === "other" ? options.secondCatalog : catalog;
+                        return { t: "verificationCatalog", catalog: {...data, ...target, source: target.threadId ? "worker" : "main"} };
+                      },
+                    });
+                  },
                 }), root);
                 const text = n => n.text + n.children.map(text).join("");
                 const nodes = n => [n, ...n.children.flatMap(nodes)];
                 return {
                   dispose,
+                  fallbacks: () => fallbacks,
+                  repository: value => nodes(root).find(n => "data-verification-repository" in n.props).props.onChange({currentTarget:{value}}),
                   setLocalePreference,
                   text: () => text(root),
                   find: (attr, value) => nodes(root).find(n => n.props[attr] === value)?.props,
@@ -135,10 +150,9 @@ export async function buildVerificationPanel() {
         start?: StartVerificationOnboarding;
         settings?: () => void;
         reason?: string | undefined;
-        catalog?: Omit<
-          import("@anyprojects/contracts").FormalVerificationCatalog,
-          "repoId" | "source"
-        >;
+        catalog?: TestCatalog;
+        secondCatalog?: TestCatalog;
+        connected?: boolean;
       },
     ) => {
       find: (
@@ -146,6 +160,8 @@ export async function buildVerificationPanel() {
         value: string,
       ) => { onClick: () => void; disabled?: boolean; "aria-pressed"?: boolean } | undefined;
       source: (value: string) => void;
+      repository: (value: string) => void;
+      fallbacks: () => number;
       dispose: () => void;
       text: () => string;
       documents: () => void;

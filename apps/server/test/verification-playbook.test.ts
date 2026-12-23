@@ -33,6 +33,12 @@ it.each(VERIFICATION_PLAYBOOK_LAYERS)(
       lean: ["Lean 4", "<Module>.lean", "proof.mmd", "非標準公理"],
       ui: ["Bombadil", "Chromium", "harness-server.mjs", "verification/feature-map", "UI screens"],
     };
+    if (layer === "tla" || layer === "lean") {
+      expect(text).toContain("pstack/skills/statechart/scripts/");
+      expect(text).toContain("tools/statechart/statechart");
+      expect(text).toContain("--out TMP");
+      expect(text).toContain("out/* を未検証");
+    }
     for (const term of [
       ...terms[layer],
       "Step 0",
