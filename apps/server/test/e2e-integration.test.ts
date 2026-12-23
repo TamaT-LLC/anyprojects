@@ -71,6 +71,15 @@ function sendUpdate(sessionId, update) {
 
 function requestPermission(sessionId, toolName, scenario = "") {
   const id = nextServerReqId++;
+  const toolCallId = "tc-" + id;
+  let rawInput = { cmd: scenario ? "sudo id " + "x".repeat(scenario === "long" ? 4100 : 550) : "echo ok" };
+  if (scenario.startsWith("split-")) {
+    sendUpdate(sessionId, {
+      sessionUpdate: "tool_call", toolCallId, title: "Run bash", kind: "execute",
+      rawInput: { command: "sudo id" },
+    });
+    rawInput = scenario === "split-omitted" ? undefined : scenario === "split-empty" ? {} : "";
+  }
   send({
     jsonrpc: "2.0",
     id,
@@ -78,16 +87,16 @@ function requestPermission(sessionId, toolName, scenario = "") {
     params: {
       sessionId,
       toolCall: {
-        toolCallId: "tc-" + id,
+        toolCallId,
         title: "Run " + toolName,
         kind: "execute",
-        rawInput: { cmd: scenario ? "sudo id " + "x".repeat(scenario === "long" ? 4100 : 550) : "echo ok" },
+        rawInput,
       },
       options: [
         ...(scenario ? [{ optionId: "always", name: "Always", kind: "allow_always" }] : []),
         ...(scenario === "always" ? [] : scenario === "missing-kind" ? [{ optionId: "unknown", name: "Unknown" }]
           : [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }]),
-        { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+        { optionId: scenario === "duplicate" ? "always" : "reject_once", name: "Reject once", kind: "reject_once" },
       ],
     },
   });
@@ -167,8 +176,10 @@ rl.on("line", async (line) => {
       });
     }
 
-    if (promptText.includes("SCENARIO:PRIVILEGED")) {
-      for (const scenario of ["always", "missing-kind", "long", "once"]) await requestPermission(sessionId, "bash", scenario);
+    const split = promptText.match(/SCENARIO:(split-omitted|split-empty|split-string|duplicate)/);
+    if (split || promptText.includes("SCENARIO:PRIVILEGED")) {
+      const scenarios = split ? [split[1]] : ["always", "missing-kind", "long", "once"];
+      for (const scenario of scenarios) await requestPermission(sessionId, "bash", scenario);
       activePromptRpcId = null;
       send({jsonrpc:"2.0", id:msg.id, result:{stopReason:"end_turn"}});
       return;
@@ -407,6 +418,112 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       }
     }
   });
+
+  it("auto_trusted でも分割通知の実効入力を表示して特権要求を個別承認に回す", async () => {
+    const dir = makeTempDir("ap-split-");
+    const mock = writeMockAcpScript(dir, join(dir, "acp.log"));
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: { codex: { engine: "codex", command: process.execPath, args: [mock] } },
+    });
+    activeServers.push(server);
+    const queue = server.commandQueue;
+    const status = (id: string) => queue.getState().turns[id]?.status;
+    await queue.enqueueClientCommand("start", {
+      type: "StartChat",
+      threadId: "c",
+      turnId: "start",
+      userMessageId: "u",
+      engine: "codex",
+      text: "hello",
+    });
+    await expect.poll(() => status("start"), { timeout: 8000 }).toBe("completed");
+    await queue.enqueueClientCommand("mode", {
+      type: "UpdateThreadPermissionMode",
+      projectId: CHAT_SCOPE,
+      threadId: "c",
+      permissionMode: "auto_trusted",
+    });
+    for (const turnId of ["split-omitted", "split-empty", "split-string"]) {
+      await queue.enqueueClientCommand(turnId, {
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "c",
+        turnId,
+        userMessageId: `u-${turnId}`,
+        text: `SCENARIO:${turnId}`,
+      });
+      const pending = () => server.mainDb.listPendingPermissions()[0]?.permission;
+      await expect
+        .poll(() => !!pending() || status(turnId) === "completed", { timeout: 8000 })
+        .toBe(true);
+      const permission = pending();
+      assert.exists(permission);
+      expect(permission).toMatchObject({
+        turnId,
+        privileged: true,
+        status: "pending",
+        inputSummary: 'Run bash: {"command":"sudo id"}',
+      });
+      await queue.enqueueClientCommand(`deny-${turnId}`, {
+        type: "ResolvePermission",
+        projectId: CHAT_SCOPE,
+        permissionId: permission.id,
+        decision: "denied",
+      });
+      await expect.poll(() => status(turnId), { timeout: 8000 }).toBe("completed");
+    }
+  });
+
+  it.each(["chat", "coordinator"])(
+    "重複 optionId の特権要求は %s の拒否経路でキャンセルする",
+    async (role) => {
+      const dir = makeTempDir("ap-duplicate-");
+      const logPath = join(dir, "acp.log");
+      const mock = writeMockAcpScript(dir, logPath);
+      const server = await startAnyProjectsServer({
+        dataDir: join(dir, "data"),
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [mock] } },
+      });
+      activeServers.push(server);
+      const queue = server.commandQueue;
+      const prompt = { threadId: "c", turnId: "t", userMessageId: "u", text: "SCENARIO:duplicate" };
+      if (role === "coordinator") {
+        await queue.enqueueClientCommand("create", {
+          type: "CreateProject",
+          projectId: "p",
+          primaryThreadId: "c",
+          name: "Test",
+          defaultCoordinatorEngine: "claude",
+        });
+        await queue.enqueueClientCommand("prompt", {
+          type: "SendPrompt",
+          projectId: "p",
+          ...prompt,
+        });
+      } else {
+        await queue.enqueueClientCommand("prompt", {
+          type: "StartChat",
+          engine: "claude",
+          ...prompt,
+        });
+      }
+      await expect
+        .poll(() => queue.getState().turns.t?.status, { timeout: 8000 })
+        .toBe("completed");
+      expect(server.mainDb.listPendingPermissions()).toHaveLength(0);
+      const replies = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((item) => item.event === "permission_reply");
+      expect(replies.map((item) => item.result.outcome)).toEqual([{ outcome: "cancelled" }]);
+    },
+  );
 
   it("特権要求を一回だけ許可し、長すぎる入力、恒久許可、監督者による承認を拒む", async () => {
     const dir = makeTempDir("ap-priv-");

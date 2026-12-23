@@ -1251,7 +1251,11 @@ function scanPrivilege(source: string, depth: number): boolean {
     let quotedDelimiter = false;
     let hereInput: string | undefined;
     const onShellInput = () => {
-      if (hereInput !== undefined) return scanPrivilege(hereInput, level + 1);
+      if (hereInput !== undefined) {
+        const input = hereInput;
+        hereInput = undefined;
+        return scanPrivilege(input, level + 1);
+      }
       if (heredoc?.connected) heredoc.shell = true;
       return false;
     };
@@ -1324,8 +1328,11 @@ function scanPrivilege(source: string, depth: number): boolean {
       if (";&|\n()".includes(ch) || groupBrace) {
         flush();
         if (privilegedWords(words, level, onShellInput)) return true;
-        // 本文は改行後に一度だけ解析する。| と |& だけが入力を後段へ渡す。
-        if (heredoc && (ch !== "|" || next === "|")) heredoc.connected = false;
+        // | と |& の間だけ未検査の here-string と heredoc の接続を保つ。
+        if (ch !== "|" || next === "|") {
+          hereInput = undefined;
+          if (heredoc) heredoc.connected = false;
+        }
         if (ch === "|" && (next === "|" || next === "&")) pos++;
         if (heredoc && ch === "\n") {
           const start = pos;
@@ -1350,9 +1357,9 @@ function scanPrivilege(source: string, depth: number): boolean {
           if (heredoc.shell && scanPrivilege(hereInput, level + 1)) return true;
           heredoc = undefined;
           quotedDelimiter = false;
+          hereInput = undefined;
         }
         words = [];
-        hereInput = undefined;
         if (ch === "(" && scan(level + 1, ")")) return true;
         continue;
       }

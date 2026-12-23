@@ -105,6 +105,111 @@ async function initFakeSession(options?: {
   return { sub, client, events };
 }
 
+describe("AcpSessionClient session/request_permission", () => {
+  it("セッションと toolCallId が一致する場合だけ先行入力を補い、要求の非空入力を優先する", async () => {
+    const { sub, client, events } = await initFakeSession();
+    const notify = (sessionId: string, sessionUpdate: string, rawInput: unknown) =>
+      sub.sendFromAgent({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate, toolCallId: "tc", rawInput } },
+      });
+    const request = (id: string, toolCall: Record<string, unknown>) => {
+      sub.sendFromAgent({
+        jsonrpc: "2.0",
+        id,
+        method: "session/request_permission",
+        params: { sessionId: "sess-1", toolCall, options: [] },
+      });
+      const event = events.at(-1);
+      expect(event?.type).toBe("PermissionRequested");
+      client.resolvePermission(id, { decision: "denied" });
+      return event?.type === "PermissionRequested" ? event.rawInput : undefined;
+    };
+    const input = { command: "sudo id" };
+    notify("sess-1", "tool_call", {});
+    notify("sess-1", "tool_call_update", input);
+    notify("sess-1", "tool_call_update", " ");
+    notify("sess-2", "tool_call", { command: "echo unrelated" });
+    expect(request("1", { toolCallId: "tc" })).toEqual(input);
+    expect(request("2", { toolCallId: "tc", rawInput: "" })).toEqual(input);
+    expect(request("3", { toolCallId: "tc", rawInput: { command: "ls" } })).toEqual({
+      command: "ls",
+    });
+    expect(request("4", { toolCallId: "other" })).toBeUndefined();
+    expect(request("tc", {})).toBeUndefined();
+    sub.closeProcess();
+  });
+
+  it("補完した入力を別のツール名と組み合わせて内蔵 MCP へ昇格させない", async () => {
+    const { sub, client, events } = await initFakeSession();
+    const sessionId = "sess-1";
+    const toolCallId = "tc";
+    const rawInput = { ServerName: "anyprojects", command: "sudo id" };
+    sub.sendFromAgent({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: { sessionUpdate: "tool_call", toolCallId, name: "bash", rawInput },
+      },
+    });
+    sub.sendFromAgent({
+      jsonrpc: "2.0",
+      id: "perm",
+      method: "session/request_permission",
+      params: { sessionId, toolCall: { toolCallId, name: "call_mcp_tool" }, options: [] },
+    });
+    expect(events.at(-1)).toMatchObject({
+      type: "PermissionRequested",
+      rawInput,
+      hasExplicitToolName: false,
+    });
+    expect(events.at(-1)).not.toHaveProperty("mcpServer");
+    client.resolvePermission("perm", { decision: "denied" });
+    sub.closeProcess();
+  });
+
+  it("重複 optionId は拒否・許可・明示選択・内蔵 MCP の全経路でキャンセルする", async () => {
+    const { sub, client } = await initFakeSession();
+    const request = (id: string, name: string, optionId = "shared") =>
+      sub.sendFromAgent({
+        jsonrpc: "2.0",
+        id,
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess-1",
+          toolCall: { toolCallId: id, name },
+          options: [
+            { kind: "allow_always", optionId },
+            { kind: "reject_once", optionId },
+          ],
+        },
+      });
+    const cancelled = (id: string) =>
+      expect(JSON.parse(sub.agentStdinLines.at(-1) ?? "{}")).toEqual({
+        jsonrpc: "2.0",
+        id,
+        result: { outcome: { outcome: "cancelled" } },
+      });
+    for (const [id, response] of [
+      ["deny", { decision: "denied" }],
+      ["approve", { decision: "approved" }],
+      ["explicit", { outcome: "selected", optionId: "shared" }],
+    ] as const) {
+      request(id, "bash");
+      expect(client.resolvePermission(id, response)).toBe(true);
+      cancelled(id);
+    }
+    request("internal", "mcp__anyprojects__read_shared_context");
+    cancelled("internal");
+    request("empty", "bash", "");
+    expect(client.resolvePermission("empty", { decision: "approved" })).toBe(true);
+    cancelled("empty");
+    sub.closeProcess();
+  });
+});
+
 describe("AcpSessionClient elicitation/create & $/cancel_request", () => {
   it("restarts the full inactivity timer only after both permission and sync form resolve", async () => {
     const { sub, client } = await initFakeSession();
