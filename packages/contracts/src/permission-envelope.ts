@@ -1236,7 +1236,8 @@ function scanPrivilege(source: string, depth: number): boolean {
 
   // 入れ子の置換は同じカーソルで走査する。引用中の区切りは外側のコマンドを分割しない。
   let pos = 0;
-  function scan(level: number, end = ""): boolean {
+  type Heredoc = { delimiter: string; quoted: boolean; shell: boolean };
+  function scan(level: number, end = "", hereInput?: string, heredoc?: Heredoc): boolean {
     if (level > MAX_COMMAND_DEPTH) {
       const rest = source.slice(pos);
       pos = source.length;
@@ -1247,23 +1248,34 @@ function scanPrivilege(source: string, depth: number): boolean {
     let quoted = "";
     let started = false;
     let redirect = "";
-    let heredoc: { delimiter: string; connected: boolean; shell: boolean } | undefined;
+    let useInput = true;
+    // 上書きされた heredoc も本文は宣言順に読み、標準入力には最後の指定だけを使う。
+    const pending: Heredoc[] = [];
     let quotedDelimiter = false;
-    let hereInput: string | undefined;
+    let piped = hereInput !== undefined || heredoc !== undefined;
     const onShellInput = () => {
       if (hereInput !== undefined) {
         const input = hereInput;
         hereInput = undefined;
-        return scanPrivilege(input, level + 1);
+        if (scanPrivilege(input, level + 1)) return true;
       }
-      if (heredoc?.connected) heredoc.shell = true;
+      if (heredoc) heredoc.shell = true;
       return false;
     };
     const flush = () => {
       if (!started) return;
-      if (redirect === "<<") heredoc = { delimiter: word, connected: true, shell: false };
-      else if (redirect === "<<<") hereInput = word;
-      else if (!redirect) words.push(word);
+      if (redirect === "<<") {
+        const doc = { delimiter: word, quoted: quotedDelimiter, shell: false };
+        pending.push(doc);
+        if (useInput) {
+          hereInput = undefined;
+          heredoc = doc;
+        }
+        quotedDelimiter = false;
+      } else if (redirect === "<<<" && useInput) {
+        heredoc = undefined;
+        hereInput = word;
+      } else if (!redirect) words.push(word);
       redirect = "";
       word = "";
       started = false;
@@ -1310,12 +1322,16 @@ function scanPrivilege(source: string, depth: number): boolean {
         continue;
       }
       if (ch === "<" || ch === ">") {
-        if (/^\d+$/.test(word)) {
+        const numbered = /^\d+$/.test(word);
+        const stdin = !numbered || /^0+$/.test(word);
+        if (numbered) {
           started = false;
           word = "";
         }
         flush();
         redirect = ch;
+        // 別 FD は標準入力を上書きしない。入力が未確定なら <&3 等に備え従来どおり検査する。
+        useInput = stdin || (hereInput === undefined && !heredoc);
         if (next === ch || next === "&" || next === "|") redirect += source.charAt(pos++);
         if (redirect === "<<" && source[pos] === "<") {
           pos++;
@@ -1328,39 +1344,54 @@ function scanPrivilege(source: string, depth: number): boolean {
       if (";&|\n()".includes(ch) || groupBrace) {
         flush();
         if (privilegedWords(words, level, onShellInput)) return true;
-        // | と |& の間だけ未検査の here-string と heredoc の接続を保つ。
-        if (ch !== "|" || next === "|") {
+        // パイプ先の先頭コマンドまで改行とグループ開始をまたぐ。サブシェルには入力を渡し切る。
+        const awaitingCommand = piped && words.length === 0;
+        if (
+          ch === "(" &&
+          scan(
+            level + 1,
+            ")",
+            awaitingCommand ? hereInput : undefined,
+            awaitingCommand ? heredoc : undefined,
+          )
+        )
+          return true;
+        piped = (ch === "|" && next !== "|") || (awaitingCommand && (ch === "\n" || ch === "{"));
+        if (!piped) {
           hereInput = undefined;
-          if (heredoc) heredoc.connected = false;
+          heredoc = undefined;
         }
         if (ch === "|" && (next === "|" || next === "&")) pos++;
-        if (heredoc && ch === "\n") {
+        words = [];
+        if (ch !== "\n") continue;
+        for (const doc of pending) {
           const start = pos;
+          let body: string | undefined;
           while (pos < source.length) {
             const newline = source.indexOf("\n", pos);
             const stop = newline < 0 ? source.length : newline;
-            if (source.slice(pos, stop).replace(/^\t+/, "") === heredoc.delimiter) {
-              hereInput = source.slice(start, pos);
+            if (source.slice(pos, stop).replace(/^\t+/, "") === doc.delimiter) {
+              body = source.slice(start, pos);
               pos = stop + 1;
               break;
             }
             pos = stop + 1;
           }
-          hereInput ??= source.slice(start);
+          body ??= source.slice(start);
           // 引用されていない終端語なら、データ用 heredoc でも置換は実行される。
           if (
-            !quotedDelimiter &&
-            /\$\(|`/.test(hereInput) &&
-            scanPrivilege(`"${hereInput.replaceAll('"', '\\"')}"`, level + 1)
+            !doc.quoted &&
+            /\$\(|`/.test(body) &&
+            scanPrivilege(`"${body.replaceAll('"', '\\"')}"`, level + 1)
           )
             return true;
-          if (heredoc.shell && scanPrivilege(hereInput, level + 1)) return true;
-          heredoc = undefined;
-          quotedDelimiter = false;
-          hereInput = undefined;
+          if (doc.shell && scanPrivilege(body, level + 1)) return true;
+          if (doc === heredoc) {
+            hereInput = body;
+            heredoc = undefined;
+          }
         }
-        words = [];
-        if (ch === "(" && scan(level + 1, ")")) return true;
+        pending.length = 0;
         continue;
       }
       if (/\s/.test(ch)) {
