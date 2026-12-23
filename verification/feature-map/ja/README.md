@@ -103,6 +103,8 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 
 プロジェクト詳細（モバイルは作業）から検証（`#tab-verify`）を開く。検出後はヘッダーのショートカットも表示される。変更の検証結果カードから「形式仕様」でも開ける。リポジトリまたは Worker を選び、TLA+、Lean 4、UI と機能マップ、境界を切り替える。拡大画面で図の拡大や遷移の確認ができる。Escape で閉じる。英語表示時のタブ、ショートカット、パネル、対象選択欄のセレクタは `[role="tab"][aria-label="Verify"]`、`button[aria-label="Verify"]`、`section[aria-label="Formal verification"]`、`select[aria-label="Verification source"]`。拡大画面、ズーム、遷移選択のセレクタは `dialog[aria-label="Formal verification viewer"][open]`、`button[aria-label="Zoom in"]`、`select[aria-label="Inspect transitions"]`。
 
+全体診断は `[data-verify-diagnose-all]`、個別診断は 0 件の `[data-verify-layer]` を選び `[data-verify-propose-layer]` で依頼する。Coordinator に送った依頼文と層別件数を確認する。送信できない理由は `[data-verify-onboarding-disabled-reason]` に表示される。Worker 表示では `[data-verify-switch-main]` で戻る。Git 未接続なら `[data-verify-open-settings]` から設定を開き、`[data-settings-open-verify]` で戻る。
+
 ## 画面マップ
 
 検証は次の2表を読み取る。画面名は一意にし、遷移元と遷移先にも同じ名前を使う。文書はこのディレクトリのファイル名で指定する。検査項目は Bombadil のエクスポート名で、実行結果を表すものではない。未登録の場合はハイフン（`-`）を使う。
@@ -125,7 +127,7 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | プロジェクト詳細 | Tasks | Tasks で作業一覧を開く | [data-task-board-view] | task-board.md | exercisesTaskBoardTab |
 | プロジェクト詳細 | Context | Context で共有資料を開く | #ap-right[data-panel="context"] | shared-context.md | exercisesSharedContextProposals |
 | プロジェクト詳細 | 変更 | 変更で差分を確認する | #ap-right[data-panel="diff"] | diff-and-pr.md | exercisesDiffAndPrTab |
-| プロジェクト詳細 | 検証 | 検証設定のあるプロジェクトで検証を選ぶ | #ap-right[data-panel="verify"] | README.md | - |
+| プロジェクト詳細 | 検証 | 検証から導入する層の診断を依頼する | #ap-right[data-panel="verify"] | README.md | exercisesVerificationOnboarding |
 | プロジェクト詳細 | 設定 | 設定と状態を開く | #ap-right[data-panel="settings"] | README.md | - |
 
 ### 画面遷移

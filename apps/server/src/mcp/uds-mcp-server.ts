@@ -78,6 +78,7 @@ import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.j
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
 import { ensurePrivateDir } from "../security/private-dir.js";
 import { isControlKeyName, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
+import { getVerificationPlaybook, isPlaybookInput } from "../verification/playbook.js";
 
 const JSONRPC_INVALID_REQUEST = -32600;
 const JSONRPC_METHOD_NOT_FOUND = -32601;
@@ -850,8 +851,27 @@ export class UdsMcpServer {
           }
 
           this.onToolActivity?.(grant.threadId);
-          const result = await this.dispatchToolCall(grant, toolName, rawArgs);
-          return { id: req.id, result };
+          switch (toolName) {
+            case "get_verification_playbook": {
+              if (!isPlaybookInput(rawArgs)) {
+                return {
+                  id: req.id,
+                  error: {
+                    code: JSONRPC_INVALID_PARAMS,
+                    message:
+                      "Expected phase assess or implement and a valid layer (required for implement)",
+                  },
+                };
+              }
+              const payload = { playbook: getVerificationPlaybook(rawArgs) };
+              return {
+                id: req.id,
+                result: makeToolResult(this.attachCoordinatorNotifications(grant, payload), false),
+              };
+            }
+            default:
+              return { id: req.id, result: await this.dispatchToolCall(grant, toolName, rawArgs) };
+          }
         }
 
         default: {

@@ -5,11 +5,13 @@ import type {
 } from "@anyprojects/contracts";
 import { Maximize2, RefreshCw, X } from "lucide";
 import {
+  createEffect,
   createMemo,
   createResource,
   createSignal,
   createUniqueId,
   For,
+  on,
   onCleanup,
   onMount,
   Show,
@@ -17,6 +19,7 @@ import {
 import { locale, t as tr } from "../i18n/index.js";
 import { decodeLabel, parseDiagram } from "../mermaid-diagram.js";
 import { buildUiMap, japaneseReport, localizedTitle, mapIndex } from "../ui-map.js";
+import type { StartVerificationOnboarding, VerificationLayer } from "../verification-onboarding.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
 import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
@@ -34,7 +37,38 @@ const layers = {
     return tr("Boundaries");
   },
 };
-const keys = Object.keys(layers) as (keyof typeof layers)[];
+const keys = Object.keys(layers) as VerificationLayer[];
+const guidance = {
+  boundaries: () => ({
+    title: tr("Catch unwanted dependencies"),
+    body: tr(
+      "Flag imports that cross module boundaries or create cycles. Useful when parts of an app should stay independent. Skip this for a single script.",
+    ),
+    effort: tr("Low effort · Start with one import rule."),
+  }),
+  tla: () => ({
+    title: tr("Catch failures caused by timing"),
+    body: tr(
+      "Explore how retries and overlapping tasks can cause duplicate work or a deadlock. Skip this if operations always run in order.",
+    ),
+    effort: tr("Moderate effort · Model one workflow and the order of its steps."),
+  }),
+  lean: () => ({
+    title: tr("Prove a rule holds for every input"),
+    body: tr(
+      "Prove that a calculation or conversion always preserves a critical rule, even at the limits. Skip this if there’s no such rule to prove.",
+    ),
+    effort: tr("Higher effort · Define the assumptions and write a proof."),
+  }),
+  ui: () => ({
+    title: tr("Find broken paths through the app"),
+    body: tr(
+      "Try different sequences of clicks to find missing controls or screens that get stuck. Skip this if there’s no web interface.",
+    ),
+    effort: tr("Moderate effort · Set up a test site and map one user journey."),
+  }),
+};
+
 function views(item: VerificationItem | undefined, lemma: boolean) {
   const chart = lemma
     ? item?.lemmasChartPath
@@ -55,11 +89,14 @@ export function FormalVerificationPanel(props: {
   connected: boolean;
   repositories: readonly ProjectRepository[];
   workers: readonly { threadId: string; repoId: string; title: string }[];
+  onStartOnboarding?: StartVerificationOnboarding | undefined;
+  onboardingDisabledReason?: string | undefined;
+  onOpenSettings?: (() => void) | undefined;
   onDetected: (() => void) | undefined;
 }) {
   const [repo, setRepo] = createSignal("");
   const [worker, setWorker] = createSignal("");
-  const [layer, setLayer] = createSignal<keyof typeof layers>("tla");
+  const [layer, setLayer] = createSignal<VerificationLayer>();
   const [screen, setScreen] = createSignal("");
   const [documents, setDocuments] = createSignal(false);
   const [model, setModel] = createSignal("");
@@ -82,9 +119,34 @@ export function FormalVerificationPanel(props: {
     if (reply?.t !== "verificationCatalog") return null;
     return reply.catalog;
   });
-  const current = createMemo(() => (!target() || catalog.loading ? undefined : catalog()));
-  const active = () =>
-    current()?.[layer()].length ? layer() : (keys.find((k) => current()?.[k].length) ?? "tla");
+  const current = createMemo(() => {
+    // 読み込み中にリソースを読むと外側の Suspense がダイアログごと置き換える。
+    if (!target() || catalog.loading) return undefined;
+    const cat = catalog();
+    return cat && cat.repoId === repoId() && cat.threadId === threadId() ? cat : undefined;
+  });
+  createEffect(
+    on([repoId, threadId], () => {
+      setLayer(undefined);
+      setScreen("");
+      setDocuments(false);
+      select("");
+    }),
+  );
+  const active = () => layer() ?? keys.find((k) => current()?.[k].length) ?? "boundaries";
+  const guide = createMemo(() => guidance[active()]());
+  const disabledReason = () =>
+    props.onboardingDisabledReason ||
+    (!props.connected
+      ? tr("Wait for the workspace to connect and finish syncing.")
+      : !props.onStartOnboarding
+        ? tr("No Coordinator is available for this project.")
+        : undefined);
+  function start(cat: FormalVerificationCatalog, focus?: VerificationLayer) {
+    if (disabledReason() || threadId() || cat !== current()) return;
+    setExpanded(false);
+    props.onStartOnboarding?.({ catalog: cat, layer: focus });
+  }
   const items = () => current()?.[active()] ?? [];
   const index = createMemo(() =>
     active() === "ui" ? items().find((i) => i.reportPath === mapIndex) : undefined,
@@ -92,7 +154,7 @@ export function FormalVerificationPanel(props: {
   const item = createMemo(() => items().find((m) => m.id === model()) ?? index() ?? items()[0]);
   const tabs = createMemo(() => views(item(), lemma() && !!item()?.lemmasChartPath));
   const view = () => (tabs().has(mode()) ? mode() : (tabs().keys().next().value ?? ""));
-  const [content] = createResource(
+  const [artifact] = createResource(
     () => {
       const path = tabs().get(view()),
         t = target();
@@ -103,29 +165,54 @@ export function FormalVerificationPanel(props: {
       return reply?.t === "verificationArtifact" && reply.path === path ? reply.content : null;
     },
   );
+  const content = createMemo(() => (!target() || artifact.loading ? undefined : artifact()));
   const map = createMemo(() =>
-    index() === item() && index() && !content.loading && content()
-      ? buildUiMap(content() ?? "", items())
-      : undefined,
+    index() === item() && index() && content() ? buildUiMap(content() ?? "", items()) : undefined,
   );
   function select(id: string) {
     setModel(id);
     setMode("");
     setLemma(false);
   }
+  function Diagnosis() {
+    return (
+      <div data-verify-onboarding-callout="" class="fv-callout">
+        <button
+          type="button"
+          data-verify-diagnose-all=""
+          disabled={!!disabledReason()}
+          onClick={() => {
+            const cat = current();
+            if (cat) start(cat);
+          }}
+        >
+          {tr("Diagnose & recommend layers")}
+        </button>
+        <Show when={disabledReason()}>
+          {(reason) => <p data-verify-onboarding-disabled-reason="">{reason()}</p>}
+        </Show>
+      </div>
+    );
+  }
   function body(cat: FormalVerificationCatalog) {
     if (cat.hasHarness) props.onDetected?.();
     return (
-      <Show
-        when={cat.hasHarness}
-        fallback={
-          <p>
-            {tr(
-              "No verification harness configured. Add verification/ or boundary rules to this repository.",
-            )}
-          </p>
-        }
-      >
+      <>
+        <Show when={keys.some((k) => !cat[k].length)}>
+          <Show
+            when={!threadId()}
+            fallback={
+              <div class="fv-guide">
+                <p>{tr("Switch from this Worker to the repository to request a diagnosis.")}</p>
+                <button type="button" data-verify-switch-main="" onClick={() => setWorker("")}>
+                  {tr("Switch to Repository (main)")}
+                </button>
+              </div>
+            }
+          >
+            <Diagnosis />
+          </Show>
+        </Show>
         <div class="fv-layers">
           <For each={keys}>
             {(k) => (
@@ -133,7 +220,7 @@ export function FormalVerificationPanel(props: {
                 type="button"
                 title={layers[k]}
                 aria-label={`${layers[k]} (${cat[k].length})`}
-                disabled={!cat[k].length}
+                data-verify-layer={k}
                 aria-pressed={active() === k}
                 onClick={() => {
                   setScreen("");
@@ -147,6 +234,34 @@ export function FormalVerificationPanel(props: {
             )}
           </For>
         </div>
+        <Show
+          when={items().length}
+          fallback={
+            <section class="fv-guide" data-verify-guide={active()}>
+              <h4>{guide().title}</h4>
+              <p>{guide().body}</p>
+              <p class="fv-effort">{guide().effort}</p>
+              <Show when={!threadId()}>
+                <button
+                  type="button"
+                  data-verify-propose-layer={active()}
+                  disabled={!!disabledReason()}
+                  onClick={() => start(cat, active())}
+                >
+                  {tr("Check if this layer fits")}
+                </button>
+              </Show>
+            </section>
+          }
+        >
+          {populated()}
+        </Show>
+      </>
+    );
+  }
+  function populated() {
+    return (
+      <>
         <Show when={index()}>
           <div class="fv-row fv-views">
             <button
@@ -253,7 +368,7 @@ export function FormalVerificationPanel(props: {
                           </For>
                         </div>
                       </Show>
-                      <Show when={!content.loading} fallback={<p>{tr("Loading…")}</p>}>
+                      <Show when={!artifact.loading} fallback={<p>{tr("Loading…")}</p>}>
                         <Show
                           when={content() != null}
                           fallback={<p>{tr("File unavailable or over 512 KiB.")}</p>}
@@ -317,7 +432,7 @@ export function FormalVerificationPanel(props: {
             </div>
           }
         >
-          <Show when={!content.loading} fallback={<p>{tr("Loading…")}</p>}>
+          <Show when={!artifact.loading} fallback={<p>{tr("Loading…")}</p>}>
             <Show
               when={map()?.screens.size ? map() : undefined}
               fallback={
@@ -346,79 +461,113 @@ export function FormalVerificationPanel(props: {
             </Show>
           </Show>
         </Show>
-      </Show>
+      </>
     );
   }
   function panel() {
     return (
       <section aria-label={tr("Formal verification")} class="fv">
-        <div class="fv-row fv-tools">
-          <Show when={props.repositories.length > 1}>
-            <select
-              data-verification-repository=""
-              aria-label={tr("Repository")}
-              value={repoId()}
-              onChange={(e) => {
-                setRepo(e.currentTarget.value);
-                setWorker("");
-              }}
-            >
-              <For each={props.repositories}>
-                {(r) => <option value={r.id}>{r.rootPath}</option>}
-              </For>
-            </select>
-          </Show>
-          <select
-            aria-label={tr("Verification source")}
-            value={threadId() ?? ""}
-            onChange={(e) => setWorker(e.currentTarget.value)}
-          >
-            <option value="">{tr("Repository (main)")}</option>
-            <For each={workers()}>
-              {(w) => (
-                <option value={w.threadId} selected={threadId() === w.threadId}>
-                  {tr("Worker: {p0}", { p0: w.title })}
-                </option>
-              )}
-            </For>
-          </select>
-          <button
-            type="button"
-            aria-label={tr("Refresh")}
-            title={tr("Refresh")}
-            disabled={!target() || catalog.loading}
-            onClick={() => void refetch()}
-          >
-            <Icon name={RefreshCw} size={17} />
-          </button>
-          <button
-            type="button"
-            aria-label={expanded() ? tr("Close") : tr("Expand")}
-            title={expanded() ? tr("Close") : tr("Expand")}
-            onClick={(e) => {
-              if (expanded()) e.currentTarget.closest("dialog")?.close();
-              else setExpanded(true);
-            }}
-          >
-            <Show when={expanded()} fallback={<Icon name={Maximize2} size={17} />}>
-              <Icon name={X} size={18} />
-            </Show>
-          </button>
-        </div>
         <Show
-          when={current()}
-          keyed
+          when={repoId()}
           fallback={
-            <p>
-              {catalog.loading
-                ? tr("Loading…")
-                : !repoId()
-                  ? tr("No repository connected.")
-                  : tr("Verification unavailable.")}
-            </p>
+            <section class="fv-guide">
+              <h4>{tr("Connect a Git repository")}</h4>
+              <p>
+                {tr(
+                  "Verify shows the checks in a connected Git repository and helps you choose new ones. Local folders alone can’t be checked here.",
+                )}
+              </p>
+              <Show when={props.onOpenSettings}>
+                {(open) => (
+                  <button
+                    type="button"
+                    data-verify-open-settings=""
+                    onClick={() => {
+                      setExpanded(false);
+                      open()();
+                    }}
+                  >
+                    {tr("Open Settings")}
+                  </button>
+                )}
+              </Show>
+            </section>
           }
         >
-          {body}
+          <div class="fv-row fv-tools">
+            <Show when={props.repositories.length > 1}>
+              <select
+                data-verification-repository=""
+                aria-label={tr("Repository")}
+                value={repoId()}
+                onChange={(e) => {
+                  setRepo(e.currentTarget.value);
+                  setWorker("");
+                }}
+              >
+                <For each={props.repositories}>
+                  {(r) => <option value={r.id}>{r.rootPath}</option>}
+                </For>
+              </select>
+            </Show>
+            <select
+              aria-label={tr("Verification source")}
+              value={threadId() ?? ""}
+              onChange={(e) => setWorker(e.currentTarget.value)}
+            >
+              <option value="">{tr("Repository (main)")}</option>
+              <For each={workers()}>
+                {(w) => (
+                  <option value={w.threadId} selected={threadId() === w.threadId}>
+                    {tr("Worker: {p0}", { p0: w.title })}
+                  </option>
+                )}
+              </For>
+            </select>
+            <button
+              type="button"
+              aria-label={tr("Refresh")}
+              title={tr("Refresh")}
+              disabled={!target() || catalog.loading}
+              onClick={() => void refetch()}
+            >
+              <Icon name={RefreshCw} size={17} />
+            </button>
+            <button
+              type="button"
+              aria-label={expanded() ? tr("Close") : tr("Expand")}
+              title={expanded() ? tr("Close") : tr("Expand")}
+              onClick={(e) => {
+                if (expanded()) e.currentTarget.closest("dialog")?.close();
+                else setExpanded(true);
+              }}
+            >
+              <Show when={expanded()} fallback={<Icon name={Maximize2} size={17} />}>
+                <Icon name={X} size={18} />
+              </Show>
+            </button>
+          </div>
+          <Show
+            when={current()}
+            keyed
+            fallback={
+              <Show
+                when={!props.connected}
+                fallback={
+                  <p>{catalog.loading ? tr("Loading…") : tr("Verification unavailable.")}</p>
+                }
+              >
+                <Show
+                  when={!threadId()}
+                  fallback={<p data-verify-onboarding-disabled-reason="">{disabledReason()}</p>}
+                >
+                  <Diagnosis />
+                </Show>
+              </Show>
+            }
+          >
+            {body}
+          </Show>
         </Show>
       </section>
     );

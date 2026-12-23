@@ -101,6 +101,8 @@ Web、モバイル、macOS のトレイと通知は `system` を既定に OS・�
 
 右ペインの Verify とモバイルの Work から Depgraph、TLA+、Lean 4、Bombadil と UI Map を開く。状態遷移図と証明木は SVG で描画し、拡大画面でズームとパンを提供する。
 
+Verify は検出件数が 0 件の層も選択できる。リポジトリ表示から全層または未導入の層について、現在の件数と対象名を添えて Coordinator に読み取り専用の診断を依頼する。Worker の起動やファイル変更は人の確認を待つ。Worker 表示ではリポジトリに切り替えてから依頼する。設定から Verify を開ける。Git 未接続時は設定へ案内する。
+
 ---
 
 ## 3. 段階的実装ロードマップと完了条件（Definition of Done）

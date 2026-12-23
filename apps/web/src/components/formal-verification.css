@@ -200,6 +200,42 @@
   border-radius: 0;
   font-size: 12px;
 }
+.fv-guide,
+.fv-callout {
+  display: grid;
+  gap: 10px;
+  line-height: 1.65;
+}
+.fv-guide {
+  padding: 16px;
+  background: #111b28;
+  border: 1px solid #2b3a4e;
+  border-radius: 12px;
+  max-width: 64ch;
+}
+.fv-guide h4 {
+  color: #edf5ff;
+  font-size: 15px;
+  font-weight: 600;
+}
+.fv-effort,
+.fv-callout p {
+  color: #a9bed5;
+  font-size: 12px;
+}
+.fv-guide button,
+.fv-callout button {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px;
+  color: #a9dcff;
+  border-color: #345779;
+}
+.fv-callout button {
+  background: #14324b;
+  color: #d1edff;
+  border-color: #396993;
+}
 .fv button:focus-visible,
 .fv select:focus-visible {
   outline: 2px solid #85ceff;
@@ -397,4 +433,10 @@
     background: #131c28;
     align-self: start;
   }
+}
+
+.fv-callout button:enabled:hover,
+.fv-guide button:enabled:hover {
+  background: #214d71;
+  border-color: #65b6f4;
 }

@@ -101,6 +101,8 @@ Web, mobile, macOS tray, and notifications default to `system` and follow OS or 
 
 Open Depgraph, TLA+, Lean 4, Bombadil, and UI Map from Verify in the right pane or Work on mobile. Render state diagrams and proof trees in SVG with zoom and pan in the expanded view.
 
+Verify keeps all four tabs accessible, even with zero results. From the repository view, request a read-only proposal from the Coordinator for all layers or an empty layer. The prompt includes the repository name and live counts. The Coordinator asks before starting Workers or making changes. Switch back from Worker views to request a diagnosis. Settings links to Verify and helps connect a Git repository.
+
 ---
 
 ## 3. Implementation roadmap and definition of done

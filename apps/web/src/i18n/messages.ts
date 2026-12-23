@@ -567,7 +567,47 @@ export const en = {
   "Verification diagram": "Verification diagram",
   Fit: "Fit",
   "Clean · Standard axioms": "Clean · Standard axioms",
-  "No repository connected.": "No repository connected.",
+  "Diagnose & recommend layers": "Diagnose & recommend layers",
+  "Check if this layer fits": "Check if this layer fits",
+  "Switch to Repository (main)": "Switch to Repository (main)",
+  "Switch from this Worker to the repository to request a diagnosis.":
+    "Switch from this Worker to the repository to request a diagnosis.",
+  "Open Verify guide →": "Open Verify guide →",
+  "Open Settings": "Open Settings",
+  "Connect a Git repository": "Connect a Git repository",
+  "Verify shows the checks in a connected Git repository and helps you choose new ones. Local folders alone can’t be checked here.":
+    "Verify shows the checks in a connected Git repository and helps you choose new ones. Local folders alone can’t be checked here.",
+  "Catch unwanted dependencies": "Catch unwanted dependencies",
+  "Flag imports that cross module boundaries or create cycles. Useful when parts of an app should stay independent. Skip this for a single script.":
+    "Flag imports that cross module boundaries or create cycles. Useful when parts of an app should stay independent. Skip this for a single script.",
+  "Low effort · Start with one import rule.": "Low effort · Start with one import rule.",
+  "Catch failures caused by timing": "Catch failures caused by timing",
+  "Explore how retries and overlapping tasks can cause duplicate work or a deadlock. Skip this if operations always run in order.":
+    "Explore how retries and overlapping tasks can cause duplicate work or a deadlock. Skip this if operations always run in order.",
+  "Moderate effort · Model one workflow and the order of its steps.":
+    "Moderate effort · Model one workflow and the order of its steps.",
+  "Prove a rule holds for every input": "Prove a rule holds for every input",
+  "Prove that a calculation or conversion always preserves a critical rule, even at the limits. Skip this if there’s no such rule to prove.":
+    "Prove that a calculation or conversion always preserves a critical rule, even at the limits. Skip this if there’s no such rule to prove.",
+  "Higher effort · Define the assumptions and write a proof.":
+    "Higher effort · Define the assumptions and write a proof.",
+  "Find broken paths through the app": "Find broken paths through the app",
+  "Try different sequences of clicks to find missing controls or screens that get stuck. Skip this if there’s no web interface.":
+    "Try different sequences of clicks to find missing controls or screens that get stuck. Skip this if there’s no web interface.",
+  "Moderate effort · Set up a test site and map one user journey.":
+    "Moderate effort · Set up a test site and map one user journey.",
+  "Wait for the workspace to connect and finish syncing.":
+    "Wait for the workspace to connect and finish syncing.",
+  "You don’t have permission to send prompts.": "You don’t have permission to send prompts.",
+  "New requests are paused during the update.": "New requests are paused during the update.",
+  "No Coordinator is available for this project.": "No Coordinator is available for this project.",
+  "The Coordinator is busy. Wait for it to finish.":
+    "The Coordinator is busy. Wait for it to finish.",
+  "Answer the Coordinator’s question first.": "Answer the Coordinator’s question first.",
+  "Recommend verification layers for {p0}.": "Recommend verification layers for {p0}.",
+  "Check whether {p0} fits {p1}.": "Check whether {p0} fits {p1}.",
+  "Use {p0} to analyze and propose only. Do not change files or start Workers.":
+    "Use {p0} to analyze and propose only. Do not change files or start Workers.",
   "Verification unavailable.": "Verification unavailable.",
   "Formal verification viewer": "Formal verification viewer",
   Map: "Map",
@@ -577,8 +617,6 @@ export const en = {
   "Browse documents": "Browse documents",
   "Wrap lines": "Wrap lines",
   "{p0} states · {p1} steps": "{p0} states · {p1} steps",
-  "No verification harness configured. Add verification/ or boundary rules to this repository.":
-    "No verification harness configured. Add verification/ or boundary rules to this repository.",
   Diagram: "Diagram",
   Report: "Report",
   Source: "Source",
@@ -2541,7 +2579,50 @@ export const ja = {
   "Verification diagram": "検証図",
   Fit: "全体表示",
   "Clean · Standard axioms": "問題なし · 標準公理",
-  "No repository connected.": "リポジトリが接続されていません。",
+  "Diagnose & recommend layers": "このリポジトリに合う検証レイヤーを診断・提案する",
+  "Check if this layer fits": "このレイヤーが合うか調べてもらう",
+  "Switch to Repository (main)": "Repository (main) に切り替える",
+  "Switch from this Worker to the repository to request a diagnosis.":
+    "診断を依頼するには、Worker からリポジトリに切り替えてください。",
+  "Open Verify guide →": "Verify ガイドを開く →",
+  "Open Settings": "設定を開く",
+  "Connect a Git repository": "Git リポジトリを接続",
+  "Verify shows the checks in a connected Git repository and helps you choose new ones. Local folders alone can’t be checked here.":
+    "Verify では、接続した Git リポジトリの検証内容を確認し、新しく導入する検証を選べます。ローカルフォルダだけでは利用できません。",
+  "Catch unwanted dependencies": "意図しない依存を見つける",
+  "Flag imports that cross module boundaries or create cycles. Useful when parts of an app should stay independent. Skip this for a single script.":
+    "独立させたい機能同士の参照や、循環する依存を検出します。複数の機能を分けて保ちたいときに向いています。単独のスクリプトなら見送れます。",
+  "Low effort · Start with one import rule.":
+    "手軽に始められます。まずは参照のルールを1つ決めます。",
+  "Catch failures caused by timing": "処理の順序で起きる不具合を見つける",
+  "Explore how retries and overlapping tasks can cause duplicate work or a deadlock. Skip this if operations always run in order.":
+    "再試行や並行処理が重なると、二重実行や処理の停止が起きないかを調べます。常に順番どおりに動く処理なら見送れます。",
+  "Moderate effort · Model one workflow and the order of its steps.":
+    "準備は中程度です。1つの処理の流れと状態の変化を整理します。",
+  "Prove a rule holds for every input": "すべての入力でルールが成り立つか証明する",
+  "Prove that a calculation or conversion always preserves a critical rule, even at the limits. Skip this if there’s no such rule to prove.":
+    "計算や変換が、極端な値でも重要な条件を守ることを証明します。必ず守るべき条件がない場合は見送れます。",
+  "Higher effort · Define the assumptions and write a proof.":
+    "じっくり取り組む層です。前提を定義し、証明を書きます。",
+  "Find broken paths through the app": "画面操作の行き止まりを見つける",
+  "Try different sequences of clicks to find missing controls or screens that get stuck. Skip this if there’s no web interface.":
+    "さまざまな順序で操作して、ボタンが消えたり画面が進まなくなったりする不具合を探します。Web 画面がなければ見送れます。",
+  "Moderate effort · Set up a test site and map one user journey.":
+    "準備は中程度です。テスト用のサイトを用意し、操作の流れを1つ整理します。",
+  "Wait for the workspace to connect and finish syncing.":
+    "接続と同期が完了するまでお待ちください。",
+  "You don’t have permission to send prompts.":
+    "この端末にはメッセージを送信する権限がありません。",
+  "New requests are paused during the update.": "更新中のため、新しい依頼は一時停止しています。",
+  "No Coordinator is available for this project.":
+    "このプロジェクトには利用可能な Coordinator がいません。",
+  "The Coordinator is busy. Wait for it to finish.":
+    "Coordinator が処理中です。完了までお待ちください。",
+  "Answer the Coordinator’s question first.": "先に Coordinator の質問に回答してください。",
+  "Recommend verification layers for {p0}.": "{p0} に合う検証レイヤーを提案してください。",
+  "Check whether {p0} fits {p1}.": "{p1} に {p0} が合うか調べてください。",
+  "Use {p0} to analyze and propose only. Do not change files or start Workers.":
+    "{p0} を参照し、分析と提案だけを行ってください。ファイル変更や Worker の起動はしないでください。",
   "Verification unavailable.": "検証を利用できません。",
   "Formal verification viewer": "形式検証ビューア",
   Map: "マップ",
@@ -2551,8 +2632,6 @@ export const ja = {
   "Browse documents": "文書を表示",
   "Wrap lines": "行を折り返す",
   "{p0} states · {p1} steps": "状態 {p0} 件 · ステップ {p1} 件",
-  "No verification harness configured. Add verification/ or boundary rules to this repository.":
-    "検証ハーネスが未設定です。リポジトリに verification/ または境界ルールを追加してください。",
   Diagram: "図",
   Report: "レポート",
   Source: "ソース",

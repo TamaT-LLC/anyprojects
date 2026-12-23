@@ -103,6 +103,8 @@ For manual checks, open `http://127.0.0.1:43199/?ws=ws://127.0.0.1:43199/ws`.
 
 Open Verify (`#tab-verify`) in project details or Work on mobile. The header shortcut appears after detection. You can also follow **Formal specs** from the evidence card in Changes. Select the repository or Worker, then TLA+, Lean 4, UI & Feature Map or Boundaries. Expand the viewer to zoom and inspect transitions. Close it with Escape. In English, check the tab, shortcut, panel and source selector with `[role="tab"][aria-label="Verify"]`, `button[aria-label="Verify"]`, `section[aria-label="Formal verification"]`, `select[aria-label="Verification source"]`. Check the expanded viewer, zoom and transition controls with `dialog[aria-label="Formal verification viewer"][open]`, `button[aria-label="Zoom in"]`, `select[aria-label="Inspect transitions"]`.
 
+Use `[data-verify-diagnose-all]` for a repository assessment or select an empty `[data-verify-layer]` and use `[data-verify-propose-layer]`. Check the Coordinator prompt and live counts. Look for `[data-verify-onboarding-disabled-reason]` when sending is unavailable. Return from a Worker with `[data-verify-switch-main]`. With no Git repository, follow `[data-verify-open-settings]` and return through `[data-settings-open-verify]`.
+
 ## UI Map
 
 Verify reads the two tables below. Use unique screen names and repeat them exactly at both ends of each transition. Documents are local filenames. Properties refer to Bombadil exports, not test results. A dash (`-`) indicates no link.
@@ -125,7 +127,7 @@ Verify reads the two tables below. Use unique screen names and repeat them exact
 | Project details | Tasks | Open Tasks to view the board | [data-task-board-view] | task-board.md | exercisesTaskBoardTab |
 | Project details | Context | Open Context to read shared documents | #ap-right[data-panel="context"] | shared-context.md | exercisesSharedContextProposals |
 | Project details | Changes | Open Changes to review the diff | #ap-right[data-panel="diff"] | diff-and-pr.md | exercisesDiffAndPrTab |
-| Project details | Verify | Select Verify in a project with a harness | #ap-right[data-panel="verify"] | README.md | - |
+| Project details | Verify | Request a layer assessment from Verify | #ap-right[data-panel="verify"] | README.md | exercisesVerificationOnboarding |
 | Project details | Settings | Open Settings & status | #ap-right[data-panel="settings"] | README.md | - |
 
 ### UI transitions
