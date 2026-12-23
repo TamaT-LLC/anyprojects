@@ -171,9 +171,9 @@ export class ReviewGuideService {
       signal.throwIfAborted();
       const guide = validateGuide(output, input);
       stage = "diff_unavailable";
-      await pinGuide(t, pool, source.outline, signal);
-      signal.throwIfAborted();
-      store.success(t, id, source.outline, guide);
+      await pinGuide(t, pool, source.outline, signal, () =>
+        store.success(t, id, source.outline, guide),
+      );
     } catch (error) {
       const failure = signal.aborted ? signal.reason : error;
       try {

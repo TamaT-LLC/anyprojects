@@ -4109,13 +4109,31 @@ export class WsGateway {
         const command = payload;
         const admit = () => {
           this.commandAdmissionGuard?.(command);
-          if (this.safeMode.active || !client.subscribed || client.projectId !== command.projectId)
+          if (
+            this.safeMode.active ||
+            this.clients.get(client.ws) !== client ||
+            client.ws.readyState !== WebSocket.OPEN ||
+            !client.subscribed ||
+            client.projectId !== command.projectId
+          )
             throw new CommandQueueError("INVALID_STATE", "Review guide unavailable");
         };
         admit();
         if (!this.reviewGuides)
           throw new CommandQueueError("UNSUPPORTED", "Review guides unavailable");
-        await this.reviewGuides.start(command, admit);
+        await this.reviewGuides.start(command, () => {
+          admit();
+          const ctx = client.authContext;
+          if (ctx.mode === "remote") {
+            // Git の照合中に失効・変更されたスコープをキャッシュから再利用しない。
+            this.deviceContextCache.delete(ctx.deviceId);
+            if (this.resolveActiveRemoteContext(ctx.deviceId)?.scope !== "full")
+              throw new CommandQueueError(
+                REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+                "Review guide unavailable",
+              );
+          }
+        });
         this.sendFrame(client.ws, {
           t: "command.ack",
           commandId,

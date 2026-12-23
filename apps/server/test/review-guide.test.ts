@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -521,8 +521,10 @@ it.skipIf(process.platform === "win32").each(["open", "merged"])(
     git("reflog", "expire", "--expire=now", "--all");
     git("gc", "--prune=now", "--quiet");
     expect(await localOutline(t, signal)).toEqual(outline);
-    await pinGuide(t, pool, outline, signal);
-    expect(git("rev-parse", `${ns}/saved/${reported}`)).toBe(reported);
+    await pinGuide(t, pool, outline, signal, () => true);
+    expect(git("for-each-ref", "--format=%(objectname)", `${ns}/saved/`).split("\n")).toContain(
+      reported,
+    );
   },
 );
 
@@ -632,5 +634,212 @@ it.skipIf(process.platform === "win32")(
     expect(calls[1]?.[0].at(-1)).toMatch(
       new RegExp(`^\\+${base}:refs/anyprojects/review-guides/.+/candidate-base$`),
     );
+  },
+);
+
+it.each(["detach", "closing", "revoked", "supervisor"])(
+  "remote 照合中に接続・権限が失われたら受理しない (%s)",
+  async (reason) => {
+    const db = new MainDb(":memory:");
+    const queue = await seed(db, temp());
+    const store = new ReviewGuideStore(db);
+    const begin = vi.spyOn(store, "begin");
+    const generate = vi.fn(async () => output({ id: "F1" }));
+    const service = new ReviewGuideService({
+      store,
+      pool: new RepoSemaphorePool(),
+      state: () => queue.getState(),
+      generate,
+      changed: () => {},
+    });
+    const start = vi.spyOn(service, "start");
+    const auth = { mode: "remote", deviceId: "d", deviceName: "phone", scope: "full" } as const;
+    db.insertDeviceToken({
+      id: auth.deviceId,
+      deviceName: auth.deviceName,
+      scope: auth.scope,
+      tokenHash: "hash",
+      tokenPrefix: "prefix",
+      createdAt: 1,
+      expiresAt: null,
+      lastUsedAt: null,
+      revokedAt: null,
+    });
+    const gateway = new WsGateway({
+      epoch: "guide",
+      mainDb: db,
+      commandQueue: queue,
+      port: 0,
+      reviewGuides: service,
+      remoteAuthenticator: {
+        authenticate: () => null,
+        isDeviceActive: (id) => db.isDeviceTokenActive(id),
+      },
+    });
+    const socket = Object.assign(new EventEmitter(), {
+      readyState: Number(WebSocket.OPEN),
+      bufferedAmount: 0,
+      send: vi.fn(),
+      close: vi.fn(),
+    });
+    const detach = gateway.attachExternalAuthenticatedClient(socket as unknown as WebSocket, auth);
+    const send = (frame: object) => socket.emit("message", Buffer.from(JSON.stringify(frame)));
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const remote = vi.spyOn(gitCommand, "execGit").mockImplementationOnce(async () => {
+      await waiting;
+      return { stdout: "https://github.com/a/b.git\n", stderr: "" };
+    });
+    try {
+      send({ t: "subscribe", projectId, liveThreads: [] });
+      send({ t: "command", commandId: "generate", payload: command });
+      await vi.waitFor(() =>
+        expect(remote).toHaveBeenCalledWith(["remote", "get-url", "origin"], expect.anything()),
+      );
+      if (reason === "detach") detach();
+      if (reason === "closing") socket.readyState = WebSocket.CLOSING;
+      if (reason === "revoked") db.revokeDeviceToken(auth.deviceId, Date.now());
+      if (reason === "supervisor")
+        db.writer
+          .prepare("UPDATE device_tokens SET scope='supervisor' WHERE id=?")
+          .run(auth.deviceId);
+      release();
+      await expect(start.mock.results[0]?.value).rejects.toMatchObject({
+        code:
+          reason === "detach" || reason === "closing" ? "INVALID_STATE" : "REMOTE_SCOPE_FORBIDDEN",
+      });
+      expect(begin).not.toHaveBeenCalled();
+      expect(generate).not.toHaveBeenCalled();
+      expect(service.activeCount).toBe(0);
+    } finally {
+      release();
+      detach();
+      await service.interrupt();
+      await gateway.close();
+      db.close();
+    }
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "refs/replace があっても PR 本来の履歴・一覧・保存済みパッチを使う",
+  async () => {
+    const { t, git, pool, head, base, signal } = fixture();
+    git("checkout", "-qb", "replacement", base);
+    writeFileSync(join(t.root, "end"), "local-only\n");
+    git("add", "end");
+    git("commit", "-qam", "local");
+    const replacement = git("rev-parse", "HEAD");
+    git("replace", head, replacement);
+    expect(git("show", `${head}:end`)).toBe("local-only");
+    const { outline } = await snapshot(t, pool, signal);
+    expect(outline.mergeBaseSha).toBe(base);
+    const end = outline.files.find((file) => file.path === "end");
+    if (!end) throw Error();
+    const input = await buildInput(
+      { outline, title: "PR", body: "" },
+      "ja",
+      async (file) => (await patchFor(t, outline, file, 32768, signal)).patch,
+    );
+    expect(input.prompt).toContain("+last");
+    expect(input.prompt).not.toContain("local-only");
+    git("replace", "-f", head, base);
+    expect(await localOutline(t, signal)).toEqual(outline);
+    expect((await patchFor(t, outline, end, 4096, signal)).patch).toContain("+last");
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "diff.suppressBlankEmpty が有効でも空行後の旧行・新行番号を検証する",
+  async () => {
+    const { t, git, signal } = fixture();
+    git("config", "diff.suppressBlankEmpty", "true");
+    writeFileSync(join(t.root, "end"), "\nold\n");
+    git("commit", "-qam", "before");
+    const before = git("rev-parse", "HEAD");
+    writeFileSync(join(t.root, "end"), "\nnew\n");
+    git("commit", "-qam", "after");
+    const rev = { ...revision, mergeBaseSha: before, headSha: git("rev-parse", "HEAD") };
+    const file: ReviewGuideFile = {
+      path: "end",
+      kind: "modified",
+      binary: false,
+      additions: 1,
+      deletions: 1,
+    };
+    const { patch } = await patchFor(t, rev, file, 4096, signal);
+    const input = await buildInput(
+      { outline: { ...rev, files: [file], countMismatch: false }, title: "PR", body: "" },
+      "ja",
+      async () => patch,
+    );
+    for (const side of ["old", "new"]) {
+      const ref = { id: "F1H1", side, line: 2 };
+      expect(validateGuide(output(ref), input).steps[0]?.refs[0]).toMatchObject(ref);
+    }
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "再生成の DB 更新成功後だけ旧 ref を回収し、失敗・中断では今回の ref だけを戻す",
+  async () => {
+    const { t, git, head, base, signal, pool } = fixture();
+    const saved = () =>
+      git("for-each-ref", "--format=%(refname) %(objectname)", "refs/anyprojects/review-guides")
+        .split("\n")
+        .filter((line) => line.includes("/saved/"))
+        .map((line) => line.split(" ")[1])
+        .sort();
+    const first = { ...revision, headSha: head, baseSha: base, mergeBaseSha: base };
+    await pinGuide(t, pool, first, signal, () => true);
+    const previous = [base, head].sort();
+    expect(saved()).toEqual(previous);
+    git("checkout", "-qb", "rewritten", base);
+    git("commit", "--allow-empty", "-qm", "force push");
+    const next = { ...first, headSha: git("rev-parse", "HEAD") };
+    const all = [...previous, next.headSha].sort();
+    for (const mode of ["stale", "throw"]) {
+      const persist = vi.fn(() => {
+        expect(saved()).toEqual(all);
+        if (mode === "throw") throw Error("db closed");
+        return false;
+      });
+      await expect(pinGuide(t, pool, next, signal, persist)).rejects.toThrow(
+        mode === "throw" ? "db closed" : "diff_unavailable",
+      );
+      expect(persist).toHaveBeenCalledOnce();
+      expect(saved()).toEqual(previous);
+    }
+    const controller = new AbortController();
+    const exec = vi.mocked(gitCommand.execGit);
+    const original = exec.getMockImplementation();
+    if (!original) throw Error();
+    const failed = vi.fn(() => true);
+    const newBase = { ...next, baseSha: "1".repeat(40) };
+    await expect(pinGuide(t, pool, newBase, signal, failed)).rejects.toThrow();
+    expect(failed).not.toHaveBeenCalled();
+    expect(saved()).toEqual(previous);
+    exec.mockImplementation(async (args, opts) => {
+      const result = await original(args, opts);
+      if (args[0] === "update-ref" && args.at(-1) === next.headSha) controller.abort();
+      return result;
+    });
+    const aborted = vi.fn(() => true);
+    await expect(pinGuide(t, pool, next, controller.signal, aborted)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(aborted).not.toHaveBeenCalled();
+    expect(saved()).toEqual(previous);
+    const other = { ...t, projectId: "other-project", repoId: "other-repo" };
+    await pinGuide(other, pool, first, signal, () => true);
+    await pinGuide(t, pool, next, signal, () => {
+      expect(saved()).toEqual([...all, ...previous].sort());
+      return true;
+    });
+    expect(saved()).toEqual([...previous, base, next.headSha].sort());
+    await pinGuide(other, pool, next, signal, () => true);
+    expect(saved()).toEqual([base, base, next.headSha, next.headSha].sort());
   },
 );

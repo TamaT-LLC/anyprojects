@@ -64,7 +64,12 @@ function options(t: Target, signal: AbortSignal) {
     signal,
     timeout: 60000,
     maxBuffer: 64 * 1024 * 1024,
-    env: { ...createIsolatedGitEnv(), GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" },
+    env: {
+      ...createIsolatedGitEnv(),
+      GIT_NO_REPLACE_OBJECTS: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      GH_PROMPT_DISABLED: "1",
+    },
   };
 }
 async function git(t: Target, signal: AbortSignal, ...args: string[]) {
@@ -271,19 +276,60 @@ export async function localOutline(
   return { ...rev, files, countMismatch: files.length !== Number(count) };
 }
 
-// 最新の fetch が移動しても、保存するガイドが参照する両端を GC から保護する。
+// 同じ Git ディレクトリと PR を使う別の登録先の ref は回収しない。
 export async function pinGuide(
   t: Target,
   pool: RepoSemaphorePool,
   rev: ReviewGuideRevision,
   signal: AbortSignal,
+  persist: () => boolean,
 ) {
   const lock = await resolvePhysicalRepoLockKey(t.root, t.repoId, { signal });
   return pool.runExclusive(
     lock,
     async () => {
-      for (const oid of new Set([rev.headSha, rev.baseSha, rev.mergeBaseSha]))
-        await git(t, signal, "update-ref", "--no-deref", `${namespace(t)}/saved/${oid}`, oid);
+      const owner = createHash("sha256")
+        .update(JSON.stringify([t.projectId, t.repoId]))
+        .digest("hex");
+      const prefix = `${namespace(t)}/saved/${owner}/`;
+      const refs = await git(
+        t,
+        signal,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        prefix,
+      );
+      const previous = new Set<string>();
+      for (const line of refs.split("\n")) {
+        const [oid, ref] = line.split(" ");
+        if (oid && sha.test(oid) && ref === prefix + oid) previous.add(oid);
+      }
+      const next = new Set([rev.headSha, rev.baseSha, rev.mergeBaseSha]);
+      const added: string[] = [];
+      let saved = false;
+      try {
+        for (const oid of next) {
+          signal.throwIfAborted();
+          if (previous.has(oid)) continue;
+          // 更新中に中断しても Git の終了を待ってからロールバックする。
+          added.push(oid);
+          await git(t, AbortSignal.timeout(5000), "update-ref", "--no-deref", prefix + oid, oid);
+        }
+        signal.throwIfAborted();
+        if (!persist()) unavailable();
+        saved = true;
+      } finally {
+        // DB の置換が確定するまでは前回成功分を残す。中断済みの signal は使わない。
+        const discard = saved ? [...previous].filter((oid) => !next.has(oid)) : added;
+        const cleanup = AbortSignal.timeout(5000);
+        for (const oid of discard) {
+          try {
+            await git(t, cleanup, "update-ref", "--no-deref", "-d", prefix + oid, oid);
+          } catch {
+            // 個別の削除失敗で他の回収を止めず、残った ref は次の保存成功時に再度回収する。
+          }
+        }
+      }
     },
     signal,
   );
@@ -308,6 +354,8 @@ export async function patchFor(
     ? [`${rev.mergeBaseSha}:${file.oldPath}`, `${rev.headSha}:${file.path}`, "--"]
     : [...filter, `${rev.mergeBaseSha}..${rev.headSha}`, "--", file.path];
   const args = [
+    "-c",
+    "diff.suppressBlankEmpty=false",
     "--literal-pathspecs",
     ...flags,
     "--no-renames",
