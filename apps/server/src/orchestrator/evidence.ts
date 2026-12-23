@@ -334,7 +334,8 @@ export function buildPermissionDecisionFromAcp(
   permission: Permission,
 ): Decision {
   const trustLevel: TrustLevel = permission.trustLevel ?? "trusted";
-  const riskLevel: DecisionRiskLevel = trustLevel === "untrusted" ? "high" : "medium";
+  const riskLevel: DecisionRiskLevel =
+    permission.privileged || trustLevel === "untrusted" ? "high" : "medium";
   const thread = state.threads[permission.threadId];
   const nodeIds = thread?.planNodeId ? [thread.planNodeId] : [];
   return {
@@ -346,7 +347,7 @@ export function buildPermissionDecisionFromAcp(
     trustLevel,
     sourceRefId: permission.id,
     riskLevel,
-    reason: permission.origin ?? "acp",
+    reason: permission.privileged ? "privileged_command" : (permission.origin ?? "acp"),
     question: `Approve ${permission.toolName} (${permission.toolKind})?`,
     options: [
       {
@@ -364,7 +365,7 @@ export function buildPermissionDecisionFromAcp(
         action: "deny",
       },
     ],
-    recommendedOptionId: trustLevel === "untrusted" ? null : "approve",
+    recommendedOptionId: permission.privileged || trustLevel === "untrusted" ? null : "approve",
     evidence: {
       summary: permission.inputSummary,
     },

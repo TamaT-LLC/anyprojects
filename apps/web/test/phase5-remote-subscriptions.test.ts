@@ -460,6 +460,13 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
       origin: "mcp_spawn_worker",
       subscriptionId: "sub-1",
     });
+    const mixed = partitionPendingPermissionsByTrust([
+      trustedPerm,
+      untrustedPerm,
+      makePermission({ privileged: true }),
+    ]);
+    expect(mixed.batchIds).toEqual(["p-trusted"]);
+    expect(mixed.privilegedCount).toBe(1);
     const partitioned = partitionPendingPermissionsByTrust([trustedPerm, untrustedPerm]);
     expect(partitioned.trusted.map((p) => p.id)).toEqual(["p-trusted"]);
     expect(partitioned.untrusted.map((p) => p.id)).toEqual(["p-untrusted"]);

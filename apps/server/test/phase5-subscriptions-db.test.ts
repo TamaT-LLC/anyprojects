@@ -566,7 +566,7 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
       },
     });
 
-    // Worker thread with a single trusted permission, resolved in the same batch.
+    // 同じ Worker に信頼済みの通常要求と特権要求が混在する。
     await ctx.queue.enqueue({
       source: "external",
       command: {
@@ -608,6 +608,23 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
       },
     });
 
+    await ctx.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RequestPermission",
+        projectId: "proj",
+        threadId: "worker-1",
+        turnId: "turn-trusted",
+        permissionId: "priv",
+        engineGeneration: 1,
+        acpRequestId: "acp-4",
+        toolName: "shell",
+        toolKind: "execute",
+        inputSummary: "sudo id",
+        trustLevel: "trusted",
+        privileged: true,
+      },
+    });
     // Reopen MainDb before resolving to verify SQLite round-trip of Phase 5 permission columns.
     ctx.db.close();
     const reopened = reopenQueue(ctx.dbPath);
@@ -622,6 +639,16 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
       origin: "mcp_spawn_worker",
       subscriptionId: "sub-ci",
     });
+    expect(orch.permissions["priv"]?.privileged).toBe(true);
+    expect(orch.permissions["perm-3"]?.privileged).toBeUndefined();
+    expect(orch.decisions["decision:perm:priv"]).toMatchObject({
+      reason: "privileged_command",
+      riskLevel: "high",
+      recommendedOptionId: null,
+    });
+    expect(reopened.db.readWorkspaceSnapshot("proj").state.permissions["priv"]?.privileged).toBe(
+      true,
+    );
     expect(orch.permissions["perm-3"]).toMatchObject({
       trustLevel: "trusted",
       origin: "mcp_fork_arena",
@@ -651,7 +678,7 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
       command: {
         type: "BatchResolvePermissions",
         projectId: "proj",
-        permissionIds: ["perm-1", "perm-2", "perm-3"],
+        permissionIds: ["perm-1", "perm-2", "perm-3", "priv"],
         decision: "approved",
       },
     });
@@ -666,7 +693,19 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
         .map((e) =>
           e.eventType === "ThreadStatusChanged" ? [e.payload.threadId, e.payload.status] : null,
         ),
-    ).toEqual([["worker-1", "running"]]);
+    ).toEqual([]);
+    expect(batch.state.permissions["priv"]?.status).toBe("pending");
+    const denied = await reopened.queue.enqueue({
+      source: "external",
+      command: {
+        type: "BatchResolvePermissions",
+        projectId: "proj",
+        permissionIds: ["priv"],
+        decision: "denied",
+      },
+    });
+    expect(denied.state.permissions["priv"]).toMatchObject({ status: "denied", privileged: true });
+    expect(denied.state.threads["worker-1"]?.status).toBe("running");
     expect(batch.state.permissions["perm-2"]?.status).toBe("pending");
     await reopened.queue.enqueue({
       source: "external",
@@ -1026,6 +1065,11 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
          VALUES ('legacy-sub', 'p1', 'github_pr', '{"source":"github_pr","repo":"acme/app","events":["opened"]}', NULL, 1, 1000)`,
       )
       .run();
+    legacy.exec(`
+      INSERT INTO threads VALUES ('t1','p1','worker','spawned','legacy','awaiting_permission','codex',1,NULL,1000,1000);
+      INSERT INTO turns VALUES ('turn1','t1',NULL,'user','trusted','streaming',NULL,NULL,NULL,NULL,NULL,1000,NULL);
+      INSERT INTO permissions VALUES ('perm','t1','turn1',1,'req','shell','execute','echo ok','pending',1000,NULL);
+    `);
     legacy.close();
 
     const db1 = new MainDb(dbPath);
@@ -1046,8 +1090,14 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
       ]),
     );
     expect(cols("permissions")).toEqual(
-      expect.arrayContaining(["trust_level", "origin", "subscription_id"]),
+      expect.arrayContaining(["trust_level", "origin", "subscription_id", "privileged"]),
     );
+    expect(db2.listPendingPermissions()[0]?.permission).toMatchObject({
+      id: "perm",
+      inputSummary: "echo ok",
+    });
+    expect(db2.listPendingPermissions()[0]?.permission.privileged).toBeUndefined();
+    expect(() => db2.writer.exec("UPDATE permissions SET privileged=2")).toThrow();
     expect(cols("coordinator_inbox")).toContain("summary");
     expect(db2.listSubscriptions("p1")).toEqual([
       expect.objectContaining({

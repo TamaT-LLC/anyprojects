@@ -63,6 +63,7 @@ import {
   normalizeToolCallDisplay,
   type PermissionMode,
   redactSecretElicitationContent,
+  requestsPrivilegeEscalation,
   resolveEffectivePermissionMode,
   resolveProjectRepairSettings,
   responseContainsFreeformInput,
@@ -944,6 +945,8 @@ function targetsProtectedFolder(
 }
 
 export function evaluatePermissionPolicy(params: {
+  readonly privileged?: boolean;
+  readonly title?: string;
   readonly permissionMode?: PermissionMode;
   readonly role: ThreadRole;
   readonly toolName: string;
@@ -985,6 +988,15 @@ export function evaluatePermissionPolicy(params: {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
     return "auto_allow";
   }
+
+  const privileged =
+    params.privileged ??
+    requestsPrivilegeEscalation(
+      params.rawInput,
+      params.toolKind === "execute" ? params.title : undefined,
+    );
+  if (privileged)
+    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
 
   if (params.role === "coordinator") {
     if (mcpServer !== undefined) {
@@ -1088,6 +1100,28 @@ export function evaluatePermissionPolicy(params: {
   }
 
   return "escalate";
+}
+
+// 確認画面では切り詰めず、方向制御文字や不可視の空白を明示する。
+export function privilegedInputSummary(
+  title: string,
+  rawInput: unknown,
+  server?: string,
+): string | null {
+  const input = typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput);
+  const includesTitle =
+    title === input ||
+    (rawInput !== null && typeof rawInput === "object" && Object.values(rawInput).includes(title));
+  const text = [server ? `[MCP: ${server}]` : "", includesTitle ? "" : title, input]
+    .filter(Boolean)
+    .join(": ");
+  if (text.length > 4000) return null;
+  const visible = text.replace(/[\p{Cc}\p{Cf}\p{Z}\p{Default_Ignorable_Code_Point}]/gu, (char) =>
+    char === " "
+      ? char
+      : `\\u{${char.codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0")}}`,
+  );
+  return visible.length <= 4000 ? visible : null;
 }
 
 export function formatPermissionInputSummary(
@@ -7834,6 +7868,10 @@ export class SessionManager {
           ...(event.mcpServer !== undefined ? { mcpServer: event.mcpServer } : {}),
           hasExplicitToolName,
         });
+        const privileged = requestsPrivilegeEscalation(
+          event.rawInput,
+          event.toolKind === "execute" ? event.title : undefined,
+        );
         let attachmentViolation = false;
         const store = this.wsGateway.attachments;
         const paths = extractCandidatePathsFromRawInput(event.rawInput).map((p) =>
@@ -7862,7 +7900,7 @@ export class SessionManager {
             !COORDINATOR_ALLOWED_TOOL_KINDS.has(event.toolKind);
           if (!attachmentViolation) {
             session.client.resolvePermission(event.requestId, {
-              decision: allowed ? "approved" : "denied",
+              decision: allowed && !privileged ? "approved" : "denied",
             });
             break;
           }
@@ -7906,6 +7944,7 @@ export class SessionManager {
         const policy = attachmentViolation
           ? "deny_coordinator"
           : evaluatePermissionPolicy({
+              privileged,
               secretsDir: join(this.dataDir, "secrets"),
               toolCwd: session.cwd,
               permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
@@ -7956,6 +7995,25 @@ export class SessionManager {
           break;
         }
 
+        const inputSummary = privileged
+          ? privilegedInputSummary(event.title, event.rawInput, resolvedMcpServer)
+          : formatPermissionInputSummary(event.title, event.rawInput, resolvedMcpServer);
+        if (
+          inputSummary === null ||
+          (privileged &&
+            (event.invalidPermissionOptions ||
+              (event.options.length > 0 &&
+                !event.options.some((option) => option.kind === "allow_once"))))
+        ) {
+          session.client.resolvePermission(event.requestId, { decision: "denied" });
+          console.warn(
+            "特権コマンドを拒否しました",
+            inputSummary === null
+              ? "確認できない長さです（上限 4,000 文字）"
+              : "今回だけの承認（allow_once）を確認できません",
+          );
+          break;
+        }
         const permissionId = this.nextId();
         this.pendingPermissions.set(permissionId, {
           permissionId,
@@ -7976,11 +8034,8 @@ export class SessionManager {
             acpRequestId: event.requestId,
             toolName: event.toolName,
             toolKind: event.toolKind,
-            inputSummary: formatPermissionInputSummary(
-              event.title,
-              event.rawInput,
-              resolvedMcpServer,
-            ),
+            inputSummary,
+            ...(privileged ? { privileged: true } : {}),
             trustLevel: activeTurnTrust,
             origin: "acp",
           },

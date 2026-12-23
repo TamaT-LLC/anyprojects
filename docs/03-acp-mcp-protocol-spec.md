@@ -142,6 +142,11 @@ Project Settings と Coordinator の Composer でプロジェクト既定値を�
 * `auto_trusted` は trusted の Worker / Chat で、外部通信や作業領域外の変更を含む禁止対象外のツールを自動許可する。
 * Compare では local / full のクライアントが `StartArena` の `permissionMode` で各候補の初期値を指定する。画面の初期値は `auto_trusted`。MCP の `fork_arena` や untrusted ターンからは指定できない。一括承認の対象は信頼済みの要求に限る。
 
+秘密領域と内蔵 MCP の判定後、申告されたツール種別にかかわらず、コマンド位置にある `sudo`、`sudoedit`、`doas`、`su`、`pkexec` を検査する。Coordinator と読み取り専用スレッドでは拒否し、その他は trusted の外部 MCP や計画の追加許可より優先して個別承認に回す。添付の読み取りでも自動承認しない。不可視文字を明示した入力が 4,000 文字を超える場合と、空でない選択肢から `allow_once` を確認できない場合は即時拒否する。パスワードを尋ねず、コマンドや標準入力にも書かない。
+
+* `Permission.privileged` は特権要求でのみ `true`。既存イベントの欠落は通常扱いとし、DB v17 では `permissions.privileged` の既定値を 0 とする。Decision は `privileged_command`、高リスク、推奨なし。ローカルか full に限って個別承認できる。supervisor は `ResolvePermission` で拒否できるが、`ResolveDecision` で解決できない。一括承認、モード変更を伴う承認、ロック画面の承認から除外する。一括拒否は可能。
+* 検査対象は文字列、引数列、`command`、`CommandLine`、`cmd`、`argv`、`executable` と引数。コマンドがない `execute` に限りタイトルも使う。引用、置換、既知のラッパーとシェル入力を解析し、16 KiB または入れ子 4 段を超える場合やオプションが不明な場合は対象語を保守的に検索する。引数を誤検出する場合があり、変数展開、別名、スクリプトの中身、ACP に届かない実行を網羅できない。
+
 Coordinator と readOnly スレッドの非読取ホスト操作は常に拒否する。外部 Subscription 等による untrusted ターンや信頼度未指定時には緩和せず、変更、実行、外部 MCP は承認に回す。内蔵 MCP の Worker 起動には §2 の承認規則が適用される。
 
 #### standard のファイル操作と承認要求

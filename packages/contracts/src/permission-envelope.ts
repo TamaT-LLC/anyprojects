@@ -1055,3 +1055,388 @@ export function inspectCommandForAutoWorktree(rawInput: unknown): WorktreeInspec
     return { safe: false, reason: "Invalid path" };
   return { safe: true, candidatePaths: [...new Set(paths)], ...(cwd ? { cwd } : {}) };
 }
+
+// 自動許可用の構文解析とは独立。認識できた特権実行を個別確認に回すためだけに使う。
+const PRIVILEGED_PROGRAMS = new Set(["sudo", "sudoedit", "doas", "su", "pkexec"]);
+const COMMAND_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+const CONTROL_WORDS = new Set([
+  "!",
+  "if",
+  "then",
+  "else",
+  "elif",
+  "while",
+  "until",
+  "do",
+  "coproc",
+]);
+const WRAPPER_ARGUMENTS = new Map<string, readonly string[]>([
+  ["env", ["-u", "--unset", "-C", "--chdir", "-a", "--argv0"]],
+  ["command", []],
+  ["exec", ["-a"]],
+  ["builtin", []],
+  ["nohup", []],
+  ["nice", ["-n", "--adjustment"]],
+  ["ionice", ["-c", "-n", "--class", "--classdata"]],
+  ["time", ["-f", "-o", "--format", "--output"]],
+  ["timeout", ["-s", "-k", "--signal", "--kill-after"]],
+  ["stdbuf", ["-i", "-o", "-e", "--input", "--output", "--error"]],
+  ["setsid", []],
+  ["caffeinate", ["-t", "-w"]],
+  ["xargs", ["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--max-args", "--max-procs"]],
+  ["watch", ["-n", "--interval"]],
+  ["unbuffer", []],
+  ["script", ["-T", "-I", "-O", "--log-out", "--log-in"]],
+]);
+const COMMAND_ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
+const MAX_COMMAND_DEPTH = 4;
+const MAX_COMMAND_BYTES = 16 * 1024;
+
+function exceedsCommandLimit(source: string): boolean {
+  return (
+    source.length > MAX_COMMAND_BYTES || new TextEncoder().encode(source).length > MAX_COMMAND_BYTES
+  );
+}
+
+function programName(word: string): string {
+  return word.slice(word.lastIndexOf("/") + 1);
+}
+
+function mayContainPrivilege(source: string): boolean {
+  return /\b(?:sudoedit|sudo|doas|su|pkexec)\b/.test(source.replace(/\\\n|['"\\]/g, ""));
+}
+
+// argv は引数の境界を保持し、シェルへ渡す箇所だけを再解析する。
+function privilegedWords(
+  words: readonly string[],
+  depth: number,
+  onShellInput?: () => boolean,
+): boolean {
+  const nested = (source: string) => scanPrivilege(source, depth + 1);
+  let i = 0;
+  while (i < words.length) {
+    const word = words[i++] ?? "";
+    if (COMMAND_ASSIGNMENT.test(word) || CONTROL_WORDS.has(word)) continue;
+    const name = programName(word);
+    if (PRIVILEGED_PROGRAMS.has(name)) return true;
+    if (name === "eval") return nested(words.slice(i).join(" "));
+    if (name === "find") {
+      for (; i < words.length; i++) {
+        if (!/^-((exec|ok)(dir)?)$/.test(words[i] ?? "")) continue;
+        const start = ++i;
+        while (i < words.length && words[i] !== ";" && words[i] !== "+") i++;
+        const args = words.slice(start, i);
+        if (
+          depth >= MAX_COMMAND_DEPTH
+            ? mayContainPrivilege(args.join(" "))
+            : privilegedWords(args, depth + 1)
+        )
+          return true;
+      }
+      return false;
+    }
+    const shell = COMMAND_SHELLS.has(name);
+    const values = WRAPPER_ARGUMENTS.get(name);
+    if (!shell && !values) return false;
+    let shellCommand = false;
+    let scriptFileSeen = false;
+    while (i < words.length) {
+      const flag = words[i] ?? "";
+      if (name === "env" && (flag === "-" || COMMAND_ASSIGNMENT.test(flag))) {
+        i++;
+        continue;
+      }
+      if (shell && /^[-+][A-Za-z]+$/.test(flag)) {
+        // -euo や -oc でも o/O ごとに次の語を消費してからコマンドを読む。
+        i++;
+        for (const option of flag) if (option === "o" || option === "O") i++;
+        // -c の後にも -o pipefail や -- が続くため、オプションの末尾まで待つ。
+        if (flag.includes("c")) shellCommand = true;
+        continue;
+      }
+      if (shell && flag === "-") {
+        i++;
+        break;
+      }
+      if (!flag.startsWith("-") || flag === "-") {
+        // GNU ではファイル名の後にもオプションを置ける。BSD では次の語が実行位置。
+        if (name !== "script" || scriptFileSeen) break;
+        scriptFileSeen = true;
+        i++;
+        continue;
+      }
+      i++;
+      if (flag === "--") break;
+      if (name === "command" && /^-[pVv]*[Vv]/.test(flag)) return false;
+      if (shell || name === "script") {
+        if (flag === "--command") return nested(words[i] ?? "");
+        if (flag.startsWith("--command=")) return nested(flag.slice("--command=".length));
+      }
+      if (name === "script" && /^-[a-zA-Z]*c$/.test(flag)) return nested(words[i] ?? "");
+      if (name === "script" && flag === "-t") {
+        // BSD の秒数だけを別引数として読み、GNU の省略可能な値とは区別する。
+        if (/^\d+(?:\.\d+)?$/.test(words[i] ?? "")) i++;
+        continue;
+      }
+      if (
+        name === "env" &&
+        (flag.startsWith("-S") || flag.startsWith("--split-string=") || flag === "--split-string")
+      ) {
+        const split =
+          flag === "-S" || flag === "--split-string"
+            ? words[i++]
+            : flag.replace(/^(?:-S|--split-string=)/, "");
+        return nested(["env", split, ...words.slice(i)].join(" "));
+      }
+      if (values?.includes(flag) || (shell && ["--init-file", "--rcfile"].includes(flag))) {
+        i++;
+        continue;
+      }
+      if (
+        /^-(?:\d+|[A-Za-z]+[0-9]+)$/.test(flag) ||
+        /^--?(?:ignore-environment|foreground|preserve-status|verbose)$/.test(flag)
+      )
+        continue;
+      if (
+        (name === "env" && /^-[iv0]+$/.test(flag)) ||
+        (name === "time" && /^-[apv]+$/.test(flag)) ||
+        (name === "unbuffer" && flag === "-p") ||
+        (name === "setsid" && /^-[cfw]+$/.test(flag)) ||
+        (name === "exec" && /^-[cl]+$/.test(flag)) ||
+        (name === "command" && flag === "-p") ||
+        (name === "caffeinate" && /^-[dimsu]+$/.test(flag)) ||
+        // xargs の任意引数は同じ語に連結される。次の語はコマンド候補のまま残す。
+        (name === "xargs" &&
+          (/^-[0rtpx]*[iel]/.test(flag) ||
+            /^--(?:replace|eof|max-lines)(?:=|$)/.test(flag) ||
+            /^-[0rtpx]+$/.test(flag))) ||
+        (name === "script" && /^-[qae]+$/.test(flag)) ||
+        (name === "stdbuf" && /^-[ioe].+/.test(flag))
+      )
+        continue;
+      // 未知のオプションで実行位置が曖昧なときは残りを保守的に扱う。
+      return words
+        .slice(i - 1)
+        .some(
+          (arg) =>
+            PRIVILEGED_PROGRAMS.has(programName(arg)) ||
+            (/\s|=/.test(arg) && mayContainPrivilege(arg)),
+        );
+    }
+    if (shellCommand) return nested(words[i] ?? "");
+    if (shell) return onShellInput?.() ?? false;
+    if (name === "timeout" || (name === "script" && !scriptFileSeen)) i++;
+    if (name === "watch") return nested(words.slice(i).join(" "));
+  }
+  return false;
+}
+
+function scanPrivilege(source: string, depth: number): boolean {
+  if (depth > MAX_COMMAND_DEPTH || exceedsCommandLimit(source)) return mayContainPrivilege(source);
+
+  // 入れ子の置換は同じカーソルで走査する。引用中の区切りは外側のコマンドを分割しない。
+  let pos = 0;
+  type Heredoc = { delimiter: string; quoted: boolean; shell: boolean };
+  function scan(level: number, end = "", hereInput?: string, heredoc?: Heredoc): boolean {
+    if (level > MAX_COMMAND_DEPTH) {
+      const rest = source.slice(pos);
+      pos = source.length;
+      return mayContainPrivilege(rest);
+    }
+    let words: string[] = [];
+    let word = "";
+    let quoted = "";
+    let started = false;
+    let redirect = "";
+    let useInput = true;
+    // 上書きされた heredoc も本文は宣言順に読み、標準入力には最後の指定だけを使う。
+    const pending: Heredoc[] = [];
+    let quotedDelimiter = false;
+    let piped = hereInput !== undefined || heredoc !== undefined;
+    const onShellInput = () => {
+      if (hereInput !== undefined) {
+        const input = hereInput;
+        hereInput = undefined;
+        if (scanPrivilege(input, level + 1)) return true;
+      }
+      if (heredoc) heredoc.shell = true;
+      return false;
+    };
+    const flush = () => {
+      if (!started) return;
+      if (redirect === "<<") {
+        const doc = { delimiter: word, quoted: quotedDelimiter, shell: false };
+        pending.push(doc);
+        if (useInput) {
+          hereInput = undefined;
+          heredoc = doc;
+        }
+        quotedDelimiter = false;
+      } else if (redirect === "<<<" && useInput) {
+        heredoc = undefined;
+        hereInput = word;
+      } else if (!redirect) words.push(word);
+      redirect = "";
+      word = "";
+      started = false;
+    };
+    while (pos < source.length) {
+      const ch = source.charAt(pos++);
+      const next = source.charAt(pos);
+      if (!quoted && ch === end) break;
+      if (redirect === "<<" && (ch === "'" || ch === '"' || ch === "\\")) quotedDelimiter = true;
+      if (ch === "\\" && quoted !== "'" && next) {
+        pos++;
+        if (next !== "\n") {
+          if (quoted && !'$`"\\'.includes(next)) word += "\\";
+          word += next;
+          started = true;
+        }
+        continue;
+      }
+      if (ch === quoted) {
+        quoted = "";
+        continue;
+      }
+      if (!quoted && (ch === "'" || ch === '"')) {
+        quoted = ch;
+        started = true;
+        continue;
+      }
+      if (
+        quoted !== "'" &&
+        (ch === "`" || (next === "(" && (ch === "$" || (!quoted && "<>".includes(ch)))))
+      ) {
+        if (ch !== "`") pos++;
+        if (scan(level + 1, ch === "`" ? "`" : ")")) return true;
+        word += "$()";
+        started = true;
+        continue;
+      }
+      if (quoted) {
+        word += ch;
+        continue;
+      }
+      if (!started && ch === "#") {
+        while (pos < source.length && source[pos] !== "\n") pos++;
+        continue;
+      }
+      if (ch === "<" || ch === ">") {
+        const numbered = /^\d+$/.test(word);
+        const stdin = !numbered || /^0+$/.test(word);
+        if (numbered) {
+          started = false;
+          word = "";
+        }
+        flush();
+        redirect = ch;
+        // 別 FD は標準入力を上書きしない。入力が未確定なら <&3 等に備え従来どおり検査する。
+        useInput = stdin || (hereInput === undefined && !heredoc);
+        if (next === ch || next === "&" || next === "|") redirect += source.charAt(pos++);
+        if (redirect === "<<" && source[pos] === "<") {
+          pos++;
+          redirect = "<<<";
+        }
+        if (redirect === "<<" && source[pos] === "-") pos++;
+        continue;
+      }
+      const groupBrace = (ch === "{" || ch === "}") && !started && (!next || /[\s;&|]/.test(next));
+      if (";&|\n()".includes(ch) || groupBrace) {
+        flush();
+        if (privilegedWords(words, level, onShellInput)) return true;
+        // パイプ先の先頭コマンドまで改行とグループ開始をまたぐ。サブシェルには入力を渡し切る。
+        const awaitingCommand = piped && words.length === 0;
+        if (
+          ch === "(" &&
+          scan(
+            level + 1,
+            ")",
+            awaitingCommand ? hereInput : undefined,
+            awaitingCommand ? heredoc : undefined,
+          )
+        )
+          return true;
+        piped = (ch === "|" && next !== "|") || (awaitingCommand && (ch === "\n" || ch === "{"));
+        if (!piped) {
+          hereInput = undefined;
+          heredoc = undefined;
+        }
+        if (ch === "|" && (next === "|" || next === "&")) pos++;
+        words = [];
+        if (ch !== "\n") continue;
+        for (const doc of pending) {
+          const start = pos;
+          let body: string | undefined;
+          while (pos < source.length) {
+            const newline = source.indexOf("\n", pos);
+            const stop = newline < 0 ? source.length : newline;
+            if (source.slice(pos, stop).replace(/^\t+/, "") === doc.delimiter) {
+              body = source.slice(start, pos);
+              pos = stop + 1;
+              break;
+            }
+            pos = stop + 1;
+          }
+          body ??= source.slice(start);
+          // 引用されていない終端語なら、データ用 heredoc でも置換は実行される。
+          if (
+            !doc.quoted &&
+            /\$\(|`/.test(body) &&
+            scanPrivilege(`"${body.replaceAll('"', '\\"')}"`, level + 1)
+          )
+            return true;
+          if (doc.shell && scanPrivilege(body, level + 1)) return true;
+          if (doc === heredoc) {
+            hereInput = body;
+            heredoc = undefined;
+          }
+        }
+        pending.length = 0;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        flush();
+        continue;
+      }
+      word += ch;
+      started = true;
+    }
+    flush();
+    return privilegedWords(words, level, onShellInput);
+  }
+  return scan(depth);
+}
+
+/** title は呼び出し側が execute の場合だけ渡す。説明やファイルの本文は検索しない。 */
+export function requestsPrivilegeEscalation(rawInput: unknown, title?: string): boolean {
+  let found = false;
+  function inspect(value: unknown, args?: unknown): boolean {
+    const argv = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+    const strings = argv.filter((s): s is string => typeof s === "string");
+    if (!strings.some((s) => s.trim())) return false;
+    found = true;
+    if (typeof value === "string" && args === undefined) return scanPrivilege(value, 0);
+    if (Array.isArray(args)) {
+      for (const arg of args) if (typeof arg === "string") strings.push(arg);
+    } else if (typeof args === "string") strings.push(args);
+    const source = strings.join(" ");
+    if (exceedsCommandLimit(source)) return mayContainPrivilege(source);
+    if (typeof value === "string") {
+      // 文字列のコマンドに別添の引数を結合する場合も、引数内の区切りを実行位置にしない。
+      const suffix =
+        typeof args === "string"
+          ? args
+          : strings
+              .slice(1)
+              .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
+              .join(" ");
+      return scanPrivilege(`${value} ${suffix}`, 0);
+    }
+    return strings.length === 1 ? scanPrivilege(source, 0) : privilegedWords(strings, 0);
+  }
+  if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    const record = rawInput as Record<string, unknown>;
+    if (WORKTREE_COMMAND_KEYS.some((key) => inspect(record[key], record.args))) return true;
+  } else if (inspect(rawInput)) return true;
+  return !found && !!title && scanPrivilege(title, 0);
+}

@@ -22,6 +22,9 @@ Canonical specifications live in [`docs/README.md`](./docs/README.md) (`01-produ
 6. **Zero-Flicker SolidJS Store**:
    - Message text lives in one place (`items[mid].text`). `MessageCompleted` updates `status: "complete"` without replacing `text` unless `text.length !== expectedLength`.
 
+7. **特権コマンドの個別承認**
+   - sudo のパスワードを尋ねず、コマンドや標準入力にも書かない。特権要求は自動承認や一括承認に含めない。検出器のテストには文字列とモック ACP を使う。
+
 ## Development Commands
 
 Requires Node.js `>=24.0.0` (see `.node-version`).

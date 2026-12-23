@@ -259,6 +259,9 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           projectId: event.projectId,
           threadId: permission.threadId,
           permissionId: permission.id,
+          ...(permission.privileged
+            ? { riskLevel: "high" as const, requiresInteractiveReview: true }
+            : {}),
           ...(permission.trustLevel !== undefined ? { trustLevel: permission.trustLevel } : {}),
           repoId: event.repoId ?? state.threads[permission.threadId]?.repoId ?? null,
           title:

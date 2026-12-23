@@ -544,8 +544,8 @@ export class EventSink {
       `INSERT INTO permissions
          (id, thread_id, turn_id, engine_generation, acp_request_id,
           tool_name, tool_kind, input_summary, status, created_at, resolved_at,
-          trust_level, origin, subscription_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          trust_level, origin, subscription_id, privileged)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdatePermissionStatus = w.prepare(
       `UPDATE permissions SET status = ?, resolved_at = ? WHERE id = ? RETURNING *`,
@@ -1225,6 +1225,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       status: row.status as Permission["status"],
       createdAt: Number(row.created_at),
       resolvedAt: (row.resolved_at as number | null) ?? null,
+      ...(row.privileged === 1 ? { privileged: true } : {}),
       ...mapPermissionPhase5Fields({
         trust_level: (row.trust_level as string | null | undefined) ?? null,
         origin: (row.origin as string | null | undefined) ?? null,
@@ -1760,6 +1761,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           permission.trustLevel ?? null,
           permission.origin ?? null,
           permission.subscriptionId ?? null,
+          permission.privileged ? 1 : 0,
         );
         ops.push({ op: "permission.upserted", permission });
         break;

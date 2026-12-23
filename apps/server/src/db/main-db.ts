@@ -145,7 +145,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 16;
+const MAIN_DB_SCHEMA_VERSION = 17;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -602,6 +602,7 @@ interface RawToolCallRow {
 }
 
 interface RawPermissionRow {
+  privileged: number;
   id: string;
   thread_id: string;
   turn_id: string;
@@ -1053,6 +1054,7 @@ function mapPermission(row: RawPermissionRow): Permission {
     status: row.status,
     createdAt: row.created_at,
     resolvedAt: row.resolved_at,
+    ...(row.privileged === 1 ? { privileged: true } : {}),
     ...mapPermissionPhase5Fields(row),
   };
 }
@@ -1385,6 +1387,7 @@ export class MainDb {
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity', 'kind')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name = 'privileged') +
                  (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
                   WHERE name IN ('repo_id', 'library_status', 'library_changed_at', 'library_version')) +
@@ -1417,7 +1420,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 60;
+      ) === 61;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1504,6 +1507,7 @@ export class MainDb {
         ]);
         // Phase 5: untrusted approval metadata, subscription columns, persisted inbox summaries.
         ensureColumns(this.writer, "permissions", [
+          ["privileged", "INTEGER NOT NULL DEFAULT 0 CHECK (privileged IN (0,1))"],
           ["trust_level", "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))"],
           ["origin", "TEXT"],
           ["subscription_id", "TEXT"],

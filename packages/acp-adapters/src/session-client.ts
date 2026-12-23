@@ -206,9 +206,10 @@ export type AcpSessionEvent =
       readonly toolKind: AcpToolKind;
       readonly rawInput?: unknown;
       readonly mcpServer?: string;
-      /** False when `toolName` fell back to display `title` rather than an explicit ACP `name`. */
+      /** MCP の識別に使える明示名。表示タイトルや、入力と対応しないラッパー名は除く。 */
       readonly hasExplicitToolName?: boolean;
       readonly options: readonly AcpPermissionOption[];
+      readonly invalidPermissionOptions?: true;
     }
   | {
       readonly type: "PermissionCancelled";
@@ -857,6 +858,7 @@ interface PendingPermissionEntry {
   readonly jsonRpcKey: string;
   readonly sessionId: string;
   readonly options: readonly AcpPermissionOption[];
+  readonly duplicateOptionIds: boolean;
   state: "pending" | "claimed";
   deferredCancel: boolean;
 }
@@ -898,13 +900,21 @@ interface ToolCallMetadata {
   readonly rawInput?: unknown;
 }
 
-function isEmptyPlainObject(value: unknown): boolean {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    Object.keys(value as Record<string, unknown>).length === 0
-  );
+function toolMetadataKey(sessionId: string, toolCallId: string): string {
+  return JSON.stringify([sessionId, toolCallId]);
+}
+
+// 入力を含まない差分通知や承認要求で、先行通知の入力を消さない。
+function effectiveToolInput(incoming: unknown, cached: unknown): unknown {
+  if (cached === undefined) return incoming;
+  if (
+    incoming == null ||
+    (typeof incoming === "string" && !incoming.trim()) ||
+    (Array.isArray(incoming) && incoming.length === 0) ||
+    (isRecord(incoming) && Object.keys(incoming).length === 0)
+  )
+    return cached;
+  return incoming;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1061,24 +1071,35 @@ function isTerminalToolStatus(status: unknown): status is AcpTerminalToolCallSta
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
-function parsePermissionOptions(raw: unknown): readonly AcpPermissionOption[] {
-  if (!Array.isArray(raw)) {
-    return [];
-  }
+function parsePermissionOptions(raw: unknown) {
   const options: AcpPermissionOption[] = [];
-  for (const item of raw) {
-    if (!isRecord(item)) {
+  const seen = new Set<string>();
+  let duplicateOptionIds = false;
+  let invalidPermissionOptions = false;
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!isRecord(item) || typeof item["optionId"] !== "string") {
+      invalidPermissionOptions = true;
       continue;
     }
-    const optionId = typeof item["optionId"] === "string" ? item["optionId"] : undefined;
+    const optionId = item["optionId"];
+    // 空 ID を除外する前に、許可と拒否を区別できない重複を検出する。
+    if (seen.has(optionId)) duplicateOptionIds = true;
+    seen.add(optionId);
     if (!optionId) {
+      invalidPermissionOptions = true;
       continue;
     }
+    // 旧クライアント向けの kind 補完を、明示的な「今回だけ」とは扱わない。
+    if (typeof item["kind"] !== "string") invalidPermissionOptions = true;
     const name = typeof item["name"] === "string" ? item["name"] : optionId;
     const kind = typeof item["kind"] === "string" ? item["kind"] : "allow_once";
     options.push({ optionId, name, kind });
   }
-  return options;
+  return {
+    options,
+    duplicateOptionIds,
+    invalidPermissionOptions: invalidPermissionOptions || duplicateOptionIds,
+  };
 }
 
 function selectOptionForDecision(
@@ -2068,7 +2089,10 @@ export class AcpSessionClient {
       | { readonly outcome: "cancelled" }
       | { readonly outcome: "selected"; readonly optionId: string };
 
-    if ("outcome" in resolution) {
+    // 同じ ID が許可と拒否を兼ねる場合、明示選択を含めて選択結果を返せない。
+    if (entry.duplicateOptionIds) {
+      outcome = { outcome: "cancelled" };
+    } else if ("outcome" in resolution) {
       if (resolution.outcome === "cancelled") {
         outcome = { outcome: "cancelled" };
       } else {
@@ -2645,14 +2669,19 @@ export class AcpSessionClient {
     }
   }
 
-  private rememberToolMetadata(toolCallId: string, metadata: ToolCallMetadata): void {
-    if (!this.toolMetadata.has(toolCallId) && this.toolMetadata.size >= MAX_TOOL_METADATA_ENTRIES) {
+  private rememberToolMetadata(
+    sessionId: string,
+    toolCallId: string,
+    metadata: ToolCallMetadata,
+  ): void {
+    const key = toolMetadataKey(sessionId, toolCallId);
+    if (!this.toolMetadata.has(key) && this.toolMetadata.size >= MAX_TOOL_METADATA_ENTRIES) {
       const oldestKey = this.toolMetadata.keys().next();
       if (!oldestKey.done) {
         this.toolMetadata.delete(oldestKey.value);
       }
     }
-    this.toolMetadata.set(toolCallId, metadata);
+    this.toolMetadata.set(key, metadata);
   }
 
   private handleStdoutLine(line: string): void {
@@ -2801,43 +2830,52 @@ export class AcpSessionClient {
     const sessionId =
       typeof params["sessionId"] === "string" ? params["sessionId"] : (this.sessionId ?? "");
     const toolCall = asRecord(params["toolCall"]);
-    const toolCallId =
-      typeof toolCall["toolCallId"] === "string" ? toolCall["toolCallId"] : String(jsonRpcId);
-    const cachedTool = this.toolMetadata.get(toolCallId);
+    const explicitId =
+      typeof toolCall["toolCallId"] === "string" ? toolCall["toolCallId"] : undefined;
+    const toolCallId = explicitId ?? String(jsonRpcId);
+    // toolCallId がないときの表示用 RPC ID は、キャッシュの照合には使わない。
+    const cachedTool = explicitId
+      ? this.toolMetadata.get(toolMetadataKey(sessionId, toolCallId))
+      : undefined;
 
     const title =
       typeof toolCall["title"] === "string" ? toolCall["title"] : (cachedTool?.title ?? "");
     const requestHasExplicitName = typeof toolCall["name"] === "string";
-    const hasExplicitToolName = requestHasExplicitName
-      ? true
-      : (cachedTool?.hasExplicitName ?? false);
+    const explicitName = requestHasExplicitName || cachedTool?.hasExplicitName === true;
     const toolName = requestHasExplicitName
       ? (toolCall["name"] as string)
       : (cachedTool?.toolName ?? (title || "unknown"));
     const toolKind: AcpToolKind =
       typeof toolCall["kind"] === "string" ? toolCall["kind"] : (cachedTool?.toolKind ?? "other");
-    const rawInput = toolCall["rawInput"];
+    const rawInput = effectiveToolInput(toolCall["rawInput"], cachedTool?.rawInput);
     const cachedServer =
-      cachedTool &&
-      cachedTool.hasExplicitName === hasExplicitToolName &&
-      cachedTool.toolName === toolName
+      cachedTool && cachedTool.hasExplicitName === explicitName && cachedTool.toolName === toolName
         ? cachedTool.mcpServer
         : undefined;
+    // 補完前の入力と明示名で同定済みのサーバーだけを引き継ぐ。
+    // 後段でも別のツールの ServerName をラッパー名から再解釈させない。
+    const hasExplicitToolName =
+      explicitName &&
+      !(rawInput !== toolCall["rawInput"] && MCP_WRAPPER_TOOL_NAMES.has(toolName) && !cachedServer);
     const mcpServer =
       extractMcpServerName({
         toolName,
-        rawInput,
+        rawInput: toolCall["rawInput"],
         toolCallMeta: asRecord(toolCall["_meta"]),
         paramsMeta: asRecord(params["_meta"]),
         hasExplicitToolName,
       }) ?? cachedServer;
-    const options = parsePermissionOptions(params["options"]);
+    const { options, duplicateOptionIds, invalidPermissionOptions } = parsePermissionOptions(
+      params["options"],
+    );
 
     // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
     if (
       matchesAutoAllowMcpServer(this.autoAllowMcpServers, toolName, mcpServer, hasExplicitToolName)
     ) {
-      const optionId = selectOptionForDecision(options, "approve", false);
+      const optionId = duplicateOptionIds
+        ? undefined
+        : selectOptionForDecision(options, "approve", false);
       this.writeJson({
         jsonrpc: "2.0",
         id: jsonRpcId,
@@ -2864,6 +2902,7 @@ export class AcpSessionClient {
       jsonRpcKey,
       sessionId,
       options,
+      duplicateOptionIds,
       state: "pending",
       deferredCancel: false,
     });
@@ -2881,6 +2920,7 @@ export class AcpSessionClient {
       ...(rawInput !== undefined ? { rawInput } : {}),
       ...(mcpServer !== undefined ? { mcpServer } : {}),
       hasExplicitToolName,
+      ...(invalidPermissionOptions ? { invalidPermissionOptions: true } : {}),
       options,
     });
   }
@@ -2969,7 +3009,9 @@ export class AcpSessionClient {
       typeof params["toolCallId"] === "string" && params["toolCallId"].trim().length > 0
         ? params["toolCallId"].trim()
         : undefined;
-    const cachedTool = toolCallId ? this.toolMetadata.get(toolCallId) : undefined;
+    const cachedTool = toolCallId
+      ? this.toolMetadata.get(toolMetadataKey(sessionId, toolCallId))
+      : undefined;
     const message = sanitizeElicitationMessage(params["message"]);
 
     let requestId = `elicit:${String(jsonRpcId)}`;
@@ -3145,7 +3187,7 @@ export class AcpSessionClient {
           hasExplicitToolName: hasExplicitName,
         });
 
-        this.rememberToolMetadata(toolCallId, {
+        this.rememberToolMetadata(sessionId, toolCallId, {
           toolName,
           hasExplicitName,
           title,
@@ -3189,7 +3231,7 @@ export class AcpSessionClient {
         if (!toolCallId) {
           return;
         }
-        const prev = this.toolMetadata.get(toolCallId);
+        const prev = this.toolMetadata.get(toolMetadataKey(sessionId, toolCallId));
         const updateHasExplicitName = typeof update["name"] === "string";
         const hasExplicitName = updateHasExplicitName ? true : (prev?.hasExplicitName ?? false);
         const toolName = updateHasExplicitName ? (update["name"] as string) : prev?.toolName;
@@ -3211,16 +3253,7 @@ export class AcpSessionClient {
             hasExplicitToolName: hasExplicitName,
           }) ?? inheritedServer;
 
-        const incomingRawInput = update["rawInput"];
-        const effectiveRawInput =
-          incomingRawInput !== undefined &&
-          !(
-            isEmptyPlainObject(incomingRawInput) &&
-            prev?.rawInput !== undefined &&
-            !isEmptyPlainObject(prev.rawInput)
-          )
-            ? incomingRawInput
-            : prev?.rawInput;
+        const effectiveRawInput = effectiveToolInput(update["rawInput"], prev?.rawInput);
 
         if (
           toolName !== undefined ||
@@ -3229,7 +3262,7 @@ export class AcpSessionClient {
           mcpServer !== undefined ||
           effectiveRawInput !== undefined
         ) {
-          this.rememberToolMetadata(toolCallId, {
+          this.rememberToolMetadata(sessionId, toolCallId, {
             toolName: effectiveToolName,
             hasExplicitName,
             title: title ?? prev?.title ?? "",

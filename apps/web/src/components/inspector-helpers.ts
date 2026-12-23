@@ -1,6 +1,7 @@
 import {
   CHAT_SCOPE,
   type CircuitBreakerState,
+  canBatchApprovePermission,
   type EngineCircuitStatus,
   type EngineId,
   isCommandAllowedForAuthContext,
@@ -38,6 +39,7 @@ function canUpgradePermission(
 ): boolean {
   return (
     permission.status === "pending" &&
+    permission.privileged !== true &&
     permission.trustLevel === "trusted" &&
     thread !== undefined &&
     thread.status !== "archived" &&
@@ -76,6 +78,8 @@ export function canApproveAndEnableAutoTrusted(
 }
 
 export interface PendingPermissionsByTrust {
+  readonly batchIds: readonly string[];
+  readonly privilegedCount: number;
   readonly untrusted: readonly Permission[];
   readonly trusted: readonly Permission[];
 }
@@ -96,7 +100,12 @@ export function partitionPendingPermissionsByTrust(
       trusted.push(perm);
     }
   }
-  return { untrusted, trusted };
+  return {
+    untrusted,
+    trusted,
+    batchIds: trusted.filter(canBatchApprovePermission).map((p) => p.id),
+    privilegedCount: permissions.filter((p) => p.status === "pending" && p.privileged).length,
+  };
 }
 
 export function describeUntrustedPermission(

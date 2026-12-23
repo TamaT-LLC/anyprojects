@@ -69,8 +69,17 @@ function sendUpdate(sessionId, update) {
   });
 }
 
-function requestPermission(sessionId, toolName) {
+function requestPermission(sessionId, toolName, scenario = "") {
   const id = nextServerReqId++;
+  const toolCallId = "tc-" + id;
+  let rawInput = { cmd: scenario ? "sudo id " + "x".repeat(scenario === "long" ? 4100 : 550) : "echo ok" };
+  if (scenario.startsWith("split-")) {
+    sendUpdate(sessionId, {
+      sessionUpdate: "tool_call", toolCallId, title: "Run bash", kind: "execute",
+      rawInput: { command: "sudo id" },
+    });
+    rawInput = scenario === "split-omitted" ? undefined : scenario === "split-empty" ? {} : "";
+  }
   send({
     jsonrpc: "2.0",
     id,
@@ -78,14 +87,16 @@ function requestPermission(sessionId, toolName) {
     params: {
       sessionId,
       toolCall: {
-        toolCallId: "tc-" + id,
+        toolCallId,
         title: "Run " + toolName,
         kind: "execute",
-        rawInput: { cmd: "echo ok" },
+        rawInput,
       },
       options: [
-        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-        { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+        ...(scenario ? [{ optionId: "always", name: "Always", kind: "allow_always" }] : []),
+        ...(scenario === "always" ? [] : scenario === "missing-kind" ? [{ optionId: "unknown", name: "Unknown" }]
+          : [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }]),
+        { optionId: scenario === "duplicate" ? "always" : "reject_once", name: "Reject once", kind: "reject_once" },
       ],
     },
   });
@@ -165,6 +176,14 @@ rl.on("line", async (line) => {
       });
     }
 
+    const split = promptText.match(/SCENARIO:(split-omitted|split-empty|split-string|duplicate)/);
+    if (split || promptText.includes("SCENARIO:PRIVILEGED")) {
+      const scenarios = split ? [split[1]] : ["always", "missing-kind", "long", "once"];
+      for (const scenario of scenarios) await requestPermission(sessionId, "bash", scenario);
+      activePromptRpcId = null;
+      send({jsonrpc:"2.0", id:msg.id, result:{stopReason:"end_turn"}});
+      return;
+    }
     if (promptText.includes("SCENARIO:PERM_APPROVE")) {
       sendUpdate(sessionId, {
         sessionUpdate: "agent_message_chunk",
@@ -397,6 +416,249 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
         escaped.kill();
         await exited;
       }
+    }
+  });
+
+  it("auto_trusted でも分割通知の実効入力を表示して特権要求を個別承認に回す", async () => {
+    const dir = makeTempDir("ap-split-");
+    const mock = writeMockAcpScript(dir, join(dir, "acp.log"));
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: { codex: { engine: "codex", command: process.execPath, args: [mock] } },
+    });
+    activeServers.push(server);
+    const queue = server.commandQueue;
+    const status = (id: string) => queue.getState().turns[id]?.status;
+    await queue.enqueueClientCommand("start", {
+      type: "StartChat",
+      threadId: "c",
+      turnId: "start",
+      userMessageId: "u",
+      engine: "codex",
+      text: "hello",
+    });
+    await expect.poll(() => status("start"), { timeout: 8000 }).toBe("completed");
+    await queue.enqueueClientCommand("mode", {
+      type: "UpdateThreadPermissionMode",
+      projectId: CHAT_SCOPE,
+      threadId: "c",
+      permissionMode: "auto_trusted",
+    });
+    for (const turnId of ["split-omitted", "split-empty", "split-string"]) {
+      await queue.enqueueClientCommand(turnId, {
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "c",
+        turnId,
+        userMessageId: `u-${turnId}`,
+        text: `SCENARIO:${turnId}`,
+      });
+      const pending = () => server.mainDb.listPendingPermissions()[0]?.permission;
+      await expect
+        .poll(() => !!pending() || status(turnId) === "completed", { timeout: 8000 })
+        .toBe(true);
+      const permission = pending();
+      assert.exists(permission);
+      expect(permission).toMatchObject({
+        turnId,
+        privileged: true,
+        status: "pending",
+        inputSummary: 'Run bash: {"command":"sudo id"}',
+      });
+      await queue.enqueueClientCommand(`deny-${turnId}`, {
+        type: "ResolvePermission",
+        projectId: CHAT_SCOPE,
+        permissionId: permission.id,
+        decision: "denied",
+      });
+      await expect.poll(() => status(turnId), { timeout: 8000 }).toBe("completed");
+    }
+  });
+
+  it.each(["chat", "coordinator"])(
+    "重複 optionId の特権要求は %s の拒否経路でキャンセルする",
+    async (role) => {
+      const dir = makeTempDir("ap-duplicate-");
+      const logPath = join(dir, "acp.log");
+      const mock = writeMockAcpScript(dir, logPath);
+      const server = await startAnyProjectsServer({
+        dataDir: join(dir, "data"),
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [mock] } },
+      });
+      activeServers.push(server);
+      const queue = server.commandQueue;
+      const prompt = { threadId: "c", turnId: "t", userMessageId: "u", text: "SCENARIO:duplicate" };
+      if (role === "coordinator") {
+        await queue.enqueueClientCommand("create", {
+          type: "CreateProject",
+          projectId: "p",
+          primaryThreadId: "c",
+          name: "Test",
+          defaultCoordinatorEngine: "claude",
+        });
+        await queue.enqueueClientCommand("prompt", {
+          type: "SendPrompt",
+          projectId: "p",
+          ...prompt,
+        });
+      } else {
+        await queue.enqueueClientCommand("prompt", {
+          type: "StartChat",
+          engine: "claude",
+          ...prompt,
+        });
+      }
+      await expect
+        .poll(() => queue.getState().turns.t?.status, { timeout: 8000 })
+        .toBe("completed");
+      expect(server.mainDb.listPendingPermissions()).toHaveLength(0);
+      const replies = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((item) => item.event === "permission_reply");
+      expect(replies.map((item) => item.result.outcome)).toEqual([{ outcome: "cancelled" }]);
+    },
+  );
+
+  it("特権要求を一回だけ許可し、長すぎる入力、恒久許可、監督者による承認を拒む", async () => {
+    const dir = makeTempDir("ap-priv-");
+    const logPath = join(dir, "acp.log");
+    const mock = writeMockAcpScript(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: { codex: { engine: "codex", command: process.execPath, args: [mock] } },
+    });
+    activeServers.push(server);
+    const local = await TestWsClient.connect(server.wsUrl);
+    let remote: TestWsClient | undefined;
+    try {
+      local.send({
+        t: "command",
+        commandId: "pair",
+        payload: { type: "IssueDeviceToken", deviceName: "test", scope: "supervisor" },
+      });
+      const token = await local.waitFor((f) => f.t === "device.tokenIssued");
+      assert(token.t === "device.tokenIssued");
+      remote = await TestWsClient.connect(
+        `${server.baseWsUrl}?token=${encodeURIComponent(token.issued.token)}`,
+      );
+      local.send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: ["c"] });
+      await local.waitFor((f) => f.t === "snapshot");
+      local.send({
+        t: "command",
+        commandId: "start",
+        payload: {
+          type: "StartChat",
+          threadId: "c",
+          turnId: "t",
+          userMessageId: "u",
+          engine: "codex",
+          text: "hello",
+        },
+      });
+      await local.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === "t" && op.turn.status === "completed",
+          ),
+      );
+      local.send({
+        t: "command",
+        commandId: "mode",
+        payload: {
+          type: "UpdateThreadPermissionMode",
+          projectId: CHAT_SCOPE,
+          threadId: "c",
+          permissionMode: "auto_trusted",
+        },
+      });
+      await local.waitFor((f) => f.t === "command.ack" && f.commandId === "mode" && f.ok);
+      local.send({
+        t: "command",
+        commandId: "prompt",
+        payload: {
+          type: "SendPrompt",
+          projectId: CHAT_SCOPE,
+          threadId: "c",
+          turnId: "t2",
+          userMessageId: "u2",
+          text: "SCENARIO:PRIVILEGED",
+        },
+      });
+      await local.waitFor(
+        (f) => f.t === "delta" && f.ops.some((op) => op.op === "permission.upserted"),
+      );
+      const [permission] = server.mainDb.listPendingPermissions();
+      assert.exists(permission);
+      const permissionId = permission.permission.id;
+      expect(permission.permission.privileged).toBe(true);
+      expect(server.notificationHub.poll().events).toContainEqual(
+        expect.objectContaining({
+          kind: "permission_requested",
+          permissionId,
+          riskLevel: "high",
+          requiresInteractiveReview: true,
+        }),
+      );
+      expect(permission.permission.inputSummary).toContain("x".repeat(550));
+      const approve = {
+        type: "ResolvePermission",
+        projectId: CHAT_SCOPE,
+        permissionId,
+        decision: "approved",
+      } as const;
+      for (const [commandId, payload, code] of [
+        ["sup", approve, "REMOTE_SCOPE_FORBIDDEN"],
+        ["missing", { ...approve, permissionId: "missing" }, "NOT_FOUND"],
+        [
+          "dec",
+          {
+            type: "ResolveDecision",
+            projectId: CHAT_SCOPE,
+            decisionId: `decision:perm:${permissionId}`,
+            optionId: "approve",
+          },
+          "REMOTE_SCOPE_FORBIDDEN",
+        ],
+      ] as const) {
+        remote.send({ t: "command", commandId, payload });
+        expect(
+          await remote.waitFor((f) => f.t === "command.error" && f.commandId === commandId),
+        ).toMatchObject({ code });
+      }
+      local.send({ t: "command", commandId: "local", payload: approve });
+      await local.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === "t2" && op.turn.status === "completed",
+          ),
+      );
+      const replies = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((item) => item.event === "permission_reply");
+      expect(replies.map((item) => item.result.outcome.optionId)).toEqual([
+        "reject_once",
+        "reject_once",
+        "reject_once",
+        "allow_once",
+      ]);
+      expect(Object.keys(server.commandQueue.getState().permissions)).toHaveLength(1);
+    } finally {
+      await remote?.close();
+      await local.close();
     }
   });
 

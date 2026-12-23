@@ -1,4 +1,5 @@
 import type { ClientCommandType } from "./commands.js";
+import type { PermissionDecision } from "./domain.js";
 import type { DecisionKind, VerificationSandboxMode } from "./evidence.js";
 import type { ClientFrame } from "./protocol.js";
 
@@ -167,6 +168,16 @@ export type DecisionResolutionAuthResult =
       readonly reason: string;
     };
 
+export function authorizePermissionResolution(input: {
+  readonly scope: DecisionAuthorizationScope;
+  readonly privileged?: boolean | undefined;
+  readonly decision: PermissionDecision;
+}): DecisionResolutionAuthResult {
+  return input.scope === "supervisor" && input.privileged && input.decision === "approved"
+    ? rejectDecisionResolution("Privileged commands require local or full access.")
+    : { allowed: true };
+}
+
 function rejectDecisionResolution(reason: string): DecisionResolutionAuthResult {
   return {
     allowed: false,
@@ -199,6 +210,9 @@ export function authorizeDecisionResolution(
     return rejectDecisionResolution(
       "Supervisor scope cannot approve unsandboxed verification execution.",
     );
+  }
+  if (input.decisionReason === "privileged_command") {
+    return rejectDecisionResolution("Privileged commands require local or full access.");
   }
   if (input.decisionReason === "routing_recommendation") {
     return rejectDecisionResolution(

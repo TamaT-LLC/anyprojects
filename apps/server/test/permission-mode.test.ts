@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { createEmptyOrchestratorState, decide } from "../src/orchestrator/state-machine.js";
-import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
+import {
+  evaluatePermissionPolicy,
+  privilegedInputSummary,
+} from "../src/runtime/session-manager.js";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "ap-mode-"));
@@ -24,6 +27,87 @@ afterEach(() => {
 });
 
 describe("Permission Mode", () => {
+  it("特権コマンドは申告種別、信頼、モード、許可済みコマンドより先に判定する", () => {
+    const worktreePath = fixture();
+    for (const permissionMode of ALL_PERMISSION_MODES)
+      for (const trustLevel of ["trusted", "untrusted"] as const)
+        for (const toolKind of ["execute", "read", "search", "other"]) {
+          const input = {
+            permissionMode,
+            trustLevel,
+            toolKind,
+            worktreePath,
+            toolName: "bash",
+            rawInput: { command: "sudo id" },
+            extraAllowedCommands: [{ executable: "sudo", argsPrefix: ["id"] }],
+          };
+          for (const role of ["worker", "chat"] as const) {
+            expect(evaluatePermissionPolicy({ ...input, role })).toBe("escalate");
+            expect(evaluatePermissionPolicy({ ...input, role, mcpServer: "external" })).toBe(
+              "escalate",
+            );
+            expect(evaluatePermissionPolicy({ ...input, role, readOnly: true })).toBe(
+              "deny_coordinator",
+            );
+          }
+          expect(evaluatePermissionPolicy({ ...input, role: "coordinator" })).toBe(
+            "deny_coordinator",
+          );
+        }
+    const args = {
+      worktreePath,
+      role: "worker",
+      trustLevel: "trusted",
+      permissionMode: "auto_trusted",
+      toolName: "run",
+      title: "sudo id",
+    } as const;
+    expect(evaluatePermissionPolicy({ ...args, toolKind: "execute" })).toBe("escalate");
+    expect(evaluatePermissionPolicy({ ...args, toolKind: "read" })).toBe("auto_allow");
+  });
+
+  it.each([
+    "bash -euo pipefail -c 'sudo id'",
+    "script /tmp/out -c 'sudo id'",
+    "xargs --replace sudo id",
+    "cat <<EOF | sh\nsudo id\nEOF",
+  ])("auto_trusted でも個別承認を求める %s", (command) => {
+    expect(
+      evaluatePermissionPolicy({
+        role: "worker",
+        trustLevel: "trusted",
+        permissionMode: "auto_trusted",
+        toolKind: "execute",
+        toolName: "bash",
+        worktreePath: fixture(),
+        rawInput: { command },
+      }),
+    ).toBe("escalate");
+  });
+
+  it("タイトルと同じ特権コマンドは一度だけ表示し、他の入力と表示上限を保持する", () => {
+    const command = `sudo ${"x".repeat(2495)}`;
+    expect(privilegedInputSummary(command, { command })).toBe(JSON.stringify({ command }));
+    const data = { cmd: command, cwd: "/tmp" };
+    expect(privilegedInputSummary(command, data, "tools")).toBe(
+      `[MCP: tools]: ${JSON.stringify(data)}`,
+    );
+    expect(privilegedInputSummary("実行", data)).toBe(`実行: ${JSON.stringify(data)}`);
+    const limit = command.padEnd(4000 - JSON.stringify({ command: "" }).length, "x");
+    expect(privilegedInputSummary(limit, { command: limit })).toHaveLength(4000);
+    const tooLong = command.padEnd(4001, "x");
+    expect(privilegedInputSummary(tooLong, { command: tooLong })).toBeNull();
+  });
+
+  it("特権入力の末尾を保持し、不可視文字を明示して表示上限を超えたら拒否する", () => {
+    const input = `sudo ${"x".repeat(3995)}`;
+    expect(privilegedInputSummary("", input)).toBe(input);
+    expect(privilegedInputSummary("", `${input}!`)).toBeNull();
+    expect(privilegedInputSummary("", "sudo \u202e\u200b\u0000")).toBe(
+      "sudo \\u{202E}\\u{200B}\\u{0000}",
+    );
+  });
+
   const policy = (rawInput: unknown, worktreePath = fixture(), toolName = "bash") =>
     evaluatePermissionPolicy({
       role: "worker",
@@ -460,7 +544,26 @@ describe("Permission Mode", () => {
           );
         }
   });
-  it.each([11, 12])("v%i → v16 で既存行を移行し、再起動後も設定を復元する", (version) => {
+  it.each([16, 17])("v%i で privileged 列が欠けていれば既存データを維持して補う", (version) => {
+    const path = join(fixture(), "main.db");
+    let db = new MainDb(path);
+    try {
+      db.writer.exec("ALTER TABLE permissions DROP COLUMN privileged");
+      db.writer.pragma(`user_version = ${version}`);
+      db.close();
+      db = new MainDb(path);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(17);
+      expect(
+        db.writer
+          .prepare("SELECT * FROM pragma_table_info('permissions') WHERE name='privileged'")
+          .get(),
+      ).toMatchObject({ notnull: 1, dflt_value: "0" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([11, 12])("v%i → v17 で既存行を移行し、再起動後も設定を復元する", (version) => {
     const path = join(fixture(), "main.db");
     let db = new MainDb(path);
     let state = createEmptyOrchestratorState();
@@ -507,7 +610,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(16);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(17);
       expect(db.writer.pragma("foreign_key_check")).toEqual([]);
       const initial = db.readWorkspaceSnapshot("p").state;
       expect(initial.projects["p"]?.permissionMode).toBe("standard");

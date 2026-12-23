@@ -130,6 +130,15 @@ export const en = {
   "Decision response note": "Decision response note",
   "Permission Approval Tray": "Permission Approval Tray",
   "Batch Permission Controls": "Batch Permission Controls",
+  "Approve once": "Approve once",
+  "One thread is waiting for approval.": "One thread is waiting for approval.",
+  "Privileged command": "Privileged command",
+  "Individual approval is required. Privileged execution cannot be stopped once started.":
+    "Individual approval is required. Privileged execution cannot be stopped once started.",
+  "Supervisors cannot approve privileged commands. Use a local or full-access device.":
+    "Supervisors cannot approve privileged commands. Use a local or full-access device.",
+  "Privileged commands excluded from bulk approval: {count}":
+    "Privileged commands excluded from bulk approval: {count}",
   "Nothing needs your attention": "Nothing needs your attention",
   "Untrusted external trigger": "Untrusted external trigger",
   "Optional note for workers…": "Optional note for workers…",
@@ -2257,6 +2266,15 @@ export const ja = {
   "Decision response note": "判断への回答メモ",
   "Permission Approval Tray": "権限の承認待ち",
   "Batch Permission Controls": "権限の一括操作",
+  "Approve once": "今回だけ承認",
+  "One thread is waiting for approval.": "1 件のスレッドが承認を待っています。",
+  "Privileged command": "特権コマンド",
+  "Individual approval is required. Privileged execution cannot be stopped once started.":
+    "個別に承認が必要です。特権実行の開始後は強制停止できません",
+  "Supervisors cannot approve privileged commands. Use a local or full-access device.":
+    "監督者は特権コマンドを承認できません。ローカルまたはフルアクセスの端末で承認してください。",
+  "Privileged commands excluded from bulk approval: {count}":
+    "一括承認から除外した特権コマンドは {count} 件です。",
   "Nothing needs your attention": "対応が必要な項目はありません",
   "Untrusted external trigger": "信頼されていない外部トリガー",
   "Optional note for workers…": "Worker へのメモ（任意）…",
