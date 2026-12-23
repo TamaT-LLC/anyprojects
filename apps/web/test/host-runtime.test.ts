@@ -175,6 +175,30 @@ it("旧キーは local に一度だけコピーし、切替前後のモデルと
   expect(env.values.get(legacyKey)).toBe(legacy);
 });
 
+it("リモートホストの削除時にそのホストの UI セッションとモデル設定だけを消す", () => {
+  const env = desktop();
+  const legacy = JSON.stringify(prefs);
+  env.values.set(legacyKey, legacy);
+  const runtime = start();
+  env.switchTo("ssh");
+  runtime.models.setRecentModels([choice]);
+  env.switchTo("ssh-other");
+  runtime.models.setRecentModels([{ ...choice, model: "sonnet" }]);
+  const sessionKey = buildDesktopHostUiSessionKey("ssh");
+  expect(env.values.has(sessionKey)).toBe(true);
+  expect(env.values.has(`${legacyKey}:ssh`)).toBe(true);
+
+  runtime.persistence.clearHost("ssh");
+
+  expect(env.values.has(sessionKey)).toBe(false);
+  expect(env.values.has(`${legacyKey}:ssh`)).toBe(false);
+  expect(loadDesktopModelPreferences("ssh-other").recentModels).toEqual([
+    { ...choice, model: "sonnet" },
+  ]);
+  expect(env.values.get(`${legacyKey}:local`)).toBe(legacy);
+  expect(env.values.get(legacyKey)).toBe(legacy);
+});
+
 it("リモート起動が確定するまで local の設定やトークンに触れない", async () => {
   const env = desktop(true);
   env.values.set(legacyKey, JSON.stringify(prefs));

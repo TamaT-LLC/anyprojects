@@ -10,6 +10,7 @@ import {
   variantsFor,
 } from "../src/model-options.js";
 import {
+  clearDesktopModelPreferences,
   loadDesktopModelPreferences,
   saveDesktopModelPreferences,
 } from "../src/ui-session-storage.js";
@@ -186,6 +187,22 @@ describe("モデル選択", () => {
       saveDesktopModelPreferences("local", input);
       expect(saved).toBe("invalid");
       expect(loadDesktopModelPreferences("local")).toEqual({});
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it("デスクトップのモデル設定は local でもホスト別キーだけを削除する", () => {
+    const removeItem = vi.fn();
+    try {
+      vi.stubGlobal("localStorage", { removeItem });
+      vi.stubGlobal("location", { protocol: "https:" });
+      clearDesktopModelPreferences("ssh");
+      vi.stubGlobal("location", { protocol: "file:" });
+      clearDesktopModelPreferences("");
+      expect(removeItem).not.toHaveBeenCalled();
+
+      clearDesktopModelPreferences("local");
+      expect(removeItem.mock.calls).toEqual([["anyprojects.desktop.models.v1:local"]]);
     } finally {
       vi.unstubAllGlobals();
     }

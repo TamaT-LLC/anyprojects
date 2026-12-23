@@ -61,6 +61,7 @@ import type { ModelChoice, ModelHistory } from "./model-options.js";
 import { releaseSharedShikiResources } from "./shiki-client.js";
 import { createWorkspaceStore } from "./store.js";
 import {
+  clearDesktopModelPreferences,
   loadDesktopModelPreferences,
   loadMobileModelPreferences,
   loadPersistedUiSession,
@@ -1974,6 +1975,7 @@ function initializeHostRuntime(dispose: () => void) {
       flushPersistedUiSession,
       clearHost(hostId: string) {
         clearDesktopHostUiState(hostId, desktopLocalStorage, desktopFallbackSessionStorage);
+        clearDesktopModelPreferences(hostId);
       },
     },
     drafts: {

@@ -223,6 +223,15 @@ export function saveDesktopModelPreferences(hostId: string, state: ModelPreferen
   }
 }
 
+export function clearDesktopModelPreferences(hostId: string): void {
+  if (globalThis.location?.protocol !== "file:" || !hostId) return;
+  try {
+    globalThis.localStorage.removeItem(`${MODEL_PREFERENCES_KEY}:${hostId}`);
+  } catch {
+    // ストレージを利用できない場合もホストの削除は完了させる。
+  }
+}
+
 function resolveDefaultLocalStorage(): Storage | null {
   try {
     return typeof globalThis.localStorage !== "undefined" ? globalThis.localStorage : null;
