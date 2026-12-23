@@ -1204,21 +1204,35 @@ describe("will-frame-navigate", () => {
 
   it("メインと初回 srcdoc を先に処理し、情報のない遷移を拒否する", () => {
     expect(navigate(null, external, true)).toBe(true);
-    expect(navigate(main, external)).toBe(true);
+    expect(navigate(main, external, true)).toBe(true);
     expect(navigate(child, "about:srcdoc")).toBe(true);
     expect(navigate(null, "about:srcdoc")).toBe(true);
     expect(navigate(null, candidate)).toBe(false);
   });
+  it("メイン以外で親がない場合は初回 srcdoc や loopback 宛ても拒否する", () => {
+    for (const url of [external, "about:srcdoc", candidate])
+      expect(navigate(main, url, false)).toBe(false);
+  });
+  it("親チェーンの探索上限を超えた場合は拒否する", () => {
+    let frame: NonNullable<FrameNavigation["frame"]> = main;
+    for (let i = 0; i < 256; i++) frame = { ...child, parent: frame };
+    expect(navigate(frame, candidate)).toBe(false);
+  });
   it("自身または祖先が srcdoc ならローカル宛ても拒否する", () => {
     const nested = { url: "about:blank", parent: srcdoc };
+    const queried = { ...srcdoc, url: "about:srcdoc?x=1" };
     for (const frame of [
       srcdoc,
+      queried,
+      { ...srcdoc, url: "ABOUT:SRCDOC?x=1" },
+      { ...srcdoc, url: " About:SrcDoc#anchor " },
+      { ...child, parent: queried },
       { ...srcdoc, url: "about:srcdoc#anchor" },
       nested,
       { ...srcdoc, parent: srcdoc },
       { ...child, parent: nested },
     ]) {
-      for (const url of [external, candidate, "about:blank", "http://127.0.0.1/"])
+      for (const url of [external, candidate, "about:blank", "http://127.0.0.1:43120"])
         expect(navigate(frame, url)).toBe(false);
     }
   });

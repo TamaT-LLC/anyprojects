@@ -126,19 +126,22 @@ export function isSafeExternalUrl(targetUrl: string): boolean {
   }
 }
 
+const MAX_FRAME_DEPTH = 256;
+
 export function allowFrameNavigation(details: FrameNavigation): boolean {
   // メインフレームは既存の will-navigate が判定する。
   if (details.isMainFrame) return true;
   const { frame, url } = details;
-  if (frame?.parent === null) return true;
+  if (frame && !frame.parent) return false;
   if (url === "about:srcdoc") return true;
   if (!frame) return false;
 
+  let depth = 0;
   for (let current: FrameNavigation["frame"] = frame; current; current = current.parent) {
-    // ページ内リンクでフラグメントが付いても srcdoc のまま。
-    if (current.url === "about:srcdoc" || current.url.startsWith("about:srcdoc#")) return false;
+    if (++depth > MAX_FRAME_DEPTH) return false;
+    if (/^about:srcdoc(?:[?#]|$)/i.test(current.url.trim())) return false;
   }
-  if (frame.parent?.parent !== null) return true;
+  if (frame.parent && frame.parent.parent !== null) return true;
   if (url === "about:blank") return true;
   try {
     const { protocol, hostname } = new URL(url);
