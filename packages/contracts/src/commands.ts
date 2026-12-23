@@ -300,6 +300,7 @@ export interface RequestPermissionCommand {
   readonly inputSummary: string;
   /** Omitted = `"trusted"`. */
   readonly trustLevel?: TrustLevel;
+  readonly privileged?: true;
   /** Omitted = `"acp"`. */
   readonly origin?: PermissionOrigin;
   readonly subscriptionId?: string | null;

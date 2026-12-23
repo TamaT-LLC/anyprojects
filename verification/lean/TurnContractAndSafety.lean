@@ -303,6 +303,48 @@ def evaluateToolPolicyWithMode (role : ThreadRole) (trust : TrustLevel) (tool : 
     if safeLocal then .autoAllow else .requireHumanApproval
   | _, _, _, _ => evaluateToolPolicy role trust tool
 
+/-- 秘密保護・内蔵 MCP の判定後、ホスト側での特権要求を既存の許可規則より先に扱う。 -/
+def evaluateHostToolPolicy (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind)
+    (mode : PermissionMode) (safeLocal readOnly privileged : Bool) : PermissionOutcome :=
+  if privileged then
+    if role = .coordinator ∨ readOnly then .deny else .requireHumanApproval
+  else evaluateToolPolicyWithMode role trust tool mode safeLocal
+
+theorem privileged_never_auto_allows (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind)
+    (mode : PermissionMode) (safeLocal readOnly : Bool) :
+    evaluateHostToolPolicy role trust tool mode safeLocal readOnly true ≠ .autoAllow := by
+  simp [evaluateHostToolPolicy]
+  split <;> simp
+
+theorem privileged_coordinator_or_readonly_denied (role : ThreadRole) (trust : TrustLevel)
+    (tool : ToolKind) (mode : PermissionMode) (safeLocal readOnly : Bool)
+    (h : role = .coordinator ∨ readOnly = true) :
+    evaluateHostToolPolicy role trust tool mode safeLocal readOnly true = .deny := by
+  simp [evaluateHostToolPolicy, h]
+
+theorem privileged_worker_requires_human (role : ThreadRole) (trust : TrustLevel)
+    (tool : ToolKind) (mode : PermissionMode) (safeLocal : Bool) (h : role ≠ .coordinator) :
+    evaluateHostToolPolicy role trust tool mode safeLocal false true = .requireHumanApproval := by
+  simp [evaluateHostToolPolicy, h]
+
+theorem nonprivileged_policy_preserved (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind)
+    (mode : PermissionMode) (safeLocal readOnly : Bool) :
+    evaluateHostToolPolicy role trust tool mode safeLocal readOnly false =
+      evaluateToolPolicyWithMode role trust tool mode safeLocal := by
+  rfl
+
+/-- 承認経路の制限。拒否はこの条件にかかわらず許す。 -/
+def canApprovePermission (trust : TrustLevel) (privileged supervisor batch : Bool) : Bool :=
+  !(privileged && (supervisor || batch)) && !(batch && decide (trust = .untrusted))
+
+theorem supervisor_cannot_approve_privileged (trust : TrustLevel) (batch : Bool) :
+    canApprovePermission trust true true batch = false := by
+  simp [canApprovePermission]
+
+theorem batch_cannot_approve_privileged (trust : TrustLevel) (supervisor : Bool) :
+    canApprovePermission trust true supervisor true = false := by
+  simp [canApprovePermission]
+
 theorem coordinator_mode_denies_mutations (mode : PermissionMode) (safeLocal : Bool)
     (trust : TrustLevel) (tool : ToolKind) (h : isMutatingHostTool tool = true) :
     evaluateToolPolicyWithMode .coordinator trust tool mode safeLocal = .deny := by

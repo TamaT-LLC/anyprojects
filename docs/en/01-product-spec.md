@@ -49,6 +49,7 @@ Compare actual outputs and results from different approaches or engines under id
   * **Worktree setup hook** — Worktrees do not inherit `.env` or `node_modules`. Configure `worktreeSetupScript` per Project to run immediately after creation, for example to symlink `.env` or run `pnpm install --offline`.
   * **Start** from **Compare** in the conversation with a request and 2–4 engines. A web preview request adds identical conditions to every prompt. Edit or cancel before sending. Explicit `/arena` prompts pass through unchanged.
   * Compare starts with `auto_trusted`. Approve or deny per candidate or approve trusted requests in bulk within the comparison. Alternatives include the project default, `standard` and `auto_worktree`.
+  * Detected privileged commands need individual approval in every mode, including Compare. Review the full input and approve once on a local or full-access device. Supervisors can deny the request in the permission tray. Execution cannot be forcibly stopped once started. Detection covers commands visible in ACP requests and may miss operations inside scripts or constructed at runtime.
   * [Compare and adopt](#35-comparing-arena-outputs) by merging the winner into the base or opening a PR. Archive the rest and clean up their Worktrees.
 
 ### 2.4 Reminders

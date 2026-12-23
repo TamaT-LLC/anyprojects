@@ -1330,6 +1330,7 @@ describe("承認待ちと再起動中断", () => {
     };
     for (const [expected, thread, request, authContext, project] of [
       [true, makeThread(), permission, LOCAL_AUTH_CONTEXT, makeProject()],
+      [false, makeThread(), { ...permission, privileged: true }, LOCAL_AUTH_CONTEXT, makeProject()],
       [
         true,
         makeThread(undefined, { role: "chat", permissionMode: "standard" }),

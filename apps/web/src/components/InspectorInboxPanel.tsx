@@ -47,7 +47,7 @@ import {
   resolveEffectiveCircuitState,
 } from "./inspector-helpers.js";
 import { formatReminderTime } from "./LeftSidebar.js";
-import { PermissionCard } from "./PermissionCard.js";
+import { PermissionCard, PrivilegedReview } from "./PermissionCard.js";
 import { ResumeButton } from "./ProjectActivity.js";
 import { UntrustedBadge } from "./subscription-meta.js";
 
@@ -651,6 +651,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
           <div class="space-y-2.5">
             <For each={pendingDecisions()}>
               {(decision) => {
+                const privileged = () => decision.reason === "privileged_command";
                 const sandboxMode = () =>
                   resolveDecisionSandboxMode(decision, props.verificationRuns ?? {});
                 const isCriticalUnsandboxed = () =>
@@ -772,9 +773,15 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     </div>
 
                     <p class="text-[13px] font-semibold leading-snug text-zinc-100">
-                      {decision.question}
+                      {privileged() ? tr("Run this command?") : decision.question}
                     </p>
 
+                    <Show when={privileged()}>
+                      <PrivilegedReview
+                        summary={decision.evidence?.summary ?? ""}
+                        supervisor={isSupervisor()}
+                      />
+                    </Show>
                     <Show when={isCriticalUnsandboxed()}>
                       <div
                         role="alert"
@@ -791,7 +798,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     </Show>
 
                     <div class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-[11px] text-zinc-300">
-                      <span>{decision.blockingScope.impactSummary}</span>
+                      <span>
+                        {privileged()
+                          ? tr("One thread is waiting for approval.")
+                          : decision.blockingScope.impactSummary}
+                      </span>
                       <Show when={decision.blockingScope.continuingCount > 0}>
                         <span class="ml-1.5 font-mono text-[10px] text-emerald-300">
                           {tr("({p0} continuing)", { p0: decision.blockingScope.continuingCount })}
@@ -819,7 +830,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               })}
                             </span>
                           </Show>
-                          <Show when={ev().summary}>
+                          <Show when={!privileged() && ev().summary}>
                             <span class="text-zinc-300">{ev().summary}</span>
                           </Show>
                           <Show
@@ -889,7 +900,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       </div>
                     </Show>
 
-                    <Show when={!authResult().allowed}>
+                    <Show when={!privileged() && !authResult().allowed}>
                       <p role="note" class="text-[10.5px] text-amber-300">
                         {!authResult().allowed ? (authResult() as { reason: string }).reason : ""}
                       </p>
@@ -974,14 +985,25 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             >
                               <div class="min-w-0">
                                 <div class="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold">
-                                  <span>{option.label}</span>
+                                  <span>
+                                    {privileged()
+                                      ? option.id === "approve"
+                                        ? tr("Approve once")
+                                        : tr("Deny")
+                                      : option.label}
+                                  </span>
                                   <Show when={isRecommended()}>
                                     <span class="rounded bg-emerald-500/25 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-emerald-200">
                                       {tr("Recommended")}
                                     </span>
                                   </Show>
                                 </div>
-                                <Show when={option.consequenceSummary || option.description}>
+                                <Show
+                                  when={
+                                    !privileged() &&
+                                    (option.consequenceSummary || option.description)
+                                  }
+                                >
                                   <div class="text-[10.5px] text-zinc-400">
                                     {option.consequenceSummary ?? option.description}
                                   </div>
@@ -1023,6 +1045,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
           <Show when={pendingPermissions().length >= 2}>
             <details class="ap-batch">
               <summary>{tr("Bulk actions")}</summary>
+              <Show when={pendingByTrust().privilegedCount > 0}>
+                <p data-privileged-excluded="true">
+                  {tr("Privileged commands excluded from bulk approval: {count}", {
+                    count: pendingByTrust().privilegedCount,
+                  })}
+                </p>
+              </Show>
               <Show when={pendingByTrust().untrusted.length}>
                 <p>{tr("External requests must be approved individually.")}</p>
               </Show>
@@ -1033,17 +1062,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                 <button
                   type="button"
                   data-batch-approve-trusted="true"
-                  disabled={!props.canResolvePermissions || pendingByTrust().trusted.length === 0}
-                  onClick={() =>
-                    props.onBatchResolve(
-                      pendingByTrust().trusted.map((perm) => perm.id),
-                      "approved",
-                    )
-                  }
+                  disabled={!props.canResolvePermissions || pendingByTrust().batchIds.length === 0}
+                  onClick={() => props.onBatchResolve(pendingByTrust().batchIds, "approved")}
                   title={tr("Each external request needs its own approval.")}
                   class="rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50"
                 >
-                  {tr("Approve All Trusted ({p0})", { p0: pendingByTrust().trusted.length })}
+                  {tr("Approve All Trusted ({p0})", { p0: pendingByTrust().batchIds.length })}
                 </button>
                 <button
                   type="button"

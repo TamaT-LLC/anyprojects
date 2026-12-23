@@ -541,6 +541,7 @@ CREATE TABLE IF NOT EXISTS permissions (
   tool_name TEXT NOT NULL,
   tool_kind TEXT NOT NULL,
   input_summary TEXT NOT NULL,
+  privileged INTEGER NOT NULL DEFAULT 0 CHECK (privileged IN (0,1)),
   status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'cancelled', 'expired')),
   created_at INTEGER NOT NULL,
   resolved_at INTEGER,

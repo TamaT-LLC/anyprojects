@@ -500,6 +500,7 @@ export interface Permission {
   readonly resolvedAt: number | null;
   /** Trust of the turn that raised the request; omitted = `"trusted"` (Phase 1-4 rows). */
   readonly trustLevel?: TrustLevel;
+  readonly privileged?: true;
   /** Omitted = `"acp"`. */
   readonly origin?: PermissionOrigin;
   /** Set when the originating turn was triggered by a Subscription. */
@@ -509,6 +510,12 @@ export interface Permission {
 /** `true` when this request must be surfaced as an untrusted human approval gate. */
 export function isUntrustedPermission(permission: Pick<Permission, "trustLevel">): boolean {
   return permission.trustLevel === "untrusted";
+}
+
+export function canBatchApprovePermission(
+  permission: Pick<Permission, "trustLevel" | "privileged">,
+): boolean {
+  return !permission.privileged && !isUntrustedPermission(permission);
 }
 
 export interface MessageItem {

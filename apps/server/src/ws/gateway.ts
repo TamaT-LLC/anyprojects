@@ -15,6 +15,7 @@ import {
   ALL_ENGINE_IDS,
   ALL_ROUTING_SLOTS,
   authorizeDecisionResolution,
+  authorizePermissionResolution,
   CHAT_SCOPE,
   type ClientCommandPayload,
   type ClientFrame,
@@ -4059,6 +4060,28 @@ export class WsGateway {
     try {
       this.commandAdmissionGuard?.(payload);
       validateClientCommandPayloadFields(payload);
+      if (
+        (payload.type === "ResolvePermission" || payload.type === "BatchResolvePermissions") &&
+        payload.decision !== "approved" &&
+        payload.decision !== "denied"
+      ) {
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid permission decision");
+      }
+      if (payload.type === "ResolvePermission") {
+        const state = this.commandQueue.getState();
+        const permission = state.permissions[payload.permissionId];
+        if (!permission || state.threads[permission.threadId]?.projectId !== payload.projectId) {
+          throw new OrchestratorError("NOT_FOUND", "Permission not found in project");
+        }
+        const authorization = authorizePermissionResolution({
+          scope: client.authContext.mode === "local" ? "local" : client.authContext.scope,
+          privileged: permission.privileged,
+          decision: payload.decision,
+        });
+        if (!authorization.allowed) {
+          throw new CommandQueueError(authorization.code, authorization.reason);
+        }
+      }
       if (
         payload.type === "SendPrompt" &&
         payload.attachments !== undefined &&

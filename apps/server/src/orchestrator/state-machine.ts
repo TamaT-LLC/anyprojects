@@ -9,6 +9,7 @@ import {
   type Command,
   type CoordinatorInboxItem,
   type CoordinatorViolation,
+  canBatchApprovePermission,
   chatTitle,
   computeVerificationSpecHash,
   DEFAULT_TEST_FILE_GLOBS,
@@ -33,7 +34,6 @@ import {
   isHidden,
   isPermissionMode,
   isTrashExpired,
-  isUntrustedPermission,
   isValidCronExpression,
   LIBRARY_NAME_MAX_LENGTH,
   type LibraryState,
@@ -8347,6 +8347,7 @@ export function decide(
         turnId: command.turnId,
         engineGeneration: command.engineGeneration,
         acpRequestId: command.acpRequestId,
+        ...(command.privileged ? { privileged: true } : {}),
         toolName: command.toolName,
         toolKind: command.toolKind,
         inputSummary: command.inputSummary,
@@ -13028,7 +13029,7 @@ export function decide(
         // Concurrent resolution from another client is tolerated (skipped).
         if (
           permission.status === "pending" &&
-          (command.decision !== "approved" || !isUntrustedPermission(permission))
+          (command.decision !== "approved" || canBatchApprovePermission(permission))
         ) {
           resolvable.push(permission);
         }

@@ -182,6 +182,8 @@ export function isEngineHandledSlashCommand(
   return engine === "codex" && CODEX_TURN_SLASH_COMMANDS.has(parts.token.toLowerCase());
 }
 
+const SUDO_PASSWORD_RULE = "Never ask for a sudo password or put one in a command or stdin.";
+
 const ROLE_CONTRACT_COORDINATOR_BODY =
   "You are the Project Coordinator. Never edit repository files directly or run shell commands (e.g. run_command / bash) — non-read host tools are mechanically denied. Use read-only tools and anyprojects MCP tools (list_files, search_files, git_summary, read_shared_context, list_workers), delegate edits and commands to Workers via spawn_worker / fork_arena, and coordinate via Shared Context. External MCP tools are allowed on trusted turns and require approval on untrusted turns. Keep PR merge reports and SHAs in Git. Reserve pull-only discoveries for non-obvious traps. Use curate_shared_context to propose durable architecture rules from decisions and retire shipped specs for human review.";
 
@@ -215,11 +217,11 @@ export function buildRoleContract(
           : workspace
             ? ROLE_CONTRACT_WORKER_WORKSPACE_BODY
             : ROLE_CONTRACT_WORKER_WORKTREE_BODY;
-  return `[Role Contract v${contractVersion}] ${body}`;
+  return `[Role Contract v${contractVersion}] ${body} ${SUDO_PASSWORD_RULE}`;
 }
 
 export function buildReadOnlyBtwRoleContract(contractVersion: number): string {
-  return `[Role Contract v${contractVersion} — Read-Only] ${ROLE_CONTRACT_READ_ONLY_BTW_BODY}`;
+  return `[Role Contract v${contractVersion} — Read-Only] ${ROLE_CONTRACT_READ_ONLY_BTW_BODY} ${SUDO_PASSWORD_RULE}`;
 }
 
 export interface PromptComposeInput {

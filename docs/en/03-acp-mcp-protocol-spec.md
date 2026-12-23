@@ -142,6 +142,11 @@ Change project defaults in Project Settings or Coordinator composer. Worker and 
 * `auto_trusted` automatically allows all permitted tools for trusted Workers and Chats including external communication and changes outside the work area.
 * In Compare a local / full client sets each candidate’s initial mode through `StartArena` field `permissionMode`. The UI defaults to `auto_trusted`. MCP `fork_arena` and untrusted turns cannot set it. Bulk approval covers trusted requests only.
 
+After checking protected secrets and built-in MCP, inspect command positions for `sudo`, `sudoedit`, `doas`, `su` and `pkexec` regardless of the declared tool kind. Deny these requests for the Coordinator and read-only threads. Otherwise require individual approval ahead of trusted external MCP and plan allowances. Attachment reads cannot bypass this rule. Deny immediately when the full input with invisible characters exposed exceeds 4,000 characters or a nonempty option list lacks a verifiable `allow_once`. Never ask for a sudo password or put it in a command or stdin.
+
+* Only privileged requests set `Permission.privileged` to `true`. Older events omit the field and DB v17 defaults `permissions.privileged` to 0. The Decision has reason `privileged_command`, high risk and no recommendation. Local and full clients may approve once. Supervisors can deny via `ResolvePermission` but cannot use `ResolveDecision`. Bulk approval, approval with a mode upgrade and lock-screen approval exclude these requests. Bulk denial includes them.
+* Inspect strings, argument vectors, `command`, `CommandLine`, `cmd`, `argv`, `executable` and arguments. Use the title only for `execute` without a command. Parse quoting, substitutions, known wrappers and shell input. Beyond 16 KiB or four nested levels, or with unknown options, conservatively look for target words. This can flag arguments and may miss variable expansion, aliases, script contents and execution outside ACP requests.
+
 Always deny non-read host operations for Coordinator and readOnly threads. Keep strict checks on untrusted turns from external Subscriptions and on unspecified trust. Route mutations, execution and external MCP for approval. Section 2 governs built-in MCP Worker launches.
 
 #### Standard file operations and approval requests

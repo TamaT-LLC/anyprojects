@@ -10,6 +10,7 @@ import {
 import { ArrowUpRight } from "lucide";
 import { createMemo, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
+import { isRemoteSupervisorContext } from "../remote-auth.js";
 import { Icon } from "./Icon.js";
 import {
   canApproveAndEnableAutoTrusted,
@@ -43,6 +44,37 @@ export function singleClick(action: () => void) {
   };
 }
 
+export function PrivilegedReview(props: {
+  readonly summary: string;
+  readonly supervisor: boolean;
+}) {
+  return (
+    <div data-privileged-review="true" class="min-w-0 space-y-2">
+      <span class="inline-block rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-200">
+        {tr("Privileged command")}
+      </span>
+      <pre
+        dir="ltr"
+        class="ap-scroll max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-zinc-950 p-2.5 text-xs text-zinc-100 [overflow-wrap:anywhere]"
+      >
+        {props.summary}
+      </pre>
+      <div role="note" class="text-balance text-xs leading-relaxed text-amber-200">
+        {tr(
+          "Individual approval is required. Privileged execution cannot be stopped once started.",
+        )}
+        <Show when={props.supervisor}>
+          <div>
+            {tr(
+              "Supervisors cannot approve privileged commands. Use a local or full-access device.",
+            )}
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
 export function PermissionCard(props: {
   readonly permission: Permission;
   readonly thread: Thread | undefined;
@@ -64,9 +96,11 @@ export function PermissionCard(props: {
 }) {
   const perm = props.permission;
   const untrusted = isUntrustedPermission(perm);
+  const supervisor = () => !!props.authContext && isRemoteSupervisorContext(props.authContext);
   const compact = createMemo(() =>
     formatCompactPermissionCommand(perm.inputSummary || perm.toolName, props.worktreePath),
   );
+  const category = () => (perm.privileged ? "execute" : compact().category);
   const wait = createMemo(() => permissionWait(perm.createdAt, props.nowMs ?? Date.now()));
   const canSwitch = () =>
     props.canUpdateThreadPermissionMode &&
@@ -85,18 +119,18 @@ export function PermissionCard(props: {
         >
           {wait().label}
         </span>
-        <strong>{permissionPrompt(perm)}</strong>
+        <strong>{perm.privileged ? tr("Run this command?") : permissionPrompt(perm)}</strong>
         <span
-          data-permission-category={compact().category}
+          data-permission-category={category()}
           class={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-            compact().category === "read_only"
+            category() === "read_only"
               ? "bg-sky-500/20 text-sky-200"
-              : compact().category === "network"
+              : category() === "network"
                 ? "bg-amber-500/20 text-amber-200"
                 : "bg-zinc-800 text-zinc-300"
           }`}
         >
-          {PERMISSION_CATEGORY_LABEL[compact().category]}
+          {PERMISSION_CATEGORY_LABEL[category()]}
         </span>
         <Show when={untrusted}>
           <UntrustedBadge title={tr("External request. Approve individually.")} />
@@ -118,11 +152,16 @@ export function PermissionCard(props: {
           </button>
         )}
       </Show>
-      <pre class="ap-scroll">{compact().primaryCommand}</pre>
+      <Show
+        when={perm.privileged}
+        fallback={<pre class="ap-scroll">{compact().primaryCommand}</pre>}
+      >
+        <PrivilegedReview summary={perm.inputSummary} supervisor={supervisor()} />
+      </Show>
       <details>
         <summary>{tr("Tool details")}</summary>
         <code>{[perm.toolName, perm.toolKind, perm.origin].filter(Boolean).join(" · ")}</code>
-        <Show when={compact().hadPrefixStripped}>
+        <Show when={!perm.privileged && compact().hadPrefixStripped}>
           <pre class="ap-scroll mt-1">{compact().fullSummary}</pre>
         </Show>
       </details>
@@ -135,11 +174,11 @@ export function PermissionCard(props: {
                 ? tr("Approve untrusted {p0}", { p0: perm.toolName })
                 : tr("Approve {p0}", { p0: perm.toolName })
             }
-            disabled={!props.canResolvePermissions}
+            disabled={!props.canResolvePermissions || (perm.privileged && supervisor())}
             onClick={singleClick(() => props.onResolvePermission(perm.id, "approved"))}
             class="flex-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:opacity-50"
           >
-            {tr("Approve")}
+            {perm.privileged ? tr("Approve once") : tr("Approve")}
           </button>
           <button
             type="button"

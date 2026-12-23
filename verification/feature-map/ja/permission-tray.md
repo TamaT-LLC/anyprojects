@@ -11,6 +11,7 @@
 ## 機能の詳細
 
 - 各カードには依頼された操作と入力、依頼元、会話が表示される。「ツールの詳細」で実際のツールを確認できる。「一括操作」では信頼済みの承認と外部要求を区別する。「すべて拒否」は両方を対象にする。
+- 特権要求では承認カードと Decision の `[data-privileged-review]` にバッジ、入力全文、個別承認と開始後の強制停止に関する注意を表示する。監督者では承認が無効で理由が表示され、承認トレイから拒否できる。自動承認への切り替えは表示しない。Compare と一括操作の `[data-privileged-excluded]` で除外件数を確認する。一括拒否には特権要求も含む。
 
 - `perm-pending-tray` は現在のプロジェクト全体で承認を待つツール実行要求を `RightInspector` の `"Permission Approval Tray"` に表示し、選択中の会話に属する要求を強調する。
 - `decision-queue` はフェーズ7の判断事項を `section[aria-label="Decision Queue"]`（`article[data-decision-card]`）にまとめる。質問は1文で示し、`button[data-decision-option]` の操作には推奨候補とリスクを強調する。`reply`／`steer` には空でないメモが必要で、`mark_done` は Worker が `needs_input` で判断を求めた場合に選べる。`[data-unsandboxed-warning]` の警告は `human_approved_unsandboxed` の `critical` 承認時に表示する。`blockingScope.impactSummary` と任意の `"Decision response note"` も表示するが、メモはリモートの `supervisor` では非表示になる。判断カードと計画の識別に使う属性は `[data-decision-card]`、`[data-execution-plan-card]`。

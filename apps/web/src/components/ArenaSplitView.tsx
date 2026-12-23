@@ -485,7 +485,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         ),
   );
   const pendingByTrust = createMemo(() => partitionPendingPermissionsByTrust(pending()));
-  const trustedIds = createMemo(() => pendingByTrust().trusted.map((p) => p.id));
+  const trustedIds = createMemo(() => pendingByTrust().batchIds);
   const canResolve = () =>
     !!(
       props.isConnected &&
@@ -502,7 +502,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         thread.status === "archived" ||
         isHidden(thread) ||
         latestTurn?.trustLevel === "untrusted" ||
-        pending().some((p) => p.threadId === thread.id && p.trustLevel !== "trusted")
+        pending().some(
+          (p) => p.threadId === thread.id && (p.trustLevel !== "trusted" || p.privileged),
+        )
       )
         return [];
       return [thread];
@@ -969,6 +971,13 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                 : "{count} approval requests waiting in this comparison",
               { count: pending().length },
             )}
+            <Show when={pendingByTrust().privilegedCount > 0}>
+              <span data-privileged-excluded="true" class="block">
+                {tr("Privileged commands excluded from bulk approval: {count}", {
+                  count: pendingByTrust().privilegedCount,
+                })}
+              </span>
+            </Show>
             <Show when={pendingByTrust().untrusted.length > 0}>
               {tr(
                 pendingByTrust().untrusted.length === 1

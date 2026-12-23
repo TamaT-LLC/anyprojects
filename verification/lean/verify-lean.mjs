@@ -75,6 +75,36 @@ const PRIMARY_TARGETS = [
 
 const AUXILIARY_AUDIT_TARGETS = [
   {
+    id: "aux-privileged-never-auto-allows",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.privileged_never_auto_allows",
+  },
+  {
+    id: "aux-privileged-coordinator-or-readonly-denied",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.privileged_coordinator_or_readonly_denied",
+  },
+  {
+    id: "aux-privileged-worker-requires-human",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.privileged_worker_requires_human",
+  },
+  {
+    id: "aux-nonprivileged-policy-preserved",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.nonprivileged_policy_preserved",
+  },
+  {
+    id: "aux-supervisor-cannot-approve-privileged",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.supervisor_cannot_approve_privileged",
+  },
+  {
+    id: "aux-batch-cannot-approve-privileged",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.batch_cannot_approve_privileged",
+  },
+  {
     id: "aux-coordinator-mode",
     file: "TurnContractAndSafety.lean",
     theorem: "TurnContract.coordinator_mode_denies_mutations",

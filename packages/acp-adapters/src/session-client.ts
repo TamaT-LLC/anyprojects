@@ -209,6 +209,7 @@ export type AcpSessionEvent =
       /** False when `toolName` fell back to display `title` rather than an explicit ACP `name`. */
       readonly hasExplicitToolName?: boolean;
       readonly options: readonly AcpPermissionOption[];
+      readonly invalidPermissionOptions?: true;
     }
   | {
       readonly type: "PermissionCancelled";
@@ -2831,7 +2832,14 @@ export class AcpSessionClient {
         paramsMeta: asRecord(params["_meta"]),
         hasExplicitToolName,
       }) ?? cachedServer;
-    const options = parsePermissionOptions(params["options"]);
+    const rawOptions = params["options"];
+    const options = parsePermissionOptions(rawOptions);
+    // 旧クライアント向けの kind 補完を、明示的な「今回だけ」とは扱わない。
+    const invalidPermissionOptions =
+      Array.isArray(rawOptions) &&
+      (options.length !== rawOptions.length ||
+        rawOptions.some((option) => !isRecord(option) || typeof option["kind"] !== "string") ||
+        new Set(options.map((option) => option.optionId)).size !== options.length);
 
     // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
     if (
@@ -2881,6 +2889,7 @@ export class AcpSessionClient {
       ...(rawInput !== undefined ? { rawInput } : {}),
       ...(mcpServer !== undefined ? { mcpServer } : {}),
       hasExplicitToolName,
+      ...(invalidPermissionOptions ? { invalidPermissionOptions: true } : {}),
       options,
     });
   }
