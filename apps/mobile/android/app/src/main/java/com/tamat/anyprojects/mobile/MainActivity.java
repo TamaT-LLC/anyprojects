@@ -3,6 +3,9 @@ package com.tamat.anyprojects.mobile;
 import android.content.Context;
 import android.content.Intent;
 import android.provider.Settings;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebView;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
@@ -50,6 +53,14 @@ public class MainActivity extends BridgeActivity {
             }
         }
         super.load();
+        bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                // サブフレームの遷移は Capacitor の launchIntent に渡さない。
+                if (!request.isForMainFrame()) return true;
+                return super.shouldOverrideUrlLoading(view, request);
+            }
+        });
     }
 
     static List<Class<? extends Plugin>> replacePushNotificationsPlugin(

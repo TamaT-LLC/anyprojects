@@ -1,4 +1,4 @@
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
   chmodSync,
   mkdirSync,
@@ -37,6 +37,7 @@ import type {
   NotificationSubscription,
 } from "./control-client.js";
 import {
+  allowFrameNavigation,
   createElectronHost,
   isSafeExternalUrl,
   isTrustedAppNavigationUrl,
@@ -51,6 +52,7 @@ import {
   DEFAULT_HIDDEN_WINDOW_UNLOAD_MS,
   type DesktopDaemonService,
   type ElectronHost,
+  type FrameNavigation,
   LOCAL_WS_TOKEN_FILE_NAME,
   type PreventableEvent,
   readLocalWsToken,
@@ -58,7 +60,7 @@ import {
 import { DesktopHostStore } from "./host-store.js";
 import type { LaunchAgentConfig } from "./launchd.js";
 import type { NativeNotificationSpec } from "./notifications.js";
-import { DESKTOP_IPC_CHANNELS } from "./preload.js";
+import { DESKTOP_IPC_CHANNELS, HTML_FRAME_GUARD_ARG } from "./preload.js";
 import { SshTunnelManager } from "./ssh-tunnel.js";
 import { makeEvent, makeStatus } from "./test-fixtures.js";
 import type { TrayActionId, TrayHost, TrayPresentation } from "./tray.js";
@@ -1191,6 +1193,75 @@ describe("AnyProjectsDesktopShell", () => {
   });
 });
 
+describe("will-frame-navigate", () => {
+  const main = { url: "file:///app/web/index.html", parent: null };
+  const child = { url: "about:blank", parent: main };
+  const srcdoc = { url: "about:srcdoc", parent: main };
+  const candidate = "http://candidate.localhost:43121/";
+  const external = "https://example.org/";
+  const navigate = (frame: FrameNavigation["frame"], url: string, isMainFrame = false) =>
+    allowFrameNavigation({ frame, url, isMainFrame });
+
+  it("メインと初回 srcdoc を先に処理し、情報のない遷移を拒否する", () => {
+    expect(navigate(null, external, true)).toBe(true);
+    expect(navigate(main, external, true)).toBe(true);
+    expect(navigate(child, "about:srcdoc")).toBe(true);
+    expect(navigate(null, "about:srcdoc")).toBe(true);
+    expect(navigate(null, candidate)).toBe(false);
+  });
+  it("メイン以外で親がない場合は初回 srcdoc や loopback 宛ても拒否する", () => {
+    for (const url of [external, "about:srcdoc", candidate])
+      expect(navigate(main, url, false)).toBe(false);
+  });
+  it("親チェーンの探索上限を超えた場合は拒否する", () => {
+    let frame: NonNullable<FrameNavigation["frame"]> = main;
+    for (let i = 0; i < 256; i++) frame = { ...child, parent: frame };
+    expect(navigate(frame, candidate)).toBe(false);
+  });
+  it("自身または祖先が srcdoc ならローカル宛ても拒否する", () => {
+    const nested = { url: "about:blank", parent: srcdoc };
+    const queried = { ...srcdoc, url: "about:srcdoc?x=1" };
+    for (const frame of [
+      srcdoc,
+      queried,
+      { ...srcdoc, url: "ABOUT:SRCDOC?x=1" },
+      { ...srcdoc, url: " About:SrcDoc#anchor " },
+      { ...child, parent: queried },
+      { ...srcdoc, url: "about:srcdoc#anchor" },
+      nested,
+      { ...srcdoc, parent: srcdoc },
+      { ...child, parent: nested },
+    ]) {
+      for (const url of [external, candidate, "about:blank", "http://127.0.0.1:43120"])
+        expect(navigate(frame, url)).toBe(false);
+    }
+  });
+  it("直下だけを親 CSP が許可する loopback と about:blank に限定する", () => {
+    for (const url of [
+      candidate,
+      "https://localhost:4000",
+      "http://127.0.0.1/",
+      "https://127.0.0.1:8080/",
+      "about:blank",
+    ])
+      expect(navigate(child, url)).toBe(true);
+    for (const url of [
+      external,
+      "http://[::1]:3000/",
+      "https://[::1]:8080/",
+      "http://[0:0:0:0:0:0:0:1]:3000/",
+      "http://localhost.example.org",
+      "https://localhost@example.org",
+      "ftp://localhost",
+      "file:///test",
+      "data:,x",
+      "bad",
+    ])
+      expect(navigate(child, url)).toBe(false);
+    expect(navigate({ ...child, parent: { url: candidate, parent: main } }, external)).toBe(true);
+  });
+});
+
 describe("createElectronHost", () => {
   it("adapts BrowserWindow, Tray, Notification and dialog onto ElectronHost", async () => {
     const trayTitles: string[] = [];
@@ -1210,7 +1281,7 @@ describe("createElectronHost", () => {
         removeHandler: () => undefined,
       },
       BrowserWindow: class {
-        readonly webContents = { send: () => undefined };
+        readonly webContents = { send: () => undefined, on: () => undefined };
         constructor(options: Record<string, unknown>) {
           windowOptions.push(options);
         }
@@ -1270,8 +1341,11 @@ describe("createElectronHost", () => {
         vi.stubEnv("ELECTRON_DISABLE_SANDBOX", value);
         host.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
         const prefs = windowOptions.at(-1)?.["webPreferences"];
-        if (value.trim() === "0") expect(prefs).not.toHaveProperty("additionalArguments");
-        else
+        if (value.trim() === "0") {
+          if (process.platform === "darwin")
+            expect(prefs).toMatchObject({ additionalArguments: [HTML_FRAME_GUARD_ARG] });
+          else expect(prefs).not.toHaveProperty("additionalArguments");
+        } else
           expect(prefs).toMatchObject({ additionalArguments: ["--anyprojects-unsafe-renderer"] });
       }
     } finally {
@@ -1310,7 +1384,7 @@ describe("createElectronHost", () => {
 
   it("denies external window opens and blocks untrusted will-navigate / will-redirect", () => {
     const openedExternal: string[] = [];
-    const navListeners = new Map<string, ((event: PreventableEvent, url: string) => void)[]>();
+    const navigation = new EventEmitter();
     const windowOpen: {
       handler:
         | ((details: { readonly url: string }) => { readonly action: "deny" | "allow" })
@@ -1333,14 +1407,7 @@ describe("createElectronHost", () => {
       BrowserWindow: class {
         readonly webContents = {
           send: () => undefined,
-          on(
-            event: "will-navigate" | "will-redirect",
-            listener: (event: PreventableEvent, url: string) => void,
-          ) {
-            const list = navListeners.get(event) ?? [];
-            list.push(listener);
-            navListeners.set(event, list);
-          },
+          on: navigation.on.bind(navigation),
           setWindowOpenHandler(
             handler: (details: { readonly url: string }) => { readonly action: "deny" | "allow" },
           ) {
@@ -1399,18 +1466,27 @@ describe("createElectronHost", () => {
 
     const emitNav = (event: "will-navigate" | "will-redirect", url: string): boolean => {
       let prevented = false;
-      for (const listener of navListeners.get(event) ?? []) {
-        listener(
-          {
-            preventDefault() {
-              prevented = true;
-            },
+      navigation.emit(
+        event,
+        {
+          preventDefault() {
+            prevented = true;
           },
-          url,
-        );
-      }
+        },
+        url,
+      );
       return prevented;
     };
+
+    const preventDefault = vi.fn();
+    navigation.emit("will-frame-navigate", {
+      url: "http://candidate.localhost:4000/",
+      isMainFrame: false,
+      frame: { url: "about:srcdoc", parent: { url: "file:///app/web/index.html", parent: null } },
+      preventDefault,
+    });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(openedExternal).toEqual(["https://github.com/tamat-llc"]);
 
     // Exact packaged HTML entry with query/hash is allowed
     expect(emitNav("will-navigate", "file:///app/web/index.html?port=43120#thread-1")).toBe(false);
@@ -1457,7 +1533,7 @@ describe("createElectronHost", () => {
         removeHandler: () => undefined,
       },
       BrowserWindow: class {
-        readonly webContents = { send: () => undefined };
+        readonly webContents = { send: () => undefined, on: () => undefined };
         constructor(options: Record<string, unknown>) {
           windowOptions.push(options);
         }
@@ -1583,7 +1659,7 @@ describe("createElectronHost", () => {
         },
         ipcMain: { handle: () => undefined, removeHandler: () => undefined },
         BrowserWindow: class {
-          readonly webContents = { send: () => undefined };
+          readonly webContents = { send: () => undefined, on: () => undefined };
           show() {}
           hide() {}
           focus() {}
@@ -1717,7 +1793,7 @@ describe("createElectronHost", () => {
           },
           ipcMain: { handle: () => undefined, removeHandler: () => undefined },
           BrowserWindow: class {
-            readonly webContents = { send: () => undefined };
+            readonly webContents = { send: () => undefined, on: () => undefined };
             show() {}
             hide() {}
             focus() {}
@@ -1856,7 +1932,7 @@ describe("createElectronHost", () => {
         },
         ipcMain: { handle: () => undefined, removeHandler: () => undefined },
         BrowserWindow: class {
-          readonly webContents = { send: () => undefined };
+          readonly webContents = { send: () => undefined, on: () => undefined };
           show() {}
           hide() {}
           focus() {}
@@ -2068,7 +2144,7 @@ describe("createElectronHost", () => {
           }
           async loadURL() {}
           on() {}
-          webContents = { send: () => undefined };
+          webContents = { send: () => undefined, on: () => undefined };
         },
         Tray: class {
           setTitle() {}

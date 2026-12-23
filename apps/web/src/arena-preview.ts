@@ -31,7 +31,8 @@ export function isLocalPreviewConnection(
 }
 
 const PREVIEW_URL_RE = /^http:\/\/[0-9a-f]{32}\.localhost:[1-9]\d{0,4}\/$/;
-const LOCAL_APP_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:\/|$)/i;
+// 親 CSP の frame-src では IPv6 リテラルを表現できないため、手入力でも許可しない。
+const LOCAL_APP_URL_RE = /^https?:\/\/(?:(?:[a-z0-9-]+\.)*localhost|127\.0\.0\.1):\d+(?:\/|$)/i;
 const EXEC_TOOL_KIND_RE = /^(exec|execute|shell|bash|terminal|run_command)$/i;
 const EXEC_PREFIX_RE = /^(?:exec|execute|run|shell|bash|terminal):\s*/i;
 const SHELL_WRAP_RE = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-[lc]*c\s+["']?/;

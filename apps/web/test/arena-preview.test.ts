@@ -82,8 +82,15 @@ describe("Arena preview boundaries", () => {
     const reserved = ["ws://localhost:43120/ws", "http://127.0.0.1:5188/"];
     expect(localAppUrl(" http://localhost:3000 ", reserved)).toBe("http://localhost:3000/");
     expect(localAppUrl("http://127.0.0.1:3000/home", reserved)).toBe("http://127.0.0.1:3000/home");
-    expect(localAppUrl("https://[::1]:8080/", reserved)).toBe("https://[::1]:8080/");
+    expect(localAppUrl("https://localhost:8080/", reserved)).toBe("https://localhost:8080/");
+    const candidate = "http://candidate.localhost:3000/";
+    expect(localAppUrl(candidate, reserved)).toBe(candidate);
     for (const url of [
+      "http://[::1]:3000/",
+      "https://[::1]:8080/",
+      "http://[0:0:0:0:0:0:0:1]:3000/",
+      "http://candidate.localhost:43120/",
+      "http://candidate.localhost.example.org:3000/",
       "http://127.0.0.1:43120/",
       "http://localhost:5188/",
       "http://localhost",

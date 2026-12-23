@@ -572,11 +572,16 @@ export const en = {
   "Couldn’t display this screenshot.": "Couldn’t display this screenshot.",
   "Reconnect to open this preview.": "Reconnect to open this preview.",
   "Opening preview…": "Opening preview…",
+  "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.":
+    "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
+  "Show HTML": "Show HTML",
   "Attach local app for {p0}": "Attach local app for {p0}",
   "Some scripts or styles failed to load.": "Some scripts or styles failed to load.",
   "Draft a preview request": "Draft a preview request",
   "Use a different loopback port without credentials, query or fragment.":
     "Use a different loopback port without credentials, query or fragment.",
+  "IPv6 addresses are unsupported. Use localhost, a .localhost subdomain or 127.0.0.1.":
+    "IPv6 addresses are unsupported. Use localhost, a .localhost subdomain or 127.0.0.1.",
   "Use a trusted server for {p0}. It runs separately and may require browser features blocked here.":
     "Use a trusted server for {p0}. It runs separately and may require browser features blocked here.",
   "Confirm merge": "Confirm merge",
@@ -2707,12 +2712,17 @@ export const ja = {
   "Couldn’t display this screenshot.": "スクリーンショットを表示できませんでした。",
   "Reconnect to open this preview.": "再接続してプレビューを開いてください。",
   "Opening preview…": "プレビューを開いています…",
+  "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.":
+    "この HTML は外部と通信できる場合があります（WebRTC など）。表示内容や入力内容が送信される可能性があります。",
+  "Show HTML": "HTML を表示",
   "Attach local app for {p0}": "{p0} にローカルアプリを接続",
   "Some scripts or styles failed to load.":
     "一部のスクリプトまたはスタイルを読み込めませんでした。",
   "Draft a preview request": "プレビュー依頼の下書きを作成",
   "Use a different loopback port without credentials, query or fragment.":
     "認証情報、クエリ、フラグメントを含まない別のループバックポートを使用してください。",
+  "IPv6 addresses are unsupported. Use localhost, a .localhost subdomain or 127.0.0.1.":
+    "IPv6 アドレスは使用できません。localhost、.localhost のサブドメイン、または 127.0.0.1 を指定してください。",
   "Use a trusted server for {p0}. It runs separately and may require browser features blocked here.":
     "{p0} には信頼できるサーバーを使用してください。別途起動が必要で、ここでは使えないブラウザ機能が必要な場合があります。",
   "Confirm merge": "マージを確定",

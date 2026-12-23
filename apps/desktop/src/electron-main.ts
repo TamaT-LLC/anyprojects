@@ -11,13 +11,14 @@ import {
   type DesktopLogger,
   type ElectronAppLike,
   type ElectronHost,
+  type FrameNavigation,
   type IpcMainLike,
   type WebContentsLike,
 } from "./electron-shell.js";
 import type { SafeStorageLike } from "./host-store.js";
 import { defaultAppDataDir } from "./launchd.js";
 import type { NativeNotificationSpec, NotificationHost } from "./notifications.js";
-import { sandboxDisabledByEnv } from "./preload.js";
+import { HTML_FRAME_GUARD_ARG, sandboxDisabledByEnv } from "./preload.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
 import { type ElectronNativeImageFactoryLike, loadTrayNativeImage } from "./tray-icon.js";
 
@@ -125,6 +126,34 @@ export function isSafeExternalUrl(targetUrl: string): boolean {
   }
 }
 
+const MAX_FRAME_DEPTH = 256;
+
+export function allowFrameNavigation(details: FrameNavigation): boolean {
+  // メインフレームは既存の will-navigate が判定する。
+  if (details.isMainFrame) return true;
+  const { frame, url } = details;
+  if (frame && !frame.parent) return false;
+  if (url === "about:srcdoc") return true;
+  if (!frame) return false;
+
+  let depth = 0;
+  for (let current: FrameNavigation["frame"] = frame; current; current = current.parent) {
+    if (++depth > MAX_FRAME_DEPTH) return false;
+    if (/^about:srcdoc(?:[?#]|$)/i.test(current.url.trim())) return false;
+  }
+  if (frame.parent && frame.parent.parent !== null) return true;
+  if (url === "about:blank") return true;
+  try {
+    const { protocol, hostname } = new URL(url);
+    return (
+      (protocol === "http:" || protocol === "https:") &&
+      (hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "127.0.0.1")
+    );
+  } catch {
+    return false;
+  }
+}
+
 function attachWindowNavigationGuards(
   webContents: WebContentsLike,
   allowedUrl: string | undefined,
@@ -139,13 +168,18 @@ function attachWindowNavigationGuards(
     openInExternalBrowser(details.url);
     return { action: "deny" };
   });
-  webContents.on?.("will-navigate", (event, url) => {
+  // ガード登録に失敗したウィンドウには renderer を読み込ませない。
+  if (!webContents.on) throw new Error("Missing WebContents navigation events");
+  webContents.on("will-frame-navigate", (details) => {
+    if (!allowFrameNavigation(details)) details.preventDefault();
+  });
+  webContents.on("will-navigate", (event, url) => {
     if (!isTrustedAppNavigationUrl(url, allowedUrl)) {
       event.preventDefault();
       openInExternalBrowser(url);
     }
   });
-  webContents.on?.("will-redirect", (event, url) => {
+  webContents.on("will-redirect", (event, url) => {
     if (!isTrustedAppNavigationUrl(url, allowedUrl)) {
       event.preventDefault();
     }
@@ -232,7 +266,9 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
           ...(electron.app.commandLine?.hasSwitch("no-sandbox") ||
           sandboxDisabledByEnv(process.env["ELECTRON_DISABLE_SANDBOX"])
             ? { additionalArguments: ["--anyprojects-unsafe-renderer"] }
-            : {}),
+            : process.platform === "darwin"
+              ? { additionalArguments: [HTML_FRAME_GUARD_ARG] }
+              : {}),
         },
       });
       attachWindowNavigationGuards(win.webContents, allowedUrl, electron.shell);

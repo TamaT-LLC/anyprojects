@@ -46,6 +46,21 @@ export interface HistoryLike {
   replaceState(data: unknown, unused: string, url?: string | URL | null): void;
 }
 
+// replaceState が失敗した場合や、base 要素に古い URL が残る場合も描画しない。
+export function hasTokenFreeFrameUrls(href: string, baseURI: string): boolean {
+  try {
+    return [href, baseURI].every((value) => {
+      const { searchParams } = new URL(value);
+      return (
+        !searchParams.has(PAIRING_TOKEN_QUERY_PARAM) &&
+        !searchParams.has(LOCAL_WS_TOKEN_QUERY_PARAM)
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const DIRECT_LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const TAILSCALE_HOSTNAME_SUFFIX = ".ts.net";
