@@ -2117,6 +2117,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
 
+  function reportWorkspaceNotSynced(commandId = ulid()) {
+    store.onCommandError({
+      t: "command.error",
+      commandId,
+      code: "WORKSPACE_NOT_SYNCED",
+      message: tr("Waiting for the latest workspace state. Nothing was sent."),
+    });
+    return { commandId, sent: false };
+  }
+
   function sendCommand(
     payload: ClientCommandPayload,
     explicitCommandId?: string,
@@ -2132,13 +2142,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           payload.type === "ResolveDecision" ||
           payload.type === "CancelTurn"))
     ) {
-      store.onCommandError({
-        t: "command.error",
-        commandId,
-        code: "WORKSPACE_NOT_SYNCED",
-        message: "Waiting for the latest workspace state. Nothing was sent.",
-      });
-      return { commandId, sent: false };
+      return reportWorkspaceNotSynced(commandId);
     }
     const frame: ClientFrame = {
       t: "command",
@@ -3267,6 +3271,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     reconnectAttempt,
     isMobileWorkspaceCurrent,
     workspaceVerified,
+    reportWorkspaceNotSynced,
     duplicateOf,
     setForeground,
     mobileLastConfirmedAt,

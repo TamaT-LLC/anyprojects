@@ -2307,6 +2307,15 @@ it("初回の既定購読でも epoch 照合前の更新・全コマンド・転
     const before = ws.sent.length;
     ws.simulateMessage({ t: "threadSummaries", summaries: [] });
     ws.simulateMessage({ t: "stream", mid: "m", off: 0, text: "no" });
+    expect(
+      client.resolvePermission({ projectId: "p", permissionId: "approval", decision: "approved" })
+        .sent,
+    ).toBe(false);
+    expect(store.state.lastError).toMatchObject({
+      code: "WORKSPACE_NOT_SYNCED",
+      message: expect.stringContaining("Nothing was sent"),
+    });
+    expect(store.state.pendingCommands).toEqual({});
     expect(client.createProject({ name: "not sent" }).sent).toBe(false);
     expect(error).toHaveBeenCalledWith(expect.objectContaining({ code: "WORKSPACE_NOT_SYNCED" }));
     expect(client.canSendEngineAuth()).toBe(false);

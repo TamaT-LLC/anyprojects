@@ -345,9 +345,9 @@ function createHarness(
       ? {
           auto: options.auto,
           disablePolling: !options.startHidden,
-          startHidden: options.startHidden ?? false,
         }
       : {}),
+    startHidden: options.startHidden ?? false,
     host,
     control,
     daemon,
@@ -1352,6 +1352,7 @@ describe("createElectronHost", () => {
     const host = createElectronHost(fakeElectron);
     host.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
     expect(windowOptions[0]).toMatchObject({
+      show: false,
       title: "AnyProjects",
       webPreferences: {
         preload: "/app/preload.cjs",
@@ -2220,6 +2221,45 @@ describe("createElectronHost", () => {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    { startHidden: false, noTray: false, visible: true },
+    { startHidden: true, noTray: false, visible: false },
+    { startHidden: true, noTray: true, visible: true },
+  ])(
+    "リモート起動で必ず読み込み、トレイがある非表示起動だけ隠す %o",
+    async ({ startHidden, noTray, visible }) => {
+      const dataDir = mkdtempSync(path.join(tmpdir(), "ap-remote-boot-"));
+      const hostStore = new DesktopHostStore({ dataDir });
+      hostStore.upsertHost({
+        id: "studio",
+        name: "Studio",
+        transport: { kind: "ws", wsUrl: "ws://127.0.0.1:51200/ws" },
+      });
+      expect(hostStore.selectHost("studio").ok).toBe(true);
+      const h = createHarness({
+        hostStore,
+        startHidden,
+        noTray,
+        onEnsureRunning: async () => {
+          throw new Error("offline");
+        },
+      });
+      try {
+        await h.shell.start();
+        const win = h.windows[0];
+        expect(win?.loadedUrls[0]).toContain("desktopRemote=1");
+        expect(win?.visible).toBe(visible);
+        expect(win?.focused).toBe(Number(visible));
+        await h.shell.handleTrayAction("open_window");
+        expect(win?.visible).toBe(true);
+        expect(win?.loadedUrls).toHaveLength(1);
+      } finally {
+        await h.shell.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("リモート表示起動でもローカル daemon を確保し IPC とトレイを維持する", async () => {
     const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-remote-"));

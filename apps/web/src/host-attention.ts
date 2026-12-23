@@ -1,17 +1,33 @@
 import type { DesktopHostEventKind, ProjectThreadSummary } from "@anyprojects/contracts";
 
-export type AttentionThread = Pick<
-  ProjectThreadSummary,
-  | "id"
-  | "projectId"
-  | "title"
-  | "role"
-  | "status"
-  | "updatedAt"
-  | "pendingPermissionCount"
-  | "pendingElicitationCount"
-  | "interruptedByRestart"
->;
+export interface PendingItem {
+  readonly id: string;
+  readonly untrusted?: boolean;
+}
+
+export interface AttentionThread
+  extends Pick<
+    ProjectThreadSummary,
+    | "id"
+    | "projectId"
+    | "title"
+    | "role"
+    | "status"
+    | "updatedAt"
+    | "pendingPermissionCount"
+    | "pendingElicitationCount"
+    | "interruptedByRestart"
+  > {
+  readonly pending?: {
+    readonly approval: readonly PendingItem[];
+    readonly question: readonly PendingItem[];
+  };
+}
+export interface AttentionState {
+  readonly epoch: string;
+  readonly threads: ReadonlyMap<string, AttentionThread>;
+  readonly generations: ReadonlyMap<string, number>;
+}
 export interface AttentionSnapshot {
   readonly epoch: string;
   readonly threads: readonly AttentionThread[];
@@ -20,6 +36,7 @@ export interface AttentionChange {
   readonly thread: AttentionThread;
   readonly kind: DesktopHostEventKind;
   readonly eventId: string;
+  readonly untrusted?: boolean;
 }
 export function terminalKind(t: AttentionThread) {
   if (t.status === "failed" || t.interruptedByRestart) return "failed";
@@ -28,32 +45,65 @@ export function terminalKind(t: AttentionThread) {
 }
 
 // 前回値は Solid の可変プロキシを共有せず、スナップショットの時点で固定する。
-export function diffHostAttention(prev: AttentionSnapshot | null, next: AttentionSnapshot) {
+export function diffHostAttention(prev: AttentionState | null, next: AttentionSnapshot) {
   const changes: AttentionChange[] = [];
-  const baseline = prev?.epoch !== next.epoch;
-  const previous = new Map(prev?.threads.map((t) => [t.id, t]));
+  const previous = prev?.epoch === next.epoch ? prev : null;
+  const generations = new Map(previous?.generations);
+  const threads = new Map<string, AttentionThread>();
   let pendingApprovals = 0;
   let pendingQuestions = 0;
   for (const thread of next.threads) {
+    threads.set(thread.id, thread);
     const approvals = thread.pendingPermissionCount;
     const questions = thread.pendingElicitationCount ?? 0;
     pendingApprovals += approvals;
     pendingQuestions += questions;
-    if (baseline) continue;
-    const old = previous.get(thread.id);
-    const emit = (kind: DesktopHostEventKind, count = 0) => {
+    if (!previous) continue;
+    const old = previous.threads.get(thread.id);
+    const observe = (kind: "approval" | "question", count: number, before: number) => {
+      const pending = thread.pending?.[kind];
+      if (pending) {
+        // 詳細の初回取得では、件数だけで既に観測した待ちを再通知しない。
+        if (!pending.length) return;
+        const known = old?.pending?.[kind];
+        const knownIds = known && new Set(known.map((item) => item.id));
+        const added = knownIds
+          ? pending.filter((item) => !knownIds.has(item.id))
+          : pending.slice(before);
+        for (const item of added) {
+          changes.push({
+            thread,
+            kind,
+            eventId: `${kind}:${item.id}`,
+            ...(item.untrusted ? { untrusted: true } : {}),
+          });
+        }
+        return;
+      }
+      if (count <= before) return;
+      // 同一ターンの質問は updatedAt が不変。増加を観測した回数で区別する。
+      const key = `${thread.id}:${kind}`;
+      const generation = (generations.get(key) ?? 0) + 1;
+      generations.set(key, generation);
       changes.push({
         thread,
         kind,
-        eventId: `${next.epoch}:${thread.id}:${kind}:${thread.updatedAt}:${count}`,
+        eventId: `${next.epoch}:${key}:${thread.updatedAt}:${count}:${generation}`,
       });
     };
-    if (approvals > (old?.pendingPermissionCount ?? 0)) emit("approval", approvals);
-    if (questions > (old?.pendingElicitationCount ?? 0)) emit("question", questions);
+    observe("approval", approvals, old?.pendingPermissionCount ?? 0);
+    observe("question", questions, old?.pendingElicitationCount ?? 0);
     const kind = terminalKind(thread);
-    if (kind && (!old || terminalKind(old) !== kind)) emit(kind);
+    if (kind && old && !terminalKind(old)) {
+      changes.push({
+        thread,
+        kind,
+        eventId: `${next.epoch}:${thread.id}:${kind}:${thread.updatedAt}:0`,
+      });
+    }
   }
-  return { changes, pendingApprovals, pendingQuestions };
+  const state: AttentionState = { epoch: next.epoch, threads, generations };
+  return { state, changes, pendingApprovals, pendingQuestions };
 }
 
 export type AttentionKind = DesktopHostEventKind | "needs_input" | "blocked";

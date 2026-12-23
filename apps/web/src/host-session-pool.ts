@@ -3,6 +3,7 @@ import {
   type DesktopHostConnection,
   type DesktopHostMutationResult,
   type DesktopHostsSnapshot,
+  type DesktopHostTransport,
   type DesktopNavigateRequest,
   LOCAL_DESKTOP_HOST_ID as LOCAL,
 } from "@anyprojects/contracts";
@@ -17,9 +18,11 @@ import {
 } from "solid-js";
 import { type DesktopHostsBridge, reportDesktopUnsavedDraftState } from "./desktop-bridge.js";
 import {
-  type AttentionSnapshot,
+  type AttentionState,
+  type AttentionThread,
   attentionItems,
   diffHostAttention,
+  type PendingItem,
   terminalKind,
 } from "./host-attention.js";
 import { resolveHostLabels } from "./host-label.js";
@@ -33,6 +36,18 @@ export type HostSessionPool = ReturnType<typeof createHostSessionPool>;
 export type HostDestination = Pick<DesktopNavigateRequest, "hostId" | "projectId" | "threadId">;
 type NavigationProblem = "missing" | "disconnected" | "target" | "unavailable";
 
+// SSH のローカル転送ポートや認証情報の更新だけでは接続先は変わらない。
+function destination(transport: DesktopHostTransport) {
+  switch (transport.kind) {
+    case "local":
+      return "local";
+    case "ws":
+      return transport.wsUrl;
+    case "ssh":
+      return JSON.stringify([transport.sshTarget, transport.sshPort, transport.remotePort]);
+  }
+}
+
 function displayText(value: string) {
   return Array.from(value, (c) => (c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127 ? " " : c))
     .join("")
@@ -45,12 +60,41 @@ function monitorHost(runtime: HostRuntime, id: string, bridge: DesktopHostsBridg
     const [generation, setGeneration] = createSignal<number | null>(null);
     const [unread, setUnread] = createSignal<ReadonlySet<string>>(new Set());
     const { state } = runtime.store;
-    const threads = createMemo(() =>
-      Object.values(state.threadSummaries)
+    const threads = createMemo<AttentionThread[]>(() => {
+      const byThread = new Map<string, { approval: PendingItem[]; question: PendingItem[] }>();
+      const pending = (id: string) => {
+        let items = byThread.get(id);
+        if (!items) {
+          items = { approval: [], question: [] };
+          byThread.set(id, items);
+        }
+        return items;
+      };
+      for (const p of Object.values(state.permissions)) {
+        if (p.status === "pending")
+          pending(p.threadId).approval.push({ id: p.id, untrusted: p.trustLevel === "untrusted" });
+      }
+      for (const q of Object.values(state.elicitations)) {
+        if (q.status === "pending") pending(q.threadId).question.push({ id: q.id });
+      }
+      return Object.values(state.threadSummaries)
         .filter((t) => t.status !== "archived" && (!t.library || t.library.status === "active"))
-        .map((t) => ({ ...t })),
-    );
-    let previous: AttentionSnapshot | null = null;
+        .map((t) => {
+          if (
+            t.projectId !== state.loadedProjectId ||
+            (!state.threads[t.id] && !byThread.has(t.id))
+          )
+            return { ...t };
+          const items = pending(t.id);
+          return {
+            ...t,
+            pending: items,
+            pendingPermissionCount: items.approval.length,
+            pendingElicitationCount: items.question.length,
+          };
+        });
+    });
+    let previous: AttentionState | null = null;
     let reported = "";
     createEffect(() => {
       const connectionGen = generation();
@@ -60,10 +104,10 @@ function monitorHost(runtime: HostRuntime, id: string, bridge: DesktopHostsBridg
         reported = "";
         return;
       }
-      const next = verified && epoch ? { epoch, threads: threads() } : null;
-      const { pendingApprovals, pendingQuestions, changes } = next
-        ? diffHostAttention(previous, next)
-        : { pendingApprovals: 0, pendingQuestions: 0, changes: [] };
+      const next =
+        verified && epoch ? diffHostAttention(previous, { epoch, threads: threads() }) : null;
+      const pendingApprovals = next?.pendingApprovals ?? 0;
+      const pendingQuestions = next?.pendingQuestions ?? 0;
       const signature = JSON.stringify([connectionGen, pendingApprovals, pendingQuestions]);
       if (id !== LOCAL && reported !== signature) {
         reported = signature;
@@ -73,22 +117,18 @@ function monitorHost(runtime: HostRuntime, id: string, bridge: DesktopHostsBridg
       }
       if (!next) return;
       const pending = new Set(previous?.epoch === epoch ? untrack(unread) : []);
-      previous = next;
-      const terminal = new Set(next.threads.filter(terminalKind).map((t) => t.id));
-      for (const key of pending) if (!terminal.has(key)) pending.delete(key);
-      for (const { thread, kind, eventId } of changes) {
+      previous = next.state;
+      for (const key of pending) {
+        const thread = next.state.threads.get(key);
+        if (!thread || !terminalKind(thread)) pending.delete(key);
+      }
+      for (const { thread, kind, eventId, untrusted } of next.changes) {
         if (kind === "completed" || kind === "failed") pending.add(thread.id);
         if (
           id === LOCAL ||
           (runtime.foreground() && typeof document !== "undefined" && document.hasFocus?.())
         )
           continue;
-        const untrusted =
-          kind === "approval" &&
-          Object.values(state.permissions).some(
-            (p) =>
-              p.threadId === thread.id && p.status === "pending" && p.trustLevel === "untrusted",
-          );
         void bridge
           .notifyHostEvent?.({
             hostId: id,
@@ -157,10 +197,17 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
     const currentLabel = () =>
       multiple() ? { id: activeId(), name: label(activeId()) } : undefined;
 
+    function releaseEpoch(id: string) {
+      for (const [epoch, owner] of epochOwners) if (owner === id) epochOwners.delete(epoch);
+    }
+
     function claim(id: string, epoch: string): EpochClaim {
       const owner = epochOwners.get(epoch);
       if (owner && owner !== id) return { accepted: false, duplicateOf: owner };
-      epochOwners.set(epoch, id);
+      if (!owner) {
+        releaseEpoch(id);
+        epochOwners.set(epoch, id);
+      }
       return { accepted: true };
     }
 
@@ -170,7 +217,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       monitors.delete(id);
       runtimes.get(id)?.dispose();
       runtimes.delete(id);
-      for (const [epoch, owner] of epochOwners) if (owner === id) epochOwners.delete(epoch);
+      releaseEpoch(id);
     }
 
     function synchronize(c: DesktopHostConnection, next: DesktopHostsSnapshot) {
@@ -188,7 +235,11 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       }
       runtime.setForeground(next.activeHostId === id);
       const last = requests.get(id);
-      if (last?.connectionGen === connectionGen && last.phase === phase) return;
+      const before = snapshot()?.hosts.find((h) => h.id === id)?.transport;
+      const after = next.hosts.find((h) => h.id === id)?.transport;
+      if (before && after && destination(before) !== destination(after)) {
+        releaseEpoch(id);
+      } else if (last?.connectionGen === connectionGen && last.phase === phase) return;
       requests.set(id, c);
       monitors.get(id)?.setGeneration(phase === "ready" ? connectionGen : null);
       runtime.updateEndpoint(null);
@@ -303,7 +354,11 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
         );
         return;
       }
-      if (current.activeHostId !== id) return fail("unavailable");
+      // 照合を待つ間の手動切替を優先する。
+      if (current.activeHostId !== id) {
+        setNavigation(undefined);
+        return;
+      }
       if (c.phase === "error" || target.ws.duplicateOf()) {
         setNavigation(undefined);
         setManagerOpen(true);
@@ -335,7 +390,9 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       if (
         target?.hasVolatileInput() &&
         !window.confirm(
-          tr("Discard unsent attachments and Worker form input on {p0}?", { p0: label(id) }),
+          tr("Discard unsent attachments, Worker form input and draft answers on {p0}?", {
+            p0: label(id),
+          }),
         )
       )
         return { ok: false, message: tr("Cancelled") };

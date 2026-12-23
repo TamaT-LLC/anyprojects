@@ -553,7 +553,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   const [foreground, show] = createSignal(options.foreground ?? true);
   let pendingOpenInbox = false;
   const workerDrafts = createSignal<Record<string, NewThreadDraft>>({});
-  const elicitationDrafts = createElicitationDraftManager();
+  const [hasDraftAnswers, setHasDraftAnswers] = createSignal(false);
+  const elicitationDrafts = createElicitationDraftManager(setHasDraftAnswers);
   onCleanup(() => elicitationDrafts.clearAll());
   let disposed = false;
   let view: WorkspaceView | undefined;
@@ -568,6 +569,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     };
   }
   let wsClient: WorkspaceWsClient | null = null;
+  const isConnected = () => wsClient?.status() === "connected" && wsClient.workspaceVerified();
   const mobileBridge = getMobileBridge();
   const desktopHostsBridge = mobileBridge === null ? getDesktopHostsBridge() : null;
   const desktopRemoteBootPending =
@@ -609,7 +611,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   );
   const modelHistory: ModelHistory = {
     get connected() {
-      return wsClient?.status() === "connected";
+      return isConnected();
     },
     get recent() {
       return recentModels();
@@ -618,7 +620,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   };
   const commandCatalog: CommandCatalogSource = {
     get connected() {
-      return wsClient?.status() === "connected";
+      return isConnected();
     },
     load: (engine, id) => wsClient?.loadCommands(engine, id) ?? Promise.resolve({}),
   };
@@ -1041,7 +1043,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   };
 
   createEffect(() => {
-    if (wsClient?.status() === "connected") {
+    if (isConnected()) {
       for (const listener of Array.from(mediaRestoreListeners)) {
         listener();
       }
@@ -1450,16 +1452,20 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       return threadId ? { projectId: store.state.projectId, threadId } : undefined;
     },
     transfer: () => wsClient?.transferAttachment,
-    ready: () =>
-      foreground() &&
-      wsClient?.status() === "connected" &&
-      wsClient.workspaceVerified() &&
-      wsClient.isMobileWorkspaceCurrent(),
+    ready: () => foreground() && isConnected() && wsClient.isMobileWorkspaceCurrent(),
     http: () => attachmentHttpTransport,
   });
   const [viewDirty, setViewDirty] = createSignal(false);
+  // 背景で解決した質問も、再マウントを待たず確認対象から外す。
+  createEffect(() => {
+    if (!hasDraftAnswers()) return;
+    for (const question of Object.values(store.state.elicitations)) {
+      if (question.status !== "pending") elicitationDrafts.purge(question.id);
+    }
+  });
   const hasVolatileInput = createMemo(
     () =>
+      hasDraftAnswers() ||
       attachmentState.hasEntries() ||
       hasWorkerInput(
         workerDrafts[0](),
@@ -1885,9 +1891,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   // Hydrate archived thread history on demand whenever a selected thread or any archived worker
   // inside the active Arena comparison view was omitted from a compact snapshot.
   createEffect(() => {
-    if (!foreground() || !wsClient?.workspaceVerified()) return;
-    const connected = wsClient?.status() === "connected";
-    if (!connected) return;
+    if (!foreground() || !isConnected()) return;
     const threadId = store.state.selectedThreadId;
     if (threadId && store.state.omittedHistoryThreads[threadId]) {
       wsClient?.requestThreadHistory(threadId);
@@ -1905,11 +1909,11 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   // Flush deferred requestBody fetches for any completed background-thread messages whose
   // streamed length differed once the user selects that thread or views an Arena containing it.
   createEffect(() => {
-    if (wsClient?.status() !== "connected") {
+    if (!isConnected()) {
       requestedStaleBodyByThread.clear();
       return;
     }
-    if (!foreground() || !wsClient.workspaceVerified()) return;
+    if (!foreground()) return;
     const activeThreads: string[] = [];
     const selectedTid = store.state.selectedThreadId;
     if (selectedTid) activeThreads.push(selectedTid);
@@ -1970,7 +1974,6 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     return matched;
   });
   const repositories = createMemo(() => projectFolders().filter((repo) => repo.kind !== "folder"));
-  const isConnected = () => wsClient?.status() === "connected";
   const [verifiedProject, setVerifiedProject] = createSignal<string>();
   const verificationKey = createMemo(() => {
     const pid = store.state.projectId;

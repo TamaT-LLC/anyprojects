@@ -272,6 +272,7 @@ For a current `status === "failed"` result, if `failureKind !== "command_exit"` 
 ## 4. Reducing interruptions with the Decision Queue (Phases 7–7.5)
 
 Desktop shows one priority item per host under **Other hosts**. Approvals come first, then questions, failures and Worker completions, newest first within each category. Restart interruptions count as failures. Needs input and blocked states appear only in the list. Version 1 excludes Decision, failover and Compare completion events from unsubscribed projects.
+For projects that are not loaded, notifications for `untrusted` approval requests use the standard approval heading.
 
 ### 4.1 One `Decision` model and remote authorization boundary (Phase 7)
 

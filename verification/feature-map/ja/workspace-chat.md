@@ -15,6 +15,7 @@
 Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog]` を開く。「接続」で表示を維持し、「表示」で切り替える。ローカル 1 台とリモート 4 台まで。複数接続時のみ左ペインの `section[data-host-attention-list]` と `.ap-host-label[data-host-id]`、入力欄の `aria-describedby`、承認カードのホスト名を確認する。他ホストの承認待ち・質問・失敗・Worker 完了は行を選んで対象ホストで確認する。未接続の通知は自動接続しない。
 
 切替後も未送信の添付、Worker フォーム、通常の質問の入力を確認できる。新規プロジェクト作成ダイアログの入力、スクロール位置、展開状態はリセットされる。初版は未購読プロジェクトの Decision、failover、Compare 完了を監視しない。
+未読込のプロジェクトでは、信頼されていない（`untrusted`）承認依頼も通常の承認通知と同じ見出しで表示する。
 
 1. `/` を開いて未所属の下書きを作る。「プロジェクトの切り替え」でサイドバーを開く。
 2. 「メッセージ」に入力する。Shift+Enter で改行し、IME の変換が終わってから Enter で送信する。

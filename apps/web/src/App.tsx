@@ -1078,10 +1078,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     wsClient?.requestEngineUsage({ refresh: true, force: true, ...(engine ? { engine } : {}) });
   };
 
-  const isWorkspaceCurrent = () =>
-    isConnected() &&
-    wsClient.workspaceVerified() &&
-    (wsClient?.isMobileWorkspaceCurrent() ?? false);
+  const isWorkspaceCurrent = () => isConnected() && wsClient.isMobileWorkspaceCurrent();
   const mobileSyncNotice = () =>
     mobileBridge !== null && !isWorkspaceCurrent()
       ? {
@@ -1570,7 +1567,10 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   };
 
   const handleResolvePermission = (permissionId: string, decision: PermissionDecision) => {
-    if (!isWorkspaceCurrent()) return;
+    if (!isWorkspaceCurrent()) {
+      wsClient.reportWorkspaceNotSynced();
+      return;
+    }
     const projectId = store.state.projectId;
     if (!projectId) {
       return;

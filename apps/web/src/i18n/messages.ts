@@ -4,6 +4,8 @@ export const en = {
   "Other hosts": "Other hosts",
   Questions: "Questions",
   "No action needed": "No action needed",
+  "Waiting for the latest workspace state. Nothing was sent.":
+    "Waiting for the latest workspace state. Nothing was sent.",
   "Send to {p0}": "Send to {p0}",
   Show: "Show",
   "Disconnect host": "Disconnect",
@@ -14,8 +16,8 @@ export const en = {
   "Connected to the same AnyProjects as {p1}.": "Connected to the same AnyProjects as {p1}.",
   "Edit this host and enter the token again.": "Edit this host and enter the token again.",
   "Connection error. Check the SSH tunnel.": "Connection error. Check the SSH tunnel.",
-  "Discard unsent attachments and Worker form input on {p0}?":
-    "Discard unsent attachments and Worker form input on {p0}?",
+  "Discard unsent attachments, Worker form input and draft answers on {p0}?":
+    "Discard unsent attachments, Worker form input and draft answers on {p0}?",
   "Failed to load hosts.": "Failed to load hosts.",
   "This host has been removed.": "This host has been removed.",
   "This host is not connected.": "This host is not connected.",
@@ -2170,6 +2172,8 @@ export const ja = {
   "Other hosts": "他のホスト",
   Questions: "質問",
   "No action needed": "対応が必要なものはありません",
+  "Waiting for the latest workspace state. Nothing was sent.":
+    "ワークスペースの同期を待っています。操作は送信されていません。",
   "Send to {p0}": "{p0} に送信",
   Show: "表示",
   "Disconnect host": "切断",
@@ -2180,8 +2184,8 @@ export const ja = {
   "Connected to the same AnyProjects as {p1}.": "{p1} と同じ AnyProjects に接続しています",
   "Edit this host and enter the token again.": "ホストを編集してトークンを再入力してください。",
   "Connection error. Check the SSH tunnel.": "接続エラーです。SSH トンネルを確認してください。",
-  "Discard unsent attachments and Worker form input on {p0}?":
-    "{p0} の未送信の添付ファイルと Worker 作成フォームの入力を破棄しますか？",
+  "Discard unsent attachments, Worker form input and draft answers on {p0}?":
+    "{p0} の未送信の添付ファイル、Worker 作成フォームの入力、質問への回答の下書きを破棄しますか？",
   "Failed to load hosts.": "ホスト一覧を読み込めませんでした。",
   "This host has been removed.": "このホストは削除されています。",
   "This host is not connected.": "このホストは未接続です。",

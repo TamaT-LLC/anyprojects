@@ -223,3 +223,22 @@ it("リモートの質問・承認・完了・失敗をホストごとに重複�
   expect(targets[0]).toMatchObject({ hostId: "a", projectId: "p", threadId: "t" });
   expect(router.lastEventId).toBe("local-cursor");
 });
+
+it("同じホストとスレッドの連続質問は質問ごとに OS 通知を1件だけ表示する", () => {
+  const { host, shown } = createHost();
+  const router = new NotificationRouter({ host, onNavigate: () => undefined });
+  const question = {
+    hostId: "a",
+    connectionGen: 1,
+    kind: "question",
+    projectId: "p",
+    threadId: "same",
+    projectName: "Project",
+    threadTitle: "Thread",
+  } as const;
+  for (const eventId of ["question:q1", "question:q1", "question:q2"]) {
+    router.routeHostEvent({ ...question, eventId }, { hostName: "Studio", showHost: true });
+  }
+  expect(shown.map((n) => n.spec.id)).toEqual(["a:question:q1", "a:question:q2"]);
+  expect(router.lastEventId).toBeNull();
+});
