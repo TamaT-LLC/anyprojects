@@ -880,39 +880,55 @@ describe("AcpSessionClient", () => {
     ["Not authenticated", "AuthExpiredError", "Authentication required"],
     ["Token expired", "AuthExpiredError", "Authentication required"],
     ["Session expired", "AuthExpiredError", "Authentication required"],
-    ["Usage limit", "QuotaExceededError", "Quota exceeded"],
-    ["429 Too Many Requests", "QuotaExceededError", "Quota exceeded"],
-    ["rate_limit_exceeded", "QuotaExceededError", "Quota exceeded"],
+    ["Invalid API key", "AuthExpiredError", "Authentication required"],
+    ["Invalid API key: sk-secret-429", "AuthExpiredError", "Authentication required"],
+    ["Usage limit", "QuotaExceededError", "Quota exceeded", "quota"],
+    ["quota exceeded", "QuotaExceededError", "Quota exceeded", "quota"],
+    ["429 Too Many Requests", "QuotaExceededError", "Rate limit exceeded", "rate_limit"],
+    ["Too many requests", "QuotaExceededError", "Rate limit exceeded", "rate_limit"],
+    ["429", "QuotaExceededError", "Rate limit exceeded", "rate_limit"],
+    ["rate_limit_exceeded", "QuotaExceededError", "Rate limit exceeded", "rate_limit"],
+    ["rate limit", "QuotaExceededError", "Rate limit exceeded", "rate_limit"],
+    ["MODEL_CAPACITY_EXHAUSTED", "QuotaExceededError", "Model is overloaded", "overloaded"],
     ["unexpected failure", "ProcessCrashedError", ""],
     ["spawn failed: Unauthorized", "ProcessCrashedError", "CLI execution failed"],
     ["execvp failed: quota", "ProcessCrashedError", "CLI execution failed"],
-  ])("起動前の %s は秘密情報を含まない定型診断で分類する", async (reason, kind, diagnostic) => {
-    const stderr = [
-      "Authorization: Bearer secret-401",
-      "X-API-Key: secret-429",
-      "Cookie: session=Unauthorized",
-      "XAI_API_KEY=secret-429",
-      "password='Token expired'",
-      "https://example.invalid/?access_token=secret-429",
-      `[cli] ${reason} /secret/path`,
-    ].join("\n");
-    const client = trackClient(
-      new AcpSessionClient({
-        engine: "antigravity",
-        cwd: process.cwd(),
-        spec: {
+  ])(
+    "起動前の %s は秘密情報を含まない定型診断で分類する",
+    async (reason, kind, diagnostic, limitKind?: string) => {
+      const stderr = [
+        "Authorization: Bearer secret-401",
+        "X-API-Key: secret-429",
+        "Cookie: session=Unauthorized",
+        "XAI_API_KEY=secret-429",
+        "FOO_API_KEY=Invalid API key: sk-secret",
+        "INVALID_API_KEY=secret-429",
+        "Authorization: Invalid API key: sk-secret",
+        "password='Token expired'",
+        "https://example.invalid/?access_token=secret-429",
+        `[cli] ${reason} /secret/path`,
+      ].join("\n");
+      const client = trackClient(
+        new AcpSessionClient({
           engine: "antigravity",
-          command: process.execPath,
-          args: ["-e", `console.error(${JSON.stringify(stderr)});process.exitCode=1;`],
-        },
-      }),
-    );
-    await expect(client.initialize()).rejects.toMatchObject({
-      kind,
-      stderr: diagnostic,
-      message: `ACP subprocess exited unexpectedly (code=1, signal=null) before initialize completed (antigravity)${diagnostic ? `: ${diagnostic}` : ""}`,
-    });
-  });
+          cwd: process.cwd(),
+          spec: {
+            engine: "antigravity",
+            command: process.execPath,
+            args: ["-e", `console.error(${JSON.stringify(stderr)});process.exitCode=1;`],
+          },
+        }),
+      );
+      const error = await client.initialize().catch((err: unknown) => err);
+      expect(error).toMatchObject({
+        kind,
+        ...(limitKind ? { limitKind } : {}),
+        stderr: diagnostic,
+        message: `ACP subprocess exited unexpectedly (code=1, signal=null) before initialize completed (antigravity)${diagnostic ? `: ${diagnostic}` : ""}`,
+      });
+      expect(JSON.stringify(error)).not.toMatch(/secret|API.key|Authorization|Cookie/i);
+    },
+  );
 
   it("起動診断には原因と終了コードだけを残し、環境変数や認証ヘッダーで誤分類しない", async () => {
     const errors: AcpEngineError[] = [];

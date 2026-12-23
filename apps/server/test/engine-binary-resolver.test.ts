@@ -328,6 +328,27 @@ it.skipIf(windows)("HOME がリンクでも配下の mise shim を許可し、�
   }
 });
 
+it.skipIf(windows)("HOME 直下の .local がリンクでも配下の実体を検証する", () => {
+  const home = join(dir, "home");
+  const local = join(dir, "local");
+  mkdirSync(home);
+  mkdirSync(join(local, "bin"), { recursive: true });
+  mkdirSync(join(local, "shims"));
+  symlinkSync(local, join(home, ".local"));
+  const target = native("local/bin/mise", "1.0.0");
+  symlinkSync(join(home, ".local", "bin", "mise"), join(local, "shims", "agy"));
+  vi.stubEnv("HOME", home);
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(home);
+  try {
+    const resolver = new EngineBinaryResolver(dir, { localDirs: [join(home, ".local", "shims")] });
+    expect(resolver.host("antigravity").executablePath).toBe(target);
+    chmodSync(home, 0o777);
+    expect(resolver.host("antigravity").source).toBe("unresolved");
+  } finally {
+    cwd.mockRestore();
+  }
+});
+
 it.skipIf(windows)("未作成の cwd では外部 CLI を許可し、実体が cwd 内なら拒否する", () => {
   const resolver = new EngineBinaryResolver(dir, options());
   symlinkSync(base, join(dir, "agy"));
@@ -358,6 +379,33 @@ it.skipIf(windows)("中間リンクとその親を検証し、過剰なリンク
   }
   symlinkSync(dest, join(dir, "grok"));
   expect(resolver.host("grok").source).toBe("unresolved");
+});
+
+it.skipIf(windows)("隔離した実体を別の shim のバージョンキャッシュから再採用しない", async () => {
+  const target = native("mise", "2.1.400");
+  const dirs = ["alias1", "alias2"].map((name) => join(dir, name));
+  for (const path of dirs) {
+    mkdirSync(path);
+    symlinkSync(target, join(path, "claude"));
+  }
+  const probe = vi.fn(options().probe);
+  const resolver = new EngineBinaryResolver(dir, { ...options(), localDirs: dirs, probe });
+  const lease = await resolver.resolveForSession("claude");
+  expect(lease.executablePath).toBe(join(dir, "alias1", "claude"));
+  expect(probe).toHaveBeenCalledWith(join(dir, "alias2", "claude"), expect.any(String));
+  await resolver.quarantine(lease);
+  expect((await resolver.resolveForSession("claude")).source).toBe("bundled");
+  native("mise", "2.1.401");
+  expect((await resolver.resolveForSession("claude")).source).toBe("local_cli");
+});
+
+it("キャッシュ作成後に読み込んだパスとハッシュの隔離も反映する", async () => {
+  const resolver = new EngineBinaryResolver(dir, options());
+  expect((await resolver.baseline("claude")).bundled).not.toBeNull();
+  await resolver.directory("claude");
+  await atomicJson(join(resolver.root, "quarantine.json"), [`${base}:${await sha256(base)}`]);
+  await resolver.loadQuarantine();
+  expect((await resolver.baseline("claude")).bundled).toBeNull();
 });
 
 it.skipIf(windows)("バージョン取得中に隔離された実体を別名でも採用しない", async () => {

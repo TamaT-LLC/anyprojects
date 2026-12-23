@@ -585,28 +585,40 @@ function isSensitiveStartupLine(line: string): boolean {
 }
 
 // 起動時の stderr には環境変数や認証情報が混在する。診断には固定の文字列だけを返す。
-function startupDiagnostic(stderr: string): string {
+function startupDiagnostic(stderr: string): { message: string; limitKind?: EngineLimitKind } {
   if (/mise\s+ERROR\s+unknown command:\s*acp\b/i.test(stderr))
-    return "mise ERROR unknown command: acp";
-  if (/permission denied|\bEACCES\b/i.test(stderr)) return "Permission denied";
+    return { message: "mise ERROR unknown command: acp" };
+  if (/permission denied|\bEACCES\b/i.test(stderr)) return { message: "Permission denied" };
   if (/no such file or directory|command not found|\bENOENT\b/i.test(stderr))
-    return "Executable or dependency not found";
-  if (/exec format error|bad cpu type/i.test(stderr)) return "Incompatible executable";
+    return { message: "Executable or dependency not found" };
+  if (/exec format error|bad cpu type/i.test(stderr)) return { message: "Incompatible executable" };
   if (/unknown (?:command|option|flag)|unrecognized (?:command|option|argument)/i.test(stderr))
-    return "Unsupported CLI command or option";
+    return { message: "Unsupported CLI command or option" };
   if (/\b(?:spawn|exec(?:vp|ve)?)\b.*\b(?:failed|error)\b|\bfailed to (?:spawn|exec)/i.test(stderr))
-    return "CLI execution failed";
+    return { message: "CLI execution failed" };
 
   // ヘッダーや環境変数の値に含まれる 401 / 429 などを CLI の診断と混同しない。
-  const lines = stderr.split(/[\r\n]/).filter((line) => !isSensitiveStartupLine(line));
-  if (lines.some((line) => QUOTA_REGEX.test(line))) return "Quota exceeded";
+  const lines = stderr
+    .split(/[\r\n]/)
+    // 「Invalid API key: 値」の詳細だけを捨て、ヘッダーや変数名の接頭辞は検査に残す。
+    .map((line) => line.replace(/\binvalid\s+api\s+key\b.*/i, "Invalid API key"))
+    .filter((line) => !isSensitiveStartupLine(line));
+  if (lines.some((line) => QUOTA_REGEX.test(line))) {
+    const limitKind = classifyQuotaLimitKind(undefined, lines.join("\n"));
+    const messages = {
+      quota: "Quota exceeded",
+      rate_limit: "Rate limit exceeded",
+      overloaded: "Model is overloaded",
+    };
+    return { message: messages[limitKind], limitKind };
+  }
   if (
     lines.some(
       (line) => AUTH_REGEX.test(line) || /\b(?:please sign in|not authenticated)\b/i.test(line),
     )
   )
-    return "Authentication required";
-  return "";
+    return { message: "Authentication required" };
+  return { message: "" };
 }
 
 export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
@@ -3545,14 +3557,14 @@ export class AcpSessionClient {
     if (this.caps) return classifyAcpError({ ...details, message, stderr, crashed: true });
 
     // initialize 応答前の終了を stderr 中の API キー名や HTTP ステータスで誤分類しない。
-    const diagnostic = startupDiagnostic(stripVTControlCharacters(stderr));
+    const { message: diagnostic, limitKind } = startupDiagnostic(stripVTControlCharacters(stderr));
     const failure = {
       ...details,
       message: `${message} before initialize completed (${this.engine})${diagnostic ? `: ${diagnostic}` : ""}`,
       stderr: diagnostic,
     };
     if (diagnostic === "Authentication required") return new AuthExpiredError(failure);
-    if (diagnostic === "Quota exceeded") return new QuotaExceededError(failure);
+    if (limitKind) return new QuotaExceededError({ ...failure, limitKind });
     return new ProcessCrashedError(failure);
   }
 

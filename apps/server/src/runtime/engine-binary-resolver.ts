@@ -149,7 +149,10 @@ function comparisonPath(path: string) {
 }
 
 // realpath だけでは途中のリンクを検査できない。相対リンクの .. は直前のリンク解決後に辿る。
-function checkedTarget(invocation: string, checkLocation: (file: string) => void) {
+function checkedTarget(
+  invocation: string,
+  checkLocation: (file: string, directoryLink: boolean) => void,
+) {
   let parent = dirname(invocation);
   if (realpathSync(parent) !== parent) throw new Error("Stale CLI");
   const pending = [basename(invocation)];
@@ -159,7 +162,7 @@ function checkedTarget(invocation: string, checkLocation: (file: string) => void
     if (!segment || segment === ".") continue;
     const path = join(parent, segment);
     if (lstatSync(path).isSymbolicLink()) {
-      checkLocation(path);
+      checkLocation(path, pending.length > 0);
       if (++hops > 32 || !trusted(parent) || !trusted(path, true)) throw new Error("Untrusted CLI");
       const link = readlinkSync(path);
       if (isAbsolute(link)) parent = "/";
@@ -177,11 +180,11 @@ function inspectLocalCommand(invocation: string, cwd?: string) {
   const daemon = comparisonPath(process.cwd());
   const home = comparisonPath(homedir());
   const workspace = cwd && comparisonPath(cwd);
-  const checkLocation = (file: string) => {
+  const checkLocation = (file: string, directoryLink = false) => {
     // launchd と systemd の既定の作業場所（/ と HOME）はプロジェクトルートではない。
     if (
       (workspace && inside(file, workspace)) ||
-      dirname(file) === daemon ||
+      (!directoryLink && dirname(file) === daemon) ||
       (dirname(daemon) !== daemon && daemon !== home && inside(file, daemon))
     )
       throw new Error("CLI inside working directory");
@@ -276,7 +279,10 @@ export class EngineBinaryResolver {
     }
   >();
   private readonly refs = new Map<string, number>();
-  private readonly versions = new Map<string, { until: number; value: Promise<string> }>();
+  private readonly versions = new Map<
+    string,
+    { until: number; value: Promise<{ version: string; hash: string | undefined }> }
+  >();
   private readonly excluded = new Set<string>();
   private loadExclusions?: Promise<void>;
   private saving = Promise.resolve();
@@ -378,6 +384,7 @@ export class EngineBinaryResolver {
           lease.commandOverride && !lease.commandArgs?.length ? lease.commandOverride : path,
         );
         if (cli.key === lease.generationKey) {
+          this.excluded.add(cli.targetKey);
           const hash = await sha256(cli.target);
           cli.assertCurrent();
           this.excluded.add(`${cli.target}:${hash}`);
@@ -558,6 +565,7 @@ export class EngineBinaryResolver {
     const key = local?.key ?? identity(path);
     const target = local?.target ?? path;
     const excluded = () => this.excluded.has(key) || (local && this.excluded.has(local.targetKey));
+    const hasTargetExclusion = () => [...this.excluded].some((k) => k.startsWith(`${target}:`));
     if (excluded()) throw new Error("Quarantined");
     let probe = this.versions.get(key);
     if (!probe || probe.until <= Date.now()) {
@@ -565,18 +573,25 @@ export class EngineBinaryResolver {
       const value = (async () => {
         if (source === "local_cli" && !(await nativeHeader(target)))
           throw new Error("Not a native CLI");
-        if (digest || [...this.excluded].some((k) => k.startsWith(`${target}:`))) {
-          const hash = await sha256(target);
+        let hash: string | undefined;
+        if (digest || hasTargetExclusion()) {
+          hash = await sha256(target);
           if (digest && hash !== digest) throw new Error("Managed binary changed");
           if (this.excluded.has(`${target}:${hash}`)) throw new Error("Quarantined");
         }
+        if (excluded()) throw new Error("Quarantined");
         local?.assertCurrent();
-        return this.probeVersion(path, homedir());
+        return { version: await this.probeVersion(path, homedir()), hash };
       })();
       probe = { until: Date.now() + 30000, value };
       this.versions.set(key, probe);
     }
-    const version = await probe.value;
+    const { version, hash } = await probe.value;
+    // 別名の隔離はバージョン取得中やキャッシュの有効期間中にも起こる。
+    if (hasTargetExclusion()) {
+      const currentHash = hash ?? (await sha256(target));
+      if (this.excluded.has(`${target}:${currentHash}`)) throw new Error("Quarantined");
+    }
     local?.assertCurrent();
     if ((!local && identity(path) !== key) || excluded()) throw new Error("Stale CLI");
     return { key, path, source, version, ...(local ? { assertCurrent: local.assertCurrent } : {}) };
