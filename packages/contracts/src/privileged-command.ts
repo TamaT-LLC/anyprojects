@@ -134,6 +134,7 @@ const blocked = new Set([
   "arch",
   "xcrun",
   "sandbox-exec",
+  "taskpolicy",
   "expect",
 ]);
 const encoder = new TextEncoder();

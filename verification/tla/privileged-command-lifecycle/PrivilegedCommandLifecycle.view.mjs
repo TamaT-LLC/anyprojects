@@ -31,6 +31,8 @@ export function group(v) {
     : "終了";
 }
 export function state(v) {
+  if (v.retry !== "none") return "終端記録の再試行待ち";
+  if (v.phase === "interrupted" && v.alive) return "中断記録済み・排他継続";
   if (v.phase === "secret" && v.sender !== "none")
     return v.sender === "other" ? "別の所有者からの入力" : "所有者の入力を照合";
   if (v.ran && v.phase === "starting") return "入力なしで実行中";
@@ -51,6 +53,8 @@ export function step(action) {
       Submit: "単回送信",
       Delivered: "送信完了",
       CloseSocket: "接続終了",
+      Rollback: "終端記録失敗",
+      Reap: "プロセス終了・排他解除",
       End: "結果確定",
       Recover: "起動時復旧",
     }[action] ?? action

@@ -11,6 +11,7 @@ import {
   type OsProcessInfo,
   type ProcessIdentity,
   resolveAskpassLaunchSpec,
+  socketPeerPid,
   verifyProcessIdentity,
 } from "@anyprojects/mcp-bridge";
 
@@ -40,6 +41,11 @@ async function helperIdentity(pid: number, shim: ProcessIdentity) {
     }
     ancestor = parent;
   }
+}
+
+async function peerIdentity(socket: Socket, pid: number, shim: ProcessIdentity) {
+  if ((await socketPeerPid(socket)) !== pid) throw protocolError();
+  return helperIdentity(pid, shim);
 }
 
 function quote(value: string) {
@@ -77,7 +83,7 @@ export async function prepareAskpass(onReady: () => void, onFailure: () => void)
     onFailure();
   }
 
-  async function authenticate(line: string) {
+  async function authenticate(socket: Socket, line: string) {
     const hello = JSON.parse(line);
     if (
       !shim ||
@@ -94,7 +100,7 @@ export async function prepareAskpass(onReady: () => void, onFailure: () => void)
     bytes.fill(0);
     token.fill(0);
     if (!match) throw protocolError();
-    const identity = await helperIdentity(hello.pid, shim);
+    const identity = await peerIdentity(socket, hello.pid, shim);
     if (!identity) throw protocolError();
     if (closed) return;
     helper = identity;
@@ -127,7 +133,7 @@ export async function prepareAskpass(onReady: () => void, onFailure: () => void)
         return;
       }
       complete = true;
-      void authenticate(hello).catch(fail);
+      void authenticate(socket, hello).catch(fail);
       hello = "";
     });
   });
@@ -188,7 +194,7 @@ export async function prepareAskpass(onReady: () => void, onFailure: () => void)
             reject(protocolError());
           }, 10000);
         });
-        const current = await Promise.race([helperIdentity(helper.pid, shim), timeout]);
+        const current = await Promise.race([peerIdentity(socket, helper.pid, shim), timeout]);
         if (!current || !verifyProcessIdentity(helper, current) || closed || socket.destroyed)
           throw protocolError();
         authorize();

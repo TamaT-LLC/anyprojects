@@ -11,6 +11,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,6 +26,7 @@ import {
   type PrivilegedSessionView,
   type ServerFrame,
 } from "@anyprojects/contracts";
+import * as bridge from "@anyprojects/mcp-bridge";
 import { type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
@@ -140,16 +142,27 @@ if(mode==="inherited"){
 }
 if(mode==="nopass")process.exit(0);
 if(mode==="nopass-failed"){setTimeout(()=>process.exit(23),150);return;}
+if(mode==="credentials"||mode==="oversize-credentials"){
+ const count=mode==="credentials"?1000:30000;
+ const log="ordinary log\\n".repeat(500);
+ process.stdout.write(log+"Bear");
+ process.stdout.write("er "+"opaqueCANARYvalue".repeat(count)+"\\nout-end");
+ process.stderr.write(log+"-----BEGIN RSA PRIV");
+ process.stderr.write("ATE KEY-----\\n"+"privateCANARYbody\\n".repeat(count)+"-----END RSA PRIVATE KEY-----\\nerr-end");
+ return;
+}
 if(mode==="large"){
  process.stdout.write("\\x1b[31mghp_abcdefghijklmno\\x1b[0m "+"x".repeat(500000)+"END");
  process.stderr.write("BEGIN"+"z".repeat(500000)+" Bearer mytoken");
  return;
 }
-if(mode==="bad-token"||mode==="foreign"||mode==="oversize"){
+if(mode==="bad-token"||mode==="foreign"||mode==="oversize"||mode==="spoof"){
+ // 本物のトークンと生存中の子の PID を送り、親自身がソケットに接続する。
+ const claimed=mode==="spoof"?cp.spawn(process.execPath,["-e","process.stdin.resume()"]):null;
  const dir=path.dirname(helper);
  const token=mode==="bad-token"?"0".repeat(64):fs.readFileSync(dir+"/t","utf8");
  const s=require("node:net").createConnection(dir+"/s");
- s.write(mode==="oversize"?"x".repeat(1025):JSON.stringify({v:1,token,pid:process.pid})+"\\n");
+ s.write(mode==="oversize"?"x".repeat(1025):JSON.stringify({v:1,token,pid:claimed?.pid??process.pid})+"\\n");
  s.on("data",()=>process.exit(89));
  s.on("end",()=>process.exit(1));
  return;
@@ -423,6 +436,35 @@ describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => 
       ).toEqual(result);
     },
   );
+  it.each(["credentials", "oversize-credentials"])(
+    "長い Bearer と複数行の秘密鍵を切り出す前に伏せ、DB と MCP に残さない (%s)",
+    async (mode) => {
+      const f = await setup();
+      f.mcp.setPrivilegedCommandService(f.service);
+      const operationId = await f.approve(mode);
+      const response = await f.call("get_privileged_command_result", { operationId, waitMs: 6000 });
+      const summaries = {
+        status: "finished",
+        stdoutSummary: expect.stringMatching(/Bearer \[REDACTED\]\nout-end$/),
+        stderrSummary: expect.stringMatching(/\[REDACTED\]\nerr-end$/),
+      };
+      expect(response).toMatchObject({ result: { structuredContent: summaries } });
+      expect(f.db.readPrivilegedCommand(operationId)).toMatchObject(summaries);
+      const owner = await f.service.handle(
+        "local",
+        { kind: "resume", hostId, operationId },
+        allowed,
+      );
+      expect(owner).toMatchObject({ session: summaries });
+      expect(JSON.stringify([response, owner, f.committed])).not.toContain("CANARY");
+      for (const name of readdirSync(f.dir)) {
+        const file = join(f.dir, name);
+        if (name.startsWith("main.db") && statSync(file).isFile())
+          expect(readFileSync(file).includes("CANARY")).toBe(false);
+      }
+    },
+  );
+
   it("別セッションの子が継承したパイプを待ち続けず、部分出力と終了コードを残す", async () => {
     const f = await setup();
     const id = await f.approve("inherited");
@@ -484,7 +526,18 @@ describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => 
     expect(await f.procs[0]?.exited).toMatchObject({ code: 1 });
     expect(f.views.some((view) => view.phase === "awaiting_secret")).toBe(false);
   });
-  it.each(["bad-token", "foreign", "oversize"])(
+  it("接続元 PID を取得できない場合は正規の helper にも入力を求めない", async () => {
+    const f = await setup();
+    const peer = vi.spyOn(bridge, "socketPeerPid").mockResolvedValue(undefined);
+    const id = await f.approve("normal");
+    expect(await f.wait(id)).toMatchObject({
+      status: "interrupted",
+      failure: "askpass_protocol_error",
+    });
+    expect(peer).toHaveBeenCalledOnce();
+    expect(f.views.some((v) => v.phase === "awaiting_secret")).toBe(false);
+  });
+  it.each(["bad-token", "foreign", "oversize", "spoof"])(
     "%s の hello には秘密欄を提示しない",
     async (mode) => {
       const f = await setup();
@@ -691,6 +744,31 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
     });
     expect(f.procs).toHaveLength(0);
   });
+  it.each(["relative", "absolute"])(
+    "リンク後の .. を OS で解決し、%s の実際の参照先を再照合する",
+    async (kind) => {
+      const f = await setup();
+      mkdirSync(join(f.workspace, "sub", "dir"), { recursive: true });
+      symlinkSync("sub/dir", join(f.workspace, "link"));
+      writeFileSync(join(f.workspace, "input"), "decoy");
+      const target = join(f.workspace, "sub", "input");
+      writeFileSync(target, "v1");
+      const arg = "link/../input";
+      const action = await f.pending(kind === "relative" ? arg : `if=${f.workspace}/${arg}`);
+      expect(f.db.readPrivilegedCommand(action.operationId)?.mutableInputs).toEqual([
+        expect.objectContaining({
+          path: realpathSync(target),
+          ino: String(statSync(target, { bigint: true }).ino),
+        }),
+      ]);
+      writeFileSync(`${target}.new`, "v2");
+      renameSync(`${target}.new`, target);
+      expect(await f.service.handle("local", action, allowed)).toMatchObject({
+        failure: "mutable_input_changed",
+      });
+      expect(f.procs).toHaveLength(0);
+    },
+  );
   it.each(["if", "of"])(
     "%s= の値にあるファイルを追跡し、起動直前の差し替えを拒否する",
     async (key) => {
@@ -753,6 +831,62 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
     expect(await request("/usr/bin/true")).toMatchObject({ status: "awaiting_approval" });
     await service.shutdown();
   });
+  it.each(["manual", "timer", "listener"])(
+    "取消記録失敗時は確定状態で判断し、未確定なら取消だけを再試行する (%s)",
+    async (mode) => {
+      const f = await setup();
+      const action = await f.pending("nopass");
+      const cancel = () =>
+        f.service.handle(
+          "local",
+          { kind: "cancel", operationId: action.operationId, hostId },
+          allowed,
+        );
+      if (mode === "listener") {
+        f.queue.onCommitted(({ command }) => {
+          if (command.type === "CancelPrivilegedCommand") throw new Error("after commit");
+        });
+        expect(await cancel()).toEqual({ ok: true });
+      } else {
+        f.db.writer.exec(`CREATE TEMP TRIGGER reject_cancel BEFORE INSERT ON event_log
+        WHEN NEW.event_type='PrivilegedCommandCancelled' BEGIN SELECT RAISE(ABORT,'rollback'); END;`);
+        expect(await cancel()).toMatchObject({ ok: false });
+        expect(f.db.readPrivilegedCommand(action.operationId)?.status).toBe("awaiting_approval");
+        expect(f.service.activeCount).toBe(1);
+        expect(await f.service.handle("local", action, allowed)).toMatchObject({ ok: false });
+        f.db.writer.exec("DROP TRIGGER reject_cancel");
+        if (mode === "manual") expect(await cancel()).toEqual({ ok: true });
+      }
+      expect(await f.wait(action.operationId)).toMatchObject({ status: "cancelled" });
+      expect(f.service.activeCount).toBe(0);
+      expect(f.procs).toHaveLength(0);
+      expect(await f.request("nopass")).toMatchObject({ status: "awaiting_approval" });
+    },
+  );
+
+  it("終了と代替中断の両方がロールバックしたら中断記録だけを再試行する", async () => {
+    const f = await setup();
+    f.db.writer.exec(`CREATE TEMP TRIGGER reject_end BEFORE INSERT ON event_log
+      WHEN NEW.event_type IN ('PrivilegedCommandFinished','PrivilegedCommandInterrupted')
+      BEGIN SELECT RAISE(ABORT,'rollback'); END;`);
+    const enqueue = vi.spyOn(f.queue, "enqueue");
+    const id = await f.approve("normal");
+    await f.submit(id);
+    const attempts = () => enqueue.mock.calls.map(([input]) => input.command.type);
+    await vi.waitUntil(() => attempts().includes("InterruptPrivilegedCommand"), { timeout: 5000 });
+    expect(f.db.readPrivilegedCommand(id)?.status).toBe("started");
+    expect(f.service.activeCount).toBe(1);
+    f.db.writer.exec("DROP TRIGGER reject_end");
+    expect(await f.wait(id)).toMatchObject({ status: "interrupted", outcome: "unknown" });
+    expect(
+      attempts().filter((type) => type === "InterruptPrivilegedCommand").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(attempts().filter((type) => type === "FinishPrivilegedCommand")).toHaveLength(1);
+    expect(f.views.filter((view) => view.phase === "submitting")).toHaveLength(1);
+    expect(f.procs).toHaveLength(1);
+    expect(await f.wait(await f.approve("nopass"))).toMatchObject({ status: "finished" });
+  });
+
   it.each(["commit", "duplicate", "listener"])(
     "開始記録の %s 異常では起動せず中断する",
     async (mode) => {
@@ -1173,6 +1307,47 @@ describe.skipIf(process.platform !== "darwin")("Arena の特権操作", () => {
       expect(commit).not.toHaveBeenCalled();
     },
   );
+  it("強制 drain 解除後もプロセス終了までホストと Arena の作業先を占有する", async () => {
+    const f = await setupArena();
+    const { projectId, arenaGroupId, winnerThreadId } = f;
+    const pending = await f.pending("hold", "loser");
+    expect(await f.service.handle("local", pending, allowed)).toEqual({ ok: true });
+    await f.submit(pending.operationId);
+    const discard = () =>
+      f.queue.enqueue({
+        source: "runtime",
+        command: { type: "DiscardArena", projectId, arenaGroupId },
+      });
+    try {
+      await f.service.forceDrain();
+      f.service.cancelDrain();
+      expect(f.db.readPrivilegedCommand(pending.operationId)).toMatchObject({
+        status: "interrupted",
+        outcome: "unknown",
+      });
+      expect(f.queue.getState().privilegedCommands[pending.operationId]).toBeUndefined();
+      expect(await f.request("nopass", "loser")).toMatchObject({ failure: "thread_busy" });
+      await expect(discard()).rejects.toMatchObject({ code: "THREAD_BUSY" });
+      await expect(
+        f.queue.reserveArenaWinner(projectId, arenaGroupId, winnerThreadId),
+      ).rejects.toMatchObject({ code: "THREAD_BUSY" });
+      const next = await f.pending("nopass");
+      expect(await f.service.handle("local", next, allowed)).toMatchObject({
+        failure: "limit_reached",
+      });
+      expect(f.procs).toHaveLength(1);
+      writeFileSync(join(f.workspace, "release"), "");
+      await f.procs[0]?.exited;
+      expect(f.procs[0]?.stop).not.toHaveBeenCalled();
+      expect(f.procs[0]?.closeLifeline).not.toHaveBeenCalled();
+      expect(await f.service.handle("local", next, allowed)).toEqual({ ok: true });
+      expect(await f.wait(next.operationId)).toMatchObject({ status: "finished" });
+      expect((await discard()).state.threads.loser?.status).toBe("archived");
+    } finally {
+      writeFileSync(join(f.workspace, "release"), "");
+      await f.procs[0]?.exited;
+    }
+  });
   it("Git 採用予約と参加者の新規要求を相互に排他する", async () => {
     const f = await setupArena();
     const reserve = () => f.queue.reserveArenaWinner(f.projectId, f.arenaGroupId, f.winnerThreadId);

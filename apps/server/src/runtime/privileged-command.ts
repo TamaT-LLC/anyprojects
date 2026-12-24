@@ -1,10 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import type { Readable } from "node:stream";
+import { dirname, isAbsolute, resolve } from "node:path";
 import {
   CHAT_SCOPE,
-  cleanToolOutput,
   isHidden,
   isPrivilegedRequestAction,
   isValidPrivilegedArgv,
@@ -30,6 +28,7 @@ import { resolveThreadTrustLevel } from "../orchestrator/evidence.js";
 import { isWithinDirectory, overlapsDaemonSecrets } from "../security/secret-paths.js";
 import type { CommandQueue } from "./command-queue.js";
 import { type PrivilegedAskpass, prepareAskpass } from "./privileged-askpass.js";
+import { readOutput } from "./privileged-output.js";
 import { SecretInputBroker } from "./secret-input-broker.js";
 
 type Caller = { threadId: string; projectId: string };
@@ -61,6 +60,7 @@ interface Operation extends Identity {
   submissionFailed?: boolean;
   cancelled?: "expired" | "cancelled" | "askpass_protocol_error";
   closing?: boolean;
+  retryCancel?: () => Promise<boolean>;
 }
 
 function failure(failure: PrivilegedCommandFailure): PrivilegedResult {
@@ -98,13 +98,14 @@ function mutableInputs(argv: readonly string[], cwd: string): MutableInput[] {
   const files = new Map<string, MutableInput>();
   function inspect(value: string) {
     if (!value) return;
-    const file = resolve(cwd, value);
+    // link/../file の .. はリンク先を辿った後に OS が解決する。
+    const file = isAbsolute(value) ? value : `${cwd}/${value}`;
     if (files.has(file)) return;
     try {
       const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
       if (!stat) return;
       files.set(file, {
-        path: realpathSync(file),
+        path: realpathSync.native(file),
         dev: String(stat.dev),
         ino: String(stat.ino),
         size: String(stat.size),
@@ -128,54 +129,6 @@ function mutableInputs(argv: readonly string[], cwd: string): MutableInput[] {
     inspect(arg);
   }
   return [...files.values()];
-}
-
-// 読み切って子プロセスの出力詰まりを防ぐ。切り詰めで欠けた資格情報も境界で伏せる。
-async function readOutput(stream: Readable, privateDir: string) {
-  const head = Buffer.alloc(4096);
-  // 境界をまたぐキーを検出するための直前の文脈。要約には出さない。
-  const tailLength = 12288;
-  const tail = Buffer.alloc(tailLength + 256);
-  let size = 0,
-    next = 0;
-  try {
-    for await (const chunk of stream) {
-      const b: Buffer = chunk;
-      const offset = size < head.length ? b.copy(head, size) : 0;
-      size += b.length;
-      if (b.length - offset >= tail.length) {
-        b.copy(tail, 0, b.length - tail.length);
-        next = 0;
-      } else {
-        const copied = b.copy(tail, next, offset);
-        if (copied < b.length - offset) b.copy(tail, 0, offset + copied);
-        next = (next + b.length - offset) % tail.length;
-      }
-    }
-  } catch (error) {
-    // 終了猶予を過ぎてパイプを閉じた場合も、受け取った分は同じ規則で伏せ字にする。
-    if (!stream.destroyed) throw error;
-  }
-  const clean = (text: string) =>
-    cleanToolOutput(text.replaceAll(privateDir, "[REDACTED]"))
-      .replace(/[\p{Cf}\t]/gu, " ")
-      .replace(
-        /(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|xapp-|AKIA|ASIA|AIza|glpat-|eyJ)[\w./+=-]+/gi,
-        "[REDACTED]",
-      );
-  if (size <= head.length + tailLength) return clean(Buffer.concat([head, tail], size).toString());
-  const ordered =
-    size - head.length < tail.length
-      ? tail.subarray(0, next)
-      : Buffer.concat([tail.subarray(next), tail.subarray(0, next)]);
-  const last = ordered.subarray(-tailLength).toString();
-  const before = ordered.subarray(0, -tailLength).toString();
-  const cutToken =
-    /(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|xapp-|AKIA|ASIA|AIza|glpat-|eyJ|npm_|apd_|token|key|password|secret|bearer|authorization|cookie)[^\n]*$/i.test(
-      before,
-    ) || before.includes(privateDir);
-  const suffix = cutToken ? last.replace(/^[^\n]+/u, "[REDACTED]") : last;
-  return [clean(head.toString()), clean(suffix)].join("\n…\n");
 }
 
 export class PrivilegedCommandService {
@@ -414,10 +367,11 @@ export class PrivilegedCommandService {
     }
     const op = this.live.get(action.operationId);
     const item = op && this.active(op);
-    if (!op || !item || op.closing || (op.owner && op.owner !== owner))
+    if (!op || !item || (op.owner && op.owner !== owner))
       return failure(action.kind === "submit" ? "input_unavailable" : "forbidden");
     if (action.kind === "cancel")
       return (await this.cancel(op, "cancelled")) ? { ok: true } : failure("input_unavailable");
+    if (op.closing) return failure(action.kind === "submit" ? "input_unavailable" : "forbidden");
     if (this.draining) return failure("daemon_draining");
     if (action.kind === "submit") {
       if (!op.owner || op.phase !== "awaiting_secret" || op.expiresAt !== action.expiresAt)
@@ -516,6 +470,7 @@ export class PrivilegedCommandService {
         env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C", SUDO_ASKPASS: helper.wrapper },
       });
       op.spawned = true;
+      this.options.queue.trackPrivilegedProcess(item, proc.exited);
       op.phase = "starting";
       helper.bind(proc);
       void this.wait(op, proc, helper);
@@ -642,8 +597,21 @@ export class PrivilegedCommandService {
   }
 
   private async terminal(op: Operation, command: PrivilegedCommand, hook?: () => void) {
-    if (op.closing) return;
+    if (op.closing) return false;
     op.closing = true;
+    clearTimeout(op.timer);
+    this.broker.close(op.operationId);
+    return this.persistTerminal(op, command, hook);
+  }
+
+  private async persistTerminal(
+    op: Operation,
+    command: PrivilegedCommand,
+    hook?: () => void,
+    delay = 100,
+  ): Promise<boolean> {
+    clearTimeout(op.timer);
+    delete op.retryCancel;
     try {
       await this.options.queue.enqueue({
         source: "runtime",
@@ -651,23 +619,31 @@ export class PrivilegedCommandService {
         ...(hook ? { beforeCommitHook: hook } : {}),
       });
     } catch {
-      // 通知例外ならすでに終端。出力保存のロールバック時だけ中断を記録する。
-      if (command.type === "FinishPrivilegedCommand" && this.active(op)?.status === "started") {
-        await this.options.queue
-          .enqueue({
-            source: "runtime",
-            command: {
-              type: "InterruptPrivilegedCommand",
-              ...this.key(op),
-              failure: "interrupted",
-              outcome: "unknown",
-            },
-          })
-          .catch(() => undefined);
-      }
-    } finally {
-      this.release(op);
+      // コミット後の通知例外とロールバックを、直列キューの確定状態で区別する。
     }
+    if (!this.live.has(op.operationId)) return false;
+    if (!this.active(op)) {
+      this.release(op);
+      return true;
+    }
+    if (command.type === "FinishPrivilegedCommand") {
+      // 出力保存に失敗した場合は出力を手放し、結果不明の記録だけを試みる。
+      return this.persistTerminal(op, {
+        type: "InterruptPrivilegedCommand",
+        ...this.key(op),
+        failure: "interrupted",
+        outcome: "unknown",
+      });
+    }
+
+    // 起動・秘密送信には戻らず、終端イベントのみを再試行する。
+    op.askpass?.dispose();
+    delete op.askpass;
+    const retry = () => this.persistTerminal(op, command, undefined, Math.min(delay * 2, 5000));
+    if (command.type === "CancelPrivilegedCommand") op.retryCancel = retry;
+    op.timer = setTimeout(() => void retry(), delay);
+    op.timer.unref();
+    return false;
   }
   private interrupt(
     op: Operation,
@@ -695,11 +671,11 @@ export class PrivilegedCommandService {
     );
   }
   private async cancel(op: Operation, why: NonNullable<Operation["cancelled"]>) {
-    if (op.closing || op.phase === "submitting" || op.phase === "running") return false;
+    if (op.closing) return op.retryCancel?.() ?? false;
+    if (op.phase === "submitting" || op.phase === "running") return false;
     if (op.phase === "cancelling") return true;
     if (!op.spawned) {
-      await this.notRun(op, why === "expired" ? "expired" : "cancelled");
-      return true;
+      return this.notRun(op, why === "expired" ? "expired" : "cancelled");
     }
     clearTimeout(op.timer);
     this.broker.close(op.operationId);
@@ -776,6 +752,8 @@ export class PrivilegedCommandService {
         });
         // 送信開始後はプロセスに触れず、未確定の結果だけを記録する。
         if (this.live.size) await this.forceDrain();
+        // DB が復旧しなければ次回の起動時復旧に委ね、DB close 後に再試行しない。
+        for (const op of this.live.values()) this.release(op);
       }
     }
     this.broker.closeAll();

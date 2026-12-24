@@ -1,7 +1,7 @@
 # PrivilegedCommandLifecycle
 
-TLC reached 105 states and 218 steps. The chart draws 19 states and 50 arrows.
-The chart does not draw 74 steps that stay in one chart state.
+TLC reached 171 states and 454 steps. The chart draws 21 states and 80 arrows.
+The chart does not draw 88 steps that stay in one chart state.
 
 ## Rules that hold
-SpawnRequiresCommit, AtMostOnceSpawn, SingleUseSecret, SecretOnlyAfterAskpass, OwnerBoundDelivery, CancelledMeansNotRun, NoAutoReplayAfterRestart, NoPendingAfterRecovery, NoSecretInEventLog, NoDeadlock, TerminalIrreversible
+SpawnRequiresCommit, AtMostOnceSpawn, SingleUseSecret, SecretOnlyAfterAskpass, OwnerBoundDelivery, CancelledMeansNotRun, NoAutoReplayAfterRestart, NoPendingAfterRecovery, NoSecretInEventLog, LockUntilExit, NoDeadlock, RetryOnlyTerminal, TerminalIrreversible

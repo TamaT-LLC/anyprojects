@@ -68,6 +68,7 @@ it.each([
   ["/usr/bin/arch", "-arm64", false],
   ["/usr/bin/xcrun", "tool", false],
   ["/usr/bin/sandbox-exec", "-p", false],
+  ["/usr/sbin/taskpolicy", "-b", false],
   ["/usr/bin/expect", "-c", false],
   ["/bin/launchctl", "asuser", false],
   ["/bin/launchctl", "bsexec", false],

@@ -46,6 +46,7 @@ export {
   WORKER_TOOL_NAMES,
   WORKER_TOOLS,
 } from "./mcp-catalog.js";
+export { socketPeerPid } from "./peer-pid.js";
 export {
   inspectProcess,
   killProcessTarget,
