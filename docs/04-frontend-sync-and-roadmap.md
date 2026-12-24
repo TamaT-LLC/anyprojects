@@ -25,9 +25,9 @@
 
 #### 操作画面と下書き
 
-`requestHtmlArtifact` の応答で操作画面の `schema` を受け取る。`requestSurfaceDraft` は全スコープ、`saveSurfaceDraft` と送信は local / full 限定。応答は `surfaceDraft`。ホスト別に400 ms 後に保存し、確認前・停止・切替前・背景化・破棄時には直ちに保存を試みる。未照合・背景中は送らず未保存状態を保持する。背景化で停止した画面は自動起動しない。
+`requestHtmlArtifact` の応答で操作画面の `schema` を受け取る。`requestSurfaceDraft` は全スコープ、`saveSurfaceDraft` と送信は local / full 限定。応答は `surfaceDraft`。ホスト別に400 ms 後に保存し、確認前・停止・切替前・背景化・破棄時には直ちに保存を試みる。未照合・背景中は送らず未保存状態を保持する。背景化で停止した画面は自動起動しない。旧版で未保存の変更が残った場合は、旧版と新版のどちらからも対象の版を確認して破棄できる。
 
-`ap-chat-stage` 内の単一の iframe を1059 px 以下で全画面にする。通常の HTML と同時2件の枠を共有する。`postMessage` v1 は送信元、opaque origin、世代 token、単調増加する seq、64 KiB、毎秒30件を検査する。`ready`・`state` は復元用、`resize` は高さ用、`draft` は下書き用。`requestSubmit` は親で値を固定して確認を開くだけで、再接続や同期でも自動送信しない。
+`ap-chat-stage` 内の単一の iframe を1059 px 以下で全画面にする。通常の HTML と同時2件の枠を共有する。`postMessage` v1 は送信元、opaque origin、世代 token、単調増加する seq、64 KiB の上限を検査する。`resize` とその他のメッセージは別々に毎秒30件まで受け付ける。子は入力と高さの変更をそれぞれ最新値にまとめ、入力の最後の値は確認要求より先に届ける。無効な入力を受け取ると理由を表示し、有効な入力を受け取るまで確認と送信を止める。初回の `ready` と `state` で復元する。親の停止・確認ボタンを押したときは親から `ready` を送り、子が保留中の `draft` を送った後に `ready.flushSeq` で要求の `seq` を返す。500 ms 以内に一致する応答がなければ、停止は実行し、確認は開かない。`requestSubmit` は親で値を固定して確認を開くだけで、再接続や同期でも自動送信しない。
 
 #### 未所属チャットの開始と移動
 

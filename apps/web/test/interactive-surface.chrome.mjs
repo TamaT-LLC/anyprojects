@@ -15,7 +15,9 @@ function fixture() {
     window.anyprojectsDesktop = { rendererSandboxed: true, htmlFrameGuarded: true };
   const html = `<style>body{margin:24px;font:16px system-ui;color:#232b35}input,button{display:block;padding:10px;margin:12px 0;border:1px solid #bbc1ce;border-radius:6px;font:inherit}button{color:white;background:#225793}</style>
  <label>候補名<input id="field" oninput="anyprojects.draft({name:this.value})"></label>
- <button onclick="anyprojects.requestSubmit()">内容を確認</button>
+ <button onclick="for(let i=1;i<=60;i++)anyprojects.draft({name:field.value,amount:i});anyprojects.requestSubmit()">内容を確認</button>
+ <button onclick="anyprojects.draft({name:field.value,amount:NaN});anyprojects.requestSubmit()">不正な数値</button>
+ <button onclick="for(let i=61;i<=120;i++)anyprojects.draft({name:field.value,amount:i})">数量を更新</button>
  <script>addEventListener("anyprojects:state",e=>field.value=e.detail.values.name??"")</script>`;
   const projectId = "@chats",
     threadId = "example";
@@ -71,7 +73,10 @@ function fixture() {
   };
   const schema = {
     type: "object",
-    properties: { name: { type: "string", title: "候補名", minLength: 1 } },
+    properties: {
+      name: { type: "string", title: "候補名", minLength: 1 },
+      amount: { type: "number", title: "数量" },
+    },
     required: ["name"],
   };
   let draft = { values: {}, baseRevision: 1, draftVersion: 0 };
@@ -89,7 +94,16 @@ function fixture() {
         );
       if (f.t === "subscribe") reply({ t: "snapshot", epoch: "test", seq: 1, state });
       if (f.t === "requestHtmlArtifact")
-        reply({ t: "htmlArtifact", ok: true, artifact, html, schema });
+        reply({ t: "htmlArtifact", ok: true, artifact: state.items[f.artifactId], html, schema });
+      if (f.t === "saveSurfaceDraft" && window.nextRevision) {
+        window.lastSave = f.values;
+        state.items.next = { ...artifact, id: "next", revision: 2, ordinal: 3 };
+        state.timeline[threadId] = ["demo", "next"];
+        draft = { baseRevision: 2, draftVersion: draft.draftVersion + 1, values: { name: "New" } };
+        reply({ t: "snapshot", epoch: "test", seq: 3, state });
+        reply({ t: "surfaceDraft", ok: false, code: "CONFLICT", draft });
+        return;
+      }
       if (f.t === "saveSurfaceDraft")
         draft = { ...draft, values: f.values, draftVersion: draft.draftVersion + 1 };
       if (f.t === "requestSurfaceDraft" || f.t === "saveSurfaceDraft")
@@ -188,13 +202,13 @@ try {
       deviceScaleFactor: 1,
       mobile: false,
     });
-  const click = async (selector, dx, dy) => {
+  const click = async (selector, dx, dy, settle = true) => {
     const { x, y } = await evaluate(
       `(()=>{const el=document.querySelector('${selector}');el.scrollIntoView({block:'center'});const b=el.getBoundingClientRect();return {x:b.x+(${dx}??b.width/2),y:b.y+(${dy}??b.height/2)}})()`,
     );
     for (const type of ["mousePressed", "mouseReleased"])
       await call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
-    await scheduler.wait(100);
+    if (settle) await scheduler.wait(100);
   };
   await resize(1440);
   for (const mode of ["browser", "desktop"]) {
@@ -241,17 +255,23 @@ try {
     assert.equal(await evaluate("document.querySelectorAll('aside').length"), 2);
     if (width === 460) await screenshot("compact");
   }
+  await click(selector, 75, 190);
+  await wait("document.querySelector('.ap-surface-pane').innerText.includes('不正な入力')");
+  assert.equal(await evaluate("document.querySelector('[data-surface-review]').disabled"), true);
+  assert.equal(await evaluate("!!document.querySelector('[data-surface-submit]')"), false);
+  assert.equal(await evaluate("commands.length"), 0);
+  await screenshot("invalid");
   await click(selector, 75, 135);
   await wait("!!document.querySelector('[data-surface-submit]')");
   assert.match(
     await evaluate("document.querySelector('dialog[open]').innerText"),
-    /候補名[\s\S]*Horizon/,
+    /候補名[\s\S]*Horizon[\s\S]*数量[\s\S]*60/,
   );
   assert.equal(await evaluate("commands.length"), 0);
   await screenshot("confirmation");
   await click("[data-surface-submit]");
   assert.deepEqual(await evaluate("commands.map(c=>c.surfaceSubmission)"), [
-    { surfaceId: "plan", revision: 1, values: { name: "Horizon" } },
+    { surfaceId: "plan", revision: 1, values: { name: "Horizon", amount: 60 } },
   ]);
   await click(selector, 75, 135);
   assert.equal(await evaluate("!!document.querySelector('[data-surface-submit]')"), false);
@@ -274,8 +294,25 @@ try {
   await evaluate(`document.querySelector('${selector}').dispatchEvent(new Event('load'))`);
   await wait("!!document.querySelector('.ap-surface-pane pre')");
   assert.equal(await evaluate("commands.length"), 1);
+  await click(".ap-surface-pane header button");
+  await click("[data-open-surface]");
+  await click("[data-surface-start]");
+  await wait(`!!document.querySelector('${selector}')`);
+  await evaluate("window.nextRevision=true");
+  await click(selector, 75, 245, false);
+  await click("[data-surface-start]");
+  await wait("!!document.querySelector('.ap-surface-pane pre')");
+  await wait("window.lastSave?.amount===120");
+  await wait("!!document.querySelector('[data-discard-surface-draft]')");
+  await click(".ap-surface-pane header button");
+  await click("[data-interactive=next] [data-open-surface]");
+  await wait("!!document.querySelector('[data-surface-pane=next] [data-discard-surface-draft]')");
+  await screenshot("conflict");
+  await click("[data-discard-surface-draft]");
+  assert.equal(await evaluate("!!document.querySelector('[data-discard-surface-draft]')"), false);
+  assert.equal(await evaluate("commands.length"), 1);
   console.log(
-    "Chrome でソース限定、クリック起動、入力、同一 iframe と contentWindow、親確認、明示送信 1 回、背景化・再読み込み時の停止を確認",
+    "Chrome でソース限定、クリック起動、入力、同一 iframe と contentWindow、不正入力の阻止、連続入力の最終値、親確認、明示送信 1 回、背景化・再読み込み時の停止、停止直前の最終値、新版からの競合破棄を確認",
   );
 } finally {
   const exit = once(chrome, "exit");

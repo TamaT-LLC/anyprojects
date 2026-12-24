@@ -279,7 +279,7 @@ const PRESENT_HTML_TOOL: McpToolDefinition = {
 const PRESENT_INTERACTIVE_TOOL: McpToolDefinition = {
   name: "present_interactive",
   description:
-    "Present an interactive HTML surface in this conversation. Same shared HTML limits as present_html. No secrets. Use window.anyprojects.draft(values) with all current fields and window.anyprojects.requestSubmit() for host confirmation. Listen for anyprojects:state on window (event.detail.values and .readOnly) to restore input. Reuse surfaceId for a new revision.",
+    "Present an interactive HTML surface in this conversation. Same shared HTML limits as present_html. No secrets. Use window.anyprojects.draft(values) with all current values. Omit keys for blank or unset optional fields. Never pass null or NaN. Use window.anyprojects.requestSubmit() for host confirmation. Listen for anyprojects:state on window (event.detail.values and .readOnly) to restore input. Reuse surfaceId for a new revision.",
   inputSchema: {
     type: "object",
     properties: {

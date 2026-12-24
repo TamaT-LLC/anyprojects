@@ -623,10 +623,14 @@ export const en = {
   "Wait for this conversation to finish or resolve the pending request.":
     "Wait for this conversation to finish or resolve the pending request.",
   "Check the required fields and values.": "Check the required fields and values.",
+  "The surface sent invalid input. Correct the fields before submitting.":
+    "The surface sent invalid input. Correct the fields before submitting.",
   "Unsaved changes": "Unsaved changes",
   "Stop surface": "Stop surface",
   "Run surface": "Run surface",
   Resubmit: "Resubmit",
+  "Revision {p0} has unsaved changes.": "Revision {p0} has unsaved changes.",
+  "Discard changes": "Discard changes",
   "Discard my changes and close": "Discard my changes and close",
   "Retry saving": "Retry saving",
   "Submission failed. Your input is preserved.": "Submission failed. Your input is preserved.",
@@ -2836,10 +2840,14 @@ export const ja = {
   "Wait for this conversation to finish or resolve the pending request.":
     "実行中のターンが終わるか、保留中のリクエストが解決するまで送信できません。",
   "Check the required fields and values.": "必須項目と入力内容を確認してください。",
+  "The surface sent invalid input. Correct the fields before submitting.":
+    "操作画面から不正な入力を受け取りました。項目を修正してから送信してください。",
   "Unsaved changes": "未保存の変更",
   "Stop surface": "停止",
   "Run surface": "操作画面を起動",
   Resubmit: "内容を再送信",
+  "Revision {p0} has unsaved changes.": "第{p0}版に未保存の変更があります。",
+  "Discard changes": "変更を破棄",
   "Discard my changes and close": "自分の変更を破棄して閉じる",
   "Retry saving": "保存を再試行",
   "Submission failed. Your input is preserved.": "送信できませんでした。入力内容は保持しています。",

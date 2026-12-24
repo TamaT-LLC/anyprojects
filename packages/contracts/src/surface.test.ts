@@ -106,10 +106,21 @@ describe("操作画面の契約", () => {
     expect(
       accept({ ...m, type: "draft", values: { x: "字".repeat(22000) }, seq: 2 }, 1001),
     ).toBeNull();
-    for (let seq = 2; seq <= SURFACE_MESSAGES_PER_SECOND + 1; seq++)
+    for (let seq = 3; seq <= SURFACE_MESSAGES_PER_SECOND + 2; seq++)
       expect(accept({ ...m, seq }, 2001)).not.toBeNull();
     expect(accept({ ...m, seq: 90 }, 3000)).toBeNull();
     expect(accept({ ...m, seq: 90 }, 3001)).not.toBeNull();
+  });
+  it("高さ通知と入力の受信枠は分離し、どちらも上限を超えたら拒否する", () => {
+    const accept = createSurfaceReceiver("test");
+    let seq = 0;
+    const send = (fields: object) => accept({ v: 1, token: "test", seq: ++seq, ...fields }, 0);
+    const resize = { type: "resize", height: 200 };
+    const draft = { type: "draft", values: { amount: 1 } };
+    for (let i = 0; i < SURFACE_MESSAGES_PER_SECOND; i++) expect(send(resize)).not.toBeNull();
+    expect(send(resize)).toBeNull();
+    for (let i = 0; i < SURFACE_MESSAGES_PER_SECOND; i++) expect(send(draft)).not.toBeNull();
+    expect(send(draft)).toBeNull();
   });
   it("内蔵呼び出しを短縮し、外部の接続先と追加の引数を保持する", () => {
     const args = {

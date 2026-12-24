@@ -112,7 +112,11 @@ it("CAS はパス逸脱、ファイル・親のリンク、サイズ・SHA-256 �
   expect(existsSync(outside)).toBe(true);
 });
 
-async function setup(role: "chat" | "worker" | "coordinator" = "chat", readOnly = false) {
+async function setup(
+  role: "chat" | "worker" | "coordinator" = "chat",
+  readOnly = false,
+  trustLevel: "trusted" | "untrusted" = "untrusted",
+) {
   const dir = temp();
   const db = open(dir);
   const sink = new EventSink(db);
@@ -165,7 +169,7 @@ async function setup(role: "chat" | "worker" | "coordinator" = "chat", readOnly 
         turnId,
         userMessageId: "msg",
         text: "Show",
-        trustLevel: "untrusted",
+        trustLevel,
       },
     });
   }
@@ -702,6 +706,18 @@ it("Coordinator 実行中と権限待ちでは Inbox を迂回し、未信頼の
     await expect(queue.enqueueClientCommand(randomUUID(), payload)).rejects.toMatchObject({
       code: "FORBIDDEN",
     });
+    const sync = vi.spyOn(queue, "hasPendingSyncElicitationForThread").mockReturnValue(true);
+    await expect(scheduler.handleCoordinatorUserPrompt("sync", payload)).rejects.toMatchObject({
+      code: "THREAD_BUSY",
+    });
+    send({ t: "command", commandId: "sync-ws", payload });
+    await vi.waitFor(() =>
+      expect(frames).toContainEqual(
+        expect.objectContaining({ commandId: "sync-ws", t: "command.error", code: "THREAD_BUSY" }),
+      ),
+    );
+    expect(scheduler.getQueuedUserPromptCount("coordinator")).toBe(0);
+    sync.mockRestore();
     db.writer.exec("UPDATE threads SET status='awaiting_permission' WHERE id='coordinator'");
     queue.reloadStateFromDb();
     await expect(queue.enqueueClientCommand(randomUUID(), payload)).rejects.toMatchObject({
@@ -720,4 +736,84 @@ it("Coordinator 実行中と権限待ちでは Inbox を迂回し、未信頼の
     detach();
     scheduler.close();
   }
+});
+
+it("操作画面のターンに pending Inbox を混ぜず、次の自律ターンで一度だけ配送する", async () => {
+  const { db, interactive, queue } = await setup("coordinator", false, "trusted");
+  await interactive();
+  const target = { projectId: "p", threadId: "coordinator" };
+  const cancel = () => queue.enqueueClientCommand(randomUUID(), { type: "CancelTurn", ...target });
+  await cancel();
+  const scheduler = new InboxScheduler({ mainDb: db, commandQueue: queue, debounceMs: 60_000 });
+  try {
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "EnqueueInboxItem",
+        ...target,
+        itemId: "new",
+        kind: "worker_finished",
+        refId: "worker-one",
+        refRev: 1,
+        wakes: true,
+      },
+    });
+    const payload = { ...prompt, ...target, turnId: "surface" };
+    await queue.enqueueClientCommand(randomUUID(), payload);
+    expect(scheduler.getInboxLinesForTurn("coordinator", "surface")).toEqual([]);
+    expect(db.listInboxItems("coordinator", "pending")).toHaveLength(1);
+    await cancel();
+    await scheduler.flushInboxNow("p", "coordinator");
+    const active = queue.getActiveTurnForThread("coordinator");
+    expect(active?.triggerKind).toBe("inbox");
+    expect(scheduler.getInboxLinesForTurn("coordinator", active?.id ?? "")).toEqual([
+      expect.stringContaining("worker-one"),
+    ]);
+    expect(db.listInboxItems("coordinator", "pending")).toEqual([]);
+    await expect(
+      scheduler.handleCoordinatorUserPrompt(randomUUID(), {
+        ...payload,
+        turnId: "blocked",
+        userMessageId: "blocked",
+        surfaceSubmission: { ...payload.surfaceSubmission, resubmit: true },
+      }),
+    ).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    expect(queue.getActiveTurnForThread("coordinator")?.id).toBe(active?.id);
+    expect(scheduler.getQueuedUserPromptCount("coordinator")).toBe(0);
+    await cancel();
+    expect(await scheduler.flushInboxNow("p", "coordinator")).toBeNull();
+  } finally {
+    scheduler.close();
+  }
+});
+
+it("信頼済みの操作画面でも直近が未信頼の間は Coordinator から送信できない", async () => {
+  const { queue, interactive } = await setup("coordinator", false, "trusted");
+  await interactive();
+  const target = { projectId: "p", threadId: "coordinator" };
+  const cancel = () => queue.enqueueClientCommand(randomUUID(), { type: "CancelTurn", ...target });
+  const turn = async (trustLevel: "trusted" | "untrusted") => {
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        ...target,
+        text: "next",
+        triggerKind: "inbox",
+        userMessageId: randomUUID(),
+        turnId: randomUUID(),
+        trustLevel,
+      },
+    });
+    await cancel();
+  };
+  await cancel();
+  await turn("untrusted");
+  await expect(
+    queue.enqueueClientCommand(randomUUID(), { ...prompt, ...target }),
+  ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  await turn("trusted");
+  await expect(
+    queue.enqueueClientCommand(randomUUID(), { ...prompt, ...target }),
+  ).resolves.toMatchObject({ duplicate: false });
 });

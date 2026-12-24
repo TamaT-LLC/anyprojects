@@ -88,7 +88,9 @@ Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 �
 
 `present_interactive({ surfaceId?, title, html, fieldsJson })` は同じ権限・実行中ターン・タイトル制限を使い、HTML の件数と容量は両ツールで合算する。戻り値には `surfaceId`（省略時は自動生成）と `revision` が加わる。ID は `[A-Za-z0-9._:-]` の1〜128文字。`fieldsJson` は UTF-8 で64 KiB、32項目までの `ElicitationFormSchema` の JSON 文字列。機密指定は拒否する。
 
-子は `anyprojects:state` イベントの `detail.values` と `detail.readOnly` で入力を復元する。`window.anyprojects.draft(values)` で現在の全値を渡し、`window.anyprojects.requestSubmit()` で親の確認を要求する。親が明示操作で送る `SendPrompt.surfaceSubmission` は `{ surfaceId, revision, values, resubmit? }`。サーバーは最新版と信頼度、再送信の明示、各値を検証し、保存したラベルと値から発話を生成する。
+子は `anyprojects:state` イベントの `detail.values` と `detail.readOnly` で入力を復元する。`window.anyprojects.draft(values)` で現在の全値を渡す。空欄の任意項目はキーを省略し、`null` や `NaN` は渡さない。`window.anyprojects.requestSubmit()` で親の確認を要求する。親が明示操作で送る `SendPrompt.surfaceSubmission` は `{ surfaceId, revision, values, resubmit? }`。サーバーは最新版と信頼度、再送信の明示、各値を検証し、保存したラベルと値から発話を生成する。
+
+操作画面自体が `untrusted` の場合は常に閲覧専用とする。信頼済みの画面でも、Coordinator を含め直近のターンが `untrusted` の間は保存と送信を拒否する。次に信頼済みのターンが直近になれば、この制限は解除される。実行中・権限待ち・同期回答待ちの送信は `THREAD_BUSY` とし、割り込みもキュー投入もしない。Coordinator への操作画面の送信には未配送の Inbox 通知を含めず、次回の通常配送に残す。
 
 移動時はトークンを失効させ、次のターンを新しい ACP セッションで開始する。履歴の再構成では `chat_context_start` 以降の発話とツールだけを使う。離脱前の会話名や中断理由も引き渡さない。作業フォルダは会話 ID に対応し、ファイル自体は消去しない。
 

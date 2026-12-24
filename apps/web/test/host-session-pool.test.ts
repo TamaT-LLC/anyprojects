@@ -32,6 +32,10 @@ let mountCard: (
   root: TestNode;
   dispose: () => void;
 };
+let mountSurface: (
+  runtime: HostRuntime,
+  artifact: HtmlArtifactSummary,
+) => { root: TestNode; dispose: () => void };
 let mountLogin: (request: () => void) => {
   root: TestNode;
   switchTo: (host: string) => void;
@@ -50,6 +54,12 @@ beforeAll(async () => {
     export {createHostSessionPool} from "/src/host-session-pool.ts";
     import {HostAttentionList} from "/src/components/HostAttentionList.tsx";
     import {HtmlArtifactCard} from "/src/components/HtmlArtifactCard.tsx";
+    import {InteractiveSurface} from "/src/components/InteractiveSurface.tsx";
+    export function mountSurface(runtime,artifact){
+      const root=createElement("div");
+      const dispose=render(()=>InteractiveSurface({runtime,artifact,close:()=>{}}),root);
+      return {root,dispose};
+    }
     export function mountCard(pool,artifact){
       const root=createElement("div");
       const dispose=render(()=>Show({keyed:true,get when(){return pool.activeRuntime()},children:runtime=>HtmlArtifactCard({
@@ -122,9 +132,8 @@ beforeAll(async () => {
       ? output.output.find((o) => o.type === "chunk" && o.isEntry)
       : null;
   if (chunk?.type !== "chunk") throw new Error("ブラウザ版ビルド失敗");
-  ({ createHostSessionPool, mountLogin, observePanels, mountHosts, mountCard } = await import(
-    `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
-  ));
+  ({ createHostSessionPool, mountLogin, observePanels, mountHosts, mountCard, mountSurface } =
+    await import(`data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`));
 });
 
 const summary: ProjectThreadSummary = {
@@ -1340,4 +1349,157 @@ it("操作画面は400ms後に一度だけ保存し、競合を自動上書き�
   expect(next.sent.some((f) => f.t === "command" || f.t === "saveSurfaceDraft")).toBe(false);
   draft.discard();
   expect(host.hasUnsaved()).toBe(false);
+});
+
+it("送信 ACK が保存応答を追い越しても次の保存で自分の変更と競合しない", async () => {
+  const { runtime, socket } = await setup();
+  const host = runtime("local");
+  const ws = socket("local");
+  ws.open("local");
+  const draft = await loadDraft(host, ws);
+  draft.edit({ name: "first" });
+  const saving = draft.flush();
+  const save = ws.sent.at(-1);
+  if (save?.t !== "saveSurfaceDraft") throw new Error("保存要求がありません");
+  const sending = draft.submit(false);
+  const command = ws.sent.at(-1);
+  if (command?.t !== "command") throw new Error("送信要求がありません");
+  ws.receive({ t: "command.ack", commandId: command.commandId, ok: true, seq: 2 });
+  expect(await sending).toBe(true);
+  expect(host.hasUnsaved()).toBe(false);
+  ws.receive({
+    t: "surfaceDraft",
+    ok: true,
+    requestId: save.requestId,
+    draft: { baseRevision: 1, draftVersion: 1, values: save.values },
+  });
+  await saving;
+  draft.edit({ name: "second" });
+  void draft.flush();
+  expect(ws.sent.at(-1)).toMatchObject({
+    t: "saveSurfaceDraft",
+    expectedDraftVersion: 1,
+    values: { name: "second" },
+  });
+});
+
+it.each([1, 2])(
+  "新版の提示と競合後、閉じて第%i版を開き直して旧版の未保存値だけを破棄できる",
+  async (revision) => {
+    const { runtime, socket, bridge } = await setup();
+    const host = runtime("local");
+    const ws = socket("local");
+    const first = {
+      ...artifact,
+      ...surfaceTarget,
+      kind: "interactive",
+      revision: 1,
+      untrusted: false,
+    } as const;
+    const second = { ...first, revision: 2, id: "next", ordinal: 3 };
+    ws.open("local", true, { items: { chart: first } });
+    const view = mountSurface(host, first);
+    const draft = await loadDraft(host, ws);
+    draft.edit({ name: "local" });
+    const saving = draft.flush();
+    const save = ws.sent.at(-1);
+    if (save?.t !== "saveSurfaceDraft") throw new Error("保存要求がありません");
+    ws.snapshot("local", true, { items: { chart: first, next: second } });
+    ws.receive({
+      t: "surfaceDraft",
+      requestId: save.requestId,
+      ok: false,
+      code: "CONFLICT",
+      draft: { baseRevision: 2, draftVersion: 1, values: { name: "remote" } },
+    });
+    await saving;
+    expect(draft.conflict()?.baseRevision).toBe(2);
+    view.dispose();
+    expect(host.hasUnsaved()).toBe(true);
+    expect(host.ws.unsavedSurfaceDrafts("other", "plan")).toEqual([]);
+    expect(host.ws.unsavedSurfaceDrafts("same", "other")).toEqual([]);
+    const reopened = mountSurface(host, revision === 1 ? first : second);
+    try {
+      expect(getText(reopened.root)).toContain("Revision 1 has unsaved changes.");
+      const button = findOne(reopened.root, (n) => n.props["data-discard-surface-draft"] === 1);
+      (button.props.onClick as () => void)();
+      expect(getText(reopened.root)).not.toContain("unsaved changes");
+      expect(host.hasUnsaved()).toBe(false);
+      expect(bridge.setUnsavedDraftState).toHaveBeenLastCalledWith(false);
+      expect(ws.sent.filter((f) => f.t === "saveSurfaceDraft")).toHaveLength(1);
+    } finally {
+      reopened.dispose();
+    }
+  },
+);
+
+it("無効な数値や未知の項目で古い値の確認を阻止し、次の有効な入力で復帰する", async () => {
+  const { runtime, socket, doc, bridge } = await setup();
+  Object.assign(bridge, { htmlFrameGuarded: true });
+  window.location.href = "file:///index.html";
+  Object.assign(doc, { baseURI: window.location.href });
+  const host = runtime("local");
+  const ws = socket("local");
+  const panel = {
+    ...artifact,
+    ...surfaceTarget,
+    kind: "interactive",
+    revision: 1,
+    untrusted: false,
+  } as const;
+  ws.open("local", true, { items: { chart: panel } });
+  const view = mountSurface(host, panel);
+  try {
+    const schema = { type: "object", properties: { amount: { type: "number" } }, required: [] };
+    ws.receive({
+      t: "htmlArtifact",
+      ok: true,
+      requestId: htmlRequests(ws)[0]?.requestId,
+      artifact: panel,
+      html,
+      schema,
+    });
+    await vi.waitFor(() => expect(ws.sent.at(-1)?.t).toBe("requestSurfaceDraft"));
+    const request = ws.sent.at(-1);
+    if (request?.t !== "requestSurfaceDraft") throw new Error("下書き要求がありません");
+    ws.receive({
+      t: "surfaceDraft",
+      ok: true,
+      requestId: request.requestId,
+      draft: { draftVersion: 1, baseRevision: 1, values: { amount: 10 } },
+    });
+    await vi.waitFor(() => expect(getText(view.root)).toContain("Run surface"));
+    const start = findOne(view.root, (n) => "data-surface-start" in n.props);
+    (start.props.onClick as () => void)();
+    const frame = findOne(view.root, (n) => n.tag === "iframe");
+    const source = { postMessage: vi.fn() };
+    const token = /const token="([^"]+)"/.exec(Reflect.get(frame, "srcdoc"))?.[1];
+    Object.assign(frame, { contentWindow: source });
+    let seq = 0;
+    const send = (type: string, values?: unknown) =>
+      window.dispatchEvent(
+        Object.assign(new Event("message"), {
+          source,
+          origin: "null",
+          data: { v: 1, token, type, seq: ++seq, ...(values !== undefined ? { values } : {}) },
+        }),
+      );
+    send("ready");
+    expect(source.postMessage).toHaveBeenCalledOnce();
+    const review = findOne(view.root, (n) => "data-surface-review" in n.props);
+    for (const values of [{ amount: Number.NaN }, { amount: null }, { unknown: 20 }]) {
+      send("draft", values);
+      expect(getText(view.root)).toContain("invalid input");
+      expect(review.props.disabled).toBe(true);
+      send("requestSubmit");
+      (review.props.onClick as () => void)();
+      expect(getText(view.root)).toContain("invalid input");
+      expect(ws.sent.some((f) => f.t === "command")).toBe(false);
+      send("draft", { amount: 20 });
+      expect(getText(view.root)).not.toContain("invalid input");
+      expect(review.props.disabled).toBe(false);
+    }
+  } finally {
+    view.dispose();
+  }
 });

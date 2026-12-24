@@ -1,9 +1,15 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import { createSurfaceReceiver, type SurfaceMessage } from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it, vi } from "vitest";
-import { htmlRenderMode, isolatedSrcdoc } from "../src/components/isolated-html.js";
+import {
+  htmlRenderMode,
+  isolatedSrcdoc,
+  surfaceBridgeScript,
+} from "../src/components/isolated-html.js";
 import {
   consumeLocalWsTokenFromLocation,
   consumePairingTokenFromLocation,
@@ -377,6 +383,7 @@ it("操作画面は送信元、opaque origin、世代と順序を検証し、rea
       readOnly: () => locked,
       values: () => ({ x: "restore" }),
       draft,
+      invalidDraft: vi.fn(),
       requestSubmit,
       stop: vi.fn(),
     },
@@ -411,4 +418,106 @@ it("操作画面は送信元、opaque origin、世代と順序を検証し、rea
   send(7, "requestSubmit");
   expect(draft).toHaveBeenCalledExactlyOnceWith({ x: "ok" });
   expect(requestSubmit).toHaveBeenCalledTimes(1);
+
+  locked = false;
+  const finished = vi.fn();
+  receive.flushDraft(finished);
+  expect(source.postMessage).toHaveBeenLastCalledWith(
+    expect.objectContaining({ type: "ready", seq: 2 }),
+    "*",
+  );
+  send(8, "ready", { flushSeq: 1 });
+  send(9, "ready");
+  send(10, "requestSubmit");
+  expect(finished).not.toHaveBeenCalled();
+  send(11, "draft", { values: { x: "last" } });
+  expect(draft).toHaveBeenLastCalledWith({ x: "last" });
+  send(12, "ready", { flushSeq: 2 });
+  send(13, "ready", { flushSeq: 2 });
+  expect(finished).toHaveBeenCalledExactlyOnceWith(true);
+  expect(requestSubmit).toHaveBeenCalledTimes(1);
+  receive.flushDraft(finished);
+  receive.cancel();
+  send(14, "ready", { flushSeq: 3 });
+  expect(finished).toHaveBeenCalledTimes(1);
 });
+
+it.each(["requestSubmit", "idle", "blur", "stop"] as const)(
+  "60 Hz の入力と高さ通知が重なっても末尾だけを一度届ける (%s)",
+  (end) => {
+    let now = 0;
+    let resize = () => {};
+    const listeners = new Map<string, (event?: unknown) => void>();
+    const frames: (() => void)[] = [];
+    const messages: SurfaceMessage[] = [];
+    const accept = createSurfaceReceiver("test");
+    const parent = {
+      postMessage(data: unknown) {
+        const accepted = accept(structuredClone(data), now);
+        if (accepted) messages.push(accepted);
+      },
+    };
+    const child = {} as { anyprojects: { draft(values: object): void; requestSubmit(): void } };
+    const document = { body: { scrollHeight: 0 } };
+    runInNewContext(surfaceBridgeScript("test").slice(8, -9), {
+      window: child,
+      parent,
+      document,
+      TextEncoder,
+      structuredClone,
+      CustomEvent,
+      dispatchEvent: vi.fn(),
+      performance: { now: () => now },
+      requestAnimationFrame: (cb: () => void) => frames.push(cb),
+      addEventListener: (type: string, cb: () => void) => listeners.set(type, cb),
+      ResizeObserver: class {
+        constructor(cb: () => void) {
+          resize = cb;
+        }
+        observe() {}
+      },
+    });
+    listeners.get("DOMContentLoaded")?.();
+    listeners.get("message")?.({
+      source: parent,
+      data: { v: 1, token: "test", seq: 1, type: "state", values: {}, readOnly: false },
+    });
+    const advance = () => {
+      now += 1000 / 60;
+      for (const cb of frames.splice(0)) cb();
+    };
+    for (let i = 1; i <= 60; i++) {
+      advance();
+      document.body.scrollHeight = i;
+      resize();
+      child.anyprojects.draft({ i });
+    }
+    if (end === "requestSubmit") {
+      child.anyprojects.requestSubmit();
+      expect(messages.slice(-2)).toMatchObject([
+        { type: "draft", values: { i: 60 } },
+        { type: "requestSubmit" },
+      ]);
+    } else if (end === "stop") {
+      listeners.get("message")?.({
+        source: parent,
+        data: { v: 1, token: "test", type: "ready", seq: 2 },
+      });
+      expect(messages.slice(-2)).toMatchObject([
+        { type: "draft", values: { i: 60 } },
+        { type: "ready", flushSeq: 2 },
+      ]);
+    } else if (end === "blur") {
+      listeners.get("blur")?.();
+      expect(messages.at(-1)).toMatchObject({ type: "draft", values: { i: 60 } });
+    }
+    for (let i = 0; i < 20; i++) advance();
+    const drafts = messages.filter((m) => m.type === "draft");
+    expect(drafts.length).toBeLessThan(30);
+    expect(drafts.filter((m) => m.values["i"] === 60)).toHaveLength(1);
+    expect(messages.filter((m) => m.type === "resize").at(-1)?.height).toBe(76);
+    expect(messages.filter((m) => m.type === "requestSubmit")).toHaveLength(
+      end === "requestSubmit" ? 1 : 0,
+    );
+  },
+);

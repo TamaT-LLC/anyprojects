@@ -4415,9 +4415,15 @@ export class WsGateway {
           );
         }
         result = await this.resolveElicitationHandler(commandId, payload, client.authContext);
+      } else if (payload.type === "SendPrompt" && payload.surfaceSubmission) {
+        // 実行中の Coordinator を中断・キュー投入せず、直列化された判定時にも同期待ちを検査する。
+        const { threadId } = payload;
+        result = await this.commandQueue.enqueueClientCommand(commandId, payload, () => {
+          if (this.commandQueue.hasPendingSyncElicitationForThread(threadId))
+            throw new OrchestratorError("THREAD_BUSY", "この会話は回答待ちです");
+        });
       } else if (
         payload.type === "SendPrompt" &&
-        !payload.surfaceSubmission &&
         this.coordinatorPromptHandler &&
         this.commandQueue.getState().threads[payload.threadId]?.role === "coordinator"
       ) {

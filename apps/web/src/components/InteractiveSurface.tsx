@@ -4,7 +4,7 @@ import {
   isSurfaceValues,
   validateElicitationResponse,
 } from "@anyprojects/contracts";
-import { createSignal, ErrorBoundary, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, ErrorBoundary, For, onCleanup, onMount, Show } from "solid-js";
 import type { HostRuntime } from "../host-runtime.js";
 import { t as tr } from "../i18n/index.js";
 import { IsolatedHtmlFrame } from "./IsolatedHtmlFrame.js";
@@ -19,52 +19,10 @@ interface SurfaceProps {
 
 export function InteractiveSurface(props: SurfaceProps) {
   const { ws, store } = props.runtime;
-  const ready = () =>
-    props.runtime.foreground() &&
-    props.runtime.isConnected() &&
-    ws.surfaceVisible() &&
-    ws.isMobileWorkspaceCurrent() &&
-    store.state.loadedProjectId === props.artifact.projectId;
-  return (
-    <section
-      class="ap-surface-pane ap-scroll"
-      aria-label={tr("Interactive surface")}
-      data-surface-pane={props.artifact.id}
-    >
-      <header>
-        <strong>{props.artifact.title}</strong>
-        <button class="ap-compare-button" type="button" onClick={props.close}>
-          {tr("Close")}
-        </button>
-      </header>
-      <ErrorBoundary fallback={<p role="alert">{tr("Could not load this surface.")}</p>}>
-        <Show
-          when={ready()}
-          fallback={<p role="status">{tr("Waiting for the workspace to reconnect.")}</p>}
-        >
-          <SurfaceBody {...props} />
-        </Show>
-      </ErrorBoundary>
-    </section>
-  );
-}
-
-function SurfaceBody(props: SurfaceProps) {
-  const { store, ws } = props.runtime;
-  const { threadId, projectId, surfaceId, revision, id, title } = props.artifact;
+  const { threadId, surfaceId, revision } = props.artifact;
   if (!surfaceId || !revision) return null;
-  const target = { threadId, projectId, surfaceId };
-  const baseRevision = revision;
-  const [loadingError, setLoadingError] = createSignal(false);
-  const [confirmation, setConfirmation] = createSignal<{
-    values: ElicitationResponseContent;
-    resubmit: boolean;
-  }>();
-  const [sendError, setSendError] = createSignal(false);
-  const [submitted, setSubmitted] = createSignal(false);
-  const sent = () => submitted() || props.artifact.submittedRevision === revision;
   const latestTurn = () => store.state.turns[store.state.latestTurnIdByThread[threadId] ?? ""];
-  const readOnlyReason = () => {
+  const readOnlyReason = createMemo(() => {
     if (props.artifact.untrusted || latestTurn()?.trustLevel === "untrusted")
       return tr("Untrusted content is read only.");
     if (!store.isCommandAllowed("SendPrompt"))
@@ -80,12 +38,99 @@ function SurfaceBody(props: SurfaceProps) {
     )
       return tr("Open the latest revision to edit or submit.");
     return "";
-  };
+  });
+  const ready = () =>
+    props.runtime.foreground() &&
+    props.runtime.isConnected() &&
+    ws.surfaceVisible() &&
+    ws.isMobileWorkspaceCurrent() &&
+    store.state.loadedProjectId === props.artifact.projectId;
+  // 旧版の編集を再開できなくても、同じホスト・会話・画面に残った変更は破棄できる。
+  const pending = () =>
+    ws
+      .unsavedSurfaceDrafts(threadId, surfaceId)
+      .filter(
+        (draft) =>
+          draft.baseRevision < revision ||
+          (draft.baseRevision === revision &&
+            (draft.conflict() ||
+              draft.failed() ||
+              readOnlyReason() ||
+              !ready() ||
+              currentHtmlRenderMode() === "source-only")),
+      );
+  return (
+    <section
+      class="ap-surface-pane ap-scroll"
+      aria-label={tr("Interactive surface")}
+      data-surface-pane={props.artifact.id}
+    >
+      <header>
+        <strong>{props.artifact.title}</strong>
+        <button class="ap-compare-button" type="button" onClick={props.close}>
+          {tr("Close")}
+        </button>
+      </header>
+      <For each={pending()}>
+        {(draft) => (
+          <div class="ap-surface-actions">
+            <span role="status">
+              {tr("Revision {p0} has unsaved changes.", { p0: String(draft.baseRevision) })}
+            </span>
+            <button
+              type="button"
+              class="ap-compare-button"
+              data-discard-surface-draft={draft.baseRevision}
+              onClick={() => {
+                draft.discard();
+                if (draft.baseRevision === revision) props.close();
+              }}
+            >
+              {draft.baseRevision === revision
+                ? tr("Discard my changes and close")
+                : tr("Discard changes")}
+            </button>
+          </div>
+        )}
+      </For>
+      <ErrorBoundary fallback={<p role="alert">{tr("Could not load this surface.")}</p>}>
+        <Show
+          when={ready()}
+          fallback={<p role="status">{tr("Waiting for the workspace to reconnect.")}</p>}
+        >
+          <SurfaceBody {...props} readOnlyReason={readOnlyReason} />
+        </Show>
+      </ErrorBoundary>
+    </section>
+  );
+}
+
+function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
+  const { store, ws } = props.runtime;
+  const { threadId, projectId, surfaceId, revision, id, title } = props.artifact;
+  if (!surfaceId || !revision) return null;
+  const target = { threadId, projectId, surfaceId };
+  const baseRevision = revision;
+  const [loadingError, setLoadingError] = createSignal(false);
+  const [confirmation, setConfirmation] = createSignal<{
+    values: ElicitationResponseContent;
+    resubmit: boolean;
+  }>();
+  const [sendError, setSendError] = createSignal(false);
+  const [invalidDraftError, setInvalidDraftError] = createSignal(false);
+  const [submitted, setSubmitted] = createSignal(false);
+  const sent = () => submitted() || props.artifact.submittedRevision === revision;
+  const latestTurn = () => store.state.turns[store.state.latestTurnIdByThread[threadId] ?? ""];
+  const readOnlyReason = props.readOnlyReason;
   const busy = () => {
     const status = store.state.threads[threadId]?.status;
     return (
       status === "running" ||
       status === "awaiting_permission" ||
+      Object.values(store.state.elicitations).some(
+        (item) =>
+          item.threadId === threadId && item.status === "pending" && item.delivery === "sync",
+      ) ||
       ["dispatched", "streaming", "requested"].includes(latestTurn()?.status ?? "") ||
       Object.values(store.state.pendingCommands).some(
         (command) => command.threadId === threadId && command.type === "SendPrompt",
@@ -143,6 +188,8 @@ function SurfaceBody(props: SurfaceProps) {
           if (!draft) return tr("Could not load this surface.");
           if (draft.conflict())
             return tr("The draft changed elsewhere. Your changes are still on this host.");
+          if (invalidDraftError())
+            return tr("The surface sent invalid input. Correct the fields before submitting.");
           if (draft.sending()) return tr("Submitting…");
           if (sent() && !resubmit) return tr("Submitted");
           if (busy())
@@ -168,30 +215,34 @@ function SurfaceBody(props: SurfaceProps) {
                 readOnly,
                 values,
                 draft: (next) => {
-                  if (!readOnly() && isSurfaceValues(next, schema)) draft?.edit(next);
+                  if (readOnly()) return;
+                  if (!isSurfaceValues(next, schema)) {
+                    setInvalidDraftError(true);
+                    return;
+                  }
+                  draft?.edit(next);
+                  setInvalidDraftError(false);
                 },
+                invalidDraft: () => setInvalidDraftError(true),
                 requestSubmit: () => review(false),
                 stop: () => {
                   setConfirmation(undefined);
                   void draft?.flush();
                 },
               }}
-              controls={({ start, stop, running, mode }) => (
+              controls={({ start, stop, running, mode, flushDraft }) => (
                 <>
                   <div class="ap-surface-actions">
                     <span>{tr("Revision {p0}", { p0: String(revision) })}</span>
                     <Show when={sent()}>
                       <strong>{tr("Submitted")}</strong>
                     </Show>
-                    <Show when={draft?.dirty()}>
-                      <span>{tr("Unsaved changes")}</span>
-                    </Show>
                     <Show when={mode() === "click"}>
                       <button
                         type="button"
                         class="ap-compare-button"
                         data-surface-start
-                        onClick={() => (running() ? stop() : start())}
+                        onClick={() => (running() ? flushDraft(stop) : start())}
                       >
                         {running() ? tr("Stop surface") : tr("Run surface")}
                       </button>
@@ -201,10 +252,20 @@ function SurfaceBody(props: SurfaceProps) {
                       type="button"
                       data-surface-review
                       disabled={!running() || !!reason(sent())}
-                      onClick={() => review(sent())}
+                      onClick={() => {
+                        const resubmit = sent();
+                        if (!running() || reason(resubmit)) return;
+                        flushDraft((ok) => {
+                          if (ok) review(resubmit);
+                          else setInvalidDraftError(true);
+                        });
+                      }}
                     >
                       {sent() ? tr("Resubmit") : tr("Review submission")}
                     </button>
+                    <Show when={draft?.dirty()}>
+                      <span>{tr("Unsaved changes")}</span>
+                    </Show>
                   </div>
                   <Show when={!running() && mode() === "click"}>
                     <p>
@@ -219,18 +280,6 @@ function SurfaceBody(props: SurfaceProps) {
                         ? tr("Only the source is available on this device.")
                         : reason(sent())}
                     </p>
-                  </Show>
-                  <Show when={draft?.conflict()}>
-                    <button
-                      type="button"
-                      class="ap-compare-button"
-                      onClick={() => {
-                        draft?.discard();
-                        props.close();
-                      }}
-                    >
-                      {tr("Discard my changes and close")}
-                    </button>
                   </Show>
                   <Show when={draft?.failed()}>
                     <button

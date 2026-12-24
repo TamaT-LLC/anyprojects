@@ -165,7 +165,8 @@ export function formatSurfaceSubmissionPrompt(
 export const SURFACE_MESSAGE_MAX_BYTES = 64 * 1024;
 export const SURFACE_MESSAGES_PER_SECOND = 30;
 export type SurfaceMessage = { readonly v: 1; readonly token: string; readonly seq: number } & (
-  | { readonly type: "ready" | "requestSubmit" }
+  | { readonly type: "ready"; readonly flushSeq?: number }
+  | { readonly type: "requestSubmit" }
   | { readonly type: "draft"; readonly values: ElicitationResponseContent }
   | {
       readonly type: "state";
@@ -175,9 +176,11 @@ export type SurfaceMessage = { readonly v: 1; readonly token: string; readonly s
   | { readonly type: "resize"; readonly height: number }
 );
 
-export function createSurfaceReceiver(token: string) {
+export function createSurfaceReceiver(token: string, onInvalidDraft?: () => void) {
   let seq = 0;
-  const arrivals: number[] = [];
+  // 高さの変化が入力や確認要求の受信枠を消費しないようにする。
+  const resizeArrivals: number[] = [];
+  const inputArrivals: number[] = [];
   return (data: unknown, now: number): SurfaceMessage | null => {
     if (
       !record(data) ||
@@ -189,13 +192,27 @@ export function createSurfaceReceiver(token: string) {
       !Number.isFinite(now)
     )
       return null;
-    while (arrivals.length && now - (arrivals[0] ?? now) >= 1000) arrivals.shift();
-    if (arrivals.length >= SURFACE_MESSAGES_PER_SECOND) return null;
-    arrivals.push(now);
     const type = data["type"];
+    const arrivals = type === "resize" ? resizeArrivals : inputArrivals;
+    const reject = () => {
+      if (type === "draft") {
+        // 正しい世代・順序の入力が無効なら、直前の有効値を確認に使わせない。
+        seq = Number(data["seq"]);
+        onInvalidDraft?.();
+      }
+      return null;
+    };
+    while (arrivals.length && now - (arrivals[0] ?? now) >= 1000) arrivals.shift();
+    if (arrivals.length >= SURFACE_MESSAGES_PER_SECOND) return reject();
+    arrivals.push(now);
     const keys = ["v", "type", "token", "seq"];
     switch (type) {
       case "ready":
+        if (data["flushSeq"] !== undefined) {
+          if (!Number.isSafeInteger(data["flushSeq"]) || Number(data["flushSeq"]) <= 0) return null;
+          keys.push("flushSeq");
+        }
+        break;
       case "requestSubmit":
         break;
       case "resize":
@@ -208,7 +225,7 @@ export function createSurfaceReceiver(token: string) {
           if (typeof data["readOnly"] !== "boolean") return null;
           keys.push("readOnly");
         }
-        if (!isSurfaceValues(data["values"])) return null;
+        if (!isSurfaceValues(data["values"])) return reject();
         keys.push("values");
         break;
       default:
@@ -218,7 +235,7 @@ export function createSurfaceReceiver(token: string) {
       Object.keys(data).some((k) => !keys.includes(k)) ||
       !withinBytes(data, SURFACE_MESSAGE_MAX_BYTES)
     )
-      return null;
+      return reject();
     seq = Number(data["seq"]);
     return data as SurfaceMessage;
   };

@@ -44,6 +44,7 @@ interface FrameControls {
   mode: () => "source-only" | "click";
   start: () => void;
   stop: () => void;
+  flushDraft: (finish: (ok: boolean) => void) => void;
 }
 
 export function IsolatedHtmlFrame(props: {
@@ -64,6 +65,11 @@ export function IsolatedHtmlFrame(props: {
         const [mode, setMode] = createSignal(currentHtmlRenderMode());
         const [generation, setGeneration] = createSignal(0);
         let sequence = 0;
+        let surface: ReturnType<typeof createSurfaceBridge> | undefined;
+        function flushDraft(finish: (ok: boolean) => void) {
+          if (surface) surface.flushDraft(finish);
+          else finish(false);
+        }
         function stop() {
           if (runningFrames.delete(stop)) {
             props.onSettled?.();
@@ -88,7 +94,7 @@ export function IsolatedHtmlFrame(props: {
         return (
           <>
             {props.controls ? (
-              props.controls({ running, mode, start, stop })
+              props.controls({ running, mode, start, stop, flushDraft })
             ) : (
               <Show when={mode() === "click" && !running()}>
                 <p>
@@ -138,6 +144,7 @@ export function IsolatedHtmlFrame(props: {
                         const receiveSurface = props.interactive
                           ? createSurfaceBridge(frame, token, props.interactive, resize)
                           : undefined;
+                        surface = receiveSurface;
                         const receive = (event: MessageEvent) => {
                           if (key !== generation()) return;
                           if (receiveSurface) return receiveSurface(event);
@@ -154,6 +161,8 @@ export function IsolatedHtmlFrame(props: {
                         };
                         window.addEventListener("message", receive);
                         onCleanup(() => {
+                          receiveSurface?.cancel();
+                          if (surface === receiveSurface) surface = undefined;
                           window.removeEventListener("message", receive);
                           if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
                         });

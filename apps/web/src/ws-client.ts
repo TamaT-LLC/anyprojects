@@ -54,7 +54,7 @@ import {
   type VerificationReply,
   type VerificationTarget,
 } from "@anyprojects/contracts";
-import { batch, createSignal } from "solid-js";
+import { batch, createSignal, untrack } from "solid-js";
 import { ulid } from "ulid";
 import {
   isLocalPreviewConnection,
@@ -1044,7 +1044,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const [surfaceVisible, setSurfaceVisible] = createSignal(
     typeof document === "undefined" || !document.hidden,
   );
-  const dirtyDrafts = new Map<string, ReturnType<typeof createDraft>>();
+  const [dirtyDrafts, setDirtyDrafts] = createSignal(
+    new Map<string, ReturnType<typeof createDraft>>(),
+  );
+  function unsavedSurfaceDrafts(threadId: string, surfaceId: string) {
+    const host = surfaceHost();
+    return [...dirtyDrafts().values()].filter(
+      (editor) =>
+        editor.host === host && editor.threadId === threadId && editor.surfaceId === surfaceId,
+    );
+  }
   function currentSurface(target: SurfaceTarget, host: string) {
     return (
       !disposed &&
@@ -1093,10 +1102,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let saving = false;
     function markDirty(value: boolean) {
-      if (value) dirtyDrafts.set(key, editor);
-      else if (dirtyDrafts.get(key) === editor) dirtyDrafts.delete(key);
-      setDirty(value);
-      options.onSurfaceDirty?.(dirtyDrafts.size !== 0);
+      if (value === dirty()) return;
+      const next = new Map(untrack(dirtyDrafts));
+      if (value) next.set(key, editor);
+      else if (next.get(key) === editor) next.delete(key);
+      batch(() => {
+        setDirty(value);
+        setDirtyDrafts(next);
+        options.onSurfaceDirty?.(next.size !== 0);
+      });
     }
     async function flush() {
       clearTimeout(timer);
@@ -1116,14 +1130,17 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         host,
       );
       saving = false;
+      // 送信 ACK で dirty が先に解除されても、次の編集は保存済みの版から始める。
+      if (reply?.ok) {
+        version = reply.draft.draftVersion;
+        setFailed(false);
+      }
       if (!dirty()) return;
       if (!reply?.ok) {
         if (reply?.code === "CONFLICT") setConflict(reply.draft);
         else setFailed(true);
         return;
       }
-      version = reply.draft.draftVersion;
-      setFailed(false);
       if (sent === values()) markDirty(false);
       else if (!timer) void flush();
     }
@@ -1189,6 +1206,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       });
     }
     const editor = {
+      host,
+      threadId: target.threadId,
+      surfaceId: target.surfaceId,
       moveTo(projectId: string) {
         target = { ...target, projectId };
       },
@@ -1209,7 +1229,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const host = surfaceHost();
     const key = JSON.stringify([host, target.threadId, target.surfaceId, revision]);
     if (!currentSurface(target, host)) return undefined;
-    const existing = dirtyDrafts.get(key);
+    const existing = untrack(dirtyDrafts).get(key);
     if (existing) {
       // MoveChat 後も同じホスト・スレッド・版の未保存値は移動先で編集を続ける。
       existing.moveTo(target.projectId);
@@ -1221,10 +1241,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
     if (!currentSurface(target, host) || !reply?.ok || reply.draft.baseRevision !== revision)
       return undefined;
-    return dirtyDrafts.get(key) ?? createDraft(key, target, host, reply.draft);
+    return untrack(dirtyDrafts).get(key) ?? createDraft(key, target, host, reply.draft);
   }
   function flushSurfaceDrafts() {
-    for (const draft of dirtyDrafts.values()) void draft.flush();
+    for (const draft of untrack(dirtyDrafts).values()) void draft.flush();
   }
 
   type HtmlReply = Extract<ServerFrame, { t: "htmlArtifact" }>;
@@ -3638,6 +3658,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     requestHtmlArtifact,
     requestHtmlDocument,
     openSurfaceDraft,
+    unsavedSurfaceDrafts,
     flushSurfaceDrafts,
     surfaceVisible,
     requestFilePreview,
