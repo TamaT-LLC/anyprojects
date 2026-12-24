@@ -69,7 +69,7 @@ export async function readOutput(stream: Readable, privateDir: string) {
       discarded = true;
       trackDiscarded(normalize(line));
     }
-    line = line.slice(0, keep) + line.slice(-keep);
+    line = discarded ? line.slice(-keep) : line.slice(0, keep) + line.slice(-keep);
   }
 
   function flush() {

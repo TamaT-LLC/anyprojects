@@ -118,6 +118,9 @@ it("broker は目的、所有者、ダイジェスト、有効期限を照合し
   expect(await broker.submit(expired, canary)).toBe("input_unavailable");
 });
 
+const discardedPrefix = `TOKEN="${"a ".repeat(10000)}" ${"x ".repeat(25000)}`;
+const discardedChunks = [discardedPrefix, 'API_SECRET="CANARY1\nCANARY2"'];
+
 describe("特権コマンドの複数行出力", () => {
   const read = (parts: string[]) => readOutput(Readable.from(parts), "/private/askpass");
   it.each([
@@ -131,6 +134,16 @@ describe("特権コマンドの複数行出力", () => {
     ],
     ["破棄行に見かけの閉じ引用符", ['TOKEN="CANARY1\n', "x ".repeat(40000), '"\nCANARY2"']],
     ["破棄区間で開始", ["x ".repeat(15000), "TOKEN='CANARY1", "y ".repeat(25000), "\nCANARY2'"]],
+    ["破棄行の途中で閉じた引用符に続く秘密", discardedChunks],
+    ["破棄行の先頭で開いたままの秘密", [`TOKEN="CANARY1${"x ".repeat(35000)}`, '\nCANARY2"']],
+    ["破棄行の末尾で分割した秘密", [`${discardedPrefix}API_SEC`, 'RET="CANARY1\nCANARY2"']],
+    [
+      "破棄行の末尾で分割した PGP 見出し",
+      [
+        `${discardedPrefix}-----BE`,
+        "GIN PGP PRIVATE KEY BLOCK-----\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----",
+      ],
+    ],
     [
       "PGP 秘密鍵",
       [
@@ -286,7 +299,7 @@ if(mode==="hold"){
   );
   return script;
 }
-async function setup(secret = 10000) {
+async function setup(secret = 10000, stdoutChunks?: readonly string[]) {
   const mode = { safe: false };
   const dir = temp();
   const workspace = temp();
@@ -355,6 +368,8 @@ async function setup(secret = 10000) {
           ?.status,
       ).toBe("started");
       const proc = spawnWithShim(options);
+      // OS のパイプによる分割・結合に依存せず、指定したチャンク境界を再現する。
+      if (stdoutChunks) proc.child.stdout = Readable.from(stdoutChunks);
       vi.spyOn(proc, "stop");
       vi.spyOn(proc, "closeLifeline");
       procs.push(proc);
@@ -511,6 +526,20 @@ describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => 
       ).toEqual(result);
     },
   );
+  it("破棄行に続く複数行の秘密を DB と MCP に残さない", async () => {
+    const f = await setup(undefined, discardedChunks);
+    f.mcp.setPrivilegedCommandService(f.service);
+    const operationId = await f.approve("nopass");
+    const response = await f.call("get_privileged_command_result", { operationId, waitMs: 6000 });
+    const expected = { status: "finished", stdoutSummary: "[REDACTED]" };
+    expect(f.db.readPrivilegedCommand(operationId)).toMatchObject(expected);
+    expect(response).toMatchObject({ result: { structuredContent: expected } });
+    expect(JSON.stringify([response, f.committed])).not.toMatch(/CANARY[12]/);
+    for (const name of readdirSync(f.dir)) {
+      if (name.startsWith("main.db"))
+        expect(readFileSync(join(f.dir, name)).includes("CANARY")).toBe(false);
+    }
+  });
   it.each(["credentials", "oversize-credentials"])(
     "長い Bearer、複数行の秘密フィールドと秘密鍵を要約前に伏せ、DB と MCP に残さない (%s)",
     async (mode) => {
