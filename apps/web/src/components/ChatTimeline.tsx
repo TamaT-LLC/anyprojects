@@ -1387,6 +1387,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
     (isMain()
       ? !(props.canUpdateProjectSettings && props.onUpdateProjectSettings)
       : !(props.canUpdateThreadPermissionMode && props.onUpdateThreadPermissionMode));
+  const currentThreadPrivileged = createMemo(() =>
+    props.activity.privilegedCommands.find(
+      (command) => command.threadId === props.thread?.id && !isPrivilegedTerminal(command),
+    ),
+  );
   const next = createMemo(() =>
     !props.newChat && props.showApprovalNotice && props.thread
       ? nextProjectAction(props.activity, props.thread.id)
@@ -2596,7 +2601,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <div
                 role="alert"
                 data-turn-failure-alert="true"
-                class="mx-auto my-4 max-w-3xl rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200"
+                class="mx-auto my-4 max-w-[var(--measure)] rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200"
               >
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div class="min-w-0">
@@ -2646,7 +2651,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <div
                 role="status"
                 data-turn-interrupted-alert="true"
-                class="mx-auto my-4 max-w-3xl rounded-lg border border-amber-500/35 bg-amber-950/30 px-4 py-3 text-sm text-amber-100"
+                class="mx-auto my-4 max-w-[var(--measure)] rounded-lg border border-amber-500/35 bg-amber-950/30 px-4 py-3 text-sm text-amber-100"
               >
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <div class="min-w-0">
@@ -2693,7 +2698,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <div
                 role="status"
                 data-empty-turn-alert="true"
-                class="mx-auto my-4 max-w-3xl rounded-lg border border-zinc-700/80 bg-zinc-900/50 px-4 py-3 text-sm text-zinc-200"
+                class="mx-auto my-4 max-w-[var(--measure)] rounded-lg border border-zinc-700/80 bg-zinc-900/50 px-4 py-3 text-sm text-zinc-200"
               >
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <p class="font-medium">{tr("Turn completed with no assistant response.")}</p>
@@ -2775,23 +2780,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
       </div>
 
       <Show when={props.thread}>
-        <Show
-          when={props.activity.privilegedCommands.find(
-            (command) => command.threadId === props.thread?.id && !isPrivilegedTerminal(command),
-          )}
-        >
+        <Show when={currentThreadPrivileged()}>
           {(command) => (
-            <button
-              type="button"
-              data-privileged-notice={command().operationId}
-              class="mx-4 flex min-w-0 items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
-              onClick={() => props.onOpenPanel("inspector")}
-            >
-              <span class="truncate">
-                {tr("Privileged command")} · {command().argv[0]}
-              </span>
-              <span class="shrink-0 font-semibold">{tr("Open inbox")}</span>
-            </button>
+            <div class="ap-privileged-notice-wrap">
+              <button
+                type="button"
+                data-privileged-notice={command().operationId}
+                class="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-left text-xs text-amber-100"
+                onClick={() => props.onOpenPanel("inspector")}
+              >
+                <span class="truncate">
+                  {tr("Privileged command")} · {command().argv[0]}
+                </span>
+                <span class="shrink-0 font-semibold">{tr("Open inbox")}</span>
+              </button>
+            </div>
           )}
         </Show>
         <fieldset
@@ -2847,7 +2850,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
           </Show>
           <NextAction
-            next={next()?.kind === "privileged" && !isMain() ? null : next()}
+            next={
+              next()?.kind === "privileged" && (!isMain() || Boolean(currentThreadPrivileged()))
+                ? null
+                : next()
+            }
             onOpenPanel={props.onOpenPanel}
             onSelectArena={props.onSelectArena}
             onSelectThread={props.onSelectThread}

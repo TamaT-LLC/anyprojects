@@ -330,6 +330,14 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
   );
   const pushLoading = createMemo(() => props.pushSettings === null);
   const privacyMode = createMemo(() => resolvePushPrivacyMode(props.pushSettings));
+  const switchClass = () =>
+    `min-w-[3.25rem] shrink-0 whitespace-nowrap rounded-md border px-2.5 py-1 text-center text-xs font-medium ${pushLoading() ? "w-24" : ""}`;
+  const selectPrivacyMode = (mode: PushPrivacyMode) => {
+    const host = activeHost();
+    if (host && privacyMode() !== mode) {
+      props.onUpdatePushSettings(host.hostId, { privacyMode: mode });
+    }
+  };
   const pushFilter = createMemo(() => resolvePushFilter(props.pushSettings));
 
   return (
@@ -684,9 +692,9 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                       </section>
 
                       <div class="flex items-center justify-between gap-2 border-t border-zinc-800 pt-3">
-                        <div class="flex items-center gap-2">
+                        <div class="flex min-w-0 flex-1 items-center gap-2">
                           <Icon name={Fingerprint} size={16} class="text-sky-300" />
-                          <div>
+                          <div class="min-w-0">
                             <div class="text-xs font-medium text-zinc-100">
                               {tr("Biometric Lock")}
                             </div>
@@ -706,7 +714,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                               host().biometricsEnabled !== true,
                             )
                           }
-                          class={`rounded-md border px-2.5 py-1 text-xs font-medium ${
+                          class={`${switchClass()} ${
                             host().biometricsEnabled === true
                               ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
                               : "border-zinc-700 bg-zinc-800 text-zinc-300"
@@ -723,9 +731,9 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                           </p>
                         </Show>
                         <div class="flex items-center justify-between gap-2">
-                          <div class="flex items-center gap-2">
+                          <div class="flex min-w-0 flex-1 items-center gap-2">
                             <Icon name={ShieldCheck} size={16} class="text-emerald-300" />
-                            <span class="text-xs font-medium text-zinc-100">
+                            <span class="min-w-0 text-xs font-medium text-zinc-100">
                               {tr("Push Notifications")}
                             </span>
                           </div>
@@ -740,7 +748,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                 enabled: props.pushSettings?.enabled === false,
                               })
                             }
-                            class={`rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50 ${
+                            class={`${switchClass()} disabled:opacity-50 ${
                               props.pushSettings?.enabled === true
                                 ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
                                 : "border-zinc-700 bg-zinc-800 text-zinc-300"
@@ -798,11 +806,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                               type="button"
                               aria-pressed={privacyMode() === "summary"}
                               disabled={pushLoading()}
-                              onClick={() =>
-                                props.onUpdatePushSettings(host().hostId, {
-                                  privacyMode: "summary",
-                                })
-                              }
+                              onClick={() => selectPrivacyMode("summary")}
                               class={`rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
                                 privacyMode() === "summary"
                                   ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
@@ -815,11 +819,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                               type="button"
                               aria-pressed={privacyMode() === "redacted"}
                               disabled={pushLoading()}
-                              onClick={() =>
-                                props.onUpdatePushSettings(host().hostId, {
-                                  privacyMode: "redacted",
-                                })
-                              }
+                              onClick={() => selectPrivacyMode("redacted")}
                               class={`rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
                                 privacyMode() === "redacted"
                                   ? "border-sky-500/50 bg-sky-500/15 text-sky-200"

@@ -2038,27 +2038,12 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     }
     const previous = mobilePushSettings();
     const optimistic: MobilePushSettings = {
-      enabled: patch.enabled ?? previous?.enabled ?? true,
-      permissions: previous?.permissions ?? true,
-      taskCompleted: previous?.taskCompleted ?? true,
-      errors: previous?.errors ?? true,
-      ...(patch.privacyMode !== undefined
-        ? { privacyMode: patch.privacyMode }
-        : previous?.privacyMode !== undefined
-          ? { privacyMode: previous.privacyMode }
-          : {}),
-      ...(patch.filter !== undefined
-        ? { filter: patch.filter }
-        : previous?.filter !== undefined
-          ? { filter: previous.filter }
-          : {}),
-      ...(previous?.quietHoursEnabled !== undefined
-        ? { quietHoursEnabled: previous.quietHoursEnabled }
-        : {}),
-      ...(previous?.quietHoursStart !== undefined
-        ? { quietHoursStart: previous.quietHoursStart }
-        : {}),
-      ...(previous?.quietHoursEnd !== undefined ? { quietHoursEnd: previous.quietHoursEnd } : {}),
+      enabled: true,
+      permissions: true,
+      taskCompleted: true,
+      errors: true,
+      ...previous,
+      ...patch,
     };
     setMobilePushSettings(optimistic);
     pushSettingsRequestSeq += 1;

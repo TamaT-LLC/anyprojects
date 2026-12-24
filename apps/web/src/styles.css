@@ -601,6 +601,13 @@
 .ap-compare span {
   color: #e7e8ed;
 }
+.ap-privileged-notice-wrap {
+  width: 100%;
+  max-width: calc(var(--measure) + 2 * var(--gutter));
+  margin-inline: auto;
+  padding: 6px var(--gutter) 0;
+  flex: none;
+}
 .ap-composer-wrap {
   width: 100%;
   max-width: calc(var(--measure) + 2 * var(--gutter));
@@ -1373,14 +1380,18 @@
   .ap-pane-head .ap-icon {
     width: 38px;
   }
-  .ap-root :is(input:not([type="checkbox"], [type="radio"]), textarea, select) {
-    font-size: 16px;
-  }
   .ap-review-target {
     flex-wrap: wrap;
   }
   .ap-review-target select {
     flex-basis: 100%;
+  }
+}
+
+@media (max-width: 650px), (pointer: coarse) {
+  .ap-root :is(input:not([type="checkbox"], [type="radio"]), textarea, select),
+  .ap-sidebar form :is(input:not([type="checkbox"], [type="radio"]), select) {
+    font-size: 16px;
   }
 }
 
@@ -1404,9 +1415,6 @@
   .ap-pane-head .ap-icon {
     min-width: 44px;
     min-height: 44px;
-  }
-  .ap-root :is(input:not([type="checkbox"], [type="radio"]), textarea, select) {
-    font-size: 16px;
   }
 }
 

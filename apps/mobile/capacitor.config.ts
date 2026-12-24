@@ -2,6 +2,7 @@ export interface CapacitorConfigLike {
   readonly appId: string;
   readonly appName: string;
   readonly webDir: string;
+  readonly ios?: { readonly zoomEnabled?: boolean };
   readonly server?: {
     readonly iosScheme?: string;
     readonly androidScheme?: "http" | "https";
@@ -21,6 +22,8 @@ const config: CapacitorConfigLike = {
   appId: "com.tamat.anyprojects.mobile",
   appName: "AnyProjects",
   webDir: "dist",
+  // 初回の拡大後もピンチで縮小できるようにする。
+  ios: { zoomEnabled: true },
   server: {
     iosScheme: "capacitor",
     // Android WebView treats http://localhost as a W3C Secure Context (crypto.subtle available)
