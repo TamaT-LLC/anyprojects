@@ -57,6 +57,7 @@ export function PrivilegedCommandCard(props: {
 }) {
   const host = useContext(HostLabelContext);
   const command = props.command;
+  const hostName = () => host()?.name ?? command.hostId;
   const id = command.operationId;
   const client = props.client;
   const terminal = () => isPrivilegedTerminal(command);
@@ -106,7 +107,7 @@ export function PrivilegedCommandCard(props: {
         return tr("Awaiting approval");
       case "approved":
       case "started":
-        return tr("In progress on another device");
+        return client.checking(id) ? tr("Checking status…") : tr("In progress on another device");
       case "finished":
         return tr("Finished");
       case "denied":
@@ -129,13 +130,13 @@ export function PrivilegedCommandCard(props: {
       class="min-w-0 space-y-3 rounded-xl border border-amber-400/35 bg-zinc-900 p-3 text-xs leading-relaxed text-zinc-300 [overflow-wrap:anywhere]"
     >
       <header>
-        <Show when={host()}>
-          {(label) => (
-            <span class="ap-host-label" data-host-id={label().id}>
-              {label().name}
-            </span>
-          )}
-        </Show>
+        <span
+          class="ap-host-label inline-block max-w-full! truncate"
+          data-host-id={host()?.id ?? command.hostId}
+          title={hostName()}
+        >
+          {hostName()}
+        </span>
         <h3 class="font-semibold text-amber-200">{tr("Privileged command")}</h3>
         <div>{props.threadTitle}</div>
       </header>
@@ -293,7 +294,7 @@ export function PrivilegedCommandCard(props: {
           </button>
         </Show>
       </div>
-      <Show when={!terminal() && client.failed(id)}>
+      <Show when={!terminal() && !client.checking(id) && client.failed(id)}>
         <p role="alert">{tr("Request failed. Check the current status.")}</p>
       </Show>
       <Show when={terminal()}>

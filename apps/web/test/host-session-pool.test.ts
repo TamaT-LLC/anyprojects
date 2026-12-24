@@ -22,7 +22,13 @@ import type { DesktopHostsBridge } from "../src/desktop-bridge.js";
 import { attentionItems, diffHostAttention } from "../src/host-attention.js";
 import type { HostRuntime } from "../src/host-runtime.js";
 import type { HostSessionPool } from "../src/host-session-pool.js";
-import { findOne, getText, type TestNode, universalRendererSource } from "./universal-renderer.js";
+import {
+  collectNodes,
+  findOne,
+  getText,
+  type TestNode,
+  universalRendererSource,
+} from "./universal-renderer.js";
 
 let createHostSessionPool: (bridge: DesktopHostsBridge) => HostSessionPool;
 let observePanels: (runtime: HostRuntime) => () => void;
@@ -41,6 +47,7 @@ let mountSurface: (
 let mountPrivileged: (
   runtime: HostRuntime,
   command: PrivilegedCommandSummary,
+  label?: { id: string; name: string },
 ) => { root: TestNode; dispose: () => void };
 let mountLogin: (request: () => void) => {
   root: TestNode;
@@ -94,9 +101,11 @@ beforeAll(async () => {
       });
     }
     import {PrivilegedCommandCard} from "/src/components/PrivilegedCommandCard.tsx";
-    export function mountPrivileged(runtime,command){
+    import {HostLabelContext} from "/src/host-label.ts";
+    export function mountPrivileged(runtime,command,label){
       const root=createElement("div");
-      const dispose=render(()=>PrivilegedCommandCard({command,client:runtime.ws.privileged,threadTitle:"worker",get now(){return runtime.store.circuitNowMs()}}),root);
+      const card=()=>PrivilegedCommandCard({command,client:runtime.ws.privileged,threadTitle:"worker",get now(){return runtime.store.circuitNowMs()}});
+      const dispose=render(()=>label ? HostLabelContext.Provider({value:()=>label,get children(){return card()}}) : card(),root);
       return {root,dispose};
     }
     export function mountLogin(request){
@@ -1626,6 +1635,24 @@ it.each([
   expect(r.store.state.privilegedCommands).toEqual({});
   expect(r.store.state.privilegedCommandsSupported).toBe(false);
 });
+it("特権カードはホスト表示名を優先し、Provider がなければデーモンの識別子を表示する", async () => {
+  const { runtime } = await setup();
+  const command = privilegedFixture();
+  for (const label of [undefined, { id: "alias", name: "Mac Studio" }]) {
+    const card = mountPrivileged(runtime("local"), command, label);
+    try {
+      const host = findOne(
+        card.root,
+        (n) => n.props["data-host-id"] === (label?.id ?? command.hostId),
+      );
+      expect(getText(host)).toBe(label?.name ?? command.hostId);
+      expect(host.props.title).toBe(label?.name ?? command.hostId);
+    } finally {
+      card.dispose();
+    }
+  }
+});
+
 it("所有者の秘密欄は同一の再同期で維持し、入力は空白を含めて一度だけ送る", async () => {
   const { runtime, socket, storage } = await setup();
   const r = runtime("local"),
@@ -1711,7 +1738,9 @@ it("所有者の秘密欄は同一の再同期で維持し、入力は空白を�
       session: { ...terminal, stdoutSummary: "owner-only" },
     });
     expect(getText(card.root)).toContain("owner-only");
+    r.ws.resubscribe();
     ws.snapshot("host", true, { privilegedCommands: [], privilegedCommandsSupported: true });
+    expect(getText(card.root)).toContain("owner-only");
     expect(r.store.state.privilegedCommands.root?.status).toBe("finished");
     expect(JSON.stringify(r.store.state)).not.toContain("owner-only");
     click("dismiss");
@@ -1738,19 +1767,40 @@ it("再接続時は検証後にだけ再開し権限変更で所有者情報を�
   });
   const previous = client.session("root");
   expect(previous).toBeDefined();
+  const command = r.store.state.privilegedCommands.root;
+  if (!command) throw new Error("特権コマンドがありません");
+  const card = mountPrivileged(r, command);
+  const controls = () =>
+    collectNodes(card.root, (n) => n.tag === "input" || !!n.props["data-privileged-action"]);
+  expect(controls()).toHaveLength(3);
+  expect(client.request(command, "submit", "fixture")).toBe(true);
   r.ws.reconnectNow();
+  expect(client.session("root")).toBeUndefined();
   const second = socket("local");
   second.start();
   expect(client.canSend()).toBe(false);
   expect(second.sent.some((f) => f.t === "privileged.request")).toBe(false);
   second.snapshot("host", true, snap);
+  expect(client.canSend()).toBe(true);
+  expect(getText(card.root)).toContain("Checking status…");
+  expect(client.failed("root")).toBe(true);
+  expect(collectNodes(card.root, (n) => n.props.role === "alert")).toHaveLength(0);
+  expect(controls()).toHaveLength(0);
+  const article = findOne(card.root, (n) => n.tag === "article");
+  expect(article.props["data-privileged-owner"]).toBe("false");
+  expect(article.props["data-privileged-phase"]).toBe("");
   second.receive({
     t: "privileged.result",
     requestId: lastPrivileged(second).requestId,
     ok: true,
     session,
   });
-  expect(client.session("root")).toBe(previous);
+  expect(client.session("root")).toEqual(previous);
+  expect(controls()).toHaveLength(3);
+  second.receive({ t: "privileged.session", session: { ...started, phase: "running" } });
+  expect(controls()).toHaveLength(0);
+  expect(getText(card.root)).toContain("Running");
+  card.dispose();
   second.snapshot("host", true, {
     ...snap,
     authContext: { mode: "remote", scope: "supervisor", deviceId: "1", deviceName: "test" },

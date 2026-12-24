@@ -818,10 +818,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearHtmlRequests();
       clearResumeVerify();
       forgetPreview(true);
-      if (requireFreshMobileSnapshot) {
-        setAwaitingMobileSnapshot(true);
-        setMobileLastConfirmedAt(null);
-      }
+      beginWorkspaceResync();
+      if (requireFreshMobileSnapshot) setMobileLastConfirmedAt(null);
+    } else if (forceFullSnapshot) {
+      suspendPrivilegedSessions();
     }
     activeProjectId = projectId;
     activeLiveThreads = [...liveThreads];
@@ -1013,7 +1013,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   type Ticket = Pick<PrivilegedCommandSummary, "operationId" | "hostId" | "requestDigest">;
   type Pending = Ticket & { kind: PrivilegedRequestAction["kind"] };
   const pendingPrivileged = new Map<string, Pending>();
-  const owners = new Map<string, Ticket>();
+  const [owners, setOwners] = createSignal(new Map<string, Ticket>());
   const [sessions, setSessions] = createSignal(new Map<string, PrivilegedSessionView>());
   const [busy, setBusy] = createSignal(new Set<string>());
   const [failed, setFailed] = createSignal(new Set<string>());
@@ -1056,8 +1056,31 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       [...next.values()].find((s) => s.phase === "awaiting_secret")?.expiresAt,
     );
   }
+  function discardPrivilegedResumes(id?: string) {
+    for (const [key, pending] of pendingPrivileged)
+      if (pending.kind === "resume" && (id === undefined || pending.operationId === id))
+        pendingPrivileged.delete(key);
+  }
+  function suspendPrivilegedSessions() {
+    // 所有者情報と終端結果は維持し、再同期前に送った照会の遅延応答も無効にする。
+    discardPrivilegedResumes();
+    const current = untrack(sessions);
+    const retained = new Map([...current].filter(([, view]) => isPrivilegedTerminal(view)));
+    if (retained.size !== current.size) updateSessions(retained);
+  }
+  function beginWorkspaceResync() {
+    suspendPrivilegedSessions();
+    if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
+  }
+  function forgetOwner(id: string) {
+    setOwners((prev) => {
+      const next = new Map(prev);
+      next.delete(id);
+      return next;
+    });
+  }
   function forgetPrivileged(id: string) {
-    owners.delete(id);
+    forgetOwner(id);
     for (const [key, p] of pendingPrivileged)
       if (p.operationId === id) pendingPrivileged.delete(key);
     const next = new Map(sessions());
@@ -1071,7 +1094,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     markFailed(id, false);
   }
   function resetPrivileged() {
-    owners.clear();
+    setOwners(new Map());
     pendingPrivileged.clear();
     setBusy(new Set<string>());
     setFailed(new Set<string>());
@@ -1097,7 +1120,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (!isClientFrameAllowedForAuthContext(frame, ctx, transport)) return false;
     pendingPrivileged.set(requestId, { operationId, hostId, requestDigest, kind: action.kind });
     if (action.kind !== "resume") {
-      owners.set(operationId, { operationId, hostId, requestDigest });
+      setOwners((prev) => new Map(prev).set(operationId, { operationId, hostId, requestDigest }));
       setBusy((prev) => new Set(prev).add(operationId));
       markFailed(operationId, false);
     }
@@ -1129,7 +1152,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
   function resumeActivePrivileged() {
     if (!canSendPrivileged()) return;
-    const targets = new Map(owners);
+    const targets = new Map(owners());
     for (const [id, session] of sessions()) if (isPrivilegedTerminal(session)) targets.delete(id);
     for (const command of Object.values(store.state.privilegedCommands)) {
       if (command.status === "approved" || command.status === "started")
@@ -1139,11 +1162,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
   function receiveSession(session: PrivilegedSessionView) {
     const { operationId: id, hostId, requestDigest } = session;
-    const command = store.state.privilegedCommands[id] ?? owners.get(id);
+    const command = store.state.privilegedCommands[id] ?? owners().get(id);
     if (!command || command.hostId !== hostId || command.requestDigest !== requestDigest) return;
     const current = sessions().get(id);
     const projected = store.state.privilegedCommands[id];
     if (projected && isPrivilegedTerminal(projected) && !isPrivilegedTerminal(session)) return;
+    // 新しい所有者通知の後に古い照会結果で入力待ちへ戻さない。
+    discardPrivilegedResumes(id);
+    if (failed().has(id)) markFailed(id, false);
     // 切断中に完了した場合、再同期の非終端一覧には含まれない。
     if (!projected && isPrivilegedTerminal(session)) {
       const summary = { ...session };
@@ -1153,7 +1179,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       delete summary.expiresAt;
       store.restorePrivilegedTerminal(summary);
     }
-    owners.set(id, { operationId: id, hostId, requestDigest });
+    setOwners((prev) => new Map(prev).set(id, { operationId: id, hostId, requestDigest }));
     if (
       current &&
       current.requestDigest === requestDigest &&
@@ -1197,12 +1223,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       receiveSession(frame.session);
     if (!frame.ok && kind === "resume" && frame.failure === "forbidden") forgetPrivileged(id);
     if (!frame.ok && (kind === "approve" || kind === "deny") && !sessions().has(id))
-      owners.delete(id);
+      forgetOwner(id);
   }
   const privileged = {
     canSend: canSendPrivileged,
     access: privilegedAccess,
     session: (id: string) => sessions().get(id),
+    checking(id: string) {
+      const status = store.state.privilegedCommands[id]?.status;
+      return (
+        (status === "approved" || status === "started") && owners().has(id) && !sessions().has(id)
+      );
+    },
     busy: (id: string) => busy().has(id),
     failed: (id: string) => failed().has(id),
     dismiss(id: string) {
@@ -1872,6 +1904,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     unavailableAttachmentHttpEndpoints.add(endpointUrl);
   }
   function clearPendingQueries() {
+    suspendPrivilegedSessions();
     failPendingPrivileged();
     for (const finish of draftRequests.values()) finish();
     for (const finish of submissions.values()) finish(false);
@@ -1985,8 +2018,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   function resubscribe(): boolean {
     clearResumeVerify();
-    if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
-    return sendSubscribe(requireFreshMobileSnapshot);
+    // 差分だけでは再照会を開始する snapshot が届かない場合がある。
+    const needsSnapshot =
+      requireFreshMobileSnapshot || pendingPrivileged.size > 0 || untrack(owners).size > 0;
+    beginWorkspaceResync();
+    return sendSubscribe(needsSnapshot);
   }
 
   function scheduleReconnect(): void {
@@ -2373,7 +2409,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           !store.state.privilegedCommandsSupported ||
           store.state.safeMode.active
         ) {
-          if (owners.size || pendingPrivileged.size || failed().size) resetPrivileged();
+          if (owners().size || pendingPrivileged.size || failed().size) resetPrivileged();
         }
         if (acceptEpoch && parsed.t === "snapshot") setWorkspaceVerified(true);
         if (!requireFreshMobileSnapshot || (typeof document !== "undefined" && document.hidden)) {
@@ -2406,10 +2442,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         for (const op of parsed.ops) {
           if (op.op !== "privilegedCommand.upserted" || !isPrivilegedTerminal(op.command)) continue;
           const id = op.command.operationId;
-          if (!owners.has(id)) continue;
+          if (!owners().has(id)) continue;
           // 終端では通知が来ない。進行中に要求した resume の遅延応答も破棄する。
-          for (const [key, p] of pendingPrivileged)
-            if (p.operationId === id && p.kind === "resume") pendingPrivileged.delete(key);
+          discardPrivilegedResumes(id);
           const next = new Map(sessions());
           next.delete(id);
           updateSessions(next);
@@ -2724,11 +2759,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (typeof document === "undefined") return;
     if (document.hidden) flushSurfaceDrafts();
     setSurfaceVisible(!document.hidden);
-    if (document.hidden) failPendingPrivileged();
+    if (document.hidden) {
+      beginWorkspaceResync();
+      failPendingPrivileged();
+    }
     setClientPresence(foreground && !document.hidden);
     if (document.hidden) {
       clearResumeVerify();
-      if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
       return;
     }
     flushPendingStreams();
@@ -2739,7 +2776,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       return;
     }
     if (status() === "connected" && socket && socket.readyState === WS_OPEN) {
-      setAwaitingMobileSnapshot(true);
+      beginWorkspaceResync();
       if (pendingResumeRequestId !== null) {
         return;
       }

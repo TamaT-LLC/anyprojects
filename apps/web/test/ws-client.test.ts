@@ -159,8 +159,8 @@ describe("WorkspaceWsClient", () => {
     }
   });
 
-  describe("モバイルの特権コマンド再同期", () => {
-    function setup() {
+  describe("特権コマンド再同期", () => {
+    function setup(requireFreshMobileSnapshot = true) {
       const doc = Object.assign(new EventTarget(), { hidden: false });
       vi.stubGlobal("document", doc);
       const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
@@ -168,7 +168,7 @@ describe("WorkspaceWsClient", () => {
       const client = createWorkspaceWsClient({
         store,
         initialProjectId: "p",
-        requireFreshMobileSnapshot: true,
+        requireFreshMobileSnapshot,
         createSocket: () => ws,
       });
       const command: PrivilegedCommandSummary = {
@@ -228,11 +228,109 @@ describe("WorkspaceWsClient", () => {
       }
       ws.simulateOpen();
       snapshot();
-      const current = store.state.privilegedCommands.op;
-      if (!current) throw new Error("特権コマンドがありません");
-      expect(client.privileged.request(current, "approve")).toBe(true);
-      return { client, ws, doc, snapshot, session, lastRequest, succeed };
+      function current() {
+        const item = store.state.privilegedCommands.op;
+        if (!item) throw new Error("特権コマンドがありません");
+        return item;
+      }
+      expect(client.privileged.request(current(), "approve")).toBe(true);
+      return { client, ws, doc, snapshot, session, started, current, lastRequest, succeed };
     }
+
+    it.each([
+      [false, "running"],
+      [true, "running"],
+      [false, "awaiting_secret"],
+      [true, "awaiting_secret"],
+    ] as const)(
+      "送信後の復帰時は再照会まで再入力を許さない（モバイル %s、再照会結果 %s）",
+      (mobile, phase) => {
+        const { client, ws, doc, snapshot, started, session, current, lastRequest, succeed } =
+          setup(mobile);
+        const p = client.privileged;
+        try {
+          succeed(lastRequest("approve"));
+          snapshot();
+          succeed(lastRequest("resume"));
+          expect(p.request(current(), "submit", "fixture")).toBe(true);
+          doc.hidden = true;
+          doc.dispatchEvent(new Event("visibilitychange"));
+          if (phase === "running") {
+            for (const progress of ["submitting", "running"] as const)
+              ws.simulateMessage({
+                t: "privileged.session",
+                session: { ...started, phase: progress },
+              });
+          }
+          doc.hidden = false;
+          doc.dispatchEvent(new Event("visibilitychange"));
+          if (mobile) {
+            expect(p.canSend()).toBe(false);
+            const sub = ws.sent.at(-1);
+            if (sub?.t !== "subscribe" || !sub.requestId) throw new Error("復帰要求がありません");
+            snapshot(sub.requestId);
+          }
+          expect(p.canSend()).toBe(true);
+          expect(p.session("op")).toBeUndefined();
+          expect(p.checking("op")).toBe(true);
+          expect(p.request(current(), "submit", "fixture")).toBe(false);
+          expect(p.request(current(), "cancel")).toBe(false);
+          ws.simulateMessage({
+            t: "privileged.result",
+            requestId: lastRequest("resume"),
+            ok: true,
+            session: phase === "running" ? { ...started, phase } : session,
+          });
+          expect(p.checking("op")).toBe(false);
+          expect(p.session("op")?.phase).toBe(phase);
+          if (phase === "running") expect(p.request(current(), "submit", "fixture")).toBe(false);
+          expect(
+            ws.sent.filter((f) => f.t === "privileged.request" && f.action.kind === "submit"),
+          ).toHaveLength(1);
+        } finally {
+          client.dispose();
+          vi.unstubAllGlobals();
+        }
+      },
+    );
+
+    it.each([false, true])("再購読前の古い応答では入力待ちに戻さない（モバイル %s）", (mobile) => {
+      const { client, ws, snapshot, session, started, current, lastRequest, succeed } =
+        setup(mobile);
+      const p = client.privileged;
+      try {
+        succeed(lastRequest("approve"));
+        snapshot();
+        const stale = lastRequest("resume");
+        expect(p.session("op")).toEqual(session);
+        client.resubscribe();
+        expect(p.session("op")).toBeUndefined();
+        expect(ws.sent.at(-1)).not.toHaveProperty("lastSeq");
+        snapshot();
+        const fresh = lastRequest("resume");
+        expect(fresh).not.toBe(stale);
+        succeed(stale);
+        expect(p.canSend()).toBe(true);
+        expect(p.session("op")).toBeUndefined();
+        expect(p.request(current(), "submit", "fixture")).toBe(false);
+        succeed(fresh);
+        expect(p.session("op")).toEqual(session);
+        client.setSubscription("other", []);
+        expect(p.session("op")).toBeUndefined();
+        client.setSubscription("p", []);
+        snapshot();
+        expect(p.checking("op")).toBe(true);
+        const pending = lastRequest("resume");
+        ws.simulateMessage({ t: "privileged.session", session });
+        expect(p.session("op")).toEqual(session);
+        ws.simulateMessage({ t: "privileged.session", session: { ...started, phase: "running" } });
+        succeed(pending);
+        expect(p.session("op")?.phase).toBe("running");
+      } finally {
+        client.dispose();
+        vi.unstubAllGlobals();
+      }
+    });
 
     it("再購読中も許可と再開の応答を処理し、同期後にセッションを再取得する", () => {
       const { client, ws, snapshot, session, lastRequest, succeed } = setup();
