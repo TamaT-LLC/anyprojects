@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   CHAT_SCOPE,
   type ClientFrame,
+  DEFAULT_PUSH_SUBSCRIPTION_FILTER,
   EMPTY_TEST_DELTA_SUMMARY,
   LOCAL_AUTH_CONTEXT,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
@@ -22,12 +23,14 @@ import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvidenceState } from "../src/evidence.js";
+import type { createHostRuntime } from "../src/host-runtime.js";
 import { parseInlineMarkdown, resolveTurnMediaArtifact } from "../src/markdown.js";
 import {
   clearMediaElementSrc,
   createMediaSessionManager,
   type VideoElementLike,
 } from "../src/media-session.js";
+import type { MobilePushSettings } from "../src/mobile-bridge.js";
 import { createWorkspaceStore } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
 
@@ -353,6 +356,14 @@ async function buildPhase9UiHarness() {
     import { MediaGallery } from ${JSON.stringify(mediaGalleryPath)};
     import { MarkdownRenderer } from ${JSON.stringify(markdownRendererPath)};
     export {setLocalePreference} from ${JSON.stringify(resolve(webRoot, "src/i18n/index.ts"))};
+    export { createHostRuntime } from ${JSON.stringify(resolve(webRoot, "src/host-runtime.ts"))};
+    import { MobileHostsSheet } from ${JSON.stringify(resolve(webRoot, "src/components/MobileHostsSheet.tsx"))};
+    export function mountMobileHostsSheet(props) {
+      const root = createElement("div");
+      const dispose = render(() => createComponent(MobileHostsSheet, props), root);
+      return { root, dispose };
+    }
+
     import { ChatTimeline } from ${JSON.stringify(chatTimelinePath)};
     import { EvidenceCard } from ${JSON.stringify(evidenceCardPath)};
     import { DiffViewer } from ${JSON.stringify(diffViewerPath)};
@@ -448,6 +459,7 @@ async function buildPhase9UiHarness() {
           if (id === compareDialogStubId) return "export function CompareDialog() { return []; }";
           if (id === shikiClientStubId) {
             return `
+              export function releaseSharedShikiResources() {}
               export function createPlainTokens(lines) { return lines.map((l) => [{ content: l }]); }
               export function getSharedShikiHighlightClient() {
                 return {
@@ -502,6 +514,11 @@ async function buildPhase9UiHarness() {
     readonly mountMarkdown: (props: Record<string, unknown>) => {
       root: TestNode;
       setState: (p: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+    readonly createHostRuntime: typeof createHostRuntime;
+    readonly mountMobileHostsSheet: (props: Record<string, unknown>) => {
+      root: TestNode;
       dispose: () => void;
     };
     readonly mountChatTimeline: (props: Record<string, unknown>) => {
@@ -962,6 +979,109 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       resolveTurnMediaArtifact([turnArt], "turn-1", "https://evil.com/artifacts/shot.png"),
     ).toBeUndefined();
     expect(resolveTurnMediaArtifact([turnArt], "turn-1", "../artifacts/shot.png")).toBeUndefined();
+  });
+
+  it("MobileHostsSheet は両スイッチを縮めず、通知の更新中も OS の警告を保持する", async () => {
+    const harness = await buildPhase9UiHarness();
+    const settings: MobilePushSettings = {
+      enabled: true,
+      permissions: false,
+      taskCompleted: true,
+      errors: false,
+      quietHoursEnabled: true,
+      quietHoursStart: "21:00",
+      quietHoursEnd: "06:00",
+      privacyMode: "summary",
+      filter: { ...DEFAULT_PUSH_SUBSCRIPTION_FILTER, workerFinished: false },
+      osPermission: "denied",
+    };
+    const host = { hostId: "mobile", hostName: "Mac", hostKeyFingerprint: "test", connected: true };
+    let resolveUpdate!: (value: MobilePushSettings) => void;
+    const updatePushSettings = vi.fn(
+      () =>
+        new Promise<MobilePushSettings>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+    const bridge = {
+      platform: "ios",
+      getHosts: () => [host],
+      getActiveHostId: () => host.hostId,
+      getActiveRouteLabel: () => null,
+      getActiveWsUrl: () => null,
+      selectHost: vi.fn(),
+      scanPairingQr: vi.fn(),
+      removeHost: vi.fn(),
+      updateHostSettings: vi.fn(),
+      haptic: vi.fn(),
+      onDeepLink: vi.fn(),
+      onHostStateChanged: () => vi.fn(),
+      getPushSettings: () => settings,
+      updatePushSettings,
+    };
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        crypto: globalThis.crypto,
+        __ANYPROJECTS_MOBILE__: bridge,
+      }),
+    );
+    vi.stubGlobal("document", new EventTarget());
+    try {
+      const runtime = harness.createHostRuntime();
+      const { mobile } = runtime;
+      const onUpdatePushSettings = vi.fn(mobile.handleMobileUpdatePushSettings);
+      const sheet = harness.mountMobileHostsSheet({
+        open: true,
+        hosts: [host],
+        activeHostId: host.hostId,
+        get pushSettings() {
+          return mobile.mobilePushSettings();
+        },
+        onUpdatePushSettings,
+      });
+      try {
+        await flushMicrotasks();
+        const switches = collectNodes(sheet.root, (n) => n.props["role"] === "switch");
+        expect(switches).toHaveLength(2);
+        for (const button of switches) {
+          expect(button.props["class"]).toContain("shrink-0");
+          expect(button.props["class"]).toContain("whitespace-nowrap");
+          expect(button.props["class"]).toContain("min-w-[3.25rem]");
+          expect(button.parent?.children[0]?.props["class"]).toContain("min-w-0");
+        }
+        const banner = () =>
+          collectNodes(sheet.root, (n) => n.props["data-push-os-permission"] === "denied")[0];
+        const original = banner();
+        expect(original).toBeDefined();
+        const click = (selected: boolean) => {
+          const button = collectNodes(sheet.root, (n) => n.props["aria-pressed"] === selected)[0];
+          if (!button) throw new Error("通知のプライバシーボタンがありません");
+          invokePropOrEvent(button, "onClick");
+        };
+        for (const privacyMode of ["redacted", "summary"] as const) {
+          onUpdatePushSettings.mockClear();
+          click(true);
+          expect(onUpdatePushSettings).not.toHaveBeenCalled();
+          click(false);
+          expect(onUpdatePushSettings).toHaveBeenCalledWith(host.hostId, { privacyMode });
+          const updated = { ...settings, privacyMode };
+          expect(mobile.mobilePushSettings()).toEqual(updated);
+          expect(banner()).toBe(original);
+          await flushMicrotasks();
+          expect(banner()).toBe(original);
+          resolveUpdate(updated);
+          await flushMicrotasks();
+          expect(banner()).toBe(original);
+        }
+        expect(updatePushSettings).toHaveBeenCalledTimes(2);
+      } finally {
+        sheet.dispose();
+        runtime.dispose();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders MediaGallery, MarkdownRenderer, ChatTimeline, EvidenceCard, and DiffViewer with INV-MED-003 and binary diff panes", async () => {
@@ -1487,6 +1607,51 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       approval.dispose();
     }
 
+    const ownCommand = {
+      threadId: thread.id,
+      operationId: "privileged-1",
+      status: "awaiting_approval",
+      argv: ["/usr/bin/true"],
+    };
+    const workerCommand = { ...ownCommand, threadId: "other-worker", operationId: "privileged-2" };
+    for (const commands of [
+      [ownCommand],
+      [workerCommand],
+      [{ ...ownCommand, status: "started" }, workerCommand],
+      [{ ...ownCommand, status: "approved" }, workerCommand],
+      [ownCommand, workerCommand],
+    ]) {
+      const coordinator = harness.mountChatTimeline({
+        ...baseTimelineProps,
+        thread: { ...thread, role: "coordinator" },
+        showApprovalNotice: true,
+        activity: {
+          ...(baseTimelineProps["activity"] as object),
+          privilegedCommands: commands,
+          pendingPrivileged: commands.filter((c) => c.status === "awaiting_approval"),
+        },
+      });
+      try {
+        const own = commands.some((c) => c.threadId === thread.id);
+        const notices = collectNodes(coordinator.root, (n) => !!n.props["data-privileged-notice"]);
+        expect(notices.map((n) => n.props["data-privileged-notice"])).toEqual(
+          own ? [ownCommand.operationId] : [],
+        );
+        const actions = collectNodes(
+          coordinator.root,
+          (n) => n.props["data-priority"] === "privileged",
+        );
+        expect(actions).toHaveLength(commands.includes(workerCommand) ? 1 : 0);
+        if (own) {
+          expect(notices[0]?.parent?.props["class"]).toBe("ap-privileged-notice-wrap");
+          expect(notices[0]?.props["class"]).toContain("w-full");
+          expect(notices[0]?.props["class"]).not.toContain("mx-4");
+        }
+      } finally {
+        coordinator.dispose();
+      }
+    }
+
     const timeline = harness.mountChatTimeline(baseTimelineProps);
     await flushMicrotasks(6);
     const strips = collectNodes(
@@ -1529,6 +1694,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     );
     expect(coordAlerts).toHaveLength(1);
     expect(coordAlerts[0]?.props["role"]).toBe("alert");
+    expect(coordAlerts[0]?.props["class"]).toContain("max-w-[var(--measure)]");
     expect(collectText(coordAlerts[0] as TestNode)).toContain("timed out after 120000ms");
     expect(collectText(coordAlerts[0] as TestNode)).toContain("Couldn’t get a response.");
     coordTimeline.dispose();

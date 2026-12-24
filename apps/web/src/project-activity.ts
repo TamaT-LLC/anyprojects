@@ -316,9 +316,11 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   const thread = currentThreadId ? work.byId.get(currentThreadId) : undefined;
   const scopedId = thread && thread.role !== "coordinator" ? thread.id : undefined;
 
-  const privileged = work.pendingPrivileged.find(
-    (command) => !scopedId || command.threadId === scopedId,
-  );
+  // Coordinator 自身の要求はチャットに表示されるため、別スレッドの承認待ちを優先する。
+  const privileged = scopedId
+    ? work.pendingPrivileged.find((command) => command.threadId === scopedId)
+    : (work.pendingPrivileged.find((command) => command.threadId !== currentThreadId) ??
+      work.pendingPrivileged[0]);
   if (privileged)
     return {
       kind: "privileged" as const,

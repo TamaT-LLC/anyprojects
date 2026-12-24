@@ -3,6 +3,7 @@ import type {
   ArenaGroup,
   FailoverSuggestion,
   Permission,
+  PrivilegedCommandSummary,
   SharedContextProposal,
   SharedContextState,
   TaskItem,
@@ -124,29 +125,28 @@ const empty = {
 
 describe("Project progress and inbox", () => {
   it("特権要求を最優先で示し通常の一括操作リストから除外する", () => {
+    const request: PrivilegedCommandSummary = {
+      threadId: "blocked",
+      projectId: "a",
+      operationId: "root",
+      hostId: "server",
+      requestDigest: "a".repeat(64),
+      createdAt: 1,
+      updatedAt: 1,
+      approvalExpiresAt: 2,
+      status: "awaiting_approval",
+      argv: ["/usr/bin/true"],
+      cwd: "/tmp",
+      reason: "test",
+      mutableInputs: [],
+      outcome: "not_started",
+      commandMayHaveRun: false,
+    };
     const activity = projectActivity({
       ...empty,
       threads: [worker("blocked", "blocked")],
       permissions: [permission],
-      privilegedCommands: [
-        {
-          threadId: "blocked",
-          projectId: "a",
-          operationId: "root",
-          hostId: "server",
-          requestDigest: "a".repeat(64),
-          createdAt: 1,
-          updatedAt: 1,
-          approvalExpiresAt: 2,
-          status: "awaiting_approval",
-          argv: ["/usr/bin/true"],
-          cwd: "/tmp",
-          reason: "test",
-          mutableInputs: [],
-          outcome: "not_started",
-          commandMayHaveRun: false,
-        },
-      ],
+      privilegedCommands: [request],
     });
     expect(activity.attention).toBe(2);
     expect(activity.permissions.map((p) => p.id)).toEqual(["gate"]);
@@ -154,6 +154,22 @@ describe("Project progress and inbox", () => {
       kind: "privileged",
       id: "root",
     });
+
+    const main = worker("main", "running", { role: "coordinator", origin: "primary" });
+    const simultaneous = projectActivity({
+      ...empty,
+      threads: [main, worker("blocked", "blocked")],
+      privilegedCommands: [{ ...request, threadId: main.id, operationId: "own" }, request],
+    });
+    expect(nextProjectAction(simultaneous, main.id)).toMatchObject({
+      kind: "privileged",
+      id: request.operationId,
+    });
+    expect(nextProjectAction(simultaneous, request.threadId)).toMatchObject({
+      kind: "privileged",
+      id: request.operationId,
+    });
+    expect(nextProjectAction(simultaneous)).toMatchObject({ kind: "privileged", id: "own" });
   });
   it("counts assignments once, excludes cancelled work, and includes independent side tasks", () => {
     const activity = projectActivity({
