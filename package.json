@@ -1,6 +1,6 @@
 {
   "name": "anyprojects-monorepo",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Multi-agent Projects control plane for Claude Code, Codex, Antigravity, and Grok Build over ACP",
   "license": "MIT",
