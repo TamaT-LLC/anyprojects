@@ -201,8 +201,8 @@ function toolInputRecord(value: unknown): Record<string, unknown> | undefined {
     try {
       value = JSON.parse(value);
     } catch {
-      // 分割通知の途中では、名前で識別できる HTML の生の引数を表示しない。
-      return undefined;
+      // 分割通知中の JSON も引数として扱い、内蔵ツールの未完成の本文を表示しない。
+      return {};
     }
   }
   return value && typeof value === "object" && !Array.isArray(value)
@@ -210,81 +210,152 @@ function toolInputRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+interface ToolDisplaySource {
+  readonly hasExplicitToolName?: boolean;
+  readonly mcpServer?: string | undefined;
+}
+
+const HTML_TOOL = /^(?:mcp__anyprojects__|anyprojects[./:])?present_html$/;
+const HTML_TITLE = /^(?:mcp__anyprojects__|anyprojects[./:]\s*)?present_html(?:$|[\s(:{])/;
+const MCP_TOOL_KEYS = ["tool", "name", "ToolName", "toolName"];
+const MCP_SERVER_KEYS = ["ServerName", "serverName", "server_name", "server", "mcpServer"];
+const MCP_ARGUMENT_KEYS = ["arguments", "Arguments", "args", "input"];
+
+type InputField = [string, unknown];
+const DESTINATION_KEY = /^(?:to|cc|bcc|recipients?|destination|url|path|file_path|command|cmd)$/i;
+
+function isHtmlWrapperField([key, value]: InputField): boolean {
+  if (MCP_SERVER_KEYS.includes(key)) return value === "anyprojects";
+  return MCP_TOOL_KEYS.includes(key) && typeof value === "string" && HTML_TOOL.test(value);
+}
+
+// 通常のツールの name や tool は利用者の引数。呼び出し先として読むのは既知のラッパーだけ。
+function isHtmlPresentation(
+  name: string,
+  title: string,
+  source: ToolDisplaySource,
+  wrapper: InputField[],
+): boolean {
+  const server = source.mcpServer?.trim();
+  if (server && server !== "anyprojects") return false;
+  const placeholder = !name || name === "unknown" || name === "tool";
+  const explicit = source.hasExplicitToolName ?? !placeholder;
+  if (!explicit) return HTML_TITLE.test(placeholder ? title : name);
+  if (name === "call_mcp_tool") {
+    return (
+      wrapper.some(([key]) => MCP_TOOL_KEYS.includes(key)) && wrapper.every(isHtmlWrapperField)
+    );
+  }
+  return HTML_TOOL.test(name);
+}
+
+// HTML 本文がツール名やラッパーの表示用属性にも転記される場合がある。
+// ツール名は前後の空白を除去済みの場合があるが、サイズは元の本文で計算する。
+function htmlBodyRedactor(html: string) {
+  const body = html.trim();
+  let escaped: string | undefined;
+  return (value: string) => {
+    if (!body || value.length < body.length) return value;
+    escaped ??= JSON.stringify(body).slice(1, -1);
+    const redacted = value.replaceAll(body, "…");
+    return escaped === body ? redacted : redacted.replaceAll(escaped, "…");
+  };
+}
+
 // ツール名の同定と本文の非表示は別々に判定する。権限や信頼度の判断には使わない。
 export function htmlToolDisplay(
   rawName: string,
   rawTitle: string,
   rawInput: unknown,
+  source: ToolDisplaySource = {},
 ): { toolName: string; inputSummary: string } | null {
-  const raw = toolInputRecord(rawInput) ?? {};
-  const named = [
-    rawName,
-    rawTitle,
-    raw["tool"],
-    raw["name"],
-    raw["ToolName"],
-    raw["toolName"],
-  ].some(
-    (value) =>
-      typeof value === "string" &&
-      /^(?:mcp__anyprojects__|anyprojects[./:]\s*)?present_html(?:$|[\s(:{])/i.test(value.trim()),
-  );
-  const nested = raw["arguments"] ?? raw["Arguments"] ?? raw["args"] ?? raw["input"];
-  const args = typeof raw["html"] === "string" ? raw : (toolInputRecord(nested) ?? raw);
+  const raw = toolInputRecord(rawInput);
+  const argumentKey =
+    raw && typeof raw["html"] !== "string"
+      ? MCP_ARGUMENT_KEYS.find((key) => raw[key] != null)
+      : undefined;
+  const nested = raw && argumentKey ? toolInputRecord(raw[argumentKey]) : undefined;
+  const args = nested ?? raw ?? {};
+  const wrapper = nested && raw ? Object.entries(raw).filter(([key]) => key !== argumentKey) : [];
   const html = args["html"];
-  // 表示タイトルだけでシェル要求を HTML 扱いにして実行内容を隠さない。
-  const presentHtml =
-    named &&
-    !["command", "CommandLine", "cmd", "argv", "executable"].some(
-      (key) => key in raw || key in args,
-    );
-  if (!presentHtml && !(typeof html === "string" && "title" in args)) return null;
-  // ACP が表示名を転記した場合も、識別子は残し、本文や埋め込み引数だけを伏せる。
-  // ツール名の前後の空白は除去済みの場合がある。サイズは元の本文で計算する。
-  const body = typeof html === "string" ? html.trim() : "";
-  let escapedHtml: string | undefined;
-  function containsInput(value: string) {
-    if (/^[\w./:-]+$/.test(value)) return false;
-    if (/\{[^{}]*:/.test(value)) return true;
-    if (!body || value.length < body.length) return false;
-    escapedHtml ??= JSON.stringify(body).slice(1, -1);
-    return value.includes(body) || value.includes(escapedHtml);
-  }
-  const toolName = presentHtml ? "present_html" : containsInput(rawName) ? "unknown" : rawName;
+  const server = source.mcpServer?.trim();
+  const named =
+    (raw !== undefined ||
+      rawInput == null ||
+      (source.hasExplicitToolName !== false && HTML_TOOL.test(rawName))) &&
+    isHtmlPresentation(rawName, rawTitle, source, wrapper);
+  const conflictingTitle = HTML_TITLE.test(rawTitle.trim());
+  if (typeof html !== "string" && !named && !conflictingTitle && !HTML_TOOL.test(rawName))
+    return null;
+
+  const fields = Object.entries(args).filter(([key]) => key !== "html" && key !== "title");
   const title = normalizeHtmlArtifactTitle(args["title"]) || "HTML";
   const summary =
     typeof html === "string" ? `${title} (${new TextEncoder().encode(html).length} B)` : title;
-  // 外部ツールでは宛先や実行コマンドなど、確認に必要な他の引数を隠さない。
-  if (!presentHtml) {
-    const details: string[] = [];
-    if (args !== raw) {
-      // 内側の同名フィールドで実際の呼び出し先が上書きされないよう、別に表示する。
-      const wrapper = Object.entries(raw).filter(
-        ([key]) => !["arguments", "Arguments", "args", "input"].includes(key),
-      );
-      if (wrapper.length) {
-        // 長い付加情報で呼び出し先が要約の上限から押し出されないようにする。
-        const target = /^(?:server|tool)(?:name)?$|^name$/i;
-        wrapper.sort(([a], [b]) => Number(target.test(b)) - Number(target.test(a)));
-        details.push(
-          JSON.stringify(Object.fromEntries(wrapper), (key, value) =>
-            key === "html" || (typeof value === "string" && containsInput(value))
-              ? undefined
-              : value,
-          ),
-        );
-      }
-    }
-    const fields = Object.entries(args).filter(([key]) => key !== "html" && key !== "title");
-    if (fields.length) details.push(summarizeRawInputForDisplay("", Object.fromEntries(fields)));
-    if (details.length) {
-      return {
-        toolName,
-        inputSummary: truncateText([...details, summary].join(" · "), MAX_SUMMARY_LEN),
-      };
-    }
+  // 名前なしで内蔵サーバーの要約だけを作る場合も、重複するラッパー表記を除く。
+  // 追加の引数があれば、タイトルとサイズだけに短縮してはいけない。
+  if (
+    (named || (!rawName && server === "anyprojects")) &&
+    fields.length === 0 &&
+    wrapper.every(isHtmlWrapperField)
+  ) {
+    return { toolName: named ? "present_html" : "unknown", inputSummary: summary };
   }
-  return { toolName, inputSummary: summary };
+
+  const redactBody = htmlBodyRedactor(typeof html === "string" ? html : "");
+  let toolName = rawName;
+  if (
+    !/^[\w./:-]+$/.test(rawName) &&
+    (/\{[^{}]*:/.test(rawName) || redactBody(rawName) !== rawName)
+  ) {
+    toolName = "unknown";
+  } else if (server && server !== "anyprojects" && HTML_TOOL.test(rawName)) {
+    toolName = `${server}/${rawName}`;
+  } else if (source.hasExplicitToolName === false && HTML_TITLE.test(rawName)) {
+    toolName = "unknown";
+  }
+
+  // 例: Edit の表示タイトルだけが present_html でも、実際の操作とパスを先頭に出す。
+  if (typeof html !== "string") {
+    const input = typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput);
+    return {
+      toolName,
+      inputSummary: truncateText([toolName, input].filter(Boolean).join(" · "), MAX_SUMMARY_LEN),
+    };
+  }
+
+  // 内側の同名フィールドで呼び出し先を上書きせず、説明文より先に操作と宛先を示す。
+  const details: string[] = [];
+  if (
+    server &&
+    server !== "anyprojects" &&
+    !wrapper.some(([key, value]) => MCP_SERVER_KEYS.includes(key) && value === server)
+  ) {
+    details.push(`[MCP: ${server}]`);
+  }
+  if ((conflictingTitle || fields.length > 0) && toolName && toolName !== "unknown")
+    details.push(toolName);
+  fields.sort(([a], [b]) => Number(DESTINATION_KEY.test(b)) - Number(DESTINATION_KEY.test(a)));
+  const target = ([key]: InputField) =>
+    MCP_SERVER_KEYS.includes(key) || MCP_TOOL_KEYS.includes(key);
+  for (const entries of [
+    wrapper.filter(target),
+    fields,
+    wrapper.filter((entry) => !target(entry)),
+  ]) {
+    if (!entries.length) continue;
+    details.push(
+      JSON.stringify(Object.fromEntries(entries), (key, value) => {
+        if (key === "html") return undefined;
+        if (typeof value === "string" && value.includes("<")) return redactBody(value);
+        return value;
+      }),
+    );
+  }
+  return {
+    toolName,
+    inputSummary: truncateText([...details, summary].join(" · "), MAX_SUMMARY_LEN),
+  };
 }
 
 /**
@@ -292,17 +363,19 @@ export function htmlToolDisplay(
  * shell commands as tool headings, excessive `../../../../` prefixes, or `Terminal: {}` noise
  * when a command string is available.
  */
-export function normalizeToolCallDisplay(params: {
-  readonly toolName: string;
-  readonly title?: string | null;
-  readonly toolKind: string;
-  readonly rawInput?: unknown;
-  readonly worktreePath?: string | null;
-}): { readonly toolName: string; readonly inputSummary: string } {
+export function normalizeToolCallDisplay(
+  params: ToolDisplaySource & {
+    readonly toolName: string;
+    readonly title?: string | null;
+    readonly toolKind: string;
+    readonly rawInput?: unknown;
+    readonly worktreePath?: string | null;
+  },
+): { readonly toolName: string; readonly inputSummary: string } {
   const rawName = params.toolName.trim() || "tool";
   const rawTitle = (params.title ?? "").trim();
 
-  const html = htmlToolDisplay(rawName, rawTitle, params.rawInput);
+  const html = htmlToolDisplay(rawName, rawTitle, params.rawInput, params);
   if (html) return html;
 
   if (isRawCommandUsedAsToolName(rawName)) {

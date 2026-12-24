@@ -1115,6 +1115,7 @@ describe("AcpSessionClient", () => {
       { type: "ThoughtDelta", sessionId: "sess-1", text: "Thinking..." },
       {
         type: "ToolCallStarted",
+        hasExplicitToolName: true,
         sessionId: "sess-1",
         toolCallId: "tc-42",
         toolName: "read_file",
@@ -1125,6 +1126,7 @@ describe("AcpSessionClient", () => {
       },
       {
         type: "ToolCallUpdated",
+        hasExplicitToolName: true,
         sessionId: "sess-1",
         toolCallId: "tc-42",
         toolName: "read_file",
@@ -1136,6 +1138,7 @@ describe("AcpSessionClient", () => {
       },
       {
         type: "ToolCallCompleted",
+        hasExplicitToolName: true,
         sessionId: "sess-1",
         toolCallId: "tc-42",
         toolName: "read_file",

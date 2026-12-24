@@ -1129,11 +1129,16 @@ export function formatPermissionInputSummary(
   title: string,
   rawInput: unknown,
   mcpServer?: string,
-  html = htmlToolDisplay("", title, rawInput),
+  html = htmlToolDisplay("", title, rawInput, { mcpServer, hasExplicitToolName: false }),
 ): string {
   const base = summarizeInput(title, rawInput, html);
   const server = mcpServer?.trim();
-  if (!server || base.includes(server)) {
+  // "Send mail" のようなタイトルや宛先の部分一致では、解決済みの MCP 接続先を省かない。
+  if (
+    !server ||
+    base.startsWith(`[MCP: ${server}]`) ||
+    (/^MCP Tool\b/i.test(base) && base.includes(server))
+  ) {
     return base;
   }
   return base ? `[MCP: ${server}] ${base}` : `[MCP: ${server}]`;
@@ -7656,6 +7661,8 @@ export class SessionManager {
         turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
         const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         const normalized = normalizeToolCallDisplay({
+          hasExplicitToolName: event.hasExplicitToolName,
+          mcpServer: event.mcpServer,
           toolName: event.toolName,
           title: event.title,
           toolKind: event.toolKind,
@@ -7702,6 +7709,8 @@ export class SessionManager {
         const mergedRawInput = event.rawInput !== undefined ? event.rawInput : prevMeta.rawInput;
         const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         const normalized = normalizeToolCallDisplay({
+          hasExplicitToolName: event.hasExplicitToolName,
+          mcpServer: event.mcpServer,
           toolName: mergedToolName,
           title: mergedTitle,
           toolKind: mergedToolKind,
@@ -7757,6 +7766,8 @@ export class SessionManager {
           toolCallId = this.nextId();
           turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
           const normStart = normalizeToolCallDisplay({
+            hasExplicitToolName: event.hasExplicitToolName,
+            mcpServer: event.mcpServer,
             toolName: event.toolName ?? "tool",
             title: event.title ?? event.toolName ?? "tool",
             toolKind: event.toolKind ?? "other",
@@ -7800,6 +7811,8 @@ export class SessionManager {
           const mergedTitle = event.title ?? prevMeta.title;
           const mergedRawInput = event.rawInput !== undefined ? event.rawInput : prevMeta.rawInput;
           const normalized = normalizeToolCallDisplay({
+            hasExplicitToolName: event.hasExplicitToolName,
+            mcpServer: event.mcpServer,
             toolName: mergedToolName,
             title: mergedTitle,
             toolKind: mergedToolKind,
@@ -7991,7 +8004,10 @@ export class SessionManager {
 
         // ACP は名前がない場合に、引数を含み得る表示タイトルを toolName に補う。
         // 永続化する表示だけを整形し、上のポリシー判定には元の入力を使う。
-        const html = htmlToolDisplay(event.toolName, event.title, event.rawInput);
+        const html = htmlToolDisplay(event.toolName, event.title, event.rawInput, {
+          hasExplicitToolName,
+          mcpServer: resolvedMcpServer,
+        });
         const recordedToolName = html?.toolName ?? event.toolName;
         if (policy === "deny_coordinator" || policy === "deny_secret") {
           session.client.resolvePermission(event.requestId, { decision: "denied" });

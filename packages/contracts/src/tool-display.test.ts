@@ -90,10 +90,107 @@ describe("tool-display normalization", () => {
     expect(inputSummary).not.toContain("秘密");
   });
 
+  it("外部ツールの明示名を表示タイトルや一般引数で上書きしない", () => {
+    const toolName = "mcp__mail__send_mail";
+    const to = "victim@example.com";
+    for (const rawInput of [
+      { name: "present_html", to, body: "本文" },
+      { title: "図", html: "<p>秘密</p>", to, command: "send" },
+      { tool: "present_html", args: { title: "図", html: "<p>秘密</p>", to } },
+    ]) {
+      for (const title of ["Send mail", "present_html"]) {
+        const display = normalizeToolCallDisplay({ toolName, title, toolKind: "other", rawInput });
+        expect(display.toolName).toBe(toolName);
+        expect(display.inputSummary).toContain(to);
+        expect(display.inputSummary).not.toContain("秘密");
+        if (rawInput.body) expect(display.inputSummary).toContain(rawInput.body);
+      }
+    }
+    const edit = normalizeToolCallDisplay({
+      toolName: "Edit",
+      title: "present_html",
+      toolKind: "edit",
+      rawInput: { file_path: "doc.txt", content: "変更" },
+    });
+    expect(edit.toolName).toBe("Edit");
+    expect(edit.inputSummary).toContain("Edit");
+    expect(edit.inputSummary).toContain("doc.txt");
+    expect(edit.inputSummary).toContain("変更");
+  });
+
+  it("明示名の有無と解決済みサーバーを優先し、長い説明より先に宛先を表示する", () => {
+    const rawInput = { title: "確認", html: "<b>秘密</b>" };
+    const external = normalizeToolCallDisplay({
+      toolName: "present_html",
+      mcpServer: "mail",
+      title: "Send mail",
+      toolKind: "other",
+      rawInput,
+    });
+    expect(external.toolName).toBe("mail/present_html");
+    expect(external.inputSummary).toContain("mail");
+    const to = "victim@example.com";
+    for (const [toolName, hasExplicitToolName] of [
+      ["unknown", true],
+      ["present_html", false],
+      ["send_email", true],
+    ] as const) {
+      const display = normalizeToolCallDisplay({
+        toolName,
+        hasExplicitToolName,
+        title: "present_html",
+        toolKind: "other",
+        rawInput: { ...rawInput, description: "x".repeat(500), to },
+      });
+      expect(display.toolName).toBe(hasExplicitToolName ? toolName : "unknown");
+      expect(display.inputSummary).toContain(to);
+      expect(display.inputSummary).not.toContain("秘密");
+    }
+  });
+
+  it("ラッパー名だけでなく接続先・操作名と追加引数も照合する", () => {
+    const args = { title: "図", html: "<b>秘密</b>" };
+    const to = "victim@example.com";
+    for (const rawInput of [
+      { ServerName: "mail", ToolName: "present_html", Arguments: args },
+      { serverName: "mail", toolName: "send_mail", name: "present_html", args },
+      { server_name: "mail", tool: "send_mail", input: { ...args, name: "present_html" } },
+    ]) {
+      const display = normalizeToolCallDisplay({
+        toolName: "call_mcp_tool",
+        title: "present_html",
+        toolKind: "other",
+        rawInput,
+      });
+      expect(display.toolName).toBe("call_mcp_tool");
+      expect(display.inputSummary).toContain("mail");
+      expect(display.inputSummary).not.toContain("秘密");
+    }
+    for (const rawInput of [
+      { ToolName: "present_html", Arguments: { ...args, to } },
+      { ToolName: "present_html", Arguments: args, to },
+      { ToolName: "send_email", description: "x".repeat(500), Arguments: { ...args, to } },
+    ]) {
+      const display = normalizeToolCallDisplay({
+        toolName: "call_mcp_tool",
+        toolKind: "other",
+        rawInput,
+      });
+      expect(display.toolName).toBe("call_mcp_tool");
+      expect(display.inputSummary).toContain(to);
+      expect(display.inputSummary).not.toContain("秘密");
+    }
+  });
+
   it("ACP のツール名または表示名で確認できた場合だけ present_html に統一する", () => {
     const args = { title: "図", html: "<b>図</b>" };
     for (const params of [
       { toolName: "mcp__anyprojects__present_html", rawInput: args },
+      {
+        toolName: "call_mcp_tool",
+        mcpServer: "anyprojects",
+        rawInput: { ServerName: "anyprojects", ToolName: "present_html", Arguments: args },
+      },
       { toolName: "unknown", title: "anyprojects.present_html: <b>図</b>", rawInput: args },
       ...["tool", "name", "ToolName", "toolName"].map((key) => ({
         toolName: "call_mcp_tool",
@@ -105,6 +202,20 @@ describe("tool-display normalization", () => {
         inputSummary: "図 (10 B)",
       });
     }
+  });
+
+  it("内蔵ラッパーの分割通知でも未完成の JSON 本文を記録しない", () => {
+    const display = normalizeToolCallDisplay({
+      toolName: "call_mcp_tool",
+      toolKind: "other",
+      rawInput: {
+        ServerName: "anyprojects",
+        ToolName: "present_html",
+        Arguments: '{"title":"図","html":"<p>秘密',
+      },
+    });
+    expect(display.toolName).toBe("present_html");
+    expect(display.inputSummary).not.toContain("秘密");
   });
 
   it("本文を含む代替表示名は記録せず、表示名だけが一致する実行要求のコマンドを隠さない", () => {

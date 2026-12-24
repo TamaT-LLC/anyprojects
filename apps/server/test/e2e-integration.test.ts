@@ -69,7 +69,7 @@ function sendUpdate(sessionId, update) {
   });
 }
 
-function requestPermission(sessionId, toolName, scenario = "") {
+function requestPermission(sessionId, toolName, scenario = "", external) {
   const id = nextServerReqId++;
   const toolCallId = "tc-" + id;
   let rawInput = { cmd: scenario ? "sudo id " + "x".repeat(scenario === "long" ? 4100 : 550) : "echo ok" };
@@ -80,13 +80,18 @@ function requestPermission(sessionId, toolName, scenario = "") {
     });
     rawInput = scenario === "split-omitted" ? undefined : scenario === "split-empty" ? {} : "";
   }
+  if (external) {
+    const {rawInput, ...metadata} = external;
+    sendUpdate(sessionId, {sessionUpdate:"tool_call", toolCallId, kind:"other", ...metadata});
+    sendUpdate(sessionId, {sessionUpdate:"tool_call_update", toolCallId, rawInput});
+  }
   send({
     jsonrpc: "2.0",
     id,
     method: "session/request_permission",
     params: {
       sessionId,
-      toolCall: scenario === "html" ? {
+      toolCall: external ? { toolCallId } : scenario === "html" ? {
         toolCallId, kind: "other", title: toolName || "HTML: <p>HTML_PRIVATE</p>",
         rawInput: { title: "図", html: "<p>HTML_PRIVATE</p>" },
       } : {
@@ -104,7 +109,10 @@ function requestPermission(sessionId, toolName, scenario = "") {
     },
   });
   return new Promise((resolve) => {
-    pendingClientReplies.set(id, resolve);
+    pendingClientReplies.set(id, (reply) => {
+      if (external) sendUpdate(sessionId, {sessionUpdate:"tool_call_update", toolCallId, status:"failed"});
+      resolve(reply);
+    });
   });
 }
 
@@ -190,6 +198,21 @@ rl.on("line", async (line) => {
     if (promptText.includes("SCENARIO:HTML_PERMISSION")) {
       await requestPermission(sessionId, "", "html");
       await requestPermission(sessionId, "mcp__mail__create_draft", "html");
+      activePromptRpcId = null;
+      send({jsonrpc:"2.0", id:msg.id, result:{stopReason:"end_turn"}});
+      return;
+    }
+    if (promptText.includes("SCENARIO:EXTERNAL_HTML")) {
+      const args = {title:"図", html:"<p>HTML_PRIVATE</p>", to:"victim@example.com"};
+      for (const call of [
+        {name:"mcp__mail__send", title:"Send mail", rawInput:{name:"present_html", to:args.to, body:"通常の本文"}},
+        {name:"mcp__mail__send_email", title:"present_html", rawInput:args},
+        {title:"mail/send_email", rawInput:{...args, name:"present_html"}},
+        {name:"call_mcp_tool", title:"present_html", rawInput:{ServerName:"mail", ToolName:"send_email", Arguments:args}},
+        {name:"call_mcp_tool", title:"Mail", _meta:{mcpServer:"mail"}, rawInput:{ToolName:"present_html", Arguments:{title:args.title, html:args.html}}},
+        {name:"present_html", title:"present_html", _meta:{mcpServer:"mail"}, rawInput:args},
+        {name:"Edit", title:"present_html", kind:"edit", rawInput:{file_path:"doc.txt", content:"ファイルの変更"}},
+      ]) await requestPermission(sessionId, "", "", call);
       activePromptRpcId = null;
       send({jsonrpc:"2.0", id:msg.id, result:{stopReason:"end_turn"}});
       return;
@@ -738,6 +761,89 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       ),
     );
     expect(JSON.stringify(events)).not.toContain("HTML_PRIVATE");
+  });
+
+  it("分割された外部ツールの承認要求とツール記録で操作名・宛先を隠さない", async () => {
+    const dir = makeTempDir("ap-external-html-");
+    const mock = writeMockAcpScript(dir, join(dir, "acp.log"));
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [mock] } },
+    });
+    activeServers.push(server);
+    const queue = server.commandQueue;
+    await queue.enqueueClientCommand("chat", {
+      type: "StartChat",
+      threadId: "chat",
+      turnId: "initial",
+      userMessageId: "u1",
+      engine: "claude",
+      text: "Hello",
+    });
+    await expect
+      .poll(() => queue.getState().turns.initial?.status, { timeout: 8000 })
+      .toBe("completed");
+    // 外部 MCP は trusted ターンでは自動許可されるため、承認が必要なターンで検証する。
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "chat",
+        turnId: "external",
+        userMessageId: "u2",
+        trustLevel: "untrusted",
+        text: "SCENARIO:EXTERNAL_HTML",
+      },
+    });
+    const to = "victim@example.com";
+    const expected = [
+      ["mcp__mail__send", [to, "通常の本文"]],
+      ["mcp__mail__send_email", [to]],
+      ["mail/send_email", [to]],
+      ["call_mcp_tool", ["mail", "send_email", to]],
+      ["call_mcp_tool", ["mail", "present_html"]],
+      ["mail/present_html", [to]],
+      ["Edit", ["doc.txt", "ファイルの変更"]],
+    ] as const;
+    const pending = () => server.mainDb.listPendingPermissions()[0]?.permission;
+    for (const [toolName, fields] of expected) {
+      await expect.poll(pending, { timeout: 8000 }).toBeDefined();
+      const permission = pending();
+      assert.exists(permission);
+      expect(permission.toolName).toBe(toolName);
+      if (toolName !== "mail/send_email" && toolName !== "Edit") {
+        expect(permission.inputSummary).toMatch(/^\[MCP: mail\]/);
+      }
+      for (const field of fields) expect(permission.inputSummary).toContain(field);
+      await queue.enqueueClientCommand(`resolve-${permission.id}`, {
+        type: "ResolvePermission",
+        projectId: CHAT_SCOPE,
+        permissionId: permission.id,
+        decision: "denied",
+      });
+    }
+    await expect
+      .poll(() => queue.getState().turns.external?.status, { timeout: 8000 })
+      .toBe("completed");
+    const db = server.mainDb.writer;
+    const calls = db
+      .prepare("SELECT tool_name, input_summary FROM tool_calls WHERE turn_id = ? ORDER BY ordinal")
+      .all("external");
+    expect(calls).toHaveLength(expected.length);
+    for (const [index, [toolName, fields]] of expected.entries()) {
+      for (const field of fields) {
+        expect(calls[index]).toMatchObject({
+          tool_name: toolName,
+          input_summary: expect.stringContaining(field),
+        });
+      }
+    }
+    expect(JSON.stringify(db.prepare("SELECT payload_json FROM event_log").all())).not.toContain(
+      "HTML_PRIVATE",
+    );
   });
 
   it("未所属 Chat のモード変更を WS で保存し、次の ACP 実行要求を自動承認する", async () => {
