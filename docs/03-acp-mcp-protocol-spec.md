@@ -82,9 +82,13 @@ Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 �
 
 #### Chat のツールと所属変更
 
-未所属の Chat（`@chats`）は専用の MCP 権限で `initialize`、`tools/list`、`tools/call("present_html")` のみ利用できる。他のツールは直接呼んでも `FORBIDDEN` で拒否する。所属後は `list_workers`、`git_summary`、`read_shared_context` も利用できる。要求ごとにトークンと現在の所属を照合する。
+未所属の Chat（`@chats`）は専用の MCP 権限で `initialize`、`tools/list`、`tools/call("present_html")`、`tools/call("present_interactive")` のみ利用できる。他のツールは直接呼んでも `FORBIDDEN` で拒否する。所属後は `list_workers`、`git_summary`、`read_shared_context` も利用できる。要求ごとにトークンと現在の所属を照合する。
 
 `present_html({ title, html })` は正規化後1〜160文字のタイトルと空でない UTF-8 の HTML を受け取る。1件256 KiB、1ターン4件、1スレッド合計20 MiB まで。Coordinator、Chat、読み取り専用を含む Worker が利用できる。review Worker では一覧から除外し実行も拒否する。未信頼ターンでは `untrusted: true` を記録する。ツール入力の要約はタイトルとサイズのみで、結果は `{ artifactId, title, byteLength }`。
+
+`present_interactive({ surfaceId?, title, html, fieldsJson })` は同じ権限・実行中ターン・タイトル制限を使い、HTML の件数と容量は両ツールで合算する。戻り値には `surfaceId`（省略時は自動生成）と `revision` が加わる。ID は `[A-Za-z0-9._:-]` の1〜128文字。`fieldsJson` は UTF-8 で64 KiB、32項目までの `ElicitationFormSchema` の JSON 文字列。機密指定は拒否する。
+
+子は `anyprojects:state` イベントの `detail.values` と `detail.readOnly` で入力を復元する。`window.anyprojects.draft(values)` で現在の全値を渡し、`window.anyprojects.requestSubmit()` で親の確認を要求する。親が明示操作で送る `SendPrompt.surfaceSubmission` は `{ surfaceId, revision, values, resubmit? }`。サーバーは最新版と信頼度、再送信の明示、各値を検証し、保存したラベルと値から発話を生成する。
 
 移動時はトークンを失効させ、次のターンを新しい ACP セッションで開始する。履歴の再構成では `chat_context_start` 以降の発話とツールだけを使う。離脱前の会話名や中断理由も引き渡さない。作業フォルダは会話 ID に対応し、ファイル自体は消去しない。
 

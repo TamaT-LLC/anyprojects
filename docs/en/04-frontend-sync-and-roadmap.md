@@ -17,11 +17,17 @@ Desktop (Electron WebView), development browsers, and Tailscale remote clients u
 
 #### HTML card synchronization
 
-`snapshot`, `threadHistory` and `delta` (`htmlArtifact.presented`) carry `kind: "htmlArtifact"` metadata only. A visible card sends `requestHtmlArtifact { requestId, projectId, threadId, artifactId }` and handles the `htmlArtifact` response locally. Local clients and direct remote or E2EE clients with supervisor or full scope must match subscription and membership before and after the read. Mismatches and missing bodies return `NOT_FOUND`. There is no HTTP delivery.
+`snapshot`, `threadHistory` and `delta` (`htmlArtifact.presented`) carry `kind: "html" | "interactive"` metadata only. A visible card sends `requestHtmlArtifact { requestId, projectId, threadId, artifactId }` and handles the `htmlArtifact` response locally. Local clients and direct remote or E2EE clients with supervisor or full scope must match subscription and membership before and after the read. Mismatches and missing bodies return `NOT_FOUND`. There is no HTTP delivery.
 
 The client requests bodies in order, with up to four requests in flight. Disconnecting or switching projects cancels both pending and queued requests. The server allows eight concurrent reads per connection and returns `BUSY` for valid requests beyond that limit. Expanding or collapsing a card and receiving identical metadata in a history response preserve the running iframe.
 
 `IsolatedHtmlFrame` uses `sandbox="allow-scripts"` and CSP-prefixed `srcdoc`. Height reports must match the source window and `origin === "null"`. Limit updates to four per second and 120–640 px. If several reports arrive within 250 ms, apply the latest height once the interval elapses. Starting a third preview stops the oldest. Leaving the viewport or loading twice also destroys the frame. An ID marker in `sessionStorage` during loading prompts explicit retry after an abnormal exit.
+
+#### Surfaces and drafts
+
+The `requestHtmlArtifact` response includes the surface `schema`. All scopes can use `requestSurfaceDraft`. Saving via `saveSurfaceDraft` and submitting require local or full access. The draft response is `surfaceDraft`. Debounce saves by 400 ms per host. Flush before review, stop, host switch, backgrounding or disposal. Preserve unsaved changes while unverified or in the background. Backgrounding stops execution until the next explicit start.
+
+The single iframe in `ap-chat-stage` becomes full screen at widths up to 1059 px. It shares the two-frame limit with regular HTML. Validate the `postMessage` v1 source, opaque origin, generation token, increasing seq, 64 KiB limit and 30 messages per second. Use `ready` and `state` for restoration, `resize` for height and `draft` for input. A `requestSubmit` only opens a frozen review in the parent. Reconnection and synchronization never submit.
 
 #### Starting and moving unfiled chats
 

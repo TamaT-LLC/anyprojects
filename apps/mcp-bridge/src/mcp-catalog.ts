@@ -276,8 +276,33 @@ const PRESENT_HTML_TOOL: McpToolDefinition = {
   },
 };
 
+const PRESENT_INTERACTIVE_TOOL: McpToolDefinition = {
+  name: "present_interactive",
+  description:
+    "Present an interactive HTML surface in this conversation. Same shared HTML limits as present_html. No secrets. Use window.anyprojects.draft(values) with all current fields and window.anyprojects.requestSubmit() for host confirmation. Listen for anyprojects:state on window (event.detail.values and .readOnly) to restore input. Reuse surfaceId for a new revision.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      surfaceId: {
+        type: "string",
+        description: "Optional stable ID, 1–128 characters: letters, digits, . _ : -",
+      },
+      title: { type: "string", description: "1–160 characters" },
+      html: { type: "string", description: "Self-contained HTML, up to 256 KiB." },
+      fieldsJson: {
+        type: "string",
+        description:
+          "JSON encoded elicitation form schema (type object, properties, optional required), up to 32 properties and 64 KiB.",
+      },
+    },
+    required: ["title", "html", "fieldsJson"],
+    additionalProperties: false,
+  },
+};
+
 export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   PRESENT_HTML_TOOL,
+  PRESENT_INTERACTIVE_TOOL,
   {
     name: "spawn_worker",
     description:
@@ -829,6 +854,7 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
   },
   ATTACH_ARTIFACT_TOOL,
   PRESENT_HTML_TOOL,
+  PRESENT_INTERACTIVE_TOOL,
 ] as const;
 
 export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
@@ -868,7 +894,12 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
 };
 
 export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
-  ...WORKER_TOOLS.filter((tool) => tool !== ATTACH_ARTIFACT_TOOL && tool !== PRESENT_HTML_TOOL),
+  ...WORKER_TOOLS.filter(
+    (tool) =>
+      tool !== ATTACH_ARTIFACT_TOOL &&
+      tool !== PRESENT_HTML_TOOL &&
+      tool !== PRESENT_INTERACTIVE_TOOL,
+  ),
   LIST_FILES_TOOL,
   SEARCH_FILES_TOOL,
   GIT_SUMMARY_TOOL,
@@ -919,7 +950,13 @@ const REVIEW_WORKER_INSTRUCTIONS = [
 
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。
 const CHAT_TOOLS = COORDINATOR_TOOLS.filter((tool) =>
-  ["list_workers", "git_summary", "read_shared_context", "present_html"].includes(tool.name),
+  [
+    "list_workers",
+    "git_summary",
+    "read_shared_context",
+    "present_html",
+    "present_interactive",
+  ].includes(tool.name),
 );
 const CHAT_TOOL_NAME_SET: ReadonlySet<string> = new Set(CHAT_TOOLS.map((tool) => tool.name));
 
@@ -933,7 +970,7 @@ export function getToolsForRole(
   role: McpCatalogRole,
   workerIntentRole?: WorkerIntentRole,
 ): readonly McpToolDefinition[] {
-  if (role === "unfiled_chat") return [PRESENT_HTML_TOOL];
+  if (role === "unfiled_chat") return [PRESENT_HTML_TOOL, PRESENT_INTERACTIVE_TOOL];
   if (role === "chat") return CHAT_TOOLS;
   if (role === "coordinator") return COORDINATOR_TOOLS;
   return isReviewRole(role, workerIntentRole) ? REVIEW_WORKER_TOOLS : WORKER_TOOLS;
@@ -943,7 +980,8 @@ export function getServerInstructionsForRole(
   role: McpCatalogRole,
   workerIntentRole?: WorkerIntentRole,
 ): string {
-  if (role === "unfiled_chat") return "Only present_html is available in this chat.";
+  if (role === "unfiled_chat")
+    return "Only present_html and present_interactive are available in this chat.";
   if (role === "chat")
     return "Chat workspace. Read the current project's shared context, repositories and worker status. Only the project coordinator manages workers.";
   if (role === "coordinator") return COORDINATOR_INSTRUCTIONS;
@@ -955,7 +993,8 @@ export function isToolAllowedForRole(
   toolName: string,
   workerIntentRole?: WorkerIntentRole,
 ): boolean {
-  if (role === "unfiled_chat") return toolName === PRESENT_HTML_TOOL.name;
+  if (role === "unfiled_chat")
+    return toolName === PRESENT_HTML_TOOL.name || toolName === PRESENT_INTERACTIVE_TOOL.name;
   if (role === "chat") return CHAT_TOOL_NAME_SET.has(toolName);
   if (role === "coordinator") return COORDINATOR_TOOL_NAME_SET.has(toolName);
   const names = isReviewRole(role, workerIntentRole)

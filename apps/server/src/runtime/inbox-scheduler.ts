@@ -206,6 +206,14 @@ export class InboxScheduler {
     payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
   ): Promise<ExecutedCommandResult> {
     const { projectId, threadId } = payload;
+    if (payload.surfaceSubmission) {
+      if (
+        this.commandQueue.getActiveTurnForThread(threadId) ||
+        this.commandQueue.getState().threads[threadId]?.status === "awaiting_permission"
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Coordinator は実行中です");
+      return this.commandQueue.enqueueClientCommand(commandId, payload);
+    }
     this.clearDebounceTimer(threadId);
 
     const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);

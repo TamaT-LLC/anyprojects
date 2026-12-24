@@ -445,6 +445,7 @@ export function partitionThreadCoordinatorViolations(
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  readonly openSurface?: (id: string) => void;
   readonly requestHtmlArtifact?: (item: HtmlArtifactSummary) => Promise<string>;
   readonly attachmentState?: AttachmentState;
   readonly elicitationDrafts?: ReturnType<typeof createElicitationDraftManager>;
@@ -2405,7 +2406,34 @@ export function ChatTimeline(props: ChatTimelineProps) {
                           />
                         );
                       }
-                      if (kind === "htmlArtifact") {
+                      if (kind === "interactive") {
+                        const item = () => resolved() as HtmlArtifactSummary;
+                        return (
+                          <div class="ap-html-slot">
+                            <div class="ap-html-card" data-interactive={itemId}>
+                              <header>
+                                <strong>{item().title}</strong>
+                                <span>{tr("Revision {p0}", { p0: String(item().revision) })}</span>
+                                <Show when={item().submittedRevision === item().revision}>
+                                  <span>{tr("Submitted")}</span>
+                                </Show>
+                                <Show when={item().untrusted}>
+                                  <span>{tr("Read only")}</span>
+                                </Show>
+                                <button
+                                  type="button"
+                                  data-open-surface
+                                  disabled={!props.openSurface}
+                                  onClick={() => props.openSurface?.(itemId)}
+                                >
+                                  {tr("Open surface")}
+                                </button>
+                              </header>
+                            </div>
+                          </div>
+                        );
+                      }
+                      if (kind === "htmlArtifact" || kind === "html") {
                         return (
                           <HtmlArtifactCard
                             artifact={resolved() as HtmlArtifactSummary}

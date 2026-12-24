@@ -83,12 +83,19 @@ import type {
 import {
   ALL_ROUTING_SLOTS,
   CHAT_SCOPE,
+  carryCompatibleSurfaceValues,
   DEFAULT_SHARED_CONTEXT_ARCH_CHAR_BUDGET,
   DEFAULT_SHARED_CONTEXT_DECISIONS_CHAR_BUDGET,
+  type ElicitationFormSchema,
   isHidden,
   isPermissionMode,
+  isSurfaceValues,
   isTrashExpired,
   MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
+  type SurfaceDraft,
+  type SurfaceDraftReply,
+  type SurfaceDraftRequest,
+  type SurfaceTarget,
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
@@ -144,9 +151,14 @@ import {
   type RawVerificationRunRow,
   type RawWorkspaceVerificationRunRow,
 } from "./phase7-rows.js";
-import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
+import {
+  LIBRARY_COLUMNS,
+  MAIN_DB_INDEXES_SQL,
+  MAIN_DB_SCHEMA_SQL,
+  REQUIRED_SCHEMA_COUNT_SQL,
+} from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 18;
+const MAIN_DB_SCHEMA_VERSION = 19;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1025,6 +1037,11 @@ function mapMessage(row: RawMessageRow): MessageItem {
 }
 
 interface RawHtmlArtifactRow {
+  kind: "html" | "interactive";
+  surface_id: string | null;
+  revision: number | null;
+  submitted_revision: number | null;
+  schema_json: string | null;
   id: string;
   project_id: string;
   thread_id: string;
@@ -1039,7 +1056,11 @@ interface RawHtmlArtifactRow {
 
 function mapHtmlArtifact(row: RawHtmlArtifactRow): HtmlArtifactSummary {
   return {
-    kind: "htmlArtifact",
+    kind: row.kind,
+    ...(row.surface_id && row.revision
+      ? { surfaceId: row.surface_id, revision: row.revision }
+      : {}),
+    ...(row.submitted_revision ? { submittedRevision: row.submitted_revision } : {}),
     id: row.id,
     projectId: row.project_id,
     threadId: row.thread_id,
@@ -1405,54 +1426,9 @@ export class MainDb {
     const hasRequiredSchema =
       currentSchemaVersion >= MAIN_DB_SCHEMA_VERSION &&
       Number(
-        (
-          this.writer
-            .prepare(
-              `SELECT
-                 (SELECT COUNT(*) FROM pragma_table_info('shared_context_entries') WHERE name IN ('status','retired_reason','absorbed_into','retired_at_version')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='attachments_json' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('projects')
-                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('threads')
-                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
-                  WHERE name IN ('attached', 'checkout_identity', 'kind')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name = 'privileged') +
-                 (SELECT COUNT(*) FROM pragma_table_info('html_artifacts')
-                  WHERE name IN ('id','project_id','thread_id','turn_id','ordinal','title','byte_length','sha256','untrusted','created_at')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
-                 (SELECT COUNT(*) FROM pragma_table_info('arenas')
-                  WHERE name IN ('repo_id', 'library_status', 'library_changed_at', 'library_version')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
-                  WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('repository_verification_specs')
-                  WHERE name = 'artifact_globs_json') +
-                 (SELECT COUNT(*) FROM pragma_table_info('verification_runs')
-                  WHERE name IN ('red_green_proof_json', 'harvest_warnings_json')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('workspace_verification_runs')
-                  WHERE name = 'harvest_warnings_json') +
-                 (SELECT COUNT(*) FROM pragma_table_info('execution_plans')
-                  WHERE name IN ('plan_version', 'linked_pr_urls_json')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('execution_plan_nodes')
-                  WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
-                 (SELECT COUNT(*) FROM sqlite_master
-                  WHERE type = 'table' AND name IN (
-                    'device_push_subscriptions', 'push_token_claims', 'companion_settings',
-                    'repository_verification_specs', 'verification_runs', 'review_verdicts',
-                    'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
-                    'integration_trains', 'workspace_verification_runs', 'media_artifacts',
-                    'elicitations','shared_context_curations','pr_review_guides'
-                  )) +
-                 (SELECT CASE WHEN EXISTS (
-                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
-                  ) THEN 1 ELSE 0 END) +
-                 (SELECT CASE WHEN EXISTS (
-                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions' AND sql LIKE '%kind IN (''permission'', ''question'') AND thread_id IS NOT NULL%'
-                  ) THEN 1 ELSE 0 END) AS cnt`,
-            )
-            .get() as { cnt: number } | undefined
-        )?.cnt ?? 0,
-      ) === 71;
+        (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
+          ?.cnt ?? 0,
+      ) === 77;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1464,6 +1440,16 @@ export class MainDb {
           ["absorbed_into", "TEXT"],
           ["retired_at_version", "INTEGER"],
         ]);
+        ensureColumns(this.writer, "html_artifacts", [
+          ["kind", "TEXT NOT NULL DEFAULT 'html' CHECK (kind IN ('html','interactive'))"],
+          ["surface_id", "TEXT"],
+          ["revision", "INTEGER"],
+          ["schema_json", "TEXT"],
+          ["submitted_revision", "INTEGER"],
+        ]);
+        this.writer.exec(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_html_artifacts_surface_rev ON html_artifacts(thread_id,surface_id,revision) WHERE surface_id IS NOT NULL",
+        );
         ensureColumns(this.writer, "messages", [["attachments_json", "TEXT"]]);
         ensureColumns(this.writer, "projects", [
           ...libraryEntries,
@@ -3891,6 +3877,96 @@ export class MainDb {
     return row && mapHtmlArtifact(row);
   }
 
+  readSurfaceSchema(artifactId: string): ElicitationFormSchema | undefined {
+    const row = this.prepareWrite("SELECT schema_json FROM html_artifacts WHERE id=?").get(
+      artifactId,
+    ) as { schema_json: string | null } | undefined;
+    return row?.schema_json ? JSON.parse(row.schema_json) : undefined;
+  }
+
+  latestSurface({ threadId, projectId, surfaceId }: SurfaceTarget) {
+    const row = this.prepareWrite(
+      "SELECT * FROM html_artifacts WHERE thread_id=? AND project_id=? AND surface_id=? ORDER BY revision DESC LIMIT 1",
+    ).get(threadId, projectId, surfaceId) as RawHtmlArtifactRow | undefined;
+    if (!row?.revision || !row.schema_json) return undefined;
+    return {
+      item: mapHtmlArtifact(row),
+      latestRevision: row.revision,
+      submittedRevision: row.submitted_revision,
+      schema: JSON.parse(row.schema_json) as ElicitationFormSchema,
+      untrusted: !!row.untrusted,
+      title: row.title,
+    };
+  }
+
+  private readSurfaceDraft({ threadId, surfaceId }: SurfaceTarget): SurfaceDraft | undefined {
+    const row = this.prepareWrite(
+      "SELECT * FROM surface_drafts WHERE thread_id=? AND surface_id=?",
+    ).get(threadId, surfaceId) as
+      | { base_revision: number; draft_version: number; values_json: string }
+      | undefined;
+    return (
+      row && {
+        baseRevision: row.base_revision,
+        draftVersion: row.draft_version,
+        values: JSON.parse(row.values_json),
+      }
+    );
+  }
+
+  // HtmlArtifactPresented の投影直後、同じ書き込みトランザクションでのみ呼ぶ。
+  installSurfaceSchema(target: SurfaceTarget, artifactId: string, schema: ElicitationFormSchema) {
+    const { threadId, surfaceId } = target;
+    const row = this.prepareWrite(
+      "UPDATE html_artifacts SET schema_json=? WHERE id=? AND thread_id=? AND surface_id=? RETURNING revision",
+    ).get(JSON.stringify(schema), artifactId, threadId, surfaceId) as { revision: number };
+    const draft = this.readSurfaceDraft(target);
+    if (!draft) return;
+    const old = this.prepareWrite(
+      "SELECT schema_json FROM html_artifacts WHERE thread_id=? AND surface_id=? AND revision=?",
+    ).get(threadId, surfaceId, draft.baseRevision) as { schema_json: string } | undefined;
+    if (!old?.schema_json || draft.baseRevision + 1 !== row.revision)
+      throw new Error("下書きの版が一致しません");
+    const values = carryCompatibleSurfaceValues(JSON.parse(old.schema_json), schema, draft.values);
+    this.prepareWrite(
+      "UPDATE surface_drafts SET base_revision=?,draft_version=draft_version+1,values_json=?,updated_at=? WHERE thread_id=? AND surface_id=?",
+    ).run(row.revision, JSON.stringify(values), Date.now(), threadId, surfaceId);
+  }
+
+  surfaceDraft(request: SurfaceDraftRequest): SurfaceDraftReply {
+    return this.writer.transaction((): SurfaceDraftReply => {
+      const { threadId, surfaceId, projectId, requestId } = request;
+      const reply = { t: "surfaceDraft", requestId } as const;
+      const latest = this.latestSurface(request);
+      if (!latest) return { ...reply, ok: false, code: "NOT_FOUND" };
+      const { latestRevision: baseRevision, schema } = latest;
+      const current = () =>
+        this.readSurfaceDraft(request) ?? {
+          baseRevision,
+          draftVersion: 0,
+          values: carryCompatibleSurfaceValues(schema, schema, {}),
+        };
+      if (request.t === "requestSurfaceDraft") return { ...reply, ok: true, draft: current() };
+      const { expectedDraftVersion, values } = request;
+      if (latest.untrusted) return { ...reply, ok: false, code: "FORBIDDEN" };
+      if (request.baseRevision !== baseRevision)
+        return { ...reply, ok: false, code: "CONFLICT", draft: current() };
+      if (!isSurfaceValues(values, schema)) return { ...reply, ok: false, code: "INVALID_STATE" };
+      const json = JSON.stringify(values);
+      const saved =
+        expectedDraftVersion === 0
+          ? this.prepareWrite(
+              "INSERT INTO surface_drafts (thread_id,surface_id,project_id,base_revision,draft_version,values_json,updated_at) VALUES (?,?,?,?,1,?,?) ON CONFLICT(thread_id,surface_id) DO NOTHING",
+            ).run(threadId, surfaceId, projectId, baseRevision, json, Date.now())
+          : this.prepareWrite(
+              "UPDATE surface_drafts SET draft_version=draft_version+1,values_json=?,updated_at=? WHERE thread_id=? AND surface_id=? AND draft_version=? AND base_revision=?",
+            ).run(json, Date.now(), threadId, surfaceId, expectedDraftVersion, baseRevision);
+      return saved.changes
+        ? { ...reply, ok: true, draft: current() }
+        : { ...reply, ok: false, code: "CONFLICT", draft: current() };
+    })();
+  }
+
   htmlArtifactUsage(threadId: string, turnId: string) {
     return this.prepareWrite(
       "SELECT COUNT(*) FILTER (WHERE turn_id=?) AS count, COALESCE(SUM(byte_length),0) AS bytes FROM html_artifacts WHERE thread_id=?",
@@ -3928,7 +4004,7 @@ export class MainDb {
            'MessageStarted',
            'MessageCompleted',
            'MessageInterrupted',
-           'HtmlArtifactPresented',
+           'HtmlArtifactPresented','TurnRequested',
            'ToolCallStarted',
            'ToolCallUpdated',
            'ToolCallCompleted'
@@ -3984,6 +4060,19 @@ export class MainDb {
               text: typeof parsed["text"] === "string" ? parsed["text"] : entry.item.text,
               status: "interrupted",
             };
+          }
+          break;
+        }
+        case "TurnRequested": {
+          const turn = parsed["turn"] as Turn | undefined;
+          const ref = parsed["surfaceSubmission"] as
+            | { surfaceId: string; revision: number }
+            | undefined;
+          if (ref && turn?.threadId === threadId) {
+            for (const [index, item] of htmlArtifacts.entries()) {
+              if (item.surfaceId === ref.surfaceId)
+                htmlArtifacts[index] = { ...item, submittedRevision: ref.revision };
+            }
           }
           break;
         }

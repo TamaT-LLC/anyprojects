@@ -30,6 +30,12 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 2. 検証済み macOS Desktop では WebRTC の注意を読み、`button[data-html-start]` で1件だけ起動する。拡大中も同じ iframe を保つ。「再読み込み」で再生成し、「ソース」または「停止」で破棄する。
 3. 3件目を起動すると最初の1件が停止する。画面外に出たカードは戻っても再起動しない。通常のブラウザ、Windows・Linux Desktop、旧 main、Android、iOS、トークン残存時はソースのみ。Markdown の HTML は実行できない。
 
+## 会話中の操作画面
+
+1. `[data-interactive]` の `[data-open-surface]` を押す。`source-only` では `[data-surface-pane]` にソースが表示され、送信できないことを確認する。
+2. 対応する Desktop で `[data-surface-start]` を押して入力する。1059 px をまたいで幅を変え、iframe と contentWindow が同一であることを確認する。ホスト切替時は未保存の警告と停止を確認する。
+3. `[data-surface-review]` で全項目と値を確認する。送信は `[data-surface-submit]` だけで行う。実行中・旧版・未信頼・supervisor では送信できず、送信済みの版は明示的な再送信が必要なことを確認する。
+
 ## チャットの移動
 
 1. 未所属のチャットで返信を受け取った後に「プロジェクトに追加 → 新規プロジェクト」を選ぶ。先頭行から提案された名前を編集し、「作成して移動」を選ぶ。

@@ -347,6 +347,7 @@ export type VerificationReply =
       readonly error?: string;
     };
 export type ServerFrame =
+  | import("./surface.js").SurfaceDraftReply
   | import("./review-guide.js").ReviewGuideFrame
   | ({ readonly t: "engineAuth.result"; readonly requestId: string } & EngineAuthResult)
   | { readonly t: "engineAuth.session"; readonly session: EngineLoginView }
@@ -357,6 +358,7 @@ export type ServerFrame =
       readonly requestId: string;
       readonly ok: true;
       readonly artifact: HtmlArtifactSummary;
+      readonly schema?: import("./elicitation.js").ElicitationFormSchema;
       readonly html: string;
     }
   | {
@@ -514,6 +516,7 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | import("./surface.js").SurfaceDraftRequest
   | import("./review-guide.js").ReviewGuideRequest
   | {
       readonly t: "engineAuth.request";

@@ -362,3 +362,53 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
   }
   expect(page.removeEventListener.mock.calls).toEqual(page.addEventListener.mock.calls);
 });
+
+it("操作画面は送信元、opaque origin、世代と順序を検証し、ready は状態だけを返す", async () => {
+  const { createSurfaceBridge } = await import("../src/components/isolated-html.js");
+  const source = { postMessage: vi.fn() };
+  const frame = { contentWindow: source } as unknown as HTMLIFrameElement;
+  let locked = false;
+  const draft = vi.fn(),
+    requestSubmit = vi.fn();
+  const receive = createSurfaceBridge(
+    frame,
+    "token",
+    {
+      readOnly: () => locked,
+      values: () => ({ x: "restore" }),
+      draft,
+      requestSubmit,
+      stop: vi.fn(),
+    },
+    vi.fn(),
+  );
+  const send = (seq: number, type: string, fields: object = {}, override: object = {}) =>
+    receive({
+      source,
+      origin: "null",
+      data: { v: 1, token: "token", seq, type, ...fields },
+      ...override,
+    } as unknown as MessageEvent);
+  send(1, "init");
+  send(1, "ready", {}, { source: {} });
+  send(1, "ready", {}, { origin: "https://example.org" });
+  send(1, "ready", { token: "bad" });
+  expect(source.postMessage).not.toHaveBeenCalled();
+  send(1, "ready");
+  send(2, "ready");
+  send(3, "state", { values: {}, readOnly: false });
+  expect(source.postMessage).toHaveBeenCalledTimes(1);
+  expect(source.postMessage).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "state", values: { x: "restore" } }),
+    "*",
+  );
+  expect(requestSubmit).not.toHaveBeenCalled();
+  send(4, "draft", { values: { x: "ok" } });
+  send(4, "draft", { values: { x: "duplicate" } });
+  send(5, "requestSubmit");
+  locked = true;
+  send(6, "draft", { values: { x: "locked" } });
+  send(7, "requestSubmit");
+  expect(draft).toHaveBeenCalledExactlyOnceWith({ x: "ok" });
+  expect(requestSubmit).toHaveBeenCalledTimes(1);
+});

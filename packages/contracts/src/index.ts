@@ -20,6 +20,7 @@ export * from "./remote.js";
 export * from "./review-guide.js";
 export * from "./routing.js";
 export * from "./subscriptions.js";
+export * from "./surface.js";
 export * from "./tool-display.js";
 export * from "./usage.js";
 export * from "./windows-path.js";

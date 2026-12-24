@@ -1243,3 +1243,101 @@ it("同じ sessionId の状態遷移を再描画し別ホストへの送信・�
     h.dispose();
   }
 });
+
+const surfaceTarget = { projectId: CHAT_SCOPE, threadId: "same", surfaceId: "plan" };
+async function loadDraft(runtime: HostRuntime, socket: Socket) {
+  const pending = runtime.ws.openSurfaceDraft(surfaceTarget, 1);
+  const frame = socket.sent.at(-1);
+  if (frame?.t !== "requestSurfaceDraft") throw new Error("下書き要求がありません");
+  socket.receive({
+    t: "surfaceDraft",
+    ok: true,
+    requestId: frame.requestId,
+    draft: { draftVersion: 0, baseRevision: 1, values: {} },
+  });
+  const result = await pending;
+  if (!result) throw new Error("下書きを取得できません");
+  return result;
+}
+
+it("操作画面の未保存値をホスト間で隔離し、切替前に即時保存して照合前と背景中は保護する", async () => {
+  const { runtime, socket, bridge } = await setup();
+  const local = runtime("local");
+  const first = socket("local");
+  const remote = runtime("a");
+  const second = socket("a");
+  first.start();
+  expect(await local.ws.openSurfaceDraft(surfaceTarget, 1)).toBeUndefined();
+  first.snapshot("local");
+  second.open("a");
+  const draft = await loadDraft(local, first);
+  draft.edit({ name: "local" });
+  expect(local.hasVolatileInput()).toBe(true);
+  expect(local.hasUnsaved()).toBe(true);
+  expect(bridge.setUnsavedDraftState).toHaveBeenLastCalledWith(true);
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId: "same" });
+  expect(bridge.selectConnectedHost).not.toHaveBeenCalled();
+  await bridge.selectHost("a");
+  const saved = first.sent.filter((f) => f.t === "saveSurfaceDraft");
+  expect(saved).toHaveLength(1);
+  expect(saved[0]?.values).toEqual({ name: "local" });
+  draft.edit({ name: "hidden" });
+  expect(draft.values()).toEqual({ name: "local" });
+  expect(local.hasUnsaved()).toBe(true);
+  const other = await loadDraft(remote, second);
+  expect(other.values()).toEqual({});
+  expect(remote.hasUnsaved()).toBe(false);
+  first.receive({
+    t: "surfaceDraft",
+    requestId: saved[0]?.requestId,
+    ok: true,
+    draft: { draftVersion: 1, baseRevision: 1, values: draft.values() },
+  });
+  await Promise.resolve();
+  expect(local.hasUnsaved()).toBe(false);
+  other.edit({ name: "remote" });
+  vi.mocked(window.confirm).mockReturnValue(false);
+  expect((await pool.disconnectHost("a")).ok).toBe(false);
+  expect((await pool.removeHost("a")).ok).toBe(false);
+  expect(bridge.disconnectHost).not.toHaveBeenCalled();
+  for (const ws of [first, second]) expect(ws.sent.filter((f) => f.t === "command")).toEqual([]);
+});
+
+it("操作画面は400ms後に一度だけ保存し、競合を自動上書きせず再接続・snapshot で送信しない", async () => {
+  const { runtime, socket } = await setup();
+  const host = runtime("local");
+  const first = socket("local");
+  first.open("local");
+  const draft = await loadDraft(host, first);
+  vi.useFakeTimers();
+  const saves = () => first.sent.filter((f) => f.t === "saveSurfaceDraft");
+  draft.edit({ name: "first" });
+  vi.advanceTimersByTime(350);
+  draft.edit({ name: "second" });
+  vi.advanceTimersByTime(399);
+  expect(saves()).toHaveLength(0);
+  vi.advanceTimersByTime(1);
+  expect(saves()).toHaveLength(1);
+  first.receive({
+    t: "surfaceDraft",
+    requestId: saves()[0]?.requestId,
+    ok: false,
+    code: "CONFLICT",
+    draft: { baseRevision: 1, draftVersion: 5, values: { name: "remote" } },
+  });
+  await Promise.resolve();
+  expect(draft.conflict()?.values).toEqual({ name: "remote" });
+  expect(draft.values()).toEqual({ name: "second" });
+  host.ws.flushSurfaceDrafts();
+  expect(saves()).toHaveLength(1);
+  expect(host.hasUnsaved()).toBe(true);
+  host.ws.reconnectNow();
+  const next = socket("local");
+  next.start();
+  host.ws.flushSurfaceDrafts();
+  next.snapshot("local");
+  expect(next.sent.some((f) => f.t === "command" || f.t === "saveSurfaceDraft")).toBe(false);
+  draft.discard();
+  expect(host.hasUnsaved()).toBe(false);
+});

@@ -26,6 +26,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import { EventSink, MainDb } from "../src/db/index.js";
+import { REQUIRED_SCHEMA_COUNT_SQL } from "../src/db/schema.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { HtmlArtifactStore } from "../src/html-artifacts.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
@@ -34,6 +35,7 @@ import {
   createEmptyOrchestratorState,
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { InboxScheduler } from "../src/runtime/inbox-scheduler.js";
 import { formatPermissionInputSummary } from "../src/runtime/session-manager.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
@@ -180,10 +182,33 @@ async function setup(role: "chat" | "worker" | "coordinator" = "chat", readOnly 
       method: "tools/call",
       params: { name: "present_html", arguments: { title, html: body } },
     });
-  return { dir, db, queue, sink, grant, mcp, call };
+  const interactive = (overrides: Record<string, unknown> = {}, cap = token) =>
+    mcp.handleRequest({
+      token: cap,
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "present_interactive",
+        arguments: {
+          surfaceId: "plan",
+          title: "Plan",
+          html,
+          fieldsJson: JSON.stringify({
+            type: "object",
+            required: ["name"],
+            properties: {
+              name: { type: "string", title: "表示名", minLength: 2 },
+              amount: { type: "integer", minimum: 1 },
+            },
+          }),
+          ...overrides,
+        },
+      },
+    });
+  return { dir, db, queue, sink, grant, mcp, call, interactive };
 }
 
-it("DB v17 から v18 へ再実行可能で、投影・履歴・再生・移動・外部キーが整合する", async () => {
+it("DB v17 から v19 へ再実行可能で、投影・履歴・再生・移動・外部キーが整合する", async () => {
   const { dir, db, queue, sink, call } = await setup();
   const result = await call();
   expect(result.result).toMatchObject({
@@ -193,7 +218,7 @@ it("DB v17 から v18 へ再実行可能で、投影・履歴・再生・移動�
   if (!item) throw new Error("HTML がありません");
   expect(item).toMatchObject({
     projectId: CHAT_SCOPE,
-    kind: "htmlArtifact",
+    kind: "html",
     ordinal: 1,
     untrusted: false,
   });
@@ -236,8 +261,8 @@ it("DB v17 から v18 へ再実行可能で、投影・履歴・再生・移動�
   db.writer.exec("DROP TABLE html_artifacts; PRAGMA user_version=17");
   db.close();
   const upgraded = open(dir);
-  expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(18);
-  expect(upgraded.writer.pragma("table_info(html_artifacts)")).toHaveLength(10);
+  expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(19);
+  expect(upgraded.writer.pragma("table_info(html_artifacts)")).toHaveLength(15);
   expect(upgraded.listMessagesForThread("chat")).toHaveLength(1);
   upgraded.writer.exec("DROP TABLE html_artifacts");
   upgraded.close();
@@ -252,8 +277,13 @@ it.each([
   ["worker", false],
   ["worker", true],
 ] as const)("未信頼 %s (readOnly=%s) を記録し review を拒否する", async (role, readOnly) => {
-  const { db, mcp, grant, call } = await setup(role, readOnly);
+  const { db, mcp, grant, call, interactive } = await setup(role, readOnly);
   expect((await call()).result).toMatchObject({ structuredContent: { title: "Chart" } });
+  await interactive();
+  expect(db.listHtmlArtifactsForThread(role)[1]).toMatchObject({
+    kind: "interactive",
+    untrusted: true,
+  });
   expect(db.listHtmlArtifactsForThread(role)[0]?.untrusted).toBe(true);
   if (role === "worker") {
     const { token } = mcp.issueCapabilityToken({ ...grant, workerIntentRole: "review" });
@@ -261,6 +291,7 @@ it.each([
       JSON.stringify(await mcp.handleRequest({ token, id: 1, method: "tools/list" })),
     ).not.toContain("present_html");
     expect((await call(html, "test", token)).error?.code).toBe(-32004);
+    expect((await interactive({}, token)).error?.code).toBe(-32004);
   }
 });
 
@@ -297,6 +328,15 @@ it("ACP の直接呼び出しとラッパーで表示用入力にソースを残
   expect(formatPermissionInputSummary("present_html", { command: "echo test" })).toContain(
     "echo test",
   );
+  const args = { title: "図", html, fieldsJson: "非表示", surfaceId: "id" };
+  for (const rawInput of [args, { ToolName: "present_interactive", Arguments: args }]) {
+    expect(formatPermissionInputSummary(html, rawInput, "anyprojects")).toBe(
+      `[MCP: anyprojects] 図 (${Buffer.byteLength(html)} B)`,
+    );
+    expect(formatPermissionInputSummary("present_interactive", rawInput, "mail")).toContain(
+      "非表示",
+    );
+  }
   for (const rawInput of [
     { title: "図", html },
     { ToolName: "present_html", Arguments: { title: "図", html } },
@@ -324,7 +364,7 @@ it.each([
 ] as const)(
   "WS %s/%s は購読と所属を照合し、本文を要求時のみ返す",
   async (deliveryTransport, scope) => {
-    const { db, dir, queue, call } = await setup();
+    const { db, dir, queue, call, interactive } = await setup();
     const gateway = new WsGateway({
       epoch: "html",
       mainDb: db,
@@ -364,6 +404,30 @@ it.each([
       if (!item) throw new Error("HTML がありません");
       expect(JSON.stringify(frames)).toContain("htmlArtifact.presented");
       expect(JSON.stringify(frames)).not.toContain(html);
+      await interactive();
+      const panel = db.listHtmlArtifactsForThread("chat")[1];
+      if (!panel) throw new Error("操作画面がありません");
+      expect(JSON.stringify(frames)).not.toContain("表示名");
+      send({ ...request, artifactId: panel.id });
+      await vi.waitFor(() =>
+        expect(frames.at(-1)).toMatchObject({
+          t: "htmlArtifact",
+          ok: true,
+          schema: { properties: { name: { title: "表示名" } } },
+        }),
+      );
+      send(read);
+      expect(frames.at(-1)).toMatchObject({
+        t: "surfaceDraft",
+        ok: true,
+        draft: { draftVersion: 0 },
+      });
+      send(save);
+      expect(frames.at(-1)).toMatchObject(
+        scope === "supervisor"
+          ? { t: "surfaceDraft", ok: false, code: "FORBIDDEN" }
+          : { t: "surfaceDraft", ok: true, draft: { draftVersion: 1 } },
+      );
       request.artifactId = item.id;
       for (const override of [
         { projectId: "p" },
@@ -421,3 +485,239 @@ it.each([
     }
   },
 );
+
+const target = { projectId: CHAT_SCOPE, threadId: "chat", surfaceId: "plan" };
+const read = { ...target, t: "requestSurfaceDraft", requestId: "r" } as const;
+const save = {
+  ...target,
+  t: "saveSurfaceDraft",
+  requestId: "s",
+  baseRevision: 1,
+  expectedDraftVersion: 0,
+  values: { name: "draft-only-value", amount: 4 },
+} as const;
+const prompt = {
+  type: "SendPrompt",
+  threadId: "chat",
+  projectId: CHAT_SCOPE,
+  userMessageId: "submitted",
+  text: "ignored",
+  surfaceSubmission: { surfaceId: "plan", revision: 1, values: { name: "confirmed" } },
+} as const;
+
+it("v18 の HTML を保持し、実際の必須スキーマは 77、版の索引は部分一意", async () => {
+  const { dir, db, call } = await setup();
+  await call();
+  const [item] = db.listHtmlArtifactsForThread("chat");
+  db.writer.exec("DROP INDEX idx_html_artifacts_surface_rev; DROP TABLE surface_drafts");
+  for (const col of ["kind", "surface_id", "revision", "schema_json", "submitted_revision"])
+    db.writer.exec(`ALTER TABLE html_artifacts DROP COLUMN ${col}`);
+  db.writer.pragma("user_version=18");
+  db.close();
+  const next = open(dir);
+  expect(next.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 77 });
+  expect(next.writer.pragma("user_version", { simple: true })).toBe(19);
+  expect(next.listHtmlArtifactsForThread("chat")).toEqual([item]);
+  expect(next.writer.pragma("index_list(html_artifacts)")).toContainEqual(
+    expect.objectContaining({ name: "idx_html_artifacts_surface_rev", unique: 1, partial: 1 }),
+  );
+});
+
+it("版を直列採番し、下書きの競合と互換値を扱い、MoveChat で両方を移す", async () => {
+  const { db, interactive, call, queue, sink } = await setup();
+  for (const args of [
+    { surfaceId: "a/b" },
+    { fieldsJson: '{"properties":{"pass":{"type":"string","secret":true}}}' },
+    { fieldsJson: "x".repeat(65537) },
+  ])
+    expect((await interactive(args)).result).toMatchObject({ isError: true });
+  expect((await interactive()).result).toMatchObject({
+    structuredContent: { surfaceId: "plan", revision: 1 },
+  });
+  const draft = { baseRevision: 1, draftVersion: 1, values: save.values };
+  expect(db.surfaceDraft(save)).toMatchObject({ ok: true, draft });
+  expect(db.surfaceDraft({ ...save, values: { name: "lost" } })).toMatchObject({
+    ok: false,
+    code: "CONFLICT",
+    draft,
+  });
+  expect(db.surfaceDraft({ ...save, expectedDraftVersion: 1 })).toMatchObject({
+    ok: true,
+    draft: { draftVersion: 2 },
+  });
+  const fieldsJson = JSON.stringify({
+    type: "object",
+    properties: {
+      amount: { type: "integer", maximum: 2, default: 1 },
+      name: { type: "string", title: "新ラベル" },
+    },
+  });
+  await Promise.all([
+    interactive({ html: "<p>two</p>", fieldsJson }),
+    interactive({ html: "<p>three</p>", fieldsJson }),
+  ]);
+  expect(db.listHtmlArtifactsForThread("chat").map((x) => x.revision)).toEqual([1, 2, 3]);
+  const latest = {
+    baseRevision: 3,
+    draftVersion: 4,
+    values: { name: "draft-only-value", amount: 1 },
+  };
+  expect(db.surfaceDraft(read)).toMatchObject({ ok: true, draft: latest });
+  expect(db.surfaceDraft({ ...save, expectedDraftVersion: 4 })).toMatchObject({
+    ok: false,
+    code: "CONFLICT",
+    draft: latest,
+  });
+  await call();
+  expect((await interactive()).result).toMatchObject({ isError: true });
+  const visible = JSON.stringify([
+    sink.readUpcastedEvents(null),
+    db.readWorkspaceSnapshot(CHAT_SCOPE),
+  ]);
+  for (const hidden of [html, "新ラベル", "draft-only-value"])
+    expect(visible).not.toContain(hidden);
+  await queue.enqueueClientCommand(randomUUID(), {
+    type: "CancelTurn",
+    projectId: CHAT_SCOPE,
+    threadId: "chat",
+  });
+  await expect(queue.enqueueClientCommand(randomUUID(), prompt)).rejects.toMatchObject({
+    code: "INVALID_STATE",
+  });
+  await queue.enqueueClientCommand(randomUUID(), {
+    type: "MoveChat",
+    threadId: "chat",
+    projectId: CHAT_SCOPE,
+    destination: { kind: "project", projectId: "p" },
+  });
+  for (const table of ["html_artifacts", "surface_drafts"])
+    expect(db.writer.prepare(`SELECT DISTINCT project_id FROM ${table}`).all()).toEqual([
+      { project_id: "p" },
+    ]);
+  expect(db.surfaceDraft(read)).toMatchObject({ ok: false });
+  expect(db.surfaceDraft({ ...read, projectId: "p" })).toMatchObject({ ok: true, draft: latest });
+});
+
+it("検証済みの内容だけを通常メッセージにし、明示再送信まで同じ版を保護する", async () => {
+  const { db, interactive, queue, sink } = await setup();
+  await interactive();
+  db.surfaceDraft(save);
+  await expect(queue.enqueueClientCommand(randomUUID(), prompt)).rejects.toMatchObject({
+    code: "THREAD_BUSY",
+  });
+  const cancel = () =>
+    queue.enqueueClientCommand(randomUUID(), {
+      type: "CancelTurn",
+      projectId: CHAT_SCOPE,
+      threadId: "chat",
+    });
+  await cancel();
+  const submit = (s: object) =>
+    queue.enqueueClientCommand(randomUUID(), {
+      ...prompt,
+      userMessageId: randomUUID(),
+      surfaceSubmission: { ...prompt.surfaceSubmission, ...s },
+    });
+  for (const bad of [
+    { surfaceId: "missing" },
+    { revision: 2 },
+    { values: { name: "x" } },
+    { values: { other: true } },
+  ]) {
+    await expect(submit(bad)).rejects.toMatchObject({ code: "INVALID_STATE" });
+  }
+  expect(db.surfaceDraft(read)).toMatchObject({ draft: { draftVersion: 1, values: save.values } });
+  const result = await submit({});
+  const requested = result.events.find((e) => e.eventType === "TurnRequested");
+  expect(requested?.payload.surfaceSubmission).toEqual({ surfaceId: "plan", revision: 1 });
+  expect(JSON.stringify(requested)).not.toContain("confirmed");
+  const message = db.listMessagesForThread("chat").at(-1);
+  expect(message?.text).toContain("表示名");
+  expect(message?.text).toContain("confirmed");
+  expect(message?.text).not.toContain("ignored");
+  expect(result.outboxEffects).toContainEqual(
+    expect.objectContaining({
+      effectType: "START_TURN",
+      idempotencyClass: "at-most-once",
+      payload: expect.objectContaining({ text: message?.text }),
+    }),
+  );
+  expect(
+    db.reconstructThreadHistoryUpToSeq(CHAT_SCOPE, "chat", result.seq).htmlArtifacts[0]
+      ?.submittedRevision,
+  ).toBe(1);
+  expect(db.listHtmlArtifactsForThread("chat")[0]?.submittedRevision).toBe(1);
+  expect(JSON.stringify(sink.readUpcastedEvents(null))).not.toContain("draft-only-value");
+  await cancel();
+  await expect(submit({})).rejects.toMatchObject({ code: "INVALID_STATE" });
+  await expect(submit({ resubmit: true })).resolves.toMatchObject({ duplicate: false });
+});
+
+it("Coordinator 実行中と権限待ちでは Inbox を迂回し、未信頼の内容を送らない", async () => {
+  const { db, interactive, queue, dir } = await setup("coordinator");
+  await interactive();
+  const scheduler = new InboxScheduler({ mainDb: db, commandQueue: queue });
+  const handler = vi.fn(scheduler.handleCoordinatorUserPrompt.bind(scheduler));
+  const gateway = new WsGateway({
+    epoch: "surface",
+    mainDb: db,
+    commandQueue: queue,
+    port: 0,
+    dataDir: dir,
+    coordinatorPrompt: handler,
+  });
+  const frames: ServerFrame[] = [];
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (s: string) => frames.push(JSON.parse(s)),
+    close: vi.fn(),
+  });
+  const detach = gateway.attachExternalAuthenticatedClient(
+    socket as unknown as WebSocket,
+    LOCAL_AUTH_CONTEXT,
+    { deliveryTransport: "local" },
+  );
+  const send = (v: object) => socket.emit("message", Buffer.from(JSON.stringify(v)));
+  const payload = { ...prompt, threadId: "coordinator", projectId: "p" };
+  try {
+    send({ t: "subscribe", projectId: "p", liveThreads: ["coordinator"] });
+    send({ t: "command", commandId: "busy", payload });
+    await vi.waitFor(() =>
+      expect(frames).toContainEqual(
+        expect.objectContaining({ t: "command.error", code: "THREAD_BUSY" }),
+      ),
+    );
+    expect(handler).not.toHaveBeenCalled();
+    await expect(scheduler.handleCoordinatorUserPrompt("busy2", payload)).rejects.toMatchObject({
+      code: "THREAD_BUSY",
+    });
+    expect(scheduler.getQueuedUserPromptCount("coordinator")).toBe(0);
+    expect(queue.getActiveTurnForThread("coordinator")?.id).toBe("t");
+    await queue.enqueueClientCommand(randomUUID(), {
+      type: "CancelTurn",
+      projectId: "p",
+      threadId: "coordinator",
+    });
+    await expect(queue.enqueueClientCommand(randomUUID(), payload)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    db.writer.exec("UPDATE threads SET status='awaiting_permission' WHERE id='coordinator'");
+    queue.reloadStateFromDb();
+    await expect(queue.enqueueClientCommand(randomUUID(), payload)).rejects.toMatchObject({
+      code: "THREAD_BUSY",
+    });
+    await expect(
+      queue.enqueueClientCommand(randomUUID(), {
+        type: "SendPrompt",
+        threadId: "coordinator",
+        projectId: "p",
+        text: "ordinary",
+        userMessageId: "m2",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_STATE" });
+  } finally {
+    detach();
+    scheduler.close();
+  }
+});

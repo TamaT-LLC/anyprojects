@@ -326,6 +326,11 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
     );
 
     function navigate(request: HostDestination) {
+      const current = runtimes.get(activeId());
+      if ((request.hostId ?? LOCAL) !== activeId() && current?.hasSurfaceDraft()) {
+        if (!window.confirm(tr("Switch hosts with unsaved surface changes?"))) return;
+        current.ws.flushSurfaceDrafts();
+      }
       const seq = ++navigationSeq;
       setProblem(undefined);
       setNavigation({ request, seq });
@@ -430,9 +435,12 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       return (
         !runtimes.get(id)?.hasVolatileInput() ||
         window.confirm(
-          tr("Discard unsent attachments, Worker form input and draft answers on {p0}?", {
-            p0: label(id),
-          }),
+          tr(
+            "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?",
+            {
+              p0: label(id),
+            },
+          ),
         )
       );
     }
@@ -454,6 +462,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
     ): Promise<DesktopHostMutationResult> {
       const target = runtimes.get(id);
       if (!canDiscardInput(id)) return { ok: false, message: tr("Cancelled") };
+      target?.ws.flushSurfaceDrafts();
       if (action === "removeHost") removing.add(id);
       try {
         const result = await bridge[action](id);

@@ -1,3 +1,9 @@
+import {
+  createSurfaceReceiver,
+  type ElicitationResponseContent,
+  SURFACE_MESSAGE_MAX_BYTES,
+  type SurfaceMessage,
+} from "@anyprojects/contracts";
 import { scrollRatio } from "../arena-preview.js";
 import { hasTokenFreeFrameUrls } from "../remote-auth.js";
 
@@ -69,5 +75,83 @@ export function createPreviewBridge(sync: () => boolean) {
         window.removeEventListener("message", receive);
       },
     };
+  };
+}
+
+export interface InteractiveBridge {
+  readonly readOnly: () => boolean;
+  readonly values: () => ElicitationResponseContent;
+  readonly draft: (values: ElicitationResponseContent) => void;
+  readonly requestSubmit: () => void;
+  readonly stop: () => void;
+}
+
+// token は iframe の世代識別専用。子にはホストの接続情報を渡さない。
+export function surfaceBridgeScript(token: string) {
+  return `<script>(()=>{
+  const token=${JSON.stringify(token)},limit=${SURFACE_MESSAGE_MAX_BYTES};
+  let seq=0,last=0,readOnly=true;
+  function send(type,fields={}){
+    const data={v:1,token,type,seq:++seq,...fields};
+    if(new TextEncoder().encode(JSON.stringify(data)).length>limit)return false;
+    parent.postMessage(data,"*");
+    return true;
+  }
+  window.anyprojects=Object.freeze({
+    draft:values=>!readOnly&&send("draft",{values}),
+    requestSubmit:()=>!readOnly&&send("requestSubmit")
+  });
+  addEventListener("message",event=>{
+    const m=event.data;
+    if(event.source!==parent||m?.v!==1||m.token!==token||m.type!=="state"||!Number.isSafeInteger(m.seq)||m.seq<=last)return;
+    last=m.seq;
+    readOnly=m.readOnly;
+    dispatchEvent(new CustomEvent("anyprojects:state",{detail:{values:m.values,readOnly}}));
+  });
+  addEventListener("DOMContentLoaded",()=>{
+    send("ready");
+    if(document.body)new ResizeObserver(()=>send("resize",{height:document.body.scrollHeight+16})).observe(document.body);
+  },{once:true});
+ })();</script>`;
+}
+
+export function createSurfaceBridge(
+  frame: HTMLIFrameElement,
+  token: string,
+  bridge: InteractiveBridge,
+  resize: (height: number) => void,
+) {
+  const accept = createSurfaceReceiver(token);
+  let ready = false;
+  let seq = 0;
+  function state() {
+    const message: SurfaceMessage = {
+      type: "state",
+      token,
+      v: 1,
+      seq: ++seq,
+      values: bridge.values(),
+      readOnly: bridge.readOnly(),
+    };
+    if (new TextEncoder().encode(JSON.stringify(message)).length <= SURFACE_MESSAGE_MAX_BYTES)
+      frame.contentWindow?.postMessage(message, "*");
+  }
+  return (event: MessageEvent) => {
+    if (!frame.contentWindow || event.source !== frame.contentWindow || event.origin !== "null")
+      return;
+    const message = accept(event.data, performance.now());
+    if (!message) return;
+    if (message.type === "ready") {
+      if (!ready) {
+        ready = true;
+        state();
+      }
+      return;
+    }
+    if (!ready) return;
+    if (message.type === "resize") resize(message.height);
+    if (bridge.readOnly()) return;
+    if (message.type === "draft") bridge.draft(message.values);
+    if (message.type === "requestSubmit") bridge.requestSubmit();
   };
 }

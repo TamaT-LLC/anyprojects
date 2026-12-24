@@ -116,6 +116,8 @@ export type GlobalDecisionActionMode = "inline_one_tap" | "drawer_required";
 
 ## 3. 0トークン `@alias` 複数案件コンポーザと非割り込みターン境界配送
 
+操作画面からの送信先は提示元のスレッドに固定する。複数案件への配送、Coordinator Inbox への自動追加、実行中の割り込みは行わない。実行中・権限待ちは `THREAD_BUSY` を返す。
+
 ### 3.1 Project `@alias` スラッグ規約と部分一意制約
 
 各 Project は任意の短縮識別子 `alias`（例: `anyp`, `client-a`, `billing-api`）を 1 つ持つことができる。

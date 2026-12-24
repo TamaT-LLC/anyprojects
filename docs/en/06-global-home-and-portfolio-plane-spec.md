@@ -130,6 +130,8 @@ export type GlobalDecisionActionMode = "inline_one_tap" | "drawer_required";
 
 ## 3. Zero-Token Multi-Project `@alias` Composer and Non-Interrupting Delivery at Turn Boundaries
 
+A surface submits only to its originating thread. It cannot broadcast across projects, enqueue in the Coordinator Inbox or interrupt a turn. Active turns and pending permissions return `THREAD_BUSY`.
+
 ### 3.1 Project `@alias` syntax and partial uniqueness
 
 Each project can have one optional `alias` such as `anyp`, `client-a` or `billing-api`.
