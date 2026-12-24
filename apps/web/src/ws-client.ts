@@ -172,12 +172,18 @@ function getDesktopDirectoryPicker():
   return typeof fn === "function" ? (options) => fn.call(bridge, options) : null;
 }
 
+export type EpochClaim =
+  | { readonly accepted: true }
+  | { readonly accepted: false; readonly duplicateOf: string };
+
 export interface WorkspaceWsClientOptions {
+  readonly acceptEpoch?: (epoch: string) => EpochClaim;
+  readonly foreground?: boolean;
   readonly desktopTokenHostId?: string;
   readonly requireFreshMobileSnapshot?: boolean;
   readonly resumeVerifyTimeoutMs?: number;
   readonly store: WorkspaceStore;
-  readonly url?: string;
+  readonly url?: string | null;
   readonly initialProjectId?: string;
   readonly createSocket?: (url: string) => WebSocketLike;
   readonly autoConnect?: boolean;
@@ -522,7 +528,11 @@ export interface SwitchEndpointOptions {
 
 export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const { store } = options;
-  let activeWsUrl = resolveWsUrl(options.url);
+  const { acceptEpoch, desktopTokenHostId: optionsHostId } = options;
+  let foreground = options.foreground ?? true;
+  const [workspaceVerified, setWorkspaceVerified] = createSignal(!acceptEpoch);
+  const [duplicateOf, setDuplicateOf] = createSignal<string | null>(null);
+  let activeWsUrl = options.url === null ? "" : resolveWsUrl(options.url);
   let activeWsTrustOptions = resolveConfiguredWsTrustOptions(options);
   let activeCreateSocket =
     options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
@@ -677,6 +687,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function sendFrame(frame: ClientFrame): boolean {
+    if (
+      acceptEpoch &&
+      !workspaceVerified() &&
+      frame.t !== "subscribe" &&
+      frame.t !== "clientPresence"
+    )
+      return false;
     if (!socket || socket.readyState !== WS_OPEN) {
       return false;
     }
@@ -689,8 +706,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const projectId = skipStoreFallback
       ? activeProjectId || CHAT_SCOPE
       : activeProjectId || store.state.projectId;
-    const liveThreads =
-      activeLiveThreads.length > 0
+    const liveThreads = !foreground
+      ? []
+      : activeLiveThreads.length > 0
         ? activeLiveThreads
         : !skipStoreFallback && store.state.selectedThreadId
           ? [store.state.selectedThreadId]
@@ -725,7 +743,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function sendSubscribe(forceFullSnapshot = false, requestId?: string): boolean {
-    const frame = buildSubscribeFrame(forceFullSnapshot, requestId);
+    const frame = buildSubscribeFrame(
+      forceFullSnapshot || (!!acceptEpoch && !workspaceVerified()),
+      requestId,
+    );
     const sent = sendFrame(frame);
     if (sent) {
       skipStoreFallbackOnNextSubscribe = false;
@@ -749,8 +770,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const effectiveProjectId = skipStoreFallbackOnNextSubscribe
       ? projectId || CHAT_SCOPE
       : projectId || store.state.projectId;
-    const effectiveLiveThreads =
-      liveThreads.length > 0
+    const effectiveLiveThreads = !foreground
+      ? []
+      : liveThreads.length > 0
         ? liveThreads
         : !skipStoreFallbackOnNextSubscribe && store.state.selectedThreadId
           ? [store.state.selectedThreadId]
@@ -785,8 +807,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const effectiveProjectId = skipStoreFallbackOnNextSubscribe
       ? activeProjectId || CHAT_SCOPE
       : activeProjectId || store.state.projectId;
-    const effectiveLiveThreads =
-      liveThreads.length > 0
+    const effectiveLiveThreads = !foreground
+      ? []
+      : liveThreads.length > 0
         ? liveThreads
         : !skipStoreFallbackOnNextSubscribe && store.state.selectedThreadId
           ? [store.state.selectedThreadId]
@@ -834,6 +857,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     forgetPreview(true);
     const requestId = ulid();
     if (
+      !workspaceVerified() ||
       !canPreview(arenaId, requestId) ||
       !sendFrame({ t: "requestArenaPreview", arenaId, requestId })
     ) {
@@ -966,6 +990,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function canSendEngineAuth() {
     const context = store.state.authContext;
     return (
+      foreground &&
+      workspaceVerified() &&
       !!store.state.engineUsage?.authActions &&
       isMobileWorkspaceCurrent() &&
       socket?.readyState === WS_OPEN &&
@@ -1006,6 +1032,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
   function requestHtmlArtifact(item: HtmlArtifactSummary): Promise<string> {
     const { projectId, threadId, id: artifactId, sha256, byteLength } = item;
+    const current = () =>
+      !disposed &&
+      foreground &&
+      status() === "connected" &&
+      workspaceVerified() &&
+      isMobileWorkspaceCurrent() &&
+      (activeProjectId || store.state.projectId) === projectId;
+    if (!current()) return Promise.reject(new Error("WORKSPACE_NOT_SYNCED"));
     const requestId = ulid();
     const frame: ClientFrame = {
       t: "requestHtmlArtifact",
@@ -1014,7 +1048,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       threadId,
       artifactId,
     };
-    const current = () => (activeProjectId || store.state.projectId) === projectId;
     return new Promise((resolve, reject) => {
       let deadline: AbortSignal | undefined;
       const cancel = () => finish();
@@ -1068,6 +1101,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   const filePreviewRequests = new Map<string, (value: FilePreviewResult | null) => void>();
   function requestFilePreview(action: FilePreviewAction): Promise<FilePreviewResult> {
+    if (!workspaceVerified() || !foreground) return Promise.resolve({ kind: "unavailable" });
     const frame: Extract<ClientFrame, { t: "filePreview.request" }> = {
       t: "filePreview.request",
       requestId: ulid(),
@@ -1228,6 +1262,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   async function pickRepositoryDirectories(
     options: PickRepositoryDirectoriesOptions = {},
   ): Promise<PickRepositoryDirectoriesResult> {
+    if (!workspaceVerified() || (optionsHostId && optionsHostId !== "local"))
+      return { supported: false, cancelled: true, paths: [], reason: "error" };
     const desktopPicker = getDesktopDirectoryPicker();
     if (desktopPicker) {
       try {
@@ -1275,6 +1311,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const transfers = new Map<string, (reply?: Reply) => void>();
   function transferAttachment(request: import("@anyprojects/contracts").AttachmentRequest) {
     if (
+      !workspaceVerified() ||
       !isClientFrameAllowedForAuthContext(request, store.state.authContext) ||
       !isMobileWorkspaceCurrent()
     )
@@ -1293,7 +1330,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     });
   }
   function getAttachmentHttpTarget(): AttachmentHttpTarget | null {
-    if (store.state.mediaDeliveryMode !== "direct_http" || !isMobileWorkspaceCurrent()) {
+    if (
+      !workspaceVerified() ||
+      store.state.mediaDeliveryMode !== "direct_http" ||
+      !isMobileWorkspaceCurrent()
+    ) {
       return null;
     }
     if (store.state.authContext.mode === "remote" && store.state.authContext.scope !== "full") {
@@ -1507,8 +1548,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function connect(): void {
-    if (disposed) {
+    if (disposed || !activeWsUrl) {
       return;
+    }
+    if (acceptEpoch) {
+      setWorkspaceVerified(false);
+      setDuplicateOf(null);
     }
     clearResumeVerify();
     if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
@@ -1601,10 +1646,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         hasDisconnectedOnce = false;
         store.dismissPairingTicket();
       }
-      if (typeof document !== "undefined") setClientPresence(!document.hidden);
+      if (typeof document !== "undefined" || acceptEpoch)
+        setClientPresence(foreground && (typeof document === "undefined" || !document.hidden));
       // Delta catch-up has no scoped completion frame, including when there are zero deltas.
       // On mobile use the existing snapshot path as a positive synchronization barrier.
-      sendSubscribe(requireFreshMobileSnapshot);
+      sendSubscribe(requireFreshMobileSnapshot || acceptEpoch !== undefined);
       batch(() => {
         setStatus("connected");
         setReconnectAttempt(0);
@@ -1633,6 +1679,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (!isServerFrame(parsed)) {
         return;
       }
+      if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
+      if (!foreground && (parsed.t === "engineAuth.session" || parsed.t === "engineAuth.result"))
+        return;
       if (parsed.t === "engineAuth.session") {
         setEngineAuth({ ok: true, session: parsed.session });
         return;
@@ -1683,8 +1732,23 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       // A late snapshot for a previous selection must not select that project
       // again and trigger another subscription. The initial default is unscoped.
-      if (parsed.t === "snapshot" && activeProjectId) {
-        if ((parsed.redirectedFrom ?? parsed.state.projectId) !== activeProjectId) return;
+      if (parsed.t === "snapshot") {
+        if (
+          activeProjectId &&
+          (parsed.redirectedFrom ?? parsed.state.projectId) !== activeProjectId
+        )
+          return;
+        if (acceptEpoch) {
+          if (typeof parsed.epoch !== "string" || !parsed.epoch) return;
+          const claim = acceptEpoch(parsed.epoch);
+          if (!claim.accepted) {
+            batch(() => {
+              setDuplicateOf(claim.duplicateOf);
+              disconnect();
+            });
+            return;
+          }
+        }
         if (parsed.redirectedFrom) {
           activeProjectId = parsed.state.projectId;
           activeLiveThreads = [];
@@ -1800,6 +1864,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       const previousSeq = store.state.seq;
       batch(() => {
         store.applyFrame(parsed);
+        if (acceptEpoch && parsed.t === "snapshot") setWorkspaceVerified(true);
         if (!requireFreshMobileSnapshot || (typeof document !== "undefined" && document.hidden)) {
           return;
         }
@@ -1833,6 +1898,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws) {
         return;
       }
+      if (acceptEpoch) setWorkspaceVerified(false);
       clearResumeVerify();
       flushPendingStreams();
       socket = null;
@@ -2068,7 +2134,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendFrame(frame);
   }
 
+  function setForeground(value: boolean): void {
+    if (foreground === value) return;
+    foreground = value;
+    if (!value) {
+      clearEngineAuth();
+      clearHtmlRequests();
+    }
+    setClientPresence(value && (typeof document === "undefined" || !document.hidden));
+    setLiveThreads(value ? activeLiveThreads : []);
+  }
+
   function disconnect(): void {
+    if (acceptEpoch) setWorkspaceVerified(false);
     connectGeneration += 1;
     clearResumeVerify();
     if (reconnectTimer !== null) {
@@ -2076,7 +2154,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       reconnectTimer = null;
     }
     if (socket) {
-      if (!disposed) releaseChatCommands();
+      if (!disposed && !duplicateOf()) releaseChatCommands();
       const prev = socket;
       socket = null;
       prev.onopen = null;
@@ -2097,13 +2175,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
-      store.clearDiffLoading();
+      if (!duplicateOf()) store.clearDiffLoading();
     });
   }
 
   const onVisibilityChange = () => {
     if (typeof document === "undefined") return;
-    setClientPresence(!document.hidden);
+    setClientPresence(foreground && !document.hidden);
     if (document.hidden) {
       clearResumeVerify();
       if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
@@ -2146,27 +2224,32 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
 
+  function reportWorkspaceNotSynced(commandId = ulid()) {
+    store.onCommandError({
+      t: "command.error",
+      commandId,
+      code: "WORKSPACE_NOT_SYNCED",
+      message: tr("Waiting for the latest workspace state. Nothing was sent."),
+    });
+    return { commandId, sent: false };
+  }
+
   function sendCommand(
     payload: ClientCommandPayload,
     explicitCommandId?: string,
   ): { readonly commandId: string; readonly sent: boolean } {
     const commandId = explicitCommandId ?? ulid();
     if (
-      !isMobileWorkspaceCurrent() &&
-      (payload.type === "SendPrompt" ||
-        payload.type === "StartChat" ||
-        payload.type === "ResolvePermission" ||
-        payload.type === "BatchResolvePermissions" ||
-        payload.type === "ResolveDecision" ||
-        payload.type === "CancelTurn")
+      !workspaceVerified() ||
+      (!isMobileWorkspaceCurrent() &&
+        (payload.type === "SendPrompt" ||
+          payload.type === "StartChat" ||
+          payload.type === "ResolvePermission" ||
+          payload.type === "BatchResolvePermissions" ||
+          payload.type === "ResolveDecision" ||
+          payload.type === "CancelTurn"))
     ) {
-      store.onCommandError({
-        t: "command.error",
-        commandId,
-        code: "WORKSPACE_NOT_SYNCED",
-        message: "Waiting for the latest workspace state. Nothing was sent.",
-      });
-      return { commandId, sent: false };
+      return reportWorkspaceNotSynced(commandId);
     }
     const frame: ClientFrame = {
       t: "command",
@@ -3294,6 +3377,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     status,
     reconnectAttempt,
     isMobileWorkspaceCurrent,
+    workspaceVerified,
+    reportWorkspaceNotSynced,
+    duplicateOf,
+    setForeground,
     mobileLastConfirmedAt,
     authState,
     hasPairingToken,

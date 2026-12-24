@@ -67,6 +67,8 @@ Retain all six invariants in [AGENTS.md](../../AGENTS.md) and `INV-EVD`, `INV-DE
 
 ## 2. Global Home and the two-tier Global Decision Inbox
 
+Desktop switches hosts outside the cross-project view. Notification clicks resolve projects and threads only on the originating host. A disconnected host offers host management without reconnecting automatically. Remote alerts are suppressed on initial synchronization, on epoch changes and for the displayed remote while its window has focus. The Dock totals pending approvals and questions across connected hosts. The tray shows the breakdown per host.
+
 ### 2.1 Navigation on desktop and Mobile Companion
 
 * **Desktop and Web sidebar**

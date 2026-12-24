@@ -4,6 +4,7 @@ import {
   type DesktopHostSummary,
   type DesktopHostsSnapshot,
   type DesktopTunnelState,
+  MAX_REMOTE_HOST_CONNECTIONS,
   parseDesktopQuickConnectUrl,
   type UpsertDesktopHostInput,
   validateUpsertDesktopHostInput,
@@ -22,6 +23,7 @@ import {
   formatDesktopHostDisplayName,
   formatDesktopHostTransportLabel,
 } from "../desktop-bridge.js";
+import type { HostSessionPool } from "../host-session-pool.js";
 import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { Icon } from "./Icon.js";
@@ -222,7 +224,9 @@ export interface DesktopHostsDialogProps {
   readonly onSelectHost: (hostId: string) => Promise<DesktopHostMutationResult>;
   readonly onUpsertHost: (input: UpsertDesktopHostInput) => Promise<DesktopHostMutationResult>;
   readonly onRemoveHost: (hostId: string) => Promise<DesktopHostMutationResult>;
-  readonly onReconnectHost: () => Promise<DesktopHostMutationResult>;
+  readonly pool?: HostSessionPool | undefined;
+  readonly onConnectHost?: ((id: string) => Promise<DesktopHostMutationResult>) | undefined;
+  readonly onReconnectHost: (hostId?: string) => Promise<DesktopHostMutationResult>;
 }
 
 export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
@@ -277,21 +281,40 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     patchDraft({ wsUrl: raw });
   };
 
-  const handleSelect = async (hostId: string) => {
-    if (busy()) {
-      return;
-    }
+  const explain = (result: DesktopHostMutationResult, fallback: () => string) => {
+    if (result.code === "connection_limit")
+      setErrorMessage(() => tr("Disconnect another host first."));
+    else if (result.code === "credentials_unavailable")
+      setErrorMessage(() => tr("Edit this host and enter the token again."));
+    else setErrorMessage(result.message ?? fallback);
+  };
+  const act = async (run: () => Promise<DesktopHostMutationResult>, fallback: () => string) => {
+    if (busy()) return;
     setBusy(true);
     setErrorMessage(null);
     try {
-      const result = await props.onSelectHost(hostId);
-      if (!result.ok) {
-        setErrorMessage(result.message ?? (() => tr("Failed to switch host.")));
-      }
+      const result = await run();
+      if (!result.ok) explain(result, fallback);
+    } catch {
+      setErrorMessage(fallback);
     } finally {
       setBusy(false);
     }
   };
+  const handleSelect = (id: string) =>
+    act(
+      () => props.onSelectHost(id),
+      () => tr("Failed to switch host."),
+    );
+  const handleReconnect = (id = props.snapshot.activeHostId) =>
+    act(
+      () => props.onReconnectHost(id),
+      () => tr("Failed to reconnect."),
+    );
+  const remoteCount = () =>
+    props.snapshot.connections?.filter((c) => c.hostId !== "local").length ?? 0;
+  const controlClass =
+    "rounded-lg border border-white/10 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-white/10 disabled:opacity-45";
 
   const handleRemove = async (hostId: string) => {
     if (busy()) {
@@ -305,22 +328,6 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
         setErrorMessage(result.message ?? (() => tr("Failed to remove host.")));
       } else if (draft().editingId === hostId) {
         resetForm("ssh");
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleReconnect = async () => {
-    if (busy()) {
-      return;
-    }
-    setBusy(true);
-    setErrorMessage(null);
-    try {
-      const result = await props.onReconnectHost();
-      if (!result.ok) {
-        setErrorMessage(result.message ?? (() => tr("Failed to reconnect.")));
       }
     } finally {
       setBusy(false);
@@ -341,13 +348,13 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     try {
       const saved = await props.onUpsertHost(built.input);
       if (!saved.ok) {
-        setErrorMessage(saved.message ?? (() => tr("Failed to save host.")));
+        explain(saved, () => tr("Failed to save host."));
         return;
       }
-      if (connectImmediately && saved.hostId) {
+      if (connectImmediately && !built.input.id && saved.hostId) {
         const selected = await props.onSelectHost(saved.hostId);
         if (!selected.ok) {
-          setErrorMessage(selected.message ?? (() => tr("Host saved, but switching failed.")));
+          explain(selected, () => tr("Host saved, but switching failed."));
           return;
         }
       }
@@ -401,6 +408,14 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
             <div class="min-w-0">
               <h2 id={titleId} class="text-[15px] font-semibold tracking-tight text-zinc-100">
                 {tr("AnyProjects Hosts")}
+                <Show when={props.pool}>
+                  <span class="ml-3 text-xs font-normal tabular-nums text-zinc-400">
+                    {tr("Remote connections {p0} / {p1}", {
+                      p0: remoteCount(),
+                      p1: MAX_REMOTE_HOST_CONNECTIONS,
+                    })}
+                  </span>
+                </Show>
               </h2>
               <p class="mt-1 text-[12px] leading-relaxed text-[#a4a7af]">
                 {tr(
@@ -471,7 +486,17 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                 <For each={props.snapshot.hosts}>
                   {(host) => {
                     const isActive = () => host.id === props.snapshot.activeHostId;
-                    const displayName = () => formatDesktopHostDisplayName(host);
+                    const displayName = () =>
+                      props.pool?.label(host.id) ?? formatDesktopHostDisplayName(host);
+                    const connection = () => props.pool?.connection(host.id);
+                    const duplicate = () => props.pool?.duplicateOf(host.id);
+                    const pool = props.pool;
+                    const disconnect = () =>
+                      pool &&
+                      act(
+                        () => pool.disconnectHost(host.id),
+                        () => tr("Failed to disconnect."),
+                      );
                     return (
                       <div
                         data-desktop-host-item={host.id}
@@ -520,6 +545,24 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                                 )}
                               </Show>
                             </div>
+                            <Show when={props.pool}>
+                              {(pool) => (
+                                <p
+                                  class={
+                                    connection()?.phase === "error" || duplicate()
+                                      ? "mt-1 text-xs text-amber-200"
+                                      : "mt-1 text-xs text-zinc-300"
+                                  }
+                                >
+                                  {pool().status(host.id)}
+                                </p>
+                              )}
+                            </Show>
+                            <Show when={props.pool && isActive() && !host.isLocal}>
+                              <p class="mt-1 text-xs text-zinc-400">
+                                {tr("Disconnecting returns you to this Mac.")}
+                              </p>
+                            </Show>
                             <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[#a4a7af]">
                               <span class={host.transport.kind === "local" ? "" : "font-mono"}>
                                 {formatDesktopHostTransportLabel(host.transport)}
@@ -530,18 +573,63 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                           </div>
                         </div>
 
-                        <div class="flex shrink-0 items-center gap-1.5">
-                          <Show when={!isActive()}>
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <Show when={!isActive() && !duplicate()}>
                             <button
                               type="button"
                               disabled={busy()}
                               onClick={() => void handleSelect(host.id)}
                               class="rounded-lg border border-[#89baff]/30 bg-[#89baff]/14 px-2.5 py-1 text-[11.5px] font-medium text-[#cbe5ff] transition-colors hover:bg-[#89baff]/22 disabled:opacity-45"
                             >
-                              {tr("Connect")}
+                              {props.pool ? tr("Show") : tr("Connect")}
+                            </button>
+                          </Show>
+                          <Show
+                            when={
+                              props.pool &&
+                              (host.isLocal || connection()) &&
+                              (connection()?.phase !== "ready" ||
+                                duplicate() ||
+                                !props.pool.verified(host.id))
+                            }
+                          >
+                            <button
+                              type="button"
+                              disabled={busy()}
+                              class={controlClass}
+                              onClick={() => void handleReconnect(host.id)}
+                            >
+                              {tr("Retry")}
                             </button>
                           </Show>
                           <Show when={!host.isLocal}>
+                            <Show when={props.pool && connection()}>
+                              <button
+                                type="button"
+                                disabled={busy()}
+                                class={controlClass}
+                                onClick={() => void disconnect()}
+                              >
+                                {tr("Disconnect host")}
+                              </button>
+                            </Show>
+                            <Show when={!connection() && props.onConnectHost}>
+                              {(connect) => (
+                                <button
+                                  type="button"
+                                  disabled={busy()}
+                                  class={controlClass}
+                                  onClick={() =>
+                                    void act(
+                                      () => connect()(host.id),
+                                      () => tr("Connection failed"),
+                                    )
+                                  }
+                                >
+                                  {tr("Connect")}
+                                </button>
+                              )}
+                            </Show>
                             <button
                               type="button"
                               disabled={busy()}
@@ -818,6 +906,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                   </button>
                   <button
                     type="submit"
+                    hidden={!!draft().editingId}
                     disabled={busy()}
                     class="rounded-lg bg-[#a2d5ff] px-4 py-1.5 text-xs font-semibold text-[#102538] transition-colors hover:bg-[#c2e5ff] disabled:opacity-45"
                   >

@@ -85,7 +85,7 @@ async function buildFrame() {
     export function card(id,request,broken) {
       const root = createElement("div");
       const artifact={id,title:"Chart",untrusted:true,byteLength:5};
-      const dispose = render(() => HtmlArtifactCard({get artifact(){ if(broken) throw new Error(); return artifact; },request}),root);
+      const dispose = render(() => HtmlArtifactCard({get artifact(){ if(broken) throw new Error(); return artifact; },request,ready:true}),root);
       return {root,dispose};
     }
 

@@ -243,6 +243,7 @@ export interface WorkspaceStoreCallbacks {
 }
 
 export interface WorkspaceStoreEnv {
+  readonly isForeground?: () => boolean;
   readonly isDocumentHidden?: () => boolean;
   readonly scheduleAnimationFrame?: (cb: () => void) => number;
   readonly cancelAnimationFrame?: (id: number) => void;
@@ -1040,6 +1041,7 @@ export function createWorkspaceStore(
     elicitations: Readonly<Record<string, Elicitation>> = state.elicitations,
   ): void {
     clearCircuitCooldownTimer();
+    if (env.isForeground?.() === false) return;
     const currentMs = now();
     setCircuitNowMs(currentMs);
     let earliestRemainingMs: number | null = trackRunningTurns ? 1_000 : null;
@@ -1124,6 +1126,7 @@ export function createWorkspaceStore(
   }
 
   function isThreadCurrentlyViewed(threadId: string): boolean {
+    if (env.isForeground?.() === false) return false;
     if (state.selectedThreadId === threadId) {
       return true;
     }
@@ -1781,7 +1784,7 @@ export function createWorkspaceStore(
         confirmedMessageIds.add(op.id);
         const existing = state.items[op.id];
         if (existing?.kind !== "message") {
-          callbacks.requestBody(op.id);
+          if (env.isForeground?.() !== false) callbacks.requestBody(op.id);
           break;
         }
         const lengthMatches = existing.text.length === op.len;
@@ -3214,6 +3217,7 @@ export function createWorkspaceStore(
     circuitNowMs,
     timelineVersion,
     setTrackRunningTurns,
+    refreshDisplayClock: () => scheduleCircuitCooldownTick(state.engineCircuits),
     applyFrame,
     subscribeReviewGuide,
     onSnapshot,

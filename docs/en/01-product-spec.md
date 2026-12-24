@@ -104,6 +104,12 @@ The thin Capacitor shell connects securely to the local Mac daemon for remote ap
 
 ## 3. Conversation-centered project screen
 
+### Switching hosts on Desktop
+
+Open host management from the host name at the bottom left. **Connect** starts monitoring while keeping the current view. **Show** opens the selected host. Keep one local and up to four remote connections across SSH and WebSocket. At capacity, choose which remote to disconnect. Disconnecting the displayed remote returns to local. Startup reconnects local and only the last displayed remote, if any.
+
+With multiple connections, check the host in the header, composer and permission card. Matching names include transport details. Select a row in **Other hosts** and review or answer on the destination host. Unsent attachments, Worker form input and ordinary question drafts stay in memory across switches. New project dialog input, scroll position and expanded sections reset.
+
 ### 3.1 Getting started
 
 1. Send directly from **Message** on first use. **New chat** opens an unfiled draft. Create history only on send. Normalize the first line as the title, truncating to 56 characters including the ellipsis.

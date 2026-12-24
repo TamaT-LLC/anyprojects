@@ -3,22 +3,26 @@ import { createEffect, createSignal, ErrorBoundary, onCleanup, onMount, Show } f
 import { t as tr } from "../i18n/index.js";
 import { IsolatedHtmlFrame } from "./IsolatedHtmlFrame.js";
 
-interface Props {
+interface CardBodyProps {
   artifact: HtmlArtifactSummary;
   request: ((item: HtmlArtifactSummary) => Promise<string>) | undefined;
 }
 
-export function HtmlArtifactCard(props: Props) {
+export function HtmlArtifactCard(props: CardBodyProps & { ready: boolean }) {
   return (
     <ErrorBoundary fallback={() => <p role="alert">{tr("Could not display this HTML card.")}</p>}>
-      <Show when={props.artifact} keyed>
+      <Show
+        when={props.ready && props.artifact}
+        keyed
+        fallback={<p role="status">{tr("Loading HTML…")}</p>}
+      >
         {(artifact) => <CardBody artifact={artifact} request={props.request} />}
       </Show>
     </ErrorBoundary>
   );
 }
 
-function CardBody(props: Props) {
+function CardBody(props: CardBodyProps) {
   const item = props.artifact;
   const marker = `anyprojects.html.loading.${item.id}`;
   const [crashed, setCrashed] = createSignal(false);

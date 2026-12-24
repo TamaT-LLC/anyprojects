@@ -1,5 +1,6 @@
 import {
   type DaemonStatusSnapshot,
+  type DesktopHostAttention,
   type DesktopHostsSnapshot,
   type DesktopTunnelState,
   describeDesktopHostTransport,
@@ -62,6 +63,10 @@ export interface TrayHostOption {
   readonly name: string;
   readonly isLocal: boolean;
   readonly detail?: string;
+  readonly connected: boolean;
+  readonly attentionCount: number;
+  readonly pendingApprovals: number;
+  readonly pendingQuestions: number;
 }
 
 export interface TrayHostSwitcherState {
@@ -74,14 +79,28 @@ export interface TrayHostSwitcherState {
 }
 
 /** 表示ホストの情報だけを取り出し、トレイに認証情報を保持しない。 */
-export function buildTrayHostSwitcher(snapshot: DesktopHostsSnapshot): TrayHostSwitcherState {
+export function buildTrayHostSwitcher(
+  snapshot: DesktopHostsSnapshot,
+  attention: ReadonlyMap<string, DesktopHostAttention> = new Map(),
+): TrayHostSwitcherState {
   return {
-    hosts: snapshot.hosts.map((host) => ({
-      id: host.id,
-      name: host.name,
-      isLocal: host.isLocal,
-      detail: describeDesktopHostTransport(host.transport),
-    })),
+    hosts: snapshot.hosts.map((host) => {
+      const connected =
+        snapshot.connections?.some((c) => c.hostId === host.id && c.phase === "ready") ?? false;
+      const counts = connected ? attention.get(host.id) : undefined;
+      const pendingApprovals = counts?.pendingApprovals ?? 0;
+      const pendingQuestions = counts?.pendingQuestions ?? 0;
+      return {
+        connected,
+        pendingApprovals,
+        pendingQuestions,
+        attentionCount: pendingApprovals + pendingQuestions,
+        id: host.id,
+        name: host.name,
+        isLocal: host.isLocal,
+        detail: describeDesktopHostTransport(host.transport),
+      };
+    }),
     activeHostId: snapshot.activeHostId,
     activeHostName: snapshot.endpoint.hostName,
     isRemote: !snapshot.endpoint.isLocal,
@@ -161,7 +180,8 @@ function pendingAttentionCount(status: DaemonStatusSnapshot): number {
 function describeSeverity(state: TrayState): TraySeverity {
   const switcher = state.hostSwitcher;
   if (switcher?.isRemote) {
-    return switcher.tunnelState === "error" ? "warning" : "normal";
+    if (switcher.tunnelState === "error") return "warning";
+    return switcher.hosts.some((h) => h.attentionCount > 0) ? "attention" : "normal";
   }
   const { connection } = state;
   if (connection.kind !== "online") {
@@ -170,7 +190,10 @@ function describeSeverity(state: TrayState): TraySeverity {
   if (connection.status.safeMode || connection.status.phase !== "running") {
     return "warning";
   }
-  return pendingAttentionCount(connection.status) > 0 ? "attention" : "normal";
+  return switcher?.hosts.some((h) => h.attentionCount > 0) ||
+    pendingAttentionCount(connection.status) > 0
+    ? "attention"
+    : "normal";
 }
 
 function describePhase(status: DaemonStatusSnapshot, locale: UiLocale = "en"): string {
@@ -349,7 +372,19 @@ function hostSwitcherItems(
   for (const host of switcher.hosts) {
     const active = host.id === switcher.activeHostId;
     const prefix = active ? "✓ " : "   ";
-    const suffix = host.detail ? ` (${host.detail})` : "";
+    const counts =
+      locale === "ja"
+        ? `承認 ${host.pendingApprovals}・質問 ${host.pendingQuestions}`
+        : `${plural(host.pendingApprovals, "approval")} · ${plural(host.pendingQuestions, "question")}`;
+    const suffix =
+      (host.detail ? ` (${host.detail})` : "") +
+      (host.connected
+        ? ` — ${counts}`
+        : host.isLocal
+          ? locale === "ja"
+            ? " — オフライン"
+            : " — Offline"
+          : "");
     items.push(
       action(formatSelectHostTrayAction(host.id), `${prefix}${host.name}${suffix}`, !active),
     );
@@ -382,6 +417,11 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
       action(
         formatSelectHostTrayAction(LOCAL_DESKTOP_HOST_ID),
         locale === "ja" ? "この Mac（ローカル）に切り替え" : "Switch to This Mac (Local)",
+      ),
+      ...daemonItems({ connection: state.connection, update: state.update }, locale).filter(
+        (item) =>
+          item.kind === "action" &&
+          ["check_updates", "drain_and_update", "cancel_drain", "toggle_auto"].includes(item.id),
       ),
     ];
   }
@@ -519,9 +559,9 @@ export function buildTrayMenu(state: TrayState, locale: UiLocale = "en"): TrayMe
 
 export function buildTrayPresentation(state: TrayState, locale: UiLocale = "en"): TrayPresentation {
   const pending =
-    !state.hostSwitcher?.isRemote && state.connection.kind === "online"
-      ? pendingAttentionCount(state.connection.status)
-      : 0;
+    (state.hostSwitcher?.hosts.reduce((sum, h) => sum + (h.isLocal ? 0 : h.attentionCount), 0) ??
+      0) +
+    (state.connection.kind === "online" ? pendingAttentionCount(state.connection.status) : 0);
   return {
     title: describeTitle(state, locale),
     tooltip: describeTooltip(state, locale),
@@ -632,6 +672,10 @@ function isSameHostSwitcher(
       left.id !== right.id ||
       left.name !== right.name ||
       left.isLocal !== right.isLocal ||
+      left.connected !== right.connected ||
+      left.attentionCount !== right.attentionCount ||
+      left.pendingApprovals !== right.pendingApprovals ||
+      left.pendingQuestions !== right.pendingQuestions ||
       left.detail !== right.detail
     ) {
       return false;

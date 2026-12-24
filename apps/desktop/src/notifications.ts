@@ -1,4 +1,5 @@
 import type {
+  DesktopHostEvent,
   DesktopNotificationEvent,
   DesktopNotificationKind,
   UiLocale,
@@ -14,9 +15,11 @@ export const DEFAULT_NOTIFICATION_DEDUP_CAPACITY = 512;
 
 export type NotificationUrgency = "low" | "normal" | "critical";
 
+type DisplayKind = DesktopNotificationKind | "question";
+
 export interface NativeNotificationSpec {
   readonly id: string;
-  readonly kind: DesktopNotificationKind;
+  readonly kind: DisplayKind;
   readonly title: string;
   readonly subtitle?: string;
   readonly body: string;
@@ -31,8 +34,9 @@ export interface NotificationHost {
 }
 
 export interface NotificationNavigationTarget {
+  readonly hostId: string;
   readonly eventId: string;
-  readonly kind: DesktopNotificationKind;
+  readonly kind: DisplayKind;
   readonly projectId: string | null;
   readonly threadId: string | null;
 }
@@ -43,12 +47,13 @@ interface KindPresentation {
   readonly silent: boolean;
 }
 
-const KIND_PRESENTATION: Readonly<Record<DesktopNotificationKind, KindPresentation>> = {
+const KIND_PRESENTATION: Readonly<Record<DisplayKind, KindPresentation>> = {
   untrusted_approval: {
     heading: "Untrusted Approval Required",
     urgency: "critical",
     silent: false,
   },
+  question: { heading: "Answer Required", urgency: "normal", silent: false },
   permission_requested: { heading: "Permission Requested", urgency: "normal", silent: false },
   worker_failed: { heading: "Worker Failed", urgency: "normal", silent: false },
   quota_failover: { heading: "Quota Failover Suggested", urgency: "normal", silent: false },
@@ -60,8 +65,9 @@ const KIND_PRESENTATION: Readonly<Record<DesktopNotificationKind, KindPresentati
   verification_ready: { heading: "Verification Complete", urgency: "low", silent: true },
 };
 
-const japaneseHeadings: Record<DesktopNotificationKind, string> = {
+const japaneseHeadings: Record<DisplayKind, string> = {
   untrusted_approval: "未信頼の操作に承認が必要です",
+  question: "質問への回答が必要です",
   permission_requested: "承認が必要です",
   worker_failed: "Worker が失敗しました",
   quota_failover: "利用上限に伴う切り替えの提案",
@@ -132,6 +138,7 @@ export class BoundedIdSet {
 }
 
 export interface NotificationRouterOptions {
+  readonly localHostLabel?: () => string | undefined;
   readonly locale?: () => UiLocale;
   readonly host: NotificationHost;
   /** Focus the main window and navigate the renderer to the event's project/thread. */
@@ -144,6 +151,7 @@ export interface NotificationRouterOptions {
 export type NotificationRouteOutcome = "shown" | "duplicate" | "disabled" | "unsupported";
 
 export class NotificationRouter {
+  private readonly remoteSeen = new Map<string, BoundedIdSet>();
   private readonly seen: BoundedIdSet;
   private cursor: string | null = null;
 
@@ -168,14 +176,68 @@ export class NotificationRouter {
       return "unsupported";
     }
     const target: NotificationNavigationTarget = {
+      hostId: "local",
       eventId: event.id,
       kind: event.kind,
       projectId: event.projectId,
       threadId: event.threadId ?? null,
     };
-    this.options.host.show(buildNativeNotificationSpec(event, this.options.locale?.()), {
-      onClick: () => this.options.onNavigate(target),
-    });
+    const spec = buildNativeNotificationSpec(event, this.options.locale?.());
+    const label = this.options.localHostLabel?.();
+    this.options.host.show(
+      label ? { ...spec, subtitle: [label, spec.subtitle].filter(Boolean).join(" · ") } : spec,
+      {
+        onClick: () => this.options.onNavigate(target),
+      },
+    );
+    return "shown";
+  }
+
+  forgetHost(id: string): void {
+    this.remoteSeen.delete(id);
+  }
+
+  routeHostEvent(
+    event: DesktopHostEvent,
+    { hostName, showHost }: { hostName: string; showHost: boolean },
+  ): NotificationRouteOutcome {
+    const { hostId, eventId, projectId, threadId } = event;
+    let seen = this.remoteSeen.get(hostId);
+    if (!seen) {
+      seen = new BoundedIdSet(this.options.dedupCapacity ?? DEFAULT_NOTIFICATION_DEDUP_CAPACITY);
+      this.remoteSeen.set(hostId, seen);
+    }
+    if (!seen.add(eventId)) return "duplicate";
+    const kind: DisplayKind =
+      event.kind === "approval"
+        ? event.untrusted
+          ? "untrusted_approval"
+          : "permission_requested"
+        : event.kind === "completed"
+          ? "worker_finished"
+          : event.kind === "failed"
+            ? "worker_failed"
+            : "question";
+    if (this.options.isKindEnabled?.(kind === "question" ? "decision_requested" : kind) === false)
+      return "disabled";
+    if (!this.options.host.isSupported()) return "unsupported";
+    const presentation = KIND_PRESENTATION[kind];
+    const title =
+      this.options.locale?.() === "ja"
+        ? japaneseHeadings[kind]
+        : (presentation.heading ?? "Worker Finished");
+    this.options.host.show(
+      {
+        id: `${hostId}:${eventId}`,
+        kind,
+        title,
+        subtitle: showHost ? `${hostName} · ${event.projectName}` : event.projectName,
+        body: event.threadTitle,
+        urgency: presentation.urgency,
+        silent: presentation.silent,
+      },
+      { onClick: () => this.options.onNavigate({ hostId, eventId, kind, projectId, threadId }) },
+    );
     return "shown";
   }
 

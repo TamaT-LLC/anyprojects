@@ -642,33 +642,75 @@ export interface ElicitationDraftManager {
   size(): number;
 }
 
-export function createElicitationDraftManager(): ElicitationDraftManager {
-  const drafts = new Map<string, ElicitationDraftState>();
+// 初期値やステップ移動は未送信入力に含めない。空に戻した入力も未変更として扱う。
+function hasDraftInput(initial: ElicitationDraftState, draft: ElicitationDraftState) {
+  for (const field of [
+    "singleByKey",
+    "textByKey",
+    "numberByKey",
+    "companionTextByKey",
+    "booleanByKey",
+    "useCustomByKey",
+    "multiByKey",
+  ] as const) {
+    const before = initial[field];
+    const after = draft[field];
+    if (before === after) continue;
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (field === "multiByKey") {
+        const a = initial.multiByKey[key] ?? [];
+        const b = draft.multiByKey[key] ?? [];
+        if (a.length !== b.length || a.some((value) => !b.includes(value))) return true;
+      } else {
+        const empty = field === "booleanByKey" || field === "useCustomByKey" ? false : "";
+        if ((before[key] ?? empty) !== (after[key] ?? empty)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function createElicitationDraftManager(
+  onInputChange?: (dirty: boolean) => void,
+): ElicitationDraftManager {
+  const drafts = new Map<
+    string,
+    { initial: ElicitationDraftState; current: ElicitationDraftState }
+  >();
+  const dirtyIds = new Set<string>();
+  const purge = (id: string) => {
+    drafts.delete(id);
+    if (dirtyIds.delete(id)) onInputChange?.(dirtyIds.size > 0);
+  };
   return {
     get(elicitationId, steps) {
       const existing = drafts.get(elicitationId);
       if (existing) {
-        return existing;
+        return existing.current;
       }
       const initial = createInitialElicitationDraft(steps);
-      drafts.set(elicitationId, initial);
+      drafts.set(elicitationId, { initial, current: initial });
       return initial;
     },
     set(elicitationId, next) {
-      drafts.set(elicitationId, next);
+      const initial = drafts.get(elicitationId)?.initial ?? createInitialElicitationDraft([]);
+      drafts.set(elicitationId, { initial, current: next });
+      if (hasDraftInput(initial, next)) dirtyIds.add(elicitationId);
+      else dirtyIds.delete(elicitationId);
+      onInputChange?.(dirtyIds.size > 0);
     },
-    purge(elicitationId) {
-      drafts.delete(elicitationId);
-    },
+    purge,
     retainOnly(activePendingIds) {
       for (const id of Array.from(drafts.keys())) {
         if (!activePendingIds.has(id)) {
-          drafts.delete(id);
+          purge(id);
         }
       }
     },
     clearAll() {
       drafts.clear();
+      dirtyIds.clear();
+      onInputChange?.(false);
     },
     size() {
       return drafts.size;

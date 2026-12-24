@@ -3,7 +3,9 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import {
   type DaemonStatusSnapshot,
+  type DesktopHostAttention,
   type DesktopHostEndpoint,
+  type DesktopHostEvent,
   type DesktopHostMutationResult,
   type DesktopHostsSnapshot,
   type DesktopNotificationEvent,
@@ -100,6 +102,72 @@ export interface PreventableEvent {
   preventDefault(): void;
 }
 
+function printable(value: unknown, max: number): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= max &&
+    value.trim().length > 0 &&
+    !Array.from(value).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)
+  );
+}
+
+function validCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function hostPayload(raw: unknown): DesktopHostAttention | DesktopHostEvent | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const data = raw as Record<string, unknown>;
+  const {
+    hostId,
+    connectionGen,
+    pendingApprovals,
+    pendingQuestions,
+    eventId,
+    kind,
+    projectId,
+    threadId,
+    projectName,
+    threadTitle,
+    untrusted,
+  } = data;
+  if (!printable(hostId, 128) || hostId === LOCAL_DESKTOP_HOST_ID || !validCount(connectionGen))
+    return null;
+  const only = (...keys: string[]) =>
+    Object.keys(data).every(
+      (key) => key === "hostId" || key === "connectionGen" || keys.includes(key),
+    );
+  if (
+    only("pendingApprovals", "pendingQuestions") &&
+    validCount(pendingApprovals) &&
+    validCount(pendingQuestions) &&
+    validCount(pendingApprovals + pendingQuestions)
+  )
+    return { hostId, connectionGen, pendingApprovals, pendingQuestions };
+  if (
+    only("eventId", "kind", "projectId", "threadId", "projectName", "threadTitle", "untrusted") &&
+    (kind === "approval" || kind === "question" || kind === "completed" || kind === "failed") &&
+    printable(eventId, 512) &&
+    printable(projectId, 128) &&
+    printable(threadId, 128) &&
+    printable(projectName, 256) &&
+    printable(threadTitle, 256) &&
+    (untrusted === undefined || typeof untrusted === "boolean")
+  )
+    return {
+      hostId,
+      connectionGen,
+      eventId,
+      kind,
+      projectId,
+      threadId,
+      projectName,
+      threadTitle,
+      ...(untrusted === undefined ? {} : { untrusted }),
+    };
+  return null;
+}
+
 export const DEFAULT_HIDDEN_WINDOW_UNLOAD_MS = 3 * 60_000;
 const MAX_HIDDEN_WINDOW_UNLOAD_MS = 2_147_483_647;
 
@@ -126,6 +194,11 @@ export interface WebContentsLike {
     event: "will-navigate" | "will-redirect",
     listener: (event: PreventableEvent, url: string) => void,
   ): void;
+  on?(
+    event: "did-start-navigation",
+    listener: (details: { isMainFrame: boolean; isSameDocument: boolean }) => void,
+  ): void;
+  on?(event: "destroyed", listener: () => void): void;
   setWindowOpenHandler?(
     handler: (details: { readonly url: string }) => { readonly action: "deny" | "allow" },
   ): void;
@@ -370,6 +443,7 @@ export class AnyProjectsDesktopShell {
   private loadedRendererUrl: string | null = null;
   private lastBroadcastWindow: BrowserWindowLike | null = null;
   private lastBroadcastStatus: DesktopStatusPayload | null = null;
+  private readonly remoteAttention = new Map<string, DesktopHostAttention>();
   private lastDockBadge: string | null = null;
   private wakeReconnect: (() => void) | null = null;
   private connectLoop: Promise<void> | null = null;
@@ -396,6 +470,12 @@ export class AnyProjectsDesktopShell {
     this.router = new NotificationRouter({
       locale: () => this.locale,
       host: options.host.notifications,
+      localHostLabel: () =>
+        this.multipleConnected()
+          ? this.locale === "ja"
+            ? "この Mac"
+            : LOCAL_DESKTOP_HOST_NAME
+          : undefined,
       onNavigate: (target) => this.navigateTo(target),
     });
     const rawUnloadMs = options.hiddenWindowUnloadMs;
@@ -450,7 +530,7 @@ export class AnyProjectsDesktopShell {
     const trayAvailablePromise = this.options.host.trayAvailable
       ? this.options.host.trayAvailable()
       : undefined;
-    const ensureDaemonPromise = this.isLocalControlActive() ? this.runEnsureDaemon() : null;
+    const ensureDaemonPromise = this.runEnsureDaemon();
 
     const [, hasTray] = await Promise.all([
       readyPromise,
@@ -507,32 +587,28 @@ export class AnyProjectsDesktopShell {
       }
     }
     this.syncTrayHostSwitcher();
-    if (!this.isLocalControlActive()) {
-      await this.connections?.selectHost(this.getActiveHostId());
-      if ((!this.tray || !this.options.startHidden) && !this.stopped) {
-        this.openWindow();
+    const localBoot = this.isLocalDisplayed();
+    if (!localBoot) {
+      void this.connections?.selectHost(this.getActiveHostId());
+      if (!this.stopped) this.openWindow(!!this.tray && !!this.options.startHidden);
+    }
+    const startControl = async () => {
+      const ensureResult = await ensureDaemonPromise;
+      if (this.stopped) return;
+      if (!ensureResult.ok) this.tray?.setOffline(`daemon: ${ensureResult.error}`);
+      const initialStatusSettled = new Promise<void>((resolve) => {
+        this.resolveInitialStatusWait = resolve;
+      });
+      this.startLocalConnectLoop();
+      if (localBoot && (!this.tray || !this.options.startHidden)) {
+        await initialStatusSettled;
+        if (!this.stopped) this.openWindow();
+      } else if (this.options.auto && !this.options.disablePolling) {
+        void initialStatusSettled.then(() => this.checkUpdates(false));
       }
-      return true;
-    }
-    const ensureResult = await (ensureDaemonPromise ?? this.runEnsureDaemon());
-    if (!ensureResult.ok) {
-      this.tray?.setOffline(`daemon: ${ensureResult.error}`);
-    }
-    if (this.stopped || !this.isLocalControlActive()) {
-      return true;
-    }
-    const initialStatusSettled = new Promise<void>((resolve) => {
-      this.resolveInitialStatusWait = resolve;
-    });
-    this.startLocalConnectLoop();
-    if (!this.tray || !this.options.startHidden) {
-      await initialStatusSettled;
-      if (!this.stopped && this.isLocalControlActive()) {
-        this.openWindow();
-      }
-    } else if (this.options.auto && !this.options.disablePolling) {
-      void initialStatusSettled.then(() => this.checkUpdates(false));
-    }
+    };
+    if (localBoot) await startControl();
+    else void startControl();
     return true;
   }
 
@@ -559,7 +635,7 @@ export class AnyProjectsDesktopShell {
     return true;
   }
 
-  openWindow(): void {
+  openWindow(hidden = false): void {
     this.clearHiddenWindowUnloadTimer();
     if (this.options.auto && !this.options.disablePolling) void this.checkUpdates(false);
     const existing = this.window;
@@ -585,14 +661,26 @@ export class AnyProjectsDesktopShell {
       }
     });
     this.window = window;
+    const clearAttention = () => {
+      if (this.window !== window || this.stopped) return;
+      this.remoteAttention.clear();
+      this.updateDockBadge();
+    };
+    window.webContents.on?.("destroyed", clearAttention);
+    window.webContents.on?.("did-start-navigation", (details) => {
+      if (details.isMainFrame && !details.isSameDocument) clearAttention();
+    });
     this.loadedRendererUrl = null;
     this.lastBroadcastWindow = null;
     this.lastBroadcastStatus = null;
     this.hasUnsavedRendererDrafts = false;
     this.clearPendingWindowMessages();
     this.loadRenderer(window, rendererUrl);
-    window.show();
-    window.focus();
+    if (hidden) window.hide();
+    else {
+      window.show();
+      window.focus();
+    }
   }
 
   private loadRenderer(window: BrowserWindowLike, rendererUrl: string): void {
@@ -616,6 +704,7 @@ export class AnyProjectsDesktopShell {
       this.stopped ||
       this.quitting ||
       this.hasUnsavedRendererDrafts ||
+      this.hasRemoteConnections() ||
       this.hiddenWindowUnloadMs === null ||
       typeof targetWindow.destroy !== "function"
     ) {
@@ -623,7 +712,12 @@ export class AnyProjectsDesktopShell {
     }
     this.hiddenWindowUnloadTimer = setTimeout(() => {
       this.hiddenWindowUnloadTimer = undefined;
-      if (this.stopped || this.quitting || this.hasUnsavedRendererDrafts) {
+      if (
+        this.stopped ||
+        this.quitting ||
+        this.hasRemoteConnections() ||
+        this.hasUnsavedRendererDrafts
+      ) {
         return;
       }
       if (this.window !== targetWindow || targetWindow.isDestroyed()) {
@@ -702,6 +796,7 @@ export class AnyProjectsDesktopShell {
       );
       if (
         apply &&
+        !this.hasRemoteConnections() &&
         !this.stopped &&
         this.isLocalControlActive() &&
         auto.details.autoApplyLocalBuilds
@@ -917,11 +1012,9 @@ export class AnyProjectsDesktopShell {
   ): Promise<DesktopHostMutationResult> {
     if (this.stopped || !this.connections)
       return { ok: false, message: "Remote hosts are not configured or the desktop is stopping." };
-    const wasLocal = this.isLocalDisplayed();
+    const previous = this.getActiveHostId();
     const result = await action(this.connections);
-    if (wasLocal !== this.isLocalDisplayed()) {
-      await this.enqueueHostTransition(() => this.transitionLocalControl());
-    }
+    if (previous !== this.getActiveHostId()) this.hostsChanged();
     if (!result.ok) return result;
     return { ...result, snapshot: this.getHostsSnapshot() };
   }
@@ -929,9 +1022,24 @@ export class AnyProjectsDesktopShell {
   async selectHost(hostId: string): Promise<DesktopHostMutationResult> {
     if (hostId === LOCAL_DESKTOP_HOST_ID && !this.connections)
       return { ok: true, hostId, snapshot: this.getHostsSnapshot() };
-    const result = await this.mutateHost((manager) => manager.selectHost(hostId));
-    if (result.ok) this.hostsChanged();
-    return result;
+    return this.mutateHost((manager) => manager.selectHost(hostId));
+  }
+
+  async selectConnectedHost(
+    hostId: string,
+    connectionGen: number,
+  ): Promise<DesktopHostMutationResult> {
+    if (hostId === LOCAL_DESKTOP_HOST_ID) {
+      if (this.stopped || !this.online || this.localGen !== connectionGen) {
+        return {
+          ok: false,
+          code: "invalid_host",
+          message: "Local connection is no longer current.",
+        };
+      }
+      return this.selectHost(LOCAL_DESKTOP_HOST_ID);
+    }
+    return this.mutateHost((manager) => manager.selectConnectedHost(hostId, connectionGen));
   }
 
   connectHost(hostId: string): Promise<DesktopHostMutationResult> {
@@ -946,8 +1054,10 @@ export class AnyProjectsDesktopShell {
     return this.mutateHost((manager) => manager.upsertHost(input));
   }
 
-  removeHost(hostId: string): Promise<DesktopHostMutationResult> {
-    return this.mutateHost((manager) => manager.removeHost(hostId));
+  async removeHost(hostId: string): Promise<DesktopHostMutationResult> {
+    const result = await this.mutateHost((manager) => manager.removeHost(hostId));
+    if (result.ok) this.router.forgetHost(hostId);
+    return result;
   }
 
   async reconnectHost(hostId = this.getActiveHostId()): Promise<DesktopHostMutationResult> {
@@ -962,7 +1072,14 @@ export class AnyProjectsDesktopShell {
   async handleTrayAction(id: TrayActionId): Promise<void> {
     const selectedHostId = parseSelectHostTrayAction(id);
     if (selectedHostId !== null) {
-      await this.selectHost(selectedHostId);
+      const selected = await this.selectHost(selectedHostId);
+      if (
+        !this.stopped &&
+        this.hasRemoteConnections() &&
+        (!this.window || this.window.isDestroyed())
+      )
+        this.openWindow(true);
+      if (selected.code === "connection_limit") this.openHostsManager();
       return;
     }
     switch (id) {
@@ -1039,17 +1156,12 @@ export class AnyProjectsDesktopShell {
       return;
     }
     this.tray?.setStatus(status);
-    const pendingAttention = status.pendingPermissionCount + (status.pendingElicitationCount ?? 0);
-    const nextBadge = pendingAttention > 0 ? String(pendingAttention) : "";
-    if (this.lastDockBadge !== nextBadge) {
-      this.lastDockBadge = nextBadge;
-      this.options.host.app.dock?.setBadge(nextBadge);
-    }
+    this.updateDockBadge();
     if (!wasOnline || !isSameDaemonStatus(previousStatus, status)) {
       this.broadcastStatus();
     }
     const token = this.options.getLocalWsToken?.() ?? null;
-    if (previousPort !== status.wsPort || token !== this.localToken) {
+    if (!wasOnline || previousPort !== status.wsPort || token !== this.localToken) {
       this.localToken = token;
       this.localGen++;
       this.hostsChanged();
@@ -1077,10 +1189,13 @@ export class AnyProjectsDesktopShell {
       DESKTOP_IPC_CHANNELS.setUnsavedDraftState,
       DESKTOP_IPC_CHANNELS.getStatus,
       DESKTOP_IPC_CHANNELS.getLocalWsToken,
+      DESKTOP_IPC_CHANNELS.notifyHostEvent,
+      DESKTOP_IPC_CHANNELS.reportHostAttention,
       DESKTOP_IPC_CHANNELS.getHosts,
       DESKTOP_IPC_CHANNELS.connectHost,
       DESKTOP_IPC_CHANNELS.disconnectHost,
       DESKTOP_IPC_CHANNELS.getHostEndpoint,
+      DESKTOP_IPC_CHANNELS.selectConnectedHost,
       DESKTOP_IPC_CHANNELS.selectHost,
       DESKTOP_IPC_CHANNELS.upsertHost,
       DESKTOP_IPC_CHANNELS.removeHost,
@@ -1141,7 +1256,7 @@ export class AnyProjectsDesktopShell {
   }
 
   private isLocalControlActive(): boolean {
-    return this.isLocalDisplayed();
+    return !this.stopped;
   }
 
   private localEndpoint(): DesktopHostEndpoint {
@@ -1163,7 +1278,15 @@ export class AnyProjectsDesktopShell {
   private hostsChanged(): void {
     if (this.stopped) return;
     this.hostSnapshotSeq++;
-    this.syncTrayHostSwitcher();
+    if (this.hasRemoteConnections()) this.clearHiddenWindowUnloadTimer();
+    else if (
+      this.window &&
+      !this.window.isDestroyed() &&
+      this.window.isVisible?.() === false &&
+      this.hiddenWindowUnloadTimer === undefined
+    )
+      this.scheduleHiddenWindowUnload(this.window);
+    this.updateDockBadge();
     this.broadcastHosts();
   }
 
@@ -1178,27 +1301,80 @@ export class AnyProjectsDesktopShell {
 
   private async transitionLocalControl(): Promise<void> {
     if (this.stopped) return;
-    if (this.isLocalControlActive()) {
-      if (this.status) this.tray?.setStatus(this.status);
-      await this.ensureDaemon();
-      if (this.stopped || !this.isLocalControlActive()) return;
-      this.wakeReconnect?.();
-      this.startLocalConnectLoop();
-      this.hostsChanged();
-      return;
+    await this.ensureDaemon();
+    if (this.stopped) return;
+    this.wakeReconnect?.();
+    this.startLocalConnectLoop();
+    this.localGen++;
+    this.hostsChanged();
+  }
+
+  private hasRemoteConnections(): boolean {
+    return (this.connections?.list().length ?? 0) > 0;
+  }
+
+  private multipleConnected(): boolean {
+    return (
+      (this.connections?.list().filter((c) => c.phase === "ready").length ?? 0) +
+        Number(this.online) >=
+      2
+    );
+  }
+
+  private localAttention(): DesktopHostAttention {
+    return {
+      hostId: LOCAL_DESKTOP_HOST_ID,
+      connectionGen: this.localGen,
+      pendingApprovals: this.online ? (this.status?.pendingPermissionCount ?? 0) : 0,
+      pendingQuestions: this.online ? (this.status?.pendingElicitationCount ?? 0) : 0,
+    };
+  }
+
+  private updateDockBadge(): void {
+    const local = this.localAttention();
+    let total = local.pendingApprovals + local.pendingQuestions;
+    for (const [id, value] of this.remoteAttention) {
+      if (this.getHostEndpoint(id)?.connectionGen !== value.connectionGen)
+        this.remoteAttention.delete(id);
+      else total += value.pendingApprovals + value.pendingQuestions;
     }
-    await this.stopLocalConnectLoop();
-    if (!this.stopped && !this.isLocalControlActive() && this.lastDockBadge !== "") {
-      this.lastDockBadge = "";
-      this.options.host.app.dock?.setBadge("");
+    const badge = total > 0 ? String(total) : "";
+    if (this.lastDockBadge !== badge) {
+      this.lastDockBadge = badge;
+      this.options.host.app.dock?.setBadge(badge);
     }
+    this.syncTrayHostSwitcher();
+  }
+
+  private receiveHostReport(raw: unknown, notification: boolean): DesktopActionResult {
+    const payload = hostPayload(raw);
+    if (!payload) return { ok: false };
+    const endpoint = this.getHostEndpoint(payload.hostId);
+    if (!endpoint || endpoint.connectionGen !== payload.connectionGen) return { ok: false };
+    if ("eventId" in payload) {
+      if (!notification) return { ok: false };
+      this.router.routeHostEvent(payload, {
+        hostName: endpoint.hostName,
+        showHost: this.multipleConnected(),
+      });
+    } else {
+      if (notification) return { ok: false };
+      this.remoteAttention.set(payload.hostId, payload);
+      this.updateDockBadge();
+    }
+    return { ok: true };
   }
 
   private syncTrayHostSwitcher(): void {
     if (!this.tray || !this.hostStore) {
       return;
     }
-    this.tray.setHostSwitcher(buildTrayHostSwitcher(this.getHostsSnapshot()));
+    this.tray.setHostSwitcher(
+      buildTrayHostSwitcher(
+        this.getHostsSnapshot(),
+        new Map(this.remoteAttention).set(LOCAL_DESKTOP_HOST_ID, this.localAttention()),
+      ),
+    );
   }
 
   private broadcastHosts(): void {
@@ -1235,6 +1411,7 @@ export class AnyProjectsDesktopShell {
     if (this.isLocalControlActive()) {
       this.tray?.setOffline(reason);
       if (wasOnline) {
+        this.hostsChanged();
         this.broadcastStatus();
       }
     }
@@ -1271,6 +1448,7 @@ export class AnyProjectsDesktopShell {
   private navigateTo(target: NotificationNavigationTarget): void {
     this.openWindow();
     const request: DesktopNavigateRequest = {
+      hostId: target.hostId,
       projectId: target.projectId,
       threadId: target.threadId,
       notificationId: target.eventId,
@@ -1339,6 +1517,12 @@ export class AnyProjectsDesktopShell {
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getHostEndpoint, (_event, id) =>
       typeof id === "string" ? this.getHostEndpoint(id) : null,
     );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.notifyHostEvent, (_, payload) =>
+      this.receiveHostReport(payload, true),
+    );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.reportHostAttention, (_, payload) =>
+      this.receiveHostReport(payload, false),
+    );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getHosts, () => this.getHostsSnapshot());
     for (const action of ["selectHost", "connectHost", "disconnectHost", "removeHost"] as const) {
       ipcMain.handle(DESKTOP_IPC_CHANNELS[action], (_event, id) =>
@@ -1347,6 +1531,11 @@ export class AnyProjectsDesktopShell {
           : { ok: false, code: "invalid_host", message: "Invalid host ID." },
       );
     }
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.selectConnectedHost, (_event, id, gen) =>
+      typeof id === "string" && typeof gen === "number" && Number.isSafeInteger(gen) && gen >= 0
+        ? this.selectConnectedHost(id, gen)
+        : { ok: false, code: "invalid_host", message: "Invalid host or connection generation." },
+    );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.upsertHost, (_event, input) =>
       typeof input === "object" && input !== null
         ? this.upsertHost(input as UpsertDesktopHostInput)

@@ -44,6 +44,8 @@ Use a few hundred lines of C or Rust in a macOS universal binary to avoid tens o
 4. Pass the `ANYPROJECTS_THREAD_ID` and `ANYPROJECTS_PROCESS_SCOPE` environment variables to each agent and its descendants. This lets the reaper identify and clean up grandchildren even if they call `setsid()` to start a separate process group. Compute `ANYPROJECTS_PROCESS_SCOPE` as the SHA-256 hash of the data directory’s canonical path (`realpath`). Restarting through a symlink or another alias for the same directory yields the same scope, while distinct data directories keep identical thread IDs in separate scopes.
 
 ### 1.2 Runtime, PATH and updates
+
+Desktop keeps local control and notifications active while displaying a remote. A local startup failure leaves the remote view available. While any remote is connected, connecting or in error, Desktop suspends the three-minute hidden window unload and automatic update installation. Update notices and manual installation remain available. A tunnel releases its slot after exit.
 * **Server runtime** — Run the bundled Electron binary with `ELECTRON_RUN_AS_NODE=1` for `apps/server`. This avoids Node version mismatches, dual ABI builds and signing problems for `better-sqlite3`.
 * **Login shell PATH** — Given the minimal `PATH` under `launchd`, capture the default login shell environment once at daemon startup (`$SHELL -lic 'env -0'`) to find all four CLIs under `~/.local/bin`, `mise` or `homebrew`.
 * **Drain updates** — Pause new turns, wait for current turns to finish or for explicit user interruption, shut down gracefully, replace binaries and restart. Never force active turns to disconnect.

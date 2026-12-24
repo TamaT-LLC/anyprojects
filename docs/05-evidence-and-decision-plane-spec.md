@@ -270,6 +270,9 @@ sequenceDiagram
 
 ## 4. Decision Queue と意思決定の認知圧縮（Phase 7 → Phase 7.5）
 
+Desktop の「他のホスト」は承認待ち、質問、失敗、Worker 完了の順に各ホストの最優先項目を示し、同順位では新しい項目を優先する。再起動による中断は失敗として扱う。入力待ちとブロック中は一覧にだけ表示する。未購読プロジェクトの Decision、failover、Compare 完了は初版の監視対象外とする。
+未読込のプロジェクトでは、信頼されていない（`untrusted`）承認依頼も通常の承認通知と同じ見出しで表示する。
+
 ### 4.1 単一 `Decision` ドメインモデルとリモート認可境界（Phase 7）
 
 Inbox・Permission Tray・Failover バナー・Arena 選択・Context Proposal に分散していた人間の判断要求を、単一の `Decision` プロジェクションに統合する。未所属チャット（`CHAT_SCOPE = "@chats"`, DB 上 `project_id IS NULL`）の `Permission` も `threadId` 紐づけで同一テーブルに格納する。
