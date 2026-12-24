@@ -409,6 +409,7 @@ export interface ProjectThreadSummary {
   readonly worktreeBranch?: string | null;
   readonly pendingPermissionCount: number;
   readonly pendingElicitationCount?: number;
+  readonly pendingPrivilegedCount?: number;
   readonly conflictCount: number;
   readonly interruptedByRestart?: boolean;
   readonly updatedAt: number;

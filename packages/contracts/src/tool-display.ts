@@ -623,14 +623,46 @@ function toolOutputText(value: unknown, depth = 0): string {
   }
 }
 
+const assignmentPrefix =
+  /(?<![\w.-])(?:--([\w-]+)(?:[ \t]*=[ \t]*|[ \t]+)|([\w.-]+)["']?[ \t]*[:=][ \t]*)/g;
+
+// 破棄行では引用符の対応を仮定せず、値の内側に見える候補も検査する。
+export function hasQuotedSecret(text: string): boolean {
+  for (const match of text.matchAll(assignmentPrefix)) {
+    const quote = text[match.index + match[0].length];
+    if ((quote === '"' || quote === "'") && isSecretField(match[1] ?? match[2] ?? "")) return true;
+  }
+  return false;
+}
+
+// 行単位の出力でも maskAssignments と同じ秘密フィールドを追跡する。
+export function unclosedSecretQuote(text: string, open?: "'" | '"'): "'" | '"' | undefined {
+  let cursor = 0;
+  function consume(quote: string) {
+    while (cursor < text.length) {
+      const char = text[cursor++];
+      if (char === "\\") cursor++;
+      else if (char === quote) return true;
+    }
+    return false;
+  }
+  if (open && !consume(open)) return open;
+  for (const match of text.matchAll(assignmentPrefix)) {
+    if (match.index < cursor) continue;
+    const start = match.index + match[0].length;
+    const quote = text[start];
+    if ((quote !== '"' && quote !== "'") || !isSecretField(match[1] ?? match[2] ?? "")) continue;
+    cursor = start + 1;
+    if (!consume(quote)) return quote;
+  }
+}
+
 // 値を先に読み飛ばすと、非機密の引数やログの中にある --token 等を見落とす。
 function maskAssignments(text: string): string {
-  const prefix =
-    /(?<![\w.-])(?:--([\w-]+)(?:[ \t]*=[ \t]*|[ \t]+)|([\w.-]+)["']?[ \t]*[:=][ \t]*)/g;
   const value = /"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s"',;&}]+/y;
   let result = "";
   let cursor = 0;
-  for (const match of text.matchAll(prefix)) {
+  for (const match of text.matchAll(assignmentPrefix)) {
     if (match.index < cursor || !isSecretField(match[1] ?? match[2] ?? "")) continue;
     const start = match.index + match[0].length;
     value.lastIndex = start;
@@ -644,7 +676,7 @@ function maskAssignments(text: string): string {
 }
 
 // 途中で切った資格情報が末尾に残らないよう、必ず省略前に処理する。
-function cleanToolOutput(text: string): string {
+export function cleanToolOutput(text: string): string {
   const cleaned = text
     .replace(ANSI_OSC, "")
     .replace(ANSI_CSI, "")

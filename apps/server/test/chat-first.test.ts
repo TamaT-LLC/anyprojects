@@ -613,11 +613,13 @@ describe("所属が任意のチャット", () => {
         .map((t) => t.name)
         .sort(),
     ).toEqual([
+      "get_privileged_command_result",
       "git_summary",
       "list_workers",
       "present_html",
       "present_interactive",
       "read_shared_context",
+      "request_privileged_command",
     ]);
   });
 
@@ -919,7 +921,7 @@ it.each([13, 14])("v%i から添付列を冪等に移行する", (version) => {
   db.close();
   for (let i = 0; i < 2; i++) {
     const next = open(dir).db;
-    expect(next.writer.pragma("user_version", { simple: true })).toBe(19);
+    expect(next.writer.pragma("user_version", { simple: true })).toBe(20);
     expect(next.writer.prepare("SELECT attachments_json FROM messages").all()).toEqual([]);
     next.close();
   }

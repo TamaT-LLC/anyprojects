@@ -21,6 +21,7 @@ import { build } from "esbuild";
 export const REQUIRED_ACP_BINS = ["claude-agent-acp", "codex-acp"];
 export const DESKTOP_BUNDLE_FILES = [
   "server/cli.js",
+  "server/askpass-cli.js",
   "server/bridge-cli.js",
   "desktop/main.js",
   "desktop/preload.cjs",
@@ -283,6 +284,7 @@ export async function bundleDesktop(dir, rootDir = process.cwd()) {
     entryPoints: {
       "desktop/main": "apps/desktop/src/electron-main.ts",
       "server/cli": "apps/server/src/cli.ts",
+      "server/askpass-cli": "apps/mcp-bridge/src/askpass-cli.ts",
       "server/bridge-cli": "apps/mcp-bridge/src/bridge-cli.ts",
     },
     outdir: dir,
@@ -316,7 +318,10 @@ export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
   if (platform === "win32") {
     copy("apps/mcp-bridge/native-bin/process-shim.exe", "native-bin/process-shim.exe");
     copy(path.join(tmp, "anyprojects-daemon-host.exe"), "native-bin/anyprojects-daemon-host.exe");
-  } else copy("apps/mcp-bridge/native-bin/process-shim", "native-bin/process-shim");
+  } else {
+    copy("apps/mcp-bridge/native-bin/process-shim", "native-bin/process-shim");
+    if (platform === "darwin") copy("apps/mcp-bridge/native-bin/peer-pid", "native-bin/peer-pid");
+  }
   for (const file of ["package.json", "LICENSE", "lib"]) {
     copy("node_modules/electron-sqlite/" + file, "node_modules/better-sqlite3/" + file);
   }
@@ -330,6 +335,7 @@ export async function stageDesktop(run, tmp, dir, platform, sqliteBinary) {
   const version = process.env.RELEASE_VERSION?.trim() || pkgVersion;
   await bundleDesktop(dir, process.cwd());
   const hash = createHash("sha256");
+  if (platform === "darwin") hash.update(readFileSync("apps/mcp-bridge/native/peer-pid.c")).update("\0");
   if (platform === "linux") hash.update(version).update("\0").update(process.arch).update("\0");
   if (platform === "win32") {
     for (const value of [platform, version, process.arch]) hash.update(value).update("\0");

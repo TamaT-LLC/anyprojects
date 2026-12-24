@@ -59,6 +59,7 @@ import type {
 } from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
 import type { MediaArtifact } from "./media.js";
+import type { PrivilegedCommandFailure, PrivilegedCommandRequest } from "./privileged-command.js";
 import type { RemoteScope } from "./remote.js";
 import type {
   ModelFamily,
@@ -1222,7 +1223,35 @@ export interface RequestWorkspaceVerificationApprovalCommand {
   readonly startedAt?: number;
 }
 
+export type PrivilegedCommand = { readonly operationId: string; readonly projectId: string } & (
+  | ({
+      type: "RequestPrivilegedCommand";
+      threadId: string;
+      hostId: string;
+      requestDigest: string;
+    } & PrivilegedCommandRequest)
+  | { type: "ResolvePrivilegedCommand"; decision: "approved" | "denied"; requestDigest: string }
+  | { type: "StartPrivilegedCommand" }
+  | {
+      type: "FinishPrivilegedCommand";
+      exitCode: number | null;
+      failure?: "authentication_failed" | "askpass_protocol_error";
+    }
+  | { type: "CancelPrivilegedCommand" }
+  | {
+      type: "ExpirePrivilegedCommand";
+      stage: "approval" | "secret";
+      reason: "timeout" | "daemon_restart";
+    }
+  | {
+      type: "InterruptPrivilegedCommand";
+      outcome: "not_started" | "unknown";
+      failure: PrivilegedCommandFailure;
+    }
+);
+
 export type Command =
+  | PrivilegedCommand
   | StartChatCommand
   | MoveChatCommand
   | TrashPastArenasCommand

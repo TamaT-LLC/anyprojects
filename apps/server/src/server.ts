@@ -85,6 +85,7 @@ import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import type { ChildProcessSpawner } from "./runtime/managed-child.js";
 import { createModelCatalog, withSessionModels } from "./runtime/model-catalog.js";
+import { PrivilegedCommandService } from "./runtime/privileged-command.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
 import { loadOrCreateControlSecret } from "./security/control-secret.js";
@@ -450,6 +451,7 @@ export async function startAnyProjectsServer(
     ...(options.crashLoopThreshold !== undefined ? { threshold: options.crashLoopThreshold } : {}),
   });
 
+  let privilegedCommands: PrivilegedCommandService | undefined;
   let engineLogin: EngineLoginService | undefined;
   const runtimeRefs: {
     fileLock: FileLockHandle | null;
@@ -918,7 +920,16 @@ export async function startAnyProjectsServer(
             : {}),
           ...(options.pushFetch !== undefined ? { fetchFn: options.pushFetch } : {}),
         });
+        // C2a は復旧と終了管理だけを有効にし、MCP と WS には公開しない。
+        privilegedCommands = new PrivilegedCommandService({
+          queue: commandQueue,
+          isSafeMode: () => safeMode.active,
+          db: mainDb,
+          dataDir,
+          hostId: hostIdentity.hostId,
+        });
         const daemonLifecycle: DaemonLifecycle = new DaemonLifecycle({
+          privilegedCommands,
           reviewGuides,
           commandQueue,
           notifications: notificationHub,
@@ -1373,7 +1384,11 @@ export async function startAnyProjectsServer(
 
     const stop = async (mode: "shutdown" | "crash"): Promise<void> => {
       if (mode === "shutdown") finalDaemonLifecycle.markShuttingDown();
-      await Promise.all([finalDaemonLifecycle.interruptReviewGuides(), engineLogin?.shutdown()]);
+      await Promise.all([
+        finalDaemonLifecycle.interruptReviewGuides(),
+        engineLogin?.shutdown(),
+        privilegedCommands?.shutdown(mode === "crash"),
+      ]);
       await adapterUpdater?.shutdown();
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
@@ -1461,6 +1476,7 @@ export async function startAnyProjectsServer(
     await runtimeRefs.subscriptionRunner?.stop().catch(() => undefined);
     runtimeRefs.reminderScheduler?.close();
     runtimeRefs.inboxScheduler?.close();
+    await privilegedCommands?.shutdown().catch(() => undefined);
     await engineLogin?.shutdown().catch(() => undefined);
     await runtimeRefs.sessionManager?.gracefulShutdown().catch(() => undefined);
     await runtimeRefs.controlSocketServer?.close().catch(() => undefined);

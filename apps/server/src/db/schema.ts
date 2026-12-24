@@ -563,6 +563,15 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS privileged_commands (
+ operation_id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL,
+ thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+ status TEXT NOT NULL CHECK(status IN ('awaiting_approval','approved','denied','started','finished','cancelled','expired','interrupted')),
+ summary_json TEXT NOT NULL,
+ stdout_summary TEXT,
+ stderr_summary TEXT
+);
 CREATE TABLE IF NOT EXISTS permissions (
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -888,6 +897,8 @@ CREATE INDEX IF NOT EXISTS idx_turns_inflight
   ON turns(started_at) WHERE status IN ('requested', 'dispatched', 'streaming');
 CREATE INDEX IF NOT EXISTS idx_tool_calls_thread_ord
   ON tool_calls(thread_id, ordinal);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_privileged_commands_active ON privileged_commands(thread_id)
+ WHERE status IN ('awaiting_approval','approved','started');
 CREATE INDEX IF NOT EXISTS idx_permissions_thread_created
   ON permissions(thread_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_permissions_pending_thread
@@ -961,7 +972,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                     'repository_verification_specs', 'verification_runs', 'review_verdicts',
                     'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
                     'integration_trains', 'workspace_verification_runs', 'media_artifacts',
-                    'elicitations','shared_context_curations','pr_review_guides','surface_drafts'
+                    'elicitations','shared_context_curations','pr_review_guides','surface_drafts','privileged_commands'
                   )) +
                  (SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'

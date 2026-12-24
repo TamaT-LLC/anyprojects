@@ -38,6 +38,8 @@ import {
   isSurfaceSubmission,
   isTrashExpired,
   isValidCronExpression,
+  isValidPrivilegedArgv,
+  isValidPrivilegedReason,
   LIBRARY_NAME_MAX_LENGTH,
   type LibraryState,
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
@@ -49,6 +51,9 @@ import {
   type OutboxEffect,
   type Permission,
   type PermissionEnvelope,
+  type PrivilegedCommand,
+  type PrivilegedCommandEvent,
+  type PrivilegedCommandSummary,
   type Project,
   type ProjectRepository,
   type ProofMode,
@@ -197,6 +202,7 @@ export interface OrchestratorState {
   readonly turns: Readonly<Record<string, Turn>>;
   readonly messages: Readonly<Record<string, MessageItem>>;
   readonly toolCalls: Readonly<Record<string, ToolCallItem>>;
+  readonly privilegedCommands: Readonly<Record<string, PrivilegedCommandSummary>>;
   readonly permissions: Readonly<Record<string, Permission>>;
   readonly elicitations: Readonly<Record<string, Elicitation>>;
   readonly worktrees: Readonly<Record<string, ThreadWorktreeInfo>>;
@@ -961,6 +967,7 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     turns: {},
     messages: {},
     toolCalls: {},
+    privilegedCommands: {},
     permissions: {},
     elicitations: {},
     worktrees: {},
@@ -2076,6 +2083,7 @@ function applyEventsToState(
   let messagesCloned = false;
   let toolCalls = state.toolCalls;
   let toolCallsCloned = false;
+  let privilegedCommands = state.privilegedCommands;
   let permissions = state.permissions;
   let permissionsCloned = false;
   let elicitations = state.elicitations;
@@ -3332,6 +3340,26 @@ function applyEventsToState(
         break;
       }
 
+      case "PrivilegedCommandRequested":
+      case "PrivilegedCommandResolved":
+      case "PrivilegedCommandStarted":
+      case "PrivilegedCommandFinished":
+      case "PrivilegedCommandCancelled":
+      case "PrivilegedCommandExpired":
+      case "PrivilegedCommandInterrupted": {
+        const item = event.payload.command;
+        const active = { ...privilegedCommands };
+        if (
+          item.status === "awaiting_approval" ||
+          item.status === "approved" ||
+          item.status === "started"
+        )
+          active[item.operationId] = item;
+        else delete active[item.operationId];
+        changed = true;
+        privilegedCommands = active;
+        break;
+      }
       case "PermissionRequested": {
         const { permission } = event.payload;
         mutPermissions()[permission.id] = permission;
@@ -4259,6 +4287,7 @@ function applyEventsToState(
     turns,
     messages,
     toolCalls,
+    privilegedCommands,
     permissions,
     elicitations,
     worktrees,
@@ -7040,6 +7069,168 @@ function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
   }
 }
 
+function privilegedEvent(
+  state: OrchestratorState,
+  cmd: PrivilegedCommand,
+  ctx: DecisionContext,
+): PrivilegedCommandEvent {
+  const { operationId, projectId } = cmd;
+  const current = state.privilegedCommands[operationId];
+  const base = {
+    eventId: ctx.nextId(),
+    projectId,
+    repoId: null,
+    aggregateKind: "thread" as const,
+    aggregateId: cmd.type === "RequestPrivilegedCommand" ? cmd.threadId : (current?.threadId ?? ""),
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+  };
+  const invalid = (code = "invalid_input"): never => {
+    throw new OrchestratorError("INVALID_STATE", code);
+  };
+  const entries = Object.values(state.privilegedCommands);
+  if (cmd.type === "RequestPrivilegedCommand") {
+    const { threadId, hostId, argv, cwd, reason, requestDigest, mutableInputs } = cmd;
+    const thread = state.threads[threadId];
+    if (
+      !thread ||
+      thread.projectId !== projectId ||
+      projectId === CHAT_SCOPE ||
+      thread.role === "coordinator" ||
+      thread.readOnly ||
+      thread.status === "archived" ||
+      thread.routing?.slot === "review" ||
+      thread.routing?.slot === "explore" ||
+      resolveThreadTrustLevel(state, threadId) !== "trusted"
+    )
+      return invalid("forbidden");
+    if (
+      !isValidPrivilegedArgv(argv) ||
+      !isValidPrivilegedReason(reason) ||
+      !cwd.startsWith("/") ||
+      !/^[a-f0-9]{64}$/.test(requestDigest) ||
+      current
+    )
+      return invalid();
+    if (entries.some((c) => c.threadId === threadId)) return invalid("thread_busy");
+    if (entries.filter((c) => c.hostId === hostId && c.status === "awaiting_approval").length >= 8)
+      return invalid("limit_reached");
+    return {
+      ...base,
+      eventType: "PrivilegedCommandRequested",
+      payload: {
+        command: {
+          operationId,
+          projectId,
+          hostId,
+          threadId,
+          argv,
+          cwd,
+          reason,
+          requestDigest,
+          mutableInputs,
+          createdAt: ctx.now,
+          updatedAt: ctx.now,
+          approvalExpiresAt: ctx.now + 600000,
+          status: "awaiting_approval",
+          outcome: "not_started",
+          commandMayHaveRun: false,
+        },
+      },
+    };
+  }
+  if (!current || current.projectId !== projectId) return invalid();
+  const item = { ...current, updatedAt: ctx.now };
+  const pending = item.status === "awaiting_approval";
+  switch (cmd.type) {
+    case "ResolvePrivilegedCommand":
+      if (!pending || cmd.requestDigest !== item.requestDigest) return invalid();
+      if (ctx.now >= item.approvalExpiresAt) return invalid("expired");
+      if (
+        cmd.decision === "approved" &&
+        entries.some((c) => c.hostId === item.hostId && c.status !== "awaiting_approval")
+      )
+        return invalid("limit_reached");
+      return {
+        ...base,
+        eventType: "PrivilegedCommandResolved",
+        payload: { command: { ...item, status: cmd.decision } },
+      };
+    case "StartPrivilegedCommand":
+      if (item.status !== "approved") return invalid();
+      return {
+        ...base,
+        eventType: "PrivilegedCommandStarted",
+        payload: {
+          command: { ...item, status: "started", outcome: "unknown", commandMayHaveRun: true },
+        },
+      };
+    case "FinishPrivilegedCommand":
+      if (item.status !== "started") return invalid();
+      return {
+        ...base,
+        eventType: "PrivilegedCommandFinished",
+        payload: {
+          command: {
+            ...item,
+            status: "finished",
+            exitCode: cmd.exitCode,
+            ...(cmd.failure
+              ? { failure: cmd.failure, outcome: "not_started", commandMayHaveRun: false }
+              : { outcome: "completed" }),
+          },
+        },
+      };
+    case "CancelPrivilegedCommand":
+      return {
+        ...base,
+        eventType: "PrivilegedCommandCancelled",
+        payload: {
+          command: {
+            ...item,
+            status: "cancelled",
+            outcome: "not_started",
+            commandMayHaveRun: false,
+            failure: "cancelled",
+          },
+        },
+      };
+    case "ExpirePrivilegedCommand":
+      if (cmd.stage === "approval" ? !pending : item.status !== "started") return invalid();
+      return {
+        ...base,
+        eventType: "PrivilegedCommandExpired",
+        payload: {
+          stage: cmd.stage,
+          reason: cmd.reason,
+          command: {
+            ...item,
+            status: "expired",
+            failure: "expired",
+            outcome: "not_started",
+            commandMayHaveRun: false,
+          },
+        },
+      };
+    case "InterruptPrivilegedCommand":
+      if (pending || (cmd.outcome === "unknown" && item.status !== "started")) return invalid();
+      return {
+        ...base,
+        eventType: "PrivilegedCommandInterrupted",
+        payload: {
+          command: {
+            ...item,
+            status: "interrupted",
+            outcome: cmd.outcome,
+            commandMayHaveRun: cmd.outcome === "unknown",
+            failure: cmd.failure,
+          },
+        },
+      };
+  }
+}
+
 /**
  * Strictly pure Orchestrator decision function: no I/O, no timers, no SQLite, no Git.
  */
@@ -8431,6 +8622,14 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "RequestPrivilegedCommand":
+    case "ResolvePrivilegedCommand":
+    case "StartPrivilegedCommand":
+    case "FinishPrivilegedCommand":
+    case "CancelPrivilegedCommand":
+    case "ExpirePrivilegedCommand":
+    case "InterruptPrivilegedCommand":
+      return finalizeDecision(state, [privilegedEvent(state, command, ctx)], []);
     case "RequestPermission": {
       const turn = state.turns[command.turnId];
       if (!turn || turn.threadId !== command.threadId) {

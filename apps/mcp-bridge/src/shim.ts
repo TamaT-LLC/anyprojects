@@ -22,6 +22,7 @@ export interface ProcessIdentity {
 }
 
 export interface SpawnWithShimOptions {
+  readonly stdinMode?: "pipe" | "ignore";
   readonly command: string;
   readonly args?: readonly string[] | undefined;
   readonly cwd?: string | undefined;
@@ -39,9 +40,9 @@ export interface ShimmedProcessExit {
   readonly signal: NodeJS.Signals | null;
 }
 
-export interface ShimmedProcess extends ProcessIdentity {
+export interface ShimmedProcess<I extends Writable | null = Writable> extends ProcessIdentity {
   /** Underlying process-shim ChildProcess with stdin/stdout/stderr passed through to target. */
-  readonly child: ChildProcessByStdio<Writable, Readable, Readable>;
+  readonly child: ChildProcessByStdio<I, Readable, Readable>;
   /** Write end of the lifeline pipe (fd 3 in process-shim). Closing triggers process group cleanup. */
   readonly lifeline: Writable;
   /** Resolves when process-shim exits. */
@@ -136,7 +137,14 @@ export async function getProcessStartTime(pid: number, shimPath?: string): Promi
  * - Isolates the target and all descendants in a dedicated session/pgid (`pgid === pid`).
  * - Passes stdin/stdout/stderr through transparently for ACP JSON-RPC framing.
  */
-export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
+export function spawnWithShim(
+  options: SpawnWithShimOptions & { stdinMode: "ignore" },
+): ShimmedProcess<null>;
+export function spawnWithShim(
+  options: SpawnWithShimOptions & { stdinMode?: "pipe" },
+): ShimmedProcess;
+export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess<Writable | null>;
+export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess<Writable | null> {
   if (!options.threadId || options.threadId.trim().length === 0) {
     throw new Error("spawnWithShim requires a non-empty threadId");
   }
@@ -167,12 +175,12 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
     env,
     windowsHide: true,
     detached: false,
-    stdio: ["pipe", "pipe", "pipe", "pipe"],
+    stdio: [options.stdinMode ?? "pipe", "pipe", "pipe", "pipe"],
   });
 
   if (
     rawChild.pid === undefined ||
-    rawChild.stdin === null ||
+    (options.stdinMode !== "ignore" && rawChild.stdin === null) ||
     rawChild.stdout === null ||
     rawChild.stderr === null
   ) {
@@ -190,7 +198,7 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
     // Expected if process-shim exits before closeLifeline() is called.
   });
 
-  const child = rawChild as ChildProcessByStdio<Writable, Readable, Readable>;
+  const child = rawChild as ChildProcessByStdio<Writable | null, Readable, Readable>;
   const pid = rawChild.pid;
   const pgid = pid;
   const startTime = getProcessStartTimeSync(pid, shimPath);
@@ -240,7 +248,12 @@ export function spawnWithShim(options: SpawnWithShimOptions): ShimmedProcess {
     if (hasExited) {
       return exited;
     }
-    if (process.platform === "win32" && !child.stdin.destroyed && !child.stdin.writableEnded) {
+    if (
+      process.platform === "win32" &&
+      child.stdin &&
+      !child.stdin.destroyed &&
+      !child.stdin.writableEnded
+    ) {
       // Windows では SIGTERM の代わりに ACP の標準入力を閉じて終了を促す。
       child.stdin.once("error", () => undefined);
       child.stdin.end();

@@ -779,7 +779,48 @@ export const ATTACH_ARTIFACT_TOOL: McpToolDefinition = {
   },
 };
 
+export const REQUEST_PRIVILEGED_COMMAND_TOOL: McpToolDefinition = {
+  name: "request_privileged_command",
+  description:
+    "Request one privileged command for human approval. Never ask for a password or include secrets in argv, cwd or reason. Poll the returned operationId. Never automatically retry an interrupted command or an unknown outcome.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["argv", "reason"],
+    properties: {
+      argv: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Absolute executable path followed by literal arguments, without sudo, wrappers or a shell.",
+      },
+      cwd: { type: "string", description: "Working directory inside the assigned workspace." },
+      reason: { type: "string", description: "Explain why this operation requires privileges." },
+    },
+  },
+};
+export const GET_PRIVILEGED_COMMAND_RESULT_TOOL: McpToolDefinition = {
+  name: "get_privileged_command_result",
+  description:
+    "Read the status and bounded output of this thread's request. Never automatically retry an interrupted command or an unknown outcome.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["operationId"],
+    properties: {
+      operationId: { type: "string", description: "ID returned when requesting the command." },
+      waitMs: {
+        type: "integer",
+        minimum: 0,
+        maximum: 8000,
+        description: "Maximum time to wait in milliseconds.",
+      },
+    },
+  },
+};
 export const WORKER_TOOLS: readonly McpToolDefinition[] = [
+  REQUEST_PRIVILEGED_COMMAND_TOOL,
+  GET_PRIVILEGED_COMMAND_RESULT_TOOL,
   {
     name: "finish",
     description:
@@ -896,6 +937,8 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
 export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
   ...WORKER_TOOLS.filter(
     (tool) =>
+      tool !== REQUEST_PRIVILEGED_COMMAND_TOOL &&
+      tool !== GET_PRIVILEGED_COMMAND_RESULT_TOOL &&
       tool !== ATTACH_ARTIFACT_TOOL &&
       tool !== PRESENT_HTML_TOOL &&
       tool !== PRESENT_INTERACTIVE_TOOL,
@@ -908,6 +951,9 @@ export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
 ] as const;
 
 export const COORDINATOR_TOOL_NAMES: readonly string[] = COORDINATOR_TOOLS.map((tool) => tool.name);
+const EXPLORE_TOOLS = WORKER_TOOLS.filter(
+  (t) => t !== REQUEST_PRIVILEGED_COMMAND_TOOL && t !== GET_PRIVILEGED_COMMAND_RESULT_TOOL,
+);
 export const WORKER_TOOL_NAMES: readonly string[] = WORKER_TOOLS.map((tool) => tool.name);
 export const REVIEW_WORKER_TOOL_NAMES: readonly string[] = REVIEW_WORKER_TOOLS.map(
   (tool) => tool.name,
@@ -949,15 +995,19 @@ const REVIEW_WORKER_INSTRUCTIONS = [
 ].join("\n");
 
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。
-const CHAT_TOOLS = COORDINATOR_TOOLS.filter((tool) =>
-  [
-    "list_workers",
-    "git_summary",
-    "read_shared_context",
-    "present_html",
-    "present_interactive",
-  ].includes(tool.name),
-);
+const CHAT_TOOLS = [
+  REQUEST_PRIVILEGED_COMMAND_TOOL,
+  GET_PRIVILEGED_COMMAND_RESULT_TOOL,
+  ...COORDINATOR_TOOLS.filter((tool) =>
+    [
+      "list_workers",
+      "git_summary",
+      "read_shared_context",
+      "present_html",
+      "present_interactive",
+    ].includes(tool.name),
+  ),
+];
 const CHAT_TOOL_NAME_SET: ReadonlySet<string> = new Set(CHAT_TOOLS.map((tool) => tool.name));
 
 export type McpCatalogRole = ThreadRole | WorkerIntentRole | "unfiled_chat";
@@ -973,6 +1023,8 @@ export function getToolsForRole(
   if (role === "unfiled_chat") return [PRESENT_HTML_TOOL, PRESENT_INTERACTIVE_TOOL];
   if (role === "chat") return CHAT_TOOLS;
   if (role === "coordinator") return COORDINATOR_TOOLS;
+  if (role === "explore" || (role === "worker" && workerIntentRole === "explore"))
+    return EXPLORE_TOOLS;
   return isReviewRole(role, workerIntentRole) ? REVIEW_WORKER_TOOLS : WORKER_TOOLS;
 }
 
@@ -997,6 +1049,8 @@ export function isToolAllowedForRole(
     return toolName === PRESENT_HTML_TOOL.name || toolName === PRESENT_INTERACTIVE_TOOL.name;
   if (role === "chat") return CHAT_TOOL_NAME_SET.has(toolName);
   if (role === "coordinator") return COORDINATOR_TOOL_NAME_SET.has(toolName);
+  if (role === "explore" || (role === "worker" && workerIntentRole === "explore"))
+    return EXPLORE_TOOLS.some((t) => t.name === toolName);
   const names = isReviewRole(role, workerIntentRole)
     ? REVIEW_WORKER_TOOL_NAME_SET
     : WORKER_TOOL_NAME_SET;

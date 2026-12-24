@@ -52,6 +52,12 @@ import type {
   MediaTicketTarget,
 } from "./media.js";
 import type {
+  PrivilegedCommandSummary,
+  PrivilegedRequestFrame,
+  PrivilegedResultFrame,
+  PrivilegedSessionFrame,
+} from "./privileged-command.js";
+import type {
   IssuedDeviceToken,
   PairedDeviceRecord,
   RemoteAuthContext,
@@ -61,6 +67,7 @@ import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
 export type ProjectionOp =
+  | { readonly op: "privilegedCommand.upserted"; readonly command: PrivilegedCommandSummary }
   | { readonly op: "message.started"; readonly item: MessageItem }
   | { readonly op: "message.completed"; readonly id: string; readonly len: number }
   | { readonly op: "message.interrupted"; readonly id: string; readonly text: string }
@@ -194,6 +201,8 @@ export interface SafeModeState {
 }
 
 export interface WorkspaceProjectionSnapshot {
+  readonly privilegedCommands?: readonly PrivilegedCommandSummary[];
+  readonly privilegedCommandsSupported?: boolean;
   /** ローカル画面にだけ返す、Git なしの作業先の親ディレクトリ。 */
   readonly localProjectsPath?: string;
   /** チャットごとの作業先の親ディレクトリ。リモートには送信しない。 */
@@ -347,6 +356,8 @@ export type VerificationReply =
       readonly error?: string;
     };
 export type ServerFrame =
+  | PrivilegedResultFrame
+  | PrivilegedSessionFrame
   | import("./surface.js").SurfaceDraftReply
   | import("./review-guide.js").ReviewGuideFrame
   | ({ readonly t: "engineAuth.result"; readonly requestId: string } & EngineAuthResult)
@@ -516,6 +527,7 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | PrivilegedRequestFrame
   | import("./surface.js").SurfaceDraftRequest
   | import("./review-guide.js").ReviewGuideRequest
   | {

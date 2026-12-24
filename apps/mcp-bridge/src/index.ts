@@ -17,6 +17,7 @@ export {
   CONTROL_SOCKET_ENV,
   type McpBridgeLaunchSpec,
   type ResolveMcpBridgeLaunchSpecOptions,
+  resolveAskpassLaunchSpec,
   resolveMcpBridgeCliPath,
   resolveMcpBridgeLaunchSpec,
 } from "./mcp-bridge.js";
@@ -28,6 +29,7 @@ export {
   ATTACH_ARTIFACT_TOOL,
   COORDINATOR_TOOL_NAMES,
   COORDINATOR_TOOLS,
+  GET_PRIVILEGED_COMMAND_RESULT_TOOL,
   GIT_DIFF_TOOL,
   getServerInstructionsForRole,
   getToolsForRole,
@@ -37,12 +39,14 @@ export {
   type McpToolDefinition,
   type McpToolInputSchema,
   type McpToolPropertySchema,
+  REQUEST_PRIVILEGED_COMMAND_TOOL,
   REVIEW_WORKER_TOOL_NAMES,
   REVIEW_WORKER_TOOLS,
   SUBMIT_REVIEW_TOOL,
   WORKER_TOOL_NAMES,
   WORKER_TOOLS,
 } from "./mcp-catalog.js";
+export { socketPeerPid } from "./peer-pid.js";
 export {
   inspectProcess,
   killProcessTarget,

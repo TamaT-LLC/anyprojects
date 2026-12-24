@@ -56,6 +56,24 @@ try {
       stdio: "inherit",
     });
     chmodSync(tmpOutPath, 0o755);
+    if (process.platform === "darwin") {
+      const peer = path.join(outDir, "peer-pid");
+      const tmp = path.join(outDir, `.peer-pid.${process.pid}.tmp`);
+      try {
+        execFileSync(
+          compiler,
+          ["-O2", "-Wall", "-Wextra", "-o", tmp, path.join(pkgRoot, "native", "peer-pid.c")],
+          {
+            stdio: "inherit",
+          },
+        );
+        chmodSync(tmp, 0o755);
+        renameSync(tmp, peer);
+        console.log(`Built peer-pid -> ${peer}`);
+      } finally {
+        rmSync(tmp, { force: true });
+      }
+    }
   }
   renameSync(tmpOutPath, outPath);
   console.log(`Built process-shim -> ${outPath}`);

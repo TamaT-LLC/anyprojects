@@ -8,6 +8,7 @@ import type {
   DomainEvent,
   Elicitation,
   OutboxEffect,
+  PrivilegedCommandSummary,
   ProjectionOp,
   ProjectRepository,
   TaskItem,
@@ -857,6 +858,9 @@ export class CommandQueue {
   private tail: Promise<void> = Promise.resolve();
   private rejectingExternal = false;
   private readonly listeners = new Set<CommandCommittedListener>();
+  private readonly privilegedProcesses = new Set<
+    Pick<PrivilegedCommandSummary, "threadId" | "projectId" | "hostId">
+  >();
   private readonly adoptingThreads = new Set<string>();
   private readonly activeDecisions = new Set<string>();
   private readonly activeProjectOperations = new Map<string, number>();
@@ -1377,6 +1381,14 @@ export class CommandQueue {
           this.deliveredInboxByTurn.delete(event.payload.turnId);
           break;
         }
+        case "PrivilegedCommandRequested":
+        case "PrivilegedCommandResolved":
+        case "PrivilegedCommandStarted":
+        case "PrivilegedCommandFinished":
+        case "PrivilegedCommandCancelled":
+        case "PrivilegedCommandExpired":
+        case "PrivilegedCommandInterrupted":
+          break;
         case "PermissionRequested": {
           const perm = nextState.permissions[event.payload.permission.id];
           if (perm?.status === "pending") {
@@ -1680,7 +1692,90 @@ export class CommandQueue {
       ),
     };
   }
+  // 強制 drain で結果が確定しても、生存中のプロセスのホストと作業先は解放しない。
+  trackPrivilegedProcess(
+    { threadId, projectId, hostId }: PrivilegedCommandSummary,
+    exited: Promise<unknown>,
+  ) {
+    const lock = { threadId, projectId, hostId };
+    this.privilegedProcesses.add(lock);
+    void exited.then(() => this.privilegedProcesses.delete(lock));
+  }
+
+  private privilegedLocks(state: OrchestratorState) {
+    return [...Object.values(state.privilegedCommands), ...this.privilegedProcesses];
+  }
+
+  private assertArenaAvailable(state: OrchestratorState, arenaId: string) {
+    const arena = state.arenas[arenaId];
+    if (
+      arena &&
+      this.privilegedLocks(state).some((op) => arena.workerThreadIds.includes(op.threadId))
+    )
+      throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
+  }
+
   private assertNoConflictingOperations(command: Command, state: OrchestratorState): void {
+    switch (command.type) {
+      case "ResolvePrivilegedCommand": {
+        if (command.decision === "approved") {
+          const hostId = state.privilegedCommands[command.operationId]?.hostId;
+          for (const lock of this.privilegedProcesses) {
+            if (lock.hostId === hostId) throw new OrchestratorError("THREAD_BUSY", "limit_reached");
+          }
+        }
+        break;
+      }
+      case "RequestPrivilegedCommand": {
+        for (const lock of this.privilegedProcesses) {
+          if (lock.threadId === command.threadId)
+            throw new OrchestratorError("THREAD_BUSY", "thread_busy");
+        }
+        // Git 採用の予約から確定まで、敗者も含めて新規の特権操作を止める。
+        const arenaId = state.threads[command.threadId]?.arenaGroupId;
+        if (
+          arenaId &&
+          state.arenas[arenaId]?.workerThreadIds.some((id) => this.adoptingThreads.has(id))
+        )
+          throw new OrchestratorError("THREAD_BUSY", "thread_busy");
+        break;
+      }
+      case "DiscardArena":
+      case "AdoptArenaWinner":
+      case "FinalizeArenaAdoption":
+        this.assertArenaAvailable(state, command.arenaGroupId);
+        break;
+      case "ResolveDecision": {
+        const decision = state.decisions[command.decisionId];
+        if (decision?.kind !== "adopt") break;
+        const arenaId =
+          state.arenas[decision.sourceRefId]?.id ??
+          (decision.threadId ? state.threads[decision.threadId]?.arenaGroupId : undefined);
+        if (arenaId) this.assertArenaAvailable(state, arenaId);
+        break;
+      }
+    }
+    for (const item of this.privilegedLocks(state)) {
+      if (command.projectId !== item.projectId) continue;
+      const { threadId } = item;
+      if (
+        command.type === "SetPrimaryRepository" ||
+        command.type === "AttachRepository" ||
+        command.type === "DetachRepository" ||
+        (command.type === "ManageLibraryItem" &&
+          ["archive", "trash", "delete"].includes(command.action.kind) &&
+          (command.target.kind === "project" ||
+            (command.target.kind === "arena"
+              ? state.threads[threadId]?.arenaGroupId === command.target.arenaGroupId
+              : command.target.threadId === threadId))) ||
+        ((command.type === "MoveChat" || command.type === "RecordWorktreeRemoved") &&
+          command.threadId === threadId) ||
+        (command.type === "RecordWorktreeCreated" && command.worktree.threadId === threadId) ||
+        (command.type === "ArchiveWorkers" && command.threadIds.includes(threadId))
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
+    }
+
     if (
       command.type === "ManageLibraryItem" &&
       command.target?.kind === "project" &&
@@ -1776,6 +1871,7 @@ export class CommandQueue {
           `Thread ${winnerThreadId} is not a participant of arena ${arena.id}`,
         );
       }
+      this.assertArenaAvailable(this.state, arenaGroupId);
       const activeTurn = this.getActiveTurnForThread(winnerThreadId);
       if (activeTurn) {
         throw new OrchestratorError(
@@ -2095,6 +2191,22 @@ export class CommandQueue {
     ts: number,
     customBeforeCommitHook?: (nextState: OrchestratorState, events: readonly DomainEvent[]) => void,
   ): EventSinkCommitResult {
+    // 内部で別の決定を呼ぶ経路も含め、確定するイベントと効果を最後に照合する。
+    for (const { threadId } of this.privilegedLocks(this.state)) {
+      if (
+        decision.events.some(
+          (event) =>
+            event.eventType === "ThreadStatusChanged" &&
+            event.payload.status === "archived" &&
+            event.payload.threadId === threadId,
+        ) ||
+        decision.outboxEffects.some(
+          (effect) =>
+            effect.effectType === "REMOVE_WORKTREE" && effect.payload.threadId === threadId,
+        )
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
+    }
     let rollbackValidator: (() => void) | undefined;
     const hasValidator = this.beforeCommitValidator !== undefined;
     const needsWorkerPersistence =

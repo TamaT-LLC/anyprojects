@@ -1264,6 +1264,17 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
     }
   }
 
+  static outputHook(db: MainDb, operationId: string, stdout: string, stderr: string) {
+    return () => {
+      const result = db.writer
+        .prepare(
+          "UPDATE privileged_commands SET stdout_summary=?,stderr_summary=? WHERE operation_id=? AND status='finished'",
+        )
+        .run(stdout, stderr, operationId);
+      if (result.changes !== 1) throw new Error("invalid_input");
+    };
+  }
+
   private applyProjectionAndCollectOps(
     event: DomainEvent,
     eventSeq: number,
@@ -1461,6 +1472,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             .run(event.projectId, threadId);
           this.db.writer
             .prepare("UPDATE surface_drafts SET project_id=? WHERE thread_id=?")
+            .run(event.projectId, threadId);
+          this.db.writer
+            .prepare("UPDATE privileged_commands SET project_id = ? WHERE thread_id = ?")
             .run(event.projectId, threadId);
           this.stmtMoveMediaArtifactsProject.run(
             event.projectId === CHAT_SCOPE ? null : event.projectId,
@@ -1793,6 +1807,27 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "PrivilegedCommandRequested":
+      case "PrivilegedCommandResolved":
+      case "PrivilegedCommandStarted":
+      case "PrivilegedCommandFinished":
+      case "PrivilegedCommandCancelled":
+      case "PrivilegedCommandExpired":
+      case "PrivilegedCommandInterrupted": {
+        const { command } = event.payload;
+        this.db.writer
+          .prepare(`INSERT INTO privileged_commands(operation_id,project_id,thread_id,status,summary_json) VALUES(?,?,?,?,?)
+ ON CONFLICT(operation_id) DO UPDATE SET status=excluded.status,summary_json=excluded.summary_json`)
+          .run(
+            command.operationId,
+            command.projectId,
+            command.threadId,
+            command.status,
+            JSON.stringify(command),
+          );
+        ops.push({ op: "privilegedCommand.upserted", command });
+        break;
+      }
       case "PermissionRequested": {
         const { permission } = event.payload;
         this.stmtInsertPermission.run(

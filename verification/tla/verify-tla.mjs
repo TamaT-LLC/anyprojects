@@ -14,6 +14,12 @@ const EXPECTED_OUT_FILES = ["chart.mmd", "report.md"];
 
 const MODELS = [
   {
+    name: "privileged-command-lifecycle",
+    spec: "PrivilegedCommandLifecycle.tla",
+    config: "PrivilegedCommandLifecycle.cfg",
+    view: "PrivilegedCommandLifecycle.view.mjs",
+  },
+  {
     name: "chat-membership",
     spec: "ChatMembership.tla",
     config: "ChatMembership.cfg",
