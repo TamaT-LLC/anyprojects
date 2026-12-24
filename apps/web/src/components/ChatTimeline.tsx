@@ -2851,7 +2851,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
           </Show>
           <NextAction
             next={
-              next()?.kind === "privileged" && (!isMain() || Boolean(currentThreadPrivileged()))
+              next()?.kind === "privileged" &&
+              (!isMain() || next()?.id === currentThreadPrivileged()?.operationId)
                 ? null
                 : next()
             }

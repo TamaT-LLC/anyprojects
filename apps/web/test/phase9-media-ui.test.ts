@@ -1607,33 +1607,41 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       approval.dispose();
     }
 
-    for (const threadId of [thread.id, "other-worker"]) {
-      const command = {
-        threadId,
-        operationId: "privileged-1",
-        status: "awaiting_approval",
-        argv: ["/usr/bin/true"],
-      };
+    const ownCommand = {
+      threadId: thread.id,
+      operationId: "privileged-1",
+      status: "awaiting_approval",
+      argv: ["/usr/bin/true"],
+    };
+    const workerCommand = { ...ownCommand, threadId: "other-worker", operationId: "privileged-2" };
+    for (const commands of [
+      [ownCommand],
+      [workerCommand],
+      [{ ...ownCommand, status: "started" }, workerCommand],
+      [{ ...ownCommand, status: "approved" }, workerCommand],
+      [ownCommand, workerCommand],
+    ]) {
       const coordinator = harness.mountChatTimeline({
         ...baseTimelineProps,
         thread: { ...thread, role: "coordinator" },
         showApprovalNotice: true,
         activity: {
           ...(baseTimelineProps["activity"] as object),
-          privilegedCommands: [command],
-          pendingPrivileged: [command],
+          privilegedCommands: commands,
+          pendingPrivileged: commands.filter((c) => c.status === "awaiting_approval"),
         },
       });
       try {
-        const own = threadId === thread.id;
-        const notices = collectNodes(
-          coordinator.root,
-          (n) => n.props["data-privileged-notice"] === command.operationId,
+        const own = commands.some((c) => c.threadId === thread.id);
+        const notices = collectNodes(coordinator.root, (n) => !!n.props["data-privileged-notice"]);
+        expect(notices.map((n) => n.props["data-privileged-notice"])).toEqual(
+          own ? [ownCommand.operationId] : [],
         );
-        expect(notices).toHaveLength(own ? 1 : 0);
-        expect(
-          collectNodes(coordinator.root, (n) => n.props["data-priority"] === "privileged"),
-        ).toHaveLength(own ? 0 : 1);
+        const actions = collectNodes(
+          coordinator.root,
+          (n) => n.props["data-priority"] === "privileged",
+        );
+        expect(actions).toHaveLength(commands.includes(workerCommand) ? 1 : 0);
         if (own) {
           expect(notices[0]?.parent?.props["class"]).toBe("ap-privileged-notice-wrap");
           expect(notices[0]?.props["class"]).toContain("w-full");
