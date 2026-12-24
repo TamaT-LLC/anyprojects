@@ -3946,7 +3946,13 @@ export class MainDb {
           draftVersion: 0,
           values: carryCompatibleSurfaceValues(schema, schema, {}),
         };
-      if (request.t === "requestSurfaceDraft") return { ...reply, ok: true, draft: current() };
+      if (request.t === "requestSurfaceDraft") {
+        const draft = current();
+        // 旧版が保存した復元不能な値は空の下書きで上書きしない。
+        if (!isSurfaceValues(draft.values, schema))
+          return { ...reply, ok: false, code: "INVALID_STATE" };
+        return { ...reply, ok: true, draft };
+      }
       const { expectedDraftVersion, values } = request;
       if (latest.untrusted) return { ...reply, ok: false, code: "FORBIDDEN" };
       if (request.baseRevision !== baseRevision)

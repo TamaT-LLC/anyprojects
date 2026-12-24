@@ -1149,6 +1149,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         !currentSurface(target, host) ||
         sending() ||
         conflict() ||
+        !isSurfaceValues(next) ||
         !store.isCommandAllowed("SendPrompt")
       )
         return;

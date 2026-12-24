@@ -10,6 +10,7 @@ import {
   type HtmlArtifactSummary,
   newConversation,
   type ProjectThreadSummary,
+  SURFACE_VALUES_MAX_BYTES,
   type UpsertDesktopHostInput,
   validateUpsertDesktopHostInput,
 } from "@anyprojects/contracts";
@@ -1268,6 +1269,19 @@ async function loadDraft(runtime: HostRuntime, socket: Socket) {
   if (!result) throw new Error("下書きを取得できません");
   return result;
 }
+
+it("復元できないサイズの変更で編集中の値や保存要求を置き換えない", async () => {
+  const { runtime, socket } = await setup();
+  const local = runtime("local");
+  const first = socket("local");
+  first.open("local");
+  const draft = await loadDraft(local, first);
+  draft.edit({ name: "kept" });
+  draft.edit({ name: "x".repeat(SURFACE_VALUES_MAX_BYTES) });
+  expect(draft.values()).toEqual({ name: "kept" });
+  void draft.flush();
+  expect(first.sent.at(-1)).toMatchObject({ t: "saveSurfaceDraft", values: { name: "kept" } });
+});
 
 it("操作画面の未保存値をホスト間で隔離し、切替前に即時保存して照合前と背景中は保護する", async () => {
   const { runtime, socket, bridge } = await setup();

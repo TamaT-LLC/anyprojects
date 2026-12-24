@@ -611,6 +611,10 @@ export const en = {
   Submit: "Submit",
   "Interactive surface": "Interactive surface",
   "Could not load this surface.": "Could not load this surface.",
+  "Could not restore the surface draft.": "Could not restore the surface draft.",
+  "Waiting for the surface to be ready.": "Waiting for the surface to be ready.",
+  "The surface did not respond. Retry or stop it to use the last received values.":
+    "The surface did not respond. Retry or stop it to use the last received values.",
   "Waiting for the workspace to reconnect.": "Waiting for the workspace to reconnect.",
   "Untrusted content is read only.": "Untrusted content is read only.",
   "Full access is required to edit or submit.": "Full access is required to edit or submit.",
@@ -2828,6 +2832,10 @@ export const ja = {
   Submit: "送信",
   "Interactive surface": "操作画面",
   "Could not load this surface.": "操作画面を読み込めませんでした。",
+  "Could not restore the surface draft.": "操作画面の下書きを復元できませんでした。",
+  "Waiting for the surface to be ready.": "操作画面の準備を待っています。",
+  "The surface did not respond. Retry or stop it to use the last received values.":
+    "操作画面が応答しません。再試行するか、操作画面を停止して最後に受信した値を使ってください。",
   "Waiting for the workspace to reconnect.": "ワークスペースの再接続を待っています。",
   "Untrusted content is read only.": "信頼されていない内容は閲覧のみ可能です。",
   "Full access is required to edit or submit.": "編集と送信にはフルアクセスが必要です。",

@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { isClientFrameAllowedForAuthContext } from "./remote.js";
 import {
   carryCompatibleSurfaceValues,
   createSurfaceReceiver,
   formatSurfaceSubmissionPrompt,
   isSurfaceId,
+  isSurfaceValues,
   normalizeSurfaceFields,
+  SURFACE_MESSAGE_MAX_BYTES,
   SURFACE_MESSAGES_PER_SECOND,
+  SURFACE_VALUES_MAX_BYTES,
 } from "./surface.js";
 import { htmlToolDisplay } from "./tool-display.js";
 
@@ -88,6 +91,45 @@ describe("操作画面の契約", () => {
         values: { i: 0, c: 3, h: false },
       }),
     );
+  });
+  it("最長の state が 64 KiB に収まる入力だけを保存・復元・版引き継ぎできる", () => {
+    const token = crypto.randomUUID();
+    const values = { x: `日${"a".repeat(SURFACE_VALUES_MAX_BYTES - 11)}` };
+    const over = { x: `${values.x}!` };
+    const state = {
+      v: 1,
+      token,
+      seq: Number.MAX_SAFE_INTEGER,
+      type: "state",
+      values,
+      readOnly: false,
+    };
+    expect(new TextEncoder().encode(JSON.stringify(state))).toHaveLength(SURFACE_MESSAGE_MAX_BYTES);
+    const draft = { v: 1, token, seq: 1, type: "draft", values: over };
+    expect(new TextEncoder().encode(JSON.stringify(draft)).length).toBeLessThan(
+      SURFACE_MESSAGE_MAX_BYTES,
+    );
+    const invalid = vi.fn();
+    const accept = createSurfaceReceiver(token, invalid);
+    expect(accept(draft, 0)).toBeNull();
+    expect(invalid).toHaveBeenCalledOnce();
+    expect(accept({ ...draft, seq: 2, values }, 1)).not.toBeNull();
+    expect(accept(state, 2)).toEqual(state);
+    expect(isSurfaceValues(over)).toBe(false);
+
+    const schema = normalizeSurfaceFields(
+      fields({
+        x: { type: "string", default: "fallback" },
+        y: { type: "boolean", default: true },
+      }),
+    );
+    expect(carryCompatibleSurfaceValues(schema, schema, values)).toEqual(values);
+    expect(carryCompatibleSurfaceValues(schema, schema, over)).toEqual({ x: "fallback", y: true });
+    const defaults = {
+      type: "object",
+      properties: { x: { type: "string", default: over.x } },
+    } as const;
+    expect(carryCompatibleSurfaceValues(defaults, defaults, {})).toEqual({});
   });
   it("v1 は世代・単調増加・頻度・バイト数を検査する", () => {
     const accept = createSurfaceReceiver("generation");

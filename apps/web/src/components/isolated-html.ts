@@ -2,6 +2,7 @@ import {
   createSurfaceReceiver,
   type ElicitationResponseContent,
   HTML_ARTIFACT_RESIZE_MAX_PER_SEC,
+  isSurfaceValues,
   SURFACE_MESSAGE_MAX_BYTES,
   SURFACE_MESSAGES_PER_SECOND,
   type SurfaceMessage,
@@ -83,6 +84,7 @@ export function createPreviewBridge(sync: () => boolean) {
 export interface InteractiveBridge {
   readonly readOnly: () => boolean;
   readonly values: () => ElicitationResponseContent;
+  readonly onRestore: (ok: boolean) => void;
   readonly draft: (values: ElicitationResponseContent) => void;
   readonly invalidDraft: () => void;
   readonly requestSubmit: () => void;
@@ -186,10 +188,16 @@ export function createSurfaceBridge(
       values: bridge.values(),
       readOnly: bridge.readOnly(),
     };
-    if (new TextEncoder().encode(JSON.stringify(message)).length <= SURFACE_MESSAGE_MAX_BYTES)
-      frame.contentWindow?.postMessage(message, "*");
+    if (
+      !frame.contentWindow ||
+      !isSurfaceValues(message.values) ||
+      new TextEncoder().encode(JSON.stringify(message)).length > SURFACE_MESSAGE_MAX_BYTES
+    )
+      return false;
+    frame.contentWindow.postMessage(message, "*");
+    return true;
   }
-  // 手動停止と親側の確認ボタンでは、子が保留中の入力を送り終えるまで待つ。
+  // 閉じる・手動停止・親側の確認では、子が保留中の入力を送り終えるまで待つ。
   // 子の応答がなくても停止できるようにし、遅着した応答は次の操作に転用しない。
   let waiting: { seq: number; finish: (ok: boolean) => void } | undefined;
   function cancel() {
@@ -223,8 +231,8 @@ export function createSurfaceBridge(
           finish(true);
         }
       } else if (!ready) {
-        ready = true;
-        state();
+        ready = state();
+        bridge.onRestore(ready);
       }
       return;
     }

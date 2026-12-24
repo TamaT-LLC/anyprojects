@@ -77,6 +77,25 @@ function withinBytes(value: unknown, max: number) {
   }
 }
 
+export const SURFACE_MESSAGE_MAX_BYTES = 64 * 1024;
+// 復元時の state は draft より大きい。UUID、最長の連番、長い方の真偽値を
+// 予約し、空の values の 2 バイトは値の予算に戻す。
+const stateHeaderBytes =
+  utf8ByteLength(
+    JSON.stringify({
+      v: 1,
+      type: "state",
+      token: "00000000-0000-0000-0000-000000000000",
+      seq: Number.MAX_SAFE_INTEGER,
+      readOnly: false,
+      values: {},
+    } satisfies SurfaceMessage),
+  ) - 2;
+export const SURFACE_VALUES_MAX_BYTES = Math.min(
+  MAX_ELICITATION_RESPONSE_BYTES,
+  SURFACE_MESSAGE_MAX_BYTES - stateHeaderBytes,
+);
+
 // 入力途中の未記入や制約未達は保存し、確定と版の引き継ぎでは全制約を検査する。
 export function isSurfaceValues(
   values: unknown,
@@ -85,7 +104,7 @@ export function isSurfaceValues(
   if (
     !record(values) ||
     Object.keys(values).length > MAX_ELICITATION_PROPERTIES ||
-    !withinBytes(values, MAX_ELICITATION_RESPONSE_BYTES)
+    !withinBytes(values, SURFACE_VALUES_MAX_BYTES)
   )
     return false;
   return Object.entries(values).every(([id, v]) => {
@@ -143,7 +162,7 @@ export function carryCompatibleSurfaceValues(
         "accept",
         { [id]: v },
       );
-      if (checked.ok && withinBytes({ ...values, [id]: v }, MAX_ELICITATION_RESPONSE_BYTES)) {
+      if (checked.ok && withinBytes({ ...values, [id]: v }, SURFACE_VALUES_MAX_BYTES)) {
         values[id] = v;
         break;
       }
@@ -162,7 +181,6 @@ export function formatSurfaceSubmissionPrompt(
   return `Interactive surface submission\n${JSON.stringify({ surfaceId, revision, title, fields })}`;
 }
 
-export const SURFACE_MESSAGE_MAX_BYTES = 64 * 1024;
 export const SURFACE_MESSAGES_PER_SECOND = 30;
 export type SurfaceMessage = { readonly v: 1; readonly token: string; readonly seq: number } & (
   | { readonly type: "ready"; readonly flushSeq?: number }

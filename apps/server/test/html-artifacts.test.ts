@@ -22,6 +22,7 @@ import {
   LOCAL_AUTH_CONTEXT,
   normalizeToolCallDisplay,
   type ServerFrame,
+  SURFACE_VALUES_MAX_BYTES,
 } from "@anyprojects/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
@@ -525,6 +526,30 @@ it("v18 の HTML を保持し、実際の必須スキーマは 77、版の索引
   expect(next.writer.pragma("index_list(html_artifacts)")).toContainEqual(
     expect.objectContaining({ name: "idx_html_artifacts_surface_rev", unique: 1, partial: 1 }),
   );
+});
+
+it("state の復元上限を保存・読出し・版更新で守り、復元不能な旧データを上書きしない", async () => {
+  const { db, interactive } = await setup();
+  await interactive();
+  const values = {
+    name: "a".repeat(SURFACE_VALUES_MAX_BYTES - JSON.stringify({ name: "" }).length),
+  };
+  const over = { name: `${values.name}!` };
+  expect(db.surfaceDraft({ ...save, values: over })).toMatchObject({
+    ok: false,
+    code: "INVALID_STATE",
+  });
+  expect(db.surfaceDraft({ ...save, values })).toMatchObject({ ok: true, draft: { values } });
+  await interactive();
+  expect(db.surfaceDraft(read)).toMatchObject({ ok: true, draft: { baseRevision: 2, values } });
+  const legacy = JSON.stringify(over);
+  db.writer
+    .prepare("UPDATE surface_drafts SET values_json=? WHERE thread_id=? AND surface_id=?")
+    .run(legacy, target.threadId, target.surfaceId);
+  expect(db.surfaceDraft(read)).toMatchObject({ ok: false, code: "INVALID_STATE" });
+  expect(db.writer.prepare("SELECT values_json FROM surface_drafts").get()).toEqual({
+    values_json: legacy,
+  });
 });
 
 it("版を直列採番し、下書きの競合と互換値を扱い、MoveChat で両方を移す", async () => {

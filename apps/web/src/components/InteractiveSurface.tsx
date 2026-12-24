@@ -11,6 +11,8 @@ import { IsolatedHtmlFrame } from "./IsolatedHtmlFrame.js";
 import { currentHtmlRenderMode } from "./isolated-html.js";
 import { SurfaceSubmitDialog } from "./SurfaceSubmitDialog.js";
 
+type SyncAction = "review" | "stop" | "close";
+
 interface SurfaceProps {
   runtime: HostRuntime;
   artifact: HtmlArtifactSummary;
@@ -21,6 +23,7 @@ export function InteractiveSurface(props: SurfaceProps) {
   const { ws, store } = props.runtime;
   const { threadId, surfaceId, revision } = props.artifact;
   if (!surfaceId || !revision) return null;
+  let closeRunningFrame: (() => void) | undefined;
   const latestTurn = () => store.state.turns[store.state.latestTurnIdByThread[threadId] ?? ""];
   const readOnlyReason = createMemo(() => {
     if (props.artifact.untrusted || latestTurn()?.trustLevel === "untrusted")
@@ -67,7 +70,11 @@ export function InteractiveSurface(props: SurfaceProps) {
     >
       <header>
         <strong>{props.artifact.title}</strong>
-        <button class="ap-compare-button" type="button" onClick={props.close}>
+        <button
+          class="ap-compare-button"
+          type="button"
+          onClick={() => (closeRunningFrame ?? props.close)()}
+        >
           {tr("Close")}
         </button>
       </header>
@@ -95,17 +102,34 @@ export function InteractiveSurface(props: SurfaceProps) {
       </For>
       <ErrorBoundary fallback={<p role="alert">{tr("Could not load this surface.")}</p>}>
         <Show
-          when={ready()}
+          when={ready() && (readOnlyReason() ? "view" : "edit")}
+          keyed
           fallback={<p role="status">{tr("Waiting for the workspace to reconnect.")}</p>}
         >
-          <SurfaceBody {...props} readOnlyReason={readOnlyReason} />
+          {(access) => (
+            <SurfaceBody
+              {...props}
+              editable={access === "edit"}
+              readOnlyReason={readOnlyReason}
+              bindClose={(close) => {
+                closeRunningFrame = close;
+              }}
+            />
+          )}
         </Show>
       </ErrorBoundary>
     </section>
   );
 }
 
-function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
+// 閲覧・編集の切替で古い子と読み込みを破棄し、再取得後も明示的な起動を待つ。
+function SurfaceBody(
+  props: SurfaceProps & {
+    editable: boolean;
+    readOnlyReason: () => string;
+    bindClose: (close: (() => void) | undefined) => void;
+  },
+) {
   const { store, ws } = props.runtime;
   const { threadId, projectId, surfaceId, revision, id, title } = props.artifact;
   if (!surfaceId || !revision) return null;
@@ -118,6 +142,10 @@ function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
   }>();
   const [sendError, setSendError] = createSignal(false);
   const [invalidDraftError, setInvalidDraftError] = createSignal(false);
+  const [frameStatus, setFrameStatus] = createSignal<
+    "stopped" | "waiting" | "ready" | "timeout" | "restoreError"
+  >("stopped");
+  const [syncing, setSyncing] = createSignal<SyncAction>();
   const [submitted, setSubmitted] = createSignal(false);
   const sent = () => submitted() || props.artifact.submittedRevision === revision;
   const latestTurn = () => store.state.turns[store.state.latestTurnIdByThread[threadId] ?? ""];
@@ -147,7 +175,7 @@ function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
     )
       throw new Error();
     const draft =
-      readOnlyReason() || currentHtmlRenderMode() === "source-only"
+      disposed || !props.editable || readOnlyReason() || currentHtmlRenderMode() === "source-only"
         ? undefined
         : await ws.openSurfaceDraft(target, baseRevision);
     return { html: reply.html, schema, draft };
@@ -166,6 +194,7 @@ function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
   });
   onCleanup(() => {
     disposed = true;
+    props.bindClose(undefined);
   });
   return (
     <Show
@@ -180,12 +209,19 @@ function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
       {({ html, schema, draft }) => {
         const values = () => draft?.values() ?? {};
         const readOnly = () =>
-          !!readOnlyReason() || !draft || !!draft.conflict() || draft.sending() || !!confirmation();
+          !!readOnlyReason() ||
+          !draft ||
+          frameStatus() === "restoreError" ||
+          !!draft.conflict() ||
+          draft.sending() ||
+          !!confirmation();
         const reason = (resubmit: boolean) => {
           if (currentHtmlRenderMode() !== "click")
             return tr("Only the source is available on this device.");
           if (readOnlyReason()) return readOnlyReason();
-          if (!draft) return tr("Could not load this surface.");
+          if (!draft || frameStatus() === "restoreError")
+            return tr("Could not restore the surface draft.");
+          if (frameStatus() === "waiting") return tr("Waiting for the surface to be ready.");
           if (draft.conflict())
             return tr("The draft changed elsewhere. Your changes are still on this host.");
           if (invalidDraftError())
@@ -211,9 +247,11 @@ function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
               id={id}
               title={title}
               html={html}
+              onStarting={() => setFrameStatus("waiting")}
               interactive={{
                 readOnly,
                 values,
+                onRestore: (ok) => setFrameStatus(ok ? "ready" : "restoreError"),
                 draft: (next) => {
                   if (readOnly()) return;
                   if (!isSurfaceValues(next, schema)) {
@@ -222,79 +260,118 @@ function SurfaceBody(props: SurfaceProps & { readOnlyReason: () => string }) {
                   }
                   draft?.edit(next);
                   setInvalidDraftError(false);
+                  setFrameStatus("ready");
                 },
                 invalidDraft: () => setInvalidDraftError(true),
                 requestSubmit: () => review(false),
                 stop: () => {
                   setConfirmation(undefined);
+                  setInvalidDraftError(false);
+                  setFrameStatus("stopped");
+                  setSyncing(undefined);
                   void draft?.flush();
                 },
               }}
-              controls={({ start, stop, running, mode, flushDraft }) => (
-                <>
-                  <div class="ap-surface-actions">
-                    <span>{tr("Revision {p0}", { p0: String(revision) })}</span>
-                    <Show when={sent()}>
-                      <strong>{tr("Submitted")}</strong>
+              controls={({ start, stop, running, mode, flushDraft }) => {
+                const sync = (action: SyncAction) => {
+                  // 同期中に閉じる操作があれば、同じ応答を待ち、確認画面は開かない。
+                  if (syncing()) {
+                    if (action === "close") setSyncing("close");
+                    return;
+                  }
+                  const resubmit = sent();
+                  setSyncing(action);
+                  flushDraft((ok) => {
+                    const pending = syncing();
+                    setSyncing(undefined);
+                    // 応答不能でも明示的な停止は可能にし、閉じる場合は再試行を促す。
+                    if (pending === "stop") return stop();
+                    if (!ok) {
+                      setFrameStatus("timeout");
+                      return;
+                    }
+                    setFrameStatus("ready");
+                    if (pending === "review") review(resubmit);
+                    if (pending === "close") {
+                      stop();
+                      props.close();
+                    }
+                  });
+                };
+                props.bindClose(() => {
+                  if (!running() || frameStatus() === "waiting" || frameStatus() === "restoreError")
+                    return props.close();
+                  sync("close");
+                });
+                return (
+                  <>
+                    <div class="ap-surface-actions">
+                      <span>{tr("Revision {p0}", { p0: String(revision) })}</span>
+                      <Show when={sent()}>
+                        <strong>{tr("Submitted")}</strong>
+                      </Show>
+                      <Show when={mode() === "click"}>
+                        <button
+                          type="button"
+                          class="ap-compare-button"
+                          data-surface-start
+                          disabled={!!syncing()}
+                          onClick={() => (running() ? sync("stop") : start())}
+                        >
+                          {running() ? tr("Stop surface") : tr("Run surface")}
+                        </button>
+                      </Show>
+                      <button
+                        class="ap-choose"
+                        type="button"
+                        data-surface-review
+                        disabled={!running() || !!syncing() || !!reason(sent())}
+                        onClick={() => {
+                          if (running() && !reason(sent())) sync("review");
+                        }}
+                      >
+                        {sent() ? tr("Resubmit") : tr("Review submission")}
+                      </button>
+                      <Show when={draft?.dirty()}>
+                        <span>{tr("Unsaved changes")}</span>
+                      </Show>
+                    </div>
+                    <Show when={!running() && mode() === "click"}>
+                      <p>
+                        {tr(
+                          "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
+                        )}
+                      </p>
                     </Show>
-                    <Show when={mode() === "click"}>
+                    <Show when={mode() === "source-only" || reason(sent())}>
+                      <p role="status">
+                        {mode() === "source-only"
+                          ? tr("Only the source is available on this device.")
+                          : reason(sent())}
+                      </p>
+                    </Show>
+                    <Show when={draft?.failed()}>
                       <button
                         type="button"
                         class="ap-compare-button"
-                        data-surface-start
-                        onClick={() => (running() ? flushDraft(stop) : start())}
+                        onClick={() => void draft?.flush()}
                       >
-                        {running() ? tr("Stop surface") : tr("Run surface")}
+                        {tr("Retry saving")}
                       </button>
                     </Show>
-                    <button
-                      class="ap-choose"
-                      type="button"
-                      data-surface-review
-                      disabled={!running() || !!reason(sent())}
-                      onClick={() => {
-                        const resubmit = sent();
-                        if (!running() || reason(resubmit)) return;
-                        flushDraft((ok) => {
-                          if (ok) review(resubmit);
-                          else setInvalidDraftError(true);
-                        });
-                      }}
-                    >
-                      {sent() ? tr("Resubmit") : tr("Review submission")}
-                    </button>
-                    <Show when={draft?.dirty()}>
-                      <span>{tr("Unsaved changes")}</span>
+                    <Show when={sendError()}>
+                      <p role="alert">{tr("Submission failed. Your input is preserved.")}</p>
                     </Show>
-                  </div>
-                  <Show when={!running() && mode() === "click"}>
-                    <p>
-                      {tr(
-                        "This HTML may communicate externally, including via WebRTC. It may send what you see or enter.",
-                      )}
-                    </p>
-                  </Show>
-                  <Show when={mode() === "source-only" || reason(sent())}>
-                    <p role="status">
-                      {mode() === "source-only"
-                        ? tr("Only the source is available on this device.")
-                        : reason(sent())}
-                    </p>
-                  </Show>
-                  <Show when={draft?.failed()}>
-                    <button
-                      type="button"
-                      class="ap-compare-button"
-                      onClick={() => void draft?.flush()}
-                    >
-                      {tr("Retry saving")}
-                    </button>
-                  </Show>
-                  <Show when={sendError()}>
-                    <p role="alert">{tr("Submission failed. Your input is preserved.")}</p>
-                  </Show>
-                </>
-              )}
+                    <Show when={frameStatus() === "timeout"}>
+                      <p role="alert">
+                        {tr(
+                          "The surface did not respond. Retry or stop it to use the last received values.",
+                        )}
+                      </p>
+                    </Show>
+                  </>
+                );
+              }}
             />
             <Show when={confirmation()} keyed>
               {(fixed) => (

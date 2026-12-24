@@ -80,6 +80,8 @@ function fixture() {
     required: ["name"],
   };
   let draft = { values: {}, baseRevision: 1, draftVersion: 0 };
+  let seq = 1;
+  window.draftReads = 0;
   window.commands = [];
   window.WebSocket = class {
     readyState = 1;
@@ -92,7 +94,15 @@ function fixture() {
         queueMicrotask(() =>
           this.onmessage?.({ data: JSON.stringify({ requestId: f.requestId, ...m }) }),
         );
-      if (f.t === "subscribe") reply({ t: "snapshot", epoch: "test", seq: 1, state });
+      if (f.t === "subscribe") {
+        reply({ t: "snapshot", epoch: "test", seq, state });
+        window.setTrust = (trustLevel) => {
+          const id = `turn-${++seq}`;
+          state.turns = { [id]: { id, threadId, projectId, trustLevel, status: "completed" } };
+          reply({ t: "snapshot", epoch: "test", seq, state });
+        };
+      }
+      if (f.t === "requestSurfaceDraft") window.draftReads++;
       if (f.t === "requestHtmlArtifact")
         reply({ t: "htmlArtifact", ok: true, artifact: state.items[f.artifactId], html, schema });
       if (f.t === "saveSurfaceDraft" && window.nextRevision) {
@@ -100,7 +110,7 @@ function fixture() {
         state.items.next = { ...artifact, id: "next", revision: 2, ordinal: 3 };
         state.timeline[threadId] = ["demo", "next"];
         draft = { baseRevision: 2, draftVersion: draft.draftVersion + 1, values: { name: "New" } };
-        reply({ t: "snapshot", epoch: "test", seq: 3, state });
+        reply({ t: "snapshot", epoch: "test", seq: ++seq, state });
         reply({ t: "surfaceDraft", ok: false, code: "CONFLICT", draft });
         return;
       }
@@ -110,7 +120,7 @@ function fixture() {
         reply({ t: "surfaceDraft", ok: true, draft });
       if (f.t === "command") {
         window.commands.push(f.payload);
-        reply({ t: "command.ack", commandId: f.commandId, seq: 2, ok: true });
+        reply({ t: "command.ack", commandId: f.commandId, seq: ++seq, ok: true });
       }
     }
     close() {
@@ -261,6 +271,44 @@ try {
   assert.equal(await evaluate("!!document.querySelector('[data-surface-submit]')"), false);
   assert.equal(await evaluate("commands.length"), 0);
   await screenshot("invalid");
+  await click("[data-surface-start]");
+  await wait("!!document.querySelector('.ap-surface-pane pre')");
+  await click("[data-surface-start]");
+  await wait("!document.querySelector('[data-surface-review]').disabled");
+  await click("[data-surface-review]");
+  await wait("!!document.querySelector('[data-surface-submit]')");
+  assert.match(await evaluate("document.querySelector('dialog[open]').innerText"), /Horizon/);
+  await click("dialog[open] footer button:first-child");
+
+  // 連続入力直後に閉じ、同じ操作画面を開き直したときにも末尾が残る。
+  await click(selector, 75, 245, false);
+  await evaluate("document.querySelector('.ap-surface-pane header button').click()");
+  await wait("!document.querySelector('.ap-surface-pane')");
+  await click("[data-open-surface]");
+  await click("[data-surface-start]");
+  await click("[data-surface-review]");
+  await wait("!!document.querySelector('[data-surface-submit]')");
+  assert.match(
+    await evaluate("document.querySelector('dialog[open]').innerText"),
+    /Horizon[\s\S]*120/,
+  );
+  await screenshot("reopened");
+  await click("dialog[open] footer button:first-child");
+
+  const reads = await evaluate("draftReads");
+  await evaluate("setTrust('untrusted')");
+  await wait("!!document.querySelector('.ap-surface-pane pre')");
+  await click("[data-surface-start]");
+  await wait(`document.querySelector('${selector}')?.inert`);
+  assert.equal(await evaluate("draftReads"), reads);
+  await evaluate("setTrust('trusted')");
+  await wait(`draftReads===${reads + 1} && !!document.querySelector('.ap-surface-pane pre')`);
+  assert.equal(await evaluate(`!!document.querySelector('${selector}')`), false);
+  await click("[data-surface-start]");
+  await wait("!document.querySelector('[data-surface-review]').disabled");
+  assert.equal(await evaluate(`document.querySelector('${selector}').inert`), false);
+  assert.equal(await evaluate("commands.length"), 0);
+  await screenshot("trusted");
   await click(selector, 75, 135);
   await wait("!!document.querySelector('[data-surface-submit]')");
   assert.match(
@@ -312,7 +360,7 @@ try {
   assert.equal(await evaluate("!!document.querySelector('[data-discard-surface-draft]')"), false);
   assert.equal(await evaluate("commands.length"), 1);
   console.log(
-    "Chrome でソース限定、クリック起動、入力、同一 iframe と contentWindow、不正入力の阻止、連続入力の最終値、親確認、明示送信 1 回、背景化・再読み込み時の停止、停止直前の最終値、新版からの競合破棄を確認",
+    "Chrome でソース限定、クリック起動、入力、同一 iframe と contentWindow、不正入力の阻止と再起動、閉じる直前の入力の復元、信頼回復後の明示起動、親確認、明示送信 1 回、背景化・再読み込み時の停止、停止直前の最終値、新版からの競合破棄を確認",
   );
 } finally {
   const exit = once(chrome, "exit");
