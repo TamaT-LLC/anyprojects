@@ -127,6 +127,11 @@ describe("preload desktop bridge", () => {
     fake.setNextResult({ hosts: [], activeHostId: "local", endpoint: {}, snapshotSeq: 1 });
     await bridge.getHosts();
     await bridge.selectHost("host_1");
+    await bridge.selectConnectedHost("host_1", 7);
+    expect(fake.invoked.at(-1)).toEqual({
+      channel: DESKTOP_IPC_CHANNELS.selectConnectedHost,
+      args: ["host_1", 7],
+    });
     for (const action of [
       "getLocalWsToken",
       "getHostEndpoint",

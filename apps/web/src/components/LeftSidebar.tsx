@@ -1,3 +1,14 @@
+import type { HostSessionPool } from "../host-session-pool.js";
+import {
+  getNewThreadDraftFromMap,
+  type NewThreadDraft,
+  patchNewThreadDraftMap,
+  resetNewThreadDraftInMap,
+} from "../new-thread-draft.js";
+import { HostAttentionList } from "./HostAttentionList.js";
+
+export * from "../new-thread-draft.js";
+
 import {
   type ArenaGroup,
   CHAT_SCOPE,
@@ -415,106 +426,6 @@ export function areStringListsEqual(a: readonly string[], b: readonly string[]):
   return true;
 }
 
-export interface NewThreadEngineConfig {
-  readonly model: string;
-  readonly effort: string;
-}
-
-export interface NewThreadDraft {
-  readonly repoId?: string | null | undefined;
-  readonly open: boolean;
-  readonly title: string;
-  readonly engine: EngineId;
-  readonly model: string;
-  readonly effort: string;
-  readonly modelByEngine?: Readonly<Partial<Record<EngineId, NewThreadEngineConfig>>> | undefined;
-  readonly createWorktree: boolean;
-}
-
-export const DEFAULT_NEW_THREAD_DRAFT: NewThreadDraft = {
-  open: false,
-  title: "",
-  engine: "codex",
-  model: "",
-  effort: "",
-  createWorktree: true,
-};
-
-export function getNewThreadDraftFromMap(
-  map: Readonly<Record<string, NewThreadDraft>>,
-  projectId: string,
-  defaultWorkerEngine: EngineId = "codex",
-): NewThreadDraft {
-  return (
-    map[projectId] ?? {
-      ...DEFAULT_NEW_THREAD_DRAFT,
-      engine: defaultWorkerEngine,
-    }
-  );
-}
-
-export function patchNewThreadDraftMap(
-  map: Readonly<Record<string, NewThreadDraft>>,
-  projectId: string,
-  patch: Partial<NewThreadDraft>,
-  defaultWorkerEngine: EngineId = "codex",
-): Record<string, NewThreadDraft> {
-  const prev = map[projectId] ?? {
-    ...DEFAULT_NEW_THREAD_DRAFT,
-    engine: defaultWorkerEngine,
-  };
-  const nextByEngine: Partial<Record<EngineId, NewThreadEngineConfig>> = {
-    ...(prev.modelByEngine ?? {}),
-    [prev.engine]: { model: prev.model, effort: prev.effort },
-  };
-  const nextEngine = patch.engine ?? prev.engine;
-  const switchingEngine = patch.engine !== undefined && patch.engine !== prev.engine;
-  const restoredForNext = nextByEngine[nextEngine] ?? { model: "", effort: "" };
-  const nextModel =
-    patch.model !== undefined ? patch.model : switchingEngine ? restoredForNext.model : prev.model;
-  const nextEffort =
-    patch.effort !== undefined
-      ? patch.effort
-      : switchingEngine
-        ? restoredForNext.effort
-        : prev.effort;
-  nextByEngine[nextEngine] = { model: nextModel, effort: nextEffort };
-
-  return {
-    ...map,
-    [projectId]: {
-      ...prev,
-      ...patch,
-      engine: nextEngine,
-      model: nextModel,
-      effort: nextEffort,
-      modelByEngine: patch.modelByEngine ?? nextByEngine,
-    },
-  };
-}
-
-export function resetNewThreadDraftInMap(
-  map: Readonly<Record<string, NewThreadDraft>>,
-  projectId: string,
-  defaultWorkerEngine: EngineId = "codex",
-): Record<string, NewThreadDraft> {
-  return patchNewThreadDraftMap(
-    map,
-    projectId,
-    {
-      open: false,
-      title: "",
-      engine: defaultWorkerEngine,
-      model: "",
-      effort: "",
-      modelByEngine: {},
-      repoId: undefined,
-      createWorktree: true,
-    },
-    defaultWorkerEngine,
-  );
-}
-
 export interface ProjectCreateResetSignal {
   readonly tick: number;
   readonly submittedName: string;
@@ -575,6 +486,8 @@ export function buildWorkerThreadInput(
 }
 
 export interface LeftSidebarProps {
+  readonly pool?: HostSessionPool | undefined;
+  readonly workerDrafts?: ReturnType<typeof createSignal<Record<string, NewThreadDraft>>>;
   readonly modelHistory: ModelHistory;
   readonly onOpenTour: () => void;
   readonly onNewChat: (projectId?: string) => void;
@@ -708,9 +621,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
     }
   });
 
-  const [newThreadDraftByProject, setNewThreadDraftByProject] = createSignal<
-    Record<string, NewThreadDraft>
-  >({});
+  const [newThreadDraftByProject, setNewThreadDraftByProject] =
+    props.workerDrafts ?? createSignal<Record<string, NewThreadDraft>>({});
   const [confirmArchiveThreadId, setConfirmArchiveThreadId] = createSignal<string | null>(null);
   createEffect(() => {
     void props.activeProjectId;
@@ -1366,6 +1278,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </button>
         </div>
         <div class="ap-scroll min-h-0 flex-1 overflow-y-auto p-3">
+          <Show when={props.pool?.multiple() && props.pool}>
+            {(pool) => <HostAttentionList pool={pool()} />}
+          </Show>
           <section
             aria-label={tr("Chats")}
             class="ap-unfiled"
@@ -2079,6 +1994,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
             {(snapshot) => {
               const endpoint = () => snapshot().endpoint;
               const hostDisplayName = () =>
+                props.pool?.currentLabel()?.name ??
                 formatDesktopHostDisplayName({
                   isLocal: endpoint().isLocal,
                   name: endpoint().hostName,

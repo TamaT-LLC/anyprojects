@@ -64,6 +64,7 @@ import {
   onMount,
   Show,
   untrack,
+  useContext,
 } from "solid-js";
 import { unwrap } from "solid-js/store";
 import {
@@ -81,6 +82,7 @@ import {
   formatSettledElicitationSummary,
 } from "../elicitation-form.js";
 import type { FilePreviewTarget, LocalFileReference } from "../file-references.js";
+import { HostLabelContext } from "../host-label.js";
 import { t as tr } from "../i18n/index.js";
 import { resolveTurnMediaArtifact } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
@@ -98,7 +100,14 @@ import {
 } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
-import { createAttachments, SentAttachment, type Target, type Transfer } from "./Attachments.js";
+import {
+  type AttachmentState,
+  createAttachments,
+  createAttachmentView,
+  SentAttachment,
+  type Target,
+  type Transfer,
+} from "./Attachments.js";
 import {
   ElicitationPromptDock,
   type ResolveElicitationDockInput,
@@ -434,6 +443,8 @@ export function partitionThreadCoordinatorViolations(
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  readonly attachmentState?: AttachmentState;
+  readonly elicitationDrafts?: ReturnType<typeof createElicitationDraftManager>;
   readonly project?: Project | undefined;
   readonly canUpdateProjectSettings?: boolean;
   readonly canUpdateThreadPermissionMode?: boolean;
@@ -1008,8 +1019,9 @@ function CommandSurface(props: { sheet: boolean; close: () => void; children: JS
 }
 
 export function ChatTimeline(props: ChatTimelineProps) {
-  const elicitationDraftManager = createElicitationDraftManager();
-  onCleanup(() => elicitationDraftManager.clearAll());
+  const hostLabel = useContext(HostLabelContext);
+  const elicitationDraftManager = props.elicitationDrafts ?? createElicitationDraftManager();
+  if (!props.elicitationDrafts) onCleanup(() => elicitationDraftManager.clearAll());
   const mediaCtx = useMediaContext();
   const allMediaArtifacts = createMemo(
     () => props.mediaArtifacts ?? mediaCtx?.mediaArtifacts() ?? {},
@@ -1899,17 +1911,20 @@ export function ChatTimeline(props: ChatTimelineProps) {
     props.thread
       ? { projectId: props.thread.projectId, threadId: props.uploadThreadId ?? props.thread.id }
       : undefined;
-  const attachments = createAttachments(
-    attachmentTarget,
-    () => props.transfer,
-    () =>
-      !!props.thread &&
-      !!props.transfer &&
-      canControlThread() &&
-      !submissionBlockedReason() &&
-      !props.startingChat,
-    () => props.isConnected,
-  );
+  const canAttach = () =>
+    !!props.thread &&
+    !!props.transfer &&
+    canControlThread() &&
+    !submissionBlockedReason() &&
+    !props.startingChat;
+  const attachments = props.attachmentState
+    ? createAttachmentView(props.attachmentState, canAttach)
+    : createAttachments(
+        attachmentTarget,
+        () => props.transfer,
+        canAttach,
+        () => props.isConnected,
+      );
   const hasPendingAttachments = createMemo(() => attachments.hasEntries());
   createEffect(() => {
     props.onPendingAttachmentsChange?.(hasPendingAttachments());
@@ -3005,12 +3020,24 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
           </Show>
           <div class="ap-composer" hidden={!canControlThread()}>
+            <Show when={hostLabel()}>
+              {(host) => (
+                <div
+                  id="ap-send-host"
+                  data-host-id={host().id}
+                  class="truncate px-2 pt-1 text-xs text-sky-300"
+                >
+                  {tr("Send to {p0}", { p0: host().name })}
+                </div>
+              )}
+            </Show>
             <attachments.Tray />
             <textarea
               onPaste={attachments.paste}
               ref={composerTextarea}
               rows={1}
               aria-label={tr("Message")}
+              aria-describedby={hostLabel() ? "ap-send-host" : undefined}
               disabled={!props.thread || !props.isConnected || isComposerBlocked()}
               value={draft()}
               onInput={(ev) => {

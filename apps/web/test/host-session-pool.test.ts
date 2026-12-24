@@ -1,0 +1,1137 @@
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import {
+  CHAT_SCOPE,
+  type ClientFrame,
+  type DesktopHostEndpoint,
+  type DesktopHostEvent,
+  type DesktopHostSummary,
+  type DesktopHostsSnapshot,
+  newConversation,
+  type ProjectThreadSummary,
+  type UpsertDesktopHostInput,
+  validateUpsertDesktopHostInput,
+} from "@anyprojects/contracts";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import type { DesktopHostsBridge } from "../src/desktop-bridge.js";
+import { attentionItems, diffHostAttention } from "../src/host-attention.js";
+import type { HostRuntime } from "../src/host-runtime.js";
+import type { HostSessionPool } from "../src/host-session-pool.js";
+import { findOne, type TestNode, universalRendererSource } from "./universal-renderer.js";
+
+let createHostSessionPool: (bridge: DesktopHostsBridge) => HostSessionPool;
+let observePanels: (runtime: HostRuntime) => () => void;
+let mountHosts: (pool: HostSessionPool) => { root: TestNode; dispose: () => void };
+let mountLogin: (request: () => void) => {
+  root: TestNode;
+  switchTo: (host: string) => void;
+  change: (state: string) => void;
+  dispose: () => void;
+};
+
+// store と signal が同じブラウザ版 Solid を使う状態で、実際の購読・描画・破棄を検査する。
+beforeAll(async () => {
+  const renderer = "virtual:host-renderer";
+  const entry = "virtual:host-test";
+  const source = `
+    import {createEffect,createRoot,createSignal,on,Show} from "solid-js";
+    import {createElement,render} from "${renderer}";
+    import {EngineLogin,engineLoginKey} from "/src/components/EngineLogin.tsx";
+    export {createHostSessionPool} from "/src/host-session-pool.ts";
+    import {HostAttentionList} from "/src/components/HostAttentionList.tsx";
+    export function mountHosts(pool){
+      const root=createElement("div");
+      const dispose=render(()=>HostAttentionList({pool}),root);
+      return {root,dispose};
+    }
+    export function observePanels(runtime){
+      return createRoot(dispose=>{
+        const {ws,models}=runtime;
+        createEffect(on(runtime.isConnected, ready=>{
+          if(!ready)return;
+          void ws.reviewGuides.read("repo","https://example.com/pr/1");
+          void ws.requestVerification({repoId:"repo"});
+          ws.requestDiff("same");
+        }));
+        for (const catalog of [models.modelHistory,models.commandCatalog]) {
+          createEffect(on(()=>catalog.connected,ready=>{ if(ready) void catalog.load("codex"); }));
+        }
+        return dispose;
+      });
+    }
+    export function mountLogin(request){
+      const root=createElement("div");
+      const [host,switchTo]=createSignal("a");
+      const [session,set]=createSignal();
+      const change=state=>set({state,sessionId:"s",engine:"claude",requestedBy:"local",hostName:"a",authorizationUrl:"https://claude.ai/oauth/authorize?z-"+"a".repeat(43)});
+      const dispose=render(()=>Show({keyed:true,get when(){return session()},children:view=>EngineLogin({
+        hostId:"a",currentKey:()=>engineLoginKey(host(),session().sessionId),session:view,request,dismiss:request,ready:true,pending:false
+      })}),root);
+      return {root,switchTo,change,dispose};
+    }`;
+  const built = await build({
+    root: resolve(import.meta.dirname, ".."),
+    configFile: false,
+    worker: { format: "es" },
+    logLevel: "silent",
+    resolve: { conditions: ["browser"] },
+    plugins: [
+      {
+        name: "host-test",
+        resolveId(id) {
+          if (id.endsWith(entry)) return `\0${entry}`;
+          return id === renderer ? `\0${renderer}` : null;
+        },
+        load(id) {
+          return id === `\0${entry}`
+            ? source
+            : id === `\0${renderer}`
+              ? universalRendererSource
+              : null;
+        },
+      },
+      solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
+    ],
+    build: {
+      write: false,
+      lib: { entry, formats: ["es"], fileName: "entry" },
+      rollupOptions: { output: { inlineDynamicImports: true } },
+    },
+  });
+  const output = Array.isArray(built) ? built[0] : built;
+  const chunk =
+    output && "output" in output
+      ? output.output.find((o) => o.type === "chunk" && o.isEntry)
+      : null;
+  if (chunk?.type !== "chunk") throw new Error("ブラウザ版ビルド失敗");
+  ({ createHostSessionPool, mountLogin, observePanels, mountHosts } = await import(
+    `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
+  ));
+});
+
+const summary: ProjectThreadSummary = {
+  id: "same",
+  role: "worker",
+  origin: "primary",
+  projectId: CHAT_SCOPE,
+  title: "Thread",
+  preferredEngine: "codex",
+  status: "running",
+  pendingPermissionCount: 0,
+  conflictCount: 0,
+  remindAt: null,
+  updatedAt: 1,
+};
+const ids = ["local", "a", "b", "c", "d", "e"];
+const hosts: DesktopHostSummary[] = ids.map((id, i) => ({
+  id,
+  isLocal: !i,
+  name: i ? "Studio" : "This Mac",
+  authKind: "none",
+  hasStoredToken: false,
+  createdAt: 0,
+  updatedAt: 0,
+  transport: i
+    ? { kind: "ssh", sshTarget: `studio-${id}`, fetchRemoteLocalToken: true, remotePort: 43120 }
+    : { kind: "local" },
+}));
+function endpoint(hostId: string, connectionGen = 1): DesktopHostEndpoint {
+  return {
+    hostId,
+    hostName: hostId,
+    isLocal: hostId === "local",
+    connectionGen,
+    wsUrl: `ws://127.0.0.1:${43120 + ids.indexOf(hostId)}/ws`,
+    localToken: null,
+    pairingToken: null,
+    trustedWsOrigins: [],
+    allowTailscaleWss: false,
+    tunnelState: "not_applicable",
+  };
+}
+class Socket {
+  readyState = 0;
+  sent: ClientFrame[] = [];
+  onopen?: () => void;
+  onmessage?: (e: { data: string }) => void;
+  constructor(readonly url: string) {}
+  send(frame: string) {
+    this.sent.push(JSON.parse(frame));
+  }
+  close = vi.fn(() => {
+    this.readyState = 3;
+  });
+  receive(frame: unknown) {
+    this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+  open(epoch: string, hasThread = true, state: Record<string, unknown> = {}) {
+    this.start();
+    this.snapshot(epoch, hasThread, state);
+  }
+  start() {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  snapshot(epoch: string, hasThread = true, state: Record<string, unknown> = {}) {
+    this.receive({
+      t: "snapshot",
+      epoch,
+      seq: 1,
+      state: {
+        projectId: CHAT_SCOPE,
+        projects: {},
+        threads: {},
+        turns: {},
+        items: {},
+        permissions: {},
+        timeline: {},
+        repositories: {},
+        threadSummaries: hasThread ? { same: summary } : {},
+        ...state,
+      },
+    });
+  }
+}
+let pool: HostSessionPool;
+afterEach(() => {
+  pool?.dispose();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function setup() {
+  const sockets = new Map<string, Socket>();
+  vi.stubGlobal(
+    "WebSocket",
+    class extends Socket {
+      constructor(url: string) {
+        super(url);
+        sockets.set(ids[Number(new URL(url).port) - 43120] ?? "", this);
+      }
+    },
+  );
+  const socket = (id: string) => {
+    const s = sockets.get(id);
+    if (!s) throw new Error(id);
+    return s;
+  };
+  const storage = new Map<string, string>();
+  const localStorage = {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => storage.set(k, v),
+    removeItem: (k: string) => storage.delete(k),
+  };
+  let active = "local";
+  let connected = ids.slice(0, 5);
+  let seq = 1;
+  let receive!: (next: DesktopHostsSnapshot) => void;
+  const unsubscribe = vi.fn();
+  const configured = new Map<string, DesktopHostSummary>(hosts.map((host) => [host.id, host]));
+  const generations = new Map<string, number>();
+  const currentEndpoint = (id: string) => endpoint(id, generations.get(id) ?? 1);
+  const snapshot = (): DesktopHostsSnapshot => ({
+    hosts: [...configured.values()],
+    activeHostId: active,
+    endpoint: currentEndpoint(active),
+    snapshotSeq: seq,
+    connections: connected.map((hostId) => ({
+      hostId,
+      phase: "ready",
+      connectionGen: currentEndpoint(hostId).connectionGen,
+    })),
+  });
+  const update = () => {
+    seq++;
+    receive(snapshot());
+    return { ok: true, snapshot: snapshot() };
+  };
+  const display = (id: string) => {
+    active = id;
+    return update();
+  };
+  const selectHost = vi.fn(async (id: string) => display(id));
+  const selectConnectedHost = vi.fn(async (id: string, gen: number) => {
+    if (!connected.includes(id) || currentEndpoint(id).connectionGen !== gen)
+      return { ok: false, code: "invalid_host" as const };
+    return display(id);
+  });
+  const disconnectHost = vi.fn(async (id: string) => {
+    if (active === id) active = "local";
+    connected = connected.filter((x) => x !== id);
+    return update();
+  });
+  const notifyHostEvent = vi.fn(async (_event: DesktopHostEvent) => ({ ok: true }));
+  const reportHostAttention = vi.fn(async () => ({ ok: true }));
+  const setUnsavedDraftState = vi.fn(async () => ({ ok: true }));
+  const bridge = {
+    rendererSandboxed: true,
+    getHosts: async () => snapshot(),
+    getHostEndpoint: async (id: string) => currentEndpoint(id),
+    onHostsChanged: (cb: typeof receive) => {
+      receive = cb;
+      return unsubscribe;
+    },
+    getLocalWsToken: vi.fn(),
+    onOpenHostsManager: () => unsubscribe,
+    onNavigate: () => unsubscribe,
+    selectHost,
+    selectConnectedHost,
+    disconnectHost,
+    connectHost: vi.fn(),
+    reconnectHost: vi.fn(),
+    upsertHost: vi.fn(async (input: UpsertDesktopHostInput) => {
+      const host = input.id && configured.get(input.id);
+      const validated = validateUpsertDesktopHostInput(input);
+      if (!host || !validated.ok) return { ok: false };
+      configured.set(host.id, { ...host, name: input.name, transport: validated.value.transport });
+      generations.set(host.id, currentEndpoint(host.id).connectionGen + 1);
+      return update();
+    }),
+    removeHost: disconnectHost,
+    notifyHostEvent,
+    reportHostAttention,
+    setUnsavedDraftState,
+  };
+  const location = new URL("file:///index.html?localToken=apl_window_token&port=49999");
+  const doc = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true });
+  vi.stubGlobal("document", doc);
+  vi.stubGlobal("localStorage", localStorage);
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      location,
+      history: {
+        state: null,
+        replaceState: (_state: unknown, _title: string, next: string) => {
+          location.href = new URL(next, location.href).href;
+        },
+      },
+      crypto: globalThis.crypto,
+      localStorage,
+      anyprojectsDesktop: bridge,
+      confirm: vi.fn(() => true),
+    }),
+  );
+  pool = createHostSessionPool(bridge);
+  await Promise.resolve();
+  await Promise.resolve();
+  const runtime = (id: string) => {
+    const r = pool.runtime(id);
+    if (!r) throw new Error(id);
+    return r;
+  };
+  const reconnect = async (targets: Record<string, string>) => {
+    for (const [id, sshTarget] of Object.entries(targets)) {
+      const host = configured.get(id);
+      if (host?.transport.kind !== "ssh") throw new Error(id);
+      configured.set(id, { ...host, transport: { ...host.transport, sshTarget } });
+      generations.set(id, currentEndpoint(id).connectionGen + 1);
+    }
+    update();
+    await Promise.resolve();
+  };
+  return {
+    sockets,
+    socket,
+    runtime,
+    bridge,
+    snapshot,
+    receive,
+    doc,
+    storage,
+    unsubscribe,
+    reconnect,
+  };
+}
+
+it("照合完了後に開いたままのパネル、diff、カタログを1回ずつ再要求する", async () => {
+  const { socket, runtime } = await setup();
+  const local = runtime("local");
+  const dispose = observePanels(local);
+  const types = [
+    "requestReviewGuide",
+    "requestVerificationCatalog",
+    "requestDiff",
+    "requestModelCatalog",
+    "requestCommandCatalog",
+  ];
+  try {
+    for (const attempt of [1, 2]) {
+      if (attempt === 2) local.ws.reconnectNow();
+      const ws = socket("local");
+      ws.start();
+      expect(local.ws.status()).toBe("connected");
+      expect(local.isConnected()).toBe(false);
+      expect(local.models.modelHistory.connected).toBe(false);
+      expect(local.models.commandCatalog.connected).toBe(false);
+      expect(ws.sent.filter((f) => types.includes(f.t))).toEqual([]);
+      ws.snapshot("local");
+      expect(local.isConnected()).toBe(true);
+      for (const type of types) expect(ws.sent.filter((f) => f.t === type)).toHaveLength(1);
+    }
+  } finally {
+    dispose();
+  }
+});
+
+it("転送中の media.open は再接続直後でなく照合後に再開する", async () => {
+  const { socket, runtime } = await setup();
+  const local = runtime("local");
+  const state = { mediaDeliveryMode: "e2ee_chunk" };
+  const initial = socket("local");
+  initial.open("local", true, state);
+  const media = local.media.mediaSession;
+  const sha256 = createHash("sha256").update("x").digest("hex");
+  const result = media.loadArtifact(
+    {
+      id: "img",
+      threadId: "same",
+      projectId: CHAT_SCOPE,
+      repoId: null,
+      source: { kind: "turn", turnId: "turn" },
+      kind: "image",
+      relativePath: "image.png",
+      mimeType: "image/png",
+      byteLength: 1,
+      sha256,
+      trustLevel: "trusted",
+      availability: "available",
+      createdAt: 1,
+    },
+    { userInitiated: true },
+  );
+  const opens = (ws: Socket) => ws.sent.filter((f) => f.t === "media.open");
+  await vi.waitFor(() => expect(opens(initial)).toHaveLength(1));
+  local.ws.reconnectNow();
+  const next = socket("local");
+  next.start();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(opens(next)).toEqual([]);
+  next.snapshot("local", true, state);
+  await vi.waitFor(() => expect(opens(next)).toHaveLength(1));
+  const transferId = "resumed";
+  next.receive({
+    t: "mediaOpened",
+    requestId: opens(next)[0]?.requestId,
+    transferId,
+    totalBytes: 1,
+    mimeType: "image/png",
+    sha256,
+  });
+  const chunk = await vi.waitFor(() => {
+    const sent = next.sent.find((f) => f.t === "media.readChunk");
+    if (!sent) throw new Error("チャンクの要求待ち");
+    return sent;
+  });
+  next.receive({
+    t: "mediaChunk",
+    requestId: chunk.requestId,
+    transferId,
+    offset: 0,
+    dataBase64Url: "eA",
+    eof: true,
+  });
+  expect((await result).status).toBe("ready");
+});
+
+it("利用者による手動切替で照合待ちの遷移を静かに取り消す", async () => {
+  const { socket, runtime, bridge } = await setup();
+  const select = vi.spyOn(runtime("a").store, "selectProjectThread");
+  pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId: "same" });
+  await Promise.resolve();
+  expect(pool.activeId()).toBe("a");
+  await bridge.selectHost("local");
+  socket("a").open("a");
+  expect(pool.problem()).toBeUndefined();
+  expect(pool.activeId()).toBe("local");
+  expect(select).not.toHaveBeenCalled();
+});
+
+it("ホストの状態が変わっても同じボタンに最新の表示と遷移先を反映する", async () => {
+  const { socket, bridge, runtime } = await setup();
+  socket("a").open("a");
+  const select = vi.spyOn(runtime("a").store, "selectProjectThread");
+  const view = mountHosts(pool);
+  const button = () => findOne(view.root, (n) => n.props["data-host-id"] === "a");
+  try {
+    const initial = button();
+    socket("a").receive({
+      t: "threadSummaries",
+      summaries: [{ ...summary, pendingPermissionCount: 1 }],
+    });
+    expect(button()).toBe(initial);
+    expect(initial.props["title"]).toContain(summary.title);
+    (initial.props["onClick"] as () => void)();
+    await Promise.resolve();
+    expect(bridge.selectConnectedHost).toHaveBeenCalledWith("a", 1);
+    expect(bridge.selectHost).not.toHaveBeenCalled();
+    expect(select).toHaveBeenCalledWith(CHAT_SCOPE, "same");
+  } finally {
+    view.dispose();
+  }
+});
+
+it("1+4 の同時接続で背景は presence=false、liveThreads=[]、1秒時計なし、全購読と socket を解放する", async () => {
+  vi.useFakeTimers();
+  const { socket, sockets, runtime, bridge, doc, unsubscribe } = await setup();
+  expect(sockets.size).toBe(5);
+  expect(window.location.search).not.toContain("localToken");
+  for (const [id, s] of sockets) {
+    expect(s.url).not.toContain("apl_window_token");
+    s.open(id);
+    runtime(id).store.selectThread("same");
+    expect(s.sent[0]).toEqual({ t: "clientPresence", foreground: id === "local" });
+    expect(runtime(id).ws.workspaceVerified()).toBe(true);
+  }
+  const local = runtime("local");
+  local.store.setTrackRunningTurns(true);
+  const before = local.store.circuitNowMs();
+  vi.advanceTimersByTime(1100);
+  expect(local.store.circuitNowMs()).toBeGreaterThan(before);
+  await bridge.selectHost("a");
+  doc.dispatchEvent(new Event("visibilitychange"));
+  const clocks = [...sockets.keys()].map((id) => runtime(id).store.circuitNowMs());
+  vi.advanceTimersByTime(2200);
+  expect([...sockets.keys()].map((id) => runtime(id).store.circuitNowMs())).toEqual(clocks);
+  for (const [id, s] of sockets) {
+    expect(s.sent.filter((f) => f.t === "subscribe").at(-1)?.liveThreads).toEqual(
+      id === "a" ? ["same"] : [],
+    );
+    expect(s.sent.at(-1)).toEqual({ t: "clientPresence", foreground: id === "a" });
+  }
+  expect(pool.label("a")).toContain("SSH · studio-a");
+  expect(bridge.getLocalWsToken).not.toHaveBeenCalled();
+  expect(socket("local").close).not.toHaveBeenCalled();
+  pool.dispose();
+  for (const s of sockets.values()) expect(s.close).toHaveBeenCalledOnce();
+  expect(unsubscribe).toHaveBeenCalledTimes(3);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("背景では欠落した本文を取得せず、復帰後に表示スレッドの長さ不一致分だけを補う", async () => {
+  const { socket, runtime, bridge } = await setup();
+  const remote = socket("a");
+  remote.open("a");
+  runtime("a").store.selectThread("same");
+  remote.receive({
+    t: "delta",
+    prevSeq: 1,
+    seq: 2,
+    ops: [
+      {
+        op: "message.started",
+        item: {
+          kind: "message",
+          id: "m",
+          threadId: "same",
+          turnId: "turn",
+          role: "assistant",
+          status: "streaming",
+          text: "",
+        },
+      },
+      { op: "message.completed", id: "m", len: 10 },
+      { op: "message.completed", id: "missing", len: 20 },
+    ],
+  });
+  const requests = () => remote.sent.filter((frame) => frame.t === "requestBody");
+  expect(requests()).toEqual([]);
+  expect(runtime("a").store.state.staleBodyMessagesByThread["same"]).toEqual(["m"]);
+  await bridge.selectHost("a");
+  expect(requests()).toEqual([{ t: "requestBody", mid: "m" }]);
+});
+
+it("背景では添付を1件だけ完了し、復帰時に次の転送と質問の途中入力を再開する", async () => {
+  const { socket, runtime, bridge } = await setup();
+  socket("local").open("local");
+  const local = runtime("local");
+  const { attachmentState, elicitationDrafts } = local.drafts;
+  const question = elicitationDrafts.get("question", []);
+  const release = vi.spyOn(URL, "revokeObjectURL");
+  let resume!: () => void;
+  const first = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const started: string[] = [];
+  const transfer = vi.spyOn(local.ws, "transferAttachment").mockImplementation(async (req) => {
+    if (req.op === "begin") {
+      started.push(req.name ?? "");
+      if (started.length === 1) await first;
+    }
+    return {
+      t: "attachment.result",
+      requestId: req.requestId,
+      item: {
+        id: req.id,
+        name: "pic.png",
+        mimeType: "image/png",
+        byteLength: 1,
+        kind: "image",
+        sha256: "a".repeat(64),
+      },
+    };
+  });
+  attachmentState.add(
+    ["1.png", "2.png"].map((name) => new File(["x"], name, { type: "image/png" })),
+  );
+  expect(started).toEqual(["1.png"]);
+  await bridge.selectHost("a");
+  expect(runtime("a").drafts.attachmentState.hasEntries()).toBe(false);
+  expect(runtime("a").drafts.elicitationDrafts.size()).toBe(0);
+  resume();
+  await vi.waitFor(() => expect(attachmentState.items()).toHaveLength(1));
+  expect(started).toEqual(["1.png"]);
+  expect(bridge.setUnsavedDraftState).toHaveBeenLastCalledWith(true);
+  expect(release).not.toHaveBeenCalled();
+  transfer.mockRejectedValueOnce(new Error("transfer"));
+  await bridge.selectHost("local");
+  await vi.waitFor(() => expect(attachmentState.error()).toContain("transfer"));
+  expect(attachmentState.entries()).toHaveLength(2);
+  expect(elicitationDrafts.get("question", [])).toBe(question);
+  const entry = attachmentState.entries()[1];
+  if (!entry) throw new Error("添付が消失");
+  attachmentState.retry(entry);
+  await vi.waitFor(() => expect(attachmentState.items()).toHaveLength(2));
+  expect(started).toEqual(["1.png", "2.png"]);
+  local.store.selectThread("same");
+  expect(release).toHaveBeenCalledTimes(2);
+  expect(attachmentState.hasEntries()).toBe(false);
+});
+
+it("切断中の古い一覧で通知を開いても通常の接続操作にフォールバックしない", async () => {
+  const { socket, bridge, runtime } = await setup();
+  socket("a").open("a");
+  const select = vi.spyOn(runtime("a").store, "selectProjectThread");
+  bridge.selectConnectedHost.mockResolvedValueOnce({ ok: false, code: "invalid_host" });
+  pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId: "same" });
+  await Promise.resolve();
+  expect(bridge.selectConnectedHost).toHaveBeenCalledWith("a", 1);
+  expect(bridge.selectHost).not.toHaveBeenCalled();
+  expect(bridge.connectHost).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+  expect(pool.activeId()).toBe("local");
+  expect(pool.problem()).toBe("disconnected");
+});
+
+it("別の会話の通知はホスト選択前に添付破棄を確認し、取消時は元の選択と添付を保つ", async () => {
+  const { socket, bridge, runtime } = await setup();
+  const first = newConversation(
+    { id: "first", projectId: CHAT_SCOPE, role: "chat", title: "T1", preferredEngine: "codex" },
+    1,
+  );
+  const second = { ...first, id: "same", title: "T2" };
+  socket("a").open("a", true, {
+    threads: { first, same: second },
+    threadSummaries: { first: { ...summary, id: "first" }, same: summary },
+  });
+  const a = runtime("a");
+  a.store.selectThread("first");
+  const files = a.drafts.attachmentState;
+  const release = vi.spyOn(URL, "revokeObjectURL");
+  files.add([new File(["x"], "draft.png", { type: "image/png" })]);
+  const entry = files.entries()[0];
+  const open = (threadId: string | null) =>
+    pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId });
+  vi.mocked(window.confirm).mockReturnValue(false);
+  open("same");
+  await Promise.resolve();
+  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(bridge.selectConnectedHost).not.toHaveBeenCalled();
+  expect(pool.activeId()).toBe("local");
+  expect(a.store.state.selectedThreadId).toBe("first");
+  expect(files.entries()[0]).toBe(entry);
+  expect(release).not.toHaveBeenCalled();
+  open("first");
+  await Promise.resolve();
+  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(pool.activeId()).toBe("a");
+  expect(files.entries()[0]).toBe(entry);
+  await bridge.selectHost("local");
+  vi.mocked(window.confirm).mockReturnValue(true);
+  open("same");
+  await Promise.resolve();
+  expect(window.confirm).toHaveBeenCalledTimes(2);
+  expect(a.store.state.selectedThreadId).toBe("same");
+  expect(files.hasEntries()).toBe(false);
+  expect(release).toHaveBeenCalledWith(entry?.preview);
+});
+
+it("照合待ちの間に新しく追加した添付も会話移動直前に保護する", async () => {
+  const { socket, runtime } = await setup();
+  const a = runtime("a");
+  pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId: "same" });
+  await Promise.resolve();
+  a.store.newChat();
+  const files = a.drafts.attachmentState;
+  files.add([new File(["x"], "late.txt")]);
+  vi.mocked(window.confirm).mockReturnValue(false);
+  socket("a").open("a");
+  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(a.store.state.composingChat).toBe(true);
+  expect(files.hasEntries()).toBe(true);
+});
+
+it("未照合中に届いた新しい遷移だけを処理する", async () => {
+  const { socket, runtime } = await setup();
+  const selectA = vi.spyOn(runtime("a").store, "selectProjectThread");
+  const selectB = vi.spyOn(runtime("b").store, "selectProjectThread");
+  for (const hostId of ["a", "b"]) {
+    pool.navigate({ hostId, projectId: CHAT_SCOPE, threadId: "same" });
+    await Promise.resolve();
+  }
+  socket("a").open("a");
+  expect(selectA).not.toHaveBeenCalled();
+  expect(selectB).not.toHaveBeenCalled();
+  socket("b").open("b");
+  expect(selectB).toHaveBeenCalledWith(CHAT_SCOPE, "same");
+  expect(pool.activeId()).toBe("b");
+});
+
+it("同じ設定で再接続中は所有権を保ち、新しい epoch の受理時に旧 epoch を解放する", async () => {
+  const { socket, runtime, reconnect } = await setup();
+  socket("a").open("old");
+  await reconnect({ a: "studio-a" });
+  socket("b").open("old");
+  expect(pool.duplicateOf("b")).toBe("a");
+  socket("a").open("new");
+  runtime("b").ws.reconnectNow();
+  socket("b").open("old");
+  expect(runtime("b").isConnected()).toBe(true);
+  socket("c").open("new");
+  expect(pool.duplicateOf("c")).toBe("a");
+});
+
+it("一時的な接続エラーでも同じ設定のホストが持つ epoch を解放しない", async () => {
+  const { socket, snapshot, receive } = await setup();
+  socket("a").open("one");
+  const first = snapshot();
+  receive({
+    ...first,
+    snapshotSeq: 2,
+    connections:
+      first.connections?.map((c) =>
+        c.hostId === "a" ? { ...c, phase: "error", connectionGen: 2 } : c,
+      ) ?? [],
+  });
+  expect(pool.snapshot()?.snapshotSeq).toBe(2);
+  socket("b").open("one");
+  expect(pool.duplicateOf("b")).toBe("a");
+});
+
+it("接続先変更の取消と保存失敗では添付を保ち、変更確定時だけ旧キューと転送を破棄する", async () => {
+  const { socket, runtime, bridge } = await setup();
+  const edit: UpsertDesktopHostInput = {
+    id: "a",
+    name: "Studio",
+    transport: { kind: "ssh", sshTarget: "other", remotePort: 43120, fetchRemoteLocalToken: true },
+  };
+  const old = socket("a");
+  old.open("old");
+  await bridge.selectHost("a");
+  const a = runtime("a");
+  a.store.newChat();
+  const files = a.drafts.attachmentState;
+  const release = vi.spyOn(URL, "revokeObjectURL");
+  files.add(
+    ["first.png", "second.png"].map((name) => new File(["x"], name, { type: "image/png" })),
+  );
+  expect(old.sent.filter((f) => f.t === "attachment")).toHaveLength(1);
+  await bridge.selectHost("local");
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  expect((await pool.upsertHost(edit)).ok).toBe(false);
+  expect(bridge.upsertHost).not.toHaveBeenCalled();
+  expect(files.entries()).toHaveLength(2);
+  bridge.upsertHost.mockResolvedValueOnce({ ok: false });
+  expect((await pool.upsertHost(edit)).ok).toBe(false);
+  expect(files.entries()).toHaveLength(2);
+  expect(release).not.toHaveBeenCalled();
+  expect((await pool.upsertHost(edit)).ok).toBe(true);
+  expect(window.confirm).toHaveBeenCalledTimes(3);
+  expect(files.hasEntries()).toBe(false);
+  expect(release).toHaveBeenCalledTimes(2);
+  expect(old.close).toHaveBeenCalledOnce();
+  await bridge.selectHost("a");
+  const next = socket("a");
+  next.open("new");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(runtime("a").isConnected()).toBe(true);
+  expect(runtime("a").drafts.attachmentState.hasEntries()).toBe(false);
+  expect(next.sent.filter((f) => f.t === "attachment")).toEqual([]);
+});
+
+it("接続先変更で転送中の HTTP を中断し、新しい接続で WS に再送しない", async () => {
+  const { socket, runtime, bridge, reconnect } = await setup();
+  socket("a").open("old");
+  await bridge.selectHost("a");
+  const a = runtime("a");
+  a.store.newChat();
+  const fetch = vi.fn<typeof globalThis.fetch>(
+    (_, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new TypeError("cancelled")), {
+          once: true,
+        });
+      }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  vi.spyOn(a.media.attachmentHttpTransport, "getConfig").mockReturnValue({
+    endpointUrl: "http://127.0.0.1:43121/api/attachments",
+    headers: {},
+  });
+  const send = vi.spyOn(a.ws, "transferAttachment");
+  a.drafts.attachmentState.add([new File(["x"], "original.txt")]);
+  const signal = fetch.mock.calls[0]?.[1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  await reconnect({ a: "other" });
+  socket("a").open("new");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(signal?.aborted).toBe(true);
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
+  expect(socket("a").sent.filter((f) => f.t === "attachment")).toEqual([]);
+});
+
+it("同じ SSH 宛先の再接続では保留添付を維持し、別の宛先への外部更新では隔離する", async () => {
+  const { socket, runtime, reconnect, bridge } = await setup();
+  socket("a").open("old");
+  const a = runtime("a");
+  a.store.newChat();
+  const files = a.drafts.attachmentState;
+  files.add([new File(["x"], "draft.txt")]);
+  const host = pool.snapshot()?.hosts.find((h) => h.id === "a");
+  if (host?.transport.kind !== "ssh") throw new Error("SSH 設定なし");
+  await pool.upsertHost({
+    id: "a",
+    name: "A2",
+    transport: {
+      ...host.transport,
+      sshTarget: " studio-a ",
+      fetchRemoteLocalToken: false,
+    },
+  });
+  socket("a").open("old");
+  expect(runtime("a")).toBe(a);
+  expect(files.hasEntries()).toBe(true);
+  expect(window.confirm).not.toHaveBeenCalled();
+  await reconnect({ a: "other" });
+  socket("a").open("new");
+  await bridge.selectHost("a");
+  expect(runtime("a").drafts.attachmentState.hasEntries()).toBe(false);
+  expect(socket("a").sent.filter((f) => f.t === "attachment")).toEqual([]);
+});
+
+it("A の接続先を編集すると照合待ちでも B は A の元の daemon に接続できる", async () => {
+  const { socket, runtime, reconnect } = await setup();
+  socket("a").open("old");
+  await reconnect({ a: "new-machine" });
+  socket("b").open("old");
+  socket("a").open("new");
+  expect(runtime("a").store.state.epoch).toBe("new");
+  expect(runtime("b").store.state.epoch).toBe("old");
+});
+
+it("A と B の接続先を入れ替えても互いの旧 epoch に拒否されない", async () => {
+  const { socket, runtime, reconnect } = await setup();
+  socket("a").open("one");
+  socket("b").open("two");
+  await reconnect({ a: "studio-b", b: "studio-a" });
+  socket("b").open("one");
+  socket("a").open("two");
+  expect(runtime("a").store.state.epoch).toBe("two");
+  expect(runtime("b").store.state.epoch).toBe("one");
+});
+
+it("入力途中の質問があれば切断・削除を確認し、初期表示や編集取り消しでは確認しない", async () => {
+  const { runtime, bridge, storage } = await setup();
+  const r = runtime("a");
+  const drafts = r.drafts.elicitationDrafts;
+  const initial = drafts.get("q", []);
+  drafts.set("q", { ...initial, activeStepIndex: 1 });
+  expect(r.hasVolatileInput()).toBe(false);
+  drafts.set("q", { ...initial, textByKey: { answer: "未送信の回答" } });
+  expect(r.hasVolatileInput()).toBe(true);
+  expect(bridge.setUnsavedDraftState).toHaveBeenLastCalledWith(true);
+  r.persistence.flushPersistedUiSession();
+  expect([...storage.values()].join("")).not.toContain("未送信の回答");
+  vi.mocked(window.confirm).mockReturnValue(false);
+  expect((await pool.disconnectHost("a")).ok).toBe(false);
+  expect((await pool.removeHost("a")).ok).toBe(false);
+  expect(bridge.disconnectHost).not.toHaveBeenCalled();
+  expect(drafts.get("q", []).textByKey["answer"]).toBe("未送信の回答");
+  drafts.set("q", { ...initial, textByKey: { answer: "" } });
+  expect(r.hasVolatileInput()).toBe(false);
+  drafts.set("q", { ...initial, booleanByKey: { answer: true } });
+  expect(r.hasVolatileInput()).toBe(true);
+  drafts.retainOnly(new Set());
+  expect(bridge.setUnsavedDraftState).toHaveBeenLastCalledWith(false);
+  expect((await pool.disconnectHost("a")).ok).toBe(true);
+  expect(window.confirm).toHaveBeenCalledTimes(2);
+});
+
+it("重複を拒否し、古い一覧や世代では復活させず、所有者の切断で再試行できる", async () => {
+  const { socket, runtime, snapshot, receive, bridge } = await setup();
+  socket("a").open("one");
+  socket("b").open("one");
+  expect(pool.duplicateOf("b")).toBe("a");
+  expect(runtime("b").store.state.epoch).toBeNull();
+  const first = snapshot();
+  receive({ ...first, snapshotSeq: 0, connections: [] });
+  receive({
+    ...first,
+    snapshotSeq: 2,
+    connections: [{ hostId: "a", phase: "error", connectionGen: 0 }],
+  });
+  expect(pool.snapshot()?.snapshotSeq).toBe(1);
+  runtime("a").ws.disconnect();
+  runtime("b").ws.reconnectNow();
+  socket("b").open("one");
+  expect(pool.duplicateOf("b")).toBe("a");
+  await bridge.disconnectHost("a");
+  runtime("b").ws.reconnectNow();
+  socket("b").open("one");
+  expect(runtime("b").ws.workspaceVerified()).toBe(true);
+});
+
+it("通知は初回を除き背景だけに出し、同じIDの別ホスト・未接続・削除済みには遷移しない", async () => {
+  const { socket, runtime, bridge } = await setup();
+  socket("local").open("local");
+  socket("a").open("a");
+  socket("b").open("b", false);
+  expect(bridge.notifyHostEvent).not.toHaveBeenCalled();
+  socket("a").receive({ t: "threadSummaries", summaries: [{ ...summary, status: "completed" }] });
+  expect(bridge.notifyHostEvent).toHaveBeenCalledWith(
+    expect.objectContaining({ hostId: "a", kind: "completed" }),
+  );
+  expect(pool.otherHosts().find((r) => r.id === "a")?.item?.kind).toBe("completed");
+  const go = (hostId: string) => pool.navigate({ hostId, projectId: CHAT_SCOPE, threadId: "same" });
+  go("gone");
+  expect(pool.problem()).toBe("missing");
+  go("e");
+  expect(pool.problem()).toBe("disconnected");
+  expect(bridge.selectHost).not.toHaveBeenCalled();
+  expect(bridge.selectConnectedHost).not.toHaveBeenCalled();
+  expect(bridge.connectHost).not.toHaveBeenCalled();
+  go("b");
+  await Promise.resolve();
+  expect(pool.problem()).toBe("target");
+  expect(runtime("local").store.state.selectedThreadId).not.toBe("same");
+  const select = vi.spyOn(runtime("a").store, "selectProjectThread");
+  go("a");
+  await Promise.resolve();
+  expect(select).toHaveBeenCalledWith(CHAT_SCOPE, "same");
+  runtime("a").store.selectThread("same");
+  socket("a").receive({ t: "threadSummaries", summaries: [summary] });
+  socket("a").receive({ t: "threadSummaries", summaries: [{ ...summary, status: "failed" }] });
+  expect(bridge.notifyHostEvent).toHaveBeenCalledOnce();
+  await bridge.selectHost("local");
+  expect(pool.otherHosts().find((r) => r.id === "a")?.item).toBeUndefined();
+});
+
+it("未送信入力を全ホストで集約し、削除後は破棄時の保存でも下書きが復活しない", async () => {
+  const { runtime, storage, bridge } = await setup();
+  const a = runtime("a");
+  a.drafts.handleDraftChange("draft-a");
+  a.drafts.workerDrafts[1]({
+    p: {
+      title: "worker-a",
+      engine: "codex",
+      createWorktree: true,
+      open: true,
+      effort: "",
+      model: "",
+    },
+  });
+  a.persistence.flushPersistedUiSession();
+  expect(storage.get("anyprojects.desktop.ui.session.v1:a")).toContain("draft-a");
+  expect(storage.get("anyprojects.desktop.ui.session.v1:a")).not.toContain("worker-a");
+  expect(bridge.setUnsavedDraftState).toHaveBeenLastCalledWith(true);
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  expect((await pool.disconnectHost("a")).ok).toBe(false);
+  expect(bridge.disconnectHost).not.toHaveBeenCalled();
+  const dispose = vi.spyOn(a, "dispose");
+  const clear = vi.spyOn(a.persistence, "clearHost");
+  a.drafts.handleDraftChange("final");
+  await pool.removeHost("a");
+  expect(bridge.removeHost).toHaveBeenCalledBefore(dispose);
+  expect(dispose).toHaveBeenCalledBefore(clear);
+  expect(storage.has("anyprojects.desktop.ui.session.v1:a")).toBe(false);
+  expect(pool.runtime("a")).toBeUndefined();
+  expect(bridge.setUnsavedDraftState).toHaveBeenLastCalledWith(false);
+});
+
+it("同じターンの質問と承認を実際の ID ごとに通知し、回答済みの下書きは確認対象から外す", async () => {
+  const { socket, bridge, runtime } = await setup();
+  const ws = socket("a");
+  const chat = newConversation(
+    { id: "same", projectId: CHAT_SCOPE, role: "chat", title: "質問", preferredEngine: "codex" },
+    1,
+  );
+  ws.open("one", true, { threads: { same: chat } });
+  let seq = 1;
+  const upsert = (op: object) => ws.receive({ t: "delta", prevSeq: seq, seq: ++seq, ops: [op] });
+  const ask = (id: string, status = "pending") =>
+    upsert({
+      op: "elicitation.upserted",
+      elicitation: {
+        id,
+        status,
+        threadId: "same",
+        turnId: "t",
+        createdAt: 1,
+        autoResolutionAt: null,
+        requestedSchema: { type: "object", properties: {} },
+      },
+    });
+  ask("q1");
+  const r = runtime("a");
+  const drafts = r.drafts.elicitationDrafts;
+  drafts.set("q1", { ...drafts.get("q1", []), textByKey: { value: "回答" } });
+  expect(r.hasVolatileInput()).toBe(true);
+  ask("q1", "accepted");
+  expect(r.hasVolatileInput()).toBe(false);
+  ask("q2");
+  ask("q2");
+  const permit = (id: string, trustLevel: string) =>
+    upsert({
+      op: "permission.upserted",
+      permission: {
+        id,
+        trustLevel,
+        status: "pending",
+        threadId: "same",
+        turnId: "t",
+        createdAt: 1,
+      },
+    });
+  permit("p1", "untrusted");
+  permit("p2", "trusted");
+  const events = bridge.notifyHostEvent.mock.calls.map(([event]) => event);
+  expect(events.map((e) => e.eventId)).toEqual([
+    "question:q1",
+    "question:q2",
+    "approval:p1",
+    "approval:p2",
+  ]);
+  expect(events[2]?.untrusted).toBe(true);
+  expect(events[3]?.untrusted).toBeUndefined();
+  expect(bridge.reportHostAttention).toHaveBeenLastCalledWith(
+    expect.objectContaining({ pendingApprovals: 2, pendingQuestions: 1 }),
+  );
+});
+
+it("未読込の同一ターンで 1→0→1 を別通知にし、同じ件数の再接続では通知を増やさない", async () => {
+  const { socket, runtime, bridge } = await setup();
+  const thread = { ...summary, projectId: "other" };
+  const state = (count: number) => ({
+    threadSummaries: { same: { ...thread, pendingElicitationCount: count } },
+  });
+  socket("a").open("one", true, state(0));
+  const report = (count: number) =>
+    socket("a").receive({ t: "threadSummaries", summaries: [state(count).threadSummaries.same] });
+  report(1);
+  runtime("a").ws.reconnectNow();
+  socket("a").open("one", true, state(1));
+  report(1);
+  expect(bridge.notifyHostEvent).toHaveBeenCalledOnce();
+  report(0);
+  report(1);
+  const events = bridge.notifyHostEvent.mock.calls.map(([event]) => event);
+  expect(events.map((e) => e.kind)).toEqual(["question", "question"]);
+  expect(new Set(events.map((e) => e.eventId)).size).toBe(2);
+});
+
+it("ゴミ箱から復元した終端スレッドの完了や失敗は新規通知にしない", async () => {
+  const { socket, bridge } = await setup();
+  socket("a").open("a", false);
+  socket("a").receive({
+    t: "threadSummaries",
+    summaries: [
+      { ...summary, status: "completed" },
+      { ...summary, id: "old", status: "failed" },
+    ],
+  });
+  expect(bridge.notifyHostEvent).not.toHaveBeenCalled();
+  expect(pool.otherHosts().find((row) => row.id === "a")?.item).toBeUndefined();
+});
+
+it("初回・epoch 変更では集計だけを行い Worker の完了、失敗、中断と承認・質問のみ通知する", () => {
+  const next = {
+    epoch: "new",
+    threads: [
+      {
+        ...summary,
+        pendingPermissionCount: 2,
+        pendingElicitationCount: 1,
+        status: "completed" as const,
+      },
+      { ...summary, id: "chat", role: "chat" as const, status: "completed" as const },
+      { ...summary, id: "coord", role: "coordinator" as const, status: "completed" as const },
+      { ...summary, id: "i", interruptedByRestart: true },
+      { ...summary, id: "b", status: "blocked" as const },
+      { ...summary, id: "n", status: "needs_input" as const },
+    ],
+  };
+  expect(diffHostAttention(null, next)).toMatchObject({
+    pendingApprovals: 2,
+    pendingQuestions: 1,
+    changes: [],
+  });
+  const initial = diffHostAttention(null, {
+    epoch: "old",
+    threads: [
+      summary,
+      { ...summary, id: "i" },
+      { ...summary, id: "chat", role: "chat" },
+      { ...summary, id: "coord", role: "coordinator" },
+    ],
+  }).state;
+  expect(diffHostAttention(initial, next).changes).toEqual([]);
+  expect(diffHostAttention({ ...initial, epoch: "new" }, next).changes.map((c) => c.kind)).toEqual([
+    "approval",
+    "question",
+    "completed",
+    "failed",
+  ]);
+  expect(attentionItems(next.threads, new Set(["i"])).map((i) => i.kind)).toEqual([
+    "approval",
+    "failed",
+    "needs_input",
+    "blocked",
+  ]);
+});
+
+it("同じ sessionId の状態遷移を再描画し別ホストへの送信・キャンセル・終了を拒否する", () => {
+  const request = vi.fn();
+  const h = mountLogin(request);
+  const button = (name: string) =>
+    findOne(h.root, (n) => name in n.props).props.onClick as () => void;
+  try {
+    h.change("starting");
+    const old = button("data-login-cancel");
+    h.change("awaiting_input");
+    old();
+    expect(request).not.toHaveBeenCalled();
+    const input = findOne(h.root, (n) => "data-login-input" in n.props) as TestNode & {
+      value: string;
+    };
+    input.value = "test-code";
+    h.switchTo("b");
+    button("data-login-submit")();
+    button("data-login-cancel")();
+    expect(input.value).toBe("test-code");
+    h.switchTo("a");
+    button("data-login-submit")();
+    expect(request).toHaveBeenCalledOnce();
+    expect(input.value).toBe("");
+    h.change("succeeded");
+    h.switchTo("b");
+    const done = findOne(h.root, (n) => n.tag === "button").props.onClick as () => void;
+    done();
+    expect(request).toHaveBeenCalledOnce();
+  } finally {
+    h.dispose();
+  }
+});

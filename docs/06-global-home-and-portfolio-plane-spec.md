@@ -55,6 +55,8 @@ flowchart TB
 
 ## 2. Global Home 画面構成とリスク別 2 段階 Global Decision Inbox
 
+Desktop のホスト切替はプロジェクト横断表示の外側で行う。OS 通知からは発生元の接続に限ってプロジェクトとスレッドを解決する。未接続なら接続先管理へ案内し、自動接続しない。リモートの初回同期、世代変更直後、表示中のウィンドウにフォーカスがある場合はリモート通知を抑える。Dock は接続中の承認と質問の合計、Tray はホスト別の内訳を示す。
+
 ### 2.1 ナビゲーション位置づけ（Desktop & Mobile Companion）
 
 * 左サイドバー最上部（Desktop / Web）: Project 一覧および `@chats` より上の固定エントリとして `Global Home`（未決 `Decision` 総数バッジ＋異常停滞インジケータ付き、キーボードショートカット `Cmd+Shift+H` / `Ctrl+Shift+H`）を配置する。

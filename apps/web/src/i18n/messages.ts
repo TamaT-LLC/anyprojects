@@ -1,5 +1,35 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  "{p0} ({p1})": "{p0} ({p1})",
+  "Other hosts": "Other hosts",
+  Questions: "Questions",
+  "No action needed": "No action needed",
+  "Waiting for the latest workspace state. Nothing was sent.":
+    "Waiting for the latest workspace state. Nothing was sent.",
+  "Send to {p0}": "Send to {p0}",
+  Show: "Show",
+  "Disconnect host": "Disconnect",
+  "Not connected": "Not connected",
+  "Connecting\u2026": "Connecting…",
+  "Authentication required": "Authentication required",
+  "Connection failed": "Connection failed",
+  "Connected to the same AnyProjects as {p1}.": "Connected to the same AnyProjects as {p1}.",
+  "Edit this host and enter the token again.": "Edit this host and enter the token again.",
+  "Connection error. Check the SSH tunnel.": "Connection error. Check the SSH tunnel.",
+  "Discard unsent attachments on {p0} and open another conversation?":
+    "Discard unsent attachments on {p0} and open another conversation?",
+  "Discard unsent attachments, Worker form input and draft answers on {p0}?":
+    "Discard unsent attachments, Worker form input and draft answers on {p0}?",
+  "Failed to load hosts.": "Failed to load hosts.",
+  "This host has been removed.": "This host has been removed.",
+  "This host is not connected.": "This host is not connected.",
+  "The project or thread is unavailable on this host.":
+    "The project or thread is unavailable on this host.",
+  "Manage hosts": "Manage hosts",
+  "Disconnect another host first.": "Disconnect another host first.",
+  "Remote connections {p0} / {p1}": "Remote connections {p0} / {p1}",
+  "Disconnecting returns you to this Mac.": "Disconnecting returns you to this Mac.",
+  "Failed to disconnect.": "Failed to disconnect.",
   "AnyProjects v{p0} is available. Update with apt or install the new .deb.":
     "AnyProjects v{p0} is available. Update with apt or install the new .deb.",
   "AnyProjects v{p0} is available. This installation is read-only. Update manually.":
@@ -2140,6 +2170,36 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  "{p0} ({p1})": "{p0}（{p1}）",
+  "Other hosts": "他のホスト",
+  Questions: "質問",
+  "No action needed": "対応が必要なものはありません",
+  "Waiting for the latest workspace state. Nothing was sent.":
+    "ワークスペースの同期を待っています。操作は送信されていません。",
+  "Send to {p0}": "{p0} に送信",
+  Show: "表示",
+  "Disconnect host": "切断",
+  "Not connected": "未接続",
+  "Connecting\u2026": "接続処理中…",
+  "Authentication required": "認証が必要です",
+  "Connection failed": "接続に失敗しました",
+  "Connected to the same AnyProjects as {p1}.": "{p1} と同じ AnyProjects に接続しています",
+  "Edit this host and enter the token again.": "ホストを編集してトークンを再入力してください。",
+  "Connection error. Check the SSH tunnel.": "接続エラーです。SSH トンネルを確認してください。",
+  "Discard unsent attachments on {p0} and open another conversation?":
+    "{p0} の未送信の添付ファイルを破棄して、別の会話を開きますか？",
+  "Discard unsent attachments, Worker form input and draft answers on {p0}?":
+    "{p0} の未送信の添付ファイル、Worker 作成フォームの入力、質問への回答の下書きを破棄しますか？",
+  "Failed to load hosts.": "ホスト一覧を読み込めませんでした。",
+  "This host has been removed.": "このホストは削除されています。",
+  "This host is not connected.": "このホストは未接続です。",
+  "The project or thread is unavailable on this host.":
+    "このホストで対象のプロジェクトまたはスレッドを開けません。",
+  "Manage hosts": "ホストを管理",
+  "Disconnect another host first.": "別のホストを切断してください。",
+  "Remote connections {p0} / {p1}": "リモート接続 {p0} / {p1}",
+  "Disconnecting returns you to this Mac.": "切断すると、この Mac の表示に戻ります。",
+  "Failed to disconnect.": "切断できませんでした。",
   "AnyProjects v{p0} is available. Update with apt or install the new .deb.":
     "AnyProjects v{p0} を利用できます。apt で更新するか、新しい .deb をインストールしてください。",
   "AnyProjects v{p0} is available. This installation is read-only. Update manually.":

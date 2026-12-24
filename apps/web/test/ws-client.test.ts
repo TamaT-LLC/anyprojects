@@ -2293,3 +2293,129 @@ describe("Desktop durable draft persistence helpers (M3)", () => {
     expect(tracker.hasCachedHarness("proj-1", ["repo-a", "repo-b"])).toBe(false);
   });
 });
+
+it("初回の既定購読でも epoch 照合前の更新・全コマンド・転送・認証・プレビューを拒否し、重複なら停止する", async () => {
+  const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+  const ws = new MockWebSocket("ws://127.0.0.1:43120/ws");
+  const acceptEpoch = vi.fn(() => ({ accepted: false as const, duplicateOf: "first" }));
+  const client = createWorkspaceWsClient({ store, createSocket: () => ws, acceptEpoch });
+  try {
+    const apply = vi.spyOn(store, "applyFrame");
+    const error = vi.spyOn(store, "onCommandError");
+    ws.simulateOpen();
+    expect(client.workspaceVerified()).toBe(false);
+    const before = ws.sent.length;
+    ws.simulateMessage({ t: "threadSummaries", summaries: [] });
+    ws.simulateMessage({ t: "stream", mid: "m", off: 0, text: "no" });
+    expect(
+      client.resolvePermission({ projectId: "p", permissionId: "approval", decision: "approved" })
+        .sent,
+    ).toBe(false);
+    expect(store.state.lastError).toMatchObject({
+      code: "WORKSPACE_NOT_SYNCED",
+      message: expect.stringContaining("Nothing was sent"),
+    });
+    expect(store.state.pendingCommands).toEqual({});
+    expect(client.createProject({ name: "not sent" }).sent).toBe(false);
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ code: "WORKSPACE_NOT_SYNCED" }));
+    expect(client.canSendEngineAuth()).toBe(false);
+    expect(client.getAttachmentHttpTarget()).toBeNull();
+    expect(await client.pickRepositoryDirectories()).toMatchObject({ supported: false });
+    expect(await client.requestFilePreview({ kind: "open", projectId: "p", path: "/x" })).toEqual({
+      kind: "unavailable",
+    });
+    await expect(
+      client.transferAttachment({
+        t: "attachment",
+        requestId: "r",
+        op: "begin",
+        id: "id",
+        threadId: "thread",
+        projectId: "p",
+        offset: 0,
+      }),
+    ).rejects.toThrow();
+    const receive = vi.fn();
+    client.observePreviews("arena", receive)();
+    expect(receive).toHaveBeenCalledWith([]);
+    expect(ws.sent).toHaveLength(before);
+    ws.simulateMessage({
+      t: "snapshot",
+      epoch: "same",
+      seq: 1,
+      state: {
+        projectId: "other",
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+      },
+    });
+    expect(acceptEpoch).toHaveBeenCalledWith("same");
+    expect(client.duplicateOf()).toBe("first");
+    expect(client.status()).toBe("disconnected");
+    expect(ws.readyState).toBe(3);
+    expect(apply).not.toHaveBeenCalled();
+    expect(store.state.epoch).toBeNull();
+  } finally {
+    client.dispose();
+  }
+});
+
+it("背景の liveThreads は空、再接続は毎回完全同期し遅延 snapshot を epoch 登録前に捨てる", () => {
+  const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+  store.selectProjectThread("p", "t");
+  store.selectThread("t");
+  const ws = new MockWebSocket("ws://127.0.0.1:43120/ws");
+  const acceptEpoch = vi.fn(() => ({ accepted: true as const }));
+  const client = createWorkspaceWsClient({
+    store,
+    createSocket: () => ws,
+    initialProjectId: "p",
+    acceptEpoch,
+    foreground: false,
+  });
+  try {
+    ws.simulateOpen();
+    client.setSubscription("p", []);
+    client.setLiveThreads([]);
+    const snap = {
+      t: "snapshot",
+      epoch: "ep",
+      seq: 1,
+      state: {
+        projectId: "p",
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+      },
+    } as const;
+    ws.simulateMessage({ ...snap, redirectedFrom: "stale" });
+    expect(acceptEpoch).not.toHaveBeenCalled();
+    ws.simulateMessage(snap);
+    expect(client.workspaceVerified()).toBe(true);
+    client.reconnectNow();
+    expect(client.workspaceVerified()).toBe(false);
+    ws.simulateOpen();
+    for (const frame of ws.sent)
+      if (frame.t === "subscribe") {
+        expect(frame.liveThreads).toEqual([]);
+        expect(frame).not.toHaveProperty("lastSeq");
+      }
+    expect(ws.sent.at(-2)).toEqual({ t: "clientPresence", foreground: false });
+    ws.simulateMessage(snap);
+    client.setForeground(true);
+    expect(ws.sent).toContainEqual({ t: "clientPresence", foreground: true });
+    ws.simulateClose();
+    expect(client.workspaceVerified()).toBe(false);
+  } finally {
+    client.dispose();
+  }
+});

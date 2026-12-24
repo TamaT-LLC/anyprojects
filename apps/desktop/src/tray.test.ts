@@ -232,8 +232,26 @@ describe("TrayController", () => {
       update: { kind: "none" },
       hostSwitcher: {
         hosts: [
-          { id: "local", name: "This Mac", isLocal: true, detail: "Local daemon" },
-          { id: "host_1", name: "Tanaka Mac mini", isLocal: false, detail: "SSH · tanakamac-mini" },
+          {
+            id: "local",
+            name: "This Mac",
+            connected: false,
+            attentionCount: 0,
+            pendingApprovals: 0,
+            pendingQuestions: 0,
+            isLocal: true,
+            detail: "Local daemon",
+          },
+          {
+            id: "host_1",
+            name: "Tanaka Mac mini",
+            connected: true,
+            attentionCount: 3,
+            pendingApprovals: 2,
+            pendingQuestions: 1,
+            isLocal: false,
+            detail: "SSH · tanakamac-mini",
+          },
         ],
         activeHostId: "host_1",
         activeHostName: "Tanaka Mac mini",
@@ -248,7 +266,7 @@ describe("TrayController", () => {
       enabled: true,
     });
     expect(action(presentation.menu, "select_host:host_1")).toMatchObject({
-      label: "✓ Tanaka Mac mini (SSH · tanakamac-mini)",
+      label: "✓ Tanaka Mac mini (SSH · tanakamac-mini) — 2 approvals · 1 question",
       enabled: false,
     });
     expect(action(presentation.menu, "open_hosts")?.enabled).toBe(true);

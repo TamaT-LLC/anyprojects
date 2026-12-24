@@ -42,6 +42,8 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 
 #### 専用のログイン入力とログアウト
 
+Desktop は表示時のホスト ID とログインセッション ID を送信・キャンセル・終了の直前に照合する。再接続後はワークスペースの同期を待ってからセッションを再開する。ホストを切り替えると認証コードの入力欄を消去する。認可 URL とコードは下書きに保存しない。
+
 * `EngineUsageSnapshot.authActions` がある場合だけ対応操作を表示する。`engineAuth.request` は `requestId` と `action`（`start` / `submit` / `cancel` / `resume` / `logout`）を送り、`engineAuth.result` を要求元だけに返す。通常のコマンド・再送・MCP には載せない。ローカル接続と E2EE の Full 端末だけに許可し、受信時と送信直前に再評価する。`engineAuth.session` は所有者（ローカルまたは同じ端末 ID）限定。切断後も再開でき、確定前の操作は端末失効で取り消す。
 * `ENGINE_LOGIN` で開始可能なエンジンと方式を定める。終了処理中も含め、所有者ごとにログインは 1 件、エンジンごとに操作は 1 件に限る。実行中のターンがあるエンジンでは開始を拒否する。開始時は標準出力と標準エラーを合わせて 64 KiB、30 秒まで監視し、入力・ブラウザ待ちを 10 分、送信・確認を 60 秒に制限する。
 * `awaiting_input` は Antigravity（`agy acp --login`）と Claude（`claude auth login`）で使う。両端で認可 URL を正規化前に検証する。Antigravity は `https://accounts.google.com/o/oauth2/auth` と既知の OAuth パラメーター 9 個に限り、重複や未知のキーを拒む。Claude は `https://claude.ai/oauth/authorize?z-` に英数字・ハイフン・アンダースコア 43 文字が続く URL に限る。実行先、要求元、用途、エンジンを確認し、専用の非公開入力欄に認可コードかリダイレクト URL を貼る。前後の空白を除いて 1〜8192 バイトの空白なし印字可能 ASCII に限る。再同期中は送信を無効にして未送信と表示する。送信前とホスト切替時に欄を空にする。

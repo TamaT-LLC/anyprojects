@@ -129,19 +129,49 @@ it("A 再接続と切断中も B は同じ世代・ポートを保ち、古い�
   expect(children[1]?.killed).toBe(false);
 });
 
-it("表示切替では同時に一台だけを接続し、A→B→A 連打や明示接続への昇格を保つ", async () => {
+it("通知は既存の世代だけを選択し、切断開始から SSH の exit 待ち・切断後まで再接続しない", async () => {
+  const { manager, children, store } = setup();
+  await manager.connectHost("a");
+  await expect.poll(() => manager.getHostEndpoint("a")).not.toBeNull();
+  const gen = manager.getHostEndpoint("a")?.connectionGen;
+  const first = children[0];
+  if (!first || gen === undefined) throw new Error("トンネル未生成");
+  expect((await manager.selectConnectedHost("a", gen + 1)).ok).toBe(false);
+  expect(store.getActiveHostId()).toBe("local");
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(true);
+  expect(store.getActiveHostId()).toBe("a");
+  first.hold = true;
+  const closing = manager.disconnectHost("a");
+  // close がキューから実行される前はまだ接続エントリが存在する。
+  const immediately = manager.selectConnectedHost("a", gen);
+  expect((await immediately).ok).toBe(false);
+  await expect.poll(() => first.killed).toBe(true);
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(false);
+  first.emit("exit", 0, null);
+  await closing;
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(false);
+  expect(manager.list()).toEqual([]);
+  expect(children).toHaveLength(1);
+  expect(store.getActiveHostId()).toBe("local");
+  await manager.selectHost("a");
+  await expect.poll(() => manager.getHostEndpoint("a")).not.toBeNull();
+  await manager.selectHost("local");
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(false);
+  expect(store.getActiveHostId()).toBe("local");
+  expect(children).toHaveLength(2);
+});
+
+it("A→B→A と local 表示への切替では転送を維持する", async () => {
   const { manager, children } = setup();
   await manager.selectHost("a");
   await expect.poll(() => manager.getHostEndpoint("a")).not.toBeNull();
   await Promise.all([manager.selectHost("b"), manager.selectHost("a")]);
-  expect(manager.list().map((c) => c.hostId)).toEqual(["a"]);
-  expect(children).toHaveLength(1);
   await manager.selectHost("b");
-  expect(children[0]?.killed).toBe(true);
-  expect(manager.list().map((c) => c.hostId)).toEqual(["b"]);
   await Promise.all([manager.selectHost("a"), manager.connectHost("b")]);
   await manager.selectHost("local");
-  expect(manager.list().map((c) => c.hostId)).toEqual(["b"]);
+  expect(manager.list().map((c) => c.hostId)).toEqual(["a", "b"]);
+  await expect.poll(() => children.length).toBe(2);
+  expect(children.some((child) => child.killed)).toBe(false);
 });
 
 it("名前だけの変更は維持し、転送先変更で再接続、削除は exit 後に確定する", async () => {
@@ -242,28 +272,26 @@ it("A の exit 待機中に B から C に切り替えても転送を重複さ�
   const first = children[0];
   if (!first) throw new Error("トンネル未生成");
   first.hold = true;
+  const closing = manager.disconnectHost("a");
   const b = manager.selectHost("b");
   await expect.poll(() => first.killed).toBe(true);
   const c = manager.selectHost("c");
   await new Promise((resolve) => setImmediate(resolve));
-  expect(children).toHaveLength(1);
   first.emit("exit", 0, null);
-  await Promise.all([b, c]);
-  expect(manager.list().map((c) => c.hostId)).toEqual(["c"]);
+  await Promise.all([closing, b, c]);
+  expect(manager.list().map((c) => c.hostId)).toEqual(["b", "c"]);
 });
 
-it("3 台明示接続時は表示切替と同時に旧表示を 5 台目へ昇格できない", async () => {
-  const { manager } = setup();
+it("表示中も含めて4台なら5台目の選択を拒否し表示を変えない", async () => {
+  const { manager, store } = setup();
   await Promise.all(["a", "b", "c"].map((id) => manager.connectHost(id)));
   await manager.selectHost("d");
-  const selection = manager.selectHost("e");
-  const extra = await manager.connectHost("d");
-  await selection;
-  expect(extra).toMatchObject({ ok: false, code: "connection_limit" });
-  expect(manager.list()).toHaveLength(4);
+  expect(await manager.selectHost("e")).toMatchObject({ ok: false, code: "connection_limit" });
+  expect(store.getActiveHostId()).toBe("d");
+  expect(manager.list().map((c) => c.hostId)).toEqual(["a", "b", "c", "d"]);
 });
 
-it("上限時は旧表示の exit を待ってから次の明示接続を起動する", async () => {
+it("上限時は切断中の exit まで枠を解放しない", async () => {
   const { manager, children } = setup();
   await manager.selectHost("a");
   await expect.poll(() => manager.getHostEndpoint("a")).not.toBeNull();
@@ -272,13 +300,15 @@ it("上限時は旧表示の exit を待ってから次の明示接続を起動�
   const first = children[0];
   if (!first) throw new Error("トンネル未生成");
   first.hold = true;
-  const local = manager.selectHost("local");
+  const local = manager.disconnectHost("a");
   await expect.poll(() => first.killed).toBe(true);
   const connect = manager.connectHost("e");
   await new Promise((resolve) => setImmediate(resolve));
   expect(children).toHaveLength(4);
   first.emit("exit", 0, null);
-  await Promise.all([local, connect]);
+  expect(await connect).toMatchObject({ ok: false, code: "connection_limit" });
+  await local;
+  await manager.connectHost("e");
   await expect.poll(() => manager.getHostEndpoint("e")).not.toBeNull();
   expect(manager.list()).toHaveLength(4);
 });

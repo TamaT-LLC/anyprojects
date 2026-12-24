@@ -66,6 +66,34 @@ export interface DesktopActiveEndpoint {
 
 export const MAX_REMOTE_HOST_CONNECTIONS = 4;
 
+export type DesktopHostEventKind = "approval" | "question" | "completed" | "failed";
+
+export interface DesktopHostEvent {
+  readonly hostId: string;
+  readonly connectionGen: number;
+  readonly eventId: string;
+  readonly kind: DesktopHostEventKind;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly projectName: string;
+  readonly threadTitle: string;
+  readonly untrusted?: boolean;
+}
+
+export interface DesktopHostAttention {
+  readonly hostId: string;
+  readonly connectionGen: number;
+  readonly pendingApprovals: number;
+  readonly pendingQuestions: number;
+}
+
+export interface DesktopNavigateRequest {
+  readonly hostId?: string;
+  readonly projectId: string | null;
+  readonly threadId: string | null;
+  readonly notificationId: string;
+}
+
 export type DesktopConnectionPhase = "disconnected" | "connecting" | "ready" | "error";
 export type DesktopHostErrorCode =
   | "unknown_host"
