@@ -1,6 +1,6 @@
 import type { Readable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
-import { cleanToolOutput } from "@anyprojects/contracts";
+import { cleanToolOutput, unclosedSecretQuote } from "@anyprojects/contracts";
 
 const MASK = "[REDACTED]";
 const HEAD = 4096;
@@ -48,7 +48,14 @@ export async function readOutput(stream: Readable, privateDir: string) {
   const summary = new Summary();
   let line = "";
   let discarded = false;
-  let inKey = false;
+  let keyLabel: string | undefined;
+  let quote: "'" | '"' | undefined;
+
+  // 破棄部分で始まった秘密も追跡し、不完全な行で終了したとは判定しない。
+  function trackDiscarded(text: string) {
+    if (text.includes("-----BEGIN")) keyLabel ??= "unknown";
+    quote ??= unclosedSecretQuote(text);
+  }
 
   function append(chunk: string) {
     line += chunk;
@@ -60,8 +67,7 @@ export async function readOutput(stream: Readable, privateDir: string) {
       /AKIA|ASIA|AIza|eyJ|bearer|secret|password|token|key/i.test(middle)
     ) {
       discarded = true;
-      // 見出しが省略区間にかかる場合も、以降の本文を公開しない。
-      if (normalize(line).includes("-----BEGIN")) inKey = true;
+      trackDiscarded(normalize(line));
     }
     line = line.slice(0, keep) + line.slice(-keep);
   }
@@ -71,16 +77,26 @@ export async function readOutput(stream: Readable, privateDir: string) {
     line = "";
     if (discarded) {
       discarded = false;
-      // 不完全な行から鍵ブロックの終了を推測しない。
-      if (text.includes("-----BEGIN")) inKey = true;
+      trackDiscarded(text);
       summary.append(`${MASK}\n`);
       return;
     }
-    const hide = inKey;
-    for (const match of text.matchAll(/-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----/g)) {
-      inKey = match[1] === "BEGIN";
+    const hide = keyLabel || quote;
+    quote = unclosedSecretQuote(text, quote);
+    let keyHeader = false;
+    for (const match of text.matchAll(/-----(BEGIN|END) ([A-Z ]*PRIVATE KEY(?: BLOCK)?)-----/g)) {
+      if (match[1] === "BEGIN") {
+        keyLabel ??= match[2];
+        keyHeader = true;
+      } else if (keyLabel === match[2] || keyLabel === "unknown") {
+        keyLabel = undefined;
+      }
     }
     if (hide) return;
+    if (quote || keyHeader) {
+      summary.append(`${MASK}\n`);
+      return;
+    }
     const clean = cleanToolOutput(text.replaceAll(privateDir, MASK))
       .replace(/[\p{Cf}\t]/gu, " ")
       .replace(

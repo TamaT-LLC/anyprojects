@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import {
   type Command,
   isPrivilegedResultFrame,
@@ -40,6 +41,7 @@ import { CommandQueue } from "../src/runtime/command-queue.js";
 import { DesktopNotificationHub } from "../src/runtime/control-socket.js";
 import { DaemonLifecycle } from "../src/runtime/daemon-lifecycle.js";
 import { PrivilegedCommandService } from "../src/runtime/privileged-command.js";
+import { readOutput } from "../src/runtime/privileged-output.js";
 import { SecretInputBroker } from "../src/runtime/secret-input-broker.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
@@ -116,6 +118,58 @@ it("broker は目的、所有者、ダイジェスト、有効期限を照合し
   expect(await broker.submit(expired, canary)).toBe("input_unavailable");
 });
 
+describe("特権コマンドの複数行出力", () => {
+  const read = (parts: string[]) => readOutput(Readable.from(parts), "/private/askpass");
+  it.each([
+    ["二重引用符", ['API_SECRET="CANARY1\nCANARY2\nCANARY3"']],
+    ["単一引用符", ["TOKEN='CANARY1\nCANARY2\nCANARY3'"]],
+    ["エスケープと偶数個の逆斜線", ['apiKey="CANARY1\\"\nCANARY2\\"more\nCANARY3\\\\"']],
+    ["引用符とチャンク境界", ["--token 'CANARY1\nCANARY2\\", "'\nCAN", "ARY3", "'"]],
+    [
+      "同じ行で次の秘密が始まる",
+      ["TOKEN='ok' API_SECRET=\"CANARY1\nCANARY2\" TOKEN='CANARY3\nCANARY4'"],
+    ],
+    ["破棄行に見かけの閉じ引用符", ['TOKEN="CANARY1\n', "x ".repeat(40000), '"\nCANARY2"']],
+    ["破棄区間で開始", ["x ".repeat(15000), "TOKEN='CANARY1", "y ".repeat(25000), "\nCANARY2'"]],
+    [
+      "PGP 秘密鍵",
+      [
+        "-----BEGIN PGP PRIVATE KEY BL",
+        "OCK-----\nCANARY1\n-----END PRIVATE KEY-----\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----",
+      ],
+    ],
+    [
+      "単一行の PGP 秘密鍵",
+      ["-----BEGIN PGP PRIVATE KEY BLOCK-----CANARY-----END PGP PRIVATE KEY BLOCK-----"],
+    ],
+  ] as const)("%s を伏せ、閉じた次の行から表示を再開する", async (_, chunks) => {
+    const summary = await read(["before\n", ...chunks, "\nafter"]);
+    expect(summary).not.toMatch(/CANARY|PRIVATE KEY/);
+    expect(summary).toMatch(/^before\n.*\[REDACTED\].*\nafter$/s);
+  });
+  it("先頭と末尾の省略位置をまたぐ本文も伏せ、閉じ引用符が欠けたら EOF まで伏せる", async () => {
+    const summary = await read([
+      "h".repeat(4020),
+      '\nTOKEN="CANARY1\n',
+      "CANARY2\n".repeat(4000),
+      'CANARY3"\n',
+      "log\n".repeat(5000),
+      "TOKEN='start\n",
+      "CANARYtail\n".repeat(2000),
+      "end'\n",
+      "API_SECRET='v\nCANARY4\nCANARY5",
+    ]);
+    expect(summary).toContain("\n…\n");
+    expect(summary).toContain("log");
+    expect(summary).not.toContain("CANARY");
+  });
+  it("通常フィールドや閉じた秘密フィールドの次の行は残す", async () => {
+    expect(await read(['NAME="first\npublic"\nTOKEN="one"\nend'])).toBe(
+      'NAME="first\npublic"\nTOKEN=[REDACTED]\nend',
+    );
+  });
+});
+
 function fakeSudo(dir: string) {
   const script = join(dir, "fake-sudo.cjs");
   writeFileSync(
@@ -145,9 +199,9 @@ if(mode==="nopass-failed"){setTimeout(()=>process.exit(23),150);return;}
 if(mode==="credentials"||mode==="oversize-credentials"){
  const count=mode==="credentials"?1000:30000;
  const log="ordinary log\\n".repeat(500);
- process.stdout.write(log+"Bear");
+ process.stdout.write(log+"TOKEN='first\\nquotedCANARY'\\nBear");
  process.stdout.write("er "+"opaqueCANARYvalue".repeat(count)+"\\nout-end");
- process.stderr.write(log+"-----BEGIN RSA PRIV");
+ process.stderr.write(log+"-----BEGIN PGP PRIVATE KEY BLOCK-----\\npgpCANARY\\n-----END PGP PRIVATE KEY BLOCK-----\\n-----BEGIN RSA PRIV");
  process.stderr.write("ATE KEY-----\\n"+"privateCANARYbody\\n".repeat(count)+"-----END RSA PRIVATE KEY-----\\nerr-end");
  return;
 }
@@ -167,16 +221,37 @@ if(mode==="bad-token"||mode==="foreign"||mode==="oversize"||mode==="spoof"){
  s.on("end",()=>process.exit(1));
  return;
 }
-if(mode==="hang"){
+if(["hang","observe","disconnect","disconnect-extra"].includes(mode)){
  const child=cp.spawn(process.execPath,["-e",\`
  const dir=require("node:path").dirname(process.env.SUDO_ASKPASS);
  const fs=require("node:fs"), token=fs.readFileSync(dir+"/t","utf8");
  fs.unlinkSync(dir+"/t");
  const s=require("node:net").createConnection(dir+"/s");
  s.write(JSON.stringify({v:1,token,pid:process.pid})+"\\\\n");
- setInterval(()=>{},1000);
- \`]);
- child.on("exit",(_,signal)=>{process.stderr.write(signal||"none");process.exitCode=1;});
+ const mode=process.argv[1];
+ s.on("data",()=>process.exit(89));
+ if(mode==="hang")setInterval(()=>{},1000);
+ if(mode.startsWith("disconnect")){
+   const timeout=setTimeout(()=>process.exit(87),5000);
+   const poll=setInterval(()=>{
+     if(!fs.existsSync("disconnect"))return;
+     clearInterval(poll);
+     clearTimeout(timeout);
+     if(mode==="disconnect-extra")s.end("extra");
+     else process.exit(0);
+   },10);
+ }
+ \`,mode]);
+ child.on("exit",(code,signal)=>{
+   process.stderr.write(signal||"none");
+   process.exitCode=code||1;
+   if(mode.startsWith("disconnect")){
+     const end=Date.now()+4000;
+     const poll=setInterval(()=>{
+       if(fs.existsSync("release")||Date.now()>end)clearInterval(poll);
+     },10);
+   }
+ });
  return;
 }
 const ask=()=>cp.spawnSync(helper,[],{stdio:["ignore","pipe","pipe"]});
@@ -437,7 +512,7 @@ describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => 
     },
   );
   it.each(["credentials", "oversize-credentials"])(
-    "長い Bearer と複数行の秘密鍵を切り出す前に伏せ、DB と MCP に残さない (%s)",
+    "長い Bearer、複数行の秘密フィールドと秘密鍵を要約前に伏せ、DB と MCP に残さない (%s)",
     async (mode) => {
       const f = await setup();
       f.mcp.setPrivilegedCommandService(f.service);
@@ -537,6 +612,61 @@ describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => 
     expect(peer).toHaveBeenCalledOnce();
     expect(f.views.some((v) => v.phase === "awaiting_secret")).toBe(false);
   });
+  it.each([undefined, 1])("認証後に送信直前の PID が %s なら 1 バイトも送信しない", async (pid) => {
+    const f = await setup();
+    const peer = vi.spyOn(bridge, "socketPeerPid");
+    const operationId = await f.approve("observe");
+    const { expiresAt } = await f.secretView();
+    if (!expiresAt) throw new Error("missing");
+    expect(peer).toHaveBeenCalledOnce();
+    peer.mockResolvedValueOnce(pid);
+    expect(
+      await f.service.handle(
+        "local",
+        { kind: "submit", hostId, operationId, expiresAt, input: canary },
+        allowed,
+      ),
+    ).toEqual({ ok: false, failure: "input_unavailable" });
+    expect(peer).toHaveBeenCalledTimes(2);
+    expect(await f.wait(operationId)).toMatchObject({
+      status: "interrupted",
+      failure: "askpass_protocol_error",
+    });
+    expect(await f.procs[0]?.exited).toMatchObject({ code: 1 });
+    expect(f.views.some((v) => v.phase === "running")).toBe(false);
+  });
+  it.each(["disconnect", "disconnect-extra"])(
+    "入力待ち中の helper 切断を親の終了前に検出する (%s)",
+    async (mode) => {
+      const f = await setup();
+      const operationId = await f.approve(mode);
+      const { expiresAt } = await f.secretView();
+      if (!expiresAt) throw new Error("missing");
+      try {
+        writeFileSync(join(f.workspace, "disconnect"), "");
+        await vi.waitUntil(() => f.views.some((v) => v.phase === "cancelling"), {
+          timeout: 2000,
+          interval: 10,
+        });
+        expect(
+          await f.service.handle(
+            "local",
+            { kind: "submit", hostId, operationId, expiresAt, input: canary },
+            allowed,
+          ),
+        ).toMatchObject({ failure: "input_unavailable" });
+      } finally {
+        writeFileSync(join(f.workspace, "release"), "");
+      }
+      expect(await f.wait(operationId)).toMatchObject({
+        status: "finished",
+        exitCode: 1,
+        failure: "askpass_protocol_error",
+        commandMayHaveRun: false,
+      });
+      expect(f.views.some((v) => v.phase === "submitting")).toBe(false);
+    },
+  );
   it.each(["bad-token", "foreign", "oversize", "spoof"])(
     "%s の hello には秘密欄を提示しない",
     async (mode) => {
