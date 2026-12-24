@@ -7991,11 +7991,7 @@ export class SessionManager {
 
         // ACP は名前がない場合に、引数を含み得る表示タイトルを toolName に補う。
         // 永続化する表示だけを整形し、上のポリシー判定には元の入力を使う。
-        const html = htmlToolDisplay(
-          hasExplicitToolName ? event.toolName : "unknown",
-          event.title,
-          event.rawInput,
-        );
+        const html = htmlToolDisplay(event.toolName, event.title, event.rawInput);
         const recordedToolName = html?.toolName ?? event.toolName;
         if (policy === "deny_coordinator" || policy === "deny_secret") {
           session.client.resolvePermission(event.requestId, { decision: "denied" });

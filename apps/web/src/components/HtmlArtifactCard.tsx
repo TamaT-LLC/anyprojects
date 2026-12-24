@@ -96,11 +96,12 @@ function CardBody(props: Props) {
           role: "dialog",
           "aria-modal": "true",
           "aria-label": item.title,
-          onKeyDown: closeOnEscape,
         } as const)
       : ({ role: "group", "aria-label": item.title } as const);
   createEffect(() => {
     if (!expanded()) return;
+    // テキスト選択などでフォーカスが body に移っても背後のパネルを閉じない。
+    document.addEventListener("keydown", closeOnEscape, true);
     const background: HTMLElement[] = [];
     for (let node: HTMLElement = panel; node.parentElement; node = node.parentElement) {
       for (const sibling of node.parentElement.children) {
@@ -112,6 +113,7 @@ function CardBody(props: Props) {
       if (node.parentElement === document.body) break;
     }
     onCleanup(() => {
+      document.removeEventListener("keydown", closeOnEscape, true);
       for (const sibling of background) sibling.inert = false;
     });
   });
@@ -126,7 +128,13 @@ function CardBody(props: Props) {
 
   return (
     <div class="ap-html-slot" style={{ height: expanded() ? `${inlineHeight()}px` : undefined }}>
-      <div ref={panel} class="ap-html-card" {...panelProps()} data-html-artifact={item.id}>
+      <div
+        ref={panel}
+        class="ap-html-card"
+        tabindex="-1"
+        {...panelProps()}
+        data-html-artifact={item.id}
+      >
         <header>
           <strong>{item.title}</strong>
           <span>HTML · {Math.ceil(item.byteLength / 1024)} KiB</span>

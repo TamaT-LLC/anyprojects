@@ -87,7 +87,7 @@ function requestPermission(sessionId, toolName, scenario = "") {
     params: {
       sessionId,
       toolCall: scenario === "html" ? {
-        toolCallId, kind: "other", title: "HTML: <p>HTML_PRIVATE</p>",
+        toolCallId, kind: "other", title: toolName || "HTML: <p>HTML_PRIVATE</p>",
         rawInput: { title: "図", html: "<p>HTML_PRIVATE</p>" },
       } : {
         toolCallId,
@@ -189,6 +189,7 @@ rl.on("line", async (line) => {
     }
     if (promptText.includes("SCENARIO:HTML_PERMISSION")) {
       await requestPermission(sessionId, "", "html");
+      await requestPermission(sessionId, "mcp__mail__create_draft", "html");
       activePromptRpcId = null;
       send({jsonrpc:"2.0", id:msg.id, result:{stopReason:"end_turn"}});
       return;
@@ -671,7 +672,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
     }
   });
 
-  it("明示名のない HTML の承認待ちと Coordinator の違反記録に本文を保存しない", async () => {
+  it("明示名のない HTML の承認待ちと Coordinator の違反記録で識別子を保ち、本文を保存しない", async () => {
     const dir = makeTempDir("ap-html-permission-");
     const mock = writeMockAcpScript(dir, join(dir, "acp.log"));
     const server = await startAnyProjectsServer({
@@ -710,15 +711,19 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       text,
     });
     const pending = () => server.mainDb.listPendingPermissions()[0]?.permission;
-    await expect.poll(pending, { timeout: 8000 }).toMatchObject({ inputSummary: summary });
-    const permission = pending();
-    assert.exists(permission);
-    await queue.enqueueClientCommand("resolve", {
-      type: "ResolvePermission",
-      projectId: CHAT_SCOPE,
-      permissionId: permission.id,
-      decision: "denied",
-    });
+    for (const toolName of ["unknown", "mcp__mail__create_draft"]) {
+      await expect
+        .poll(pending, { timeout: 8000 })
+        .toMatchObject({ toolName, inputSummary: summary });
+      const permission = pending();
+      assert.exists(permission);
+      await queue.enqueueClientCommand(`resolve-${toolName}`, {
+        type: "ResolvePermission",
+        projectId: CHAT_SCOPE,
+        permissionId: permission.id,
+        decision: "denied",
+      });
+    }
     await expect.poll(() => queue.getState().turns.t2?.status, { timeout: 8000 }).toBe("completed");
     const db = server.mainDb.writer;
     expect(JSON.stringify(db.prepare("SELECT * FROM permissions").all())).not.toContain(

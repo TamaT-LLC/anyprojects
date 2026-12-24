@@ -35,6 +35,61 @@ describe("tool-display normalization", () => {
     }
   });
 
+  it("HTML の生文字列、JSON エスケープ形、引数オブジェクトを含むツール名だけを伏せる", () => {
+    const html = '<p class="private">秘密\nの本文</p>\n';
+    const rawInput = { title: "図", html };
+    const display = (toolName: string, title = toolName) =>
+      normalizeToolCallDisplay({ toolName, title, toolKind: "other", rawInput });
+    for (const name of ["mail/send_mail", "mcp__mail__create_draft", "メールを送信"]) {
+      expect(display(name).toolName).toBe(name);
+    }
+    for (const name of [
+      `メール: ${html}`,
+      `メール: ${JSON.stringify(html).slice(1, -1)}`,
+      `mail/send_mail(${JSON.stringify(rawInput)})`,
+      'mail/send_mail({"title":"図","html":"…"})',
+    ]) {
+      const redacted = { toolName: "unknown", inputSummary: "図 (40 B)" };
+      expect(display(name)).toEqual(redacted);
+      expect(display(name, "メール")).toEqual(redacted);
+    }
+  });
+
+  it("外部 MCP ラッパーのサーバー名と操作名を HTML 本文なしで区別する", () => {
+    const args = { title: "確認", html: "<b>秘密</b>", to: "user@example.org" };
+    for (const key of ["arguments", "Arguments", "args", "input"]) {
+      for (const tool of ["send_mail", "create_draft"]) {
+        const display = normalizeToolCallDisplay({
+          toolName: "call_mcp_tool",
+          toolKind: "other",
+          rawInput: {
+            ServerName: "mail",
+            ToolName: tool,
+            [key]: key === "Arguments" ? args : JSON.stringify(args),
+          },
+        });
+        expect(display.toolName).toBe("call_mcp_tool");
+        expect(display.inputSummary).toContain('"ServerName":"mail"');
+        expect(display.inputSummary).toContain(tool);
+        expect(display.inputSummary).toContain(args.to);
+        expect(display.inputSummary).not.toContain("秘密");
+      }
+    }
+    const { inputSummary } = normalizeToolCallDisplay({
+      toolName: "call_mcp_tool",
+      toolKind: "other",
+      rawInput: {
+        label: `メール: ${args.html}`,
+        description: "x".repeat(500),
+        ServerName: "mail",
+        ToolName: "send_mail",
+        Arguments: { title: args.title, html: args.html },
+      },
+    });
+    expect(inputSummary).toContain("send_mail");
+    expect(inputSummary).not.toContain("秘密");
+  });
+
   it("ACP のツール名または表示名で確認できた場合だけ present_html に統一する", () => {
     const args = { title: "図", html: "<b>図</b>" };
     for (const params of [

@@ -23,10 +23,10 @@
   position: fixed;
   inset: 0;
   z-index: 50;
-  width: min(68rem, 94vw);
+  width: min(68rem, 94vw, calc(100% - 2rem));
   height: fit-content;
   margin: auto;
-  max-height: 92dvh;
+  max-height: min(92dvh, calc(100% - 2rem));
   overflow: auto;
   overscroll-behavior: contain;
 }

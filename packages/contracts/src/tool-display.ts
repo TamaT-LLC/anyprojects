@@ -239,25 +239,48 @@ export function htmlToolDisplay(
       (key) => key in raw || key in args,
     );
   if (!presentHtml && !(typeof html === "string" && "title" in args)) return null;
-  // 明示名がなく ACP が本文入りの表示タイトルを名前に転記した場合も本文を記録しない。
-  const copiedTitle =
-    rawName === rawTitle &&
-    typeof html === "string" &&
-    html.length > 0 &&
-    rawName.includes(html) &&
-    /[\s<>]/.test(rawName);
-  const toolName = presentHtml ? "present_html" : copiedTitle ? "unknown" : rawName;
+  // ACP が表示名を転記した場合も、識別子は残し、本文や埋め込み引数だけを伏せる。
+  // ツール名の前後の空白は除去済みの場合がある。サイズは元の本文で計算する。
+  const body = typeof html === "string" ? html.trim() : "";
+  let escapedHtml: string | undefined;
+  function containsInput(value: string) {
+    if (/^[\w./:-]+$/.test(value)) return false;
+    if (/\{[^{}]*:/.test(value)) return true;
+    if (!body || value.length < body.length) return false;
+    escapedHtml ??= JSON.stringify(body).slice(1, -1);
+    return value.includes(body) || value.includes(escapedHtml);
+  }
+  const toolName = presentHtml ? "present_html" : containsInput(rawName) ? "unknown" : rawName;
   const title = normalizeHtmlArtifactTitle(args["title"]) || "HTML";
   const summary =
     typeof html === "string" ? `${title} (${new TextEncoder().encode(html).length} B)` : title;
   // 外部ツールでは宛先や実行コマンドなど、確認に必要な他の引数を隠さない。
   if (!presentHtml) {
+    const details: string[] = [];
+    if (args !== raw) {
+      // 内側の同名フィールドで実際の呼び出し先が上書きされないよう、別に表示する。
+      const wrapper = Object.entries(raw).filter(
+        ([key]) => !["arguments", "Arguments", "args", "input"].includes(key),
+      );
+      if (wrapper.length) {
+        // 長い付加情報で呼び出し先が要約の上限から押し出されないようにする。
+        const target = /^(?:server|tool)(?:name)?$|^name$/i;
+        wrapper.sort(([a], [b]) => Number(target.test(b)) - Number(target.test(a)));
+        details.push(
+          JSON.stringify(Object.fromEntries(wrapper), (key, value) =>
+            key === "html" || (typeof value === "string" && containsInput(value))
+              ? undefined
+              : value,
+          ),
+        );
+      }
+    }
     const fields = Object.entries(args).filter(([key]) => key !== "html" && key !== "title");
-    if (fields.length > 0) {
-      const details = summarizeRawInputForDisplay("", Object.fromEntries(fields));
+    if (fields.length) details.push(summarizeRawInputForDisplay("", Object.fromEntries(fields)));
+    if (details.length) {
       return {
         toolName,
-        inputSummary: truncateText(`${details} · ${summary}`, MAX_SUMMARY_LEN),
+        inputSummary: truncateText([...details, summary].join(" · "), MAX_SUMMARY_LEN),
       };
     }
   }

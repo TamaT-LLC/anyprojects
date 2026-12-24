@@ -180,7 +180,12 @@ it("クリック直前に再検査し、項目切替と2回目の load でフレ
 it("カードの実行許可、異常終了、操作、同時数、可視性、高さの境界を守る", async () => {
   const { card } = await buildFrame();
   const href = "file:///app/index.html";
-  const page = { baseURI: href };
+  const page = {
+    baseURI: href,
+    body: {},
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  };
   const listeners = new Set<(event: unknown) => void>();
   const storage = new Map<string, string>();
   const clipboard = { writeText: vi.fn(async () => {}) };
@@ -263,6 +268,8 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
     expect(collectNodes(first, (n) => n.tag === "dialog" && "open" in n.props)).toHaveLength(0);
     const panel = findOne(first, (n) => n.props["data-html-artifact"] === "first");
     expect(panel.props.role).toBe("group");
+    expect(panel.props.tabindex).toBe("-1");
+    expect(page.addEventListener).not.toHaveBeenCalled();
     const expandButton = findOne(panel, (n) => n.tag === "button" && getText(n) === "Expand");
     const focus = vi.fn();
     Object.assign(expandButton, { focus });
@@ -271,16 +278,26 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
     expect(panel.props).toMatchObject({ role: "dialog", "aria-modal": "true" });
     expect(frames(first)[0]).toBe(frame);
     expect(focus).toHaveBeenCalledOnce();
-    (panel.props.onKeyDown as (e: unknown) => void)({
+    expect(page.addEventListener).toHaveBeenCalledWith("keydown", expect.any(Function), true);
+    const keydown = page.addEventListener.mock.calls[0]?.[1];
+    const escapeKey = {
       key: "Escape",
+      target: page.body,
       preventDefault: vi.fn(),
       stopPropagation: vi.fn(),
-    });
+    };
+    keydown({ ...escapeKey, isComposing: true });
+    expect(panel.props.role).toBe("dialog");
+    keydown(escapeKey);
+    expect(escapeKey.preventDefault).toHaveBeenCalledOnce();
+    expect(escapeKey.stopPropagation).toHaveBeenCalledOnce();
+    expect(page.removeEventListener).toHaveBeenCalledWith("keydown", keydown, true);
     expect(panel.props.role).toBe("group");
     expect(panel.props["aria-modal"]).toBeUndefined();
     expect(focus).toHaveBeenCalledTimes(2);
     click(first, "Expand");
     click(first, "Close");
+    expect(page.removeEventListener).toHaveBeenCalledTimes(2);
     expect(frames(first)[0]).toBe(frame);
     const sender = {};
     Object.assign(frame, { contentWindow: sender });
@@ -338,8 +355,10 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
     page.baseURI += "?token=secret";
     click(first, "Show preview");
     expect(frames(first)).toHaveLength(0);
+    click(first, "Expand");
   } finally {
     for (const c of cards) c.dispose();
     vi.unstubAllGlobals();
   }
+  expect(page.removeEventListener.mock.calls).toEqual(page.addEventListener.mock.calls);
 });
