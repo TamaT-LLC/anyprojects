@@ -160,6 +160,26 @@ describe("特権コマンドの複数行出力", () => {
     expect(summary).not.toMatch(/CANARY|PRIVATE KEY/);
     expect(summary).toMatch(/^before\n.*\[REDACTED\].*\nafter$/s);
   });
+  it.each([
+    ["秘密フィールド", 'API_SECRET="CANARY1', '\nCANARY2"', "[REDACTED]"],
+    [
+      "PGP 見出し",
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+      "\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----\nok",
+      "[REDACTED]\nok",
+    ],
+  ])(
+    "破棄行の 3 チャンク目で %s が末尾から外れても本文を伏せる",
+    async (_, start, end, expected) => {
+      const summary = await read([
+        `${"x ".repeat(30000)}${"a".repeat(20000)}`,
+        `${"a".repeat(40000)}${start}${"a".repeat(10000)}`,
+        `${"a".repeat(60000)}${end}`,
+      ]);
+      expect(summary).not.toMatch(/CANARY[12]/);
+      expect(summary).toBe(expected);
+    },
+  );
   it("先頭と末尾の省略位置をまたぐ本文も伏せ、閉じ引用符が欠けたら EOF まで伏せる", async () => {
     const summary = await read([
       "h".repeat(4020),

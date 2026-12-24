@@ -61,15 +61,19 @@ export async function readOutput(stream: Readable, privateDir: string) {
     line += chunk;
     if (line.length <= LINE_LIMIT) return;
     const keep = HEAD + TAIL;
-    const middle = line.slice(keep - 16, -keep + 16);
-    if (
-      !/^[a-z0-9]+$/i.test(middle) ||
-      /AKIA|ASIA|AIza|eyJ|bearer|secret|password|token|key/i.test(middle)
-    ) {
-      discarded = true;
-      trackDiscarded(normalize(line));
+    if (!discarded) {
+      const middle = line.slice(keep - 16, -keep + 16);
+      discarded =
+        !/^[a-z0-9]+$/i.test(middle) ||
+        /AKIA|ASIA|AIza|eyJ|bearer|secret|password|token|key/i.test(middle);
     }
-    line = discarded ? line.slice(-keep) : line.slice(0, keep) + line.slice(-keep);
+    if (discarded) {
+      // 破棄後も、前回の末尾にあった秘密の開始位置を切り落とす前に追跡する。
+      trackDiscarded(normalize(line));
+      line = line.slice(-keep);
+      return;
+    }
+    line = line.slice(0, keep) + line.slice(-keep);
   }
 
   function flush() {
