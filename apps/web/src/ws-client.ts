@@ -1174,11 +1174,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function handlePrivileged(
     frame: Extract<ServerFrame, { t: "privileged.result" | "privileged.session" }>,
   ) {
-    if (!canSendPrivileged()) return;
     if (frame.t === "privileged.session") {
-      receiveSession(frame.session);
+      if (canSendPrivileged()) receiveSession(frame.session);
       return;
     }
+    // 再購読中も応答済みの要求を解放し、次の snapshot で resume できるようにする。
     const pending = pendingPrivileged.get(frame.requestId);
     if (!pending) return;
     pendingPrivileged.delete(frame.requestId);
@@ -1190,8 +1190,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return ids;
       });
       markFailed(id, !frame.ok);
+    } else if (frame.ok) {
+      markFailed(id, false);
     }
-    if (frame.ok && frame.session?.operationId === id) receiveSession(frame.session);
+    if (frame.ok && frame.session?.operationId === id && canSendPrivileged())
+      receiveSession(frame.session);
     if (!frame.ok && kind === "resume" && frame.failure === "forbidden") forgetPrivileged(id);
     if (!frame.ok && (kind === "approve" || kind === "deny") && !sessions().has(id))
       owners.delete(id);

@@ -3,6 +3,7 @@ import {
   type ClientFrame,
   LOCAL_WS_TOKEN_HEADER,
   newConversation,
+  type PrivilegedCommandSummary,
   type ServerFrame,
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
@@ -156,6 +157,131 @@ describe("WorkspaceWsClient", () => {
       client.dispose();
       vi.unstubAllGlobals();
     }
+  });
+
+  describe("モバイルの特権コマンド再同期", () => {
+    function setup() {
+      const doc = Object.assign(new EventTarget(), { hidden: false });
+      vi.stubGlobal("document", doc);
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const ws = new MockWebSocket("ws://localhost");
+      const client = createWorkspaceWsClient({
+        store,
+        initialProjectId: "p",
+        requireFreshMobileSnapshot: true,
+        createSocket: () => ws,
+      });
+      const command: PrivilegedCommandSummary = {
+        operationId: "op",
+        hostId: "host",
+        projectId: "p",
+        threadId: "thread",
+        status: "awaiting_approval",
+        argv: ["/usr/bin/stat", "file"],
+        cwd: "/tmp",
+        reason: "確認",
+        mutableInputs: [],
+        requestDigest: "a".repeat(64),
+        createdAt: 1,
+        updatedAt: 2,
+        approvalExpiresAt: Date.now() + 60000,
+        commandMayHaveRun: false,
+        outcome: "not_started",
+      };
+      const started = { ...command, status: "started" as const };
+      const session = {
+        ...started,
+        phase: "awaiting_secret" as const,
+        expiresAt: Date.now() + 60000,
+      };
+      let seq = 0;
+      function snapshot(requestId?: string) {
+        ws.simulateMessage({
+          t: "snapshot",
+          epoch: "ep",
+          seq: ++seq,
+          ...(requestId ? { requestId } : {}),
+          state: {
+            projectId: "p",
+            projects: {},
+            repositories: {},
+            threads: {},
+            turns: {},
+            permissions: {},
+            timeline: {},
+            items: {},
+            authContext: { mode: "remote", scope: "full", deviceId: "d", deviceName: "phone" },
+            mediaDeliveryMode: "e2ee_chunk",
+            privilegedCommandsSupported: true,
+            privilegedCommands: [seq === 1 ? command : started],
+          },
+        });
+      }
+      function lastRequest(kind: "approve" | "resume") {
+        const frame = ws.sent.at(-1);
+        if (frame?.t !== "privileged.request" || frame.action.kind !== kind)
+          throw new Error(`特権要求 ${kind} がありません`);
+        return frame.requestId;
+      }
+      function succeed(requestId: string) {
+        ws.simulateMessage({ t: "privileged.result", requestId, ok: true, session });
+      }
+      ws.simulateOpen();
+      snapshot();
+      const current = store.state.privilegedCommands.op;
+      if (!current) throw new Error("特権コマンドがありません");
+      expect(client.privileged.request(current, "approve")).toBe(true);
+      return { client, ws, doc, snapshot, session, lastRequest, succeed };
+    }
+
+    it("再購読中も許可と再開の応答を処理し、同期後にセッションを再取得する", () => {
+      const { client, ws, snapshot, session, lastRequest, succeed } = setup();
+      const p = client.privileged;
+      try {
+        expect(p.busy("op")).toBe(true);
+        for (const kind of ["approve", "resume"] as const) {
+          const id = lastRequest(kind);
+          client.resubscribe();
+          expect(client.isMobileWorkspaceCurrent()).toBe(false);
+          expect(p.canSend()).toBe(false);
+          ws.simulateMessage({ t: "privileged.session", session });
+          succeed(id);
+          expect(p.busy("op")).toBe(false);
+          expect(p.session("op")).toBeUndefined();
+          snapshot();
+          expect(p.canSend()).toBe(true);
+          expect(lastRequest("resume")).not.toBe(id);
+        }
+        succeed(lastRequest("resume"));
+        expect(p.session("op")).toEqual(session);
+      } finally {
+        client.dispose();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("送信中の非表示で残った失敗表示を前面復帰後の再開成功で消す", () => {
+      const { client, ws, doc, snapshot, session, lastRequest, succeed } = setup();
+      const p = client.privileged;
+      try {
+        doc.hidden = true;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        expect(p.failed("op")).toBe(true);
+        doc.hidden = false;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        const sub = ws.sent.at(-1);
+        if (sub?.t !== "subscribe" || !sub.requestId)
+          throw new Error("復帰時の購読要求がありません");
+        snapshot(sub.requestId);
+        expect(p.failed("op")).toBe(true);
+        succeed(lastRequest("resume"));
+        expect(p.session("op")).toEqual(session);
+        expect(p.failed("op")).toBe(false);
+      } finally {
+        client.dispose();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 
   it("holds mobile writes until a new snapshot after socket open and foreground resume", () => {
