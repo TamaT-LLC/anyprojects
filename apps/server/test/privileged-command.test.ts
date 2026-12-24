@@ -119,7 +119,63 @@ it("broker は目的、所有者、ダイジェスト、有効期限を照合し
 });
 
 const discardedPrefix = `TOKEN="${"a ".repeat(10000)}" ${"x ".repeat(25000)}`;
-const discardedChunks = [discardedPrefix, 'API_SECRET="CANARY1\nCANARY2"'];
+const longLine = "x ".repeat(40000);
+
+function nestedSecrets(count: number) {
+  return [`TOKEN="${"x ".repeat(count)}SECRET="bar `, 'API_SECRET="CANARY1\nCANARY2"'];
+}
+
+function paddedChunks(start: string, end: string) {
+  return [
+    `${"x ".repeat(30000)}${"a".repeat(20000)}`,
+    `${"a".repeat(40000)}${start}${"a".repeat(10000)}`,
+    `${"a".repeat(60000)}${end}`,
+  ];
+}
+
+const discardedSecretCases = [
+  ["引用符の持ち越し", [`TOKEN="${"a ".repeat(35000)}`, '"\nAPI_SECRET="CANARY1\nCANARY2"']],
+  ["入れ子の引用符", nestedSecrets(35000)],
+  [
+    "異種の鍵終了行",
+    [
+      `-----BEGIN PRIVATE KEY-----${"x ".repeat(35000)}-----END PRIVATE KEY-----\n`,
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nCANARY1\n-----END PRIVATE KEY-----\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----",
+    ],
+  ],
+  ["秘密の途中にある破棄行", ['TOKEN="CANARY1\n', longLine, '"\nCANARY2"']],
+  [
+    "鍵の途中にある破棄行",
+    ["-----BEGIN PRIVATE KEY-----\n", longLine, "\nCANARY2\n-----END PRIVATE KEY-----"],
+  ],
+  ["破棄区間で開始", ["x ".repeat(15000), "TOKEN='CANARY1", "y ".repeat(25000), "\nCANARY2'"]],
+  ["破棄行の途中で閉じた引用符に続く秘密", [discardedPrefix, 'API_SECRET="CANARY1\nCANARY2"']],
+  ["破棄行の先頭で開いたままの秘密", [`TOKEN="CANARY1${"x ".repeat(35000)}`, '\nCANARY2"']],
+  ["秘密の後で分割した次の秘密", [`${discardedPrefix}API_SEC`, 'RET="CANARY1\nCANARY2"']],
+  [
+    "秘密の後で分割した PGP 見出し",
+    [
+      `${discardedPrefix}-----BE`,
+      "GIN PGP PRIVATE KEY BLOCK-----\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----",
+    ],
+  ],
+  ["破棄行の末尾で分割した秘密", [`${longLine}API_SEC`, 'RET="CANARY1\nCANARY2"']],
+  [
+    "破棄行の末尾で分割した PGP 見出し",
+    [
+      `${longLine}-----BE`,
+      "GIN PGP PRIVATE KEY BLOCK-----\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----",
+    ],
+  ],
+  ["3 チャンクにまたがる秘密", paddedChunks('API_SECRET="CANARY1', '\nCANARY2"')],
+  [
+    "3 チャンクにまたがる鍵",
+    paddedChunks(
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+      "\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----\nok",
+    ),
+  ],
+] as const;
 
 describe("特権コマンドの複数行出力", () => {
   const read = (parts: string[]) => readOutput(Readable.from(parts), "/private/askpass");
@@ -132,18 +188,7 @@ describe("特権コマンドの複数行出力", () => {
       "同じ行で次の秘密が始まる",
       ["TOKEN='ok' API_SECRET=\"CANARY1\nCANARY2\" TOKEN='CANARY3\nCANARY4'"],
     ],
-    ["破棄行に見かけの閉じ引用符", ['TOKEN="CANARY1\n', "x ".repeat(40000), '"\nCANARY2"']],
-    ["破棄区間で開始", ["x ".repeat(15000), "TOKEN='CANARY1", "y ".repeat(25000), "\nCANARY2'"]],
-    ["破棄行の途中で閉じた引用符に続く秘密", discardedChunks],
-    ["破棄行の先頭で開いたままの秘密", [`TOKEN="CANARY1${"x ".repeat(35000)}`, '\nCANARY2"']],
-    ["破棄行の末尾で分割した秘密", [`${discardedPrefix}API_SEC`, 'RET="CANARY1\nCANARY2"']],
-    [
-      "破棄行の末尾で分割した PGP 見出し",
-      [
-        `${discardedPrefix}-----BE`,
-        "GIN PGP PRIVATE KEY BLOCK-----\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----",
-      ],
-    ],
+    ["上限未満の入れ子の引用符", nestedSecrets(30000)],
     [
       "PGP 秘密鍵",
       [
@@ -160,26 +205,18 @@ describe("特権コマンドの複数行出力", () => {
     expect(summary).not.toMatch(/CANARY|PRIVATE KEY/);
     expect(summary).toMatch(/^before\n.*\[REDACTED\].*\nafter$/s);
   });
-  it.each([
-    ["秘密フィールド", 'API_SECRET="CANARY1', '\nCANARY2"', "[REDACTED]"],
-    [
-      "PGP 見出し",
-      "-----BEGIN PGP PRIVATE KEY BLOCK-----",
-      "\nCANARY2\n-----END PGP PRIVATE KEY BLOCK-----\nok",
-      "[REDACTED]\nok",
-    ],
-  ])(
-    "破棄行の 3 チャンク目で %s が末尾から外れても本文を伏せる",
-    async (_, start, end, expected) => {
-      const summary = await read([
-        `${"x ".repeat(30000)}${"a".repeat(20000)}`,
-        `${"a".repeat(40000)}${start}${"a".repeat(10000)}`,
-        `${"a".repeat(60000)}${end}`,
-      ]);
-      expect(summary).not.toMatch(/CANARY[12]/);
-      expect(summary).toBe(expected);
-    },
-  );
+  it("秘密を含まない破棄行の次の行は残す", async () => {
+    expect(await read(["before\n", longLine, "\nafter"])).toBe("before\n[REDACTED]\nafter");
+    expect(await read([longLine, 'NAME="ok" token_count="1"\nafter'])).toBe("[REDACTED]\nafter");
+  });
+  it("改行のない破棄行も EOF で一度だけ伏せる", async () => {
+    expect(await read(["before\n", longLine, "--api-key 'CANARY'"])).toBe("before\n[REDACTED]");
+  });
+  it.each(discardedSecretCases)("%s は破棄後 EOF まで伏せる", async (_, chunks) => {
+    const summary = await read(["before\n", ...chunks, "\nafter"]);
+    expect(summary).not.toMatch(/CANARY|PRIVATE KEY/);
+    expect(summary).toBe("before\n[REDACTED]");
+  });
   it("先頭と末尾の省略位置をまたぐ本文も伏せ、閉じ引用符が欠けたら EOF まで伏せる", async () => {
     const summary = await read([
       "h".repeat(4020),
@@ -546,18 +583,21 @@ describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => 
       ).toEqual(result);
     },
   );
-  it("破棄行に続く複数行の秘密を DB と MCP に残さない", async () => {
-    const f = await setup(undefined, discardedChunks);
+  it.each(discardedSecretCases)("%s の破棄後の出力を DB と MCP に残さない", async (_, chunks) => {
+    const f = await setup(undefined, [...chunks, "\nafter"]);
     f.mcp.setPrivilegedCommandService(f.service);
     const operationId = await f.approve("nopass");
     const response = await f.call("get_privileged_command_result", { operationId, waitMs: 6000 });
     const expected = { status: "finished", stdoutSummary: "[REDACTED]" };
     expect(f.db.readPrivilegedCommand(operationId)).toMatchObject(expected);
     expect(response).toMatchObject({ result: { structuredContent: expected } });
-    expect(JSON.stringify([response, f.committed])).not.toMatch(/CANARY[12]/);
-    for (const name of readdirSync(f.dir)) {
-      if (name.startsWith("main.db"))
-        expect(readFileSync(join(f.dir, name)).includes("CANARY")).toBe(false);
+    expect(JSON.stringify([response, f.committed])).not.toMatch(/CANARY|PRIVATE KEY/);
+    const files = readdirSync(f.dir).filter((name) => name.startsWith("main.db"));
+    expect(files).toEqual(expect.arrayContaining(["main.db", "main.db-wal"]));
+    for (const name of files) {
+      const file = readFileSync(join(f.dir, name));
+      expect(file.includes("CANARY")).toBe(false);
+      expect(file.includes("PRIVATE KEY")).toBe(false);
     }
   });
   it.each(["credentials", "oversize-credentials"])(

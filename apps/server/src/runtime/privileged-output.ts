@@ -1,6 +1,6 @@
 import type { Readable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
-import { cleanToolOutput, unclosedSecretQuote } from "@anyprojects/contracts";
+import { cleanToolOutput, hasQuotedSecret, unclosedSecretQuote } from "@anyprojects/contracts";
 
 const MASK = "[REDACTED]";
 const HEAD = 4096;
@@ -48,16 +48,20 @@ export async function readOutput(stream: Readable, privateDir: string) {
   const summary = new Summary();
   let line = "";
   let discarded = false;
+  let redactAfterLine = false;
+  let redactRest = false;
   let keyLabel: string | undefined;
   let quote: "'" | '"' | undefined;
 
-  // 破棄部分で始まった秘密も追跡し、不完全な行で終了したとは判定しない。
+  // 破棄行で秘密の境界が不明になったら、後続行での推測を避け EOF まで伏せる。
   function trackDiscarded(text: string) {
-    if (text.includes("-----BEGIN")) keyLabel ??= "unknown";
-    quote ??= unclosedSecretQuote(text);
+    if (quote || keyLabel || text.includes("-----BEGIN") || hasQuotedSecret(text)) {
+      redactAfterLine = true;
+    }
   }
 
   function append(chunk: string) {
+    if (redactRest || redactAfterLine) return;
     line += chunk;
     if (line.length <= LINE_LIMIT) return;
     const keep = HEAD + TAIL;
@@ -77,12 +81,15 @@ export async function readOutput(stream: Readable, privateDir: string) {
   }
 
   function flush() {
-    const text = normalize(line);
+    const raw = line;
     line = "";
+    if (redactRest) return;
+    const text = normalize(raw);
     if (discarded) {
       discarded = false;
-      trackDiscarded(text);
-      summary.append(`${MASK}\n`);
+      if (!redactAfterLine) trackDiscarded(text);
+      if (redactAfterLine) redactRest = true;
+      if (!quote && !keyLabel) summary.append(`${MASK}\n`);
       return;
     }
     const hide = keyLabel || quote;
@@ -92,7 +99,7 @@ export async function readOutput(stream: Readable, privateDir: string) {
       if (match[1] === "BEGIN") {
         keyLabel ??= match[2];
         keyHeader = true;
-      } else if (keyLabel === match[2] || keyLabel === "unknown") {
+      } else if (keyLabel === match[2]) {
         keyLabel = undefined;
       }
     }
@@ -122,6 +129,6 @@ export async function readOutput(stream: Readable, privateDir: string) {
     // 終了猶予を過ぎてパイプを閉じた場合も、受け取った分は同じ規則で伏せる。
     if (!stream.destroyed) throw error;
   }
-  if (line) flush();
+  if (line || discarded) flush();
   return summary.result();
 }

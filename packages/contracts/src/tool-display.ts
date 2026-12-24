@@ -626,6 +626,15 @@ function toolOutputText(value: unknown, depth = 0): string {
 const assignmentPrefix =
   /(?<![\w.-])(?:--([\w-]+)(?:[ \t]*=[ \t]*|[ \t]+)|([\w.-]+)["']?[ \t]*[:=][ \t]*)/g;
 
+// 破棄行では引用符の対応を仮定せず、値の内側に見える候補も検査する。
+export function hasQuotedSecret(text: string): boolean {
+  for (const match of text.matchAll(assignmentPrefix)) {
+    const quote = text[match.index + match[0].length];
+    if ((quote === '"' || quote === "'") && isSecretField(match[1] ?? match[2] ?? "")) return true;
+  }
+  return false;
+}
+
 // 行単位の出力でも maskAssignments と同じ秘密フィールドを追跡する。
 export function unclosedSecretQuote(text: string, open?: "'" | '"'): "'" | '"' | undefined {
   let cursor = 0;
