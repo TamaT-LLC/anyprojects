@@ -920,8 +920,9 @@ export async function startAnyProjectsServer(
             : {}),
           ...(options.pushFetch !== undefined ? { fetchFn: options.pushFetch } : {}),
         });
-        // C2a は復旧と終了管理だけを有効にし、MCP と WS には公開しない。
+        // 復旧と終了管理は全環境で行い、対応 OS のみ MCP と WS に公開する。
         privilegedCommands = new PrivilegedCommandService({
+          notify: (owner, session) => wsGateway.notifyPrivileged(owner, session),
           queue: commandQueue,
           isSafeMode: () => safeMode.active,
           db: mainDb,
@@ -1023,6 +1024,10 @@ export async function startAnyProjectsServer(
           });
         }
 
+        if (privilegedCommands.supported) {
+          udsMcpServer?.setPrivilegedCommandService(privilegedCommands);
+          wsGateway.setPrivilegedCommandService(privilegedCommands);
+        }
         const sessionManager: SessionManager = new SessionManager({
           ...resolverOptions,
           mainDb,

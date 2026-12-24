@@ -81,6 +81,7 @@ import {
   isWorkerThreadAdopted,
   OrchestratorError,
 } from "../orchestrator/state-machine.js";
+import { PRIVILEGED_COMMAND_RULE } from "../prompt/composer.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
 import type { PrivilegedCommandService } from "../runtime/privileged-command.js";
@@ -537,16 +538,32 @@ export class UdsMcpServer {
   setPrivilegedCommandService(service: PrivilegedCommandService) {
     this.privileged = service;
   }
+  privilegedCommandsEnabled(token: string | null) {
+    const grant = token && this.tokens.get(token);
+    return !!grant && this.privilegedGrant(grant);
+  }
   private privilegedGrant(grant: CapabilityTokenGrant) {
+    if (
+      !this.privilegedPlatform ||
+      !this.privileged?.supported ||
+      grant.role === "coordinator" ||
+      grant.projectId === CHAT_SCOPE
+    )
+      return false;
+    const safeMode = this.getHealth().safeMode;
+    if (
+      safeMode &&
+      typeof safeMode === "object" &&
+      "active" in safeMode &&
+      safeMode.active === true
+    )
+      return false;
     const { threadId, projectId, role, turnId } = grant;
     const state = this.commandQueue.getState();
     const thread = state.threads[threadId];
     const intent = this.resolveGrantWorkerIntentRole(grant);
     return (
-      this.privilegedPlatform &&
-      this.privileged?.supported === true &&
       this.tokens.get(grant.token) === grant &&
-      projectId !== CHAT_SCOPE &&
       thread?.projectId === projectId &&
       thread.role === role &&
       !thread.readOnly &&
@@ -896,7 +913,9 @@ export class UdsMcpServer {
                 name: ANYPROJECTS_MCP_SERVER_NAME,
                 version: ANYPROJECTS_MCP_SERVER_VERSION,
               },
-              instructions: getServerInstructionsForRole(catalogRole, effectiveIntentRole),
+              instructions:
+                getServerInstructionsForRole(catalogRole, effectiveIntentRole) +
+                (this.privilegedGrant(grant) ? `\n${PRIVILEGED_COMMAND_RULE}` : ""),
             },
           };
         }

@@ -25,6 +25,7 @@ import {
   type MobilePairingTicketQrPayload,
   type PairedDeviceRecord,
   type Permission,
+  type PrivilegedCommandSummary,
   type Project,
   type ProjectionOp,
   type ProjectRepository,
@@ -161,6 +162,8 @@ export interface WorkspaceStoreState {
   libraryItems: LibraryItem[];
   turns: Record<string, Turn>;
   latestTurnIdByThread: Record<string, string>;
+  privilegedCommands: Record<string, PrivilegedCommandSummary>;
+  privilegedCommandsSupported: boolean;
   permissions: Record<string, Permission>;
   elicitations: Record<string, Elicitation>;
   timeline: Record<string, string[]>;
@@ -872,6 +875,8 @@ function createInitialState(): WorkspaceStoreState {
     libraryItems: [],
     turns: {},
     latestTurnIdByThread: {},
+    privilegedCommands: {},
+    privilegedCommandsSupported: false,
     permissions: {},
     elicitations: {},
     timeline: {},
@@ -932,6 +937,14 @@ function cloneCompanionStatus(status: CompanionTransportStatus): CompanionTransp
     cloudflaredMode: { ...status.cloudflaredMode },
     activeRoutes: status.activeRoutes.map((route) => ({ ...route })),
   };
+}
+
+export function isPrivilegedTerminal(command: PrivilegedCommandSummary) {
+  return (
+    command.status !== "awaiting_approval" &&
+    command.status !== "approved" &&
+    command.status !== "started"
+  );
 }
 
 export function createWorkspaceStore(
@@ -1036,6 +1049,12 @@ export function createWorkspaceStore(
     scheduleCircuitCooldownTick(state.engineCircuits);
   }
 
+  let secretDeadline: number | undefined;
+  function setPrivilegedDeadline(deadline?: number) {
+    secretDeadline = deadline;
+    scheduleCircuitCooldownTick(state.engineCircuits);
+  }
+
   function scheduleCircuitCooldownTick(
     circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
     elicitations: Readonly<Record<string, Elicitation>> = state.elicitations,
@@ -1065,6 +1084,15 @@ export function createWorkspaceStore(
               : Math.min(earliestRemainingMs, nextSecondTick);
         }
       }
+    }
+    const tickDeadline = (deadline: number) => {
+      const remaining = deadline - currentMs;
+      if (remaining > 0)
+        earliestRemainingMs = Math.min(earliestRemainingMs ?? 1000, 1000, remaining);
+    };
+    if (secretDeadline) tickDeadline(secretDeadline);
+    for (const command of Object.values(state.privilegedCommands)) {
+      if (command.status === "awaiting_approval") tickDeadline(command.approvalExpiresAt);
     }
     // 承認カードは作成時刻を基準に、次に分表示が変わるときだけ共有時計を進める。
     for (const permission of Object.values(state.permissions)) {
@@ -1333,6 +1361,7 @@ export function createWorkspaceStore(
   function buildThreadSummaryFromState(
     thread: Thread,
     pendingPermissionCount: number,
+    pendingPrivilegedCount: number,
     pendingElicitationCount: number,
     conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>,
     worktreesByThread: Readonly<Record<string, ThreadWorktreeInfo>>,
@@ -1366,6 +1395,7 @@ export function createWorkspaceStore(
         ? { interruptedByRestart: true }
         : {}),
       pendingPermissionCount,
+      ...(pendingPrivilegedCount > 0 ? { pendingPrivilegedCount } : {}),
       ...(pendingElicitationCount > 0 ? { pendingElicitationCount } : {}),
       conflictCount,
       updatedAt: thread.updatedAt,
@@ -1402,6 +1432,11 @@ export function createWorkspaceStore(
     return count;
   }
 
+  function pendingPrivileged(threadId: string, commands: Record<string, PrivilegedCommandSummary>) {
+    return Object.values(commands).filter(
+      (c) => c.threadId === threadId && c.status === "awaiting_approval",
+    ).length;
+  }
   function syncActiveThreadSummary(threadId: string): void {
     const thread = state.threads[threadId];
     if (!thread) {
@@ -1410,6 +1445,7 @@ export function createWorkspaceStore(
     const nextSummary = buildThreadSummaryFromState(
       thread,
       countPendingPermissionsForThread(threadId, state.permissions),
+      pendingPrivileged(threadId, state.privilegedCommands),
       countPendingElicitationsForThread(threadId, state.elicitations),
       state.conflicts,
       state.worktrees,
@@ -1900,6 +1936,13 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "privilegedCommand.upserted": {
+        const next = { ...op.command };
+        setState("privilegedCommands", next.operationId, reconcile(next, { merge: true }));
+        syncActiveThreadSummary(next.threadId);
+        scheduleCircuitCooldownTick(state.engineCircuits);
+        break;
+      }
       case "permission.upserted": {
         setState("permissions", op.permission.id, { ...op.permission });
         syncActiveThreadSummary(op.permission.threadId);
@@ -2267,6 +2310,14 @@ export function createWorkspaceStore(
         nextLatestTurnIdByThread[turn.threadId] = turn.id;
       }
     }
+    const nextPrivileged: Record<string, PrivilegedCommandSummary> = {};
+    if (snap.privilegedCommands) {
+      for (const command of Object.values(state.privilegedCommands)) {
+        if (isPrivilegedTerminal(command)) nextPrivileged[command.operationId] = { ...command };
+      }
+      for (const command of snap.privilegedCommands)
+        nextPrivileged[command.operationId] = { ...command };
+    }
     const nextPermissions = cloneRecordValues(snap.permissions);
     const nextElicitations = cloneElicitationsRecord(snap.elicitations);
     const nextTimeline = cloneTimeline(snap.timeline);
@@ -2327,6 +2378,8 @@ export function createWorkspaceStore(
       nextThreadSummaries[thread.id] = buildThreadSummaryFromState(
         thread,
         pendingPermCountsByThread.get(thread.id) ?? 0,
+        snap.threadSummaries?.[thread.id]?.pendingPrivilegedCount ??
+          pendingPrivileged(thread.id, nextPrivileged),
         pendingElicitCountsByThread.get(thread.id) ?? 0,
         nextConflicts,
         nextWorktrees,
@@ -2470,6 +2523,7 @@ export function createWorkspaceStore(
         | "threadSummaries"
         | "turns"
         | "latestTurnIdByThread"
+        | "privilegedCommands"
         | "permissions"
         | "elicitations"
         | "timeline"
@@ -2530,6 +2584,8 @@ export function createWorkspaceStore(
       replaceLibraryItems(snap.libraryItems ?? []);
       applyRecord("turns", nextTurns);
       applyRecord("latestTurnIdByThread", nextLatestTurnIdByThread);
+      applyRecord("privilegedCommands", nextPrivileged);
+      setState("privilegedCommandsSupported", snap.privilegedCommandsSupported === true);
       applyRecord("permissions", nextPermissions);
       applyRecord("elicitations", nextElicitations);
       applyRecord("timeline", nextTimeline);
@@ -3176,6 +3232,7 @@ export function createWorkspaceStore(
   }
 
   function resetForHostSwitch(): void {
+    secretDeadline = undefined;
     selectionVersion += 1;
     pendingThreadSelection = null;
     lastSelectedThreadByProject.clear();
@@ -3219,6 +3276,30 @@ export function createWorkspaceStore(
     circuitNowMs,
     timelineVersion,
     setTrackRunningTurns,
+    setPrivilegedDeadline,
+    clearPrivilegedTerminals() {
+      setState(
+        "privilegedCommands",
+        produce((draft) => {
+          for (const command of Object.values(draft))
+            if (isPrivilegedTerminal(command)) delete draft[command.operationId];
+        }),
+      );
+    },
+    restorePrivilegedTerminal(command: PrivilegedCommandSummary) {
+      if (isPrivilegedTerminal(command) && !state.privilegedCommands[command.operationId])
+        setState("privilegedCommands", command.operationId, command);
+    },
+    dismissPrivileged(id: string) {
+      const command = state.privilegedCommands[id];
+      if (command && isPrivilegedTerminal(command))
+        setState(
+          "privilegedCommands",
+          produce((draft) => {
+            delete draft[id];
+          }),
+        );
+    },
     refreshDisplayClock: () => scheduleCircuitCooldownTick(state.engineCircuits),
     applyFrame,
     subscribeReviewGuide,

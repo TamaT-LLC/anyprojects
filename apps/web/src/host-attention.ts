@@ -15,6 +15,7 @@ export interface AttentionThread
     | "status"
     | "updatedAt"
     | "pendingPermissionCount"
+    | "pendingPrivilegedCount"
     | "pendingElicitationCount"
     | "interruptedByRestart"
   > {
@@ -54,7 +55,7 @@ export function diffHostAttention(prev: AttentionState | null, next: AttentionSn
   let pendingQuestions = 0;
   for (const thread of next.threads) {
     threads.set(thread.id, thread);
-    const approvals = thread.pendingPermissionCount;
+    const approvals = thread.pendingPermissionCount + (thread.pendingPrivilegedCount ?? 0);
     const questions = thread.pendingElicitationCount ?? 0;
     pendingApprovals += approvals;
     pendingQuestions += questions;
@@ -91,7 +92,11 @@ export function diffHostAttention(prev: AttentionState | null, next: AttentionSn
         eventId: `${next.epoch}:${key}:${thread.updatedAt}:${count}:${generation}`,
       });
     };
-    observe("approval", approvals, old?.pendingPermissionCount ?? 0);
+    observe(
+      "approval",
+      approvals,
+      (old?.pendingPermissionCount ?? 0) + (old?.pendingPrivilegedCount ?? 0),
+    );
     observe("question", questions, old?.pendingElicitationCount ?? 0);
     const kind = terminalKind(thread);
     if (kind && old && !terminalKind(old)) {
@@ -120,7 +125,7 @@ export function attentionItems(threads: readonly AttentionThread[], unread: Read
   for (const thread of threads) {
     const terminal = terminalKind(thread);
     const kind =
-      thread.pendingPermissionCount > 0
+      thread.pendingPermissionCount + (thread.pendingPrivilegedCount ?? 0) > 0
         ? "approval"
         : thread.pendingElicitationCount
           ? "question"

@@ -76,6 +76,12 @@ function monitorHost(runtime: HostRuntime, id: string, bridge: DesktopHostsBridg
         if (p.status === "pending")
           pending(p.threadId).approval.push({ id: p.id, untrusted: p.trustLevel === "untrusted" });
       }
+      const privilegedCounts = new Map<string, number>();
+      for (const command of Object.values(state.privilegedCommands)) {
+        if (command.status !== "awaiting_approval") continue;
+        pending(command.threadId).approval.push({ id: command.operationId });
+        privilegedCounts.set(command.threadId, (privilegedCounts.get(command.threadId) ?? 0) + 1);
+      }
       for (const q of Object.values(state.elicitations)) {
         if (q.status === "pending") pending(q.threadId).question.push({ id: q.id });
       }
@@ -91,7 +97,8 @@ function monitorHost(runtime: HostRuntime, id: string, bridge: DesktopHostsBridg
           return {
             ...t,
             pending: items,
-            pendingPermissionCount: items.approval.length,
+            pendingPermissionCount: items.approval.length - (privilegedCounts.get(t.id) ?? 0),
+            pendingPrivilegedCount: privilegedCounts.get(t.id) ?? 0,
             pendingElicitationCount: items.question.length,
           };
         });

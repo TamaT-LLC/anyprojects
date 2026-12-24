@@ -24,6 +24,7 @@ Canonical specifications live in [`docs/README.md`](./docs/README.md) (`01-produ
 
 7. **特権コマンドの個別承認**
    - sudo のパスワードを尋ねず、コマンドや標準入力にも書かない。特権要求は自動承認や一括承認に含めない。検出器のテストには文字列とモック ACP を使う。
+   - 利用可能な場合は sudo を直接実行せず `request_privileged_command` と `get_privileged_command_result` を使う。次のターンで承認待ちは取り消される。`interrupted`・`unknown` は自動再要求しない。
 
 ## Development Commands
 

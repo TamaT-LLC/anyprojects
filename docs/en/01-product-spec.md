@@ -134,6 +134,12 @@ Archiving a project hides its Chats and Workers. Trashing offers two choices.
 
 Both preserve local repositories, branches, Worktrees and files. Finish running, launch-pending and approval-pending work first. Worker **Archived** remains an execution management state.
 
+### Reviewing privileged commands on macOS
+
+Version 1 supports macOS only. Open the Inbox from the conversation notice. Check the host, conversation, full numbered arguments, working directory, reason and input paths. A warning identifies inputs whose changes cannot be checked in advance due to access restrictions. Choose **Allow once** or **Don't allow**. Starting the next turn cancels pending approval.
+
+An authorized command has root privileges and cannot be forcibly stopped once execution begins. Only the owning device shows a password field in the Inbox when authentication is required. Passwordless execution skips this field. Cancellation ends at submission. Check the effects before making another request if the command may have run.
+
 ### 3.2 Returning to work
 
 | Location | Display and actions |

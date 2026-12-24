@@ -60,6 +60,9 @@ registerHooks({
 const { ENGINE_LOGIN, isEngineAuthAction } = await import(
   "../../packages/contracts/src/engine-login.ts"
 );
+const { isPrivilegedRequestFrame } = await import(
+  "../../packages/contracts/src/privileged-command.ts"
+);
 const loginUrls = {
   antigravity:
     "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge=test&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fexample.invalid&response_type=code&scope=test&state=fixture",
@@ -2300,6 +2303,120 @@ export async function startHarnessServer(options = {}) {
     }
   }
 
+  // 実行系を持たない UI 試験用。タイマーにも入力フレームを渡さない。
+  let issued = 0;
+  function seedPrivileged() {
+    const now = Date.now();
+    return {
+      operationId: `fixture-privileged-${++issued}`,
+      hostId: "fixture-daemon",
+      threadId: DEFAULT_FIXTURE.workerThreadId,
+      projectId: DEFAULT_FIXTURE.projectId,
+      argv: ["/usr/bin/stat", "/private/var/log/system.log"],
+      cwd: DEFAULT_FIXTURE.repoPath,
+      reason: "Inspect file metadata",
+      mutableInputs: [{ path: "/private/var/log/system.log", unavailable: "EACCES" }],
+      status: "awaiting_approval",
+      requestDigest: "a".repeat(64),
+      createdAt: now,
+      updatedAt: now,
+      approvalExpiresAt: now + 600000,
+      outcome: "not_started",
+      commandMayHaveRun: false,
+    };
+  }
+  let privileged = seedPrivileged();
+  let phase;
+  let expiresAt;
+  const terminalSessions = new Map();
+  function publishPrivileged() {
+    broadcastDelta([{ op: "privilegedCommand.upserted", command: privileged }]);
+  }
+  function sessionView() {
+    return { ...privileged, phase, expiresAt };
+  }
+  function setPhase(next) {
+    phase = next;
+    expiresAt = phase === "awaiting_secret" ? Date.now() + 90000 : undefined;
+    for (const ws of subscribedClients) {
+      if (
+        clientAuthContexts.get(ws)?.mode === "local" &&
+        subscriptionsBySocket.get(ws) === privileged.projectId
+      )
+        safeSend(ws, { t: "privileged.session", session: sessionView() });
+    }
+  }
+  function finishPrivileged(status) {
+    privileged = {
+      ...privileged,
+      status,
+      updatedAt: Date.now(),
+      ...(status === "finished" ? { outcome: "completed", exitCode: 0 } : {}),
+    };
+    phase = undefined;
+    expiresAt = undefined;
+    terminalSessions.set(privileged.operationId, {
+      ...privileged,
+      ...(status === "finished" ? { stdoutSummary: "fixture.log: 128 bytes" } : {}),
+    });
+    publishPrivileged();
+    if (issued < 5)
+      trackTimer(() => {
+        privileged = seedPrivileged();
+        publishPrivileged();
+      }, 1800);
+  }
+  function advancePrivileged(kind) {
+    if (kind === "deny") return finishPrivileged("denied");
+    if (kind === "cancel") {
+      setPhase("cancelling");
+      trackTimer(() => finishPrivileged("cancelled"), 250);
+    } else if (kind === "approve") {
+      privileged = { ...privileged, status: "started", updatedAt: Date.now() };
+      publishPrivileged();
+      setPhase("starting");
+      trackTimer(() => {
+        if (phase === "starting") setPhase("awaiting_secret");
+      }, 500);
+    } else if (kind === "submit") {
+      setPhase("submitting");
+      trackTimer(() => setPhase("running"), 250);
+      trackTimer(() => finishPrivileged("finished"), 1800);
+    }
+  }
+  function handlePrivileged(ws, frame) {
+    const reply = { t: "privileged.result", requestId: frame.requestId, ok: true };
+    const reject = () => safeSend(ws, { ...reply, ok: false, failure: "forbidden" });
+    if (
+      clientAuthContexts.get(ws)?.mode !== "local" ||
+      !isPrivilegedRequestFrame(frame) ||
+      frame.action.hostId !== privileged.hostId
+    )
+      return reject();
+    const { kind, operationId } = frame.action;
+    if (kind === "resume") {
+      const session =
+        terminalSessions.get(operationId) ??
+        (phase && operationId === privileged.operationId ? sessionView() : undefined);
+      return session ? safeSend(ws, { ...reply, session }) : reject();
+    }
+    if (
+      operationId !== privileged.operationId ||
+      subscriptionsBySocket.get(ws) !== privileged.projectId
+    )
+      return reject();
+    if (kind === "approve" || kind === "deny") {
+      if (
+        privileged.status !== "awaiting_approval" ||
+        frame.action.requestDigest !== privileged.requestDigest
+      )
+        return reject();
+    } else if (kind === "cancel") {
+      if (phase !== "starting" && phase !== "awaiting_secret") return reject();
+    } else if (phase !== "awaiting_secret" || frame.action.expiresAt !== expiresAt) return reject();
+    advancePrivileged(kind);
+    safeSend(ws, reply);
+  }
   function threadSummary(thread) {
     return {
       library: thread.library,
@@ -2314,6 +2431,8 @@ export async function startHarnessServer(options = {}) {
       updatedAt: thread.updatedAt,
       worktreeBranch: state.worktrees[thread.id]?.branchName ?? null,
       conflictCount: state.conflicts[thread.id]?.length ?? 0,
+      pendingPrivilegedCount:
+        privileged.threadId === thread.id && privileged.status === "awaiting_approval" ? 1 : 0,
       pendingPermissionCount: Object.values(state.permissions).filter(
         (p) => p.threadId === thread.id && p.status === "pending",
       ).length,
@@ -2399,6 +2518,9 @@ export async function startHarnessServer(options = {}) {
         threads,
         threadSummaries,
         turns: scoped(state.turns, inThread),
+        privilegedCommands:
+          inThread(privileged) && !terminalSessions.has(privileged.operationId) ? [privileged] : [],
+        privilegedCommandsSupported: authContext.mode === "local",
         permissions: scoped(state.permissions, inThread),
         elicitations: scoped(state.elicitations ?? {}, inThread),
         timeline: scoped(state.timeline, byThread),
@@ -2571,6 +2693,8 @@ export async function startHarnessServer(options = {}) {
       case "message.completed":
       case "message.interrupted":
         return state.threads[state.items[op.id]?.threadId]?.projectId;
+      case "privilegedCommand.upserted":
+        return op.command.projectId;
       case "permission.upserted":
         return state.threads[op.permission.threadId]?.projectId;
       case "elicitation.upserted":
@@ -2640,6 +2764,7 @@ export async function startHarnessServer(options = {}) {
       byProject.get(scope).push(op);
       if (op.op === "project.upserted") projects.push(op.project);
       if (op.op === "thread.upserted") changedThreads.add(op.thread.id);
+      if (op.op === "privilegedCommand.upserted") changedThreads.add(op.command.threadId);
       if (op.op === "permission.upserted") changedThreads.add(op.permission.threadId);
     }
     const summaries = [...changedThreads].map((id) => threadSummary(state.threads[id]));
@@ -6253,6 +6378,7 @@ export async function startHarnessServer(options = {}) {
           }
           return;
         }
+        if (frame.t === "privileged.request") return handlePrivileged(ws, frame);
         if (frame.t === "engineAuth.request") {
           const reply = { t: "engineAuth.result", requestId: frame.requestId, ok: true };
           if (authContext.mode !== "local") {

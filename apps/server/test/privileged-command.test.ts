@@ -36,6 +36,7 @@ import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import { runStartupRecovery } from "../src/orchestrator/recovery.js";
 import * as stateMachine from "../src/orchestrator/state-machine.js";
+import { buildRoleContract } from "../src/prompt/composer.js";
 import { DevicePairingService } from "../src/remote/pairing.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { DesktopNotificationHub } from "../src/runtime/control-socket.js";
@@ -443,6 +444,7 @@ async function setup(secret = 10000, stdoutChunks?: readonly string[]) {
     gitWorktree: new GitWorktreeService(),
     sockPath: join(dir, "mcp.sock"),
     dataDir: dir,
+    getHealth: () => ({ safeMode: { active: mode.safe } }),
     resolveWorkspaceDir: () => workspace,
   });
   const grant = mcp.issueCapabilityToken({ ...caller, role: "worker" });
@@ -838,6 +840,9 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
       role: "chat",
     });
     expect(await f.list(token)).toContain("request_privileged_command");
+    expect(buildRoleContract("chat", 2, false, f.mcp.privilegedCommandsEnabled(token))).toContain(
+      "get_privileged_command_result",
+    );
     const req = await f.call(
       "request_privileged_command",
       { argv: ["/usr/bin/true"], reason: "試験" },
@@ -1315,6 +1320,67 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
     },
   );
 
+  it("Safe Mode 切替を同一 token の一覧・規約・実行に反映する", async () => {
+    const f = await setup();
+    f.mcp.setPrivilegedCommandService(f.service);
+    const { token } = f.grant;
+    for (const safe of [false, true, false]) {
+      f.mode.safe = safe;
+      const enabled = f.mcp.privilegedCommandsEnabled(token);
+      expect(enabled).toBe(!safe);
+      const init = await f.mcp.handleRequest({ token, id: 3, method: "initialize" });
+      for (const text of [
+        JSON.stringify(init.result),
+        buildRoleContract("worker", 2, false, enabled),
+        JSON.stringify(await f.list()),
+      ]) {
+        expect(text.includes("request_privileged_command")).toBe(!safe);
+        expect(text.includes("get_privileged_command_result")).toBe(!safe);
+      }
+      if (safe)
+        expect(
+          JSON.stringify(
+            await f.call("request_privileged_command", { argv: ["/usr/bin/true"], reason: "mock" }),
+          ),
+        ).toContain("forbidden");
+    }
+    expect(f.db.listActivePrivilegedCommands()).toEqual([]);
+    expect(buildRoleContract("coordinator", 2, false, true)).not.toContain(
+      "request_privileged_command",
+    );
+  });
+
+  it("通知は会話名だけを載せ、秘密待ちで再通知しない", async () => {
+    const f = await setup();
+    const notifications = new DesktopNotificationHub();
+    const publish = vi.spyOn(notifications, "publish");
+    const lifecycle = new DaemonLifecycle({
+      commandQueue: f.queue,
+      privilegedCommands: f.service,
+      notifications,
+      version: "1",
+      startedAt: Date.now(),
+      getWsPort: () => 0,
+      isSafeMode: () => false,
+      interruptActiveTurns: async () => 0,
+      onShutdownRequested: () => {},
+    });
+    cleanup.push(() => lifecycle.close());
+    const operationId = await f.approve("normal");
+    await f.secretView();
+    const calls = publish.mock.calls.filter(([event]) => event.kind === "permission_requested");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[0]).toMatchObject({
+      riskLevel: "high",
+      requiresInteractiveReview: true,
+      body: "worker",
+    });
+    expect(calls[0]?.[0]).not.toHaveProperty("permissionId");
+    for (const fragment of [f.workspace, "/usr/bin/true", "試験"])
+      expect(JSON.stringify(calls)).not.toContain(fragment);
+    await f.service.handle("local", { kind: "cancel", hostId, operationId }, allowed);
+    await f.wait(operationId);
+  });
   it("MCP は注入前と非許可ロールを拒否し、要求と結果を同じ grant の所属に限る", async () => {
     const f = await setup();
     const req = "request_privileged_command",
@@ -1349,6 +1415,10 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
     ] as const) {
       const { token } = f.mcp.issueCapabilityToken(spec);
       const names = await f.list(token);
+      expect(f.mcp.privilegedCommandsEnabled(token)).toBe(false);
+      expect(
+        JSON.stringify(await f.mcp.handleRequest({ token, id: 3, method: "initialize" })),
+      ).not.toContain(req);
       expect(names).not.toContain(req);
       expect(names).not.toContain(get);
       for (const tool of [req, get]) {

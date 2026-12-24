@@ -100,6 +100,14 @@ On archive revoke the MCP token and dispose of the ACP session regardless of Wor
 
 ---
 
+### Recording and executing a privileged request once
+
+DB v20 stores the request, status and bounded output summaries per operation in `privileged_commands`. The seven `PrivilegedCommand` event suffixes are Requested, Resolved, Started, Finished, Cancelled, Expired and Interrupted. Passwords, output summaries and in-memory phases stay out of `event_log`. Allow one unfinished operation per thread, eight pending approvals per host and one approved or executing operation per host.
+
+Recheck authorization, trust, working directory and mutable inputs after approval. Only the first successful commit of `StartPrivilegedCommand` lets the daemon pass the argument array to `/usr/bin/sudo -k -A --`. Ignore stdin, bypass the Outbox and never replay on restart. Only an authenticated askpass connection to the dedicated 0600 UDS triggers input. A separate `SecretInputBroker` consumes 1–1,023 UTF-8 bytes once and preserves surrounding spaces. Cancellation closes the connection and waits for exit.
+
+Isolation between processes with the same UID and complete erasure of JS strings, compression buffers, pipes and swap are not guaranteed. The owner still needs to check an incorrect real password and askpass startup from the distributed `.app` on hardware.
+
 ## 3. SQLite schema (DDL)
 
 ### 3.1 `main.db` (event log, Outbox and projections)

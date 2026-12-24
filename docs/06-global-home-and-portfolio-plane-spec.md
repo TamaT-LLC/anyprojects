@@ -88,6 +88,8 @@ Global Home は以下の 3 セクションを上から順に描画し、複雑�
 
 ### 2.3 リスク別 2 段階決裁規則（`classifyGlobalDecisionActionMode`）
 
+特権コマンドの承認待ちは `pendingPrivilegedCount` で独立集計し、サイドバーとホスト別の承認件数に加える。詳細取得時の通知 ID は `approval:<operationId>`。横断一覧や通知からは対象の受信トレイへ移動し、直接実行は許可しない。`PrivilegedCommandRequested` は `permission_requested`、高リスク、対話必須で、`permissionId` を付けず、本文には会話名だけを載せる。秘密入力待ちで再通知しない。
+
 横断一覧での案件取り違えによる重大操作の誤承認を防ぐため、`@anyprojects/contracts` に以下の純粋分類関数を定義し、Web UI・Mobile UI・Bombadil 検査の単一基準とする。
 
 ```ts

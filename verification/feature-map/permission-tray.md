@@ -39,10 +39,14 @@ English | [日本語](./ja/permission-tray.md)
   3. Assert the server receives `ResolvePermission`, broadcasts `permission.upserted`, and `"Recent Decisions"` becomes visible in `RightInspector`.
 - **Scenario 2 — Offline guard & reload persistence**:
   1. Reload, open settings and verify `"Daemon Sync"` converges back to `connected` within 5 seconds and preserves prior resolved decisions from the stub daemon snapshot.
+- Scenario 3 — Review a macOS privileged command individually
+  1. Open the Inbox from `[data-privileged-notice]` on `thread-worker-01`. Check each `[data-privileged-argv]` and the input path warning in `[data-privileged-command-card]` under `[data-privileged-command-tray]`. This separate tray excludes these requests from both bulk approval and bulk denial of ACP permissions.
+  2. Choose `[data-privileged-action="allow-once"]` or `[data-privileged-action="deny"]`. Both are disabled for supervisors and direct remote connections. The stub simulates execution and issues at most five requests including the seed.
+  3. Enter a test value in `input[data-privileged-secret]` only for `[data-privileged-owner="true"][data-privileged-phase="awaiting_secret"]`. Choose `submit` or `cancel` via `data-privileged-action`, check the terminal `data-privileged-status` and close with `dismiss`.
 
 ## Invariants & Gotchas
 
-- **Bombadil properties**: `permissionButtonsSymmetric`, `exercisesPermissionResolution`, `exercisesDecisionQueueAndEvidenceCard`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `noNaNOrUndefinedText`, `safeModeNotUnexpectedlyActive`, `connectionConvergesToConnected`.
+- **Bombadil properties**: `privilegedCommandControlsValid`, `exercisesPrivilegedCommand`, `permissionButtonsSymmetric`, `exercisesPermissionResolution`, `exercisesDecisionQueueAndEvidenceCard`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `noNaNOrUndefinedText`, `safeModeNotUnexpectedlyActive`, `connectionConvergesToConnected`.
 - **Button symmetry**: Every pending permission card must render both `"Approve"` and `"Deny"` (`approveButtonCount === denyButtonCount`). Both buttons are disabled whenever `!isConnected`.
 - **Idempotent double-click handling**: Rapid exploratory clicks can send two `ResolvePermission` commands for the same `permissionId` before the delta returns; the stub daemon acknowledges already-resolved permissions idempotently without surfacing spurious error banners.
 - **Pending cap in stub**: `harness-server.mjs` caps newly spawned pending permissions at `MAX_PENDING_PERMISSIONS = 4` so random exploration keeps the tray populated without unbounded DOM growth.

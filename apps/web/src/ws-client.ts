@@ -18,7 +18,10 @@ import {
   type HtmlArtifactSummary,
   isClientFrameAllowedForAuthContext,
   isFilePreviewResult,
+  isPrivilegedResultFrame,
+  isPrivilegedSessionFrame,
   isSurfaceValues,
+  isValidPrivilegedInput,
   LOCAL_WS_TOKEN_HEADER,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   type MaxRepairAttempts,
@@ -27,6 +30,9 @@ import {
   type ModelCatalog,
   type PermissionDecision,
   type PermissionMode,
+  type PrivilegedCommandSummary,
+  type PrivilegedRequestAction,
+  type PrivilegedSessionView,
   type PushPlatform,
   type PushPrivacyMode,
   type PushSubscriptionFilter,
@@ -78,7 +84,7 @@ import {
   WS_CLOSE_BIOMETRIC_LOCKED,
   type WsTokenTrustOptions,
 } from "./remote-auth.js";
-import { isPendingChatCommand, type WorkspaceStore } from "./store.js";
+import { isPendingChatCommand, isPrivilegedTerminal, type WorkspaceStore } from "./store.js";
 
 export class MediaWsRequestError extends Error {
   readonly code: MediaErrorCode | "CONNECTION_CLOSED" | "NOT_CONNECTED";
@@ -269,6 +275,8 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
+  if (t === "privileged.result") return isPrivilegedResultFrame(value);
+  if (t === "privileged.session") return isPrivilegedSessionFrame(value);
   if (t === "engineAuth.result")
     return typeof obj.requestId === "string" && "ok" in value && typeof value.ok === "boolean";
   if (t === "engineAuth.session")
@@ -810,10 +818,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearHtmlRequests();
       clearResumeVerify();
       forgetPreview(true);
-      if (requireFreshMobileSnapshot) {
-        setAwaitingMobileSnapshot(true);
-        setMobileLastConfirmedAt(null);
-      }
+      beginWorkspaceResync();
+      if (requireFreshMobileSnapshot) setMobileLastConfirmedAt(null);
+    } else if (forceFullSnapshot) {
+      suspendPrivilegedSessions();
     }
     activeProjectId = projectId;
     activeLiveThreads = [...liveThreads];
@@ -1001,6 +1009,279 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         cancel();
     });
   }
+  // 要求IDと操作の識別情報だけを保持し、入力を含む action は送信後に参照しない。
+  type Ticket = Pick<PrivilegedCommandSummary, "operationId" | "hostId" | "requestDigest">;
+  type Pending = Ticket & { kind: PrivilegedRequestAction["kind"] };
+  const pendingPrivileged = new Map<string, Pending>();
+  const [owners, setOwners] = createSignal(new Map<string, Ticket>());
+  const [sessions, setSessions] = createSignal(new Map<string, PrivilegedSessionView>());
+  const [busy, setBusy] = createSignal(new Set<string>());
+  const [failed, setFailed] = createSignal(new Set<string>());
+  const [privilegedForeground, setPrivilegedForeground] = createSignal(foreground);
+  function privilegedIdentity() {
+    const ctx = store.state.authContext;
+    return ctx.mode === "local"
+      ? "local"
+      : JSON.stringify([ctx.deviceId, ctx.scope, store.state.mediaDeliveryMode]);
+  }
+  function privilegedAccess() {
+    const ctx = store.state.authContext;
+    return (
+      ctx.mode === "local" ||
+      (ctx.scope === "full" && store.state.mediaDeliveryMode === "e2ee_chunk")
+    );
+  }
+  function canSendPrivileged() {
+    return (
+      privilegedForeground() &&
+      surfaceVisible() &&
+      workspaceVerified() &&
+      isMobileWorkspaceCurrent() &&
+      status() === "connected" &&
+      socket?.readyState === WS_OPEN &&
+      store.state.privilegedCommandsSupported &&
+      !store.state.safeMode.active &&
+      privilegedAccess()
+    );
+  }
+  function markFailed(id: string, error: boolean) {
+    const next = new Set(failed());
+    if (error) next.add(id);
+    else next.delete(id);
+    setFailed(next);
+  }
+  function updateSessions(next: Map<string, PrivilegedSessionView>) {
+    setSessions(next);
+    store.setPrivilegedDeadline(
+      [...next.values()].find((s) => s.phase === "awaiting_secret")?.expiresAt,
+    );
+  }
+  function discardPrivilegedResumes(id?: string) {
+    for (const [key, pending] of pendingPrivileged)
+      if (pending.kind === "resume" && (id === undefined || pending.operationId === id))
+        pendingPrivileged.delete(key);
+  }
+  function suspendPrivilegedSessions() {
+    // 所有者情報と終端結果は維持し、再同期前に送った照会の遅延応答も無効にする。
+    discardPrivilegedResumes();
+    const current = untrack(sessions);
+    const retained = new Map([...current].filter(([, view]) => isPrivilegedTerminal(view)));
+    if (retained.size !== current.size) updateSessions(retained);
+  }
+  function beginWorkspaceResync() {
+    suspendPrivilegedSessions();
+    if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
+  }
+  function forgetOwner(id: string) {
+    setOwners((prev) => {
+      const next = new Map(prev);
+      next.delete(id);
+      return next;
+    });
+  }
+  function forgetPrivileged(id: string) {
+    forgetOwner(id);
+    for (const [key, p] of pendingPrivileged)
+      if (p.operationId === id) pendingPrivileged.delete(key);
+    const next = new Map(sessions());
+    next.delete(id);
+    updateSessions(next);
+    setBusy((prev) => {
+      const ids = new Set(prev);
+      ids.delete(id);
+      return ids;
+    });
+    markFailed(id, false);
+  }
+  function resetPrivileged() {
+    setOwners(new Map());
+    pendingPrivileged.clear();
+    setBusy(new Set<string>());
+    setFailed(new Set<string>());
+    updateSessions(new Map());
+  }
+  function failPendingPrivileged() {
+    for (const id of busy()) markFailed(id, true);
+    pendingPrivileged.clear();
+    setBusy(new Set<string>());
+  }
+  function sendPrivileged(ticket: Ticket, action: PrivilegedRequestAction) {
+    if (!canSendPrivileged()) return false;
+    const { operationId, hostId, requestDigest } = ticket;
+    const requestId = ulid();
+    const frame: ClientFrame = { t: "privileged.request", requestId, action };
+    const ctx = store.state.authContext;
+    const transport =
+      ctx.mode === "local"
+        ? "local"
+        : store.state.mediaDeliveryMode === "e2ee_chunk"
+          ? "e2ee"
+          : "direct_remote";
+    if (!isClientFrameAllowedForAuthContext(frame, ctx, transport)) return false;
+    pendingPrivileged.set(requestId, { operationId, hostId, requestDigest, kind: action.kind });
+    if (action.kind !== "resume") {
+      setOwners((prev) => new Map(prev).set(operationId, { operationId, hostId, requestDigest }));
+      setBusy((prev) => new Set(prev).add(operationId));
+      markFailed(operationId, false);
+    }
+    try {
+      if (sendFrame(frame)) return true;
+    } catch {
+      // 秘密を含み得る例外を表示・記録・再送しない。
+    }
+    pendingPrivileged.delete(requestId);
+    if (action.kind !== "resume") {
+      setBusy((prev) => {
+        const ids = new Set(prev);
+        ids.delete(operationId);
+        return ids;
+      });
+      markFailed(operationId, true);
+    }
+    return false;
+  }
+  function resumePrivileged(ticket: Ticket) {
+    const { operationId, hostId } = ticket;
+    if (
+      [...pendingPrivileged.values()].some(
+        (p) => p.kind === "resume" && p.operationId === operationId,
+      )
+    )
+      return;
+    sendPrivileged(ticket, { kind: "resume", hostId, operationId });
+  }
+  function resumeActivePrivileged() {
+    if (!canSendPrivileged()) return;
+    const targets = new Map(owners());
+    for (const [id, session] of sessions()) if (isPrivilegedTerminal(session)) targets.delete(id);
+    for (const command of Object.values(store.state.privilegedCommands)) {
+      if (command.status === "approved" || command.status === "started")
+        targets.set(command.operationId, command);
+    }
+    for (const ticket of targets.values()) resumePrivileged(ticket);
+  }
+  function receiveSession(session: PrivilegedSessionView) {
+    const { operationId: id, hostId, requestDigest } = session;
+    const command = store.state.privilegedCommands[id] ?? owners().get(id);
+    if (!command || command.hostId !== hostId || command.requestDigest !== requestDigest) return;
+    const current = sessions().get(id);
+    const projected = store.state.privilegedCommands[id];
+    if (projected && isPrivilegedTerminal(projected) && !isPrivilegedTerminal(session)) return;
+    // 新しい所有者通知の後に古い照会結果で入力待ちへ戻さない。
+    discardPrivilegedResumes(id);
+    if (failed().has(id)) markFailed(id, false);
+    // 切断中に完了した場合、再同期の非終端一覧には含まれない。
+    if (!projected && isPrivilegedTerminal(session)) {
+      const summary = { ...session };
+      delete summary.stdoutSummary;
+      delete summary.stderrSummary;
+      delete summary.phase;
+      delete summary.expiresAt;
+      store.restorePrivilegedTerminal(summary);
+    }
+    setOwners((prev) => new Map(prev).set(id, { operationId: id, hostId, requestDigest }));
+    if (
+      current &&
+      current.requestDigest === requestDigest &&
+      current.phase === session.phase &&
+      current.expiresAt === session.expiresAt &&
+      current.status === session.status &&
+      current.stdoutSummary === session.stdoutSummary &&
+      current.stderrSummary === session.stderrSummary
+    )
+      return;
+    const next = new Map(sessions());
+    if (session.phase === "awaiting_secret") {
+      for (const [other, view] of next) if (view.phase === "awaiting_secret") next.delete(other);
+    }
+    next.set(id, session);
+    updateSessions(next);
+  }
+  function handlePrivileged(
+    frame: Extract<ServerFrame, { t: "privileged.result" | "privileged.session" }>,
+  ) {
+    if (frame.t === "privileged.session") {
+      if (canSendPrivileged()) receiveSession(frame.session);
+      return;
+    }
+    // 再購読中も応答済みの要求を解放し、次の snapshot で resume できるようにする。
+    const pending = pendingPrivileged.get(frame.requestId);
+    if (!pending) return;
+    pendingPrivileged.delete(frame.requestId);
+    const { operationId: id, kind } = pending;
+    if (kind !== "resume") {
+      setBusy((prev) => {
+        const ids = new Set(prev);
+        ids.delete(id);
+        return ids;
+      });
+      markFailed(id, !frame.ok);
+    } else if (frame.ok) {
+      markFailed(id, false);
+    }
+    if (frame.ok && frame.session?.operationId === id && canSendPrivileged())
+      receiveSession(frame.session);
+    if (!frame.ok && kind === "resume" && frame.failure === "forbidden") forgetPrivileged(id);
+    if (!frame.ok && (kind === "approve" || kind === "deny") && !sessions().has(id))
+      forgetOwner(id);
+  }
+  const privileged = {
+    canSend: canSendPrivileged,
+    access: privilegedAccess,
+    session: (id: string) => sessions().get(id),
+    checking(id: string) {
+      const status = store.state.privilegedCommands[id]?.status;
+      return (
+        (status === "approved" || status === "started") && owners().has(id) && !sessions().has(id)
+      );
+    },
+    busy: (id: string) => busy().has(id),
+    failed: (id: string) => failed().has(id),
+    dismiss(id: string) {
+      const command = store.state.privilegedCommands[id];
+      if (!command || !isPrivilegedTerminal(command)) return;
+      forgetPrivileged(id);
+      store.dismissPrivileged(id);
+    },
+    request(
+      command: PrivilegedCommandSummary,
+      kind: "approve" | "deny" | "cancel" | "submit",
+      input?: string,
+    ) {
+      const { operationId, hostId, requestDigest } = command;
+      if (store.state.privilegedCommands[operationId] !== command || busy().has(operationId))
+        return false;
+      if (kind === "approve" || kind === "deny") {
+        return (
+          command.status === "awaiting_approval" &&
+          command.approvalExpiresAt > Date.now() &&
+          sendPrivileged(command, { kind, operationId, hostId, requestDigest })
+        );
+      }
+      const session = sessions().get(operationId);
+      if (
+        !session ||
+        isPrivilegedTerminal(command) ||
+        session.requestDigest !== requestDigest ||
+        session.hostId !== hostId
+      )
+        return false;
+      if (kind === "cancel")
+        return (
+          (session.phase === "starting" || session.phase === "awaiting_secret") &&
+          sendPrivileged(command, { kind, operationId, hostId })
+        );
+      const expiresAt = session.expiresAt;
+      return (
+        session.phase === "awaiting_secret" &&
+        expiresAt !== undefined &&
+        expiresAt > Date.now() &&
+        isValidPrivilegedInput(input) &&
+        sendPrivileged(command, { kind, operationId, hostId, expiresAt, input })
+      );
+    },
+  };
+
   const [engineAuth, setEngineAuth] = createSignal<EngineAuthResult>({ ok: true });
   const [authRequestId, setAuthRequestId] = createSignal<string>();
   function clearEngineAuth() {
@@ -1623,6 +1904,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     unavailableAttachmentHttpEndpoints.add(endpointUrl);
   }
   function clearPendingQueries() {
+    suspendPrivilegedSessions();
+    failPendingPrivileged();
     for (const finish of draftRequests.values()) finish();
     for (const finish of submissions.values()) finish(false);
     clearEngineAuth();
@@ -1735,8 +2018,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   function resubscribe(): boolean {
     clearResumeVerify();
-    if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
-    return sendSubscribe(requireFreshMobileSnapshot);
+    // 差分だけでは再照会を開始する snapshot が届かない場合がある。
+    const needsSnapshot =
+      requireFreshMobileSnapshot || pendingPrivileged.size > 0 || untrack(owners).size > 0;
+    beginWorkspaceResync();
+    return sendSubscribe(needsSnapshot);
   }
 
   function scheduleReconnect(): void {
@@ -1899,6 +2185,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         setReconnectAttempt(0);
         setAuthState("ok");
       });
+      resumeActivePrivileged();
     };
 
     ws.onmessage = (ev: MessageEvent) => {
@@ -1923,6 +2210,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
+      if (parsed.t === "privileged.session" || parsed.t === "privileged.result") {
+        batch(() => handlePrivileged(parsed));
+        return;
+      }
       if (!foreground && (parsed.t === "engineAuth.session" || parsed.t === "engineAuth.result"))
         return;
       if (parsed.t === "engineAuth.session") {
@@ -2109,9 +2400,17 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           inFlightThreadHistoryRequests.delete(parsed.threadId);
         }
       }
+      const previousIdentity = privilegedIdentity();
       const previousSeq = store.state.seq;
       batch(() => {
         store.applyFrame(parsed);
+        if (
+          previousIdentity !== privilegedIdentity() ||
+          !store.state.privilegedCommandsSupported ||
+          store.state.safeMode.active
+        ) {
+          if (owners().size || pendingPrivileged.size || failed().size) resetPrivileged();
+        }
         if (acceptEpoch && parsed.t === "snapshot") setWorkspaceVerified(true);
         if (!requireFreshMobileSnapshot || (typeof document !== "undefined" && document.hidden)) {
           return;
@@ -2136,7 +2435,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           setMobileLastConfirmedAt(Date.now());
         }
       });
-      if (parsed.t === "snapshot") flushSurfaceDrafts();
+      if (parsed.t === "snapshot") {
+        flushSurfaceDrafts();
+        resumeActivePrivileged();
+      } else if (parsed.t === "delta" && store.state.seq !== previousSeq) {
+        for (const op of parsed.ops) {
+          if (op.op !== "privilegedCommand.upserted" || !isPrivilegedTerminal(op.command)) continue;
+          const id = op.command.operationId;
+          if (!owners().has(id)) continue;
+          // 終端では通知が来ない。進行中に要求した resume の遅延応答も破棄する。
+          discardPrivilegedResumes(id);
+          const next = new Map(sessions());
+          next.delete(id);
+          updateSessions(next);
+          resumePrivileged(op.command);
+        }
+      }
     };
 
     ws.onerror = () => {
@@ -2179,6 +2493,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       const nextAuthState = resolveRemoteAuthStateForCloseCode(ev?.code);
       if (nextAuthState !== "ok") {
+        resetPrivileged();
         if (
           nextAuthState === "remoteAuthRequired" &&
           allowDesktopLocalToken &&
@@ -2241,6 +2556,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     ) {
       return false;
     }
+    resetPrivileged();
     pairingToken = trimmed;
     unavailableAttachmentHttpEndpoints.clear();
     batch(() => {
@@ -2253,6 +2569,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function clearPairingToken(): void {
+    resetPrivileged();
     pairingToken = null;
     setHasPairingToken(false);
   }
@@ -2339,6 +2656,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
     batch(() => {
       if (next.resetSubscription === true) {
+        resetPrivileged();
+        store.clearPrivilegedTerminals();
         store.setEngineUsage(null);
         activeProjectId = next.initialProjectId ?? CHAT_SCOPE;
         activeLiveThreads = [];
@@ -2387,6 +2706,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (foreground === value) return;
     if (!value) flushSurfaceDrafts();
     foreground = value;
+    setPrivilegedForeground(value);
+    if (!value) {
+      resetPrivileged();
+      store.clearPrivilegedTerminals();
+    }
     if (value) flushSurfaceDrafts();
     if (!value) {
       clearEngineAuth();
@@ -2394,6 +2718,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     setClientPresence(value && (typeof document === "undefined" || !document.hidden));
     setLiveThreads(value ? activeLiveThreads : []);
+    if (value) resumeActivePrivileged();
   }
 
   function disconnect(): void {
@@ -2434,20 +2759,24 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (typeof document === "undefined") return;
     if (document.hidden) flushSurfaceDrafts();
     setSurfaceVisible(!document.hidden);
+    if (document.hidden) {
+      beginWorkspaceResync();
+      failPendingPrivileged();
+    }
     setClientPresence(foreground && !document.hidden);
     if (document.hidden) {
       clearResumeVerify();
-      if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
       return;
     }
     flushPendingStreams();
     store.flushHiddenBuffer();
     if (!requireFreshMobileSnapshot) {
+      resumeActivePrivileged();
       flushSurfaceDrafts();
       return;
     }
     if (status() === "connected" && socket && socket.readyState === WS_OPEN) {
-      setAwaitingMobileSnapshot(true);
+      beginWorkspaceResync();
       if (pendingResumeRequestId !== null) {
         return;
       }
@@ -3598,6 +3927,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function dispose(): void {
     flushSurfaceDrafts();
     disposed = true;
+    resetPrivileged();
     disconnect();
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -3675,6 +4005,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     requestEngineUsage,
     canSendEngineAuth,
     requestEngineAuth,
+    privileged,
+    resetPrivileged,
     engineAuth,
     clearEngineAuth,
     authRequestId,

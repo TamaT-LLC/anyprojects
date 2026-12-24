@@ -39,10 +39,14 @@
   3. サーバーが `ResolvePermission` を受信して `permission.upserted` を配信し、`"Recent Decisions"` が `RightInspector` に表示されることを確認する。
 - シナリオ2: 切断中の操作制限と再読み込み後の保持
   1. 再読み込みして設定を開く。`"Daemon Sync"` が5秒以内に `connected` に戻り、スタブデーモンのスナップショットに含まれる過去の判断が残ることを確認する。
+- シナリオ3　macOS の特権コマンドを個別に確認する
+  1. `thread-worker-01` の `[data-privileged-notice]` から受信トレイを開く。`[data-privileged-command-tray]` 内の `[data-privileged-command-card]` で、引数ごとの `[data-privileged-argv]` と入力パスの警告を確認する。通常の ACP 権限トレイとは別に扱い、一括許可にも一括拒否にも含めない。
+  2. `[data-privileged-action="allow-once"]` または `[data-privileged-action="deny"]` を選ぶ。監督者と直接リモート接続では両方が無効になる。スタブは実行を模擬し、初回を含めて最大5件発行する。
+  3. `[data-privileged-owner="true"][data-privileged-phase="awaiting_secret"]` のときだけ `input[data-privileged-secret]` にテスト値を入力する。`data-privileged-action` の `submit` または `cancel` を選び、`data-privileged-status` の終端を確認して `dismiss` で閉じる。
 
 ## 不変条件と注意点
 
-- Bombadil の検査項目: `permissionButtonsSymmetric`、`exercisesPermissionResolution`、`exercisesDecisionQueueAndEvidenceCard`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`noNaNOrUndefinedText`、`safeModeNotUnexpectedlyActive`、`connectionConvergesToConnected`。
+- Bombadil の検査項目: `privilegedCommandControlsValid`、`exercisesPrivilegedCommand`、`permissionButtonsSymmetric`、`exercisesPermissionResolution`、`exercisesDecisionQueueAndEvidenceCard`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`noNaNOrUndefinedText`、`safeModeNotUnexpectedlyActive`、`connectionConvergesToConnected`。
 - ボタンの対称性: 各承認待ちカードには必ず `"Approve"` と `"Deny"` の両方を表示する（`approveButtonCount === denyButtonCount`）。`!isConnected` のときは両方とも無効にする。
 - 連打時の冪等性: 探索中の連打で `ResolvePermission` が同一の `permissionId` に対し差分の受信前に2回送信される場合がある。スタブデーモンは処理済みの要求に同じ結果を返し、不要なエラーバナーを出さない。
 - スタブの保留上限: `harness-server.mjs` では新たな承認待ちを `MAX_PENDING_PERMISSIONS = 4` に制限し、ランダム探索中にトレイの項目を維持しながら DOM が増え続けるのを防ぐ。

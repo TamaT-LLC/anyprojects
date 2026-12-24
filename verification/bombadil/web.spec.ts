@@ -121,6 +121,9 @@ type PageSnapshot = {
   readonly capturedMediaCount: number;
   readonly capturedMediaValid: boolean;
   readonly hasElicitationDock: boolean;
+  readonly privilegedValid: boolean;
+  readonly privilegedActionable: boolean;
+  readonly privilegedExercised: boolean;
   readonly elicitationDockValid: boolean;
   readonly hasSettledElicitation: boolean;
 };
@@ -688,6 +691,49 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     return imgsClean && videosClean && noErrorAlert;
   });
 
+  const cards = Array.from(doc.querySelectorAll<HTMLElement>("[data-privileged-command-card]"));
+  const secrets = doc.querySelectorAll<HTMLInputElement>("input[data-privileged-secret]");
+  const privilegedValid =
+    secrets.length <= 1 &&
+    Array.from(secrets).every(
+      (input) =>
+        input.type === "password" &&
+        input.autocomplete === "off" &&
+        !input.hasAttribute("value") &&
+        !!input.closest('[data-privileged-phase="awaiting_secret"][data-privileged-owner="true"]'),
+    ) &&
+    cards.every((card) => {
+      const status = card.dataset.privilegedStatus;
+      const phase = card.dataset.privilegedPhase;
+      const owner = card.dataset.privilegedOwner === "true";
+      const ready = card.dataset.privilegedReady === "true";
+      const has = (action: string) => !!card.querySelector(`[data-privileged-action="${action}"]`);
+      const secret = !!card.querySelector("[data-privileged-secret]");
+      const terminal = !["awaiting_approval", "approved", "started"].includes(status ?? "");
+      return (
+        !!card.closest('[data-privileged-command-tray="true"]') &&
+        !card.closest("fieldset") &&
+        !!card.querySelector('[dir="ltr"] [data-privileged-argv]') &&
+        (ready ||
+          !card.querySelector(
+            '[data-privileged-action]:enabled:not([data-privileged-action="dismiss"])',
+          )) &&
+        has("allow-once") === has("deny") &&
+        has("deny") === (status === "awaiting_approval" && !phase) &&
+        has("submit") === secret &&
+        secret === (ready && owner && phase === "awaiting_secret" && !terminal) &&
+        has("cancel") ===
+          (owner && (phase === "starting" || phase === "awaiting_secret") && !terminal) &&
+        has("dismiss") === terminal &&
+        !card.querySelector("[data-permission-card]")
+      );
+    });
+  const privilegedActionable = !!doc.querySelector(
+    '[data-privileged-action]:enabled:not([data-privileged-action="dismiss"])',
+  );
+  const privilegedExercised = cards.some(
+    (card) => card.dataset.privilegedStatus !== "awaiting_approval",
+  );
   const elicitationDocks = Array.from(doc.querySelectorAll("[data-elicitation-dock]"));
   const hasElicitationDock = elicitationDocks.length > 0;
   const elicitationDockValid = elicitationDocks.every((dock) => {
@@ -822,6 +868,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     capturedMediaCount,
     capturedMediaValid,
     hasElicitationDock,
+    privilegedValid,
+    privilegedActionable,
+    privilegedExercised,
     elicitationDockValid,
     hasSettledElicitation,
   };
@@ -1602,6 +1651,21 @@ const btwSlashActions = actions(() => [
     pageSnapshot.current.btwChipCount < 2,
 );
 
+const exercisePrivileged = registerCustomAction(
+  "exercisePrivileged",
+  async (doc, _win, allow: boolean) => {
+    const button = (name: string) =>
+      doc.querySelector<HTMLButtonElement>(`[data-privileged-action="${name}"]:enabled`);
+    const input = doc.querySelector<HTMLInputElement>("input[data-privileged-secret]:enabled");
+    if (input && allow) {
+      input.value = "fixture";
+      button("submit")?.click();
+    } else (button("cancel") ?? button(allow ? "allow-once" : "deny"))?.click();
+  },
+);
+const privilegedActions = actions(() => [exercisePrivileged(true), exercisePrivileged(false)]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.privilegedActionable,
+);
 const permissionActions = actions(() => [
   resolvePermission("approved"),
   resolvePermission("denied"),
@@ -1858,6 +1922,7 @@ const explorationActions = weighted([
   [42, closePanelActions],
   [44, promptActions],
   [36, btwSlashActions],
+  [55, privilegedActions],
   [38, permissionActions],
   [44, elicitationActions],
   [38, decisionQueueActions],
@@ -1939,6 +2004,10 @@ export const noDuplicateMessageIds = always(
 
 export const noNaNOrUndefinedText = always(() => !pageSnapshot.current.hasNaNOrUndefinedText);
 
+export const privilegedCommandControlsValid = always(() => pageSnapshot.current.privilegedValid);
+export const exercisesPrivilegedCommand = eventually(
+  () => pageSnapshot.current.privilegedExercised,
+);
 export const permissionButtonsSymmetric = always(
   () => pageSnapshot.current.approveButtonCount === pageSnapshot.current.denyButtonCount,
 );

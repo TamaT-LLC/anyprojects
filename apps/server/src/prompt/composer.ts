@@ -182,6 +182,8 @@ export function isEngineHandledSlashCommand(
   return engine === "codex" && CODEX_TURN_SLASH_COMMANDS.has(parts.token.toLowerCase());
 }
 
+export const PRIVILEGED_COMMAND_RULE =
+  "Never run sudo directly. Never ask for a sudo password or put one in a command or stdin. Use request_privileged_command and check get_privileged_command_result (waitMs up to 8000). Starting the next turn cancels a pending approval. Never automatically request another run after interrupted or unknown.";
 const SUDO_PASSWORD_RULE = "Never ask for a sudo password or put one in a command or stdin.";
 
 const ROLE_CONTRACT_COORDINATOR_BODY =
@@ -206,6 +208,7 @@ export function buildRoleContract(
   role: ThreadRole,
   contractVersion: number,
   workspace: boolean | "folder" = false,
+  privilegedCommandsEnabled = false,
 ): string {
   const body =
     role === "chat"
@@ -217,7 +220,7 @@ export function buildRoleContract(
           : workspace
             ? ROLE_CONTRACT_WORKER_WORKSPACE_BODY
             : ROLE_CONTRACT_WORKER_WORKTREE_BODY;
-  return `[Role Contract v${contractVersion}] ${body} ${SUDO_PASSWORD_RULE}`;
+  return `[Role Contract v${contractVersion}] ${body} ${privilegedCommandsEnabled && role !== "coordinator" ? PRIVILEGED_COMMAND_RULE : SUDO_PASSWORD_RULE}`;
 }
 
 export function buildReadOnlyBtwRoleContract(contractVersion: number): string {
@@ -250,8 +253,9 @@ export interface PromptComposeInput {
   readonly previousInterruptReason?: string | null;
   /** Optional deterministic Rehydration Handoff Packet for the first turn of a new session generation. */
   readonly rehydrationPacket?: string | null;
-  /** True for read-only `/btw --read-only` or `/ask` workers so role contract forbids file edits. */
+  readonly privilegedCommandsEnabled?: boolean;
   readonly workspace?: boolean | "folder";
+  /** True for read-only `/btw --read-only` or `/ask` workers so role contract forbids file edits. */
   readonly readOnly?: boolean;
   /** Optional Phase 7 verification repair preamble injected on `verification_repair` turns. */
   readonly verificationRepairPreamble?: string | null;
@@ -314,7 +318,12 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
     if (cachedRoleContractText === null) {
       cachedRoleContractText = input.readOnly
         ? buildReadOnlyBtwRoleContract(input.contractVersion)
-        : buildRoleContract(input.role, input.contractVersion, input.workspace);
+        : buildRoleContract(
+            input.role,
+            input.contractVersion,
+            input.workspace,
+            input.privilegedCommandsEnabled,
+          );
     }
     return cachedRoleContractText;
   };
@@ -518,8 +527,9 @@ export interface RehydrationPacketInput {
   readonly maxDigestChars?: number;
   /** Pre-allocated path where the caller will write `spillContent` if `spilled` is true. */
   readonly spillFilePath?: string | null;
-  /** True for read-only `/btw --read-only` / `/ask` workers so rehydration preserves no-edit rules. */
+  readonly privilegedCommandsEnabled?: boolean;
   readonly workspace?: boolean | "folder";
+  /** True for read-only `/btw --read-only` / `/ask` workers so rehydration preserves no-edit rules. */
   readonly readOnly?: boolean;
 }
 
@@ -832,7 +842,12 @@ function buildConversationDigest(input: RehydrationPacketInput): {
 export function composeRehydrationPacket(input: RehydrationPacketInput): ComposedRehydrationPacket {
   const roleContract = input.readOnly
     ? buildReadOnlyBtwRoleContract(input.contractVersion)
-    : buildRoleContract(input.role, input.contractVersion, input.workspace);
+    : buildRoleContract(
+        input.role,
+        input.contractVersion,
+        input.workspace,
+        input.privilegedCommandsEnabled,
+      );
   const trimmedContext = input.contextSnapshotText?.trim() ?? "";
   const contextText =
     trimmedContext.length > 0 ? trimmedContext : "(No shared context recorded yet.)";
@@ -1018,8 +1033,9 @@ export interface BriefPacketInput {
   readonly baseCommit: string | null;
   readonly fromWorkerId?: string | null;
   readonly fromCheckpointRef?: string | null;
-  /** True for `/ask` or `/btw --read-only` detached quick-answer mode (no worktree / no file edits). */
+  readonly privilegedCommandsEnabled?: boolean;
   readonly workspace?: boolean | "folder";
+  /** True for `/ask` or `/btw --read-only` detached quick-answer mode (no worktree / no file edits). */
   readonly readOnly?: boolean;
   /** Whether the built-in `"anyprojects"` MCP server is available (`enableControlSocket !== false`). Defaults to `true`. */
   readonly mcpAvailable?: boolean;
@@ -1198,7 +1214,12 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
     readOnly ? "## 1. Worker Role Contract (Read-Only Quick Answer)" : "## 1. Worker Role Contract",
     readOnly
       ? buildReadOnlyBtwRoleContract(input.contractVersion)
-      : buildRoleContract("worker", input.contractVersion, input.workspace),
+      : buildRoleContract(
+          "worker",
+          input.contractVersion,
+          input.workspace,
+          input.privilegedCommandsEnabled,
+        ),
   ].join("\n");
 
   // Section 2: Shared Context Snapshot (fixed version)

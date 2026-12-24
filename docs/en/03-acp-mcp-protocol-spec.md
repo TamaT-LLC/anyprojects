@@ -78,7 +78,7 @@ Under Electron, `mcp-bridge` prefers a compatible `node` on PATH (22+ for JS, 24
 1. On `session/new` and again on every `session/load` / `session/resume` supply in `mcpServers` the configuration `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }`. **For `ANYPROJECTS_CONTROL_SOCK` keep Desktop `control.sock` separate and pass only MCP `mcp.sock` (`0600`)**. This physically isolates daemon operations (`drain` / `shutdown`) from agent processes holding only MCP tokens.
 2. `apps/server` resolves `(projectId, threadId, role, trustLevel)` from the token and exposes and authorizes only the role's tools (`tools/list`). **Never authorize from self-reported tool arguments such as `threadId`.**
 3. For `"anyprojects"` MCP calls receiving ACP `session/request_permission` (including `_meta` / `mcp__anyprojects__*` and Antigravity-style `call_mcp_tool` / `list_resources` / `read_resource` wrapper `rawInput.ServerName`), verify the server name in the adapter and immediately auto-allow. On `trustLevel = "untrusted"` turns from GitHub PR/CI, Slack or other external Subscriptions, the server gates `spawn_worker` / `fork_arena` behind `Permission` (`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`) for explicit human approval before execution.
-4. Given different engine timeouts **all built-in MCP tools must return within two seconds without blocking**. Never implement waiting tools such as `wait_for_worker`. For portability restrict schemas to shallow flat JSON objects (string / number / boolean / enum / string[]).
+4. Built-in MCP tools return within two seconds without blocking. The only exception is an explicit wait in `get_privileged_command_result` (`waitMs <= 8000`). Never implement waiting tools such as `wait_for_worker`. For portability restrict schemas to shallow flat JSON objects (string / number / boolean / enum / string[]).
 
 #### Chat tools and membership changes
 
@@ -136,6 +136,12 @@ Coordinator tools that modify Shared Context check the grant and the current tur
 | `submit_review` (`review` Workers only) | `{ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }` | Record a structured review verdict bound to the target Worker and tree hash. |
 
 ---
+
+### 2.4 Privileged tools on macOS
+
+* `request_privileged_command({ argv, cwd?, reason })` requests approval and returns an operation ID. Never supply secrets, shells or wrappers. Use an absolute path to a protected root-owned executable and stay inside the assigned working area. Supply 1–64 arguments totaling at most 4,000 UTF-16 code units and 16 KiB.
+* `get_privileged_command_result({ operationId, waitMs? })` returns status and output summaries for the requesting thread. The wait defaults to zero and accepts integers up to 8,000 milliseconds. Never retry automatically after `interrupted` or an `unknown` outcome.
+* Outside Safe Mode, only trusted, writable implementation Workers and project Chats receive the tool list entries, initialization instructions and Role Contract guidance. Exclude the Coordinator, review and explore Workers, read-only threads, unfiled Chats and untrusted turns. Entering Safe Mode hides both tools and rejects calls immediately. ACP automatically allows the built-in MCP call. Execution requires a separate human decision.
 
 ## 3. Four-layer Coordinator read-only protection and permission policy
 
