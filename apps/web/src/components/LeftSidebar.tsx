@@ -250,6 +250,9 @@ export function computePendingPermissionCountsForLoadedProject(
   threadsById: Readonly<Record<string, Thread>>,
   loadedProjectId: string | null,
   elicitations?: Readonly<Record<string, { readonly threadId: string; readonly status: string }>>,
+  privilegedCommands?: Readonly<
+    Record<string, { readonly threadId: string; readonly status: string }>
+  >,
 ): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const perm of Object.values(permissions)) {
@@ -273,6 +276,12 @@ export function computePendingPermissionCountsForLoadedProject(
       }
       counts[elicit.threadId] = (counts[elicit.threadId] ?? 0) + 1;
     }
+  }
+  for (const command of Object.values(privilegedCommands ?? {})) {
+    if (command.status !== "awaiting_approval") continue;
+    const thread = threadsById[command.threadId];
+    if (thread && thread.projectId === loadedProjectId)
+      counts[thread.id] = (counts[thread.id] ?? 0) + 1;
   }
   return counts;
 }
@@ -375,7 +384,9 @@ export function groupProjectTreeThreads(params: {
       remindAt: summary.remindAt,
       ...(summary.worktreeBranch !== undefined ? { worktreeBranch: summary.worktreeBranch } : {}),
       pendingPermissionCount:
-        summary.pendingPermissionCount + (summary.pendingElicitationCount ?? 0),
+        summary.pendingPermissionCount +
+        (summary.pendingPrivilegedCount ?? 0) +
+        (summary.pendingElicitationCount ?? 0),
       conflictCount: summary.conflictCount,
       ...(summary.interruptedByRestart === true ? { interruptedByRestart: true } : {}),
       createdAt: summary.updatedAt,

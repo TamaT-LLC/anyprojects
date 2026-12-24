@@ -123,6 +123,38 @@ const empty = {
 };
 
 describe("Project progress and inbox", () => {
+  it("特権要求を最優先で示し通常の一括操作リストから除外する", () => {
+    const activity = projectActivity({
+      ...empty,
+      threads: [worker("blocked", "blocked")],
+      permissions: [permission],
+      privilegedCommands: [
+        {
+          threadId: "blocked",
+          projectId: "a",
+          operationId: "root",
+          hostId: "server",
+          requestDigest: "a".repeat(64),
+          createdAt: 1,
+          updatedAt: 1,
+          approvalExpiresAt: 2,
+          status: "awaiting_approval",
+          argv: ["/usr/bin/true"],
+          cwd: "/tmp",
+          reason: "test",
+          mutableInputs: [],
+          outcome: "not_started",
+          commandMayHaveRun: false,
+        },
+      ],
+    });
+    expect(activity.attention).toBe(2);
+    expect(activity.permissions.map((p) => p.id)).toEqual(["gate"]);
+    expect(nextProjectAction(activity, "blocked")).toMatchObject({
+      kind: "privileged",
+      id: "root",
+    });
+  });
   it("counts assignments once, excludes cancelled work, and includes independent side tasks", () => {
     const activity = projectActivity({
       ...empty,

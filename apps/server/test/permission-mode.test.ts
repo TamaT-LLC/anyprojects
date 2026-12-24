@@ -27,6 +27,33 @@ afterEach(() => {
 });
 
 describe("Permission Mode", () => {
+  it.each(["request_privileged_command", "get_privileged_command_result"])(
+    "%s は4エンジンの内蔵 MCP 表記で二重承認しない",
+    (name) => {
+      const input = { command: "sudo id" };
+      for (const tool of [
+        { toolName: `mcp__anyprojects__${name}` },
+        { toolName: `anyprojects/${name}` },
+        { toolName: `anyprojects:${name}` },
+        { toolName: name, mcpServer: "anyprojects" },
+        {
+          toolName: "call_mcp_tool",
+          rawInput: { ...input, ServerName: "anyprojects", ToolName: name },
+        },
+      ]) {
+        expect(
+          evaluatePermissionPolicy({
+            role: "worker",
+            toolKind: "execute",
+            worktreePath: null,
+            rawInput: input,
+            ...tool,
+          }),
+          tool.toolName,
+        ).toBe("auto_allow");
+      }
+    },
+  );
   it("特権コマンドは申告種別、信頼、モード、許可済みコマンドより先に判定する", () => {
     const worktreePath = fixture();
     for (const permissionMode of ALL_PERMISSION_MODES)

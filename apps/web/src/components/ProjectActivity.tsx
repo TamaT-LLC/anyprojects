@@ -99,6 +99,7 @@ export interface ProjectActions {
 }
 
 const actionIcons = {
+  privileged: ShieldAlert,
   permission: ShieldCheck,
   question: MessageSquare,
   limit: Inbox,
@@ -117,6 +118,8 @@ export function NextAction(props: Omit<ProjectActions, "activity"> & { next: Pro
     const target = props.next;
     if (!target) return;
     switch (target.kind) {
+      case "privileged":
+        return props.onOpenPanel("inspector");
       case "permission":
       case "limit":
         props.onOpenPanel("inspector");

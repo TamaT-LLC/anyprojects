@@ -84,6 +84,14 @@ The single iframe in `ap-chat-stage` becomes full screen at widths up to 1059 px
 
 Background subscriptions keep the last project with `liveThreads: []` and `foreground: false`. Body repair and history retrieval resume on display. The current attachment transfer can finish. The rest wait for the foreground. After Desktop confirms host removal, dispose its runtime before clearing host-specific storage and model preferences.
 
+### Privileged command synchronization and input
+
+Reconcile active `privilegedCommands` by operation ID. Older servers default to an empty list and `privilegedCommandsSupported` set to false. Preserve references on `privilegedCommand.upserted` and retain terminal cards until dismissal, reload or host switch. Durable states are `awaiting_approval`, `approved`, `started` and the terminal states `finished | denied | cancelled | expired | interrupted`. Disable actions at zero on the shared clock and wait for server confirmation.
+
+Only a synchronized foreground local connection or full E2EE device may send `privileged.request` with the daemon's `command.hostId`. Use a dedicated path for `approve`, `deny`, `submit`, `cancel` and `resume` without automatic retries. Handle `privileged.result` and owner-only `privileged.session` in either order. Query relevant operations on reconnection and foreground return. The owner retrieves output summaries with `resume` on terminal updates. Restrict `supervisor` and `direct_remote` to viewing request details and status.
+
+Only the owner can cancel during `starting` and `awaiting_secret`. Render at most one input in the Inbox during `awaiting_secret`. Clear it immediately after reading and again on disposal. Exclude the value from state, drafts, unsaved changes, logs and Web Storage. Show progress only during `submitting`, `running` and `cancelling`.
+
 ### 2.1 `createStore` structure and application rules
 * **Single text field** — Store message content **only in `store.items[mid].text`**. Never split streaming buffers and finalized message arrays.
 * **`onDelta(frame)`**:

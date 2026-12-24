@@ -332,6 +332,8 @@ Coordinator が発行できる `ExecutionPlan` は、人間が一目で把握で
 
 ### 5.3 権限エンベロープ（`PermissionEnvelope`）の1回承認
 
+macOS の `request_privileged_command` は毎回人が判断する。`PermissionEnvelope`、`extraAllowedCommands`、自動許可モード、Compare、一括許可・一括拒否では解決できない。既存の ACP `Permission.privileged` に対する一括拒否の扱いは変わらない。許可した root コマンドは作業領域外にも影響し得る。入力の再照合だけで実行時までの不変性は保証できない。
+
 * エンベロープの構成要素
   * `allowedRepoIds`: 対象リポジトリ集合
   * `allowWorktreeMutations`: 各 Worker の割り当て Worktree 内に閉じたファイル編集の許可（`true`）

@@ -48,6 +48,7 @@ import {
 } from "./inspector-helpers.js";
 import { formatReminderTime } from "./LeftSidebar.js";
 import { PermissionCard, PrivilegedReview } from "./PermissionCard.js";
+import { PrivilegedCommandCard } from "./PrivilegedCommandCard.js";
 import { ResumeButton } from "./ProjectActivity.js";
 import { UntrustedBadge } from "./subscription-meta.js";
 
@@ -60,6 +61,7 @@ export interface ResolveDecisionFormInput {
 
 export interface InspectorInboxPanelProps {
   readonly activity: ProjectActivity;
+  readonly privileged: import("../ws-client.js").WorkspaceWsClient["privileged"];
   readonly project?: Project | undefined;
   readonly selectedThread: Thread | undefined;
   readonly threads: Readonly<Record<string, Thread>>;
@@ -309,6 +311,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       <Show
         when={
           props.activity.attention === 0 &&
+          !props.activity.privilegedCommands.length &&
           !pendingPermissions().length &&
           !pendingDecisions().length
         }
@@ -1030,6 +1033,24 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       </Show>
 
       {/* Keep approvals first, with external requests outside batch approval. */}
+      <Show when={props.activity.privilegedCommands.length}>
+        <section
+          data-privileged-command-tray="true"
+          aria-label={tr("Privileged command")}
+          class="space-y-2.5"
+        >
+          <For each={props.activity.privilegedCommands}>
+            {(command) => (
+              <PrivilegedCommandCard
+                command={command}
+                client={props.privileged}
+                now={props.circuitNowMs ?? Date.now()}
+                threadTitle={props.activity.byId.get(command.threadId)?.title ?? ""}
+              />
+            )}
+          </For>
+        </section>
+      </Show>
       <Show when={pendingPermissions().length > 0}>
         <section aria-label={tr("Permission Approval Tray")} class="space-y-2.5">
           <div class="flex items-center justify-between px-0.5">

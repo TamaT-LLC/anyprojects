@@ -78,7 +78,7 @@ Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 �
 1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。**`ANYPROJECTS_CONTROL_SOCK` には Desktop 制御用の `control.sock` ではなく、MCP 専用の `mcp.sock`（`0600`）を渡す**ことで、MCP トークンしか持たないエージェントプロセスからデーモン制御（`drain` / `shutdown`）を物理的に隔離する。
 2. `apps/server` はトークンから `(projectId, threadId, role, trustLevel)` を解決し、ロールに応じたツール一覧（`tools/list`）のみを公開・認可する。**ツール引数でエージェントが自己申告する `threadId` 等は認可に使わない。**
 3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合（`_meta` / `mcp__anyprojects__*` 等のツール名に加え、Antigravity 等の `call_mcp_tool` / `list_resources` / `read_resource` ラッパーの `rawInput.ServerName` を含む）、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示的な承認待ちにする。
-4. エンジンごとの MCP タイムアウト差を踏まえ、すべての内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
+4. エンジンごとの MCP タイムアウト差を踏まえ、`get_privileged_command_result` の明示待機（`waitMs <= 8000`）を唯一の例外として、内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
 
 #### Chat のツールと所属変更
 
@@ -136,6 +136,12 @@ Shared Context を変更する Coordinator ツールは権限トークンと現�
 | `submit_review`（`review` Worker 専用） | `{ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }` | 対象 Worker とツリーハッシュに束縛した構造化レビュー判定を記録する |
 
 ---
+
+### 2.4 macOS の特権ツール
+
+* `request_privileged_command({ argv, cwd?, reason })` は承認を要求し、操作 ID を返す。秘密やシェル、ラッパーを渡さない。先頭は root 所有の書き換え制限付き実行ファイルの絶対パスとし、作業先は割り当て範囲に限る。引数は1〜64個、合計4,000 UTF-16 コード単位かつ16 KiB 以内。
+* `get_privileged_command_result({ operationId, waitMs? })` は要求元スレッドの状態と出力要約を取得する。待機は既定0、整数で最大8,000ミリ秒。`interrupted` や結果が `unknown` のときは自動再要求しない。
+* Safe Mode 外の trusted かつ書き込み可能な実装 Worker とプロジェクト所属 Chat にだけ、一覧・初期化時の指示・Role Contract で案内する。Coordinator、review、explore、読み取り専用、未所属 Chat、untrusted は対象外。Safe Mode では稼働中でも一覧から外し、呼び出しを拒否する。内蔵 MCP の呼び出し自体は ACP で自動許可し、実行は人が別途判断する。
 
 ## 3. Coordinator の 4層 Read-Only 防御と Permission ポリシー
 

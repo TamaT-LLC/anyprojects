@@ -337,6 +337,8 @@ The Coordinator may issue only shallow static `ExecutionPlan` structures that pe
 
 ### 5.3 Approving a `PermissionEnvelope` once
 
+Each macOS `request_privileged_command` requires a human decision. A `PermissionEnvelope`, `extraAllowedCommands`, automatic modes, Compare and bulk approval or denial cannot resolve it. Existing bulk denial of ACP `Permission.privileged` stays unchanged. An authorized root command may affect files outside the workspace. Rechecking inputs cannot guarantee they stay unchanged until execution.
+
 * **Envelope fields**
   * `allowedRepoIds` identifies the target repositories.
   * When `allowWorktreeMutations` is `true`, each Worker may edit files only within its assigned Worktree.

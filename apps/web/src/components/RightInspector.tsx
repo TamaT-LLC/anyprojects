@@ -259,6 +259,7 @@ export interface RightInspectorProps {
   readonly visible: boolean;
   readonly onClose: () => void;
   readonly activity: ProjectActivity;
+  readonly privileged: import("../ws-client.js").WorkspaceWsClient["privileged"];
   readonly onSelectArena: (id: string) => void;
   readonly onAcceptFailover: (suggestionId: string, targetEngine?: EngineId) => void;
   readonly onDismissFailover: (suggestionId: string) => void;
@@ -436,6 +437,8 @@ export interface RightInspectorProps {
 }
 
 export function RightInspector(props: RightInspectorProps) {
+  const pendingApprovals = () =>
+    props.activity.permissions.length + props.activity.pendingPrivileged.length;
   const [localActiveTab, setLocalActiveTab] = createSignal<RightPaneTab>("inspector");
   const activeTab = () => props.activeTab ?? localActiveTab();
   let keyboardTab: RightPaneTab | undefined;
@@ -746,17 +749,16 @@ export function RightInspector(props: RightInspectorProps) {
                 : tr("Chat inbox")
               : tabs().find((t) => t.id === activeTab())?.name}
         </span>
-        <Show when={activeTab() !== "inspector" && props.activity.permissions.length}>
+        <Show when={activeTab() !== "inspector" && pendingApprovals()}>
           <button
             type="button"
             class="ap-review-link"
             onClick={() => setActiveTab("inspector")}
             title={tr("Review requests in inbox")}
           >
-            {tr(
-              props.activity.permissions.length === 1 ? "{count} approval" : "{count} approvals",
-              { count: props.activity.permissions.length },
-            )}
+            {tr(pendingApprovals() === 1 ? "{count} approval" : "{count} approvals", {
+              count: pendingApprovals(),
+            })}
           </button>
         </Show>
         <button
@@ -1180,6 +1182,7 @@ export function RightInspector(props: RightInspectorProps) {
                   canUpdateThreadPermissionMode={
                     props.canUpdateThreadPermissionMode ?? isAllowed("UpdateThreadPermissionMode")
                   }
+                  privileged={props.privileged}
                   permissions={props.permissions}
                   conflicts={props.conflicts}
                   engineCircuits={props.engineCircuits}

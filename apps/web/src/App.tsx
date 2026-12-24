@@ -1057,6 +1057,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       tasks: projectTasks(),
       arenas: projectArenas(),
       permissions: allPermissions(),
+      privilegedCommands: Object.values(store.state.privilegedCommands),
       elicitations: allElicitations(),
       proposals: projectContext().proposals,
       failovers: pendingFailovers(),
@@ -1070,6 +1071,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       store.state.threads,
       store.state.loadedProjectId,
       store.state.elicitations,
+      store.state.privilegedCommands,
     ),
   );
 
@@ -2651,6 +2653,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               selectedThreadId={store.state.selectedThreadId}
               threads={store.state.threads}
               threadSummaries={store.state.threadSummaries}
+              privileged={wsClient.privileged}
               permissions={allPermissions()}
               tasks={projectTasks()}
               sharedContext={projectContext()}

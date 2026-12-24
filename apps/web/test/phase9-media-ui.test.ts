@@ -1182,6 +1182,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         comparing: [],
         ready: [],
         permissions: [],
+        privilegedCommands: [],
+        pendingPrivileged: [],
         attention: 0,
         byId: new Map(),
         arenaIds: new Set(),

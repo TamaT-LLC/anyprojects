@@ -846,6 +846,30 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
   });
 
+  it("通常起動時の実装 Worker に macOS だけ特権ツールと利用規約を公開する", async () => {
+    const { server, udsMcpServer, coordBridge } = await setupProject();
+    await server.commandQueue.enqueueClientCommand(randomUUID(), {
+      type: "CreateThread",
+      projectId: "proj-mcp",
+      threadId: "privileged-worker",
+      title: "Worker",
+    });
+    const { token } = udsMcpServer.issueCapabilityToken({
+      projectId: "proj-mcp",
+      threadId: "privileged-worker",
+      role: "worker",
+    });
+    for (const method of ["initialize", "tools/list"] as const) {
+      const text = JSON.stringify(
+        (await udsMcpServer.handleRequest({ token, id: 1, method })).result,
+      );
+      for (const name of ["request_privileged_command", "get_privileged_command_result"])
+        expect(text.includes(name)).toBe(process.platform === "darwin");
+    }
+    expect(JSON.stringify(await coordBridge.request("initialize"))).not.toContain(
+      "request_privileged_command",
+    );
+  });
   it("exercises Coordinator and Worker tools over real mcp.sock (0600) + bridge-cli with capability auth and <2s latency", async () => {
     const { dir, repoPath, server, sockPath, udsMcpServer, coordBridge } = await setupProject();
     // 2. Invalid capability token is rejected with -32003 Unauthorized

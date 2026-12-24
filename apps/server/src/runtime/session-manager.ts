@@ -6321,6 +6321,8 @@ export class SessionManager {
       };
     }
 
+    const privilegedCommandsEnabled =
+      this.udsMcpServer?.privilegedCommandsEnabled(session.capabilityToken) ?? false;
     const targets = this.commandQueue.getState();
     const assigned = this.commandQueue.getRepositoryForThread(thread, targets);
     const workspace =
@@ -6512,6 +6514,7 @@ export class SessionManager {
         workerThreadId: thread.id,
         workerTitle: thread.title,
         contractVersion: this.contractVersion,
+        privilegedCommandsEnabled,
         contextVersion: sharedContext.version,
         contextSnapshotText: sharedContext.snapshotText,
         btwPrompt: userText,
@@ -6539,7 +6542,12 @@ export class SessionManager {
         caps.systemPrompt === "append"
           ? readOnly
             ? buildReadOnlyBtwRoleContract(this.contractVersion)
-            : buildRoleContract("worker", this.contractVersion, workspace)
+            : buildRoleContract(
+                "worker",
+                this.contractVersion,
+                workspace,
+                privilegedCommandsEnabled,
+              )
           : null;
 
       const trimmedReason = previousInterruptReason?.trim() ?? "";
@@ -6652,6 +6660,7 @@ export class SessionManager {
         previousEngine: session.previousEngine,
         reason: session.rehydrationReason ?? "engine_switch",
         contractVersion: this.contractVersion,
+        privilegedCommandsEnabled,
         contextVersion: sharedContext.version,
         contextSnapshotText: sharedContext.snapshotText,
         taskDefinition: firstUserMessage?.text ?? (contextStart > 0 ? null : thread.title),
@@ -6771,6 +6780,7 @@ export class SessionManager {
       role: thread.role,
       caps,
       contractVersion: this.contractVersion,
+      privilegedCommandsEnabled,
       contextVersion: sharedContext.version,
       injected,
       contextSnapshotText: sharedContext.snapshotText,
@@ -6968,18 +6978,6 @@ export class SessionManager {
       binary,
       thread.readOnly === true,
     );
-    const roleContractAppend =
-      thread.readOnly === true
-        ? buildReadOnlyBtwRoleContract(this.contractVersion)
-        : buildRoleContract(
-            thread.role,
-            this.contractVersion,
-            thread.repoId &&
-              this.commandQueue.getState().repositories[thread.repoId]?.kind === "folder"
-              ? "folder"
-              : thread.repoId === null,
-          );
-
     // 未所属 Chat にもブリッジを注入し、UDS 側で専用の許可リストを照合する。
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
@@ -7040,6 +7038,19 @@ export class SessionManager {
       phase = undefined;
       shimmedRef = getShimmed();
       const caps = initRes.caps;
+      const roleContractAppend =
+        thread.readOnly === true
+          ? buildReadOnlyBtwRoleContract(this.contractVersion)
+          : buildRoleContract(
+              thread.role,
+              this.contractVersion,
+              thread.repoId &&
+                this.commandQueue.getState().repositories[thread.repoId]?.kind === "folder"
+                ? "folder"
+                : thread.repoId === null,
+              this.udsMcpServer?.privilegedCommandsEnabled(capabilityToken),
+            );
+
       const systemPromptAppend = caps.systemPrompt === "append" ? roleContractAppend : null;
 
       // Attempt session/load when resuming a still-active same-engine session after daemon restart

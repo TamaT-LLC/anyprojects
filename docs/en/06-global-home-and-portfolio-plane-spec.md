@@ -102,6 +102,8 @@ Render the following sections in order. Never display complex DAGs or full conve
 
 ### 2.3 Risk classification via `classifyGlobalDecisionActionMode`
 
+Track waiting privileged commands separately in `pendingPrivilegedCount` and include them in sidebar and per-host approval totals. Detailed notifications use `approval:<operationId>`. Route users from cross-project lists and notifications to the relevant Inbox without direct execution. Publish `PrivilegedCommandRequested` as a high-risk, interactive `permission_requested` event without a `permissionId`. Include only the conversation title in the body. Do not notify again when waiting for secret input.
+
 Define the pure classifier in `@anyprojects/contracts` as the single source of truth for Web, Mobile and Bombadil. Use it to prevent accidental approvals in the wrong project.
 
 ```ts

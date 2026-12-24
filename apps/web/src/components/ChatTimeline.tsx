@@ -99,7 +99,7 @@ import {
   type SlashCommandHint,
   stripLeadingSlashCommandBody,
 } from "../slash-commands.js";
-import type { CommandErrorNotice } from "../store.js";
+import { type CommandErrorNotice, isPrivilegedTerminal } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
 import {
   type AttachmentState,
@@ -2775,6 +2775,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
       </div>
 
       <Show when={props.thread}>
+        <Show
+          when={props.activity.privilegedCommands.find(
+            (command) => command.threadId === props.thread?.id && !isPrivilegedTerminal(command),
+          )}
+        >
+          {(command) => (
+            <button
+              type="button"
+              data-privileged-notice={command().operationId}
+              class="mx-4 flex min-w-0 items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
+              onClick={() => props.onOpenPanel("inspector")}
+            >
+              <span class="truncate">
+                {tr("Privileged command")} · {command().argv[0]}
+              </span>
+              <span class="shrink-0 font-semibold">{tr("Open inbox")}</span>
+            </button>
+          )}
+        </Show>
         <fieldset
           class="ap-composer-wrap ap-scroll min-w-0"
           data-reading={awayFromBottom()}
@@ -2828,7 +2847,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
           </Show>
           <NextAction
-            next={next()}
+            next={next()?.kind === "privileged" && !isMain() ? null : next()}
             onOpenPanel={props.onOpenPanel}
             onSelectArena={props.onSelectArena}
             onSelectThread={props.onSelectThread}

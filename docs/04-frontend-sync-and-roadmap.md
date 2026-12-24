@@ -84,6 +84,14 @@
 
 背景では最後のプロジェクトを `liveThreads: []` と `foreground: false` で購読する。本文の補完と履歴取得は表示に戻ってから行う。転送中の添付 1 件は継続し、残りは復帰後に再開する。ホスト削除は Desktop での削除成功後に runtime を破棄してから、ホスト別の保存データとモデル設定を消去する。
 
+### 特権コマンドの同期と入力
+
+`privilegedCommands` の非終端一覧を操作 ID で照合する。旧サーバーでは空、`privilegedCommandsSupported` は偽とする。`privilegedCommand.upserted` は参照を維持して反映し、終端カードは閉じるか再読み込み・ホスト切替まで保持する。永続状態は `awaiting_approval`、`approved`、`started` と終端の `finished | denied | cancelled | expired | interrupted`。共有時計の残り時間が0になったら操作を止め、サーバーの確定を待つ。
+
+前面で同期が済んだローカル接続か E2EE の full 端末のみ、デーモン発行の `command.hostId` で `privileged.request` を送れる。`approve`、`deny`、`submit`、`cancel`、`resume` は専用経路を使い、再送しない。`privileged.result` と所有者限定の `privileged.session` は到着順に依存しない。再接続・前面復帰時は対象操作を再照会する。終端更新時に所有者は `resume` で出力要約を取得する。`supervisor` と `direct_remote` は要求詳細と状態の閲覧に限る。
+
+`starting` と `awaiting_secret` の所有者だけが取り消せる。`awaiting_secret` の入力欄は受信トレイに最大1個とし、値を読み取って直ちに空にする。破棄時も消去する。状態、下書き、未保存判定、ログ、Web Storage に含めない。`submitting`、`running`、`cancelling` は進捗だけを表示する。
+
 ### 2.1 `createStore` 状態構造と適用ルール
 * 単一テキストフィールド原則: メッセージ本文は `store.items[mid].text` の1箇所のみに保持する（「ストリーミング用の一時バッファ」と「確定済みメッセージ配列」を絶対に分けない）。
 * `onDelta(frame)`

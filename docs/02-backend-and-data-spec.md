@@ -100,6 +100,14 @@ Desktop はリモート表示中もローカルの制御接続と通知購読を
 
 ---
 
+### 特権要求の記録と単回実行
+
+DB v20 の `privileged_commands` には操作 ID ごとの要求と状態、上限付きの出力要約を保存する。`event_log` の `PrivilegedCommand` 系イベントは Requested、Resolved、Started、Finished、Cancelled、Expired、Interrupted の7種類。パスワード、出力要約、メモリ上の実行段階はイベントに含めない。未終了は各スレッド1件、ホストごとに承認待ち8件、許可後から実行終了までは1件に制限する。
+
+許可後に権限、信頼度、作業先、変更可能な入力を再照合する。`StartPrivilegedCommand` の初回コミット成功時だけデーモンが `/usr/bin/sudo -k -A --` に引数配列を渡す。標準入力を無視し、Outbox に載せず、再起動時に再送しない。認証済み askpass が専用の 0600 UDS に接続した場合だけ入力を求める。専用の `SecretInputBroker` が UTF-8 の1〜1,023バイトを一度だけ消費し、前後空白を保持する。取消時は接続を閉じて終了を待つ。
+
+同じ UID のプロセス間の隔離や、JS 文字列、圧縮バッファ、パイプ、スワップの完全消去は保証しない。実パスワードの誤入力と配布版 `.app` での askpass 起動は、オーナー実機での確認が必要。
+
 ## 3. SQLite スキーマ定義（DDL）
 
 ### 3.1 `main.db`（イベントログ・Outbox・Projections）

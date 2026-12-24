@@ -9,6 +9,7 @@ import {
   type DesktopHostsSnapshot,
   type HtmlArtifactSummary,
   newConversation,
+  type PrivilegedCommandSummary,
   type ProjectThreadSummary,
   SURFACE_VALUES_MAX_BYTES,
   type UpsertDesktopHostInput,
@@ -36,6 +37,10 @@ let mountCard: (
 let mountSurface: (
   runtime: HostRuntime,
   artifact: HtmlArtifactSummary,
+) => { root: TestNode; dispose: () => void };
+let mountPrivileged: (
+  runtime: HostRuntime,
+  command: PrivilegedCommandSummary,
 ) => { root: TestNode; dispose: () => void };
 let mountLogin: (request: () => void) => {
   root: TestNode;
@@ -88,6 +93,12 @@ beforeAll(async () => {
         return dispose;
       });
     }
+    import {PrivilegedCommandCard} from "/src/components/PrivilegedCommandCard.tsx";
+    export function mountPrivileged(runtime,command){
+      const root=createElement("div");
+      const dispose=render(()=>PrivilegedCommandCard({command,client:runtime.ws.privileged,threadTitle:"worker",get now(){return runtime.store.circuitNowMs()}}),root);
+      return {root,dispose};
+    }
     export function mountLogin(request){
       const root=createElement("div");
       const [host,switchTo]=createSignal("a");
@@ -133,8 +144,15 @@ beforeAll(async () => {
       ? output.output.find((o) => o.type === "chunk" && o.isEntry)
       : null;
   if (chunk?.type !== "chunk") throw new Error("ブラウザ版ビルド失敗");
-  ({ createHostSessionPool, mountLogin, observePanels, mountHosts, mountCard, mountSurface } =
-    await import(`data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`));
+  ({
+    createHostSessionPool,
+    mountPrivileged,
+    mountLogin,
+    observePanels,
+    mountHosts,
+    mountCard,
+    mountSurface,
+  } = await import(`data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`));
 });
 
 const summary: ProjectThreadSummary = {
@@ -1126,17 +1144,20 @@ it("同じターンの質問と承認を実際の ID ごとに通知し、回答
     });
   permit("p1", "untrusted");
   permit("p2", "trusted");
+  upsert({ op: "privilegedCommand.upserted", command: privilegedFixture() });
+  upsert({ op: "privilegedCommand.upserted", command: privilegedFixture() });
   const events = bridge.notifyHostEvent.mock.calls.map(([event]) => event);
   expect(events.map((e) => e.eventId)).toEqual([
     "question:q1",
     "question:q2",
     "approval:p1",
     "approval:p2",
+    "approval:root",
   ]);
   expect(events[2]?.untrusted).toBe(true);
   expect(events[3]?.untrusted).toBeUndefined();
   expect(bridge.reportHostAttention).toHaveBeenLastCalledWith(
-    expect.objectContaining({ pendingApprovals: 2, pendingQuestions: 1 }),
+    expect.objectContaining({ pendingApprovals: 3, pendingQuestions: 1 }),
   );
 });
 
@@ -1516,4 +1537,224 @@ it("無効な数値や未知の項目で古い値の確認を阻止し、次の�
   } finally {
     view.dispose();
   }
+});
+
+function privilegedFixture(): PrivilegedCommandSummary {
+  return {
+    operationId: "root",
+    threadId: "same",
+    projectId: CHAT_SCOPE,
+    hostId: "daemon-123",
+    argv: ["/usr/bin/stat", " x\u202e "],
+    cwd: "/tmp/\u200b",
+    reason: "fixture\u00a0",
+    mutableInputs: [{ path: "/tmp/a\u2066", unavailable: "EACCES" }],
+    status: "awaiting_approval",
+    requestDigest: "a".repeat(64),
+    createdAt: 1,
+    updatedAt: 2,
+    approvalExpiresAt: Date.now() + 600000,
+    commandMayHaveRun: false,
+    outcome: "not_started",
+  };
+}
+function privilegedSnapshot(command: PrivilegedCommandSummary) {
+  return {
+    threads: {
+      same: newConversation(
+        {
+          id: "same",
+          projectId: CHAT_SCOPE,
+          role: "chat",
+          title: "Test",
+          preferredEngine: "codex",
+        },
+        1,
+      ),
+    },
+    privilegedCommandsSupported: true,
+    privilegedCommands: [command],
+  };
+}
+function lastPrivileged(ws: Socket) {
+  const frame = ws.sent.findLast((f) => f.t === "privileged.request");
+  if (!frame) throw new Error("missing request");
+  return frame;
+}
+it.each([
+  ["local", "direct_http", true],
+  ["full", "e2ee_chunk", true],
+  ["full", "direct_http", false],
+  ["supervisor", "e2ee_chunk", false],
+] as const)("特権要求の送信制約 %s %s", async (scope, mediaDeliveryMode, allowed) => {
+  const { runtime, socket } = await setup();
+  const r = runtime("local"),
+    ws = socket("local");
+  const authContext =
+    scope === "local"
+      ? { mode: "local", scope }
+      : { mode: "remote", scope, deviceId: "1", deviceName: "test" };
+  ws.open("host", true, {
+    ...privilegedSnapshot(privilegedFixture()),
+    authContext,
+    mediaDeliveryMode,
+  });
+  const command = r.store.state.privilegedCommands.root;
+  if (!command) throw new Error("missing");
+  expect(r.store.state.threadSummaries.same?.pendingPrivilegedCount).toBe(1);
+  expect(r.store.state.threadSummaries.same?.pendingPermissionCount).toBe(0);
+  const client = r.ws.privileged;
+  expect(client.request(command, "approve")).toBe(allowed);
+  if (allowed)
+    expect(lastPrivileged(ws).action).toMatchObject({
+      hostId: "daemon-123",
+      operationId: "root",
+      kind: "approve",
+    });
+  else {
+    const card = mountPrivileged(r, command);
+    expect(getText(card.root)).toContain("E2EE");
+    for (const action of ["deny", "allow-once"])
+      expect(
+        findOne(card.root, (n) => n.props["data-privileged-action"] === action).props.disabled,
+      ).toBe(true);
+    card.dispose();
+    expect(client.request(command, "deny")).toBe(false);
+    expect(ws.sent.some((f) => f.t === "privileged.request")).toBe(false);
+  }
+  ws.snapshot("host");
+  expect(r.store.state.privilegedCommands).toEqual({});
+  expect(r.store.state.privilegedCommandsSupported).toBe(false);
+});
+it("所有者の秘密欄は同一の再同期で維持し、入力は空白を含めて一度だけ送る", async () => {
+  const { runtime, socket, storage } = await setup();
+  const r = runtime("local"),
+    ws = socket("local");
+  const initial = privilegedFixture();
+  ws.open("host", true, privilegedSnapshot(initial));
+  const client = r.ws.privileged,
+    command = r.store.state.privilegedCommands.root;
+  if (!command) throw new Error("missing");
+  const card = mountPrivileged(r, command);
+  const click = (action: string) =>
+    (
+      findOne(card.root, (n) => n.props["data-privileged-action"] === action).props.onClick as (e: {
+        detail: number;
+      }) => void
+    )({ detail: 1 });
+  const input = () => findOne(card.root, (n) => n.tag === "input") as TestNode & { value: string };
+  try {
+    for (const codePoint of ["202E", "200B", "00A0", "2066"])
+      expect(getText(card.root)).toContain(`\\u{${codePoint}}`);
+    expect(() => input()).toThrow();
+    click("allow-once");
+    const approve = lastPrivileged(ws);
+    const started = { ...initial, status: "started" as const };
+    const session = { ...started, phase: "awaiting_secret", expiresAt: Date.now() + 90000 };
+    ws.receive({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [{ op: "privilegedCommand.upserted", command: started }],
+    });
+    expect(r.store.state.privilegedCommands.root).toBe(command);
+    expect(r.store.state.threadSummaries.same?.pendingPrivilegedCount ?? 0).toBe(0);
+    ws.receive({ t: "privileged.session", session: { ...started, phase: "starting" } });
+    ws.receive({ t: "privileged.result", ok: true, requestId: approve.requestId });
+    expect(client.session("root")?.phase).toBe("starting");
+    expect(() => input()).toThrow();
+    ws.receive({ t: "privileged.session", session });
+    const original = client.session("root");
+    const node = input();
+    expect(node.props).not.toHaveProperty("value");
+    const secret = "  fixture-canary  ";
+    node.value = secret;
+    ws.snapshot("host", true, privilegedSnapshot(started));
+    const resume = lastPrivileged(ws);
+    expect(resume.action).toEqual({ kind: "resume", operationId: "root", hostId: initial.hostId });
+    ws.receive({ t: "privileged.result", requestId: resume.requestId, ok: true, session });
+    expect(client.session("root")).toBe(original);
+    expect(input()).toBe(node);
+    expect(node.value).toBe(secret);
+    expect(r.hasVolatileInput()).toBe(false);
+    expect(r.hasUnsaved()).toBe(false);
+    click("submit");
+    expect(node.value).toBe("");
+    const submission = lastPrivileged(ws);
+    expect(submission.action).toMatchObject({
+      kind: "submit",
+      input: secret,
+      hostId: initial.hostId,
+    });
+    expect(client.request(command, "submit", secret)).toBe(false);
+    expect(
+      JSON.stringify([r.store.state, Array.from(storage), client.session("root")]),
+    ).not.toContain(secret);
+    node.value = "cleanup";
+    ws.receive({ t: "privileged.session", session: { ...started, phase: "running" } });
+    expect(node.value).toBe("");
+    expect(() => input()).toThrow();
+    ws.receive({ t: "privileged.result", ok: true, requestId: submission.requestId });
+    const terminal = { ...started, status: "finished", exitCode: 0, outcome: "completed" };
+    ws.receive({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [{ op: "privilegedCommand.upserted", command: terminal }],
+    });
+    const result = lastPrivileged(ws);
+    expect(result.action.kind).toBe("resume");
+    ws.receive({
+      t: "privileged.result",
+      ok: true,
+      requestId: result.requestId,
+      session: { ...terminal, stdoutSummary: "owner-only" },
+    });
+    expect(getText(card.root)).toContain("owner-only");
+    ws.snapshot("host", true, { privilegedCommands: [], privilegedCommandsSupported: true });
+    expect(r.store.state.privilegedCommands.root?.status).toBe("finished");
+    expect(JSON.stringify(r.store.state)).not.toContain("owner-only");
+    click("dismiss");
+    expect(client.session("root")).toBeUndefined();
+    expect(r.store.state.privilegedCommands.root).toBeUndefined();
+  } finally {
+    card.dispose();
+  }
+});
+it("再接続時は検証後にだけ再開し権限変更で所有者情報を破棄する", async () => {
+  const { runtime, socket } = await setup();
+  const r = runtime("local"),
+    client = r.ws.privileged;
+  const started = { ...privilegedFixture(), status: "started" as const };
+  const snap = privilegedSnapshot(started);
+  const session = { ...started, phase: "awaiting_secret", expiresAt: Date.now() + 60000 };
+  const first = socket("local");
+  first.open("host", true, snap);
+  first.receive({
+    t: "privileged.result",
+    requestId: lastPrivileged(first).requestId,
+    ok: true,
+    session,
+  });
+  const previous = client.session("root");
+  expect(previous).toBeDefined();
+  r.ws.reconnectNow();
+  const second = socket("local");
+  second.start();
+  expect(client.canSend()).toBe(false);
+  expect(second.sent.some((f) => f.t === "privileged.request")).toBe(false);
+  second.snapshot("host", true, snap);
+  second.receive({
+    t: "privileged.result",
+    requestId: lastPrivileged(second).requestId,
+    ok: true,
+    session,
+  });
+  expect(client.session("root")).toBe(previous);
+  second.snapshot("host", true, {
+    ...snap,
+    authContext: { mode: "remote", scope: "supervisor", deviceId: "1", deviceName: "test" },
+  });
+  expect(client.session("root")).toBeUndefined();
+  expect(client.canSend()).toBe(false);
 });

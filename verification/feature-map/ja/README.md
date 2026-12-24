@@ -33,6 +33,7 @@
 - 承認操作: `button` の `"Approve"` と `button` の `"Deny"` が `Permission Approval Tray` 内にある。
 - エージェントの質問とフォーム: 入力欄の上の `section[aria-label="Agent question"][data-elicitation-dock]`（`button[data-elicitation-option]`、`button[data-elicitation-custom-toggle]`、`input[data-elicitation-input]`、`button[data-elicitation-action="accept" | "decline" | "cancel"]`）、回答結果 `[data-settled-elicitation]`、受信トレイの判断から移動する `button[data-elicitation-jump]`（`"Answer in thread"`）。
 - プロジェクトのタブ: `#ap-right [role="tablist"]` で「受信トレイ」、「Tasks」、「Context」、「変更」、「検証」を開く。「プロジェクト設定」で「一般」、「自動トリガー」、「リモート接続」を開く。「プロジェクト詳細に戻る」で直前のタブに戻る。
+- 受信トレイの特権要求は `[data-privileged-command-tray] [data-privileged-command-card]` で個別に確認する。`privilegedCommandControlsValid` と `exercisesPrivilegedCommand` で操作と秘密欄を検査する。
 - Task Board の操作: `section` `"Shared Task Board"`、`button` `"Kanban View"`／`"List View"`、`checkbox` `"Show Cancelled Tasks"`、`select` `"Task Status: <title>"`、`button` `"Open Thread"`。
 - Shared Context の操作: `section` `"Shared Context"`、`searchbox`「プロジェクトの Context を検索」、`button`「更新の提案」→ `section` `"Worker Proposals Queue"`（`button` `"Accept"`／`"Reject"`）、`group` `"Context Document Selector"`（`Goal`、`Architecture`、`Decisions`、`Discoveries`）、`textbox` `"Context Entry Title"`／`"Context Entry Body"`、`button` `"Append Entry"`。
 - 自律実行の制御: `status` `"Autonomous Loop Paused"` のバナーと `button` `"Resume Autonomous Loop"`。

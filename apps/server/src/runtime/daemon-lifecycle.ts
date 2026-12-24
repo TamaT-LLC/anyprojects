@@ -271,6 +271,21 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
 
   private publishNotificationForEvent(event: DomainEvent, state: OrchestratorState): void {
     switch (event.eventType) {
+      case "PrivilegedCommandRequested": {
+        const { threadId } = event.payload.command;
+        const thread = state.threads[threadId];
+        this.options.notifications.publish({
+          kind: "permission_requested",
+          projectId: event.projectId,
+          threadId,
+          repoId: thread?.repoId ?? null,
+          riskLevel: "high",
+          requiresInteractiveReview: true,
+          title: "Privileged command approval required",
+          body: truncate(thread?.title ?? ""),
+        });
+        return;
+      }
       case "PermissionRequested": {
         const { permission } = event.payload;
         const kind = resolvePermissionNotificationKind(permission);

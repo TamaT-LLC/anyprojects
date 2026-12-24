@@ -1089,6 +1089,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
         pendingDraftSettlements.delete(cmdId);
       }
     }
+    wsClient?.resetPrivileged();
     store.resetForHostSwitch();
     mediaSession.disposeAll();
     releaseSharedShikiResources({ clearCache: true });

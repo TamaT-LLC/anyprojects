@@ -280,6 +280,8 @@ async function mountRightInspectorInSolid(
       const activity = {
         attention: 0,
         permissions: [],
+        privilegedCommands: [],
+        pendingPrivileged: [],
         failovers: [],
         waiting: [],
         ready: [readyArena],

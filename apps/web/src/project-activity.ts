@@ -6,6 +6,7 @@ import {
   type FailoverSuggestion,
   isUntrustedPermission,
   type Permission,
+  type PrivilegedCommandSummary,
   type ProjectThreadSummary,
   type SharedContextDoc,
   type SharedContextDocName,
@@ -24,6 +25,7 @@ interface ActivityInput {
   arenas: readonly ArenaGroup[];
   proposals: readonly SharedContextProposal[];
   permissions: readonly Permission[];
+  privilegedCommands?: readonly PrivilegedCommandSummary[];
   elicitations?: readonly Elicitation[];
   failovers: readonly FailoverSuggestion[];
   decisions?: readonly Decision[];
@@ -123,6 +125,13 @@ export function projectActivity(input: ActivityInput) {
   }
 
   const actionThreads = new Set<string>();
+  const privilegedCommands = (input.privilegedCommands ?? []).filter(
+    (command) => command.projectId === projectId && byId.has(command.threadId),
+  );
+  const pendingPrivileged = privilegedCommands.filter(
+    (command) => command.status === "awaiting_approval",
+  );
+  for (const command of pendingPrivileged) actionThreads.add(command.threadId);
   const permissions: Permission[] = [];
   let external = 0;
   for (const p of input.permissions) {
@@ -278,6 +287,8 @@ export function projectActivity(input: ActivityInput) {
     review,
     waiting,
     proposals,
+    privilegedCommands,
+    pendingPrivileged,
     permissions,
     elicitations,
     external,
@@ -285,6 +296,7 @@ export function projectActivity(input: ActivityInput) {
     failovers,
     decisions,
     attention:
+      pendingPrivileged.length +
       permissions.length +
       elicitations.length +
       failovers.length +
@@ -304,6 +316,16 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   const thread = currentThreadId ? work.byId.get(currentThreadId) : undefined;
   const scopedId = thread && thread.role !== "coordinator" ? thread.id : undefined;
 
+  const privileged = work.pendingPrivileged.find(
+    (command) => !scopedId || command.threadId === scopedId,
+  );
+  if (privileged)
+    return {
+      kind: "privileged" as const,
+      id: privileged.operationId,
+      label: tr("Privileged command"),
+      action: tr("Open inbox"),
+    };
   let permCount = 0;
   let externalCount = 0;
   let firstExternal: Permission | undefined;
