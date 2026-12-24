@@ -19,6 +19,7 @@ import {
   ControlSocketMethodError,
   type DesktopNotificationHub,
 } from "./control-socket.js";
+import type { PrivilegedCommandService } from "./privileged-command.js";
 
 /** Error code returned to clients when a turn-initiating command arrives while draining. */
 export const DAEMON_DRAINING_ERROR_CODE = "daemon_draining";
@@ -27,6 +28,10 @@ const DEFAULT_DRAIN_REASON = "Daemon drain requested";
 const NOTIFICATION_BODY_MAX_CHARS = 280;
 
 export interface DaemonLifecycleOptions {
+  readonly privilegedCommands?: Pick<
+    PrivilegedCommandService,
+    "beginDrain" | "cancelDrain" | "forceDrain" | "activeCount" | "onSettled"
+  >;
   readonly reviewGuides?: Pick<ReviewGuideService, "activeCount" | "interrupt" | "onSettled">;
   readonly commandQueue: CommandQueue;
   readonly notifications: DesktopNotificationHub;
@@ -79,6 +84,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
   private readonly options: DaemonLifecycleOptions;
   private readonly now: () => number;
   private readonly listeners = new Set<DaemonStatusListener>();
+  private readonly unsubscribePrivileged: (() => void) | undefined;
   private readonly unsubscribeGuides: (() => void) | undefined;
   private readonly unsubscribeQueue: () => void;
   private phase: DaemonPhase = "running";
@@ -90,6 +96,9 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
 
   constructor(options: DaemonLifecycleOptions) {
     this.options = options;
+    this.unsubscribePrivileged = options.privilegedCommands?.onSettled(() =>
+      this.checkDrainReady(),
+    );
     this.unsubscribeGuides = options.reviewGuides?.onSettled(() => this.checkDrainReady());
     this.now = options.now ?? (() => Date.now());
     this.unsubscribeQueue = options.commandQueue.onCommitted((result) => {
@@ -123,7 +132,10 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       startedAt: this.options.startedAt,
       wsPort: this.options.getWsPort(),
       safeMode: this.options.isSafeMode(),
-      activeTurnCount: queue.getActiveTurnCount() + (this.options.reviewGuides?.activeCount ?? 0),
+      activeTurnCount:
+        queue.getActiveTurnCount() +
+        (this.options.privilegedCommands?.activeCount ?? 0) +
+        (this.options.reviewGuides?.activeCount ?? 0),
       pendingPermissionCount: queue.getPendingPermissionCount(),
       pendingElicitationCount: queue.getPendingElicitationCount(),
       activeWorkerCount: queue.getActiveWorkerCount(),
@@ -141,6 +153,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
     }
     const wasRunning = this.phase === "running";
     this.phase = "draining";
+    const cancelling = this.options.privilegedCommands?.beginDrain();
     this.drainReason = params.reason ?? this.drainReason ?? DEFAULT_DRAIN_REASON;
     if (params.pendingUpdateVersion !== undefined) {
       this.pendingUpdateVersion = params.pendingUpdateVersion;
@@ -150,6 +163,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       this.drainReadyNotified = false;
     }
     this.emit("phase");
+    if (cancelling) await cancelling;
     this.checkDrainReady();
     return this.getStatus();
   }
@@ -162,6 +176,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       return this.getStatus();
     }
     this.phase = "running";
+    this.options.privilegedCommands?.cancelDrain();
     this.drainReason = undefined;
     this.drainStartedAt = undefined;
     this.pendingUpdateVersion = undefined;
@@ -177,7 +192,11 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
     } else if (this.phase === "shutting_down") {
       throw new ControlSocketMethodError("INVALID_PHASE", "Daemon is already shutting down");
     }
-    await Promise.all([this.options.interruptActiveTurns(reason), this.interruptReviewGuides()]);
+    await Promise.all([
+      this.options.interruptActiveTurns(reason),
+      this.interruptReviewGuides(),
+      this.options.privilegedCommands?.forceDrain(),
+    ]);
     this.checkDrainReady();
     return this.getStatus();
   }
@@ -204,6 +223,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
     await this.options.reviewGuides?.interrupt();
   }
   close(): void {
+    this.unsubscribePrivileged?.();
     this.unsubscribeGuides?.();
     this.unsubscribeQueue();
     this.listeners.clear();

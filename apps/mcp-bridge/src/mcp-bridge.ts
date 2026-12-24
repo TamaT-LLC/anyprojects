@@ -54,6 +54,14 @@ export function resolveMcpBridgeCliPath(overridePath?: string): string {
   );
 }
 
+export function resolveAskpassLaunchSpec() {
+  const candidates = ["askpass-cli.js", "askpass-cli.ts"].map((name) => path.join(moduleDir, name));
+  const cliPath = (preferJs ? candidates : candidates.reverse()).find((file) => existsSync(file));
+  if (!cliPath) throw new Error("askpass_protocol_error");
+  const node = findSystemNode(cliPath);
+  return { command: node ?? process.execPath, cliPath, electron: !node };
+}
+
 // PATH が変わったら探索し直す。TS と JS では最低バージョンが異なる。
 let cachedPath: string | undefined;
 const nodes = new Map<number, string | null>();

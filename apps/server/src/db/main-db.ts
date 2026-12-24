@@ -36,6 +36,8 @@ import type {
   OutboxStatus,
   PairedDeviceRecord,
   Permission,
+  PrivilegedCommandSummary,
+  PrivilegedSessionView,
   Project,
   ProjectRepository,
   ProjectThreadSummary,
@@ -158,7 +160,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 19;
+const MAIN_DB_SCHEMA_VERSION = 20;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1408,6 +1410,31 @@ export class MainDb {
     (id: string, revokedAt: number) => void
   >;
 
+  listActivePrivilegedCommands(): PrivilegedCommandSummary[] {
+    const rows = this.prepareRead(
+      "SELECT project_id,summary_json FROM privileged_commands WHERE status IN ('awaiting_approval','approved','started')",
+    ).all() as { project_id: string; summary_json: string }[];
+    return rows.map((row) => ({ ...JSON.parse(row.summary_json), projectId: row.project_id }));
+  }
+  readPrivilegedCommand(operationId: string): PrivilegedSessionView | undefined {
+    const row = this.prepareRead("SELECT * FROM privileged_commands WHERE operation_id=?").get(
+      operationId,
+    ) as
+      | {
+          project_id: string;
+          summary_json: string;
+          stdout_summary: string | null;
+          stderr_summary: string | null;
+        }
+      | undefined;
+    if (!row) return;
+    return {
+      ...JSON.parse(row.summary_json),
+      projectId: row.project_id,
+      ...(row.stdout_summary !== null ? { stdoutSummary: row.stdout_summary } : {}),
+      ...(row.stderr_summary !== null ? { stderrSummary: row.stderr_summary } : {}),
+    };
+  }
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     this.writer = new Database(dbPath);
@@ -1428,7 +1455,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 77;
+      ) === 78;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -2480,6 +2507,9 @@ export class MainDb {
       turns,
       messages,
       toolCalls,
+      privilegedCommands: Object.fromEntries(
+        this.listActivePrivilegedCommands().map((item) => [item.operationId, item]),
+      ),
       permissions,
       elicitations,
       worktrees,
@@ -3089,6 +3119,10 @@ export class MainDb {
     }
 
     const state: WorkspaceProjectionSnapshot = {
+      privilegedCommands: this.listActivePrivilegedCommands().filter((item) =>
+        Object.hasOwn(threads, item.threadId),
+      ),
+      privilegedCommandsSupported: false,
       projectId,
       libraryItems,
       projects,
@@ -3134,6 +3168,13 @@ export class MainDb {
     pendingElicitationCounts: ReadonlyMap<string, number>,
     worktreeBranches: ReadonlyMap<string, string | null>,
   ): ProjectThreadSummary[] {
+    const pendingPrivileged = new Set(
+      (
+        this.prepareRead(
+          "SELECT thread_id FROM privileged_commands WHERE status='awaiting_approval'",
+        ).all() as { thread_id: string }[]
+      ).map((row) => row.thread_id),
+    );
     const out: ProjectThreadSummary[] = [];
     for (const row of rows) {
       const branch = worktreeBranches.get(row.id) ?? null;
@@ -3149,6 +3190,7 @@ export class MainDb {
         ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
         remindAt: row.remind_at,
         worktreeBranch: branch,
+        pendingPrivilegedCount: pendingPrivileged.has(row.id) ? 1 : 0,
         pendingPermissionCount: pendingCounts.get(row.id) ?? 0,
         pendingElicitationCount: pendingElicitationCounts.get(row.id) ?? 0,
         conflictCount: countConflictIds(row.conflict_thread_ids_json),

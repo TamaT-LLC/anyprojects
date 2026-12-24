@@ -1158,8 +1158,10 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
 
     const workerList = await workerBridge.request("tools/list");
     const workerTools = (workerList.result?.["tools"] as Array<{ name: string }>) ?? [];
-    expect(workerTools.map((t) => t.name)).toEqual([...WORKER_TOOL_NAMES]);
-    expect(workerTools).toHaveLength(WORKER_TOOL_NAMES.length);
+    expect(workerTools.map((t) => t.name)).toEqual(
+      WORKER_TOOL_NAMES.filter((name) => !name.includes("privileged_command")),
+    );
+    expect(workerTools).toHaveLength(8);
     const guide = "get_verification_playbook";
     for (const args of [
       {},

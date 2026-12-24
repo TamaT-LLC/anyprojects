@@ -1,0 +1,899 @@
+import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  isPrivilegedResultFrame,
+  isPrivilegedSessionFrame,
+  LOCAL_AUTH_CONTEXT,
+  type PrivilegedRequestAction,
+  type PrivilegedSessionView,
+  type ServerFrame,
+} from "@anyprojects/contracts";
+import { type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { WebSocket } from "ws";
+import { EventSink, JournalDb, MainDb, REQUIRED_SCHEMA_COUNT_SQL } from "../src/db/index.js";
+import { GitWorktreeService } from "../src/git/worktree.js";
+import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
+import { runStartupRecovery } from "../src/orchestrator/recovery.js";
+import { DevicePairingService } from "../src/remote/pairing.js";
+import { CommandQueue } from "../src/runtime/command-queue.js";
+import { DesktopNotificationHub } from "../src/runtime/control-socket.js";
+import { DaemonLifecycle } from "../src/runtime/daemon-lifecycle.js";
+import { PrivilegedCommandService } from "../src/runtime/privileged-command.js";
+import { SecretInputBroker } from "../src/runtime/secret-input-broker.js";
+import { WsGateway } from "../src/ws/gateway.js";
+
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const f of cleanup.splice(0).reverse()) await f();
+});
+function temp() {
+  const dir = mkdtempSync(join(tmpdir(), "ap-priv-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+const hostId = "host";
+const caller = { projectId: "p", threadId: "worker" };
+const allowed = () => true;
+const canary = `  試験🌱${randomUUID()}  `;
+const hash = createHash("sha256").update(canary).digest("hex");
+it("v19 を再構築せず v20 に上げ、再起動後も 78 要素を満たす", () => {
+  const file = join(temp(), "main.db");
+  const old = new MainDb(file);
+  old.writer.exec(
+    "DROP TABLE privileged_commands; PRAGMA user_version=19; CREATE TABLE sentinel(a); INSERT INTO sentinel VALUES(1)",
+  );
+  expect(old.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 77 });
+  old.close();
+  for (let i = 0; i < 2; i++) {
+    const db = new MainDb(file);
+    expect(db.writer.pragma("user_version", { simple: true })).toBe(20);
+    expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 78 });
+    expect(db.writer.prepare("SELECT * FROM sentinel").get()).toEqual({ a: 1 });
+    expect(
+      db.writer
+        .prepare("SELECT sql FROM sqlite_master WHERE name='idx_privileged_commands_active'")
+        .get(),
+    ).toMatchObject({ sql: expect.stringContaining("UNIQUE INDEX") });
+    db.close();
+  }
+});
+
+it("broker は目的、所有者、ダイジェスト、有効期限を照合し、最初の await 前に消費する", async () => {
+  const broker = new SecretInputBroker();
+  const binding = {
+    purpose: "privileged_command" as const,
+    hostId,
+    sessionId: "s",
+    owner: "local",
+    expiresAt: Date.now() + 10000,
+    requestDigest: "a",
+  };
+  let saved: Buffer | undefined;
+  broker.open(binding, async (bytes) => {
+    saved = bytes;
+    expect(bytes.toString()).toBe(canary);
+  });
+  for (const patch of [
+    { hostId: "wrong" },
+    { owner: "device" },
+    { requestDigest: "wrong" },
+    { expiresAt: 0 },
+  ])
+    expect(await broker.submit({ ...binding, ...patch }, canary)).toBe("input_unavailable");
+  expect(await broker.submit({ ...binding, purpose: "engine_login", engine: "codex" }, "xyz")).toBe(
+    "input_unavailable",
+  );
+  const first = broker.submit(binding, canary);
+  expect(await broker.submit(binding, canary)).toBe("input_unavailable");
+  expect(await first).toBeUndefined();
+  expect(saved?.every((b) => b === 0)).toBe(true);
+  const expired = { ...binding, expiresAt: Date.now() - 1 };
+  broker.open(expired, async () => {
+    throw new Error("unexpected");
+  });
+  expect(await broker.submit(expired, canary)).toBe("input_unavailable");
+});
+
+function fakeSudo(dir: string) {
+  const script = join(dir, "fake-sudo.cjs");
+  writeFileSync(
+    script,
+    `#!${process.execPath}
+const cp=require("node:child_process"),fs=require("node:fs"),path=require("node:path");
+const helper=process.env.SUDO_ASKPASS;
+const mode=process.argv[6];
+if(process.argv.slice(2,6).join(" ")!=="-k -A -- /usr/bin/true"||fs.readFileSync(0).length)process.exit(88);
+if(mode==="nopass")process.exit(0);
+if(mode==="nopass-failed"){setTimeout(()=>process.exit(23),150);return;}
+if(mode==="large"){
+ process.stdout.write("\\x1b[31mghp_abcdefghijklmno\\x1b[0m "+"x".repeat(500000)+"END");
+ process.stderr.write("BEGIN"+"z".repeat(500000)+" Bearer mytoken");
+ return;
+}
+if(mode==="bad-token"||mode==="foreign"||mode==="oversize"){
+ const dir=path.dirname(helper);
+ const token=mode==="bad-token"?"0".repeat(64):fs.readFileSync(dir+"/t","utf8");
+ const s=require("node:net").createConnection(dir+"/s");
+ s.write(mode==="oversize"?"x".repeat(1025):JSON.stringify({v:1,token,pid:process.pid})+"\\n");
+ s.on("data",()=>process.exit(89));
+ s.on("end",()=>process.exit(1));
+ return;
+}
+if(mode==="hang"){
+ const child=cp.spawn(process.execPath,["-e",\`
+ const dir=require("node:path").dirname(process.env.SUDO_ASKPASS);
+ const fs=require("node:fs"), token=fs.readFileSync(dir+"/t","utf8");
+ fs.unlinkSync(dir+"/t");
+ const s=require("node:net").createConnection(dir+"/s");
+ s.write(JSON.stringify({v:1,token,pid:process.pid})+"\\\\n");
+ setInterval(()=>{},1000);
+ \`]);
+ child.on("exit",(_,signal)=>{process.stderr.write(signal||"none");process.exitCode=1;});
+ return;
+}
+const ask=()=>cp.spawnSync(helper,[],{stdio:["ignore","pipe","pipe"]});
+const answer=ask();
+if(answer.status!==0)process.exit(answer.stdout?.length?89:1);
+if(mode==="wrong"){ask();process.exit(1);}
+if(require("node:crypto").createHash("sha256").update(answer.stdout).digest("hex")!=="${hash}")process.exit(90);
+answer.stdout.fill(0);
+process.stdout.write("accepted");
+if(mode==="slow")setTimeout(()=>{},600);
+`,
+    { mode: 0o700 },
+  );
+  return script;
+}
+async function setup(secret = 10000) {
+  const dir = temp();
+  const workspace = temp();
+  const db = new MainDb(join(dir, "main.db"));
+  const journal = new JournalDb(join(dir, "journal.db"));
+  cleanup.push(() => {
+    journal.close();
+    db.close();
+  });
+  const sink = new EventSink(db);
+  const queue = new CommandQueue({ mainDb: db, eventSink: sink });
+  await queue.enqueueClientCommand(randomUUID(), {
+    type: "CreateProject",
+    projectId: "p",
+    primaryThreadId: "coord",
+    name: "P",
+  });
+  const create = (threadId: string) =>
+    queue.enqueueClientCommand(randomUUID(), {
+      type: "CreateThread",
+      projectId: "p",
+      threadId,
+      title: threadId,
+    });
+  await create("worker");
+  const sudoPath = fakeSudo(dir);
+  const views: PrivilegedSessionView[] = [];
+  const procs: ShimmedProcess<null>[] = [];
+  const dirs: string[] = [];
+  const committed: unknown[] = [];
+  queue.onCommitted((r) => committed.push([r.events, r.ops, r.outboxEffects]));
+  const gateway = new WsGateway({
+    epoch: "p",
+    mainDb: db,
+    commandQueue: queue,
+    dataDir: dir,
+    port: 0,
+    authSweepIntervalMs: 60,
+    remoteAuthenticator: { authenticate: () => null, isDeviceActive: () => true },
+  });
+  const service = new PrivilegedCommandService({
+    db,
+    queue,
+    hostId,
+    dataDir: dir,
+    sudoPath,
+    deadlines: { secret, cancelling: 120 },
+    verifyExecutable: (file) => file === "/usr/bin/true",
+    notify(owner, view) {
+      views.push(view);
+      gateway.notifyPrivileged(owner, view);
+    },
+    spawn(options) {
+      expect(options.command).toBe(sudoPath);
+      expect(options.stdinMode).toBe("ignore");
+      const wrapper = String(options.env?.SUDO_ASKPASS);
+      const root = dirname(wrapper);
+      dirs.push(root);
+      expect(Object.keys(options.env ?? {}).sort()).toEqual(["LANG", "PATH", "SUDO_ASKPASS"]);
+      expect(statSync(root).mode & 0o777).toBe(0o700);
+      for (const name of ["s", "t", "askpass"])
+        expect(statSync(join(root, name)).mode & 0o777).toBe(name === "askpass" ? 0o700 : 0o600);
+      expect(
+        db.listActivePrivilegedCommands().find((item) => item.threadId === options.threadId)
+          ?.status,
+      ).toBe("started");
+      const proc = spawnWithShim(options);
+      vi.spyOn(proc, "stop");
+      vi.spyOn(proc, "closeLifeline");
+      procs.push(proc);
+      return proc;
+    },
+  });
+  cleanup.push(async () => {
+    await service.shutdown();
+    await gateway.close();
+  });
+  const mcp = new UdsMcpServer({
+    mainDb: db,
+    commandQueue: queue,
+    gitWorktree: new GitWorktreeService(),
+    sockPath: join(dir, "mcp.sock"),
+    dataDir: dir,
+    resolveWorkspaceDir: () => workspace,
+  });
+  const grant = mcp.issueCapabilityToken({ ...caller, role: "worker" });
+  const call = async (name: string, args: object, token = grant.token) =>
+    mcp.handleRequest({ token, id: 1, method: "tools/call", params: { name, arguments: args } });
+  const list = async (token = grant.token) =>
+    (
+      (await mcp.handleRequest({ token, id: 2, method: "tools/list" })).result as {
+        tools: { name: string }[];
+      }
+    ).tools.map((t) => t.name);
+  const request = (mode: string, threadId = "worker") =>
+    service.request(
+      { projectId: "p", threadId },
+      { argv: ["/usr/bin/true", mode], reason: "試験" },
+      () => workspace,
+      allowed,
+    );
+  const pending = async (mode: string, threadId = "worker") => {
+    const result = await request(mode, threadId);
+    if (!("operationId" in result)) throw new Error(result.failure);
+    const item = db.readPrivilegedCommand(result.operationId);
+    if (!item) throw new Error("missing");
+    return {
+      operationId: item.operationId,
+      hostId,
+      requestDigest: item.requestDigest,
+      kind: "approve" as const,
+    };
+  };
+  const approve = async (mode: string) => {
+    const action = await pending(mode);
+    expect(await service.handle("local", action, allowed)).toEqual({ ok: true });
+    return action.operationId;
+  };
+  const secretView = async () =>
+    vi.waitUntil(() => views.find((v) => v.phase === "awaiting_secret"), {
+      timeout: 5000,
+      interval: 10,
+    });
+  const submit = async (operationId: string) => {
+    const { expiresAt } = await secretView();
+    if (!expiresAt) throw new Error("missing");
+    const action = { kind: "submit" as const, operationId, hostId, expiresAt, input: canary };
+    expect((await service.handle("other", action, allowed)).ok).toBe(false);
+    expect((await service.handle("local", action, allowed)).ok).toBe(true);
+    expect((await service.handle("local", action, allowed)).ok).toBe(false);
+  };
+  const wait = (operationId: string) => service.getResult({ ...caller, operationId, waitMs: 6000 });
+  return {
+    dir,
+    workspace,
+    db,
+    journal,
+    queue,
+    sink,
+    views,
+    dirs,
+    procs,
+    committed,
+    service,
+    gateway,
+    mcp,
+    grant,
+    call,
+    list,
+    create,
+    request,
+    pending,
+    approve,
+    secretView,
+    submit,
+    wait,
+  };
+}
+
+describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => {
+  it.each(["nopass", "normal", "wrong", "large"])(
+    "%s の結果を単回確定し、秘密を永続化しない",
+    async (mode) => {
+      const f = await setup();
+      const logsWritten = [
+        vi.spyOn(console, "log"),
+        vi.spyOn(console, "error"),
+        vi.spyOn(console, "warn"),
+        vi.spyOn(console, "info"),
+      ];
+      const operationId = await f.approve(mode);
+      if (mode === "normal" || mode === "wrong") await f.submit(operationId);
+      const result = await f.wait(operationId);
+      expect(result).toMatchObject({
+        status: "finished",
+        exitCode: mode === "wrong" ? 1 : 0,
+        commandMayHaveRun: mode !== "wrong",
+      });
+      if (mode === "normal") expect(result).toMatchObject({ stdoutSummary: "accepted" });
+      if (mode === "wrong") expect(result).toMatchObject({ failure: "authentication_failed" });
+      if (mode === "large") {
+        expect(result).toMatchObject({
+          stdoutSummary: expect.stringMatching(/^\[REDACTED\].*END$/s),
+          stderrSummary: expect.stringMatching(/^BEGIN.*REDACTED\]$/s),
+        });
+        expect(JSON.stringify(result)).not.toMatch(/ghp_|mytoken|\\u001b/);
+        expect(JSON.stringify(result).length).toBeLessThan(35000);
+      }
+      if (mode === "nopass") expect(f.views.map((v) => v.phase)).not.toContain("awaiting_secret");
+      expect(f.dirs).toHaveLength(1);
+      expect(existsSync(f.dirs[0] ?? "")).toBe(false);
+      const logs = JSON.stringify([
+        f.committed,
+        logsWritten.map((spy) => spy.mock.calls),
+        f.db.writer.prepare("SELECT * FROM event_log").all(),
+        f.db.readWorkspaceSnapshot("p"),
+      ]);
+      expect(logs).not.toContain(canary);
+      expect(logs).not.toMatch(
+        /stdoutSummary|stderrSummary|accepted|SUDO_ASKPASS|awaiting_secret|submitting/,
+      );
+      expect(logs).not.toContain(f.dirs[0]);
+      for (const name of readdirSync(f.dir)) {
+        const file = join(f.dir, name);
+        if (statSync(file).isFile())
+          expect(readFileSync(file).includes(Buffer.from(canary))).toBe(false);
+      }
+      expect(JSON.stringify(result)).not.toContain(canary);
+      const reply = { t: "privileged.result", requestId: "id", ok: true, session: result };
+      expect(isPrivilegedResultFrame(reply)).toBe(true);
+      expect(isPrivilegedResultFrame({ ...reply, input: "x" })).toBe(false);
+      expect(isPrivilegedSessionFrame({ t: "privileged.session", session: result })).toBe(false);
+      for (const session of f.views)
+        expect(isPrivilegedSessionFrame({ t: "privileged.session", session })).toBe(true);
+      expect(
+        (await f.service.handle("other", { kind: "resume", hostId, operationId }, allowed)).ok,
+      ).toBe(false);
+      expect(
+        (await f.service.handle("local", { kind: "resume", hostId, operationId }, allowed)).session,
+      ).toEqual(result);
+    },
+  );
+  it.each(["bad-token", "foreign", "oversize"])(
+    "%s の hello には秘密欄を提示しない",
+    async (mode) => {
+      const f = await setup();
+      const id = await f.approve(mode);
+      expect(await f.wait(id)).toMatchObject({
+        failure: "askpass_protocol_error",
+        status: "interrupted",
+        outcome: "unknown",
+        commandMayHaveRun: true,
+      });
+      expect(f.views.some((v) => v.phase === "awaiting_secret")).toBe(false);
+    },
+  );
+  it("送信処理中の失効を最終確認し、helper に入力を渡さない", async () => {
+    const f = await setup();
+    const action = await f.pending("normal");
+    const valid = () => !f.views.some((view) => view.phase === "submitting");
+    const owner = "device:test";
+    expect(await f.service.handle(owner, action, valid)).toEqual({ ok: true });
+    const { expiresAt } = await f.secretView();
+    if (!expiresAt) throw new Error("missing");
+    const { operationId } = action;
+    expect(
+      await f.service.handle(
+        owner,
+        { hostId, operationId, kind: "submit", expiresAt, input: canary },
+        valid,
+      ),
+    ).toEqual({ ok: false, failure: "input_unavailable" });
+    expect(await f.procs[0]?.exited).toMatchObject({ code: 1 });
+    expect(await f.wait(operationId)).toMatchObject({ status: "interrupted", outcome: "unknown" });
+    expect(f.views.some((view) => view.phase === "running")).toBe(false);
+    expect(f.procs[0]?.stop).not.toHaveBeenCalled();
+    expect(f.procs[0]?.closeLifeline).not.toHaveBeenCalled();
+  });
+  it.each(["cancel", "hang", "expired"])(
+    "%s は EOF で閉じ、停止しない helper だけを処理する",
+    async (mode) => {
+      const f = await setup(mode === "expired" ? 200 : 10000);
+      const operationId = await f.approve(mode);
+      await f.secretView();
+      const kill = vi.spyOn(process, "kill");
+      if (mode !== "expired")
+        expect(
+          await f.service.handle("local", { kind: "cancel", hostId, operationId }, allowed),
+        ).toEqual({ ok: true });
+      expect(await f.wait(operationId)).toMatchObject({
+        status: mode === "expired" ? "expired" : "cancelled",
+        commandMayHaveRun: false,
+      });
+      expect(kill.mock.calls.map((c) => c[1])).toEqual(mode === "hang" ? ["SIGKILL"] : []);
+      expect(f.procs[0]?.stop).not.toHaveBeenCalled();
+      expect(f.procs[0]?.closeLifeline).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
+  it("プロジェクト所属 Chat のみ要求し、操作中は移動を防ぎ、不許可後の移動に投影を追従する", async () => {
+    const f = await setup();
+    await f.queue.enqueueClientCommand(randomUUID(), {
+      type: "StartChat",
+      projectId: "p",
+      threadId: "chat",
+      turnId: "t",
+      userMessageId: "msg",
+      text: "test",
+      engine: "codex",
+    });
+    await f.queue.enqueueClientCommand(randomUUID(), {
+      type: "CancelTurn",
+      projectId: "p",
+      threadId: "chat",
+    });
+    f.mcp.setPrivilegedCommandService(f.service);
+    const { token } = f.mcp.issueCapabilityToken({
+      projectId: "p",
+      threadId: "chat",
+      role: "chat",
+    });
+    expect(await f.list(token)).toContain("request_privileged_command");
+    const req = await f.call(
+      "request_privileged_command",
+      { argv: ["/usr/bin/true"], reason: "試験" },
+      token,
+    );
+    expect(req).toMatchObject({ result: { isError: false } });
+    const item = f.db.listActivePrivilegedCommands()[0];
+    if (!item) throw new Error("missing");
+    expect(item.approvalExpiresAt - item.createdAt).toBe(600000);
+    const move = {
+      type: "MoveChat",
+      threadId: "chat",
+      projectId: "p",
+      destination: { kind: "unfiled" },
+    } as const;
+    await expect(f.queue.enqueueClientCommand(randomUUID(), move)).rejects.toThrow(/Privileged/);
+    const action = {
+      kind: "deny" as const,
+      hostId,
+      operationId: item.operationId,
+      requestDigest: item.requestDigest,
+    };
+    expect(
+      await f.service.handle("local", { ...action, requestDigest: "0".repeat(64) }, allowed),
+    ).toMatchObject({ ok: false });
+    expect(await f.service.handle("local", action, allowed)).toEqual({ ok: true });
+    await f.queue.enqueueClientCommand(randomUUID(), move);
+    expect(f.db.readPrivilegedCommand(item.operationId)).toMatchObject({
+      status: "denied",
+      projectId: "@chats",
+    });
+    expect(f.procs).toHaveLength(0);
+  });
+  it("承認期限に到達した要求は起動せず失効する", async () => {
+    const f = await setup();
+    vi.useFakeTimers();
+    try {
+      const operation = await f.pending("normal");
+      await vi.advanceTimersByTimeAsync(600001);
+      expect(f.db.readPrivilegedCommand(operation.operationId)).toMatchObject({
+        status: "expired",
+      });
+      expect((await f.service.handle("local", operation, allowed)).ok).toBe(false);
+      expect(f.procs).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("標準の実行ファイル検証で作業先の可変ファイルを拒否する", async () => {
+    const f = await setup();
+    const service = new PrivilegedCommandService({
+      db: f.db,
+      queue: f.queue,
+      dataDir: f.dir,
+      hostId,
+      sudoPath: join(f.dir, "fake-sudo.cjs"),
+    });
+    const file = join(f.workspace, "mutable");
+    writeFileSync(file, "", { mode: 0o700 });
+    const request = (path: string) =>
+      service.request(caller, { argv: [path], reason: "試験" }, () => f.workspace, allowed);
+    expect(await request(file)).toMatchObject({ failure: "forbidden" });
+    expect(await request("/usr/bin/true")).toMatchObject({ status: "awaiting_approval" });
+    await service.shutdown();
+  });
+  it.each(["commit", "duplicate", "listener"])(
+    "開始記録の %s 異常では起動せず中断する",
+    async (mode) => {
+      const f = await setup();
+      const action = await f.pending("nopass");
+      const enqueue = f.queue.enqueue.bind(f.queue);
+      if (mode === "listener")
+        f.queue.onCommitted((result) => {
+          if (result.command.type === "StartPrivilegedCommand") throw new Error("test");
+        });
+      else
+        vi.spyOn(f.queue, "enqueue").mockImplementation(async (input) => {
+          if (input.command.type !== "StartPrivilegedCommand") return enqueue(input);
+          if (mode === "commit")
+            return enqueue({
+              ...input,
+              beforeCommitHook: () => {
+                throw new Error("test");
+              },
+            });
+          await enqueue(input);
+          return enqueue(input);
+        });
+      expect((await f.service.handle("local", action, allowed)).ok).toBe(false);
+      expect(f.procs).toHaveLength(0);
+      expect(f.db.readPrivilegedCommand(action.operationId)).toMatchObject({
+        status: "interrupted",
+        outcome: "not_started",
+      });
+      expect(
+        f.db.writer
+          .prepare(
+            "SELECT COUNT(*) AS n FROM event_log WHERE event_type='PrivilegedCommandStarted'",
+          )
+          .get(),
+      ).toEqual({ n: mode === "commit" ? 0 : 1 });
+    },
+  );
+
+  it("直列化された同時承認、同一スレッド、ホストの上限、作業先変更を検査する", async () => {
+    const f = await setup();
+    const action = await f.pending("normal");
+    expect(await f.request("normal")).toMatchObject({ failure: "thread_busy" });
+    const snap = f.db.readWorkspaceSnapshot("p").state;
+    expect(snap.privilegedCommands).toHaveLength(1);
+    expect(snap.threadSummaries?.worker?.pendingPrivilegedCount).toBe(1);
+    expect(snap.privilegedCommandsSupported).toBe(false);
+    for (const kind of ["archive", "trash"] as const)
+      await expect(
+        f.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ManageLibraryItem",
+            projectId: "p",
+            action: { kind },
+            target: { kind: "project" },
+            expectedVersion: 0,
+          },
+        }),
+      ).rejects.toThrow(/Privileged/);
+    await expect(
+      f.queue.enqueue({
+        source: "runtime",
+        command: { type: "SetPrimaryRepository", projectId: "p", repoId: "q" },
+      }),
+    ).rejects.toThrow(/Privileged/);
+    for (let i = 1; i <= 8; i++) {
+      await f.create(`w${i}`);
+      if (i < 8) await f.pending("normal", `w${i}`);
+    }
+    expect(await f.request("normal", "w8")).toMatchObject({ failure: "limit_reached" });
+    const other = f.db.listActivePrivilegedCommands().find((c) => c.threadId === "w1");
+    if (!other) throw new Error("missing");
+    const results = await Promise.all(
+      [
+        action,
+        action,
+        { ...action, operationId: other.operationId, requestDigest: other.requestDigest },
+      ].map((a) => f.service.handle("local", a, allowed)),
+    );
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(f.procs).toHaveLength(1);
+    await f.secretView();
+    await f.service.beginDrain();
+    expect(await f.request("normal")).toMatchObject({ failure: "daemon_draining" });
+    expect(await f.wait(action.operationId)).toMatchObject({ status: "cancelled" });
+    expect(f.db.listActivePrivilegedCommands()).toHaveLength(0);
+  });
+
+  it("実行直前に入力が変化すれば拒否、作業先外と機密ディレクトリも拒否する", async () => {
+    const f = await setup();
+    const input = join(f.workspace, "normal");
+    writeFileSync(input, "a");
+    const action = await f.pending("normal");
+    f.queue.onCommitted((r) => {
+      if (r.command.type === "StartPrivilegedCommand") writeFileSync(input, "changed");
+    });
+    expect(await f.service.handle("local", action, allowed)).toMatchObject({
+      failure: "mutable_input_changed",
+    });
+    expect(f.procs).toHaveLength(0);
+    for (const cwd of [f.dir, dirname(f.workspace)])
+      expect(
+        await f.service.request(
+          caller,
+          { argv: ["/usr/bin/true"], reason: "試験", cwd },
+          () => f.workspace,
+          allowed,
+        ),
+      ).toMatchObject({ failure: "forbidden" });
+    expect(
+      await f.service.request(
+        caller,
+        { argv: ["/usr/bin/true"], reason: "試験" },
+        () => f.dir,
+        allowed,
+      ),
+    ).toMatchObject({ failure: "forbidden" });
+  });
+
+  it.each(["approved", "started"])("%s と承認待ちを再起動時に再送せず復旧する", async (status) => {
+    const f = await setup();
+    const action = await f.pending("normal");
+    await f.create("w2");
+    const pending = await f.pending("normal", "w2");
+    const key = { projectId: "p", operationId: action.operationId };
+    await f.queue.enqueue({
+      source: "runtime",
+      command: {
+        ...key,
+        type: "ResolvePrivilegedCommand",
+        decision: "approved",
+        requestDigest: action.requestDigest,
+      },
+    });
+    if (status === "started")
+      await f.queue.enqueue({
+        source: "runtime",
+        command: { ...key, type: "StartPrivilegedCommand" },
+      });
+    await f.service.shutdown(true);
+    expect(f.db.listActivePrivilegedCommands()).toHaveLength(2);
+    for (let i = 0; i < 2; i++) {
+      const report = await runStartupRecovery({
+        mainDb: f.db,
+        journalDb: f.journal,
+        eventSink: f.sink,
+        acquireServerLock: () => ({ acquired: true }),
+      });
+      expect(report.resumableOutbox).toHaveLength(0);
+      expect(f.db.readPrivilegedCommand(action.operationId)).toMatchObject({
+        status: "interrupted",
+        outcome: status === "approved" ? "not_started" : "unknown",
+      });
+      expect(f.db.readPrivilegedCommand(pending.operationId)).toMatchObject({ status: "expired" });
+      expect(f.db.readOrchestratorState().privilegedCommands).toEqual({});
+    }
+    expect(f.procs).toHaveLength(0);
+  });
+
+  it("起動中の取消と NOPASSWD の非ゼロ終了が競合しても結果を保持する", async () => {
+    const f = await setup();
+    const operationId = await f.approve("nopass-failed");
+    await f.service.handle("local", { hostId, kind: "cancel", operationId }, allowed);
+    expect(await f.wait(operationId)).toMatchObject({
+      status: "finished",
+      exitCode: 23,
+      commandMayHaveRun: true,
+    });
+  });
+
+  it.each([true, false])(
+    "送信後の取消と stop を禁止し、強制 drain=%s の結果を区別する",
+    async (force) => {
+      const f = await setup();
+      const lifecycle = new DaemonLifecycle({
+        commandQueue: f.queue,
+        privilegedCommands: f.service,
+        notifications: new DesktopNotificationHub(),
+        version: "1",
+        startedAt: Date.now(),
+        getWsPort: () => 0,
+        isSafeMode: () => false,
+        interruptActiveTurns: async () => 0,
+        onShutdownRequested: () => {},
+      });
+      cleanup.push(() => lifecycle.close());
+      const signals: string[] = [];
+      lifecycle.onStatusChanged((_, change) => signals.push(change));
+      const operationId = await f.approve("slow");
+      await f.submit(operationId);
+      expect(
+        await f.service.handle("local", { kind: "cancel", operationId, hostId }, allowed),
+      ).toMatchObject({ ok: false });
+      expect((await lifecycle.beginDrain({})).activeTurnCount).toBe(1);
+      expect(signals).not.toContain("drain_ready");
+      if (force) await lifecycle.forceInterruptAndDrain({});
+      expect(await f.wait(operationId)).toMatchObject(
+        force
+          ? { status: "interrupted", outcome: "unknown" }
+          : { status: "finished", outcome: "completed" },
+      );
+      await f.procs[0]?.exited;
+      expect(f.procs[0]?.stop).not.toHaveBeenCalled();
+      expect(f.procs[0]?.closeLifeline).not.toHaveBeenCalled();
+      expect(signals).toContain("drain_ready");
+    },
+  );
+
+  it("MCP は注入前と非許可ロールを拒否し、要求と結果を同じ grant の所属に限る", async () => {
+    const f = await setup();
+    const req = "request_privileged_command",
+      get = "get_privileged_command_result";
+    const args = { argv: ["/usr/bin/true", "nopass"], reason: "動作確認" };
+    expect(await f.list()).not.toContain(req);
+    expect(await f.call(req, args)).toMatchObject({
+      result: { isError: true, structuredContent: { failure: "unsupported" } },
+    });
+    f.mcp.setPrivilegedCommandService(f.service);
+    expect(await f.list()).toEqual(expect.arrayContaining([req, get]));
+    await f.create("second");
+    await f.create("readonly");
+    f.db.writer.prepare("UPDATE threads SET read_only=1 WHERE id='readonly'").run();
+    f.queue.reloadStateFromDb();
+    await f.queue.enqueueClientCommand(randomUUID(), {
+      type: "StartChat",
+      threadId: "chat",
+      turnId: "t",
+      userMessageId: "msg",
+      text: "test",
+      engine: "codex",
+    });
+    for (const spec of [
+      { ...caller, role: "worker", workerIntentRole: "review" },
+      { ...caller, role: "worker", workerIntentRole: "explore" },
+      { ...caller, role: "worker", trustLevel: "untrusted" },
+      { ...caller, role: "worker", threadId: "readonly" },
+      { ...caller, role: "worker", turnId: "t" },
+      { ...caller, role: "coordinator", threadId: "coord" },
+      { role: "chat", projectId: "@chats", threadId: "chat" },
+    ] as const) {
+      const { token } = f.mcp.issueCapabilityToken(spec);
+      const names = await f.list(token);
+      expect(names).not.toContain(req);
+      expect(names).not.toContain(get);
+      for (const tool of [req, get]) {
+        const response = await f.call(tool, args, token);
+        expect(response.error ?? response.result).toBeTruthy();
+        expect(JSON.stringify(response)).toMatch(/forbidden|not allowed/);
+      }
+    }
+    const requested = await f.call(req, args);
+    const { operationId } = (requested.result as { structuredContent: { operationId: string } })
+      .structuredContent;
+    const other = f.mcp.issueCapabilityToken({ ...caller, role: "worker", threadId: "second" });
+    expect(await f.call(get, { operationId }, other.token)).toMatchObject({
+      result: { isError: true },
+    });
+    expect(await f.call(get, { operationId, waitMs: 8001 })).toMatchObject({
+      result: { isError: true },
+    });
+    expect(await f.call(get, { operationId })).toMatchObject({
+      result: { structuredContent: { status: "awaiting_approval" } },
+    });
+    const original = f.queue.enqueue.bind(f.queue);
+    vi.spyOn(f.queue, "enqueue").mockImplementation((input) => {
+      if (input.command.type === "RequestPrivilegedCommand") f.mcp.revokeToken(other.token);
+      return original(input);
+    });
+    expect(await f.call(req, args, other.token)).toMatchObject({ result: { isError: true } });
+    expect(f.db.listActivePrivilegedCommands()).toHaveLength(1);
+  });
+});
+
+function client(
+  f: Awaited<ReturnType<typeof setup>>,
+  scope: "local" | "supervisor" | "full",
+  transport: "local" | "direct_remote" | "e2ee",
+) {
+  const frames: ServerFrame[] = [];
+  const ws = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (s: string) => frames.push(JSON.parse(s)),
+    close: vi.fn(),
+    terminate: vi.fn(),
+  });
+  const device =
+    scope === "local"
+      ? null
+      : new DevicePairingService({ store: f.db }).issueToken({ deviceName: "test", scope }).device;
+  const detach = f.gateway.attachExternalAuthenticatedClient(
+    ws as unknown as WebSocket,
+    device
+      ? { mode: "remote", scope: device.scope, deviceId: device.id, deviceName: "test" }
+      : LOCAL_AUTH_CONTEXT,
+    { deliveryTransport: transport },
+  );
+  cleanup.push(() => {
+    detach();
+  });
+  const send = (v: unknown) => ws.emit("message", Buffer.from(JSON.stringify(v)));
+  send({ t: "subscribe", projectId: "p", liveThreads: [] });
+  const ask = (action: PrivilegedRequestAction) => {
+    const requestId = randomUUID();
+    send({ t: "privileged.request", requestId, action });
+    return vi.waitUntil(
+      () =>
+        frames.find(
+          (v): v is Extract<ServerFrame, { t: "privileged.result" }> =>
+            v.t === "privileged.result" && v.requestId === requestId,
+        ),
+      { timeout: 3000, interval: 10 },
+    );
+  };
+  return { device, frames, ask };
+}
+
+it.skipIf(process.platform !== "darwin")(
+  "WS は full E2EE 所有者のみ入力を受け取り、出力は resume と同一 MCP だけに返す",
+  async () => {
+    const f = await setup();
+    const local = client(f, "local", "local"),
+      owner = client(f, "full", "e2ee"),
+      other = client(f, "full", "e2ee");
+    const action = await f.pending("normal");
+    expect(await local.ask(action)).toMatchObject({ failure: "unsupported" });
+    f.gateway.setPrivilegedCommandService(f.service);
+    f.mcp.setPrivilegedCommandService(f.service);
+    for (const invalid of [client(f, "full", "direct_remote"), client(f, "supervisor", "e2ee")])
+      expect(await invalid.ask(action)).toMatchObject({ failure: "forbidden" });
+    expect(await owner.ask(action)).toMatchObject({ ok: true });
+    const { operationId } = action;
+    const { expiresAt } = await f.secretView();
+    if (!expiresAt) throw new Error("missing");
+    const submit = { hostId, operationId, kind: "submit" as const, input: canary, expiresAt };
+    expect((await other.ask(submit)).ok).toBe(false);
+    expect((await owner.ask(submit)).ok).toBe(true);
+    const response = await f.call("get_privileged_command_result", { operationId, waitMs: 4000 });
+    expect(response).toMatchObject({
+      result: { structuredContent: { stdoutSummary: "accepted" } },
+    });
+    expect(JSON.stringify([response, owner.frames, other.frames, local.frames])).not.toContain(
+      canary,
+    );
+    expect(JSON.stringify([owner.frames, other.frames, local.frames])).not.toContain("accepted");
+    expect(other.frames.some((e) => e.t === "privileged.session")).toBe(false);
+    expect(await local.ask({ kind: "resume", hostId, operationId })).toMatchObject({
+      failure: "forbidden",
+    });
+    expect(await owner.ask({ kind: "resume", hostId, operationId })).toMatchObject({
+      session: { stdoutSummary: "accepted" },
+    });
+  },
+);
+it.skipIf(process.platform !== "darwin").each(["disconnect", "sweep"])(
+  "所有端末失効を %s で取り消す",
+  async (method) => {
+    const f = await setup();
+    f.gateway.setPrivilegedCommandService(f.service);
+    const owner = client(f, "full", "e2ee");
+    const action = await f.pending("normal");
+    expect(await owner.ask(action)).toMatchObject({ ok: true });
+    await f.secretView();
+    const id = owner.device?.id;
+    if (!id) throw new Error("missing");
+    f.db.revokeDeviceToken(id, Date.now());
+    if (method === "disconnect") f.gateway.disconnectDevice(id);
+    expect(await f.wait(action.operationId)).toMatchObject({ status: "cancelled" });
+  },
+);

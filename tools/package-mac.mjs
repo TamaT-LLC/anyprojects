@@ -188,6 +188,14 @@ async function smokeTest(app, packagedAppDir, { requireHardenedRuntime = false }
     stdio: "inherit",
     timeout: 30000,
   });
+  const helper = path.join(packagedAppDir, "server", "askpass-cli.js");
+  const invalid = spawnSync(path.join(app, "Contents", "MacOS", "AnyProjects"), [helper, helper], {
+    env: { ELECTRON_RUN_AS_NODE: "1" },
+    timeout: 10000,
+    encoding: "utf8",
+  });
+  if (invalid.status !== 1 || invalid.stdout || invalid.stderr)
+    throw new Error("askpass-cli の不正ディレクトリ検査に失敗しました");
   const serverHelp = execFileSync(
     path.join(app, "Contents", "MacOS", "AnyProjects"),
     [path.join(packagedAppDir, "server", "cli.js"), "--help"],

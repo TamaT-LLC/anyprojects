@@ -1,0 +1,66 @@
+---
+title: "特権コマンドの個別承認と単回実行"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 承認
+    lg1: 実行
+    lg2: 終了
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 teal
+  s0: 承認待ち
+  s1: 承認済み
+  s2: 取消済み
+  s3: 不許可
+  s4: 失効
+  s5: 開始記録済み
+  s6: 中断
+  s7: 起動中
+  s8: 取消処理中
+  s9: 終了
+  s10: 入力待ち
+  s11: 送信中
+  s12: 実行中
+  [*] --> s0
+  s0 --> s1: 個別承認
+  s0 --> s2: 結果確定
+  s0 --> s3: 結果確定
+  s0 --> s4: 起動時復旧 or 結果確定
+  s1 --> s2: 結果確定
+  s1 --> s5: 開始記録
+  s1 --> s6: 起動時復旧 or 結果確定
+  s5 --> s2: 結果確定
+  s5 --> s6: 起動時復旧 or 結果確定
+  s5 --> s7: 起動
+  s7 --> s8: 接続終了
+  s7 --> s9: 結果確定
+  s7 --> s6: 起動時復旧 or 結果確定
+  s7 --> s10: 接続認証
+  s8 --> s9: 結果確定
+  s8 --> s6: 起動時復旧
+  s8 --> s2: 結果確定
+  s8 --> s4: 結果確定
+  s10 --> s8: 接続終了
+  s10 --> s9: 結果確定
+  s10 --> s6: 起動時復旧 or 結果確定
+  s10 --> s11: 単回送信
+  s11 --> s9: 結果確定
+  s11 --> s6: 起動時復旧 or 結果確定
+  s11 --> s12: 送信完了
+  s12 --> s9: 結果確定
+  s12 --> s6: 起動時復旧 or 結果確定
+  class s0 blue
+  class s1 blue
+  class s2 teal
+  class s3 teal
+  class s4 teal
+  class s5 purple
+  class s6 teal
+  class s7 purple
+  class s8 purple
+  class s9 teal
+  class s10 purple
+  class s11 purple
+  class s12 purple

@@ -83,6 +83,7 @@ import {
 } from "../orchestrator/state-machine.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
+import type { PrivilegedCommandService } from "../runtime/privileged-command.js";
 import { ensurePrivateDir } from "../security/private-dir.js";
 import { isControlKeyName, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
 import { getVerificationPlaybook, isPlaybookInput } from "../verification/playbook.js";
@@ -531,6 +532,75 @@ export function validateUdsSocketPathLength(
 
 export class UdsMcpServer {
   readonly sockPath: string;
+  private privileged?: PrivilegedCommandService;
+  private readonly privilegedPlatform: boolean;
+  setPrivilegedCommandService(service: PrivilegedCommandService) {
+    this.privileged = service;
+  }
+  private privilegedGrant(grant: CapabilityTokenGrant) {
+    const { threadId, projectId, role, turnId } = grant;
+    const state = this.commandQueue.getState();
+    const thread = state.threads[threadId];
+    const intent = this.resolveGrantWorkerIntentRole(grant);
+    return (
+      this.privilegedPlatform &&
+      this.privileged?.supported === true &&
+      this.tokens.get(grant.token) === grant &&
+      projectId !== CHAT_SCOPE &&
+      thread?.projectId === projectId &&
+      thread.role === role &&
+      !thread.readOnly &&
+      thread.status !== "archived" &&
+      (role === "chat" ||
+        (role === "worker" &&
+          (!intent || intent === "implement") &&
+          thread.routing?.slot !== "review" &&
+          thread.routing?.slot !== "explore")) &&
+      (!turnId || state.turns[turnId]?.threadId === threadId) &&
+      this.resolveEffectiveTrustLevel(grant) === "trusted"
+    );
+  }
+  private async handlePrivilegedTool(
+    grant: CapabilityTokenGrant,
+    name: string,
+    args: Record<string, unknown>,
+  ) {
+    const deny = (failure: string) => makeToolResult({ failure }, true);
+    if (!this.privilegedPlatform || !this.privileged?.supported) return deny("unsupported");
+    const { threadId, projectId, turnId } = grant;
+    const granted = () => this.privilegedGrant(grant) && grant.turnId === turnId;
+    if (!granted()) return deny("forbidden");
+    const root = () =>
+      this.resolveWorkspaceDir?.(threadId) ??
+      this.commandQueue.getState().worktrees[threadId]?.worktreePath ??
+      this.resolveDefaultWorkerWorkspaceRootSync(threadId, grant.role, projectId) ??
+      undefined;
+    try {
+      if (name === "request_privileged_command") {
+        const result = await this.privileged.request({ threadId, projectId }, args, root, granted);
+        return granted() ? makeToolResult({ ...result }, "failure" in result) : deny("forbidden");
+      }
+      if (
+        typeof args.operationId !== "string" ||
+        !args.operationId ||
+        args.operationId.length > 128 ||
+        (args.waitMs !== undefined && typeof args.waitMs !== "number") ||
+        Object.keys(args).some((k) => k !== "operationId" && k !== "waitMs")
+      )
+        return deny("invalid_input");
+      const result = await this.privileged.getResult({
+        threadId,
+        projectId,
+        operationId: args.operationId,
+        waitMs: args.waitMs ?? 0,
+      });
+      return granted()
+        ? makeToolResult({ ...result }, "ok" in result && !result.ok)
+        : deny("forbidden");
+    } catch {
+      return deny("input_unavailable");
+    }
+  }
   private readonly mainDb: MainDb;
   private readonly commandQueue: CommandQueue;
   private readonly gitWorktree: GitWorktreeService;
@@ -562,6 +632,7 @@ export class UdsMcpServer {
   private closed = false;
 
   constructor(options: UdsMcpServerOptions) {
+    this.privilegedPlatform = (options.platform ?? process.platform) === "darwin";
     this.sockPath = options.sockPath;
     this.legacyAllowed =
       process.platform !== "win32" &&
@@ -828,7 +899,13 @@ export class UdsMcpServer {
           return {
             id: req.id,
             result: {
-              tools: getToolsForRole(catalogRole, effectiveIntentRole),
+              tools: getToolsForRole(catalogRole, effectiveIntentRole).filter(
+                (tool) =>
+                  !(
+                    tool.name === "request_privileged_command" ||
+                    tool.name === "get_privileged_command_result"
+                  ) || this.privilegedGrant(grant),
+              ),
             },
           };
         }
@@ -858,6 +935,12 @@ export class UdsMcpServer {
 
           this.onToolActivity?.(grant.threadId);
           switch (toolName) {
+            case "request_privileged_command":
+            case "get_privileged_command_result":
+              return {
+                id: req.id,
+                result: await this.handlePrivilegedTool(grant, toolName, rawArgs),
+              };
             case "get_verification_playbook": {
               if (!isPlaybookInput(rawArgs)) {
                 return {

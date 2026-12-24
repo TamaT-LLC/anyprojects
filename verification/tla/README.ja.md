@@ -11,6 +11,7 @@ AnyProjects の非同期オーケストレーション、Outbox 配送、障害�
 | モデル                 | 仕様ファイル                                                                                   |  到達状態数 / 遷移数   |                                 状態遷移図                                 | 主な検証対象                                                                                                                                                                                                                                                                                |
 | :--------------------- | :--------------------------------------------------------------------------------------------- | :--------------------: | :------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | TurnOutboxRecovery | [`turn-outbox-recovery/TurnOutboxRecovery.tla`](./turn-outbox-recovery/TurnOutboxRecovery.tla) | 289 状態 / 690 ステップ  | [`out/chart.mmd`](./turn-outbox-recovery/out/chart.mmd) (16 状態・50 矢印) | Phase 1 ターン状態機械 (`requested -> dispatched -> streaming -> completed \| failed \| interrupted`)、`at-most-once` `START_TURN` Outbox、非同期 Permission ライフサイクル、`CancelTurn`、任意タイミング障害 (`#15` 送信前クラッシュ含む) と 7 ステップ起動時リカバリ                      |
+| PrivilegedCommandLifecycle | [`privileged-command-lifecycle/PrivilegedCommandLifecycle.tla`](./privileged-command-lifecycle/PrivilegedCommandLifecycle.tla) | 65 状態 / 120 ステップ | [`out/chart.mmd`](./privileged-command-lifecycle/out/chart.mmd) (13 状態・27 矢印) | 個別承認、開始記録と起動の順序、秘密の単回送信、再送しない復旧 |
 | ChatMembership | [`chat-membership/ChatMembership.tla`](./chat-membership/ChatMembership.tla) | 282 状態 / 1082 ステップ | [`out/chart.mmd`](./chat-membership/out/chart.mmd) (7 状態・14 矢印) | 初回送信、所属変更、元のセッション失効と会話履歴の保持 |
 | ProjectRepositories | [`project-repositories/ProjectRepositories.tla`](./project-repositories/ProjectRepositories.tla) | 62 状態 / 222 ステップ | [`out/chart.mmd`](./project-repositories/out/chart.mmd) (9 状態・20 矢印) | 接続、切断、既定変更、Main chat と Worker の実行先の不変条件 |
 | WsZeroFlickerSync  | [`ws-zero-flicker-sync/WsZeroFlickerSync.tla`](./ws-zero-flicker-sync/WsZeroFlickerSync.tla)   | 312 状態 / 969 ステップ | [`out/chart.mmd`](./ws-zero-flicker-sync/out/chart.mmd) (10 状態・26 矢印) | WebSocket サーバー不変条件 I1–I5、`prevSeq` ギャップ検知→再購読、`off > have` ストリームギャップ検知→再購読、UTF-16 オフセット冪等追記 (`computeStreamAppend`)、完了前末尾フラッシュ・完了後ストリーム遮断、切断→`stream.reset` / `snapshot` 復旧、長不一致時の `requestBody` / `body` 修復 |
@@ -95,6 +96,10 @@ AnyProjects の非同期オーケストレーション、Outbox 配送、障害�
 会話1件、Project 2件、Worker 1件の有限モデルを検査します。`FirstMessageCreatesChat` で下書きと初回送信を区別し、`NoForeignSession` と `NoForeignContext` でセッションと再開時の情報の所属を検査します。`MoveIsAtomic` は待機時かつ元の Project の Worker が停止中の移動に限定し、履歴の維持、セッション破棄、離脱時の文脈のリセットを検査します。
 
 履歴は発話の出所の集合に縮約しています。実際のイベント順、ファイルの内容、MCP トークン、再接続時の購読先はモデルの対象外で、サーバーと Web のテストで確認します。
+
+### 2.9 `PrivilegedCommandLifecycle`
+
+1 件の要求について、承認から開始記録、起動、askpass 認証、入力送信、終了までを検査します。9 個の不変条件で開始記録前の起動、二重起動、秘密の再利用や認証前の送信、別の所有者への配信、取消後の実行、再起動後の再送や未処理の残留、秘密のイベント記録を防ぎます。`TerminalIrreversible` は終端状態からの遷移を禁じます。実際の UDS とプロセスの本人確認はサーバーのテストで検査します。
 
 ## 3. 実行方法
 

@@ -40,6 +40,7 @@ import {
   isHidden,
   isMediaTicketTarget,
   isPermissionMode,
+  isPrivilegedRequestFrame,
   isSurfaceId,
   isSurfaceSubmission,
   isSurfaceValues,
@@ -57,6 +58,9 @@ import {
   type MobilePairingTicketQrPayload,
   type ModelCatalog,
   type PairedDeviceRecord,
+  type PrivilegedRequestFrame,
+  type PrivilegedResult,
+  type PrivilegedSessionView,
   type Project,
   type ProjectionOp,
   projectRootConflict,
@@ -94,6 +98,7 @@ import {
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
 import type { EngineLoginService } from "../runtime/engine-login.js";
+import type { PrivilegedCommandService } from "../runtime/privileged-command.js";
 import { readArtifact, scanCatalog, verificationRoot } from "../verification/catalog.js";
 import {
   ArenaPreviewSession,
@@ -1231,6 +1236,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
         (typeof f.path === "string" && f.path.length <= 1024))
     );
   }
+  if (obj.t === "privileged.request") return isPrivilegedRequestFrame(value);
   if (obj.t === "engineAuth.request") {
     return (
       isValidMediaRequestId(obj.requestId) && "action" in value && isEngineAuthAction(value.action)
@@ -1472,6 +1478,7 @@ export class WsGateway {
   private createLinkedPullRequestsHandler: AdoptWorktreeDecisionHandler | undefined;
   private resolveElicitationHandler: ResolveElicitationHandler | undefined;
   private readonly activeDecisionOps = new Set<string>();
+  private privileged?: PrivilegedCommandService;
   private engineLogin?: EngineLoginService;
   private remoteAuthenticator: RemoteAuthenticator | null;
   private systemCommandHandler: SystemCommandHandler | undefined;
@@ -1774,6 +1781,7 @@ export class WsGateway {
   ): number {
     this.deviceContextCache.delete(deviceId);
     this.mainDb.invalidateDeviceTokenCache?.(deviceId);
+    this.privileged?.revoke(`device:${deviceId}`);
     this.engineLogin?.revoke(`device:${deviceId}`);
     this.sharedFiles.revokeDevice(deviceId);
     const deviceStreams = this.mediaStreamsByDeviceId.get(deviceId);
@@ -2141,6 +2149,9 @@ export class WsGateway {
     }
     this.authSweepTimer = setInterval(() => {
       this.sharedFiles.pruneExpired();
+      this.privileged?.checkOwners(
+        (owner) => owner === "local" || this.fullDevice(owner.slice("device:".length)),
+      );
       this.engineLogin?.checkOwners(
         (owner) => owner === "local" || this.fullDevice(owner.slice("device:".length)),
       );
@@ -2795,6 +2806,8 @@ export class WsGateway {
         case "htmlArtifact.presented":
         case "toolCall.upserted":
           return result.state.threads[op.item.threadId]?.projectId ?? defaultProjectId;
+        case "privilegedCommand.upserted":
+          return op.command.projectId;
         case "permission.upserted":
           return result.state.threads[op.permission.threadId]?.projectId ?? defaultProjectId;
         case "elicitation.upserted":
@@ -3036,6 +3049,8 @@ export class WsGateway {
     for (const op of ops) {
       if (op.op === "thread.upserted") {
         addSummaryThread(op.thread.projectId, op.thread.id);
+      } else if (op.op === "privilegedCommand.upserted") {
+        addSummaryThread(op.command.projectId, op.command.threadId);
       } else if (op.op === "permission.upserted") {
         addSummaryThread(
           result.state.threads[op.permission.threadId]?.projectId ?? defaultProjectId,
@@ -3297,7 +3312,7 @@ export class WsGateway {
       }
     }
 
-    if (!isClientFrameAllowedForAuthContext(parsed, client.authContext)) {
+    if (!isClientFrameAllowedForAuthContext(parsed, client.authContext, client.deliveryTransport)) {
       if (parsed.t === "command") {
         this.sendFrame(client.ws, {
           t: "command.error",
@@ -3317,6 +3332,13 @@ export class WsGateway {
           t: "attachment.result",
           requestId: parsed.requestId,
           error: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+        });
+      } else if (parsed.t === "privileged.request") {
+        this.sendFrame(client.ws, {
+          t: "privileged.result",
+          requestId: parsed.requestId,
+          ok: false,
+          failure: "forbidden",
         });
       } else if (parsed.t === "engineAuth.request") {
         this.sendFrame(client.ws, {
@@ -3353,6 +3375,9 @@ export class WsGateway {
             if (this.isClientStillAuthorized(client)) this.sendFrame(client.ws, reply);
           });
         break;
+      case "privileged.request":
+        void this.handlePrivileged(client, parsed);
+        return;
       case "engineAuth.request":
         void this.handleEngineAuth(client, parsed);
         return;
@@ -3453,6 +3478,32 @@ export class WsGateway {
     }
   }
 
+  setPrivilegedCommandService(service: PrivilegedCommandService) {
+    this.privileged = service;
+  }
+  notifyPrivileged(owner: string, session: PrivilegedSessionView) {
+    for (const target of this.clients.values()) {
+      if (this.secretOwner(target) === owner)
+        this.sendFrame(target.ws, { t: "privileged.session", session });
+    }
+  }
+  private async handlePrivileged(
+    client: ClientSubscriptionState,
+    { requestId, action }: PrivilegedRequestFrame,
+  ) {
+    const owner = this.secretOwner(client);
+    let result: PrivilegedResult = { ok: false, failure: "forbidden" };
+    if (owner && !this.safeMode.active) {
+      result = this.privileged?.supported
+        ? await this.privileged
+            .handle(owner, action, () => this.secretOwner(client) === owner)
+            .catch((): PrivilegedResult => ({ ok: false, failure: "input_unavailable" }))
+        : { ok: false, failure: "unsupported" };
+    }
+    if (this.clients.get(client.ws) !== client || (owner && this.secretOwner(client) !== owner))
+      return;
+    this.sendFrame(client.ws, { t: "privileged.result", requestId, ...result });
+  }
   setEngineLogin(service: EngineLoginService) {
     this.engineLogin = service;
   }
@@ -3462,11 +3513,12 @@ export class WsGateway {
     return this.resolveActiveRemoteContext(deviceId)?.scope === "full";
   }
 
-  private engineOwner(client: ClientSubscriptionState) {
+  private secretOwner(client: ClientSubscriptionState) {
     const ctx = client.authContext;
     if (ctx.mode === "local") return client.deliveryTransport === "local" ? "local" : null;
     if (client.deliveryTransport !== "e2ee" || ctx.scope !== "full") return null;
     if (!this.fullDevice(ctx.deviceId)) {
+      this.privileged?.revoke(`device:${ctx.deviceId}`);
       this.engineLogin?.revoke(`device:${ctx.deviceId}`);
       return null;
     }
@@ -3475,7 +3527,7 @@ export class WsGateway {
 
   notifyEngineLogin(owner: string, session: EngineLoginView) {
     for (const target of this.clients.values()) {
-      if (this.engineOwner(target) === owner)
+      if (this.secretOwner(target) === owner)
         this.sendFrame(target.ws, { t: "engineAuth.session", session });
     }
   }
@@ -3484,7 +3536,7 @@ export class WsGateway {
     client: ClientSubscriptionState,
     { requestId, action }: Extract<ClientFrame, { t: "engineAuth.request" }>,
   ) {
-    const owner = this.engineOwner(client);
+    const owner = this.secretOwner(client);
     const ctx = client.authContext;
     let result: EngineAuthResult = { ok: false, failure: "forbidden" };
     if (owner && !this.safeMode.active) {
@@ -3495,7 +3547,7 @@ export class WsGateway {
         : { ok: false, failure: "unsupported" };
     }
     if (this.clients.get(client.ws) !== client) return;
-    if (owner && this.engineOwner(client) !== owner) return;
+    if (owner && this.secretOwner(client) !== owner) return;
     this.sendFrame(client.ws, { t: "engineAuth.result", requestId, ...result });
   }
 
@@ -5142,6 +5194,8 @@ export class WsGateway {
     }
     const state: WorkspaceProjectionSnapshot = {
       ...baseSnap.state,
+      privilegedCommandsSupported:
+        !!this.privileged?.supported && !this.safeMode.active && !!this.secretOwner(client),
       ...(isLocal && this.localProjectsPath !== undefined && this.localChatsPath !== undefined
         ? {
             localProjectsPath: this.localProjectsPath,

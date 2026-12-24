@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -86,6 +86,13 @@ test("デスクトップ同梱バンドル一式が構文エラーなく生成�
       path.join(dir, "package.json"),
       JSON.stringify({ name: "anyprojects", version: "0.0.0-test", type: "module" }),
     );
+    const helper = path.join(dir, "server/askpass-cli.js");
+    const invalid = spawnSync(process.execPath, [helper, helper], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(invalid.status, 1);
+    assert.equal(invalid.stdout + invalid.stderr, "");
     const sqliteStubDir = path.join(dir, "node_modules", "better-sqlite3");
     mkdirSync(sqliteStubDir, { recursive: true });
     writeFileSync(

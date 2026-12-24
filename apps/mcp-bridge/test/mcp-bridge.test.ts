@@ -323,8 +323,10 @@ describe("MCP tool catalog", () => {
       "run_integration_train",
     ]);
 
-    expect(workerTools).toHaveLength(8);
+    expect(workerTools).toHaveLength(10);
     expect(WORKER_TOOL_NAMES).toEqual([
+      "request_privileged_command",
+      "get_privileged_command_result",
       "finish",
       "checkpoint",
       "read_shared_context",
@@ -353,6 +355,8 @@ describe("MCP tool catalog", () => {
     expect(getServerInstructionsForRole("worker")).toContain("finish(");
     expect(getServerInstructionsForRole("chat")).toContain("Chat workspace");
     expect(getToolsForRole("chat").map((t) => t.name)).toEqual([
+      "request_privileged_command",
+      "get_privileged_command_result",
       "present_html",
       "present_interactive",
       "list_workers",
@@ -411,7 +415,10 @@ describe("MCP tool catalog", () => {
     const expectedReviewToolNames = [
       ...WORKER_TOOL_NAMES.filter(
         (name) =>
-          name !== "attach_artifact" && name !== "present_html" && name !== "present_interactive",
+          !name.includes("privileged_command") &&
+          name !== "attach_artifact" &&
+          name !== "present_html" &&
+          name !== "present_interactive",
       ),
       "list_files",
       "search_files",
@@ -452,9 +459,10 @@ describe("MCP tool catalog", () => {
     expect(getServerInstructionsForRole("review")).not.toContain("attach_artifact");
     expect(getToolsForRole("worker", "review")).toEqual(reviewTools);
     expect(getToolsForRole("worker", "implement")).toEqual(workerTools);
-    expect(getToolsForRole("worker", "explore")).toEqual(workerTools);
+    const explore = workerTools.filter((t) => !t.name.includes("privileged_command"));
+    expect(getToolsForRole("worker", "explore")).toEqual(explore);
     expect(getToolsForRole("implement")).toEqual(workerTools);
-    expect(getToolsForRole("explore")).toEqual(workerTools);
+    expect(getToolsForRole("explore")).toEqual(explore);
     expect(getServerInstructionsForRole("review")).toContain("submit_review");
     expect(getServerInstructionsForRole("worker", "review")).toContain("submit_review");
     expect(getServerInstructionsForRole("worker", "implement")).not.toContain("submit_review");
@@ -669,7 +677,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     });
     const workerListReply = await workerClient.nextReply();
     const workerTools = workerListReply.result?.["tools"] as Array<{ name: string }>;
-    expect(workerTools).toHaveLength(8);
+    expect(workerTools).toHaveLength(10);
     expect(workerTools.map((t) => t.name)).toEqual(WORKER_TOOL_NAMES);
 
     workerClient.sendRaw({

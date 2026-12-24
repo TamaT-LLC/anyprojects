@@ -1377,6 +1377,14 @@ export class CommandQueue {
           this.deliveredInboxByTurn.delete(event.payload.turnId);
           break;
         }
+        case "PrivilegedCommandRequested":
+        case "PrivilegedCommandResolved":
+        case "PrivilegedCommandStarted":
+        case "PrivilegedCommandFinished":
+        case "PrivilegedCommandCancelled":
+        case "PrivilegedCommandExpired":
+        case "PrivilegedCommandInterrupted":
+          break;
         case "PermissionRequested": {
           const perm = nextState.permissions[event.payload.permission.id];
           if (perm?.status === "pending") {
@@ -1681,6 +1689,27 @@ export class CommandQueue {
     };
   }
   private assertNoConflictingOperations(command: Command, state: OrchestratorState): void {
+    for (const item of Object.values(state.privilegedCommands)) {
+      if (command.projectId !== item.projectId) continue;
+      const { threadId } = item;
+      if (
+        command.type === "SetPrimaryRepository" ||
+        command.type === "AttachRepository" ||
+        command.type === "DetachRepository" ||
+        (command.type === "ManageLibraryItem" &&
+          ["archive", "trash", "delete"].includes(command.action.kind) &&
+          (command.target.kind === "project" ||
+            (command.target.kind === "arena"
+              ? state.threads[threadId]?.arenaGroupId === command.target.arenaGroupId
+              : command.target.threadId === threadId))) ||
+        ((command.type === "MoveChat" || command.type === "RecordWorktreeRemoved") &&
+          command.threadId === threadId) ||
+        (command.type === "RecordWorktreeCreated" && command.worktree.threadId === threadId) ||
+        (command.type === "ArchiveWorkers" && command.threadIds.includes(threadId))
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
+    }
+
     if (
       command.type === "ManageLibraryItem" &&
       command.target?.kind === "project" &&

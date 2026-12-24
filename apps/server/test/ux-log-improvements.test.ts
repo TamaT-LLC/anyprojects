@@ -777,7 +777,7 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
   });
 
-  it("v13 の既存行と旧イベントは v19 で要約が null になり、再移行しても行を維持する", () => {
+  it("v13 の既存行と旧イベントは v20 で要約が null になり、再移行しても行を維持する", () => {
     const { db, path } = seedCompletedTool();
     db.writer.exec(`
       ALTER TABLE tool_calls DROP COLUMN output_summary;
@@ -788,7 +788,7 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
     const upgraded = new MainDb(path);
     try {
-      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(19);
+      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(20);
       expect(upgraded.listToolCallsForThread("coord")[0]).toMatchObject({
         id: "tc1",
         outputSummary: null,

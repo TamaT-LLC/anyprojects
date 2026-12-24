@@ -52,6 +52,7 @@ import type {
 import type { HtmlArtifactSummary } from "./html-artifact.js";
 import type { LibraryAction, LibraryState, LibraryTarget } from "./library.js";
 import type { MediaArtifact } from "./media.js";
+import type { PrivilegedCommandSummary } from "./privileged-command.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
 import type { WorkerRoutingMetadata } from "./routing.js";
 import type { SubscriptionRecord, SubscriptionTriggerPayload } from "./subscriptions.js";
@@ -952,7 +953,24 @@ export const EVIDENCE_EVENT_REGISTRY: readonly EventVersionRegistryEntry[] = Obj
   })),
 );
 
+type PrivilegedEvent<K extends string, Extra = unknown> = DomainEventBase<
+  K,
+  { readonly command: PrivilegedCommandSummary } & Extra
+>;
+export type PrivilegedCommandEvent =
+  | PrivilegedEvent<"PrivilegedCommandRequested">
+  | PrivilegedEvent<"PrivilegedCommandResolved">
+  | PrivilegedEvent<"PrivilegedCommandStarted">
+  | PrivilegedEvent<"PrivilegedCommandFinished">
+  | PrivilegedEvent<"PrivilegedCommandCancelled">
+  | PrivilegedEvent<
+      "PrivilegedCommandExpired",
+      { readonly stage: "approval" | "secret"; readonly reason: "timeout" | "daemon_restart" }
+    >
+  | PrivilegedEvent<"PrivilegedCommandInterrupted">;
+
 export type DomainEvent =
+  | PrivilegedCommandEvent
   | ProjectCreatedEvent
   | RepositoryChangedEvent
   | ProjectSettingsUpdatedEvent

@@ -1,6 +1,15 @@
-import { type EngineId, isValidEngineInput } from "@anyprojects/contracts";
+import { type EngineId, isValidEngineInput, isValidPrivilegedInput } from "@anyprojects/contracts";
 
-export interface InputBinding {
+export type InputBinding = EngineLoginBinding | PrivilegedCommandBinding;
+export interface PrivilegedCommandBinding {
+  readonly purpose: "privileged_command";
+  readonly sessionId: string;
+  readonly hostId: string;
+  readonly requestDigest: string;
+  readonly owner: string;
+  readonly expiresAt: number;
+}
+export interface EngineLoginBinding {
   readonly sessionId: string;
   readonly hostId: string;
   readonly engine: EngineId;
@@ -37,19 +46,25 @@ export class SecretInputBroker {
     }
     if (
       expected.hostId !== binding.hostId ||
-      expected.engine !== binding.engine ||
       expected.purpose !== binding.purpose ||
       expected.owner !== binding.owner ||
       expected.expiresAt !== binding.expiresAt ||
-      !isValidEngineInput(input)
+      (expected.purpose === "engine_login"
+        ? binding.purpose !== "engine_login" ||
+          expected.engine !== binding.engine ||
+          !isValidEngineInput(input)
+        : binding.purpose !== "privileged_command" ||
+          expected.requestDigest !== binding.requestDigest ||
+          !isValidPrivilegedInput(input))
     )
       return "input_unavailable";
 
     this.close(binding.sessionId);
-    const value = input.trim();
-    const bytes = Buffer.allocUnsafeSlow(value.length);
+    const login = expected.purpose === "engine_login";
+    const value = login ? input.trim() : input;
+    const bytes = Buffer.allocUnsafeSlow(login ? value.length : Buffer.byteLength(value));
     try {
-      bytes.write(value, "ascii");
+      bytes.write(value, login ? "ascii" : "utf8");
       await slot.consume(bytes);
     } catch {
       return "input_unavailable";

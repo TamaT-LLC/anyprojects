@@ -319,6 +319,7 @@ export async function runStartupRecovery(
 
   // Step 4: Interrupt dispatched/streaming turns & inflight verification runs/trains (NEVER re-send)
   stepsExecuted.push("4_interrupt_inflight_turns");
+  const privileged = deps.mainDb.listActivePrivilegedCommands();
   const inflightTurns = deps.mainDb.listInflightTurns();
   const staleToolCalls = deps.mainDb.listRunningToolCallsOnClosedTurns();
   const inflightRuns = deps.mainDb.listInflightVerificationRuns();
@@ -333,6 +334,7 @@ export async function runStartupRecovery(
   let orchState: OrchestratorState | null = null;
 
   if (
+    privileged.length > 0 ||
     inflightTurns.length > 0 ||
     staleToolCalls.length > 0 ||
     inflightRuns.length > 0 ||
@@ -341,6 +343,42 @@ export async function runStartupRecovery(
   ) {
     orchState = deps.mainDb.readOrchestratorState();
   }
+
+  function recoverPrivileged(approval: boolean) {
+    if (!orchState) return;
+    for (const item of privileged) {
+      if ((item.status === "awaiting_approval") !== approval) continue;
+      const { projectId, operationId } = item;
+      const commandId = `recovery:privileged:${operationId}`;
+      const command: import("@anyprojects/contracts").PrivilegedCommand = approval
+        ? {
+            type: "ExpirePrivilegedCommand",
+            projectId,
+            operationId,
+            stage: "approval",
+            reason: "daemon_restart",
+          }
+        : {
+            type: "InterruptPrivilegedCommand",
+            projectId,
+            operationId,
+            outcome: item.status === "approved" ? "not_started" : "unknown",
+            failure: "interrupted",
+          };
+      const timestamp = now();
+      const decision = decide(orchState, command, { now: timestamp, commandId, nextId });
+      deps.eventSink.commit({
+        commandId,
+        commandType: command.type,
+        projectId,
+        events: decision.events,
+        outboxEffects: [],
+        now: timestamp,
+      });
+      orchState = decision.nextState;
+    }
+  }
+  recoverPrivileged(false);
 
   // 旧版で終了済みのターンにも補完イベントを残し、履歴の再投影と一致させる。
   if (orchState !== null) {
@@ -502,6 +540,7 @@ export async function runStartupRecovery(
 
   // Step 5: Expire all pending permissions, elicitations & pending decisions atomically per project (including CHAT_SCOPE)
   stepsExecuted.push("5_expire_pending_permissions");
+  recoverPrivileged(true);
   const pendingPermissions = deps.mainDb.listPendingPermissions();
   const pendingPermissionDecisions = deps.mainDb.listPendingPermissionDecisions();
   const pendingElicitations = deps.mainDb.listPendingElicitations();

@@ -21,6 +21,7 @@ import { build } from "esbuild";
 export const REQUIRED_ACP_BINS = ["claude-agent-acp", "codex-acp"];
 export const DESKTOP_BUNDLE_FILES = [
   "server/cli.js",
+  "server/askpass-cli.js",
   "server/bridge-cli.js",
   "desktop/main.js",
   "desktop/preload.cjs",
@@ -283,6 +284,7 @@ export async function bundleDesktop(dir, rootDir = process.cwd()) {
     entryPoints: {
       "desktop/main": "apps/desktop/src/electron-main.ts",
       "server/cli": "apps/server/src/cli.ts",
+      "server/askpass-cli": "apps/mcp-bridge/src/askpass-cli.ts",
       "server/bridge-cli": "apps/mcp-bridge/src/bridge-cli.ts",
     },
     outdir: dir,

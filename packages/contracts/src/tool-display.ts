@@ -644,7 +644,7 @@ function maskAssignments(text: string): string {
 }
 
 // 途中で切った資格情報が末尾に残らないよう、必ず省略前に処理する。
-function cleanToolOutput(text: string): string {
+export function cleanToolOutput(text: string): string {
   const cleaned = text
     .replace(ANSI_OSC, "")
     .replace(ANSI_CSI, "")
