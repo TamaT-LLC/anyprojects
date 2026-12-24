@@ -1,69 +1,94 @@
 ------------------ MODULE PrivilegedCommandLifecycle ------------------
 EXTENDS Naturals
 
-VARIABLES ran, phase, log, spawned, uses, authenticated, owner, recipient, restart
-vars == <<ran, phase, log, spawned, uses, authenticated, owner, recipient, restart>>
+VARIABLES ran, phase, log, spawned, uses, authenticated, owner, sender, recipient, secret, restart
+vars == <<ran, phase, log, spawned, uses, authenticated, owner, sender, recipient, secret, restart>>
 Terminal == {"denied","finished","expired","cancelled","interrupted"}
 Owners == {"local","device"}
+Secret == "secret_value"
+
+\* メモリ上の入力と永続化するイベントを分ける。送信中にも中断・復旧があり得る。
+Record(kind) == log' = log \cup (({kind} \cup secret) \ {Secret})
+
 Init ==
   /\ ran = FALSE
   /\ phase = "approval" /\ log = {"requested"}
   /\ spawned = 0 /\ uses = 0 /\ authenticated = FALSE
-  /\ owner = "none" /\ recipient = "none" /\ restart = {}
+  /\ owner = "none" /\ sender = "none" /\ recipient = "none" /\ secret = {} /\ restart = {}
 
 Approve ==
   /\ phase = "approval" /\ phase' = "approved" /\ owner' \in Owners
-  /\ log' = log \cup {"resolved"}
-  /\ UNCHANGED <<ran,spawned,uses,authenticated,recipient,restart>>
+  /\ Record("resolved")
+  /\ UNCHANGED <<ran,spawned,uses,authenticated,sender,recipient,secret,restart>>
 
 Commit ==
   /\ phase = "approved" /\ phase' = "committed"
-  /\ log' = log \cup {"started"}
-  /\ UNCHANGED <<ran,spawned,uses,authenticated,owner,recipient,restart>>
+  /\ Record("started")
+  /\ UNCHANGED <<ran,spawned,uses,authenticated,owner,sender,recipient,secret,restart>>
 
 Spawn ==
   /\ phase = "committed" /\ phase' = "starting" /\ spawned' = spawned+1
-  /\ UNCHANGED <<ran,log,uses,authenticated,owner,recipient,restart>>
+  /\ UNCHANGED <<ran,log,uses,authenticated,owner,sender,recipient,secret,restart>>
+
+\* 取消要求でソケットを閉じた後でも、入力不要ならコマンドが実行され得る。
+NoPassword ==
+  /\ phase \in {"starting","cancelling"} /\ ~authenticated /\ ~ran
+  /\ ran' = TRUE
+  /\ UNCHANGED <<phase,log,spawned,uses,authenticated,owner,sender,recipient,secret,restart>>
 
 Askpass ==
-  /\ phase = "starting" /\ phase' = "secret" /\ authenticated' = TRUE
-  /\ UNCHANGED <<ran,log,spawned,uses,owner,recipient,restart>>
+  /\ phase = "starting" /\ ~ran /\ phase' = "secret" /\ authenticated' = TRUE
+  /\ UNCHANGED <<ran,log,spawned,uses,owner,sender,recipient,secret,restart>>
+
+\* 所有者以外も送信を試みる。拒否した後は所有者が引き続き入力できる。
+Attempt(who) ==
+  /\ phase = "secret" /\ sender # who
+  /\ sender' = who /\ secret' = {Secret}
+  /\ UNCHANGED <<ran,phase,log,spawned,uses,authenticated,owner,recipient,restart>>
+TryOther == Attempt("other")
+TryOwner == Attempt(owner)
 
 Submit ==
-  /\ phase = "secret" /\ phase' = "submitting"
-  /\ recipient' \in Owners /\ recipient' = owner /\ uses' = uses+1
-  /\ UNCHANGED <<ran,log,spawned,authenticated,owner,restart>>
+  /\ phase = "secret" /\ secret = {Secret}
+  /\ sender = owner
+  /\ phase' = "submitting" /\ recipient' = sender /\ uses' = uses+1
+  /\ UNCHANGED <<ran,log,spawned,authenticated,owner,sender,secret,restart>>
 
 Delivered ==
-  /\ phase = "submitting" /\ phase' = "running" /\ ran' = TRUE
-  /\ UNCHANGED <<log,spawned,uses,authenticated,owner,recipient,restart>>
+  /\ phase = "submitting" /\ phase' = "running" /\ ran' = TRUE /\ secret' = {}
+  /\ UNCHANGED <<log,spawned,uses,authenticated,owner,sender,recipient,restart>>
 
 CloseSocket ==
-  /\ phase \in {"starting","secret"} /\ phase' = "cancelling"
-  /\ UNCHANGED <<ran,log,spawned,uses,authenticated,owner,recipient,restart>>
+  /\ phase \in {"starting","secret"} /\ phase' = "cancelling" /\ secret' = {}
+  /\ UNCHANGED <<ran,log,spawned,uses,authenticated,owner,sender,recipient,restart>>
 
-\* 開始直後は NOPASSWD の終了もあり得る。送信開始後は取り消せない。
+\* 初回読取前にトークンが撤去され、retry と非ゼロ終了で未実行が確認された。
+RetryAfterClose ==
+  /\ phase = "cancelling" /\ ~authenticated /\ ~ran /\ phase' = "retry_confirmed"
+  /\ UNCHANGED <<ran,log,spawned,uses,authenticated,owner,sender,recipient,secret,restart>>
+
 End ==
   /\ phase \notin Terminal
   /\ phase' \in CASE phase = "approval" -> {"denied","cancelled","expired"}
                  [] phase \in {"approved","committed"} -> {"cancelled","interrupted"}
-                 [] phase = "cancelling" -> {"cancelled","expired","finished"}
+                 [] phase = "cancelling" /\ authenticated -> {"cancelled","expired","finished","interrupted"}
+                 [] phase = "retry_confirmed" -> {"cancelled","expired","interrupted"}
                  [] OTHER -> {"finished","interrupted"}
-  /\ log' = log \cup {IF phase' = "denied" THEN "resolved" ELSE phase'}
-  /\ ran' = (ran \/ (phase' = "finished" /\ phase \in {"starting","cancelling"} /\ ~authenticated))
-  /\ UNCHANGED <<spawned,uses,authenticated,owner,recipient,restart>>
+  /\ Record(IF phase' = "denied" THEN "resolved" ELSE phase')
+  /\ secret' = {}
+  /\ UNCHANGED <<ran,spawned,uses,authenticated,owner,sender,recipient,restart>>
 
 \* クラッシュ時点の起動回数を保存し、再起動後の再送を検出する。
 Recover ==
   /\ phase \notin Terminal /\ restart = {}
   /\ restart' = {spawned}
   /\ phase' = IF phase = "approval" THEN "expired" ELSE "interrupted"
-  /\ log' = log \cup {phase'}
-  /\ UNCHANGED <<ran,spawned,uses,authenticated,owner,recipient>>
+  /\ Record(phase') /\ secret' = {}
+  /\ UNCHANGED <<ran,spawned,uses,authenticated,owner,sender,recipient>>
 
 Done == phase \in Terminal /\ UNCHANGED vars
-Next == Approve \/ Commit \/ Spawn \/ Askpass \/ Submit \/ Delivered
-        \/ CloseSocket \/ End \/ Recover \/ Done
+Next == Approve \/ Commit \/ Spawn \/ NoPassword \/ Askpass \/ TryOther \/ TryOwner
+        \/ Submit \/ Delivered \/ CloseSocket \/ RetryAfterClose \/ End \/ Recover \/ Done
 Spec == Init /\ [][Next]_vars
 
 SpawnRequiresCommit == spawned > 0 => {"resolved","started"} \subseteq log
@@ -74,6 +99,8 @@ OwnerBoundDelivery == recipient # "none" => (recipient = owner /\ owner \in Owne
 CancelledMeansNotRun == phase \in {"denied","cancelled","expired"} => (uses = 0 /\ ~ran)
 NoAutoReplayAfterRestart == restart # {} => {spawned} = restart
 NoPendingAfterRecovery == restart # {} => phase \in Terminal
-NoSecretInEventLog == log \subseteq {"requested","resolved","started","finished","cancelled","expired","interrupted"}
+NoSecretInEventLog ==
+  /\ Secret \notin log
+  /\ log \subseteq {"requested","resolved","started","finished","cancelled","expired","interrupted"}
 TerminalIrreversible == [][ (phase \in Terminal) => (phase' = phase) ]_vars
 =====================================================================

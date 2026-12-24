@@ -44,7 +44,8 @@ interface Options {
   sudoPath?: string;
   verifyExecutable?: (file: string) => boolean;
   spawn?: Spawn;
-  deadlines?: { secret?: number; cancelling?: number };
+  isSafeMode: () => boolean;
+  deadlines?: { secret?: number; cancelling?: number; output?: number; shutdown?: number };
 }
 interface Operation extends Identity {
   root: () => string | undefined;
@@ -95,19 +96,36 @@ function verifyExecutable(file: string) {
 
 function mutableInputs(argv: readonly string[], cwd: string): MutableInput[] {
   const files = new Map<string, MutableInput>();
-  for (const arg of argv.slice(1)) {
-    const value = arg.startsWith("-") && arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : arg;
-    if (!value) continue;
+  function inspect(value: string) {
+    if (!value) return;
     const file = resolve(cwd, value);
-    const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
-    if (!stat) continue;
-    files.set(file, {
-      path: realpathSync(file),
-      dev: String(stat.dev),
-      ino: String(stat.ino),
-      size: String(stat.size),
-      mtime: String(stat.mtimeNs),
-    });
+    if (files.has(file)) return;
+    try {
+      const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!stat) return;
+      files.set(file, {
+        path: realpathSync(file),
+        dev: String(stat.dev),
+        ino: String(stat.ino),
+        size: String(stat.size),
+        mtime: String(stat.mtimeNs),
+      });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENAMETOOLONG") return;
+      if (code !== "EACCES") throw error;
+      // 読めない入力も承認対象に残し、再照合時の可視性の変化を検出する。
+      files.set(file, { path: file, unavailable: "EACCES" });
+    }
+  }
+  for (const arg of argv.slice(1)) {
+    const eq = arg.indexOf("=");
+    if (eq > 0 && (arg.startsWith("-") || /^[\w.-]+$/.test(arg.slice(0, eq)))) {
+      inspect(arg.slice(eq + 1));
+      if (arg.startsWith("-")) continue;
+    }
+    // '=' 自体がファイル名の一部の場合も従来通り照合する。
+    inspect(arg);
   }
   return [...files.values()];
 }
@@ -120,18 +138,23 @@ async function readOutput(stream: Readable, privateDir: string) {
   const tail = Buffer.alloc(tailLength + 256);
   let size = 0,
     next = 0;
-  for await (const chunk of stream) {
-    const b: Buffer = chunk;
-    const offset = size < head.length ? b.copy(head, size) : 0;
-    size += b.length;
-    if (b.length - offset >= tail.length) {
-      b.copy(tail, 0, b.length - tail.length);
-      next = 0;
-    } else {
-      const copied = b.copy(tail, next, offset);
-      if (copied < b.length - offset) b.copy(tail, 0, offset + copied);
-      next = (next + b.length - offset) % tail.length;
+  try {
+    for await (const chunk of stream) {
+      const b: Buffer = chunk;
+      const offset = size < head.length ? b.copy(head, size) : 0;
+      size += b.length;
+      if (b.length - offset >= tail.length) {
+        b.copy(tail, 0, b.length - tail.length);
+        next = 0;
+      } else {
+        const copied = b.copy(tail, next, offset);
+        if (copied < b.length - offset) b.copy(tail, 0, offset + copied);
+        next = (next + b.length - offset) % tail.length;
+      }
     }
+  } catch (error) {
+    // 終了猶予を過ぎてパイプを閉じた場合も、受け取った分は同じ規則で伏せ字にする。
+    if (!stream.destroyed) throw error;
   }
   const clean = (text: string) =>
     cleanToolOutput(text.replaceAll(privateDir, "[REDACTED]"))
@@ -162,7 +185,17 @@ export class PrivilegedCommandService {
   private readonly settled = new Set<() => void>();
   private draining = false;
   private closed = false;
-  constructor(private readonly options: Options) {}
+  private readonly unsubscribe: () => void;
+  constructor(private readonly options: Options) {
+    this.unsubscribe = options.queue.onCommitted(({ events }) => {
+      if (!this.live.size) return;
+      for (const event of events) {
+        if (event.eventType === "TurnRequested") {
+          this.cancelPendingApprovals(event.payload.turn.threadId);
+        }
+      }
+    });
+  }
   get supported() {
     return process.platform === "darwin";
   }
@@ -202,7 +235,12 @@ export class PrivilegedCommandService {
   private check(op: Operation, caller: Caller) {
     if (op.closing || ((this.draining || this.closed) && op.phase !== "submitting"))
       throw new Error("daemon_draining");
-    if (!op.granted() || op.authorized?.() === false || !this.checkAccess(caller))
+    if (
+      this.options.isSafeMode() ||
+      !op.granted() ||
+      op.authorized?.() === false ||
+      !this.checkAccess(caller)
+    )
       throw new Error("forbidden");
   }
   private inspect(op: Operation, argv: readonly string[], dir?: string) {
@@ -244,6 +282,7 @@ export class PrivilegedCommandService {
     root: Operation["root"],
     granted: () => boolean,
   ) {
+    if (this.options.isSafeMode()) return failure("forbidden");
     if (!this.supported) return failure("unsupported");
     if (
       !isValidPrivilegedArgv(args.argv) ||
@@ -538,11 +577,18 @@ export class PrivilegedCommandService {
 
   private async wait(op: Operation, proc: ShimmedProcess<null>, helper: PrivilegedAskpass) {
     try {
-      const [exit, stdout, stderr] = await Promise.all([
-        proc.exited,
-        readOutput(proc.child.stdout, dirname(helper.wrapper)).catch(() => ""),
-        readOutput(proc.child.stderr, dirname(helper.wrapper)).catch(() => ""),
+      const { stdout: out, stderr: err } = proc.child;
+      const collected = Promise.all([
+        readOutput(out, dirname(helper.wrapper)).catch(() => ""),
+        readOutput(err, dirname(helper.wrapper)).catch(() => ""),
       ]);
+      const exit = await proc.exited;
+      // 別セッションの子がパイプを継承しても、終了済みの操作を占有させない。
+      const timer = setTimeout(() => {
+        out.destroy();
+        err.destroy();
+      }, this.options.deadlines?.output ?? 1500);
+      const [stdout, stderr] = await collected.finally(() => clearTimeout(timer));
       if (op.closing) return;
       const noInput =
         op.phase === "awaiting_secret" || (op.phase === "cancelling" && op.authenticated);
@@ -561,7 +607,14 @@ export class PrivilegedCommandService {
         );
         return;
       }
-      if (noInput && exit.code !== 0 && op.cancelled && op.cancelled !== "askpass_protocol_error") {
+      // トークン撤去後に初回の helper が到着すると、再試行と同じ印が残る。
+      const cancelledBeforeRead = !op.authenticated && retried;
+      if (
+        (noInput || cancelledBeforeRead) &&
+        exit.code !== 0 &&
+        op.cancelled &&
+        op.cancelled !== "askpass_protocol_error"
+      ) {
         await this.notRun(op, op.cancelled);
         return;
       }
@@ -661,6 +714,17 @@ export class PrivilegedCommandService {
     this.notify(op);
     return true;
   }
+  cancelPendingApprovals(threadId: string, staleOnly = false) {
+    for (const op of this.live.values()) {
+      const item = this.active(op);
+      if (
+        item?.threadId === threadId &&
+        item.status === "awaiting_approval" &&
+        (!staleOnly || !op.granted())
+      )
+        void this.cancel(op, "cancelled");
+    }
+  }
   revoke(owner: string) {
     this.checkOwners((candidate) => candidate !== owner);
   }
@@ -689,6 +753,7 @@ export class PrivilegedCommandService {
   }
   async shutdown(crash = false) {
     this.closed = true;
+    this.unsubscribe();
     if (crash) {
       for (const op of this.live.values()) {
         op.closing = true;
@@ -696,16 +761,22 @@ export class PrivilegedCommandService {
       }
     } else {
       await this.beginDrain();
-      if (this.live.size)
+      if (this.live.size) {
         await new Promise<void>((resolve) => {
           const done = () => {
-            if (!this.live.size) {
-              this.settled.delete(done);
-              resolve();
-            }
+            clearTimeout(timer);
+            this.settled.delete(onChange);
+            resolve();
           };
-          this.settled.add(done);
+          const onChange = () => {
+            if (!this.live.size) done();
+          };
+          const timer = setTimeout(done, this.options.deadlines?.shutdown ?? 5000);
+          this.settled.add(onChange);
         });
+        // 送信開始後はプロセスに触れず、未確定の結果だけを記録する。
+        if (this.live.size) await this.forceDrain();
+      }
     }
     this.broker.closeAll();
     this.owners.clear();

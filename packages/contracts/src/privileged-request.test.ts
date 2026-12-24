@@ -64,6 +64,21 @@ it("特権要求を正規化前に検査し、ラッパー、制御文字、文�
     expect(await privilegedRequestDigest({ ...request, ...patch })).not.toBe(digest);
   }
 });
+it.each([
+  ["/usr/bin/arch", "-arm64", false],
+  ["/usr/bin/xcrun", "tool", false],
+  ["/usr/bin/sandbox-exec", "-p", false],
+  ["/usr/bin/expect", "-c", false],
+  ["/bin/launchctl", "asuser", false],
+  ["/bin/launchctl", "bsexec", false],
+  ["/bin/launchctl", "submit", false],
+  ["/bin/launchctl", "print", true],
+  ["/bin/launchctl", "list", true],
+  ["/bin/launchctl", "kickstart", true],
+] as const)("%s %s のラッパー判定", (executable, arg, valid) => {
+  expect(isValidPrivilegedArgv([executable, arg])).toBe(valid);
+});
+
 it("フレームの余分なキーと壊れた入力を拒否する", () => {
   const frame = {
     t: "privileged.request",

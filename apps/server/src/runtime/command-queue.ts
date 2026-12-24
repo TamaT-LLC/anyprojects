@@ -1688,7 +1688,44 @@ export class CommandQueue {
       ),
     };
   }
+  private assertArenaAvailable(state: OrchestratorState, arenaId: string) {
+    const arena = state.arenas[arenaId];
+    if (
+      arena &&
+      Object.values(state.privilegedCommands).some((op) =>
+        arena.workerThreadIds.includes(op.threadId),
+      )
+    )
+      throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
+  }
+
   private assertNoConflictingOperations(command: Command, state: OrchestratorState): void {
+    switch (command.type) {
+      case "RequestPrivilegedCommand": {
+        // Git 採用の予約から確定まで、敗者も含めて新規の特権操作を止める。
+        const arenaId = state.threads[command.threadId]?.arenaGroupId;
+        if (
+          arenaId &&
+          state.arenas[arenaId]?.workerThreadIds.some((id) => this.adoptingThreads.has(id))
+        )
+          throw new OrchestratorError("THREAD_BUSY", "thread_busy");
+        break;
+      }
+      case "DiscardArena":
+      case "AdoptArenaWinner":
+      case "FinalizeArenaAdoption":
+        this.assertArenaAvailable(state, command.arenaGroupId);
+        break;
+      case "ResolveDecision": {
+        const decision = state.decisions[command.decisionId];
+        if (decision?.kind !== "adopt") break;
+        const arenaId =
+          state.arenas[decision.sourceRefId]?.id ??
+          (decision.threadId ? state.threads[decision.threadId]?.arenaGroupId : undefined);
+        if (arenaId) this.assertArenaAvailable(state, arenaId);
+        break;
+      }
+    }
     for (const item of Object.values(state.privilegedCommands)) {
       if (command.projectId !== item.projectId) continue;
       const { threadId } = item;
@@ -1805,6 +1842,7 @@ export class CommandQueue {
           `Thread ${winnerThreadId} is not a participant of arena ${arena.id}`,
         );
       }
+      this.assertArenaAvailable(this.state, arenaGroupId);
       const activeTurn = this.getActiveTurnForThread(winnerThreadId);
       if (activeTurn) {
         throw new OrchestratorError(
@@ -2124,6 +2162,22 @@ export class CommandQueue {
     ts: number,
     customBeforeCommitHook?: (nextState: OrchestratorState, events: readonly DomainEvent[]) => void,
   ): EventSinkCommitResult {
+    // 内部で別の決定を呼ぶ経路も含め、確定するイベントと効果を最後に照合する。
+    for (const { threadId } of Object.values(this.state.privilegedCommands)) {
+      if (
+        decision.events.some(
+          (event) =>
+            event.eventType === "ThreadStatusChanged" &&
+            event.payload.status === "archived" &&
+            event.payload.threadId === threadId,
+        ) ||
+        decision.outboxEffects.some(
+          (effect) =>
+            effect.effectType === "REMOVE_WORKTREE" && effect.payload.threadId === threadId,
+        )
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
+    }
     let rollbackValidator: (() => void) | undefined;
     const hasValidator = this.beforeCommitValidator !== undefined;
     const needsWorkerPersistence =

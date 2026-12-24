@@ -746,6 +746,7 @@ export class UdsMcpServer {
     if (context.trustLevel !== undefined) {
       grant.trustLevel = context.trustLevel;
     }
+    this.privileged?.cancelPendingApprovals(grant.threadId, true);
   }
 
   /**
@@ -768,6 +769,7 @@ export class UdsMcpServer {
         }
       }
     }
+    this.privileged?.cancelPendingApprovals(threadId, true);
   }
 
   resolveToken(token: string): CapabilityTokenGrant | undefined {
@@ -781,6 +783,7 @@ export class UdsMcpServer {
     }
     this.grantsById.delete(token.slice(0, 32));
     this.tokens.delete(token);
+    this.privileged?.cancelPendingApprovals(grant.threadId, true);
     const set = this.tokensByThread.get(grant.threadId);
     if (set) {
       set.delete(token);
@@ -800,6 +803,7 @@ export class UdsMcpServer {
       this.tokens.delete(token);
     }
     this.tokensByThread.delete(threadId);
+    this.privileged?.cancelPendingApprovals(threadId, true);
   }
 
   async start(): Promise<void> {
@@ -834,6 +838,8 @@ export class UdsMcpServer {
     this.closed = true;
     this.grantsById.clear();
     this.tokens.clear();
+    for (const threadId of this.tokensByThread.keys())
+      this.privileged?.cancelPendingApprovals(threadId, true);
     this.tokensByThread.clear();
     for (const socket of this.activeSockets) {
       socket.destroy();

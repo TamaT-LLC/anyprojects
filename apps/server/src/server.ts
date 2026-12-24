@@ -923,6 +923,7 @@ export async function startAnyProjectsServer(
         // C2a は復旧と終了管理だけを有効にし、MCP と WS には公開しない。
         privilegedCommands = new PrivilegedCommandService({
           queue: commandQueue,
+          isSafeMode: () => safeMode.active,
           db: mainDb,
           dataDir,
           hostId: hostIdentity.hostId,

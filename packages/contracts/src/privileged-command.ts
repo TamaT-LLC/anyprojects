@@ -33,13 +33,15 @@ const failureValues = [
 ] as const;
 export type PrivilegedCommandFailure = (typeof failureValues)[number];
 
-export interface MutableInput {
-  readonly path: string;
-  readonly dev: string;
-  readonly ino: string;
-  readonly size: string;
-  readonly mtime: string;
-}
+export type MutableInput =
+  | { readonly path: string; readonly unavailable: "EACCES" }
+  | {
+      readonly path: string;
+      readonly dev: string;
+      readonly ino: string;
+      readonly size: string;
+      readonly mtime: string;
+    };
 export interface PrivilegedCommandRequest {
   readonly argv: readonly string[];
   readonly cwd: string;
@@ -129,6 +131,10 @@ const blocked = new Set([
   "open",
   "busybox",
   "parallel",
+  "arch",
+  "xcrun",
+  "sandbox-exec",
+  "expect",
 ]);
 const encoder = new TextEncoder();
 function validText(value: unknown, max: number): value is string {
@@ -149,9 +155,13 @@ export function isValidPrivilegedArgv(value: unknown): value is readonly string[
     bytes += encoder.encode(arg).byteLength;
     if (size > 4000 || bytes > 16384) return false;
   }
+  const executable = value[0].split("/").at(-1).toLowerCase();
   return (
     value[0].startsWith("/") &&
-    !blocked.has(value[0].split("/").at(-1).toLowerCase()) &&
+    !blocked.has(executable) &&
+    !(
+      executable === "launchctl" && ["asuser", "bsexec", "submit"].includes(value[1]?.toLowerCase())
+    ) &&
     !requestsPrivilegeEscalation(value)
   );
 }
@@ -184,7 +194,11 @@ export async function privilegedRequestDigest({
     argv,
     cwd,
     reason,
-    mutableInputs.map(({ path, dev, ino, size, mtime }) => [path, dev, ino, size, mtime]),
+    mutableInputs.map((item) =>
+      "unavailable" in item
+        ? [item.path, item.unavailable]
+        : [item.path, item.dev, item.ino, item.size, item.mtime],
+    ),
   ]);
   const hash = await globalThis.crypto.subtle.digest("SHA-256", encoder.encode(data));
   return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -234,10 +248,11 @@ export function isPrivilegedRequestFrame(f: unknown): f is PrivilegedRequestFram
 }
 
 function isMutableInput(value: unknown): value is MutableInput {
+  if (!record(value) || !validText(value.path, 4096)) return false;
+  if ("unavailable" in value)
+    return Object.keys(value).length === 2 && value.unavailable === "EACCES";
   return (
-    record(value) &&
     Object.keys(value).length === 5 &&
-    validText(value.path, 4096) &&
     [value.dev, value.ino, value.size, value.mtime].every(
       (n) => typeof n === "string" && /^-?[0-9]+$/.test(n),
     )
@@ -276,7 +291,7 @@ export function isPrivilegedSessionView(value: unknown): value is PrivilegedSess
     validText(value.cwd, 4096) &&
     isValidPrivilegedReason(value.reason) &&
     Array.isArray(value.mutableInputs) &&
-    value.mutableInputs.length <= 64 &&
+    value.mutableInputs.length <= 2 * (value.argv.length - 1) &&
     value.mutableInputs.every(isMutableInput) &&
     typeof value.requestDigest === "string" &&
     /^[0-9a-f]{64}$/.test(value.requestDigest) &&

@@ -1,10 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -12,8 +16,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  type Command,
   isPrivilegedResultFrame,
   isPrivilegedSessionFrame,
+  isPrivilegedSessionView,
   LOCAL_AUTH_CONTEXT,
   type PrivilegedRequestAction,
   type PrivilegedSessionView,
@@ -26,6 +32,7 @@ import { EventSink, JournalDb, MainDb, REQUIRED_SCHEMA_COUNT_SQL } from "../src/
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import { runStartupRecovery } from "../src/orchestrator/recovery.js";
+import * as stateMachine from "../src/orchestrator/state-machine.js";
 import { DevicePairingService } from "../src/remote/pairing.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { DesktopNotificationHub } from "../src/runtime/control-socket.js";
@@ -116,6 +123,21 @@ const cp=require("node:child_process"),fs=require("node:fs"),path=require("node:
 const helper=process.env.SUDO_ASKPASS;
 const mode=process.argv[6];
 if(process.argv.slice(2,6).join(" ")!=="-k -A -- /usr/bin/true"||fs.readFileSync(0).length)process.exit(88);
+if(mode==="inherited"){
+ const child=cp.spawn(process.execPath,["-e",\`
+   const fs=require("node:fs");
+   const end=Date.now()+5000;
+   const poll=setInterval(()=>{
+     if(fs.existsSync("release")||Date.now()>end){
+       clearInterval(poll); fs.writeFileSync("done","");
+     }
+   },20);
+ \`],{detached:true,stdio:["ignore","inherit","inherit"]});
+ child.unref();
+ fs.writeSync(1,"out ghp_abcdefghijklmno");
+ fs.writeSync(2,"err");
+ process.exit(23);
+}
 if(mode==="nopass")process.exit(0);
 if(mode==="nopass-failed"){setTimeout(()=>process.exit(23),150);return;}
 if(mode==="large"){
@@ -145,6 +167,19 @@ if(mode==="hang"){
  return;
 }
 const ask=()=>cp.spawnSync(helper,[],{stdio:["ignore","pipe","pipe"]});
+if(mode==="before-read"){
+ const dir=path.dirname(helper);
+ const end=Date.now()+3000;
+ const poll=setInterval(()=>{
+   if(Date.now()>end)process.exit(87);
+   if(!fs.existsSync(path.join(dir,"t"))){
+     clearInterval(poll);
+     const reply=ask();
+     process.exit(reply.status===1&&fs.existsSync(path.join(dir,"retry"))?1:86);
+   }
+ },10);
+ return;
+}
 const answer=ask();
 if(answer.status!==0)process.exit(answer.stdout?.length?89:1);
 if(mode==="wrong"){ask();process.exit(1);}
@@ -152,12 +187,19 @@ if(require("node:crypto").createHash("sha256").update(answer.stdout).digest("hex
 answer.stdout.fill(0);
 process.stdout.write("accepted");
 if(mode==="slow")setTimeout(()=>{},600);
+if(mode==="hold"){
+ const end=Date.now()+5000;
+ const poll=setInterval(()=>{
+   if(fs.existsSync("release")||Date.now()>end)clearInterval(poll);
+ },20);
+}
 `,
     { mode: 0o700 },
   );
   return script;
 }
 async function setup(secret = 10000) {
+  const mode = { safe: false };
   const dir = temp();
   const workspace = temp();
   const db = new MainDb(join(dir, "main.db"));
@@ -203,7 +245,8 @@ async function setup(secret = 10000) {
     hostId,
     dataDir: dir,
     sudoPath,
-    deadlines: { secret, cancelling: 120 },
+    isSafeMode: () => mode.safe,
+    deadlines: { secret, cancelling: 120, output: 100, shutdown: 150 },
     verifyExecutable: (file) => file === "/usr/bin/true",
     notify(owner, view) {
       views.push(view);
@@ -290,6 +333,7 @@ async function setup(secret = 10000) {
   };
   const wait = (operationId: string) => service.getResult({ ...caller, operationId, waitMs: 6000 });
   return {
+    mode,
     dir,
     workspace,
     db,
@@ -379,6 +423,67 @@ describe.skipIf(process.platform !== "darwin")("fake sudo と専用 UDS", () => 
       ).toEqual(result);
     },
   );
+  it("別セッションの子が継承したパイプを待ち続けず、部分出力と終了コードを残す", async () => {
+    const f = await setup();
+    const id = await f.approve("inherited");
+    try {
+      const result = await f.service.getResult({ ...caller, operationId: id, waitMs: 2500 });
+      expect(result).toMatchObject({
+        status: "finished",
+        exitCode: 23,
+        outcome: "completed",
+        stdoutSummary: "out [REDACTED]",
+        stderrSummary: "err",
+      });
+      expect(f.service.activeCount).toBe(0);
+      expect(existsSync(join(f.workspace, "done"))).toBe(false);
+      expect(f.procs[0]?.child.stdout.destroyed).toBe(true);
+      expect(f.procs[0]?.child.stderr.destroyed).toBe(true);
+      expect(f.procs[0]?.stop).not.toHaveBeenCalled();
+      expect(f.procs[0]?.closeLifeline).not.toHaveBeenCalled();
+    } finally {
+      writeFileSync(join(f.workspace, "release"), "");
+      await vi.waitUntil(() => existsSync(join(f.workspace, "done")), { timeout: 3000 });
+    }
+  });
+  it("shutdown の待機上限を過ぎたら実行中のプロセスを止めず unknown で確定する", async () => {
+    const f = await setup();
+    const id = await f.approve("hold");
+    try {
+      await f.submit(id);
+      expect(f.views.at(-1)?.phase).toBe("running");
+      const start = Date.now();
+      await f.service.shutdown();
+      expect(Date.now() - start).toBeGreaterThanOrEqual(140);
+      expect(f.procs[0]?.child.exitCode).toBeNull();
+      expect(f.procs[0]?.stop).not.toHaveBeenCalled();
+      expect(f.procs[0]?.closeLifeline).not.toHaveBeenCalled();
+      expect(f.service.activeCount).toBe(0);
+      expect(f.db.readPrivilegedCommand(id)).toMatchObject({
+        status: "interrupted",
+        outcome: "unknown",
+        commandMayHaveRun: true,
+      });
+    } finally {
+      writeFileSync(join(f.workspace, "release"), "");
+      await f.procs[0]?.exited;
+    }
+    expect(f.db.readPrivilegedCommand(id)?.status).toBe("interrupted");
+  });
+  it("初回のトークン読取前の取消を認証失敗にしない", async () => {
+    const f = await setup();
+    const operationId = await f.approve("before-read");
+    expect(
+      await f.service.handle("local", { hostId, kind: "cancel", operationId }, allowed),
+    ).toEqual({ ok: true });
+    expect(await f.wait(operationId)).toMatchObject({
+      status: "cancelled",
+      failure: "cancelled",
+      commandMayHaveRun: false,
+    });
+    expect(await f.procs[0]?.exited).toMatchObject({ code: 1 });
+    expect(f.views.some((view) => view.phase === "awaiting_secret")).toBe(false);
+  });
   it.each(["bad-token", "foreign", "oversize"])(
     "%s の hello には秘密欄を提示しない",
     async (mode) => {
@@ -494,6 +599,127 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
     });
     expect(f.procs).toHaveLength(0);
   });
+  it("Safe Mode 中の要求と承認済みの操作の起動直前の両方を拒否する", async () => {
+    const f = await setup();
+    f.mode.safe = true;
+    expect(await f.request("normal")).toMatchObject({ failure: "forbidden" });
+    expect(f.db.listActivePrivilegedCommands()).toHaveLength(0);
+    f.mode.safe = false;
+    const action = await f.pending("normal");
+    f.queue.onCommitted((r) => {
+      if (r.command.type === "StartPrivilegedCommand") f.mode.safe = true;
+    });
+    expect(await f.service.handle("local", action, allowed)).toMatchObject({
+      failure: "forbidden",
+    });
+    expect(f.db.readPrivilegedCommand(action.operationId)).toMatchObject({
+      outcome: "not_started",
+      failure: "forbidden",
+    });
+    expect(f.procs).toHaveLength(0);
+  });
+  it.each(["token", "thread", "turn", "threadTurn", "nextTurn"] as const)(
+    "%s の失効で古い承認待ちだけを自動取消する",
+    async (method) => {
+      const f = await setup();
+      f.mcp.setPrivilegedCommandService(f.service);
+      const args = { argv: ["/usr/bin/true", "nopass"], reason: "試験" };
+      const res = await f.call("request_privileged_command", args);
+      expect(res.result).toMatchObject({ structuredContent: { status: "awaiting_approval" } });
+      const item = f.db.listActivePrivilegedCommands()[0];
+      if (!item) throw new Error("missing");
+      await f.create("independent");
+      const second = await f.pending("normal", "independent");
+      const extra = f.mcp.issueCapabilityToken({ ...caller, role: "worker" });
+      f.mcp.revokeToken(extra.token);
+      await f.queue.drain();
+      expect(f.db.readPrivilegedCommand(item.operationId)?.status).toBe("awaiting_approval");
+      switch (method) {
+        case "token":
+          f.mcp.revokeToken(f.grant.token);
+          break;
+        case "thread":
+          f.mcp.revokeThreadTokens(caller.threadId);
+          break;
+        case "turn":
+          f.mcp.updateTokenTurnContext(f.grant.token, { turnId: "next" });
+          break;
+        case "threadTurn":
+          f.mcp.updateThreadTurnContext(caller.threadId, { turnId: "next" });
+          break;
+        case "nextTurn":
+          await f.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "SendPrompt",
+              ...caller,
+              text: "test",
+              turnId: "next",
+              userMessageId: "next-msg",
+            },
+          });
+          break;
+      }
+      await f.queue.drain();
+      expect(f.db.readPrivilegedCommand(item.operationId)).toMatchObject({
+        status: "cancelled",
+        outcome: "not_started",
+      });
+      expect(f.db.readPrivilegedCommand(second.operationId)?.status).toBe("awaiting_approval");
+      expect(f.service.activeCount).toBe(1);
+      expect(f.procs).toHaveLength(0);
+    },
+  );
+  it("長すぎる非パス引数はファイル扱いしない", async () => {
+    const f = await setup();
+    const action = await f.pending("x".repeat(1500));
+    expect(f.db.readPrivilegedCommand(action.operationId)?.mutableInputs).toEqual([]);
+  });
+  it("EACCES は未検査として記録し、承認時に読めるようになれば拒否する", async () => {
+    const f = await setup();
+    const dir = join(f.workspace, "private");
+    mkdirSync(dir);
+    const file = join(dir, "input");
+    writeFileSync(file, "data");
+    chmodSync(dir, 0);
+    const action = await f.pending(file).finally(() => chmodSync(dir, 0o700));
+    const item = f.db.readPrivilegedCommand(action.operationId);
+    expect(item?.mutableInputs).toEqual([{ path: file, unavailable: "EACCES" }]);
+    expect(isPrivilegedSessionView(item)).toBe(true);
+    expect(await f.service.handle("local", action, allowed)).toMatchObject({
+      failure: "mutable_input_changed",
+    });
+    expect(f.procs).toHaveLength(0);
+  });
+  it.each(["if", "of"])(
+    "%s= の値にあるファイルを追跡し、起動直前の差し替えを拒否する",
+    async (key) => {
+      const f = await setup();
+      const file = join(f.workspace, "file=old");
+      writeFileSync(file, "v1");
+      const action = await f.pending(`${key}=${file}`);
+      const stat = statSync(file, { bigint: true });
+      expect(f.db.readPrivilegedCommand(action.operationId)?.mutableInputs).toEqual([
+        {
+          path: realpathSync(file),
+          dev: String(stat.dev),
+          ino: String(stat.ino),
+          size: String(stat.size),
+          mtime: String(stat.mtimeNs),
+        },
+      ]);
+      f.queue.onCommitted((r) => {
+        if (r.command.type === "StartPrivilegedCommand") {
+          writeFileSync(`${file}.new`, "v2");
+          renameSync(`${file}.new`, file);
+        }
+      });
+      expect(await f.service.handle("local", action, allowed)).toMatchObject({
+        failure: "mutable_input_changed",
+      });
+      expect(f.procs).toHaveLength(0);
+    },
+  );
   it("承認期限に到達した要求は起動せず失効する", async () => {
     const f = await setup();
     vi.useFakeTimers();
@@ -513,6 +739,7 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
     const f = await setup();
     const service = new PrivilegedCommandService({
       db: f.db,
+      isSafeMode: () => false,
       queue: f.queue,
       dataDir: f.dir,
       hostId,
@@ -797,6 +1024,169 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
     });
     expect(await f.call(req, args, other.token)).toMatchObject({ result: { isError: true } });
     expect(f.db.listActivePrivilegedCommands()).toHaveLength(1);
+  });
+});
+
+async function setupArena() {
+  const f = await setup();
+  const projectId = "p";
+  const arenaGroupId = "arena";
+  const winnerThreadId = "winner";
+  const workerThreadIds = [winnerThreadId, "loser"];
+  await f.queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "AttachRepository",
+      projectId,
+      repoId: "repo",
+      rootPath: f.workspace,
+      defaultBaseBranch: "main",
+    },
+  });
+  await f.queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "StartArena",
+      projectId,
+      arenaGroupId,
+      sourceThreadId: "coord",
+      sourceSeq: 1,
+      title: "比較",
+      prompt: "試験",
+      baseCommit: "abc1234",
+      contextVersion: 1,
+      engines: ["codex", "claude"],
+      workerThreadIds,
+      initialTurnIds: ["t1", "t2"],
+      initialUserMessageIds: ["m1", "m2"],
+    },
+  });
+  for (const [threadId, turnId] of [
+    ["winner", "t1"],
+    ["loser", "t2"],
+  ] as const) {
+    f.db.createEngineSession({
+      id: turnId,
+      threadId,
+      engine: threadId === "winner" ? "codex" : "claude",
+      acpSessionId: turnId,
+      generation: 1,
+      syncedThroughSeq: 0,
+      contractVersionInjected: 1,
+      contextVersionInjected: 1,
+      cliVersion: "test",
+      status: "active",
+      createdAt: Date.now(),
+    });
+    await f.queue.enqueue({
+      source: "runtime",
+      command: { type: "DispatchTurn", projectId, threadId, turnId, engineSessionId: turnId },
+    });
+    await f.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordWorkerFinished",
+        projectId,
+        workerThreadId: threadId,
+        status: "done",
+        summary: "完了",
+      },
+    });
+    await f.queue.enqueue({
+      source: "runtime",
+      command: { type: "CompleteTurn", projectId, threadId, turnId },
+    });
+  }
+  const decision = Object.values(f.queue.getState().decisions).find(
+    (d) => d.kind === "adopt" && d.sourceRefId === arenaGroupId,
+  );
+  if (!decision) throw new Error("missing arena decision");
+  return { ...f, projectId, arenaGroupId, winnerThreadId, decisionId: decision.id };
+}
+
+describe.skipIf(process.platform !== "darwin")("Arena の特権操作", () => {
+  it.each([
+    "DiscardArena",
+    "AdoptArenaWinner",
+    "FinalizeArenaAdoption",
+    "discard",
+    "adopt:winner",
+  ] as const)("%s は参加者の承認待ちがあれば確定前に拒否する", async (route) => {
+    const f = await setupArena();
+    const { projectId, arenaGroupId, winnerThreadId, decisionId } = f;
+    const pending = await f.pending("nopass", "loser");
+    const count = f.committed.length;
+    const input: Command =
+      route === "discard" || route === "adopt:winner"
+        ? {
+            type: "ResolveDecision",
+            projectId,
+            decisionId,
+            optionId: route,
+            gitActionCompleted: true,
+          }
+        : route === "DiscardArena"
+          ? { type: route, projectId, arenaGroupId }
+          : { type: route, projectId, arenaGroupId, winnerThreadId };
+    await expect(f.queue.enqueue({ source: "runtime", command: input })).rejects.toMatchObject({
+      code: "THREAD_BUSY",
+    });
+    expect(f.committed).toHaveLength(count);
+    expect(f.queue.getState().threads.loser?.status).not.toBe("archived");
+    expect(f.queue.getState().arenas[arenaGroupId]?.status).toBe("ready");
+    await f.service.handle("local", { ...pending, kind: "deny" }, allowed);
+    const result = await f.queue.enqueue({ source: "runtime", command: input });
+    expect(result.state.threads.loser?.status).toBe("archived");
+  });
+  it.each(["ThreadStatusChanged", "REMOVE_WORKTREE"])(
+    "コマンドの種類にかかわらず %s のみでも commit 直前に遮断する",
+    async (kind) => {
+      const f = await setupArena();
+      await f.pending("normal", "loser");
+      const state = f.queue.getState();
+      const discard = stateMachine.decide(
+        state,
+        { type: "DiscardArena", projectId: f.projectId, arenaGroupId: f.arenaGroupId },
+        { now: Date.now(), commandId: "discard", nextId: randomUUID },
+      );
+      // 未知の経路が単独で同じ副作用を生成しても、共通の commit 処理で拒否する。
+      const events = discard.events.filter(
+        (e) =>
+          e.eventType === "ThreadStatusChanged" &&
+          e.payload.threadId === "loser" &&
+          kind === e.eventType,
+      );
+      const outboxEffects = discard.outboxEffects.filter(
+        (e) =>
+          e.effectType === "REMOVE_WORKTREE" &&
+          e.payload.threadId === "loser" &&
+          kind === e.effectType,
+      );
+      expect(events.length + outboxEffects.length).toBe(1);
+      vi.spyOn(stateMachine, "decide").mockReturnValueOnce({
+        nextState: state,
+        events,
+        outboxEffects,
+      });
+      const commit = vi.spyOn(f.sink, "commit");
+      await expect(f.create("independent")).rejects.toMatchObject({ code: "THREAD_BUSY" });
+      expect(commit).not.toHaveBeenCalled();
+    },
+  );
+  it("Git 採用予約と参加者の新規要求を相互に排他する", async () => {
+    const f = await setupArena();
+    const reserve = () => f.queue.reserveArenaWinner(f.projectId, f.arenaGroupId, f.winnerThreadId);
+    const pending = await f.pending("nopass", "loser");
+    await expect(reserve()).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    await f.service.handle("local", { ...pending, kind: "deny" }, allowed);
+    const release = await reserve();
+    try {
+      for (const id of ["winner", "loser"])
+        expect(await f.request("nopass", id)).toMatchObject({ failure: "thread_busy" });
+    } finally {
+      release();
+    }
+    expect(await f.request("nopass", "loser")).toMatchObject({ status: "awaiting_approval" });
   });
 });
 
