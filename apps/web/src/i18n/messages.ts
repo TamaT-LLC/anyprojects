@@ -16,6 +16,8 @@ export const en = {
   "Connected to the same AnyProjects as {p1}.": "Connected to the same AnyProjects as {p1}.",
   "Edit this host and enter the token again.": "Edit this host and enter the token again.",
   "Connection error. Check the SSH tunnel.": "Connection error. Check the SSH tunnel.",
+  "Discard unsent attachments on {p0} and open another conversation?":
+    "Discard unsent attachments on {p0} and open another conversation?",
   "Discard unsent attachments, Worker form input and draft answers on {p0}?":
     "Discard unsent attachments, Worker form input and draft answers on {p0}?",
   "Failed to load hosts.": "Failed to load hosts.",
@@ -2184,6 +2186,8 @@ export const ja = {
   "Connected to the same AnyProjects as {p1}.": "{p1} と同じ AnyProjects に接続しています",
   "Edit this host and enter the token again.": "ホストを編集してトークンを再入力してください。",
   "Connection error. Check the SSH tunnel.": "接続エラーです。SSH トンネルを確認してください。",
+  "Discard unsent attachments on {p0} and open another conversation?":
+    "{p0} の未送信の添付ファイルを破棄して、別の会話を開きますか？",
   "Discard unsent attachments, Worker form input and draft answers on {p0}?":
     "{p0} の未送信の添付ファイル、Worker 作成フォームの入力、質問への回答の下書きを破棄しますか？",
   "Failed to load hosts.": "ホスト一覧を読み込めませんでした。",

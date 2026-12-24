@@ -129,6 +129,38 @@ it("A 再接続と切断中も B は同じ世代・ポートを保ち、古い�
   expect(children[1]?.killed).toBe(false);
 });
 
+it("通知は既存の世代だけを選択し、切断開始から SSH の exit 待ち・切断後まで再接続しない", async () => {
+  const { manager, children, store } = setup();
+  await manager.connectHost("a");
+  await expect.poll(() => manager.getHostEndpoint("a")).not.toBeNull();
+  const gen = manager.getHostEndpoint("a")?.connectionGen;
+  const first = children[0];
+  if (!first || gen === undefined) throw new Error("トンネル未生成");
+  expect((await manager.selectConnectedHost("a", gen + 1)).ok).toBe(false);
+  expect(store.getActiveHostId()).toBe("local");
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(true);
+  expect(store.getActiveHostId()).toBe("a");
+  first.hold = true;
+  const closing = manager.disconnectHost("a");
+  // close がキューから実行される前はまだ接続エントリが存在する。
+  const immediately = manager.selectConnectedHost("a", gen);
+  expect((await immediately).ok).toBe(false);
+  await expect.poll(() => first.killed).toBe(true);
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(false);
+  first.emit("exit", 0, null);
+  await closing;
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(false);
+  expect(manager.list()).toEqual([]);
+  expect(children).toHaveLength(1);
+  expect(store.getActiveHostId()).toBe("local");
+  await manager.selectHost("a");
+  await expect.poll(() => manager.getHostEndpoint("a")).not.toBeNull();
+  await manager.selectHost("local");
+  expect((await manager.selectConnectedHost("a", gen)).ok).toBe(false);
+  expect(store.getActiveHostId()).toBe("local");
+  expect(children).toHaveLength(2);
+});
+
 it("A→B→A と local 表示への切替では転送を維持する", async () => {
   const { manager, children } = setup();
   await manager.selectHost("a");

@@ -106,6 +106,7 @@ export async function upload(
   target: Target,
   transfer: Transfer,
   httpTransport?: AttachmentHttpTransport,
+  signal?: AbortSignal,
 ) {
   const httpConfig = httpTransport?.getConfig();
   const fetchFn = httpTransport?.fetch ?? (typeof fetch === "function" ? fetch : undefined);
@@ -126,6 +127,7 @@ export async function upload(
           "content-type": mimeType,
         },
         body: file,
+        ...(signal ? { signal } : {}),
       });
       if (response.ok) {
         const parsed: unknown = await response.json();
@@ -146,6 +148,7 @@ export async function upload(
       }
     }
     if (shouldFallbackToWs) {
+      signal?.throwIfAborted();
       const item = await uploadViaWs(file, target, transfer);
       httpTransport?.markUnavailable?.(httpConfig.endpointUrl);
       return item;
@@ -198,7 +201,12 @@ export function createAttachmentState({
   }
   const key = createMemo(() => JSON.stringify(target()));
   createEffect(on(key, clear, { defer: true }));
-  onCleanup(clear);
+  // 接続先の変更で runtime を破棄した後は、HTTP の続行や WS への再送を許さない。
+  const lifetime = new AbortController();
+  onCleanup(() => {
+    lifetime.abort();
+    clear();
+  });
   // サーバーが同じ接続で保持できるアップロードは1件だけ。
   async function pump() {
     if (pumping) return;
@@ -215,7 +223,7 @@ export function createAttachmentState({
         if (entry.scopeKey !== scopeKey) break;
         const current = () => entries().includes(entry) && key() === scopeKey;
         try {
-          const uploaded = await upload(entry.file, scope, send, resolveHttp());
+          const uploaded = await upload(entry.file, scope, send, resolveHttp(), lifetime.signal);
           if (!current()) continue;
           entry.item = uploaded;
           setEntries((all) => [...all]);

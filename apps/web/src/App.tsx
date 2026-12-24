@@ -2924,15 +2924,17 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                           },
                         })
                   }
-                  onUpsertHost={(input) =>
-                    desktopHostsBridge
-                      ? desktopHostsBridge.upsertHost(input)
-                      : Promise.resolve({
-                          ok: false,
-                          get message() {
-                            return tr("Desktop bridge unavailable.");
-                          },
-                        })
+                  onUpsertHost={
+                    pool?.upsertHost ??
+                    ((input) =>
+                      desktopHostsBridge
+                        ? desktopHostsBridge.upsertHost(input)
+                        : Promise.resolve({
+                            ok: false,
+                            get message() {
+                              return tr("Desktop bridge unavailable.");
+                            },
+                          }))
                   }
                   onRemoveHost={(hostId) =>
                     pool

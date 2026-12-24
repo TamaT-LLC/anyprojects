@@ -34,6 +34,7 @@ export const DESKTOP_IPC_CHANNELS = {
   connectHost: "anyprojects:desktop:connect-host",
   disconnectHost: "anyprojects:desktop:disconnect-host",
   getHostEndpoint: "anyprojects:desktop:get-host-endpoint",
+  selectConnectedHost: "anyprojects:desktop:select-connected-host",
   selectHost: "anyprojects:desktop:select-host",
   upsertHost: "anyprojects:desktop:upsert-host",
   removeHost: "anyprojects:desktop:remove-host",
@@ -94,6 +95,7 @@ export interface AnyProjectsDesktopBridge {
   connectHost(hostId: string): Promise<DesktopHostMutationResult>;
   disconnectHost(hostId: string): Promise<DesktopHostMutationResult>;
   getHostEndpoint(hostId: string): Promise<DesktopHostEndpoint | null>;
+  selectConnectedHost(hostId: string, connectionGen: number): Promise<DesktopHostMutationResult>;
   selectHost(hostId: string): Promise<DesktopHostMutationResult>;
   upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult>;
   removeHost(hostId: string): Promise<DesktopHostMutationResult>;
@@ -188,6 +190,12 @@ export function createDesktopBridge(ipc: IpcRendererLike): AnyProjectsDesktopBri
       ipc.invoke(DESKTOP_IPC_CHANNELS.disconnectHost, id) as Promise<DesktopHostMutationResult>,
     getHostEndpoint: (id) =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.getHostEndpoint, id) as Promise<DesktopHostEndpoint | null>,
+    selectConnectedHost: (hostId, connectionGen) =>
+      ipc.invoke(
+        DESKTOP_IPC_CHANNELS.selectConnectedHost,
+        hostId,
+        connectionGen,
+      ) as Promise<DesktopHostMutationResult>,
     selectHost: (hostId) =>
       ipc.invoke(DESKTOP_IPC_CHANNELS.selectHost, hostId) as Promise<DesktopHostMutationResult>,
     upsertHost: (input) =>

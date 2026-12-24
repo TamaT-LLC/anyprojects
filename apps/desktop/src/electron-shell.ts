@@ -1025,6 +1025,23 @@ export class AnyProjectsDesktopShell {
     return this.mutateHost((manager) => manager.selectHost(hostId));
   }
 
+  async selectConnectedHost(
+    hostId: string,
+    connectionGen: number,
+  ): Promise<DesktopHostMutationResult> {
+    if (hostId === LOCAL_DESKTOP_HOST_ID) {
+      if (this.stopped || !this.online || this.localGen !== connectionGen) {
+        return {
+          ok: false,
+          code: "invalid_host",
+          message: "Local connection is no longer current.",
+        };
+      }
+      return this.selectHost(LOCAL_DESKTOP_HOST_ID);
+    }
+    return this.mutateHost((manager) => manager.selectConnectedHost(hostId, connectionGen));
+  }
+
   connectHost(hostId: string): Promise<DesktopHostMutationResult> {
     return this.mutateHost((manager) => manager.connectHost(hostId));
   }
@@ -1178,6 +1195,7 @@ export class AnyProjectsDesktopShell {
       DESKTOP_IPC_CHANNELS.connectHost,
       DESKTOP_IPC_CHANNELS.disconnectHost,
       DESKTOP_IPC_CHANNELS.getHostEndpoint,
+      DESKTOP_IPC_CHANNELS.selectConnectedHost,
       DESKTOP_IPC_CHANNELS.selectHost,
       DESKTOP_IPC_CHANNELS.upsertHost,
       DESKTOP_IPC_CHANNELS.removeHost,
@@ -1513,6 +1531,11 @@ export class AnyProjectsDesktopShell {
           : { ok: false, code: "invalid_host", message: "Invalid host ID." },
       );
     }
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.selectConnectedHost, (_event, id, gen) =>
+      typeof id === "string" && typeof gen === "number" && Number.isSafeInteger(gen) && gen >= 0
+        ? this.selectConnectedHost(id, gen)
+        : { ok: false, code: "invalid_host", message: "Invalid host or connection generation." },
+    );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.upsertHost, (_event, input) =>
       typeof input === "object" && input !== null
         ? this.upsertHost(input as UpsertDesktopHostInput)

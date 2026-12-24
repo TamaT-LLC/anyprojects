@@ -9,6 +9,8 @@ import {
   type DesktopHostsSnapshot,
   newConversation,
   type ProjectThreadSummary,
+  type UpsertDesktopHostInput,
+  validateUpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
@@ -246,9 +248,15 @@ async function setup() {
     receive(snapshot());
     return { ok: true, snapshot: snapshot() };
   };
-  const selectHost = vi.fn(async (id: string) => {
+  const display = (id: string) => {
     active = id;
     return update();
+  };
+  const selectHost = vi.fn(async (id: string) => display(id));
+  const selectConnectedHost = vi.fn(async (id: string, gen: number) => {
+    if (!connected.includes(id) || currentEndpoint(id).connectionGen !== gen)
+      return { ok: false, code: "invalid_host" as const };
+    return display(id);
   });
   const disconnectHost = vi.fn(async (id: string) => {
     if (active === id) active = "local";
@@ -270,10 +278,18 @@ async function setup() {
     onOpenHostsManager: () => unsubscribe,
     onNavigate: () => unsubscribe,
     selectHost,
+    selectConnectedHost,
     disconnectHost,
     connectHost: vi.fn(),
     reconnectHost: vi.fn(),
-    upsertHost: vi.fn(),
+    upsertHost: vi.fn(async (input: UpsertDesktopHostInput) => {
+      const host = input.id && configured.get(input.id);
+      const validated = validateUpsertDesktopHostInput(input);
+      if (!host || !validated.ok) return { ok: false };
+      configured.set(host.id, { ...host, name: input.name, transport: validated.value.transport });
+      generations.set(host.id, currentEndpoint(host.id).connectionGen + 1);
+      return update();
+    }),
     removeHost: disconnectHost,
     notifyHostEvent,
     reportHostAttention,
@@ -450,7 +466,8 @@ it("ホストの状態が変わっても同じボタンに最新の表示と遷�
     expect(initial.props["title"]).toContain(summary.title);
     (initial.props["onClick"] as () => void)();
     await Promise.resolve();
-    expect(bridge.selectHost).toHaveBeenCalledWith("a");
+    expect(bridge.selectConnectedHost).toHaveBeenCalledWith("a", 1);
+    expect(bridge.selectHost).not.toHaveBeenCalled();
     expect(select).toHaveBeenCalledWith(CHAT_SCOPE, "same");
   } finally {
     view.dispose();
@@ -584,6 +601,79 @@ it("背景では添付を1件だけ完了し、復帰時に次の転送と質問
   expect(attachmentState.hasEntries()).toBe(false);
 });
 
+it("切断中の古い一覧で通知を開いても通常の接続操作にフォールバックしない", async () => {
+  const { socket, bridge, runtime } = await setup();
+  socket("a").open("a");
+  const select = vi.spyOn(runtime("a").store, "selectProjectThread");
+  bridge.selectConnectedHost.mockResolvedValueOnce({ ok: false, code: "invalid_host" });
+  pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId: "same" });
+  await Promise.resolve();
+  expect(bridge.selectConnectedHost).toHaveBeenCalledWith("a", 1);
+  expect(bridge.selectHost).not.toHaveBeenCalled();
+  expect(bridge.connectHost).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+  expect(pool.activeId()).toBe("local");
+  expect(pool.problem()).toBe("disconnected");
+});
+
+it("別の会話の通知はホスト選択前に添付破棄を確認し、取消時は元の選択と添付を保つ", async () => {
+  const { socket, bridge, runtime } = await setup();
+  const first = newConversation(
+    { id: "first", projectId: CHAT_SCOPE, role: "chat", title: "T1", preferredEngine: "codex" },
+    1,
+  );
+  const second = { ...first, id: "same", title: "T2" };
+  socket("a").open("a", true, {
+    threads: { first, same: second },
+    threadSummaries: { first: { ...summary, id: "first" }, same: summary },
+  });
+  const a = runtime("a");
+  a.store.selectThread("first");
+  const files = a.drafts.attachmentState;
+  const release = vi.spyOn(URL, "revokeObjectURL");
+  files.add([new File(["x"], "draft.png", { type: "image/png" })]);
+  const entry = files.entries()[0];
+  const open = (threadId: string | null) =>
+    pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId });
+  vi.mocked(window.confirm).mockReturnValue(false);
+  open("same");
+  await Promise.resolve();
+  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(bridge.selectConnectedHost).not.toHaveBeenCalled();
+  expect(pool.activeId()).toBe("local");
+  expect(a.store.state.selectedThreadId).toBe("first");
+  expect(files.entries()[0]).toBe(entry);
+  expect(release).not.toHaveBeenCalled();
+  open("first");
+  await Promise.resolve();
+  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(pool.activeId()).toBe("a");
+  expect(files.entries()[0]).toBe(entry);
+  await bridge.selectHost("local");
+  vi.mocked(window.confirm).mockReturnValue(true);
+  open("same");
+  await Promise.resolve();
+  expect(window.confirm).toHaveBeenCalledTimes(2);
+  expect(a.store.state.selectedThreadId).toBe("same");
+  expect(files.hasEntries()).toBe(false);
+  expect(release).toHaveBeenCalledWith(entry?.preview);
+});
+
+it("照合待ちの間に新しく追加した添付も会話移動直前に保護する", async () => {
+  const { socket, runtime } = await setup();
+  const a = runtime("a");
+  pool.navigate({ hostId: "a", projectId: CHAT_SCOPE, threadId: "same" });
+  await Promise.resolve();
+  a.store.newChat();
+  const files = a.drafts.attachmentState;
+  files.add([new File(["x"], "late.txt")]);
+  vi.mocked(window.confirm).mockReturnValue(false);
+  socket("a").open("a");
+  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(a.store.state.composingChat).toBe(true);
+  expect(files.hasEntries()).toBe(true);
+});
+
 it("未照合中に届いた新しい遷移だけを処理する", async () => {
   const { socket, runtime } = await setup();
   const selectA = vi.spyOn(runtime("a").store, "selectProjectThread");
@@ -629,6 +719,108 @@ it("一時的な接続エラーでも同じ設定のホストが持つ epoch を
   expect(pool.snapshot()?.snapshotSeq).toBe(2);
   socket("b").open("one");
   expect(pool.duplicateOf("b")).toBe("a");
+});
+
+it("接続先変更の取消と保存失敗では添付を保ち、変更確定時だけ旧キューと転送を破棄する", async () => {
+  const { socket, runtime, bridge } = await setup();
+  const edit: UpsertDesktopHostInput = {
+    id: "a",
+    name: "Studio",
+    transport: { kind: "ssh", sshTarget: "other", remotePort: 43120, fetchRemoteLocalToken: true },
+  };
+  const old = socket("a");
+  old.open("old");
+  await bridge.selectHost("a");
+  const a = runtime("a");
+  a.store.newChat();
+  const files = a.drafts.attachmentState;
+  const release = vi.spyOn(URL, "revokeObjectURL");
+  files.add(
+    ["first.png", "second.png"].map((name) => new File(["x"], name, { type: "image/png" })),
+  );
+  expect(old.sent.filter((f) => f.t === "attachment")).toHaveLength(1);
+  await bridge.selectHost("local");
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  expect((await pool.upsertHost(edit)).ok).toBe(false);
+  expect(bridge.upsertHost).not.toHaveBeenCalled();
+  expect(files.entries()).toHaveLength(2);
+  bridge.upsertHost.mockResolvedValueOnce({ ok: false });
+  expect((await pool.upsertHost(edit)).ok).toBe(false);
+  expect(files.entries()).toHaveLength(2);
+  expect(release).not.toHaveBeenCalled();
+  expect((await pool.upsertHost(edit)).ok).toBe(true);
+  expect(window.confirm).toHaveBeenCalledTimes(3);
+  expect(files.hasEntries()).toBe(false);
+  expect(release).toHaveBeenCalledTimes(2);
+  expect(old.close).toHaveBeenCalledOnce();
+  await bridge.selectHost("a");
+  const next = socket("a");
+  next.open("new");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(runtime("a").isConnected()).toBe(true);
+  expect(runtime("a").drafts.attachmentState.hasEntries()).toBe(false);
+  expect(next.sent.filter((f) => f.t === "attachment")).toEqual([]);
+});
+
+it("接続先変更で転送中の HTTP を中断し、新しい接続で WS に再送しない", async () => {
+  const { socket, runtime, bridge, reconnect } = await setup();
+  socket("a").open("old");
+  await bridge.selectHost("a");
+  const a = runtime("a");
+  a.store.newChat();
+  const fetch = vi.fn<typeof globalThis.fetch>(
+    (_, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new TypeError("cancelled")), {
+          once: true,
+        });
+      }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  vi.spyOn(a.media.attachmentHttpTransport, "getConfig").mockReturnValue({
+    endpointUrl: "http://127.0.0.1:43121/api/attachments",
+    headers: {},
+  });
+  const send = vi.spyOn(a.ws, "transferAttachment");
+  a.drafts.attachmentState.add([new File(["x"], "original.txt")]);
+  const signal = fetch.mock.calls[0]?.[1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  await reconnect({ a: "other" });
+  socket("a").open("new");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(signal?.aborted).toBe(true);
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
+  expect(socket("a").sent.filter((f) => f.t === "attachment")).toEqual([]);
+});
+
+it("同じ SSH 宛先の再接続では保留添付を維持し、別の宛先への外部更新では隔離する", async () => {
+  const { socket, runtime, reconnect, bridge } = await setup();
+  socket("a").open("old");
+  const a = runtime("a");
+  a.store.newChat();
+  const files = a.drafts.attachmentState;
+  files.add([new File(["x"], "draft.txt")]);
+  const host = pool.snapshot()?.hosts.find((h) => h.id === "a");
+  if (host?.transport.kind !== "ssh") throw new Error("SSH 設定なし");
+  await pool.upsertHost({
+    id: "a",
+    name: "A2",
+    transport: {
+      ...host.transport,
+      sshTarget: " studio-a ",
+      fetchRemoteLocalToken: false,
+    },
+  });
+  socket("a").open("old");
+  expect(runtime("a")).toBe(a);
+  expect(files.hasEntries()).toBe(true);
+  expect(window.confirm).not.toHaveBeenCalled();
+  await reconnect({ a: "other" });
+  socket("a").open("new");
+  await bridge.selectHost("a");
+  expect(runtime("a").drafts.attachmentState.hasEntries()).toBe(false);
+  expect(socket("a").sent.filter((f) => f.t === "attachment")).toEqual([]);
 });
 
 it("A の接続先を編集すると照合待ちでも B は A の元の daemon に接続できる", async () => {
@@ -720,6 +912,7 @@ it("通知は初回を除き背景だけに出し、同じIDの別ホスト・�
   go("e");
   expect(pool.problem()).toBe("disconnected");
   expect(bridge.selectHost).not.toHaveBeenCalled();
+  expect(bridge.selectConnectedHost).not.toHaveBeenCalled();
   expect(bridge.connectHost).not.toHaveBeenCalled();
   go("b");
   await Promise.resolve();

@@ -6,6 +6,8 @@ import {
   type DesktopHostTransport,
   type DesktopNavigateRequest,
   LOCAL_DESKTOP_HOST_ID as LOCAL,
+  type UpsertDesktopHostInput,
+  validateUpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 import {
   batch,
@@ -183,7 +185,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
     const [navigation, setNavigation] = createSignal<{
       seq: number;
       request: HostDestination;
-      selected: boolean;
+      selected?: { connectionGen: number; confirmed: WeakSet<object> };
     }>();
     let navigationSeq = 0;
     let stopped = false;
@@ -220,8 +222,17 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       releaseEpoch(id);
     }
 
+    function changesDestination(id: string, transport: DesktopHostTransport) {
+      const previous = snapshot()?.hosts.find((h) => h.id === id);
+      return !!previous && destination(previous.transport) !== destination(transport);
+    }
+
     function synchronize(c: DesktopHostConnection, next: DesktopHostsSnapshot) {
       const { hostId: id, connectionGen, phase } = c;
+      const host = next.hosts.find((h) => h.id === id);
+      // 保存結果の IPC 応答より先に一覧が届く。新しい転送先を渡す前に、
+      // 旧ソケット・転送中の添付・待ち行列をまとめて旧 runtime と切り離す。
+      if (host && changesDestination(id, host.transport)) drop(id);
       let runtime = runtimes.get(id);
       if (!runtime) {
         runtime = createHostRuntime({
@@ -235,11 +246,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       }
       runtime.setForeground(next.activeHostId === id);
       const last = requests.get(id);
-      const before = snapshot()?.hosts.find((h) => h.id === id)?.transport;
-      const after = next.hosts.find((h) => h.id === id)?.transport;
-      if (before && after && destination(before) !== destination(after)) {
-        releaseEpoch(id);
-      } else if (last?.connectionGen === connectionGen && last.phase === phase) return;
+      if (last?.connectionGen === connectionGen && last.phase === phase) return;
       requests.set(id, c);
       monitors.get(id)?.setGeneration(phase === "ready" ? connectionGen : null);
       runtime.updateEndpoint(null);
@@ -321,8 +328,19 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
     function navigate(request: HostDestination) {
       const seq = ++navigationSeq;
       setProblem(undefined);
-      setNavigation({ request, seq, selected: false });
+      setNavigation({ request, seq });
     }
+    function attachmentsToDiscard(target: HostRuntime, request: HostDestination) {
+      const { projectId, threadId } = request;
+      const { state } = target.store;
+      if (
+        (!projectId || projectId === state.projectId) &&
+        (!threadId || (!state.composingChat && threadId === state.selectedThreadId))
+      )
+        return [];
+      return target.drafts.attachmentState.entries();
+    }
+
     let selecting = 0;
     createEffect(() => {
       const job = navigation();
@@ -338,15 +356,30 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       const target = runtimes.get(id);
       const c = connection(id);
       if (!target || !c || c.phase === "disconnected") return fail("disconnected");
+      const confirmDiscard = () =>
+        window.confirm(
+          tr("Discard unsent attachments on {p0} and open another conversation?", {
+            p0: label(id),
+          }),
+        );
       if (!job.selected) {
         if (selecting === seq) return;
+        // 古い preload でも、暗黙に接続する selectHost には戻さない。
+        if (typeof bridge.selectConnectedHost !== "function") return fail("unavailable");
+        const entries = attachmentsToDiscard(target, request);
+        if (entries.length && !confirmDiscard()) {
+          setNavigation(undefined);
+          return;
+        }
+        const selected = { connectionGen: c.connectionGen, confirmed: new WeakSet(entries) };
         selecting = seq;
-        void bridge.selectHost(id).then(
+        void bridge.selectConnectedHost(id, c.connectionGen).then(
           (result) => {
             if (stopped || navigationSeq !== seq || !untrack(navigation)) return;
-            if (!result.ok) return fail("unavailable");
+            if (!result.ok)
+              return fail(result.code === "invalid_host" ? "disconnected" : "unavailable");
             if (result.snapshot) receive(result.snapshot);
-            if (untrack(navigation)?.seq === seq) setNavigation({ ...job, selected: true });
+            if (untrack(navigation)?.seq === seq) setNavigation({ ...job, selected });
           },
           () => {
             if (!stopped && navigationSeq === seq) fail("unavailable");
@@ -355,7 +388,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
         return;
       }
       // 照合を待つ間の手動切替を優先する。
-      if (current.activeHostId !== id) {
+      if (current.activeHostId !== id || job.selected.connectionGen !== c.connectionGen) {
         setNavigation(undefined);
         return;
       }
@@ -377,25 +410,50 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       )
         return fail("target");
       setNavigation(undefined);
-      if (project && threadId) store.selectProjectThread(project, threadId);
-      else if (project) store.selectProject(project);
+      // 照合待ちの間に追加された添付には、移動開始時の確認を流用しない。
+      const { confirmed } = job.selected;
+      if (
+        attachmentsToDiscard(target, request).some((entry) => !confirmed.has(entry)) &&
+        !confirmDiscard()
+      )
+        return;
+      if (project && threadId) {
+        // 同じ会話の再選択で、未読込時の既定スレッドに一時的に切り替えない。
+        if (project === store.state.projectId && threadId === store.state.selectedThreadId)
+          store.selectThread(threadId);
+        else store.selectProjectThread(project, threadId);
+      } else if (project && project !== store.state.projectId) store.selectProject(project);
       setManagerOpen(false);
     });
+
+    function canDiscardInput(id: string) {
+      return (
+        !runtimes.get(id)?.hasVolatileInput() ||
+        window.confirm(
+          tr("Discard unsent attachments, Worker form input and draft answers on {p0}?", {
+            p0: label(id),
+          }),
+        )
+      );
+    }
+
+    async function upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult> {
+      const validated = validateUpsertDesktopHostInput(input);
+      if (!validated.ok) return { ok: false, code: "invalid_host", message: validated.error };
+      const { id, transport } = validated.value;
+      if (id && changesDestination(id, transport) && !canDiscardInput(id))
+        return { ok: false, message: tr("Cancelled") };
+      const result = await bridge.upsertHost(input);
+      if (result.snapshot) receive(result.snapshot);
+      return result;
+    }
 
     async function change(
       action: "removeHost" | "disconnectHost",
       id: string,
     ): Promise<DesktopHostMutationResult> {
       const target = runtimes.get(id);
-      if (
-        target?.hasVolatileInput() &&
-        !window.confirm(
-          tr("Discard unsent attachments, Worker form input and draft answers on {p0}?", {
-            p0: label(id),
-          }),
-        )
-      )
-        return { ok: false, message: tr("Cancelled") };
+      if (!canDiscardInput(id)) return { ok: false, message: tr("Cancelled") };
       if (action === "removeHost") removing.add(id);
       try {
         const result = await bridge[action](id);
@@ -453,6 +511,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       managerOpen,
       setManagerOpen,
       runtime: (id: string) => runtimes.get(id),
+      upsertHost,
       disconnectHost: (id: string) => change("disconnectHost", id),
       removeHost: (id: string) => change("removeHost", id),
     };

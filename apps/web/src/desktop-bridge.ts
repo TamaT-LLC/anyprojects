@@ -24,6 +24,7 @@ export interface DesktopHostsBridge {
   connectHost(hostId: string): Promise<DesktopHostMutationResult>;
   disconnectHost(hostId: string): Promise<DesktopHostMutationResult>;
   getHostEndpoint(hostId: string): Promise<DesktopHostEndpoint | null>;
+  selectConnectedHost(hostId: string, connectionGen: number): Promise<DesktopHostMutationResult>;
   selectHost(hostId: string): Promise<DesktopHostMutationResult>;
   upsertHost(input: UpsertDesktopHostInput): Promise<DesktopHostMutationResult>;
   removeHost(hostId: string): Promise<DesktopHostMutationResult>;

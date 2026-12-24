@@ -108,18 +108,37 @@ export class HostConnectionManager {
   }
 
   async selectHost(id: string): Promise<DesktopHostMutationResult> {
-    const { store } = this.options;
     if (this.disposal) return failure("disposed", "Desktop is stopping.");
     if (id !== LOCAL_DESKTOP_HOST_ID) {
       const error = this.check(id);
       if (error) return error;
     }
+    const result = this.saveSelection(id);
+    if (!result.ok || id === LOCAL_DESKTOP_HOST_ID || this.intents.has(id)) return result;
+    return this.connectHost(id);
+  }
+
+  // 通知・サイドバーは接続意図を作らない。切断開始から一覧更新までの間も
+  // 現在の接続意図・世代の照合と表示先の保存を同じ同期区間で行う。
+  async selectConnectedHost(id: string, connectionGen: number): Promise<DesktopHostMutationResult> {
+    if (this.disposal) return failure("disposed", "Desktop is stopping.");
+    if (
+      !this.intents.has(id) ||
+      this.retiring.has(id) ||
+      this.removing.has(id) ||
+      this.connections.get(id)?.connectionGen !== connectionGen
+    )
+      return failure("invalid_host", "Host connection is no longer current.");
+    return this.saveSelection(id);
+  }
+
+  private saveSelection(id: string): DesktopHostMutationResult {
+    const { store } = this.options;
     if (store.getActiveHostId() !== id) {
       const saved = store.selectHost(id);
       if (!saved.ok) return failure("unknown_host", saved.error);
     }
-    if (id === LOCAL_DESKTOP_HOST_ID || this.intents.has(id)) return { ok: true, hostId: id };
-    return this.connectHost(id);
+    return { ok: true, hostId: id };
   }
 
   connectHost(id: string): Promise<DesktopHostMutationResult> {

@@ -498,10 +498,28 @@ describe("AnyProjectsDesktopShell", () => {
       });
       expect(h.shell.getHostsSnapshot().activeHostId).toBe("local");
       expect(JSON.stringify(h.shell.getHostsSnapshot().connections)).not.toMatch(/apl_|token/i);
+      const select = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.selectConnectedHost);
+      const gen = h.shell.getHostEndpoint("remote")?.connectionGen;
+      if (gen === undefined) throw new Error("接続世代がありません");
+      for (const invalid of [undefined, "1", null, -1, 1.5, gen + 1]) {
+        expect(await select?.({}, "remote", invalid)).toMatchObject({ ok: false });
+      }
+      expect(h.shell.getHostsSnapshot().activeHostId).toBe("local");
+      expect(await select?.({}, "remote", gen)).toMatchObject({
+        ok: true,
+        snapshot: { activeHostId: "remote" },
+      });
+      const localGen = h.shell.getHostEndpoint("local")?.connectionGen;
+      expect(await select?.({}, "local", -1)).toMatchObject({ ok: false });
+      expect(await select?.({}, "local", localGen)).toMatchObject({
+        ok: true,
+        snapshot: { activeHostId: "local" },
+      });
       await h.shell.selectHost("remote");
       expect(await token?.({}, "local")).toBe("apl_local");
       expect(await token?.({})).toBeNull();
       await disconnect?.({}, "remote");
+      expect(await select?.({}, "remote", gen)).toMatchObject({ ok: false });
       expect(await token?.({}, "remote")).toBeNull();
       expect(h.shell.getHostsSnapshot().activeHostId).toBe("local");
     } finally {
