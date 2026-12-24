@@ -321,6 +321,7 @@ export function normalizeClientCommand(
     case "SendPrompt": {
       return {
         type: "SendPrompt",
+        ...(payload.surfaceSubmission ? { surfaceSubmission: payload.surfaceSubmission } : {}),
         projectId: payload.projectId,
         threadId: payload.threadId,
         turnId: payload.turnId ?? nextId(),
@@ -1654,6 +1655,16 @@ export class CommandQueue {
     this.attachmentStore ??= new AttachmentStore(dataDir, this.mainDb);
     return this.attachmentStore;
   }
+  private surfaceFor(command: Command) {
+    if (command.type === "SendPrompt" && command.surfaceSubmission)
+      return this.mainDb.latestSurface({
+        ...command,
+        surfaceId: command.surfaceSubmission.surfaceId,
+      });
+    if (command.type === "RecordHtmlArtifact" && command.surfaceId)
+      return this.mainDb.latestSurface({ ...command, surfaceId: command.surfaceId });
+    return undefined;
+  }
   private validatePrompt(command: Command): Command {
     if (
       (command.type !== "StartChat" && command.type !== "SendPrompt") ||
@@ -2017,19 +2028,27 @@ export class CommandQueue {
               }
             : input.command;
 
-      const decision = decide(this.state, this.validatePrompt(decisionCommand), {
-        now: ts,
-        commandId,
-        nextId: this.nextId,
-      });
-
-      const commitRes = this.commitDecisionWithHooks(
-        commandId,
-        decisionCommand,
-        decision,
-        ts,
-        input.beforeCommitHook,
-      );
+      const execute = () => {
+        const decision = decide(this.state, this.validatePrompt(decisionCommand), {
+          now: ts,
+          commandId,
+          nextId: this.nextId,
+          surface: this.surfaceFor(decisionCommand),
+        });
+        const commitRes = this.commitDecisionWithHooks(
+          commandId,
+          decisionCommand,
+          decision,
+          ts,
+          input.beforeCommitHook,
+        );
+        return { decision, commitRes };
+      };
+      // 採番、イベント保存、スキーマと下書きの更新を同一トランザクションに閉じる。
+      const { decision, commitRes } =
+        decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId
+          ? this.mainDb.writer.transaction(execute).immediate()
+          : execute();
 
       const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {
@@ -2188,6 +2207,7 @@ export class CommandQueue {
           : command;
 
       const decision = decide(this.state, this.validatePrompt(decisionCommand), {
+        surface: this.surfaceFor(decisionCommand),
         now: ts,
         commandId,
         nextId: this.nextId,

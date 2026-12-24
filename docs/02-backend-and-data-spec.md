@@ -667,6 +667,10 @@ Worker の生成メディアおよび独立検証（Playwright 等）のスク�
 
 DB v18 は `html_artifacts` に `id`, `project_id`, `thread_id`, `turn_id`, `ordinal`, `title`, `byte_length`, `sha256`, `untrusted`, `created_at` を保存する。`HtmlArtifactPresented` v1 はメタデータのみを記録する。履歴・再生・`/fork` は順序とメタデータを復元する。`MoveChat` で `project_id` を同時更新し、未所属は `@chats` を使う。スレッドとターンの削除は外部キーで連鎖する。
 
+DB v19 は `ensureColumns` で `kind`（既存行は `html`）、`surface_id`、`revision`、`schema_json`、`submitted_revision` を追加する。`surface_id` がある行にはスレッド・画面・版の部分一意索引を付ける。採番、合算上限の確認、スキーマ保存と互換値の引き継ぎは同じトランザクションで行う。
+
+`surface_drafts` の主キーは `(thread_id, surface_id)`。初回保存は期待版 0 で挿入し、更新は `base_revision` と `draft_version` の両方が一致したときに限る。競合時は `CONFLICT` と最新の下書きを返す。新版では ID と型が一致し、新制約を満たす値だけを残し、残りには有効な既定値を使う。`MoveChat` は両テーブルの所属を更新する。HTML 本文・スキーマ・下書きはイベントとスナップショットから除く。確定後の発話は通常の `MessageStarted` に記録し、`TurnRequested.surfaceSubmission` は画面 ID と版だけで送信済み状態を復元する。
+
 本文は `<dataDir>/html-artifacts/<先頭2桁>/<sha256>` に保存する。ディレクトリは `0700`、ファイルは `0600`。ハッシュ単位で一時ファイルへの書き込み、同期、リネームから DB 確定までを直列化する。読み取り時はリンクを拒否し長さと SHA-256 を照合する。添付と同じ5分間隔でロック内で参照を再確認し、孤立した本文と1時間以上前の一時ファイルを回収する。
 
 ## 発話の添付と回収

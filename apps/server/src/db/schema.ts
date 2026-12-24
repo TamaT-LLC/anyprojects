@@ -526,8 +526,23 @@ CREATE TABLE IF NOT EXISTS html_artifacts (
   byte_length INTEGER NOT NULL,
   sha256 TEXT NOT NULL,
   untrusted INTEGER NOT NULL DEFAULT 0 CHECK (untrusted IN (0,1)),
+  kind TEXT NOT NULL DEFAULT 'html' CHECK (kind IN ('html','interactive')),
+  surface_id TEXT,
+  revision INTEGER,
+  schema_json TEXT,
+  submitted_revision INTEGER,
   ordinal INTEGER NOT NULL,
   created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS surface_drafts (
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  surface_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  base_revision INTEGER NOT NULL,
+  draft_version INTEGER NOT NULL,
+  values_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, surface_id)
 );
 CREATE INDEX IF NOT EXISTS idx_html_artifacts_thread_ord ON html_artifacts(thread_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_html_artifacts_turn ON html_artifacts(turn_id);
@@ -912,3 +927,45 @@ CREATE TABLE IF NOT EXISTS inflight_messages (
   updated_at INTEGER NOT NULL
 );
 `;
+
+export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
+                 (SELECT COUNT(*) FROM pragma_table_info('shared_context_entries') WHERE name IN ('status','retired_reason','absorbed_into','retired_at_version')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='attachments_json' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('projects')
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('threads')
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
+                  WHERE name IN ('attached', 'checkout_identity', 'kind')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name = 'privileged') +
+                 (SELECT COUNT(*) FROM pragma_table_info('html_artifacts')
+                  WHERE name IN ('id','project_id','thread_id','turn_id','ordinal','title','byte_length','sha256','untrusted','created_at','kind','surface_id','revision','schema_json','submitted_revision')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
+                 (SELECT COUNT(*) FROM pragma_table_info('arenas')
+                  WHERE name IN ('repo_id', 'library_status', 'library_changed_at', 'library_version')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
+                  WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('repository_verification_specs')
+                  WHERE name = 'artifact_globs_json') +
+                 (SELECT COUNT(*) FROM pragma_table_info('verification_runs')
+                  WHERE name IN ('red_green_proof_json', 'harvest_warnings_json')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('workspace_verification_runs')
+                  WHERE name = 'harvest_warnings_json') +
+                 (SELECT COUNT(*) FROM pragma_table_info('execution_plans')
+                  WHERE name IN ('plan_version', 'linked_pr_urls_json')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('execution_plan_nodes')
+                  WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
+                 (SELECT COUNT(*) FROM sqlite_master
+                  WHERE type = 'table' AND name IN (
+                    'device_push_subscriptions', 'push_token_claims', 'companion_settings',
+                    'repository_verification_specs', 'verification_runs', 'review_verdicts',
+                    'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
+                    'integration_trains', 'workspace_verification_runs', 'media_artifacts',
+                    'elicitations','shared_context_curations','pr_review_guides','surface_drafts'
+                  )) +
+                 (SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
+                  ) THEN 1 ELSE 0 END) +
+                 (SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions' AND sql LIKE '%kind IN (''permission'', ''question'') AND thread_id IS NOT NULL%'
+                  ) THEN 1 ELSE 0 END) AS cnt`;

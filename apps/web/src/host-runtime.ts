@@ -553,6 +553,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   const [foreground, show] = createSignal(options.foreground ?? true);
   let pendingOpenInbox = false;
   const workerDrafts = createSignal<Record<string, NewThreadDraft>>({});
+  const [hasSurfaceDraft, setSurfaceDraft] = createSignal(false);
   const [hasDraftAnswers, setHasDraftAnswers] = createSignal(false);
   const elicitationDrafts = createElicitationDraftManager(setHasDraftAnswers);
   onCleanup(() => elicitationDrafts.clearAll());
@@ -949,6 +950,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   }
 
   wsClient = createWorkspaceWsClient({
+    onSurfaceDirty: setSurfaceDraft,
+    surfaceHostId: hostId,
     ...(initialDesktopHostId ? { desktopTokenHostId: initialDesktopHostId } : {}),
     ...(options.acceptEpoch ? { acceptEpoch: options.acceptEpoch } : {}),
     foreground: foreground(),
@@ -1465,6 +1468,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   });
   const hasVolatileInput = createMemo(
     () =>
+      hasSurfaceDraft() ||
       hasDraftAnswers() ||
       attachmentState.hasEntries() ||
       hasWorkerInput(
@@ -2080,6 +2084,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     updateEndpoint,
     restoredSavedSelection,
     hasVolatileInput,
+    hasSurfaceDraft,
     setViewDirty,
     hasUnsaved: () =>
       hasVolatileInput() ||

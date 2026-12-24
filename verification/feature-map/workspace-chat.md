@@ -30,6 +30,12 @@ For projects that are not loaded, notifications for `untrusted` approval request
 2. On verified macOS Desktop, read the WebRTC warning and start one card via `button[data-html-start]`. Expansion preserves the iframe. **Reload preview** recreates it. **Source** and **Stop preview** remove it.
 3. Starting a third preview stops the first. Offscreen cards stay stopped when they return. Browsers, Windows and Linux Desktop, older main processes, Android, iOS and residual tokens allow source only. Markdown HTML remains inert.
 
+## Interactive surfaces
+
+1. Select `[data-open-surface]` on a `[data-interactive]` card. In `source-only` mode verify that `[data-surface-pane]` shows source with submission disabled.
+2. On supported Desktop, use `[data-surface-start]` and edit a value. Resize across 1059 px and check that the iframe and its contentWindow survive. Switch hosts and check the unsaved warning and stopped frame.
+3. Open `[data-surface-review]` and verify every label and value. Only `[data-surface-submit]` sends. Verify that busy, old, untrusted and supervisor views cannot submit. Reopening a submitted revision requires explicit resubmission.
+
 ## Moving chats
 
 1. After an unfiled chat receives a reply, select **Add to project → New project**. Edit the name suggested from the first line and choose **Create & move**.

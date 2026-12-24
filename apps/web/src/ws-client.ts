@@ -18,6 +18,7 @@ import {
   type HtmlArtifactSummary,
   isClientFrameAllowedForAuthContext,
   isFilePreviewResult,
+  isSurfaceValues,
   LOCAL_WS_TOKEN_HEADER,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   type MaxRepairAttempts,
@@ -42,6 +43,10 @@ import {
   type SharedContextEntryDocName,
   type SharedContextSection,
   type SubscriptionConfig,
+  type SurfaceDraft,
+  type SurfaceDraftReply,
+  type SurfaceDraftRequest,
+  type SurfaceTarget,
   type TaskStatus,
   type ThreadOrigin,
   type ThreadRole,
@@ -49,7 +54,7 @@ import {
   type VerificationReply,
   type VerificationTarget,
 } from "@anyprojects/contracts";
-import { batch, createSignal } from "solid-js";
+import { batch, createSignal, untrack } from "solid-js";
 import { ulid } from "ulid";
 import {
   isLocalPreviewConnection,
@@ -177,6 +182,8 @@ export type EpochClaim =
   | { readonly accepted: false; readonly duplicateOf: string };
 
 export interface WorkspaceWsClientOptions {
+  readonly surfaceHostId?: () => string | null;
+  readonly onSurfaceDirty?: (dirty: boolean) => void;
   readonly acceptEpoch?: (epoch: string) => EpochClaim;
   readonly foreground?: boolean;
   readonly desktopTokenHostId?: string;
@@ -282,6 +289,18 @@ function isServerFrame(value: unknown): value is ServerFrame {
           Array.isArray(f.catalog.ui) &&
           Array.isArray(f.catalog.boundaries)
         : typeof f.path === "string" && (typeof f.content === "string" || f.content === null))
+    );
+  }
+  if (t === "surfaceDraft") {
+    const f = value as Partial<SurfaceDraftReply>;
+    if (typeof f.requestId !== "string" || typeof f.ok !== "boolean") return false;
+    if (!f.ok && "code" in f && f.code !== "CONFLICT") return true;
+    return (
+      "draft" in f &&
+      !!f.draft &&
+      Number.isSafeInteger(f.draft.baseRevision) &&
+      Number.isSafeInteger(f.draft.draftVersion) &&
+      isSurfaceValues(f.draft.values)
     );
   }
   if (t === "htmlArtifact") {
@@ -787,6 +806,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       lastSentSubscriptionSocket === socket &&
       lastSentSubscriptionKey === nextKey;
     if (previous !== projectId) {
+      flushSurfaceDrafts();
       clearHtmlRequests();
       clearResumeVerify();
       forgetPreview(true);
@@ -1018,6 +1038,216 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     authSendFailed();
   }
 
+  const surfaceHost = () => options.surfaceHostId?.() ?? optionsHostId ?? "local";
+  const draftRequests = new Map<string, (reply?: SurfaceDraftReply) => void>();
+  const submissions = new Map<string, (ok: boolean) => void>();
+  const [surfaceVisible, setSurfaceVisible] = createSignal(
+    typeof document === "undefined" || !document.hidden,
+  );
+  const [dirtyDrafts, setDirtyDrafts] = createSignal(
+    new Map<string, ReturnType<typeof createDraft>>(),
+  );
+  function unsavedSurfaceDrafts(threadId: string, surfaceId: string) {
+    const host = surfaceHost();
+    return [...dirtyDrafts().values()].filter(
+      (editor) =>
+        editor.host === host && editor.threadId === threadId && editor.surfaceId === surfaceId,
+    );
+  }
+  function currentSurface(target: SurfaceTarget, host: string) {
+    return (
+      !disposed &&
+      host === surfaceHost() &&
+      foreground &&
+      surfaceVisible() &&
+      status() === "connected" &&
+      workspaceVerified() &&
+      isMobileWorkspaceCurrent() &&
+      (activeProjectId || store.state.projectId) === target.projectId
+    );
+  }
+  function requestDraft(
+    frame: SurfaceDraftRequest,
+    host: string,
+  ): Promise<SurfaceDraftReply | undefined> {
+    if (
+      !currentSurface(frame, host) ||
+      !isClientFrameAllowedForAuthContext(frame, store.state.authContext)
+    )
+      return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      const deadline = AbortSignal.timeout(15000);
+      const cancel = () => finish();
+      function finish(reply?: SurfaceDraftReply) {
+        deadline.removeEventListener("abort", cancel);
+        draftRequests.delete(frame.requestId);
+        resolve(reply);
+      }
+      deadline.addEventListener("abort", cancel, { once: true });
+      draftRequests.set(frame.requestId, finish);
+      try {
+        if (sendFrame(frame)) return;
+      } catch {}
+      cancel();
+    });
+  }
+  function createDraft(key: string, target: SurfaceTarget, host: string, initial: SurfaceDraft) {
+    const { baseRevision } = initial;
+    let version = initial.draftVersion;
+    const [values, setValues] = createSignal(initial.values);
+    const [conflict, setConflict] = createSignal<SurfaceDraft>();
+    const [dirty, setDirty] = createSignal(false);
+    const [failed, setFailed] = createSignal(false);
+    const [sending, setSending] = createSignal(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let saving = false;
+    function markDirty(value: boolean) {
+      if (value === dirty()) return;
+      const next = new Map(untrack(dirtyDrafts));
+      if (value) next.set(key, editor);
+      else if (next.get(key) === editor) next.delete(key);
+      batch(() => {
+        setDirty(value);
+        setDirtyDrafts(next);
+        options.onSurfaceDirty?.(next.size !== 0);
+      });
+    }
+    async function flush() {
+      clearTimeout(timer);
+      timer = undefined;
+      if (!dirty() || saving || conflict() || !currentSurface(target, host)) return;
+      const sent = values();
+      saving = true;
+      const reply = await requestDraft(
+        {
+          ...target,
+          t: "saveSurfaceDraft",
+          requestId: ulid(),
+          baseRevision,
+          expectedDraftVersion: version,
+          values: sent,
+        },
+        host,
+      );
+      saving = false;
+      // 送信 ACK で dirty が先に解除されても、次の編集は保存済みの版から始める。
+      if (reply?.ok) {
+        version = reply.draft.draftVersion;
+        setFailed(false);
+      }
+      if (!dirty()) return;
+      if (!reply?.ok) {
+        if (reply?.code === "CONFLICT") setConflict(reply.draft);
+        else setFailed(true);
+        return;
+      }
+      if (sent === values()) markDirty(false);
+      else if (!timer) void flush();
+    }
+    function edit(next: ElicitationResponseContent) {
+      if (
+        !currentSurface(target, host) ||
+        sending() ||
+        conflict() ||
+        !isSurfaceValues(next) ||
+        !store.isCommandAllowed("SendPrompt")
+      )
+        return;
+      setValues(next);
+      markDirty(true);
+      clearTimeout(timer);
+      timer = setTimeout(() => void flush(), 400);
+    }
+    function discard() {
+      clearTimeout(timer);
+      markDirty(false);
+    }
+    function submit(resubmit: boolean) {
+      if (
+        sending() ||
+        conflict() ||
+        !currentSurface(target, host) ||
+        !store.isCommandAllowed("SendPrompt")
+      )
+        return Promise.resolve(false);
+      const commandId = ulid();
+      const sent = values();
+      setSending(true);
+      return new Promise<boolean>((resolve) => {
+        const finish = (ok: boolean) => {
+          submissions.delete(commandId);
+          if (ok && values() === sent) discard();
+          setSending(false);
+          resolve(ok);
+        };
+        submissions.set(commandId, finish);
+        try {
+          if (
+            sendCommand(
+              {
+                type: "SendPrompt",
+                projectId: target.projectId,
+                threadId: target.threadId,
+                turnId: ulid(),
+                userMessageId: ulid(),
+                text: "",
+                surfaceSubmission: {
+                  surfaceId: target.surfaceId,
+                  revision: baseRevision,
+                  values: sent,
+                  ...(resubmit ? { resubmit: true } : {}),
+                },
+              },
+              commandId,
+            ).sent
+          )
+            return;
+        } catch {}
+        finish(false);
+      });
+    }
+    const editor = {
+      host,
+      threadId: target.threadId,
+      surfaceId: target.surfaceId,
+      moveTo(projectId: string) {
+        target = { ...target, projectId };
+      },
+      baseRevision,
+      values,
+      dirty,
+      failed,
+      conflict,
+      sending,
+      edit,
+      flush,
+      discard,
+      submit,
+    };
+    return editor;
+  }
+  async function openSurfaceDraft(target: SurfaceTarget, revision: number) {
+    const host = surfaceHost();
+    const key = JSON.stringify([host, target.threadId, target.surfaceId, revision]);
+    if (!currentSurface(target, host)) return undefined;
+    const existing = untrack(dirtyDrafts).get(key);
+    if (existing) {
+      // MoveChat 後も同じホスト・スレッド・版の未保存値は移動先で編集を続ける。
+      existing.moveTo(target.projectId);
+      return existing;
+    }
+    const reply = await requestDraft(
+      { ...target, t: "requestSurfaceDraft", requestId: ulid() },
+      host,
+    );
+    if (!currentSurface(target, host) || !reply?.ok || reply.draft.baseRevision !== revision)
+      return undefined;
+    return untrack(dirtyDrafts).get(key) ?? createDraft(key, target, host, reply.draft);
+  }
+  function flushSurfaceDrafts() {
+    for (const draft of untrack(dirtyDrafts).values()) void draft.flush();
+  }
+
   type HtmlReply = Extract<ServerFrame, { t: "htmlArtifact" }>;
   const htmlRequests = new Map<string, (frame?: HtmlReply) => void>();
   const htmlQueue: { start: () => void; cancel: () => void }[] = [];
@@ -1030,7 +1260,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     for (const job of htmlQueue.splice(0)) job.cancel();
     for (const finish of htmlRequests.values()) finish();
   }
-  function requestHtmlArtifact(item: HtmlArtifactSummary): Promise<string> {
+  function requestHtmlArtifact(item: HtmlArtifactSummary) {
+    return requestHtml(item, (reply) => reply.html);
+  }
+  function requestHtmlDocument(item: HtmlArtifactSummary) {
+    return requestHtml(item, (reply) => reply);
+  }
+  function requestHtml<T>(
+    item: HtmlArtifactSummary,
+    select: (reply: Extract<HtmlReply, { ok: true }>) => T,
+  ): Promise<T> {
     const { projectId, threadId, id: artifactId, sha256, byteLength } = item;
     const current = () =>
       !disposed &&
@@ -1063,12 +1302,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           reply.artifact.threadId === threadId &&
           reply.artifact.turnId === item.turnId &&
           reply.artifact.untrusted === item.untrusted &&
+          reply.artifact.surfaceId === item.surfaceId &&
+          reply.artifact.revision === item.revision &&
           reply.artifact.byteLength === byteLength &&
           reply.artifact.sha256 === sha256 &&
           byteLength <= HTML_ARTIFACT_MAX_BYTES &&
           new TextEncoder().encode(reply.html).length === byteLength
         )
-          resolve(reply.html);
+          resolve(select(reply));
         else
           reject(
             new Error(
@@ -1382,6 +1623,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     unavailableAttachmentHttpEndpoints.add(endpointUrl);
   }
   function clearPendingQueries() {
+    for (const finish of draftRequests.values()) finish();
+    for (const finish of submissions.values()) finish(false);
     clearEngineAuth();
     for (const finish of transfers.values()) finish();
     for (const finish of directoryRequests.values()) finish(null);
@@ -1760,6 +2003,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (parsed.t === "command.ack" || parsed.t === "command.error") {
+        submissions.get(parsed.commandId)?.(parsed.t === "command.ack");
         guideRequests.get(parsed.commandId)?.(parsed);
       }
       if (parsed.t === "repositoryDirectory") {
@@ -1777,6 +2021,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "verificationCatalog" || parsed.t === "verificationArtifact") {
         verificationRequests.get(parsed.requestId)?.(parsed);
+        return;
+      }
+      if (parsed.t === "surfaceDraft") {
+        draftRequests.get(parsed.requestId)?.(parsed);
         return;
       }
       if (parsed.t === "htmlArtifact") {
@@ -1888,6 +2136,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           setMobileLastConfirmedAt(Date.now());
         }
       });
+      if (parsed.t === "snapshot") flushSurfaceDrafts();
     };
 
     ws.onerror = () => {
@@ -2136,7 +2385,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   function setForeground(value: boolean): void {
     if (foreground === value) return;
+    if (!value) flushSurfaceDrafts();
     foreground = value;
+    if (value) flushSurfaceDrafts();
     if (!value) {
       clearEngineAuth();
       clearHtmlRequests();
@@ -2181,6 +2432,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   const onVisibilityChange = () => {
     if (typeof document === "undefined") return;
+    if (document.hidden) flushSurfaceDrafts();
+    setSurfaceVisible(!document.hidden);
     setClientPresence(foreground && !document.hidden);
     if (document.hidden) {
       clearResumeVerify();
@@ -2189,7 +2442,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     flushPendingStreams();
     store.flushHiddenBuffer();
-    if (!requireFreshMobileSnapshot) return;
+    if (!requireFreshMobileSnapshot) {
+      flushSurfaceDrafts();
+      return;
+    }
     if (status() === "connected" && socket && socket.readyState === WS_OPEN) {
       setAwaitingMobileSnapshot(true);
       if (pendingResumeRequestId !== null) {
@@ -3340,6 +3596,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function dispose(): void {
+    flushSurfaceDrafts();
     disposed = true;
     disconnect();
     if (typeof document !== "undefined") {
@@ -3400,6 +3657,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     reviewGuides,
     requestVerification,
     requestHtmlArtifact,
+    requestHtmlDocument,
+    openSurfaceDraft,
+    unsavedSurfaceDrafts,
+    flushSurfaceDrafts,
+    surfaceVisible,
     requestFilePreview,
     requestMediaTicket,
     openMediaTransfer,

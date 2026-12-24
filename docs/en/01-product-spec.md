@@ -186,6 +186,12 @@ Each `present_html` result has its own timeline card. It opens in source view wi
 
 Verified macOS Desktop warns that WebRTC and similar channels may transmit data. Only **Show preview** on that card starts execution. Permission does not persist. Browsers, Windows and Linux Desktop, Android, iOS, older main processes, disabled sandboxes and tokens left in the page or base URL restrict the card to source view.
 
+#### Interactive surfaces in chat (#124)
+
+Choose **Open surface** on a `present_interactive` card to open it beside the conversation or full screen on narrow displays. The HTML preview device gate applies. In `source-only` mode you can inspect the source. On supported devices, inspect each surface before choosing **Run surface**. Never enter passwords or other secrets.
+
+Resume a draft in the same conversation. Choose **Review submission**, check all fields and press **Submit** to post a user message to that conversation. **Cancel** returns to editing. For a submitted revision, **Resubmit** opens a new review. Untrusted content, old revisions and supervisor access are read only.
+
 ## User message attachments
 
 New chats and existing Chat, Coordinator and Worker threads accept images and files via picker, drop or paste in the composer. Mobile uses the picker. Each send allows 10 files totaling 50 MiB, up to 15 MiB per image and 20 MiB per general file. Once uploaded, attachments alone can be sent. Show general files and SVG as download chips. Exclude bulk cross-project instructions and side tasks created by slash commands.

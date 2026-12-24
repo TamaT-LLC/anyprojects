@@ -82,9 +82,17 @@ Under Electron, `mcp-bridge` prefers a compatible `node` on PATH (22+ for JS, 24
 
 #### Chat tools and membership changes
 
-An unfiled Chat (`@chats`) receives a dedicated MCP capability for `initialize`, `tools/list` and `tools/call("present_html")` only. Direct calls to other tools return `FORBIDDEN`. A filed Chat also has `list_workers`, `git_summary` and `read_shared_context`. Every request checks the token against current membership.
+An unfiled Chat (`@chats`) receives a dedicated MCP capability for `initialize`, `tools/list`, `tools/call("present_html")` and `tools/call("present_interactive")` only. Direct calls to other tools return `FORBIDDEN`. A filed Chat also has `list_workers`, `git_summary` and `read_shared_context`. Every request checks the token against current membership.
 
 `present_html({ title, html })` accepts 1–160 normalized title characters and non-empty UTF-8 HTML up to 256 KiB. Limits are four cards per turn and 20 MiB per thread. Coordinator, Chat and Worker can present HTML, including read-only Workers. Review Workers cannot list or call the tool. Untrusted turns set `untrusted: true`. Input summaries contain only title and size. The result contains `{ artifactId, title, byteLength }`.
+
+`present_interactive({ surfaceId?, title, html, fieldsJson })` uses the same roles, active-turn requirement and title limit. Both tools share HTML counts and byte limits. The result adds `surfaceId` (generated if omitted) and `revision`. IDs contain 1–128 characters from `[A-Za-z0-9._:-]`. Encode an `ElicitationFormSchema` in `fieldsJson` with up to 64 KiB of UTF-8 and 32 fields. Secret fields are rejected.
+
+Restore input from `detail.values` and `detail.readOnly` on the `anyprojects:state` event. Pass all current values to `window.anyprojects.draft(values)`. Omit keys for blank or unset optional fields. Never pass `null` or `NaN`. Call `window.anyprojects.requestSubmit()` to request review in the parent. Only explicit confirmation sends `SendPrompt.surfaceSubmission` with `{ surfaceId, revision, values, resubmit? }`. The server checks the latest revision, trust, explicit resubmission and all values, then builds the prompt from stored labels and validated values.
+
+Each complete `postMessage` v1 message is limited to 64 KiB. Reserving up to 119 bytes for the `state` envelope leaves 65,417 UTF-8 bytes for the JSON representation of `values` across input, saves, defaults and revision carryover. The parent reports restoration failures and requests pending input from the child before review or closure. It distinguishes a frame that is starting or unresponsive from invalid input. An explicit restart restores the last valid values.
+
+An `untrusted` surface is always read-only. Even for trusted surfaces, the server blocks saving and submitting while the latest turn is `untrusted`, including on Coordinator threads. This restriction ends when a trusted turn becomes the latest turn. Switching between read-only and editable access stops the child. When editing becomes available, the parent reloads the draft and waits for the user to start the surface. A running turn, pending permission or synchronous elicitation blocks submission with `THREAD_BUSY` without interruption or queueing. A surface submission to a Coordinator leaves pending Inbox notifications for the next normal delivery and excludes them from its prompt.
 
 Revoke the token on move and start the next turn in a new ACP session. Reconstruct only messages and tools from `chat_context_start` onward. Exclude previous titles and interruption reasons on departure. The conversation ID retains its folder and files.
 

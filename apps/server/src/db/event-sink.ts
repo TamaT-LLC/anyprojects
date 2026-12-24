@@ -518,8 +518,8 @@ export class EventSink {
     );
 
     this.stmtInsertHtmlArtifact = w.prepare(
-      `INSERT INTO html_artifacts (id,project_id,thread_id,turn_id,title,byte_length,sha256,untrusted,ordinal,created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?)
+      `INSERT INTO html_artifacts (id,project_id,thread_id,turn_id,title,byte_length,sha256,untrusted,ordinal,created_at,kind,surface_id,revision,submitted_revision)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id, thread_id=excluded.thread_id,
          turn_id=excluded.turn_id, title=excluded.title, byte_length=excluded.byte_length,
          sha256=excluded.sha256, untrusted=excluded.untrusted, ordinal=excluded.ordinal, created_at=excluded.created_at`,
@@ -1459,6 +1459,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           this.db.writer
             .prepare("UPDATE html_artifacts SET project_id=? WHERE thread_id=?")
             .run(event.projectId, threadId);
+          this.db.writer
+            .prepare("UPDATE surface_drafts SET project_id=? WHERE thread_id=?")
+            .run(event.projectId, threadId);
           this.stmtMoveMediaArtifactsProject.run(
             event.projectId === CHAT_SCOPE ? null : event.projectId,
             threadId,
@@ -1530,7 +1533,21 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
 
       case "TurnRequested": {
-        const { turn } = event.payload;
+        const { turn, surfaceSubmission } = event.payload;
+        if (surfaceSubmission) {
+          const { surfaceId, revision } = surfaceSubmission;
+          this.db.writer
+            .prepare(
+              "UPDATE html_artifacts SET submitted_revision=? WHERE thread_id=? AND surface_id=?",
+            )
+            .run(revision, turn.threadId, surfaceId);
+          const surface = this.db.latestSurface({
+            threadId: turn.threadId,
+            projectId: event.projectId,
+            surfaceId,
+          });
+          if (surface) ops.push({ op: "htmlArtifact.presented", item: surface.item });
+        }
         this.stmtInsertTurn.run(
           turn.id,
           turn.threadId,
@@ -1717,6 +1734,10 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           Number(item.untrusted),
           item.ordinal,
           item.createdAt,
+          item.kind === "interactive" ? "interactive" : "html",
+          item.surfaceId ?? null,
+          item.revision ?? null,
+          item.submittedRevision ?? null,
         );
         ops.push({ op: "htmlArtifact.presented", item });
         break;

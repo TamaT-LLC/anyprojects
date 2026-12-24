@@ -1,3 +1,78 @@
+.ap-chat-stage {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.ap-surface-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 46%;
+  min-width: 0;
+  padding: 16px;
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  overflow: auto;
+  font-size: 13px;
+  overscroll-behavior: contain;
+}
+.ap-surface-pane > header,
+.ap-surface-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ap-surface-pane > header strong {
+  flex: 1;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.ap-surface-actions span,
+.ap-surface-pane p {
+  color: var(--muted);
+  line-height: 1.6;
+}
+.ap-surface-pane :disabled {
+  opacity: 0.55;
+}
+.ap-surface-pane iframe {
+  width: 100%;
+  flex: 1 0 auto;
+  border: none;
+  border-radius: 10px;
+  background: white;
+}
+.ap-surface-pane pre {
+  padding: 14px;
+  background: #09090b;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 10px;
+}
+.ap-surface-values {
+  overflow-wrap: anywhere;
+}
+.ap-surface-values dt {
+  font-weight: 600;
+}
+.ap-surface-values dd {
+  margin: 4px 0 14px;
+  padding: 8px;
+  background: var(--panel);
+  white-space: pre-wrap;
+}
+@media (max-width: 1059px) {
+  .ap-surface-pane {
+    position: fixed;
+    inset: 0;
+    z-index: 48;
+    width: auto;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  }
+}
+
 .ap-html-slot {
   margin: 0.75rem 0;
 }

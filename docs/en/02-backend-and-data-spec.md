@@ -667,6 +667,10 @@ Preserve and serve Worker media and independent verification screenshots and rec
 
 DB v18 stores `id`, `project_id`, `thread_id`, `turn_id`, `ordinal`, `title`, `byte_length`, `sha256`, `untrusted`, `created_at` in `html_artifacts`. `HtmlArtifactPresented` v1 records metadata only. History, replay and `/fork` restore order and metadata. `MoveChat` updates `project_id` in the same transaction, using `@chats` for unfiled chats. Thread and turn deletion cascade through foreign keys.
 
+DB v19 adds `kind` (existing rows default to `html`), `surface_id`, `revision`, `schema_json` and `submitted_revision` via `ensureColumns`. A partial unique index covers thread, surface and revision when the surface ID is present. Revision assignment, shared limits, schema storage and draft migration share a transaction.
+
+`surface_drafts` uses `(thread_id, surface_id)` as its primary key. Insert with expected version zero. Updates must match both `base_revision` and `draft_version`. A conflict returns `CONFLICT` and the latest draft. Carry only values matching the ID, type and all new constraints, then apply valid defaults. `MoveChat` updates both tables. Events and snapshots exclude HTML, schemas and drafts. The confirmed message follows the usual `MessageStarted` path. `TurnRequested.surfaceSubmission` restores submission status using only the surface ID and revision.
+
 The body lives at `<dataDir>/html-artifacts/<first two digits>/<sha256>` with directory mode `0700` and file mode `0600`. A per-hash lock covers the temporary write, sync, rename and DB commit. Reads reject links and verify length and SHA-256. The five-minute attachment collector checks references under the lock and removes orphaned bodies and temporary files at least an hour old.
 
 ## Prompt attachments and collection

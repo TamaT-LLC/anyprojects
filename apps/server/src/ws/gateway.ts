@@ -40,6 +40,9 @@ import {
   isHidden,
   isMediaTicketTarget,
   isPermissionMode,
+  isSurfaceId,
+  isSurfaceSubmission,
+  isSurfaceValues,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
   LOCAL_WS_TOKEN_QUERY_PARAM,
@@ -499,6 +502,19 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
     );
   }
   switch (payload.type) {
+    case "SendPrompt":
+      if (payload.surfaceSubmission === undefined) break;
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.threadId) ||
+        !isNonEmptyString(payload.userMessageId) ||
+        typeof payload.text !== "string" ||
+        (payload.turnId !== undefined && !isNonEmptyString(payload.turnId)) ||
+        !isSurfaceSubmission(payload.surfaceSubmission) ||
+        payload.attachments !== undefined
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid SendPrompt command");
+      break;
     case "GenerateReviewGuide":
       if (
         !isNonEmptyString(payload.projectId) ||
@@ -1372,6 +1388,22 @@ function isClientFrame(value: unknown): value is ClientFrame {
     return (
       (obj.requestId === undefined || isValidMediaRequestId(obj.requestId)) &&
       (excludeArchived === undefined || typeof excludeArchived === "boolean")
+    );
+  }
+  if (obj.t === "requestSurfaceDraft" || obj.t === "saveSurfaceDraft") {
+    const f = value as Record<string, unknown>;
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      isSurfaceId(f["surfaceId"]) &&
+      ["projectId", "threadId"].every(
+        (k) => typeof f[k] === "string" && f[k].length > 0 && f[k].length <= 256,
+      ) &&
+      (obj.t === "requestSurfaceDraft" ||
+        (Number.isSafeInteger(f["baseRevision"]) &&
+          Number(f["baseRevision"]) > 0 &&
+          Number.isSafeInteger(f["expectedDraftVersion"]) &&
+          Number(f["expectedDraftVersion"]) >= 0 &&
+          isSurfaceValues(f["values"])))
     );
   }
   if (obj.t === "requestHtmlArtifact") {
@@ -3273,6 +3305,13 @@ export class WsGateway {
           code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
           message: `Command ${parsed.payload.type} is not allowed for remote scope "${client.authContext.scope}"`,
         });
+      } else if (parsed.t === "saveSurfaceDraft") {
+        this.sendFrame(client.ws, {
+          t: "surfaceDraft",
+          requestId: parsed.requestId,
+          ok: false,
+          code: "FORBIDDEN",
+        });
       } else if (parsed.t === "attachment") {
         this.sendFrame(client.ws, {
           t: "attachment.result",
@@ -3343,6 +3382,30 @@ export class WsGateway {
       case "requestBody":
         this.handleRequestBody(client, parsed.mid);
         break;
+      case "requestSurfaceDraft":
+      case "saveSurfaceDraft": {
+        const { projectId, threadId, requestId } = parsed;
+        const failure = { t: "surfaceDraft", requestId, ok: false } as const;
+        const thread = this.commandQueue.getState().threads[threadId];
+        if (
+          !client.subscribed ||
+          client.projectId !== projectId ||
+          thread?.projectId !== projectId ||
+          !this.clients.has(client.ws) ||
+          !this.isClientStillAuthorized(client) ||
+          this.hiddenThread(threadId)
+        ) {
+          this.sendFrame(client.ws, { ...failure, code: "NOT_FOUND" });
+        } else if (
+          parsed.t === "saveSurfaceDraft" &&
+          this.commandQueue.getLatestTurnForThread(threadId)?.trustLevel === "untrusted"
+        ) {
+          this.sendFrame(client.ws, { ...failure, code: "FORBIDDEN" });
+        } else {
+          this.sendFrame(client.ws, this.mainDb.surfaceDraft(parsed));
+        }
+        break;
+      }
       case "requestHtmlArtifact":
         void this.handleHtmlArtifact(client, parsed);
         break;
@@ -3968,8 +4031,18 @@ export class WsGateway {
           client.pendingHtmlReads--;
         });
         // 読み取り中の MoveChat、購読変更、端末失効も反映する。
-        if (lookup()?.sha256 === artifact.sha256) {
-          this.sendFrame(client.ws, { t: "htmlArtifact", requestId, ok: true, artifact, html });
+        const current = lookup();
+        if (current?.sha256 === artifact.sha256) {
+          const schema =
+            current.kind === "interactive" ? this.mainDb.readSurfaceSchema(artifactId) : undefined;
+          this.sendFrame(client.ws, {
+            t: "htmlArtifact",
+            requestId,
+            ok: true,
+            artifact: current,
+            html,
+            ...(schema ? { schema } : {}),
+          });
           return;
         }
       }
@@ -4342,6 +4415,13 @@ export class WsGateway {
           );
         }
         result = await this.resolveElicitationHandler(commandId, payload, client.authContext);
+      } else if (payload.type === "SendPrompt" && payload.surfaceSubmission) {
+        // 実行中の Coordinator を中断・キュー投入せず、直列化された判定時にも同期待ちを検査する。
+        const { threadId } = payload;
+        result = await this.commandQueue.enqueueClientCommand(commandId, payload, () => {
+          if (this.commandQueue.hasPendingSyncElicitationForThread(threadId))
+            throw new OrchestratorError("THREAD_BUSY", "この会話は回答待ちです");
+        });
       } else if (
         payload.type === "SendPrompt" &&
         this.coordinatorPromptHandler &&

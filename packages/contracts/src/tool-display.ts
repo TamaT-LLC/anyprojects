@@ -215,8 +215,9 @@ interface ToolDisplaySource {
   readonly mcpServer?: string | undefined;
 }
 
-const HTML_TOOL = /^(?:mcp__anyprojects__|anyprojects[./:])?present_html$/;
-const HTML_TITLE = /^(?:mcp__anyprojects__|anyprojects[./:]\s*)?present_html(?:$|[\s(:{])/;
+const HTML_TOOL = /^(?:mcp__anyprojects__|anyprojects[./:])?present_(?:html|interactive)$/;
+const HTML_TITLE =
+  /^(?:mcp__anyprojects__|anyprojects[./:]\s*)?present_(?:html|interactive)(?:$|[\s(:{])/;
 const MCP_TOOL_KEYS = ["tool", "name", "ToolName", "toolName"];
 const MCP_SERVER_KEYS = ["ServerName", "serverName", "server_name", "server", "mcpServer"];
 const MCP_ARGUMENT_KEYS = ["arguments", "Arguments", "args", "input"];
@@ -288,18 +289,35 @@ export function htmlToolDisplay(
   if (typeof html !== "string" && !named && !conflictingTitle && !HTML_TOOL.test(rawName))
     return null;
 
-  const fields = Object.entries(args).filter(([key]) => key !== "html" && key !== "title");
+  const internalSummary = !rawName && server === "anyprojects" && wrapper.every(isHtmlWrapperField);
+  const interactive =
+    (internalSummary && typeof args["fieldsJson"] === "string") ||
+    (named &&
+      (rawName === "call_mcp_tool"
+        ? wrapper.some(
+            ([key, value]) =>
+              MCP_TOOL_KEYS.includes(key) && String(value).endsWith("present_interactive"),
+          )
+        : /present_interactive(?:$|[\s(:{])/.test(
+            rawName && rawName !== "unknown" && rawName !== "tool" ? rawName : rawTitle,
+          )));
+  const fields = Object.entries(args).filter(
+    ([key]) => key !== "html" && key !== "title" && !(interactive && key === "fieldsJson"),
+  );
   const title = normalizeHtmlArtifactTitle(args["title"]) || "HTML";
   const summary =
     typeof html === "string" ? `${title} (${new TextEncoder().encode(html).length} B)` : title;
   // 名前なしで内蔵サーバーの要約だけを作る場合も、重複するラッパー表記を除く。
   // 追加の引数があれば、タイトルとサイズだけに短縮してはいけない。
   if (
-    (named || (!rawName && server === "anyprojects")) &&
-    fields.length === 0 &&
+    (named || internalSummary) &&
+    fields.every(([key]) => interactive && key === "surfaceId") &&
     wrapper.every(isHtmlWrapperField)
   ) {
-    return { toolName: named ? "present_html" : "unknown", inputSummary: summary };
+    return {
+      toolName: named ? (interactive ? "present_interactive" : "present_html") : "unknown",
+      inputSummary: summary,
+    };
   }
 
   const redactBody = htmlBodyRedactor(typeof html === "string" ? html : "");
@@ -316,7 +334,7 @@ export function htmlToolDisplay(
   }
 
   // 例: Edit の表示タイトルだけが present_html でも、実際の操作とパスを先頭に出す。
-  if (typeof html !== "string") {
+  if (typeof html !== "string" && !interactive) {
     const input = typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput);
     return {
       toolName,

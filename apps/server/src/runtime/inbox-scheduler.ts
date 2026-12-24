@@ -206,6 +206,15 @@ export class InboxScheduler {
     payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
   ): Promise<ExecutedCommandResult> {
     const { projectId, threadId } = payload;
+    if (payload.surfaceSubmission) {
+      if (
+        this.commandQueue.getActiveTurnForThread(threadId) ||
+        this.commandQueue.getState().threads[threadId]?.status === "awaiting_permission" ||
+        this.commandQueue.hasPendingSyncElicitationForThread(threadId)
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Coordinator は実行中です");
+      return this.commandQueue.enqueueClientCommand(commandId, payload);
+    }
     this.clearDebounceTimer(threadId);
 
     const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);
@@ -448,6 +457,13 @@ export class InboxScheduler {
           if (hidden) this.clearDebounceTimer(thread.id);
           else this.scheduleOrEvaluateCoordinator(event.projectId, thread.id);
         }
+      } else if (
+        event.eventType === "TurnRequested" &&
+        event.payload.surfaceSubmission &&
+        result.state.threads[event.payload.turn.threadId]?.role === "coordinator"
+      ) {
+        // 操作画面は Inbox を配送しない。未配送の通知を発話に差し込まず、通常の次回配送に残す。
+        this.schedulerManagedTurns.add(event.payload.turn.id);
       } else if (event.eventType === "InboxItemEnqueued") {
         const { item } = event.payload;
         if (item.wakes) {

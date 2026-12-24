@@ -375,7 +375,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
   }
 
-  it("未所属 Chat に注入したブリッジでは present_html のみ列挙・実行できる", async () => {
+  it("未所属 Chat に注入したブリッジでは present_html と present_interactive のみ列挙・実行できる", async () => {
     const { server, sockPath, udsMcpServer } = await setupProject();
     const grants = vi.spyOn(udsMcpServer, "issueCapabilityToken");
     await server.commandQueue.enqueueClientCommand(randomUUID(), {
@@ -399,6 +399,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect((await bridge.request("initialize")).result).toBeDefined();
     expect((await bridge.request("tools/list")).result?.tools).toEqual([
       expect.objectContaining({ name: "present_html" }),
+      expect.objectContaining({ name: "present_interactive" }),
     ]);
     for (const name of new Set([
       ...COORDINATOR_TOOL_NAMES,
@@ -406,7 +407,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       "submit_review",
       "other_server",
     ])) {
-      if (name === "present_html") continue;
+      if (name === "present_html" || name === "present_interactive") continue;
       expect((await bridge.callTool(name)).raw.error?.code).toBe(-32004);
     }
     const result = await bridge.callTool("present_html", {
@@ -418,6 +419,15 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       byteLength: 21,
       artifactId: expect.any(String),
     });
+    expect(
+      (
+        await bridge.callTool("present_interactive", {
+          title: "Plan",
+          html: "<p>private source</p>",
+          fieldsJson: JSON.stringify({ type: "object", properties: { x: { type: "string" } } }),
+        })
+      ).payload,
+    ).toMatchObject({ surfaceId: expect.any(String), revision: 1 });
     expect(JSON.stringify(new EventSink(server.mainDb).readUpcastedEvents(null))).not.toContain(
       "private source",
     );

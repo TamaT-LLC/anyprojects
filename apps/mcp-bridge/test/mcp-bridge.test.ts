@@ -296,9 +296,10 @@ describe("MCP tool catalog", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(22);
+    expect(coordTools).toHaveLength(23);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "present_html",
+      "present_interactive",
       "spawn_worker",
       "fork_arena",
       "list_workers",
@@ -322,7 +323,7 @@ describe("MCP tool catalog", () => {
       "run_integration_train",
     ]);
 
-    expect(workerTools).toHaveLength(7);
+    expect(workerTools).toHaveLength(8);
     expect(WORKER_TOOL_NAMES).toEqual([
       "finish",
       "checkpoint",
@@ -331,6 +332,7 @@ describe("MCP tool catalog", () => {
       "propose_context_update",
       "attach_artifact",
       "present_html",
+      "present_interactive",
     ]);
 
     for (const tool of [...coordTools, ...workerTools]) {
@@ -352,18 +354,24 @@ describe("MCP tool catalog", () => {
     expect(getServerInstructionsForRole("chat")).toContain("Chat workspace");
     expect(getToolsForRole("chat").map((t) => t.name)).toEqual([
       "present_html",
+      "present_interactive",
       "list_workers",
       "git_summary",
       "read_shared_context",
     ]);
-    expect(getToolsForRole("unfiled_chat").map((t) => t.name)).toEqual(["present_html"]);
+    expect(getToolsForRole("unfiled_chat").map((t) => t.name)).toEqual([
+      "present_html",
+      "present_interactive",
+    ]);
     for (const name of [
       ...COORDINATOR_TOOL_NAMES,
       ...WORKER_TOOL_NAMES,
       "submit_review",
       "external",
     ]) {
-      expect(isToolAllowedForRole("unfiled_chat", name)).toBe(name === "present_html");
+      expect(isToolAllowedForRole("unfiled_chat", name)).toBe(
+        name === "present_html" || name === "present_interactive",
+      );
     }
     expect(isToolAllowedForRole("worker", "present_html", "review")).toBe(false);
     expect(isToolAllowedForRole("worker", "present_html", "explore")).toBe(true);
@@ -401,7 +409,10 @@ describe("MCP tool catalog", () => {
     // Review workers receive read-only inspection tools + submit_review without attach_artifact.
     const reviewTools = getToolsForRole("review");
     const expectedReviewToolNames = [
-      ...WORKER_TOOL_NAMES.filter((name) => name !== "attach_artifact" && name !== "present_html"),
+      ...WORKER_TOOL_NAMES.filter(
+        (name) =>
+          name !== "attach_artifact" && name !== "present_html" && name !== "present_interactive",
+      ),
       "list_files",
       "search_files",
       "git_summary",
@@ -658,7 +669,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     });
     const workerListReply = await workerClient.nextReply();
     const workerTools = workerListReply.result?.["tools"] as Array<{ name: string }>;
-    expect(workerTools).toHaveLength(7);
+    expect(workerTools).toHaveLength(8);
     expect(workerTools.map((t) => t.name)).toEqual(WORKER_TOOL_NAMES);
 
     workerClient.sendRaw({

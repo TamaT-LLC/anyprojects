@@ -4,6 +4,7 @@ import {
   type ChatDestination,
   canDaemonAcceptNewTurns,
   type EngineId,
+  type HtmlArtifactSummary,
   newConversation,
   type PermissionDecision,
   type SharedContextSection,
@@ -31,6 +32,7 @@ import {
 import type { ResolveElicitationDockInput } from "./components/ElicitationPromptDock.js";
 import { EngineUsagePopover } from "./components/EngineUsagePopover.js";
 import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
+import { InteractiveSurface } from "./components/InteractiveSurface.js";
 import {
   canApproveAndEnableAutoTrusted,
   canApproveAndEnableAutoWorktree,
@@ -672,6 +674,28 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     projectThreads().find((thread) => thread.role === "coordinator"),
   );
 
+  const [surfaceId, setSurfaceId] = createSignal<string>();
+  createEffect(
+    on(
+      () => [
+        store.state.selectedThreadId,
+        store.state.composingChat,
+        store.state.projectId,
+        props.runtime.hostId(),
+        store.state.selectedArenaId,
+      ],
+      () => setSurfaceId(undefined),
+    ),
+  );
+  const surface = () => {
+    const item = store.state.items[surfaceId() ?? ""];
+    return item?.kind === "interactive" &&
+      item.threadId === store.state.selectedThreadId &&
+      item.projectId === store.state.projectId
+      ? item
+      : undefined;
+  };
+
   const selectedThread = createMemo(() => {
     const tid = store.state.selectedThreadId;
     return tid ? store.state.threads[tid] : undefined;
@@ -788,11 +812,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       props.runtime.setViewDirty(hasAnyUnsavedDraft());
       return;
     }
-    const dirty = shouldReportDesktopUnsavedDrafts({
-      hasAnyUnsavedDraft: hasAnyUnsavedDraft(),
-      hasPendingAttachments: hasPendingAttachments(),
-      draftsPersistedToDurableStorage: desktopDraftsPersisted(),
-    });
+    const dirty =
+      props.runtime.hasSurfaceDraft() ||
+      shouldReportDesktopUnsavedDrafts({
+        hasAnyUnsavedDraft: hasAnyUnsavedDraft(),
+        hasPendingAttachments: hasPendingAttachments(),
+        draftsPersistedToDurableStorage: desktopDraftsPersisted(),
+      });
     if (lastReportedUnsavedDraftState === dirty) {
       return;
     }
@@ -2375,124 +2401,138 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               <Show
                 when={selectedArena()}
                 fallback={
-                  <ChatTimeline
-                    requestHtmlArtifact={wsClient.requestHtmlArtifact}
-                    attachmentState={props.runtime.drafts.attachmentState}
-                    elicitationDrafts={props.runtime.drafts.elicitationDrafts}
-                    modelHistory={modelHistory}
-                    commandCatalog={commandCatalog}
-                    switchingModel={isSwitchingModel()}
-                    activity={activity()}
-                    onOpenPanel={openPanel}
-                    onOpenUsage={openUsagePopover}
-                    engineUsage={store.state.engineUsage}
-                    onSelectArena={handleSelectArena}
-                    onOpenDiff={openThreadDiff}
-                    startingComparison={startingComparison()}
-                    showApprovalNotice={(!mobileBridge || isWorkspaceCurrent()) && !panels.right()}
-                    onReconnect={reconnectWorkspace}
-                    projectCount={projectsList().length}
-                    worktreePath={selectedWorktree()?.worktreePath}
-                    subscriptionsById={store.state.subscriptions}
-                    canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
-                    onResolvePermission={handleResolvePermission}
-                    onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
-                    onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
-                    worktreeBranch={selectedWorktree()?.branchName ?? undefined}
-                    thread={composerThread()}
-                    newChat={store.state.composingChat}
-                    startingChat={startingChat()}
-                    projectName={activeProject()?.name}
-                    threads={store.state.threads}
-                    activeTurn={activeTurn()}
-                    itemIds={activeTimelineIds()}
-                    items={store.state.items}
-                    timelineVersion={store.timelineVersion()}
-                    historyLoading={activeHistoryLoading()}
-                    pendingMessageIds={pendingMessageIds()}
-                    safeMode={store.state.safeMode}
-                    engineCircuits={store.state.engineCircuits}
-                    circuitNowMs={store.circuitNowMs()}
-                    autonomousPaused={store.state.autonomousPaused}
-                    autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-                    autonomousPauseReason={store.state.autonomousPauseReason}
-                    coordinatorViolations={store.state.coordinatorViolations}
-                    onDismissCoordinatorViolation={(id) => store.dismissCoordinatorViolation(id)}
-                    lastError={store.state.lastError}
-                    isConnected={isWorkspaceCurrent()}
-                    mobileSyncNotice={mobileSyncNotice()}
-                    focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
-                    onComposerFocused={() => setFocusThreadId(undefined)}
-                    hasProjectGoal={!!projectContext().docs.goal?.sections.length}
-                    loadingProject={
-                      !!store.state.projectId &&
-                      store.state.loadedProjectId !== store.state.projectId
-                    }
-                    repositories={projectFolders()}
-                    resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
-                    onPreviewFile={canPreviewFile() ? setPreviewTarget : undefined}
-                    onOpenTour={openTour}
-                    onRequestCreateProject={requestNewProject}
-                    draft={currentThreadDraft()}
-                    onDraftChange={handleDraftChange}
-                    modelDraftsByKey={modelDraftsByKey()}
-                    onModelDraftChange={(key, next) => {
-                      setModelDraftsByKey((prev) => {
-                        if (next === null) {
-                          if (!(key in prev)) {
-                            return prev;
+                  <div class="ap-chat-stage">
+                    <ChatTimeline
+                      openSurface={setSurfaceId}
+                      requestHtmlArtifact={wsClient.requestHtmlArtifact}
+                      attachmentState={props.runtime.drafts.attachmentState}
+                      elicitationDrafts={props.runtime.drafts.elicitationDrafts}
+                      modelHistory={modelHistory}
+                      commandCatalog={commandCatalog}
+                      switchingModel={isSwitchingModel()}
+                      activity={activity()}
+                      onOpenPanel={openPanel}
+                      onOpenUsage={openUsagePopover}
+                      engineUsage={store.state.engineUsage}
+                      onSelectArena={handleSelectArena}
+                      onOpenDiff={openThreadDiff}
+                      startingComparison={startingComparison()}
+                      showApprovalNotice={
+                        (!mobileBridge || isWorkspaceCurrent()) && !panels.right()
+                      }
+                      onReconnect={reconnectWorkspace}
+                      projectCount={projectsList().length}
+                      worktreePath={selectedWorktree()?.worktreePath}
+                      subscriptionsById={store.state.subscriptions}
+                      canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
+                      onResolvePermission={handleResolvePermission}
+                      onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+                      onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
+                      worktreeBranch={selectedWorktree()?.branchName ?? undefined}
+                      thread={composerThread()}
+                      newChat={store.state.composingChat}
+                      startingChat={startingChat()}
+                      projectName={activeProject()?.name}
+                      threads={store.state.threads}
+                      activeTurn={activeTurn()}
+                      itemIds={activeTimelineIds()}
+                      items={store.state.items}
+                      timelineVersion={store.timelineVersion()}
+                      historyLoading={activeHistoryLoading()}
+                      pendingMessageIds={pendingMessageIds()}
+                      safeMode={store.state.safeMode}
+                      engineCircuits={store.state.engineCircuits}
+                      circuitNowMs={store.circuitNowMs()}
+                      autonomousPaused={store.state.autonomousPaused}
+                      autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+                      autonomousPauseReason={store.state.autonomousPauseReason}
+                      coordinatorViolations={store.state.coordinatorViolations}
+                      onDismissCoordinatorViolation={(id) => store.dismissCoordinatorViolation(id)}
+                      lastError={store.state.lastError}
+                      isConnected={isWorkspaceCurrent()}
+                      mobileSyncNotice={mobileSyncNotice()}
+                      focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
+                      onComposerFocused={() => setFocusThreadId(undefined)}
+                      hasProjectGoal={!!projectContext().docs.goal?.sections.length}
+                      loadingProject={
+                        !!store.state.projectId &&
+                        store.state.loadedProjectId !== store.state.projectId
+                      }
+                      repositories={projectFolders()}
+                      resolveFileReferenceUrl={(file) => githubFileResolver()(file)}
+                      onPreviewFile={canPreviewFile() ? setPreviewTarget : undefined}
+                      onOpenTour={openTour}
+                      onRequestCreateProject={requestNewProject}
+                      draft={currentThreadDraft()}
+                      onDraftChange={handleDraftChange}
+                      modelDraftsByKey={modelDraftsByKey()}
+                      onModelDraftChange={(key, next) => {
+                        setModelDraftsByKey((prev) => {
+                          if (next === null) {
+                            if (!(key in prev)) {
+                              return prev;
+                            }
+                            const copy = { ...prev };
+                            delete copy[key];
+                            return copy;
                           }
-                          const copy = { ...prev };
-                          delete copy[key];
-                          return copy;
-                        }
-                        return { ...prev, [key]: next };
-                      });
-                    }}
-                    appliedConfigByKey={appliedConfigByKey()}
-                    onAppliedConfigChange={(key, next) => {
-                      setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
-                      const engine = composerThread()?.preferredEngine;
-                      if (engine && next.model)
-                        setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
-                    }}
-                    onSendPrompt={handleSendPrompt}
-                    transfer={wsClient?.transferAttachment}
-                    uploadThreadId={uploadThreadId()}
-                    onPendingAttachmentsChange={setHasPendingAttachments}
-                    onBtwRequested={handleBtwRequested}
-                    onForkThread={handleForkThread}
-                    onStartArena={handleStartArena}
-                    onCancelTurn={handleCancelTurn}
-                    onSwitchEngine={handleSwitchEngine}
-                    project={activeProject()}
-                    canUpdateProjectSettings={store.isCommandAllowed("UpdateProjectSettings")}
-                    canUpdateThreadPermissionMode={store.isCommandAllowed(
-                      "UpdateThreadPermissionMode",
-                    )}
-                    onUpdateProjectSettings={handleUpdateProjectSettings}
-                    onUpdateThreadPermissionMode={(threadId, permissionMode) => {
-                      const projectId = store.state.projectId;
-                      if (projectId && threadId === store.state.selectedThreadId)
-                        wsClient?.updateThreadPermissionMode({
-                          projectId,
-                          threadId,
-                          permissionMode,
+                          return { ...prev, [key]: next };
                         });
-                    }}
-                    onSelectThread={handleSelectThread}
-                    onResumeAutonomousLoop={handleResumeAutonomousLoop}
-                    onDismissError={() => store.clearError()}
-                    canControlThread={canControlThread()}
-                    composerBlockedReason={composerBlockedReason()}
-                    mediaArtifacts={store.state.mediaArtifacts}
-                    mediaDeliveryMode={store.state.mediaDeliveryMode}
-                    mediaSession={mediaSession}
-                    elicitations={allElicitations()}
-                    authContext={authContext()}
-                    isSubmittingElicitation={isSubmittingElicitation()}
-                    onResolveElicitation={handleResolveElicitation}
-                  />
+                      }}
+                      appliedConfigByKey={appliedConfigByKey()}
+                      onAppliedConfigChange={(key, next) => {
+                        setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
+                        const engine = composerThread()?.preferredEngine;
+                        if (engine && next.model)
+                          setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
+                      }}
+                      onSendPrompt={handleSendPrompt}
+                      transfer={wsClient?.transferAttachment}
+                      uploadThreadId={uploadThreadId()}
+                      onPendingAttachmentsChange={setHasPendingAttachments}
+                      onBtwRequested={handleBtwRequested}
+                      onForkThread={handleForkThread}
+                      onStartArena={handleStartArena}
+                      onCancelTurn={handleCancelTurn}
+                      onSwitchEngine={handleSwitchEngine}
+                      project={activeProject()}
+                      canUpdateProjectSettings={store.isCommandAllowed("UpdateProjectSettings")}
+                      canUpdateThreadPermissionMode={store.isCommandAllowed(
+                        "UpdateThreadPermissionMode",
+                      )}
+                      onUpdateProjectSettings={handleUpdateProjectSettings}
+                      onUpdateThreadPermissionMode={(threadId, permissionMode) => {
+                        const projectId = store.state.projectId;
+                        if (projectId && threadId === store.state.selectedThreadId)
+                          wsClient?.updateThreadPermissionMode({
+                            projectId,
+                            threadId,
+                            permissionMode,
+                          });
+                      }}
+                      onSelectThread={handleSelectThread}
+                      onResumeAutonomousLoop={handleResumeAutonomousLoop}
+                      onDismissError={() => store.clearError()}
+                      canControlThread={canControlThread()}
+                      composerBlockedReason={composerBlockedReason()}
+                      mediaArtifacts={store.state.mediaArtifacts}
+                      mediaDeliveryMode={store.state.mediaDeliveryMode}
+                      mediaSession={mediaSession}
+                      elicitations={allElicitations()}
+                      authContext={authContext()}
+                      isSubmittingElicitation={isSubmittingElicitation()}
+                      onResolveElicitation={handleResolveElicitation}
+                    />
+                    <Show when={surface()?.id} keyed>
+                      {(id) => (
+                        <InteractiveSurface
+                          runtime={props.runtime}
+                          artifact={store.state.items[id] as HtmlArtifactSummary}
+                          close={() => setSurfaceId(undefined)}
+                        />
+                      )}
+                    </Show>
+                  </div>
                 }
               >
                 {(arena) => (

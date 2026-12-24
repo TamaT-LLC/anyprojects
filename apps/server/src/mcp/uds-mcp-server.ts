@@ -17,6 +17,7 @@ import {
   type InboxNotificationPointer,
   inferModelFamily,
   isAvailabilityErrorKind,
+  isSurfaceId,
   isWindowsNamedPipePath,
   MAX_ARTIFACTS_PER_SOURCE,
   MAX_SOURCE_TOTAL_ARTIFACT_BYTES,
@@ -25,6 +26,7 @@ import {
   type MediaArtifact,
   type ModelFamily,
   normalizeHtmlArtifactTitle,
+  normalizeSurfaceFields,
   type PlanNodeStage,
   type ProofMode,
   type ResolvedDaemonSocketPath,
@@ -1190,6 +1192,8 @@ export class UdsMcpServer {
         return this.handleProposeContextUpdate(grant, args);
       case "submit_review":
         return this.handleSubmitReview(grant, args);
+      case "present_interactive":
+        return this.handlePresentHtml(grant, args, true);
       case "present_html":
         return this.handlePresentHtml(grant, args);
       case "attach_artifact":
@@ -3235,7 +3239,11 @@ export class UdsMcpServer {
     );
   }
 
-  private async handlePresentHtml(grant: CapabilityTokenGrant, args: Record<string, unknown>) {
+  private async handlePresentHtml(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+    interactive = false,
+  ) {
     const { projectId, threadId } = grant;
     const thread = this.commandQueue.getState().threads[threadId];
     const turn = this.commandQueue.getActiveTurnForThread(threadId);
@@ -3256,6 +3264,13 @@ export class UdsMcpServer {
       throw new OrchestratorError("INVALID_STATE", "実行中のターンが必要です");
     }
 
+    const schema = interactive ? normalizeSurfaceFields(args["fieldsJson"]) : undefined;
+    const surfaceId = interactive
+      ? args["surfaceId"] === undefined
+        ? this.nextId()
+        : args["surfaceId"]
+      : undefined;
+    if (surfaceId !== undefined && !isSurfaceId(surfaceId)) throw new Error("surfaceId が不正です");
     const title = normalizeHtmlArtifactTitle(args["title"]);
     if (!title)
       throw new Error(`タイトルは 1〜${HTML_ARTIFACT_MAX_TITLE_CHARS} 文字にしてください`);
@@ -3276,10 +3291,11 @@ export class UdsMcpServer {
     const store = this.commandQueue.getHtmlArtifactStore(this.dataDir);
     return store.save(html, async (sha256, byteLength) => {
       const artifactId = this.nextId();
-      await this.commandQueue.enqueue({
+      const result = await this.commandQueue.enqueue({
         source: "runtime",
         command: {
           type: "RecordHtmlArtifact",
+          ...(surfaceId ? { surfaceId } : {}),
           projectId,
           threadId,
           turnId,
@@ -3294,9 +3310,21 @@ export class UdsMcpServer {
           if (this.tokens.get(grant.token) !== grant || (grant.turnId && grant.turnId !== turnId))
             throw new OrchestratorError("FORBIDDEN", "セッションが終了しました");
           checkLimits(0);
+          if (schema && surfaceId)
+            this.mainDb.installSurfaceSchema(
+              { threadId, projectId, surfaceId },
+              artifactId,
+              schema,
+            );
         },
       });
-      return { artifactId, title, byteLength };
+      const presented = result.events.find((e) => e.eventType === "HtmlArtifactPresented");
+      return {
+        artifactId,
+        title,
+        byteLength,
+        ...(surfaceId ? { surfaceId, revision: presented?.payload.item.revision } : {}),
+      };
     });
   }
 

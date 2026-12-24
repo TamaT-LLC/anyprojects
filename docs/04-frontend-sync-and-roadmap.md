@@ -17,11 +17,17 @@
 
 #### HTML カードの同期
 
-`snapshot`・`threadHistory`・`delta`（`htmlArtifact.presented`）には `kind: "htmlArtifact"` のメタデータだけを含める。表示時に `requestHtmlArtifact { requestId, projectId, threadId, artifactId }` で本文を取得し、`htmlArtifact` 応答をカード内で扱う。local・直接リモート・E2EE の supervisor / full で購読と所属の一致を読み取り前後に確認し、不一致と欠損は同じ `NOT_FOUND` にする。HTTP 配信は行わない。
+`snapshot`・`threadHistory`・`delta`（`htmlArtifact.presented`）には `kind: "html" | "interactive"` のメタデータだけを含める。表示時に `requestHtmlArtifact { requestId, projectId, threadId, artifactId }` で本文を取得し、`htmlArtifact` 応答をカード内で扱う。local・直接リモート・E2EE の supervisor / full で購読と所属の一致を読み取り前後に確認し、不一致と欠損は同じ `NOT_FOUND` にする。HTTP 配信は行わない。
 
 クライアントは本文を要求順に最大4件ずつ取得し、切断や購読プロジェクトの変更時に送信済み・待機中の要求を取り消す。サーバーは接続ごとに同時8件まで読み取り、上限を超えた有効な要求には `BUSY` を返す。カードを拡大・縮小したときや、同一のメタデータを履歴で再受信したときも、実行中の iframe を維持する。
 
 `IsolatedHtmlFrame` は `sandbox="allow-scripts"` と先頭 CSP 付き `srcdoc` を使う。高さ報告は送信元と `origin === "null"` を確認し、毎秒4回、120〜640 px に制限する。250 ms 以内に複数の報告が届いた場合は、間隔が空いた時点で最新の高さを反映する。同時2件までで、3件目の起動時は最古のものを停止する。画面外と2回目の load でも破棄する。読み込み中だけ `sessionStorage` に ID のマーカーを置き、異常終了後は再試行を促す。
+
+#### 操作画面と下書き
+
+`requestHtmlArtifact` の応答で操作画面の `schema` を受け取る。`requestSurfaceDraft` は全スコープ、`saveSurfaceDraft` と送信は local / full 限定。応答は `surfaceDraft`。ホスト別に400 ms 後に保存し、確認前・停止・切替前・背景化・破棄時には直ちに保存を試みる。未照合・背景中は送らず未保存状態を保持する。背景化で停止した画面は自動起動しない。旧版で未保存の変更が残った場合は、旧版と新版のどちらからも対象の版を確認して破棄できる。
+
+`ap-chat-stage` 内の単一の iframe を1059 px 以下で全画面にする。通常の HTML と同時2件の枠を共有する。`postMessage` v1 は送信元、opaque origin、世代 token、単調増加する seq、64 KiB の上限を検査する。`resize` とその他のメッセージは別々に毎秒30件まで受け付ける。子は入力と高さの変更をそれぞれ最新値にまとめ、入力の最後の値は確認要求より先に届ける。無効な入力を受け取ると理由を表示し、有効な入力を受け取るまで確認と送信を止める。初回の `ready` と `state` で復元する。親の停止・確認ボタンを押したときは親から `ready` を送り、子が保留中の `draft` を送った後に `ready.flushSeq` で要求の `seq` を返す。500 ms 以内に一致する応答がなければ、停止は実行し、確認は開かない。`requestSubmit` は親で値を固定して確認を開くだけで、再接続や同期でも自動送信しない。
 
 #### 未所属チャットの開始と移動
 

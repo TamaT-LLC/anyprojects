@@ -2731,8 +2731,10 @@ export function createWorkspaceStore(
             const existing = draft[id];
             // 同じメタデータの再送で keyed なカードを再生成しない。信頼度等が変われば差し替える。
             if (
-              existing?.kind === "htmlArtifact" &&
-              rawItem.kind === "htmlArtifact" &&
+              (existing?.kind === "htmlArtifact" ||
+                existing?.kind === "interactive" ||
+                existing?.kind === "html") &&
+              rawItem.kind === existing.kind &&
               Object.keys(existing).length === Object.keys(rawItem).length &&
               Object.entries(rawItem).every(
                 ([key, value]) => existing[key as keyof typeof rawItem] === value,

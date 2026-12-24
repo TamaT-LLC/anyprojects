@@ -180,6 +180,7 @@ export interface CreateThreadCommand {
 
 export interface SendPromptCommand {
   readonly type: "SendPrompt";
+  readonly surfaceSubmission?: import("./surface.js").SurfaceSubmission;
   readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
   readonly projectId: string;
   readonly threadId: string;
@@ -1240,6 +1241,7 @@ export type Command =
   | CompleteMessageCommand
   | {
       readonly type: "RecordHtmlArtifact";
+      readonly surfaceId?: string;
       readonly projectId: string;
       readonly threadId: string;
       readonly turnId: string;
@@ -1379,6 +1381,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "SendPrompt";
+      readonly surfaceSubmission?: import("./surface.js").SurfaceSubmission;
       readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
       readonly projectId: string;
       readonly threadId: string;

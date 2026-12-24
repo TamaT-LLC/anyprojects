@@ -338,6 +338,8 @@ class PausableBudgetTimer {
 }
 
 interface ToolCallMetaEntry {
+  // 更新・完了イベントが接続先を省略しても、外部ツールを内蔵の表示に短縮しない。
+  displayServer?: string | undefined;
   toolName: string;
   toolKind: string;
   persistedToolKind: string;
@@ -7670,6 +7672,7 @@ export class SessionManager {
           worktreePath: wtPath,
         });
         turnCtx.toolCallMetaMap.set(event.toolCallId, {
+          displayServer: event.mcpServer,
           toolName: event.toolName,
           toolKind: event.toolKind,
           persistedToolKind: event.toolKind,
@@ -7710,7 +7713,7 @@ export class SessionManager {
         const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         const normalized = normalizeToolCallDisplay({
           hasExplicitToolName: event.hasExplicitToolName,
-          mcpServer: event.mcpServer,
+          mcpServer: event.mcpServer ?? prevMeta.displayServer,
           toolName: mergedToolName,
           title: mergedTitle,
           toolKind: mergedToolKind,
@@ -7724,6 +7727,7 @@ export class SessionManager {
         // ACP は両項目を別々に送るため、それぞれ最新の参照だけを保持し終端で要約する。
         if (event.rawOutput !== undefined) prevMeta.lastRawOutput = event.rawOutput;
         if (event.content !== undefined) prevMeta.lastContent = event.content;
+        prevMeta.displayServer = event.mcpServer ?? prevMeta.displayServer;
         prevMeta.toolName = mergedToolName;
         prevMeta.toolKind = mergedToolKind;
         prevMeta.title = mergedTitle;
@@ -7812,7 +7816,7 @@ export class SessionManager {
           const mergedRawInput = event.rawInput !== undefined ? event.rawInput : prevMeta.rawInput;
           const normalized = normalizeToolCallDisplay({
             hasExplicitToolName: event.hasExplicitToolName,
-            mcpServer: event.mcpServer,
+            mcpServer: event.mcpServer ?? prevMeta.displayServer,
             toolName: mergedToolName,
             title: mergedTitle,
             toolKind: mergedToolKind,

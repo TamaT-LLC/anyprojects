@@ -17,6 +17,7 @@ import {
   type Decision,
   type DomainEvent,
   type Elicitation,
+  type ElicitationFormSchema,
   type EngineCircuitStatus,
   type EngineId,
   type ExecutionPlan,
@@ -25,6 +26,7 @@ import {
   type ExecutionPlanPendingPatch,
   type ExtraAllowedCommandRule,
   type FailoverSuggestion,
+  formatSurfaceSubmissionPrompt,
   type InboxItemKind,
   type IntegrationTrain,
   type IntegrationTrainMember,
@@ -33,6 +35,7 @@ import {
   isElicitationAllowedForTurn,
   isHidden,
   isPermissionMode,
+  isSurfaceSubmission,
   isTrashExpired,
   isValidCronExpression,
   LIBRARY_NAME_MAX_LENGTH,
@@ -144,6 +147,15 @@ export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
+  readonly surface?:
+    | {
+        readonly latestRevision: number;
+        readonly submittedRevision: number | null;
+        readonly title: string;
+        readonly untrusted: boolean;
+        readonly schema: ElicitationFormSchema;
+      }
+    | undefined;
   readonly now: number;
   readonly commandId: string;
   readonly nextId: () => string;
@@ -7558,9 +7570,11 @@ export function decide(
     }
 
     case "SendPrompt": {
+      const submission = command.surfaceSubmission;
+      let prompt = command.text;
       if (
-        typeof command.text !== "string" ||
-        (!command.text.trim() && !command.attachments?.length)
+        !submission &&
+        (typeof command.text !== "string" || (!command.text.trim() && !command.attachments?.length))
       )
         throw new OrchestratorError("INVALID_STATE", "Empty prompt");
       const thread = state.threads[command.threadId];
@@ -7584,6 +7598,35 @@ export function decide(
           "THREAD_BUSY",
           `Thread ${command.threadId} already has active turn ${activeTurn.id} (${activeTurn.status})`,
         );
+      }
+      if (submission) {
+        if (thread.status === "awaiting_permission" || thread.status === "running")
+          throw new OrchestratorError("THREAD_BUSY", "この会話は実行中です");
+        const surface = ctx.surface;
+        if (
+          !isSurfaceSubmission(submission) ||
+          !surface ||
+          surface.latestRevision !== submission.revision ||
+          command.attachments !== undefined
+        )
+          throw new OrchestratorError("INVALID_STATE", "最新の操作画面を開いてください");
+        if (
+          surface.untrusted ||
+          findLatestTurnForThread(state, thread.id)?.trustLevel === "untrusted" ||
+          Object.values(surface.schema.properties).some((field) => field.isSecret)
+        )
+          throw new OrchestratorError("FORBIDDEN", "未信頼の操作画面は送信できません");
+        if (surface.submittedRevision === submission.revision && submission.resubmit !== true)
+          throw new OrchestratorError("INVALID_STATE", "この版は送信済みです");
+        const valid = validateElicitationResponse(surface.schema, "accept", submission.values);
+        if (!valid.ok || !valid.content)
+          throw new OrchestratorError("INVALID_STATE", "操作画面の入力値が不正です");
+        prompt = formatSurfaceSubmissionPrompt({
+          ...submission,
+          schema: surface.schema,
+          title: surface.title,
+          values: valid.content,
+        });
       }
       if (state.turns[command.turnId]) {
         throw new OrchestratorError("ALREADY_EXISTS", `Turn ${command.turnId} already exists`);
@@ -7713,7 +7756,7 @@ export function decide(
         turnId: command.turnId,
         role: "user",
         status: "complete",
-        text: command.text,
+        text: prompt,
         ordinal,
         createdAt: ctx.now,
       };
@@ -7729,7 +7772,17 @@ export function decide(
           eventVersion: 1,
           commandId: ctx.commandId,
           createdAt: ctx.now,
-          payload: { turn, userMessage },
+          payload: {
+            turn,
+            ...(submission
+              ? {
+                  surfaceSubmission: {
+                    surfaceId: submission.surfaceId,
+                    revision: submission.revision,
+                  },
+                }
+              : { userMessage }),
+          },
         },
         {
           eventId: ctx.nextId(),
@@ -7802,7 +7855,7 @@ export function decide(
           threadId: command.threadId,
           turnId: command.turnId,
           userMessageId: command.userMessageId,
-          text: command.text,
+          text: prompt,
         },
       });
 
@@ -7974,7 +8027,16 @@ export function decide(
         createdAt: ctx.now,
         payload: {
           item: {
-            kind: "htmlArtifact",
+            kind: command.surfaceId ? "interactive" : "html",
+            ...(command.surfaceId
+              ? {
+                  surfaceId: command.surfaceId,
+                  revision: (ctx.surface?.latestRevision ?? 0) + 1,
+                  ...(ctx.surface?.submittedRevision
+                    ? { submittedRevision: ctx.surface.submittedRevision }
+                    : {}),
+                }
+              : {}),
             id: artifactId,
             projectId,
             threadId,

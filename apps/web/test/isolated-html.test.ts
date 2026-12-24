@@ -1,9 +1,20 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import {
+  createSurfaceReceiver,
+  SURFACE_VALUES_MAX_BYTES,
+  type SurfaceMessage,
+} from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it, vi } from "vitest";
-import { htmlRenderMode, isolatedSrcdoc } from "../src/components/isolated-html.js";
+import {
+  createSurfaceBridge,
+  htmlRenderMode,
+  isolatedSrcdoc,
+  surfaceBridgeScript,
+} from "../src/components/isolated-html.js";
 import {
   consumeLocalWsTokenFromLocation,
   consumePairingTokenFromLocation,
@@ -82,6 +93,22 @@ async function buildFrame() {
     import { createElement, render } from "${renderer}";
     import { IsolatedHtmlFrame } from "/src/components/IsolatedHtmlFrame.tsx";
     import { HtmlArtifactCard } from "/src/components/HtmlArtifactCard.tsx";
+    import { InteractiveSurface } from "/src/components/InteractiveSurface.tsx";
+    export function pane(ws, close, initialTrust) {
+      const [trust,setTrust] = createSignal(initialTrust);
+      const state = {
+        items:{}, threads:{}, elicitations:{}, pendingCommands:{}, loadedProjectId:"p",
+        latestTurnIdByThread:{ t:"latest" },
+        turns:{ latest:{ get trustLevel(){return trust()} } },
+      };
+      const runtime = {
+        store:{state,isCommandAllowed:()=>true}, ws, foreground:()=>true, isConnected:()=>true,
+      };
+      const artifact = { id:"a", projectId:"p", threadId:"t", surfaceId:"s", revision:1, title:"Plan" };
+      const root = createElement("div");
+      const dispose = render(() => InteractiveSurface({runtime, artifact, close}),root);
+      return {root,dispose,setTrust};
+    }
     export function card(id,request,broken) {
       const root = createElement("div");
       const artifact={id,title:"Chart",untrusted:true,byteLength:5};
@@ -120,10 +147,19 @@ async function buildFrame() {
   const output = Array.isArray(built) ? built[0] : built;
   const chunk = output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
   if (chunk?.type !== "chunk") throw new Error("隔離フレームをビルドできません");
-  const { mount, card } = await import(
+  const { mount, card, pane } = await import(
     `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
   );
   return {
+    pane: pane as (
+      ws: object,
+      close: () => void,
+      trust: string,
+    ) => {
+      root: TestNode;
+      dispose(): void;
+      setTrust(trust: string): void;
+    },
     mount: mount as (html: string) => { root: TestNode; dispose(): void; setId(id: string): void },
     card: card as (
       id: string,
@@ -362,3 +398,387 @@ it("カードの実行許可、異常終了、操作、同時数、可視性、�
   }
   expect(page.removeEventListener.mock.calls).toEqual(page.addEventListener.mock.calls);
 });
+
+async function openPane(initialTrust = "trusted") {
+  const { pane } = await buildFrame();
+  const href = "file:///app/index.html";
+  const listeners = new Set<(event: unknown) => void>();
+  vi.stubGlobal("window", {
+    location: { href },
+    anyprojectsDesktop: { rendererSandboxed: true, htmlFrameGuarded: true },
+    addEventListener: (_: string, fn: (e: unknown) => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: (e: unknown) => void) => listeners.delete(fn),
+  });
+  vi.stubGlobal("document", { baseURI: href });
+  let saved = { x: "saved" };
+  const close = vi.fn();
+  const openSurfaceDraft = vi.fn(async () => {
+    let values = saved;
+    return {
+      values: () => values,
+      edit: (next: typeof saved) => {
+        values = next;
+      },
+      flush: () => {
+        saved = values;
+      },
+      dirty: () => false,
+      failed: () => false,
+      sending: () => false,
+      conflict: () => undefined,
+    };
+  });
+  const ws = {
+    openSurfaceDraft,
+    unsavedSurfaceDrafts: () => [],
+    surfaceVisible: () => true,
+    isMobileWorkspaceCurrent: () => true,
+    requestHtmlDocument: async () => ({
+      artifact: { kind: "interactive" },
+      html: "<p>Plan</p>",
+      schema: { type: "object", properties: { x: { type: "string" } } },
+    }),
+  };
+  const { root, dispose, setTrust } = pane(ws, close, initialTrust);
+  const button = (key: string) => findOne(root, (n) => key in n.props);
+  const click = (node: TestNode) => (node.props.onClick as () => void)();
+  const toggle = () => click(button("data-surface-start"));
+  const review = () => button("data-surface-review");
+  const start = async () => {
+    await vi.waitFor(() => button("data-surface-start"));
+    toggle();
+    const frame = findOne(root, (n) => n.tag === "iframe");
+    const token = /const token="([^"]+)"/.exec(
+      (frame as TestNode & { srcdoc: string }).srcdoc,
+    )?.[1];
+    const source = { postMessage: vi.fn() };
+    Object.assign(frame, { contentWindow: source });
+    let seq = 0;
+    const send = (type: string, fields = {}) => {
+      for (const fn of listeners)
+        fn({ source, origin: "null", data: { v: 1, token, seq: ++seq, type, ...fields } });
+    };
+    return { send, post: source.postMessage };
+  };
+  return {
+    root,
+    setTrust,
+    start,
+    toggle,
+    review,
+    click,
+    close,
+    openSurfaceDraft,
+    saved: () => saved,
+    cleanup: () => {
+      dispose();
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+it("閉じる際は子の最終入力と対応する応答を待って保存し、その後だけペインを閉じる", async () => {
+  const p = await openPane();
+  try {
+    const child = await p.start();
+    child.send("ready");
+    p.click(findOne(p.root, (n) => n.tag === "button" && getText(n) === "Close"));
+    expect(child.post).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "ready", seq: 2 }),
+      "*",
+    );
+    child.send("draft", { values: { x: "last" } });
+    child.send("ready", { flushSeq: 1 });
+    expect(p.close).not.toHaveBeenCalled();
+    child.send("ready", { flushSeq: 2 });
+    expect(p.saved()).toEqual({ x: "last" });
+    expect(p.close).toHaveBeenCalledOnce();
+    expect(collectNodes(p.root, (n) => n.tag === "iframe")).toHaveLength(0);
+  } finally {
+    p.cleanup();
+  }
+});
+
+it("閉じる操作が確認要求と重なっても同じ応答を待ち、タイムアウト時は再試行できる", async () => {
+  const p = await openPane();
+  try {
+    const child = await p.start();
+    child.send("ready");
+    const close = findOne(p.root, (n) => n.tag === "button" && getText(n) === "Close");
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    try {
+      p.click(p.review());
+      p.click(close);
+      expect(child.post).toHaveBeenCalledTimes(2);
+      deadline.abort();
+    } finally {
+      timeout.mockRestore();
+    }
+    expect(p.close).not.toHaveBeenCalled();
+    expect(getText(p.root)).toContain("did not respond");
+    p.click(close);
+    child.send("ready", { flushSeq: 2 });
+    expect(p.close).not.toHaveBeenCalled();
+    child.send("draft", { values: { x: "retry" } });
+    child.send("ready", { flushSeq: 3 });
+    expect(p.saved()).toEqual({ x: "retry" });
+    expect(p.close).toHaveBeenCalledOnce();
+  } finally {
+    p.cleanup();
+  }
+});
+
+it("直近ターンの信頼回復で閲覧用の子を停止し、下書きを取得して明示起動後に編集できる", async () => {
+  const p = await openPane("untrusted");
+  try {
+    const viewer = await p.start();
+    viewer.send("ready");
+    expect(viewer.post).toHaveBeenCalledWith(
+      expect.objectContaining({ readOnly: true, values: {} }),
+      "*",
+    );
+    expect(p.openSurfaceDraft).not.toHaveBeenCalled();
+    p.setTrust("trusted");
+    await vi.waitFor(() => expect(p.openSurfaceDraft).toHaveBeenCalledOnce());
+    expect(collectNodes(p.root, (n) => n.tag === "iframe")).toHaveLength(0);
+    const editor = await p.start();
+    editor.send("ready");
+    expect(editor.post).toHaveBeenCalledWith(
+      expect.objectContaining({ readOnly: false, values: { x: "saved" } }),
+      "*",
+    );
+    editor.send("draft", { values: { x: "edited" } });
+    viewer.send("draft", { values: { x: "stale" } });
+    p.toggle();
+    editor.send("ready", { flushSeq: 2 });
+    expect(p.saved()).toEqual({ x: "edited" });
+  } finally {
+    p.cleanup();
+  }
+});
+
+it("未 ready・応答失敗・入力不正を区別し、再起動後は直前の有効値を確認できる", async () => {
+  const p = await openPane();
+  try {
+    const child = await p.start();
+    expect(p.review().props.disabled).toBe(true);
+    expect(getText(p.root)).toContain("Waiting for the surface");
+    child.send("ready");
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    try {
+      p.click(p.review());
+      deadline.abort();
+    } finally {
+      timeout.mockRestore();
+    }
+    expect(getText(p.root)).toContain("did not respond");
+    expect(getText(p.root)).not.toContain("invalid input");
+    expect(p.review().props.disabled).toBe(false);
+    child.send("draft", { values: { x: "valid" } });
+    child.send("draft", { values: { x: null } });
+    expect(getText(p.root)).toContain("invalid input");
+    expect(p.review().props.disabled).toBe(true);
+    p.toggle();
+    child.send("ready", { flushSeq: 3 });
+    const restarted = await p.start();
+    restarted.send("ready");
+    expect(restarted.post).toHaveBeenCalledWith(
+      expect.objectContaining({ values: { x: "valid" } }),
+      "*",
+    );
+    expect(getText(p.root)).not.toContain("invalid input");
+    expect(p.review().props.disabled).toBe(false);
+  } finally {
+    p.cleanup();
+  }
+});
+
+it("操作画面は送信元、opaque origin、世代と順序を検証し、ready は状態だけを返す", () => {
+  const source = { postMessage: vi.fn() };
+  const frame = { contentWindow: source } as unknown as HTMLIFrameElement;
+  let locked = false;
+  const draft = vi.fn(),
+    requestSubmit = vi.fn();
+  const receive = createSurfaceBridge(
+    frame,
+    "token",
+    {
+      readOnly: () => locked,
+      values: () => ({ x: "restore" }),
+      onRestore: vi.fn(),
+      draft,
+      invalidDraft: vi.fn(),
+      requestSubmit,
+      stop: vi.fn(),
+    },
+    vi.fn(),
+  );
+  const send = (seq: number, type: string, fields: object = {}, override: object = {}) =>
+    receive({
+      source,
+      origin: "null",
+      data: { v: 1, token: "token", seq, type, ...fields },
+      ...override,
+    } as unknown as MessageEvent);
+  send(1, "init");
+  send(1, "ready", {}, { source: {} });
+  send(1, "ready", {}, { origin: "https://example.org" });
+  send(1, "ready", { token: "bad" });
+  expect(source.postMessage).not.toHaveBeenCalled();
+  send(1, "ready");
+  send(2, "ready");
+  send(3, "state", { values: {}, readOnly: false });
+  expect(source.postMessage).toHaveBeenCalledTimes(1);
+  expect(source.postMessage).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "state", values: { x: "restore" } }),
+    "*",
+  );
+  expect(requestSubmit).not.toHaveBeenCalled();
+  send(4, "draft", { values: { x: "ok" } });
+  send(4, "draft", { values: { x: "duplicate" } });
+  send(5, "requestSubmit");
+  locked = true;
+  send(6, "draft", { values: { x: "locked" } });
+  send(7, "requestSubmit");
+  expect(draft).toHaveBeenCalledExactlyOnceWith({ x: "ok" });
+  expect(requestSubmit).toHaveBeenCalledTimes(1);
+
+  locked = false;
+  const finished = vi.fn();
+  receive.flushDraft(finished);
+  expect(source.postMessage).toHaveBeenLastCalledWith(
+    expect.objectContaining({ type: "ready", seq: 2 }),
+    "*",
+  );
+  send(8, "ready", { flushSeq: 1 });
+  send(9, "ready");
+  send(10, "requestSubmit");
+  expect(finished).not.toHaveBeenCalled();
+  send(11, "draft", { values: { x: "last" } });
+  expect(draft).toHaveBeenLastCalledWith({ x: "last" });
+  send(12, "ready", { flushSeq: 2 });
+  send(13, "ready", { flushSeq: 2 });
+  expect(finished).toHaveBeenCalledExactlyOnceWith(true);
+  expect(requestSubmit).toHaveBeenCalledTimes(1);
+  receive.flushDraft(finished);
+  receive.cancel();
+  send(14, "ready", { flushSeq: 3 });
+  expect(finished).toHaveBeenCalledTimes(1);
+});
+
+it("state で復元できない値を明示的に通知し、ready 扱いせず入力・確認を拒否する", () => {
+  const source = { postMessage: vi.fn() };
+  const bridge = {
+    readOnly: () => false,
+    values: () => ({ x: "a".repeat(SURFACE_VALUES_MAX_BYTES) }),
+    onRestore: vi.fn(),
+    draft: vi.fn(),
+    invalidDraft: vi.fn(),
+    requestSubmit: vi.fn(),
+    stop: vi.fn(),
+  };
+  const receive = createSurfaceBridge(
+    { contentWindow: source } as unknown as HTMLIFrameElement,
+    "test",
+    bridge,
+    vi.fn(),
+  );
+  for (const [i, type] of ["ready", "draft", "requestSubmit"].entries())
+    receive({
+      source,
+      origin: "null",
+      data: {
+        type,
+        token: "test",
+        seq: i + 1,
+        v: 1,
+        ...(type === "draft" ? { values: { x: "ignored" } } : {}),
+      },
+    } as unknown as MessageEvent);
+  expect(bridge.onRestore).toHaveBeenCalledExactlyOnceWith(false);
+  expect(source.postMessage).not.toHaveBeenCalled();
+  expect(bridge.draft).not.toHaveBeenCalled();
+  expect(bridge.requestSubmit).not.toHaveBeenCalled();
+});
+
+it.each(["requestSubmit", "idle", "blur", "stop"] as const)(
+  "60 Hz の入力と高さ通知が重なっても末尾だけを一度届ける (%s)",
+  (end) => {
+    let now = 0;
+    let resize = () => {};
+    const listeners = new Map<string, (event?: unknown) => void>();
+    const frames: (() => void)[] = [];
+    const messages: SurfaceMessage[] = [];
+    const accept = createSurfaceReceiver("test");
+    const parent = {
+      postMessage(data: unknown) {
+        const accepted = accept(structuredClone(data), now);
+        if (accepted) messages.push(accepted);
+      },
+    };
+    const child = {} as { anyprojects: { draft(values: object): void; requestSubmit(): void } };
+    const document = { body: { scrollHeight: 0 } };
+    runInNewContext(surfaceBridgeScript("test").slice(8, -9), {
+      window: child,
+      parent,
+      document,
+      TextEncoder,
+      structuredClone,
+      CustomEvent,
+      dispatchEvent: vi.fn(),
+      performance: { now: () => now },
+      requestAnimationFrame: (cb: () => void) => frames.push(cb),
+      addEventListener: (type: string, cb: () => void) => listeners.set(type, cb),
+      ResizeObserver: class {
+        constructor(cb: () => void) {
+          resize = cb;
+        }
+        observe() {}
+      },
+    });
+    listeners.get("DOMContentLoaded")?.();
+    listeners.get("message")?.({
+      source: parent,
+      data: { v: 1, token: "test", seq: 1, type: "state", values: {}, readOnly: false },
+    });
+    const advance = () => {
+      now += 1000 / 60;
+      for (const cb of frames.splice(0)) cb();
+    };
+    for (let i = 1; i <= 60; i++) {
+      advance();
+      document.body.scrollHeight = i;
+      resize();
+      child.anyprojects.draft({ i });
+    }
+    if (end === "requestSubmit") {
+      child.anyprojects.requestSubmit();
+      expect(messages.slice(-2)).toMatchObject([
+        { type: "draft", values: { i: 60 } },
+        { type: "requestSubmit" },
+      ]);
+    } else if (end === "stop") {
+      listeners.get("message")?.({
+        source: parent,
+        data: { v: 1, token: "test", type: "ready", seq: 2 },
+      });
+      expect(messages.slice(-2)).toMatchObject([
+        { type: "draft", values: { i: 60 } },
+        { type: "ready", flushSeq: 2 },
+      ]);
+    } else if (end === "blur") {
+      listeners.get("blur")?.();
+      expect(messages.at(-1)).toMatchObject({ type: "draft", values: { i: 60 } });
+    }
+    for (let i = 0; i < 20; i++) advance();
+    const drafts = messages.filter((m) => m.type === "draft");
+    expect(drafts.length).toBeLessThan(30);
+    expect(drafts.filter((m) => m.values["i"] === 60)).toHaveLength(1);
+    expect(messages.filter((m) => m.type === "resize").at(-1)?.height).toBe(76);
+    expect(messages.filter((m) => m.type === "requestSubmit")).toHaveLength(
+      end === "requestSubmit" ? 1 : 0,
+    );
+  },
+);

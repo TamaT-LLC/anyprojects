@@ -160,6 +160,10 @@ export type TurnRequestedEvent = DomainEventBase<
   {
     readonly turn: Turn;
     readonly userMessage?: MessageItem;
+    readonly surfaceSubmission?: Pick<
+      import("./surface.js").SurfaceSubmission,
+      "surfaceId" | "revision"
+    >;
   }
 >;
 

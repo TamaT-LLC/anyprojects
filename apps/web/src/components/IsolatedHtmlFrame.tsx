@@ -9,8 +9,11 @@ import { type PreviewMode, previewGeometry } from "../arena-preview.js";
 import { t as tr } from "../i18n/index.js";
 import {
   type createPreviewBridge,
+  createSurfaceBridge,
   currentHtmlRenderMode,
+  type InteractiveBridge,
   isolatedSrcdoc,
+  surfaceBridgeScript,
 } from "./isolated-html.js";
 
 function SandboxedFrame(props: {
@@ -18,10 +21,12 @@ function SandboxedFrame(props: {
   bind: (frame: HTMLIFrameElement) => void;
   onLoad: () => void;
   style?: JSX.CSSProperties;
+  inert?: boolean;
 }) {
   return (
     <iframe
       title={props.title}
+      inert={props.inert ?? false}
       sandbox="allow-scripts"
       referrerpolicy="no-referrer"
       allow=""
@@ -39,6 +44,7 @@ interface FrameControls {
   mode: () => "source-only" | "click";
   start: () => void;
   stop: () => void;
+  flushDraft: (finish: (ok: boolean) => void) => void;
 }
 
 export function IsolatedHtmlFrame(props: {
@@ -49,6 +55,7 @@ export function IsolatedHtmlFrame(props: {
   onStarting?: () => void;
   onSettled?: () => void;
   onNavigation?: () => void;
+  interactive?: InteractiveBridge;
 }) {
   // 同じ HTML の別の項目や、同じ項目の更新にクリック許可を引き継がない。
   const item = createMemo(() => ({ id: props.id, html: props.html }));
@@ -58,8 +65,16 @@ export function IsolatedHtmlFrame(props: {
         const [mode, setMode] = createSignal(currentHtmlRenderMode());
         const [generation, setGeneration] = createSignal(0);
         let sequence = 0;
+        let surface: ReturnType<typeof createSurfaceBridge> | undefined;
+        function flushDraft(finish: (ok: boolean) => void) {
+          if (surface) surface.flushDraft(finish);
+          else finish(false);
+        }
         function stop() {
-          if (runningFrames.delete(stop)) props.onSettled?.();
+          if (runningFrames.delete(stop)) {
+            props.onSettled?.();
+            props.interactive?.stop();
+          }
           setGeneration(0);
         }
         function start() {
@@ -79,7 +94,7 @@ export function IsolatedHtmlFrame(props: {
         return (
           <>
             {props.controls ? (
-              props.controls({ running, mode, start, stop })
+              props.controls({ running, mode, start, stop, flushDraft })
             ) : (
               <Show when={mode() === "click" && !running()}>
                 <p>
@@ -99,9 +114,10 @@ export function IsolatedHtmlFrame(props: {
                 return (
                   <SandboxedFrame
                     title={props.title}
+                    inert={props.interactive?.readOnly() ?? false}
                     style={{ height: `${height()}px` }}
                     bind={(frame) => {
-                      if (props.controls) {
+                      if (props.controls || props.interactive) {
                         let lastResize = -Infinity;
                         let pendingHeight: number | undefined;
                         let resizeFrame: number | undefined;
@@ -117,9 +133,22 @@ export function IsolatedHtmlFrame(props: {
                           setHeight(pendingHeight);
                           pendingHeight = undefined;
                         };
+                        const resize = (value: number) => {
+                          pendingHeight = Math.max(
+                            HTML_ARTIFACT_MIN_HEIGHT_PX,
+                            Math.min(HTML_ARTIFACT_MAX_HEIGHT_PX, Math.ceil(value)),
+                          );
+                          if (resizeFrame === undefined) applyHeight();
+                        };
+                        const token = props.interactive ? crypto.randomUUID() : "";
+                        const receiveSurface = props.interactive
+                          ? createSurfaceBridge(frame, token, props.interactive, resize)
+                          : undefined;
+                        surface = receiveSurface;
                         const receive = (event: MessageEvent) => {
+                          if (key !== generation()) return;
+                          if (receiveSurface) return receiveSurface(event);
                           if (
-                            key !== generation() ||
                             !frame.contentWindow ||
                             event.source !== frame.contentWindow ||
                             event.origin !== "null" ||
@@ -128,21 +157,19 @@ export function IsolatedHtmlFrame(props: {
                             return;
                           const value: unknown = event.data.height;
                           if (typeof value !== "number" || !Number.isFinite(value)) return;
-                          pendingHeight = Math.max(
-                            HTML_ARTIFACT_MIN_HEIGHT_PX,
-                            Math.min(HTML_ARTIFACT_MAX_HEIGHT_PX, Math.ceil(value)),
-                          );
-                          if (resizeFrame === undefined) applyHeight();
+                          resize(value);
                         };
                         window.addEventListener("message", receive);
                         onCleanup(() => {
+                          receiveSurface?.cancel();
+                          if (surface === receiveSurface) surface = undefined;
                           window.removeEventListener("message", receive);
                           if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
                         });
-                      }
-                      frame.srcdoc = isolatedSrcdoc(
-                        props.controls ? htmlHeightReporter + html : html,
-                      );
+                        frame.srcdoc = isolatedSrcdoc(
+                          (receiveSurface ? surfaceBridgeScript(token) : htmlHeightReporter) + html,
+                        );
+                      } else frame.srcdoc = isolatedSrcdoc(html);
                     }}
                     onLoad={() => {
                       if (key !== generation()) return;
