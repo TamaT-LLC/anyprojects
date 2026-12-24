@@ -49,6 +49,7 @@ import type {
   VerificationSandboxMode,
   WorkspaceVerificationRun,
 } from "./evidence.js";
+import type { HtmlArtifactSummary } from "./html-artifact.js";
 import type { LibraryAction, LibraryState, LibraryTarget } from "./library.js";
 import type { MediaArtifact } from "./media.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
@@ -241,6 +242,11 @@ export type MessageInterruptedEvent = DomainEventBase<
     readonly turnId: string;
     readonly text: string;
   }
+>;
+
+export type HtmlArtifactPresentedEvent = DomainEventBase<
+  "HtmlArtifactPresented",
+  { readonly item: HtmlArtifactSummary }
 >;
 
 export type ToolCallStartedEvent = DomainEventBase<
@@ -963,6 +969,7 @@ export type DomainEvent =
   | MessageStartedEvent
   | MessageCompletedEvent
   | MessageInterruptedEvent
+  | HtmlArtifactPresentedEvent
   | ToolCallStartedEvent
   | ToolCallUpdatedEvent
   | ToolCallCompletedEvent

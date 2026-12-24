@@ -180,6 +180,12 @@ Agent-generated media and independent verification captures (e.g. Playwright scr
    * Local and directly authenticated remote clients such as `tailscale serve` seek via short-ticket HTTP `Range` streams. Mobile Companion and other `ap-e2ee-v1` clients use encrypted chunks and RAM-only `Blob URL` references discarded immediately on revocation, host switch or backgrounding. For WebM on iOS return cached on-demand H.264 from isolated host `ffmpeg` if available, otherwise suggest desktop playback or installation.
    * Never fetch or decode `trust_level = "untrusted"` media before an explicit click. Mark videos evicted by the storage limit (default 5 GiB) with the reason instead of broken links.
 
+### 3.7 HTML previews in chat
+
+Each `present_html` result has its own timeline card. It opens in source view with copy and expand controls. Untrusted input carries a warning. Markdown HTML fences remain code blocks.
+
+Verified macOS Desktop warns that WebRTC and similar channels may transmit data. Only **Show preview** on that card starts execution. Permission does not persist. Browsers, Windows and Linux Desktop, Android, iOS, older main processes, disabled sandboxes and tokens left in the page or base URL restrict the card to source view.
+
 ## User message attachments
 
 New chats and existing Chat, Coordinator and Worker threads accept images and files via picker, drop or paste in the composer. Mobile uses the picker. Each send allows 10 files totaling 50 MiB, up to 15 MiB per image and 20 MiB per general file. Once uploaded, attachments alone can be sent. Show general files and SVG as download chips. Exclude bulk cross-project instructions and side tasks created by slash commands.

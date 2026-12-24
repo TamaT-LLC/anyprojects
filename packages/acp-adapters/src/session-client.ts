@@ -162,6 +162,8 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "ToolCallStarted";
+      readonly hasExplicitToolName: boolean;
+      readonly mcpServer?: string;
       readonly sessionId: string;
       readonly toolCallId: string;
       readonly toolName: string;
@@ -173,6 +175,8 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "ToolCallUpdated";
+      readonly hasExplicitToolName: boolean;
+      readonly mcpServer?: string;
       readonly sessionId: string;
       readonly toolCallId: string;
       readonly toolName?: string;
@@ -186,6 +190,8 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "ToolCallCompleted";
+      readonly hasExplicitToolName: boolean;
+      readonly mcpServer?: string;
       readonly sessionId: string;
       readonly toolCallId: string;
       readonly toolName?: string;
@@ -3198,6 +3204,8 @@ export class AcpSessionClient {
 
         this.emitEvent({
           type: "ToolCallStarted",
+          hasExplicitToolName: hasExplicitName,
+          ...(mcpServer !== undefined ? { mcpServer } : {}),
           sessionId,
           toolCallId,
           toolName,
@@ -3211,6 +3219,8 @@ export class AcpSessionClient {
         if (isTerminalToolStatus(status)) {
           this.emitEvent({
             type: "ToolCallCompleted",
+            hasExplicitToolName: hasExplicitName,
+            ...(mcpServer !== undefined ? { mcpServer } : {}),
             sessionId,
             toolCallId,
             toolName,
@@ -3276,6 +3286,8 @@ export class AcpSessionClient {
         if (isTerminalToolStatus(rawStatus)) {
           this.emitEvent({
             type: "ToolCallCompleted",
+            hasExplicitToolName: hasExplicitName,
+            ...(mcpServer !== undefined ? { mcpServer } : {}),
             sessionId,
             toolCallId,
             ...(toolName !== undefined ? { toolName } : {}),
@@ -3291,6 +3303,8 @@ export class AcpSessionClient {
 
         this.emitEvent({
           type: "ToolCallUpdated",
+          hasExplicitToolName: hasExplicitName,
+          ...(mcpServer !== undefined ? { mcpServer } : {}),
           sessionId,
           toolCallId,
           ...(toolName !== undefined ? { toolName } : {}),

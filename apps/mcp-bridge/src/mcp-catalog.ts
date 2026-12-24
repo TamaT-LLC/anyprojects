@@ -261,7 +261,23 @@ const READ_SHARED_CONTEXT_TOOL: McpToolDefinition = {
   },
 };
 
+const PRESENT_HTML_TOOL: McpToolDefinition = {
+  name: "present_html",
+  description:
+    "Present a self-contained HTML document in the conversation (256 KiB UTF-8, 4 per turn, 20 MiB per thread). The user can read the source and, on supported devices, explicitly run it in an isolated frame.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      title: { type: "string", description: "Short title, 1–160 characters." },
+      html: { type: "string", description: "Non-empty HTML source." },
+    },
+    required: ["title", "html"],
+    additionalProperties: false,
+  },
+};
+
 export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
+  PRESENT_HTML_TOOL,
   {
     name: "spawn_worker",
     description:
@@ -812,6 +828,7 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   ATTACH_ARTIFACT_TOOL,
+  PRESENT_HTML_TOOL,
 ] as const;
 
 export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
@@ -851,7 +868,7 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
 };
 
 export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
-  ...WORKER_TOOLS.filter((tool) => tool.name !== ATTACH_ARTIFACT_TOOL.name),
+  ...WORKER_TOOLS.filter((tool) => tool !== ATTACH_ARTIFACT_TOOL && tool !== PRESENT_HTML_TOOL),
   LIST_FILES_TOOL,
   SEARCH_FILES_TOOL,
   GIT_SUMMARY_TOOL,
@@ -902,11 +919,11 @@ const REVIEW_WORKER_INSTRUCTIONS = [
 
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。
 const CHAT_TOOLS = COORDINATOR_TOOLS.filter((tool) =>
-  ["list_workers", "git_summary", "read_shared_context"].includes(tool.name),
+  ["list_workers", "git_summary", "read_shared_context", "present_html"].includes(tool.name),
 );
 const CHAT_TOOL_NAME_SET: ReadonlySet<string> = new Set(CHAT_TOOLS.map((tool) => tool.name));
 
-export type McpCatalogRole = ThreadRole | WorkerIntentRole;
+export type McpCatalogRole = ThreadRole | WorkerIntentRole | "unfiled_chat";
 
 function isReviewRole(role: McpCatalogRole, workerIntentRole?: WorkerIntentRole): boolean {
   return role === "review" || (role === "worker" && workerIntentRole === "review");
@@ -916,6 +933,7 @@ export function getToolsForRole(
   role: McpCatalogRole,
   workerIntentRole?: WorkerIntentRole,
 ): readonly McpToolDefinition[] {
+  if (role === "unfiled_chat") return [PRESENT_HTML_TOOL];
   if (role === "chat") return CHAT_TOOLS;
   if (role === "coordinator") return COORDINATOR_TOOLS;
   return isReviewRole(role, workerIntentRole) ? REVIEW_WORKER_TOOLS : WORKER_TOOLS;
@@ -925,6 +943,7 @@ export function getServerInstructionsForRole(
   role: McpCatalogRole,
   workerIntentRole?: WorkerIntentRole,
 ): string {
+  if (role === "unfiled_chat") return "Only present_html is available in this chat.";
   if (role === "chat")
     return "Chat workspace. Read the current project's shared context, repositories and worker status. Only the project coordinator manages workers.";
   if (role === "coordinator") return COORDINATOR_INSTRUCTIONS;
@@ -936,6 +955,7 @@ export function isToolAllowedForRole(
   toolName: string,
   workerIntentRole?: WorkerIntentRole,
 ): boolean {
+  if (role === "unfiled_chat") return toolName === PRESENT_HTML_TOOL.name;
   if (role === "chat") return CHAT_TOOL_NAME_SET.has(toolName);
   if (role === "coordinator") return COORDINATOR_TOOL_NAME_SET.has(toolName);
   const names = isReviewRole(role, workerIntentRole)

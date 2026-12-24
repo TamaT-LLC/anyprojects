@@ -2376,6 +2376,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                 when={selectedArena()}
                 fallback={
                   <ChatTimeline
+                    requestHtmlArtifact={wsClient.requestHtmlArtifact}
                     attachmentState={props.runtime.drafts.attachmentState}
                     elicitationDrafts={props.runtime.drafts.elicitationDrafts}
                     modelHistory={modelHistory}

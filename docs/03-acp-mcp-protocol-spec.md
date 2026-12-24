@@ -82,7 +82,9 @@ Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 �
 
 #### Chat のツールと所属変更
 
-未所属の Chat には内蔵 MCP の接続設定とトークンを渡さない。所属後は `list_workers`、`git_summary`、`read_shared_context` に限定し、要求のたびにトークンの所属と現在の所属を照合する。Worker の起動や共有情報の書き換えは許可しない。
+未所属の Chat（`@chats`）は専用の MCP 権限で `initialize`、`tools/list`、`tools/call("present_html")` のみ利用できる。他のツールは直接呼んでも `FORBIDDEN` で拒否する。所属後は `list_workers`、`git_summary`、`read_shared_context` も利用できる。要求ごとにトークンと現在の所属を照合する。
+
+`present_html({ title, html })` は正規化後1〜160文字のタイトルと空でない UTF-8 の HTML を受け取る。1件256 KiB、1ターン4件、1スレッド合計20 MiB まで。Coordinator、Chat、読み取り専用を含む Worker が利用できる。review Worker では一覧から除外し実行も拒否する。未信頼ターンでは `untrusted: true` を記録する。ツール入力の要約はタイトルとサイズのみで、結果は `{ artifactId, title, byteLength }`。
 
 移動時はトークンを失効させ、次のターンを新しい ACP セッションで開始する。履歴の再構成では `chat_context_start` 以降の発話とツールだけを使う。離脱前の会話名や中断理由も引き渡さない。作業フォルダは会話 ID に対応し、ファイル自体は消去しない。
 

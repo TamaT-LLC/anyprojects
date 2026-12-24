@@ -15,6 +15,14 @@ Desktop (Electron WebView), development browsers, and Tailscale remote clients u
 
 ### 1.2 Wire frames per `@anyprojects/contracts`
 
+#### HTML card synchronization
+
+`snapshot`, `threadHistory` and `delta` (`htmlArtifact.presented`) carry `kind: "htmlArtifact"` metadata only. A visible card sends `requestHtmlArtifact { requestId, projectId, threadId, artifactId }` and handles the `htmlArtifact` response locally. Local clients and direct remote or E2EE clients with supervisor or full scope must match subscription and membership before and after the read. Mismatches and missing bodies return `NOT_FOUND`. There is no HTTP delivery.
+
+The client requests bodies in order, with up to four requests in flight. Disconnecting or switching projects cancels both pending and queued requests. The server allows eight concurrent reads per connection and returns `BUSY` for valid requests beyond that limit. Expanding or collapsing a card and receiving identical metadata in a history response preserve the running iframe.
+
+`IsolatedHtmlFrame` uses `sandbox="allow-scripts"` and CSP-prefixed `srcdoc`. Height reports must match the source window and `origin === "null"`. Limit updates to four per second and 120–640 px. If several reports arrive within 250 ms, apply the latest height once the interval elapses. Starting a third preview stops the oldest. Leaving the viewport or loading twice also destroys the frame. An ID marker in `sessionStorage` during loading prompts explicit retry after an abnormal exit.
+
 #### Starting and moving unfiled chats
 
 - Initially subscribe to `@chats` and display a draft. `StartChat` takes first body, ID, and engine settings. Start unfiled when `projectId` is absent or `null`. Keep the draft until success notification.

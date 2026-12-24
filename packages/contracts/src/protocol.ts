@@ -43,6 +43,7 @@ import type {
   WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { FilePreviewAction, FilePreviewResult } from "./file-preview.js";
+import type { HtmlArtifactSummary } from "./html-artifact.js";
 import type { LibraryItem } from "./library.js";
 import type {
   MediaArtifact,
@@ -72,6 +73,7 @@ export type ProjectionOp =
     }
   | { readonly op: "thread.upserted"; readonly thread: Thread }
   | { readonly op: "turn.upserted"; readonly turn: Turn }
+  | { readonly op: "htmlArtifact.presented"; readonly item: HtmlArtifactSummary }
   | { readonly op: "toolCall.upserted"; readonly item: ToolCallItem }
   | { readonly op: "permission.upserted"; readonly permission: Permission }
   | { readonly op: "elicitation.upserted"; readonly elicitation: Elicitation }
@@ -351,6 +353,19 @@ export type ServerFrame =
   | VerificationReply
   | import("./attachments.js").AttachmentReply
   | {
+      readonly t: "htmlArtifact";
+      readonly requestId: string;
+      readonly ok: true;
+      readonly artifact: HtmlArtifactSummary;
+      readonly html: string;
+    }
+  | {
+      readonly t: "htmlArtifact";
+      readonly requestId: string;
+      readonly ok: false;
+      readonly code: "NOT_FOUND" | "BUSY";
+    }
+  | {
       readonly t: "filePreview.result";
       readonly requestId: string;
       readonly result: FilePreviewResult;
@@ -512,6 +527,13 @@ export type ClientFrame =
       readonly path: string;
     })
   | import("./attachments.js").AttachmentRequest
+  | {
+      readonly t: "requestHtmlArtifact";
+      readonly requestId: string;
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly artifactId: string;
+    }
   | {
       readonly t: "filePreview.request";
       readonly requestId: string;

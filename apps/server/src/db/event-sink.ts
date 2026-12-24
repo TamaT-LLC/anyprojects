@@ -198,6 +198,7 @@ export class EventSink {
   private readonly stmtUpdateMessageComplete: Database.Statement;
   private readonly stmtUpdateMessageInterrupted: Database.Statement;
 
+  private readonly stmtInsertHtmlArtifact: Database.Statement;
   private readonly stmtInsertToolCall: Database.Statement;
   private readonly stmtUpdateToolCallMetadata: Database.Statement;
   private readonly stmtUpdateToolCallCompleted: Database.Statement;
@@ -516,6 +517,13 @@ export class EventSink {
       `UPDATE messages SET status = 'interrupted', text = ? WHERE id = ?`,
     );
 
+    this.stmtInsertHtmlArtifact = w.prepare(
+      `INSERT INTO html_artifacts (id,project_id,thread_id,turn_id,title,byte_length,sha256,untrusted,ordinal,created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id, thread_id=excluded.thread_id,
+         turn_id=excluded.turn_id, title=excluded.title, byte_length=excluded.byte_length,
+         sha256=excluded.sha256, untrusted=excluded.untrusted, ordinal=excluded.ordinal, created_at=excluded.created_at`,
+    );
     this.stmtInsertToolCall = w.prepare(
       `INSERT INTO tool_calls
          (id, thread_id, turn_id, acp_tool_call_id, tool_name, tool_kind,
@@ -1448,6 +1456,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
               event.payload.previousProjectId ?? CHAT_SCOPE,
               threadId,
             );
+          this.db.writer
+            .prepare("UPDATE html_artifacts SET project_id=? WHERE thread_id=?")
+            .run(event.projectId, threadId);
           this.stmtMoveMediaArtifactsProject.run(
             event.projectId === CHAT_SCOPE ? null : event.projectId,
             threadId,
@@ -1693,6 +1704,23 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "HtmlArtifactPresented": {
+        const { item } = event.payload;
+        this.stmtInsertHtmlArtifact.run(
+          item.id,
+          item.projectId,
+          item.threadId,
+          item.turnId,
+          item.title,
+          item.byteLength,
+          item.sha256,
+          Number(item.untrusted),
+          item.ordinal,
+          item.createdAt,
+        );
+        ops.push({ op: "htmlArtifact.presented", item });
+        break;
+      }
       case "ToolCallStarted": {
         const { item, ordinal } = event.payload;
         this.stmtInsertToolCall.run(

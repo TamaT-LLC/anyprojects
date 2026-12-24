@@ -81,6 +81,14 @@ async function buildFrame() {
     import { createSignal } from "solid-js";
     import { createElement, render } from "${renderer}";
     import { IsolatedHtmlFrame } from "/src/components/IsolatedHtmlFrame.tsx";
+    import { HtmlArtifactCard } from "/src/components/HtmlArtifactCard.tsx";
+    export function card(id,request,broken) {
+      const root = createElement("div");
+      const artifact={id,title:"Chart",untrusted:true,byteLength:5};
+      const dispose = render(() => HtmlArtifactCard({get artifact(){ if(broken) throw new Error(); return artifact; },request,ready:true}),root);
+      return {root,dispose};
+    }
+
     export function mount(html) {
       const [id, setId] = createSignal("first");
       const root = createElement("div");
@@ -112,14 +120,21 @@ async function buildFrame() {
   const output = Array.isArray(built) ? built[0] : built;
   const chunk = output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
   if (chunk?.type !== "chunk") throw new Error("隔離フレームをビルドできません");
-  const { mount } = await import(
+  const { mount, card } = await import(
     `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
   );
-  return mount as (html: string) => { root: TestNode; dispose(): void; setId(id: string): void };
+  return {
+    mount: mount as (html: string) => { root: TestNode; dispose(): void; setId(id: string): void },
+    card: card as (
+      id: string,
+      request: () => Promise<string>,
+      broken?: boolean,
+    ) => { root: TestNode; dispose(): void },
+  };
 }
 
 it("クリック直前に再検査し、項目切替と2回目の load でフレームを破棄する", async () => {
-  const mount = await buildFrame();
+  const { mount } = await buildFrame();
   const href = "file:///app/index.html";
   const page = { baseURI: href };
   const html = "<script>void 0</script>";
@@ -160,4 +175,190 @@ it("クリック直前に再検査し、項目切替と2回目の load でフレ
     dispose();
     vi.unstubAllGlobals();
   }
+});
+
+it("カードの実行許可、異常終了、操作、同時数、可視性、高さの境界を守る", async () => {
+  const { card } = await buildFrame();
+  const href = "file:///app/index.html";
+  const page = {
+    baseURI: href,
+    body: {},
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  };
+  const listeners = new Set<(event: unknown) => void>();
+  const storage = new Map<string, string>();
+  const clipboard = { writeText: vi.fn(async () => {}) };
+  const desktop = { rendererSandboxed: true, htmlFrameGuarded: false };
+  vi.stubGlobal("document", page);
+  vi.stubGlobal("window", {
+    location: { href },
+    anyprojectsDesktop: desktop,
+    addEventListener: (_: string, fn: (e: unknown) => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: (e: unknown) => void) => listeners.delete(fn),
+  });
+  vi.stubGlobal("navigator", { clipboard });
+  vi.stubGlobal("sessionStorage", {
+    getItem: (k: string) => storage.get(k),
+    setItem: (k: string, v: string) => storage.set(k, v),
+    removeItem: (k: string) => storage.delete(k),
+  });
+  let now = 0;
+  vi.stubGlobal("performance", { now: () => now });
+  let nextFrame = 0;
+  const scheduled = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => {
+    scheduled.set(++nextFrame, fn);
+    return nextFrame;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => scheduled.delete(id));
+  const tick = (time: number) => {
+    now = time;
+    const callbacks = [...scheduled.values()];
+    scheduled.clear();
+    for (const callback of callbacks) callback(now);
+  };
+  const observers = new Map<TestNode, (entries: { isIntersecting: boolean }[]) => void>();
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe(target: TestNode) {
+        observers.set(target, this.callback);
+        this.callback([{ isIntersecting: true }]);
+      }
+      disconnect() {}
+    },
+  );
+  const body = "<b>Hello</b>";
+  const cards: ReturnType<typeof card>[] = [];
+  const open = async (id: string, broken = false) => {
+    const mounted = card(id, async () => body, broken);
+    cards.push(mounted);
+    await Promise.resolve();
+    return mounted.root;
+  };
+  const frames = (root: TestNode) => collectNodes(root, (n) => n.tag === "iframe");
+  const click = (root: TestNode, label: string) =>
+    (
+      findOne(root, (n) => n.tag === "button" && getText(n) === label).props.onClick as () => void
+    )();
+  try {
+    const source = await open("web");
+    expect(getText(source)).toContain("Only the HTML source");
+    expect(getText(source)).toContain(body);
+    expect(getText(source)).not.toContain("Show preview");
+    expect(frames(source)).toHaveLength(0);
+    await click(source, "Copy HTML");
+    expect(clipboard.writeText).toHaveBeenCalledWith(body);
+    expect(getText(source)).toContain("Copied");
+    desktop.htmlFrameGuarded = true;
+    storage.set("anyprojects.html.loading.first", "1");
+    const first = await open("first");
+    expect(getText(first)).toContain("untrusted");
+    expect(getText(first)).toContain("WebRTC");
+    expect(getText(first)).toContain("did not finish");
+    expect(frames(first)).toHaveLength(0);
+    click(first, "Retry preview");
+    expect([...storage.values()]).toEqual(["1"]);
+    const frame = findOne(first, (n) => n.tag === "iframe");
+    expect(frame.props.sandbox).toBe("allow-scripts");
+    (frame.props.onLoad as () => void)();
+    expect(storage.size).toBe(0);
+    expect(collectNodes(first, (n) => n.tag === "dialog" && "open" in n.props)).toHaveLength(0);
+    const panel = findOne(first, (n) => n.props["data-html-artifact"] === "first");
+    expect(panel.props.role).toBe("group");
+    expect(panel.props.tabindex).toBe("-1");
+    expect(page.addEventListener).not.toHaveBeenCalled();
+    const expandButton = findOne(panel, (n) => n.tag === "button" && getText(n) === "Expand");
+    const focus = vi.fn();
+    Object.assign(expandButton, { focus });
+    Object.assign(panel, { offsetHeight: 400 });
+    click(first, "Expand");
+    expect(panel.props).toMatchObject({ role: "dialog", "aria-modal": "true" });
+    expect(frames(first)[0]).toBe(frame);
+    expect(focus).toHaveBeenCalledOnce();
+    expect(page.addEventListener).toHaveBeenCalledWith("keydown", expect.any(Function), true);
+    const keydown = page.addEventListener.mock.calls[0]?.[1];
+    const escapeKey = {
+      key: "Escape",
+      target: page.body,
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    };
+    keydown({ ...escapeKey, isComposing: true });
+    expect(panel.props.role).toBe("dialog");
+    keydown(escapeKey);
+    expect(escapeKey.preventDefault).toHaveBeenCalledOnce();
+    expect(escapeKey.stopPropagation).toHaveBeenCalledOnce();
+    expect(page.removeEventListener).toHaveBeenCalledWith("keydown", keydown, true);
+    expect(panel.props.role).toBe("group");
+    expect(panel.props["aria-modal"]).toBeUndefined();
+    expect(focus).toHaveBeenCalledTimes(2);
+    click(first, "Expand");
+    click(first, "Close");
+    expect(page.removeEventListener).toHaveBeenCalledTimes(2);
+    expect(frames(first)[0]).toBe(frame);
+    const sender = {};
+    Object.assign(frame, { contentWindow: sender });
+    const height = () => (frame.props.style as { height: string }).height;
+    const report = (value: number, origin = "null", source = sender) => {
+      for (const fn of listeners)
+        fn({ origin, source, data: { type: "anyprojects.html.height", height: value } });
+    };
+    report(10, "https://invalid.example");
+    report(10, "null", {});
+    report(Number.NaN);
+    expect(height()).toBe("240px");
+    report(10);
+    expect(height()).toBe("120px");
+    report(310);
+    report(335.1);
+    expect(scheduled.size).toBe(1);
+    tick(249);
+    expect(height()).toBe("120px");
+    tick(250);
+    expect(height()).toBe("336px");
+    expect(scheduled.size).toBe(0);
+    report(3000);
+    tick(499);
+    expect(height()).toBe("336px");
+    tick(500);
+    expect(height()).toBe("640px");
+    report(200);
+    expect(scheduled.size).toBe(1);
+    click(first, "Reload preview");
+    expect(scheduled.size).toBe(0);
+    expect(frames(first)[0]).not.toBe(frame);
+    click(first, "Source");
+    expect(frames(first)).toHaveLength(0);
+    expect(storage.size).toBe(0);
+    click(first, "Show preview");
+    const second = await open("second");
+    const third = await open("third");
+    expect(frames(second)).toHaveLength(0);
+    click(second, "Show preview");
+    click(third, "Show preview");
+    expect([first, second, third].map((n) => frames(n).length)).toEqual([0, 1, 1]);
+    const observe = observers.get(
+      findOne(second, (n) => n.props["data-html-artifact"] === "second"),
+    );
+    observe?.([{ isIntersecting: false }]);
+    observe?.([{ isIntersecting: true }]);
+    expect(frames(second)).toHaveLength(0);
+    expect(getText(await open("broken", true))).toContain("Could not display this HTML card");
+    expect(frames(third)).toHaveLength(1);
+    click(third, "Stop preview");
+    expect(frames(third)).toHaveLength(0);
+    expect(storage.size).toBe(0);
+    expect(listeners.size).toBe(0);
+    page.baseURI += "?token=secret";
+    click(first, "Show preview");
+    expect(frames(first)).toHaveLength(0);
+    click(first, "Expand");
+  } finally {
+    for (const c of cards) c.dispose();
+    vi.unstubAllGlobals();
+  }
+  expect(page.removeEventListener.mock.calls).toEqual(page.addEventListener.mock.calls);
 });

@@ -52,6 +52,7 @@ import {
   CHAT_SCOPE,
   contextHygiene,
   explicitCommandPaths,
+  htmlToolDisplay,
   inferElicitationSourceKind,
   inspectCommandForAutoWorktree,
   isElicitationAction,
@@ -1128,16 +1129,27 @@ export function formatPermissionInputSummary(
   title: string,
   rawInput: unknown,
   mcpServer?: string,
+  html = htmlToolDisplay("", title, rawInput, { mcpServer, hasExplicitToolName: false }),
 ): string {
-  const base = summarizeInput(title, rawInput);
+  const base = summarizeInput(title, rawInput, html);
   const server = mcpServer?.trim();
-  if (!server || base.includes(server)) {
+  // "Send mail" のようなタイトルや宛先の部分一致では、解決済みの MCP 接続先を省かない。
+  if (
+    !server ||
+    base.startsWith(`[MCP: ${server}]`) ||
+    (/^MCP Tool\b/i.test(base) && base.includes(server))
+  ) {
     return base;
   }
   return base ? `[MCP: ${server}] ${base}` : `[MCP: ${server}]`;
 }
 
-function summarizeInput(title: string, rawInput: unknown): string {
+function summarizeInput(
+  title: string,
+  rawInput: unknown,
+  html: ReturnType<typeof htmlToolDisplay>,
+): string {
+  if (html) return html.inputSummary;
   if (rawInput === undefined || rawInput === null) {
     return title;
   }
@@ -6551,6 +6563,9 @@ export class SessionManager {
       let priorMessages = this.mainDb
         .listMessagesForThread(thread.id)
         .filter((m) => m.turnId !== turnId && (m.ordinal ?? 0) >= contextStart);
+      let priorHtml = this.mainDb
+        .listHtmlArtifactsForThread(thread.id)
+        .filter((item) => item.turnId !== turnId && item.ordinal >= contextStart);
       let priorTools = this.mainDb
         .listToolCallsForThread(thread.id)
         .filter((tc) => tc.turnId !== turnId && (tc.ordinal ?? 0) >= contextStart);
@@ -6568,9 +6583,14 @@ export class SessionManager {
           );
           parentMessages = history.messages;
           parentTools = history.toolCalls;
+          priorHtml = [...history.htmlArtifacts, ...priorHtml];
         } else {
           parentMessages = this.mainDb.listMessagesForThread(thread.parentThreadId);
           parentTools = this.mainDb.listToolCallsForThread(thread.parentThreadId);
+          priorHtml = [
+            ...this.mainDb.listHtmlArtifactsForThread(thread.parentThreadId),
+            ...priorHtml,
+          ];
         }
         if (priorMessages.length === 0) {
           priorMessages = parentMessages;
@@ -6651,6 +6671,7 @@ export class SessionManager {
               ],
             }
           : {}),
+        htmlArtifacts: priorHtml,
         toolCalls: priorTools.map((tc) => ({
           turnId: tc.turnId,
           toolName: tc.toolName,
@@ -6957,14 +6978,13 @@ export class SessionManager {
               : thread.repoId === null,
           );
 
-    // Inject built-in `"anyprojects"` stdio<->UDS MCP server for BOTH Coordinator & Worker
-    // on both `session/new` AND `session/load` (docs/03 §2.1).
+    // 未所属 Chat にもブリッジを注入し、UDS 側で専用の許可リストを照合する。
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
     let shimmedRef: ShimmedProcess | null = null;
     let phase: "initialize" | "new" | undefined;
     try {
-      if (this.udsMcpServer && thread.projectId !== CHAT_SCOPE) {
+      if (this.udsMcpServer && (thread.projectId !== CHAT_SCOPE || thread.role === "chat")) {
         assertCurrentTurn();
         const stateForRole = this.commandQueue.getState();
         const planNodeForRole =
@@ -7641,6 +7661,8 @@ export class SessionManager {
         turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
         const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         const normalized = normalizeToolCallDisplay({
+          hasExplicitToolName: event.hasExplicitToolName,
+          mcpServer: event.mcpServer,
           toolName: event.toolName,
           title: event.title,
           toolKind: event.toolKind,
@@ -7687,6 +7709,8 @@ export class SessionManager {
         const mergedRawInput = event.rawInput !== undefined ? event.rawInput : prevMeta.rawInput;
         const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         const normalized = normalizeToolCallDisplay({
+          hasExplicitToolName: event.hasExplicitToolName,
+          mcpServer: event.mcpServer,
           toolName: mergedToolName,
           title: mergedTitle,
           toolKind: mergedToolKind,
@@ -7742,6 +7766,8 @@ export class SessionManager {
           toolCallId = this.nextId();
           turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
           const normStart = normalizeToolCallDisplay({
+            hasExplicitToolName: event.hasExplicitToolName,
+            mcpServer: event.mcpServer,
             toolName: event.toolName ?? "tool",
             title: event.title ?? event.toolName ?? "tool",
             toolKind: event.toolKind ?? "other",
@@ -7785,6 +7811,8 @@ export class SessionManager {
           const mergedTitle = event.title ?? prevMeta.title;
           const mergedRawInput = event.rawInput !== undefined ? event.rawInput : prevMeta.rawInput;
           const normalized = normalizeToolCallDisplay({
+            hasExplicitToolName: event.hasExplicitToolName,
+            mcpServer: event.mcpServer,
             toolName: mergedToolName,
             title: mergedTitle,
             toolKind: mergedToolKind,
@@ -7974,6 +8002,13 @@ export class SessionManager {
           break;
         }
 
+        // ACP は名前がない場合に、引数を含み得る表示タイトルを toolName に補う。
+        // 永続化する表示だけを整形し、上のポリシー判定には元の入力を使う。
+        const html = htmlToolDisplay(event.toolName, event.title, event.rawInput, {
+          hasExplicitToolName,
+          mcpServer: resolvedMcpServer,
+        });
+        const recordedToolName = html?.toolName ?? event.toolName;
         if (policy === "deny_coordinator" || policy === "deny_secret") {
           session.client.resolvePermission(event.requestId, { decision: "denied" });
           const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
@@ -7989,7 +8024,7 @@ export class SessionManager {
               detail:
                 policy === "deny_secret"
                   ? SECRET_PATH_DENIAL
-                  : `Mechanically denied ${subject} tool "${event.toolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput)}`,
+                  : `Mechanically denied ${subject} tool "${recordedToolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput, html)}`,
             },
           });
           break;
@@ -7997,7 +8032,7 @@ export class SessionManager {
 
         const inputSummary = privileged
           ? privilegedInputSummary(event.title, event.rawInput, resolvedMcpServer)
-          : formatPermissionInputSummary(event.title, event.rawInput, resolvedMcpServer);
+          : formatPermissionInputSummary(event.title, event.rawInput, resolvedMcpServer, html);
         if (
           inputSummary === null ||
           (privileged &&
@@ -8032,7 +8067,7 @@ export class SessionManager {
             permissionId,
             engineGeneration: session.generation,
             acpRequestId: event.requestId,
-            toolName: event.toolName,
+            toolName: recordedToolName,
             toolKind: event.toolKind,
             inputSummary,
             ...(privileged ? { privileged: true } : {}),

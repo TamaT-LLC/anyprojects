@@ -268,6 +268,18 @@ async function mountMarkdownRendererInSolid(
 }
 
 describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
+  it("HTML フェンスはコード表示に限定しプレビューを作らない", async () => {
+    const body = "<script>document.title='test'</script>";
+    const harness = await mountMarkdownRendererInSolid(["```html", body, "```"].join("\n"), false);
+    try {
+      expect(getTextContent(harness.root)).toContain(body);
+      expect(collectElementsByTag(harness.root, "iframe")).toHaveLength(0);
+      expect(collectElementsByTag(harness.root, "script")).toHaveLength(0);
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it("preserves sealed block object references across streaming appends", () => {
     const s1 = parseMarkdownIncremental(undefined, "# Title\n\nFirst para");
     expect(s1.sealedBlocks).toHaveLength(1);

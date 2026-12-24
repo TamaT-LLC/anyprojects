@@ -7,6 +7,7 @@ import {
   type DesktopHostEvent,
   type DesktopHostSummary,
   type DesktopHostsSnapshot,
+  type HtmlArtifactSummary,
   newConversation,
   type ProjectThreadSummary,
   type UpsertDesktopHostInput,
@@ -19,11 +20,18 @@ import type { DesktopHostsBridge } from "../src/desktop-bridge.js";
 import { attentionItems, diffHostAttention } from "../src/host-attention.js";
 import type { HostRuntime } from "../src/host-runtime.js";
 import type { HostSessionPool } from "../src/host-session-pool.js";
-import { findOne, type TestNode, universalRendererSource } from "./universal-renderer.js";
+import { findOne, getText, type TestNode, universalRendererSource } from "./universal-renderer.js";
 
 let createHostSessionPool: (bridge: DesktopHostsBridge) => HostSessionPool;
 let observePanels: (runtime: HostRuntime) => () => void;
 let mountHosts: (pool: HostSessionPool) => { root: TestNode; dispose: () => void };
+let mountCard: (
+  pool: HostSessionPool,
+  artifact: HtmlArtifactSummary,
+) => {
+  root: TestNode;
+  dispose: () => void;
+};
 let mountLogin: (request: () => void) => {
   root: TestNode;
   switchTo: (host: string) => void;
@@ -41,6 +49,14 @@ beforeAll(async () => {
     import {EngineLogin,engineLoginKey} from "/src/components/EngineLogin.tsx";
     export {createHostSessionPool} from "/src/host-session-pool.ts";
     import {HostAttentionList} from "/src/components/HostAttentionList.tsx";
+    import {HtmlArtifactCard} from "/src/components/HtmlArtifactCard.tsx";
+    export function mountCard(pool,artifact){
+      const root=createElement("div");
+      const dispose=render(()=>Show({keyed:true,get when(){return pool.activeRuntime()},children:runtime=>HtmlArtifactCard({
+        artifact,request:runtime.ws.requestHtmlArtifact,get ready(){return runtime.isConnected()}
+      })}),root);
+      return {root,dispose};
+    }
     export function mountHosts(pool){
       const root=createElement("div");
       const dispose=render(()=>HostAttentionList({pool}),root);
@@ -106,7 +122,7 @@ beforeAll(async () => {
       ? output.output.find((o) => o.type === "chunk" && o.isEntry)
       : null;
   if (chunk?.type !== "chunk") throw new Error("ブラウザ版ビルド失敗");
-  ({ createHostSessionPool, mountLogin, observePanels, mountHosts } = await import(
+  ({ createHostSessionPool, mountLogin, observePanels, mountHosts, mountCard } = await import(
     `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
   ));
 });
@@ -375,6 +391,98 @@ it("照合完了後に開いたままのパネル、diff、カタログを1回�
   } finally {
     dispose();
   }
+});
+
+const html = "<b>図</b>";
+const artifact: HtmlArtifactSummary = {
+  kind: "htmlArtifact",
+  id: "chart",
+  projectId: CHAT_SCOPE,
+  threadId: "same",
+  turnId: "turn",
+  ordinal: 2,
+  title: "図",
+  byteLength: Buffer.byteLength(html),
+  sha256: createHash("sha256").update(html).digest("hex"),
+  createdAt: 1,
+  untrusted: true,
+};
+const htmlRequests = (ws: Socket) => ws.sent.filter((f) => f.t === "requestHtmlArtifact");
+
+it("HTML カードは初回・再接続とも照合後だけ本文を要求し、同じ ID でもホストをまたいで表示しない", async () => {
+  const { socket, runtime, bridge } = await setup();
+  const local = runtime("local");
+  const card = mountCard(pool, artifact);
+  try {
+    for (const attempt of [1, 2]) {
+      if (attempt === 2) local.ws.reconnectNow();
+      const ws = socket("local");
+      ws.start();
+      expect(local.ws.status()).toBe("connected");
+      expect(local.isConnected()).toBe(false);
+      await expect(local.ws.requestHtmlArtifact(artifact)).rejects.toThrow("WORKSPACE_NOT_SYNCED");
+      expect(htmlRequests(ws)).toHaveLength(0);
+      expect(getText(card.root)).not.toContain(html);
+      ws.snapshot("local");
+      expect(htmlRequests(ws)).toHaveLength(1);
+      const requestId = htmlRequests(ws)[0]?.requestId;
+      ws.receive({ t: "htmlArtifact", requestId, ok: true, artifact, html });
+      await Promise.resolve();
+      expect(getText(card.root)).toContain(html);
+    }
+    const remote = socket("a");
+    remote.start();
+    await bridge.selectHost("a");
+    expect(getText(card.root)).not.toContain(html);
+    expect(htmlRequests(remote)).toHaveLength(0);
+    remote.snapshot("a");
+    expect(htmlRequests(remote)).toHaveLength(1);
+  } finally {
+    card.dispose();
+  }
+});
+
+it("ホストの背景化と破棄で送信中・待機中の HTML 取得を取り消し、遅着応答で再開しない", async () => {
+  const { socket, runtime, bridge } = await setup();
+  const local = runtime("local");
+  const remote = runtime("a");
+  const burst = (host: HostRuntime) =>
+    Promise.allSettled(
+      Array.from({ length: 7 }, (_, i) =>
+        host.ws.requestHtmlArtifact({ ...artifact, id: String(i) }),
+      ),
+    );
+  const first = socket("local");
+  const second = socket("a");
+  first.open("local");
+  second.open("a");
+  await expect(remote.ws.requestHtmlArtifact(artifact)).rejects.toThrow("WORKSPACE_NOT_SYNCED");
+  expect(htmlRequests(second)).toHaveLength(0);
+  const pending = burst(local);
+  expect(htmlRequests(first)).toHaveLength(4);
+  await bridge.selectHost("a");
+  expect((await pending).every((r) => r.status === "rejected")).toBe(true);
+  expect(first.close).not.toHaveBeenCalled();
+  const active = burst(remote);
+  expect(htmlRequests(second)).toHaveLength(4);
+  await bridge.disconnectHost("a");
+  expect(pool.runtime("a")).toBeUndefined();
+  expect((await active).every((r) => r.status === "rejected")).toBe(true);
+  await expect(remote.ws.requestHtmlArtifact(artifact)).rejects.toThrow("WORKSPACE_NOT_SYNCED");
+  first.receive({
+    t: "htmlArtifact",
+    requestId: htmlRequests(first)[0]?.requestId,
+    ok: true,
+    artifact: { ...artifact, id: "0" },
+    html,
+  });
+  await Promise.resolve();
+  expect(htmlRequests(first)).toHaveLength(4);
+  expect(htmlRequests(second)).toHaveLength(4);
+  const result = local.ws.requestHtmlArtifact(artifact);
+  const requestId = htmlRequests(first).at(-1)?.requestId;
+  first.receive({ t: "htmlArtifact", requestId, ok: true, artifact, html });
+  await expect(result).resolves.toBe(html);
 });
 
 it("転送中の media.open は再接続直後でなく照合後に再開する", async () => {

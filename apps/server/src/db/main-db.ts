@@ -19,6 +19,7 @@ import type {
   ExecutionPlanNode,
   FailoverSuggestion,
   FailoverSuggestionStatus,
+  HtmlArtifactSummary,
   IdempotencyClass,
   InboxItemKind,
   InboxItemStatus,
@@ -145,7 +146,7 @@ import {
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 17;
+const MAIN_DB_SCHEMA_VERSION = 18;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1023,6 +1024,35 @@ function mapMessage(row: RawMessageRow): MessageItem {
   };
 }
 
+interface RawHtmlArtifactRow {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  turn_id: string;
+  ordinal: number;
+  title: string;
+  byte_length: number;
+  sha256: string;
+  untrusted: number;
+  created_at: number;
+}
+
+function mapHtmlArtifact(row: RawHtmlArtifactRow): HtmlArtifactSummary {
+  return {
+    kind: "htmlArtifact",
+    id: row.id,
+    projectId: row.project_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+    ordinal: row.ordinal,
+    title: row.title,
+    byteLength: row.byte_length,
+    sha256: row.sha256,
+    untrusted: row.untrusted !== 0,
+    createdAt: row.created_at,
+  };
+}
+
 function mapToolCall(row: RawToolCallRow): ToolCallItem {
   return {
     kind: "toolCall",
@@ -1388,6 +1418,8 @@ export class MainDb {
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity', 'kind')) +
                  (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name = 'privileged') +
+                 (SELECT COUNT(*) FROM pragma_table_info('html_artifacts')
+                  WHERE name IN ('id','project_id','thread_id','turn_id','ordinal','title','byte_length','sha256','untrusted','created_at')) +
                  (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
                   WHERE name IN ('repo_id', 'library_status', 'library_changed_at', 'library_version')) +
@@ -1420,7 +1452,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 61;
+      ) === 71;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -2129,7 +2161,8 @@ export class MainDb {
       }
     }
     for (const row of this.prepareRead(
-      `SELECT thread_id, MAX(ordinal) + 1 AS next_ord FROM tool_calls GROUP BY thread_id`,
+      `SELECT thread_id, MAX(ordinal) + 1 AS next_ord FROM tool_calls GROUP BY thread_id
+       UNION ALL SELECT thread_id, MAX(ordinal) + 1 AS next_ord FROM html_artifacts GROUP BY thread_id`,
     ).all() as Array<{ thread_id: string; next_ord: number }>) {
       const cur = nextOrdinalByThread[row.thread_id] ?? 0;
       if (row.next_ord > cur) {
@@ -2621,6 +2654,11 @@ export class MainDb {
       pushEntry(mapped.id, row.ordinal);
     }
 
+    for (const item of this.listHtmlArtifactsForThread(threadId)) {
+      items[item.id] = item;
+      pushEntry(item.id, item.ordinal);
+    }
+
     const btwRows = this.prepareRead(`SELECT * FROM btw_chips WHERE thread_id = ?`).all(
       threadId,
     ) as RawBtwChipRow[];
@@ -2873,6 +2911,23 @@ export class MainDb {
         const mapped = mapToolCall(row);
         items[mapped.id] = mapped;
         pushTimelineEntry(mapped.threadId, mapped.id, row.ordinal);
+      }
+
+      const artifactRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT a.* FROM html_artifacts a INNER JOIN threads th ON th.id = a.thread_id
+             WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT a.* FROM html_artifacts a INNER JOIN threads th ON th.id = a.thread_id
+             ${VISIBLE_THREAD_JOIN} WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
+            ).all()
+      ) as RawHtmlArtifactRow[];
+      for (const row of artifactRows) {
+        const item = mapHtmlArtifact(row);
+        items[item.id] = item;
+        pushTimelineEntry(item.threadId, item.id, item.ordinal);
       }
 
       if (!isUnregisteredScope) {
@@ -3814,6 +3869,38 @@ export class MainDb {
     return out;
   }
 
+  listHtmlArtifactsForThread(threadId: string): HtmlArtifactSummary[] {
+    const rows = this.prepareRead(
+      "SELECT * FROM html_artifacts WHERE thread_id = ? ORDER BY ordinal",
+    ).all(threadId) as RawHtmlArtifactRow[];
+    return rows.map(mapHtmlArtifact);
+  }
+
+  readHtmlArtifact(
+    projectId: string,
+    threadId: string,
+    artifactId: string,
+  ): HtmlArtifactSummary | undefined {
+    const row = this.prepareRead(
+      `SELECT a.* FROM html_artifacts a JOIN threads th ON th.id=a.thread_id
+       ${VISIBLE_THREAD_JOIN}
+       WHERE a.id=? AND a.project_id=? AND a.thread_id=? AND th.project_id IS ? AND ${VISIBLE_THREAD_WHERE}`,
+    ).get(artifactId, projectId, threadId, projectId === CHAT_SCOPE ? null : projectId) as
+      | RawHtmlArtifactRow
+      | undefined;
+    return row && mapHtmlArtifact(row);
+  }
+
+  htmlArtifactUsage(threadId: string, turnId: string) {
+    return this.prepareWrite(
+      "SELECT COUNT(*) FILTER (WHERE turn_id=?) AS count, COALESCE(SUM(byte_length),0) AS bytes FROM html_artifacts WHERE thread_id=?",
+    ).get(turnId, threadId) as { count: number; bytes: number };
+  }
+
+  referencesHtmlArtifact(sha256: string): boolean {
+    return !!this.prepareRead("SELECT 1 FROM html_artifacts WHERE sha256=? LIMIT 1").get(sha256);
+  }
+
   listToolCallsForThread(threadId: string): ToolCallItem[] {
     const rows = this.prepareRead(
       `SELECT * FROM tool_calls WHERE thread_id = ? ORDER BY ordinal ASC`,
@@ -3825,7 +3912,12 @@ export class MainDb {
     projectId: string,
     threadId: string,
     maxSeq: number,
-  ): { readonly messages: MessageItem[]; readonly toolCalls: ToolCallItem[] } {
+  ): {
+    readonly messages: MessageItem[];
+    readonly toolCalls: ToolCallItem[];
+    readonly htmlArtifacts: HtmlArtifactSummary[];
+  } {
+    const htmlArtifacts: HtmlArtifactSummary[] = [];
     const messagesById = new Map<string, { ordinal: number; item: MessageItem }>();
     const toolCallsById = new Map<string, { ordinal: number; item: ToolCallItem }>();
     const rows = this.prepareRead(
@@ -3836,6 +3928,7 @@ export class MainDb {
            'MessageStarted',
            'MessageCompleted',
            'MessageInterrupted',
+           'HtmlArtifactPresented',
            'ToolCallStarted',
            'ToolCallUpdated',
            'ToolCallCompleted'
@@ -3892,6 +3985,11 @@ export class MainDb {
               status: "interrupted",
             };
           }
+          break;
+        }
+        case "HtmlArtifactPresented": {
+          const item = parsed["item"] as HtmlArtifactSummary | undefined;
+          if (item?.threadId === threadId) htmlArtifacts.push(item);
           break;
         }
         case "ToolCallStarted": {
@@ -3960,7 +4058,11 @@ export class MainDb {
     const toolCalls = [...toolCallsById.values()]
       .sort((a, b) => a.ordinal - b.ordinal)
       .map((entry) => ({ ...entry.item, ordinal: entry.ordinal }));
-    return { messages, toolCalls };
+    return {
+      messages,
+      toolCalls,
+      htmlArtifacts: htmlArtifacts.sort((a, b) => a.ordinal - b.ordinal),
+    };
   }
 
   listTurnsForThread(threadId: string, fromMessageOrdinal = 0): Turn[] {

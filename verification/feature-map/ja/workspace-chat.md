@@ -24,6 +24,12 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 5. Worker 一覧の「新規 Worker」から `#new-worker-title` を入力して会話を追加する。`[data-worker-count]` の件数が `section[aria-label="Workers"]` 内の Worker 行数と一致し、新しい会話にフォーカスが移る。
 6. プロジェクトを切り替え、同じタブで再読み込みする。保存した選択と下書きが復元され、購読が安定することを確認する。古いスナップショットが届いても前のプロジェクトには戻らない。
 
+## HTML の確認
+
+1. `[data-html-artifact]` でソースと未信頼時の警告を確認する。「HTML をコピー」と「大きく表示」は実行許可を与えない。
+2. 検証済み macOS Desktop では WebRTC の注意を読み、`button[data-html-start]` で1件だけ起動する。拡大中も同じ iframe を保つ。「再読み込み」で再生成し、「ソース」または「停止」で破棄する。
+3. 3件目を起動すると最初の1件が停止する。画面外に出たカードは戻っても再起動しない。通常のブラウザ、Windows・Linux Desktop、旧 main、Android、iOS、トークン残存時はソースのみ。Markdown の HTML は実行できない。
+
 ## チャットの移動
 
 1. 未所属のチャットで返信を受け取った後に「プロジェクトに追加 → 新規プロジェクト」を選ぶ。先頭行から提案された名前を編集し、「作成して移動」を選ぶ。

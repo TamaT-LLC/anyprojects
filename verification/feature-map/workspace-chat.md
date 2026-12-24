@@ -24,6 +24,12 @@ For projects that are not loaded, notifications for `untrusted` approval request
 5. Use **New worker** under Workers, fill `#new-worker-title` and add a thread. The count in `[data-worker-count]` matches the Worker rows in `section[aria-label="Workers"]` and the new conversation receives focus.
 6. Switch projects and reload in the same tab. Check that the saved selection and draft return and subscriptions settle. A stale snapshot cannot switch back to the previous project.
 
+## Reviewing HTML
+
+1. Inspect the source and any untrusted warning in `[data-html-artifact]`. **Copy HTML** and **Expand** grant no execution permission.
+2. On verified macOS Desktop, read the WebRTC warning and start one card via `button[data-html-start]`. Expansion preserves the iframe. **Reload preview** recreates it. **Source** and **Stop preview** remove it.
+3. Starting a third preview stops the first. Offscreen cards stay stopped when they return. Browsers, Windows and Linux Desktop, older main processes, Android, iOS and residual tokens allow source only. Markdown HTML remains inert.
+
 ## Moving chats
 
 1. After an unfiled chat receives a reply, select **Add to project → New project**. Edit the name suggested from the first line and choose **Create & move**.

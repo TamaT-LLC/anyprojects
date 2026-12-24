@@ -21,6 +21,7 @@ import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
 import type { MainDb } from "../db/main-db.js";
 import { normalizeBranchName } from "../git/worktree.js";
+import { HtmlArtifactStore } from "../html-artifacts.js";
 import {
   decide,
   getOrchestratorStateIndex,
@@ -1453,6 +1454,7 @@ export class CommandQueue {
         case "MessageStarted":
         case "MessageCompleted":
         case "MessageInterrupted":
+        case "HtmlArtifactPresented":
         case "ToolCallStarted":
         case "ToolCallUpdated":
         case "ToolCallCompleted":
@@ -1639,6 +1641,12 @@ export class CommandQueue {
       }
     }
     return false;
+  }
+
+  private htmlArtifactStore?: HtmlArtifactStore;
+  getHtmlArtifactStore(dataDir: string) {
+    this.htmlArtifactStore ??= new HtmlArtifactStore(dataDir);
+    return this.htmlArtifactStore;
   }
 
   private attachmentStore?: AttachmentStore;

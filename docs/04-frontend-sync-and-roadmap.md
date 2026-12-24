@@ -15,6 +15,14 @@
 
 ### 1.2 ワイヤフレーム定義（`@anyprojects/contracts` 準拠）
 
+#### HTML カードの同期
+
+`snapshot`・`threadHistory`・`delta`（`htmlArtifact.presented`）には `kind: "htmlArtifact"` のメタデータだけを含める。表示時に `requestHtmlArtifact { requestId, projectId, threadId, artifactId }` で本文を取得し、`htmlArtifact` 応答をカード内で扱う。local・直接リモート・E2EE の supervisor / full で購読と所属の一致を読み取り前後に確認し、不一致と欠損は同じ `NOT_FOUND` にする。HTTP 配信は行わない。
+
+クライアントは本文を要求順に最大4件ずつ取得し、切断や購読プロジェクトの変更時に送信済み・待機中の要求を取り消す。サーバーは接続ごとに同時8件まで読み取り、上限を超えた有効な要求には `BUSY` を返す。カードを拡大・縮小したときや、同一のメタデータを履歴で再受信したときも、実行中の iframe を維持する。
+
+`IsolatedHtmlFrame` は `sandbox="allow-scripts"` と先頭 CSP 付き `srcdoc` を使う。高さ報告は送信元と `origin === "null"` を確認し、毎秒4回、120〜640 px に制限する。250 ms 以内に複数の報告が届いた場合は、間隔が空いた時点で最新の高さを反映する。同時2件までで、3件目の起動時は最古のものを停止する。画面外と2回目の load でも破棄する。読み込み中だけ `sessionStorage` に ID のマーカーを置き、異常終了後は再試行を促す。
+
 #### 未所属チャットの開始と移動
 
 - 初回は `@chats` を購読し、下書きを表示する。`StartChat` は最初の本文、ID、エンジン設定を受け取り、`projectId` が未指定または `null` のときに未所属で開始する。成功通知を受けるまで下書きを保持する。

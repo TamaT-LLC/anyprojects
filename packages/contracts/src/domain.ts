@@ -1,4 +1,5 @@
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { HtmlArtifactSummary } from "./html-artifact.js";
 import type { LibraryState } from "./library.js";
 import type { ModelFamily, RoutingPreset, RoutingSlot, WorkerRoutingMetadata } from "./routing.js";
 
@@ -558,7 +559,7 @@ export interface BtwChipItem {
   readonly status?: ThreadStatus;
 }
 
-export type TimelineItem = MessageItem | ToolCallItem | BtwChipItem;
+export type TimelineItem = MessageItem | ToolCallItem | BtwChipItem | HtmlArtifactSummary;
 
 export type TaskStatus = "queued" | "in_progress" | "review" | "merged" | "cancelled";
 

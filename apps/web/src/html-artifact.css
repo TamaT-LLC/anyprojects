@@ -1,0 +1,95 @@
+.ap-html-slot {
+  margin: 0.75rem 0;
+}
+.ap-html-card {
+  position: static;
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid #3f3f46;
+  border-radius: 0.875rem;
+  background: #18181b;
+  color: #fafafa;
+  font-size: 0.8125rem;
+  overflow: hidden;
+}
+.ap-html-slot:has(> [aria-modal="true"])::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+  background: rgb(0 0 0 / 70%);
+}
+.ap-html-card[aria-modal="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  width: min(68rem, 94vw, calc(100% - 2rem));
+  height: fit-content;
+  margin: auto;
+  max-height: min(92dvh, calc(100% - 2rem));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.ap-html-card header,
+.ap-html-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+}
+.ap-html-card header strong {
+  flex: 1;
+  min-width: 6rem;
+  overflow-wrap: anywhere;
+}
+.ap-html-card header span,
+.ap-html-card p {
+  font-size: 0.75rem;
+  color: #a1a1aa;
+}
+.ap-html-card p {
+  padding: 0 1rem 0.25rem;
+  color: #d4d4d8;
+}
+.ap-html-card .ap-html-warning {
+  color: #fcd34d;
+}
+.ap-html-card button {
+  padding: 0.35rem 0.625rem;
+  border: 1px solid #52525b;
+  border-radius: 0.5rem;
+}
+.ap-html-card button:hover {
+  background: #3f3f46;
+}
+.ap-html-card button[data-html-start] {
+  color: #18181b;
+  background: #f4f4f5;
+}
+.ap-html-actions button:last-child {
+  margin-left: auto;
+}
+.ap-html-card pre,
+.ap-html-card iframe {
+  display: block;
+  width: 100%;
+  border: none;
+  background: white;
+}
+.ap-html-card pre {
+  margin: 0;
+  padding: 1rem;
+  max-height: 16rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  background: #09090b;
+  font-size: 0.75rem;
+}
+.ap-html-card[aria-modal="true"] pre {
+  max-height: 65dvh;
+}
+.ap-html-card[aria-modal="true"] iframe {
+  min-height: min(60dvh, 640px);
+}

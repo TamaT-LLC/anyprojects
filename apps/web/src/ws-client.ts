@@ -14,6 +14,8 @@ import {
   type FilePreviewResult,
   type FormalVerificationCatalog,
   type GenerateReviewGuide,
+  HTML_ARTIFACT_MAX_BYTES,
+  type HtmlArtifactSummary,
   isClientFrameAllowedForAuthContext,
   isFilePreviewResult,
   LOCAL_WS_TOKEN_HEADER,
@@ -96,6 +98,7 @@ export interface WebSocketLike {
 }
 
 const WS_OPEN = 1;
+const MAX_CONCURRENT_HTML_REQUESTS = 4;
 const DEFAULT_SERVER_PORT = "43120";
 const INITIAL_RECONNECT_MS = 500;
 const PRE_PARSED_FRAME_SYMBOL = Symbol.for("anyprojects.ws.preParsedFrame");
@@ -279,6 +282,20 @@ function isServerFrame(value: unknown): value is ServerFrame {
           Array.isArray(f.catalog.ui) &&
           Array.isArray(f.catalog.boundaries)
         : typeof f.path === "string" && (typeof f.content === "string" || f.content === null))
+    );
+  }
+  if (t === "htmlArtifact") {
+    return (
+      typeof obj.requestId === "string" &&
+      "ok" in value &&
+      (value.ok === false ||
+        (value.ok === true &&
+          "artifact" in value &&
+          !!value.artifact &&
+          typeof value.artifact === "object" &&
+          "html" in value &&
+          typeof value.html === "string" &&
+          value.html.length <= HTML_ARTIFACT_MAX_BYTES))
     );
   }
   if (t === "filePreview.result") {
@@ -770,6 +787,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       lastSentSubscriptionSocket === socket &&
       lastSentSubscriptionKey === nextKey;
     if (previous !== projectId) {
+      clearHtmlRequests();
       clearResumeVerify();
       forgetPreview(true);
       if (requireFreshMobileSnapshot) {
@@ -998,6 +1016,87 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     setAuthRequestId(undefined);
     authSendFailed();
+  }
+
+  type HtmlReply = Extract<ServerFrame, { t: "htmlArtifact" }>;
+  const htmlRequests = new Map<string, (frame?: HtmlReply) => void>();
+  const htmlQueue: { start: () => void; cancel: () => void }[] = [];
+  function drainHtmlQueue() {
+    while (htmlRequests.size < MAX_CONCURRENT_HTML_REQUESTS && htmlQueue.length > 0) {
+      htmlQueue.shift()?.start();
+    }
+  }
+  function clearHtmlRequests() {
+    for (const job of htmlQueue.splice(0)) job.cancel();
+    for (const finish of htmlRequests.values()) finish();
+  }
+  function requestHtmlArtifact(item: HtmlArtifactSummary): Promise<string> {
+    const { projectId, threadId, id: artifactId, sha256, byteLength } = item;
+    const current = () =>
+      !disposed &&
+      foreground &&
+      status() === "connected" &&
+      workspaceVerified() &&
+      isMobileWorkspaceCurrent() &&
+      (activeProjectId || store.state.projectId) === projectId;
+    if (!current()) return Promise.reject(new Error("WORKSPACE_NOT_SYNCED"));
+    const requestId = ulid();
+    const frame: ClientFrame = {
+      t: "requestHtmlArtifact",
+      requestId,
+      projectId,
+      threadId,
+      artifactId,
+    };
+    return new Promise((resolve, reject) => {
+      let deadline: AbortSignal | undefined;
+      const cancel = () => finish();
+      function finish(reply?: HtmlReply) {
+        htmlRequests.delete(requestId);
+        deadline?.removeEventListener("abort", cancel);
+        if (htmlQueue.length) queueMicrotask(drainHtmlQueue);
+        if (
+          reply?.ok &&
+          current() &&
+          reply.artifact.id === artifactId &&
+          reply.artifact.projectId === projectId &&
+          reply.artifact.threadId === threadId &&
+          reply.artifact.turnId === item.turnId &&
+          reply.artifact.untrusted === item.untrusted &&
+          reply.artifact.byteLength === byteLength &&
+          reply.artifact.sha256 === sha256 &&
+          byteLength <= HTML_ARTIFACT_MAX_BYTES &&
+          new TextEncoder().encode(reply.html).length === byteLength
+        )
+          resolve(reply.html);
+        else
+          reject(
+            new Error(
+              reply?.ok === false && reply.code === "BUSY"
+                ? "HTML の読み取りが混み合っています"
+                : "HTML を読み込めませんでした",
+            ),
+          );
+      }
+      function start() {
+        // 待機時間は期限に含めず、送信直前に購読先と権限を再確認する。
+        if (!current() || !isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+          cancel();
+          return;
+        }
+        deadline = AbortSignal.timeout(15000);
+        deadline.addEventListener("abort", cancel, { once: true });
+        htmlRequests.set(requestId, finish);
+        try {
+          if (sendFrame(frame)) return;
+        } catch {
+          // 切断との競合でも枠を解放する。
+        }
+        cancel();
+      }
+      htmlQueue.push({ start, cancel });
+      drainHtmlQueue();
+    });
   }
 
   const filePreviewRequests = new Map<string, (value: FilePreviewResult | null) => void>();
@@ -1294,6 +1393,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     rejectPendingMediaRequests("WebSocket connection closed.");
     for (const finish of guideRequests.values()) finish(null);
     for (const finish of verificationRequests.values()) finish(null);
+    clearHtmlRequests();
     for (const finish of filePreviewRequests.values()) finish(null);
     inFlightThreadHistoryRequests.clear();
   }
@@ -1679,6 +1779,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         verificationRequests.get(parsed.requestId)?.(parsed);
         return;
       }
+      if (parsed.t === "htmlArtifact") {
+        htmlRequests.get(parsed.requestId)?.(parsed);
+        return;
+      }
       if (parsed.t === "filePreview.result") {
         filePreviewRequests.get(parsed.requestId)?.(parsed.result);
         return;
@@ -2033,7 +2137,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function setForeground(value: boolean): void {
     if (foreground === value) return;
     foreground = value;
-    if (!value) clearEngineAuth();
+    if (!value) {
+      clearEngineAuth();
+      clearHtmlRequests();
+    }
     setClientPresence(value && (typeof document === "undefined" || !document.hidden));
     setLiveThreads(value ? activeLiveThreads : []);
   }
@@ -3292,6 +3399,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     requestThreadHistory,
     reviewGuides,
     requestVerification,
+    requestHtmlArtifact,
     requestFilePreview,
     requestMediaTicket,
     openMediaTransfer,

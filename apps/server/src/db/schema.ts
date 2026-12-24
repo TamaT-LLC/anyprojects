@@ -517,6 +517,22 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread_ord ON messages(thread_id, ordinal);
 
+CREATE TABLE IF NOT EXISTS html_artifacts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  byte_length INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  untrusted INTEGER NOT NULL DEFAULT 0 CHECK (untrusted IN (0,1)),
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_html_artifacts_thread_ord ON html_artifacts(thread_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_html_artifacts_turn ON html_artifacts(turn_id);
+CREATE INDEX IF NOT EXISTS idx_html_artifacts_sha256 ON html_artifacts(sha256);
+
 CREATE TABLE IF NOT EXISTS tool_calls (
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL REFERENCES threads(id),

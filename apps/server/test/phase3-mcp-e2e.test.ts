@@ -21,6 +21,7 @@ import {
   WORKER_TOOL_NAMES,
 } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventSink } from "../src/db/index.js";
 import { resolveLocalFolderRoot } from "../src/git/worktree.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
@@ -54,6 +55,7 @@ const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let activePromptId = null;
 let reviewSession;
+let hasBridge = false;
 const approvals = [];
 
 rl.on("line", (line) => {
@@ -82,6 +84,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "session/new") {
+    hasBridge = msg.params.mcpServers?.length === 1 && msg.params.mcpServers[0].name === "anyprojects";
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "silent-" + process.pid } });
     return;
   }
@@ -121,6 +124,14 @@ rl.on("line", (line) => {
         }});
       });
       return;
+    }
+    if (text.includes("HTML_CHAT_BRIDGE") && hasBridge) {
+      for (const status of ["in_progress", "completed"]) {
+        send({jsonrpc:"2.0",method:"session/update",params:{sessionId:msg.params.sessionId,
+          update:{sessionUpdate:status === "completed" ? "tool_call_update" : "tool_call",
+            toolCallId:"html-test",name:"mcp__anyprojects__present_html",kind:"other",
+            title:"present_html",status,rawInput:{title:"Chart",html:"<p>private source</p>"}}}});
+      }
     }
     if (text.includes("STAY_RUNNING")) {
       activePromptId = msg.id;
@@ -363,6 +374,59 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
 
     return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
   }
+
+  it("未所属 Chat に注入したブリッジでは present_html のみ列挙・実行できる", async () => {
+    const { server, sockPath, udsMcpServer } = await setupProject();
+    const grants = vi.spyOn(udsMcpServer, "issueCapabilityToken");
+    await server.commandQueue.enqueueClientCommand(randomUUID(), {
+      type: "StartChat",
+      threadId: "html-chat",
+      turnId: "html-turn",
+      userMessageId: "html-msg",
+      engine: "codex",
+      text: "STAY_RUNNING HTML_CHAT_BRIDGE",
+    });
+    await vi.waitFor(
+      () =>
+        expect(server.mainDb.listToolCallsForThread("html-chat")).toMatchObject([
+          { toolName: "present_html", inputSummary: "Chart (21 B)", status: "completed" },
+        ]),
+      { timeout: 8000 },
+    );
+    const grant = grants.mock.results.find((r) => r.value?.threadId === "html-chat")?.value;
+    expect(grant).toMatchObject({ role: "chat", projectId: "@chats" });
+    const bridge = McpStdioClient.spawn(sockPath, grant.token);
+    expect((await bridge.request("initialize")).result).toBeDefined();
+    expect((await bridge.request("tools/list")).result?.tools).toEqual([
+      expect.objectContaining({ name: "present_html" }),
+    ]);
+    for (const name of new Set([
+      ...COORDINATOR_TOOL_NAMES,
+      ...WORKER_TOOL_NAMES,
+      "submit_review",
+      "other_server",
+    ])) {
+      if (name === "present_html") continue;
+      expect((await bridge.callTool(name)).raw.error?.code).toBe(-32004);
+    }
+    const result = await bridge.callTool("present_html", {
+      title: "Chart",
+      html: "<p>private source</p>",
+    });
+    expect(result.payload).toMatchObject({
+      title: "Chart",
+      byteLength: 21,
+      artifactId: expect.any(String),
+    });
+    expect(JSON.stringify(new EventSink(server.mainDb).readUpcastedEvents(null))).not.toContain(
+      "private source",
+    );
+    await server.commandQueue.enqueueClientCommand(randomUUID(), {
+      type: "CancelTurn",
+      projectId: "@chats",
+      threadId: "html-chat",
+    });
+  });
 
   it("接続後に同名のフォルダへ差し替えても MCP 読み取り権限が移らない", async () => {
     const { server, coordBridge } = await setupProject();
