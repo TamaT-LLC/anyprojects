@@ -162,6 +162,7 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "ToolCallStarted";
+      readonly mcpServerConflict?: true;
       readonly implicitStatus?: true;
       readonly hasExplicitToolName: boolean;
       readonly mcpServer?: string;
@@ -176,6 +177,7 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "ToolCallUpdated";
+      readonly mcpServerConflict?: true;
       readonly hasExplicitToolName: boolean;
       readonly mcpServer?: string;
       readonly sessionId: string;
@@ -191,6 +193,7 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "ToolCallCompleted";
+      readonly mcpServerConflict?: true;
       readonly hasExplicitToolName: boolean;
       readonly mcpServer?: string;
       readonly sessionId: string;
@@ -202,6 +205,11 @@ export type AcpSessionEvent =
       readonly rawInput?: unknown;
       readonly rawOutput?: unknown;
       readonly content?: readonly unknown[];
+    }
+  | {
+      readonly type: "PermissionAutoAllowed";
+      readonly sessionId: string;
+      readonly toolCallId: string;
     }
   | {
       readonly type: "PermissionRequested";
@@ -3010,13 +3018,25 @@ export class AcpSessionClient {
       const optionId = duplicateOptionIds
         ? undefined
         : selectOptionForDecision(options, "approve", false);
-      this.writeJson({
+      const sent = this.writeJson({
         jsonrpc: "2.0",
         id: jsonRpcId,
         result: {
           outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" },
         },
       });
+      if (
+        sent &&
+        explicitId &&
+        optionId &&
+        (options.length === 0 ||
+          options.some(
+            (o) =>
+              o.optionId === optionId && (o.kind === "allow_once" || o.kind === "allow_always"),
+          ))
+      ) {
+        this.emitEvent({ type: "PermissionAutoAllowed", sessionId, toolCallId: explicitId });
+      }
       return;
     }
 
@@ -3341,6 +3361,7 @@ export class AcpSessionClient {
 
         this.emitEvent({
           type: "ToolCallStarted",
+          ...(evidence.mcpServerConflict ? { mcpServerConflict: true } : {}),
           ...(typeof update["status"] !== "string" ? { implicitStatus: true } : {}),
           hasExplicitToolName: hasExplicitName,
           ...(mcpServer !== undefined ? { mcpServer } : {}),
@@ -3357,6 +3378,7 @@ export class AcpSessionClient {
         if (isTerminalToolStatus(status)) {
           this.emitEvent({
             type: "ToolCallCompleted",
+            ...(evidence.mcpServerConflict ? { mcpServerConflict: true } : {}),
             hasExplicitToolName: hasExplicitName,
             ...(mcpServer !== undefined ? { mcpServer } : {}),
             sessionId,
@@ -3432,6 +3454,7 @@ export class AcpSessionClient {
         if (isTerminalToolStatus(rawStatus)) {
           this.emitEvent({
             type: "ToolCallCompleted",
+            ...(evidence.mcpServerConflict ? { mcpServerConflict: true } : {}),
             hasExplicitToolName: hasExplicitName,
             ...(mcpServer !== undefined ? { mcpServer } : {}),
             sessionId,
@@ -3449,6 +3472,7 @@ export class AcpSessionClient {
 
         this.emitEvent({
           type: "ToolCallUpdated",
+          ...(evidence.mcpServerConflict ? { mcpServerConflict: true } : {}),
           hasExplicitToolName: hasExplicitName,
           ...(mcpServer !== undefined ? { mcpServer } : {}),
           sessionId,

@@ -101,6 +101,23 @@ rl.on("line", (line) => {
       return;
     }
     if (text.includes("KIND_CHANGE")) {
+      const update = (toolCallId, status, fields = {}) => sendUpdate("sess-ux-1", {
+        sessionUpdate:"tool_call_update", toolCallId, status, ...fields
+      });
+      update("direct-progress", "in_progress");
+      update("direct-progress", "failed");
+      sendUpdate("sess-ux-1", {sessionUpdate:"tool_call", toolCallId:"conflict", name:"lookup",
+        kind:"other", status:"in_progress", _meta:{mcpServer:"alpha"}});
+      update("conflict", "failed", {_meta:{mcpServer:"beta"}});
+      for (const [id,toolCallId] of [[831,"fast-retry"],[833,"fast-cancel"]]) {
+        const tool = {toolCallId,name:"mcp__anyprojects__inspect_worker",kind:"read",title:"inspect"};
+        const options = [{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}];
+        const request = (id,rawInput,options) => send({jsonrpc:"2.0", id, method:"session/request_permission",
+          params:{sessionId:"sess-ux-1",toolCall:{...tool,rawInput},options}});
+        request(id,{path:${JSON.stringify(join(dir, "data", "secrets", "private"))}},options);
+        request(id+1,{path:"safe.txt"},toolCallId==="fast-retry"?options:[options[0],options[0]]);
+        update(toolCallId,"failed");
+      }
       const unnamed = {title:"curl -H 'Authorization: Bearer secret' /Users/me/file",kind:"other"};
       for (const toolCallId of ["forced-deny","forced-neutral","retry"]) {
         sendUpdate("sess-ux-1", {sessionUpdate:"tool_call",toolCallId,...unnamed,status:"pending"});
@@ -1446,6 +1463,20 @@ describe("UX log-driven improvements (server)", () => {
     const calls = Object.values(server.commandQueue.getState().toolCalls);
     const failed = calls.find((tc) => tc.acpToolCallId === "tc-failed");
     const persisted = server.mainDb.listToolCallsForThread("coord-e2e");
+    const attributionFor = (id: string) =>
+      persisted.find((tc) => tc.acpToolCallId === id)?.failureAttribution;
+    expect(attributionFor("fast-cancel")).toMatchObject({
+      cause: "auto_denied",
+      policyReason: "deny_secret",
+    });
+    expect(attributionFor("fast-retry")?.cause).toBe("execution_error");
+    expect(attributionFor("direct-progress")?.cause).toBe("execution_error");
+    const conflict = attributionFor("conflict");
+    expect(conflict?.cause).toBe("execution_error");
+    expect(conflict?.mcpServer).toBeUndefined();
+    expect(contracts.formatSanitizedToolDiagnostic({ attribution: conflict ?? null })).not.toMatch(
+      /mcpServer|alpha|beta/,
+    );
     expect(persisted.find((tc) => tc.acpToolCallId === "forced-deny")).toMatchObject({
       status: "cancelled",
       failureAttribution: {

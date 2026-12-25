@@ -348,6 +348,7 @@ class PausableBudgetTimer {
 }
 
 interface ToolCallMetaEntry {
+  mcpServerConflict?: true;
   display?: ToolCallDisplay;
   denial?: ToolFailureAttribution;
   ran?: boolean;
@@ -7923,7 +7924,28 @@ export class SessionManager {
 
     const { projectId, threadId, turnId } = turnCtx;
 
+    // 接続先が矛盾した後は、先に記録した拒否理由にも表示用の接続先を残さない。
+    if (
+      "mcpServerConflict" in event &&
+      event.mcpServerConflict &&
+      !(event.type === "PermissionRequested" && event.syntheticToolCallId)
+    ) {
+      const meta: ToolCallMetaEntry = turnCtx.toolCallMetaMap.get(event.toolCallId) ?? {};
+      meta.mcpServerConflict = true;
+      if (meta.denial?.mcpServer)
+        meta.denial = sanitizeToolAttribution({ ...meta.denial, mcpServer: "" });
+      turnCtx.toolCallMetaMap.set(event.toolCallId, meta);
+    }
+
     switch (event.type) {
+      case "PermissionAutoAllowed": {
+        if (event.sessionId !== session.acpSessionId) break;
+        const meta: ToolCallMetaEntry = turnCtx.toolCallMetaMap.get(event.toolCallId) ?? {};
+        delete meta.denial;
+        meta.ran = true;
+        turnCtx.toolCallMetaMap.set(event.toolCallId, meta);
+        break;
+      }
       case "TextDelta":
       case "ThoughtDelta": {
         if (event.text.length === 0) {
@@ -8020,9 +8042,13 @@ export class SessionManager {
       case "ToolCallUpdated": {
         turnCtx.budgetTimer?.recordActivity();
         const toolCallId = turnCtx.toolCallIdMap.get(event.toolCallId);
-        const meta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        let meta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        if (event.status === "in_progress" && !meta?.denial) {
+          meta ??= {};
+          meta.ran = true;
+          turnCtx.toolCallMetaMap.set(event.toolCallId, meta);
+        }
         const prevMeta = meta?.display;
-        if (meta && event.status === "in_progress") meta.ran = true;
         if (!toolCallId || !prevMeta) {
           break;
         }
@@ -8202,7 +8228,7 @@ export class SessionManager {
                         engine: session.engine,
                         ...(role ? { role } : {}),
                         toolKind: event.toolKind ?? prevMeta?.toolKind ?? "other",
-                        mcpServer: event.mcpServer ?? prevMeta?.displayServer ?? "",
+                        mcpServer: meta?.mcpServerConflict ? "" : (event.mcpServer ?? ""),
                       })
                     : null)),
             outputSummary,
@@ -8265,7 +8291,7 @@ export class SessionManager {
             engine: session.engine,
             role,
             toolKind: event.toolKind,
-            mcpServer: resolvedMcpServer ?? "",
+            mcpServer: meta.mcpServerConflict ? "" : (resolvedMcpServer ?? ""),
           });
         };
         let attachmentViolation = false;

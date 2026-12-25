@@ -45,7 +45,7 @@ function identifier(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(value) &&
-    !/(?:apl_|sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|eyJ[A-Za-z0-9]|bearer|authorization|cookie|token|password|secret|api[_-]?key|[A-Za-z0-9]{32})/i.test(
+    !/(?:ap[dl]_|sk[-_]|pk_|gh[pousr]_|github_pat_|glpat-|xox|npm_|aiza|ya29\.|akia|eyj|bearer|authorization|cookie|token|password|secret|api[_-]?key|[A-Za-z0-9]{32})/i.test(
       value,
     ) &&
     !/^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(value)

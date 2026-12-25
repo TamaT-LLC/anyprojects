@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { formatSanitizedToolDiagnostic, type ToolFailureAttribution } from "./tool-diagnostics.js";
+import {
+  formatSanitizedToolDiagnostic,
+  sanitizeToolAttribution,
+  type ToolFailureAttribution,
+} from "./tool-diagnostics.js";
 
 it("許可された診断項目だけをコピーする", () => {
   const input = {
@@ -61,4 +65,35 @@ it("明示名がない場合はタイトルも先頭語もコピーしない", (
     attribution: { cause: "unconfirmed" as const },
   };
   expect(formatSanitizedToolDiagnostic(unnamed)).toBe("cause: unconfirmed\ntoolName: unknown");
+});
+
+it.each([
+  "apd_abc_123456.xyz",
+  "APD_ab-c_d",
+  "apl_a-b",
+  "sk_a",
+  "sk-b",
+  "pk_a",
+  "ghp_a",
+  "gho_a",
+  "ghu_a",
+  "ghs_a",
+  "ghr_a",
+  "github_pat_a",
+  "glpat-a",
+  "xoxb-a",
+  "npm_a",
+  "AIza-A",
+  "ya29.a",
+  "AKIAa",
+  "eyJ.a.b",
+])("保存とコピーの両方で識別子から認証情報 %s を除外する", (value) => {
+  const attribution = { cause: "execution_error", toolName: value, mcpServer: value } as const;
+  expect(sanitizeToolAttribution(attribution)).toEqual({
+    cause: "execution_error",
+    toolName: "unknown",
+  });
+  expect(formatSanitizedToolDiagnostic({ attribution })).toBe(
+    "cause: execution_error\ntoolName: unknown",
+  );
 });
