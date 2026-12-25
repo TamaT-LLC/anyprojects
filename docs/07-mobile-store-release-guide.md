@@ -40,7 +40,7 @@ Apple Developer で明示的な App ID `com.tamat.anyprojects.mobile` に Push N
 
 Xcode と CocoaPods を用意し、`pnpm build:ios --sync-only` で同期します。最低対応は iOS 15.5 です。`pnpm build:ios` で端末向け、`pnpm build:ios --simulator` でシミュレーター向けに署名なしでコンパイルします。初版は 0.1.0（1）です。再提出時はビルド番号を増やします。
 
-`build-ios` はランナー上の最新の安定版 Xcode を選び、Xcode と iOS SDK のバージョンを記録します。アーカイブの Privacy Report で、[PrivacyInfo.xcprivacy](../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy) と各 SDK の宣言が実際のデータ収集・API 利用に一致するか確認してください。
+`build-ios` と `upload-ios-testflight` は GitHub-hosted の `xcode-27` ランナーで動きます。`build-ios` はランナー上の最新の安定版 Xcode を選び、Xcode と iOS SDK のバージョンを記録します。安定版が見つからない場合や、どちらかが 27 未満の場合は、アーカイブ前に失敗します。App Store Connect は 2027 年 4 月から iOS 27 SDK 以降でのビルドを必須とします（ITMS-90725）。アーカイブの Privacy Report で、[PrivacyInfo.xcprivacy](../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy) と各 SDK の宣言が実際のデータ収集・API 利用に一致するか確認してください。
 
 ### 署名用の Secrets
 
@@ -49,6 +49,8 @@ GitHub Actions の Secrets に `IOS_CERTIFICATE_BASE64`（p12）、`IOS_CERTIFIC
 ### TestFlight への自動送信
 
 `upload-ios-testflight` は `IOS_EXPORT_METHOD=app-store-connect` で署名済み IPA が生成され、`APPLE_API_KEY_BASE64`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER_ID` が揃っている場合に送信します。非ドラフト指定（`force_draft=false`）では自動送信し、ドラフト指定では手動実行時に `upload_testflight=true` を選んだ場合だけ送信します。
+
+`altool` の出力に `UPLOAD SUCCEEDED` がなければ、終了コードが 0 でも送信失敗として扱います。
 
 `publish-release` は独立して実行されるため、送信失敗は GitHub Release の公開を止めません。macOS の公証状況によって後から GitHub Release がドラフトになっても、TestFlight の判定には影響しません。
 

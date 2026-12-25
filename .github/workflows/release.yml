@@ -505,7 +505,8 @@ jobs:
   build-ios:
     name: Build iOS (IPA)
     needs: resolve-release
-    runs-on: macos-15
+    # App Store Connect は 2027 年 4 月から iOS 27 SDK 以降でのビルドを必須とする（ITMS-90725）。
+    runs-on: xcode-27
     timeout-minutes: 30
     permissions:
       contents: read
@@ -557,7 +558,7 @@ jobs:
           for app in Path("/Applications").glob("Xcode*.app"):
               # Xcode.app はバージョン付きバンドルへのリンクの場合がある。
               bundle = app.resolve()
-              if any(re.search(r"beta|preview|rc", name, re.I) for name in (app.name, bundle.name)):
+              if any(re.search(r"beta|preview|rc|release[ _-]?candidate", name, re.I) for name in (app.name, bundle.name)):
                   continue
               developer = bundle / "Contents/Developer"
               if not os.access(developer / "usr/bin/xcodebuild", os.X_OK):
@@ -574,11 +575,28 @@ jobs:
               print(candidates[max(candidates)])
           PY
           )
-          if [[ -n "${DEVELOPER_DIR_PATH}" ]]; then
-            sudo xcode-select -s "${DEVELOPER_DIR_PATH}"
+          if [[ -z "${DEVELOPER_DIR_PATH}" ]]; then
+            echo "::error::安定版の Xcode が /Applications に見つかりません"
+            exit 1
           fi
+          sudo xcode-select -s "${DEVELOPER_DIR_PATH}"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+
+          XCODE_VERSION=$(xcodebuild -version | sed -n 's/^Xcode //p')
+          IOS_SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
+          for entry in "Xcode:${XCODE_VERSION}" "iOS SDK:${IOS_SDK_VERSION}"; do
+            name="${entry%%:*}"
+            version="${entry#*:}"
+            if [[ ! "${version}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+              printf '::error::%s のバージョンを判定できません（検出: %q）\n' "${name}" "${version}"
+              exit 1
+            fi
+            if (( 10#${version%%.*} < 27 )); then
+              echo "::error::${name} 27 以降が必要です（検出: ${version}）"
+              exit 1
+            fi
+          done
 
       - name: Setup pnpm
         if: steps.check.outputs.status == 'ready'
@@ -730,7 +748,7 @@ jobs:
       (needs.build-ios.outputs.export_method == 'app-store-connect' ||
        (needs.build-ios.outputs.export_method == '' && needs.build-ios.outputs.app_store_export == 'true')) &&
       (needs.resolve-release.outputs.force_draft != 'true' || inputs.upload_testflight == true)
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 15
     permissions:
       contents: read
@@ -771,8 +789,14 @@ jobs:
           fi
           echo "TESTFLIGHT_KEY_PATH=${KEY_PATH}" >> "${GITHUB_ENV}"
           node tools/decode-release-secret.mjs "${KEY_PATH}" APPLE_API_KEY_BASE64
+          ALTOOL_LOG="${RUNNER_TEMP}/altool.log"
           xcrun altool --upload-app --type ios -f "dist-release/${ASSET_NAME}" \
-            --apiKey "${APPLE_API_KEY_ID}" --apiIssuer "${APPLE_API_ISSUER_ID}"
+            --apiKey "${APPLE_API_KEY_ID}" --apiIssuer "${APPLE_API_ISSUER_ID}" 2>&1 | tee "${ALTOOL_LOG}"
+          # Xcode 26 以降の altool は失敗しても 0 で終了することがあり、成功時にも ERROR 行を出すことがある。
+          if ! grep -q "UPLOAD SUCCEEDED" "${ALTOOL_LOG}"; then
+            echo "::error::altool の出力で TestFlight への送信成功を確認できません"
+            exit 1
+          fi
 
       - name: Cleanup TestFlight API key
         if: always()
