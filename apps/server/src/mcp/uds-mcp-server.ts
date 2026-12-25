@@ -590,7 +590,7 @@ export class UdsMcpServer {
       thread.status !== "archived" &&
       (role === "chat" ||
         (role === "worker" &&
-          (!intent || intent === "implement") &&
+          (!intent || intent === "implement" || intent === "chore") &&
           thread.routing?.slot !== "review" &&
           thread.routing?.slot !== "explore")) &&
       (!turnId || state.turns[turnId]?.threadId === threadId) &&

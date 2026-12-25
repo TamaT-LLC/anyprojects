@@ -8,6 +8,7 @@ import {
   type Command,
   type Decision,
   type EngineId,
+  type MessageItem,
   type ModelCatalog,
   type Project,
   type RoutingOutcome,
@@ -22,6 +23,7 @@ import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
+import { buildRoutingOutcomeForRun } from "../src/orchestrator/evidence.js";
 import { computeSlotRoutingRecommendations } from "../src/orchestrator/routing-recommendations.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 
@@ -1234,6 +1236,117 @@ describe("実際に動いたモデルごとの実績", () => {
     const preset = await withWorker();
     const presetId = await verify(preset.h, preset.worker, []);
     expect(outcome(preset.h, presetId)).toMatchObject({ actualModel: null, actualEffort: "high" });
+  });
+
+  it("エンジンを切り替えた後は、旧エンジンのモデルと effort を新エンジンの実績に記録しない", async () => {
+    const { h, worker } = await withWorker(opus);
+    await verify(h, worker, ["claude-opus-5-6"]);
+    await h.run({ type: "SwitchEngine", projectId: "p", threadId: worker, engine: "codex" });
+    const unknown = await verify(h, worker, [null]);
+    expect(outcome(h, unknown)).toMatchObject({
+      engine: "codex",
+      family: "openai",
+      actualModel: null,
+      actualEffort: null,
+    });
+    const resolved = await verify(h, worker, ["gpt-6"]);
+    expect(outcome(h, resolved)).toMatchObject({ engine: "codex", actualModel: "gpt-6" });
+  });
+
+  describe("buildRoutingOutcomeForRun", () => {
+    /** Claude に固定した Worker の実績を、返信と設定だけを変えて組み立てる。 */
+    async function builder() {
+      const { h, worker } = await withWorker(opus);
+      const id = (await verify(h, worker, [])).slice("ro:".length);
+      const state = h.queue.getState();
+      const thread = state.threads[worker];
+      const run = state.verificationRuns[id];
+      if (!thread || !run?.turnId) throw new Error("検証結果がない");
+      const reply = (
+        messageId: string,
+        model: string | null,
+        ordinal: number,
+        extra: Partial<MessageItem> = {},
+      ): MessageItem => ({
+        kind: "message",
+        id: messageId,
+        threadId: worker,
+        turnId: run.turnId ?? "",
+        role: "assistant",
+        status: "complete",
+        text: "",
+        ordinal,
+        model,
+        ...extra,
+      });
+      const build = (
+        replies: readonly MessageItem[],
+        threadPatch: Partial<typeof thread> = {},
+        turnId: string | null = run.turnId,
+      ) =>
+        buildRoutingOutcomeForRun(
+          { ...state, messages: Object.fromEntries(replies.map((item) => [item.id, item])) },
+          { ...thread, ...threadPatch },
+          { ...run, turnId },
+          0,
+          1,
+        );
+      return { reply, build };
+    }
+
+    it("検証対象のターンの返信だけを見て、ターンが不明ならスレッドの最新の返信を見る", async () => {
+      const { reply, build } = await builder();
+      const replies = [
+        reply("before", "claude-haiku-4-5", 1, { turnId: "before" }),
+        reply("target", "claude-sonnet-4-5", 2),
+        reply("streaming", "claude-haiku-4-5", 3, { status: "streaming" }),
+        reply("after", "claude-opus-4-1", 4, { turnId: "after" }),
+      ];
+      expect(build(replies)?.actualModel).toBe("claude-sonnet-4-5");
+      expect(build(replies, {}, null)?.actualModel).toBe("claude-opus-4-1");
+      // 対象ターンに返信がなければ、ほかのターンではなく設定値を使う。
+      expect(build(replies.filter(({ id }) => id !== "target"))?.actualModel).toBe(
+        "claude-opus-5-6",
+      );
+    });
+
+    it("並び順が同じ返信は、渡された順によらず ID で選ぶ", async () => {
+      const { reply, build } = await builder();
+      const replies = [reply("a", "claude-haiku-4-5", 1), reply("b", "claude-sonnet-4-5", 1)];
+      expect(build(replies)?.actualModel).toBe("claude-sonnet-4-5");
+      expect(build([...replies].reverse())?.actualModel).toBe("claude-sonnet-4-5");
+    });
+
+    it("Routing に旧エンジンの指定が残っていても、現在のエンジンの設定だけを使う", async () => {
+      const { reply, build } = await builder();
+      const switched = {
+        preferredEngine: "codex",
+        preferredModel: null,
+        preferredEffort: null,
+      } as const;
+      const codex = { engine: "codex", family: "openai" };
+      expect(build([reply("a", null, 1)], switched)).toMatchObject({
+        ...codex,
+        actualModel: null,
+        actualEffort: null,
+      });
+      expect(
+        build([], { ...switched, preferredModel: "gpt-next", preferredEffort: "low" }),
+      ).toMatchObject({ ...codex, actualModel: "gpt-next", actualEffort: "low" });
+      expect(build([reply("a", "gpt-6", 1)], switched)).toMatchObject({
+        ...codex,
+        actualModel: "gpt-6",
+      });
+      // 旧エンジンの返信が対象ターンに残っていても採用しない。
+      expect(build([reply("a", "claude-opus-5-6", 1)], switched)?.actualModel).toBeNull();
+    });
+
+    it("実行エンジンと系統が合わないモデルを採用しない", async () => {
+      const { reply, build } = await builder();
+      for (const model of ["gpt-6", "grok-4", "gemini-3-pro"])
+        expect(build([reply("a", model, 1)])?.actualModel).toBe("claude-opus-5-6");
+      expect(build([reply("a", "custom-model", 1)])?.actualModel).toBe("custom-model");
+    });
   });
 
   it("検証前と検証後の request_changes を数え、最新の実績だけを更新する", async () => {

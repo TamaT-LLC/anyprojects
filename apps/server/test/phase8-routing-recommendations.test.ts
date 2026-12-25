@@ -186,7 +186,10 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
 
     it("別エンジンへ引き継いだ Worker のモデルを、元のプロファイルの最新世代とみなさない", () => {
       const codex = times(4, weakCodex);
-      const native = times(4, () => makeClaudeOutcome({ ...current, adopted: true }));
+      const native = [
+        ...times(4, () => makeClaudeOutcome({ ...old, ...failed })),
+        ...times(4, () => makeClaudeOutcome({ ...current, adopted: true })),
+      ];
       const handedOver = makeClaudeOutcome({
         engine: "codex",
         family: "openai",
@@ -198,6 +201,53 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
         sampleSize: 4,
         rawPassRate: 1,
       });
+    });
+
+    it("別エンジンへ引き継いだ記録が混ざっても、1 世代のプロファイルを分割しない", () => {
+      const codex = times(4, weakCodex);
+      const legacy = times(3, () => makeClaudeOutcome({ actualModel: null, adopted: true }));
+      const native = times(3, () => makeClaudeOutcome({ ...current, adopted: true }));
+      const handedOver = makeClaudeOutcome({
+        engine: "codex",
+        family: "openai",
+        actualModel: "gpt-6",
+        adopted: true,
+      });
+      const outcomes = [...codex, ...legacy, ...native, handedOver];
+      const [rec] = recommend(outcomes);
+      expect(rec).toMatchObject({ sampleSize: 7, slotSampleSize: 11 });
+      // モデルの記録がない従来の集計と同じ結果になる。
+      expect(rec).toEqual(
+        recommend(outcomes.map((outcome) => ({ ...outcome, actualModel: null })))[0],
+      );
+    });
+
+    it("同時刻の実績は、渡された順によらず同じ結果になる", () => {
+      const recordedAt = 1_700_000_000_000;
+      const same = (outcome: RoutingOutcome, id: string) => ({ ...outcome, id, recordedAt });
+      const outcomes = [
+        ...times(5, () => makeOutcome({ firstPassVerified: false })).map((outcome, index) =>
+          same({ ...outcome, repairAttempts: index % 4 }, `a-${index}`),
+        ),
+        ...times(4, () => makeClaudeOutcome({ ...old, ...failed })).map((outcome, index) =>
+          same(outcome, `b-${index}`),
+        ),
+        ...times(4, () => makeClaudeOutcome({ ...current, adopted: true })).map((outcome, index) =>
+          same({ ...outcome, reviewRejectCount: index }, `c-${index}`),
+        ),
+      ];
+      const reversed = [...outcomes].reverse();
+      const expected = recommend(outcomes);
+      expect(expected).toMatchObject([{ recommendedProfileId: "impl-claude-high", sampleSize: 4 }]);
+      expect(recommend(reversed)).toEqual(expected);
+
+      // 直近 50 件の境界と内訳の並びも変わらない。
+      const many = Array.from({ length: 60 }, (_, index) =>
+        same(makeClaudeOutcome({ actualModel: `claude-${index % 12}` }), `d-${index}`),
+      );
+      const summary = summarizeRecentRoutingOutcomes(many, "proj-1");
+      expect(summary[0]).toMatchObject({ sampleSize: 50, omittedGenerations: 4 });
+      expect(summarizeRecentRoutingOutcomes([...many].reverse(), "proj-1")).toEqual(summary);
     });
 
     it("記録されたモデルが 1 種類以下なら、従来の集計と一致する", () => {

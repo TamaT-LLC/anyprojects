@@ -114,6 +114,11 @@ function compareCodeUnits(a: string, b: string): number {
   return 0;
 }
 
+/** 新しい順。同時刻なら ID の降順とし、渡された順序に結果を左右させない。 */
+function compareNewestFirst(a: RoutingOutcome, b: RoutingOutcome): number {
+  return b.recordedAt - a.recordedAt || compareCodeUnits(b.id, a.id);
+}
+
 /** 欠損や不正な回数は 0 とみなす。 */
 function safeCount(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
@@ -148,6 +153,9 @@ interface CurrentGenerationOutcomes {
  * モデルを指定しないプロファイルは、CLI の既定モデルが変わると中身も変わる。
  * 複数のモデルが記録されたプロファイルでは、いま選ぶと動く最新のモデルの実績だけを残す。
  * 記録されたモデルが 1 種類以下なら、これまでどおり全件をまとめて扱う。
+ * 別エンジンへ引き継いだ Worker も元の profileId を持つため、世代の判定には使わない。
+ *
+ * @param outcomes `compareNewestFirst` で整列済みの実績
  */
 function selectCurrentGenerationOutcomes(
   outcomes: readonly RoutingOutcome[],
@@ -162,14 +170,10 @@ function selectCurrentGenerationOutcomes(
   }
   const currentModels = new Map<string, string | null | undefined>();
   for (const [profileId, recorded] of recordedByProfile) {
-    if (new Set(recorded.map(({ actualModel }) => actualModel)).size < 2) continue;
-    // 別エンジンへ引き継いだ Worker も元の profileId を持つため、最新のモデルとは扱わない。
     const engine = getOwnProfile(profiles, profileId)?.engine;
-    const native = recorded.filter((outcome) => outcome.engine === engine);
-    const latest = (native.length > 0 ? native : recorded).reduce((a, b) =>
-      b.recordedAt >= a.recordedAt ? b : a,
-    );
-    currentModels.set(profileId, latest.actualModel);
+    const native = engine ? recorded.filter((outcome) => outcome.engine === engine) : recorded;
+    const models = new Set(native.map(({ actualModel }) => actualModel));
+    if (models.size >= 2) currentModels.set(profileId, native[0]?.actualModel);
   }
   if (currentModels.size === 0) return { outcomes, splitProfileIds: new Set() };
   return {
@@ -300,6 +304,8 @@ export function computeSlotRoutingRecommendations(
     }
     return true;
   });
+  // 浮動小数点の加算順も固定し、同じ実績からは常に同じ結果を返す。
+  projectOutcomes.sort(compareNewestFirst);
 
   const recommendations: RoutingRecommendation[] = [];
 
@@ -666,7 +672,7 @@ export function summarizeRecentRoutingOutcomes(
   }
   return ALL_ROUTING_SLOTS.map((slot) => {
     const recent = (bySlot.get(slot) ?? [])
-      .sort((a, b) => b.recordedAt - a.recordedAt)
+      .sort(compareNewestFirst)
       .slice(0, RECENT_ROUTING_OUTCOMES_PER_SLOT);
     const byGeneration = new Map<string, [RoutingOutcome, ...RoutingOutcome[]]>();
     for (const outcome of recent) {
