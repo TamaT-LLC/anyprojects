@@ -1358,6 +1358,7 @@ const DEVICE_TOKEN_ACTIVE_CACHE_TTL_MS = 5_000;
 const MAX_DEVICE_TOKEN_ACTIVE_CACHE_ENTRIES = 256;
 
 export class MainDb {
+  readonly projectsUnpausedByV21: readonly string[];
   readonly writer: Database.Database;
   readonly reader: Database.Database;
   readonly hasDedicatedReader: boolean;
@@ -1451,6 +1452,7 @@ export class MainDb {
     this.writer.pragma("temp_store = MEMORY");
     this.writer.pragma("cache_size = -8000");
 
+    let unpaused: string[] = [];
     const currentSchemaVersion = Number(this.writer.pragma("user_version", { simple: true }) ?? 0);
     const hasRequiredSchema =
       currentSchemaVersion >= MAIN_DB_SCHEMA_VERSION &&
@@ -1589,6 +1591,16 @@ export class MainDb {
           ["route_hint_key_hex", "TEXT"],
         ]);
         if (currentSchemaVersion < 21) {
+          // 上限の移行対象のうち、最後の停止後に再開していないものだけを今回の起動に渡す。
+          unpaused = this.writer
+            .prepare(`
+            SELECT p.id FROM projects p WHERE p.max_autonomous_turns = 6
+            AND (SELECT event_type FROM event_log
+                 WHERE project_id = p.id AND event_type IN ('AutonomousLoopPaused','AutonomousLoopResumed')
+                 ORDER BY seq DESC LIMIT 1) = 'AutonomousLoopPaused'
+          `)
+            .pluck()
+            .all() as string[];
           this.writer.exec(
             "UPDATE projects SET max_autonomous_turns = 0 WHERE max_autonomous_turns = 6",
           );
@@ -1598,6 +1610,7 @@ export class MainDb {
       })();
     }
 
+    this.projectsUnpausedByV21 = unpaused;
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
       this.reader.pragma("busy_timeout = 5000");

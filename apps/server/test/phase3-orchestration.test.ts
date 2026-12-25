@@ -1941,6 +1941,27 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     );
     expect(upgraded.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(false);
     expect(upgraded.mainDb.listTurnsForThread(threadId)).toHaveLength(7);
+    // 通常の再起動では未配信の自律通知を起動しない。
+    upgraded.inboxScheduler.close();
+    await upgraded.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "EnqueueInboxItem",
+        projectId,
+        threadId,
+        itemId: "later",
+        kind: "worker_finished",
+        refId: "later",
+        refRev: 1,
+        wakes: true,
+      },
+    });
+    await upgraded.shutdown();
+    activeServers.pop();
+    const normal = await start();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(normal.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(true);
+    expect(normal.mainDb.listTurnsForThread(threadId)).toHaveLength(7);
   });
 
   it("implements Coordinator Inbox Scheduler: wakes=0 no-wake, System-turn user-interrupt auto-cancel + requeue, and autonomous turn limit pause & resume", async () => {

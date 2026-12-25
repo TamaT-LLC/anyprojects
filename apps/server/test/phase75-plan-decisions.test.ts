@@ -371,6 +371,53 @@ afterEach(async () => {
 });
 
 describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () => {
+  it("Safe Mode では自律起動を止めても待機中のユーザー入力は配送する", async () => {
+    const nextId = makeSeqIds("safe");
+    const { db, sink, now } = seedProject(nextId);
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now });
+    const scheduler = new InboxScheduler({
+      mainDb: db,
+      commandQueue: queue,
+      isSafeMode: () => true,
+      nextId,
+    });
+    cleanups.push(() => scheduler.close());
+    const projectId = "proj-1",
+      threadId = "coord-1";
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "EnqueueInboxItem",
+        projectId,
+        threadId,
+        itemId: "wake",
+        kind: "worker_finished",
+        refId: "w",
+        refRev: 1,
+        wakes: true,
+      },
+    });
+    expect(await scheduler.flushInboxNow(projectId, threadId)).toBeNull();
+    expect(queue.hasWakingPendingInboxForThread(threadId)).toBe(true);
+    expect(queue.getActiveTurnForThread(threadId)).toBeUndefined();
+    const prompt = (turnId: string) =>
+      scheduler.handleCoordinatorUserPrompt(nextId(), {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId,
+        userMessageId: nextId(),
+        text: turnId,
+      });
+    await prompt("first");
+    const queued = prompt("second");
+    expect(scheduler.getQueuedUserPromptCount(threadId)).toBe(1);
+    await completeQueuedTurn(queue, threadId, "first");
+    await queued;
+    expect(queue.getActiveTurnForThread(threadId)?.id).toBe("second");
+    expect(scheduler.getQueuedUserPromptCount(threadId)).toBe(0);
+  });
+
   describe("AC-751: InboxScheduler question batching", () => {
     it("defaults questionBatchWindowMs to 15_000ms and holds worker_question while sibling runs, flushing immediately when last sibling ends", async () => {
       expect(DEFAULT_QUESTION_BATCH_WINDOW_MS).toBe(15_000);
