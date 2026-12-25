@@ -903,12 +903,20 @@ CREATE INDEX IF NOT EXISTS idx_outbox_active_worktree_project
     AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE', 'RUN_MERGE_TREE');
 CREATE INDEX IF NOT EXISTS idx_turns_thread_started
   ON turns(thread_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_turns_thread_latest
+  ON turns(thread_id, COALESCE(ordinal, -1), started_at);
 CREATE INDEX IF NOT EXISTS idx_turns_engine_session
   ON turns(engine_session_id) WHERE engine_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_turns_inflight
   ON turns(started_at) WHERE status IN ('requested', 'dispatched', 'streaming');
+CREATE INDEX IF NOT EXISTS idx_messages_streaming_thread
+  ON messages(thread_id) WHERE status = 'streaming';
+CREATE INDEX IF NOT EXISTS idx_messages_user_thread_ord
+  ON messages(thread_id, ordinal, id) WHERE role = 'user';
 CREATE INDEX IF NOT EXISTS idx_tool_calls_thread_ord
   ON tool_calls(thread_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_running_thread
+  ON tool_calls(thread_id) WHERE status = 'running';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_privileged_commands_active ON privileged_commands(thread_id)
  WHERE status IN ('awaiting_approval','approved','started');
 CREATE INDEX IF NOT EXISTS idx_permissions_thread_created

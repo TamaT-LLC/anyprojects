@@ -131,7 +131,11 @@ function CardBody(props: CardBodyProps) {
   }
 
   return (
-    <div class="ap-html-slot" style={{ height: expanded() ? `${inlineHeight()}px` : undefined }}>
+    <div
+      class="ap-html-slot"
+      data-timeline-item-id={item.id}
+      style={{ height: expanded() ? `${inlineHeight()}px` : undefined }}
+    >
       <div
         ref={panel}
         class="ap-html-card"

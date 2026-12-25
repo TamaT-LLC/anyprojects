@@ -206,6 +206,27 @@ export interface SafeModeState {
   readonly reason?: string;
 }
 
+/** Default number of trailing timeline items per thread included in workspace snapshots. */
+export const DEFAULT_SNAPSHOT_TIMELINE_LIMIT = 80;
+/** Default number of timeline items returned per `requestTimelinePage` call when `limit` is omitted. */
+export const DEFAULT_TIMELINE_PAGE_LIMIT = 80;
+/** Hard upper bound on items returned by a single `requestTimelinePage` call. */
+export const MAX_TIMELINE_PAGE_LIMIT = 200;
+
+export interface ThreadTimelinePagination {
+  readonly hasMore: boolean;
+  readonly oldestOrdinal: number | null;
+  readonly totalItems?: number;
+  /**
+   * Recent user message IDs below `oldestOrdinal` (only included when `hasMore` is true)
+   * so reconnecting clients can confirm delivery of user prompts that scrolled out of the
+   * bounded snapshot window during disconnection.
+   */
+  readonly olderUserMessageIds?: readonly string[];
+  /** `true` when additional user messages exist older than `olderUserMessageIds`. */
+  readonly hasMoreUserMessages?: boolean;
+}
+
 export interface WorkspaceProjectionSnapshot {
   readonly privilegedCommands?: readonly PrivilegedCommandSummary[];
   readonly privilegedCommandsSupported?: boolean;
@@ -224,6 +245,8 @@ export interface WorkspaceProjectionSnapshot {
   readonly elicitations?: Readonly<Record<string, Elicitation>>;
   readonly timeline: Readonly<Record<string, readonly string[]>>;
   readonly items: Readonly<Record<string, TimelineItem>>;
+  /** Per-thread pagination cursors when timeline items in this snapshot were bounded to a trailing window. */
+  readonly timelinePagination?: Readonly<Record<string, ThreadTimelinePagination>>;
   /** Thread IDs whose timeline items were omitted from this snapshot (e.g. archived threads) and can be loaded on demand via `requestThreadHistory`. */
   readonly omittedHistoryThreadIds?: readonly string[];
   readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;
@@ -451,6 +474,24 @@ export type ServerFrame =
       readonly threadId: string;
       readonly timeline: readonly string[];
       readonly items: Readonly<Record<string, TimelineItem>>;
+      readonly turns?: Readonly<Record<string, Turn>>;
+      readonly elicitations?: Readonly<Record<string, Elicitation>>;
+      readonly permissions?: Readonly<Record<string, Permission>>;
+      readonly hasMore?: boolean;
+      readonly oldestOrdinal?: number | null;
+    }
+  | {
+      readonly t: "timelinePage";
+      readonly requestId: string;
+      readonly threadId: string;
+      readonly itemIds: readonly string[];
+      readonly items: Readonly<Record<string, TimelineItem>>;
+      readonly turns: Readonly<Record<string, Turn>>;
+      readonly elicitations?: Readonly<Record<string, Elicitation>>;
+      readonly permissions?: Readonly<Record<string, Permission>>;
+      readonly hasMore: boolean;
+      readonly oldestOrdinal: number | null;
+      readonly error?: string;
     }
   | {
       readonly t: "diff";
@@ -618,6 +659,13 @@ export type ClientFrame =
       readonly t: "requestThreadHistory";
       readonly requestId: string;
       readonly threadId: string;
+    }
+  | {
+      readonly t: "requestTimelinePage";
+      readonly requestId: string;
+      readonly threadId: string;
+      readonly beforeOrdinal: number;
+      readonly limit?: number;
     }
   | {
       readonly t: "requestDiff";

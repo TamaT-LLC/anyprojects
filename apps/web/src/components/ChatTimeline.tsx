@@ -55,6 +55,7 @@ import {
   batch,
   createEffect,
   createMemo,
+  createRenderEffect,
   createSelector,
   createSignal,
   createUniqueId,
@@ -420,6 +421,10 @@ export function partitionThreadCoordinatorViolations(
   violations: readonly CoordinatorViolation[],
   threadId: string | undefined,
   lastVisibleItemIdByTurn: ReadonlyMap<string, string>,
+  options?: {
+    readonly suppressUnloadedTurns?: boolean;
+    readonly activeTurnId?: string | undefined;
+  },
 ): {
   readonly byTurnId: ReadonlyMap<string, readonly CoordinatorViolation[]>;
   readonly orphan: readonly CoordinatorViolation[];
@@ -429,6 +434,8 @@ export function partitionThreadCoordinatorViolations(
   if (!threadId || violations.length === 0) {
     return { byTurnId, orphan };
   }
+  const suppressUnloaded = options?.suppressUnloadedTurns === true;
+  const activeTurnId = options?.activeTurnId;
   for (const violation of violations) {
     if (violation.threadId !== threadId) {
       continue;
@@ -440,7 +447,7 @@ export function partitionThreadCoordinatorViolations(
       } else {
         byTurnId.set(violation.turnId, [violation]);
       }
-    } else {
+    } else if (!suppressUnloaded || !violation.turnId || violation.turnId === activeTurnId) {
       orphan.push(violation);
     }
   }
@@ -481,6 +488,10 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly items: Readonly<Record<string, TimelineItem>>;
   readonly timelineVersion?: number | undefined;
   readonly historyLoading?: boolean | undefined;
+  readonly hasMoreHistory?: boolean | undefined;
+  readonly loadingOlderHistory?: boolean | undefined;
+  readonly olderHistoryError?: string | null | undefined;
+  readonly onLoadOlderHistory?: (() => unknown) | undefined;
   readonly pendingMessageIds: ReadonlySet<string>;
   readonly safeMode: SafeModeState;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
@@ -574,6 +585,7 @@ function MessageCard(props: {
         when={!isThought()}
         fallback={
           <div
+            data-timeline-item-id={props.item.id}
             data-message-id={props.item.id}
             data-message-role={props.item.role}
             data-message-status={props.item.status}
@@ -592,6 +604,7 @@ function MessageCard(props: {
         }
       >
         <div
+          data-timeline-item-id={props.item.id}
           data-message-id={props.item.id}
           data-message-role={props.item.role}
           data-message-status={props.item.status}
@@ -855,7 +868,12 @@ function ToolCallCard(props: {
   });
   return (
     <>
-      <details class="ap-tool" open={isOpen()} onToggle={(ev) => setIsOpen(ev.currentTarget.open)}>
+      <details
+        class="ap-tool"
+        data-timeline-item-id={props.item.id}
+        open={isOpen()}
+        onToggle={(ev) => setIsOpen(ev.currentTarget.open)}
+      >
         <summary>
           <Icon name={Terminal} size={15} />
           <Show
@@ -963,6 +981,7 @@ function BtwChipCard(props: {
   return (
     <button
       type="button"
+      data-timeline-item-id={props.chip.id}
       data-btw-chip-id={props.chip.id}
       data-btw-worker-id={props.chip.workerThreadId}
       data-btw-readonly={readOnly() ? "true" : "false"}
@@ -1211,11 +1230,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
       return [];
     }
     const attached = lastVisibleItemIdByTurn();
+    const suppressUnloaded = Boolean(props.hasMoreHistory);
+    const activeTurnId = props.activeTurn?.id;
     const entries: Array<readonly [string, readonly MediaArtifact[]]> = [];
     for (const [turnId, artifacts] of mediaMap.entries()) {
-      if (!attached.has(turnId) && artifacts.length > 0) {
-        entries.push([turnId, artifacts] as const);
+      if (attached.has(turnId) || artifacts.length === 0) {
+        continue;
       }
+      if (suppressUnloaded && turnId !== activeTurnId) {
+        continue;
+      }
+      entries.push([turnId, artifacts] as const);
     }
     return entries;
   });
@@ -1224,6 +1249,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
       props.coordinatorViolations ?? [],
       props.thread?.id,
       lastVisibleItemIdByTurn(),
+      {
+        suppressUnloadedTurns: Boolean(props.hasMoreHistory),
+        activeTurnId: props.activeTurn?.id,
+      },
     ),
   );
   const pendingThreadPermissions = createMemo(() =>
@@ -1282,6 +1311,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
       indexToolCalls(props.items);
     }
     const lastByTurn = lastVisibleItemIdByTurn();
+    const suppressUnloaded = Boolean(props.hasMoreHistory);
+    const activeTurnId = props.activeTurn?.id;
     for (const elicit of settled) {
       const canonicalToolCallId = elicit.toolCallId
         ? canonicalToolCallIdByRef.get(elicit.toolCallId)
@@ -1294,7 +1325,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         const existing = byTurnId.get(elicit.turnId);
         if (existing) existing.push(elicit);
         else byTurnId.set(elicit.turnId, [elicit]);
-      } else {
+      } else if (!suppressUnloaded || elicit.turnId === activeTurnId) {
         orphan.push(elicit);
       }
     }
@@ -1459,6 +1490,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     props.newChat ||
     (isMain() &&
       !props.historyLoading &&
+      !props.hasMoreHistory &&
       !props.itemIds.length &&
       !props.activity.tasks.length &&
       !props.activity.independent.length &&
@@ -1585,9 +1617,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     props.onComposerFocused();
   });
 
+  const activeThreadId = createMemo(() => props.thread?.id);
   createEffect(
     on(
-      () => props.thread?.id,
+      activeThreadId,
       () => {
         setTarget(undefined);
         setSettingsOpen(false);
@@ -1890,6 +1923,321 @@ export function ChatTimeline(props: ChatTimelineProps) {
     );
   };
   let loadingOlderInProgress = false;
+  let autoLoadPageRafId: number | null = null;
+  let lastAutoLoadPageAt = 0;
+  let prevTrackedThreadId: string | undefined;
+  let prevVisibleIds: readonly string[] = [];
+  let pendingPrependAnchor: {
+    readonly generation: number;
+    readonly threadId: string | undefined;
+    readonly prevScrollHeight: number;
+    readonly prevScrollTop: number;
+    readonly leadingItemShifted: boolean;
+    readonly primaryAnchor: { readonly id: string; readonly beforeTop: number } | null;
+    readonly fallbackAnchor: { readonly id: string; readonly beforeTop: number } | null;
+    readonly mergedLeaderId: string | null;
+  } | null = null;
+  let prependAnchorGeneration = 0;
+
+  const clearPendingPrependAnchor = () => {
+    prependAnchorGeneration += 1;
+    if (pendingPrependAnchor !== null) {
+      pendingPrependAnchor = null;
+      scrollContainer?.style.removeProperty("overflow-anchor");
+    }
+  };
+
+  const cancelScheduledOlderHistoryPage = () => {
+    if (autoLoadPageRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(autoLoadPageRafId);
+      autoLoadPageRafId = null;
+    }
+  };
+  onCleanup(() => {
+    cancelScheduledOlderHistoryPage();
+    clearPendingPrependAnchor();
+  });
+
+  const requestOlderHistoryPage = () => {
+    cancelScheduledOlderHistoryPage();
+    if (
+      !props.hasMoreHistory ||
+      props.loadingOlderHistory ||
+      !props.isConnected ||
+      !props.onLoadOlderHistory
+    ) {
+      return;
+    }
+    stickToBottom = false;
+    setAwayFromBottom(true);
+    // Anchor the current top rendered item and exact rendered count so when the older page
+    // arrives asynchronously, windowedIds holds steady until Phase 1 captures scrollHeight
+    // and Phase 2 adjusts scrollTop after <For> commits the newly prepended DOM nodes.
+    const rendered = untrack(windowedIds);
+    batch(() => {
+      setVisibleLimit(rendered.length);
+      setPinnedStartId(rendered[0] ?? null);
+    });
+    props.onLoadOlderHistory();
+  };
+
+  const scheduleAutoOlderHistoryPage = () => {
+    if (
+      autoLoadPageRafId !== null ||
+      !props.hasMoreHistory ||
+      props.loadingOlderHistory ||
+      props.olderHistoryError ||
+      !props.isConnected ||
+      !props.onLoadOlderHistory
+    ) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (nowMs - lastAutoLoadPageAt < 250) {
+      return;
+    }
+    if (typeof requestAnimationFrame !== "function") {
+      lastAutoLoadPageAt = nowMs;
+      requestOlderHistoryPage();
+      return;
+    }
+    autoLoadPageRafId = requestAnimationFrame(() => {
+      autoLoadPageRafId = null;
+      if (
+        !scrollContainer ||
+        stickToBottom ||
+        scrollContainer.scrollTop >= 240 ||
+        hiddenOlderCount() > 0 ||
+        props.loadingOlderHistory ||
+        props.olderHistoryError ||
+        !props.hasMoreHistory ||
+        !props.isConnected
+      ) {
+        return;
+      }
+      lastAutoLoadPageAt = Date.now();
+      requestOlderHistoryPage();
+    });
+  };
+
+  // Phase 1 (createRenderEffect declared BEFORE <For> in JSX): runs strictly BEFORE <For>
+  // mutates any DOM nodes, detecting prepends even when groupCompletedSteps absorbs the prior
+  // leading tool call or when a pinned inflight item remains at index 0.
+  createRenderEffect(() => {
+    const tid = props.thread?.id;
+    const ids = visibleIds();
+    if (tid !== prevTrackedThreadId) {
+      cancelScheduledOlderHistoryPage();
+      clearPendingPrependAnchor();
+      prevTrackedThreadId = tid;
+      prevVisibleIds = ids;
+      return;
+    }
+    const prevIds = prevVisibleIds;
+    prevVisibleIds = ids;
+    if (prevIds.length === 0 || ids.length === 0) {
+      return;
+    }
+
+    // Find the earliest surviving item from prevIds that shifted forward in ids
+    // (handles normal prepends, tool-group boundary merges where prevIds[0] is absorbed,
+    // and pinned inflight items remaining at index 0 while older items insert after them).
+    const nextIndexById = new Map<string, number>();
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      if (id !== undefined) {
+        nextIndexById.set(id, i);
+      }
+    }
+    let addedCount = 0;
+    let shiftedBackward = false;
+    for (let i = 0; i < prevIds.length; i += 1) {
+      const prevId = prevIds[i];
+      if (prevId === undefined) continue;
+      const nextIdx = nextIndexById.get(prevId);
+      if (nextIdx !== undefined) {
+        if (nextIdx > i) {
+          addedCount = nextIdx - i;
+          break;
+        }
+        if (nextIdx < i) {
+          shiftedBackward = true;
+        }
+      }
+    }
+    const prevFirst = prevIds[0];
+    const nextFirst = ids[0];
+    const topLeaderMerged =
+      addedCount === 0 &&
+      !shiftedBackward &&
+      ids.length >= prevIds.length &&
+      prevFirst !== undefined &&
+      nextFirst !== undefined &&
+      prevFirst !== nextFirst &&
+      !nextIndexById.has(prevFirst);
+    if (addedCount <= 0 && !topLeaderMerged) {
+      return;
+    }
+
+    const viewport = scrollContainer;
+    if (viewport && !stickToBottom) {
+      prependAnchorGeneration += 1;
+      viewport.style.overflowAnchor = "none";
+
+      // Capture the first visible timeline item's viewport-relative position BEFORE <For>
+      // mutates DOM so insertions below the currently read item (e.g. a pinned streaming
+      // item at index 0) produce delta === 0 and never jump the reader out of view.
+      let primaryAnchor: { readonly id: string; readonly beforeTop: number } | null = null;
+      let fallbackAnchor: { readonly id: string; readonly beforeTop: number } | null = null;
+      let mergedLeaderId: string | null = null;
+      if (
+        typeof viewport.querySelectorAll === "function" &&
+        typeof viewport.getBoundingClientRect === "function"
+      ) {
+        const viewportTop = viewport.getBoundingClientRect().top;
+        const itemEls = viewport.querySelectorAll<HTMLElement>("[data-timeline-item-id]");
+        let lastMeasured: { readonly id: string; readonly beforeTop: number } | null = null;
+        for (const el of itemEls) {
+          if (typeof el.getBoundingClientRect !== "function") continue;
+          const itemId = el.getAttribute("data-timeline-item-id");
+          if (!itemId) continue;
+          const rect = el.getBoundingClientRect();
+          const relTop = rect.top - viewportTop;
+          const relBottom = rect.bottom - viewportTop;
+          lastMeasured = { id: itemId, beforeTop: relTop };
+          if (!primaryAnchor) {
+            if (relBottom > 0) {
+              primaryAnchor = lastMeasured;
+            }
+          } else if (!fallbackAnchor && nextIndexById.has(itemId)) {
+            fallbackAnchor = lastMeasured;
+            break;
+          }
+        }
+        if (!primaryAnchor && lastMeasured) {
+          primaryAnchor = lastMeasured;
+        }
+        if (primaryAnchor && !nextIndexById.has(primaryAnchor.id)) {
+          const groups = untrack(() => timeline().groups);
+          for (const [leaderId, group] of groups.entries()) {
+            if (group.some((entry) => entry.id === primaryAnchor?.id)) {
+              mergedLeaderId = leaderId;
+              break;
+            }
+          }
+        }
+      }
+      const prevFirstNextIdx = prevFirst !== undefined ? nextIndexById.get(prevFirst) : undefined;
+      const leadingItemShifted =
+        topLeaderMerged || (prevFirstNextIdx !== undefined && prevFirstNextIdx > 0);
+
+      const anchor = {
+        generation: prependAnchorGeneration,
+        threadId: tid,
+        prevScrollHeight: viewport.scrollHeight,
+        prevScrollTop: viewport.scrollTop,
+        leadingItemShifted,
+        primaryAnchor,
+        fallbackAnchor,
+        mergedLeaderId,
+      };
+      pendingPrependAnchor = anchor;
+      // Phase 2: microtask runs strictly AFTER Solid finishes all nested <For>/<Show>
+      // createRenderEffect DOM updates and BEFORE browser paint (works at scrollTop === 0 & > 0).
+      queueMicrotask(() => {
+        if (pendingPrependAnchor !== anchor || anchor.generation !== prependAnchorGeneration) {
+          return;
+        }
+        pendingPrependAnchor = null;
+        const el = scrollContainer;
+        if (!el) {
+          return;
+        }
+        try {
+          if (anchor.threadId === untrack(() => props.thread?.id) && !stickToBottom) {
+            let appliedDomAnchor = false;
+            if (
+              anchor.primaryAnchor &&
+              typeof el.querySelectorAll === "function" &&
+              typeof el.getBoundingClientRect === "function"
+            ) {
+              const targetPrimaryId = anchor.primaryAnchor.id;
+              const targetFallbackId = anchor.fallbackAnchor?.id ?? null;
+              const targetMergedId = anchor.mergedLeaderId;
+              let primaryEl: HTMLElement | null = null;
+              let fallbackEl: HTMLElement | null = null;
+              let mergedEl: HTMLElement | null = null;
+              for (const node of el.querySelectorAll<HTMLElement>("[data-timeline-item-id]")) {
+                const nodeId = node.getAttribute("data-timeline-item-id");
+                if (nodeId === targetPrimaryId) {
+                  primaryEl = node;
+                  break;
+                }
+                if (targetFallbackId && nodeId === targetFallbackId) {
+                  fallbackEl = node;
+                }
+                if (targetMergedId && nodeId === targetMergedId) {
+                  mergedEl = node;
+                }
+              }
+              const viewportTop = el.getBoundingClientRect().top;
+              let delta: number | null = null;
+              if (primaryEl && typeof primaryEl.getBoundingClientRect === "function") {
+                delta =
+                  primaryEl.getBoundingClientRect().top -
+                  viewportTop -
+                  anchor.primaryAnchor.beforeTop;
+              } else if (
+                fallbackEl &&
+                anchor.fallbackAnchor &&
+                typeof fallbackEl.getBoundingClientRect === "function"
+              ) {
+                delta =
+                  fallbackEl.getBoundingClientRect().top -
+                  viewportTop -
+                  anchor.fallbackAnchor.beforeTop;
+              } else if (mergedEl && typeof mergedEl.getBoundingClientRect === "function") {
+                delta =
+                  mergedEl.getBoundingClientRect().top -
+                  viewportTop -
+                  anchor.primaryAnchor.beforeTop;
+              }
+              if (delta !== null) {
+                appliedDomAnchor = true;
+                if (Math.abs(delta) >= 0.5) {
+                  const nextTop = Math.max(0, el.scrollTop + delta);
+                  expectedAutoScrollTop = nextTop;
+                  el.scrollTop = nextTop;
+                }
+              }
+            }
+            if (!appliedDomAnchor && anchor.leadingItemShifted) {
+              const delta = el.scrollHeight - anchor.prevScrollHeight;
+              if (delta > 0) {
+                const nextTop = anchor.prevScrollTop + delta;
+                expectedAutoScrollTop = nextTop;
+                el.scrollTop = nextTop;
+              }
+            }
+          }
+        } finally {
+          el.style.removeProperty("overflow-anchor");
+        }
+      });
+    }
+
+    const currentRenderedCount = untrack(windowedIds).length;
+    batch(() => {
+      setPinnedStartId(null);
+      if (addedCount > 0) {
+        setVisibleLimit((prev) => Math.max(prev, currentRenderedCount) + addedCount);
+      }
+    });
+    if (!stickToBottom) {
+      setPinnedStartId(untrack(windowedIds)[0] ?? null);
+    }
+  });
+
   const loadOlderMessages = () => {
     if (loadingOlderInProgress || hiddenOlderCount() <= 0) {
       return;
@@ -1942,6 +2290,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         setPinnedStartId(untrack(windowedIds)[0] ?? null);
       }
     } else if (pinnedStartId() !== null) {
+      cancelScheduledOlderHistoryPage();
       const currentRenderedCount = untrack(windowedIds).length;
       batch(() => {
         setPinnedStartId(null);
@@ -1949,8 +2298,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
       });
     }
     setAwayFromBottom(!stickToBottom);
-    if (!stickToBottom && hiddenOlderCount() > 0 && scrollContainer.scrollTop < 240) {
-      loadOlderMessages();
+    if (!stickToBottom && scrollContainer.scrollTop < 240) {
+      if (hiddenOlderCount() > 0) {
+        loadOlderMessages();
+      } else if (
+        props.hasMoreHistory &&
+        !props.loadingOlderHistory &&
+        !props.olderHistoryError &&
+        props.isConnected &&
+        props.onLoadOlderHistory
+      ) {
+        scheduleAutoOlderHistoryPage();
+      }
     }
   };
 
@@ -2446,6 +2805,42 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     </button>
                   </div>
                 </Show>
+                <Show when={hiddenOlderCount() === 0 && props.hasMoreHistory}>
+                  <div class="flex flex-col items-center gap-1.5 pb-2">
+                    <Show when={props.olderHistoryError}>
+                      {(errorMessage) => (
+                        <div
+                          role="alert"
+                          data-older-history-error="true"
+                          class="flex items-center gap-2 rounded-lg border border-rose-500/35 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-200"
+                        >
+                          <span>{errorMessage()}</span>
+                          <button
+                            type="button"
+                            data-retry-older-history="true"
+                            disabled={!props.isConnected || Boolean(props.loadingOlderHistory)}
+                            onClick={requestOlderHistoryPage}
+                            class="rounded border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-100 transition-colors hover:bg-rose-500/30 disabled:opacity-50"
+                          >
+                            {tr("Retry")}
+                          </button>
+                        </div>
+                      )}
+                    </Show>
+                    <button
+                      type="button"
+                      data-load-older-history="true"
+                      aria-busy={Boolean(props.loadingOlderHistory)}
+                      disabled={Boolean(props.loadingOlderHistory) || !props.isConnected}
+                      onClick={requestOlderHistoryPage}
+                      class="rounded-full border border-zinc-700/80 bg-zinc-900/75 px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {props.loadingOlderHistory
+                        ? tr("Loading earlier history…")
+                        : tr("Load earlier history")}
+                    </button>
+                  </div>
+                </Show>
                 <For each={windowedIds()}>
                   {(itemId) => {
                     const item = () => props.items[itemId];
@@ -2476,7 +2871,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       if (kind === "interactive") {
                         const item = () => resolved() as HtmlArtifactSummary;
                         return (
-                          <div class="ap-html-slot">
+                          <div class="ap-html-slot" data-timeline-item-id={itemId}>
                             <div class="ap-html-card" data-interactive={itemId}>
                               <header>
                                 <strong>{item().title}</strong>

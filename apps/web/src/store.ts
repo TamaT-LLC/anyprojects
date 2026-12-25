@@ -54,6 +54,7 @@ import {
   type Thread,
   type ThreadConflictInfo,
   type ThreadDiffPayload,
+  type ThreadTimelinePagination,
   type ThreadWorktreeInfo,
   type TimelineItem,
   TRASH_RETENTION_MS,
@@ -107,6 +108,8 @@ export interface PendingCommandEntry {
   readonly projectId?: string;
   readonly threadId?: string;
   readonly userMessageId?: string;
+  /** Latest confirmed user message ID in `threadId` immediately prior to sending this prompt (`null` if none existed). */
+  readonly anchorUserMessageId?: string | null;
 }
 
 // 切断時に必ず解放するため、ここに残るチャット操作は現在の接続で送信したもの。
@@ -171,6 +174,9 @@ export interface WorkspaceStoreState {
   elicitations: Record<string, Elicitation>;
   timeline: Record<string, string[]>;
   items: Record<string, TimelineItem>;
+  timelinePagination: Record<string, ThreadTimelinePagination>;
+  loadingTimelinePage: Record<string, boolean>;
+  timelinePageError: Record<string, string | null>;
   omittedHistoryThreads: Record<string, boolean>;
   loadingThreadHistory: Record<string, boolean>;
   staleBodyMessagesByThread: Record<string, string[]>;
@@ -912,6 +918,9 @@ function createInitialState(): WorkspaceStoreState {
     elicitations: {},
     timeline: {},
     items: {},
+    timelinePagination: {},
+    loadingTimelinePage: {},
+    timelinePageError: {},
     omittedHistoryThreads: {},
     loadingThreadHistory: {},
     staleBodyMessagesByThread: {},
@@ -1376,6 +1385,30 @@ export function createWorkspaceStore(
       produce((draft) => {
         for (const evictedTid of toEvict) {
           draft[evictedTid] = true;
+        }
+      }),
+    );
+    setState(
+      "timelinePagination",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          delete draft[evictedTid];
+        }
+      }),
+    );
+    setState(
+      "loadingTimelinePage",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          delete draft[evictedTid];
+        }
+      }),
+    );
+    setState(
+      "timelinePageError",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          delete draft[evictedTid];
         }
       }),
     );
@@ -2379,6 +2412,26 @@ export function createWorkspaceStore(
     const nextPermissions = cloneRecordValues(snap.permissions);
     const nextElicitations = cloneElicitationsRecord(snap.elicitations);
     const nextTimeline = cloneTimeline(snap.timeline);
+    const nextTimelinePagination: Record<string, ThreadTimelinePagination> = {};
+    const olderUserMsgIdsByThread = new Map<string, ReadonlySet<string>>();
+    if (snap.timelinePagination) {
+      for (const [tid, meta] of Object.entries(snap.timelinePagination)) {
+        nextTimelinePagination[tid] = {
+          hasMore: meta.hasMore,
+          oldestOrdinal: meta.oldestOrdinal,
+          ...(meta.totalItems !== undefined ? { totalItems: meta.totalItems } : {}),
+          ...(meta.olderUserMessageIds !== undefined
+            ? { olderUserMessageIds: [...meta.olderUserMessageIds] }
+            : {}),
+          ...(meta.hasMoreUserMessages !== undefined
+            ? { hasMoreUserMessages: meta.hasMoreUserMessages }
+            : {}),
+        };
+        if (meta.olderUserMessageIds && meta.olderUserMessageIds.length > 0) {
+          olderUserMsgIdsByThread.set(tid, new Set(meta.olderUserMessageIds));
+        }
+      }
+    }
     const nextOmittedHistoryThreads: Record<string, boolean> = {};
     if (snap.omittedHistoryThreadIds) {
       for (const tid of snap.omittedHistoryThreadIds) {
@@ -2485,17 +2538,50 @@ export function createWorkspaceStore(
         confirmedMessageIds.add(item.id);
       }
     }
+    for (const olderIds of olderUserMsgIdsByThread.values()) {
+      for (const id of olderIds) {
+        confirmedMessageIds.add(id);
+      }
+    }
+
+    const checkUserMessageInSnapshot = (
+      threadId: string,
+      userMessageId: string | undefined,
+      anchorUserMessageId?: string | null,
+    ): "confirmed" | "indeterminate" | "missing" => {
+      if (!userMessageId) return "confirmed";
+      if (nextItems[userMessageId]) return "confirmed";
+      const olderIds = olderUserMsgIdsByThread.get(threadId);
+      if (olderIds?.has(userMessageId)) return "confirmed";
+      const pagination = nextTimelinePagination[threadId];
+      if (!pagination?.hasMore || !pagination.hasMoreUserMessages) {
+        return "missing";
+      }
+      // Snapshot has >20 user messages below oldestOrdinal. If the pre-send anchor user message
+      // is still visible in nextItems or olderUserMessageIds, fewer than 20 user messages arrived
+      // after the anchor, so our prompt's absence proves it never reached the server.
+      if (typeof anchorUserMessageId === "string") {
+        if (nextItems[anchorUserMessageId] || olderIds?.has(anchorUserMessageId)) {
+          return "missing";
+        }
+      }
+      return "indeterminate";
+    };
 
     let undeliveredPrompt: PendingCommandEntry | null = null;
     for (const prompt of disconnectedPrompts.values()) {
-      const { projectId, threadId, userMessageId } = prompt;
+      const { projectId, threadId, userMessageId, anchorUserMessageId } = prompt;
       // 別プロジェクトのスナップショットでは到達を判定できないため、保留する。
       if (!threadId || (projectId && projectId !== snap.projectId)) continue;
       if (!nextThreads[threadId]) {
         if (projectId) disconnectedPrompts.delete(prompt.commandId);
       } else if (!nextOmittedHistoryThreads[threadId]) {
         disconnectedPrompts.delete(prompt.commandId);
-        if (userMessageId && !nextItems[userMessageId]) undeliveredPrompt = prompt;
+        if (
+          checkUserMessageInSnapshot(threadId, userMessageId, anchorUserMessageId) !== "confirmed"
+        ) {
+          undeliveredPrompt = prompt;
+        }
       }
     }
 
@@ -2503,9 +2589,17 @@ export function createWorkspaceStore(
     // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
     if (sameEpoch) {
       for (const pending of Object.values(state.pendingCommands)) {
+        const promptDelivery =
+          pending.type === "SendPrompt" && pending.threadId && pending.userMessageId
+            ? checkUserMessageInSnapshot(
+                pending.threadId,
+                pending.userMessageId,
+                pending.anchorUserMessageId,
+              )
+            : "missing";
         if (
           (pending.type === "SendPrompt" &&
-            ((pending.userMessageId && nextItems[pending.userMessageId]) ||
+            (promptDelivery === "confirmed" ||
               (pending.threadId &&
                 !nextThreads[pending.threadId] &&
                 (!pending.projectId || pending.projectId === snap.projectId)))) ||
@@ -2519,7 +2613,7 @@ export function createWorkspaceStore(
           pending.userMessageId &&
           pending.threadId &&
           nextThreads[pending.threadId] &&
-          !nextItems[pending.userMessageId]
+          promptDelivery !== "confirmed"
         ) {
           const existingItem = state.items[pending.userMessageId];
           if (existingItem && existingItem.kind === "message") {
@@ -2616,6 +2710,9 @@ export function createWorkspaceStore(
         | "elicitations"
         | "timeline"
         | "items"
+        | "timelinePagination"
+        | "loadingTimelinePage"
+        | "timelinePageError"
         | "omittedHistoryThreads"
         | "loadingThreadHistory"
         | "staleBodyMessagesByThread"
@@ -2678,6 +2775,9 @@ export function createWorkspaceStore(
       applyRecord("elicitations", nextElicitations);
       applyRecord("timeline", nextTimeline);
       applyRecord("items", nextItems);
+      applyRecord("timelinePagination", nextTimelinePagination);
+      applyRecord("loadingTimelinePage", {});
+      applyRecord("timelinePageError", {});
       applyRecord("omittedHistoryThreads", nextOmittedHistoryThreads);
       applyRecord("loadingThreadHistory", {});
       applyRecord("staleBodyMessagesByThread", {});
@@ -2948,12 +3048,269 @@ export function createWorkspaceStore(
           delete draft[tid];
         }),
       );
+      if (frame.turns && Object.keys(frame.turns).length > 0) {
+        setState(
+          "turns",
+          produce((draft) => {
+            for (const [turnId, turn] of Object.entries(frame.turns ?? {})) {
+              if (!draft[turnId]) {
+                draft[turnId] = { ...turn };
+              }
+            }
+          }),
+        );
+        let latest: Turn | undefined;
+        for (const turn of Object.values(frame.turns)) {
+          if (turn.threadId === tid && (!latest || turn.startedAt > latest.startedAt)) {
+            latest = turn;
+          }
+        }
+        if (latest) {
+          const existingId = state.latestTurnIdByThread[tid];
+          const existingTurn = existingId ? state.turns[existingId] : undefined;
+          if (!existingTurn || latest.startedAt > existingTurn.startedAt) {
+            if (existingId !== latest.id) {
+              setState("latestTurnIdByThread", tid, latest.id);
+            }
+          }
+        }
+      }
+      if (frame.elicitations && Object.keys(frame.elicitations).length > 0) {
+        setState(
+          "elicitations",
+          produce((draft) => {
+            for (const [id, elicit] of Object.entries(frame.elicitations ?? {})) {
+              if (!draft[id]) {
+                draft[id] = cloneElicitation(elicit);
+              }
+            }
+          }),
+        );
+      }
+      if (frame.permissions && Object.keys(frame.permissions).length > 0) {
+        setState(
+          "permissions",
+          produce((draft) => {
+            for (const [id, perm] of Object.entries(frame.permissions ?? {})) {
+              if (!draft[id]) {
+                draft[id] = { ...perm };
+              }
+            }
+          }),
+        );
+      }
+      if (frame.hasMore !== undefined) {
+        setState("timelinePagination", tid, {
+          hasMore: frame.hasMore,
+          oldestOrdinal: frame.oldestOrdinal ?? null,
+        });
+      }
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      setState(
+        "timelinePageError",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
       clearStaleBodyMessagesForThread(tid, hydratedItemIds);
       if (wasOmitted || isArchivedThread) {
         touchHydratedArchivedThread(tid);
         pruneHydratedArchivedThreads(tid);
       }
       bumpTimelineVersion();
+    });
+  }
+
+  function prependTimelinePage(frame: Extract<ServerFrame, { t: "timelinePage" }>): void {
+    const tid = frame.threadId;
+    if (frame.error) {
+      batch(() => {
+        setState(
+          "loadingTimelinePage",
+          produce((draft) => {
+            delete draft[tid];
+          }),
+        );
+        setState("timelinePageError", tid, tr("Failed to load earlier history."));
+      });
+      return;
+    }
+    if (!state.threads[tid]) {
+      return;
+    }
+    batch(() => {
+      if (Object.keys(frame.turns).length > 0) {
+        setState(
+          "turns",
+          produce((draft) => {
+            for (const [turnId, turn] of Object.entries(frame.turns)) {
+              if (!draft[turnId]) {
+                draft[turnId] = { ...turn };
+              }
+            }
+          }),
+        );
+        if (!state.latestTurnIdByThread[tid]) {
+          let latest: Turn | undefined;
+          for (const turn of Object.values(frame.turns)) {
+            if (turn.threadId === tid && (!latest || turn.startedAt > latest.startedAt)) {
+              latest = turn;
+            }
+          }
+          if (latest) {
+            setState("latestTurnIdByThread", tid, latest.id);
+          }
+        }
+      }
+
+      if (frame.elicitations && Object.keys(frame.elicitations).length > 0) {
+        setState(
+          "elicitations",
+          produce((draft) => {
+            for (const [id, elicit] of Object.entries(frame.elicitations ?? {})) {
+              if (!draft[id]) {
+                draft[id] = cloneElicitation(elicit);
+              }
+            }
+          }),
+        );
+      }
+      if (frame.permissions && Object.keys(frame.permissions).length > 0) {
+        setState(
+          "permissions",
+          produce((draft) => {
+            for (const [id, perm] of Object.entries(frame.permissions ?? {})) {
+              if (!draft[id]) {
+                draft[id] = { ...perm };
+              }
+            }
+          }),
+        );
+      }
+
+      setState(
+        "items",
+        produce((draft) => {
+          for (const [id, rawItem] of Object.entries(frame.items)) {
+            if (draft[id]) {
+              // Preserve existing item references and live streaming text (Zero-Flicker).
+              continue;
+            }
+            draft[id] =
+              rawItem.kind === "toolCall"
+                ? {
+                    ...rawItem,
+                    failureAttribution: rawItem.failureAttribution ?? null,
+                    outputSummary: rawItem.outputSummary ?? null,
+                  }
+                : { ...rawItem };
+            if (rawItem.kind === "message") {
+              confirmedMessageIds.add(id);
+            }
+          }
+        }),
+      );
+
+      const existingList = state.timeline[tid] ?? [];
+      const pageIds: string[] = [];
+      const pageIdSet = new Set<string>();
+      for (const id of frame.itemIds) {
+        if (!pageIdSet.has(id)) {
+          pageIdSet.add(id);
+          pageIds.push(id);
+        }
+      }
+      const minPageOrdinal = frame.oldestOrdinal;
+      const leadingOlderExisting: string[] = [];
+      const trailingExisting: string[] = [];
+      for (const id of existingList) {
+        if (pageIdSet.has(id)) {
+          continue;
+        }
+        const item = state.items[id];
+        const ord = item?.ordinal;
+        if (minPageOrdinal !== null && ord !== undefined && ord < minPageOrdinal) {
+          leadingOlderExisting.push(id);
+        } else {
+          trailingExisting.push(id);
+        }
+      }
+      const mergedList = [...leadingOlderExisting, ...pageIds, ...trailingExisting];
+      timelineSetsByThread.set(tid, new Set(mergedList));
+      setState("timeline", tid, mergedList);
+
+      const prevPagination = state.timelinePagination[tid];
+      setState("timelinePagination", tid, {
+        hasMore: frame.hasMore,
+        oldestOrdinal:
+          frame.oldestOrdinal !== null
+            ? frame.oldestOrdinal
+            : (prevPagination?.oldestOrdinal ?? null),
+      });
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      setState(
+        "timelinePageError",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      bumpTimelineVersion();
+    });
+  }
+
+  function markTimelinePageLoading(threadId: string, loading = true): void {
+    batch(() => {
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          if (loading) {
+            draft[threadId] = true;
+          } else {
+            delete draft[threadId];
+          }
+        }),
+      );
+      if (loading) {
+        setState(
+          "timelinePageError",
+          produce((draft) => {
+            delete draft[threadId];
+          }),
+        );
+      }
+    });
+  }
+
+  function markTimelinePageError(threadId: string, message: string): void {
+    batch(() => {
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          delete draft[threadId];
+        }),
+      );
+      setState("timelinePageError", threadId, message);
+    });
+  }
+
+  function clearTimelinePageLoading(clearErrors = false): void {
+    batch(() => {
+      if (Object.keys(state.loadingTimelinePage).length > 0) {
+        setState("loadingTimelinePage", reconcile({}, { merge: false }));
+      }
+      if (clearErrors && Object.keys(state.timelinePageError).length > 0) {
+        setState("timelinePageError", reconcile({}, { merge: false }));
+      }
     });
   }
 
@@ -3106,6 +3463,9 @@ export function createWorkspaceStore(
       case "threadHistory":
         onThreadHistory(frame);
         break;
+      case "timelinePage":
+        prependTimelinePage(frame);
+        break;
       case "reviewGuide.changed":
         if (frame.projectId === state.projectId) {
           for (const listener of guideListeners) listener(frame);
@@ -3176,7 +3536,27 @@ export function createWorkspaceStore(
     });
   }
 
+  function findLatestConfirmedUserMessageId(threadId: string): string | null {
+    const list = state.timeline[threadId];
+    if (list) {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const id = list[i];
+        if (!id || !confirmedMessageIds.has(id)) continue;
+        const item = state.items[id];
+        if (item?.kind === "message" && item.role === "user") {
+          return id;
+        }
+      }
+    }
+    const olderIds = state.timelinePagination[threadId]?.olderUserMessageIds;
+    if (olderIds && olderIds.length > 0) {
+      return olderIds[0] ?? null;
+    }
+    return null;
+  }
+
   function addOptimisticUserMessage(input: OptimisticUserMessageInput): void {
+    const anchorUserMessageId = findLatestConfirmedUserMessageId(input.threadId);
     batch(() => {
       const optimisticItem: MessageItem = {
         kind: "message",
@@ -3198,6 +3578,7 @@ export function createWorkspaceStore(
         projectId: input.projectId ?? state.projectId,
         threadId: input.threadId,
         userMessageId: input.userMessageId,
+        anchorUserMessageId,
       });
     });
   }
@@ -3221,6 +3602,13 @@ export function createWorkspaceStore(
   }
 
   function trackPendingCommand(entry: PendingCommandEntry): void {
+    if (entry.type === "SendPrompt" && entry.threadId && entry.anchorUserMessageId === undefined) {
+      setState("pendingCommands", entry.commandId, {
+        ...entry,
+        anchorUserMessageId: findLatestConfirmedUserMessageId(entry.threadId),
+      });
+      return;
+    }
     setState("pendingCommands", entry.commandId, entry);
   }
 
@@ -3443,8 +3831,12 @@ export function createWorkspaceStore(
     onStreamReset,
     onBody,
     onThreadHistory,
+    prependTimelinePage,
     markThreadHistoryLoading,
     clearThreadHistoryLoading,
+    markTimelinePageLoading,
+    markTimelinePageError,
+    clearTimelinePageLoading,
     onDiff,
     markDiffLoading,
     markDiffError,

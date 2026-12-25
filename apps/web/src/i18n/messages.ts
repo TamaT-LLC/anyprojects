@@ -2232,6 +2232,11 @@ export const en = {
   "Permission policy": "Permission policy",
   "steps completed": "steps completed",
   "Show older messages ({count} hidden)": "Show older messages ({count} hidden)",
+  "Load earlier history": "Load earlier history",
+  "Loading earlier history…": "Loading earlier history…",
+  "Failed to load earlier history.": "Failed to load earlier history.",
+  "Timed out while loading earlier history. Try again.":
+    "Timed out while loading earlier history. Try again.",
   streaming: "streaming",
   "tokens unreported": "tokens unreported",
   trigger: "trigger",
@@ -4627,6 +4632,11 @@ export const ja = {
   "Permission policy": "権限ポリシー",
   "steps completed": "ステップ完了",
   "Show older messages ({count} hidden)": "以前のメッセージを表示（残り {count} 件）",
+  "Load earlier history": "以前の履歴を読み込む",
+  "Loading earlier history…": "以前の履歴を読み込み中…",
+  "Failed to load earlier history.": "以前の履歴を読み込めませんでした。",
+  "Timed out while loading earlier history. Try again.":
+    "以前の履歴の読み込みがタイムアウトしました。再試行してください。",
   streaming: "受信中",
   "tokens unreported": "トークン数は未報告",
   trigger: "トリガー",

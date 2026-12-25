@@ -23,6 +23,7 @@ import {
   type CompanionTransportStatus,
   classifyMediaMimeType,
   type DaemonStatusSnapshot,
+  DEFAULT_TIMELINE_PAGE_LIMIT,
   type Decision,
   type DeliveryTransport,
   type EngineAuthResult,
@@ -1496,6 +1497,24 @@ function isClientFrame(value: unknown): value is ClientFrame {
       typeof threadId === "string" &&
       threadId.length > 0 &&
       threadId.length <= 256
+    );
+  }
+  if (obj.t === "requestTimelinePage") {
+    const { threadId, beforeOrdinal, limit } = value as {
+      readonly threadId?: unknown;
+      readonly beforeOrdinal?: unknown;
+      readonly limit?: unknown;
+    };
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      typeof threadId === "string" &&
+      threadId.length > 0 &&
+      threadId.length <= 256 &&
+      typeof beforeOrdinal === "number" &&
+      Number.isSafeInteger(beforeOrdinal) &&
+      beforeOrdinal >= 0 &&
+      (limit === undefined ||
+        (typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 1))
     );
   }
   return obj.t === "requestBody";
@@ -3612,6 +3631,9 @@ export class WsGateway {
       case "requestThreadHistory":
         this.handleRequestThreadHistory(client, parsed);
         break;
+      case "requestTimelinePage":
+        this.handleRequestTimelinePage(client, parsed);
+        break;
       case "requestVerificationCatalog":
       case "requestVerificationArtifact":
         void this.handleVerification(client, parsed);
@@ -4285,27 +4307,39 @@ export class WsGateway {
       this.sendFrame(client.ws, { t: "htmlArtifact", requestId, ok: false, code: "NOT_FOUND" });
   }
 
+  private authorizeThreadHistoryRead(
+    client: ClientSubscriptionState,
+    threadId: string,
+  ): { readonly projectId: string } | null {
+    if (
+      !client.subscribed ||
+      !this.clients.has(client.ws) ||
+      !this.isClientStillAuthorized(client) ||
+      !client.projectId ||
+      client.projectId === "@global"
+    ) {
+      return null;
+    }
+    const state = this.commandQueue.getState();
+    if (client.projectId !== CHAT_SCOPE) {
+      const project = state.projects[client.projectId];
+      if (!project || isHidden(project)) {
+        return null;
+      }
+    }
+    const thread = state.threads[threadId];
+    if (!thread || thread.projectId !== client.projectId || this.hiddenThread(threadId)) {
+      return null;
+    }
+    return { projectId: client.projectId };
+  }
+
   private handleRequestThreadHistory(
     client: ClientSubscriptionState,
     frame: Extract<ClientFrame, { t: "requestThreadHistory" }>,
   ): void {
-    if (this.hiddenThread(frame.threadId)) {
-      this.sendFrame(client.ws, {
-        t: "threadHistory",
-        requestId: frame.requestId,
-        threadId: frame.threadId,
-        timeline: [],
-        items: {},
-      });
-      return;
-    }
-    const thread = this.commandQueue.getState().threads[frame.threadId];
-    if (
-      client.subscribed &&
-      client.projectId !== "" &&
-      thread &&
-      thread.projectId !== client.projectId
-    ) {
+    const auth = this.authorizeThreadHistoryRead(client, frame.threadId);
+    if (!auth) {
       this.sendFrame(client.ws, {
         t: "threadHistory",
         requestId: frame.requestId,
@@ -4317,19 +4351,79 @@ export class WsGateway {
     }
     const liveTextMap = this.getLiveTextMap();
     const history = this.mainDb.readThreadHistory(frame.threadId, liveTextMap);
-    if (history) {
-      for (const item of Object.values(history.items)) {
-        if (item.kind === "message" && item.status === "streaming") {
-          client.sentOff.set(item.id, item.text.length);
-        }
-      }
-    }
+    // Do not advance client.sentOff here: on-demand history frames can be discarded as stale
+    // or merged non-destructively on the client; authoritative live stream offsets are synced
+    // only by subscribe/snapshot/delta/flush (Invariant I2).
     this.sendFrame(client.ws, {
       t: "threadHistory",
       requestId: frame.requestId,
       threadId: frame.threadId,
       timeline: history?.timeline ?? [],
       items: history?.items ?? {},
+      ...(history
+        ? {
+            turns: history.turns,
+            ...(Object.keys(history.elicitations).length > 0
+              ? { elicitations: history.elicitations }
+              : {}),
+            ...(Object.keys(history.permissions).length > 0
+              ? { permissions: history.permissions }
+              : {}),
+            hasMore: history.hasMore,
+            oldestOrdinal: history.oldestOrdinal,
+          }
+        : {}),
+    });
+  }
+
+  private handleRequestTimelinePage(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "requestTimelinePage" }>,
+  ): void {
+    const reject = () => {
+      this.sendFrame(client.ws, {
+        t: "timelinePage",
+        requestId: frame.requestId,
+        threadId: frame.threadId,
+        itemIds: [],
+        items: {},
+        turns: {},
+        hasMore: false,
+        oldestOrdinal: null,
+        error: "NOT_FOUND",
+      });
+    };
+    const auth = this.authorizeThreadHistoryRead(client, frame.threadId);
+    if (!auth) {
+      reject();
+      return;
+    }
+    const liveTextMap = this.getLiveTextMap();
+    const page = this.mainDb.readThreadTimelinePage(
+      auth.projectId,
+      frame.threadId,
+      frame.beforeOrdinal,
+      frame.limit ?? DEFAULT_TIMELINE_PAGE_LIMIT,
+      liveTextMap,
+    );
+    if (!page) {
+      reject();
+      return;
+    }
+    // Never advance client.sentOff from a historical timelinePage response: if the client
+    // discards a stale page or preserves existing streaming items, advancing sentOff would
+    // skip live stream suffixes (Invariant I2).
+    this.sendFrame(client.ws, {
+      t: "timelinePage",
+      requestId: frame.requestId,
+      threadId: frame.threadId,
+      itemIds: page.itemIds,
+      items: page.items,
+      turns: page.turns,
+      ...(Object.keys(page.elicitations).length > 0 ? { elicitations: page.elicitations } : {}),
+      ...(Object.keys(page.permissions).length > 0 ? { permissions: page.permissions } : {}),
+      hasMore: page.hasMore,
+      oldestOrdinal: page.oldestOrdinal,
     });
   }
 

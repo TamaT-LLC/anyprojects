@@ -306,6 +306,7 @@ export function isClientFrameAllowedForAuthContext(
     case "requestSurfaceDraft":
     case "requestHtmlArtifact":
     case "requestThreadHistory":
+    case "requestTimelinePage":
     case "requestVerificationCatalog":
     case "requestVerificationArtifact":
     case "requestReviewGuide":
