@@ -510,18 +510,22 @@ export function createModelCatalog(
       .resolveForSession(engine)
       .then((lease) => lookup(engine, lease, forceRefresh).finally(lease.release));
   };
+  /**
+   * 取得済みの一覧を同期的に返す。取得は始めず、期限切れや再取得中でも直近の結果を使う。
+   * 再取得に失敗したとき、または CLI の世代が変わったときは未取得として扱う。
+   */
+  const getCachedCatalog = (): ModelCatalog => {
+    const current: Partial<Record<EngineId, EngineModels>> = {};
+    for (const [engine, { key, result }] of cache) {
+      const group = result[engine];
+      if (group && generation.get(engine) === key) current[engine] = group;
+    }
+    return current;
+  };
   return Object.assign(loadCatalog, {
-    /**
-     * 経路判定に使う一覧を同期的に返す。取得は始めず、期限切れや再取得中でも直近の結果を使う。
-     * 再取得に失敗したとき、または CLI の世代が変わったときは未取得として扱う。
-     */
-    getCachedAdvertisedModels(): AdvertisedModels {
-      const current: Partial<Record<EngineId, EngineModels>> = {};
-      for (const [engine, { key, result }] of cache) {
-        const group = result[engine];
-        if (group && generation.get(engine) === key) current[engine] = group;
-      }
-      return advertisedModelsFromCatalog(current);
-    },
+    getCachedCatalog,
+    /** `getCachedCatalog` のうち、経路判定に使える一覧だけを返す。 */
+    getCachedAdvertisedModels: (): AdvertisedModels =>
+      advertisedModelsFromCatalog(getCachedCatalog()),
   });
 }

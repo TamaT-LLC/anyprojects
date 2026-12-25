@@ -1035,6 +1035,7 @@ export async function startAnyProjectsServer(
             canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
             installedEngines,
             advertisedModels,
+            modelCatalog: () => catalog.getCachedCatalog(),
             getHealth: () => ({
               ok: true,
               epoch,

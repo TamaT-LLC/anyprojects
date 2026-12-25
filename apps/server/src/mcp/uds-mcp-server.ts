@@ -5,6 +5,7 @@ import { createServer as createNetServer, type Server as NetServer, type Socket 
 import { dirname, join, resolve } from "node:path";
 import {
   type AdvertisedModels,
+  ALL_ENGINE_IDS,
   ALL_ROUTING_SLOTS,
   CHAT_SCOPE,
   type DecisionOption,
@@ -18,6 +19,7 @@ import {
   type InboxNotificationPointer,
   inferModelFamily,
   isAvailabilityErrorKind,
+  isModelAdvertised,
   isSurfaceId,
   isWindowsNamedPipePath,
   MAX_ARTIFACTS_PER_SOURCE,
@@ -25,11 +27,15 @@ import {
   type McpUdsRequest,
   type McpUdsResponse,
   type MediaArtifact,
+  type ModelCatalog,
   type ModelFamily,
   normalizeHtmlArtifactTitle,
   normalizeSurfaceFields,
   type PlanNodeStage,
+  type Project,
   type ProofMode,
+  parseRoutingUpdatePatch,
+  previewProjectRoutingSlots,
   type ResolvedDaemonSocketPath,
   type RetryLineageInfo,
   type ReviewFinding,
@@ -76,6 +82,10 @@ import {
   hasInflightVerificationForThread,
   resolveThreadTrustLevel,
 } from "../orchestrator/evidence.js";
+import {
+  RECENT_ROUTING_OUTCOMES_PER_SLOT,
+  summarizeRecentRoutingOutcomes,
+} from "../orchestrator/routing-recommendations.js";
 import {
   buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
@@ -167,6 +177,8 @@ export interface UdsMcpServerOptions {
     | (() => Partial<Record<EngineId, boolean>>);
   /** 取得済みのモデル ID。未取得のエンジンは含めない。 */
   readonly advertisedModels?: () => AdvertisedModels;
+  /** 取得済みのモデル一覧。経路判定に使えない一覧も含む。 */
+  readonly modelCatalog?: () => ModelCatalog;
   readonly mediaCasStore?: MediaCasStore;
   readonly dataDir?: string;
   readonly resolveWorkspaceDir?: (threadId: string) => string | undefined;
@@ -635,6 +647,7 @@ export class UdsMcpServer {
   private onWorkerPendingLaunch: ((request: PendingWorkerLaunchRequest) => void) | undefined;
   private readonly installedEnginesProvider: (() => Partial<Record<EngineId, boolean>>) | undefined;
   private readonly advertisedModelsProvider: (() => AdvertisedModels) | undefined;
+  private readonly modelCatalogProvider: (() => ModelCatalog) | undefined;
   private mediaCasStore: MediaCasStore | undefined;
   private readonly dataDir: string | undefined;
   private onToolActivity: ((threadId: string) => void) | undefined;
@@ -669,6 +682,7 @@ export class UdsMcpServer {
     this.onWorkerFinishCalled = options.onWorkerFinishCalled;
     this.onWorkerPendingLaunch = options.onWorkerPendingLaunch;
     this.advertisedModelsProvider = options.advertisedModels;
+    this.modelCatalogProvider = options.modelCatalog;
     const optInstalled = options.installedEngines;
     this.installedEnginesProvider =
       typeof optInstalled === "function"
@@ -1297,6 +1311,10 @@ export class UdsMcpServer {
         return this.handleEscalateDecision(grant, args);
       case "run_integration_train":
         return this.handleRunIntegrationTrain(grant, args);
+      case "get_routing_config":
+        return this.handleGetRoutingConfig(grant);
+      case "propose_routing_update":
+        return this.handleProposeRoutingUpdate(grant, args);
       case "finish":
         return this.handleWorkerFinish(grant, args);
       case "checkpoint":
@@ -3860,6 +3878,136 @@ export class UdsMcpServer {
       trainId,
       status: train?.status ?? "queued",
       threadIds,
+    };
+  }
+
+  private requireProject(grant: CapabilityTokenGrant): Project {
+    const project = this.commandQueue.getState().projects[grant.projectId];
+    if (!project) {
+      throw new OrchestratorError("NOT_FOUND", `Project ${grant.projectId} not found`);
+    }
+    return project;
+  }
+
+  /** 取得済みの情報だけで答える。CLI の起動やモデル一覧の取得は始めない。 */
+  private handleGetRoutingConfig(grant: CapabilityTokenGrant): Record<string, unknown> {
+    this.requireCoordinatorCaller(grant, "get_routing_config");
+    const project = this.requireProject(grant);
+    const state = this.commandQueue.getState();
+    const installed = this.installedEnginesProvider?.() ?? {};
+    const catalog = this.modelCatalogProvider?.() ?? {};
+    const preset = project.routingPreset ?? "balanced";
+    const requireIndependentReview = project.requireIndependentReview ?? true;
+    return {
+      routingPreset: preset,
+      defaultWorkerEngine: project.defaultWorkerEngine,
+      requireIndependentReview,
+      slotRouteOverrides: project.slotRouteOverrides ?? {},
+      slots: previewProjectRoutingSlots({
+        preset,
+        defaultWorkerEngine: project.defaultWorkerEngine,
+        requireIndependentReview,
+        ...(project.slotProfileOverrides
+          ? { slotProfileOverrides: project.slotProfileOverrides }
+          : {}),
+        ...(project.slotRouteOverrides ? { slotRouteOverrides: project.slotRouteOverrides } : {}),
+        advertisedModels: this.advertisedModelsProvider?.() ?? {},
+        engineCircuits: state.engineCircuits,
+        installedEngines: installed,
+        nowMs: this.now(),
+      }),
+      engines: ALL_ENGINE_IDS.map((engine) => {
+        const group = catalog[engine];
+        return {
+          engine,
+          // 検出結果がないエンジンは、未インストールと区別して null を返す。
+          installed: installed[engine] ?? null,
+          modelsFetched: group !== undefined,
+          routingAuthoritative: group?.routingAuthoritative === true,
+          defaultModel: group?.defaultModel ?? null,
+          models: (group?.models ?? []).map(({ id, label, efforts }) => ({
+            id,
+            label,
+            ...(efforts ? { efforts } : {}),
+          })),
+          ...(group?.efforts ? { efforts: group.efforts } : {}),
+        };
+      }),
+      recentOutcomes: {
+        maxSamplesPerSlot: RECENT_ROUTING_OUTCOMES_PER_SLOT,
+        slots: summarizeRecentRoutingOutcomes(Object.values(state.routingOutcomes), project.id),
+      },
+    };
+  }
+
+  private async handleProposeRoutingUpdate(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorCaller(grant, "propose_routing_update");
+    const trustLevel = this.resolveEffectiveTrustLevel(grant);
+    if (trustLevel !== "trusted") {
+      throw new OrchestratorError(
+        "FORBIDDEN",
+        "Routing updates cannot be proposed on untrusted turns",
+      );
+    }
+    const updates = args["updates"];
+    const parsed = parseRoutingUpdatePatch({
+      ...args,
+      // null を送れないクライアントのため、target の省略も固定の解除として受け付ける。
+      updates: Array.isArray(updates)
+        ? updates.map((entry: unknown) =>
+            isPlainRecord(entry) && entry["target"] === undefined
+              ? { ...entry, target: null }
+              : entry,
+          )
+        : updates,
+    });
+    if (!parsed.ok) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid routing update: ${parsed.error}`);
+    }
+    const patch = parsed.value;
+    const installed = this.installedEnginesProvider?.() ?? {};
+    const advertised = this.advertisedModelsProvider?.() ?? {};
+    for (const { slot, target } of patch.updates) {
+      if (!target) continue;
+      const { engine } = target;
+      if (installed[engine] === false) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Engine "${engine}" for slot "${slot}" is not installed on this host`,
+          { slot, engine },
+        );
+      }
+      const model = target.model ?? null;
+      if (!isModelAdvertised({ engine, model }, advertised)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Model "${model}" for slot "${slot}" is not offered by ${engine}`,
+          { slot, engine, model, availableModels: advertised[engine] ?? [] },
+        );
+      }
+    }
+
+    const decisionId = this.nextId();
+    await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ProposeRoutingUpdateFromMcp",
+        projectId: grant.projectId,
+        decisionId,
+        coordinatorThreadId: grant.threadId,
+        callerRole: grant.role,
+        trustLevel,
+        patch,
+      },
+    });
+    return {
+      decisionId,
+      status: "pending",
+      updatesCount: patch.updates.length,
+      summary: patch.summary,
     };
   }
 }

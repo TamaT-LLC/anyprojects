@@ -611,11 +611,30 @@ function cloneReviewVerdictsRecord(
   return out;
 }
 
-function cloneDecision(decision: Decision): Decision {
+export function cloneDecision(decision: Decision): Decision {
+  const { evidence } = decision;
+  const patch = evidence?.routingPatch;
   return {
     ...decision,
     options: decision.options.map((option) => ({ ...option })),
-    ...(decision.evidence ? { evidence: { ...decision.evidence } } : {}),
+    ...(evidence
+      ? {
+          evidence: {
+            ...evidence,
+            ...(patch
+              ? {
+                  routingPatch: {
+                    ...patch,
+                    updates: patch.updates.map(({ slot, target }) => ({
+                      slot,
+                      target: target && { ...target },
+                    })),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
     blockingScope: {
       ...decision.blockingScope,
       blockedThreadIds: [...decision.blockingScope.blockedThreadIds],

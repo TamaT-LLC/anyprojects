@@ -78,7 +78,7 @@ Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 �
 1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。**`ANYPROJECTS_CONTROL_SOCK` には Desktop 制御用の `control.sock` ではなく、MCP 専用の `mcp.sock`（`0600`）を渡す**ことで、MCP トークンしか持たないエージェントプロセスからデーモン制御（`drain` / `shutdown`）を物理的に隔離する。
 2. `apps/server` はトークンから `(projectId, threadId, role, trustLevel)` を解決し、ロールに応じたツール一覧（`tools/list`）のみを公開・認可する。**ツール引数でエージェントが自己申告する `threadId` 等は認可に使わない。**
 3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合（`_meta` / `mcp__anyprojects__*` 等のツール名に加え、Antigravity 等の `call_mcp_tool` / `list_resources` / `read_resource` ラッパーの `rawInput.ServerName` を含む）、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示的な承認待ちにする。
-4. エンジンごとの MCP タイムアウト差を踏まえ、`get_privileged_command_result` の明示待機（`waitMs <= 8000`）を唯一の例外として、内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
+4. エンジンごとの MCP タイムアウト差を踏まえ、`get_privileged_command_result` の明示待機（`waitMs <= 8000`）を唯一の例外として、内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。例外は、まとめて承認する変更を構造化配列で受け取る `curate_shared_context` と `propose_routing_update`。
 
 #### Chat のツールと所属変更
 
@@ -119,6 +119,10 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | `architecture` の文書版と `expectedVersion` を照合する。不一致なら `VERSION_CONFLICT` とともに `currentVersion` と `currentDoc` を返す。一致したら人の採用を待つ整理案として登録する。`goal` への書き込みと `untrusted` ターンでの実行は禁止する。 |
 | `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | 信頼済みの Coordinator ターンでは、信頼済み Worker の `decisions`・`discoveries` 提案を採用できる。`architecture` の提案、提案時の Decision または Worker の履歴が `untrusted` の提案は、人が UI で採用する。却下はどの提案でも可能。`untrusted` ターンでは採用も却下もできない。 |
 | `curate_shared_context` | `{ summary, sectionUpserts?, entryRetirements? }` | 設計の節の追加・更新、有効な項目の退役、またはその両方を提案する。`untrusted` ターンでは実行できない。新しい案の検証が通ると旧保留案を却下する。人が採用する際に対象の節と項目の有効性を照合し、無関係な編集を残して一括反映する。直近の整理は競合を確認してワンクリックで取り消せる。 |
+| `get_routing_config` | `{}` | 現在のプリセット、固定スロット、全5スロットの解決結果、エンジンごとの導入状況と取得済みモデル一覧（`modelsFetched`、`routingAuthoritative` 付き）、スロット別の直近50件までの実績件数と合格率を返す。設定の変更もモデル一覧の取得も行わない |
+| `propose_routing_update` | `{ source: "user_request" \| "research", summary, updates: [{ slot, target }] }` | 1〜5スロットの変更を1枚の Decision（`reason: "routing_update_proposal"`）にまとめ、`{ decisionId, status: "pending", updatesCount, summary }` を返す。設定は承認まで変わらない。`target` を省略するか `null` にすると固定を外す |
+
+`propose_routing_update` は `untrusted` ターン、重複スロット、未知のフィールド、未導入のエンジン、`routingAuthoritative` な一覧にないモデル、現在と同じ内容だけの提案を拒否する。モデルの拒否時は `availableModels` を返す。一覧を取得していないエンジンではモデル ID を照合しない。同じスロットを含む保留中の提案は、新しい提案が `superseded` にする。承認と却下は `local` と `full` だけに許可し、承認すると全スロットを1つのトランザクションで反映する。固定の `source` は `user_request` なら `user`、`research` なら `research` になる。`user` の固定があるスロットには、実績に基づく `routing_recommendation` を出さず、固定した時点で保留中の推薦も `superseded` にする。
 
 Shared Context を変更する Coordinator ツールは権限トークンと現在のターンの信頼度を確認する。過去の Subscription が `untrusted` でも、その後の信頼済みユーザーターンは制限しない。Worker の提案を Inbox に通知する際はスレッドの信頼履歴（`INV-EVD-004`）を引き継ぐ。
 

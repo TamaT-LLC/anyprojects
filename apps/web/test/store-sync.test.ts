@@ -1,4 +1,5 @@
 import {
+  type Decision,
   type LibraryItem,
   type MessageItem,
   type Permission,
@@ -10,6 +11,7 @@ import {
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
+  cloneDecision,
   createWorkspaceStore,
   MAX_HYDRATED_ARCHIVED_THREADS,
   MAX_REMEMBERED_PROJECT_THREADS,
@@ -1474,4 +1476,32 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
 
     store.dispose();
   });
+});
+
+it("cloneDecision は Routing の変更案を共有しない", () => {
+  const target = { engine: "claude", model: "claude-opus-5-6" } as const;
+  const decision = {
+    id: "d",
+    options: [],
+    blockingScope: { blockedThreadIds: [], blockedNodeIds: [] },
+    evidence: {
+      summary: "s",
+      routingPatch: {
+        source: "research",
+        summary: "s",
+        updates: [
+          { slot: "visual", target },
+          { slot: "review", target: null },
+        ],
+      },
+    },
+  } as unknown as Decision;
+  const copy = cloneDecision(decision);
+  const original = decision.evidence?.routingPatch;
+  const cloned = copy.evidence?.routingPatch;
+  expect(copy).toEqual(decision);
+  expect(cloned).not.toBe(original);
+  expect(cloned?.updates).not.toBe(original?.updates);
+  expect(cloned?.updates[0]).not.toBe(original?.updates[0]);
+  expect(cloned?.updates[0]?.target).not.toBe(target);
 });

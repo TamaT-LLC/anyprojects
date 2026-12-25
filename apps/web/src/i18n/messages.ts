@@ -2367,6 +2367,18 @@ export const en = {
     "This model ID cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
   "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
     "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
+  Slot: "Slot",
+  "Routing changes by slot": "Routing changes by slot",
+  "Set by user": "Set by user",
+  "From research": "From research",
+  "From recommendation": "From recommendation",
+  "Change Worker routing for {count} slot?": "Change Worker routing for {count} slot?",
+  "Change Worker routing for {count} slots?": "Change Worker routing for {count} slots?",
+  "Apply routing changes": "Apply routing changes",
+  "New Workers use the new routes.": "New Workers use the new routes.",
+  "Keep current routing": "Keep current routing",
+  "Close this proposal without changing any slot.":
+    "Close this proposal without changing any slot.",
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
@@ -4751,4 +4763,17 @@ export const ja = {
     "このモデル ID は保存できません。{p0} 文字以内で、先頭のハイフンや制御文字を含まない値にしてください。",
   "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
     "この強度は保存できません。{p0} 文字以内で、先頭のハイフンや制御文字を含まない値を選んでください。",
+  Slot: "スロット",
+  "Routing changes by slot": "スロットごとの担当の変更",
+  "Set by user": "ユーザーの指定",
+  "From research": "調査に基づく提案",
+  "From recommendation": "実績に基づく推薦",
+  "Change Worker routing for {count} slot?":
+    "{count} 件の作業について Worker の担当を変更しますか？",
+  "Change Worker routing for {count} slots?":
+    "{count} 件の作業について Worker の担当を変更しますか？",
+  "Apply routing changes": "変更を適用",
+  "New Workers use the new routes.": "以後に起動する Worker から新しい担当を使います。",
+  "Keep current routing": "現在の設定を維持",
+  "Close this proposal without changing any slot.": "設定を変えずに提案を閉じます。",
 } as const satisfies Record<TranslationKey, string>;

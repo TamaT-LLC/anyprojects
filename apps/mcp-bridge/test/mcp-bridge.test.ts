@@ -291,12 +291,82 @@ afterEach(async () => {
   }
 });
 
+/** 公開スキーマが使うキーワードだけを扱う検証。未知のキーワードは見落とさず失敗させる。 */
+function matchesSchema(schema: object, value: unknown): boolean {
+  const {
+    type,
+    properties = {},
+    required = [],
+    additionalProperties,
+    enum: allowed,
+    items,
+    description: _description,
+    ...rest
+  } = schema as {
+    type: string | string[];
+    properties?: Record<string, object>;
+    required?: string[];
+    additionalProperties?: false;
+    enum?: unknown[];
+    items?: object;
+    description?: string;
+  };
+  if (Object.keys(rest).length > 0) {
+    throw new Error(`Unsupported keywords: ${Object.keys(rest).join(", ")}`);
+  }
+  const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  if (![type].flat().includes(actual)) return false;
+  if (allowed && !allowed.includes(value)) return false;
+  if (Array.isArray(value)) return value.every((item) => !items || matchesSchema(items, item));
+  if (actual !== "object") return true;
+  const record = value as Record<string, unknown>;
+  return (
+    required.every((key) => Object.hasOwn(record, key)) &&
+    Object.entries(record).every(([key, child]) => {
+      const property = Object.hasOwn(properties, key) ? properties[key] : undefined;
+      return property ? matchesSchema(property, child) : additionalProperties !== false;
+    })
+  );
+}
+
 describe("MCP tool catalog", () => {
-  it("defines Coordinator and Worker tools with structured arrays only for curation", () => {
+  it("公開スキーマで target のオブジェクト、省略、null を受け入れ、不正な型を拒否する", () => {
+    const tool = getToolsForRole("coordinator").find(
+      ({ name }) => name === "propose_routing_update",
+    );
+    if (!tool) throw new Error("propose_routing_update not found");
+    const accepts = (...updates: object[]) =>
+      matchesSchema(tool.inputSchema, { source: "user_request", summary: "Use Opus", updates });
+    const route = { engine: "claude", model: "claude-opus-5-6", onUnavailable: "strict" };
+
+    expect(accepts({ slot: "visual", target: route })).toBe(true);
+    expect(accepts({ slot: "visual" })).toBe(true);
+    expect(accepts({ slot: "visual", target: null })).toBe(true);
+    expect(
+      accepts(
+        { slot: "visual", target: route },
+        { slot: "review" },
+        { slot: "explore", target: null },
+      ),
+    ).toBe(true);
+    for (const target of [
+      "claude",
+      1,
+      true,
+      [],
+      {},
+      { ...route, engine: "x" },
+      { ...route, x: 1 },
+    ]) {
+      expect(accepts({ slot: "visual", target })).toBe(false);
+    }
+  });
+
+  it("defines Coordinator and Worker tools with structured arrays only for batch proposals", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(23);
+    expect(coordTools).toHaveLength(25);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "present_html",
       "present_interactive",
@@ -321,6 +391,8 @@ describe("MCP tool catalog", () => {
       "propose_plan_patch",
       "escalate_decision",
       "run_integration_train",
+      "get_routing_config",
+      "propose_routing_update",
     ]);
 
     expect(workerTools).toHaveLength(10);
@@ -345,7 +417,9 @@ describe("MCP tool catalog", () => {
         expect(["string", "number", "integer", "boolean", "array"]).toContain(prop.type);
         if (prop.type === "array") {
           expect(prop.items?.type).toBe(
-            tool.name === "curate_shared_context" ? "object" : "string",
+            ["curate_shared_context", "propose_routing_update"].includes(tool.name)
+              ? "object"
+              : "string",
           );
         }
       }
@@ -394,6 +468,24 @@ describe("MCP tool catalog", () => {
           layer: { enum: ["boundaries", "tla", "lean", "ui"] },
         },
       });
+    }
+    for (const name of ["get_routing_config", "propose_routing_update"]) {
+      expect(isToolAllowedForRole("coordinator", name)).toBe(true);
+      expect(getServerInstructionsForRole("coordinator")).toContain(name);
+      for (const role of [
+        "worker",
+        "implement",
+        "review",
+        "explore",
+        "chat",
+        "unfiled_chat",
+      ] as const) {
+        expect(isToolAllowedForRole(role, name)).toBe(false);
+        expect(getToolsForRole(role).map((tool) => tool.name)).not.toContain(name);
+        expect(getServerInstructionsForRole(role)).not.toContain(name);
+      }
+      for (const intent of ["implement", "review", "explore"] as const)
+        expect(isToolAllowedForRole("worker", name, intent)).toBe(false);
     }
     expect(isToolAllowedForRole("coordinator", "spawn_worker")).toBe(true);
     expect(isToolAllowedForRole("worker", "spawn_worker")).toBe(false);
@@ -620,6 +712,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     expect(coordListReply.id).toBe(2);
     const coordTools = coordListReply.result?.["tools"] as Array<{ name: string }>;
     expect(coordTools).toHaveLength(COORDINATOR_TOOL_NAMES.length);
+    expect(coordTools).toEqual(getToolsForRole("coordinator"));
     expect(coordTools.map((t) => t.name)).toEqual(COORDINATOR_TOOL_NAMES);
 
     // tools/call roundtrip must finish in < 2s and bind identity from env token, not spoofed args

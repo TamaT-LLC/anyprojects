@@ -1778,6 +1778,112 @@ describe("承認待ちと再起動中断", () => {
     }
   });
 
+  it("Routing 提案の差分をスロットごとに示し、1 クリックで適用・却下する", () => {
+    const decision = makeDecision("dec-routing", {
+      threadId: null,
+      reason: "routing_update_proposal",
+      riskLevel: "medium",
+      question: "server text",
+      options: [
+        { id: "apply", label: "server apply", riskLevel: "medium", action: "apply" },
+        { id: "dismiss", label: "server dismiss", riskLevel: "low", action: "dismiss" },
+      ],
+      recommendedOptionId: "apply",
+      evidence: {
+        summary: "Opus handles UI better",
+        routingPatch: {
+          source: "research",
+          summary: "Opus handles UI better",
+          updates: [
+            {
+              slot: "visual",
+              target: {
+                engine: "claude",
+                model: "claude-opus-5-6",
+                effort: "high",
+                onUnavailable: "strict",
+                note: "UI only",
+              },
+            },
+            { slot: "implement", target: null },
+          ],
+        },
+      },
+    });
+    const project = makeProject({
+      slotRouteOverrides: {
+        implement: {
+          engine: "codex",
+          model: "gpt-5",
+          effort: "low",
+          source: "user",
+          updatedAt: 1,
+        },
+      },
+    });
+    for (const scope of ["local", "full", "supervisor"] as const) {
+      const onResolveDecision = vi.fn();
+      const mounted = harness.mountInboxPanel({
+        activity: projectActivity({
+          projectId: project.id,
+          threads: [],
+          tasks: [],
+          arenas: [],
+          proposals: [],
+          permissions: [],
+          failovers: [],
+          decisions: [decision],
+        }),
+        project,
+        threads: {},
+        permissions: [],
+        conflicts: [],
+        engineCircuits: {},
+        authContext:
+          scope === "local"
+            ? LOCAL_AUTH_CONTEXT
+            : { mode: "remote", scope, deviceId: "device", deviceName: "Phone" },
+        decisions: [decision],
+        isConnected: true,
+        canResolvePermissions: true,
+        onResolveDecision,
+      });
+      try {
+        const card = findOne(mounted.root, (n) => hasProp(n, "data-decision-card", decision.id));
+        const cell = (side: "before" | "after", slot: string) =>
+          findOne(card, (n) => hasProp(n, `data-routing-patch-${side}`, slot));
+        expect(collectNodes(card, (n) => hasProp(n, "data-routing-patch-slot"))).toHaveLength(2);
+        expect(getText(cell("before", "visual"))).toBe("Preset");
+        const after = getText(cell("after", "visual"));
+        for (const text of [
+          "claude · claude-opus-5-6 · high",
+          "Stops if unavailable",
+          "From research",
+          "UI only",
+        ])
+          expect(after).toContain(text);
+        expect(getText(cell("before", "implement"))).toContain("codex · gpt-5 · low");
+        expect(getText(cell("before", "implement"))).toContain("Set by user");
+        expect(getText(cell("after", "implement"))).toBe("Preset");
+        expect(collectNodes(card, (n) => hasProp(n, "data-routing-patch-strict"))).toHaveLength(1);
+        expect(getText(card)).toContain("Opus handles UI better");
+        expect(getText(card)).toContain("Change Worker routing for 2 slots?");
+        expect(collectNodes(card, (n) => n.tag === "input")).toHaveLength(0);
+        for (const optionId of ["apply", "dismiss"]) {
+          const button = findOne(card, (n) => hasProp(n, "data-decision-option", optionId));
+          expect(button.props["disabled"]).toBe(scope === "supervisor");
+          (button.props["onClick"] as () => void)();
+          expect(onResolveDecision).toHaveBeenLastCalledWith({ decisionId: decision.id, optionId });
+        }
+        expect(collectNodes(card, (n) => hasProp(n, "role", "note"))).toHaveLength(
+          scope === "supervisor" ? 1 : 0,
+        );
+      } finally {
+        mounted.dispose();
+      }
+    }
+  });
+
   it("アーカイブ済み Worker は中断フラグが残っていても再開・会話・差分へのリンクを表示しない", () => {
     const thread = makeThread(undefined, { status: "archived" });
     const mounted = harness.mountTaskBoard({

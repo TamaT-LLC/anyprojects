@@ -219,6 +219,11 @@ export function authorizeDecisionResolution(
       "Supervisor scope cannot approve routing recommendation changes; full or local access is required.",
     );
   }
+  if (input.decisionReason === "routing_update_proposal") {
+    return rejectDecisionResolution(
+      "Supervisor scope cannot resolve routing update proposals; full or local access is required.",
+    );
+  }
 
   switch (input.kind) {
     case "plan_approval":
