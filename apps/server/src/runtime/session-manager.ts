@@ -1063,6 +1063,7 @@ function targetsProtectedFolder(
 
 export function evaluatePermissionPolicy(params: {
   readonly mcpServerConflict?: boolean;
+  readonly invalidWrapperArguments?: boolean;
   readonly engine?: EngineId;
   readonly catalogRole?: McpCatalogRole;
   readonly privileged?: boolean;
@@ -1120,6 +1121,7 @@ export function evaluatePermissionPolicy(params: {
   const eager = params.engine === "antigravity" && params.toolName.startsWith(EAGER_PREFIX);
   if (
     target.invalidArguments ||
+    params.invalidWrapperArguments ||
     params.mcpServerConflict ||
     (hasExplicitToolName &&
       (eager || matchesMcpServerToolPrefix(params.toolName, ANYPROJECTS_MCP_SERVER_NAME)) &&
@@ -8116,7 +8118,8 @@ export class SessionManager {
             thread?.projectId === projectId &&
             activeTurnTrust === "trusted" &&
             !resolvedMcpServer &&
-            !event.mcpServerConflict
+            !event.mcpServerConflict &&
+            !event.invalidWrapperArguments
               ? new Set(
                   this.mainDb
                     .listMessageAttachmentsForThread(threadId)
@@ -8176,6 +8179,7 @@ export class SessionManager {
               engine: session.engine,
               catalogRole: session.catalogRole,
               mcpServerConflict: event.mcpServerConflict === true,
+              invalidWrapperArguments: event.invalidWrapperArguments === true,
               privileged,
               secretsDir: join(this.dataDir, "secrets"),
               toolCwd: session.cwd,

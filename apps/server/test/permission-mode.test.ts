@@ -875,3 +875,45 @@ describe("MCP ラッパーの境界検査", () => {
     expect(immediate(wrapper(JSON.stringify({ path: "report.txt" })))).toBe(true);
   });
 });
+
+it.each(["call_mcp_tool", "mcp_anyprojects_attach_artifact"])(
+  "%s は不正な先行引数があっても後続のパスを検査する",
+  (toolName) => {
+    const cwd = fixture(),
+      secretsDir = join(cwd, "secrets");
+    const wrapper = toolName === "call_mcp_tool";
+    const rawInput = {
+      ...(wrapper ? { ServerName: "anyprojects" } : {}),
+      arguments: { path: "secrets/key" },
+    };
+    const params = {
+      engine: "antigravity",
+      role: "worker",
+      toolName,
+      toolKind: "other",
+      hasExplicitToolName: true,
+      worktreePath: cwd,
+      secretsDir,
+      invalidWrapperArguments: wrapper,
+      trustLevel: "trusted",
+    } as const;
+    expect(
+      allowsImmediateMcpInput(
+        rawInput,
+        "other",
+        cwd,
+        secretsDir,
+        join(cwd, "attachments"),
+        toolName,
+      ),
+    ).toBe(false);
+    expect(evaluatePermissionPolicy({ ...params, rawInput })).toBe("deny_secret");
+    if (wrapper)
+      expect(
+        evaluatePermissionPolicy({
+          ...params,
+          rawInput: { ServerName: "anyprojects", arguments: { label: "ok" } },
+        }),
+      ).toBe("escalate");
+  },
+);

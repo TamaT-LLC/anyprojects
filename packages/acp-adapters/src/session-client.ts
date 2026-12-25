@@ -205,6 +205,7 @@ export type AcpSessionEvent =
   | {
       readonly type: "PermissionRequested";
       readonly mcpServerConflict?: true;
+      readonly invalidWrapperArguments?: true;
       readonly requestId: string;
       readonly sessionId: string;
       readonly toolCallId: string;
@@ -904,6 +905,7 @@ function hasFormElicitationCap(capabilities: unknown): boolean {
 
 interface ToolCallMetadata {
   readonly mcpServerConflict?: true;
+  readonly invalidWrapperArguments?: true;
   readonly observedServer?: string;
   readonly toolName: string;
   readonly hasExplicitName: boolean;
@@ -952,15 +954,11 @@ function effectiveToolInput(
     const merged = { ...cached, ...incoming };
     for (const key of ["Arguments", "arguments"]) {
       if (!Object.hasOwn(cached, key) || !Object.hasOwn(incoming, key)) continue;
-      const prior = argumentRecord(cached[key]);
-      const delta = argumentRecord(incoming[key]);
-      if (prior && delta) {
-        merged[key] = { ...prior, ...delta };
-      } else {
-        // 解釈不能な側を残し、後続の差分でもサーバーの不正引数チェックを維持する。
-        const invalid = prior ? incoming[key] : cached[key];
-        merged[key] = typeof invalid === "string" ? invalid : JSON.stringify(invalid);
-      }
+      const wrapper = MCP_WRAPPER_TOOL_NAMES.has(name);
+      const prior = wrapper ? argumentRecord(cached[key]) : cached[key];
+      const delta = wrapper ? argumentRecord(incoming[key]) : incoming[key];
+      if (isRecord(prior) && isRecord(delta)) merged[key] = { ...prior, ...delta };
+      else if (wrapper && (delta || prior)) merged[key] = delta ?? prior;
     }
     return merged;
   }
@@ -1239,6 +1237,8 @@ function inspectMcpServers(
   antigravity = false,
 ) {
   const servers = new Set<string>();
+  // 不正な引数の履歴は入力本体と分け、後続の検査対象パスを消さない。
+  let invalidWrapperArguments = previous?.invalidWrapperArguments === true;
   for (const meta of [params.toolCallMeta, params.paramsMeta]) {
     for (const key of ["mcpServer", "serverName"]) {
       const value = readNonEmptyString(meta?.[key]);
@@ -1248,6 +1248,9 @@ function inspectMcpServers(
   if (params.hasExplicitToolName !== false) {
     if (MCP_WRAPPER_TOOL_NAMES.has(params.toolName)) {
       const input = asRecord(params.rawInput);
+      invalidWrapperArguments ||= ["Arguments", "arguments"].some(
+        (key) => Object.hasOwn(input, key) && !argumentRecord(input[key]),
+      );
       for (const key of ["ServerName", "serverName", "server_name"]) {
         const value = readNonEmptyString(input[key]);
         if (value) servers.add(value);
@@ -1274,6 +1277,7 @@ function inspectMcpServers(
   return {
     mcpServer: conflict ? undefined : current,
     evidence: {
+      ...(invalidWrapperArguments ? { invalidWrapperArguments: true as const } : {}),
       ...(observedServer ? { observedServer } : {}),
       ...(conflict ? { mcpServerConflict: true as const } : {}),
     },
@@ -2961,7 +2965,7 @@ export class AcpSessionClient {
     const eager = this.engine === "antigravity" && toolName.startsWith(prefix);
     const conflict = evidence.mcpServerConflict;
     const mcpServer = conflict ? undefined : (currentServer ?? cachedServer);
-    if (explicitId && (evidence.observedServer || cachedTool)) {
+    if (explicitId && (evidence.observedServer || evidence.invalidWrapperArguments || cachedTool)) {
       this.rememberToolMetadata(sessionId, toolCallId, {
         toolName,
         hasExplicitName: explicitName,
@@ -2979,6 +2983,7 @@ export class AcpSessionClient {
     // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
     if (
       !conflict &&
+      !evidence.invalidWrapperArguments &&
       (eager
         ? hasExplicitToolName &&
           this.autoAllowMcpServers.includes("anyprojects") &&
@@ -3030,6 +3035,7 @@ export class AcpSessionClient {
 
     this.emitEvent({
       type: "PermissionRequested",
+      ...(evidence.invalidWrapperArguments ? { invalidWrapperArguments: true } : {}),
       ...(conflict ? { mcpServerConflict: true } : {}),
       requestId,
       sessionId,

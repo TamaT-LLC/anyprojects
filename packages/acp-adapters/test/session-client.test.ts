@@ -1181,7 +1181,7 @@ describe("AcpSessionClient", () => {
     "%s (Worker=%s) の単一アンダースコア表記を明示名とカタログで制限する",
     async (engine, worker) => {
       const tools = worker
-        ? ["finish", "checkpoint", "read_shared_context"]
+        ? ["finish", "checkpoint", "read_shared_context", "attach_artifact"]
         : ["list_workers", "git_summary", "read_shared_context", "list_files"];
       const events: AcpSessionEvent[] = [];
       const client = trackClient(
@@ -1289,6 +1289,32 @@ describe("AcpSessionClient", () => {
           expect(events[0]).toMatchObject({ mcpServerConflict: true });
         }
         for (const key of ["Arguments", "arguments"]) {
+          if (worker) {
+            for (const tool of ["mcp_anyprojects_attach_artifact", "call_mcp_tool"]) {
+              const wrapper = tool === "call_mcp_tool";
+              for (const invalid of ["not-json", []]) {
+                const toolCallId = String(++seq);
+                const args = { path: "secrets/key" };
+                await check({ toolCallId, rawInput: { [key]: args } }, false, undefined, [
+                  {
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId,
+                      name: tool,
+                      rawInput: {
+                        ...(wrapper ? { ServerName: "anyprojects" } : {}),
+                        [key]: invalid,
+                      },
+                    },
+                  },
+                ]);
+                expect(events[0]).toMatchObject({
+                  rawInput: { [key]: args },
+                  ...(wrapper ? { invalidWrapperArguments: true } : {}),
+                });
+              }
+            }
+          }
           const prior = { path: "secrets/key" };
           const delta = { label: "artifact" };
           for (const [before, after] of [
