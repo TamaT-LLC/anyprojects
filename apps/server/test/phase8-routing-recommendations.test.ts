@@ -15,6 +15,7 @@ import {
   computeSlotRoutingRecommendations,
   parseRoutingRecommendationMetadata,
   ROUTING_RECOMMENDATION_DECISION_REASON,
+  summarizeRecentRoutingOutcomes,
 } from "../src/orchestrator/routing-recommendations.js";
 
 let outcomeCounter = 0;
@@ -87,6 +88,250 @@ function makeCtx(now = 1_700_000_500_000): EvidenceDecisionContext {
 }
 
 describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () => {
+  it("レビューの差し戻しを 1 回 0.08、最大 3 回まで減点し、記録がなければ従来の値を保つ", () => {
+    const utility = (reviewRejectCount?: number, base: Partial<RoutingOutcome> = {}) =>
+      computeRoutingOutcomeUtility(
+        makeOutcome({ ...base, ...(reviewRejectCount !== undefined ? { reviewRejectCount } : {}) }),
+      );
+    // 従来の式をそのまま計算し、丸め誤差を含めて一致することを確かめる。
+    for (const firstPassVerified of [true, false, null])
+      for (const finalVerified of [true, false, null])
+        for (const adopted of [true, false])
+          for (const repairAttempts of [0, 1, 2, 3, 4]) {
+            const base = { firstPassVerified, finalVerified, adopted, repairAttempts };
+            const legacy =
+              finalVerified === false
+                ? 0
+                : Math.max(
+                    0,
+                    Math.min(
+                      1,
+                      (firstPassVerified ? 0.5 : 0) +
+                        (finalVerified ? 0.35 : 0) +
+                        (adopted ? 0.25 : 0) -
+                        Math.min(repairAttempts, 3) * 0.1,
+                    ),
+                  );
+            for (const count of [undefined, 0, Number.NaN, -1, Number.POSITIVE_INFINITY])
+              expect(utility(count, base)).toBe(legacy);
+          }
+    expect(utility(1)).toBeCloseTo(0.77, 10);
+    expect(utility(3)).toBeCloseTo(0.61, 10);
+    expect(utility(4)).toBe(utility(3));
+    expect(utility(3, { firstPassVerified: null, finalVerified: null })).toBe(0);
+    expect(utility(1, { finalVerified: false })).toBe(0);
+  });
+
+  describe("モデルの世代", () => {
+    const old = { actualModel: "claude-sonnet-4-5" };
+    const current = { actualModel: "claude-opus-5-6" };
+    const failed = { firstPassVerified: false, finalVerified: false };
+    const times = (count: number, make: () => RoutingOutcome) =>
+      Array.from({ length: count }, make);
+    const recommend = (
+      outcomes: readonly RoutingOutcome[],
+      extra: Partial<Parameters<typeof computeSlotRoutingRecommendations>[0]> = {},
+    ) =>
+      computeSlotRoutingRecommendations({
+        projectId: "proj-1",
+        currentPolicy: buildPresetPolicy("balanced", "codex"),
+        outcomes,
+        now: 1,
+        ...extra,
+      });
+    const weakCodex = () => makeOutcome({ firstPassVerified: false, repairAttempts: 2 });
+
+    it("旧世代の失敗を、同じプロファイルで動く新世代の成績に混ぜない", () => {
+      const codex = times(4, weakCodex);
+      const before = times(8, () => makeClaudeOutcome({ ...old, ...failed }));
+      const after = times(4, () => makeClaudeOutcome({ ...current, adopted: true }));
+      expect(recommend([...codex, ...before])).toEqual([]);
+      const [rec, ...rest] = recommend([...codex, ...before, ...after]);
+      expect(rest).toEqual([]);
+      expect(rec).toMatchObject({
+        recommendedProfileId: "impl-claude-high",
+        sampleSize: 4,
+        slotSampleSize: 8,
+        rawPassRate: 1,
+      });
+      // 旧世代の記録がまったくない場合と同じ結果になる。
+      expect(rec).toEqual(recommend([...codex, ...after])[0]);
+      // モデル不明の古い記録も、世代が分かれた後は混ぜない。
+      const unknown = times(5, () => makeClaudeOutcome(failed));
+      expect(recommend([...unknown, ...codex, ...before, ...after])[0]).toEqual(rec);
+    });
+
+    it("旧世代の好成績だけを根拠に、新世代を勧めない", () => {
+      const codex = times(4, weakCodex);
+      const before = times(8, () => makeClaudeOutcome({ ...old, adopted: true }));
+      expect(recommend([...codex, ...before])).toHaveLength(1);
+      expect(
+        recommend([
+          ...codex,
+          ...before,
+          ...times(4, () => makeClaudeOutcome({ ...current, ...failed })),
+        ]),
+      ).toEqual([]);
+      expect(recommend([...codex, ...before, makeClaudeOutcome(current)])).toEqual([]);
+    });
+
+    it("使用中のモデルが切り替わった直後は、実績がたまるまで変更を勧めない", () => {
+      const claude = times(6, () => makeClaudeOutcome({ ...current, adopted: true }));
+      const before = times(6, () => makeOutcome({ actualModel: "gpt-5" }));
+      const next = (count: number) =>
+        times(count, () => makeOutcome({ actualModel: "gpt-6", ...failed }));
+      expect(recommend([...claude, ...before, ...next(1)])).toEqual([]);
+      expect(recommend([...claude, ...before, ...next(3)])).toHaveLength(1);
+    });
+
+    it("別エンジンへ引き継いだ Worker のモデルを、元のプロファイルの最新世代とみなさない", () => {
+      const codex = times(4, weakCodex);
+      const native = times(4, () => makeClaudeOutcome({ ...current, adopted: true }));
+      const handedOver = makeClaudeOutcome({
+        engine: "codex",
+        family: "openai",
+        actualModel: "gpt-6",
+        ...failed,
+      });
+      expect(recommend([...codex, ...native, handedOver])[0]).toMatchObject({
+        recommendedProfileId: "impl-claude-high",
+        sampleSize: 4,
+        rawPassRate: 1,
+      });
+    });
+
+    it("記録されたモデルが 1 種類以下なら、従来の集計と一致する", () => {
+      const legacy = [
+        ...times(4, weakCodex),
+        ...times(2, () => makeClaudeOutcome(failed)),
+        ...times(6, () => makeClaudeOutcome({ adopted: true })),
+      ];
+      const expected = recommend(legacy);
+      expect(expected).toHaveLength(1);
+      const nulls = { actualModel: null, actualEffort: null, reviewRejectCount: 0 };
+      expect(recommend(legacy.map((outcome) => ({ ...outcome, ...nulls })))).toEqual(expected);
+      // 移行前の不明な記録と、移行後の 1 世代は分けない。
+      expect(
+        recommend(
+          legacy.map((outcome, index) =>
+            outcome.engine === "claude" && index > 7 ? { ...outcome, ...current } : outcome,
+          ),
+        ),
+      ).toEqual(expected);
+    });
+
+    it("世代が分かれても、ユーザーが固定したスロットには推薦を出さない", () => {
+      const outcomes = [
+        ...times(4, weakCodex),
+        ...times(4, () => makeClaudeOutcome({ ...old, ...failed })),
+        ...times(4, () => makeClaudeOutcome({ ...current, adopted: true })),
+      ];
+      const pin = (source: "user" | "recommendation") => ({
+        slotRouteOverrides: {
+          implement: {
+            profileId: "impl-codex-high",
+            engine: "codex",
+            model: null,
+            effort: "high",
+            source,
+            updatedAt: 1,
+          },
+        } as const,
+      });
+      expect(recommend(outcomes, pin("recommendation"))).toHaveLength(1);
+      expect(recommend(outcomes, pin("user"))).toEqual([]);
+    });
+
+    it("chore には chore 用のプロファイルだけを勧める", () => {
+      const slot = "chore";
+      const grok = { slot, profileId: "chore-grok-fast", engine: "grok", family: "xai" } as const;
+      const base = times(4, () => makeOutcome({ ...grok, ...failed }));
+      const good = { slot, adopted: true };
+      expect(
+        recommend([
+          ...base,
+          ...times(4, () => makeOutcome({ ...good, profileId: "chore-codex-low" })),
+        ]),
+      ).toMatchObject([{ slot, recommendedProfileId: "chore-codex-low" }]);
+      expect(recommend([...base, ...times(4, () => makeOutcome(good))])).toEqual([]);
+    });
+  });
+
+  it("実際に動いた組ごとに内訳を出し、件数に上限を設ける", () => {
+    const make = (overrides: Partial<RoutingOutcome>) =>
+      makeOutcome({ slot: "visual", ...overrides });
+    const opus = {
+      engine: "claude",
+      family: "anthropic",
+      profileId: "visual-claude-high",
+      actualModel: "claude-opus-5-6",
+      actualEffort: "high",
+    } as const;
+    const gemini = {
+      engine: "antigravity",
+      family: "google",
+      profileId: "visual-agy",
+      actualModel: "gemini-3-pro",
+      actualEffort: "high",
+    } as const;
+    const outcomes = [
+      make({ ...gemini, finalVerified: false, repairAttempts: 2, reviewRejectCount: 1 }),
+      make({ ...gemini, adopted: true, repairAttempts: 1 }),
+      make({ ...opus, adopted: true, reviewRejectCount: 1 }),
+      make({ ...opus, finalVerified: null }),
+      make({ engine: "claude" }),
+    ];
+    const visual = (list: readonly RoutingOutcome[]) =>
+      summarizeRecentRoutingOutcomes(list, "proj-1").find(({ slot }) => slot === "visual");
+    expect(visual(outcomes)).toEqual({
+      slot: "visual",
+      sampleSize: 5,
+      verdictCount: 4,
+      verifiedCount: 3,
+      passRate: 0.75,
+      generations: [
+        {
+          engine: "claude",
+          actualModel: null,
+          actualEffort: null,
+          sampleSize: 1,
+          passRate: 1,
+          adoptRate: 0,
+          avgRepairs: 0,
+          avgReviewRejects: 0,
+        },
+        {
+          engine: "claude",
+          actualModel: "claude-opus-5-6",
+          actualEffort: "high",
+          sampleSize: 2,
+          passRate: 1,
+          adoptRate: 0.5,
+          avgRepairs: 0,
+          avgReviewRejects: 0.5,
+        },
+        {
+          engine: "antigravity",
+          actualModel: "gemini-3-pro",
+          actualEffort: "high",
+          sampleSize: 2,
+          passRate: 0.5,
+          adoptRate: 0.5,
+          avgRepairs: 1.5,
+          avgReviewRejects: 0.5,
+        },
+      ],
+      omittedGenerations: 0,
+    });
+    const many = Array.from({ length: 60 }, (_, index) =>
+      make({ ...opus, actualModel: `${index}-${"m".repeat(300)}` }),
+    );
+    const bounded = visual(many);
+    expect(bounded).toMatchObject({ sampleSize: 50, omittedGenerations: 42 });
+    expect(bounded?.generations).toHaveLength(8);
+    expect(bounded?.generations[0]?.actualModel).toMatch(/^59-m{125}$/);
+  });
+
   it("computes bounded utility scores and zeroes out failed verifications", () => {
     expect(
       computeRoutingOutcomeUtility(

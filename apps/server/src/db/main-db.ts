@@ -163,7 +163,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 23;
+const MAIN_DB_SCHEMA_VERSION = 24;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1502,7 +1502,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 82 &&
+      ) === 85 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;

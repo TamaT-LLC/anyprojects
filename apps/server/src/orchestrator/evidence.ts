@@ -15,6 +15,7 @@ import {
   type ExecutionPlanNode,
   type ExecutionPlanPendingPatch,
   type IntegrationTrain,
+  type MessageItem,
   type Permission,
   type Project,
   type ProofMode,
@@ -42,6 +43,8 @@ export interface EvidenceStateView {
   readonly turns: Readonly<Record<string, Turn>>;
   readonly verificationSpecs: Readonly<Record<string, RepositoryVerificationSpec>>;
   readonly verificationRuns: Readonly<Record<string, VerificationRun>>;
+  readonly reviewVerdicts: Readonly<Record<string, ReviewVerdict>>;
+  readonly messages: Readonly<Record<string, MessageItem>>;
   readonly decisions: Readonly<Record<string, Decision>>;
   readonly executionPlanNodes: Readonly<Record<string, readonly ExecutionPlanNode[]>>;
 }
@@ -790,8 +793,45 @@ function findLatestPreviousFailedRun(
   return latest;
 }
 
+/**
+ * 最新の完了済み返信で実際に使われたモデル。最新の返信で特定できていなければ、
+ * エンジン切り替え前の古いモデルを拾わないよう、それ以前の返信は見ない。
+ */
+function latestReplyModel(
+  messages: Readonly<Record<string, MessageItem>>,
+  threadId: string,
+): string | null {
+  let latest: MessageItem | null = null;
+  for (const id in messages) {
+    const message = messages[id];
+    if (
+      message?.threadId === threadId &&
+      message.role === "assistant" &&
+      message.status === "complete" &&
+      (!latest || (message.ordinal ?? -1) >= (latest.ordinal ?? -1))
+    ) {
+      latest = message;
+    }
+  }
+  return latest?.model ?? null;
+}
+
+export function countReviewRejects(
+  verdicts: Readonly<Record<string, ReviewVerdict>>,
+  threadId: string,
+): number {
+  let count = 0;
+  for (const id in verdicts) {
+    const verdict = verdicts[id];
+    if (verdict?.targetThreadId === threadId && verdict.verdict === "request_changes") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function buildRoutingOutcomeForRun(
-  state: Pick<EvidenceStateView, "verificationRuns">,
+  state: Pick<EvidenceStateView, "verificationRuns" | "reviewVerdicts" | "messages">,
   thread: Thread,
   run: VerificationRun,
   repairAttempts: number,
@@ -830,6 +870,13 @@ export function buildRoutingOutcomeForRun(
     adopted: false,
     arenaGroupId: thread.arenaGroupId,
     recordedAt: now,
+    actualModel:
+      latestReplyModel(state.messages, thread.id) ??
+      thread.routing.model ??
+      thread.preferredModel ??
+      null,
+    actualEffort: thread.routing.effort ?? thread.preferredEffort ?? null,
+    reviewRejectCount: countReviewRejects(state.reviewVerdicts, thread.id),
   };
 }
 

@@ -233,7 +233,10 @@ CREATE TABLE IF NOT EXISTS routing_outcomes (
   final_verified INTEGER,
   adopted INTEGER NOT NULL DEFAULT 0,
   arena_group_id TEXT,
-  recorded_at INTEGER NOT NULL
+  recorded_at INTEGER NOT NULL,
+  actual_model TEXT,
+  actual_effort TEXT,
+  review_reject_count INTEGER NOT NULL DEFAULT 0
 );
 
 -- 11. Phase 8: Ephemeral Integration Trains & Non-Git Workspace Verification Runs
@@ -972,6 +975,8 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                   WHERE name IN ('plan_version', 'linked_pr_urls_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('execution_plan_nodes')
                   WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('routing_outcomes')
+                  WHERE name IN ('actual_model', 'actual_effort', 'review_reject_count')) +
                  (SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'table' AND name IN (
                     'device_push_subscriptions', 'push_token_claims', 'companion_settings',

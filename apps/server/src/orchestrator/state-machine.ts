@@ -132,6 +132,7 @@ import {
   buildRepairExhaustedDecision,
   buildRoutingOutcomeForRun,
   buildWorkspaceVerificationApprovalDecision,
+  countReviewRejects,
   emitInvalidateDecision,
   emitResolveDecisionEvent,
   emitUpsertDecisionEvent,
@@ -5522,6 +5523,44 @@ function emitRoutingUpdatesForEngineSwitch(
   }
 }
 
+function findLatestRoutingOutcome(
+  state: OrchestratorState,
+  projectId: string,
+  threadId: string,
+): RoutingOutcome | null {
+  let latest: RoutingOutcome | null = null;
+  for (const outcome of Object.values(state.routingOutcomes)) {
+    if (outcome.projectId !== projectId || outcome.threadId !== threadId) {
+      continue;
+    }
+    if (!latest || outcome.recordedAt >= latest.recordedAt) {
+      latest = outcome;
+    }
+  }
+  return latest;
+}
+
+/** 記録済みの実績を同じ ID で上書きする。 */
+function emitRoutingOutcomeUpdate(
+  ctx: DecisionContext,
+  outcome: RoutingOutcome,
+  createdAt: number,
+  events: DomainEvent[],
+): void {
+  events.push({
+    eventId: ctx.nextId(),
+    projectId: outcome.projectId,
+    repoId: outcome.repoId,
+    aggregateKind: "verification",
+    aggregateId: outcome.id,
+    eventType: "RoutingOutcomeRecorded",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt,
+    payload: { outcome },
+  });
+}
+
 function emitAdoptedRoutingOutcomes(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -5535,35 +5574,11 @@ function emitAdoptedRoutingOutcomes(
       continue;
     }
     seenThreadIds.add(threadId);
-    let latest: RoutingOutcome | null = null;
-    for (const outcome of Object.values(state.routingOutcomes)) {
-      if (outcome.projectId !== projectId || outcome.threadId !== threadId) {
-        continue;
-      }
-      if (!latest || outcome.recordedAt >= latest.recordedAt) {
-        latest = outcome;
-      }
-    }
+    const latest = findLatestRoutingOutcome(state, projectId, threadId);
     if (!latest || latest.adopted) {
       continue;
     }
-    events.push({
-      eventId: ctx.nextId(),
-      projectId,
-      repoId: latest.repoId,
-      aggregateKind: "verification",
-      aggregateId: latest.id,
-      eventType: "RoutingOutcomeRecorded",
-      eventVersion: 1,
-      commandId: ctx.commandId,
-      createdAt: ctx.now,
-      payload: {
-        outcome: {
-          ...latest,
-          adopted: true,
-        },
-      },
-    });
+    emitRoutingOutcomeUpdate(ctx, { ...latest, adopted: true }, ctx.now, events);
   }
 }
 
@@ -5851,8 +5866,8 @@ function spawnPlanNodeWorker(
     const firstParent =
       node.dependsOn.length > 0 ? nodeById.get(node.dependsOn[0] as string) : undefined;
     reviewOfThreadId = firstParent?.assignedThreadId ?? options.train?.members[0]?.threadId ?? null;
-  } else if (node.requestedSlot === "explore") {
-    role = "explore";
+  } else if (node.requestedSlot === "explore" || node.requestedSlot === "chore") {
+    role = node.requestedSlot;
   } else {
     role = "implement";
     if (node.requestedSlot === "visual") {
@@ -17920,6 +17935,17 @@ export function decide(
         createdAt,
         payload: { verdict },
       });
+      // 検証後に届いた差し戻しも、対象 Worker の最新の実績へ反映する。
+      if (verdict.verdict === "request_changes") {
+        const outcome = findLatestRoutingOutcome(state, command.projectId, targetThread.id);
+        if (outcome) {
+          const reviewRejectCount = countReviewRejects(
+            { ...state.reviewVerdicts, [verdict.id]: verdict },
+            targetThread.id,
+          );
+          emitRoutingOutcomeUpdate(ctx, { ...outcome, reviewRejectCount }, createdAt, events);
+        }
+      }
 
       if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
         const currentPlan = state.executionPlans[reviewerThread.planId];

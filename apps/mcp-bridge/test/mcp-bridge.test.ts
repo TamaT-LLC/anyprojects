@@ -8,7 +8,12 @@ import path from "node:path";
 import readline from "node:readline";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { McpUdsRequest, McpUdsResponse, ThreadRole } from "@anyprojects/contracts";
+import {
+  ALL_ROUTING_SLOTS,
+  type McpUdsRequest,
+  type McpUdsResponse,
+  type ThreadRole,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PersistentUdsTransport, runBridgeCli, type TimeoutScheduler } from "../src/bridge-cli.js";
 import {
@@ -339,6 +344,8 @@ describe("MCP tool catalog", () => {
       matchesSchema(tool.inputSchema, { source: "user_request", summary: "Use Opus", updates });
     const route = { engine: "claude", model: "claude-opus-5-6", onUnavailable: "strict" };
 
+    for (const slot of ALL_ROUTING_SLOTS) expect(accepts({ slot, target: route })).toBe(true);
+    expect(accepts({ slot: "errand", target: route })).toBe(false);
     expect(accepts({ slot: "visual", target: route })).toBe(true);
     expect(accepts({ slot: "visual" })).toBe(true);
     expect(accepts({ slot: "visual", target: null })).toBe(true);
@@ -360,6 +367,21 @@ describe("MCP tool catalog", () => {
     ]) {
       expect(accepts({ slot: "visual", target })).toBe(false);
     }
+  });
+
+  it("spawn_worker の role に chore を受け入れ、chore には実装 Worker と同じツールを渡す", () => {
+    const tool = getToolsForRole("coordinator").find(({ name }) => name === "spawn_worker");
+    if (!tool) throw new Error("spawn_worker not found");
+    const accepts = (role: string) =>
+      matchesSchema(tool.inputSchema, { taskTitle: "Check CI", prompt: "gh run list", role });
+    for (const role of ["implement", "review", "explore", "chore"])
+      expect(accepts(role)).toBe(true);
+    expect(accepts("errand")).toBe(false);
+    expect(getToolsForRole("chore")).toEqual(getToolsForRole("implement"));
+    expect(getToolsForRole("worker", "chore")).toEqual(getToolsForRole("worker", "implement"));
+    expect(isToolAllowedForRole("worker", "spawn_worker", "chore")).toBe(false);
+    expect(isToolAllowedForRole("worker", "submit_review", "chore")).toBe(false);
+    expect(getServerInstructionsForRole("coordinator")).toContain("role='chore'");
   });
 
   it("defines Coordinator and Worker tools with structured arrays only for batch proposals", () => {

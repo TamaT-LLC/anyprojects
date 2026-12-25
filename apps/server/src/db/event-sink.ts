@@ -908,11 +908,28 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       `SELECT * FROM execution_plan_nodes WHERE plan_id = ? ORDER BY rowid ASC`,
     );
     this.stmtUpsertRoutingOutcome = w.prepare(
-      `INSERT OR REPLACE INTO routing_outcomes
+      `INSERT INTO routing_outcomes
          (id, project_id, repo_id, thread_id, slot, profile_id, engine, family,
           first_pass_verified, repair_attempts, final_verified, adopted,
-          arena_group_id, recorded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          arena_group_id, recorded_at, actual_model, actual_effort, review_reject_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         project_id = excluded.project_id,
+         repo_id = excluded.repo_id,
+         thread_id = excluded.thread_id,
+         slot = excluded.slot,
+         profile_id = excluded.profile_id,
+         engine = excluded.engine,
+         family = excluded.family,
+         first_pass_verified = excluded.first_pass_verified,
+         repair_attempts = excluded.repair_attempts,
+         final_verified = excluded.final_verified,
+         adopted = excluded.adopted,
+         arena_group_id = excluded.arena_group_id,
+         recorded_at = excluded.recorded_at,
+         actual_model = excluded.actual_model,
+         actual_effort = excluded.actual_effort,
+         review_reject_count = excluded.review_reject_count`,
     );
     this.stmtUpsertIntegrationTrain = w.prepare(
       `INSERT INTO integration_trains
@@ -2734,6 +2751,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           outcome.adopted ? 1 : 0,
           outcome.arenaGroupId,
           outcome.recordedAt,
+          outcome.actualModel ?? null,
+          outcome.actualEffort ?? null,
+          outcome.reviewRejectCount ?? 0,
         );
         break;
       }

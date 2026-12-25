@@ -536,7 +536,11 @@ CREATE TABLE routing_outcomes (
   final_verified INTEGER,
   adopted INTEGER NOT NULL DEFAULT 0,
   arena_group_id TEXT,
-  recorded_at INTEGER NOT NULL
+  recorded_at INTEGER NOT NULL,
+  -- Added in v24 (see "Routing outcomes by model" in chapter 02)
+  actual_model TEXT,
+  actual_effort TEXT,
+  review_reject_count INTEGER NOT NULL DEFAULT 0
 );
 ```
 

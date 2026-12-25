@@ -190,6 +190,12 @@ export function migratePhase7Schema(db: Database.Database): void {
       ["proof_mode", "TEXT CHECK (proof_mode IS NULL OR proof_mode IN ('standard', 'red_green'))"],
       ["repro_command_ids_json", "TEXT"],
     ]);
+    // v24: 実際に動いたモデルごとに実績を分ける。既存の行は「不明・差し戻し 0 回」のまま残す。
+    ensureColumnsIdempotent(db, "routing_outcomes", [
+      ["actual_model", "TEXT"],
+      ["actual_effort", "TEXT"],
+      ["review_reject_count", "INTEGER NOT NULL DEFAULT 0"],
+    ]);
 
     db.exec(PHASE7_TABLES_SQL);
     db.exec(PHASE7_INDEXES_SQL);

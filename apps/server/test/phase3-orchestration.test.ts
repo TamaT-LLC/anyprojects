@@ -1996,7 +1996,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     // ロック取得前に DB 移行だけが確定し、リスナー起動前に終了した場合。
     const aborted = new MainDb(join(dir, "data", "main.db"));
     try {
-      expect(aborted.writer.pragma("user_version", { simple: true })).toBe(23);
+      expect(aborted.writer.pragma("user_version", { simple: true })).toBe(24);
       expect(aborted.listPendingV21Wakeups()).toEqual([projectId]);
     } finally {
       aborted.close();

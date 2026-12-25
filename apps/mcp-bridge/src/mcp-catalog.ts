@@ -334,9 +334,9 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
         },
         role: {
           type: "string",
-          enum: ["implement", "review", "explore"],
+          enum: ["implement", "review", "explore", "chore"],
           description:
-            "Worker intent role: 'implement' (editable worktree), 'review' (read-only code review), or 'explore' (read-only research).",
+            "Worker intent role: 'implement' (editable worktree), 'review' (read-only code review), 'explore' (read-only research), or 'chore' (light errands that run commands, such as gh lookups, log checks and cleanup; never promoted to implement_hard).",
         },
         workClass: {
           type: "string",
@@ -763,7 +763,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "get_routing_config",
     description:
-      "Read this project's Worker routing without changing it: preset, pinned slots, the profile each slot currently resolves to, installed engines, cached model lists and recent outcomes per slot. Call this before propose_routing_update.",
+      "Read this project's Worker routing without changing it: preset, pinned slots, the profile each slot currently resolves to, installed engines, cached model lists and recent outcomes per slot, broken down by the engine, model and effort that actually ran. Call this before propose_routing_update.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -796,7 +796,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
             properties: {
               slot: {
                 type: "string",
-                enum: ["implement", "implement_hard", "visual", "review", "explore"],
+                enum: ["implement", "implement_hard", "visual", "review", "explore", "chore"],
                 description: "Routing slot to change.",
               },
               target: {
@@ -1054,7 +1054,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "4. Inspect repositories and Worker results with list_files, search_files, list_workers, inspect_worker, git_summary, and git_diff; follow up via steer_worker, cancel_worker, or archive_worker (for completed/inactive Workers).",
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals. Use curate_shared_context to distill durable rules and retire shipped specs. Keep PR reports and SHAs in Git. Pull-only discoveries are for non-obvious traps.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
-  "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
+  "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, role='explore' for read-only investigation, and role='chore' for light errands that need commands (gh lookups, log checks, cleanup).",
   "8. Use get_verification_playbook to assess verification layers and guide implementation after user confirmation.",
   "9. To change which engine or model handles a slot, read get_routing_config and call propose_routing_update once with every slot. It only creates an approval card, so do not report the change as applied until get_routing_config shows it.",
 ].join("\n");

@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { handleRoutingPresetSelectChange } from "../src/components/RightInspector.js";
 
 describe("Routing settings UI preview helper", () => {
-  it("computes live 5-slot preview reacting to preset, defaultWorkerEngine, and circuit breakers", () => {
+  it("computes live 6-slot preview reacting to preset, defaultWorkerEngine, and circuit breakers", () => {
     const balanced = previewProjectRoutingSlots({
       preset: "balanced",
       defaultWorkerEngine: "claude",
@@ -15,6 +15,7 @@ describe("Routing settings UI preview helper", () => {
       "visual",
       "review",
       "explore",
+      "chore",
     ]);
     expect(balanced.find((e) => e.slot === "implement")?.resolved?.engine).toBe("claude");
     expect(balanced.find((e) => e.slot === "visual")?.resolved?.engine).toBe("antigravity");

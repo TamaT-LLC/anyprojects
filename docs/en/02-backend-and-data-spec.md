@@ -596,6 +596,18 @@ CREATE INDEX idx_media_artifacts_source ON media_artifacts(source_kind, source_i
 CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availability);
 ```
 
+#### Routing outcomes by model
+
+DB v24 adds `actual_model`, `actual_effort` (both `TEXT`, `NULL` when unknown) and `review_reject_count` (`INTEGER NOT NULL DEFAULT 0`) to `routing_outcomes`. The table is not rebuilt. Existing rows and older `RoutingOutcomeRecorded` events without these fields read as an unknown model with zero rejections.
+
+* `actual_model` records the model used in the Worker's latest completed reply. If that reply has no resolved model, use the model set by routing, then the one set on the thread.
+* `actual_effort` uses the effort set by routing, then the one set on the thread.
+* `review_reject_count` counts `request_changes` verdicts against the Worker. A `request_changes` verdict that arrives after the verification result emits `RoutingOutcomeRecorded` again with the same ID and updates the Worker's latest row.
+
+The outcome score loses 0.08 per rejection, up to three. When a profile has outcomes from several models, recommendations use only those of the model that last ran on the profile's own engine. Right after the model behind the current profile changes, no recommendation is made until enough samples accumulate.
+
+Light errands are recorded with `slot` set to `chore` and never count toward `implement` or `implement_hard`.
+
 ### 3.2 `journal.db` (temporary in-flight streams)
 
 ```sql

@@ -581,7 +581,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(23);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(24);
       expect(
         db.writer
           .prepare("SELECT * FROM pragma_table_info('permissions') WHERE name='privileged'")
@@ -639,7 +639,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(23);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(24);
       expect(db.writer.pragma("foreign_key_check")).toEqual([]);
       const initial = db.readWorkspaceSnapshot("p").state;
       expect(initial.projects["p"]?.permissionMode).toBe("standard");

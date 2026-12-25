@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { ALL_ENGINE_IDS } from "./engines.js";
 import {
+  ALL_ROUTING_PRESETS,
+  ALL_ROUTING_SLOTS,
   buildPresetPolicy,
   computeRoutingPolicyHash,
   mirroredSlotProfileId,
+  parseRoutingUpdatePatch,
   parseSlotRouteOverrideInput,
   parseSlotRouteOverrides,
   previewProjectRoutingSlots,
@@ -172,6 +176,91 @@ describe("slotRouteOverrides の経路解決", () => {
       }),
     ).toMatchObject({
       routing: { slot: "implement_hard", slotReason: "retry_quality_escalation" },
+    });
+  });
+});
+
+describe('role: "chore"', () => {
+  const chores = ["chore-grok-fast", "chore-codex-low", "chore-claude-low", "chore-agy"];
+  const chore = (extra: Partial<ResolveWorkerRouteInput> = {}) =>
+    route({ role: "chore", ...extra });
+
+  it.each(ALL_ROUTING_PRESETS)("%s では既定エンジンに関係なく同じ候補列を使う", (preset) => {
+    for (const engine of ALL_ENGINE_IDS)
+      expect(buildPresetPolicy(preset, engine).slots.chore).toEqual(chores);
+    expect(chore({ preset })).toMatchObject({
+      ok: true,
+      readOnly: false,
+      routing: {
+        slot: "chore",
+        slotReason: "role:chore",
+        profileId: "chore-grok-fast",
+        engine: "grok",
+        model: null,
+        effort: "low",
+        family: "xai",
+        independence: null,
+      },
+    });
+  });
+
+  it("高リスクのパス、workClass、品質失敗の再試行があっても昇格しない", () => {
+    const targetPaths = ["db/migrations/1.sql"];
+    expect(route({ targetPaths })).toMatchObject({ routing: { slot: "implement_hard" } });
+    for (const extra of [
+      { targetPaths },
+      { targetPaths: ["ops/logs"], highRiskGlobs: ["**"] },
+      { workClass: "high_repair_cost" },
+      { workClass: "visual" },
+      { retryOf: { threadId: "t", heldSlot: "chore", failureKind: "quality" } },
+      { retryOf: { threadId: "t", heldSlot: "implement_hard", failureKind: "quality" } },
+    ] as const)
+      expect(chore(extra)).toMatchObject({
+        ok: true,
+        readOnly: false,
+        routing: { slot: "chore", slotReason: "role:chore", profileId: "chore-grok-fast" },
+      });
+  });
+
+  it("使えない候補を順に飛ばし、固定と strict にも従う", () => {
+    expect(chore({ installedEngines: { grok: false, codex: false } })).toMatchObject({
+      routing: {
+        profileId: "chore-claude-low",
+        skipped: [{ engine: "grok" }, { engine: "codex" }],
+      },
+    });
+    expect(chore({ slotRouteOverrides: { chore: opus } })).toMatchObject({
+      readOnly: false,
+      routing: { slot: "chore", model: "claude-opus-5-6" },
+    });
+    // 別のスロットの固定は影響しない。
+    expect(chore({ slotRouteOverrides: { implement: opus, explore: opus } })).toMatchObject({
+      routing: { profileId: "chore-grok-fast" },
+    });
+    expect(chore({ slotProfileOverrides: { chore: "chore-agy" } })).toMatchObject({
+      routing: { profileId: "chore-agy" },
+    });
+    const installedEngines = { claude: false };
+    expect(chore({ slotRouteOverrides: { chore: opus }, installedEngines })).toMatchObject({
+      routing: {
+        profileId: "chore-grok-fast",
+        skipped: [{ reason: "not_installed" }, { reason: "not_installed" }],
+      },
+    });
+    expect(chore({ slotRouteOverrides: { chore: strict(opus) }, installedEngines })).toMatchObject({
+      ok: false,
+      code: "NO_ROUTE",
+    });
+  });
+
+  it("保存データの読み込みと変更案の検証でも chore を受け付ける", () => {
+    expect(parseSlotRouteOverrides({ chore: opus })).toEqual({
+      chore: { ...opus, onUnavailable: "fallback" },
+    });
+    const updates = ALL_ROUTING_SLOTS.map((slot) => ({ slot, target: null }));
+    expect(parseRoutingUpdatePatch({ source: "research", summary: "x", updates })).toMatchObject({
+      ok: true,
+      value: { updates },
     });
   });
 });

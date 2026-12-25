@@ -493,6 +493,11 @@ export interface RoutingOutcome {
   readonly adopted: boolean;
   readonly arenaGroupId: string | null;
   readonly recordedAt: number;
+  /** 実際に応答したモデル。わからなければ `null`、v24 より前の記録では省略される。 */
+  readonly actualModel?: string | null;
+  readonly actualEffort?: string | null;
+  /** 記録時点までに、この Worker のレビューで `request_changes` が出た回数。省略時は 0。 */
+  readonly reviewRejectCount?: number;
 }
 
 function compareCodeUnits(a: string, b: string): number {
