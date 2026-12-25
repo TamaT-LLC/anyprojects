@@ -869,18 +869,51 @@ function isEagerBuiltin(
   );
 }
 
-// MCP の execute はシェル実行とは限らない。引数の本文は解釈せず、入れ子のパスだけを検査する。
-function boundaryInput(input: unknown, kind: string, name: string, eagerAllowed = true) {
-  if ((!eagerAllowed && name.startsWith(EAGER_PREFIX)) || !isStructuredMcpTool(name))
-    return { input, kind };
+// 内蔵 MCP だけ本文のシェル解釈を省く。外部ラッパーは元のコマンド検査も維持する。
+function boundaryInput(
+  input: unknown,
+  kind: string,
+  name: string,
+  eagerAllowed = true,
+  server = extractMcpServerName({ toolName: name, rawInput: input }),
+) {
+  if (!isStructuredMcpTool(name)) return { input, kind };
+  const builtin = name.startsWith(EAGER_PREFIX)
+    ? eagerAllowed && (server === undefined || server === ANYPROJECTS_MCP_SERVER_NAME)
+    : isAnyProjectsMcpToolName(name, server, true);
   const paths: string[] = [];
   const pending = [input];
+  let invalidArguments = false;
+  if (name === "call_mcp_tool" && input && typeof input === "object") {
+    for (const key of ["Arguments", "arguments"]) {
+      const raw = (input as Record<string, unknown>)[key];
+      if (typeof raw !== "string") continue;
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          pending.push(parsed);
+          continue;
+        }
+      } catch {
+        // 不正な引数も元の入力で検査し、自動許可しない。
+      }
+      invalidArguments = true;
+    }
+  }
   while (pending.length) {
     const value = pending.pop();
     if (!value || typeof value !== "object") continue;
     paths.push(...extractCandidatePathsFromRawInput(value, PROTECTED_PATH_KEYS));
     for (const child of Object.values(value))
       if (child && typeof child === "object") pending.push(child);
+  }
+  if (!builtin || invalidArguments) {
+    return {
+      input:
+        input && typeof input === "object" && !Array.isArray(input) ? { ...input, paths } : input,
+      kind,
+      invalidArguments,
+    };
   }
   return { input: { paths }, kind: "other" };
 }
@@ -890,13 +923,14 @@ function attachmentTargetPaths(
   kind: string,
   cwd: string,
   root: string | undefined,
+  originalInput: unknown,
 ) {
   if (!root) return null;
   const paths = extractCandidatePathsFromRawInput(input).map((p) =>
     canonicalizeForBoundaryCheck(resolve(cwd, p)),
   );
   const canonicalRoot = canonicalizeForBoundaryCheck(root);
-  const command = kind === "execute" ? JSON.stringify(input) : undefined;
+  const command = kind === "execute" ? JSON.stringify(originalInput) : undefined;
   return paths.some((p) => p === canonicalRoot || p.startsWith(canonicalRoot + sep)) ||
     command?.includes(root) ||
     command?.includes(canonicalRoot)
@@ -922,7 +956,8 @@ export function allowsImmediateMcpInput(
   const target = boundaryInput(input, kind, name);
   return (
     !targetsProtectedFolder(target.input, target.kind === "execute", cwd, [secretsDir], true) &&
-    attachmentTargetPaths(target.input, target.kind, cwd, attachmentRoot) === null
+    attachmentTargetPaths(target.input, target.kind, cwd, attachmentRoot, input) === null &&
+    !target.invalidArguments
   );
 }
 
@@ -1069,6 +1104,7 @@ export function evaluatePermissionPolicy(params: {
     params.toolKind,
     hasExplicitToolName ? params.toolName : "",
     eagerBuiltin,
+    mcpServer,
   );
   if (
     targetsProtectedFolder(
@@ -1083,6 +1119,7 @@ export function evaluatePermissionPolicy(params: {
 
   const eager = params.engine === "antigravity" && params.toolName.startsWith(EAGER_PREFIX);
   if (
+    target.invalidArguments ||
     params.mcpServerConflict ||
     (hasExplicitToolName &&
       (eager || matchesMcpServerToolPrefix(params.toolName, ANYPROJECTS_MCP_SERVER_NAME)) &&
@@ -8064,8 +8101,15 @@ export class SessionManager {
             event.toolName,
             event.hasExplicitToolName,
           ),
+          resolvedMcpServer,
         );
-        const paths = attachmentTargetPaths(target.input, target.kind, session.cwd, store?.root);
+        const paths = attachmentTargetPaths(
+          target.input,
+          target.kind,
+          session.cwd,
+          store?.root,
+          event.rawInput,
+        );
         if (store && paths) {
           const stagedAttachmentPaths =
             event.toolKind === "read" &&

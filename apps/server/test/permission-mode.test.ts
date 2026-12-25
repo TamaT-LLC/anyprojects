@@ -833,3 +833,45 @@ it("execute の MCP ラッパーは本文をコマンド扱いせず入れ子の
     }),
   ).toBe("deny_secret");
 });
+
+describe("MCP ラッパーの境界検査", () => {
+  it.each(["Arguments", "arguments"])("%s の JSON と外部 execute を検査する", (key) => {
+    const cwd = fixture(),
+      root = join(cwd, "attachments"),
+      secrets = join(cwd, "secrets");
+    const immediate = (rawInput: unknown) =>
+      allowsImmediateMcpInput(rawInput, "execute", cwd, secrets, root, "call_mcp_tool");
+    const policy = (rawInput: unknown) =>
+      evaluatePermissionPolicy({
+        role: "worker",
+        trustLevel: "trusted",
+        toolName: "call_mcp_tool",
+        toolKind: "execute",
+        worktreePath: cwd,
+        secretsDir: secrets,
+        rawInput,
+      });
+    const external = { ServerName: "other", command: "cat secrets/key" };
+    expect(policy(external)).toBe("deny_secret");
+    expect(immediate(external)).toBe(false);
+    expect(immediate({ ServerName: "other", paths: join(root, "staged/other/file") })).toBe(false);
+    expect(
+      immediate({ ServerName: "other", command: `cat ${join(root, "staged/other/file")}` }),
+    ).toBe(false);
+    const wrapper = (value: string) => ({
+      ServerName: "anyprojects",
+      ToolName: "attach_artifact",
+      [key]: value,
+    });
+    for (const path of [join(secrets, "key"), join(root, "staged/other/file")]) {
+      const raw = wrapper(JSON.stringify({ nested: { path } }));
+      expect(immediate(raw)).toBe(false);
+      if (path.startsWith(secrets)) expect(policy(raw)).toBe("deny_secret");
+    }
+    for (const value of ["bad json", "null", "42", '["path"]']) {
+      expect(immediate(wrapper(value))).toBe(false);
+      expect(policy(wrapper(value))).toBe("escalate");
+    }
+    expect(immediate(wrapper(JSON.stringify({ path: "report.txt" })))).toBe(true);
+  });
+});
