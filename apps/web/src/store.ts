@@ -47,6 +47,7 @@ import {
   type SubscriptionConfig,
   type SubscriptionRecord,
   type SystemEvent,
+  sanitizeDaemonStatus,
   type TailscaleStatus,
   type TaskItem,
   type Thread,
@@ -2218,7 +2219,10 @@ export function createWorkspaceStore(
         setState("tailscaleStatus", reconcile({ ...event.status }, { merge: false }));
         break;
       case "DaemonDrainChanged":
-        setState("daemonStatus", reconcile({ ...event.status }, { merge: false }));
+        setState(
+          "daemonStatus",
+          event.status ? reconcile(sanitizeDaemonStatus(event.status), { merge: false }) : null,
+        );
         break;
       case "CompanionTransportStatusUpdated":
         setState(
@@ -2408,7 +2412,7 @@ export function createWorkspaceStore(
     const nextCompanionStatus = snap.companionStatus
       ? cloneCompanionStatus(snap.companionStatus)
       : null;
-    const nextDaemonStatus = snap.daemonStatus ? { ...snap.daemonStatus } : null;
+    const nextDaemonStatus = snap.daemonStatus ? sanitizeDaemonStatus(snap.daemonStatus) : null;
     const nextEngineUsage = snap.engineUsage ?? null;
     const nextAuthContext = cloneAuthContext(snap.authContext);
     const nextSafeMode: SafeModeState = snap.safeMode

@@ -18,6 +18,41 @@ export interface RemoteHostCompatibility {
   readonly remoteWsProtocolVersion: number | undefined;
 }
 
+function metadata(value: unknown) {
+  if (typeof value !== "string" || value.length > 64) return undefined;
+  return value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim() || undefined;
+}
+
+export function sanitizeDaemonStatus(status: DaemonStatusSnapshot): DaemonStatusSnapshot;
+export function sanitizeDaemonStatus(status: RemoteStatus): RemoteStatus;
+export function sanitizeDaemonStatus(status: RemoteStatus): RemoteStatus {
+  const { version, buildId, wsProtocolVersion: ws, capabilities, ...rest } = status;
+  const build = metadata(buildId);
+  return {
+    ...rest,
+    version: metadata(version) ?? "",
+    ...(build ? { buildId: build } : {}),
+    ...(typeof ws === "number" && Number.isSafeInteger(ws) && ws >= 0
+      ? { wsProtocolVersion: ws }
+      : {}),
+    ...(Array.isArray(capabilities)
+      ? {
+          capabilities: capabilities
+            .slice(0, 64)
+            .filter(
+              (item): item is string =>
+                typeof item === "string" && item.length > 0 && metadata(item) === item,
+            ),
+        }
+      : {}),
+  };
+}
+
+// バンドルのハッシュは同じコミットでも OS・アーキテクチャごとに異なる。
+function commitPrefix(build: string | undefined) {
+  return /^([a-f\d]{7,40})-[a-z\d]+$/i.exec(build ?? "")?.[1]?.toLowerCase();
+}
+
 // 表示専用。接続可否やコマンドの認可には使用しない。
 export function evaluateRemoteHostCompatibility(input: {
   desktopVersion: string | undefined;
@@ -25,12 +60,13 @@ export function evaluateRemoteHostCompatibility(input: {
   desktopWsProtocolVersion: number;
   remoteStatus: RemoteStatus | null | undefined;
 }): RemoteHostCompatibility {
-  const { desktopVersion, desktopBuildId, desktopWsProtocolVersion, remoteStatus: remote } = input;
+  const { desktopVersion, desktopBuildId, desktopWsProtocolVersion, remoteStatus } = input;
+  const remote = remoteStatus ? sanitizeDaemonStatus(remoteStatus) : undefined;
   const ws = remote?.wsProtocolVersion;
   const details = {
     desktopVersion,
     desktopBuildId,
-    remoteVersion: remote?.version,
+    remoteVersion: remote?.version || undefined,
     remoteBuildId: remote?.buildId,
     remoteWsProtocolVersion: ws,
   };
@@ -51,8 +87,10 @@ export function evaluateRemoteHostCompatibility(input: {
   } catch {
     return unknown;
   }
+  const localCommit = commitPrefix(desktopBuildId);
+  const remoteCommit = commitPrefix(remote.buildId);
   const buildMismatch =
-    order === 0 && !!desktopBuildId && !!remote.buildId && desktopBuildId !== remote.buildId;
+    order === 0 && !!localCommit && !!remoteCommit && localCommit !== remoteCommit;
   const protocolMismatch = ws !== undefined && ws !== desktopWsProtocolVersion;
   const affectedFeatures: RemoteHostCompatibility["affectedFeatures"][number][] = [];
   if (protocolMismatch || ws === undefined) affectedFeatures.push("ws_protocol");
@@ -62,30 +100,23 @@ export function evaluateRemoteHostCompatibility(input: {
       : compareSemver(remote.version, "0.3.0") < 0
   )
     affectedFeatures.push("privileged_commands");
+  let updateTarget: RemoteHostCompatibility["updateTarget"] = "none";
+  if (order < 0) updateTarget = "remote";
+  else if (ws === undefined) updateTarget = "unknown";
+  else if (order > 0) updateTarget = "desktop";
+  else if (protocolMismatch) updateTarget = ws < desktopWsProtocolVersion ? "remote" : "desktop";
+  else if (buildMismatch) updateTarget = "either";
   return {
     ...details,
     buildMismatch,
     affectedFeatures,
+    updateTarget,
     status:
-      majorMismatch || protocolMismatch
-        ? "incompatible"
-        : ws === undefined && order === 0
-          ? "unknown"
+      ws === undefined
+        ? "unknown"
+        : majorMismatch || protocolMismatch
+          ? "incompatible"
           : "compatible",
     versionRelation: order < 0 ? "remote_older" : order > 0 ? "desktop_older" : "match",
-    updateTarget:
-      order < 0
-        ? "remote"
-        : order > 0
-          ? "desktop"
-          : protocolMismatch
-            ? ws < desktopWsProtocolVersion
-              ? "remote"
-              : "desktop"
-            : buildMismatch
-              ? "either"
-              : ws === undefined
-                ? "unknown"
-                : "none",
   };
 }

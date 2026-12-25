@@ -72,18 +72,19 @@ export const en = {
   Compatible: "Compatible",
   Incompatible: "Incompatible",
   Unknown: "Unknown",
-  "Different builds": "Different builds",
+  "Different commits": "Different commits",
   "Remote is older": "Remote is older",
   "Desktop is older": "Desktop is older",
   "Privileged commands are unavailable.": "Privileged commands are unavailable.",
   "WebSocket protocol version not reported.": "WebSocket protocol version not reported.",
+  "This older server does not report its WebSocket protocol version.":
+    "This older server does not report its WebSocket protocol version.",
   "WebSocket features may not work.": "WebSocket features may not work.",
   "Update the AnyProjects server manually on the remote host.":
     "Update the AnyProjects server manually on the remote host.",
   "Update AnyProjects Desktop manually on this Mac.":
     "Update AnyProjects Desktop manually on this Mac.",
-  "Install matching builds manually on Desktop and the remote host.":
-    "Install matching builds manually on Desktop and the remote host.",
+  "These builds come from different Git commits.": "These builds come from different Git commits.",
   "Disconnect another host first.": "Disconnect another host first.",
   "Remote connections {p0} / {p1}": "Remote connections {p0} / {p1}",
   "Disconnecting returns you to this Mac.": "Disconnecting returns you to this Mac.",
@@ -2361,18 +2362,20 @@ export const ja = {
   Compatible: "互換性あり",
   Incompatible: "互換性なし",
   Unknown: "不明",
-  "Different builds": "ビルドが異なります",
+  "Different commits": "コミットが異なります",
   "Remote is older": "リモートが旧版",
   "Desktop is older": "Desktop が旧版",
   "Privileged commands are unavailable.": "特権コマンドは利用できません。",
   "WebSocket protocol version not reported.": "WebSocket プロトコルのバージョンは未通知です。",
+  "This older server does not report its WebSocket protocol version.":
+    "この旧版サーバーは WebSocket プロトコルのバージョンを通知しません。",
   "WebSocket features may not work.": "WebSocket 経由の機能が動作しない可能性があります。",
   "Update the AnyProjects server manually on the remote host.":
     "リモートホストで AnyProjects サーバーを手動で更新してください。",
   "Update AnyProjects Desktop manually on this Mac.":
     "この Mac で AnyProjects Desktop を手動で更新してください。",
-  "Install matching builds manually on Desktop and the remote host.":
-    "Desktop とリモートのビルドを手動で揃えてください。",
+  "These builds come from different Git commits.":
+    "同じバージョンですが、ビルド元の Git コミットが異なります。",
   "Disconnect another host first.": "別のホストを切断してください。",
   "Remote connections {p0} / {p1}": "リモート接続 {p0} / {p1}",
   "Disconnecting returns you to this Mac.": "切断すると、この Mac の表示に戻ります。",

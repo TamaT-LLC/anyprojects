@@ -1836,3 +1836,29 @@ it("再接続時は検証後にだけ再開し権限変更で所有者情報を�
   expect(client.session("root")).toBeUndefined();
   expect(client.canSend()).toBe(false);
 });
+
+it("旧版や不正な診断値を含む snapshot でも接続を維持し表示値を制限する", async () => {
+  const { socket, runtime } = await setup();
+  const remote = socket("a");
+  remote.open("old", true, { daemonStatus: { version: "v0.2.1", buildId: 42 } });
+  expect(runtime("a").isConnected()).toBe(true);
+  expect(pool.daemonStatus("a")?.buildId).toBeUndefined();
+  remote.snapshot("old", true, {
+    daemonStatus: {
+      version: "0.\n3.1",
+      buildId: "8ab53e6-\u0000linux",
+      wsProtocolVersion: 1.5,
+      capabilities: [1, "ok", {}, "a".repeat(65)],
+    },
+  });
+  expect(pool.daemonStatus("a")).toMatchObject({
+    version: "0.3.1",
+    buildId: "8ab53e6-linux",
+    capabilities: ["ok"],
+  });
+  expect(pool.daemonStatus("a")?.wsProtocolVersion).toBeUndefined();
+  remote.snapshot("old", true, { daemonStatus: { version: {}, buildId: "x".repeat(65) } });
+  expect(pool.daemonStatus("a")?.version).toBe("");
+  expect(pool.daemonStatus("a")?.buildId).toBeUndefined();
+  expect(runtime("a").isConnected()).toBe(true);
+});

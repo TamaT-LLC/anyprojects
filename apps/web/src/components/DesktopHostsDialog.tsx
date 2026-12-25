@@ -728,7 +728,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                               >
                                 <span class="rounded-full bg-amber-400/10 px-2 py-0.5 text-amber-200">
                                   {diagnostic().buildMismatch
-                                    ? tr("Different builds")
+                                    ? tr("Different commits")
                                     : diagnostic().versionRelation === "remote_older"
                                       ? tr("Remote is older")
                                       : tr("Desktop is older")}
@@ -741,7 +741,11 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                                   {feature === "privileged_commands"
                                     ? tr("Privileged commands are unavailable.")
                                     : diagnostic().remoteWsProtocolVersion === undefined
-                                      ? tr("WebSocket protocol version not reported.")
+                                      ? diagnostic().versionRelation === "remote_older"
+                                        ? tr(
+                                            "This older server does not report its WebSocket protocol version.",
+                                          )
+                                        : tr("WebSocket protocol version not reported.")
                                       : tr("WebSocket features may not work.")}
                                 </p>
                               )}
@@ -758,9 +762,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                             </Show>
                             <Show when={diagnostic().updateTarget === "either"}>
                               <p class="text-amber-100">
-                                {tr(
-                                  "Install matching builds manually on Desktop and the remote host.",
-                                )}
+                                {tr("These builds come from different Git commits.")}
                               </p>
                             </Show>
                           </div>
