@@ -539,8 +539,12 @@ if (text === "STREAM_ALL") {
         return;
       }
 
-      if (text === "AUTO_ALLOW_MCP") {
+      if (text === "AUTO_ALLOW_MCP" || text.startsWith("EAGER:")) {
         activePromptId = msg.id;
+        const eager = text.startsWith("EAGER:") ? JSON.parse(text.slice(6)) : null;
+        for(const frame of eager?.frames ?? []) {
+          send({jsonrpc:"2.0",method:"session/update",params:{sessionId:sid,...frame}});
+        }
         waitingPermissionId = 501;
         permissionMode = "normal";
         send({
@@ -549,13 +553,13 @@ if (text === "STREAM_ALL") {
           method: "session/request_permission",
           params: {
             sessionId: sid,
-            toolCall: {
+            ...(eager ? {toolCall:eager.toolCall,_meta:eager._meta} : {toolCall: {
               toolCallId: "tc-mcp-1",
               name: "mcp__anyprojects__spawn_worker",
               title: "Spawn worker",
               kind: "other",
               _meta: { mcpServer: "anyprojects" },
-            },
+            }}),
             options: [
               { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
               { optionId: "reject_once", name: "Deny", kind: "reject_once" },
@@ -1166,6 +1170,205 @@ describe("AcpSessionClient", () => {
       },
     ]);
   });
+
+  it.each([
+    ["antigravity", true],
+    ["antigravity", false],
+    ["claude", false],
+    ["codex", false],
+    ["grok", false],
+  ] as const)(
+    "%s (Worker=%s) の単一アンダースコア表記を明示名とカタログで制限する",
+    async (engine, worker) => {
+      const tools = worker
+        ? ["finish", "checkpoint", "read_shared_context", "attach_artifact"]
+        : ["list_workers", "git_summary", "read_shared_context", "list_files"];
+      const events: AcpSessionEvent[] = [];
+      const client = trackClient(
+        new AcpSessionClient({
+          engine,
+          cwd: process.cwd(),
+          spec: createMockSpec(engine),
+          antigravityBuiltin: { tools: new Set(tools) },
+          allowsMcpInput: (input) => !JSON.stringify(input ?? {}).includes('"path"'),
+          onEvent: (event) => {
+            if (event.type === "PermissionRequested") {
+              events.push(event);
+              client.resolvePermission(event.requestId, { decision: "deny" });
+            }
+          },
+        }),
+      );
+      await client.initialize();
+      await client.newSession();
+      let seq = 0;
+      const check = async (
+        toolCall: Record<string, unknown>,
+        allowed: boolean,
+        meta?: Record<string, string>,
+        frames: unknown[] = [],
+      ) => {
+        events.length = 0;
+        const result = await client.prompt({
+          prompt:
+            "EAGER:" +
+            JSON.stringify({
+              frames,
+              toolCall: { toolCallId: String(++seq), kind: "other", ...toolCall },
+              _meta: meta,
+            }),
+        });
+        expect(events).toHaveLength(allowed ? 0 : 1);
+        if (allowed)
+          expect(result.rawResult["_meta"]).toMatchObject({
+            permissionOutcome: { optionId: "allow_once" },
+          });
+      };
+      for (const tool of tools)
+        await check({ name: `mcp_anyprojects_${tool}` }, engine === "antigravity");
+      const name = worker ? "mcp_anyprojects_finish" : "mcp_anyprojects_list_workers";
+      for (const prefixed of ["anyprojects/list_workers", "anyprojects:list_workers"]) {
+        await check({ name: prefixed, _meta: { mcpServer: "other" } }, false);
+        expect(events[0]).toMatchObject({ mcpServerConflict: true, hasExplicitToolName: true });
+        expect(events[0]).not.toHaveProperty("mcpServer");
+      }
+      for (const prior of ["run_command", "call_mcp_tool"]) {
+        const id = `cmd-${prior}`;
+        await check(
+          { toolCallId: id, name: "run_command", kind: "execute", rawInput: { cmd: "pwd" } },
+          false,
+          undefined,
+          [
+            {
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: id,
+                name: prior,
+                rawInput: { command: "old" },
+              },
+            },
+          ],
+        );
+        expect(events[0]?.type === "PermissionRequested" && events[0].rawInput).toEqual({
+          cmd: "pwd",
+        });
+      }
+      await check({ title: name }, false);
+      await check({ name, _meta: { mcpServer: "other" } }, false);
+      if (engine === "antigravity") {
+        await check({ name, _meta: { mcpServer: "anyprojects" } }, false, { serverName: "other" });
+        expect(events[0]).toMatchObject({ mcpServerConflict: true });
+      }
+      if (engine === "antigravity") {
+        for (const [id, server] of [
+          ["mixed", "anyprojects"],
+          ["external", "other"],
+          ["delta", "anyprojects"],
+        ] as const) {
+          const frames: unknown[] = [
+            {
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: id,
+                name,
+                _meta: { mcpServer: server },
+              },
+              ...(id === "mixed" ? { _meta: { mcpServer: "other" } } : {}),
+            },
+          ];
+          if (id === "delta")
+            for (const serverName of ["other", "anyprojects"])
+              frames.push({
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: id,
+                  _meta: { serverName },
+                },
+              });
+          await check({ name, toolCallId: id }, false, undefined, frames);
+          expect(events[0]).toMatchObject({ mcpServerConflict: true });
+        }
+        for (const key of ["Arguments", "arguments"]) {
+          if (worker) {
+            for (const tool of ["mcp_anyprojects_attach_artifact", "call_mcp_tool"]) {
+              const wrapper = tool === "call_mcp_tool";
+              for (const invalid of ["not-json", []]) {
+                const toolCallId = String(++seq);
+                const args = { path: "secrets/key" };
+                await check({ toolCallId, rawInput: { [key]: args } }, false, undefined, [
+                  {
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId,
+                      name: tool,
+                      rawInput: {
+                        ...(wrapper ? { ServerName: "anyprojects" } : {}),
+                        [key]: invalid,
+                      },
+                    },
+                  },
+                ]);
+                expect(events[0]).toMatchObject({
+                  rawInput: { [key]: args },
+                  ...(wrapper ? { invalidWrapperArguments: true } : {}),
+                });
+              }
+            }
+          }
+          const prior = { path: "secrets/key" };
+          const delta = { label: "artifact" };
+          for (const [before, after] of [
+            [prior, delta],
+            [JSON.stringify(prior), delta],
+            [prior, JSON.stringify(delta)],
+          ] as const) {
+            const toolCallId = `args-${++seq}`;
+            await check({ toolCallId, rawInput: { [key]: after } }, false, undefined, [
+              {
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId,
+                  name: "call_mcp_tool",
+                  rawInput: { ServerName: "anyprojects", [key]: before },
+                },
+              },
+            ]);
+            expect(events[0]).toMatchObject({ rawInput: { [key]: { ...prior, ...delta } } });
+          }
+        }
+        await check({ toolCallId: "partial", rawInput: { label: "artifact" } }, false, undefined, [
+          {
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "partial",
+              name,
+              rawInput: { path: "attachments/staged/other/file" },
+            },
+          },
+        ]);
+        expect(events[0]).toMatchObject({
+          toolName: name,
+          rawInput: { path: "attachments/staged/other/file", label: "artifact" },
+        });
+        await check(
+          { name: "call_mcp_tool", rawInput: { ServerName: "anyprojects", server_name: "other" } },
+          false,
+        );
+        expect(events[0]).toMatchObject({ mcpServerConflict: true });
+      }
+      await check({ name, rawInput: { path: "secret" } }, false);
+      await check({ name: "run_command", title: name, rawInput: { command: name } }, false);
+      for (const bad of [
+        worker ? "mcp_anyprojects_spawn_worker" : "mcp_anyprojects_finish",
+        "mcp_anyprojects_nonexistent",
+        `${name}; id`,
+        "mcp_github_create_issue",
+      ]) {
+        await check({ name: bad }, false);
+        expect(events[0]).not.toHaveProperty("mcpServer");
+      }
+    },
+  );
 
   it("handles session/request_permission approve, deny, auto-allow for anyprojects MCP, and auto-cancel on session/cancel", async () => {
     const events: AcpSessionEvent[] = [];

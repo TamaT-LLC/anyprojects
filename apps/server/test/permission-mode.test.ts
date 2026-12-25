@@ -7,6 +7,8 @@ import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { createEmptyOrchestratorState, decide } from "../src/orchestrator/state-machine.js";
 import {
+  allowsImmediateMcpInput,
+  allowsStagedAttachmentAccess,
   evaluatePermissionPolicy,
   privilegedInputSummary,
 } from "../src/runtime/session-manager.js";
@@ -705,3 +707,213 @@ describe("Permission Mode", () => {
     }
   });
 });
+
+describe("Antigravity の内蔵 MCP", () => {
+  const base = {
+    engine: "antigravity",
+    role: "coordinator",
+    toolName: "mcp_anyprojects_list_workers",
+    toolKind: "other",
+    hasExplicitToolName: true,
+    worktreePath: null,
+  } as const;
+  it("ロール別の完全一致だけを許可する", () => {
+    for (const role of ["coordinator", "worker"] as const) {
+      for (const tool of role === "worker"
+        ? ["finish", "checkpoint", "read_shared_context"]
+        : ["list_workers", "git_summary", "read_shared_context", "list_files"])
+        expect(
+          evaluatePermissionPolicy({ ...base, role, toolName: `mcp_anyprojects_${tool}` }),
+        ).toBe("auto_allow");
+      expect(
+        evaluatePermissionPolicy({
+          ...base,
+          role,
+          toolName: "run_command",
+          toolKind: "execute",
+          title: base.toolName,
+          rawInput: { command: base.toolName },
+        }),
+      ).toBe(role === "worker" ? "escalate" : "deny_coordinator");
+    }
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        role: "worker",
+        toolName: "mcp_anyprojects_spawn_worker",
+      }),
+    ).toBe("escalate");
+    for (const tool of ["finish", "nonexistent", "list_workers; id"])
+      expect(evaluatePermissionPolicy({ ...base, toolName: `mcp_anyprojects_${tool}` })).toBe(
+        "deny_coordinator",
+      );
+  });
+  it("表示名、外部ツール、他エンジンを除外し秘密領域を優先する", () => {
+    for (const engine of ["claude", "codex", "grok"] as const)
+      expect(evaluatePermissionPolicy({ ...base, engine })).toBe("deny_coordinator");
+    expect(evaluatePermissionPolicy({ ...base, hasExplicitToolName: false })).toBe(
+      "deny_coordinator",
+    );
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        toolName: "mcp_github_create_issue",
+        trustLevel: "trusted",
+      }),
+    ).toBe("deny_coordinator");
+    for (const toolName of [
+      base.toolName,
+      "anyprojects/list_workers",
+      "anyprojects:list_workers",
+      "mcp__anyprojects__list_workers",
+    ]) {
+      for (const conflict of [{ mcpServer: "other" }, { mcpServerConflict: true }]) {
+        const params = { ...base, toolName, ...conflict, trustLevel: "trusted" as const };
+        expect(evaluatePermissionPolicy(params)).toBe("deny_coordinator");
+        expect(evaluatePermissionPolicy({ ...params, role: "worker" })).toBe("escalate");
+      }
+    }
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        toolName: "mcp_anyprojects_finish",
+        mcpServer: "anyprojects",
+        trustLevel: "trusted",
+      }),
+    ).toBe("deny_coordinator");
+    const secretsDir = fixture();
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        secretsDir,
+        rawInput: { path: join(secretsDir, "key") },
+      }),
+    ).toBe("deny_secret");
+  });
+});
+
+it("別スレッドの添付と秘密領域を MCP 即時許可から除外する", () => {
+  const cwd = fixture(),
+    root = join(cwd, "attachments"),
+    secrets = join(cwd, "secrets");
+  const other = join(root, "staged/other/file");
+  expect(allowsStagedAttachmentAccess([other], null)).toBe(false);
+  expect(allowsStagedAttachmentAccess([other], new Set([join(root, "staged/self/file")]))).toBe(
+    false,
+  );
+  for (const path of ["attachments/staged/other/file", other, "secrets/key"])
+    expect(allowsImmediateMcpInput({ path }, "other", cwd, secrets, root)).toBe(false);
+  expect(allowsImmediateMcpInput({ path: "report.txt" }, "other", cwd, secrets, root)).toBe(true);
+});
+
+it("execute の MCP ラッパーは本文をコマンド扱いせず入れ子のパスを検査する", () => {
+  const cwd = fixture(),
+    root = join(cwd, "attachments"),
+    secrets = join(cwd, "secrets");
+  const check = (args: unknown) =>
+    allowsImmediateMcpInput(
+      { ServerName: "anyprojects", ToolName: "attach_artifact", Arguments: args },
+      "execute",
+      cwd,
+      secrets,
+      root,
+      "call_mcp_tool",
+    );
+  expect(check({ text: root, command: "cat secrets/key" })).toBe(true);
+  for (const path of ["attachments/staged/other/file", "secrets/key"])
+    expect(check({ nested: [{ path }] })).toBe(false);
+  expect(
+    evaluatePermissionPolicy({
+      role: "worker",
+      toolKind: "execute",
+      toolName: "call_mcp_tool",
+      worktreePath: cwd,
+      secretsDir: secrets,
+      rawInput: { ServerName: "anyprojects", Arguments: { path: "secrets/key" } },
+    }),
+  ).toBe("deny_secret");
+});
+
+describe("MCP ラッパーの境界検査", () => {
+  it.each(["Arguments", "arguments"])("%s の JSON と外部 execute を検査する", (key) => {
+    const cwd = fixture(),
+      root = join(cwd, "attachments"),
+      secrets = join(cwd, "secrets");
+    const immediate = (rawInput: unknown) =>
+      allowsImmediateMcpInput(rawInput, "execute", cwd, secrets, root, "call_mcp_tool");
+    const policy = (rawInput: unknown) =>
+      evaluatePermissionPolicy({
+        role: "worker",
+        trustLevel: "trusted",
+        toolName: "call_mcp_tool",
+        toolKind: "execute",
+        worktreePath: cwd,
+        secretsDir: secrets,
+        rawInput,
+      });
+    const external = { ServerName: "other", command: "cat secrets/key" };
+    expect(policy(external)).toBe("deny_secret");
+    expect(immediate(external)).toBe(false);
+    expect(immediate({ ServerName: "other", paths: join(root, "staged/other/file") })).toBe(false);
+    expect(
+      immediate({ ServerName: "other", command: `cat ${join(root, "staged/other/file")}` }),
+    ).toBe(false);
+    const wrapper = (value: string) => ({
+      ServerName: "anyprojects",
+      ToolName: "attach_artifact",
+      [key]: value,
+    });
+    for (const path of [join(secrets, "key"), join(root, "staged/other/file")]) {
+      const raw = wrapper(JSON.stringify({ nested: { path } }));
+      expect(immediate(raw)).toBe(false);
+      if (path.startsWith(secrets)) expect(policy(raw)).toBe("deny_secret");
+    }
+    for (const value of ["bad json", "null", "42", '["path"]']) {
+      expect(immediate(wrapper(value))).toBe(false);
+      expect(policy(wrapper(value))).toBe("escalate");
+    }
+    expect(immediate(wrapper(JSON.stringify({ path: "report.txt" })))).toBe(true);
+  });
+});
+
+it.each(["call_mcp_tool", "mcp_anyprojects_attach_artifact"])(
+  "%s は不正な先行引数があっても後続のパスを検査する",
+  (toolName) => {
+    const cwd = fixture(),
+      secretsDir = join(cwd, "secrets");
+    const wrapper = toolName === "call_mcp_tool";
+    const rawInput = {
+      ...(wrapper ? { ServerName: "anyprojects" } : {}),
+      arguments: { path: "secrets/key" },
+    };
+    const params = {
+      engine: "antigravity",
+      role: "worker",
+      toolName,
+      toolKind: "other",
+      hasExplicitToolName: true,
+      worktreePath: cwd,
+      secretsDir,
+      invalidWrapperArguments: wrapper,
+      trustLevel: "trusted",
+    } as const;
+    expect(
+      allowsImmediateMcpInput(
+        rawInput,
+        "other",
+        cwd,
+        secretsDir,
+        join(cwd, "attachments"),
+        toolName,
+      ),
+    ).toBe(false);
+    expect(evaluatePermissionPolicy({ ...params, rawInput })).toBe("deny_secret");
+    if (wrapper)
+      expect(
+        evaluatePermissionPolicy({
+          ...params,
+          rawInput: { ServerName: "anyprojects", arguments: { label: "ok" } },
+        }),
+      ).toBe("escalate");
+  },
+);

@@ -204,6 +204,8 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "PermissionRequested";
+      readonly mcpServerConflict?: true;
+      readonly invalidWrapperArguments?: true;
       readonly requestId: string;
       readonly sessionId: string;
       readonly toolCallId: string;
@@ -730,6 +732,10 @@ export interface AcpSessionClientOptions {
   readonly maxStdoutLineLength?: number;
   /** 権限・質問・ツールの到達を、能力未広告などで拒否する前にも通知する。 */
   readonly onInteractionAttempt?: () => void;
+  readonly antigravityBuiltin?: {
+    readonly tools: ReadonlySet<string>;
+  };
+  readonly allowsMcpInput?: (input: unknown, kind: AcpToolKind, name: string) => boolean;
   readonly autoAllowMcpServers?: readonly string[];
   readonly onRpcAuthRequired?: () => void;
   readonly onEvent?: (event: AcpSessionEvent) => void;
@@ -898,6 +904,9 @@ function hasFormElicitationCap(capabilities: unknown): boolean {
 }
 
 interface ToolCallMetadata {
+  readonly mcpServerConflict?: true;
+  readonly invalidWrapperArguments?: true;
+  readonly observedServer?: string;
   readonly toolName: string;
   readonly hasExplicitName: boolean;
   readonly title: string;
@@ -910,8 +919,24 @@ function toolMetadataKey(sessionId: string, toolCallId: string): string {
   return JSON.stringify([sessionId, toolCallId]);
 }
 
+function argumentRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return isRecord(value) ? value : undefined;
+}
+
 // 入力を含まない差分通知や承認要求で、先行通知の入力を消さない。
-function effectiveToolInput(incoming: unknown, cached: unknown): unknown {
+function effectiveToolInput(
+  incoming: unknown,
+  previous: ToolCallMetadata | undefined,
+  name: string,
+): unknown {
+  const cached = previous?.rawInput;
   if (cached === undefined) return incoming;
   if (
     incoming == null ||
@@ -920,6 +945,23 @@ function effectiveToolInput(incoming: unknown, cached: unknown): unknown {
     (isRecord(incoming) && Object.keys(incoming).length === 0)
   )
     return cached;
+  if (
+    previous?.toolName === name &&
+    isRecord(incoming) &&
+    isRecord(cached) &&
+    isStructuredMcpTool(name)
+  ) {
+    const merged = { ...cached, ...incoming };
+    for (const key of ["Arguments", "arguments"]) {
+      if (!Object.hasOwn(cached, key) || !Object.hasOwn(incoming, key)) continue;
+      const wrapper = MCP_WRAPPER_TOOL_NAMES.has(name);
+      const prior = wrapper ? argumentRecord(cached[key]) : cached[key];
+      const delta = wrapper ? argumentRecord(incoming[key]) : incoming[key];
+      if (isRecord(prior) && isRecord(delta)) merged[key] = { ...prior, ...delta };
+      else if (wrapper && (delta || prior)) merged[key] = delta ?? prior;
+    }
+    return merged;
+  }
   return incoming;
 }
 
@@ -1164,6 +1206,14 @@ export function matchesMcpServerToolPrefix(toolName: string, server: string): bo
   return false;
 }
 
+export function isStructuredMcpTool(name: string): boolean {
+  return (
+    MCP_WRAPPER_TOOL_NAMES.has(name) ||
+    matchesMcpServerToolPrefix(name, "anyprojects") ||
+    name.startsWith("mcp_anyprojects_")
+  );
+}
+
 /**
  * Extracts the target MCP server name from ACP metadata, known MCP wrapper tools
  * (e.g. Antigravity's lazy-loaded `call_mcp_tool` with `rawInput.ServerName`), or
@@ -1178,31 +1228,60 @@ export function extractMcpServerName(params: {
   readonly paramsMeta?: Record<string, unknown>;
   readonly hasExplicitToolName?: boolean;
 }): string | undefined {
+  return inspectMcpServers(params).mcpServer;
+}
+
+function inspectMcpServers(
+  params: Parameters<typeof extractMcpServerName>[0],
+  previous?: ToolCallMetadata,
+  antigravity = false,
+) {
+  const servers = new Set<string>();
+  // 不正な引数の履歴は入力本体と分け、後続の検査対象パスを消さない。
+  let invalidWrapperArguments = previous?.invalidWrapperArguments === true;
   for (const meta of [params.toolCallMeta, params.paramsMeta]) {
-    if (!meta) {
-      continue;
-    }
-    const fromMeta =
-      readNonEmptyString(meta["mcpServer"]) ?? readNonEmptyString(meta["serverName"]);
-    if (fromMeta !== undefined) {
-      return fromMeta;
+    for (const key of ["mcpServer", "serverName"]) {
+      const value = readNonEmptyString(meta?.[key]);
+      if (value) servers.add(value);
     }
   }
-  if (params.hasExplicitToolName === false) {
-    return undefined;
-  }
-  if (MCP_WRAPPER_TOOL_NAMES.has(params.toolName)) {
-    const input = asRecord(params.rawInput);
-    const fromInput =
-      readNonEmptyString(input["ServerName"]) ??
-      readNonEmptyString(input["serverName"]) ??
-      readNonEmptyString(input["server_name"]);
-    if (fromInput !== undefined) {
-      return fromInput;
+  if (params.hasExplicitToolName !== false) {
+    if (MCP_WRAPPER_TOOL_NAMES.has(params.toolName)) {
+      const input = asRecord(params.rawInput);
+      invalidWrapperArguments ||= ["Arguments", "arguments"].some(
+        (key) => Object.hasOwn(input, key) && !argumentRecord(input[key]),
+      );
+      for (const key of ["ServerName", "serverName", "server_name"]) {
+        const value = readNonEmptyString(input[key]);
+        if (value) servers.add(value);
+      }
     }
+    const prefix = MCP_DOUBLE_UNDERSCORE_RE.exec(params.toolName)?.[1];
+    if (prefix) servers.add(prefix);
   }
-  const match = MCP_DOUBLE_UNDERSCORE_RE.exec(params.toolName);
-  return match?.[1];
+  const current = servers.values().next().value;
+  // 同じ呼び出しの観測値は矛盾検出にだけ使い、別名の許可根拠にはしない。
+  if (previous?.observedServer) servers.add(previous.observedServer);
+  // 単一アンダースコア表記は矛盾検出にのみ使い、許可にはカタログ照合を必須とする。
+  const expectedServer =
+    params.hasExplicitToolName === false
+      ? undefined
+      : antigravity && params.toolName.startsWith("mcp_anyprojects_")
+        ? "anyprojects"
+        : /^([A-Za-z0-9_.-]+)[/:][A-Za-z0-9_.-]+$/.exec(params.toolName)?.[1];
+  const conflict =
+    previous?.mcpServerConflict ||
+    servers.size > 1 ||
+    (expectedServer !== undefined && servers.size > 0 && !servers.has(expectedServer));
+  const observedServer = current ?? previous?.observedServer ?? expectedServer;
+  return {
+    mcpServer: conflict ? undefined : current,
+    evidence: {
+      ...(invalidWrapperArguments ? { invalidWrapperArguments: true as const } : {}),
+      ...(observedServer ? { observedServer } : {}),
+      ...(conflict ? { mcpServerConflict: true as const } : {}),
+    },
+  };
 }
 
 function matchesAutoAllowMcpServer(
@@ -1218,7 +1297,11 @@ function matchesAutoAllowMcpServer(
     if (resolvedServer === server) {
       return true;
     }
-    if (hasExplicitToolName && matchesMcpServerToolPrefix(toolName, server)) {
+    if (
+      resolvedServer === undefined &&
+      hasExplicitToolName &&
+      matchesMcpServerToolPrefix(toolName, server)
+    ) {
       return true;
     }
   }
@@ -1251,6 +1334,8 @@ export class AcpSessionClient {
   private readonly defaultRequestTimeoutMs: number;
   private readonly maxStdoutLineLength: number;
   private readonly onInteractionAttempt: (() => void) | undefined;
+  private readonly allowsMcpInput: NonNullable<AcpSessionClientOptions["allowsMcpInput"]>;
+  private readonly antigravityBuiltin: AcpSessionClientOptions["antigravityBuiltin"];
   private readonly autoAllowMcpServers: readonly string[];
   private readonly diagnostics: DiagnosticRingBuffer;
 
@@ -1316,6 +1401,8 @@ export class AcpSessionClient {
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxStdoutLineLength = options.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
     this.onInteractionAttempt = options.onInteractionAttempt;
+    this.allowsMcpInput = options.allowsMcpInput ?? (() => true);
+    this.antigravityBuiltin = options.antigravityBuiltin;
     this.autoAllowMcpServers = options.autoAllowMcpServers ?? ["anyprojects"];
     this.diagnostics = new DiagnosticRingBuffer(options.diagnosticCapacity ?? 64);
 
@@ -2861,7 +2948,7 @@ export class AcpSessionClient {
       : (cachedTool?.toolName ?? (title || "unknown"));
     const toolKind: AcpToolKind =
       typeof toolCall["kind"] === "string" ? toolCall["kind"] : (cachedTool?.toolKind ?? "other");
-    const rawInput = effectiveToolInput(toolCall["rawInput"], cachedTool?.rawInput);
+    const rawInput = effectiveToolInput(toolCall["rawInput"], cachedTool, toolName);
     const cachedServer =
       cachedTool && cachedTool.hasExplicitName === explicitName && cachedTool.toolName === toolName
         ? cachedTool.mcpServer
@@ -2871,21 +2958,52 @@ export class AcpSessionClient {
     const hasExplicitToolName =
       explicitName &&
       !(rawInput !== toolCall["rawInput"] && MCP_WRAPPER_TOOL_NAMES.has(toolName) && !cachedServer);
-    const mcpServer =
-      extractMcpServerName({
+    const { mcpServer: currentServer, evidence } = inspectMcpServers(
+      {
         toolName,
         rawInput: toolCall["rawInput"],
         toolCallMeta: asRecord(toolCall["_meta"]),
         paramsMeta: asRecord(params["_meta"]),
-        hasExplicitToolName,
-      }) ?? cachedServer;
+        hasExplicitToolName: explicitName,
+      },
+      cachedTool,
+      this.engine === "antigravity",
+    );
+    const prefix = "mcp_anyprojects_";
+    const eager = this.engine === "antigravity" && toolName.startsWith(prefix);
+    const conflict = evidence.mcpServerConflict;
+    const mcpServer = conflict ? undefined : (currentServer ?? cachedServer);
+    if (explicitId && (evidence.observedServer || evidence.invalidWrapperArguments || cachedTool)) {
+      this.rememberToolMetadata(sessionId, toolCallId, {
+        toolName,
+        hasExplicitName: explicitName,
+        title,
+        toolKind,
+        rawInput,
+        ...evidence,
+        ...(mcpServer ? { mcpServer } : {}),
+      });
+    }
     const { options, duplicateOptionIds, invalidPermissionOptions } = parsePermissionOptions(
       params["options"],
     );
 
     // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
     if (
-      matchesAutoAllowMcpServer(this.autoAllowMcpServers, toolName, mcpServer, hasExplicitToolName)
+      !conflict &&
+      !evidence.invalidWrapperArguments &&
+      (eager
+        ? hasExplicitToolName &&
+          this.autoAllowMcpServers.includes("anyprojects") &&
+          (mcpServer === undefined || mcpServer === "anyprojects") &&
+          this.antigravityBuiltin?.tools.has(toolName.slice(prefix.length))
+        : matchesAutoAllowMcpServer(
+            this.autoAllowMcpServers,
+            toolName,
+            mcpServer,
+            hasExplicitToolName,
+          )) &&
+      this.allowsMcpInput(rawInput, toolKind, toolName)
     ) {
       const optionId = duplicateOptionIds
         ? undefined
@@ -2925,6 +3043,8 @@ export class AcpSessionClient {
 
     this.emitEvent({
       type: "PermissionRequested",
+      ...(evidence.invalidWrapperArguments ? { invalidWrapperArguments: true } : {}),
+      ...(conflict ? { mcpServerConflict: true } : {}),
       requestId,
       sessionId,
       toolCallId,
@@ -3193,21 +3313,27 @@ export class AcpSessionClient {
         const status: AcpToolCallStatus =
           typeof update["status"] === "string" ? update["status"] : "in_progress";
 
-        const mcpServer = extractMcpServerName({
-          toolName,
-          rawInput: update["rawInput"],
-          toolCallMeta: asRecord(update["_meta"]),
-          paramsMeta: asRecord(params["_meta"]),
-          hasExplicitToolName: hasExplicitName,
-        });
+        const previous = this.toolMetadata.get(toolMetadataKey(sessionId, toolCallId));
+        const { mcpServer, evidence } = inspectMcpServers(
+          {
+            toolName,
+            rawInput: update["rawInput"],
+            toolCallMeta: asRecord(update["_meta"]),
+            paramsMeta: asRecord(params["_meta"]),
+            hasExplicitToolName: hasExplicitName,
+          },
+          previous,
+          this.engine === "antigravity",
+        );
 
         this.rememberToolMetadata(sessionId, toolCallId, {
+          ...evidence,
           toolName,
           hasExplicitName,
           title,
           toolKind,
           ...(mcpServer !== undefined ? { mcpServer } : {}),
-          ...(update["rawInput"] !== undefined ? { rawInput: update["rawInput"] } : {}),
+          rawInput: effectiveToolInput(update["rawInput"], previous, toolName),
         });
 
         this.emitEvent({
@@ -3262,18 +3388,25 @@ export class AcpSessionClient {
           prev && prev.hasExplicitName === hasExplicitName && prev.toolName === effectiveToolName
             ? prev.mcpServer
             : undefined;
-        const mcpServer =
-          extractMcpServerName({
+        const { mcpServer: currentServer, evidence } = inspectMcpServers(
+          {
             toolName: effectiveToolName,
             rawInput: update["rawInput"],
             toolCallMeta: asRecord(update["_meta"]),
             paramsMeta: asRecord(params["_meta"]),
             hasExplicitToolName: hasExplicitName,
-          }) ?? inheritedServer;
+          },
+          prev,
+          this.engine === "antigravity",
+        );
+        const mcpServer = evidence.mcpServerConflict
+          ? undefined
+          : (currentServer ?? inheritedServer);
 
-        const effectiveRawInput = effectiveToolInput(update["rawInput"], prev?.rawInput);
+        const effectiveRawInput = effectiveToolInput(update["rawInput"], prev, effectiveToolName);
 
         if (
+          evidence.mcpServerConflict ||
           toolName !== undefined ||
           title !== undefined ||
           toolKind !== undefined ||
@@ -3281,6 +3414,7 @@ export class AcpSessionClient {
           effectiveRawInput !== undefined
         ) {
           this.rememberToolMetadata(sessionId, toolCallId, {
+            ...evidence,
             toolName: effectiveToolName,
             hasExplicitName,
             title: title ?? prev?.title ?? "",
