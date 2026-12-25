@@ -840,6 +840,11 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       });
       await waitForTurnStatus(client, "tc2", "completed");
 
+      expect(
+        server.mainDb
+          .listMessagesForThread("th-claude")
+          .find((item) => item.turnId === "tc2" && item.role === "assistant")?.model,
+      ).toBe("claude-sonnet-4-5");
       const claudeSessions = server.mainDb.listEngineSessions("th-claude");
       expect(claudeSessions).toHaveLength(1);
       expect(claudeSessions[0]?.generation).toBe(1);
@@ -859,6 +864,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
         requestId: "catalog-1",
         catalog: {
           claude: {
+            defaultModel: expect.any(String),
             models: [{ id: "claude-sonnet-4-5", label: "Sonnet (test)" }],
             efforts: ["high"],
           },

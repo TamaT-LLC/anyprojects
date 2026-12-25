@@ -154,6 +154,7 @@ import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver
 import { engineLaunch } from "./engine-launch.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
+import { resolvedModel } from "./model-catalog.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
@@ -353,6 +354,7 @@ interface ToolCallMetaEntry {
 }
 
 interface ActiveTurnContext {
+  usageModel?: string | null;
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -7585,6 +7587,13 @@ export class SessionManager {
       return;
     }
     const prev = turnCtx.activeMessage;
+    const session = turnCtx.sessionHandle;
+    const model =
+      prev.role === "assistant"
+        ? (turnCtx.usageModel ??
+          resolvedModel(session?.client.getModelOptions().currentModel) ??
+          resolvedModel(session?.model))
+        : null;
     turnCtx.activeMessage = null;
     await this.commandQueue.enqueue({
       source: "runtime",
@@ -7595,6 +7604,7 @@ export class SessionManager {
         turnId: turnCtx.turnId,
         messageId: prev.messageId,
         text: getActiveMessageText(prev),
+        ...(model ? { model } : {}),
       },
     });
     this.journalDb.deleteMessage(prev.messageId);
@@ -8252,6 +8262,10 @@ export class SessionManager {
 
       case "TurnEnded": {
         if (event.turnUsage && event.turnUsage.length > 0 && turnCtx) {
+          const models = new Set(
+            event.turnUsage.map((row) => resolvedModel(row.model)).filter(Boolean),
+          );
+          turnCtx.usageModel = models.size === 1 ? ([...models][0] ?? null) : null;
           const session = this.sessions.get(threadId);
           const engine =
             session?.engine ?? this.commandQueue.getState().threads[threadId]?.preferredEngine;

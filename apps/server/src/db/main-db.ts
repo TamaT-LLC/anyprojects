@@ -590,6 +590,7 @@ interface RawTurnRow {
 }
 
 interface RawMessageRow {
+  model: string | null;
   attachments_json: string | null;
   id: string;
   thread_id: string;
@@ -1030,6 +1031,7 @@ function mapMessage(row: RawMessageRow): MessageItem {
     threadId: row.thread_id,
     turnId: row.turn_id,
     role: row.role,
+    ...(row.model ? { model: row.model } : {}),
     ...(row.attachments_json ? { attachments: JSON.parse(row.attachments_json) } : {}),
     status: row.status,
     text: row.text,
@@ -1455,7 +1457,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 78;
+      ) === 79;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1477,7 +1479,10 @@ export class MainDb {
         this.writer.exec(
           "CREATE UNIQUE INDEX IF NOT EXISTS idx_html_artifacts_surface_rev ON html_artifacts(thread_id,surface_id,revision) WHERE surface_id IS NOT NULL",
         );
-        ensureColumns(this.writer, "messages", [["attachments_json", "TEXT"]]);
+        ensureColumns(this.writer, "messages", [
+          ["attachments_json", "TEXT"],
+          ["model", "TEXT"],
+        ]);
         ensureColumns(this.writer, "projects", [
           ...libraryEntries,
           ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],
@@ -4091,6 +4096,7 @@ export class MainDb {
           if (entry) {
             entry.item = {
               ...entry.item,
+              ...(typeof parsed["model"] === "string" ? { model: parsed["model"] } : {}),
               text: typeof parsed["text"] === "string" ? parsed["text"] : entry.item.text,
               status: "complete",
             };

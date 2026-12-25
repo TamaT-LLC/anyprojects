@@ -231,6 +231,7 @@ export type MessageStartedEvent = DomainEventBase<
 export type MessageCompletedEvent = DomainEventBase<
   "MessageCompleted",
   {
+    readonly model?: string | null;
     readonly messageId: string;
     readonly threadId: string;
     readonly turnId: string;

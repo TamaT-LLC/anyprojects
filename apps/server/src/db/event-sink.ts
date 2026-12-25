@@ -511,7 +511,7 @@ export class EventSink {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateMessageComplete = w.prepare(
-      `UPDATE messages SET status = 'complete', text = ? WHERE id = ?`,
+      `UPDATE messages SET status = 'complete', text = ?, model = ? WHERE id = ?`,
     );
     this.stmtUpdateMessageInterrupted = w.prepare(
       `UPDATE messages SET status = 'interrupted', text = ? WHERE id = ?`,
@@ -1716,9 +1716,14 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
 
       case "MessageCompleted": {
-        this.stmtUpdateMessageComplete.run(event.payload.text, event.payload.messageId);
+        this.stmtUpdateMessageComplete.run(
+          event.payload.text,
+          event.payload.model ?? null,
+          event.payload.messageId,
+        );
         ops.push({
           op: "message.completed",
+          ...(event.payload.model ? { model: event.payload.model } : {}),
           id: event.payload.messageId,
           len: event.payload.length,
         });

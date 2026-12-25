@@ -65,6 +65,7 @@ it.each(["探索", "stat", "版取得"])(
     else native("baseline", "invalid");
     const resolver = new EngineBinaryResolver(dir, settings);
     vi.stubEnv("CODEX_HOME", dir);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
     const runCli = vi.fn(async () => ({ stdout: "" }));
     const catalog = createModelCatalog(undefined, { binaryResolver: resolver, runCli });
     for (const engine of ["claude", "codex"] as const) {
@@ -73,7 +74,11 @@ it.each(["探索", "stat", "版取得"])(
         executablePath: null,
         envOverrides: {},
       });
-      expect(await catalog(engine)).toEqual(engine === "claude" ? {} : { codex: { models: [] } });
+      expect(await catalog(engine)).toEqual(
+        engine === "claude"
+          ? { claude: { models: [], defaultModel: null } }
+          : { codex: { models: [], defaultModel: null, fetchFailed: true } },
+      );
       for (const invalid of engine === "claude" ? ["2.1.327", "3.0.0"] : ["1.0.0"]) {
         native(engine, invalid);
         expect((await resolver.resolveForSession(engine)).source).toBe("unresolved");

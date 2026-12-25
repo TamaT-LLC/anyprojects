@@ -707,10 +707,10 @@ export async function startAnyProjectsServer(
             if (allowSubprocessProbe && probeContext) engineAuth.refresh(engine, force === true);
             return authSnapshot(await usage);
           },
-          getModelCatalog: async (engine, threadId) => {
+          getModelCatalog: async (engine, threadId, forceRefresh) => {
             adapterUpdater?.triggerIfStale(30 * 60_000);
             const lease = await binaryResolver?.resolveForSession(engine);
-            const base = await catalog(engine, lease).finally(() => lease?.release());
+            const base = await catalog(engine, lease, forceRefresh).finally(() => lease?.release());
             const ownLive = threadId
               ? sessionManager.getSessionModelOptions(threadId, lease?.generationKey)
               : undefined;

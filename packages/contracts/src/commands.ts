@@ -238,6 +238,7 @@ export interface StartMessageCommand {
 }
 
 export interface CompleteMessageCommand {
+  readonly model?: string | null;
   readonly type: "CompleteMessage";
   readonly projectId: string;
   readonly threadId: string;

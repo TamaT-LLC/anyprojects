@@ -3244,6 +3244,7 @@ function applyEventsToState(
           mutMessages()[existing.id] = {
             ...existing,
             status: "complete",
+            ...(event.payload.model ? { model: event.payload.model } : {}),
             text: event.payload.text,
           };
         }
@@ -8189,6 +8190,7 @@ export function decide(
           turnId: msg.turnId,
           text: command.text,
           length: command.text.length,
+          ...(msg.role === "assistant" && command.model ? { model: command.model } : {}),
         },
       });
       return finalizeDecision(state, events, outboxEffects);

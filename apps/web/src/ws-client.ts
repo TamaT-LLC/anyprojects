@@ -1943,10 +1943,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return true;
   }
 
-  function loadModels(engine: EngineId, threadId?: string): Promise<ModelCatalog> {
+  function loadModels(
+    engine: EngineId,
+    threadId?: string,
+    forceRefresh?: boolean,
+  ): Promise<ModelCatalog> {
     const id = ulid();
     const frame: ClientFrame = {
       t: "requestModelCatalog",
+      ...(forceRefresh ? { forceRefresh } : {}),
       engine,
       requestId: id,
       ...(threadId ? { threadId } : {}),

@@ -629,11 +629,14 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
       t: "delta",
       prevSeq: 3,
       seq: 4,
-      ops: [{ op: "message.completed", id: "m-zf-1", len: "streamed hello".length }],
+      ops: [
+        { op: "message.completed", id: "m-zf-1", model: "actual", len: "streamed hello".length },
+      ],
     });
     const completedMsg = store.state.items["m-zf-1"];
     expect(completedMsg?.kind).toBe("message");
     if (completedMsg?.kind === "message") {
+      expect(completedMsg.model).toBe("actual");
       expect(completedMsg.status).toBe("complete");
       expect(completedMsg.text).toBe("streamed hello");
     }

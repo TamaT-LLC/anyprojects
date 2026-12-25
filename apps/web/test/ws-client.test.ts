@@ -738,9 +738,13 @@ describe("WorkspaceWsClient", () => {
       const past = client.loadModels("codex", "a");
       const oldId = requestId();
       const other = client.loadModels("grok");
-      const latest = client.loadModels("codex", "b");
+      const latest = client.loadModels("codex", "b", true);
       const id = requestId();
-      expect(socket.sent.at(-1)).toMatchObject({ threadId: "b", engine: "codex" });
+      expect(socket.sent.at(-1)).toMatchObject({
+        threadId: "b",
+        engine: "codex",
+        forceRefresh: true,
+      });
       socket.simulateMessage({
         t: "modelCatalog",
         requestId: oldId,

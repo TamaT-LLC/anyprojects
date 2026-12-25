@@ -521,6 +521,7 @@ export function canBatchApprovePermission(
 }
 
 export interface MessageItem {
+  readonly model?: string | null;
   readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
   readonly kind: "message";
   readonly id: string;

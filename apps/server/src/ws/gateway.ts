@@ -1114,7 +1114,11 @@ export type SnapshotExtrasProvider = () => SnapshotExtras;
 export interface WsGatewayOptions {
   readonly reviewGuides?: ReviewGuideService;
   readonly dataDir?: string;
-  readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
+  readonly getModelCatalog?: (
+    engine: EngineId,
+    threadId?: string,
+    forceRefresh?: boolean,
+  ) => Promise<ModelCatalog>;
   readonly getCommandCatalog?: (
     engine: EngineId,
     projectId: string,
@@ -1279,9 +1283,16 @@ function isClientFrame(value: unknown): value is ClientFrame {
   }
   if (obj.t === "attachment") return isValidMediaRequestId(obj.requestId);
   if (obj.t === "requestModelCatalog" || obj.t === "requestCommandCatalog") {
-    const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
+    const { threadId, engine, forceRefresh } = value as {
+      threadId?: unknown;
+      engine?: unknown;
+      forceRefresh?: unknown;
+    };
     return (
       VALID_ENGINE_IDS.has(engine) &&
+      (obj.t !== "requestModelCatalog" ||
+        forceRefresh === undefined ||
+        typeof forceRefresh === "boolean") &&
       typeof obj.requestId === "string" &&
       obj.requestId.length > 0 &&
       obj.requestId.length <= 128 &&
@@ -3707,7 +3718,10 @@ export class WsGateway {
         (this.commandQueue.getState().threads[threadId]?.projectId === project &&
           !this.hiddenThread(threadId)));
     if (!inScope()) return;
-    const catalog = (await this.getModelCatalog?.(frame.engine, threadId).catch(() => ({}))) ?? {};
+    const catalog =
+      (await this.getModelCatalog?.(frame.engine, threadId, frame.forceRefresh).catch(
+        () => ({}),
+      )) ?? {};
     if (this.clients.has(client.ws) && inScope()) {
       this.sendFrame(client.ws, { t: "modelCatalog", requestId: frame.requestId, catalog });
     }
