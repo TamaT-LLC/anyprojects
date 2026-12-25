@@ -16,6 +16,8 @@ it.each([
   [null, "unknown", "unknown", "unknown", []],
   [{ version: "invalid" }, "unknown", "unknown", "unknown", []],
   [{ ...current, buildId: "8ab53e6-linux222222" }, "compatible", "match", "none", []],
+  [{ ...current, buildId: "8ab53e6f-linux222" }, "compatible", "match", "none", []],
+  [{ ...current, buildId: "8ab53e7-linux222" }, "compatible", "match", "either", []],
   [{ ...current, buildId: "custom" }, "compatible", "match", "none", []],
   [{ version: "0.4.0" }, "unknown", "desktop_older", "unknown", ["ws_protocol"]],
   [current, "compatible", "match", "none", []],

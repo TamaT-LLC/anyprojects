@@ -90,7 +90,11 @@ export function evaluateRemoteHostCompatibility(input: {
   const localCommit = commitPrefix(desktopBuildId);
   const remoteCommit = commitPrefix(remote.buildId);
   const buildMismatch =
-    order === 0 && !!localCommit && !!remoteCommit && localCommit !== remoteCommit;
+    order === 0 &&
+    !!localCommit &&
+    !!remoteCommit &&
+    !localCommit.startsWith(remoteCommit) &&
+    !remoteCommit.startsWith(localCommit);
   const protocolMismatch = ws !== undefined && ws !== desktopWsProtocolVersion;
   const affectedFeatures: RemoteHostCompatibility["affectedFeatures"][number][] = [];
   if (protocolMismatch || ws === undefined) affectedFeatures.push("ws_protocol");
