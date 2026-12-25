@@ -35,6 +35,7 @@ import {
   type ModelChoice,
   type ModelHistory,
   type ModelRow,
+  mergeModelCatalog,
   modelChoice,
   modelRows,
   modelVariant,
@@ -302,11 +303,10 @@ export function ModelPicker(props: PickerProps) {
     setPending((prev) => [...prev, target]);
     void props.history
       .load(target, threadId(), forceRefresh)
-      .catch((): ModelCatalog => ({}))
+      .catch((): ModelCatalog => ({ [target]: { models: [], fetchFailed: true } }))
       .then((result) => {
         if (sequence !== request) return;
-        const group = result[target];
-        setCatalog((prev) => ({ ...prev, [target]: group ?? { models: [], fetchFailed: true } }));
+        setCatalog((prev) => mergeModelCatalog(prev, target, result));
         setPending((prev) => prev.filter((item) => item !== target));
       });
   }

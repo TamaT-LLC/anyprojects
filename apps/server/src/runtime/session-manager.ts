@@ -182,6 +182,7 @@ interface SessionHandle {
   readonly binary: BinaryLease | undefined;
   lastContextHygieneHintVersion: number | null;
   lastActiveAt: number;
+  readonly sessionDefaultModel: string | null;
   automaticModel: boolean;
   readonly threadId: string;
   readonly engine: EngineId;
@@ -2061,6 +2062,7 @@ export class SessionManager {
       engine: session.engine,
       ...options,
       currentModel: session.model ?? options.currentModel,
+      sessionDefaultModel: session.sessionDefaultModel,
     };
   }
 
@@ -7084,6 +7086,10 @@ export class SessionManager {
             persistedDbRow = { ...latestDbSession, acpSessionId: loadRes.sessionId };
           }
 
+          const sessionDefaultModel =
+            desiredModel === null && !persistedDbRow.model
+              ? resolvedModel(client.getModelOptions().currentModel)
+              : null;
           const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
             client,
             caps.modelSwitch,
@@ -7125,6 +7131,7 @@ export class SessionManager {
                   )));
           return this.registerSessionHandle({
             binary,
+            sessionDefaultModel,
             automaticModel:
               engine === "antigravity" && desiredModel === null && appliedModel !== null,
             threadId,
@@ -7200,6 +7207,10 @@ export class SessionManager {
                 `Fast fork requires agent to return a child sessionId distinct from ${parentSession.acpSessionId}`,
               );
             }
+            const sessionDefaultModel =
+              desiredModel === null && !parentSession.model
+                ? resolvedModel(client.getModelOptions().currentModel)
+                : null;
             const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
               client,
               caps.modelSwitch,
@@ -7229,6 +7240,7 @@ export class SessionManager {
             });
             return this.registerSessionHandle({
               binary,
+              sessionDefaultModel,
               automaticModel:
                 engine === "antigravity" && desiredModel === null && appliedModel !== null,
               threadId,
@@ -7275,6 +7287,8 @@ export class SessionManager {
       phase = undefined;
       this.engineAuth?.record(engine, "session_new");
 
+      const sessionDefaultModel =
+        desiredModel === null ? resolvedModel(client.getModelOptions().currentModel) : null;
       const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
         client,
         caps.modelSwitch,
@@ -7332,6 +7346,7 @@ export class SessionManager {
 
       return this.registerSessionHandle({
         binary,
+        sessionDefaultModel,
         automaticModel: engine === "antigravity" && desiredModel === null && appliedModel !== null,
         threadId,
         engine,
@@ -7462,6 +7477,7 @@ export class SessionManager {
 
   private registerSessionHandle(params: {
     readonly binary: BinaryLease | undefined;
+    readonly sessionDefaultModel: string | null;
     readonly automaticModel: boolean;
     readonly threadId: string;
     readonly engine: EngineId;
@@ -7502,6 +7518,7 @@ export class SessionManager {
       lastContextHygieneHintVersion: null,
       lastActiveAt: this.now(),
       automaticModel: params.automaticModel,
+      sessionDefaultModel: params.sessionDefaultModel,
       threadId,
       engine,
       model,

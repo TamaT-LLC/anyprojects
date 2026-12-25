@@ -201,13 +201,19 @@ function acpEffortIds(raw: unknown): string[] {
 
 export function withSessionModels(
   base: ModelCatalog,
-  session?: { engine: EngineId; models: unknown; efforts: unknown; currentModel?: unknown },
+  session?: {
+    engine: EngineId;
+    models: unknown;
+    efforts: unknown;
+    currentModel?: unknown;
+    sessionDefaultModel?: string | null;
+  },
 ): ModelCatalog {
   if (!session) return base;
   const { engine } = session;
   const models = acpModelOptions(session.models);
   const efforts = acpEffortIds(session.efforts);
-  const defaultModel = base[engine]?.defaultModel ?? resolvedModel(session.currentModel);
+  const defaultModel = base[engine]?.defaultModel ?? resolvedModel(session.sessionDefaultModel);
   if (!models.length && !efforts.length && !defaultModel) return base;
 
   const baseModels = base[engine]?.models;
@@ -423,7 +429,7 @@ export function createModelCatalog(
           const fresh = await readCliModels(engine, runCli, binary);
           const merged = new Map(fresh.models.map((model) => [model.id, model]));
           for (const model of cachedModels) if (!merged.has(model.id)) merged.set(model.id, model);
-          return { ...fresh, models: [...merged.values()].slice(0, LIMIT) };
+          return { models: [...merged.values()].slice(0, LIMIT) };
         }
       }
       if (isEngineBusy?.(engine)) {

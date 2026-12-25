@@ -341,6 +341,7 @@ async function waitForTurnStatus(
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (activeServers.length > 0) {
     const srv = activeServers.pop();
     if (srv) {
@@ -669,6 +670,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
 
   it("respawns Grok on model/effort change (spawn-arg) with Rehydration, while reusing Claude session via runtime switch", async () => {
     const baseDir = makeTempDir("anyprojects-grok-respawn-");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", baseDir);
     const repoPath = createTempGitRepo(baseDir);
     const dataDir = join(baseDir, "data");
     const logPath = join(baseDir, "mock.log.jsonl");
@@ -864,7 +866,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
         requestId: "catalog-1",
         catalog: {
           claude: {
-            defaultModel: expect.any(String),
+            defaultModel: null,
             models: [{ id: "claude-sonnet-4-5", label: "Sonnet (test)" }],
             efforts: ["high"],
           },

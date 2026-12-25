@@ -915,13 +915,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       timer: ReturnType<typeof setTimeout>;
     }
   >();
-  function finishModels(id: string, catalog: ModelCatalog = {}) {
+  function finishModels(id: string, catalog?: ModelCatalog) {
     const request = catalogRequests.get(id);
     if (!request) return;
     clearTimeout(request.timer);
     catalogRequests.delete(id);
     const { engine } = request;
-    request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
+    request.resolve(
+      catalog === undefined
+        ? { [engine]: { models: [], fetchFailed: true } }
+        : catalog[engine]
+          ? { [engine]: catalog[engine] }
+          : {},
+    );
   }
   const commandCatalogRequests = new Map<
     string,

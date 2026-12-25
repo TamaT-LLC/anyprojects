@@ -3719,9 +3719,9 @@ export class WsGateway {
           !this.hiddenThread(threadId)));
     if (!inScope()) return;
     const catalog =
-      (await this.getModelCatalog?.(frame.engine, threadId, frame.forceRefresh).catch(
-        () => ({}),
-      )) ?? {};
+      (await this.getModelCatalog?.(frame.engine, threadId, frame.forceRefresh).catch(() => ({
+        [frame.engine]: { models: [], fetchFailed: true },
+      }))) ?? {};
     if (this.clients.has(client.ws) && inScope()) {
       this.sendFrame(client.ws, { t: "modelCatalog", requestId: frame.requestId, catalog });
     }

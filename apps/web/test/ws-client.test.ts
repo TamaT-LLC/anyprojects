@@ -762,7 +762,7 @@ describe("WorkspaceWsClient", () => {
       });
       expect(store.state.pendingCommands[change.commandId]).toBeDefined();
       socket.simulateClose();
-      expect(await other).toEqual({});
+      expect(await other).toEqual({ grok: { models: [], fetchFailed: true } });
       expect(store.state.pendingCommands[change.commandId]).toBeUndefined();
     } finally {
       client.dispose();

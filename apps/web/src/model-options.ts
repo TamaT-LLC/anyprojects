@@ -181,6 +181,24 @@ export function rememberModel(history: readonly ModelChoice[], choice: ModelChoi
   return next;
 }
 
+export function mergeModelCatalog(
+  previous: ModelCatalog,
+  engine: EngineId,
+  response: ModelCatalog,
+): ModelCatalog {
+  const group = response[engine];
+  // 旧サーバーの Claude は空の応答で組み込み候補を使う。
+  if (!group && engine === "claude") return { ...previous, claude: { models: [] } };
+  const prior = previous[engine];
+  if (
+    !group ||
+    (!group.models.length && (group.fetchFailed || (engine !== "claude" && prior?.models.length)))
+  ) {
+    return { ...previous, [engine]: { ...(prior ?? { models: [] }), fetchFailed: true } };
+  }
+  return { ...previous, [engine]: group };
+}
+
 export function choicesFor(catalog: ModelCatalog, engine: EngineId) {
   const available = catalog[engine]?.models;
   return available?.length ? available : engine === "claude" ? claudeDefaultModels : [];

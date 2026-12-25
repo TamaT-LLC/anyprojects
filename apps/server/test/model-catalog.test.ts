@@ -35,13 +35,28 @@ describe("モデル一覧の取得", () => {
     expect(configuredModel("claude", '{"env":{"model":"hidden"}}')).toBeNull();
     expect(configuredModel("claude", '{"model":"/private/settings"}')).toBeNull();
   });
-  it("候補のない会話でも ACP の現在モデルを反映する", () => {
+  it("明示選択を既定に使わず、初期の CLI 選択だけを使う", () => {
     expect(
       withSessionModels(
         {},
-        { engine: "antigravity", models: [], efforts: [], currentModel: "gemini-4-neon-high" },
+        {
+          engine: "antigravity",
+          models: [],
+          efforts: [],
+          currentModel: "gemini-4-carbon-low",
+          sessionDefaultModel: "gemini-4-neon-high",
+        },
       ).antigravity?.defaultModel,
     ).toBe("gemini-4-neon-high");
+    for (const engine of ["claude", "antigravity"] as const) {
+      const currentModel = engine === "claude" ? "claude-sonnet" : "gemini-4-carbon-low";
+      expect(
+        withSessionModels(
+          { [engine]: { models: [], defaultModel: null } },
+          { engine, models: [{ value: currentModel }], efforts: [], currentModel },
+        )[engine]?.defaultModel,
+      ).toBeNull();
+    }
   });
   it("Codex の表示対象と推論強度だけを抽出し、不正な候補や内部設定を渡さない", () => {
     const entry = {
@@ -232,6 +247,13 @@ describe("モデル一覧の取得", () => {
         }),
         "utf8",
       );
+      const runCli = vi.fn().mockRejectedValue(new Error("timeout"));
+      const partial = createModelCatalog(undefined, { runCli });
+      const cached = await partial("codex", undefined, true);
+      expect(cached.codex?.models[0]?.id).toBe("gpt-5.4");
+      expect(cached.codex?.fetchFailed).toBeUndefined();
+      expect(await partial("codex")).toBe(cached);
+      expect(runCli).toHaveBeenCalledTimes(1);
       const defaultCatalog = createModelCatalog(undefined, {
         isEngineBusy: () => true,
       });

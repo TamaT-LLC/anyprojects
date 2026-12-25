@@ -4,6 +4,7 @@ import {
   defaultModelLabel,
   effortsFor,
   isModelCatalog,
+  mergeModelCatalog,
   modelChoice,
   modelRows,
   modelVariant,
@@ -27,6 +28,21 @@ it("既定モデルを表示名・ID・日英の既定語で検索できる", ()
   }
   expect(isModelCatalog({ codex: { models: [], fetchFailed: "true" } })).toBe(false);
   expect(isModelCatalog({ codex: { models: [], defaultModel: 1 } })).toBe(false);
+});
+it("旧 Claude の空応答と明示的な失敗を区別する", () => {
+  const failed = mergeModelCatalog({}, "claude", { claude: { models: [], fetchFailed: true } });
+  expect(failed.claude?.fetchFailed).toBe(true);
+  const legacy = mergeModelCatalog(failed, "claude", {});
+  expect(legacy.claude?.fetchFailed).toBeUndefined();
+  expect(choicesFor(legacy, "claude").length).toBeGreaterThan(0);
+});
+it("再取得の失敗時も既存候補と既定を維持し成功時に警告を消す", () => {
+  const group = { models: [{ id: "m", label: "M" }], defaultModel: "m" };
+  const failed = mergeModelCatalog({ codex: group }, "codex", {
+    codex: { models: [], fetchFailed: true },
+  });
+  expect(failed.codex).toEqual({ ...group, fetchFailed: true });
+  expect(mergeModelCatalog(failed, "codex", { codex: group }).codex).toEqual(group);
 });
 const catalog = {
   codex: { models: [{ id: "mini-1", label: "Mini 1", efforts: ["low", "high"] }] },
