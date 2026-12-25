@@ -1227,6 +1227,32 @@ describe("AcpSessionClient", () => {
       for (const tool of tools)
         await check({ name: `mcp_anyprojects_${tool}` }, engine === "antigravity");
       const name = worker ? "mcp_anyprojects_finish" : "mcp_anyprojects_list_workers";
+      for (const prefixed of ["anyprojects/list_workers", "anyprojects:list_workers"]) {
+        await check({ name: prefixed, _meta: { mcpServer: "other" } }, false);
+        expect(events[0]).toMatchObject({ mcpServerConflict: true, hasExplicitToolName: true });
+        expect(events[0]).not.toHaveProperty("mcpServer");
+      }
+      for (const prior of ["run_command", "call_mcp_tool"]) {
+        const id = `cmd-${prior}`;
+        await check(
+          { toolCallId: id, name: "run_command", kind: "execute", rawInput: { cmd: "pwd" } },
+          false,
+          undefined,
+          [
+            {
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: id,
+                name: prior,
+                rawInput: { command: "old" },
+              },
+            },
+          ],
+        );
+        expect(events[0]?.type === "PermissionRequested" && events[0].rawInput).toEqual({
+          cmd: "pwd",
+        });
+      }
       await check({ title: name }, false);
       await check({ name, _meta: { mcpServer: "other" } }, false);
       if (engine === "antigravity") {

@@ -761,7 +761,18 @@ describe("Antigravity の内蔵 MCP", () => {
         trustLevel: "trusted",
       }),
     ).toBe("deny_coordinator");
-    expect(evaluatePermissionPolicy({ ...base, mcpServer: "other" })).toBe("escalate");
+    for (const toolName of [
+      base.toolName,
+      "anyprojects/list_workers",
+      "anyprojects:list_workers",
+      "mcp__anyprojects__list_workers",
+    ]) {
+      for (const conflict of [{ mcpServer: "other" }, { mcpServerConflict: true }]) {
+        const params = { ...base, toolName, ...conflict, trustLevel: "trusted" as const };
+        expect(evaluatePermissionPolicy(params)).toBe("deny_coordinator");
+        expect(evaluatePermissionPolicy({ ...params, role: "worker" })).toBe("escalate");
+      }
+    }
     expect(
       evaluatePermissionPolicy({
         ...base,
@@ -793,4 +804,32 @@ it("別スレッドの添付と秘密領域を MCP 即時許可から除外す�
   for (const path of ["attachments/staged/other/file", other, "secrets/key"])
     expect(allowsImmediateMcpInput({ path }, "other", cwd, secrets, root)).toBe(false);
   expect(allowsImmediateMcpInput({ path: "report.txt" }, "other", cwd, secrets, root)).toBe(true);
+});
+
+it("execute の MCP ラッパーは本文をコマンド扱いせず入れ子のパスを検査する", () => {
+  const cwd = fixture(),
+    root = join(cwd, "attachments"),
+    secrets = join(cwd, "secrets");
+  const check = (args: unknown) =>
+    allowsImmediateMcpInput(
+      { ServerName: "anyprojects", ToolName: "attach_artifact", Arguments: args },
+      "execute",
+      cwd,
+      secrets,
+      root,
+      "call_mcp_tool",
+    );
+  expect(check({ text: root, command: "cat secrets/key" })).toBe(true);
+  for (const path of ["attachments/staged/other/file", "secrets/key"])
+    expect(check({ nested: [{ path }] })).toBe(false);
+  expect(
+    evaluatePermissionPolicy({
+      role: "worker",
+      toolKind: "execute",
+      toolName: "call_mcp_tool",
+      worktreePath: cwd,
+      secretsDir: secrets,
+      rawInput: { ServerName: "anyprojects", Arguments: { path: "secrets/key" } },
+    }),
+  ).toBe("deny_secret");
 });

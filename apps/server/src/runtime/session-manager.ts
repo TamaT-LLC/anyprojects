@@ -14,6 +14,7 @@ import {
   type EngineSpawnSpec,
   EngineSpawnStagger,
   extractMcpServerName,
+  isStructuredMcpTool,
   type McpServerStdioConfig,
   matchesMcpServerToolPrefix,
   QuotaExceededError,
@@ -530,7 +531,9 @@ function isAnyProjectsMcpToolName(
 ): boolean {
   return (
     mcpServer === ANYPROJECTS_MCP_SERVER_NAME ||
-    (hasExplicitToolName && matchesMcpServerToolPrefix(toolName, ANYPROJECTS_MCP_SERVER_NAME))
+    (mcpServer === undefined &&
+      hasExplicitToolName &&
+      matchesMcpServerToolPrefix(toolName, ANYPROJECTS_MCP_SERVER_NAME))
   );
 }
 
@@ -851,6 +854,37 @@ function localFileUrlPath(value: string): string | null {
   }
 }
 
+const EAGER_PREFIX = "mcp_anyprojects_";
+function isEagerBuiltin(
+  engine: EngineId | undefined,
+  role: McpCatalogRole,
+  name: string,
+  explicit: boolean | undefined,
+) {
+  return (
+    engine === "antigravity" &&
+    explicit === true &&
+    name.startsWith(EAGER_PREFIX) &&
+    isToolAllowedForRole(role, name.slice(EAGER_PREFIX.length))
+  );
+}
+
+// MCP の execute はシェル実行とは限らない。引数の本文は解釈せず、入れ子のパスだけを検査する。
+function boundaryInput(input: unknown, kind: string, name: string, eagerAllowed = true) {
+  if ((!eagerAllowed && name.startsWith(EAGER_PREFIX)) || !isStructuredMcpTool(name))
+    return { input, kind };
+  const paths: string[] = [];
+  const pending = [input];
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== "object") continue;
+    paths.push(...extractCandidatePathsFromRawInput(value, PROTECTED_PATH_KEYS));
+    for (const child of Object.values(value))
+      if (child && typeof child === "object") pending.push(child);
+  }
+  return { input: { paths }, kind: "other" };
+}
+
 function attachmentTargetPaths(
   input: unknown,
   kind: string,
@@ -883,10 +917,12 @@ export function allowsImmediateMcpInput(
   cwd: string,
   secretsDir: string,
   attachmentRoot?: string,
+  name = "",
 ) {
+  const target = boundaryInput(input, kind, name);
   return (
-    !targetsProtectedFolder(input, kind === "execute", cwd, [secretsDir], true) &&
-    attachmentTargetPaths(input, kind, cwd, attachmentRoot) === null
+    !targetsProtectedFolder(target.input, target.kind === "execute", cwd, [secretsDir], true) &&
+    attachmentTargetPaths(target.input, target.kind, cwd, attachmentRoot) === null
   );
 }
 
@@ -991,6 +1027,7 @@ function targetsProtectedFolder(
 }
 
 export function evaluatePermissionPolicy(params: {
+  readonly mcpServerConflict?: boolean;
   readonly engine?: EngineId;
   readonly catalogRole?: McpCatalogRole;
   readonly privileged?: boolean;
@@ -1021,10 +1058,22 @@ export function evaluatePermissionPolicy(params: {
     hasExplicitToolName,
   });
 
+  const eagerBuiltin = isEagerBuiltin(
+    params.engine,
+    params.catalogRole ?? params.role,
+    params.toolName,
+    params.hasExplicitToolName,
+  );
+  const target = boundaryInput(
+    params.rawInput,
+    params.toolKind,
+    hasExplicitToolName ? params.toolName : "",
+    eagerBuiltin,
+  );
   if (
     targetsProtectedFolder(
-      params.rawInput,
-      params.toolKind === "execute",
+      target.input,
+      target.kind === "execute",
       params.toolCwd ?? params.worktreePath,
       params.secretsDir ? [params.secretsDir] : [],
       true,
@@ -1032,12 +1081,17 @@ export function evaluatePermissionPolicy(params: {
   )
     return "deny_secret";
 
-  const prefix = "mcp_anyprojects_";
-  const eager = params.engine === "antigravity" && params.toolName.startsWith(prefix);
+  const eager = params.engine === "antigravity" && params.toolName.startsWith(EAGER_PREFIX);
+  if (
+    params.mcpServerConflict ||
+    (hasExplicitToolName &&
+      (eager || matchesMcpServerToolPrefix(params.toolName, ANYPROJECTS_MCP_SERVER_NAME)) &&
+      mcpServer !== undefined &&
+      mcpServer !== ANYPROJECTS_MCP_SERVER_NAME)
+  )
+    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
   const builtin = eager
-    ? params.hasExplicitToolName === true &&
-      (mcpServer === undefined || mcpServer === ANYPROJECTS_MCP_SERVER_NAME) &&
-      isToolAllowedForRole(params.catalogRole ?? params.role, params.toolName.slice(prefix.length))
+    ? eagerBuiltin && (mcpServer === undefined || mcpServer === ANYPROJECTS_MCP_SERVER_NAME)
     : isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName);
   if (builtin) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
@@ -7506,13 +7560,14 @@ export class SessionManager {
       spawnStagger: this.spawnStagger,
       defaultRequestTimeoutMs: this.initTimeoutMs,
       autoAllowMcpServers: [ANYPROJECTS_MCP_SERVER_NAME],
-      allowsMcpInput: (input, kind) =>
+      allowsMcpInput: (input, kind, name) =>
         allowsImmediateMcpInput(
           input,
           kind,
           cwd,
           join(this.dataDir, "secrets"),
           this.wsGateway.attachments?.root,
+          name,
         ),
       ...(engine === "antigravity"
         ? {
@@ -7985,34 +8040,39 @@ export class SessionManager {
             ? activePlan.permissionEnvelope.extraAllowedCommands
             : undefined;
         const hasExplicitToolName = event.hasExplicitToolName !== false;
-        const resolvedMcpServer = resolvePermissionMcpServer({
-          toolName: event.toolName,
-          rawInput: event.rawInput,
-          ...(event.mcpServer !== undefined ? { mcpServer: event.mcpServer } : {}),
-          hasExplicitToolName,
-        });
+        const resolvedMcpServer = event.mcpServerConflict
+          ? undefined
+          : resolvePermissionMcpServer({
+              toolName: event.toolName,
+              rawInput: event.rawInput,
+              ...(event.mcpServer !== undefined ? { mcpServer: event.mcpServer } : {}),
+              hasExplicitToolName,
+            });
         const privileged = requestsPrivilegeEscalation(
           event.rawInput,
           event.toolKind === "execute" ? event.title : undefined,
         );
         let attachmentViolation = false;
         const store = this.wsGateway.attachments;
-        const paths = attachmentTargetPaths(
+        const target = boundaryInput(
           event.rawInput,
           event.toolKind,
-          session.cwd,
-          store?.root,
+          hasExplicitToolName ? event.toolName : "",
+          isEagerBuiltin(
+            session.engine,
+            session.catalogRole,
+            event.toolName,
+            event.hasExplicitToolName,
+          ),
         );
-        if (event.mcpServerConflict) {
-          session.client.resolvePermission(event.requestId, { decision: "denied" });
-          break;
-        }
+        const paths = attachmentTargetPaths(target.input, target.kind, session.cwd, store?.root);
         if (store && paths) {
           const stagedAttachmentPaths =
             event.toolKind === "read" &&
             thread?.projectId === projectId &&
             activeTurnTrust === "trusted" &&
-            !resolvedMcpServer
+            !resolvedMcpServer &&
+            !event.mcpServerConflict
               ? new Set(
                   this.mainDb
                     .listMessageAttachmentsForThread(threadId)
@@ -8071,6 +8131,7 @@ export class SessionManager {
           : evaluatePermissionPolicy({
               engine: session.engine,
               catalogRole: session.catalogRole,
+              mcpServerConflict: event.mcpServerConflict === true,
               privileged,
               secretsDir: join(this.dataDir, "secrets"),
               toolCwd: session.cwd,
