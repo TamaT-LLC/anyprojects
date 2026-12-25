@@ -108,6 +108,8 @@ export interface PendingCommandEntry {
   readonly projectId?: string;
   readonly threadId?: string;
   readonly userMessageId?: string;
+  /** Latest confirmed user message ID in `threadId` immediately prior to sending this prompt (`null` if none existed). */
+  readonly anchorUserMessageId?: string | null;
 }
 
 // 切断時に必ず解放するため、ここに残るチャット操作は現在の接続で送信したもの。
@@ -2545,27 +2547,39 @@ export function createWorkspaceStore(
     const checkUserMessageInSnapshot = (
       threadId: string,
       userMessageId: string | undefined,
+      anchorUserMessageId?: string | null,
     ): "confirmed" | "indeterminate" | "missing" => {
       if (!userMessageId) return "confirmed";
       if (nextItems[userMessageId]) return "confirmed";
-      if (olderUserMsgIdsByThread.get(threadId)?.has(userMessageId)) return "confirmed";
+      const olderIds = olderUserMsgIdsByThread.get(threadId);
+      if (olderIds?.has(userMessageId)) return "confirmed";
       const pagination = nextTimelinePagination[threadId];
-      if (pagination?.hasMore && pagination.hasMoreUserMessages) {
-        return "indeterminate";
+      if (!pagination?.hasMore || !pagination.hasMoreUserMessages) {
+        return "missing";
       }
-      return "missing";
+      // Snapshot has >20 user messages below oldestOrdinal. If the pre-send anchor user message
+      // is still visible in nextItems or olderUserMessageIds, fewer than 20 user messages arrived
+      // after the anchor, so our prompt's absence proves it never reached the server.
+      if (typeof anchorUserMessageId === "string") {
+        if (nextItems[anchorUserMessageId] || olderIds?.has(anchorUserMessageId)) {
+          return "missing";
+        }
+      }
+      return "indeterminate";
     };
 
     let undeliveredPrompt: PendingCommandEntry | null = null;
     for (const prompt of disconnectedPrompts.values()) {
-      const { projectId, threadId, userMessageId } = prompt;
+      const { projectId, threadId, userMessageId, anchorUserMessageId } = prompt;
       // 別プロジェクトのスナップショットでは到達を判定できないため、保留する。
       if (!threadId || (projectId && projectId !== snap.projectId)) continue;
       if (!nextThreads[threadId]) {
         if (projectId) disconnectedPrompts.delete(prompt.commandId);
       } else if (!nextOmittedHistoryThreads[threadId]) {
         disconnectedPrompts.delete(prompt.commandId);
-        if (checkUserMessageInSnapshot(threadId, userMessageId) === "missing") {
+        if (
+          checkUserMessageInSnapshot(threadId, userMessageId, anchorUserMessageId) !== "confirmed"
+        ) {
           undeliveredPrompt = prompt;
         }
       }
@@ -2577,12 +2591,15 @@ export function createWorkspaceStore(
       for (const pending of Object.values(state.pendingCommands)) {
         const promptDelivery =
           pending.type === "SendPrompt" && pending.threadId && pending.userMessageId
-            ? checkUserMessageInSnapshot(pending.threadId, pending.userMessageId)
+            ? checkUserMessageInSnapshot(
+                pending.threadId,
+                pending.userMessageId,
+                pending.anchorUserMessageId,
+              )
             : "missing";
         if (
           (pending.type === "SendPrompt" &&
             (promptDelivery === "confirmed" ||
-              promptDelivery === "indeterminate" ||
               (pending.threadId &&
                 !nextThreads[pending.threadId] &&
                 (!pending.projectId || pending.projectId === snap.projectId)))) ||
@@ -2596,7 +2613,7 @@ export function createWorkspaceStore(
           pending.userMessageId &&
           pending.threadId &&
           nextThreads[pending.threadId] &&
-          promptDelivery === "missing"
+          promptDelivery !== "confirmed"
         ) {
           const existingItem = state.items[pending.userMessageId];
           if (existingItem && existingItem.kind === "message") {
@@ -3043,6 +3060,30 @@ export function createWorkspaceStore(
           }),
         );
       }
+      if (frame.elicitations && Object.keys(frame.elicitations).length > 0) {
+        setState(
+          "elicitations",
+          produce((draft) => {
+            for (const [id, elicit] of Object.entries(frame.elicitations ?? {})) {
+              if (!draft[id]) {
+                draft[id] = cloneElicitation(elicit);
+              }
+            }
+          }),
+        );
+      }
+      if (frame.permissions && Object.keys(frame.permissions).length > 0) {
+        setState(
+          "permissions",
+          produce((draft) => {
+            for (const [id, perm] of Object.entries(frame.permissions ?? {})) {
+              if (!draft[id]) {
+                draft[id] = { ...perm };
+              }
+            }
+          }),
+        );
+      }
       if (frame.hasMore !== undefined) {
         setState("timelinePagination", tid, {
           hasMore: frame.hasMore,
@@ -3480,7 +3521,27 @@ export function createWorkspaceStore(
     });
   }
 
+  function findLatestConfirmedUserMessageId(threadId: string): string | null {
+    const list = state.timeline[threadId];
+    if (list) {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const id = list[i];
+        if (!id || !confirmedMessageIds.has(id)) continue;
+        const item = state.items[id];
+        if (item?.kind === "message" && item.role === "user") {
+          return id;
+        }
+      }
+    }
+    const olderIds = state.timelinePagination[threadId]?.olderUserMessageIds;
+    if (olderIds && olderIds.length > 0) {
+      return olderIds[0] ?? null;
+    }
+    return null;
+  }
+
   function addOptimisticUserMessage(input: OptimisticUserMessageInput): void {
+    const anchorUserMessageId = findLatestConfirmedUserMessageId(input.threadId);
     batch(() => {
       const optimisticItem: MessageItem = {
         kind: "message",
@@ -3502,6 +3563,7 @@ export function createWorkspaceStore(
         projectId: input.projectId ?? state.projectId,
         threadId: input.threadId,
         userMessageId: input.userMessageId,
+        anchorUserMessageId,
       });
     });
   }
@@ -3525,6 +3587,13 @@ export function createWorkspaceStore(
   }
 
   function trackPendingCommand(entry: PendingCommandEntry): void {
+    if (entry.type === "SendPrompt" && entry.threadId && entry.anchorUserMessageId === undefined) {
+      setState("pendingCommands", entry.commandId, {
+        ...entry,
+        anchorUserMessageId: findLatestConfirmedUserMessageId(entry.threadId),
+      });
+      return;
+    }
     setState("pendingCommands", entry.commandId, entry);
   }
 

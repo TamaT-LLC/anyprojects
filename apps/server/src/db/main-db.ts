@@ -1406,6 +1406,8 @@ export interface ThreadHistoryResult {
   readonly timeline: string[];
   readonly items: Record<string, TimelineItem>;
   readonly turns: Record<string, Turn>;
+  readonly elicitations: Record<string, Elicitation>;
+  readonly permissions: Record<string, Permission>;
   readonly hasMore: boolean;
   readonly oldestOrdinal: number | null;
 }
@@ -3138,10 +3140,14 @@ export class MainDb {
       includeInflightOutsideWindow: true,
     });
     const turns = this.readTurnsByIds(slice.referencedTurnIds);
+    const elicitations = this.readElicitationsByTurnIds(threadId, slice.referencedTurnIds);
+    const permissions = this.readPermissionsByTurnIds(threadId, slice.referencedTurnIds);
     return {
       timeline: slice.itemIds,
       items: slice.items,
       turns,
+      elicitations,
+      permissions,
       hasMore: slice.hasMore,
       oldestOrdinal: slice.oldestOrdinal,
     };

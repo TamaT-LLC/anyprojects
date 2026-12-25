@@ -55,6 +55,7 @@ import {
   batch,
   createEffect,
   createMemo,
+  createRenderEffect,
   createSelector,
   createSignal,
   createUniqueId,
@@ -1917,7 +1918,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   let autoLoadPageRafId: number | null = null;
   let lastAutoLoadPageAt = 0;
   let prevTrackedThreadId: string | undefined;
-  let prevFirstVisibleId: string | null = null;
+  let prevVisibleIds: readonly string[] = [];
   let pendingPrependAnchor: {
     readonly generation: number;
     readonly threadId: string | undefined;
@@ -2007,82 +2008,112 @@ export function ChatTimeline(props: ChatTimelineProps) {
     });
   };
 
-  // Phase 1: detect prepended older timeline items on the same thread BEFORE <For> mounts them,
-  // capture pre-update scrollHeight/scrollTop, and expand visibleLimit.
-  createEffect(() => {
+  // Phase 1 (createRenderEffect declared BEFORE <For> in JSX): runs strictly BEFORE <For>
+  // mutates any DOM nodes, detecting prepends even when groupCompletedSteps absorbs the prior
+  // leading tool call or when a pinned inflight item remains at index 0.
+  createRenderEffect(() => {
     const tid = props.thread?.id;
     const ids = visibleIds();
-    const firstId = ids[0] ?? null;
     if (tid !== prevTrackedThreadId) {
       cancelScheduledOlderHistoryPage();
       clearPendingPrependAnchor();
       prevTrackedThreadId = tid;
-      prevFirstVisibleId = firstId;
+      prevVisibleIds = ids;
       return;
     }
-    const priorFirst = prevFirstVisibleId;
-    prevFirstVisibleId = firstId;
-    if (!priorFirst || !firstId || firstId === priorFirst) {
+    const prevIds = prevVisibleIds;
+    prevVisibleIds = ids;
+    if (prevIds.length === 0 || ids.length === 0) {
       return;
     }
-    const prependedCount = ids.indexOf(priorFirst);
-    if (prependedCount <= 0) {
+
+    // Find the earliest surviving item from prevIds that shifted forward in ids
+    // (handles normal prepends, tool-group boundary merges where prevIds[0] is absorbed,
+    // and pinned inflight items remaining at index 0 while older items insert after them).
+    const nextIndexById = new Map<string, number>();
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      if (id !== undefined) {
+        nextIndexById.set(id, i);
+      }
+    }
+    let addedCount = 0;
+    let shiftedBackward = false;
+    for (let i = 0; i < prevIds.length; i += 1) {
+      const prevId = prevIds[i];
+      if (prevId === undefined) continue;
+      const nextIdx = nextIndexById.get(prevId);
+      if (nextIdx !== undefined) {
+        if (nextIdx > i) {
+          addedCount = nextIdx - i;
+          break;
+        }
+        if (nextIdx < i) {
+          shiftedBackward = true;
+        }
+      }
+    }
+    const prevFirst = prevIds[0];
+    const nextFirst = ids[0];
+    const topLeaderMerged =
+      addedCount === 0 &&
+      !shiftedBackward &&
+      ids.length >= prevIds.length &&
+      prevFirst !== undefined &&
+      nextFirst !== undefined &&
+      prevFirst !== nextFirst &&
+      !nextIndexById.has(prevFirst);
+    if (addedCount <= 0 && !topLeaderMerged) {
       return;
     }
+
     const viewport = scrollContainer;
-    const currentWindow = untrack(windowedIds);
-    const willExpandWindow = currentWindow[0] !== firstId;
-    if (viewport && !stickToBottom && willExpandWindow) {
+    if (viewport && !stickToBottom) {
       prependAnchorGeneration += 1;
       viewport.style.overflowAnchor = "none";
-      pendingPrependAnchor = {
+      const anchor = {
         generation: prependAnchorGeneration,
         threadId: tid,
         prevScrollHeight: viewport.scrollHeight,
         prevScrollTop: viewport.scrollTop,
       };
+      pendingPrependAnchor = anchor;
+      // Phase 2: microtask runs strictly AFTER Solid finishes all nested <For>/<Show>
+      // createRenderEffect DOM updates and BEFORE browser paint (works at scrollTop === 0 & > 0).
+      queueMicrotask(() => {
+        if (pendingPrependAnchor !== anchor || anchor.generation !== prependAnchorGeneration) {
+          return;
+        }
+        pendingPrependAnchor = null;
+        const el = scrollContainer;
+        if (!el) {
+          return;
+        }
+        try {
+          if (anchor.threadId === untrack(() => props.thread?.id) && !stickToBottom) {
+            const delta = el.scrollHeight - anchor.prevScrollHeight;
+            if (delta > 0) {
+              const nextTop = anchor.prevScrollTop + delta;
+              expectedAutoScrollTop = nextTop;
+              el.scrollTop = nextTop;
+            }
+          }
+        } finally {
+          el.style.removeProperty("overflow-anchor");
+        }
+      });
     }
-    const currentRenderedCount = currentWindow.length;
+
+    const currentRenderedCount = untrack(windowedIds).length;
     batch(() => {
       setPinnedStartId(null);
-      setVisibleLimit((prev) => Math.max(prev, currentRenderedCount) + prependedCount);
+      if (addedCount > 0) {
+        setVisibleLimit((prev) => Math.max(prev, currentRenderedCount) + addedCount);
+      }
     });
     if (!stickToBottom) {
       setPinnedStartId(untrack(windowedIds)[0] ?? null);
     }
-  });
-
-  // Phase 2: runs after Solid finishes ALL nested <For>/<Show> DOM insertions (microtask before
-  // browser paint), restoring scrollTop by the real scrollHeight delta for both scrollTop === 0
-  // and scrollTop > 0 without any frame flicker.
-  createEffect(() => {
-    void windowedIds();
-    const anchor = pendingPrependAnchor;
-    if (!anchor) {
-      return;
-    }
-    queueMicrotask(() => {
-      if (pendingPrependAnchor !== anchor || anchor.generation !== prependAnchorGeneration) {
-        return;
-      }
-      pendingPrependAnchor = null;
-      const viewport = scrollContainer;
-      if (!viewport) {
-        return;
-      }
-      try {
-        if (anchor.threadId === untrack(() => props.thread?.id) && !stickToBottom) {
-          const delta = viewport.scrollHeight - anchor.prevScrollHeight;
-          if (delta > 0) {
-            const nextTop = anchor.prevScrollTop + delta;
-            expectedAutoScrollTop = nextTop;
-            viewport.scrollTop = nextTop;
-          }
-        }
-      } finally {
-        viewport.style.removeProperty("overflow-anchor");
-      }
-    });
   });
 
   const loadOlderMessages = () => {

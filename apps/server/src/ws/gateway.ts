@@ -4351,6 +4351,12 @@ export class WsGateway {
       ...(history
         ? {
             turns: history.turns,
+            ...(Object.keys(history.elicitations).length > 0
+              ? { elicitations: history.elicitations }
+              : {}),
+            ...(Object.keys(history.permissions).length > 0
+              ? { permissions: history.permissions }
+              : {}),
             hasMore: history.hasMore,
             oldestOrdinal: history.oldestOrdinal,
           }

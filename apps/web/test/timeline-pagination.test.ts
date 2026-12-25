@@ -9,6 +9,7 @@ import type {
   ServerFrame,
   Thread,
   TimelineItem,
+  ToolCallItem,
   Turn,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
@@ -95,6 +96,31 @@ function makeMessage(
     role: "assistant",
     status: "complete",
     text: `text-${ordinal}`,
+    ordinal,
+    createdAt: 10_000 + ordinal,
+    ...overrides,
+  };
+}
+
+function makeToolCall(
+  id: string,
+  threadId: string,
+  turnId: string,
+  ordinal: number,
+  overrides?: Partial<ToolCallItem>,
+): ToolCallItem {
+  return {
+    kind: "toolCall",
+    id,
+    threadId,
+    turnId,
+    acpToolCallId: `acp-${id}`,
+    toolName: "read_file",
+    toolKind: "read",
+    status: "completed",
+    inputSummary: `read-${ordinal}`,
+    outputSummary: "ok",
+    outputBlobSha256: null,
     ordinal,
     createdAt: 10_000 + ordinal,
     ...overrides,
@@ -350,6 +376,301 @@ describe("Web store & WS client bounded timeline pagination", () => {
     expect(store.state.elicitations[olderElicit.id]?.status).toBe("accepted");
     expect(store.state.permissions[olderPerm.id]?.status).toBe("approved");
 
+    store.dispose();
+  });
+
+  it("handles hasMoreUserMessages: true accurately for undelivered, delivered, and same-epoch in-flight prompts (with fail-safe indeterminate)", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const olderIds20 = Array.from({ length: 20 }, (_, i) => `u-old-${20 - i}`);
+    const baseSnap = makeSnapshot({
+      timeline: { "th-1": ["u-anchor", "m-90"] },
+      items: {
+        "u-anchor": makeMessage("u-anchor", "th-1", "turn-89", 89, {
+          role: "user",
+          text: "anchor",
+        }),
+        "m-90": makeMessage("m-90", "th-1", "turn-90", 90),
+      },
+      timelinePagination: {
+        "th-1": {
+          hasMore: true,
+          oldestOrdinal: 89,
+          olderUserMessageIds: olderIds20,
+          hasMoreUserMessages: true,
+        },
+      },
+    });
+    store.onSnapshot({ t: "snapshot", epoch: "ep-1", seq: 100, state: baseSnap });
+
+    // Case 1a: Genuinely undelivered prompt on a >20 older-user-messages thread where anchor is still visible
+    store.addOptimisticUserMessage({
+      commandId: "cmd-undelivered-anchor",
+      projectId: "proj-1",
+      threadId: "th-1",
+      turnId: "turn-lost-1",
+      userMessageId: "u-lost-1",
+      text: "never reached server",
+    });
+    expect(store.releaseDisconnectedCommands()).toBe(true);
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 101,
+      state: makeSnapshot({
+        timeline: { "th-1": ["m-180", "m-181"] },
+        items: {
+          "m-180": makeMessage("m-180", "th-1", "turn-180", 180),
+          "m-181": makeMessage("m-181", "th-1", "turn-181", 181),
+        },
+        timelinePagination: {
+          "th-1": {
+            hasMore: true,
+            oldestOrdinal: 180,
+            olderUserMessageIds: ["u-anchor", ...olderIds20.slice(0, 19)],
+            hasMoreUserMessages: true,
+          },
+        },
+      }),
+    });
+    expect(store.state.lastError?.code).toBe("CONNECTION_LOST");
+
+    // Case 1b: Indeterminate (anchor itself pushed past 20 older user messages by external turns) -> fail-safe CONNECTION_LOST
+    store.clearError();
+    store.addOptimisticUserMessage({
+      commandId: "cmd-undelivered-indet",
+      projectId: "proj-1",
+      threadId: "th-1",
+      turnId: "turn-lost-2",
+      userMessageId: "u-lost-2",
+      text: "also never arrived",
+    });
+    expect(store.releaseDisconnectedCommands()).toBe(true);
+    const pushedOutOlderIds = Array.from({ length: 20 }, (_, i) => `u-ext-${40 - i}`);
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 102,
+      state: makeSnapshot({
+        timeline: { "th-1": ["m-250", "m-251"] },
+        items: {
+          "m-250": makeMessage("m-250", "th-1", "turn-250", 250),
+          "m-251": makeMessage("m-251", "th-1", "turn-251", 251),
+        },
+        timelinePagination: {
+          "th-1": {
+            hasMore: true,
+            oldestOrdinal: 250,
+            olderUserMessageIds: pushedOutOlderIds,
+            hasMoreUserMessages: true,
+          },
+        },
+      }),
+    });
+    expect(store.state.lastError?.code).toBe("CONNECTION_LOST");
+
+    // Case 2: Delivered prompt pushed into olderUserMessageIds on a hasMoreUserMessages: true thread -> confirmed (no error)
+    store.clearError();
+    store.addOptimisticUserMessage({
+      commandId: "cmd-delivered-older",
+      projectId: "proj-1",
+      threadId: "th-1",
+      turnId: "turn-deliv",
+      userMessageId: "u-delivered-long",
+      text: "delivered before disconnect",
+    });
+    expect(store.releaseDisconnectedCommands()).toBe(true);
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 103,
+      state: makeSnapshot({
+        timeline: { "th-1": ["m-350", "m-351"] },
+        items: {
+          "m-350": makeMessage("m-350", "th-1", "turn-350", 350),
+          "m-351": makeMessage("m-351", "th-1", "turn-351", 351),
+        },
+        timelinePagination: {
+          "th-1": {
+            hasMore: true,
+            oldestOrdinal: 350,
+            olderUserMessageIds: ["u-delivered-long", ...pushedOutOlderIds.slice(0, 19)],
+            hasMoreUserMessages: true,
+          },
+        },
+      }),
+    });
+    expect(store.state.lastError).toBeNull();
+
+    // Case 3: In-flight same-epoch prompt MUST be retained on both "missing" and "indeterminate",
+    // and only settled once "confirmed" (in items or olderUserMessageIds).
+    store.addOptimisticUserMessage({
+      commandId: "cmd-inflight-long",
+      projectId: "proj-1",
+      threadId: "th-1",
+      turnId: "turn-inflight",
+      userMessageId: "u-inflight-long",
+      text: "still in flight",
+    });
+    // Same-epoch snapshot where anchor ("u-delivered-long") is still present -> "missing" -> retain pending & optimistic msg
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 104,
+      state: makeSnapshot({
+        timeline: { "th-1": ["m-350", "m-351"] },
+        items: {
+          "m-350": makeMessage("m-350", "th-1", "turn-350", 350),
+          "m-351": makeMessage("m-351", "th-1", "turn-351", 351),
+        },
+        timelinePagination: {
+          "th-1": {
+            hasMore: true,
+            oldestOrdinal: 350,
+            olderUserMessageIds: ["u-delivered-long", ...pushedOutOlderIds.slice(0, 19)],
+            hasMoreUserMessages: true,
+          },
+        },
+      }),
+    });
+    expect(store.state.pendingCommands["cmd-inflight-long"]).toBeDefined();
+    expect(store.state.items["u-inflight-long"]).toBeDefined();
+    expect(store.state.timeline["th-1"]).toContain("u-inflight-long");
+
+    // Same-epoch snapshot where anchor was ALSO pushed out -> "indeterminate" -> MUST STILL retain pending & optimistic msg
+    const evenNewerOlderIds = Array.from({ length: 20 }, (_, i) => `u-ext2-${60 - i}`);
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 105,
+      state: makeSnapshot({
+        timeline: { "th-1": ["m-450", "m-451"] },
+        items: {
+          "m-450": makeMessage("m-450", "th-1", "turn-450", 450),
+          "m-451": makeMessage("m-451", "th-1", "turn-451", 451),
+        },
+        timelinePagination: {
+          "th-1": {
+            hasMore: true,
+            oldestOrdinal: 450,
+            olderUserMessageIds: evenNewerOlderIds,
+            hasMoreUserMessages: true,
+          },
+        },
+      }),
+    });
+    expect(store.state.pendingCommands["cmd-inflight-long"]).toBeDefined();
+    expect(store.state.items["u-inflight-long"]).toBeDefined();
+    expect(store.state.timeline["th-1"]).toContain("u-inflight-long");
+
+    // Once server confirms u-inflight-long (even via olderUserMessageIds), pending command settles cleanly without duplicate
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 106,
+      state: makeSnapshot({
+        timeline: { "th-1": ["m-550", "m-551"] },
+        items: {
+          "m-550": makeMessage("m-550", "th-1", "turn-550", 550),
+          "m-551": makeMessage("m-551", "th-1", "turn-551", 551),
+        },
+        timelinePagination: {
+          "th-1": {
+            hasMore: true,
+            oldestOrdinal: 550,
+            olderUserMessageIds: ["u-inflight-long", ...evenNewerOlderIds.slice(0, 19)],
+            hasMoreUserMessages: true,
+          },
+        },
+      }),
+    });
+    expect(store.state.pendingCommands["cmd-inflight-long"]).toBeUndefined();
+    expect(store.state.timeline["th-1"]).toEqual(["m-550", "m-551"]);
+    store.dispose();
+  });
+
+  it("merges elicitations & permissions non-destructively when hydrating threadHistory", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const liveElicit: Elicitation = {
+      id: "elicit-live-th",
+      threadId: "th-1",
+      turnId: "turn-2",
+      engineGeneration: 1,
+      acpRequestId: "acp-live-th",
+      toolCallId: null,
+      sourceKind: "ask_user_question",
+      delivery: "sync",
+      trustLevel: "trusted",
+      message: "Live",
+      requestedSchema: { type: "object", properties: {} },
+      hasSecretField: false,
+      hasFreeformField: false,
+      autoResolutionAt: null,
+      status: "pending",
+      deliveryStatus: "pending",
+      responseAction: null,
+      responseContent: null,
+      createdAt: 2000,
+      resolvedAt: null,
+    };
+    const archivedElicit: Elicitation = {
+      ...liveElicit,
+      id: "elicit-arch-1",
+      threadId: "th-arch",
+      turnId: "turn-arch-1",
+      message: "Archived answer",
+      status: "accepted",
+      deliveryStatus: "delivered",
+      responseAction: "accept",
+      responseContent: { ok: "yes" },
+      resolvedAt: 1500,
+    };
+    const archivedPerm: Permission = {
+      id: "perm-arch-1",
+      threadId: "th-arch",
+      turnId: "turn-arch-1",
+      engineGeneration: 1,
+      acpRequestId: "acp-perm-arch-1",
+      toolName: "bash",
+      toolKind: "execute",
+      inputSummary: "pnpm test",
+      status: "approved",
+      createdAt: 1000,
+      resolvedAt: 1010,
+    };
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 1,
+      state: makeSnapshot({
+        threads: {
+          "th-1": makeThread("th-1"),
+          "th-arch": { ...makeThread("th-arch"), role: "worker", status: "archived" },
+        },
+        elicitations: { [liveElicit.id]: liveElicit },
+        omittedHistoryThreadIds: ["th-arch"],
+      }),
+    });
+
+    store.onThreadHistory({
+      t: "threadHistory",
+      requestId: "req-th-1",
+      threadId: "th-arch",
+      timeline: ["m-arch-1"],
+      items: { "m-arch-1": makeMessage("m-arch-1", "th-arch", "turn-arch-1", 1) },
+      turns: { "turn-arch-1": makeTurn("turn-arch-1", "th-arch", 1000) },
+      elicitations: {
+        [liveElicit.id]: { ...liveElicit, status: "declined" },
+        [archivedElicit.id]: archivedElicit,
+      },
+      permissions: { [archivedPerm.id]: archivedPerm },
+      hasMore: false,
+      oldestOrdinal: 1,
+    });
+
+    expect(store.state.elicitations[liveElicit.id]?.status).toBe("pending");
+    expect(store.state.elicitations[archivedElicit.id]?.status).toBe("accepted");
+    expect(store.state.permissions[archivedPerm.id]?.status).toBe("approved");
+    expect(store.state.timeline["th-arch"]).toEqual(["m-arch-1"]);
     store.dispose();
   });
 
@@ -972,5 +1293,166 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     const loadedText = getText(mounted.root);
     expect(loadedText).toContain("Unloaded past question");
     expect(loadedText).toContain("blocked old tool");
+  });
+
+  it("preserves scrollTop across groupCompletedSteps tool-group boundary merges and pinned inflight items at index 0", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const thread = makeThread("th-boundary-1", "proj-1");
+    const tc2 = makeToolCall("tc-2", thread.id, "turn-1", 2);
+    const m3 = makeMessage("m-3", thread.id, "turn-2", 3);
+    const mounted = mountChatTimeline({
+      activity: {
+        tasks: [],
+        independent: [],
+        comparing: [],
+        ready: [],
+        permissions: [],
+        privilegedCommands: [],
+        pendingPrivileged: [],
+        attention: 0,
+        byId: new Map(),
+        arenaIds: new Set(),
+        manualWorkerCount: 0,
+      },
+      onOpenPanel: vi.fn(),
+      onSelectArena: vi.fn(),
+      onOpenDiff: vi.fn(),
+      onSelectThread: vi.fn(),
+      showApprovalNotice: false,
+      startingComparison: false,
+      onReconnect: vi.fn(),
+      canResolvePermissions: true,
+      onResolvePermission: vi.fn(),
+      onApproveAndEnableAutoWorktree: vi.fn(),
+      thread,
+      threads: { [thread.id]: thread },
+      activeTurn: undefined,
+      itemIds: ["tc-2", "m-3"],
+      items: { "tc-2": tc2, "m-3": m3 },
+      timelineVersion: 1,
+      hasMoreHistory: true,
+      loadingOlderHistory: false,
+      olderHistoryError: null,
+      onLoadOlderHistory: vi.fn(() => true),
+      pendingMessageIds: new Set<string>(),
+      safeMode: { active: false },
+      engineCircuits: {},
+      autonomousPaused: false,
+      autonomousTurnsSinceUser: 0,
+      autonomousPauseReason: null,
+      lastError: null,
+      isConnected: true,
+      focusComposer: false,
+      onComposerFocused: vi.fn(),
+      hasProjectGoal: false,
+      loadingProject: false,
+      onOpenTour: vi.fn(),
+      repositories: [],
+      onSendPrompt: vi.fn(() => true),
+      onBtwRequested: vi.fn(),
+      onForkThread: vi.fn(),
+      onStartArena: vi.fn(),
+      onCancelTurn: vi.fn(),
+      modelHistory: { recentModels: [], catalog: {}, loading: {}, load: vi.fn() },
+      switchingModel: false,
+      onSwitchEngine: vi.fn(),
+      onResumeAutonomousLoop: vi.fn(),
+      onDismissError: vi.fn(),
+      onResolveElicitation: vi.fn(),
+    });
+    cleanupMount = mounted.dispose;
+
+    const scrollEl = findOne(
+      mounted.root,
+      (n) => typeof n.props["class"] === "string" && n.props["class"].includes("ap-history"),
+    ) as unknown as {
+      scrollHeight: number;
+      clientHeight: number;
+      scrollTop: number;
+      style: { overflowAnchor?: string; removeProperty: ReturnType<typeof vi.fn> };
+    };
+    const countRenderedTimelineNodes = () =>
+      collectNodes(
+        mounted.root,
+        (n) =>
+          typeof n.props["data-message-id"] === "string" ||
+          (typeof n.props["class"] === "string" && n.props["class"].includes("ap-tool")),
+      ).length;
+    Object.defineProperty(scrollEl, "scrollHeight", {
+      get: () => 400 + countRenderedTimelineNodes() * 200,
+      configurable: true,
+    });
+    scrollEl.clientHeight = 400;
+    scrollEl.scrollTop = 0;
+    scrollEl.style = { removeProperty: vi.fn() };
+    // Simulate user scrolled away from bottom (at top) so stickToBottom becomes false
+    const onScroll = (scrollEl as unknown as { props?: { onScroll?: () => void } }).props?.onScroll;
+    onScroll?.();
+
+    // Case 1: Tool-group boundary merge — prepend m-0 + tc-1 (same turn-1 as tc-2).
+    // groupCompletedSteps absorbs tc-2 into tc-1's group, so visibleIds changes from
+    // ["tc-2", "m-3"] (2 nodes) -> ["m-0", "tc-1", "m-3"] (3 nodes, +200px).
+    // Even though priorFirst ("tc-2") disappears from visibleIds, scrollTop MUST shift 0 -> 200!
+    const tc1 = makeToolCall("tc-1", thread.id, "turn-1", 1);
+    const m0 = makeMessage("m-0", thread.id, "turn-0", 0);
+    mounted.setProps({
+      items: { "m-0": m0, "tc-1": tc1, "tc-2": tc2, "m-3": m3 },
+      itemIds: ["m-0", "tc-1", "tc-2", "m-3"],
+      timelineVersion: 2,
+      hasMoreHistory: true,
+    });
+    await Promise.resolve();
+    expect(countRenderedTimelineNodes()).toBe(3);
+    expect(scrollEl.scrollTop).toBe(200);
+    expect(scrollEl.style.removeProperty).toHaveBeenCalledWith("overflow-anchor");
+
+    // Case 2: Pinned out-of-window streaming item remains at index 0 while older items insert AFTER it.
+    const threadPinned = makeThread("th-pinned-1", "proj-1");
+    const streamMsg = makeMessage("m-stream-5", threadPinned.id, "turn-5", 5, {
+      status: "streaming",
+      text: "still streaming",
+    });
+    const m80 = makeMessage("m-80", threadPinned.id, "turn-80", 80);
+    const m81 = makeMessage("m-81", threadPinned.id, "turn-81", 81);
+    mounted.setProps({
+      thread: threadPinned,
+      threads: { [threadPinned.id]: threadPinned },
+      items: { "m-stream-5": streamMsg, "m-80": m80, "m-81": m81 },
+      itemIds: ["m-stream-5", "m-80", "m-81"],
+      timelineVersion: 3,
+      hasMoreHistory: true,
+    });
+    await Promise.resolve();
+    scrollEl.scrollTop = 100;
+    onScroll?.();
+    scrollEl.style.removeProperty.mockClear();
+
+    // Older page m-30, m-31 inserts between m-stream-5 (ordinal 5) and m-80 (ordinal 80).
+    // Index 0 stays "m-stream-5", yet 2 nodes (+400px) are inserted above m-80 -> scrollTop shifts 100 -> 500!
+    const m30 = makeMessage("m-30", threadPinned.id, "turn-30", 30);
+    const m31 = makeMessage("m-31", threadPinned.id, "turn-31", 31);
+    mounted.setProps({
+      items: {
+        "m-stream-5": streamMsg,
+        "m-30": m30,
+        "m-31": m31,
+        "m-80": m80,
+        "m-81": m81,
+      },
+      itemIds: ["m-stream-5", "m-30", "m-31", "m-80", "m-81"],
+      timelineVersion: 4,
+      hasMoreHistory: false,
+    });
+    await Promise.resolve();
+    expect(countRenderedTimelineNodes()).toBe(5);
+    expect(scrollEl.scrollTop).toBe(500);
+    expect(scrollEl.style.removeProperty).toHaveBeenCalledWith("overflow-anchor");
   });
 });

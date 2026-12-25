@@ -475,6 +475,8 @@ export type ServerFrame =
       readonly timeline: readonly string[];
       readonly items: Readonly<Record<string, TimelineItem>>;
       readonly turns?: Readonly<Record<string, Turn>>;
+      readonly elicitations?: Readonly<Record<string, Elicitation>>;
+      readonly permissions?: Readonly<Record<string, Permission>>;
       readonly hasMore?: boolean;
       readonly oldestOrdinal?: number | null;
     }

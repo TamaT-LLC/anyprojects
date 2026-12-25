@@ -439,14 +439,28 @@ function isServerFrame(value: unknown): value is ServerFrame {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
   if (t === "threadHistory") {
-    const frame = value as { threadId?: unknown; timeline?: unknown; items?: unknown };
+    const frame = value as {
+      threadId?: unknown;
+      timeline?: unknown;
+      items?: unknown;
+      elicitations?: unknown;
+      permissions?: unknown;
+    };
     return (
       typeof obj.requestId === "string" &&
       typeof frame.threadId === "string" &&
       Array.isArray(frame.timeline) &&
       typeof frame.items === "object" &&
       frame.items !== null &&
-      !Array.isArray(frame.items)
+      !Array.isArray(frame.items) &&
+      (frame.elicitations === undefined ||
+        (typeof frame.elicitations === "object" &&
+          frame.elicitations !== null &&
+          !Array.isArray(frame.elicitations))) &&
+      (frame.permissions === undefined ||
+        (typeof frame.permissions === "object" &&
+          frame.permissions !== null &&
+          !Array.isArray(frame.permissions)))
     );
   }
   if (t === "timelinePage") {

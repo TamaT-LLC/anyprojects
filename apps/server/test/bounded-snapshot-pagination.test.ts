@@ -1123,5 +1123,69 @@ describe("Bounded workspace snapshots and cursor timeline pagination", () => {
     if (streamFrame.t !== "stream") throw new Error("Expected stream frame");
     expect(streamFrame.off).toBe(5);
     expect(streamFrame.text).toBe(" world");
+
+    // threadHistory also returns elicitations & permissions for hydrated turns on omitted-history archived workers
+    const archivedWorkerId = (
+      await queue.enqueueClientCommand("cmd-arch-worker", {
+        type: "CreateThread",
+        projectId: projId,
+        role: "worker",
+        title: "Archived Worker History",
+      })
+    ).events.find((e) => e.eventType === "ThreadCreated")?.aggregateId;
+    if (!archivedWorkerId) throw new Error("Expected archived worker");
+    seedTurnAndMessage(db, {
+      threadId: archivedWorkerId,
+      turnId: "turn-arch-w1",
+      msgId: "msg-arch-w1",
+      ordinal: 0,
+    });
+    db.writer
+      .prepare(
+        `INSERT INTO elicitations (
+           id, thread_id, turn_id, engine_generation, acp_request_id, tool_call_id,
+           source_kind, delivery, trust_level, subscription_id, message, requested_schema_json,
+           has_secret_field, has_freeform_field, auto_resolution_at, status, delivery_status,
+           response_action, response_content_json, created_at, resolved_at
+         ) VALUES ('elicit-arch-w1', ?, 'turn-arch-w1', 1, 'req-eaw-1', NULL, 'ask_user_question', 'sync', 'trusted', NULL, 'Worker Q?', '{"type":"object","properties":{}}', 0, 0, NULL, 'accepted', 'delivered', 'accept', '{"ok":true}', 1000, 1005)`,
+      )
+      .run(archivedWorkerId);
+    db.writer
+      .prepare(
+        `INSERT INTO permissions (
+           id, thread_id, turn_id, engine_generation, acp_request_id, tool_name,
+           tool_kind, input_summary, privileged, status, created_at, resolved_at
+         ) VALUES ('perm-arch-w1', ?, 'turn-arch-w1', 1, 'req-paw-1', 'bash', 'execute', 'pnpm lint', 0, 'approved', 1000, 1005)`,
+      )
+      .run(archivedWorkerId);
+    db.writer.prepare(`UPDATE threads SET status = 'archived' WHERE id = ?`).run(archivedWorkerId);
+
+    const directHistory = db.readThreadHistory(archivedWorkerId);
+    expect(directHistory?.elicitations["elicit-arch-w1"]).toMatchObject({
+      id: "elicit-arch-w1",
+      status: "accepted",
+    });
+    expect(directHistory?.permissions["perm-arch-w1"]).toMatchObject({
+      id: "perm-arch-w1",
+      status: "approved",
+    });
+
+    client.send({
+      t: "requestThreadHistory",
+      requestId: "req-arch-hist-1",
+      threadId: archivedWorkerId,
+    });
+    const histFrame = await client.waitFor(
+      (f) => f.t === "threadHistory" && f.requestId === "req-arch-hist-1",
+    );
+    if (histFrame.t !== "threadHistory") throw new Error("Expected threadHistory");
+    expect(histFrame.elicitations?.["elicit-arch-w1"]).toMatchObject({
+      id: "elicit-arch-w1",
+      status: "accepted",
+    });
+    expect(histFrame.permissions?.["perm-arch-w1"]).toMatchObject({
+      id: "perm-arch-w1",
+      status: "approved",
+    });
   });
 });
