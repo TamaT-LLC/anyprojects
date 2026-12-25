@@ -885,23 +885,143 @@ describe("Coordinator からの Routing 提案", () => {
     expect(h.project().slotRouteOverrides).toBeUndefined();
   });
 
+  const recommend = (h: Harness, id: string, slot: RoutingSlot = "implement") =>
+    h.run({
+      type: "RecordRoutingRecommendationDecision",
+      projectId: "p",
+      recommendation: {
+        id,
+        projectId: "p",
+        slot,
+        currentProfileId: "impl-codex-high",
+        recommendedProfileId: "impl-claude-high",
+        recommendedEngine: "claude",
+        recommendedFamily: "anthropic",
+        advantageScore: 0.2,
+      } as unknown as RoutingRecommendation,
+    });
+
+  const userPins: [string, (h: Harness) => Promise<unknown>][] = [
+    [
+      "提案の承認",
+      async (h) => {
+        const { payload } = await propose(h, [update("implement")]);
+        return resolve(h, payload["decisionId"], "apply");
+      },
+    ],
+    [
+      "Project Settings",
+      (h) =>
+        h.run({
+          type: "UpdateProjectSettings",
+          projectId: "p",
+          slotRouteOverrides: { implement: opus },
+        }),
+    ],
+    [
+      "旧形式の Project Settings",
+      (h) =>
+        h.run({
+          type: "UpdateProjectSettings",
+          projectId: "p",
+          slotProfileOverrides: { implement: "impl-codex-high" },
+        }),
+    ],
+  ];
+  it.each(userPins)("%sでユーザーが固定すると、先に出た推薦では上書きできない", async (_, pin) => {
+    const h = await setup();
+    await recommend(h, "same-slot");
+    await recommend(h, "other-slot", "review");
+    // 推薦の対象を sourceRefId だけに持つ Decision も同じ扱いにする。
+    await h.run({
+      type: "EscalateDecision",
+      projectId: "p",
+      decisionId: "ref-only",
+      coordinatorThreadId: "coord",
+      sourceRefId: "implement:impl-claude-high",
+      question: "Switch?",
+      options: [
+        { id: "apply", label: "Apply", riskLevel: "low" },
+        { id: "dismiss", label: "Dismiss", riskLevel: "low" },
+      ],
+      recommendedOptionId: "apply",
+      blockedThreadIds: [String((await h.spawn()).payload["workerThreadId"])],
+      reason: "routing_recommendation",
+    });
+    const find = (ref: string) => {
+      const found = h.db
+        .listDecisions({ projectId: "p" })
+        .find(({ sourceRefId }) => sourceRefId === ref);
+      if (!found) throw new Error(`${ref} not found`);
+      return found;
+    };
+    const stale = [find("same-slot"), find("implement:impl-claude-high")];
+    expect(stale.map(({ status }) => status)).toEqual(["pending", "pending"]);
+
+    await pin(h);
+    const pinned = h.project();
+    expect(pinned.slotRouteOverrides?.implement?.source).toBe("user");
+    for (const { id, sourceRefId } of stale) {
+      expect(find(String(sourceRefId)).status).toBe("superseded");
+      expect(h.queue.getState().decisions[id]?.status).toBe("superseded");
+      await expect(resolve(h, id, "apply")).rejects.toThrow();
+    }
+    expect(h.project()).toBe(pinned);
+    expect(find("other-slot").status).toBe("pending");
+  });
+
+  it("ユーザー以外の固定では推薦を残し、固定より前から残る推薦の適用は拒否する", async () => {
+    const h = await setup();
+    const { events } = await recommend(h, "kept");
+    const id = events[0]?.aggregateId;
+    const research = await propose(h, [update("implement")], { source: "research" });
+    await resolve(h, research.payload["decisionId"], "apply");
+    expect(h.queue.getState().decisions[String(id)]?.status).toBe("pending");
+
+    // 無効化の仕組みが入る前に保存された状態を再現する。
+    const pin = h.project().slotRouteOverrides?.implement as { source: SlotOverrideSource };
+    pin.source = "user";
+    await expect(resolve(h, id, "apply")).rejects.toThrow("pinned by the user");
+    expect(h.project().slotRouteOverrides?.implement?.source).toBe("user");
+    expect((await resolve(h, id, "dismiss")).events.map(({ eventType }) => eventType)).toEqual([
+      "DecisionResolved",
+    ]);
+  });
+
+  it("一括適用しても、経路が同じスロットの組み込み profileId と旧形式の写しを保つ", async () => {
+    const h = await setup();
+    const max: SlotRouteOverrideInput = { engine: "claude", effort: "max" };
+    await h.run({
+      type: "UpdateProjectSettings",
+      projectId: "p",
+      slotRouteOverrides: {
+        implement: { ...max, profileId: "impl-claude-max", source: "research" },
+      },
+    });
+    const before = h.project().slotRouteOverrides?.implement;
+    expect(before?.profileId).toBe("impl-claude-max");
+
+    const same = await propose(h, [update("implement", max), update("visual")], {
+      source: "research",
+    });
+    await resolve(h, same.payload["decisionId"], "apply");
+    expect(h.project().slotRouteOverrides?.implement).toEqual(before);
+    expect(h.project().slotRouteOverrides?.visual).toMatchObject(opus);
+    expect(h.project().slotProfileOverrides).toEqual({ implement: "impl-claude-max" });
+
+    // 由来と動作だけが変わる場合も custom: にはならない。
+    const strict = await propose(h, [update("implement", { ...max, onUnavailable: "strict" })]);
+    await resolve(h, strict.payload["decisionId"], "apply");
+    expect(h.project().slotRouteOverrides?.implement).toMatchObject({
+      profileId: "impl-claude-max",
+      source: "user",
+      onUnavailable: "strict",
+    });
+    expect(h.project().slotProfileOverrides).toEqual({ implement: "impl-claude-max" });
+  });
+
   it("推薦の計算後にユーザーが固定したスロットには承認カードを作らない", async () => {
     const h = await setup();
-    const recommend = (id: string) =>
-      h.run({
-        type: "RecordRoutingRecommendationDecision",
-        projectId: "p",
-        recommendation: {
-          id,
-          projectId: "p",
-          slot: "implement",
-          currentProfileId: "impl-codex-high",
-          recommendedProfileId: "impl-claude-high",
-          recommendedEngine: "claude",
-          recommendedFamily: "anthropic",
-          advantageScore: 0.2,
-        } as unknown as RoutingRecommendation,
-      });
     const pin = (source: SlotOverrideSource) =>
       h.run({
         type: "UpdateProjectSettings",
@@ -909,8 +1029,8 @@ describe("Coordinator からの Routing 提案", () => {
         slotRouteOverrides: { implement: { ...opus, source } },
       });
     await pin("user");
-    expect((await recommend("first")).events).toEqual([]);
+    expect((await recommend(h, "first")).events).toEqual([]);
     await pin("research");
-    expect((await recommend("second")).events).toHaveLength(1);
+    expect((await recommend(h, "second")).events).toHaveLength(1);
   });
 });

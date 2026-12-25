@@ -7,7 +7,7 @@ export const ANYPROJECTS_MCP_SERVER_VERSION = "0.3.1" as const;
 export type McpFlatScalarType = "string" | "number" | "integer" | "boolean";
 
 export interface McpToolPropertySchema {
-  readonly type: McpFlatScalarType | "array" | "object";
+  readonly type: McpFlatScalarType | "array" | "object" | readonly ["object", "null"];
   readonly description: string;
   readonly enum?: readonly (string | number)[];
   readonly items?:
@@ -18,7 +18,7 @@ export interface McpToolPropertySchema {
       };
   readonly minimum?: number;
   readonly maximum?: number;
-  /** `type: "object"` のときだけ指定する。 */
+  /** `type` が `"object"` を含むときだけ指定する。 */
   readonly properties?: Readonly<Record<string, McpToolPropertySchema>>;
   readonly required?: readonly string[];
   readonly additionalProperties?: false;
@@ -800,7 +800,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
                 description: "Routing slot to change.",
               },
               target: {
-                type: "object",
+                type: ["object", "null"],
                 description:
                   "Route to pin. Omit it or pass null to remove the pin and return to the preset.",
                 properties: {

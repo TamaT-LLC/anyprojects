@@ -739,12 +739,53 @@ export function routingUpdateOverrideSource(
   return source === "research" ? "research" : "user";
 }
 
-/** 変更案を `UpdateProjectSettings` と同じ形式へ変換する。 */
-export function routingUpdateToOverridesPatch(patch: RoutingUpdatePatch): SlotRouteOverridesPatch {
-  const source = routingUpdateOverrideSource(patch.source);
-  return Object.fromEntries(
-    patch.updates.map(({ slot, target }) => [slot, target && { ...target, source }]),
+function isSameRoute(profile: ExecutionProfile, target: SlotRouteOverrideInput): boolean {
+  return (
+    profile.engine === target.engine &&
+    profile.model === (target.model ?? null) &&
+    profile.effort === (target.effort ?? null)
   );
+}
+
+function isRoutingUpdateEntryNoop(
+  { slot, target }: RoutingUpdatePatchEntry,
+  source: SlotOverrideSource,
+  current: SlotOverrideInputs,
+): boolean {
+  const pin = resolveSlotPin(slot, current);
+  if (!target || !pin) return !target && !pin;
+  const routes = current.slotRouteOverrides;
+  const note = routes && Object.hasOwn(routes, slot) ? routes[slot]?.note : null;
+  return (
+    isSameRoute(pin.profile, target) &&
+    pin.onUnavailable === (target.onUnavailable ?? "fallback") &&
+    pin.source === source &&
+    (note ?? null) === (target.note ?? null)
+  );
+}
+
+/**
+ * 変更案を `UpdateProjectSettings` と同じ形式へ変換する。現在の固定と同じ行は含めない。
+ * 提案者は `profileId` を指定しないため、経路が同じなら現在の組み込み ID を引き継ぐ。
+ */
+export function routingUpdateToOverridesPatch(
+  patch: RoutingUpdatePatch,
+  current: SlotOverrideInputs,
+): SlotRouteOverridesPatch {
+  const source = routingUpdateOverrideSource(patch.source);
+  const out: Partial<Record<RoutingSlot, SlotRouteOverrideInput | null>> = {};
+  for (const entry of patch.updates) {
+    if (isRoutingUpdateEntryNoop(entry, source, current)) continue;
+    const { slot, target } = entry;
+    const profile = target && resolveSlotPin(slot, current)?.profile;
+    const profileId =
+      target?.profileId ??
+      (target && profile && isSameRoute(profile, target)
+        ? getOwnProfile(BUILTIN_EXECUTION_PROFILES, profile.id)?.id
+        : undefined);
+    out[slot] = target && { ...target, ...(profileId ? { profileId } : {}), source };
+  }
+  return out;
 }
 
 /** すべての更新が現在の固定と同じで、承認しても何も変わらないか。 */
@@ -753,20 +794,7 @@ export function isRoutingUpdateNoop(
   current: SlotOverrideInputs,
 ): boolean {
   const source = routingUpdateOverrideSource(patch.source);
-  return patch.updates.every(({ slot, target }) => {
-    const pin = resolveSlotPin(slot, current);
-    if (!target || !pin) return !target && !pin;
-    const routes = current.slotRouteOverrides;
-    const note = routes && Object.hasOwn(routes, slot) ? routes[slot]?.note : null;
-    return (
-      pin.profile.engine === target.engine &&
-      pin.profile.model === (target.model ?? null) &&
-      pin.profile.effort === (target.effort ?? null) &&
-      pin.onUnavailable === (target.onUnavailable ?? "fallback") &&
-      pin.source === source &&
-      (note ?? null) === (target.note ?? null)
-    );
-  });
+  return patch.updates.every((entry) => isRoutingUpdateEntryNoop(entry, source, current));
 }
 
 function stablePrioritizeEngine(

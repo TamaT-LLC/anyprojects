@@ -16,6 +16,7 @@ import {
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   type Decision,
+  type DecisionOption,
   type DomainEvent,
   type Elicitation,
   type ElicitationFormSchema,
@@ -158,6 +159,14 @@ import {
   buildRoutingUpdateProposalDecision,
   isRecommendationSuppressedByDecisions,
 } from "./routing-recommendations.js";
+
+function isApplyRoutingOption(option: DecisionOption): boolean {
+  return (
+    option.id === "apply" ||
+    option.action === "apply" ||
+    (option.action?.startsWith("apply:") ?? false)
+  );
+}
 
 export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
   "claude",
@@ -13432,6 +13441,24 @@ export function decide(
         createdAt: ctx.now,
         payload: { project: updatedProject },
       });
+      if (command.slotProfileOverrides !== undefined || command.slotRouteOverrides !== undefined) {
+        // 固定前に作った推薦を残すと、後から承認したときにユーザーの固定を上書きしてしまう。
+        for (const pending of Object.values(state.decisions)) {
+          if (
+            pending.projectId === project.id &&
+            pending.status === "pending" &&
+            pending.reason === "routing_recommendation" &&
+            pending.options.some((option) => {
+              const target =
+                isApplyRoutingOption(option) &&
+                extractRoutingRecommendationOverride(pending, option);
+              return target && resolveSlotPin(target.slot, updatedProject)?.source === "user";
+            })
+          ) {
+            emitInvalidateDecision(ctx, pending, "superseded", "superseded_by_user_pin", events);
+          }
+        }
+      }
       const limit = updatedProject.maxAutonomousTurns;
       const consecutive = state.autonomousTurnsSinceUserByProject[project.id] ?? 0;
       const paused = state.autonomousPausedByProject[project.id] ?? false;
@@ -15288,10 +15315,7 @@ export function decide(
             );
           }
           const isApplyRouting =
-            decision.reason === "routing_recommendation" &&
-            (command.optionId === "apply" ||
-              chosenOption.action === "apply" ||
-              (chosenOption.action?.startsWith("apply:") ?? false));
+            decision.reason === "routing_recommendation" && isApplyRoutingOption(chosenOption);
           if (isApplyRouting && decision.projectId !== null) {
             const targetOverride = extractRoutingRecommendationOverride(decision, chosenOption);
             if (!targetOverride) {
@@ -15301,6 +15325,16 @@ export function decide(
               );
             }
             const hostProject = state.projects[decision.projectId];
+            // 通常は固定した時点で推薦を無効にする。それより前から残る推薦もここで止める。
+            if (
+              hostProject &&
+              resolveSlotPin(targetOverride.slot, hostProject)?.source === "user"
+            ) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Slot ${targetOverride.slot} is pinned by the user; dismiss this recommendation or change the pin in Project Settings.`,
+              );
+            }
             if (hostProject) {
               const postDec = applyEventsToState(state, events);
               const subRes = decide(
@@ -15331,12 +15365,16 @@ export function decide(
                 `Decision ${decision.id} has no valid routing patch${parsed.ok ? "" : `: ${parsed.error}`}`,
               );
             }
+            const hostProject = state.projects[decision.projectId];
+            if (!hostProject) {
+              throw new OrchestratorError("NOT_FOUND", `Project ${decision.projectId} not found`);
+            }
             const applied = decide(
               applyEventsToState(state, events),
               {
                 type: "UpdateProjectSettings",
                 projectId: decision.projectId,
-                slotRouteOverrides: routingUpdateToOverridesPatch(parsed.value),
+                slotRouteOverrides: routingUpdateToOverridesPatch(parsed.value, hostProject),
               },
               ctx,
             );

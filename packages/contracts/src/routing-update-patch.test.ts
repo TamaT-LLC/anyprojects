@@ -131,13 +131,70 @@ describe("変更案の変換と比較", () => {
       { slot: "visual", target: opus },
       { slot: "review", target: null },
     ];
-    expect(routingUpdateToOverridesPatch(value(patch({ updates })))).toEqual({
+    const current = { slotRouteOverrides: { review: pinned } };
+    expect(routingUpdateToOverridesPatch(value(patch({ updates })), current)).toEqual({
       visual: { ...opus, source: "user" },
       review: null,
     });
     expect(
-      routingUpdateToOverridesPatch(value(patch({ source: "research", updates }))).visual?.source,
+      routingUpdateToOverridesPatch(value(patch({ source: "research", updates })), current).visual
+        ?.source,
     ).toBe("research");
+  });
+
+  it("現在と同じ行は適用対象から除く", () => {
+    const updates = [
+      { slot: "visual", target: opus },
+      { slot: "review", target: opus },
+      { slot: "explore", target: null },
+    ];
+    expect(
+      routingUpdateToOverridesPatch(value(patch({ updates })), {
+        slotRouteOverrides: { visual: pinned },
+      }),
+    ).toEqual({ review: { ...opus, source: "user" } });
+  });
+
+  it("経路が同じなら組み込みの profileId を引き継ぎ、経路が変われば引き継がない", () => {
+    const max = { engine: "claude", model: null, effort: "max" } as const;
+    const routes = {
+      slotRouteOverrides: {
+        implement: {
+          ...max,
+          profileId: "impl-claude-max",
+          source: "research",
+          onUnavailable: "fallback",
+          updatedAt: 1,
+        },
+      },
+    } as const;
+    const convert = (target: Record<string, unknown>, current: typeof routes | object = routes) =>
+      routingUpdateToOverridesPatch(
+        value(patch({ updates: [{ slot: "implement", target }] })),
+        current,
+      ).implement;
+    // 由来、利用できないときの動作、メモだけが変わる場合。
+    for (const change of [{}, { onUnavailable: "strict" }, { note: "UI" }]) {
+      expect(convert({ engine: "claude", effort: "max", ...change })).toMatchObject({
+        profileId: "impl-claude-max",
+        source: "user",
+        ...change,
+      });
+    }
+    // 旧形式だけに残る固定も対象にする。
+    expect(
+      convert(
+        { engine: "claude", effort: "max" },
+        {
+          slotProfileOverrides: { implement: "impl-claude-max" },
+        },
+      ),
+    ).toMatchObject({ profileId: "impl-claude-max" });
+    expect(convert({ engine: "claude", effort: "high" })).not.toHaveProperty("profileId");
+    expect(convert(opus, { slotRouteOverrides: { implement: pinned } })).toBeUndefined();
+    expect(
+      convert({ ...opus, note: "UI" }, { slotRouteOverrides: { implement: pinned } }),
+    ).not.toHaveProperty("profileId");
   });
 
   it("すべて現在と同じときだけ変更なしと判定する", () => {
