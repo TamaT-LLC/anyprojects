@@ -1292,6 +1292,11 @@ describe("WorkspaceWsClient", () => {
         }
         sockets.at(-1)?.simulateOpen();
       };
+      const subscribeFrame = () => {
+        const frame = sockets.at(-1)?.sent.find((sent) => sent.t === "subscribe");
+        if (frame?.t !== "subscribe") throw new Error("購読フレームなし");
+        return frame;
+      };
       try {
         sockets[0]?.simulateOpen();
         sockets[0]?.simulateMessage(snapshot());
@@ -1299,7 +1304,11 @@ describe("WorkspaceWsClient", () => {
           client.beginDaemonDrain();
           const sent = client.sendPrompt({ projectId: "p", threadId: "c", text: "hello" });
           expect(Object.keys(store.state.pendingCommands)).toHaveLength(2);
-          drop();
+          // snapshot を受け取る前に再び切れても、全量の要求を続ける。
+          for (let i = 0; i < 2; i++) {
+            drop();
+            expect(subscribeFrame().lastSeq).toBeUndefined();
+          }
           expect(store.state.pendingCommands).toEqual({});
           // 到達が分かるまではメッセージを残し、失敗とも表示しない。
           expect(store.state.items[sent.userMessageId]).toBeDefined();
@@ -1309,6 +1318,9 @@ describe("WorkspaceWsClient", () => {
           expect(!!store.state.items[sent.userMessageId]).toBe(delivered);
           expect(store.state.lastError?.code).toBe(delivered ? undefined : "CONNECTION_LOST");
           expect(sockets.at(-1)?.sent.some((frame) => frame.t === "command")).toBe(false);
+          // 解放対象のない切断は、従来どおり差分で追いつく。
+          drop();
+          expect(subscribeFrame()).toMatchObject({ epoch: "same", lastSeq: 1 });
         }
       } finally {
         client.dispose();
@@ -1531,6 +1543,9 @@ describe("WorkspaceWsClient", () => {
       "CancelTurn",
       "SwitchEngine",
     ]);
+
+    // 応答待ちの送信が残ると全量を要求するため、通常の再接続として確定させておく。
+    ws1.simulateMessage({ t: "command.ack", commandId: promptRes.commandId, ok: true, seq: 3 });
 
     // Disconnect triggers exponential backoff reconnect and resubscribes with epoch/lastSeq
     ws1.simulateClose();

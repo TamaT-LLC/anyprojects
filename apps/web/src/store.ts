@@ -104,6 +104,7 @@ export type OnDeltaResult =
 export interface PendingCommandEntry {
   readonly commandId: string;
   readonly type: string;
+  readonly projectId?: string;
   readonly threadId?: string;
   readonly userMessageId?: string;
 }
@@ -259,6 +260,7 @@ export interface WorkspaceStoreEnv {
 export interface OptimisticUserMessageInput {
   readonly attachments?: readonly import("@anyprojects/contracts").PromptAttachment[];
   readonly commandId: string;
+  readonly projectId?: string;
   readonly threadId: string;
   readonly turnId: string;
   readonly userMessageId: string;
@@ -1555,6 +1557,9 @@ export function createWorkspaceStore(
   }
 
   function removeOptimisticCommandForMessage(messageId: string): void {
+    for (const prompt of disconnectedPrompts.values()) {
+      if (prompt.userMessageId === messageId) disconnectedPrompts.delete(prompt.commandId);
+    }
     let matchingCmdIds: string[] | null = null;
     for (const cmdId of Object.keys(state.pendingCommands)) {
       const entry = state.pendingCommands[cmdId];
@@ -2457,13 +2462,16 @@ export function createWorkspaceStore(
 
     let undeliveredPrompt: PendingCommandEntry | null = null;
     for (const prompt of disconnectedPrompts.values()) {
-      const { threadId, userMessageId } = prompt;
-      if (threadId && nextThreads[threadId] && !nextOmittedHistoryThreads[threadId]) {
+      const { projectId, threadId, userMessageId } = prompt;
+      // 別プロジェクトのスナップショットでは到達を判定できないため、保留する。
+      if (!threadId || (projectId && projectId !== snap.projectId)) continue;
+      if (!nextThreads[threadId]) {
+        if (projectId) disconnectedPrompts.delete(prompt.commandId);
+      } else if (!nextOmittedHistoryThreads[threadId]) {
         disconnectedPrompts.delete(prompt.commandId);
         if (userMessageId && !nextItems[userMessageId]) undeliveredPrompt = prompt;
       }
     }
-    if (isEpochReset) disconnectedPrompts.clear();
 
     const settledCommandIds: string[] = [];
     // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
@@ -2472,7 +2480,9 @@ export function createWorkspaceStore(
         if (
           (pending.type === "SendPrompt" &&
             ((pending.userMessageId && nextItems[pending.userMessageId]) ||
-              (pending.threadId && !nextThreads[pending.threadId]))) ||
+              (pending.threadId &&
+                !nextThreads[pending.threadId] &&
+                (!pending.projectId || pending.projectId === snap.projectId)))) ||
           (pending.type === "BeginDaemonDrain" &&
             nextDaemonStatus &&
             !canDaemonAcceptNewTurns(nextDaemonStatus.phase))
@@ -3159,6 +3169,7 @@ export function createWorkspaceStore(
       setState("pendingCommands", input.commandId, {
         commandId: input.commandId,
         type: "SendPrompt",
+        projectId: input.projectId ?? state.projectId,
         threadId: input.threadId,
         userMessageId: input.userMessageId,
       });
@@ -3166,11 +3177,11 @@ export function createWorkspaceStore(
   }
 
   // 旧接続の応答は届かないためロックだけを外す。送信の到達は次のスナップショットで判定する。
-  function releaseDisconnectedCommands(): void {
+  function releaseDisconnectedCommands(): boolean {
     const released = Object.values(state.pendingCommands).filter(
       (entry) => entry.type === "SendPrompt" || entry.type === "BeginDaemonDrain",
     );
-    if (released.length === 0) return;
+    if (released.length === 0) return false;
     for (const entry of released) {
       if (entry.type === "SendPrompt") disconnectedPrompts.set(entry.commandId, { ...entry });
     }
@@ -3180,6 +3191,7 @@ export function createWorkspaceStore(
         for (const entry of released) delete draft[entry.commandId];
       }),
     );
+    return true;
   }
 
   function trackPendingCommand(entry: PendingCommandEntry): void {
@@ -3349,6 +3361,7 @@ export function createWorkspaceStore(
 
   function dispose(): void {
     guideListeners.clear();
+    disconnectedPrompts.clear();
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
     globalThis.clearTimeout(trashExpiryTimer);
