@@ -3388,7 +3388,6 @@ export class MainDb {
 
     const arenas: Record<string, ArenaGroup> = {};
     const activeArenaWorkerIds = new Set<string>();
-    const referencedOmittedTurnThreadIds = new Set<string>();
     if (!isUnregisteredScope) {
       for (const arena of this.listArenas(projectId || undefined)) {
         if (isHidden(arena)) continue;
@@ -3397,8 +3396,6 @@ export class MainDb {
           for (const wid of arena.workerThreadIds) {
             activeArenaWorkerIds.add(wid);
           }
-        } else if (arena.status === "adopted" && arena.winnerThreadId) {
-          referencedOmittedTurnThreadIds.add(arena.winnerThreadId);
         }
       }
     }
@@ -3407,9 +3404,6 @@ export class MainDb {
     if (!isUnregisteredScope) {
       for (const task of this.listTasks(projectId || undefined)) {
         tasks[task.id] = task;
-        if (task.status === "merged" && task.assignedThreadId) {
-          referencedOmittedTurnThreadIds.add(task.assignedThreadId);
-        }
       }
     }
 
@@ -3636,19 +3630,8 @@ export class MainDb {
       const latestTurnStmt = this.prepareRead(
         `SELECT * FROM turns WHERE thread_id = ? ORDER BY COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC LIMIT 1`,
       );
-      const latestTurnThreadIds = new Set<string>(hydratedThreadIds);
-      for (const wid of activeArenaWorkerIds) {
-        if (Object.hasOwn(threads, wid)) {
-          latestTurnThreadIds.add(wid);
-        }
-      }
-      for (const tid of referencedOmittedTurnThreadIds) {
-        if (Object.hasOwn(threads, tid)) {
-          latestTurnThreadIds.add(tid);
-        }
-      }
       const latestTurnByThread = new Map<string, Turn>();
-      for (const tid of latestTurnThreadIds) {
+      for (const tid in threads) {
         const row = latestTurnStmt.get(tid) as RawTurnRow | undefined;
         if (row) {
           const turn = mapTurn(row);

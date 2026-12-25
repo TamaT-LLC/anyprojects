@@ -655,9 +655,15 @@ describe("Web store & WS client bounded timeline pagination", () => {
       t: "threadHistory",
       requestId: "req-th-1",
       threadId: "th-arch",
-      timeline: ["m-arch-1"],
-      items: { "m-arch-1": makeMessage("m-arch-1", "th-arch", "turn-arch-1", 1) },
-      turns: { "turn-arch-1": makeTurn("turn-arch-1", "th-arch", 1000) },
+      timeline: ["m-arch-1", "m-arch-2"],
+      items: {
+        "m-arch-1": makeMessage("m-arch-1", "th-arch", "turn-arch-1", 1),
+        "m-arch-2": makeMessage("m-arch-2", "th-arch", "turn-arch-2", 2),
+      },
+      turns: {
+        "turn-arch-1": makeTurn("turn-arch-1", "th-arch", 1000),
+        "turn-arch-2": { ...makeTurn("turn-arch-2", "th-arch", 2500), status: "failed" },
+      },
       elicitations: {
         [liveElicit.id]: { ...liveElicit, status: "declined" },
         [archivedElicit.id]: archivedElicit,
@@ -670,7 +676,52 @@ describe("Web store & WS client bounded timeline pagination", () => {
     expect(store.state.elicitations[liveElicit.id]?.status).toBe("pending");
     expect(store.state.elicitations[archivedElicit.id]?.status).toBe("accepted");
     expect(store.state.permissions[archivedPerm.id]?.status).toBe("approved");
-    expect(store.state.timeline["th-arch"]).toEqual(["m-arch-1"]);
+    expect(store.state.timeline["th-arch"]).toEqual(["m-arch-1", "m-arch-2"]);
+    // latestTurnIdByThread updates to the newest turn (max startedAt) on threadHistory hydration
+    expect(store.state.latestTurnIdByThread["th-arch"]).toBe("turn-arch-2");
+
+    // When an older turn was already recorded as latest, onThreadHistory advances to a newer turn
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 2,
+      state: makeSnapshot({
+        threads: {
+          "th-1": makeThread("th-1"),
+          "th-arch": { ...makeThread("th-arch"), role: "worker", status: "archived" },
+        },
+        turns: {
+          "turn-2": makeTurn("turn-2", "th-1", 2000),
+          "turn-arch-0": makeTurn("turn-arch-0", "th-arch", 500),
+        },
+        omittedHistoryThreadIds: ["th-arch"],
+      }),
+    });
+    expect(store.state.latestTurnIdByThread["th-arch"]).toBe("turn-arch-0");
+    store.onThreadHistory({
+      t: "threadHistory",
+      requestId: "req-th-2",
+      threadId: "th-arch",
+      timeline: ["m-arch-2"],
+      items: { "m-arch-2": makeMessage("m-arch-2", "th-arch", "turn-arch-2", 2) },
+      turns: { "turn-arch-2": makeTurn("turn-arch-2", "th-arch", 2500) },
+      hasMore: false,
+      oldestOrdinal: 2,
+    });
+    expect(store.state.latestTurnIdByThread["th-arch"]).toBe("turn-arch-2");
+
+    // When a newer turn is already recorded as latest, onThreadHistory does NOT regress it
+    store.onThreadHistory({
+      t: "threadHistory",
+      requestId: "req-th-3",
+      threadId: "th-arch",
+      timeline: ["m-arch-1"],
+      items: { "m-arch-1": makeMessage("m-arch-1", "th-arch", "turn-arch-1", 1) },
+      turns: { "turn-arch-1": makeTurn("turn-arch-1", "th-arch", 1000) },
+      hasMore: false,
+      oldestOrdinal: 1,
+    });
+    expect(store.state.latestTurnIdByThread["th-arch"]).toBe("turn-arch-2");
     store.dispose();
   });
 

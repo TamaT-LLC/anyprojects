@@ -1339,9 +1339,18 @@ describe("Bounded workspace snapshots and cursor timeline pagination", () => {
     if (!archivedWorkerId) throw new Error("Expected archived worker");
     seedTurnAndMessage(db, {
       threadId: archivedWorkerId,
+      turnId: "turn-plain-arch-older",
+      msgId: "msg-plain-arch-older",
+      ordinal: 0,
+      startedAt: 1000,
+    });
+    seedTurnAndMessage(db, {
+      threadId: archivedWorkerId,
       turnId: "turn-plain-arch",
       msgId: "msg-plain-arch",
-      ordinal: 0,
+      ordinal: 1,
+      turnStatus: "failed",
+      startedAt: 2000,
     });
     db.writer.prepare(`UPDATE threads SET status = 'archived' WHERE id = ?`).run(archivedWorkerId);
 
@@ -1386,8 +1395,16 @@ describe("Bounded workspace snapshots and cursor timeline pagination", () => {
     }).state;
     // Tie-breaker picks the higher rowid ('turn-tie-second')
     expect(compactSnap.turns["turn-tie-second"]).toBeDefined();
-    // Unreferenced omitted archived worker turn is NOT queried/included
-    expect(compactSnap.turns["turn-plain-arch"]).toBeUndefined();
+    // Omitted archived worker retains its latest turn (e.g. failed/interrupted status) via index seek,
+    // while its timeline/items and older turns stay omitted.
+    expect(compactSnap.omittedHistoryThreadIds).toContain(archivedWorkerId);
+    expect(compactSnap.timeline[archivedWorkerId]).toEqual([]);
+    expect(compactSnap.items["msg-plain-arch"]).toBeUndefined();
+    expect(compactSnap.turns["turn-plain-arch"]).toMatchObject({
+      id: "turn-plain-arch",
+      status: "failed",
+    });
+    expect(compactSnap.turns["turn-plain-arch-older"]).toBeUndefined();
     // Single older user message is found via covering partial index without hasMoreUserMessages
     expect(compactSnap.timelinePagination?.[coordId]?.olderUserMessageIds).toEqual([
       "msg-only-user",

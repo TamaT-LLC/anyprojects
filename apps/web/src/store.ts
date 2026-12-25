@@ -3059,6 +3059,21 @@ export function createWorkspaceStore(
             }
           }),
         );
+        let latest: Turn | undefined;
+        for (const turn of Object.values(frame.turns)) {
+          if (turn.threadId === tid && (!latest || turn.startedAt > latest.startedAt)) {
+            latest = turn;
+          }
+        }
+        if (latest) {
+          const existingId = state.latestTurnIdByThread[tid];
+          const existingTurn = existingId ? state.turns[existingId] : undefined;
+          if (!existingTurn || latest.startedAt > existingTurn.startedAt) {
+            if (existingId !== latest.id) {
+              setState("latestTurnIdByThread", tid, latest.id);
+            }
+          }
+        }
       }
       if (frame.elicitations && Object.keys(frame.elicitations).length > 0) {
         setState(
