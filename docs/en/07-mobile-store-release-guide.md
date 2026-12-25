@@ -40,7 +40,7 @@ Enable Push Notifications and Time Sensitive Notifications for the explicit Appl
 
 Install Xcode and CocoaPods, then run `pnpm build:ios --sync-only`. Minimum deployment is iOS 15.5. Compile unsigned with `pnpm build:ios` for devices or `pnpm build:ios --simulator` for Simulator. The initial version is 0.1.0 (1). Increment the build number for subsequent uploads.
 
-`build-ios` runs on the GitHub-hosted `xcode-27` runner. It selects the latest stable Xcode installed on the runner and logs the Xcode and iOS SDK versions. If either is older than 27, the job fails before archiving. App Store Connect requires builds with the iOS 27 SDK or later starting April 2027 (ITMS-90725). Check the archive’s Privacy Report against [PrivacyInfo.xcprivacy](../../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy), SDK declarations, actual data collection and API use.
+`build-ios` and `upload-ios-testflight` run on the GitHub-hosted `xcode-27` runner. `build-ios` selects the latest stable Xcode installed on the runner and logs the Xcode and iOS SDK versions. If no stable Xcode is found or either version is older than 27, the job fails before archiving. App Store Connect requires builds with the iOS 27 SDK or later starting April 2027 (ITMS-90725). Check the archive’s Privacy Report against [PrivacyInfo.xcprivacy](../../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy), SDK declarations, actual data collection and API use.
 
 ### Signing secrets
 
@@ -49,6 +49,8 @@ Set GitHub Actions secrets `IOS_CERTIFICATE_BASE64` (p12), `IOS_CERTIFICATE_PASS
 ### Automatic TestFlight upload
 
 `upload-ios-testflight` requires a signed IPA exported with `IOS_EXPORT_METHOD=app-store-connect` and all three secrets `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`. Non-draft runs (`force_draft=false`) upload automatically. Draft runs upload only when you select `upload_testflight=true` during manual dispatch.
+
+If the `altool` output does not contain `UPLOAD SUCCEEDED`, the job treats the upload as failed even when the exit code is 0.
 
 The independent `publish-release` job can publish a GitHub Release even if the upload fails. A later change to draft status due to macOS notarization does not affect the TestFlight decision.
 
