@@ -1,13 +1,15 @@
 import {
-  type AdvertisedModels,
   ALL_ENGINE_IDS,
   ALL_ROUTING_SLOTS,
+  advertisedModelsFromCatalog,
   BUILTIN_EXECUTION_PROFILES,
   type EngineId,
   type ExecutionProfile,
+  MAX_SLOT_OVERRIDE_EFFORT_LENGTH,
   MAX_SLOT_OVERRIDE_MODEL_LENGTH,
   type ModelCatalog,
   type Project,
+  parseSlotRouteOverrideInput,
   previewProjectRoutingSlots,
   type RoutingSlot,
   resolveSlotPin,
@@ -48,16 +50,7 @@ export function createSlotModelCatalog(history: () => ModelHistory | undefined) 
         setPending((prev) => prev.filter((id) => id !== engine));
       });
   };
-  // 取得に失敗した一覧や空の一覧では、提供されていないと判定しない。
-  const advertised = createMemo<AdvertisedModels>(() => {
-    const out: Partial<Record<EngineId, readonly string[]>> = {};
-    for (const engine of ALL_ENGINE_IDS) {
-      const group = catalog()[engine];
-      if (group && !group.fetchFailed && group.models.length > 0)
-        out[engine] = group.models.map(({ id }) => id);
-    }
-    return out;
-  });
+  const advertised = createMemo(() => advertisedModelsFromCatalog(catalog()));
   return { catalog, pending, load, advertised };
 }
 
@@ -151,10 +144,33 @@ function SlotRouteForm(props: {
     model: model(),
     effort: embeddedEffort() ? null : draft().effort,
   });
-  const valid = () => !draft().customModel || (model() !== null && !model()?.startsWith("-"));
   const changed = () =>
     !props.pinned || !sameRoute(route(), initial) || draft().onUnavailable !== initialPolicy;
-  const canSave = () => props.editable && valid() && changed();
+  const input = (): SlotRouteOverrideInput => {
+    const next = route();
+    const unchanged = sameRoute(next, initial);
+    return {
+      ...(unchanged && Object.hasOwn(BUILTIN_EXECUTION_PROFILES, initial.id)
+        ? { profileId: initial.id }
+        : {}),
+      ...next,
+      source: "user",
+      onUnavailable: draft().onUnavailable,
+      ...(unchanged && props.note ? { note: props.note } : {}),
+    };
+  };
+  // サーバーと同じ検証を項目ごとに行い、直すべき項目を示す。
+  const modelInvalid = createMemo(
+    () => !parseSlotRouteOverrideInput({ engine: engine(), model: model() }).ok,
+  );
+  const effortInvalid = createMemo(
+    () => !parseSlotRouteOverrideInput({ engine: engine(), effort: route().effort }).ok,
+  );
+  const canSave = () =>
+    props.editable &&
+    changed() &&
+    !(draft().customModel && model() === null) &&
+    parseSlotRouteOverrideInput(input()).ok;
 
   const keepEffort = (target: EngineId, id: string | null) => {
     const current = draft().effort;
@@ -185,18 +201,7 @@ function SlotRouteForm(props: {
     }));
   };
   const save = () => {
-    if (!canSave()) return;
-    const next = route();
-    const unchanged = sameRoute(next, initial);
-    props.onSave({
-      ...(unchanged && Object.hasOwn(BUILTIN_EXECUTION_PROFILES, initial.id)
-        ? { profileId: initial.id }
-        : {}),
-      ...next,
-      source: "user",
-      onUnavailable: draft().onUnavailable,
-      ...(unchanged && props.note ? { note: props.note } : {}),
-    });
+    if (canSave()) props.onSave(input());
   };
 
   return (
@@ -233,6 +238,8 @@ function SlotRouteForm(props: {
             data-slot-route-effort={props.slot}
             value={embeddedEffort() ? "" : (draft().effort ?? "")}
             disabled={!props.editable || embeddedEffort()}
+            aria-invalid={effortInvalid()}
+            aria-describedby={effortInvalid() ? fieldId("effort-error") : undefined}
             onChange={(ev) => {
               const effort = ev.currentTarget.value || null;
               setDraft((prev) => ({ ...prev, effort }));
@@ -258,6 +265,10 @@ function SlotRouteForm(props: {
             data-slot-route-model={props.slot}
             value={draft().customModel ? CUSTOM_MODEL : (draft().model ?? "")}
             disabled={!props.editable}
+            aria-invalid={!draft().customModel && modelInvalid()}
+            aria-describedby={
+              !draft().customModel && modelInvalid() ? fieldId("model-error") : undefined
+            }
             onChange={(ev) => chooseModel(ev.currentTarget.value)}
             class={SELECT_CLASS}
           >
@@ -284,7 +295,8 @@ function SlotRouteForm(props: {
               maxlength={MAX_SLOT_OVERRIDE_MODEL_LENGTH}
               value={draft().model ?? ""}
               disabled={!props.editable}
-              aria-invalid={!valid()}
+              aria-invalid={modelInvalid()}
+              aria-describedby={modelInvalid() ? fieldId("model-error") : undefined}
               onInput={(ev) => {
                 const next = ev.currentTarget.value;
                 setDraft((prev) => ({ ...prev, model: next }));
@@ -311,6 +323,32 @@ function SlotRouteForm(props: {
           </select>
         </label>
       </div>
+      <Show when={modelInvalid()}>
+        <p
+          id={fieldId("model-error")}
+          role="alert"
+          data-slot-route-error="model"
+          class="text-[10.5px] text-amber-300"
+        >
+          {tr(
+            "This model ID cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
+            { p0: MAX_SLOT_OVERRIDE_MODEL_LENGTH },
+          )}
+        </p>
+      </Show>
+      <Show when={effortInvalid()}>
+        <p
+          id={fieldId("effort-error")}
+          role="alert"
+          data-slot-route-error="effort"
+          class="text-[10.5px] text-amber-300"
+        >
+          {tr(
+            "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
+            { p0: MAX_SLOT_OVERRIDE_EFFORT_LENGTH },
+          )}
+        </p>
+      </Show>
       <Show when={loading() || failed()}>
         <p role="status" class="text-[10.5px] text-zinc-400">
           <Show when={!loading()} fallback={tr("Loading models…")}>

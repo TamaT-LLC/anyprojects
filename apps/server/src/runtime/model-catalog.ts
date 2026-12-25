@@ -2,12 +2,13 @@ import { open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCliUsageCommand } from "@anyprojects/acp-adapters";
-import type {
-  AdvertisedModels,
-  EngineId,
-  EngineModels,
-  ModelCatalog,
-  ModelOption,
+import {
+  type AdvertisedModels,
+  advertisedModelsFromCatalog,
+  type EngineId,
+  type EngineModels,
+  type ModelCatalog,
+  type ModelOption,
 } from "@anyprojects/contracts";
 import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
 
@@ -269,6 +270,10 @@ export function withSessionModels(
       models: mergedModels,
       ...(defaultModel || base[engine]?.defaultModel === null ? { defaultModel } : {}),
       ...(!mergedModels.length && base[engine]?.fetchFailed ? { fetchFailed: true } : {}),
+      // 会話が提示した候補は、経路判定に使う一覧とは一致しない。
+      ...(!models.length && base[engine]?.routingAuthoritative
+        ? { routingAuthoritative: true }
+        : {}),
       ...(efforts.length ? { efforts } : {}),
     },
   };
@@ -424,21 +429,34 @@ export function createModelCatalog(
     if (!forceRefresh && cached && cached.key === key && cached.expires > now)
       return Promise.resolve(cached.result);
     const previous = cached?.key === key ? cached?.result : undefined;
-    if (cached) cache.delete(engine);
+    // 同じ世代の再取得中は、直近の確定済み一覧を経路判定用に残す。
+    if (cached && cached.key !== key) cache.delete(engine);
     let cacheable = true;
+    // Codex のローカル一覧だけで作った候補は、CLI で確認できるまで表示にだけ使う。
+    let complete = true;
+    const settle = (expires: number, result?: ModelCatalog) => {
+      if (generation.get(engine) !== key) return;
+      if (result) cache.set(engine, { key, expires, result });
+      else cache.delete(engine);
+    };
 
     const pending = (async (): Promise<EngineModels> => {
       if (load === undefined && engine === "codex") {
         const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
         const cachedModels = await readCodexCacheFile(join(home, "models_cache.json"));
         if (cachedModels.length > 0) {
-          if (!binary && !forceRefresh) return { models: cachedModels };
+          if (!binary && !forceRefresh) {
+            complete = false;
+            return { models: cachedModels };
+          }
           if (isEngineBusy?.(engine)) {
+            if (previous) throw new BusyCliDeferredError();
             cacheable = false;
             return { models: cachedModels };
           }
           // ローカルキャッシュには旧版由来の候補やアカウント固有の候補が混在する。
           const fresh = await readCliModels(engine, runCli, binary);
+          complete = !fresh.fetchFailed;
           const merged = new Map(fresh.models.map((model) => [model.id, model]));
           for (const model of cachedModels) if (!merged.has(model.id)) merged.set(model.id, model);
           return { models: [...merged.values()].slice(0, LIMIT) };
@@ -451,33 +469,33 @@ export function createModelCatalog(
     })()
       .then(
         async (group) => {
+          const defaults =
+            engine === "codex" ? { defaultModel: await readConfiguredModel(engine) } : {};
+          const reusable = cacheable && group.models.length > 0 && !group.fetchFailed;
+          // 上限まで埋まった一覧は途中で切れている可能性があるため、経路判定には使わない。
+          const routingAuthoritative =
+            reusable && complete && group.models.length < LIMIT && generation.get(engine) === key;
           const result: ModelCatalog = {
-            [engine]:
-              engine === "codex"
-                ? { ...group, defaultModel: await readConfiguredModel(engine) }
-                : group,
+            [engine]: {
+              ...group,
+              ...defaults,
+              ...(routingAuthoritative ? { routingAuthoritative } : {}),
+            },
           };
-          if (
-            cacheable &&
-            generation.get(engine) === key &&
-            group.models.length &&
-            !group.fetchFailed
-          ) {
-            cache.set(engine, { key, expires: Date.now() + ttlMs, result });
-          }
+          settle(Date.now() + ttlMs, reusable ? result : undefined);
           return result;
         },
         async (err) => {
           if (err instanceof BusyCliDeferredError) {
             if (previous) {
-              if (generation.get(engine) === key)
-                cache.set(engine, { key, expires: 0, result: previous });
+              settle(0, previous);
               return previous;
             }
             if (engine === "codex")
               return { codex: { models: [], defaultModel: await readConfiguredModel(engine) } };
             return { [engine]: { models: [] } };
           }
+          settle(0);
           throw err;
         },
       )
@@ -494,16 +512,16 @@ export function createModelCatalog(
   };
   return Object.assign(loadCatalog, {
     /**
-     * 最後に取得できた一覧を同期的に返す。取得は始めず、期限切れでも直近の結果を使う。
-     * 上限まで埋まった一覧は途中で切れている可能性があるため含めない。
+     * 経路判定に使う一覧を同期的に返す。取得は始めず、期限切れや再取得中でも直近の結果を使う。
+     * 再取得に失敗したとき、または CLI の世代が変わったときは未取得として扱う。
      */
     getCachedAdvertisedModels(): AdvertisedModels {
-      const out: Partial<Record<EngineId, readonly string[]>> = {};
-      for (const [engine, { result }] of cache) {
-        const models = result[engine]?.models ?? [];
-        if (models.length > 0 && models.length < LIMIT) out[engine] = models.map(({ id }) => id);
+      const current: Partial<Record<EngineId, EngineModels>> = {};
+      for (const [engine, { key, result }] of cache) {
+        const group = result[engine];
+        if (group && generation.get(engine) === key) current[engine] = group;
       }
-      return out;
+      return advertisedModelsFromCatalog(current);
     },
   });
 }

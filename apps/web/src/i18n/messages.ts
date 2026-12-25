@@ -2363,6 +2363,10 @@ export const en = {
     "Preset default · independent family enforced at spawn",
   "Preset default · independent review optional": "Preset default · independent review optional",
   "Fallback ({p0}: {p1})": "Fallback ({p0}: {p1})",
+  "This model ID cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
+    "This model ID cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
+  "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
+    "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
@@ -4743,4 +4747,8 @@ export const ja = {
     "プリセットの既定・起動時に別のモデル系統を割り当て",
   "Preset default · independent review optional": "プリセットの既定・独立レビューは任意",
   "Fallback ({p0}: {p1})": "代替候補（{p0}：{p1}）",
+  "This model ID cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
+    "このモデル ID は保存できません。{p0} 文字以内で、先頭のハイフンや制御文字を含まない値にしてください。",
+  "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
+    "この強度は保存できません。{p0} 文字以内で、先頭のハイフンや制御文字を含まない値を選んでください。",
 } as const satisfies Record<TranslationKey, string>;

@@ -1,5 +1,5 @@
 import type { CircuitBreakerState, EngineCircuitStatus } from "./domain.js";
-import { ALL_ENGINE_IDS, type EngineId } from "./engines.js";
+import { ALL_ENGINE_IDS, type EngineId, type ModelCatalog } from "./engines.js";
 
 export type ModelFamily = "anthropic" | "openai" | "google" | "xai";
 
@@ -1069,6 +1069,17 @@ function determineSlot(
   }
 
   return { ok: true, slot, slotReason };
+}
+
+/** 経路判定に使うモデル一覧を取り出す。サーバーの判定と画面のプレビューで共用する。 */
+export function advertisedModelsFromCatalog(catalog: ModelCatalog): AdvertisedModels {
+  const out: Partial<Record<EngineId, readonly string[]>> = {};
+  for (const engine of ALL_ENGINE_IDS) {
+    const group = catalog[engine];
+    if (group?.routingAuthoritative === true && !group.fetchFailed && group.models.length > 0)
+      out[engine] = group.models.map(({ id }) => id);
+  }
+  return out;
 }
 
 /** 一覧が未取得または空なら判定せず通す。起動直後の誤ったブロックを避けるため。 */

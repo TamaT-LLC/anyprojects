@@ -1283,14 +1283,20 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     });
     const catalogs: Record<string, ModelCatalog> = {
       claude: { claude: { models: [] } },
-      codex: { codex: { models: [{ id: "gpt-5", label: "GPT-5" }] } },
+      codex: {
+        codex: { models: [{ id: "gpt-5", label: "GPT-5" }], routingAuthoritative: true },
+      },
       antigravity: {
         antigravity: { models: [{ id: "gemini-3-pro-high", label: "Gemini 3 Pro" }] },
       },
     };
-    function mount(overrides: Partial<Project> = {}, canEdit = true) {
+    function mount(
+      overrides: Partial<Project> = {},
+      canEdit = true,
+      responses: Record<string, ModelCatalog> = catalogs,
+    ) {
       const onUpdate = vi.fn();
-      const load = vi.fn(async (engine: string) => catalogs[engine] ?? {});
+      const load = vi.fn(async (engine: string) => responses[engine] ?? {});
       const mounted = harness.mountSettingsFields({
         project: makeProject(overrides),
         engineCircuits: {},
@@ -1464,6 +1470,115 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
         ui.dispose();
       }
     });
+
+    it.each([
+      [
+        "上限で切れた一覧",
+        Array.from({ length: 128 }, (_, i) => ({ id: `m${i}`, label: `M${i}` })),
+      ],
+      ["会話から補った一覧や旧サーバーの一覧", [{ id: "gpt-live", label: "GPT Live" }]],
+    ])("経路判定に使われない%sでは固定を除外せず、選択肢には出す", async (_label, models) => {
+      const ui = mount(
+        {
+          slotRouteOverrides: {
+            implement: { ...opusPin, engine: "codex", model: "gpt-old", onUnavailable: "strict" },
+          },
+        },
+        true,
+        { codex: { codex: { models } } },
+      );
+      try {
+        const preview = ui.find("data-routing-preview", "true");
+        (preview.props["onToggle"] as (e: unknown) => void)({ currentTarget: { open: true } });
+        ui.click("data-edit-slot-route", "implement");
+        const last = models.at(-1)?.label ?? "";
+        await vi.waitFor(() =>
+          expect(getText(ui.find("data-slot-route-model", "implement"))).toContain(last),
+        );
+        expect(getText(preview)).toContain("codex · gpt-old · high");
+        expect(getText(preview)).toContain("Pinned slot route");
+        expect(getText(preview)).not.toContain("model_not_advertised");
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it("保存できない長さのモデルや強度を一覧から選ぶと、理由を示して保存を止める", async () => {
+      const longModel = "m".repeat(129);
+      const longEffort = "e".repeat(33);
+      const okModel = "m".repeat(128);
+      const okEffort = "e".repeat(32);
+      const efforts = [longEffort, okEffort];
+      const ui = mount({}, true, {
+        codex: {
+          codex: {
+            models: [
+              { id: longModel, label: "Too long" },
+              { id: okModel, label: "Longest", efforts },
+            ],
+          },
+        },
+      });
+      const errors = () =>
+        collectNodes(ui.root, (n) => hasProp(n, "data-slot-route-error")).map((n) => [
+          n.props["data-slot-route-error"],
+          n.props["role"],
+          getText(n),
+        ]);
+      const disabled = () => ui.find("data-save-slot-route", "implement").props["disabled"];
+      try {
+        ui.click("data-edit-slot-route", "implement");
+        await vi.waitFor(() =>
+          expect(getText(ui.find("data-slot-route-model", "implement"))).toContain("Too long"),
+        );
+        expect(errors()).toEqual([]);
+        ui.choose("model", "implement", longModel);
+        expect(errors()).toEqual([["model", "alert", expect.stringContaining("128 characters")]]);
+        expect(ui.find("data-slot-route-model", "implement").props["aria-invalid"]).toBe(true);
+        expect(disabled()).toBe(true);
+        ui.click("data-save-slot-route", "implement");
+        expect(ui.onUpdate).not.toHaveBeenCalled();
+
+        ui.choose("model", "implement", okModel);
+        expect(errors()).toEqual([]);
+        ui.choose("effort", "implement", longEffort);
+        expect(errors()).toEqual([["effort", "alert", expect.stringContaining("32 characters")]]);
+        expect(disabled()).toBe(true);
+        ui.click("data-save-slot-route", "implement");
+        expect(ui.onUpdate).not.toHaveBeenCalled();
+
+        ui.choose("effort", "implement", okEffort);
+        expect(errors()).toEqual([]);
+        ui.click("data-save-slot-route", "implement");
+        expect(ui.onUpdate.mock.lastCall?.[0]).toMatchObject({
+          slotRouteOverrides: { implement: { model: okModel, effort: okEffort } },
+        });
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it.each(["-flag", "bad\u0007id", "m".repeat(129)])(
+      "手入力したモデル ID %j は保存できず、空欄ではエラーを出さない",
+      (value) => {
+        const ui = mount();
+        const errors = () => collectNodes(ui.root, (n) => hasProp(n, "data-slot-route-error"));
+        try {
+          ui.click("data-edit-slot-route", "implement");
+          ui.choose("model", "implement", "-custom");
+          expect(errors()).toHaveLength(0);
+          const custom = ui.find("data-slot-route-custom-model", "implement");
+          (custom.props["onInput"] as (e: unknown) => void)({ currentTarget: { value } });
+          expect(errors()).toHaveLength(1);
+          expect(custom.props["aria-invalid"]).toBe(true);
+          expect(ui.find("data-save-slot-route", "implement").props["disabled"]).toBe(true);
+          ui.click("data-save-slot-route", "implement");
+          expect(ui.onUpdate).not.toHaveBeenCalled();
+        } finally {
+          ui.dispose();
+        }
+      },
+    );
   });
 
   it("threads liveManifestSha256ByThread from snapshots and LiveWorkspaceManifestUpdated system events into RightInspector", () => {
