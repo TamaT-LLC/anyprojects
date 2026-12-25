@@ -190,7 +190,7 @@ CREATE TABLE projects (
   auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
   permission_mode TEXT NOT NULL DEFAULT 'standard' CHECK (permission_mode IN ('standard','auto_worktree','auto_trusted')),
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
-  max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
+  max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
   worktree_setup_script TEXT,
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
@@ -634,7 +634,7 @@ CREATE TABLE inflight_messages (
 | `running`（任意） | Worker / System 通知 | `pending` に積む。さらにそのターン中に Coordinator が任意の MCP ツールを呼んだ際、レスポンス JSON の `_pendingNotifications` フィールドにポインタ要約を相乗りさせて次ターンを待たずに認知させる |
 
 ### 暴走防止ガード
-* ユーザー発話を挟まない連続 `inbox` ターン数が `projects.max_autonomous_turns`（既定 6）に達した場合、自動起動を一時停止して UI に「自律継続の確認」を求める。
+* `projects.max_autonomous_turns`（`maxAutonomousTurns`）の既定値は `0`（無制限）。Project Settings で 1〜100 ターンの上限を設定できる。ユーザー発話を挟まない連続した `inbox`・`subscription` ターンの合計が上限に達すると、自動起動を一時停止して UI で継続の確認を求める。
 * `running` 状態の Worker 数が `projects.max_concurrent_workers`（既定 4）に達している場合、新規 `spawn_worker` / `/btw` は `status = 'queued'` で待機し、空きが出た順に Outbox から起動する。
 
 ## 6. Arena プレビューの配信

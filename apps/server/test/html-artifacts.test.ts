@@ -213,7 +213,7 @@ async function setup(
   return { dir, db, queue, sink, grant, mcp, call, interactive };
 }
 
-it("DB v17 から v20 へ再実行可能で、投影・履歴・再生・移動・外部キーが整合する", async () => {
+it("DB v17 から v21 へ再実行可能で、投影・履歴・再生・移動・外部キーが整合する", async () => {
   const { dir, db, queue, sink, call } = await setup();
   const result = await call();
   expect(result.result).toMatchObject({
@@ -266,7 +266,7 @@ it("DB v17 から v20 へ再実行可能で、投影・履歴・再生・移動�
   db.writer.exec("DROP TABLE html_artifacts; PRAGMA user_version=17");
   db.close();
   const upgraded = open(dir);
-  expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(20);
+  expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(21);
   expect(upgraded.writer.pragma("table_info(html_artifacts)")).toHaveLength(15);
   expect(upgraded.listMessagesForThread("chat")).toHaveLength(1);
   upgraded.writer.exec("DROP TABLE html_artifacts");
@@ -510,7 +510,7 @@ const prompt = {
   surfaceSubmission: { surfaceId: "plan", revision: 1, values: { name: "confirmed" } },
 } as const;
 
-it("v18 の HTML を保持し、実際の必須スキーマは 79、版の索引は部分一意", async () => {
+it("v18 の HTML を保持し、実際の必須スキーマは 80、版の索引は部分一意", async () => {
   const { dir, db, call } = await setup();
   await call();
   const [item] = db.listHtmlArtifactsForThread("chat");
@@ -520,8 +520,8 @@ it("v18 の HTML を保持し、実際の必須スキーマは 79、版の索引
   db.writer.pragma("user_version=18");
   db.close();
   const next = open(dir);
-  expect(next.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 79 });
-  expect(next.writer.pragma("user_version", { simple: true })).toBe(20);
+  expect(next.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 80 });
+  expect(next.writer.pragma("user_version", { simple: true })).toBe(21);
   expect(next.listHtmlArtifactsForThread("chat")).toEqual([item]);
   expect(next.writer.pragma("index_list(html_artifacts)")).toContainEqual(
     expect.objectContaining({ name: "idx_html_artifacts_surface_rev", unique: 1, partial: 1 }),

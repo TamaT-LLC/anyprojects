@@ -190,7 +190,7 @@ CREATE TABLE projects (
   auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
   permission_mode TEXT NOT NULL DEFAULT 'standard' CHECK (permission_mode IN ('standard','auto_worktree','auto_trusted')),
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
-  max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
+  max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
   worktree_setup_script TEXT,
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
@@ -634,7 +634,7 @@ CREATE TABLE inflight_messages (
 | `running` (any) | Worker / System notice | Queue as `pending`. During this turn piggyback pointer summaries in `_pendingNotifications` on any Coordinator MCP JSON response for immediate awareness. |
 
 ### Runaway protection
-* At `inbox` turns without user input reaching `projects.max_autonomous_turns` (default 6), pause automatic starts and request UI confirmation to continue autonomously.
+* `projects.max_autonomous_turns` (`maxAutonomousTurns`) defaults to `0` (unlimited). Project Settings allows an optional cap of 1–100 turns. When consecutive `inbox` and `subscription` turns without user input reach the cap, automatic starts pause and the UI asks for confirmation to continue.
 * When `running` Workers reach `projects.max_concurrent_workers` (default 4), hold new `spawn_worker` / `/btw` with `status = 'queued'` and launch from Outbox as slots open.
 
 ## 6. Arena preview delivery

@@ -160,7 +160,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 20;
+const MAIN_DB_SCHEMA_VERSION = 21;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1457,7 +1457,10 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 79;
+      ) === 80 &&
+      this.writer
+        .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
+        .get() !== undefined;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1484,6 +1487,7 @@ export class MainDb {
           ["model", "TEXT"],
         ]);
         ensureColumns(this.writer, "projects", [
+          ["max_autonomous_turns", "INTEGER NOT NULL DEFAULT 0"],
           ...libraryEntries,
           ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],
           ["require_independent_review", "INTEGER NOT NULL DEFAULT 1"],
@@ -1587,6 +1591,20 @@ export class MainDb {
           ["public_key_fingerprint", "TEXT"],
           ["route_hint_key_hex", "TEXT"],
         ]);
+        if (currentSchemaVersion < 21) {
+          // 起動ロック取得前に移行が確定しても、未配送の再評価対象を次回に引き継ぐ。
+          this.writer.exec(`
+            INSERT INTO pending_v21_wakeups(project_id)
+            SELECT p.id FROM projects p WHERE p.max_autonomous_turns = 6
+            AND (SELECT event_type FROM event_log
+                 WHERE project_id = p.id AND event_type IN ('AutonomousLoopPaused','AutonomousLoopResumed')
+                 ORDER BY seq DESC LIMIT 1) = 'AutonomousLoopPaused'
+            ON CONFLICT(project_id) DO NOTHING
+          `);
+          this.writer.exec(
+            "UPDATE projects SET max_autonomous_turns = 0 WHERE max_autonomous_turns = 6",
+          );
+        }
         this.writer.exec(MAIN_DB_INDEXES_SQL);
         this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
       })();
@@ -5005,6 +5023,18 @@ export class MainDb {
     return rows.map((row) => `- [${row.kind}] ref=${row.ref_id} (rev=${row.ref_rev})`);
   }
 
+  listPendingV21Wakeups(): string[] {
+    return this.prepareRead("SELECT project_id FROM pending_v21_wakeups").pluck().all() as string[];
+  }
+
+  // タイマー予約だけでは消費しない。配送と同じトランザクションで最後の起動通知を確認する。
+  clearV21WakeupIfDrained(projectId: string): void {
+    this.prepareWrite(`DELETE FROM pending_v21_wakeups WHERE project_id = ?
+      AND NOT EXISTS (SELECT 1 FROM threads t JOIN coordinator_inbox i ON i.thread_id = t.id
+        WHERE t.project_id = pending_v21_wakeups.project_id AND t.role = 'coordinator'
+          AND i.status = 'pending' AND i.wakes = 1)`).run(projectId);
+  }
+
   readAutonomousStateMap(projectId?: string): {
     readonly turnsByProject: Record<string, number>;
     readonly pausedByProject: Record<string, boolean>;
@@ -5196,6 +5226,14 @@ export class MainDb {
         }
         const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
         if (turn?.threadId && activeCoordThreads.has(turn.threadId)) {
+          // 移行前の停止後に新しい発話・自律実行が始まった場合、古い停止を復元しない。
+          if (
+            turn.triggerKind === "user" ||
+            turn.triggerKind === "inbox" ||
+            turn.triggerKind === "subscription"
+          ) {
+            pausedByProject[row.project_id] = false;
+          }
           if (turn.triggerKind === "user") {
             turnsByProject[row.project_id] = 0;
           } else if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {
@@ -5223,6 +5261,17 @@ export class MainDb {
       }
     }
 
+    // 移行前の停止イベントは履歴に残る。移行後に大きい上限を設定しても再停止させない。
+    for (const [id, paused] of Object.entries(pausedByProject)) {
+      if (
+        paused &&
+        this.prepareRead(
+          "SELECT 1 FROM projects WHERE id = ? AND (max_autonomous_turns = 0 OR max_autonomous_turns > ?)",
+        ).get(id, turnsByProject[id] ?? 0)
+      ) {
+        pausedByProject[id] = false;
+      }
+    }
     return { turnsByProject, pausedByProject };
   }
 

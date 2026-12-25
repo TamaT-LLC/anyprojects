@@ -136,6 +136,7 @@ export interface UpcastedStoredEvent extends Omit<StoredEventRow, "payloadJson">
  */
 export class EventSink {
   private readonly db: MainDb;
+  private readonly evaluatedV21Wakeups = new Set<string>();
   private readonly upcasters: EventUpcasterRegistry;
 
   private readonly stmtFindReceipt: Database.Statement;
@@ -1048,6 +1049,14 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
 
   get upcasterRegistry(): EventUpcasterRegistry {
     return this.upcasters;
+  }
+
+  // 通常起動で再評価した対象だけ、以降の配送コミットで記録を消費する。
+  trackEvaluatedV21Wakeups(projectIds: readonly string[]): void {
+    for (const projectId of projectIds) {
+      this.evaluatedV21Wakeups.add(projectId);
+      this.db.clearV21WakeupIfDrained(projectId);
+    }
   }
 
   commit(input: EventSinkCommitInput): EventSinkCommitResult {
@@ -2242,6 +2251,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         const { threadId, turnId, itemIds, pendingCount } = event.payload;
         for (const id of itemIds) {
           this.stmtDeliverInboxItem.run(turnId, id);
+        }
+        if (this.evaluatedV21Wakeups.has(event.projectId)) {
+          this.db.clearV21WakeupIfDrained(event.projectId);
         }
         ops.push({ op: "inbox.summaryUpdated", threadId, pendingCount });
         break;

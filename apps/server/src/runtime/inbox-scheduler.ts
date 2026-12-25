@@ -4,7 +4,11 @@ import type {
   InboxNotificationPointer,
   TrustLevel,
 } from "@anyprojects/contracts";
-import { isHidden } from "@anyprojects/contracts";
+import {
+  DEFAULT_MAX_AUTONOMOUS_TURNS,
+  isAutonomousTurnLimitEnabled,
+  isHidden,
+} from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
@@ -27,7 +31,9 @@ export interface InboxSchedulerOptions {
   readonly questionBatchWindowMs?: number;
   /** Optional hook waiting for a cancelled ACP turn to settle before launching the interrupting turn. */
   readonly waitForTurnSettled?: (threadId: string, timeoutMs?: number) => Promise<void>;
-  /** Optional turn-admission guard (pauses autonomous wakeups while daemon is draining). */
+  /** Safe Mode は自律起動だけを抑止し、待機中のユーザー入力は配送する。 */
+  readonly isSafeMode?: () => boolean;
+  /** drain 中はユーザー入力を含む新規ターンの開始を保留する。 */
   readonly canDispatchAutonomousTurn?: () => boolean;
   readonly nextId?: () => string;
 }
@@ -74,6 +80,7 @@ export class InboxScheduler {
   private readonly debounceMs: number;
   private readonly questionBatchWindowMs: number;
   private waitForTurnSettled: ((threadId: string, timeoutMs?: number) => Promise<void>) | undefined;
+  private readonly isSafeMode: () => boolean;
   private canDispatchAutonomousTurn: (() => boolean) | undefined;
   private readonly nextId: () => string;
 
@@ -95,6 +102,7 @@ export class InboxScheduler {
       options.questionBatchWindowMs ?? DEFAULT_QUESTION_BATCH_WINDOW_MS,
     );
     this.waitForTurnSettled = options.waitForTurnSettled;
+    this.isSafeMode = options.isSafeMode ?? (() => false);
     this.canDispatchAutonomousTurn = options.canDispatchAutonomousTurn;
     this.nextId = options.nextId ?? (() => ulid());
 
@@ -109,6 +117,14 @@ export class InboxScheduler {
 
   setCanDispatchAutonomousTurn(guard: () => boolean): void {
     this.canDispatchAutonomousTurn = guard;
+  }
+
+  resumeMigratedInboxes(projectIds: readonly string[]): void {
+    for (const projectId of projectIds) {
+      for (const thread of this.commandQueue.getCoordinatorThreadsForProject(projectId)) {
+        this.scheduleOrEvaluateCoordinator(projectId, thread.id);
+      }
+    }
   }
 
   /** Re-evaluates all waking coordinator inboxes and queued prompts (used when drain is cancelled). */
@@ -527,7 +543,11 @@ export class InboxScheduler {
   }
 
   private scheduleOrEvaluateCoordinator(projectId: string, threadId: string): void {
-    if (this.closed || (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn())) {
+    if (
+      this.closed ||
+      this.isSafeMode() ||
+      (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn())
+    ) {
       return;
     }
 
@@ -549,14 +569,14 @@ export class InboxScheduler {
 
     // Autonomous guard: do not auto-wake when consecutive non-user turns >= max_autonomous_turns
     const project = state.projects[projectId];
-    const maxTurns = project?.maxAutonomousTurns ?? 6;
+    const maxTurns = project?.maxAutonomousTurns ?? DEFAULT_MAX_AUTONOMOUS_TURNS;
     const consecutive = state.autonomousTurnsSinceUserByProject[projectId] ?? 0;
     const alreadyPaused = state.autonomousPausedByProject[projectId] ?? false;
 
-    if (alreadyPaused) {
+    if (isAutonomousTurnLimitEnabled(maxTurns) && alreadyPaused) {
       return;
     }
-    if (consecutive >= maxTurns) {
+    if (isAutonomousTurnLimitEnabled(maxTurns) && consecutive >= maxTurns) {
       void this.commandQueue
         .enqueue({
           source: "runtime",
@@ -623,6 +643,7 @@ export class InboxScheduler {
   ): Promise<ExecutedCommandResult | null> {
     if (
       this.closed ||
+      this.isSafeMode() ||
       this.flushingThreads.has(threadId) ||
       (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn())
     ) {
@@ -647,14 +668,14 @@ export class InboxScheduler {
       }
 
       const project = state.projects[projectId];
-      const maxTurns = project?.maxAutonomousTurns ?? 6;
+      const maxTurns = project?.maxAutonomousTurns ?? DEFAULT_MAX_AUTONOMOUS_TURNS;
       const consecutive = state.autonomousTurnsSinceUserByProject[projectId] ?? 0;
       const paused = state.autonomousPausedByProject[projectId] ?? false;
 
-      if (paused) {
+      if (isAutonomousTurnLimitEnabled(maxTurns) && paused) {
         return null;
       }
-      if (consecutive >= maxTurns) {
+      if (isAutonomousTurnLimitEnabled(maxTurns) && consecutive >= maxTurns) {
         await this.commandQueue.enqueue({
           source: "runtime",
           command: {

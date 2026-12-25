@@ -12,6 +12,7 @@ import {
   canBatchApprovePermission,
   chatTitle,
   computeVerificationSpecHash,
+  DEFAULT_MAX_AUTONOMOUS_TURNS,
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   type Decision,
@@ -31,12 +32,14 @@ import {
   type IntegrationTrain,
   type IntegrationTrainMember,
   inferModelFamily,
+  isAutonomousTurnLimitEnabled,
   isAvailabilityErrorKind,
   isElicitationAllowedForTurn,
   isHidden,
   isPermissionMode,
   isSurfaceSubmission,
   isTrashExpired,
+  isValidAutonomousTurnLimit,
   isValidCronExpression,
   isValidPrivilegedArgv,
   isValidPrivilegedReason,
@@ -6824,7 +6827,7 @@ function buildCreateProjectEvent(
     defaultWorkerEngine: command.defaultWorkerEngine,
     autoFailoverEnabled: false,
     maxConcurrentWorkers: 4,
-    maxAutonomousTurns: 6,
+    maxAutonomousTurns: DEFAULT_MAX_AUTONOMOUS_TURNS,
     worktreeSetupScript: command.worktreeSetupScript ?? null,
     routingPreset: "balanced",
     requireIndependentReview: true,
@@ -7897,8 +7900,11 @@ export function decide(
       if (thread.role === "coordinator") {
         if (isAutonomousTrigger(triggerKind)) {
           const consecutive = state.autonomousTurnsSinceUserByProject[command.projectId] ?? 0;
-          const limit = project?.maxAutonomousTurns ?? 6;
-          if (state.autonomousPausedByProject[command.projectId] || consecutive >= limit) {
+          const limit = project?.maxAutonomousTurns ?? DEFAULT_MAX_AUTONOMOUS_TURNS;
+          if (
+            isAutonomousTurnLimitEnabled(limit) &&
+            (state.autonomousPausedByProject[command.projectId] || consecutive >= limit)
+          ) {
             throw new OrchestratorError(
               "INVALID_STATE",
               `Autonomous loop is paused for project ${command.projectId} (${consecutive}/${limit} consecutive autonomous turns)`,
@@ -9604,9 +9610,13 @@ export function decide(
       }
       if (thread?.role === "coordinator" && isAutonomousTrigger(turn.triggerKind)) {
         const project = state.projects[command.projectId];
-        const limit = project?.maxAutonomousTurns ?? 6;
+        const limit = project?.maxAutonomousTurns ?? DEFAULT_MAX_AUTONOMOUS_TURNS;
         const consecutive = state.autonomousTurnsSinceUserByProject[command.projectId] ?? 0;
-        if (consecutive >= limit && !state.autonomousPausedByProject[command.projectId]) {
+        if (
+          isAutonomousTurnLimitEnabled(limit) &&
+          consecutive >= limit &&
+          !state.autonomousPausedByProject[command.projectId]
+        ) {
           events.push({
             eventId: ctx.nextId(),
             projectId: command.projectId,
@@ -10741,6 +10751,14 @@ export function decide(
       if (!project) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
+      const consecutive = state.autonomousTurnsSinceUserByProject[project.id] ?? 0;
+      if (
+        !isAutonomousTurnLimitEnabled(project.maxAutonomousTurns) ||
+        consecutive < project.maxAutonomousTurns ||
+        state.autonomousPausedByProject[project.id]
+      ) {
+        return finalizeDecision(state, events, outboxEffects);
+      }
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -10753,7 +10771,7 @@ export function decide(
         createdAt: ctx.now,
         payload: {
           threadId: command.threadId,
-          consecutiveTurns: command.consecutiveTurns,
+          consecutiveTurns: consecutive,
           maxAutonomousTurns: project.maxAutonomousTurns,
           reason: command.reason,
         },
@@ -13233,9 +13251,7 @@ export function decide(
       }
       if (
         command.maxAutonomousTurns !== undefined &&
-        (!Number.isInteger(command.maxAutonomousTurns) ||
-          command.maxAutonomousTurns < 1 ||
-          command.maxAutonomousTurns > 100)
+        !isValidAutonomousTurnLimit(command.maxAutonomousTurns)
       ) {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -13344,6 +13360,42 @@ export function decide(
         createdAt: ctx.now,
         payload: { project: updatedProject },
       });
+      const limit = updatedProject.maxAutonomousTurns;
+      const consecutive = state.autonomousTurnsSinceUserByProject[project.id] ?? 0;
+      const paused = state.autonomousPausedByProject[project.id] ?? false;
+      const shouldPause = isAutonomousTurnLimitEnabled(limit) && consecutive >= limit;
+      if (limit !== project.maxAutonomousTurns && shouldPause !== paused) {
+        const transition = {
+          eventId: ctx.nextId(),
+          projectId: project.id,
+          repoId: null,
+          aggregateKind: "project",
+          aggregateId: project.id,
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+        } as const;
+        if (shouldPause) {
+          const coord = findPrimaryCoordinatorThread(state, project.id);
+          if (!coord) throw new OrchestratorError("INVALID_STATE", "Coordinator not found");
+          events.push({
+            ...transition,
+            eventType: "AutonomousLoopPaused",
+            payload: {
+              threadId: coord.id,
+              consecutiveTurns: consecutive,
+              maxAutonomousTurns: limit,
+              reason: `Reached max autonomous turns limit (${consecutive}/${limit})`,
+            },
+          });
+        } else {
+          events.push({
+            ...transition,
+            eventType: "AutonomousLoopResumed",
+            payload: { threadId: null, consecutiveTurns: 0 },
+          });
+        }
+      }
       let settingsState = applyEventsToState(state, events);
       if (updatedProject.maxConcurrentWorkers > project.maxConcurrentWorkers) {
         settingsState = launchReadyPlansForProject(
