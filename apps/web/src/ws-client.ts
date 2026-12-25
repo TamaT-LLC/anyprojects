@@ -194,6 +194,7 @@ export interface WorkspaceWsClientOptions {
   readonly foreground?: boolean;
   readonly desktopTokenHostId?: string;
   readonly requireFreshMobileSnapshot?: boolean;
+  readonly requireFreshDesktopSnapshot?: boolean;
   readonly resumeVerifyTimeoutMs?: number;
   readonly store: WorkspaceStore;
   readonly url?: string | null;
@@ -2076,14 +2077,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     });
   }
 
+  const hostSnapshotRequired = !!acceptEpoch || !!options.requireFreshDesktopSnapshot;
+
+  function invalidateHostSnapshot() {
+    if (acceptEpoch) setWorkspaceVerified(false);
+    if (hostSnapshotRequired) store.clearDaemonStatus();
+  }
   function connect(): void {
     if (disposed || !activeWsUrl) {
       return;
     }
-    if (acceptEpoch) {
-      setWorkspaceVerified(false);
-      setDuplicateOf(null);
-    }
+    invalidateHostSnapshot();
+    if (acceptEpoch) setDuplicateOf(null);
     clearResumeVerify();
     if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
     const gen = ++connectGeneration;
@@ -2179,7 +2184,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         setClientPresence(foreground && (typeof document === "undefined" || !document.hidden));
       // Delta catch-up has no scoped completion frame, including when there are zero deltas.
       // On mobile use the existing snapshot path as a positive synchronization barrier.
-      sendSubscribe(requireFreshMobileSnapshot || acceptEpoch !== undefined);
+      sendSubscribe(requireFreshMobileSnapshot || hostSnapshotRequired);
       batch(() => {
         setStatus("connected");
         setReconnectAttempt(0);
@@ -2461,7 +2466,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws) {
         return;
       }
-      if (acceptEpoch) setWorkspaceVerified(false);
+      invalidateHostSnapshot();
       clearResumeVerify();
       flushPendingStreams();
       socket = null;
@@ -2722,7 +2727,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function disconnect(): void {
-    if (acceptEpoch) setWorkspaceVerified(false);
+    invalidateHostSnapshot();
     connectGeneration += 1;
     clearResumeVerify();
     if (reconnectTimer !== null) {

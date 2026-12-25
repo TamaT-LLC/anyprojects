@@ -207,7 +207,11 @@ export function resolveDaemonSocketPath(
 
 export type DaemonPhase = "running" | "draining" | "shutting_down";
 
+export const WS_PROTOCOL_VERSION = 1;
+
 export interface DaemonStatusSnapshot {
+  readonly wsProtocolVersion?: number;
+  readonly capabilities?: readonly string[];
   readonly phase: DaemonPhase;
   readonly pid: number;
   readonly buildId?: string;

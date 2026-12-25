@@ -1,13 +1,17 @@
 import {
+  type DaemonStatusSnapshot,
   DEFAULT_REMOTE_DAEMON_PORT,
   type DesktopHostMutationResult,
   type DesktopHostSummary,
   type DesktopHostsSnapshot,
   type DesktopTunnelState,
+  type DesktopUpdateStatus,
+  evaluateRemoteHostCompatibility,
   MAX_REMOTE_HOST_CONNECTIONS,
   parseDesktopQuickConnectUrl,
   type UpsertDesktopHostInput,
   validateUpsertDesktopHostInput,
+  WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
 import { ChevronRight, Globe, Laptop, RefreshCw, Server, Terminal, X } from "lucide";
 import {
@@ -216,7 +220,12 @@ export function formatDesktopTunnelStatusLabel(state: DesktopTunnelState): strin
   }
 }
 
+function releaseLabel(version?: string, build?: string) {
+  return [version || tr("Version unknown"), build?.slice(0, 10)].filter(Boolean).join(" · ");
+}
 export interface DesktopHostsDialogProps {
+  readonly desktopUpdate?: DesktopUpdateStatus | null;
+  readonly activeStatus?: DaemonStatusSnapshot | null;
   readonly open: boolean;
   readonly snapshot: DesktopHostsSnapshot;
   readonly wsStatus: ConnectionStatus;
@@ -230,6 +239,17 @@ export interface DesktopHostsDialogProps {
 }
 
 export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
+  const statusFor = (id: string) =>
+    props.pool
+      ? props.pool.daemonStatus(id)
+      : props.snapshot.activeHostId === id && props.wsStatus === "connected"
+        ? props.activeStatus
+        : null;
+  const desktopVersion = () => props.desktopUpdate?.bootVersion ?? statusFor("local")?.version;
+  const desktopBuild = () =>
+    props.desktopUpdate?.bootVersion
+      ? props.desktopUpdate.bootBuildId
+      : statusFor("local")?.buildId;
   const titleId = createUniqueId();
   const [draft, setDraft] = createSignal<DesktopHostFormDraft>(createEmptyDesktopHostDraft("ssh"));
   const [showAdvancedSsh, setShowAdvancedSsh] = createSignal(false);
@@ -417,6 +437,12 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                   </span>
                 </Show>
               </h2>
+              <div
+                class="mt-2 text-xs text-zinc-200 [overflow-wrap:anywhere]"
+                title={desktopBuild()}
+              >
+                Desktop {releaseLabel(desktopVersion(), desktopBuild())} · WS {WS_PROTOCOL_VERSION}
+              </div>
               <p class="mt-1 text-[12px] leading-relaxed text-[#a4a7af]">
                 {tr(
                   "Switch between this Mac and remote AnyProjects hosts over SSH tunnel or Tailscale WebSocket.",
@@ -485,6 +511,14 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
               <div class="space-y-2">
                 <For each={props.snapshot.hosts}>
                   {(host) => {
+                    const diagnostic = createMemo(() =>
+                      evaluateRemoteHostCompatibility({
+                        desktopVersion: desktopVersion(),
+                        desktopBuildId: desktopBuild(),
+                        desktopWsProtocolVersion: WS_PROTOCOL_VERSION,
+                        remoteStatus: statusFor(host.id),
+                      }),
+                    );
                     const isActive = () => host.id === props.snapshot.activeHostId;
                     const displayName = () =>
                       props.pool?.label(host.id) ?? formatDesktopHostDisplayName(host);
@@ -506,7 +540,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                             : "border-white/[0.08] bg-white/[0.025] hover:border-white/[0.14] hover:bg-white/[0.04]"
                         }`}
                       >
-                        <div class="flex min-w-0 flex-1 items-center gap-3">
+                        <div class="flex min-w-0 flex-1 basis-52 items-center gap-3 [overflow-wrap:anywhere]">
                           <span
                             class={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
                               isActive()
@@ -656,6 +690,81 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                             </button>
                           </Show>
                         </div>
+                        <Show when={!host.isLocal}>
+                          <div class="w-full space-y-1.5 border-t border-white/10 pt-2.5 text-xs leading-relaxed text-zinc-300 [overflow-wrap:anywhere]">
+                            <div class="flex flex-wrap items-center gap-2">
+                              <span
+                                class="mr-auto text-zinc-100"
+                                title={diagnostic().remoteBuildId}
+                              >
+                                {tr("Remote server")}{" "}
+                                {releaseLabel(
+                                  diagnostic().remoteVersion,
+                                  diagnostic().remoteBuildId,
+                                )}{" "}
+                                · WS {diagnostic().remoteWsProtocolVersion ?? "—"}
+                              </span>
+                              <span
+                                class="rounded-full px-2 py-0.5 font-medium"
+                                classList={{
+                                  "bg-emerald-400/10 text-emerald-200":
+                                    diagnostic().status === "compatible",
+                                  "bg-rose-400/10 text-rose-200":
+                                    diagnostic().status === "incompatible",
+                                  "bg-white/10 text-zinc-200": diagnostic().status === "unknown",
+                                }}
+                              >
+                                {diagnostic().status === "compatible"
+                                  ? tr("Compatible")
+                                  : diagnostic().status === "incompatible"
+                                    ? tr("Incompatible")
+                                    : tr("Unknown")}
+                              </span>
+                              <Show
+                                when={
+                                  diagnostic().buildMismatch ||
+                                  diagnostic().versionRelation.endsWith("_older")
+                                }
+                              >
+                                <span class="rounded-full bg-amber-400/10 px-2 py-0.5 text-amber-200">
+                                  {diagnostic().buildMismatch
+                                    ? tr("Different builds")
+                                    : diagnostic().versionRelation === "remote_older"
+                                      ? tr("Remote is older")
+                                      : tr("Desktop is older")}
+                                </span>
+                              </Show>
+                            </div>
+                            <For each={diagnostic().affectedFeatures}>
+                              {(feature) => (
+                                <p>
+                                  {feature === "privileged_commands"
+                                    ? tr("Privileged commands are unavailable.")
+                                    : diagnostic().remoteWsProtocolVersion === undefined
+                                      ? tr("WebSocket protocol version not reported.")
+                                      : tr("WebSocket features may not work.")}
+                                </p>
+                              )}
+                            </For>
+                            <Show when={diagnostic().updateTarget === "remote"}>
+                              <p class="text-amber-100">
+                                {tr("Update the AnyProjects server manually on the remote host.")}
+                              </p>
+                            </Show>
+                            <Show when={diagnostic().updateTarget === "desktop"}>
+                              <p class="text-amber-100">
+                                {tr("Update AnyProjects Desktop manually on this Mac.")}
+                              </p>
+                            </Show>
+                            <Show when={diagnostic().updateTarget === "either"}>
+                              <p class="text-amber-100">
+                                {tr(
+                                  "Install matching builds manually on Desktop and the remote host.",
+                                )}
+                              </p>
+                            </Show>
+                          </div>
+                        </Show>
                       </div>
                     );
                   }}

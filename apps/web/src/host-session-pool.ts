@@ -253,7 +253,19 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       }
       runtime.setForeground(next.activeHostId === id);
       const last = requests.get(id);
-      if (last?.connectionGen === connectionGen && last.phase === phase) return;
+      if (last?.connectionGen === connectionGen && last.phase === phase) {
+        // 同じ世代で転送先だけ変わる場合も、古い IPC 応答より最新の endpoint を優先する。
+        if (
+          phase === "ready" &&
+          next.endpoint.hostId === id &&
+          next.endpoint.connectionGen === connectionGen &&
+          next.endpoint.wsUrl
+        ) {
+          requests.set(id, c);
+          runtime.updateEndpoint(next.endpoint);
+        }
+        return;
+      }
       requests.set(id, c);
       monitors.get(id)?.setGeneration(phase === "ready" ? connectionGen : null);
       runtime.updateEndpoint(null);
@@ -526,6 +538,8 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
       clearProblem: () => setProblem(undefined),
       managerOpen,
       setManagerOpen,
+      daemonStatus: (id: string) =>
+        verified(id) ? (runtimes.get(id)?.store.state.daemonStatus ?? null) : null,
       runtime: (id: string) => runtimes.get(id),
       upsertHost,
       disconnectHost: (id: string) => change("disconnectHost", id),

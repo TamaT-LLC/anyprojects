@@ -3335,6 +3335,7 @@ export function createWorkspaceStore(
     onMobilePairingTicketIssued,
     dismissPairingTicket,
     resetForHostSwitch,
+    clearDaemonStatus: () => setState("daemonStatus", null),
     isCommandAllowed,
     clearError,
     dismissCoordinatorViolation,

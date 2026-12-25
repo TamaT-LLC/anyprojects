@@ -835,6 +835,34 @@ it("未照合中に届いた新しい遷移だけを処理する", async () => {
   expect(pool.activeId()).toBe("b");
 });
 
+it("同じ接続世代で SSH 転送ポートが変わっても診断を破棄する", async () => {
+  const { socket, receive, snapshot, runtime } = await setup();
+  socket("a").open("old", true, { daemonStatus: { version: "0.2.1" } });
+  const first = snapshot();
+  receive({
+    ...first,
+    activeHostId: "a",
+    snapshotSeq: first.snapshotSeq + 1,
+    endpoint: { ...endpoint("a"), wsUrl: endpoint("b").wsUrl },
+  });
+  expect(runtime("a").store.state.daemonStatus).toBeNull();
+  expect(pool.daemonStatus("a")).toBeNull();
+});
+it("非表示ホストの診断はトンネル変更と再接続で新しい snapshot まで消える", async () => {
+  const { socket, runtime, reconnect } = await setup();
+  const old = socket("a");
+  old.open("old", true, { daemonStatus: { version: "0.2.1" } });
+  expect(pool.daemonStatus("a")?.version).toBe("0.2.1");
+  await reconnect({ a: "studio-a" });
+  expect(runtime("a").store.state.daemonStatus).toBeNull();
+  old.snapshot("old", true, { daemonStatus: { version: "stale" } });
+  socket("a").start();
+  expect(pool.daemonStatus("a")).toBeNull();
+  socket("a").snapshot("new", true, { daemonStatus: { version: "0.3.1" } });
+  expect(pool.daemonStatus("a")?.version).toBe("0.3.1");
+  runtime("a").ws.reconnectNow();
+  expect(pool.daemonStatus("a")).toBeNull();
+});
 it("同じ設定で再接続中は所有権を保ち、新しい epoch の受理時に旧 epoch を解放する", async () => {
   const { socket, runtime, reconnect } = await setup();
   socket("a").open("old");

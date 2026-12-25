@@ -2954,6 +2954,8 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                 onDismiss={() => setDesktopHostsOpen(false)}
               >
                 <DesktopHostsDialog
+                  desktopUpdate={updateStatus()}
+                  activeStatus={store.state.daemonStatus}
                   open={desktopHostsOpen()}
                   snapshot={snapshot()}
                   wsStatus={wsClient.status()}
