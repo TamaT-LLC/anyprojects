@@ -2153,6 +2153,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   // 切断した接続の ACK は受け取れない。入力を残して操作を解放し、再送はしない。
   function releaseChatCommands(): void {
+    store.releaseDisconnectedCommands();
     for (const pending of Object.values(store.state.pendingCommands)) {
       if (!isPendingChatCommand(pending) && pending.type !== "SwitchEngine") continue;
       store.onCommandError({

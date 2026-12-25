@@ -1658,11 +1658,13 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       { activeTurn: { id: "busy", threadId: thread.id, status: "streaming" } },
     ]) {
       const send = vi.fn();
+      const onDraftChange = vi.fn();
       const chat = harness.mountChatTimeline({
         ...baseTimelineProps,
         ...busy,
         thread: { ...thread, role: "chat" },
         draft: "Draft a travel itinerary",
+        onDraftChange,
         onSendPrompt: send,
       });
       try {
@@ -1670,9 +1672,72 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         if (!button) throw new Error("送信ボタンなし");
         expect(button.props["disabled"]).toBe(true);
         invokePropOrEvent(button, "onClick", {});
+        const textarea = collectNodes(chat.root, (n) => n.tag === "textarea")[0];
+        if (!textarea) throw new Error("入力欄なし");
+        expect(textarea.props["disabled"]).toBeFalsy();
+        invokePropOrEvent(textarea, "onInput", {
+          currentTarget: { value: "edited" },
+          target: { value: "edited" },
+        });
+        expect(onDraftChange).toHaveBeenCalledWith("edited");
+        const preventDefault = vi.fn();
+        invokePropOrEvent(textarea, "onKeyDown", { key: "Enter", preventDefault });
+        expect(preventDefault).toHaveBeenCalled();
         expect(send).not.toHaveBeenCalled();
       } finally {
         chat.dispose();
+      }
+    }
+
+    const interrupt = vi.fn(() => true);
+    const runningCoordinator = harness.mountChatTimeline({
+      ...baseTimelineProps,
+      thread: { ...thread, role: "coordinator" },
+      activeTurn: { id: "busy", threadId: thread.id, status: "streaming" },
+      turnPending: true,
+      draft: "Change the plan",
+      onSendPrompt: interrupt,
+    });
+    try {
+      const textarea = collectNodes(runningCoordinator.root, (n) => n.tag === "textarea")[0];
+      if (!textarea) throw new Error("入力欄なし");
+      invokePropOrEvent(textarea, "onKeyDown", { key: "Enter", preventDefault: vi.fn() });
+      expect(interrupt).toHaveBeenCalledExactlyOnceWith("Change the plan");
+    } finally {
+      runningCoordinator.dispose();
+    }
+
+    for (const [status, errorKind, marker] of [
+      ["failed", "UnknownEngineError", "data-turn-retry-button"],
+      ["completed", null, "data-turn-retry-button"],
+      ["interrupted", "daemon_restart", "data-turn-resume-button"],
+    ] as const) {
+      for (const turnPending of [false, true]) {
+        const chat = harness.mountChatTimeline({
+          ...baseTimelineProps,
+          thread: { ...thread, role: "chat" },
+          activeTurn: { id: "ended", threadId: thread.id, status, errorKind, startedAt: 1 },
+          itemIds: ["u"],
+          items: {
+            u: {
+              kind: "message",
+              id: "u",
+              threadId: thread.id,
+              turnId: "ended",
+              role: "user",
+              status: "complete",
+              text: "again",
+            },
+          },
+          turnPending,
+        });
+        try {
+          const button = collectNodes(chat.root, (n) => n.props[marker] === "true")[0];
+          if (!button) throw new Error(`${status} の再試行ボタンなし`);
+          expect(button.props["disabled"]).toBe(turnPending);
+        } finally {
+          chat.dispose();
+        }
       }
     }
 

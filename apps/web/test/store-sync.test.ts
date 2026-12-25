@@ -620,6 +620,58 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     expect((store.state.items["m-new"] as MessageItem).status).toBe("interrupted");
   });
 
+  it("releases only commands settled by a same-epoch snapshot on a live socket", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const snapshot = (
+      seq: number,
+      ids: readonly string[],
+      phase: "running" | "draining",
+    ): Parameters<typeof store.onSnapshot>[0] => ({
+      t: "snapshot",
+      epoch: "epoch-A",
+      seq,
+      state: {
+        ...makeSnapshot({
+          threads: { "thread-coord": makeThread("thread-coord") },
+          timeline: { "thread-coord": [...ids] },
+          items: Object.fromEntries(ids.map((id) => [id, makeStreamingMessage(id, id)])),
+        }),
+        daemonStatus: {
+          phase,
+          pid: 1,
+          version: "0.5.0",
+          protocolVersion: 1,
+          startedAt: 1,
+          wsPort: 43120,
+          safeMode: false,
+          activeTurnCount: 0,
+          pendingPermissionCount: 0,
+          activeWorkerCount: 0,
+        },
+      },
+    });
+    store.onSnapshot(snapshot(1, [], "running"));
+    for (const id of ["confirmed", "inflight", "gone"]) {
+      store.addOptimisticUserMessage({
+        commandId: id,
+        threadId: id === "gone" ? "removed-thread" : "thread-coord",
+        turnId: id,
+        userMessageId: id,
+        text: id,
+      });
+    }
+    store.trackPendingCommand({ commandId: "drain", type: "BeginDaemonDrain" });
+    store.trackPendingCommand({ commandId: "other", type: "CreateProject" });
+
+    store.onSnapshot(snapshot(2, ["confirmed"], "running"));
+    expect(Object.keys(store.state.pendingCommands).sort()).toEqual(["drain", "inflight", "other"]);
+    expect(store.state.timeline["thread-coord"]).toEqual(["confirmed", "inflight"]);
+
+    store.onSnapshot(snapshot(3, ["confirmed", "inflight"], "draining"));
+    expect(Object.keys(store.state.pendingCommands)).toEqual(["other"]);
+    expect(store.state.lastError).toBeNull();
+  });
+
   it("coalesces stream chunks while tab is hidden and flushes before message.completed or on rAF", () => {
     let hidden = true;
     const rafQueue: Array<() => void> = [];

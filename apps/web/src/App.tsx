@@ -9,6 +9,7 @@ import {
   type PermissionDecision,
   type SharedContextSection,
   type TaskStatus,
+  type Thread,
   type Turn,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, lazy, on, onCleanup, Show } from "solid-js";
@@ -290,6 +291,21 @@ export function resolveDeepLinkTarget(
     kind: "tab",
     tab: routeTab ?? "chat",
   };
+}
+
+// Coordinator への送信は、応答待ちや実行中でも割り込みとして受け付ける。
+export function canSubmitPrompt(input: {
+  readonly workspaceCurrent: boolean;
+  readonly blockedReason: string | null;
+  readonly role: Thread["role"] | undefined;
+  readonly turnPending: boolean;
+  readonly turnActive: boolean;
+}): boolean {
+  return (
+    input.workspaceCurrent &&
+    !input.blockedReason &&
+    !(input.role === "chat" && (input.turnPending || input.turnActive))
+  );
 }
 
 export function createResumeActions(
@@ -1534,6 +1550,17 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
   ) => {
+    if (
+      !canSubmitPrompt({
+        workspaceCurrent: isWorkspaceCurrent(),
+        blockedReason: composerBlockedReason(),
+        role: selectedThread()?.role,
+        turnPending: turnPending(),
+        turnActive: isLiveTurn(activeTurn()),
+      })
+    ) {
+      return false;
+    }
     const projectId = store.state.projectId;
     if (store.state.composingChat) {
       const thread = composerThread();

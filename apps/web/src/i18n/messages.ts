@@ -1433,6 +1433,8 @@ export const en = {
   "Connection Mode": "Connection Mode",
   "Connection Routes": "Connection Routes",
   "Connection details": "Connection details",
+  "Connection lost. Check the conversation before sending again.":
+    "Connection lost. Check the conversation before sending again.",
   "Connection lost. Check repositories after reconnecting.":
     "Connection lost. Check repositories after reconnecting.",
   "Connection lost. Check the project list after reconnecting.":
@@ -3775,6 +3777,8 @@ export const ja = {
   "Connection Mode": "接続モード",
   "Connection Routes": "接続経路",
   "Connection details": "接続の詳細",
+  "Connection lost. Check the conversation before sending again.":
+    "接続が切れました。会話を確認してから送信し直してください。",
   "Connection lost. Check repositories after reconnecting.":
     "接続が切れました。再接続後にリポジトリを確認してください。",
   "Connection lost. Check the project list after reconnecting.":

@@ -2692,7 +2692,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         disabled={
                           !props.isConnected ||
                           props.canControlThread === false ||
-                          Boolean(props.composerBlockedReason)
+                          Boolean(props.composerBlockedReason) ||
+                          !!props.turnPending
                         }
                         onClick={() => props.onSendPrompt(retryPrompt())}
                         class="shrink-0 rounded-md border border-rose-400/40 bg-rose-500/20 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
@@ -2732,7 +2733,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     disabled={
                       !props.isConnected ||
                       props.canControlThread === false ||
-                      Boolean(props.composerBlockedReason)
+                      Boolean(props.composerBlockedReason) ||
+                      !!props.turnPending
                     }
                     onClick={() => props.onSendPrompt(RESUME_INTERRUPTED_TURN_PROMPT)}
                     class="shrink-0 rounded-md border border-amber-400/45 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
@@ -2778,7 +2780,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         disabled={
                           !props.isConnected ||
                           props.canControlThread === false ||
-                          Boolean(props.composerBlockedReason)
+                          Boolean(props.composerBlockedReason) ||
+                          !!props.turnPending
                         }
                         onClick={() => props.onSendPrompt(retryPrompt())}
                         class="shrink-0 rounded-md border border-zinc-600 bg-zinc-800 px-3 py-1 text-xs font-semibold text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"

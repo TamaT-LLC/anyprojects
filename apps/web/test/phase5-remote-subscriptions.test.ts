@@ -12,6 +12,7 @@ import {
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  canSubmitPrompt,
   DRAINING_COMPOSER_BLOCKED_REASON,
   resolveComposerBlockedReason,
   SUPERVISOR_COMPOSER_BLOCKED_REASON,
@@ -504,6 +505,25 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
         awaitingSync: true,
       }),
     ).toBe("Waiting for sync…");
+    const ready = {
+      workspaceCurrent: true,
+      blockedReason: null,
+      role: "chat",
+      turnPending: false,
+      turnActive: false,
+    } as const;
+    expect(canSubmitPrompt(ready)).toBe(true);
+    expect(canSubmitPrompt({ ...ready, turnPending: true })).toBe(false);
+    expect(canSubmitPrompt({ ...ready, turnActive: true })).toBe(false);
+    const interrupt = {
+      ...ready,
+      role: "coordinator",
+      turnPending: true,
+      turnActive: true,
+    } as const;
+    expect(canSubmitPrompt(interrupt)).toBe(true);
+    expect(canSubmitPrompt({ ...interrupt, workspaceCurrent: false })).toBe(false);
+    expect(canSubmitPrompt({ ...interrupt, blockedReason: "draining" })).toBe(false);
     expect(resolveComposerBlockedReason({ canSendPrompt: false, daemonAcceptsTurns: true })).toBe(
       SUPERVISOR_COMPOSER_BLOCKED_REASON,
     );

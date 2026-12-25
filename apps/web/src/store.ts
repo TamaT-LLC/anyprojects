@@ -4,6 +4,7 @@ import {
   type ClientCommandType,
   type CompanionTransportStatus,
   type CoordinatorViolation,
+  canDaemonAcceptNewTurns,
   type DaemonStatusSnapshot,
   type Decision,
   type Elicitation,
@@ -1126,6 +1127,7 @@ export function createWorkspaceStore(
   let scheduledRafId: number | null = null;
   // Tracks IDs of messages confirmed by server (distinguishes server-confirmed vs optimistic-only)
   const confirmedMessageIds = new Set<string>();
+  const disconnectedPrompts = new Map<string, PendingCommandEntry>();
   // Plain O(1) shadow membership index per thread so timeline appends never scan SolidJS proxies
   const timelineSetsByThread = new Map<string, Set<string>>();
   // Tracks cached thread diffs in LRU order (oldest first, most-recently-used last)
@@ -2453,9 +2455,30 @@ export function createWorkspaceStore(
       }
     }
 
+    let undeliveredPrompt: PendingCommandEntry | null = null;
+    for (const prompt of disconnectedPrompts.values()) {
+      const { threadId, userMessageId } = prompt;
+      if (threadId && nextThreads[threadId] && !nextOmittedHistoryThreads[threadId]) {
+        disconnectedPrompts.delete(prompt.commandId);
+        if (userMessageId && !nextItems[userMessageId]) undeliveredPrompt = prompt;
+      }
+    }
+    if (isEpochReset) disconnectedPrompts.clear();
+
+    const settledCommandIds: string[] = [];
     // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
     if (sameEpoch) {
       for (const pending of Object.values(state.pendingCommands)) {
+        if (
+          (pending.type === "SendPrompt" &&
+            ((pending.userMessageId && nextItems[pending.userMessageId]) ||
+              (pending.threadId && !nextThreads[pending.threadId]))) ||
+          (pending.type === "BeginDaemonDrain" &&
+            nextDaemonStatus &&
+            !canDaemonAcceptNewTurns(nextDaemonStatus.phase))
+        ) {
+          settledCommandIds.push(pending.commandId);
+        }
         if (
           pending.userMessageId &&
           pending.threadId &&
@@ -2702,6 +2725,22 @@ export function createWorkspaceStore(
         setState("inboxPendingByThread", reconcile({}, { merge: false }));
         setState("coordinatorViolations", []);
         setState("lastError", null);
+      }
+      if (settledCommandIds.length > 0) {
+        setState(
+          "pendingCommands",
+          produce((draft) => {
+            for (const commandId of settledCommandIds) delete draft[commandId];
+          }),
+        );
+      }
+      if (undeliveredPrompt) {
+        setState("lastError", {
+          commandId: undeliveredPrompt.commandId,
+          code: "CONNECTION_LOST",
+          message: tr("Connection lost. Check the conversation before sending again."),
+          timestamp: now(),
+        });
       }
     });
     scheduleCircuitCooldownTick(nextEngineCircuits, nextElicitations);
@@ -3126,6 +3165,23 @@ export function createWorkspaceStore(
     });
   }
 
+  // 旧接続の応答は届かないためロックだけを外す。送信の到達は次のスナップショットで判定する。
+  function releaseDisconnectedCommands(): void {
+    const released = Object.values(state.pendingCommands).filter(
+      (entry) => entry.type === "SendPrompt" || entry.type === "BeginDaemonDrain",
+    );
+    if (released.length === 0) return;
+    for (const entry of released) {
+      if (entry.type === "SendPrompt") disconnectedPrompts.set(entry.commandId, { ...entry });
+    }
+    setState(
+      "pendingCommands",
+      produce((draft) => {
+        for (const entry of released) delete draft[entry.commandId];
+      }),
+    );
+  }
+
   function trackPendingCommand(entry: PendingCommandEntry): void {
     setState("pendingCommands", entry.commandId, entry);
   }
@@ -3274,6 +3330,7 @@ export function createWorkspaceStore(
     selectionVersion += 1;
     pendingThreadSelection = null;
     lastSelectedThreadByProject.clear();
+    disconnectedPrompts.clear();
     confirmedMessageIds.clear();
     timelineSetsByThread.clear();
     diffAccessOrder.clear();
@@ -3358,6 +3415,7 @@ export function createWorkspaceStore(
     onCommandAck,
     onCommandError,
     addOptimisticUserMessage,
+    releaseDisconnectedCommands,
     trackPendingCommand,
     getSelectionVersion: () => selectionVersion,
     newChat,
