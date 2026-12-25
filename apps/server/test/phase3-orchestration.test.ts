@@ -1860,6 +1860,89 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     }
   });
 
+  it("v21 移行で停止が解除された Coordinator が起動時に保留通知を一度だけ処理する", async () => {
+    const dir = makeTempDir("anyprojects-inbox-upgrade-");
+    const rootPath = createTempGitRepo(dir);
+    const mockScript = writePhase3MockAcp(dir, join(dir, "acp.log"));
+    const start = async () => {
+      const server = await startAnyProjectsServer({
+        dataDir: join(dir, "data"),
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        inboxDebounceMs: 30,
+        engineSpecs: {
+          claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        },
+      });
+      activeServers.push(server);
+      return server;
+    };
+    const old = await start();
+    const projectId = "p",
+      threadId = "coord";
+    await old.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "CreateProject",
+        projectId,
+        repoId: "repo",
+        primaryThreadId: threadId,
+        name: "Upgrade",
+        rootPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+    await old.commandQueue.enqueue({
+      source: "runtime",
+      command: { type: "UpdateProjectSettings", projectId, maxAutonomousTurns: 6 },
+    });
+    const notify = (itemId: string) =>
+      old.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId,
+          threadId,
+          itemId,
+          kind: "worker_finished",
+          refId: itemId,
+          refRev: 1,
+          wakes: true,
+        },
+      });
+    for (let i = 1; i <= 6; i++) {
+      await notify(`item-${i}`);
+      await vi.waitFor(
+        () =>
+          expect(
+            old.mainDb.listTurnsForThread(threadId).filter((t) => t.status === "completed"),
+          ).toHaveLength(i),
+        { timeout: 5000 },
+      );
+    }
+    expect(old.commandQueue.getState().autonomousPausedByProject[projectId]).toBe(true);
+    await notify("waiting");
+    expect(old.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(true);
+    old.mainDb.writer.pragma("user_version = 20");
+    await old.shutdown();
+    activeServers.pop();
+    const upgraded = await start();
+    expect(upgraded.commandQueue.getState().projects[projectId]?.maxAutonomousTurns).toBe(0);
+    await vi.waitFor(
+      () =>
+        expect(
+          upgraded.mainDb
+            .listTurnsForThread(threadId)
+            .filter((t) => t.status === "completed" && t.triggerKind === "inbox"),
+        ).toHaveLength(7),
+      { timeout: 5000 },
+    );
+    expect(upgraded.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(false);
+    expect(upgraded.mainDb.listTurnsForThread(threadId)).toHaveLength(7);
+  });
+
   it("implements Coordinator Inbox Scheduler: wakes=0 no-wake, System-turn user-interrupt auto-cancel + requeue, and autonomous turn limit pause & resume", async () => {
     const dir = makeTempDir("anyprojects-p3-inbox-");
     const repoPath = createTempGitRepo(dir);

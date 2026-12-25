@@ -994,7 +994,9 @@ export async function startAnyProjectsServer(
             : {}),
         });
 
-        inboxScheduler.setCanDispatchAutonomousTurn(() => daemonLifecycle.canAcceptNewTurns());
+        inboxScheduler.setCanDispatchAutonomousTurn(
+          () => !safeMode.active && daemonLifecycle.canAcceptNewTurns(),
+        );
 
         const mediaTranscoder = new MediaTranscoder({
           dataDir,
@@ -1293,6 +1295,9 @@ export async function startAnyProjectsServer(
         if (!safeMode.active && resumableOutbox.length > 0) {
           sessionManager.resumePendingOutboxEffects(resumableOutbox);
         }
+
+        // 移行で停止が解除された場合も、新しい通知を待たずに未配信分を再評価する。
+        inboxScheduler.resumePendingInboxes();
 
         // Start wall-clock reminder evaluation and subscription runner immediately on boot
         reminderScheduler.start();
