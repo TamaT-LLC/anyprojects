@@ -40,7 +40,7 @@ Enable Push Notifications and Time Sensitive Notifications for the explicit Appl
 
 Install Xcode and CocoaPods, then run `pnpm build:ios --sync-only`. Minimum deployment is iOS 15.5. Compile unsigned with `pnpm build:ios` for devices or `pnpm build:ios --simulator` for Simulator. The initial version is 0.1.0 (1). Increment the build number for subsequent uploads.
 
-`build-ios` selects the latest stable Xcode installed on the runner and logs the Xcode and iOS SDK versions. Check the archive’s Privacy Report against [PrivacyInfo.xcprivacy](../../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy), SDK declarations, actual data collection and API use.
+`build-ios` runs on the GitHub-hosted `xcode-27` runner. It selects the latest stable Xcode installed on the runner and logs the Xcode and iOS SDK versions. If either is older than 27, the job fails before archiving. App Store Connect requires builds with the iOS 27 SDK or later starting April 2027 (ITMS-90725). Check the archive’s Privacy Report against [PrivacyInfo.xcprivacy](../../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy), SDK declarations, actual data collection and API use.
 
 ### Signing secrets
 

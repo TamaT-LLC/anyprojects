@@ -40,7 +40,7 @@ Apple Developer で明示的な App ID `com.tamat.anyprojects.mobile` に Push N
 
 Xcode と CocoaPods を用意し、`pnpm build:ios --sync-only` で同期します。最低対応は iOS 15.5 です。`pnpm build:ios` で端末向け、`pnpm build:ios --simulator` でシミュレーター向けに署名なしでコンパイルします。初版は 0.1.0（1）です。再提出時はビルド番号を増やします。
 
-`build-ios` はランナー上の最新の安定版 Xcode を選び、Xcode と iOS SDK のバージョンを記録します。アーカイブの Privacy Report で、[PrivacyInfo.xcprivacy](../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy) と各 SDK の宣言が実際のデータ収集・API 利用に一致するか確認してください。
+`build-ios` は GitHub-hosted の `xcode-27` ランナーで動きます。ランナー上の最新の安定版 Xcode を選び、Xcode と iOS SDK のバージョンを記録します。どちらかが 27 未満なら、アーカイブ前に失敗します。App Store Connect は 2027 年 4 月から iOS 27 SDK 以降でのビルドを必須とします（ITMS-90725）。アーカイブの Privacy Report で、[PrivacyInfo.xcprivacy](../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy) と各 SDK の宣言が実際のデータ収集・API 利用に一致するか確認してください。
 
 ### 署名用の Secrets
 

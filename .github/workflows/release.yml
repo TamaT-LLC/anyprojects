@@ -505,7 +505,8 @@ jobs:
   build-ios:
     name: Build iOS (IPA)
     needs: resolve-release
-    runs-on: macos-15
+    # App Store Connect は 2027 年 4 月から iOS 27 SDK 以降でのビルドを必須とする（ITMS-90725）。
+    runs-on: xcode-27
     timeout-minutes: 30
     permissions:
       contents: read
@@ -557,7 +558,7 @@ jobs:
           for app in Path("/Applications").glob("Xcode*.app"):
               # Xcode.app はバージョン付きバンドルへのリンクの場合がある。
               bundle = app.resolve()
-              if any(re.search(r"beta|preview|rc", name, re.I) for name in (app.name, bundle.name)):
+              if any(re.search(r"beta|preview|rc|release[ _-]?candidate", name, re.I) for name in (app.name, bundle.name)):
                   continue
               developer = bundle / "Contents/Developer"
               if not os.access(developer / "usr/bin/xcodebuild", os.X_OK):
@@ -579,6 +580,17 @@ jobs:
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+
+          XCODE_VERSION=$(xcodebuild -version | awk '/^Xcode / { print $2 }')
+          IOS_SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
+          for entry in "Xcode:${XCODE_VERSION}" "iOS SDK:${IOS_SDK_VERSION}"; do
+            major="${entry#*:}"
+            major="${major%%.*}"
+            if [[ ! "${major}" =~ ^[0-9]+$ ]] || (( major < 27 )); then
+              echo "::error::${entry%%:*} 27 以降が必要です（検出: ${entry#*:}）"
+              exit 1
+            fi
+          done
 
       - name: Setup pnpm
         if: steps.check.outputs.status == 'ready'
