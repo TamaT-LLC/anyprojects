@@ -3,11 +3,18 @@ import { ALL_ENGINE_IDS, type EngineId, type ModelCatalog } from "./engines.js";
 
 export type ModelFamily = "anthropic" | "openai" | "google" | "xai";
 
-export type WorkerIntentRole = "implement" | "review" | "explore";
+/** `chore` は `gh` の照会、ログの確認、掃除などの軽い作業。コマンドを実行できるため読み取り専用にしない。 */
+export type WorkerIntentRole = "implement" | "review" | "explore" | "chore";
 
 export type WorkerWorkClass = "standard" | "high_repair_cost" | "visual";
 
-export type RoutingSlot = "implement" | "implement_hard" | "visual" | "review" | "explore";
+export type RoutingSlot =
+  | "implement"
+  | "implement_hard"
+  | "visual"
+  | "review"
+  | "explore"
+  | "chore";
 
 export type RoutingPreset = "balanced" | "speed" | "quality";
 
@@ -201,6 +208,9 @@ export interface RoutingRecommendation {
   readonly slot: RoutingSlot;
   readonly currentProfileId: string;
   readonly recommendedProfileId: string;
+  /** 根拠にした実績の世代（各プロファイルで最後に動いたモデル）。記録がなければ `null`。 */
+  readonly currentActualModel?: string | null;
+  readonly recommendedActualModel?: string | null;
   readonly recommendedEngine: EngineId;
   readonly recommendedFamily: ModelFamily;
   readonly sampleSize: number;
@@ -226,6 +236,7 @@ export const ALL_ROUTING_SLOTS: readonly RoutingSlot[] = [
   "visual",
   "review",
   "explore",
+  "chore",
 ] as const;
 
 export const ALL_SLOT_OVERRIDE_SOURCES: readonly SlotOverrideSource[] = [
@@ -376,6 +387,34 @@ export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfil
     model: null,
     effort: "low",
     family: "openai",
+  },
+  "chore-grok-fast": {
+    id: "chore-grok-fast",
+    engine: "grok",
+    model: null,
+    effort: "low",
+    family: "xai",
+  },
+  "chore-codex-low": {
+    id: "chore-codex-low",
+    engine: "codex",
+    model: null,
+    effort: "low",
+    family: "openai",
+  },
+  "chore-claude-low": {
+    id: "chore-claude-low",
+    engine: "claude",
+    model: null,
+    effort: "low",
+    family: "anthropic",
+  },
+  "chore-agy": {
+    id: "chore-agy",
+    engine: "antigravity",
+    model: null,
+    effort: "low",
+    family: "google",
   },
 };
 
@@ -838,6 +877,12 @@ const EXPLORE_QUALITY_SLOTS: readonly string[] = Object.freeze([
   "explore-agy",
   "explore-codex-low",
 ]);
+const CHORE_BASE_SLOTS: readonly string[] = Object.freeze([
+  "chore-grok-fast",
+  "chore-codex-low",
+  "chore-claude-low",
+  "chore-agy",
+]);
 
 function createPresetPolicy(
   preset: RoutingPreset,
@@ -863,6 +908,7 @@ function createPresetPolicy(
       visual: VISUAL_BASE_SLOTS,
       review: REVIEW_BASE_SLOTS,
       explore: EXPLORE_BALANCED_SLOTS,
+      chore: CHORE_BASE_SLOTS,
     };
   } else if (preset === "quality") {
     rawSlots = {
@@ -879,6 +925,7 @@ function createPresetPolicy(
       visual: VISUAL_BASE_SLOTS,
       review: REVIEW_BASE_SLOTS,
       explore: EXPLORE_QUALITY_SLOTS,
+      chore: CHORE_BASE_SLOTS,
     };
   } else {
     rawSlots = {
@@ -895,6 +942,7 @@ function createPresetPolicy(
       visual: VISUAL_BASE_SLOTS,
       review: REVIEW_BASE_SLOTS,
       explore: EXPLORE_BALANCED_SLOTS,
+      chore: CHORE_BASE_SLOTS,
     };
   }
 
@@ -1206,6 +1254,10 @@ function determineSlot(
   if (input.role === "review") {
     return { ok: true, slot: "review", slotReason: "role:review" };
   }
+  // 軽作業の結果が implement 系の実績に混ざらないよう、パスや再試行による昇格より先に確定する。
+  if (input.role === "chore") {
+    return { ok: true, slot: "chore", slotReason: "role:chore" };
+  }
 
   let slot: RoutingSlot = "implement";
   let slotReason = "workClass:standard";
@@ -1475,6 +1527,7 @@ const PRESET_BASE_FIRST_ENGINE: Readonly<
     visual: "antigravity",
     review: "claude",
     explore: "grok",
+    chore: "grok",
   },
   speed: {
     implement: "grok",
@@ -1482,6 +1535,7 @@ const PRESET_BASE_FIRST_ENGINE: Readonly<
     visual: "antigravity",
     review: "claude",
     explore: "grok",
+    chore: "grok",
   },
   quality: {
     implement: "claude",
@@ -1489,6 +1543,7 @@ const PRESET_BASE_FIRST_ENGINE: Readonly<
     visual: "antigravity",
     review: "claude",
     explore: "grok",
+    chore: "grok",
   },
 };
 

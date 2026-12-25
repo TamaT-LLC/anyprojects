@@ -1,6 +1,7 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ALL_ROUTING_SLOTS,
   DEFAULT_DECISION_ON_IDLE,
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
@@ -1376,6 +1377,51 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       }
     });
 
+    it("chore スロットも表示・編集し、既定に戻せる", async () => {
+      const ui = mount();
+      try {
+        expect(
+          collectNodes(ui.root, (n) => hasProp(n, "data-slot-route-row")).map(
+            (n) => n.props["data-slot-route-row"],
+          ),
+        ).toEqual([...ALL_ROUTING_SLOTS]);
+        expect(getText(ui.find("data-slot-route-row", "chore"))).toContain("Preset · grok · low");
+        ui.click("data-edit-slot-route", "chore");
+        ui.choose("engine", "chore", "claude");
+        await vi.waitFor(() => expect(ui.load).toHaveBeenCalledWith("claude", undefined, false));
+        ui.choose("model", "chore", "claude-opus-5-6");
+        ui.choose("effort", "chore", "low");
+        ui.click("data-save-slot-route", "chore");
+        expect(ui.onUpdate).toHaveBeenCalledExactlyOnceWith({
+          targetProjectId: "proj-1",
+          slotRouteOverrides: {
+            chore: {
+              engine: "claude",
+              model: "claude-opus-5-6",
+              effort: "low",
+              source: "user",
+              onUnavailable: "fallback",
+            },
+          },
+        });
+      } finally {
+        ui.dispose();
+      }
+      const pinned = mount({ slotRouteOverrides: { chore: opusPin } });
+      try {
+        expect(getText(pinned.find("data-slot-route-row", "chore"))).toContain(
+          "claude · claude-opus-5-6 · high",
+        );
+        pinned.click("data-reset-slot-route", "chore");
+        expect(pinned.onUpdate).toHaveBeenLastCalledWith({
+          targetProjectId: "proj-1",
+          slotRouteOverrides: { chore: null },
+        });
+      } finally {
+        pinned.dispose();
+      }
+    });
+
     it("一覧にない保存済みモデルを選択肢に残し、変更がなければ保存できない", async () => {
       const ui = mount({
         slotRouteOverrides: { implement: { ...opusPin, engine: "codex", model: "gpt-old" } },
@@ -1806,6 +1852,7 @@ describe("承認待ちと再起動中断", () => {
               },
             },
             { slot: "implement", target: null },
+            { slot: "chore", target: { engine: "grok", model: null, effort: "low" } },
           ],
         },
       },
@@ -1852,7 +1899,7 @@ describe("承認待ちと再起動中断", () => {
         const card = findOne(mounted.root, (n) => hasProp(n, "data-decision-card", decision.id));
         const cell = (side: "before" | "after", slot: string) =>
           findOne(card, (n) => hasProp(n, `data-routing-patch-${side}`, slot));
-        expect(collectNodes(card, (n) => hasProp(n, "data-routing-patch-slot"))).toHaveLength(2);
+        expect(collectNodes(card, (n) => hasProp(n, "data-routing-patch-slot"))).toHaveLength(3);
         expect(getText(cell("before", "visual"))).toBe("Preset");
         const after = getText(cell("after", "visual"));
         for (const text of [
@@ -1865,9 +1912,11 @@ describe("承認待ちと再起動中断", () => {
         expect(getText(cell("before", "implement"))).toContain("codex · gpt-5 · low");
         expect(getText(cell("before", "implement"))).toContain("Set by user");
         expect(getText(cell("after", "implement"))).toBe("Preset");
+        expect(getText(cell("before", "chore"))).toBe("Preset");
+        expect(getText(cell("after", "chore"))).toContain("grok · low");
         expect(collectNodes(card, (n) => hasProp(n, "data-routing-patch-strict"))).toHaveLength(1);
         expect(getText(card)).toContain("Opus handles UI better");
-        expect(getText(card)).toContain("Change Worker routing for 2 slots?");
+        expect(getText(card)).toContain("Change Worker routing for 3 slots?");
         expect(collectNodes(card, (n) => n.tag === "input")).toHaveLength(0);
         for (const optionId of ["apply", "dismiss"]) {
           const button = findOne(card, (n) => hasProp(n, "data-decision-option", optionId));

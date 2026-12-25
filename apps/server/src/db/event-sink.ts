@@ -490,13 +490,17 @@ export class EventSink {
       `INSERT INTO turns
          (id, thread_id, engine_session_id, trigger_kind, trust_level, status,
           ordinal, preamble_blob_sha256, start_checkpoint_ref, end_checkpoint_ref,
-          error_kind, error_detail, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          error_kind, error_detail, started_at, ended_at,
+          execution_engine, execution_model, execution_effort)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateTurnDispatched = w.prepare(
       `UPDATE turns
        SET status = 'dispatched', engine_session_id = ?,
-           start_checkpoint_ref = ?, preamble_blob_sha256 = ?
+           start_checkpoint_ref = ?, preamble_blob_sha256 = ?,
+           execution_engine = CASE WHEN ? THEN ? ELSE execution_engine END,
+           execution_model = CASE WHEN ? THEN ? ELSE execution_model END,
+           execution_effort = CASE WHEN ? THEN ? ELSE execution_effort END
        WHERE id = ?
        RETURNING *`,
     );
@@ -908,11 +912,28 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       `SELECT * FROM execution_plan_nodes WHERE plan_id = ? ORDER BY rowid ASC`,
     );
     this.stmtUpsertRoutingOutcome = w.prepare(
-      `INSERT OR REPLACE INTO routing_outcomes
+      `INSERT INTO routing_outcomes
          (id, project_id, repo_id, thread_id, slot, profile_id, engine, family,
           first_pass_verified, repair_attempts, final_verified, adopted,
-          arena_group_id, recorded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          arena_group_id, recorded_at, actual_model, actual_effort, review_reject_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         project_id = excluded.project_id,
+         repo_id = excluded.repo_id,
+         thread_id = excluded.thread_id,
+         slot = excluded.slot,
+         profile_id = excluded.profile_id,
+         engine = excluded.engine,
+         family = excluded.family,
+         first_pass_verified = excluded.first_pass_verified,
+         repair_attempts = excluded.repair_attempts,
+         final_verified = excluded.final_verified,
+         adopted = excluded.adopted,
+         arena_group_id = excluded.arena_group_id,
+         recorded_at = excluded.recorded_at,
+         actual_model = excluded.actual_model,
+         actual_effort = excluded.actual_effort,
+         review_reject_count = excluded.review_reject_count`,
     );
     this.stmtUpsertIntegrationTrain = w.prepare(
       `INSERT INTO integration_trains
@@ -1219,6 +1240,13 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       errorDetail: (row.error_detail as string | null) ?? null,
       startedAt: Number(row.started_at),
       endedAt: (row.ended_at as number | null) ?? null,
+      ...(row.execution_engine
+        ? {
+            executionEngine: row.execution_engine as EngineId,
+            executionModel: (row.execution_model as string | null) ?? null,
+            executionEffort: (row.execution_effort as string | null) ?? null,
+          }
+        : {}),
     };
   }
 
@@ -1608,6 +1636,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           turn.errorDetail,
           turn.startedAt,
           turn.endedAt,
+          turn.executionEngine ?? null,
+          turn.executionModel ?? null,
+          turn.executionEffort ?? null,
         );
         ops.push({ op: "turn.upserted", turn });
         if (turn.triggerKind === "user") {
@@ -1623,10 +1654,18 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
 
       case "TurnDispatched": {
+        // 経路のない旧形式のイベントでは、作成時の記録を残す。
+        const hasRoute = event.payload.executionEngine ? 1 : 0;
         const updatedRow = this.stmtUpdateTurnDispatched.get(
           event.payload.engineSessionId,
           event.payload.startCheckpointRef,
           event.payload.preambleBlobSha256,
+          hasRoute,
+          event.payload.executionEngine ?? null,
+          hasRoute,
+          event.payload.executionModel ?? null,
+          hasRoute,
+          event.payload.executionEffort ?? null,
           event.payload.turnId,
         ) as Record<string, unknown> | undefined;
         const updated = this.mapTurnRow(updatedRow);
@@ -2734,6 +2773,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           outcome.adopted ? 1 : 0,
           outcome.arenaGroupId,
           outcome.recordedAt,
+          outcome.actualModel ?? null,
+          outcome.actualEffort ?? null,
+          outcome.reviewRejectCount ?? 0,
         );
         break;
       }

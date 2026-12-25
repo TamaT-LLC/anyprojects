@@ -11,10 +11,13 @@ import {
   type DomainEvent,
   type Elicitation,
   EMPTY_TEST_DELTA_SUMMARY,
+  type EngineId,
   type ExecutionPlan,
   type ExecutionPlanNode,
   type ExecutionPlanPendingPatch,
   type IntegrationTrain,
+  inferModelFamily,
+  type MessageItem,
   type Permission,
   type Project,
   type ProofMode,
@@ -42,6 +45,8 @@ export interface EvidenceStateView {
   readonly turns: Readonly<Record<string, Turn>>;
   readonly verificationSpecs: Readonly<Record<string, RepositoryVerificationSpec>>;
   readonly verificationRuns: Readonly<Record<string, VerificationRun>>;
+  readonly reviewVerdicts: Readonly<Record<string, ReviewVerdict>>;
+  readonly messages: Readonly<Record<string, MessageItem>>;
   readonly decisions: Readonly<Record<string, Decision>>;
   readonly executionPlanNodes: Readonly<Record<string, readonly ExecutionPlanNode[]>>;
 }
@@ -790,8 +795,90 @@ function findLatestPreviousFailedRun(
   return latest;
 }
 
+/**
+ * 検証対象のターン（不明ならスレッド全体）の、最新の完了済み返信で実際に使われたモデル。
+ * 最新の返信で特定できていなければ、エンジン切り替え前の古いモデルを拾わないよう、
+ * それ以前の返信は見ない。`engine` と系統が合わないモデルも採用しない。
+ * Antigravity は複数の提供元のモデルを動かせるため、系統では除外しない。
+ */
+function latestReplyModel(
+  messages: Readonly<Record<string, MessageItem>>,
+  threadId: string,
+  turnId: string | null,
+  engine: EngineId,
+): string | null {
+  let latest: MessageItem | null = null;
+  for (const id in messages) {
+    const message = messages[id];
+    if (
+      message?.threadId === threadId &&
+      (turnId === null || message.turnId === turnId) &&
+      message.role === "assistant" &&
+      message.status === "complete" &&
+      (!latest || isLaterMessage(message, latest))
+    ) {
+      latest = message;
+    }
+  }
+  const model = latest?.model;
+  if (!model) {
+    return null;
+  }
+  return engine === "antigravity" || inferModelFamily(engine, model) === inferModelFamily(engine)
+    ? model
+    : null;
+}
+
+function isLaterMessage(a: MessageItem, b: MessageItem): boolean {
+  const diff = (a.ordinal ?? -1) - (b.ordinal ?? -1);
+  return diff !== 0 ? diff > 0 : a.id > b.id;
+}
+
+export function countReviewRejects(
+  verdicts: Readonly<Record<string, ReviewVerdict>>,
+  threadId: string,
+): number {
+  let count = 0;
+  for (const id in verdicts) {
+    const verdict = verdicts[id];
+    if (verdict?.targetThreadId === threadId && verdict.verdict === "request_changes") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * 検証対象のターンを動かした経路。検証中にエンジンを切り替えても、起動時の記録を使う。
+ * 記録のない旧形式のターンでは現在の設定から推定し、エンジンの異なる古い Routing は使わない。
+ */
+function resolveRunRoute(
+  turn: Turn | undefined,
+  thread: Thread,
+): Pick<RoutingOutcome, "engine" | "family"> & {
+  readonly model: string | null;
+  readonly effort: string | null;
+} {
+  if (turn?.executionEngine) {
+    return {
+      engine: turn.executionEngine,
+      family: inferModelFamily(turn.executionEngine),
+      model: turn.executionModel ?? null,
+      effort: turn.executionEffort ?? null,
+    };
+  }
+  const engine = thread.preferredEngine;
+  const routing = thread.routing?.engine === engine ? thread.routing : null;
+  return {
+    engine,
+    family: routing?.family ?? inferModelFamily(engine, thread.preferredModel),
+    model: routing?.model ?? thread.preferredModel ?? null,
+    effort: routing?.effort ?? thread.preferredEffort ?? null,
+  };
+}
+
 export function buildRoutingOutcomeForRun(
-  state: Pick<EvidenceStateView, "verificationRuns">,
+  state: Pick<EvidenceStateView, "verificationRuns" | "reviewVerdicts" | "messages" | "turns">,
   thread: Thread,
   run: VerificationRun,
   repairAttempts: number,
@@ -815,6 +902,10 @@ export function buildRoutingOutcomeForRun(
       break;
     }
   }
+  const route = resolveRunRoute(run.turnId ? state.turns[run.turnId] : undefined, thread);
+  const { engine } = route;
+  const actualModel =
+    latestReplyModel(state.messages, thread.id, run.turnId, engine) ?? route.model;
   return {
     id: `ro:${run.id}`,
     projectId: thread.projectId,
@@ -822,14 +913,17 @@ export function buildRoutingOutcomeForRun(
     threadId: thread.id,
     slot: thread.routing.slot,
     profileId: thread.routing.profileId,
-    engine: thread.routing.engine,
-    family: thread.routing.family,
+    engine,
+    family: actualModel !== null ? inferModelFamily(engine, actualModel) : route.family,
     firstPassVerified: hadPriorTerminalRun ? null : run.status === "passed",
     repairAttempts,
     finalVerified: run.status === "passed",
     adopted: false,
     arenaGroupId: thread.arenaGroupId,
     recordedAt: now,
+    actualModel,
+    actualEffort: route.effort,
+    reviewRejectCount: countReviewRejects(state.reviewVerdicts, thread.id),
   };
 }
 

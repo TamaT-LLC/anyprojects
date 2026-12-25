@@ -108,7 +108,12 @@ const JSONRPC_FORBIDDEN = -32004;
 const JSONRPC_INTERNAL_ERROR = -32603;
 
 const VALID_ENGINES = new Set<EngineId>(["claude", "codex", "antigravity", "grok"]);
-const VALID_WORKER_INTENT_ROLES = new Set<WorkerIntentRole>(["implement", "review", "explore"]);
+const VALID_WORKER_INTENT_ROLES = new Set<WorkerIntentRole>([
+  "implement",
+  "review",
+  "explore",
+  "chore",
+]);
 const VALID_WORK_CLASSES = new Set<WorkerWorkClass>(["standard", "high_repair_cost", "visual"]);
 const VALID_CONTEXT_DOCS = new Set<SharedContextDocName>([
   "goal",
@@ -585,7 +590,7 @@ export class UdsMcpServer {
       thread.status !== "archived" &&
       (role === "chat" ||
         (role === "worker" &&
-          (!intent || intent === "implement") &&
+          (!intent || intent === "implement" || intent === "chore") &&
           thread.routing?.slot !== "review" &&
           thread.routing?.slot !== "explore")) &&
       (!turnId || state.turns[turnId]?.threadId === threadId) &&

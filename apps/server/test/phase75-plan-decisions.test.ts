@@ -1426,6 +1426,53 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
   });
 
   describe("AC-801 & AC-802: Plan v2 Fan-in Integration Train, Cross-Repo Barrier, and WorkspaceVerification", () => {
+    it("requestedSlot の chore を、高リスクのパスでも昇格させず書き込み可能な Worker で起動する", () => {
+      const nextId = makeSeqIds("chore");
+      const { sink, state, now } = seedProject(nextId);
+      const submitted = commitDecide(
+        sink,
+        state,
+        {
+          type: "SubmitExecutionPlan",
+          projectId: "proj-1",
+          planId: "plan-chore",
+          coordinatorThreadId: "coord-1",
+          title: "Cleanup",
+          goal: "Cleanup",
+          nodes: [
+            {
+              nodeId: "chore-1",
+              stage: "implement",
+              title: "Cleanup",
+              prompt: "Cleanup",
+              requestedSlot: "chore",
+              scopeHints: ["db/migrations/1.sql"],
+            },
+          ],
+          decisionId: "dec-chore",
+        },
+        "cmd-chore",
+        now(),
+        nextId,
+      );
+      const { nextState } = commitDecide(
+        sink,
+        submitted.nextState,
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: "dec-chore",
+          optionId: "approve",
+        },
+        "cmd-chore-approve",
+        now(),
+        nextId,
+      );
+      const worker = Object.values(nextState.threads).find((t) => t.planNodeId === "chore-1");
+      expect(worker?.routing).toMatchObject({ slot: "chore", profileId: "chore-grok-fast" });
+      expect(worker?.readOnly).not.toBe(true);
+    });
+
     it("runs multi-parent fan-in IntegrationTrain, spawns union-family audit, and emits adopt decision (AC-801)", () => {
       const nextId = makeSeqIds("fanin");
       const { sink, state: baseState, now } = seedProject(nextId);

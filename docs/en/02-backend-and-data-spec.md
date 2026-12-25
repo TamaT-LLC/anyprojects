@@ -295,7 +295,10 @@ CREATE TABLE turns (
   error_kind TEXT,
   error_detail TEXT,
   started_at INTEGER NOT NULL,
-  ended_at INTEGER
+  ended_at INTEGER,
+  execution_engine TEXT,
+  execution_model TEXT,
+  execution_effort TEXT
 );
 
 -- 4. Timeline Items & Permissions
@@ -595,6 +598,24 @@ CREATE INDEX idx_media_artifacts_thread_created ON media_artifacts(thread_id, cr
 CREATE INDEX idx_media_artifacts_source ON media_artifacts(source_kind, source_id, created_at ASC);
 CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availability);
 ```
+
+#### Routing outcomes by model
+
+DB v24 adds `actual_model`, `actual_effort` (both `TEXT`, `NULL` when unknown) and `review_reject_count` (`INTEGER NOT NULL DEFAULT 0`) to `routing_outcomes`. The table is not rebuilt. Existing rows and older `RoutingOutcomeRecorded` events without these fields read as an unknown model with zero rejections.
+
+DB v24 also adds the route that ran each turn to `turns`: `execution_engine`, `execution_model` and `execution_effort` (all `TEXT`). `TurnRequested` records the thread settings, and `TurnDispatched` replaces them with the values of the actual session. Later engine switches do not change them. Existing rows and older events without a route stay `NULL`.
+
+* `actual_model` records the model used in the latest completed reply of the verified turn, or of the whole thread when the turn is unknown. If that reply has no resolved model, or its model family does not match the engine, use the turn's `execution_model`. Antigravity can run models from several providers, so its reply model is recorded as is, whatever its family.
+* `family` is derived from `actual_model`. For example, `claude-opus-5-6` running on Antigravity is recorded as `anthropic`. When the model is unknown, derive it from `engine`.
+* `engine` and `actual_effort` come from the turn's `execution_engine` and `execution_effort`. Switching engines during verification still records the engine that did the work.
+* When the turn has no recorded route, `engine` is the thread's current engine, and the model and effort come from routing, then from the thread. The routing values are not used if the routing engine differs from the current one.
+* `review_reject_count` counts `request_changes` verdicts against the Worker. A `request_changes` verdict that arrives after the verification result emits `RoutingOutcomeRecorded` again with the same ID and updates the Worker's latest row.
+
+The outcome score loses 0.08 per rejection, up to three. When a profile has outcomes from several models, recommendations use only those of the model that last ran on the profile's own engine. Outcomes handed over to another engine count neither as samples nor toward the latest model, even when the same model ran there. Outcomes with the same timestamp are ordered by descending ID. Right after the model behind the current profile changes, no recommendation is made until enough samples accumulate.
+
+A recommendation decision records the latest model of both compared profiles as `currentActualModel` and `recommendedActualModel` (`null` when there is no record). When a new outcome changes either one, pending recommendations for the same project and slot become `superseded`. Applying a recommendation whose models no longer match fails with `INVALID_STATE`; dismissing it is allowed. Older recommendations without these fields are compared as an unknown model.
+
+Light errands are recorded with `slot` set to `chore` and never count toward `implement` or `implement_hard`.
 
 ### 3.2 `journal.db` (temporary in-flight streams)
 

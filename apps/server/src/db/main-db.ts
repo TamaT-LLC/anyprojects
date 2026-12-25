@@ -163,7 +163,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 23;
+const MAIN_DB_SCHEMA_VERSION = 24;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -591,6 +591,9 @@ interface RawTurnRow {
   error_detail: string | null;
   started_at: number;
   ended_at: number | null;
+  execution_engine: Turn["executionEngine"];
+  execution_model: string | null;
+  execution_effort: string | null;
 }
 
 interface RawMessageRow {
@@ -1063,6 +1066,13 @@ function mapTurn(row: RawTurnRow): Turn {
     errorDetail: row.error_detail,
     startedAt: row.started_at,
     endedAt: row.ended_at,
+    ...(row.execution_engine
+      ? {
+          executionEngine: row.execution_engine,
+          executionModel: row.execution_model,
+          executionEffort: row.execution_effort,
+        }
+      : {}),
   };
 }
 
@@ -1502,7 +1512,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 82 &&
+      ) === 88 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;

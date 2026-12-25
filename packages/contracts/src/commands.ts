@@ -28,6 +28,7 @@ import type {
   ThreadRole,
   ThreadWorktreeInfo,
   TrustLevel,
+  TurnExecutionRoute,
   TurnTriggerKind,
   WorkerFinishStatus,
 } from "./domain.js";
@@ -213,7 +214,8 @@ export interface SwitchEngineCommand {
   readonly effort?: string | null;
 }
 
-export interface DispatchTurnCommand {
+/** 経路を省略した場合は、スレッドの現在の設定で動いたものとして記録する。 */
+export interface DispatchTurnCommand extends TurnExecutionRoute {
   readonly type: "DispatchTurn";
   readonly projectId: string;
   readonly threadId: string;

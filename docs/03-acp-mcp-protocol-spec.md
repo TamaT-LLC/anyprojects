@@ -119,10 +119,12 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | `architecture` の文書版と `expectedVersion` を照合する。不一致なら `VERSION_CONFLICT` とともに `currentVersion` と `currentDoc` を返す。一致したら人の採用を待つ整理案として登録する。`goal` への書き込みと `untrusted` ターンでの実行は禁止する。 |
 | `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | 信頼済みの Coordinator ターンでは、信頼済み Worker の `decisions`・`discoveries` 提案を採用できる。`architecture` の提案、提案時の Decision または Worker の履歴が `untrusted` の提案は、人が UI で採用する。却下はどの提案でも可能。`untrusted` ターンでは採用も却下もできない。 |
 | `curate_shared_context` | `{ summary, sectionUpserts?, entryRetirements? }` | 設計の節の追加・更新、有効な項目の退役、またはその両方を提案する。`untrusted` ターンでは実行できない。新しい案の検証が通ると旧保留案を却下する。人が採用する際に対象の節と項目の有効性を照合し、無関係な編集を残して一括反映する。直近の整理は競合を確認してワンクリックで取り消せる。 |
-| `get_routing_config` | `{}` | 現在のプリセット、固定スロット、全5スロットの解決結果、エンジンごとの導入状況と取得済みモデル一覧（`modelsFetched`、`routingAuthoritative` 付き）、スロット別の直近50件までの実績件数と合格率を返す。設定の変更もモデル一覧の取得も行わない |
-| `propose_routing_update` | `{ source: "user_request" \| "research", summary, updates: [{ slot, target }] }` | 1〜5スロットの変更を1枚の Decision（`reason: "routing_update_proposal"`）にまとめ、`{ decisionId, status: "pending", updatesCount, summary }` を返す。設定は承認まで変わらない。`target` を省略するか `null` にすると固定を外す |
+| `get_routing_config` | `{}` | 現在のプリセット、固定スロット、全6スロットの解決結果、エンジンごとの導入状況と取得済みモデル一覧（`modelsFetched`、`routingAuthoritative` 付き）、スロット別に直近50件までの実績件数と合格率を返す。実績には、実際に動いたエンジン、モデル、effort の組ごとの内訳（`generations`、新しい順に最大8件。省いた件数は `omittedGenerations`）が付き、`sampleSize`、`passRate`、`adoptRate`、`avgRepairs`、`avgReviewRejects` を比較できる。設定の変更もモデル一覧の取得も行わない |
+| `propose_routing_update` | `{ source: "user_request" \| "research", summary, updates: [{ slot, target }] }` | 1〜6スロットの変更を1枚の Decision（`reason: "routing_update_proposal"`）にまとめ、`{ decisionId, status: "pending", updatesCount, summary }` を返す。設定は承認まで変わらない。`target` を省略するか `null` にすると固定を外す |
 
-`propose_routing_update` は `untrusted` ターン、重複スロット、未知のフィールド、未導入のエンジン、`routingAuthoritative` な一覧にないモデル、現在と同じ内容だけの提案を拒否する。モデルの拒否時は `availableModels` を返す。一覧を取得していないエンジンではモデル ID を照合しない。同じスロットを含む保留中の提案は、新しい提案が `superseded` にする。承認と却下は `local` と `full` だけに許可し、承認すると全スロットを1つのトランザクションで反映する。固定の `source` は `user_request` なら `user`、`research` なら `research` になる。`user` の固定があるスロットには、実績に基づく `routing_recommendation` を出さず、固定した時点で保留中の推薦も `superseded` にする。
+`spawn_worker` の `role` は `implement`（既定）、`review`、`explore`、`chore`。`chore` は `gh` の照会、ログの確認、掃除など、コマンドの実行を伴う軽い作業に使う。読み取り専用にはならず、実装 Worker と同じツールと権限規則に従う。常に `chore` スロット（`slotReason: "role:chore"`）で解決し、`targetPaths` が高リスクのパスに一致しても、再試行でも `implement_hard` へ昇格しない。`workClass` に `standard` 以外を指定できるのは `implement` だけ。候補はどのプリセットでも `chore-grok-fast`、`chore-codex-low`、`chore-claude-low`、`chore-agy` の順。
+
+`propose_routing_update` は `untrusted` ターン、重複スロット、未知のフィールド、未導入のエンジン、`routingAuthoritative` な一覧にないモデル、現在と同じ内容だけの提案を拒否する。モデルの拒否時は `availableModels` を返す。一覧を取得していないエンジンではモデル ID を照合しない。同じスロットを含む保留中の提案は、新しい提案が `superseded` にする。承認と却下は `local` と `full` だけに許可し、承認すると全スロットを1つのトランザクションで反映する。固定の `source` は `user_request` なら `user`、`research` なら `research` になる。`user` の固定があるスロットには、実績に基づく `routing_recommendation` を出さず、固定した時点で保留中の推薦も `superseded` にする。根拠にしたモデルが変わった推薦の扱いは 02 章「モデルごとの Routing 実績」を参照。
 
 Shared Context を変更する Coordinator ツールは権限トークンと現在のターンの信頼度を確認する。過去の Subscription が `untrusted` でも、その後の信頼済みユーザーターンは制限しない。Worker の提案を Inbox に通知する際はスレッドの信頼履歴（`INV-EVD-004`）を引き継ぐ。
 
@@ -145,7 +147,7 @@ Shared Context を変更する Coordinator ツールは権限トークンと現�
 
 * `request_privileged_command({ argv, cwd?, reason })` は承認を要求し、操作 ID を返す。秘密やシェル、ラッパーを渡さない。先頭は root 所有の書き換え制限付き実行ファイルの絶対パスとし、作業先は割り当て範囲に限る。引数は1〜64個、合計4,000 UTF-16 コード単位かつ16 KiB 以内。
 * `get_privileged_command_result({ operationId, waitMs? })` は要求元スレッドの状態と出力要約を取得する。待機は既定0、整数で最大8,000ミリ秒。`interrupted` や結果が `unknown` のときは自動再要求しない。
-* Safe Mode 外の trusted かつ書き込み可能な実装 Worker とプロジェクト所属 Chat にだけ、一覧・初期化時の指示・Role Contract で案内する。Coordinator、review、explore、読み取り専用、未所属 Chat、untrusted は対象外。Safe Mode では稼働中でも一覧から外し、呼び出しを拒否する。内蔵 MCP の呼び出し自体は ACP で自動許可し、実行は人が別途判断する。
+* Safe Mode 外の trusted かつ書き込み可能な実装・`chore` Worker とプロジェクト所属 Chat にだけ、一覧・初期化時の指示・Role Contract で案内する。Coordinator、review、explore、読み取り専用、未所属 Chat、untrusted は対象外。Safe Mode では稼働中でも一覧から外し、呼び出しを拒否する。内蔵 MCP の呼び出し自体は ACP で自動許可し、実行は人が別途判断する。
 
 ## 3. Coordinator の 4層 Read-Only 防御と Permission ポリシー
 

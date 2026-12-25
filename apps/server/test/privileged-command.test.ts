@@ -25,6 +25,7 @@ import {
   LOCAL_AUTH_CONTEXT,
   type PrivilegedRequestAction,
   type PrivilegedSessionView,
+  resolveWorkerRoute,
   type ServerFrame,
 } from "@anyprojects/contracts";
 import * as bridge from "@anyprojects/mcp-bridge";
@@ -61,18 +62,18 @@ const caller = { projectId: "p", threadId: "worker" };
 const allowed = () => true;
 const canary = `  試験🌱${randomUUID()}  `;
 const hash = createHash("sha256").update(canary).digest("hex");
-it("v19 を再構築せず v23 に上げ、再起動後も 82 要素を満たす", () => {
+it("v19 を再構築せず v24 に上げ、再起動後も 88 要素を満たす", () => {
   const file = join(temp(), "main.db");
   const old = new MainDb(file);
   old.writer.exec(
     "ALTER TABLE tool_calls DROP COLUMN failure_attribution_json; ALTER TABLE messages DROP COLUMN model; DROP TABLE privileged_commands; PRAGMA user_version=19; CREATE TABLE sentinel(a); INSERT INTO sentinel VALUES(1)",
   );
-  expect(old.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 79 });
+  expect(old.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 85 });
   old.close();
   for (let i = 0; i < 2; i++) {
     const db = new MainDb(file);
-    expect(db.writer.pragma("user_version", { simple: true })).toBe(23);
-    expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 82 });
+    expect(db.writer.pragma("user_version", { simple: true })).toBe(24);
+    expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 88 });
     expect(db.writer.prepare("SELECT * FROM sentinel").get()).toEqual({ a: 1 });
     expect(
       db.writer
@@ -1380,6 +1381,44 @@ describe.skipIf(process.platform !== "darwin")("特権操作の境界", () => {
       expect(JSON.stringify(calls)).not.toContain(fragment);
     await f.service.handle("local", { kind: "cancel", hostId, operationId }, allowed);
     await f.wait(operationId);
+  });
+  it.each([
+    ["役割を明示したトークン", { workerIntentRole: "chore" }],
+    ["役割を省いたトークン", {}],
+  ] as const)("chore Worker の要求を受け付け、人の承認を待つ（%s）", async (_name, intent) => {
+    const f = await setup();
+    f.mcp.setPrivilegedCommandService(f.service);
+    await f.create("chore");
+    const route = (role: "chore" | "explore") => {
+      const routed = resolveWorkerRoute({ role, defaultWorkerEngine: "codex" });
+      if (!routed.ok) throw new Error("経路を解決できない");
+      f.db.writer
+        .prepare("UPDATE threads SET routing_json=? WHERE id='chore'")
+        .run(JSON.stringify(routed.routing));
+      f.queue.reloadStateFromDb();
+    };
+    route("chore");
+    expect(f.queue.getState().threads.chore?.routing?.slot).toBe("chore");
+    const { token } = f.mcp.issueCapabilityToken({
+      ...caller,
+      role: "worker",
+      threadId: "chore",
+      ...intent,
+    });
+    const names = ["request_privileged_command", "get_privileged_command_result"] as const;
+    const args = { argv: ["/usr/bin/true", "nopass"], reason: "動作確認" };
+    expect(f.mcp.privilegedCommandsEnabled(token)).toBe(true);
+    expect(await f.list(token)).toEqual(expect.arrayContaining([...names]));
+    const requested = await f.call(names[0], args, token);
+    const { operationId } = (requested.result as { structuredContent: { operationId: string } })
+      .structuredContent;
+    expect(await f.call(names[1], { operationId }, token)).toMatchObject({
+      result: { structuredContent: { status: "awaiting_approval" } },
+    });
+    expect(f.procs).toEqual([]);
+    // 役割の指定にかかわらず、調査用のスロットでは拒否する。
+    route("explore");
+    expect(f.mcp.privilegedCommandsEnabled(token)).toBe(false);
   });
   it("MCP は注入前と非許可ロールを拒否し、要求と結果を同じ grant の所属に限る", async () => {
     const f = await setup();

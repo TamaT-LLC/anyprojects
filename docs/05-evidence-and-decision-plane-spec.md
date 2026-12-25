@@ -531,7 +531,11 @@ CREATE TABLE routing_outcomes (
   final_verified INTEGER,
   adopted INTEGER NOT NULL DEFAULT 0,
   arena_group_id TEXT,
-  recorded_at INTEGER NOT NULL
+  recorded_at INTEGER NOT NULL,
+  -- v24 で追加（02 章「モデルごとの Routing 実績」）
+  actual_model TEXT,
+  actual_effort TEXT,
+  review_reject_count INTEGER NOT NULL DEFAULT 0
 );
 ```
 

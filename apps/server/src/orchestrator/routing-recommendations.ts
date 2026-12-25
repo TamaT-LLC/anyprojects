@@ -5,6 +5,8 @@ import {
   type Decision,
   type EngineId,
   type ExecutionProfile,
+  MAX_SLOT_OVERRIDE_EFFORT_LENGTH,
+  MAX_SLOT_OVERRIDE_MODEL_LENGTH,
   type ModelFamily,
   ROUTING_UPDATE_PROPOSAL_DECISION_REASON,
   type RoutingOutcome,
@@ -29,6 +31,7 @@ export const DEFAULT_MIN_PAIRED_ARENA_ADVANTAGE = 0.1;
 export const EMPIRICAL_BAYES_PRIOR_WEIGHT = 2.5;
 export const PAIRED_ARENA_WEIGHT = 2.0;
 export const SOLO_STRATUM_WEIGHT = 1.0;
+export const REVIEW_REJECT_PENALTY = 0.08;
 export const WORKSPACE_STRATUM_KEY = "__workspace__";
 export const ROUTING_RECOMMENDATION_DECISION_REASON = "routing_recommendation";
 
@@ -53,6 +56,8 @@ export interface RoutingRecommendationDecisionMetadata {
   readonly slot: RoutingSlot;
   readonly recommendedProfileId: string;
   readonly currentProfileId?: string;
+  readonly currentActualModel?: string | null;
+  readonly recommendedActualModel?: string | null;
   readonly advantageScore?: number;
   readonly sampleSize?: number;
 }
@@ -100,6 +105,8 @@ function isSlotCompatibleProfile(
       return profileId.startsWith("review-");
     case "explore":
       return profileId.startsWith("explore-");
+    case "chore":
+      return profileId.startsWith("chore-");
   }
 }
 
@@ -107,6 +114,16 @@ function compareCodeUnits(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
   return 0;
+}
+
+/** 新しい順。同時刻なら ID の降順とし、渡された順序に結果を左右させない。 */
+function compareNewestFirst(a: RoutingOutcome, b: RoutingOutcome): number {
+  return b.recordedAt - a.recordedAt || compareCodeUnits(b.id, a.id);
+}
+
+/** 欠損や不正な回数は 0 とみなす。 */
+function safeCount(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
 }
 
 /**
@@ -120,13 +137,112 @@ export function computeRoutingOutcomeUtility(outcome: RoutingOutcome): number {
   const firstPassBonus = outcome.firstPassVerified === true ? 0.5 : 0;
   const finalVerifiedBonus = outcome.finalVerified === true ? 0.35 : 0;
   const adoptedBonus = outcome.adopted ? 0.25 : 0;
-  const safeRepairs =
-    typeof outcome.repairAttempts === "number" && Number.isFinite(outcome.repairAttempts)
-      ? Math.max(0, outcome.repairAttempts)
-      : 0;
-  const repairPenalty = Math.min(safeRepairs, 3) * 0.1;
-  const raw = firstPassBonus + finalVerifiedBonus + adoptedBonus - repairPenalty;
+  const repairPenalty = Math.min(safeCount(outcome.repairAttempts), 3) * 0.1;
+  const reviewRejectPenalty =
+    Math.min(Math.floor(safeCount(outcome.reviewRejectCount)), 3) * REVIEW_REJECT_PENALTY;
+  const raw =
+    firstPassBonus + finalVerifiedBonus + adoptedBonus - repairPenalty - reviewRejectPenalty;
   return Math.max(0, Math.min(1, raw));
+}
+
+interface CurrentGenerationOutcomes {
+  readonly outcomes: readonly RoutingOutcome[];
+  /** 複数のモデルが記録され、古い世代を除いたプロファイル。 */
+  readonly splitProfileIds: ReadonlySet<string>;
+}
+
+/**
+ * モデルを指定しないプロファイルは、CLI の既定モデルが変わると中身も変わる。
+ * 複数のモデルが記録されたプロファイルでは、いま選ぶと動く最新のモデルの実績だけを残す。
+ * 記録されたモデルが 1 種類以下なら、これまでどおり全件をまとめて扱う。
+ * 別エンジンへ引き継いだ Worker も元の profileId を持つため、世代の判定には使わない。
+ *
+ * @param outcomes `compareNewestFirst` で整列済みの実績
+ */
+function selectCurrentGenerationOutcomes(
+  outcomes: readonly RoutingOutcome[],
+  profiles: Readonly<Record<string, ExecutionProfile>>,
+): CurrentGenerationOutcomes {
+  const recordedByProfile = new Map<string, RoutingOutcome[]>();
+  for (const outcome of outcomes) {
+    if (!outcome.actualModel) continue;
+    const list = recordedByProfile.get(outcome.profileId);
+    if (list) list.push(outcome);
+    else recordedByProfile.set(outcome.profileId, [outcome]);
+  }
+  const currentModels = new Map<string, string | null | undefined>();
+  for (const [profileId, recorded] of recordedByProfile) {
+    const native = recorded.filter((outcome) => ranOnProfileEngine(outcome, profiles));
+    const models = new Set(native.map(({ actualModel }) => actualModel));
+    if (models.size >= 2) currentModels.set(profileId, native[0]?.actualModel);
+  }
+  if (currentModels.size === 0) return { outcomes, splitProfileIds: new Set() };
+  return {
+    outcomes: outcomes.filter(
+      (outcome) =>
+        !currentModels.has(outcome.profileId) ||
+        (currentModels.get(outcome.profileId) === outcome.actualModel &&
+          ranOnProfileEngine(outcome, profiles)),
+    ),
+    splitProfileIds: new Set(currentModels.keys()),
+  };
+}
+
+/** 別エンジンへ引き継がず、プロファイル本来のエンジンで動いたか。未知のプロファイルは区別しない。 */
+function ranOnProfileEngine(
+  outcome: RoutingOutcome,
+  profiles: Readonly<Record<string, ExecutionProfile>>,
+): boolean {
+  const engine = getOwnProfile(profiles, outcome.profileId)?.engine;
+  return engine === undefined || outcome.engine === engine;
+}
+
+/** プロファイル本来のエンジンで最後に動いたモデル。記録がなければ `null`。 */
+function currentGenerationModel(
+  outcomes: readonly RoutingOutcome[],
+  projectId: string,
+  slot: RoutingSlot,
+  profileId: string,
+): string | null {
+  let latest: RoutingOutcome | null = null;
+  for (const outcome of outcomes) {
+    if (
+      outcome.projectId === projectId &&
+      outcome.slot === slot &&
+      outcome.profileId === profileId &&
+      outcome.actualModel &&
+      ranOnProfileEngine(outcome, BUILTIN_EXECUTION_PROFILES) &&
+      (!latest || compareNewestFirst(outcome, latest) < 0)
+    ) {
+      latest = outcome;
+    }
+  }
+  return latest?.actualModel ?? null;
+}
+
+/**
+ * 推薦の根拠にした世代が、いまも両方のプロファイルの最新の世代か。
+ * 世代の記録がない旧形式の推薦は「モデル不明」とみなし、モデルが記録された後は古いと判定する。
+ */
+export function isRecommendationGenerationCurrent(
+  outcomes: readonly RoutingOutcome[],
+  projectId: string,
+  recommendation: Pick<
+    RoutingRecommendationDecisionMetadata,
+    | "slot"
+    | "currentProfileId"
+    | "recommendedProfileId"
+    | "currentActualModel"
+    | "recommendedActualModel"
+  >,
+): boolean {
+  const { slot, currentProfileId, recommendedProfileId } = recommendation;
+  const model = (profileId: string) => currentGenerationModel(outcomes, projectId, slot, profileId);
+  return (
+    (recommendation.recommendedActualModel ?? null) === model(recommendedProfileId) &&
+    (currentProfileId === undefined ||
+      (recommendation.currentActualModel ?? null) === model(currentProfileId))
+  );
 }
 
 function getOrCreateStats(
@@ -248,11 +364,16 @@ export function computeSlotRoutingRecommendations(
     }
     return true;
   });
+  // 浮動小数点の加算順も固定し、同じ実績からは常に同じ結果を返す。
+  projectOutcomes.sort(compareNewestFirst);
 
   const recommendations: RoutingRecommendation[] = [];
 
   for (const slot of ALL_ROUTING_SLOTS) {
-    const slotOutcomes = projectOutcomes.filter((outcome) => outcome.slot === slot);
+    const { outcomes: slotOutcomes, splitProfileIds } = selectCurrentGenerationOutcomes(
+      projectOutcomes.filter((outcome) => outcome.slot === slot),
+      input.currentPolicy.profiles,
+    );
     if (slotOutcomes.length < minSlotSamples) {
       continue;
     }
@@ -312,6 +433,10 @@ export function computeSlotRoutingRecommendations(
 
     const currentStats = statsByProfile.get(currentProfileId);
     if (!currentStats || currentStats.matchedCount === 0) {
+      continue;
+    }
+    // 切り替わったばかりのモデルを、わずかな実績だけで外すよう勧めない。
+    if (splitProfileIds.has(currentProfileId) && currentStats.matchedCount < minProfileSamples) {
       continue;
     }
     const currentShrunkScore =
@@ -406,6 +531,18 @@ export function computeSlotRoutingRecommendations(
       slot,
       currentProfileId,
       recommendedProfileId: bestCandidate.profileId,
+      currentActualModel: currentGenerationModel(
+        input.outcomes,
+        input.projectId,
+        slot,
+        currentProfileId,
+      ),
+      recommendedActualModel: currentGenerationModel(
+        input.outcomes,
+        input.projectId,
+        slot,
+        bestCandidate.profileId,
+      ),
       recommendedEngine: bestCandidate.profile.engine,
       recommendedFamily: bestCandidate.profile.family,
       sampleSize,
@@ -467,6 +604,8 @@ export function buildRoutingRecommendationDecision(
         slot: recommendation.slot,
         recommendedProfileId: recommendation.recommendedProfileId,
         currentProfileId: recommendation.currentProfileId,
+        currentActualModel: recommendation.currentActualModel ?? null,
+        recommendedActualModel: recommendation.recommendedActualModel ?? null,
         advantageScore: recommendation.advantageScore,
         sampleSize: recommendation.sampleSize,
         slotSampleSize: recommendation.slotSampleSize,
@@ -514,6 +653,8 @@ export function parseRoutingRecommendationMetadata(
     return null;
   }
   const currentProfileId = record["currentProfileId"];
+  const currentActualModel = record["currentActualModel"];
+  const recommendedActualModel = record["recommendedActualModel"];
   const advantageScore = record["advantageScore"];
   const sampleSize = record["sampleSize"];
   return {
@@ -521,6 +662,12 @@ export function parseRoutingRecommendationMetadata(
     recommendedProfileId,
     ...(typeof currentProfileId === "string" && currentProfileId.length > 0
       ? { currentProfileId }
+      : {}),
+    ...(typeof currentActualModel === "string" || currentActualModel === null
+      ? { currentActualModel }
+      : {}),
+    ...(typeof recommendedActualModel === "string" || recommendedActualModel === null
+      ? { recommendedActualModel }
       : {}),
     ...(typeof advantageScore === "number" && Number.isFinite(advantageScore)
       ? { advantageScore }
@@ -530,6 +677,21 @@ export function parseRoutingRecommendationMetadata(
 }
 
 export const RECENT_ROUTING_OUTCOMES_PER_SLOT = 50;
+export const MAX_ROUTING_GENERATIONS_PER_SLOT = 8;
+
+/** 実際に動いたエンジン、モデル、effort の組ごとの実績。 */
+export interface RoutingGenerationSummary {
+  readonly engine: EngineId;
+  /** 記録がなければ `null`。 */
+  readonly actualModel: string | null;
+  readonly actualEffort: string | null;
+  readonly sampleSize: number;
+  /** 確定した結果がなければ `null`。 */
+  readonly passRate: number | null;
+  readonly adoptRate: number;
+  readonly avgRepairs: number;
+  readonly avgReviewRejects: number;
+}
 
 export interface SlotRoutingOutcomeSummary {
   readonly slot: RoutingSlot;
@@ -539,9 +701,46 @@ export interface SlotRoutingOutcomeSummary {
   readonly verifiedCount: number;
   /** 確定した結果がなければ `null`。 */
   readonly passRate: number | null;
+  /** 直近に記録された順。`MAX_ROUTING_GENERATIONS_PER_SLOT` 件まで。 */
+  readonly generations: readonly RoutingGenerationSummary[];
+  /** 上限を超えて省いた組の数。 */
+  readonly omittedGenerations: number;
 }
 
-/** スロットごとに直近の実績だけを数え、合格率を返す。 */
+function countVerdicts(outcomes: readonly RoutingOutcome[]): {
+  readonly verdictCount: number;
+  readonly verifiedCount: number;
+  readonly passRate: number | null;
+} {
+  const verdictCount = outcomes.filter(({ finalVerified }) => finalVerified !== null).length;
+  const verifiedCount = outcomes.filter(({ finalVerified }) => finalVerified === true).length;
+  return {
+    verdictCount,
+    verifiedCount,
+    passRate: verdictCount > 0 ? verifiedCount / verdictCount : null,
+  };
+}
+
+function summarizeGeneration(
+  first: RoutingOutcome,
+  outcomes: readonly RoutingOutcome[],
+): RoutingGenerationSummary {
+  const sampleSize = outcomes.length;
+  const average = (value: (outcome: RoutingOutcome) => number) =>
+    outcomes.reduce((sum, outcome) => sum + value(outcome), 0) / sampleSize;
+  return {
+    engine: first.engine,
+    actualModel: first.actualModel?.slice(0, MAX_SLOT_OVERRIDE_MODEL_LENGTH) ?? null,
+    actualEffort: first.actualEffort?.slice(0, MAX_SLOT_OVERRIDE_EFFORT_LENGTH) ?? null,
+    sampleSize,
+    passRate: countVerdicts(outcomes).passRate,
+    adoptRate: average(({ adopted }) => (adopted ? 1 : 0)),
+    avgRepairs: average(({ repairAttempts }) => safeCount(repairAttempts)),
+    avgReviewRejects: average(({ reviewRejectCount }) => safeCount(reviewRejectCount)),
+  };
+}
+
+/** スロットごとに直近の実績だけを数え、合格率と、実際に動いたモデルごとの内訳を返す。 */
 export function summarizeRecentRoutingOutcomes(
   outcomes: readonly RoutingOutcome[],
   projectId: string,
@@ -555,16 +754,25 @@ export function summarizeRecentRoutingOutcomes(
   }
   return ALL_ROUTING_SLOTS.map((slot) => {
     const recent = (bySlot.get(slot) ?? [])
-      .sort((a, b) => b.recordedAt - a.recordedAt)
+      .sort(compareNewestFirst)
       .slice(0, RECENT_ROUTING_OUTCOMES_PER_SLOT);
-    const verdictCount = recent.filter(({ finalVerified }) => finalVerified !== null).length;
-    const verifiedCount = recent.filter(({ finalVerified }) => finalVerified === true).length;
+    const byGeneration = new Map<string, [RoutingOutcome, ...RoutingOutcome[]]>();
+    for (const outcome of recent) {
+      const { engine, actualModel, actualEffort } = outcome;
+      const key = JSON.stringify([engine, actualModel ?? null, actualEffort ?? null]);
+      const list = byGeneration.get(key);
+      if (list) list.push(outcome);
+      else byGeneration.set(key, [outcome]);
+    }
+    const generations = [...byGeneration.values()]
+      .slice(0, MAX_ROUTING_GENERATIONS_PER_SLOT)
+      .map((list) => summarizeGeneration(list[0], list));
     return {
       slot,
       sampleSize: recent.length,
-      verdictCount,
-      verifiedCount,
-      passRate: verdictCount > 0 ? verifiedCount / verdictCount : null,
+      ...countVerdicts(recent),
+      generations,
+      omittedGenerations: byGeneration.size - generations.length,
     };
   });
 }

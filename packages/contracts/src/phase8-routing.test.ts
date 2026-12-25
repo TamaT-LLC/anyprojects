@@ -50,6 +50,7 @@ describe("Phase 8 contracts: outcome-fed routing, slot overrides, and human-gate
       "visual",
       "review",
       "explore",
+      "chore",
     ]);
     expect(policy.slots.implement[0]).toBe("impl-codex-high");
 

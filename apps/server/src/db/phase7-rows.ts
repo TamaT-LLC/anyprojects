@@ -254,6 +254,9 @@ export interface RawRoutingOutcomeRow {
   adopted: number;
   arena_group_id: string | null;
   recorded_at: number;
+  actual_model: string | null;
+  actual_effort: string | null;
+  review_reject_count: number;
 }
 
 export interface RawElicitationRow {
@@ -625,6 +628,9 @@ export function mapRoutingOutcomeRow(row: RawRoutingOutcomeRow): RoutingOutcome 
     adopted: row.adopted !== 0,
     arenaGroupId: row.arena_group_id ?? null,
     recordedAt: Number(row.recorded_at),
+    actualModel: row.actual_model ?? null,
+    actualEffort: row.actual_effort ?? null,
+    reviewRejectCount: Number(row.review_reject_count),
   };
 }
 
