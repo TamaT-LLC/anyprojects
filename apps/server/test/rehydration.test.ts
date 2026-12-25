@@ -17,6 +17,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { CommandRunner } from "../src/git/pr.js";
+import { AntigravityMcpProfileService } from "../src/runtime/antigravity-mcp-profile.js";
 import {
   DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS,
   DEFAULT_MAX_IDLE_SESSIONS,
@@ -362,11 +363,15 @@ afterEach(async () => {
 });
 
 describe("ACP セッション回収", () => {
-  async function setup(options: {
-    workerIdleSessionTtlMs?: number;
-    interactiveIdleSessionTtlMs?: number;
-    maxIdleSessions?: number;
-  }) {
+  async function setup(
+    options: {
+      mcpReadinessTimeoutMs?: number;
+      workerIdleSessionTtlMs?: number;
+      interactiveIdleSessionTtlMs?: number;
+      maxIdleSessions?: number;
+    },
+    engine: EngineId = "claude",
+  ) {
     const dir = makeTempDir("anyp-idle-");
     const log = join(dir, "mock.log");
     const script = writeMultiEngineMockAcp(dir, log);
@@ -377,7 +382,9 @@ describe("ACP セッション回収", () => {
       scanThreadMarkersOnStartup: false,
       enableWorkerFinishNudge: false,
       spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
-      engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [script] } },
+      engineSpecs: {
+        [engine]: { engine, command: process.execPath, args: [script, "--engine", engine] },
+      },
     });
     activeServers.push(server);
     const projectId = "p";
@@ -387,8 +394,8 @@ describe("ACP セッション回収", () => {
       projectId,
       primaryThreadId: "coord",
       name: "Idle",
-      defaultCoordinatorEngine: "claude",
-      defaultWorkerEngine: "claude",
+      defaultCoordinatorEngine: engine,
+      defaultWorkerEngine: engine,
     });
     const prompt = async (threadId: string, turnId = threadId, wait = false) => {
       if (!queue.getState().threads[threadId])
@@ -399,7 +406,7 @@ describe("ACP セッション回収", () => {
           role: "worker",
           origin: "spawned",
           title: threadId,
-          preferredEngine: "claude",
+          preferredEngine: engine,
           createWorktree: false,
         });
       await queue.enqueueClientCommand(`send-${turnId}`, {
@@ -432,6 +439,328 @@ describe("ACP セッション回収", () => {
     return { server, queue, prompt, generation, log };
   }
 
+  it("Antigravity 以外ではプロファイルの確認を開始しない", async () => {
+    const { server, prompt } = await setup({});
+    const frames = vi.spyOn(server.wsGateway, "broadcastMcpReadiness");
+    try {
+      await prompt("plain");
+      expect(frames).not.toHaveBeenCalled();
+    } finally {
+      frames.mockRestore();
+    }
+  });
+  it.each([
+    "continue",
+    "cancel",
+    "preparing",
+    "retry",
+    "empty",
+    "prePrompt",
+    "crash",
+    "inboxSwitch",
+    "inboxCancel",
+    "inboxCrash",
+    "worker",
+    "inbox",
+    "switch",
+    "model",
+  ])(
+    "MCP 初回送信 %s",
+    async (scenario) => {
+      const { server, queue, prompt, log } = await setup(
+        ["worker", "inbox"].includes(scenario) ? { mcpReadinessTimeoutMs: 50 } : {},
+        "antigravity",
+      );
+      const client = await TestWsClient.connect(server.wsUrl);
+      const profile = vi
+        .spyOn(AntigravityMcpProfileService.prototype, "prepareAntigravityMcpProfileForSpawn")
+        .mockImplementation(async (capture) => {
+          if (scenario !== "empty")
+            capture?.([
+              { server: { name: "remote", transport: "http" }, address: "https://example.org" },
+            ]);
+          return undefined;
+        });
+      const fetch = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () => new Response(null, { status: 503 }));
+      if (
+        [
+          "preparing",
+          "worker",
+          "inbox",
+          "crash",
+          "inboxSwitch",
+          "inboxCancel",
+          "inboxCrash",
+        ].includes(scenario)
+      )
+        fetch.mockImplementation(() => new Promise(() => {}));
+      const frames = vi.spyOn(server.wsGateway, "broadcastMcpReadiness");
+      const prompts = vi.spyOn(AcpSessionClient.prototype, "prompt");
+      const enqueue = queue.enqueue.bind(queue);
+      const cancel = () =>
+        queue.enqueueClientCommand("cancel", {
+          type: "CancelTurn",
+          projectId: "p",
+          threadId: "coord",
+          turnId: "first",
+        });
+      const dispatch = vi.spyOn(queue, "enqueue").mockImplementation(async (input) => {
+        const result = await enqueue(input);
+        if (input.command.type === "DispatchTurn" && scenario === "prePrompt") await cancel();
+        return result;
+      });
+      const send = async (turnId: string) =>
+        queue.enqueueClientCommand(`send-${turnId}`, {
+          type: "SendPrompt",
+          projectId: "p",
+          threadId: "coord",
+          turnId,
+          userMessageId: `msg-${turnId}`,
+          text: "test",
+        });
+      const complete = async (id: string) => {
+        await vi.waitFor(() => expect(queue.getState().turns[id]?.status).toBe("completed"), 5000);
+        await server.sessionManager.waitForTurnSettled("coord");
+      };
+      try {
+        if (["crash", "inboxSwitch", "inboxCancel", "inboxCrash"].includes(scenario)) {
+          const threadId = scenario === "crash" ? "worker" : "coord";
+          if (scenario === "crash") {
+            await queue.enqueueClientCommand("create-worker", {
+              type: "CreateThread",
+              threadId,
+              projectId: "p",
+              role: "worker",
+              origin: "spawned",
+              title: "worker",
+              preferredEngine: "antigravity",
+              createWorktree: false,
+            });
+          } else {
+            await queue.enqueue({
+              source: "runtime",
+              command: {
+                type: "EnqueueInboxItem",
+                projectId: "p",
+                threadId,
+                itemId: "notice",
+                kind: "worker_finished",
+                refId: "worker",
+                refRev: 1,
+                wakes: false,
+                trustLevel: "trusted",
+                summary: "完了",
+              },
+            });
+          }
+          await queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "SendPrompt",
+              projectId: "p",
+              threadId,
+              turnId: "first",
+              userMessageId: "m-first",
+              text: "test",
+              triggerKind: scenario === "inboxSwitch" ? "inbox" : "user",
+            },
+          });
+          await vi.waitFor(
+            () => expect(frames.mock.calls.some(([, f]) => f.phase === "preparing")).toBe(true),
+            5000,
+          );
+          if (scenario === "crash") {
+            const pid = readJsonlLog(log).find((e) => e.event === "initialize")?.pid;
+            if (typeof pid !== "number" || pid <= 1) throw Error("mock ACP pid");
+            const notifications = vi.spyOn(server.notificationHub, "publish");
+            process.kill(pid, "SIGTERM");
+            await vi.waitFor(
+              () => expect(queue.getState().turns.first?.status).toBe("failed"),
+              5000,
+            );
+            expect(queue.getState().threads.worker?.status).toBe("failed");
+            expect(notifications).toHaveBeenCalledWith(
+              expect.objectContaining({ kind: "worker_failed", threadId }),
+            );
+            notifications.mockRestore();
+            expect(
+              dispatch.mock.calls.some(
+                ([{ command }]) =>
+                  command.type === "FailTurn" && command.errorKind === "ProcessCrashedError",
+              ),
+            ).toBe(true);
+          } else {
+            await queue.enqueue({
+              source: "runtime",
+              command: {
+                type: "DeliverInboxBatch",
+                projectId: "p",
+                threadId,
+                turnId: "first",
+                itemIds: ["notice"],
+                triggerKind: "inbox",
+              },
+            });
+            expect(queue.getState().inboxItems.notice?.status).toBe("delivered");
+            if (scenario === "inboxCrash") {
+              const pid = readJsonlLog(log).find((e) => e.event === "initialize")?.pid;
+              if (typeof pid !== "number" || pid <= 1) throw Error("mock ACP pid");
+              process.kill(pid, "SIGTERM");
+            } else if (scenario === "inboxCancel") await cancel();
+            else
+              await queue.enqueueClientCommand("switch", {
+                type: "SwitchEngine",
+                projectId: "p",
+                threadId,
+                engine: "claude",
+              });
+            await vi.waitFor(() =>
+              expect(queue.getState().turns.first?.status).toBe(
+                scenario === "inboxCrash" ? "failed" : "interrupted",
+              ),
+            );
+            await server.sessionManager.waitForTurnSettled(threadId);
+            expect(queue.getState().inboxItems.notice?.status).toBe("pending");
+          }
+          expect(
+            dispatch.mock.calls.some(
+              ([{ command }]) => command.type === "DispatchTurn" && command.turnId === "first",
+            ),
+          ).toBe(false);
+          expect(prompts).not.toHaveBeenCalled();
+          return;
+        }
+        if (["worker", "inbox"].includes(scenario)) {
+          if (scenario === "worker") await prompt("unattended");
+          else {
+            await queue.enqueue({
+              source: "runtime",
+              command: {
+                type: "SendPrompt",
+                projectId: "p",
+                threadId: "coord",
+                turnId: "first",
+                userMessageId: "m-first",
+                text: "test",
+                triggerKind: "inbox",
+              },
+            });
+            await complete("first");
+          }
+          const timeout = frames.mock.calls.find(([, f]) => f.phase === "timed_out")?.[1];
+          expect(timeout).toMatchObject({ timeoutMs: 50, canRetry: false, canContinue: false });
+          expect(prompts).toHaveBeenCalledTimes(1);
+          return;
+        }
+        await send("first");
+        if (scenario === "empty") {
+          await complete("first");
+          expect(frames).not.toHaveBeenCalled();
+          return;
+        }
+        await vi.waitFor(
+          () =>
+            expect(
+              frames.mock.calls.some(
+                ([, f]) => f.phase === (scenario === "preparing" ? "preparing" : "timed_out"),
+              ),
+            ).toBe(true),
+          5000,
+        );
+        client.send({ t: "subscribe", projectId: "p", liveThreads: ["coord"] });
+        await client.waitFor(
+          (f, all) =>
+            f.t === "mcpReadiness" &&
+            f.turnId === "first" &&
+            all.findIndex((item) => item.t === "snapshot") >= 0 &&
+            all.findIndex((item) => item.t === "snapshot") < all.indexOf(f),
+        );
+        expect(queue.getState().turns.first?.status).toBe("requested");
+        expect(prompts).not.toHaveBeenCalled();
+        if (scenario === "switch" || scenario === "model") {
+          await queue.enqueueClientCommand("switch", {
+            type: "SwitchEngine",
+            projectId: "p",
+            threadId: "coord",
+            engine: scenario === "switch" ? "claude" : "antigravity",
+            model: "new-model",
+          });
+        } else if (scenario === "cancel" || scenario === "preparing") await cancel();
+        else {
+          if (scenario === "retry") {
+            const request = {
+              t: "resolveMcpReadiness",
+              threadId: "coord",
+              turnId: "first",
+              attempt: 1,
+            } as const;
+            client.send({ ...request, action: "retry" });
+            await client.waitFor(
+              (f) => f.t === "mcpReadiness" && f.phase === "timed_out" && f.attempt === 2,
+            );
+            client.send({ ...request, action: "continue" });
+            // 同じ接続の再購読で、遅延操作の処理後にも選択待ちであることを確認する。
+            const start = client.frames.length;
+            client.send({ t: "subscribe", projectId: "p", liveThreads: ["coord"] });
+            await client.waitFor(
+              (f, all) =>
+                all.indexOf(f) >= start &&
+                f.t === "mcpReadiness" &&
+                f.phase === "timed_out" &&
+                f.attempt === 2,
+            );
+            expect(queue.getState().turns.first?.status).toBe("requested");
+            expect(prompts).not.toHaveBeenCalled();
+          }
+          fetch.mockResolvedValue(new Response());
+          client.send({
+            t: "resolveMcpReadiness",
+            threadId: "coord",
+            turnId: "stale",
+            attempt: 1,
+            action: "continue",
+          });
+          client.send({
+            t: "resolveMcpReadiness",
+            threadId: "coord",
+            turnId: "first",
+            attempt: scenario === "retry" ? 2 : 1,
+            action: scenario === "retry" ? "retry" : "continue",
+          });
+        }
+        if (["prePrompt", "cancel", "preparing", "switch", "model"].includes(scenario)) {
+          await vi.waitFor(() => expect(queue.getState().turns.first?.status).toBe("interrupted"));
+          await server.sessionManager.waitForTurnSettled("coord");
+          expect(prompts).not.toHaveBeenCalled();
+          expect(dispatch.mock.calls.some(([input]) => input.command.type === "DispatchTurn")).toBe(
+            scenario === "prePrompt",
+          );
+          return;
+        }
+        await complete("first");
+        const count = scenario === "retry" ? 3 : 1;
+        expect(fetch).toHaveBeenCalledTimes(count);
+        await send("second");
+        await complete("second");
+        expect(fetch).toHaveBeenCalledTimes(count);
+        await server.sessionManager.recycleIdleSessions("antigravity");
+        await send("third");
+        await complete("third");
+        expect(fetch).toHaveBeenCalledTimes(count + 1);
+        expect(prompts).toHaveBeenCalledTimes(3);
+      } finally {
+        profile.mockRestore();
+        fetch.mockRestore();
+        frames.mockRestore();
+        prompts.mockRestore();
+        dispatch.mockRestore();
+        await client.close();
+      }
+    },
+    20000,
+  );
   it("Worktree のない Worker をアーカイブするとトークンを失効させ ACP を閉じる", async () => {
     const { server, queue, prompt, generation, log } = await setup({});
     await prompt("worker");

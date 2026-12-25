@@ -1243,6 +1243,21 @@ function isClientFrame(value: unknown): value is ClientFrame {
         (typeof f.path === "string" && f.path.length <= 1024))
     );
   }
+  if (obj.t === "resolveMcpReadiness")
+    return (
+      "threadId" in value &&
+      isValidMediaRequestId(value.threadId) &&
+      value.threadId.trim() !== "" &&
+      "turnId" in value &&
+      isValidMediaRequestId(value.turnId) &&
+      value.turnId.trim() !== "" &&
+      (!("attempt" in value) ||
+        (typeof value.attempt === "number" &&
+          Number.isSafeInteger(value.attempt) &&
+          value.attempt > 0)) &&
+      "action" in value &&
+      (value.action === "retry" || value.action === "continue")
+    );
   if (obj.t === "requestAntigravityMcpStatus") return isValidMediaRequestId(obj.requestId);
   if (obj.t === "updateAntigravityMcpInheritance") {
     const f = value as Record<string, unknown>;
@@ -2421,6 +2436,61 @@ export class WsGateway {
     }
   }
 
+  private readonly readiness = new Map<
+    string,
+    {
+      projectId: string;
+      frame: import("@anyprojects/contracts").McpReadiness;
+      choose?: (action: "retry" | "continue") => void;
+    }
+  >();
+  private sendReadiness(
+    client: ClientSubscriptionState,
+    projectId: string,
+    frame: import("@anyprojects/contracts").McpReadiness,
+  ) {
+    if (
+      client.subscribed &&
+      client.projectId === projectId &&
+      client.liveThreads.has(frame.threadId) &&
+      this.isClientStillAuthorized(client)
+    ) {
+      const allowed = isClientFrameAllowedForAuthContext(
+        {
+          t: "resolveMcpReadiness",
+          threadId: frame.threadId,
+          turnId: frame.turnId,
+          action: "retry",
+        },
+        client.authContext,
+        client.deliveryTransport,
+      );
+      this.sendFrame(
+        client.ws,
+        allowed ? frame : { ...frame, canContinue: false, canRetry: false },
+      );
+    }
+  }
+  broadcastMcpReadiness(
+    projectId: string,
+    frame: import("@anyprojects/contracts").McpReadiness,
+    choose?: (action: "retry" | "continue") => void,
+  ) {
+    if (frame.phase === "cleared") {
+      const previous = this.readiness.get(frame.threadId);
+      if (previous && previous.frame.turnId !== frame.turnId) return;
+      this.readiness.delete(frame.threadId);
+    } else this.readiness.set(frame.threadId, { projectId, frame, ...(choose ? { choose } : {}) });
+    for (const client of this.clientsByLiveThread.get(frame.threadId) ?? [])
+      this.sendReadiness(client, projectId, frame);
+  }
+  // 初回 snapshot の受信前はホスト確認中のクライアントが通知を破棄する。
+  private replayReadiness(client: ClientSubscriptionState) {
+    for (const id of client.liveThreads) {
+      const pending = this.readiness.get(id);
+      if (pending) this.sendReadiness(client, pending.projectId, pending.frame);
+    }
+  }
   private updateClientSubscription(
     client: ClientSubscriptionState,
     subscribed: boolean,
@@ -3059,6 +3129,7 @@ export class WsGateway {
           for (const [mid, len] of snap.streamingLengths) {
             client.sentOff.set(mid, len);
           }
+          this.replayReadiness(client);
         }
       }
     }
@@ -3406,6 +3477,21 @@ export class WsGateway {
             if (this.isClientStillAuthorized(client)) this.sendFrame(client.ws, reply);
           });
         break;
+      case "resolveMcpReadiness": {
+        const pending = this.readiness.get(parsed.threadId);
+        if (
+          pending?.frame.turnId === parsed.turnId &&
+          pending.frame.phase === "timed_out" &&
+          pending.frame.attempt === parsed.attempt &&
+          pending.choose &&
+          client.liveThreads.has(parsed.threadId) &&
+          client.projectId === pending.projectId
+        ) {
+          this.readiness.delete(parsed.threadId);
+          pending.choose(parsed.action);
+        }
+        return;
+      }
       case "requestAntigravityMcpStatus":
       case "updateAntigravityMcpInheritance": {
         const service = this.antigravityMcp;
@@ -3982,6 +4068,7 @@ export class WsGateway {
           prevProjectId === targetProjectId &&
           catchUpDeltas.length === 0 &&
           !stringSetsEqual(prevLiveThreads, nextLiveThreads);
+        this.replayReadiness(client);
         if (!isPureLiveThreadsUpdate) {
           this.sendFrame(client.ws, this.sidebarFrame());
         }
@@ -4041,6 +4128,7 @@ export class WsGateway {
     const trackedClient = this.clients.get(client.ws);
     if (trackedClient) {
       this.sendSerializedFrame(trackedClient, snap.json);
+      this.replayReadiness(client);
       return;
     }
     if (client.ws.readyState === WebSocket.OPEN) {

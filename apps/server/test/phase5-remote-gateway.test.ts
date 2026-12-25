@@ -10,7 +10,7 @@ import {
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type ServerFrame,
 } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ClientOptions, WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
@@ -574,6 +574,40 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       headers: { Authorization: `Bearer ${fullToken.token}`, "x-anyprojects-remote": "1" },
     });
     h.clients.push(supClient, fullClient);
+    const choose = vi.fn();
+    for (const client of [supClient, fullClient]) {
+      client.send({ t: "subscribe", projectId, liveThreads: [coordThreadId] });
+      await client.waitFor((f) => f.t === "snapshot");
+      h.gateway.broadcastMcpReadiness(
+        projectId,
+        {
+          t: "mcpReadiness",
+          attempt: 1,
+          threadId: coordThreadId,
+          turnId: "pending",
+          phase: "timed_out",
+          servers: [],
+          startedAt: 1,
+          timeoutMs: 5000,
+          canContinue: true,
+          canRetry: true,
+        },
+        choose,
+      );
+      expect(await client.waitFor((f) => f.t === "mcpReadiness")).toMatchObject({
+        phase: "timed_out",
+        canContinue: client === fullClient,
+        canRetry: client === fullClient,
+      });
+    }
+    const resolveFrame = {
+      t: "resolveMcpReadiness",
+      threadId: coordThreadId,
+      turnId: "pending",
+      attempt: 1,
+      action: "continue",
+    } as const;
+    supClient.send(resolveFrame);
     supClient.send({
       t: "command",
       commandId: "sup-arena",
@@ -591,6 +625,9 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       await supClient.waitFor((f) => f.t === "command.error" && f.commandId === "sup-arena"),
     ).toMatchObject({ code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE });
 
+    expect(choose).not.toHaveBeenCalled();
+    fullClient.send(resolveFrame);
+    await vi.waitFor(() => expect(choose).toHaveBeenCalledWith("continue"));
     await h.commandQueue.enqueue({
       source: "external",
       command: {

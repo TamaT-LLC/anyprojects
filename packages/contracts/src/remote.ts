@@ -277,6 +277,7 @@ export function isClientFrameAllowedForAuthContext(
       return context.mode === "local"
         ? transport === undefined || transport === "local"
         : context.scope === "full" && transport === "e2ee";
+    case "resolveMcpReadiness":
     case "engineAuth.request":
       return context.mode === "local" || context.scope === "full";
     case "filePreview.request":

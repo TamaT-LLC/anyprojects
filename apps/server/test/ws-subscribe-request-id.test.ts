@@ -415,6 +415,19 @@ describe("WsGateway subscribe requestId echo and broadcast cache isolation", () 
       });
     }
 
+    gateway.broadcastMcpReadiness(projId, {
+      t: "mcpReadiness",
+      attempt: 2,
+      threadId: worker.id,
+      turnId: "waiting",
+      phase: "timed_out",
+      servers: [],
+      startedAt: 1,
+      timeoutMs: 5000,
+      canContinue: true,
+      canRetry: true,
+    });
+    await clientWithArchivedLive.waitFor((f) => f.t === "mcpReadiness");
     // Rewind lastSentSeq on both subscribed clients so the next commit triggers gap recovery.
     const subscribedClients = (
       gateway as unknown as { readonly subscribedClients: Set<{ lastSentSeq: number }> }
@@ -443,6 +456,13 @@ describe("WsGateway subscribe requestId echo and broadcast cache isolation", () 
       (f) => f.t === "snapshot" && f.state.items["msg-coord-gap"] !== undefined,
     );
     if (gapSnapWithLive.t !== "snapshot") throw new Error("Expected live-archived gap snapshot");
+    await clientWithArchivedLive.waitFor(
+      (f) =>
+        f.t === "mcpReadiness" &&
+        f.attempt === 2 &&
+        clientWithArchivedLive.frames.indexOf(f) >
+          clientWithArchivedLive.frames.indexOf(gapSnapWithLive),
+    );
     expect(gapSnapWithLive.state.omittedHistoryThreadIds).toBeUndefined();
     expect(gapSnapWithLive.state.items["msg-worker-1"]).toBeDefined();
   });

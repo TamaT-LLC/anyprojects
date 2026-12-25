@@ -17,6 +17,7 @@ import {
   isStructuredMcpTool,
   type McpServerStdioConfig,
   matchesMcpServerToolPrefix,
+  ProcessCrashedError,
   QuotaExceededError,
 } from "@anyprojects/acp-adapters";
 import type {
@@ -158,6 +159,7 @@ import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver
 import { engineLaunch } from "./engine-launch.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
+import { type Target, waitForMcp } from "./mcp-readiness.js";
 import { resolvedModel } from "./model-catalog.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
@@ -360,6 +362,7 @@ interface ToolCallMetaEntry {
 }
 
 interface ActiveTurnContext {
+  abortReadiness?: (reason: "user_cancel" | "session_switched" | "process_exited") => void;
   usageModel?: string | null;
   readonly completedReplies: { readonly id: string; readonly model: string | null }[];
   readonly projectId: string;
@@ -481,6 +484,7 @@ export interface SessionManagerOptions {
   /** Extra environment variables injected into spawned ACP processes. */
   readonly env?: NodeJS.ProcessEnv;
   readonly promptTimeoutMs?: number;
+  readonly mcpReadinessTimeoutMs?: number;
   readonly initTimeoutMs?: number;
   /** Coordinator Layer 4 turn wall-clock budget in ms (default: 90,000ms). */
   readonly coordinatorTurnBudgetMs?: number;
@@ -1452,6 +1456,8 @@ export function binaryStartupFailure(error: unknown, initializing: boolean, stde
 }
 
 export class SessionManager {
+  private readonly startupTargets = new WeakMap<AcpSessionClient, readonly Target[]>();
+  private readonly checkedSessions = new WeakSet<SessionHandle>();
   private readonly binaryResolver: EngineBinaryResolver | undefined;
   private readonly mainDb: MainDb;
   private readonly journalDb: JournalDb;
@@ -1482,6 +1488,7 @@ export class SessionManager {
     | ((threadId: string, engine: EngineId) => AcpProcessSpawner)
     | undefined;
   private readonly extraEnv: NodeJS.ProcessEnv | undefined;
+  private readonly mcpReadinessTimeoutMs: number | undefined;
   private readonly promptTimeoutMs: number | undefined;
   private readonly initTimeoutMs: number;
   private readonly coordinatorTurnBudgetMs: number;
@@ -1615,6 +1622,9 @@ export class SessionManager {
     this.createSpawnerOverride = options.createSpawner;
     this.extraEnv = options.env;
     this.promptTimeoutMs = options.promptTimeoutMs;
+    const cap = options.mcpReadinessTimeoutMs;
+    this.mcpReadinessTimeoutMs =
+      cap !== undefined && Number.isSafeInteger(cap) && cap > 0 ? Math.min(cap, 60_000) : undefined;
     this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
     this.coordinatorTurnBudgetMs =
       options.coordinatorTurnBudgetMs ?? DEFAULT_COORDINATOR_TURN_BUDGET_MS;
@@ -3212,6 +3222,7 @@ export class SessionManager {
 
     for (const turnCtx of [...this.activeTurns.values()]) {
       turnCtx.cancelled = true;
+      turnCtx.abortReadiness?.("user_cancel");
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
       const inflight = journalByTurn.get(turnCtx.turnId) ?? [];
@@ -3336,6 +3347,7 @@ export class SessionManager {
     this.commandQueue.setBeforeCommitValidator(undefined);
     for (const turnCtx of this.activeTurns.values()) {
       turnCtx.cancelled = true;
+      turnCtx.abortReadiness?.("user_cancel");
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
     }
@@ -3644,6 +3656,8 @@ export class SessionManager {
             (existing.client.getModelSwitchMode() === "spawn-arg" ||
               resetsRuntimeOverrides(existing, model, effort));
 
+          if (engineChanged || configChanged)
+            this.activeTurns.get(threadId)?.abortReadiness?.("session_switched");
           if (engineChanged || requiresRespawn) {
             this.sessions.delete(threadId);
             this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
@@ -3697,6 +3711,7 @@ export class SessionManager {
         const session = this.sessions.get(tid);
         if (active) {
           active.cancelled = true;
+          active.abortReadiness?.("user_cancel");
           this.clearPendingPermissionsForTurn(active.turnId, true);
           void (active.sessionHandle ?? session)?.client.cancel().catch(() => undefined);
         }
@@ -3713,6 +3728,7 @@ export class SessionManager {
         const turnCtx = this.activeTurns.get(event.payload.threadId);
         if (turnCtx && turnCtx.turnId === event.payload.turnId) {
           turnCtx.cancelled = true;
+          turnCtx.abortReadiness?.("user_cancel");
           turnCtx.budgetTimer?.dispose();
           turnCtx.budgetTimer = null;
           this.safeDeleteJournalByTurn(turnCtx.turnId);
@@ -4737,6 +4753,7 @@ export class SessionManager {
         const activeTurn = this.activeTurns.get(threadId);
         if (activeTurn) {
           activeTurn.cancelled = true;
+          activeTurn.abortReadiness?.("user_cancel");
           this.clearPendingPermissionsForTurn(activeTurn.turnId, true);
           const activeSess = activeTurn.sessionHandle ?? this.sessions.get(threadId);
           if (activeSess) {
@@ -5208,6 +5225,8 @@ export class SessionManager {
 
   private trackSessionDisposal(handle: SessionHandle): Promise<void> {
     const { threadId } = handle;
+    if (!this.sessions.has(threadId) || this.sessions.get(threadId) === handle)
+      this.activeTurns.get(threadId)?.abortReadiness?.("session_switched");
     const previous = this.disposingSessionByThread.get(threadId);
     const disposal = Promise.allSettled([previous, this.disposeSessionHandle(handle)]).then(() => {
       if (this.disposingSessionByThread.get(threadId) === disposal) {
@@ -5342,23 +5361,28 @@ export class SessionManager {
     let dispatchedEngine: EngineId | null = null;
 
     const requeueDeferredInbox = async (): Promise<boolean> => {
-      if (this.commandQueue.getDeliveredInboxItemsForTurn(threadId, turnId).length === 0) {
+      // TurnInterrupted は CommandQueue の配送索引を破棄する。中断後だけ状態本体を参照する。
+      const delivered = turnCtx.cancelled
+        ? Object.values(this.commandQueue.getState().inboxItems).some(
+            (item) =>
+              item.threadId === threadId &&
+              item.status === "delivered" &&
+              item.deliveredTurnId === turnId,
+          )
+        : this.commandQueue.getDeliveredInboxItemsForTurn(threadId, turnId).length > 0;
+      if (!delivered) {
         return false;
       }
-      try {
-        await this.commandQueue.enqueue({
-          source: "runtime",
-          command: {
-            type: "RequeueInboxBatch",
-            projectId,
-            threadId,
-            deliveredTurnId: turnId,
-          },
-        });
-        return true;
-      } catch {
-        return false;
-      }
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RequeueInboxBatch",
+          projectId,
+          threadId,
+          deliveredTurnId: turnId,
+        },
+      });
+      return true;
     };
 
     try {
@@ -5608,6 +5632,79 @@ export class SessionManager {
 
       this.sessionUsers.set(turnId, thread.preferredEngine);
       const session = await this.ensureSession(thread, cwd, turnId);
+      const targets =
+        session.engine === "antigravity" ? this.startupTargets.get(session.client) : undefined;
+      if (
+        targets?.length &&
+        !this.checkedSessions.has(session) &&
+        !turnCtx.cancelled &&
+        !this.shuttingDown
+      ) {
+        const controller = new AbortController();
+        turnCtx.abortReadiness = (reason) => controller.abort(reason);
+        try {
+          await waitForMcp(
+            targets,
+            cwd,
+            threadId,
+            turnId,
+            currentTurnRecord?.triggerKind !== "user" ||
+              (thread.role !== "chat" && thread.role !== "coordinator"),
+            controller.signal,
+            (frame, choose) => this.wsGateway.broadcastMcpReadiness(projectId, frame, choose),
+            this.mcpReadinessTimeoutMs,
+          );
+        } finally {
+          delete turnCtx.abortReadiness;
+        }
+        if (
+          controller.signal.aborted ||
+          this.sessions.get(threadId) !== session ||
+          session.client.isClosed()
+        ) {
+          const reason =
+            controller.signal.reason ??
+            (session.client.isClosed() ? "process_exited" : "session_switched");
+          if (thread.role === "coordinator") {
+            // 未送信の通知を戻す。キャンセル済みなら TurnInterrupted 後なので再評価する。
+            await this.inboxScheduler?.waitForTurnDelivery(turnId);
+            const requeued = await requeueDeferredInbox();
+            if (
+              requeued &&
+              !this.shuttingDown &&
+              !this.commandQueue.getActiveTurnForThread(threadId)
+            )
+              this.inboxScheduler?.resumePendingInboxes();
+          }
+          if (reason === "process_exited")
+            throw new ProcessCrashedError({
+              engine: session.engine,
+              message: "ACP process exited during MCP readiness",
+            });
+          if (
+            !turnCtx.cancelled &&
+            !this.shuttingDown &&
+            this.commandQueue.getState().turns[turnId]?.status === "requested"
+          ) {
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "InterruptTurn",
+                projectId,
+                threadId,
+                turnId,
+                reason: "cancelled",
+                inflightMessages: [],
+              },
+            });
+          }
+          this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+          return;
+        }
+
+        this.checkedSessions.add(session);
+        this.startupTargets.delete(session.client);
+      }
       turnCtx.sessionHandle = session;
       dispatchedEngine = session.engine;
       if (session.capabilityToken) {
@@ -5640,7 +5737,7 @@ export class SessionManager {
       // Requeue delivered inbox items BEFORE DispatchTurn / prompt() whenever preamble is deferred
       // so pending Coordinator notifications cannot be lost if the daemon crashes mid-command.
       if (composed.preambleDeferred) {
-        const requeued = await requeueDeferredInbox();
+        const requeued = await requeueDeferredInbox().catch(() => false);
         if (requeued && !this.shuttingDown && !this.commandQueue.getActiveTurnForThread(threadId)) {
           this.inboxScheduler?.resumePendingInboxes();
         }
@@ -5655,6 +5752,10 @@ export class SessionManager {
         ).sha256;
       }
 
+      if (turnCtx.cancelled || this.shuttingDown) {
+        this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+        return;
+      }
       // Transition Turn: requested -> dispatched
       await this.commandQueue.enqueue({
         source: "runtime",
@@ -5742,6 +5843,10 @@ export class SessionManager {
           ? this.wsGateway.attachments?.blocks(items, session.caps?.promptCapabilities)
           : [];
         if (!extra) throw new Error("添付を配信できません");
+        if (turnCtx.cancelled || this.shuttingDown) {
+          this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_prompt");
+          return;
+        }
         promptRes = await session.client.prompt({
           prompt: extra.length
             ? [
@@ -7160,9 +7265,12 @@ export class SessionManager {
       latestDbSession.acpSessionId !== null;
 
     const revision = this.antigravityMcp?.generation;
+    let targets: readonly Target[] = [];
     const profile =
       engine === "antigravity"
-        ? await this.antigravityMcp?.prepareAntigravityMcpProfileForSpawn()
+        ? await this.antigravityMcp?.prepareAntigravityMcpProfileForSpawn((value) => {
+            targets = value;
+          })
         : undefined;
     if (engine === "antigravity" && revision !== this.antigravityMcp?.generation)
       throw new Error("Antigravity profile changed");
@@ -7196,6 +7304,7 @@ export class SessionManager {
       binary,
       thread.readOnly === true,
     );
+    if (targets.length) this.startupTargets.set(client, targets);
     // 未所属 Chat にもブリッジを注入し、UDS 側で専用の許可リストを照合する。
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
@@ -7682,6 +7791,16 @@ export class SessionManager {
       spawner: (spec, env, spawnCwd) => {
         // spawnStagger の待機中に PATH 上のリンクが差し替わっていないか再検査する。
         binary?.assertCurrent?.();
+        const targets = this.startupTargets.get(client);
+        if (targets)
+          this.startupTargets.set(
+            client,
+            targets.map((target) => ({
+              ...target,
+              path: target.path ?? env.PATH,
+              pathExt: target.pathExt ?? env.PATHEXT,
+            })),
+          );
         return spawner(spec, env, spawnCwd);
       },
       spawnOptions,
@@ -7828,6 +7947,8 @@ export class SessionManager {
     });
 
     handle.unsubscribeExit = client.onExit(() => {
+      if (this.sessions.get(threadId) === handle)
+        this.activeTurns.get(threadId)?.abortReadiness?.("process_exited");
       if (shimmed) void shimmed.exited.then(() => handle.binary?.release());
       else handle.binary?.release();
       if (handle.capabilityToken) {

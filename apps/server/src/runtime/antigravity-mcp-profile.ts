@@ -264,7 +264,9 @@ export class AntigravityMcpProfileService {
       return (await this.inspect(next)).status;
     });
   }
-  prepareAntigravityMcpProfileForSpawn() {
+  prepareAntigravityMcpProfileForSpawn(
+    onTargets?: (targets: readonly import("./mcp-readiness.js").Target[]) => void,
+  ) {
     return this.serial(async () => {
       const input = this.state();
       if (input.mode === "default_user") return;
@@ -281,6 +283,20 @@ export class AntigravityMcpProfileService {
       write(this.metadata, JSON.stringify({ ...state, pendingGeneratedSha256: hash }));
       write(this.file, data, () => this.checkTarget(state, true));
       write(this.metadata, JSON.stringify({ ...state, lastGeneratedSha256: hash }));
+      onTargets?.(
+        status.sourceServers
+          .filter((server) => names.includes(server.name))
+          .map((server) => {
+            const entry = source.kind === "available" ? source.entries.get(server.name) : undefined;
+            const env = record(entry?.env) ? entry.env : undefined;
+            return {
+              path: typeof env?.PATH === "string" ? env.PATH : undefined,
+              pathExt: typeof env?.PATHEXT === "string" ? env.PATHEXT : undefined,
+              server,
+              address: entry?.command ?? entry?.httpUrl ?? entry?.serverUrl ?? entry?.url,
+            };
+          }),
+      );
       return { geminiDir: this.profile, materializedServerNames: names };
     });
   }
