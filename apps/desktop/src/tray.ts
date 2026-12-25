@@ -420,15 +420,29 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
       ),
       ...daemonItems({ connection: state.connection, update: state.update }, locale).filter(
         (item) =>
-          item.kind === "action" &&
-          ["check_updates", "drain_and_update", "cancel_drain", "toggle_auto"].includes(item.id),
+          (item.kind === "status" && item.id === "update.reinstall") ||
+          (item.kind === "action" &&
+            ["check_updates", "drain_and_update", "cancel_drain", "toggle_auto"].includes(item.id)),
       ),
     ];
   }
   const { connection, update } = state;
   const updating = update.kind === "in_progress";
+  // 復元に失敗すると、接続が切れたり最後の状態が draining のまま残ったりする。
+  const reinstall: TrayMenuItem | null =
+    update.kind === "available" && update.manualUpdate === "rollback_failed"
+      ? {
+          kind: "status",
+          id: "update.reinstall",
+          label:
+            locale === "ja"
+              ? "AnyProjects を再インストールしてください"
+              : "Reinstall AnyProjects manually",
+        }
+      : null;
   if (connection.kind !== "online") {
     return [
+      ...(reinstall ? [reinstall] : []),
       action("start_daemon", locale === "ja" ? "デーモンを起動" : "Start Server Daemon", !updating),
     ];
   }
@@ -446,6 +460,7 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
   }
   if (status.phase === "draining") {
     return [
+      ...(reinstall ? [reinstall] : []),
       action("cancel_drain", locale === "ja" ? "待機を解除" : "Cancel Drain"),
       action(
         "force_interrupt_drain",
@@ -508,7 +523,7 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
               : locale === "ja"
                 ? "更新を確認…"
                 : "Check for Updates…",
-            !update.checking,
+            !update.checking && !reinstall,
           ),
           action(
             "toggle_auto",
@@ -524,13 +539,14 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
             : []),
         ]
       : []),
-    manualLabel
-      ? { kind: "status", id: "update.manual", label: manualLabel }
-      : action(
-          "drain_and_update",
-          drainLabel,
-          running && !update.checking && update.kind === "available",
-        ),
+    reinstall ??
+      (manualLabel
+        ? { kind: "status", id: "update.manual", label: manualLabel }
+        : action(
+            "drain_and_update",
+            drainLabel,
+            running && !update.checking && update.kind === "available",
+          )),
   ];
 }
 

@@ -143,6 +143,7 @@ export class DrainSafeUpdateCoordinator {
   private cancelRequested = false;
   private forceRequest: { readonly reason: string } | null = null;
   private readonly waker = new Waker();
+  private readonly daemonStarts = new Set<Promise<unknown>>();
   private readonly now: () => number;
 
   constructor(private readonly options: DrainSafeUpdaterOptions) {
@@ -155,6 +156,19 @@ export class DrainSafeUpdateCoordinator {
 
   get busy(): boolean {
     return this.stageValue !== "idle";
+  }
+
+  /** 起動を予約してから実行し、更新・停止が始まった後の新しい起動は拒否する。 */
+  async tryStartDaemon(start: () => Promise<unknown>): Promise<boolean> {
+    if (this.busy) return false;
+    const pending = Promise.resolve().then(start);
+    this.daemonStarts.add(pending);
+    try {
+      await pending;
+      return true;
+    } finally {
+      this.daemonStarts.delete(pending);
+    }
   }
 
   /** Explicit user cancel; only honoured while waiting for the drain. */
@@ -180,8 +194,9 @@ export class DrainSafeUpdateCoordinator {
   async runUpdate(version: string, idleOnly = false): Promise<UpdateResult> {
     this.begin(version);
     try {
+      const starts = this.prepareDrain();
+      if (starts) await starts;
       if (this.options.validateUpdate) {
-        this.setStage("validating");
         try {
           await this.options.validateUpdate(version);
         } catch (error) {
@@ -209,6 +224,8 @@ export class DrainSafeUpdateCoordinator {
   async drainAndStop(reason = "quit"): Promise<StopResult> {
     this.begin(null);
     try {
+      const starts = this.prepareDrain();
+      if (starts) await starts;
       return await this.drainAndShutdown({ reason });
     } finally {
       this.finish();
@@ -222,6 +239,14 @@ export class DrainSafeUpdateCoordinator {
     this.version = version;
     this.cancelRequested = false;
     this.forceRequest = null;
+  }
+
+  private prepareDrain() {
+    // 最初の await より前に busy にする。先行起動の失敗は起動元が処理する。
+    if (this.daemonStarts.size || (this.version !== null && this.options.validateUpdate)) {
+      this.setStage("validating");
+    }
+    return this.daemonStarts.size ? Promise.allSettled(this.daemonStarts) : null;
   }
 
   private finish(): void {
@@ -579,7 +604,8 @@ function isProcessAlive(pid: number): boolean {
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ESRCH" || code === "EPERM") return false;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
     throw error;
   }
 }

@@ -31,6 +31,26 @@ function online(overrides: Parameters<typeof makeStatus>[0] = {}): TrayState {
 }
 
 describe("buildTrayPresentation", () => {
+  it.each(["ja", "en"] as const)(
+    "復元失敗時はオフラインでも再インストールを案内する (%s)",
+    (locale) => {
+      const update = {
+        kind: "available",
+        bootVersion: "1.0.0",
+        version: "2.0.0",
+        manualUpdate: "rollback_failed",
+      } as const;
+      for (const state of [online(), online({ phase: "draining" }), INITIAL_TRAY_STATE]) {
+        const { menu } = buildTrayPresentation({ ...state, update }, locale);
+        expect(action(menu, "drain_and_update")).toBeUndefined();
+        expect(action(menu, "check_updates")?.enabled).not.toBe(true);
+        expect(statusLabels(menu).join(" ")).toContain(
+          locale === "ja" ? "再インストール" : "Reinstall",
+        );
+      }
+    },
+  );
+
   it("手動更新ではインストール操作をトレイに出さない", () => {
     const { menu } = buildTrayPresentation(
       { ...online(), update: { kind: "available", version: "2.0.0", manualUpdate: "apt" } },

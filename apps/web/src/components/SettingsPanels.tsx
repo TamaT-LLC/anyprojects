@@ -982,7 +982,11 @@ export function SettingsTelemetrySections(props: {
             <button
               type="button"
               class="rounded-md border border-zinc-600 px-3 py-1.5 hover:bg-zinc-800 disabled:opacity-50"
-              disabled={update().checking || update().kind === "in_progress"}
+              disabled={
+                update().checking ||
+                update().kind === "in_progress" ||
+                update().manualUpdate === "rollback_failed"
+              }
               onClick={() => void getUpdateBridge()?.checkForUpdates()}
             >
               {update().checking ? tr("Checking…") : tr("Check for updates")}

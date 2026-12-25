@@ -57,7 +57,8 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
   };
   const lastError = () => {
     const update = props.desktopUpdate;
-    return update?.kind === "available" && !update.manualUpdate
+    return update?.kind === "available" &&
+      (!update.manualUpdate || update.manualUpdate === "rollback_failed")
       ? requestError() || update.error
       : null;
   };
@@ -88,7 +89,13 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
         </div>
       </Show>
 
-      <Show when={!drainingStatus() && props.desktopUpdate?.kind !== "none" && props.desktopUpdate}>
+      <Show
+        when={
+          (!drainingStatus() || props.desktopUpdate?.manualUpdate === "rollback_failed") &&
+          props.desktopUpdate?.kind !== "none" &&
+          props.desktopUpdate
+        }
+      >
         {(update) => (
           <div
             role="status"

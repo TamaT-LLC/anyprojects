@@ -5,6 +5,8 @@ export function manualUpdateGuidance(update: DesktopUpdateStatus) {
   if (update.kind !== "available" || !update.manualUpdate) return null;
   const args = { p0: update.version };
   switch (update.manualUpdate) {
+    case "rollback_failed":
+      return tr("Previous update rollback failed. Reinstall AnyProjects manually.");
     case "translocated":
       return tr(
         "AnyProjects v{p0} is available. Move AnyProjects.app to /Applications and reopen it to update.",

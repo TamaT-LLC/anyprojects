@@ -150,14 +150,25 @@ describe("desktop updates", () => {
   });
 
   it("復元失敗時は退避版とステージを保護して再インストールを案内する", async () => {
-    const { check, auto, io, root } = await fixture();
+    const { check, auto, io, root, opts } = await fixture();
     await check();
+    const stage = path.join(opts.dataDir, "updates", next.version);
+    const files = await fs.readdir(stage);
+    expect(files.length).toBeGreaterThan(0);
     await auto.apply(next.version);
+    expect(auto.details.manualUpdate).toBeUndefined();
     vi.spyOn(io.fs, "rename").mockRejectedValueOnce(new Error("restore failed"));
     await expect(auto.rollback()).rejects.toThrow("restore failed");
     auto.failed("restore failed");
+    expect(auto.manualGuidance).toMatch(/reinstall/i);
     await check();
-    expect(auto.details).toMatchObject({ source: "github_release", error: "restore failed" });
+    expect(auto.details).toMatchObject({
+      source: "github_release",
+      buildId: next.buildId,
+      error: "restore failed",
+      manualUpdate: "rollback_failed",
+    });
+    expect(await fs.readdir(stage)).toEqual(files);
     await expect(auto.validate(next.version)).rejects.toThrow(/rollback failed.*reinstall/i);
     expect(auto.canRestartAfterFailure).toBe(false);
     expect(await readBuild(`${root}.rollback`, systemIO, "darwin")).toEqual(boot);

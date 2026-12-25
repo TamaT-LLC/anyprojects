@@ -679,7 +679,84 @@ describe("AnyProjectsDesktopShell", () => {
       vi.spyOn(h.updater, "busy", "get").mockReturnValue(true);
       expect(await h.shell.ensureDaemon()).toBe(false);
       expect((await h.shell.reconnectHost("local")).ok).toBe(false);
+      expect((await h.shell.restartDaemon()).ok).toBe(false);
+      expect((await h.shell.stopDaemonAndQuit()).ok).toBe(false);
       expect(h.daemonCalls).toEqual([]);
+    } finally {
+      await h.shell.dispose();
+    }
+  });
+
+  it.each(["完了", "失敗"])(
+    "先行するローカル再接続の%sまで更新のドレインを開始しない",
+    async (end) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const onEnsureRunning = vi.fn(async () => {});
+      const h = createHarness({ onEnsureRunning });
+      try {
+        await h.shell.start();
+        h.shell.setAvailableUpdate("2.0.0");
+        onEnsureRunning.mockImplementationOnce(async () => {
+          await gate;
+          if (end === "失敗") throw new Error("daemon start failed");
+        });
+        const reconnect = h.shell.reconnectHost("local");
+        await expect.poll(() => onEnsureRunning.mock.calls.length).toBe(2);
+        const update = h.shell.runUpdate();
+        expect(h.updater.busy).toBe(true);
+        expect(await h.shell.runUpdate()).toBeNull();
+        expect(await h.shell.ensureDaemon()).toBe(false);
+        expect(h.controlCalls).not.toContain("drain.begin:update");
+        release();
+        await reconnect;
+        await expect(update).resolves.toMatchObject({ outcome: "completed" });
+        expect(h.controlCalls.filter((c) => c === "drain.begin:update")).toHaveLength(1);
+        expect(h.appliedUpdates).toEqual(["2.0.0"]);
+        expect(h.updater.busy).toBe(false);
+      } finally {
+        release();
+        await h.shell.dispose();
+      }
+    },
+  );
+
+  it("復元不能を通知した時点で再試行と IPC 経由の適用を禁止する", async () => {
+    const h = updateHarness();
+    const message = "restart failed. Rollback failed: restore refused";
+    try {
+      await h.shell.start();
+      h.shell.setAvailableUpdate("2.0.0");
+      vi.spyOn(h.updater, "runUpdate").mockImplementation(async (version) => {
+        h.shell.handleUpdateProgress({ stage: "rolling_back", version });
+        vi.spyOn(h.auto, "canRollback", "get").mockReturnValue(true);
+        return {
+          outcome: "failed",
+          stage: "restarting",
+          message,
+          rolledBack: false,
+          daemonRecovered: false,
+        };
+      });
+      await h.shell.runUpdate();
+      expect(h.shell.statusPayload.update).toMatchObject({
+        kind: "available",
+        version: "2.0.0",
+        manualUpdate: "rollback_failed",
+        error: message,
+      });
+      expect(
+        await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate)?.({}),
+      ).toMatchObject({
+        ok: false,
+        message: expect.stringMatching(/reinstall/i),
+      });
+      await h.shell.handleTrayAction("drain_and_update");
+      expect(await h.shell.runUpdate()).toBeNull();
+      expect(h.updater.runUpdate).toHaveBeenCalledOnce();
+      expect(h.shell.statusPayload.update.error).toBe(message);
     } finally {
       await h.shell.dispose();
     }

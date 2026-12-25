@@ -618,10 +618,11 @@ export class AnyProjectsDesktopShell {
     { readonly ok: true } | { readonly ok: false; readonly error: string }
   > {
     try {
-      const config = await this.options.buildLaunchConfig();
-      if (this.options.updater.busy) return { ok: false, error: "Update in progress" };
-      await this.options.daemon.ensureRunning(config);
-      return { ok: true };
+      const started = await this.options.updater.tryStartDaemon(async () => {
+        const config = await this.options.buildLaunchConfig();
+        await this.options.daemon.ensureRunning(config);
+      });
+      return started ? { ok: true } : { ok: false, error: "Update in progress" };
     } catch (error) {
       const message = describeError(error);
       this.logger.error(`failed to start daemon: ${message}`);
@@ -978,6 +979,7 @@ export class AnyProjectsDesktopShell {
 
   /** Drains gracefully (never silently interrupting turns), stops the daemon, then quits. */
   async stopDaemonAndQuit(): Promise<DesktopActionResult> {
+    if (this.options.updater.busy) return { ok: false, message: "Update in progress" };
     if (this.online && this.status) {
       const result = await this.options.updater.drainAndStop("quit");
       if (result.outcome !== "stopped") {
@@ -1002,7 +1004,10 @@ export class AnyProjectsDesktopShell {
       return { ok: false, message: "turns are running; drain first" };
     }
     try {
-      await this.options.daemon.kickstart({ kill: true });
+      const started = await this.options.updater.tryStartDaemon(() =>
+        this.options.daemon.kickstart({ kill: true }),
+      );
+      if (!started) return { ok: false, message: "Update in progress" };
       this.wakeReconnect?.();
       return { ok: true };
     } catch (error) {

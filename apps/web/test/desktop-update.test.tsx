@@ -112,6 +112,25 @@ it.each([
   expect(getText(banner)).not.toContain("Retry");
 });
 
+it.each(["ja", "en"] as const)(
+  "復元失敗時は原因と再インストールの案内を残し再試行を出さない (%s)",
+  (language) => {
+    const { banner, settings, setUpdate } = setup({ ...available, error: "retryable" }, language);
+    setUpdate({
+      ...available,
+      source: "github_release",
+      manualUpdate: "rollback_failed",
+      error: "restore refused",
+    });
+    for (const node of [banner, settings]) {
+      expect(getText(node)).toContain(language === "ja" ? "再インストール" : "Reinstall");
+      expect(getText(node)).toContain("restore refused");
+    }
+    expect(findOne(settings, (n) => n.tag === "button").props["disabled"]).toBe(true);
+    expect(collectNodes(banner, (n) => n.tag === "button")).toHaveLength(0);
+  },
+);
+
 it.each(["ja", "en"] as const)("エラー時は注意色と再試行を表示する (%s)", (language) => {
   const { banner } = setup({ ...available, error: "EPERM" }, language);
   expect(getText(banner)).toContain(

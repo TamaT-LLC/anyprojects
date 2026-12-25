@@ -165,6 +165,7 @@ interface Options {
   arch: string;
 }
 const guidance = {
+  rollback_failed: "Previous update rollback failed. Reinstall AnyProjects manually.",
   apt: "Managed by apt. Use apt or install the latest .deb manually.",
   translocated: "Move AnyProjects.app to /Applications and reopen it to update.",
   readonly: "Read-only installation. Install the latest version manually in a writable location.",
@@ -475,6 +476,7 @@ export class AutoUpdater {
   private idleBuild: string | null = null;
   private suppressed: string | null = null;
   private error: string | null = null;
+  private rollbackError: string | null = null;
   private checked: number | null = null;
   private backup = false;
   private installed = false;
@@ -570,24 +572,27 @@ export class AutoUpdater {
       }
     }
   }
+  private get manualReason(): ManualUpdate | undefined {
+    if (this.rollbackError !== null) return "rollback_failed";
+    return this.candidate?.source === "manual" ? this.candidate.reason : undefined;
+  }
   get details(): UpdateDetails {
     const c = this.candidate;
+    const manualUpdate = this.manualReason;
     return {
       bootVersion: this.opts.boot.version,
       bootBuildId: this.opts.boot.buildId,
       autoApplyLocalBuilds: this.enabled,
       checking: this.checking,
       lastCheckedAt: this.checked,
-      error: this.error,
-      ...(c?.source === "manual"
-        ? { manualUpdate: c.reason }
-        : c
-          ? { source: c.source, buildId: c.buildId }
-          : {}),
+      error: this.rollbackError ?? this.error,
+      ...(manualUpdate ? { manualUpdate } : {}),
+      ...(c && c.source !== "manual" ? { source: c.source, buildId: c.buildId } : {}),
     };
   }
   get manualGuidance() {
-    return this.candidate?.source === "manual" ? guidance[this.candidate.reason] : null;
+    const reason = this.manualReason;
+    return reason ? guidance[reason] : null;
   }
   get version() {
     return this.candidate?.version ?? null;
@@ -711,8 +716,7 @@ export class AutoUpdater {
   async validate(version: string) {
     const c = this.candidate;
     const { root, boot } = this.opts;
-    if (this.backup)
-      throw new Error("Previous update rollback failed. Reinstall AnyProjects manually.");
+    if (this.backup) throw new Error(guidance.rollback_failed);
     if (!c || c.version !== version) throw new Error("Update unavailable");
     const disk = await readBuild(root, this.io, this.platform);
     if (c.source === "manual") throw new Error(guidance[c.reason]);
@@ -874,6 +878,8 @@ export class AutoUpdater {
     this.error = null;
   }
   failed(message?: string) {
+    // 復元後も退避版が残る場合は、候補とステージを保持して手動復旧だけを案内する。
+    if (this.canRollback) this.rollbackError ??= message ?? guidance.rollback_failed;
     this.suppressed =
       this.candidate?.source === "manual" ? null : (this.candidate?.buildId ?? null);
     this.idleBuild = null;

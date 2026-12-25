@@ -379,6 +379,38 @@ describe("DrainSafeUpdateCoordinator", () => {
     expect(scenario.applied).toEqual([]);
   });
 
+  it.each(["update", "quit"])(
+    "先行起動が複数あれば全件の終了を待ってから %s に進む",
+    async (mode) => {
+      const validateUpdate = vi.fn(async () => {});
+      const { coordinator, daemon } = createScenario({ validateUpdate });
+      daemon.activeTurnCount = 0;
+      let release!: () => void;
+      const pending = coordinator.tryStartDaemon(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const failure = coordinator.tryStartDaemon(async () => {
+        throw new Error("startup failed");
+      });
+      const result =
+        mode === "update" ? coordinator.runUpdate("2.0.0") : coordinator.drainAndStop();
+      await expect(failure).rejects.toThrow("startup failed");
+      expect(coordinator.busy).toBe(true);
+      expect(validateUpdate).not.toHaveBeenCalled();
+      expect(daemon.drainParams).toHaveLength(0);
+      expect(await coordinator.tryStartDaemon(async () => {})).toBe(false);
+      release();
+      await expect(pending).resolves.toBe(true);
+      expect((await result).outcome).toBe(mode === "update" ? "completed" : "stopped");
+      expect(validateUpdate).toHaveBeenCalledTimes(mode === "update" ? 1 : 0);
+      expect(daemon.drainParams).toHaveLength(1);
+      expect(coordinator.busy).toBe(false);
+    },
+  );
+
   it("rejects concurrent runs and ignores cancel/force outside the drain wait", async () => {
     const scenario = createScenario({ drainTimeoutMs: 50 });
     expect(scenario.coordinator.cancel()).toBe(false);
@@ -553,6 +585,30 @@ describe("DrainSafeUpdateCoordinator", () => {
 });
 
 describe("createLaunchdServiceController", () => {
+  it("旧 PID の照会が EPERM なら期限まで生存扱いにし、ESRCH のときだけ終了と判定する", async () => {
+    const info = { loaded: true, running: false, pid: 42, state: "exiting", lastExitCode: null };
+    const controller = createLaunchdServiceController({
+      manager: { print: async () => info, reinstall: async () => info },
+      buildConfig: async () => {
+        throw new Error("unused");
+      },
+      pollIntervalMs: 1,
+    });
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("permission denied"), { code: "EPERM" });
+    });
+    try {
+      expect(await controller.waitForExit(0, 42)).toBe(false);
+      expect(kill).toHaveBeenCalledWith(42, 0);
+      kill.mockImplementationOnce(() => {
+        throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+      });
+      expect(await controller.waitForExit(0, 42)).toBe(true);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it("launchd が停止を示しても旧 pid が生存する間は待つ", async () => {
     const info = { loaded: true, running: false, pid: 42, state: "exiting", lastExitCode: null };
     const checked: number[] = [];
