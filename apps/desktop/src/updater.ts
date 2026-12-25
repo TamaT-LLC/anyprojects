@@ -1,6 +1,7 @@
 import { type DaemonStatusSnapshot, isDaemonDrainReady } from "@anyprojects/contracts";
 import type { DaemonControl, NotificationSubscription } from "./control-client.js";
 import type { LaunchAgentConfig, LaunchdAgentManager } from "./launchd.js";
+import type { UpdateLogger } from "./update-logger.js";
 
 /**
  * Drain-safe update coordinator (docs/02-backend-and-data-spec.md §1.2):
@@ -76,6 +77,7 @@ export type StopResult =
   | Extract<UpdateResult, { readonly outcome: "cancelled" | "failed" }>;
 
 export interface DrainSafeUpdaterOptions {
+  readonly updateLogger?: UpdateLogger;
   readonly control: DrainControl;
   readonly service: DaemonServiceController;
   /** Swaps the application binary. Called only after the daemon has exited. */
@@ -90,6 +92,7 @@ export interface DrainSafeUpdaterOptions {
   /** Listen to `status` pushes on top of polling (default `true` when supported). */
   readonly useStatusSubscription?: boolean;
   readonly validateUpdate?: (version: string) => Promise<void>;
+  readonly canRollback?: () => boolean;
   readonly canRestartAfterFailure?: () => boolean;
   readonly matchesBuild?: (status: DaemonStatusSnapshot) => boolean;
   /** Require the restarted daemon to report the new version (default `false`). */
@@ -140,6 +143,7 @@ export class DrainSafeUpdateCoordinator {
   private cancelRequested = false;
   private forceRequest: { readonly reason: string } | null = null;
   private readonly waker = new Waker();
+  private readonly daemonStarts = new Set<Promise<unknown>>();
   private readonly now: () => number;
 
   constructor(private readonly options: DrainSafeUpdaterOptions) {
@@ -152,6 +156,19 @@ export class DrainSafeUpdateCoordinator {
 
   get busy(): boolean {
     return this.stageValue !== "idle";
+  }
+
+  /** 起動を予約してから実行し、更新・停止が始まった後の新しい起動は拒否する。 */
+  async tryStartDaemon(start: () => Promise<unknown>): Promise<boolean> {
+    if (this.busy) return false;
+    const pending = Promise.resolve().then(start);
+    this.daemonStarts.add(pending);
+    try {
+      await pending;
+      return true;
+    } finally {
+      this.daemonStarts.delete(pending);
+    }
   }
 
   /** Explicit user cancel; only honoured while waiting for the drain. */
@@ -177,11 +194,13 @@ export class DrainSafeUpdateCoordinator {
   async runUpdate(version: string, idleOnly = false): Promise<UpdateResult> {
     this.begin(version);
     try {
+      const starts = this.prepareDrain();
+      if (starts) await starts;
       if (this.options.validateUpdate) {
-        this.setStage("validating");
         try {
           await this.options.validateUpdate(version);
         } catch (error) {
+          this.options.updateLogger?.("validation-failed", { error });
           return this.failed("validating", describeError(error), false, true);
         }
       }
@@ -205,6 +224,8 @@ export class DrainSafeUpdateCoordinator {
   async drainAndStop(reason = "quit"): Promise<StopResult> {
     this.begin(null);
     try {
+      const starts = this.prepareDrain();
+      if (starts) await starts;
       return await this.drainAndShutdown({ reason });
     } finally {
       this.finish();
@@ -220,6 +241,14 @@ export class DrainSafeUpdateCoordinator {
     this.forceRequest = null;
   }
 
+  private prepareDrain() {
+    // 最初の await より前に busy にする。先行起動の失敗は起動元が処理する。
+    if (this.daemonStarts.size || (this.version !== null && this.options.validateUpdate)) {
+      this.setStage("validating");
+    }
+    return this.daemonStarts.size ? Promise.allSettled(this.daemonStarts) : null;
+  }
+
   private finish(): void {
     this.setStage("idle");
     this.version = null;
@@ -228,6 +257,9 @@ export class DrainSafeUpdateCoordinator {
   }
 
   private setStage(stage: UpdateStage, status?: DaemonStatusSnapshot): void {
+    if (stage !== this.stageValue && this.version !== null) {
+      this.options.updateLogger?.("progress", { stage, version: this.version });
+    }
     this.stageValue = stage;
     this.options.onProgress?.({
       stage,
@@ -264,6 +296,12 @@ export class DrainSafeUpdateCoordinator {
       const recovered = await this.tryCancelDrain();
       return this.failed("draining", waited.message, false, recovered);
     }
+    if (this.version !== null)
+      this.options.updateLogger?.("shutdown", {
+        oldPid: waited.status.pid,
+        fromVersion: waited.status.version,
+        fromBuildId: waited.status.buildId,
+      });
     this.setStage("shutting_down", waited.status);
     try {
       await control.shutdown({ force: false });
@@ -464,44 +502,39 @@ export class DrainSafeUpdateCoordinator {
     try {
       await this.options.applyUpdate(version);
     } catch (error) {
-      const rolledBack = await this.tryRollback(version);
+      this.options.updateLogger?.("apply-failed", { error });
+      const { rolledBack, message } = await this.tryRollback(
+        version,
+        `applyUpdate failed: ${describeError(error)}`,
+      );
       this.setStage("recovering");
       if (this.options.canRestartAfterFailure?.() === false) {
-        return this.failed("applying", describeError(error), rolledBack, false);
+        return this.failed("applying", message, rolledBack, false);
       }
       const recovered = await this.restartAndVerify(null);
-      return this.failed(
-        "applying",
-        `applyUpdate failed: ${describeError(error)}`,
-        rolledBack,
-        recovered.kind === "healthy",
-      );
+      return this.failed("applying", message, rolledBack, recovered.kind === "healthy");
     }
     const restarted = await this.restartAndVerify(version);
     if (restarted.kind === "healthy") {
       return { outcome: "completed", version, status: restarted.status };
     }
-    const rolledBack = await this.tryRollback(version);
+    const { rolledBack, message } = await this.tryRollback(version, restarted.message);
     this.setStage("recovering");
     const recovered = rolledBack ? await this.restartAndVerify(null) : restarted;
-    return this.failed(
-      restarted.stage,
-      restarted.message,
-      rolledBack,
-      recovered.kind === "healthy",
-    );
+    return this.failed(restarted.stage, message, rolledBack, recovered.kind === "healthy");
   }
 
-  private async tryRollback(version: string): Promise<boolean> {
-    if (!this.options.rollbackUpdate) {
-      return false;
-    }
+  private async tryRollback(version: string, message: string) {
+    if (!this.options.rollbackUpdate || this.options.canRollback?.() === false)
+      return { rolledBack: false, message };
     this.setStage("rolling_back");
     try {
       await this.options.rollbackUpdate(version);
-      return true;
-    } catch {
-      return false;
+      this.options.updateLogger?.("rollback", { rollback: true });
+      return { rolledBack: true, message };
+    } catch (error) {
+      this.options.updateLogger?.("rollback", { rollback: false, error });
+      return { rolledBack: false, message: `${message}. Rollback failed: ${describeError(error)}` };
     }
   }
 
@@ -518,6 +551,7 @@ export class DrainSafeUpdateCoordinator {
     try {
       await this.options.service.restart();
     } catch (error) {
+      this.options.updateLogger?.("restart-failed", { error });
       return {
         kind: "unhealthy",
         stage: "restarting",
@@ -539,6 +573,11 @@ export class DrainSafeUpdateCoordinator {
           expectedVersion === null ||
           (status.version === expectedVersion && (this.options.matchesBuild?.(status) ?? true));
         if (status.phase === "running" && versionOk) {
+          this.options.updateLogger?.("healthy", {
+            newPid: status.pid,
+            version: status.version,
+            buildId: status.buildId,
+          });
           return { kind: "healthy", status };
         }
         lastProblem = versionOk
@@ -559,7 +598,20 @@ export class DrainSafeUpdateCoordinator {
   }
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    throw error;
+  }
+}
+
 export interface LaunchdServiceControllerOptions {
+  readonly isProcessAlive?: (pid: number) => boolean;
   readonly manager: Pick<LaunchdAgentManager, "print" | "reinstall">;
   /** Re-resolved on every restart so a swapped binary path / fresh login PATH is picked up. */
   readonly buildConfig: () => Promise<LaunchAgentConfig>;
@@ -575,11 +627,14 @@ export function createLaunchdServiceController(
   const pollIntervalMs = options.pollIntervalMs ?? 250;
   const waker = new Waker();
   return {
-    async waitForExit(timeoutMs) {
+    async waitForExit(timeoutMs, pid) {
       const deadline = now() + timeoutMs;
       for (;;) {
         const info = await options.manager.print();
-        if (!info.running) {
+        if (
+          !info.running &&
+          (pid === undefined || !(options.isProcessAlive ?? isProcessAlive)(pid))
+        ) {
           return true;
         }
         if (now() >= deadline) {

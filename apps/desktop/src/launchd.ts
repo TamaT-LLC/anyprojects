@@ -1,8 +1,10 @@
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { CONTROL_SOCKET_FILE_NAME, resolveDaemonSocketPath } from "@anyprojects/contracts";
-import { type CommandRunner, runCommand } from "./command-runner.js";
+import { type CommandResult, type CommandRunner, runCommand } from "./command-runner.js";
 import { DEFAULT_APP_DATA_DIR_NAME, MACOS_LAUNCHD_LABEL } from "./constants.js";
+import type { UpdateLogger } from "./update-logger.js";
 
 /**
  * macOS `launchd` LaunchAgent management for the `apps/server` daemon
@@ -321,6 +323,7 @@ export class LaunchctlError extends Error {
 
 export interface LaunchdServiceInfo {
   readonly loaded: boolean;
+  readonly program?: string;
   readonly running: boolean;
   readonly pid: number | null;
   readonly state: string | null;
@@ -329,12 +332,14 @@ export interface LaunchdServiceInfo {
 
 /** Parses the subset of `launchctl print gui/<uid>/<label>` output we care about. */
 export function parseLaunchctlPrint(output: string): Omit<LaunchdServiceInfo, "loaded"> {
+  const program = /^[ \t]*program = (.+)$/m.exec(output)?.[1]?.trim();
   const pidMatch = /^\s*pid = (\d+)\s*$/m.exec(output);
   const stateMatch = /^\s*state = (\S+)\s*$/m.exec(output);
   const exitMatch = /^\s*last exit code = (-?\d+)/m.exec(output);
   const pid = pidMatch?.[1] ? Number.parseInt(pidMatch[1], 10) : null;
   const state = stateMatch?.[1] ?? null;
   return {
+    ...(program ? { program } : {}),
     pid,
     state,
     running: state === "running" || (state === null && pid !== null),
@@ -342,7 +347,7 @@ export function parseLaunchctlPrint(output: string): Omit<LaunchdServiceInfo, "l
   };
 }
 
-const NOT_LOADED_PATTERN = /could not find service|no such process|not loaded|not find/i;
+const NOT_LOADED_PATTERN = /could not find service|no such process|not loaded/i;
 const ALREADY_LOADED_PATTERN = /already (loaded|bootstrapped)|service is already/i;
 
 export interface LaunchdAgentManagerOptions {
@@ -353,6 +358,9 @@ export interface LaunchdAgentManagerOptions {
   readonly fs?: LaunchdFileSystem;
   readonly launchctlPath?: string;
   readonly timeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly updateLogger?: UpdateLogger;
 }
 
 export class LaunchdAgentManager {
@@ -363,6 +371,9 @@ export class LaunchdAgentManager {
   private readonly fs: LaunchdFileSystem;
   private readonly launchctlPath: string;
   private readonly timeoutMs: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly updateLogger: UpdateLogger | undefined;
 
   constructor(options: LaunchdAgentManagerOptions) {
     if (!Number.isInteger(options.uid) || options.uid < 0) {
@@ -375,6 +386,9 @@ export class LaunchdAgentManager {
     this.fs = options.fs ?? nodeLaunchdFileSystem;
     this.launchctlPath = options.launchctlPath ?? LAUNCHCTL_PATH;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_LAUNCHCTL_TIMEOUT_MS;
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? delay;
+    this.updateLogger = options.updateLogger;
   }
 
   get domainTarget(): string {
@@ -385,8 +399,16 @@ export class LaunchdAgentManager {
     return `${this.domainTarget}/${this.label}`;
   }
 
-  private async launchctl(args: readonly string[]) {
-    return this.runner(this.launchctlPath, args, { timeoutMs: this.timeoutMs });
+  private async launchctl(args: readonly string[], timeoutMs = this.timeoutMs) {
+    const verb = args[0];
+    try {
+      const result = await this.runner(this.launchctlPath, args, { timeoutMs });
+      this.updateLogger?.("launchctl", { verb, exitCode: result.exitCode, stderr: result.stderr });
+      return result;
+    } catch (error) {
+      this.updateLogger?.("launchctl", { verb, error });
+      throw error;
+    }
   }
 
   private async writePlistContents(
@@ -421,8 +443,8 @@ export class LaunchdAgentManager {
   }
 
   async print(): Promise<LaunchdServiceInfo> {
-    const result = await this.launchctl(["print", this.serviceTarget]);
-    if (result.exitCode !== 0) {
+    const result = await this.launchctl(["print", this.serviceTarget]).catch(() => null);
+    if (result?.exitCode !== 0) {
       return { loaded: false, running: false, pid: null, state: null, lastExitCode: null };
     }
     return { loaded: true, ...parseLaunchctlPrint(result.stdout) };
@@ -454,6 +476,45 @@ export class LaunchdAgentManager {
     throw new LaunchctlError(args, result.exitCode, result.stderr);
   }
 
+  // 通常起動と違い、旧定義が残っていることを成功とみなしてはならない。
+  private async reload(): Promise<void> {
+    // bootout が非ゼロでも登録解除が進んでいることがあるため、期限までは print で確認する。
+    const bootout = await this.launchctl(["bootout", this.serviceTarget]);
+    await this.waitForReloadStep(["print", this.serviceTarget], bootout);
+    await this.waitForReloadStep(["bootstrap", this.domainTarget, this.plistPath]);
+  }
+
+  private async waitForReloadStep(
+    args: readonly ["print" | "bootstrap", ...string[]],
+    bootout?: CommandResult,
+  ) {
+    const deadline = this.now() + this.timeoutMs;
+    for (;;) {
+      const result = await this.launchctl(args, Math.max(1, deadline - this.now()));
+      const { exitCode, stderr } = result;
+      if (
+        args[0] === "print"
+          ? exitCode !== null && exitCode !== 0 && NOT_LOADED_PATTERN.test(stderr)
+          : exitCode === 0
+      )
+        return;
+      const remaining = deadline - this.now();
+      if (remaining > 0) await this.sleep(Math.min(100, remaining));
+      if (this.now() >= deadline) {
+        const action = args[0] === "print" ? "unload" : "bootstrap";
+        const timeout = `Timed out waiting for service to ${action}.`;
+        if (bootout && bootout.exitCode !== 0 && !NOT_LOADED_PATTERN.test(bootout.stderr)) {
+          throw new LaunchctlError(
+            ["bootout", this.serviceTarget],
+            bootout.exitCode,
+            `${timeout} ${bootout.stderr}`.trim(),
+          );
+        }
+        throw new LaunchctlError(args, exitCode, `${timeout} ${stderr}`.trim());
+      }
+    }
+  }
+
   /** `kickstart -k`: (re)starts the loaded service, killing a running instance first. */
   async kickstart(options: { readonly kill?: boolean } = {}): Promise<void> {
     const args = ["kickstart", ...(options.kill === false ? [] : ["-k"]), this.serviceTarget];
@@ -479,9 +540,8 @@ export class LaunchdAgentManager {
     }
     if (!info.loaded) {
       await this.bootstrap();
-    } else if (changed) {
-      await this.bootout();
-      await this.bootstrap();
+    } else if (changed || (info.program && info.program !== config.electronExecutablePath)) {
+      await this.reload();
     } else {
       await this.kickstart({ kill: false });
     }
@@ -494,8 +554,7 @@ export class LaunchdAgentManager {
    */
   async reinstall(config: LaunchAgentConfig): Promise<LaunchdServiceInfo> {
     await this.writePlist(config);
-    await this.bootout();
-    await this.bootstrap();
+    await this.reload();
     const info = await this.print();
     if (info.loaded && !info.running) {
       await this.kickstart({ kill: false });

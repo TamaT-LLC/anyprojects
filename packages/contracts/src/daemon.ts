@@ -473,7 +473,11 @@ export function parseControlSocketServerMessage(line: string): ControlSocketServ
   return null;
 }
 
+// Desktop 内の案内用。デーモンの WS / control フレームには含めない。
+export type ManualUpdate = "apt" | "readonly" | "signature" | "translocated" | "rollback_failed";
+
 export interface UpdateDetails {
+  readonly manualUpdate?: ManualUpdate;
   readonly source?: "local_bundle" | "github_release";
   readonly buildId?: string;
   readonly bootBuildId?: string;

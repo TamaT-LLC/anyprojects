@@ -80,7 +80,13 @@ function createHarness(respond: (args: readonly string[]) => CommandResult): Har
       files.delete(file);
     },
   };
+  let time = 0;
   const manager = new LaunchdAgentManager({
+    now: () => time,
+    sleep: async (ms) => {
+      time += ms;
+    },
+    timeoutMs: 500,
     uid: 501,
     plistPath: "/Users/me/Library/LaunchAgents/com.tamat.anyprojects.server.plist",
     runner,
@@ -258,6 +264,11 @@ describe("buildLaunchAgentPlist", () => {
 });
 
 describe("parseLaunchctlPrint", () => {
+  it("停止処理中の pid と空白を含む program を区別する", () => {
+    expect(
+      parseLaunchctlPrint("state = exiting\npid = 24\n\tprogram = /test folder/App\n"),
+    ).toMatchObject({ running: false, pid: 24, program: "/test folder/App" });
+  });
   it("extracts pid, state and last exit code", () => {
     expect(parseLaunchctlPrint(RUNNING_PRINT)).toEqual({
       pid: 4242,
@@ -442,10 +453,131 @@ describe("LaunchdAgentManager", () => {
     });
     await h.manager.reinstall({ ...baseConfig, wsPort: 43121 });
     expect(h.files.get(h.manager.plistPath)?.contents).toContain("<string>43121</string>");
-    expect(h.calls.map((call) => call[1])).toEqual(["bootout", "bootstrap", "print"]);
+    expect(h.calls.map((call) => call[1])).toEqual(["bootout", "print", "bootstrap", "print"]);
     await h.manager.uninstall();
     expect(h.files.has(h.manager.plistPath)).toBe(false);
   });
+
+  it("print の起動失敗は通常照会では未登録を返す", async () => {
+    const h = createHarness(() => {
+      throw new Error("spawn failure");
+    });
+    await expect(h.manager.print()).resolves.toMatchObject({ loaded: false, running: false });
+  });
+
+  it.each(["reinstall", "ensureRunning"] as const)(
+    "%s は bootout が非ゼロでも未登録を確認してから再登録する",
+    async (method) => {
+      const prints = [
+        ok(STOPPED_PRINT),
+        fail(113, 'Bad request.\nCould not find service "test" in domain for user gui: 501'),
+        ok(RUNNING_PRINT),
+      ];
+      if (method === "ensureRunning") prints.unshift(ok(STOPPED_PRINT));
+      const h = createHarness(([verb]) => {
+        if (verb === "bootout") return fail(5, "Boot-out failed: 5: Input/output error");
+        if (verb === "print") return prints.shift() ?? ok(RUNNING_PRINT);
+        return ok();
+      });
+      expect((await h.manager[method](baseConfig)).running).toBe(true);
+      expect(h.calls.map((c) => c[1])).toEqual([
+        ...(method === "ensureRunning" ? ["print"] : []),
+        "bootout",
+        "print",
+        "print",
+        "bootstrap",
+        "print",
+      ]);
+    },
+  );
+
+  it("未登録にならないまま期限を過ぎたら bootout の終了コードと原因を残す", async () => {
+    const h = createHarness(([verb]) =>
+      verb === "bootout" ? fail(36, "Operation now in progress") : ok(STOPPED_PRINT),
+    );
+    await expect(h.manager.reinstall(baseConfig)).rejects.toMatchObject({
+      name: "LaunchctlError",
+      args: ["bootout", h.manager.serviceTarget],
+      exitCode: 36,
+      stderr: expect.stringContaining("Operation now in progress"),
+      message: expect.stringContaining("Timed out waiting for service to unload"),
+    });
+    expect(h.calls.map((c) => c[1])).toEqual([
+      "bootout",
+      "print",
+      "print",
+      "print",
+      "print",
+      "print",
+    ]);
+  });
+
+  it("単独の bootout はエラー後も登録済みなら直ちに失敗する", async () => {
+    const h = createHarness(([verb]) =>
+      verb === "bootout" ? fail(5, "Input/output error") : ok(STOPPED_PRINT),
+    );
+    await expect(h.manager.bootout()).rejects.toBeInstanceOf(LaunchctlError);
+    expect(h.calls.map((c) => c[1])).toEqual(["bootout", "print"]);
+  });
+
+  it("未登録が確認できるまで待ち、bootstrap の重複や一時エラーを再試行する", async () => {
+    const prints = [
+      ok(STOPPED_PRINT),
+      fail(1, "permission denied"),
+      fail(113, "Could not find service"),
+      ok(RUNNING_PRINT),
+    ];
+    const attempts = [fail(5, "already loaded"), fail(5, "Input/output error"), ok()];
+    const h = createHarness(([verb]) => {
+      if (verb === "print") return prints.shift() ?? ok(RUNNING_PRINT);
+      if (verb === "bootstrap") return attempts.shift() ?? ok();
+      return ok();
+    });
+    expect((await h.manager.reinstall(baseConfig)).running).toBe(true);
+    expect(h.calls.map((c) => c[1])).toEqual([
+      "bootout",
+      "print",
+      "print",
+      "print",
+      "bootstrap",
+      "bootstrap",
+      "bootstrap",
+      "print",
+    ]);
+  });
+
+  it.each(["print", "bootstrap"])("%s の期限切れは再読込成功にしない", async (step) => {
+    const h = createHarness(([verb]) => {
+      if (verb === "print")
+        return step === "print"
+          ? fail(1, "permission denied")
+          : fail(113, "Could not find service");
+      return verb === "bootstrap" ? fail(5, "already loaded") : ok();
+    });
+    await expect(h.manager.reinstall(baseConfig)).rejects.toBeInstanceOf(LaunchctlError);
+    expect(h.calls.filter((c) => c[1] === step)).toHaveLength(5);
+    if (step === "print") expect(h.calls.some((c) => c[1] === "bootstrap")).toBe(false);
+  });
+
+  it.each([false, true])(
+    "plist が同じで旧 program が残る場合、停止中だけ再読込する (running=%s)",
+    async (running) => {
+      let prints = 0;
+      const h = createHarness(([verb]) => {
+        if (verb !== "print") return ok();
+        if (++prints === 1)
+          return ok(
+            `${running ? RUNNING_PRINT : STOPPED_PRINT}\nprogram = /tmp/AppTranslocation/old/d/AnyProjects.app/Contents/MacOS/AnyProjects`,
+          );
+        return prints === 2 ? fail(113, "Could not find service") : ok(RUNNING_PRINT);
+      });
+      await h.manager.writePlist(baseConfig);
+      await h.manager.ensureRunning(baseConfig);
+      expect(h.calls.map((c) => c[1])).toEqual(
+        running ? ["print"] : ["print", "bootout", "print", "bootstrap", "print"],
+      );
+    },
+  );
 
   it("rejects invalid uids", () => {
     expect(() => new LaunchdAgentManager({ uid: -1, plistPath: "/x.plist" })).toThrow(RangeError);

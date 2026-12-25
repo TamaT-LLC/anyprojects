@@ -32,6 +32,7 @@ import {
 import { Shield } from "lucide";
 import { createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
 import { getUpdateBridge } from "../desktop-bridge.js";
+import { manualUpdateGuidance, updateErrorText } from "../desktop-update.js";
 import { t as tr } from "../i18n/index.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { EngineAuthBadge } from "./EngineAuth.js";
@@ -953,10 +954,13 @@ export function SettingsTelemetrySections(props: {
         {(update) => (
           <section
             aria-label={tr("Desktop updates")}
+            data-desktop-update-manual={
+              update().kind === "available" ? update().manualUpdate : undefined
+            }
             class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-200"
           >
             <div class="font-semibold">AnyProjects v{update().bootVersion}</div>
-            <div class="font-mono text-zinc-400">
+            <div class="wrap-anywhere font-mono text-zinc-400">
               {tr("Build")} {update().bootBuildId}
             </div>
             <div class="text-zinc-400">
@@ -965,15 +969,24 @@ export function SettingsTelemetrySections(props: {
                 ? new Date(update().lastCheckedAt ?? 0).toLocaleString()
                 : tr("Never")}
             </div>
+            <Show when={manualUpdateGuidance(update())}>
+              {(message) => <p class="wrap-anywhere leading-relaxed text-sky-200">{message()}</p>}
+            </Show>
             <Show when={update().error}>
-              <p role="alert" class="wrap-anywhere text-rose-300">
-                {update().error}
-              </p>
+              {(message) => (
+                <p role="alert" class="wrap-anywhere text-rose-300">
+                  {updateErrorText(message())}
+                </p>
+              )}
             </Show>
             <button
               type="button"
               class="rounded-md border border-zinc-600 px-3 py-1.5 hover:bg-zinc-800 disabled:opacity-50"
-              disabled={update().checking || update().kind === "in_progress"}
+              disabled={
+                update().checking ||
+                update().kind === "in_progress" ||
+                update().manualUpdate === "rollback_failed"
+              }
               onClick={() => void getUpdateBridge()?.checkForUpdates()}
             >
               {update().checking ? tr("Checking…") : tr("Check for updates")}

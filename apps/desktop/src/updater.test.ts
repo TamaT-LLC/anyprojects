@@ -5,10 +5,11 @@ import type {
   ForceInterruptParams,
   ShutdownParams,
 } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ControlClientError, type NotificationSubscription } from "./control-client.js";
 import type { LaunchdServiceInfo } from "./launchd.js";
 import { makeStatus } from "./test-fixtures.js";
+import type { UpdateLogger } from "./update-logger.js";
 import {
   createLaunchdServiceController,
   type DaemonServiceController,
@@ -148,7 +149,8 @@ function createScenario(
 
 describe("DrainSafeUpdateCoordinator", () => {
   it("waits for in-flight turns to finish, then shuts down, swaps and restarts", async () => {
-    const { daemon, coordinator, applied, progress } = createScenario();
+    const updateLogger = vi.fn<UpdateLogger>();
+    const { daemon, coordinator, applied, progress } = createScenario({ updateLogger });
     let polls = 0;
     daemon.onStatusPoll = () => {
       polls += 1;
@@ -168,6 +170,18 @@ describe("DrainSafeUpdateCoordinator", () => {
       expect.arrayContaining(["draining", "shutting_down", "applying", "restarting", "verifying"]),
     );
     expect(progress.at(-1)?.stage).toBe("idle");
+    const logged = updateLogger.mock.calls.map(([, fields]) => fields);
+    expect(logged.flatMap((fields) => (fields?.stage ? [fields.stage] : []))).toEqual([
+      "draining",
+      "shutting_down",
+      "applying",
+      "restarting",
+      "verifying",
+      "idle",
+    ]);
+    expect(logged).toContainEqual(expect.objectContaining({ oldPid: 4242 }));
+    expect(logged).toContainEqual(expect.objectContaining({ newPid: 4242 }));
+    expect(logged.some((fields) => fields && "status" in fields)).toBe(false);
     expect(coordinator.busy).toBe(false);
   });
 
@@ -264,6 +278,29 @@ describe("DrainSafeUpdateCoordinator", () => {
     expect(daemon.calls).not.toContain("shutdown");
   });
 
+  it.each(["apply", "restart"])("復元例外と %s の原因を両方残す", async (stage) => {
+    const { daemon, coordinator } = createScenario({
+      ...(stage === "apply"
+        ? {
+            applyUpdate: async () => {
+              throw new Error("rename refused");
+            },
+          }
+        : { requireVersionMatch: true, installedVersion: "1.0.0", healthTimeoutMs: 0 }),
+      rollbackUpdate: async () => {
+        throw new Error("restore refused");
+      },
+      canRestartAfterFailure: () => false,
+    });
+    daemon.activeTurnCount = 0;
+    expect(await coordinator.runUpdate("2.0.0")).toMatchObject({
+      outcome: "failed",
+      rolledBack: false,
+      daemonRecovered: false,
+      message: expect.stringMatching(/(rename refused|expected v2.0.0).*restore refused/),
+    });
+  });
+
   it("rolls back and recovers the old daemon when applyUpdate fails", async () => {
     const scenario = createScenario({
       applyUpdate: async () => {
@@ -341,6 +378,38 @@ describe("DrainSafeUpdateCoordinator", () => {
     expect(scenario.service.restarts).toBe(0);
     expect(scenario.applied).toEqual([]);
   });
+
+  it.each(["update", "quit"])(
+    "先行起動が複数あれば全件の終了を待ってから %s に進む",
+    async (mode) => {
+      const validateUpdate = vi.fn(async () => {});
+      const { coordinator, daemon } = createScenario({ validateUpdate });
+      daemon.activeTurnCount = 0;
+      let release!: () => void;
+      const pending = coordinator.tryStartDaemon(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const failure = coordinator.tryStartDaemon(async () => {
+        throw new Error("startup failed");
+      });
+      const result =
+        mode === "update" ? coordinator.runUpdate("2.0.0") : coordinator.drainAndStop();
+      await expect(failure).rejects.toThrow("startup failed");
+      expect(coordinator.busy).toBe(true);
+      expect(validateUpdate).not.toHaveBeenCalled();
+      expect(daemon.drainParams).toHaveLength(0);
+      expect(await coordinator.tryStartDaemon(async () => {})).toBe(false);
+      release();
+      await expect(pending).resolves.toBe(true);
+      expect((await result).outcome).toBe(mode === "update" ? "completed" : "stopped");
+      expect(validateUpdate).toHaveBeenCalledTimes(mode === "update" ? 1 : 0);
+      expect(daemon.drainParams).toHaveLength(1);
+      expect(coordinator.busy).toBe(false);
+    },
+  );
 
   it("rejects concurrent runs and ignores cancel/force outside the drain wait", async () => {
     const scenario = createScenario({ drainTimeoutMs: 50 });
@@ -516,6 +585,49 @@ describe("DrainSafeUpdateCoordinator", () => {
 });
 
 describe("createLaunchdServiceController", () => {
+  it("旧 PID の照会が EPERM なら期限まで生存扱いにし、ESRCH のときだけ終了と判定する", async () => {
+    const info = { loaded: true, running: false, pid: 42, state: "exiting", lastExitCode: null };
+    const controller = createLaunchdServiceController({
+      manager: { print: async () => info, reinstall: async () => info },
+      buildConfig: async () => {
+        throw new Error("unused");
+      },
+      pollIntervalMs: 1,
+    });
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("permission denied"), { code: "EPERM" });
+    });
+    try {
+      expect(await controller.waitForExit(0, 42)).toBe(false);
+      expect(kill).toHaveBeenCalledWith(42, 0);
+      kill.mockImplementationOnce(() => {
+        throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+      });
+      expect(await controller.waitForExit(0, 42)).toBe(true);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it("launchd が停止を示しても旧 pid が生存する間は待つ", async () => {
+    const info = { loaded: true, running: false, pid: 42, state: "exiting", lastExitCode: null };
+    const checked: number[] = [];
+    const controller = createLaunchdServiceController({
+      manager: { print: async () => info, reinstall: async () => info },
+      buildConfig: async () => {
+        throw new Error("unused");
+      },
+      isProcessAlive: (pid) => {
+        checked.push(pid);
+        return checked.length < 3;
+      },
+      pollIntervalMs: 1,
+    });
+    expect(await controller.waitForExit(0, 42)).toBe(false);
+    expect(await controller.waitForExit(500, 42)).toBe(true);
+    expect(await controller.waitForExit(0)).toBe(true);
+    expect(checked).toEqual([42, 42, 42]);
+  });
   it("polls launchctl print until the daemon exits and reinstalls on restart", async () => {
     const infos: LaunchdServiceInfo[] = [
       { loaded: true, running: true, pid: 1, state: "running", lastExitCode: null },
