@@ -75,6 +75,9 @@ import {
 } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
+  getToolsForRole,
+  isToolAllowedForRole,
+  type McpCatalogRole,
   PROCESS_SCOPE_ENV,
   resolveMcpBridgeLaunchSpec,
   type ShimmedProcess,
@@ -178,6 +181,7 @@ export function resolveDefaultPromptTimeoutMs(effort: string | null | undefined)
 }
 
 interface SessionHandle {
+  readonly catalogRole: McpCatalogRole;
   readonly binary: BinaryLease | undefined;
   lastContextHygieneHintVersion: number | null;
   lastActiveAt: number;
@@ -948,6 +952,8 @@ function targetsProtectedFolder(
 }
 
 export function evaluatePermissionPolicy(params: {
+  readonly engine?: EngineId;
+  readonly catalogRole?: McpCatalogRole;
   readonly privileged?: boolean;
   readonly title?: string;
   readonly permissionMode?: PermissionMode;
@@ -987,10 +993,21 @@ export function evaluatePermissionPolicy(params: {
   )
     return "deny_secret";
 
-  if (isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName)) {
+  const prefix = "mcp_anyprojects_";
+  const eager = params.engine === "antigravity" && params.toolName.startsWith(prefix);
+  const builtin = eager
+    ? params.hasExplicitToolName === true &&
+      (mcpServer === undefined || mcpServer === ANYPROJECTS_MCP_SERVER_NAME) &&
+      isToolAllowedForRole(params.catalogRole ?? params.role, params.toolName.slice(prefix.length))
+    : isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName);
+  if (builtin) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
     return "auto_allow";
   }
+
+  // カタログ外の名前を信頼済み外部 MCP として再許可しない。
+  if (eager && mcpServer === ANYPROJECTS_MCP_SERVER_NAME)
+    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
 
   const privileged =
     params.privileged ??
@@ -6969,7 +6986,22 @@ export class SessionManager {
       ...(desiredEffort ? { effort: desiredEffort } : {}),
     };
 
+    const stateForRole = this.commandQueue.getState();
+    const planNodeForRole =
+      thread.planId && thread.planNodeId
+        ? stateForRole.executionPlanNodes[thread.planId]?.find(
+            (n) => n.nodeId === thread.planNodeId,
+          )
+        : undefined;
+    const workerIntentRole =
+      thread.role === "worker" &&
+      (thread.routing?.slot === "review" || planNodeForRole?.stage === "audit")
+        ? ("review" as const)
+        : undefined;
+    const catalogRole =
+      thread.projectId === CHAT_SCOPE ? "unfiled_chat" : (workerIntentRole ?? thread.role);
     const { client, getShimmed } = this.createAcpClient(
+      catalogRole,
       threadId,
       thread.role,
       engine,
@@ -6986,18 +7018,6 @@ export class SessionManager {
     try {
       if (this.udsMcpServer && (thread.projectId !== CHAT_SCOPE || thread.role === "chat")) {
         assertCurrentTurn();
-        const stateForRole = this.commandQueue.getState();
-        const planNodeForRole =
-          thread.planId && thread.planNodeId
-            ? stateForRole.executionPlanNodes[thread.planId]?.find(
-                (n) => n.nodeId === thread.planNodeId,
-              )
-            : undefined;
-        const workerIntentRole =
-          thread.role === "worker" &&
-          (thread.routing?.slot === "review" || planNodeForRole?.stage === "audit")
-            ? ("review" as const)
-            : undefined;
         const grant = this.udsMcpServer.issueCapabilityToken({
           projectId: thread.projectId,
           threadId,
@@ -7122,6 +7142,7 @@ export class SessionManager {
                       m.turnId !== turnId && (m.ordinal ?? 0) >= (thread.chatContextStart ?? 0),
                   )));
           return this.registerSessionHandle({
+            catalogRole,
             binary,
             automaticModel:
               engine === "antigravity" && desiredModel === null && appliedModel !== null,
@@ -7226,6 +7247,7 @@ export class SessionManager {
               createdAt: this.now(),
             });
             return this.registerSessionHandle({
+              catalogRole,
               binary,
               automaticModel:
                 engine === "antigravity" && desiredModel === null && appliedModel !== null,
@@ -7329,6 +7351,7 @@ export class SessionManager {
       })();
 
       return this.registerSessionHandle({
+        catalogRole,
         binary,
         automaticModel: engine === "antigravity" && desiredModel === null && appliedModel !== null,
         threadId,
@@ -7371,6 +7394,7 @@ export class SessionManager {
   }
 
   private createAcpClient(
+    catalogRole: McpCatalogRole,
     threadId: string,
     role: ThreadRole,
     engine: EngineId,
@@ -7443,6 +7467,21 @@ export class SessionManager {
       spawnStagger: this.spawnStagger,
       defaultRequestTimeoutMs: this.initTimeoutMs,
       autoAllowMcpServers: [ANYPROJECTS_MCP_SERVER_NAME],
+      ...(engine === "antigravity"
+        ? {
+            antigravityBuiltin: {
+              tools: new Set(getToolsForRole(catalogRole).map((tool) => tool.name)),
+              allowsInput: (input, kind) =>
+                !targetsProtectedFolder(
+                  input,
+                  kind === "execute",
+                  cwd,
+                  [join(this.dataDir, "secrets")],
+                  true,
+                ),
+            },
+          }
+        : {}),
       ...(specOverride !== undefined ? { spec: specOverride } : {}),
       env: roleEnv,
       onRpcAuthRequired: () => this.engineAuth?.record(engine, "rpc_auth_required"),
@@ -7459,6 +7498,7 @@ export class SessionManager {
   }
 
   private registerSessionHandle(params: {
+    readonly catalogRole: McpCatalogRole;
     readonly binary: BinaryLease | undefined;
     readonly automaticModel: boolean;
     readonly threadId: string;
@@ -7496,6 +7536,7 @@ export class SessionManager {
     const priorTurnsOnSession = this.mainDb.countTurnsForEngineSession(dbRow.id);
 
     const handle: SessionHandle = {
+      catalogRole: params.catalogRole,
       binary: params.binary,
       lastContextHygieneHintVersion: null,
       lastActiveAt: this.now(),
@@ -7987,6 +8028,8 @@ export class SessionManager {
         const policy = attachmentViolation
           ? "deny_coordinator"
           : evaluatePermissionPolicy({
+              engine: session.engine,
+              catalogRole: session.catalogRole,
               privileged,
               secretsDir: join(this.dataDir, "secrets"),
               toolCwd: session.cwd,
@@ -7996,7 +8039,9 @@ export class SessionManager {
               toolKind: event.toolKind,
               rawInput: event.rawInput,
               ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
-              hasExplicitToolName,
+              ...(event.hasExplicitToolName !== undefined
+                ? { hasExplicitToolName: event.hasExplicitToolName }
+                : {}),
               additionalReadableRoots,
               protectedFolderRoots: localFolders
                 .filter((folder) => folder.id !== assignedFolder?.id)

@@ -539,7 +539,7 @@ if (text === "STREAM_ALL") {
         return;
       }
 
-      if (text === "AUTO_ALLOW_MCP") {
+      if (text === "AUTO_ALLOW_MCP" || text.startsWith("EAGER:")) {
         activePromptId = msg.id;
         waitingPermissionId = 501;
         permissionMode = "normal";
@@ -549,13 +549,13 @@ if (text === "STREAM_ALL") {
           method: "session/request_permission",
           params: {
             sessionId: sid,
-            toolCall: {
+            ...(text.startsWith("EAGER:") ? JSON.parse(text.slice(6)) : {toolCall: {
               toolCallId: "tc-mcp-1",
               name: "mcp__anyprojects__spawn_worker",
               title: "Spawn worker",
               kind: "other",
               _meta: { mcpServer: "anyprojects" },
-            },
+            }}),
             options: [
               { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
               { optionId: "reject_once", name: "Deny", kind: "reject_once" },
@@ -1166,6 +1166,78 @@ describe("AcpSessionClient", () => {
       },
     ]);
   });
+
+  it.each([
+    ["antigravity", true],
+    ["antigravity", false],
+    ["claude", false],
+    ["codex", false],
+    ["grok", false],
+  ] as const)(
+    "%s (Worker=%s) の単一アンダースコア表記を明示名とカタログで制限する",
+    async (engine, worker) => {
+      const tools = worker
+        ? ["finish", "checkpoint", "read_shared_context"]
+        : ["list_workers", "git_summary", "read_shared_context", "list_files"];
+      const events: AcpSessionEvent[] = [];
+      const client = trackClient(
+        new AcpSessionClient({
+          engine,
+          cwd: process.cwd(),
+          spec: createMockSpec(engine),
+          antigravityBuiltin: { tools: new Set(tools), allowsInput: (input) => !input },
+          onEvent: (event) => {
+            if (event.type === "PermissionRequested") {
+              events.push(event);
+              client.resolvePermission(event.requestId, { decision: "deny" });
+            }
+          },
+        }),
+      );
+      await client.initialize();
+      await client.newSession();
+      const check = async (
+        toolCall: Record<string, unknown>,
+        allowed: boolean,
+        meta?: Record<string, string>,
+      ) => {
+        events.length = 0;
+        const result = await client.prompt({
+          prompt:
+            "EAGER:" +
+            JSON.stringify({
+              toolCall: { toolCallId: "eager", kind: "other", ...toolCall },
+              _meta: meta,
+            }),
+        });
+        expect(events).toHaveLength(allowed ? 0 : 1);
+        if (allowed)
+          expect(result.rawResult["_meta"]).toMatchObject({
+            permissionOutcome: { optionId: "allow_once" },
+          });
+      };
+      for (const tool of tools)
+        await check({ name: `mcp_anyprojects_${tool}` }, engine === "antigravity");
+      const name = worker ? "mcp_anyprojects_finish" : "mcp_anyprojects_list_workers";
+      await check({ title: name }, false);
+      await check({ name, _meta: { mcpServer: "other" } }, false);
+      if (engine === "antigravity") {
+        await check({ name, _meta: { mcpServer: "anyprojects" } }, false, { serverName: "other" });
+        expect(events[0]).toMatchObject({ mcpServer: "other" });
+      }
+      await check({ name, rawInput: { path: "secret" } }, false);
+      await check({ name: "run_command", title: name, rawInput: { command: name } }, false);
+      for (const bad of [
+        worker ? "mcp_anyprojects_spawn_worker" : "mcp_anyprojects_finish",
+        "mcp_anyprojects_nonexistent",
+        `${name}; id`,
+        "mcp_github_create_issue",
+      ]) {
+        await check({ name: bad }, false);
+        expect(events[0]).not.toHaveProperty("mcpServer");
+      }
+    },
+  );
 
   it("handles session/request_permission approve, deny, auto-allow for anyprojects MCP, and auto-cancel on session/cancel", async () => {
     const events: AcpSessionEvent[] = [];

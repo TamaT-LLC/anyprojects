@@ -705,3 +705,76 @@ describe("Permission Mode", () => {
     }
   });
 });
+
+describe("Antigravity の内蔵 MCP", () => {
+  const base = {
+    engine: "antigravity",
+    role: "coordinator",
+    toolName: "mcp_anyprojects_list_workers",
+    toolKind: "other",
+    hasExplicitToolName: true,
+    worktreePath: null,
+  } as const;
+  it("ロール別の完全一致だけを許可する", () => {
+    for (const role of ["coordinator", "worker"] as const) {
+      for (const tool of role === "worker"
+        ? ["finish", "checkpoint", "read_shared_context"]
+        : ["list_workers", "git_summary", "read_shared_context", "list_files"])
+        expect(
+          evaluatePermissionPolicy({ ...base, role, toolName: `mcp_anyprojects_${tool}` }),
+        ).toBe("auto_allow");
+      expect(
+        evaluatePermissionPolicy({
+          ...base,
+          role,
+          toolName: "run_command",
+          toolKind: "execute",
+          title: base.toolName,
+          rawInput: { command: base.toolName },
+        }),
+      ).toBe(role === "worker" ? "escalate" : "deny_coordinator");
+    }
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        role: "worker",
+        toolName: "mcp_anyprojects_spawn_worker",
+      }),
+    ).toBe("escalate");
+    for (const tool of ["finish", "nonexistent", "list_workers; id"])
+      expect(evaluatePermissionPolicy({ ...base, toolName: `mcp_anyprojects_${tool}` })).toBe(
+        "deny_coordinator",
+      );
+  });
+  it("表示名、外部ツール、他エンジンを除外し秘密領域を優先する", () => {
+    for (const engine of ["claude", "codex", "grok"] as const)
+      expect(evaluatePermissionPolicy({ ...base, engine })).toBe("deny_coordinator");
+    expect(evaluatePermissionPolicy({ ...base, hasExplicitToolName: false })).toBe(
+      "deny_coordinator",
+    );
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        toolName: "mcp_github_create_issue",
+        trustLevel: "trusted",
+      }),
+    ).toBe("deny_coordinator");
+    expect(evaluatePermissionPolicy({ ...base, mcpServer: "other" })).toBe("escalate");
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        toolName: "mcp_anyprojects_finish",
+        mcpServer: "anyprojects",
+        trustLevel: "trusted",
+      }),
+    ).toBe("deny_coordinator");
+    const secretsDir = fixture();
+    expect(
+      evaluatePermissionPolicy({
+        ...base,
+        secretsDir,
+        rawInput: { path: join(secretsDir, "key") },
+      }),
+    ).toBe("deny_secret");
+  });
+});

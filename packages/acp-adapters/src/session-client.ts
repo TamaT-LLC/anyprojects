@@ -730,6 +730,10 @@ export interface AcpSessionClientOptions {
   readonly maxStdoutLineLength?: number;
   /** 権限・質問・ツールの到達を、能力未広告などで拒否する前にも通知する。 */
   readonly onInteractionAttempt?: () => void;
+  readonly antigravityBuiltin?: {
+    readonly tools: ReadonlySet<string>;
+    readonly allowsInput: (input: unknown, kind: AcpToolKind) => boolean;
+  };
   readonly autoAllowMcpServers?: readonly string[];
   readonly onRpcAuthRequired?: () => void;
   readonly onEvent?: (event: AcpSessionEvent) => void;
@@ -1251,6 +1255,7 @@ export class AcpSessionClient {
   private readonly defaultRequestTimeoutMs: number;
   private readonly maxStdoutLineLength: number;
   private readonly onInteractionAttempt: (() => void) | undefined;
+  private readonly antigravityBuiltin: AcpSessionClientOptions["antigravityBuiltin"];
   private readonly autoAllowMcpServers: readonly string[];
   private readonly diagnostics: DiagnosticRingBuffer;
 
@@ -1316,6 +1321,7 @@ export class AcpSessionClient {
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxStdoutLineLength = options.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
     this.onInteractionAttempt = options.onInteractionAttempt;
+    this.antigravityBuiltin = options.antigravityBuiltin;
     this.autoAllowMcpServers = options.autoAllowMcpServers ?? ["anyprojects"];
     this.diagnostics = new DiagnosticRingBuffer(options.diagnosticCapacity ?? 64);
 
@@ -2863,21 +2869,49 @@ export class AcpSessionClient {
     const hasExplicitToolName =
       explicitName &&
       !(rawInput !== toolCall["rawInput"] && MCP_WRAPPER_TOOL_NAMES.has(toolName) && !cachedServer);
-    const mcpServer =
+    const toolCallMeta = asRecord(toolCall["_meta"]);
+    const paramsMeta = asRecord(params["_meta"]);
+    const resolvedServer =
       extractMcpServerName({
         toolName,
         rawInput: toolCall["rawInput"],
-        toolCallMeta: asRecord(toolCall["_meta"]),
-        paramsMeta: asRecord(params["_meta"]),
+        toolCallMeta,
+        paramsMeta,
         hasExplicitToolName,
       }) ?? cachedServer;
+    // 単一アンダースコア表記では、優先順位の低いメタデータの矛盾も見落とさない。
+    const prefix = "mcp_anyprojects_";
+    const eager = this.engine === "antigravity" && toolName.startsWith(prefix);
+    const conflict = eager
+      ? [
+          toolCallMeta["mcpServer"],
+          toolCallMeta["serverName"],
+          paramsMeta["mcpServer"],
+          paramsMeta["serverName"],
+          cachedServer,
+        ]
+          .map(readNonEmptyString)
+          .find((server) => server !== undefined && server !== "anyprojects")
+      : undefined;
+    const mcpServer = conflict ?? resolvedServer;
     const { options, duplicateOptionIds, invalidPermissionOptions } = parsePermissionOptions(
       params["options"],
     );
 
     // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
     if (
-      matchesAutoAllowMcpServer(this.autoAllowMcpServers, toolName, mcpServer, hasExplicitToolName)
+      eager
+        ? hasExplicitToolName &&
+          this.autoAllowMcpServers.includes("anyprojects") &&
+          (mcpServer === undefined || mcpServer === "anyprojects") &&
+          this.antigravityBuiltin?.tools.has(toolName.slice(prefix.length)) &&
+          this.antigravityBuiltin.allowsInput(rawInput, toolKind)
+        : matchesAutoAllowMcpServer(
+            this.autoAllowMcpServers,
+            toolName,
+            mcpServer,
+            hasExplicitToolName,
+          )
     ) {
       const optionId = duplicateOptionIds
         ? undefined
