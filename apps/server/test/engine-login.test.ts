@@ -58,7 +58,16 @@ const {MODE,HOME}=process.env;
 const gate=HOME+"/gate";
 fs.appendFileSync(HOME+"/args",JSON.stringify(args)+"\\n");
 const input=require("node:readline").createInterface({input:process.stdin});
-if (args.includes("logout")) {
+if (MODE==="managed"||MODE==="unsupported"||MODE==="rpc-error") {
+  input.on("line",line=>{
+    const {id,method}=JSON.parse(line);
+    fs.appendFileSync(HOME+"/methods",method+"\\n");
+    const response=method==="initialize"
+      ?{result:{protocolVersion:1,agentCapabilities:MODE==="unsupported"?{}:{auth:{logout:{}}}}}
+      :method==="logout"&&MODE==="managed"?{result:{}}:{error:{code:-32601,message:"unsupported"}};
+    console.log(JSON.stringify({jsonrpc:"2.0",id,...response}));
+  });
+} else if (args.includes("logout")) {
   if(MODE==="hang") { process.on("SIGTERM",()=>{}); setInterval(()=>{},500); }
   else if(MODE==="pause") {
     fs.writeFileSync(HOME+"/paused","1");
@@ -234,6 +243,12 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
   const recycle = vi.fn<(engine: EngineId) => Promise<void>>(async () => {});
   const recheck = vi.fn<EngineAuthTracker["recheck"]>().mockResolvedValue(undefined);
   const login = new EngineLoginService({
+    antigravityMcp: {
+      probeDirectory: async () =>
+        ["managed", "unsupported", "rpc-error"].includes(mode)
+          ? join(dir, "managed profile")
+          : undefined,
+    },
     resolver,
     cwd: dir,
     stagger,
@@ -1062,3 +1077,25 @@ it("別所有者と別エンジンで並行し、回収完了まで両方の枠�
   }
   expect(f.releaseChange).toHaveBeenCalledOnce();
 });
+
+it.each(["managed", "unsupported", "rpc-error"])(
+  "管理プロファイルのサインアウトは専用 ACP だけを使う %s",
+  async (mode) => {
+    const f = fixture(mode);
+    const response = await f.request({ kind: "logout", engine: "antigravity" });
+    expect(response.ok).toBe(mode === "managed");
+    expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))).toEqual([
+      "acp",
+      "--stdio",
+      "--process-per-session",
+      "--gemini-dir",
+      join(dir, "managed profile"),
+      "--include-default-customizations=false",
+    ]);
+    expect(readFileSync(join(dir, "methods"), "utf8").trim().split("\n")).toEqual(
+      mode === "unsupported" ? ["initialize"] : ["initialize", "logout"],
+    );
+    expect(f.recheck).toHaveBeenCalledTimes(mode === "managed" ? 1 : 0);
+    f.clean();
+  },
+);

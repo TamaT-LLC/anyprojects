@@ -64,6 +64,17 @@ export function engineAuthLaunch(
 ) {
   const command = lease.commandOverride ?? lease.executablePath;
   if (!command || lease.source === "unresolved") return;
+  // agy logout はプロファイルを指定できない。管理時は ACP のみを使う。
+  if (engine === "antigravity" && !login && geminiDir !== undefined) {
+    if (!geminiDir.trim()) return;
+    const { acp, env: profileEnv } = engineLaunch(engine, env, lease, { geminiDir });
+    return {
+      command,
+      args: [...acp.args, "--include-default-customizations=false"],
+      env: profileEnv,
+      acpLogout: true,
+    };
+  }
   const args = login ? loginArgs[engine] : engine === "claude" ? ["auth", "logout"] : ["logout"];
   return {
     command,
