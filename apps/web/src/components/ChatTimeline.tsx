@@ -515,6 +515,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onResolveMcpReadiness?: (
     threadId: string,
     turnId: string,
+    attempt: number,
     action: "retry" | "continue",
   ) => void;
   readonly onCancelTurn: (turnId: string) => void;
@@ -3115,10 +3116,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
             {(frame) => (
               <McpReadinessBanner
                 auth={props.authContext}
-                e2ee={effectiveDeliveryMode() === "e2ee_chunk"}
                 frame={frame()}
-                resolve={(action) =>
-                  props.onResolveMcpReadiness?.(frame().threadId, frame().turnId, action)
+                resolve={(attempt, action) =>
+                  props.onResolveMcpReadiness?.(frame().threadId, frame().turnId, attempt, action)
                 }
                 cancel={() => props.onCancelTurn(frame().turnId)}
               />

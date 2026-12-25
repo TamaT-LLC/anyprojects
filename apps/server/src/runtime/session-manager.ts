@@ -5212,7 +5212,16 @@ export class SessionManager {
     let dispatchedEngine: EngineId | null = null;
 
     const requeueDeferredInbox = async (): Promise<boolean> => {
-      if (this.commandQueue.getDeliveredInboxItemsForTurn(threadId, turnId).length === 0) {
+      // TurnInterrupted は CommandQueue の配送索引を破棄する。中断後だけ状態本体を参照する。
+      const delivered = turnCtx.cancelled
+        ? Object.values(this.commandQueue.getState().inboxItems).some(
+            (item) =>
+              item.threadId === threadId &&
+              item.status === "delivered" &&
+              item.deliveredTurnId === turnId,
+          )
+        : this.commandQueue.getDeliveredInboxItemsForTurn(threadId, turnId).length > 0;
+      if (!delivered) {
         return false;
       }
       await this.commandQueue.enqueue({
@@ -5507,16 +5516,22 @@ export class SessionManager {
           const reason =
             controller.signal.reason ??
             (session.client.isClosed() ? "process_exited" : "session_switched");
+          if (thread.role === "coordinator") {
+            // 未送信の通知を戻す。キャンセル済みなら TurnInterrupted 後なので再評価する。
+            await this.inboxScheduler?.waitForTurnDelivery(turnId);
+            const requeued = await requeueDeferredInbox();
+            if (
+              requeued &&
+              !this.shuttingDown &&
+              !this.commandQueue.getActiveTurnForThread(threadId)
+            )
+              this.inboxScheduler?.resumePendingInboxes();
+          }
           if (reason === "process_exited")
             throw new ProcessCrashedError({
               engine: session.engine,
               message: "ACP process exited during MCP readiness",
             });
-          if (reason === "session_switched" && thread.role === "coordinator") {
-            // TurnInterrupted で次の配送が判定される前に、未送信の通知を戻す。
-            await this.inboxScheduler?.waitForTurnDelivery(turnId);
-            await requeueDeferredInbox();
-          }
           if (
             !turnCtx.cancelled &&
             !this.shuttingDown &&
@@ -7620,6 +7635,16 @@ export class SessionManager {
       spawner: (spec, env, spawnCwd) => {
         // spawnStagger の待機中に PATH 上のリンクが差し替わっていないか再検査する。
         binary?.assertCurrent?.();
+        const targets = this.startupTargets.get(client);
+        if (targets)
+          this.startupTargets.set(
+            client,
+            targets.map((target) => ({
+              ...target,
+              path: target.path ?? env.PATH,
+              pathExt: target.pathExt ?? env.PATHEXT,
+            })),
+          );
         return spawner(spec, env, spawnCwd);
       },
       spawnOptions,

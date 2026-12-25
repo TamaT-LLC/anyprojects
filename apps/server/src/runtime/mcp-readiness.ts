@@ -11,13 +11,19 @@ import type {
 export interface Target {
   server: AntigravityMcpSourceServer;
   address: unknown;
+  path?: string | undefined;
+  pathExt?: string | undefined;
 }
-async function executable(command: string, cwd: string, signal: AbortSignal) {
-  const paths = /[/\\]/.test(command) ? [cwd] : (process.env.PATH ?? "").split(delimiter);
+async function executable(
+  command: string,
+  cwd: string,
+  signal: AbortSignal,
+  path = process.env.PATH,
+  pathExt = process.env.PATHEXT,
+) {
+  const paths = /[/\\]/.test(command) ? [cwd] : (path ?? "").split(delimiter);
   const extensions =
-    process.platform === "win32"
-      ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";")]
-      : [""];
+    process.platform === "win32" ? ["", ...(pathExt ?? ".EXE;.CMD;.BAT").split(";")] : [""];
   for (const dir of paths) {
     for (const ext of extensions) {
       if (signal.aborted) return false;
@@ -34,7 +40,7 @@ async function executable(command: string, cwd: string, signal: AbortSignal) {
 }
 
 async function probe(
-  { server, address }: Target,
+  { server, address, path, pathExt }: Target,
   cwd: string,
   signal: AbortSignal,
 ): Promise<McpServerReadiness> {
@@ -42,7 +48,9 @@ async function probe(
   const result = { name, transport };
   if (server.disabled) return { ...result, state: "admin_disabled" };
   if (transport === "stdio") {
-    return typeof address === "string" && address && (await executable(address, cwd, signal))
+    return typeof address === "string" &&
+      address &&
+      (await executable(address, cwd, signal, path, pathExt))
       ? { ...result, state: "unknown" }
       : { ...result, state: "startup_error", detailCode: "executable_unavailable" };
   }
@@ -73,12 +81,14 @@ export async function waitForMcp(
   publish: Publish,
   timeoutMs = 5000,
 ) {
+  let attempt = 0;
   let startedAt = Date.now();
   let servers: McpServerReadiness[] = [];
   function send(phase: McpReadiness["phase"], choose?: (action: Choice) => void) {
     publish(
       {
         t: "mcpReadiness",
+        attempt,
         threadId,
         turnId,
         phase,
@@ -93,6 +103,7 @@ export async function waitForMcp(
   }
   try {
     while (!cancel.aborted) {
+      attempt++;
       startedAt = Date.now();
       const current: McpServerReadiness[] = targets.map(
         ({ server: { name, transport, disabled } }) => ({

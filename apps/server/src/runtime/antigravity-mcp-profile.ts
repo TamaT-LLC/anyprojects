@@ -288,7 +288,10 @@ export class AntigravityMcpProfileService {
           .filter((server) => names.includes(server.name))
           .map((server) => {
             const entry = source.kind === "available" ? source.entries.get(server.name) : undefined;
+            const env = record(entry?.env) ? entry.env : undefined;
             return {
+              path: typeof env?.PATH === "string" ? env.PATH : undefined,
+              pathExt: typeof env?.PATHEXT === "string" ? env.PATHEXT : undefined,
               server,
               address: entry?.command ?? entry?.httpUrl ?? entry?.serverUrl ?? entry?.url,
             };

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { McpReadiness } from "@anyprojects/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import { waitForMcp } from "../src/runtime/mcp-readiness.js";
@@ -106,3 +109,34 @@ it.each([200, 302, 400, 401, 403, 404, 405, 406, 500, 503, "ECONNREFUSED"])(
     if (typeof status === "number") expect(cancel).toHaveBeenCalledOnce();
   },
 );
+
+it("stdio は指定された PATH だけを探索し、フレームに含めない", async () => {
+  const path = mkdtempSync(join(tmpdir(), "mcp-path-"));
+  try {
+    const address = "custom-mcp";
+    writeFileSync(join(path, address + (process.platform === "win32" ? ".EXE" : "")), "", {
+      mode: 0o700,
+    });
+    const server = { name: "cli", transport: "stdio" } as const;
+    const frames: McpReadiness[] = [];
+    await waitForMcp(
+      [
+        { server, address, path },
+        { server, address, path: join(path, "missing") },
+      ],
+      ".",
+      "a",
+      "b",
+      false,
+      new AbortController().signal,
+      (frame, choose) => {
+        frames.push(frame);
+        choose?.("continue");
+      },
+    );
+    expect(frames.at(-2)?.servers.map((s) => s.state)).toEqual(["unknown", "startup_error"]);
+    expect(JSON.stringify(frames)).not.toContain(path);
+  } finally {
+    rmSync(path, { recursive: true, force: true });
+  }
+});

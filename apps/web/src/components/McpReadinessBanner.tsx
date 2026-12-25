@@ -16,8 +16,7 @@ const labels = {
 export function McpReadinessBanner(props: {
   frame: McpReadiness;
   auth: RemoteAuthContext | undefined;
-  e2ee: boolean;
-  resolve: (action: "retry" | "continue") => void;
+  resolve: (attempt: number, action: "retry" | "continue") => void;
   cancel: () => void;
 }) {
   const allowed = () =>
@@ -30,7 +29,6 @@ export function McpReadinessBanner(props: {
         action: "retry",
       },
       props.auth,
-      props.auth.mode === "local" ? "local" : props.e2ee ? "e2ee" : "direct_remote",
     );
   return (
     <section
@@ -71,14 +69,14 @@ export function McpReadinessBanner(props: {
             type="button"
             class="rounded-lg bg-white/15 px-3 py-2"
             disabled={!props.frame.canRetry}
-            onClick={() => props.resolve("retry")}
+            onClick={() => props.resolve(props.frame.attempt, "retry")}
           >
             {tr("Retry")}
           </button>
           <button
             type="button"
             class="rounded-lg bg-sky-400/20 px-3 py-2"
-            onClick={() => props.resolve("continue")}
+            onClick={() => props.resolve(props.frame.attempt, "continue")}
           >
             {tr("Continue with available tools")}
           </button>

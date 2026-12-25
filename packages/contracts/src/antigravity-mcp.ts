@@ -58,6 +58,7 @@ export interface McpServerReadiness {
 }
 export interface McpReadiness {
   readonly t: "mcpReadiness";
+  readonly attempt: number;
   readonly threadId: string;
   readonly turnId: string;
   readonly phase: "preparing" | "timed_out" | "ready" | "cleared";
@@ -69,6 +70,7 @@ export interface McpReadiness {
 }
 export interface ResolveMcpReadiness {
   readonly t: "resolveMcpReadiness";
+  readonly attempt?: number;
   readonly threadId: string;
   readonly turnId: string;
   readonly action: "retry" | "continue";

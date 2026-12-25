@@ -1251,6 +1251,10 @@ function isClientFrame(value: unknown): value is ClientFrame {
       "turnId" in value &&
       isValidMediaRequestId(value.turnId) &&
       value.turnId.trim() !== "" &&
+      (!("attempt" in value) ||
+        (typeof value.attempt === "number" &&
+          Number.isSafeInteger(value.attempt) &&
+          value.attempt > 0)) &&
       "action" in value &&
       (value.action === "retry" || value.action === "continue")
     );
@@ -3125,6 +3129,7 @@ export class WsGateway {
           for (const [mid, len] of snap.streamingLengths) {
             client.sentOff.set(mid, len);
           }
+          this.replayReadiness(client);
         }
       }
     }
@@ -3476,6 +3481,8 @@ export class WsGateway {
         const pending = this.readiness.get(parsed.threadId);
         if (
           pending?.frame.turnId === parsed.turnId &&
+          pending.frame.phase === "timed_out" &&
+          pending.frame.attempt === parsed.attempt &&
           pending.choose &&
           client.liveThreads.has(parsed.threadId) &&
           client.projectId === pending.projectId

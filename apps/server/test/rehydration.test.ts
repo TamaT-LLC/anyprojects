@@ -458,6 +458,8 @@ describe("ACP セッション回収", () => {
     "prePrompt",
     "crash",
     "inboxSwitch",
+    "inboxCancel",
+    "inboxCrash",
     "worker",
     "inbox",
     "switch",
@@ -482,7 +484,17 @@ describe("ACP セッション回収", () => {
       const fetch = vi
         .spyOn(globalThis, "fetch")
         .mockImplementation(async () => new Response(null, { status: 503 }));
-      if (["preparing", "worker", "inbox", "crash", "inboxSwitch"].includes(scenario))
+      if (
+        [
+          "preparing",
+          "worker",
+          "inbox",
+          "crash",
+          "inboxSwitch",
+          "inboxCancel",
+          "inboxCrash",
+        ].includes(scenario)
+      )
         fetch.mockImplementation(() => new Promise(() => {}));
       const frames = vi.spyOn(server.wsGateway, "broadcastMcpReadiness");
       const prompts = vi.spyOn(AcpSessionClient.prototype, "prompt");
@@ -513,7 +525,7 @@ describe("ACP セッション回収", () => {
         await server.sessionManager.waitForTurnSettled("coord");
       };
       try {
-        if (scenario === "crash" || scenario === "inboxSwitch") {
+        if (["crash", "inboxSwitch", "inboxCancel", "inboxCrash"].includes(scenario)) {
           const threadId = scenario === "crash" ? "worker" : "coord";
           if (scenario === "crash") {
             await queue.enqueueClientCommand("create-worker", {
@@ -552,7 +564,7 @@ describe("ACP セッション回収", () => {
               turnId: "first",
               userMessageId: "m-first",
               text: "test",
-              triggerKind: scenario === "crash" ? "user" : "inbox",
+              triggerKind: scenario === "inboxSwitch" ? "inbox" : "user",
             },
           });
           await vi.waitFor(
@@ -592,15 +604,24 @@ describe("ACP セッション回収", () => {
               },
             });
             expect(queue.getState().inboxItems.notice?.status).toBe("delivered");
-            await queue.enqueueClientCommand("switch", {
-              type: "SwitchEngine",
-              projectId: "p",
-              threadId,
-              engine: "claude",
-            });
+            if (scenario === "inboxCrash") {
+              const pid = readJsonlLog(log).find((e) => e.event === "initialize")?.pid;
+              if (typeof pid !== "number" || pid <= 1) throw Error("mock ACP pid");
+              process.kill(pid, "SIGTERM");
+            } else if (scenario === "inboxCancel") await cancel();
+            else
+              await queue.enqueueClientCommand("switch", {
+                type: "SwitchEngine",
+                projectId: "p",
+                threadId,
+                engine: "claude",
+              });
             await vi.waitFor(() =>
-              expect(queue.getState().turns.first?.status).toBe("interrupted"),
+              expect(queue.getState().turns.first?.status).toBe(
+                scenario === "inboxCrash" ? "failed" : "interrupted",
+              ),
             );
+            await server.sessionManager.waitForTurnSettled(threadId);
             expect(queue.getState().inboxItems.notice?.status).toBe("pending");
           }
           expect(
@@ -668,17 +689,44 @@ describe("ACP セッション回収", () => {
           });
         } else if (scenario === "cancel" || scenario === "preparing") await cancel();
         else {
+          if (scenario === "retry") {
+            const request = {
+              t: "resolveMcpReadiness",
+              threadId: "coord",
+              turnId: "first",
+              attempt: 1,
+            } as const;
+            client.send({ ...request, action: "retry" });
+            await client.waitFor(
+              (f) => f.t === "mcpReadiness" && f.phase === "timed_out" && f.attempt === 2,
+            );
+            client.send({ ...request, action: "continue" });
+            // 同じ接続の再購読で、遅延操作の処理後にも選択待ちであることを確認する。
+            const start = client.frames.length;
+            client.send({ t: "subscribe", projectId: "p", liveThreads: ["coord"] });
+            await client.waitFor(
+              (f, all) =>
+                all.indexOf(f) >= start &&
+                f.t === "mcpReadiness" &&
+                f.phase === "timed_out" &&
+                f.attempt === 2,
+            );
+            expect(queue.getState().turns.first?.status).toBe("requested");
+            expect(prompts).not.toHaveBeenCalled();
+          }
           fetch.mockResolvedValue(new Response());
           client.send({
             t: "resolveMcpReadiness",
             threadId: "coord",
             turnId: "stale",
+            attempt: 1,
             action: "continue",
           });
           client.send({
             t: "resolveMcpReadiness",
             threadId: "coord",
             turnId: "first",
+            attempt: scenario === "retry" ? 2 : 1,
             action: scenario === "retry" ? "retry" : "continue",
           });
         }
@@ -692,7 +740,7 @@ describe("ACP セッション回収", () => {
           return;
         }
         await complete("first");
-        const count = scenario === "retry" ? 2 : 1;
+        const count = scenario === "retry" ? 3 : 1;
         expect(fetch).toHaveBeenCalledTimes(count);
         await send("second");
         await complete("second");

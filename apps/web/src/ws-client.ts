@@ -282,6 +282,9 @@ function isServerFrame(value: unknown): value is ServerFrame {
     return (
       typeof frame.threadId === "string" &&
       typeof frame.turnId === "string" &&
+      typeof frame.attempt === "number" &&
+      Number.isSafeInteger(frame.attempt) &&
+      frame.attempt > 0 &&
       typeof frame.phase === "string" &&
       ["preparing", "ready", "cleared", "timed_out"].includes(frame.phase) &&
       Array.isArray(frame.servers) &&
@@ -4124,9 +4127,21 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     loadModels,
     loadCommands,
     requestEngineUsage,
-    resolveMcpReadiness(threadId: string, turnId: string, action: "retry" | "continue") {
-      if (antigravityMcp.allowed())
-        sendFrame({ t: "resolveMcpReadiness", threadId, turnId, action });
+    resolveMcpReadiness(
+      threadId: string,
+      turnId: string,
+      attempt: number,
+      action: "retry" | "continue",
+    ) {
+      const frame = { t: "resolveMcpReadiness", threadId, turnId, attempt, action } as const;
+      if (
+        status() === "connected" &&
+        workspaceVerified() &&
+        isMobileWorkspaceCurrent() &&
+        privilegedForeground() &&
+        isClientFrameAllowedForAuthContext(frame, store.state.authContext)
+      )
+        sendFrame(frame);
     },
     antigravityMcp,
     canSendEngineAuth,

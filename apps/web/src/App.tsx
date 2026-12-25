@@ -2496,8 +2496,8 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       onForkThread={handleForkThread}
                       onStartArena={handleStartArena}
                       mcpReadiness={store.state.mcpReadiness[store.state.selectedThreadId ?? ""]}
-                      onResolveMcpReadiness={(threadId, turnId, action) =>
-                        wsClient?.resolveMcpReadiness(threadId, turnId, action)
+                      onResolveMcpReadiness={(threadId, turnId, attempt, action) =>
+                        wsClient?.resolveMcpReadiness(threadId, turnId, attempt, action)
                       }
                       onCancelTurn={handleCancelTurn}
                       onSwitchEngine={handleSwitchEngine}

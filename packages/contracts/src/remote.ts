@@ -271,13 +271,13 @@ export function isClientFrameAllowedForAuthContext(
   transport?: import("./media.js").DeliveryTransport,
 ): boolean {
   switch (frame.t) {
-    case "resolveMcpReadiness":
     case "requestAntigravityMcpStatus":
     case "updateAntigravityMcpInheritance":
     case "privileged.request":
       return context.mode === "local"
         ? transport === undefined || transport === "local"
         : context.scope === "full" && transport === "e2ee";
+    case "resolveMcpReadiness":
     case "engineAuth.request":
       return context.mode === "local" || context.scope === "full";
     case "filePreview.request":

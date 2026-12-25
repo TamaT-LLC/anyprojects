@@ -5,6 +5,7 @@ it("スレッド単位で保持し、古い Turn の終了通知で新しい待�
   const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
   const frame = {
     t: "mcpReadiness",
+    attempt: 1,
     threadId: "a",
     turnId: "1",
     startedAt: 1,
