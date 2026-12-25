@@ -620,6 +620,137 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     expect((store.state.items["m-new"] as MessageItem).status).toBe("interrupted");
   });
 
+  it("releases only commands settled by a same-epoch snapshot on a live socket", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const snapshot = (
+      seq: number,
+      ids: readonly string[],
+      phase: "running" | "draining",
+    ): Parameters<typeof store.onSnapshot>[0] => ({
+      t: "snapshot",
+      epoch: "epoch-A",
+      seq,
+      state: {
+        ...makeSnapshot({
+          threads: { "thread-coord": makeThread("thread-coord") },
+          timeline: { "thread-coord": [...ids] },
+          items: Object.fromEntries(ids.map((id) => [id, makeStreamingMessage(id, id)])),
+        }),
+        daemonStatus: {
+          phase,
+          pid: 1,
+          version: "0.5.0",
+          protocolVersion: 1,
+          startedAt: 1,
+          wsPort: 43120,
+          safeMode: false,
+          activeTurnCount: 0,
+          pendingPermissionCount: 0,
+          activeWorkerCount: 0,
+        },
+      },
+    });
+    store.onSnapshot(snapshot(1, [], "running"));
+    for (const id of ["confirmed", "inflight", "gone"]) {
+      store.addOptimisticUserMessage({
+        commandId: id,
+        threadId: id === "gone" ? "removed-thread" : "thread-coord",
+        turnId: id,
+        userMessageId: id,
+        text: id,
+      });
+    }
+    store.trackPendingCommand({ commandId: "drain", type: "BeginDaemonDrain" });
+    store.trackPendingCommand({ commandId: "other", type: "CreateProject" });
+
+    store.onSnapshot(snapshot(2, ["confirmed"], "running"));
+    expect(Object.keys(store.state.pendingCommands).sort()).toEqual(["drain", "inflight", "other"]);
+    expect(store.state.timeline["thread-coord"]).toEqual(["confirmed", "inflight"]);
+
+    store.onSnapshot(snapshot(3, ["confirmed", "inflight"], "draining"));
+    expect(Object.keys(store.state.pendingCommands)).toEqual(["other"]);
+    expect(store.state.lastError).toBeNull();
+  });
+
+  it("別プロジェクトの snapshot では送信を判定せず、同じプロジェクトで解決する", () => {
+    const setup = () => {
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const load = (projectId: string, threadIds: readonly string[], epoch = "epoch-A") =>
+        store.onSnapshot({
+          t: "snapshot",
+          epoch,
+          seq: 1,
+          state: makeSnapshot({
+            projectId,
+            projects: { [projectId]: makeProject(projectId) },
+            threads: Object.fromEntries(threadIds.map((id) => [id, makeThread(id, projectId)])),
+            timeline: {},
+            items: {},
+          }),
+        });
+      load("proj-1", ["a"]);
+      store.addOptimisticUserMessage({
+        commandId: "cmd",
+        threadId: "a",
+        turnId: "t",
+        userMessageId: "m",
+        text: "hello",
+      });
+      return { store, load };
+    };
+
+    // 応答待ち: 別プロジェクトでは維持し、同じプロジェクトでスレッドが消えたら外す。
+    const live = setup();
+    expect(live.store.state.pendingCommands.cmd?.projectId).toBe("proj-1");
+    live.load("proj-2", ["b"]);
+    expect(live.store.state.pendingCommands.cmd).toBeDefined();
+    live.load("proj-1", ["other"]);
+    expect(live.store.state.pendingCommands).toEqual({});
+
+    // 切断済み: epoch が変わっても保留し、元のプロジェクトに戻ったとき未到達と判定する。
+    for (const epoch of ["epoch-A", "epoch-B"]) {
+      const held = setup();
+      expect(held.store.releaseDisconnectedCommands()).toBe(true);
+      expect(held.store.releaseDisconnectedCommands()).toBe(false);
+      held.load("proj-2", ["b"], epoch);
+      expect(held.store.state.lastError).toBeNull();
+      held.load("proj-1", ["a"], epoch);
+      expect(held.store.state.lastError?.code).toBe("CONNECTION_LOST");
+    }
+
+    // スレッドの削除後は、同じ ID が再び現れても未到達と報告しない。
+    const removed = setup();
+    removed.store.releaseDisconnectedCommands();
+    removed.load("proj-1", ["other"]);
+    removed.load("proj-1", ["a"]);
+    expect(removed.store.state.lastError).toBeNull();
+
+    // 差分で到達を確認した送信は、以後の snapshot で判定し直さない。
+    const started = setup();
+    started.store.releaseDisconnectedCommands();
+    started.store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        {
+          op: "message.started",
+          item: {
+            kind: "message",
+            id: "m",
+            threadId: "a",
+            turnId: "t",
+            role: "user",
+            status: "complete",
+            text: "hello",
+          },
+        },
+      ],
+    });
+    started.load("proj-1", ["a"]);
+    expect(started.store.state.lastError).toBeNull();
+  });
+
   it("coalesces stream chunks while tab is hidden and flushes before message.completed or on rAF", () => {
     let hidden = true;
     const rafQueue: Array<() => void> = [];

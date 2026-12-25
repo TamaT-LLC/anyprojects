@@ -9,6 +9,7 @@ import {
   type PermissionDecision,
   type SharedContextSection,
   type TaskStatus,
+  type Thread,
   type Turn,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, lazy, on, onCleanup, Show } from "solid-js";
@@ -172,7 +173,9 @@ export const DRAINING_COMPOSER_BLOCKED_REASON =
 export function resolveComposerBlockedReason(input: {
   readonly canSendPrompt: boolean;
   readonly daemonAcceptsTurns: boolean;
+  readonly awaitingSync?: boolean;
 }): string | null {
+  if (input.awaitingSync) return tr("Waiting for sync…");
   if (!input.canSendPrompt) {
     return tr(SUPERVISOR_COMPOSER_BLOCKED_REASON);
   }
@@ -288,6 +291,21 @@ export function resolveDeepLinkTarget(
     kind: "tab",
     tab: routeTab ?? "chat",
   };
+}
+
+// Coordinator への送信は、応答待ちや実行中でも割り込みとして受け付ける。
+export function canSubmitPrompt(input: {
+  readonly workspaceCurrent: boolean;
+  readonly blockedReason: string | null;
+  readonly role: Thread["role"] | undefined;
+  readonly turnPending: boolean;
+  readonly turnActive: boolean;
+}): boolean {
+  return (
+    input.workspaceCurrent &&
+    !input.blockedReason &&
+    !(input.role === "chat" && (input.turnPending || input.turnActive))
+  );
 }
 
 export function createResumeActions(
@@ -1139,12 +1157,21 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   const isDraining = createMemo(() => store.state.daemonStatus?.phase === "draining");
   const daemonAcceptsTurns = createMemo(() => {
     const status = store.state.daemonStatus;
-    return !status || canDaemonAcceptNewTurns(status.phase);
+    return (
+      (!status || canDaemonAcceptNewTurns(status.phase)) &&
+      !Object.values(store.state.pendingCommands).some((entry) => entry.type === "BeginDaemonDrain")
+    );
   });
+  const turnPending = createMemo(() =>
+    Object.values(store.state.pendingCommands).some(
+      (entry) => entry.type === "SendPrompt" && entry.threadId === store.state.selectedThreadId,
+    ),
+  );
   const composerBlockedReason = createMemo(() =>
     resolveComposerBlockedReason({
       canSendPrompt: store.isCommandAllowed("SendPrompt"),
       daemonAcceptsTurns: daemonAcceptsTurns(),
+      awaitingSync: isWorkspaceCurrent() && store.state.loadedProjectId !== store.state.projectId,
     }),
   );
   const canControlThread = createMemo(() => store.isCommandAllowed("SwitchEngine"));
@@ -1523,6 +1550,17 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
   ) => {
+    if (
+      !canSubmitPrompt({
+        workspaceCurrent: isWorkspaceCurrent(),
+        blockedReason: composerBlockedReason(),
+        role: selectedThread()?.role,
+        turnPending: turnPending(),
+        turnActive: isLiveTurn(activeTurn()),
+      })
+    ) {
+      return false;
+    }
     const projectId = store.state.projectId;
     if (store.state.composingChat) {
       const thread = composerThread();
@@ -1690,7 +1728,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   const handleStartArena = (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => {
     const projectId = store.state.projectId;
     const sourceThreadId = store.state.selectedThreadId ?? coordinatorThread()?.id;
-    if (!projectId || !sourceThreadId || startingComparison()) {
+    if (
+      !isWorkspaceCurrent() ||
+      composerBlockedReason() ||
+      !projectId ||
+      !sourceThreadId ||
+      startingComparison()
+    ) {
       onSettled?.(false);
       return;
     }
@@ -2358,6 +2402,14 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                     : tr("Chat")
               }
               data-thread-id={selectedThread()?.id}
+              data-prompt-ready={
+                isWorkspaceCurrent() &&
+                !composerBlockedReason() &&
+                !startingChat() &&
+                !startingComparison() &&
+                !turnPending() &&
+                !isLiveTurn(activeTurn())
+              }
               data-arena-view={selectedArena()?.id}
               data-arena-status={selectedArena()?.status}
             >
@@ -2437,6 +2489,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       thread={composerThread()}
                       newChat={store.state.composingChat}
                       startingChat={startingChat()}
+                      turnPending={turnPending()}
                       projectName={activeProject()?.name}
                       threads={store.state.threads}
                       activeTurn={activeTurn()}

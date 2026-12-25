@@ -4,6 +4,7 @@ import {
   type ClientCommandType,
   type CompanionTransportStatus,
   type CoordinatorViolation,
+  canDaemonAcceptNewTurns,
   type DaemonStatusSnapshot,
   type Decision,
   type Elicitation,
@@ -103,6 +104,7 @@ export type OnDeltaResult =
 export interface PendingCommandEntry {
   readonly commandId: string;
   readonly type: string;
+  readonly projectId?: string;
   readonly threadId?: string;
   readonly userMessageId?: string;
 }
@@ -258,6 +260,7 @@ export interface WorkspaceStoreEnv {
 export interface OptimisticUserMessageInput {
   readonly attachments?: readonly import("@anyprojects/contracts").PromptAttachment[];
   readonly commandId: string;
+  readonly projectId?: string;
   readonly threadId: string;
   readonly turnId: string;
   readonly userMessageId: string;
@@ -1126,6 +1129,7 @@ export function createWorkspaceStore(
   let scheduledRafId: number | null = null;
   // Tracks IDs of messages confirmed by server (distinguishes server-confirmed vs optimistic-only)
   const confirmedMessageIds = new Set<string>();
+  const disconnectedPrompts = new Map<string, PendingCommandEntry>();
   // Plain O(1) shadow membership index per thread so timeline appends never scan SolidJS proxies
   const timelineSetsByThread = new Map<string, Set<string>>();
   // Tracks cached thread diffs in LRU order (oldest first, most-recently-used last)
@@ -1553,6 +1557,9 @@ export function createWorkspaceStore(
   }
 
   function removeOptimisticCommandForMessage(messageId: string): void {
+    for (const prompt of disconnectedPrompts.values()) {
+      if (prompt.userMessageId === messageId) disconnectedPrompts.delete(prompt.commandId);
+    }
     let matchingCmdIds: string[] | null = null;
     for (const cmdId of Object.keys(state.pendingCommands)) {
       const entry = state.pendingCommands[cmdId];
@@ -2453,9 +2460,35 @@ export function createWorkspaceStore(
       }
     }
 
+    let undeliveredPrompt: PendingCommandEntry | null = null;
+    for (const prompt of disconnectedPrompts.values()) {
+      const { projectId, threadId, userMessageId } = prompt;
+      // 別プロジェクトのスナップショットでは到達を判定できないため、保留する。
+      if (!threadId || (projectId && projectId !== snap.projectId)) continue;
+      if (!nextThreads[threadId]) {
+        if (projectId) disconnectedPrompts.delete(prompt.commandId);
+      } else if (!nextOmittedHistoryThreads[threadId]) {
+        disconnectedPrompts.delete(prompt.commandId);
+        if (userMessageId && !nextItems[userMessageId]) undeliveredPrompt = prompt;
+      }
+    }
+
+    const settledCommandIds: string[] = [];
     // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
     if (sameEpoch) {
       for (const pending of Object.values(state.pendingCommands)) {
+        if (
+          (pending.type === "SendPrompt" &&
+            ((pending.userMessageId && nextItems[pending.userMessageId]) ||
+              (pending.threadId &&
+                !nextThreads[pending.threadId] &&
+                (!pending.projectId || pending.projectId === snap.projectId)))) ||
+          (pending.type === "BeginDaemonDrain" &&
+            nextDaemonStatus &&
+            !canDaemonAcceptNewTurns(nextDaemonStatus.phase))
+        ) {
+          settledCommandIds.push(pending.commandId);
+        }
         if (
           pending.userMessageId &&
           pending.threadId &&
@@ -2702,6 +2735,22 @@ export function createWorkspaceStore(
         setState("inboxPendingByThread", reconcile({}, { merge: false }));
         setState("coordinatorViolations", []);
         setState("lastError", null);
+      }
+      if (settledCommandIds.length > 0) {
+        setState(
+          "pendingCommands",
+          produce((draft) => {
+            for (const commandId of settledCommandIds) delete draft[commandId];
+          }),
+        );
+      }
+      if (undeliveredPrompt) {
+        setState("lastError", {
+          commandId: undeliveredPrompt.commandId,
+          code: "CONNECTION_LOST",
+          message: tr("Connection lost. Check the conversation before sending again."),
+          timestamp: now(),
+        });
       }
     });
     scheduleCircuitCooldownTick(nextEngineCircuits, nextElicitations);
@@ -3120,10 +3169,29 @@ export function createWorkspaceStore(
       setState("pendingCommands", input.commandId, {
         commandId: input.commandId,
         type: "SendPrompt",
+        projectId: input.projectId ?? state.projectId,
         threadId: input.threadId,
         userMessageId: input.userMessageId,
       });
     });
+  }
+
+  // 旧接続の応答は届かないためロックだけを外す。送信の到達は次のスナップショットで判定する。
+  function releaseDisconnectedCommands(): boolean {
+    const released = Object.values(state.pendingCommands).filter(
+      (entry) => entry.type === "SendPrompt" || entry.type === "BeginDaemonDrain",
+    );
+    if (released.length === 0) return false;
+    for (const entry of released) {
+      if (entry.type === "SendPrompt") disconnectedPrompts.set(entry.commandId, { ...entry });
+    }
+    setState(
+      "pendingCommands",
+      produce((draft) => {
+        for (const entry of released) delete draft[entry.commandId];
+      }),
+    );
+    return true;
   }
 
   function trackPendingCommand(entry: PendingCommandEntry): void {
@@ -3274,6 +3342,7 @@ export function createWorkspaceStore(
     selectionVersion += 1;
     pendingThreadSelection = null;
     lastSelectedThreadByProject.clear();
+    disconnectedPrompts.clear();
     confirmedMessageIds.clear();
     timelineSetsByThread.clear();
     diffAccessOrder.clear();
@@ -3292,6 +3361,7 @@ export function createWorkspaceStore(
 
   function dispose(): void {
     guideListeners.clear();
+    disconnectedPrompts.clear();
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
     globalThis.clearTimeout(trashExpiryTimer);
@@ -3358,6 +3428,7 @@ export function createWorkspaceStore(
     onCommandAck,
     onCommandError,
     addOptimisticUserMessage,
+    releaseDisconnectedCommands,
     trackPendingCommand,
     getSelectionVersion: () => selectionVersion,
     newChat,

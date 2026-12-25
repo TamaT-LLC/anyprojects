@@ -798,9 +798,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     };
   }
 
+  // 差分購読では未到達の送信を判定できない。解放後は snapshot を受け取るまで全量を要求する。
+  let needsReconnectSnapshot = false;
+
   function sendSubscribe(forceFullSnapshot = false, requestId?: string): boolean {
     const frame = buildSubscribeFrame(
-      forceFullSnapshot || (!!acceptEpoch && !workspaceVerified()),
+      forceFullSnapshot || needsReconnectSnapshot || (!!acceptEpoch && !workspaceVerified()),
       requestId,
     );
     const sent = sendFrame(frame);
@@ -2153,6 +2156,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   // 切断した接続の ACK は受け取れない。入力を残して操作を解放し、再送はしない。
   function releaseChatCommands(): void {
+    if (store.releaseDisconnectedCommands()) needsReconnectSnapshot = true;
     for (const pending of Object.values(store.state.pendingCommands)) {
       if (!isPendingChatCommand(pending) && pending.type !== "SwitchEngine") continue;
       store.onCommandError({
@@ -2527,6 +2531,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       const previousSeq = store.state.seq;
       batch(() => {
         store.applyFrame(parsed);
+        if (parsed.t === "snapshot") needsReconnectSnapshot = false;
         if (
           previousIdentity !== privilegedIdentity() ||
           !store.state.privilegedCommandsSupported ||
@@ -2785,6 +2790,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         activeProjectId = next.initialProjectId ?? CHAT_SCOPE;
         activeLiveThreads = [];
         skipStoreFallbackOnNextSubscribe = true;
+        needsReconnectSnapshot = false;
         setMobileLastConfirmedAt(null);
       }
       hasDisconnectedOnce = false;
@@ -3108,6 +3114,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
     store.addOptimisticUserMessage({
       commandId,
+      projectId: input.projectId,
       threadId: input.threadId,
       turnId,
       userMessageId,
@@ -4051,6 +4058,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function dispose(): void {
     flushSurfaceDrafts();
     disposed = true;
+    needsReconnectSnapshot = false;
     resetPrivileged();
     disconnect();
     if (typeof document !== "undefined") {

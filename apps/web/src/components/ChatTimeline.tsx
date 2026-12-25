@@ -459,6 +459,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onUpdateThreadPermissionMode?: (threadId: string, mode: PermissionMode | null) => void;
   readonly newChat?: boolean;
   readonly startingChat?: boolean;
+  readonly turnPending?: boolean;
   readonly projectName?: string | undefined;
   readonly showApprovalNotice: boolean;
   readonly startingComparison: boolean;
@@ -2013,6 +2014,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     if (!props.newChat) attachments.clear();
     return true;
   };
+  // Coordinator は実行中も割り込み可能。Chat では応答待ちの間も下書きは編集できる。
+  const chatBusy = () =>
+    isChat() && (props.newChat ? props.startingChat : props.turnPending || isTurnActive());
+
   const submitPrompt = () => {
     const text = draft().trim();
     if (
@@ -2026,7 +2031,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       return;
     }
     if (isChat()) {
-      if (props.newChat && props.startingChat) return;
+      if (chatBusy()) return;
       if (!sendWithAttachments(text)) return;
       // 初回送信時は作成の応答を受け取るまで下書きを残す。
       if (!props.newChat) setDraft("");
@@ -2687,7 +2692,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         disabled={
                           !props.isConnected ||
                           props.canControlThread === false ||
-                          Boolean(props.composerBlockedReason)
+                          Boolean(props.composerBlockedReason) ||
+                          !!props.turnPending
                         }
                         onClick={() => props.onSendPrompt(retryPrompt())}
                         class="shrink-0 rounded-md border border-rose-400/40 bg-rose-500/20 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
@@ -2727,7 +2733,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     disabled={
                       !props.isConnected ||
                       props.canControlThread === false ||
-                      Boolean(props.composerBlockedReason)
+                      Boolean(props.composerBlockedReason) ||
+                      !!props.turnPending
                     }
                     onClick={() => props.onSendPrompt(RESUME_INTERRUPTED_TURN_PROMPT)}
                     class="shrink-0 rounded-md border border-amber-400/45 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
@@ -2773,7 +2780,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         disabled={
                           !props.isConnected ||
                           props.canControlThread === false ||
-                          Boolean(props.composerBlockedReason)
+                          Boolean(props.composerBlockedReason) ||
+                          !!props.turnPending
                         }
                         onClick={() => props.onSendPrompt(retryPrompt())}
                         class="shrink-0 rounded-md border border-zinc-600 bg-zinc-800 px-3 py-1 text-xs font-semibold text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
@@ -3420,6 +3428,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     !props.isConnected ||
                     !!submissionBlockedReason() ||
                     !!props.startingChat ||
+                    !!chatBusy() ||
                     attachments.busy() ||
                     (!hasDraftText() && !attachments.items().length)
                   }

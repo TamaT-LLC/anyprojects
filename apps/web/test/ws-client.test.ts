@@ -1234,6 +1234,100 @@ describe("WorkspaceWsClient", () => {
     }
   });
 
+  it.each(["close", "connect", "switchEndpoint", "disconnect"] as const)(
+    "%s で旧接続の送信ロックを外し、同一 epoch の snapshot で到達を判定する",
+    (route) => {
+      vi.useFakeTimers();
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const sockets: MockWebSocket[] = [];
+      const client = createWorkspaceWsClient({
+        store,
+        initialProjectId: "p",
+        createSocket: (url) => {
+          const socket = new MockWebSocket(url);
+          sockets.push(socket);
+          return socket;
+        },
+      });
+      const thread = newConversation(
+        { id: "c", projectId: "p", role: "chat", title: "c", preferredEngine: "claude" },
+        1,
+      );
+      const snapshot = (messageId?: string): ServerFrame => ({
+        t: "snapshot",
+        epoch: "same",
+        seq: 1,
+        state: {
+          projectId: "p",
+          projects: {},
+          repositories: {},
+          threads: { c: thread },
+          turns: {},
+          permissions: {},
+          timeline: { c: messageId ? [messageId] : [] },
+          items: messageId
+            ? {
+                [messageId]: {
+                  kind: "message",
+                  id: messageId,
+                  threadId: "c",
+                  turnId: "t",
+                  role: "user",
+                  status: "complete",
+                  text: "hello",
+                },
+              }
+            : {},
+        },
+      });
+      const drop = () => {
+        if (route === "close") {
+          sockets.at(-1)?.simulateClose();
+          vi.runOnlyPendingTimers();
+        } else if (route === "switchEndpoint") {
+          client.switchEndpoint({ url: "ws://127.0.0.1:43121/ws" });
+        } else {
+          if (route === "disconnect") client.disconnect();
+          client.connect();
+        }
+        sockets.at(-1)?.simulateOpen();
+      };
+      const subscribeFrame = () => {
+        const frame = sockets.at(-1)?.sent.find((sent) => sent.t === "subscribe");
+        if (frame?.t !== "subscribe") throw new Error("購読フレームなし");
+        return frame;
+      };
+      try {
+        sockets[0]?.simulateOpen();
+        sockets[0]?.simulateMessage(snapshot());
+        for (const delivered of [true, false]) {
+          client.beginDaemonDrain();
+          const sent = client.sendPrompt({ projectId: "p", threadId: "c", text: "hello" });
+          expect(Object.keys(store.state.pendingCommands)).toHaveLength(2);
+          // snapshot を受け取る前に再び切れても、全量の要求を続ける。
+          for (let i = 0; i < 2; i++) {
+            drop();
+            expect(subscribeFrame().lastSeq).toBeUndefined();
+          }
+          expect(store.state.pendingCommands).toEqual({});
+          // 到達が分かるまではメッセージを残し、失敗とも表示しない。
+          expect(store.state.items[sent.userMessageId]).toBeDefined();
+          expect(store.state.lastError).toBeNull();
+          sockets.at(-1)?.simulateMessage(snapshot(delivered ? sent.userMessageId : undefined));
+          expect(store.state.pendingCommands).toEqual({});
+          expect(!!store.state.items[sent.userMessageId]).toBe(delivered);
+          expect(store.state.lastError?.code).toBe(delivered ? undefined : "CONNECTION_LOST");
+          expect(sockets.at(-1)?.sent.some((frame) => frame.t === "command")).toBe(false);
+          // 解放対象のない切断は、従来どおり差分で追いつく。
+          drop();
+          expect(subscribeFrame()).toMatchObject({ epoch: "same", lastSeq: 1 });
+        }
+      } finally {
+        client.dispose();
+      }
+    },
+  );
+
   it("Worker の個別・一括移動と完全削除をそれぞれ一度送信し応答を待つ", () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const socket = new MockWebSocket("ws://127.0.0.1:43120/ws");
@@ -1449,6 +1543,9 @@ describe("WorkspaceWsClient", () => {
       "CancelTurn",
       "SwitchEngine",
     ]);
+
+    // 応答待ちの送信が残ると全量を要求するため、通常の再接続として確定させておく。
+    ws1.simulateMessage({ t: "command.ack", commandId: promptRes.commandId, ok: true, seq: 3 });
 
     // Disconnect triggers exponential backoff reconnect and resubscribes with epoch/lastSeq
     ws1.simulateClose();
