@@ -124,7 +124,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 
 `spawn_worker` の `role` は `implement`（既定）、`review`、`explore`、`chore`。`chore` は `gh` の照会、ログの確認、掃除など、コマンドの実行を伴う軽い作業に使う。読み取り専用にはならず、実装 Worker と同じツールと権限規則に従う。常に `chore` スロット（`slotReason: "role:chore"`）で解決し、`targetPaths` が高リスクのパスに一致しても、再試行でも `implement_hard` へ昇格しない。`workClass` に `standard` 以外を指定できるのは `implement` だけ。候補はどのプリセットでも `chore-grok-fast`、`chore-codex-low`、`chore-claude-low`、`chore-agy` の順。
 
-`propose_routing_update` は `untrusted` ターン、重複スロット、未知のフィールド、未導入のエンジン、`routingAuthoritative` な一覧にないモデル、現在と同じ内容だけの提案を拒否する。モデルの拒否時は `availableModels` を返す。一覧を取得していないエンジンではモデル ID を照合しない。同じスロットを含む保留中の提案は、新しい提案が `superseded` にする。承認と却下は `local` と `full` だけに許可し、承認すると全スロットを1つのトランザクションで反映する。固定の `source` は `user_request` なら `user`、`research` なら `research` になる。`user` の固定があるスロットには、実績に基づく `routing_recommendation` を出さず、固定した時点で保留中の推薦も `superseded` にする。
+`propose_routing_update` は `untrusted` ターン、重複スロット、未知のフィールド、未導入のエンジン、`routingAuthoritative` な一覧にないモデル、現在と同じ内容だけの提案を拒否する。モデルの拒否時は `availableModels` を返す。一覧を取得していないエンジンではモデル ID を照合しない。同じスロットを含む保留中の提案は、新しい提案が `superseded` にする。承認と却下は `local` と `full` だけに許可し、承認すると全スロットを1つのトランザクションで反映する。固定の `source` は `user_request` なら `user`、`research` なら `research` になる。`user` の固定があるスロットには、実績に基づく `routing_recommendation` を出さず、固定した時点で保留中の推薦も `superseded` にする。根拠にしたモデルが変わった推薦の扱いは 02 章「モデルごとの Routing 実績」を参照。
 
 Shared Context を変更する Coordinator ツールは権限トークンと現在のターンの信頼度を確認する。過去の Subscription が `untrusted` でも、その後の信頼済みユーザーターンは制限しない。Worker の提案を Inbox に通知する際はスレッドの信頼履歴（`INV-EVD-004`）を引き継ぐ。
 

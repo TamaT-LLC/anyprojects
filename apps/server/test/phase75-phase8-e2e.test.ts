@@ -1264,6 +1264,15 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
         "routing_recommendation decision",
       );
       expect(recDecision.reason).toBe("routing_recommendation");
+      // 実際のセッションで起動した経路が、ターンに残る。
+      const { threads, turns } = server.mainDb.readOrchestratorState();
+      const routes = Object.values(turns).flatMap((turn) => {
+        const engine = threads[turn.threadId]?.routing?.engine;
+        return engine ? [{ engine, turn }] : [];
+      });
+      expect(routes.length).toBeGreaterThanOrEqual(6);
+      for (const { engine, turn } of routes)
+        expect(turn).toMatchObject({ executionEngine: engine });
 
       // Supervisor remote scope MUST be forbidden from applying routing_recommendation
       client.send({

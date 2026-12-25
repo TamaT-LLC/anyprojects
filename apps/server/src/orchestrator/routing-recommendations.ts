@@ -56,6 +56,8 @@ export interface RoutingRecommendationDecisionMetadata {
   readonly slot: RoutingSlot;
   readonly recommendedProfileId: string;
   readonly currentProfileId?: string;
+  readonly currentActualModel?: string | null;
+  readonly recommendedActualModel?: string | null;
   readonly advantageScore?: number;
   readonly sampleSize?: number;
 }
@@ -170,19 +172,77 @@ function selectCurrentGenerationOutcomes(
   }
   const currentModels = new Map<string, string | null | undefined>();
   for (const [profileId, recorded] of recordedByProfile) {
-    const engine = getOwnProfile(profiles, profileId)?.engine;
-    const native = engine ? recorded.filter((outcome) => outcome.engine === engine) : recorded;
+    const native = recorded.filter((outcome) => ranOnProfileEngine(outcome, profiles));
     const models = new Set(native.map(({ actualModel }) => actualModel));
     if (models.size >= 2) currentModels.set(profileId, native[0]?.actualModel);
   }
   if (currentModels.size === 0) return { outcomes, splitProfileIds: new Set() };
   return {
     outcomes: outcomes.filter(
-      ({ profileId, actualModel }) =>
-        !currentModels.has(profileId) || currentModels.get(profileId) === actualModel,
+      (outcome) =>
+        !currentModels.has(outcome.profileId) ||
+        (currentModels.get(outcome.profileId) === outcome.actualModel &&
+          ranOnProfileEngine(outcome, profiles)),
     ),
     splitProfileIds: new Set(currentModels.keys()),
   };
+}
+
+/** 別エンジンへ引き継がず、プロファイル本来のエンジンで動いたか。未知のプロファイルは区別しない。 */
+function ranOnProfileEngine(
+  outcome: RoutingOutcome,
+  profiles: Readonly<Record<string, ExecutionProfile>>,
+): boolean {
+  const engine = getOwnProfile(profiles, outcome.profileId)?.engine;
+  return engine === undefined || outcome.engine === engine;
+}
+
+/** プロファイル本来のエンジンで最後に動いたモデル。記録がなければ `null`。 */
+function currentGenerationModel(
+  outcomes: readonly RoutingOutcome[],
+  projectId: string,
+  slot: RoutingSlot,
+  profileId: string,
+): string | null {
+  let latest: RoutingOutcome | null = null;
+  for (const outcome of outcomes) {
+    if (
+      outcome.projectId === projectId &&
+      outcome.slot === slot &&
+      outcome.profileId === profileId &&
+      outcome.actualModel &&
+      ranOnProfileEngine(outcome, BUILTIN_EXECUTION_PROFILES) &&
+      (!latest || compareNewestFirst(outcome, latest) < 0)
+    ) {
+      latest = outcome;
+    }
+  }
+  return latest?.actualModel ?? null;
+}
+
+/**
+ * 推薦の根拠にした世代が、いまも両方のプロファイルの最新の世代か。
+ * 世代の記録がない旧形式の推薦は「モデル不明」とみなし、モデルが記録された後は古いと判定する。
+ */
+export function isRecommendationGenerationCurrent(
+  outcomes: readonly RoutingOutcome[],
+  projectId: string,
+  recommendation: Pick<
+    RoutingRecommendationDecisionMetadata,
+    | "slot"
+    | "currentProfileId"
+    | "recommendedProfileId"
+    | "currentActualModel"
+    | "recommendedActualModel"
+  >,
+): boolean {
+  const { slot, currentProfileId, recommendedProfileId } = recommendation;
+  const model = (profileId: string) => currentGenerationModel(outcomes, projectId, slot, profileId);
+  return (
+    (recommendation.recommendedActualModel ?? null) === model(recommendedProfileId) &&
+    (currentProfileId === undefined ||
+      (recommendation.currentActualModel ?? null) === model(currentProfileId))
+  );
 }
 
 function getOrCreateStats(
@@ -471,6 +531,18 @@ export function computeSlotRoutingRecommendations(
       slot,
       currentProfileId,
       recommendedProfileId: bestCandidate.profileId,
+      currentActualModel: currentGenerationModel(
+        input.outcomes,
+        input.projectId,
+        slot,
+        currentProfileId,
+      ),
+      recommendedActualModel: currentGenerationModel(
+        input.outcomes,
+        input.projectId,
+        slot,
+        bestCandidate.profileId,
+      ),
       recommendedEngine: bestCandidate.profile.engine,
       recommendedFamily: bestCandidate.profile.family,
       sampleSize,
@@ -532,6 +604,8 @@ export function buildRoutingRecommendationDecision(
         slot: recommendation.slot,
         recommendedProfileId: recommendation.recommendedProfileId,
         currentProfileId: recommendation.currentProfileId,
+        currentActualModel: recommendation.currentActualModel ?? null,
+        recommendedActualModel: recommendation.recommendedActualModel ?? null,
         advantageScore: recommendation.advantageScore,
         sampleSize: recommendation.sampleSize,
         slotSampleSize: recommendation.slotSampleSize,
@@ -579,6 +653,8 @@ export function parseRoutingRecommendationMetadata(
     return null;
   }
   const currentProfileId = record["currentProfileId"];
+  const currentActualModel = record["currentActualModel"];
+  const recommendedActualModel = record["recommendedActualModel"];
   const advantageScore = record["advantageScore"];
   const sampleSize = record["sampleSize"];
   return {
@@ -586,6 +662,12 @@ export function parseRoutingRecommendationMetadata(
     recommendedProfileId,
     ...(typeof currentProfileId === "string" && currentProfileId.length > 0
       ? { currentProfileId }
+      : {}),
+    ...(typeof currentActualModel === "string" || currentActualModel === null
+      ? { currentActualModel }
+      : {}),
+    ...(typeof recommendedActualModel === "string" || recommendedActualModel === null
+      ? { recommendedActualModel }
       : {}),
     ...(typeof advantageScore === "number" && Number.isFinite(advantageScore)
       ? { advantageScore }

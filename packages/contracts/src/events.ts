@@ -27,6 +27,7 @@ import type {
   ThreadWorktreeInfo,
   ToolCallItem,
   Turn,
+  TurnExecutionRoute,
   WorkerFinishStatus,
 } from "./domain.js";
 import type { Elicitation, ElicitationAction, ElicitationResponseContent } from "./elicitation.js";
@@ -171,7 +172,7 @@ export type TurnRequestedEvent = DomainEventBase<
 
 export type TurnDispatchedEvent = DomainEventBase<
   "TurnDispatched",
-  {
+  TurnExecutionRoute & {
     readonly turnId: string;
     readonly threadId: string;
     readonly engineSessionId: string | null;

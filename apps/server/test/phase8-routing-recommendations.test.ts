@@ -216,10 +216,25 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
       const outcomes = [...codex, ...legacy, ...native, handedOver];
       const [rec] = recommend(outcomes);
       expect(rec).toMatchObject({ sampleSize: 7, slotSampleSize: 11 });
-      // モデルの記録がない従来の集計と同じ結果になる。
-      expect(rec).toEqual(
-        recommend(outcomes.map((outcome) => ({ ...outcome, actualModel: null })))[0],
+      // 根拠の世代を除き、モデルの記録がない従来の集計と同じ結果になる。
+      expect(rec).toEqual({
+        ...recommend(outcomes.map((outcome) => ({ ...outcome, actualModel: null })))[0],
+        recommendedActualModel: current.actualModel,
+      });
+    });
+
+    it("別エンジンで同じモデルが動いた実績を、最新世代の標本に数えない", () => {
+      const codex = times(4, weakCodex);
+      const before = times(4, () => makeClaudeOutcome({ ...old, adopted: true }));
+      const native = (count: number) =>
+        times(count, () => makeClaudeOutcome({ ...current, adopted: true }));
+      const handedOver = times(2, () =>
+        makeClaudeOutcome({ ...current, engine: "antigravity", adopted: true }),
       );
+      expect(recommend([...codex, ...before, ...native(1), ...handedOver])).toEqual([]);
+      expect(recommend([...codex, ...before, ...native(3), ...handedOver])).toMatchObject([
+        { recommendedProfileId: "impl-claude-high", sampleSize: 3 },
+      ]);
     });
 
     it("同時刻の実績は、渡された順によらず同じ結果になる", () => {
@@ -267,7 +282,7 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
             outcome.engine === "claude" && index > 7 ? { ...outcome, ...current } : outcome,
           ),
         ),
-      ).toEqual(expected);
+      ).toEqual([{ ...expected[0], recommendedActualModel: current.actualModel }]);
     });
 
     it("世代が分かれても、ユーザーが固定したスロットには推薦を出さない", () => {
@@ -661,6 +676,26 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
 
     const parsedMeta = parseRoutingRecommendationMetadata(decision);
     expect(parsedMeta).toEqual({
+      slot: "implement",
+      recommendedProfileId: "impl-claude-high",
+      currentProfileId: "impl-codex-high",
+      currentActualModel: null,
+      recommendedActualModel: null,
+      advantageScore: rec.advantageScore,
+      sampleSize: 3,
+    });
+    // 世代の記録がない旧形式のカードも読める。
+    const {
+      currentActualModel: _current,
+      recommendedActualModel: _recommended,
+      ...legacy
+    } = JSON.parse(decision.evidence?.summary ?? "{}") as Record<string, unknown>;
+    expect(
+      parseRoutingRecommendationMetadata({
+        ...decision,
+        evidence: { ...decision.evidence, summary: JSON.stringify(legacy) } as Decision["evidence"],
+      }),
+    ).toEqual({
       slot: "implement",
       recommendedProfileId: "impl-claude-high",
       currentProfileId: "impl-codex-high",

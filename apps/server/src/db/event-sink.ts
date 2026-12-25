@@ -490,13 +490,17 @@ export class EventSink {
       `INSERT INTO turns
          (id, thread_id, engine_session_id, trigger_kind, trust_level, status,
           ordinal, preamble_blob_sha256, start_checkpoint_ref, end_checkpoint_ref,
-          error_kind, error_detail, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          error_kind, error_detail, started_at, ended_at,
+          execution_engine, execution_model, execution_effort)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateTurnDispatched = w.prepare(
       `UPDATE turns
        SET status = 'dispatched', engine_session_id = ?,
-           start_checkpoint_ref = ?, preamble_blob_sha256 = ?
+           start_checkpoint_ref = ?, preamble_blob_sha256 = ?,
+           execution_engine = CASE WHEN ? THEN ? ELSE execution_engine END,
+           execution_model = CASE WHEN ? THEN ? ELSE execution_model END,
+           execution_effort = CASE WHEN ? THEN ? ELSE execution_effort END
        WHERE id = ?
        RETURNING *`,
     );
@@ -1236,6 +1240,13 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       errorDetail: (row.error_detail as string | null) ?? null,
       startedAt: Number(row.started_at),
       endedAt: (row.ended_at as number | null) ?? null,
+      ...(row.execution_engine
+        ? {
+            executionEngine: row.execution_engine as EngineId,
+            executionModel: (row.execution_model as string | null) ?? null,
+            executionEffort: (row.execution_effort as string | null) ?? null,
+          }
+        : {}),
     };
   }
 
@@ -1625,6 +1636,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           turn.errorDetail,
           turn.startedAt,
           turn.endedAt,
+          turn.executionEngine ?? null,
+          turn.executionModel ?? null,
+          turn.executionEffort ?? null,
         );
         ops.push({ op: "turn.upserted", turn });
         if (turn.triggerKind === "user") {
@@ -1640,10 +1654,18 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
 
       case "TurnDispatched": {
+        // 経路のない旧形式のイベントでは、作成時の記録を残す。
+        const hasRoute = event.payload.executionEngine ? 1 : 0;
         const updatedRow = this.stmtUpdateTurnDispatched.get(
           event.payload.engineSessionId,
           event.payload.startCheckpointRef,
           event.payload.preambleBlobSha256,
+          hasRoute,
+          event.payload.executionEngine ?? null,
+          hasRoute,
+          event.payload.executionModel ?? null,
+          hasRoute,
+          event.payload.executionEffort ?? null,
           event.payload.turnId,
         ) as Record<string, unknown> | undefined;
         const updated = this.mapTurnRow(updatedRow);

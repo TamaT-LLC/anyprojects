@@ -5794,6 +5794,10 @@ export class SessionManager {
           ...(repo ? { repoId: repo.id } : {}),
           startCheckpointRef,
           preambleBlobSha256,
+          // 起動の準備中に設定が変わっても、実際に使うセッションの値を残す。
+          executionEngine: session.engine,
+          executionModel: resolvedModel(session.model),
+          executionEffort: session.effort,
         },
       });
 

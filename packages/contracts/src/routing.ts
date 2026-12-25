@@ -208,6 +208,9 @@ export interface RoutingRecommendation {
   readonly slot: RoutingSlot;
   readonly currentProfileId: string;
   readonly recommendedProfileId: string;
+  /** 根拠にした実績の世代（各プロファイルで最後に動いたモデル）。記録がなければ `null`。 */
+  readonly currentActualModel?: string | null;
+  readonly recommendedActualModel?: string | null;
   readonly recommendedEngine: EngineId;
   readonly recommendedFamily: ModelFamily;
   readonly sampleSize: number;

@@ -848,8 +848,37 @@ export function countReviewRejects(
   return count;
 }
 
+/**
+ * 検証対象のターンを動かした経路。検証中にエンジンを切り替えても、起動時の記録を使う。
+ * 記録のない旧形式のターンでは現在の設定から推定し、エンジンの異なる古い Routing は使わない。
+ */
+function resolveRunRoute(
+  turn: Turn | undefined,
+  thread: Thread,
+): Pick<RoutingOutcome, "engine" | "family"> & {
+  readonly model: string | null;
+  readonly effort: string | null;
+} {
+  if (turn?.executionEngine) {
+    return {
+      engine: turn.executionEngine,
+      family: inferModelFamily(turn.executionEngine),
+      model: turn.executionModel ?? null,
+      effort: turn.executionEffort ?? null,
+    };
+  }
+  const engine = thread.preferredEngine;
+  const routing = thread.routing?.engine === engine ? thread.routing : null;
+  return {
+    engine,
+    family: routing?.family ?? inferModelFamily(engine, thread.preferredModel),
+    model: routing?.model ?? thread.preferredModel ?? null,
+    effort: routing?.effort ?? thread.preferredEffort ?? null,
+  };
+}
+
 export function buildRoutingOutcomeForRun(
-  state: Pick<EvidenceStateView, "verificationRuns" | "reviewVerdicts" | "messages">,
+  state: Pick<EvidenceStateView, "verificationRuns" | "reviewVerdicts" | "messages" | "turns">,
   thread: Thread,
   run: VerificationRun,
   repairAttempts: number,
@@ -873,14 +902,10 @@ export function buildRoutingOutcomeForRun(
       break;
     }
   }
-  // エンジンを切り替えた後の実体は preferredEngine。Routing が古いままなら、その指定は使わない。
-  const engine = thread.preferredEngine;
-  const routing = thread.routing.engine === engine ? thread.routing : null;
+  const route = resolveRunRoute(run.turnId ? state.turns[run.turnId] : undefined, thread);
+  const { engine } = route;
   const actualModel =
-    latestReplyModel(state.messages, thread.id, run.turnId, engine) ??
-    routing?.model ??
-    thread.preferredModel ??
-    null;
+    latestReplyModel(state.messages, thread.id, run.turnId, engine) ?? route.model;
   return {
     id: `ro:${run.id}`,
     projectId: thread.projectId,
@@ -889,10 +914,7 @@ export function buildRoutingOutcomeForRun(
     slot: thread.routing.slot,
     profileId: thread.routing.profileId,
     engine,
-    family:
-      actualModel !== null
-        ? inferModelFamily(engine, actualModel)
-        : (routing?.family ?? inferModelFamily(engine, thread.preferredModel)),
+    family: actualModel !== null ? inferModelFamily(engine, actualModel) : route.family,
     firstPassVerified: hadPriorTerminalRun ? null : run.status === "passed",
     repairAttempts,
     finalVerified: run.status === "passed",
@@ -900,7 +922,7 @@ export function buildRoutingOutcomeForRun(
     arenaGroupId: thread.arenaGroupId,
     recordedAt: now,
     actualModel,
-    actualEffort: routing?.effort ?? thread.preferredEffort ?? null,
+    actualEffort: route.effort,
     reviewRejectCount: countReviewRejects(state.reviewVerdicts, thread.id),
   };
 }

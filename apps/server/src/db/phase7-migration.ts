@@ -167,7 +167,13 @@ export function migratePhase7Schema(db: Database.Database): void {
       ["plan_node_id", "TEXT"],
     ]);
     ensureColumnsIdempotent(db, "tool_calls", [["output_summary", "TEXT"]]);
-    ensureColumnsIdempotent(db, "turns", [["ordinal", "INTEGER"]]);
+    ensureColumnsIdempotent(db, "turns", [
+      ["ordinal", "INTEGER"],
+      // v24: ターンを動かした経路。既存の行は不明のまま残す。
+      ["execution_engine", "TEXT"],
+      ["execution_model", "TEXT"],
+      ["execution_effort", "TEXT"],
+    ]);
     ensureColumnsIdempotent(db, "repository_verification_specs", [["artifact_globs_json", "TEXT"]]);
     ensureColumnsIdempotent(db, "verification_runs", [
       ["base_target", "TEXT CHECK (base_target IS NULL OR base_target IN ('local', 'remote'))"],

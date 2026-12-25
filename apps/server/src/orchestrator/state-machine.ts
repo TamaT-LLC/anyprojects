@@ -107,6 +107,7 @@ import {
   TRASH_RETENTION_MS,
   type TrustLevel,
   type Turn,
+  type TurnExecutionRoute,
   type TurnStatus,
   toSlotRouteOverride,
   type VerificationRequestedScope,
@@ -148,6 +149,7 @@ import {
   isIntegrationTrainRun,
   isLocalBaseRef,
   isVerificationRunInflight,
+  type RoutingOverrideTarget,
   resolveThreadTrustLevel,
 } from "./evidence.js";
 import {
@@ -158,7 +160,9 @@ import {
 import {
   buildRoutingRecommendationDecision,
   buildRoutingUpdateProposalDecision,
+  isRecommendationGenerationCurrent,
   isRecommendationSuppressedByDecisions,
+  parseRoutingRecommendationMetadata,
 } from "./routing-recommendations.js";
 
 function isApplyRoutingOption(option: DecisionOption): boolean {
@@ -166,6 +170,41 @@ function isApplyRoutingOption(option: DecisionOption): boolean {
     option.id === "apply" ||
     option.action === "apply" ||
     (option.action?.startsWith("apply:") ?? false)
+  );
+}
+
+/** 推薦の Decision を適用したときに変わるスロットとプロファイル。 */
+function findRoutingRecommendationTarget(decision: Decision): RoutingOverrideTarget | null {
+  for (const option of decision.options) {
+    const target =
+      isApplyRoutingOption(option) && extractRoutingRecommendationOverride(decision, option);
+    if (target) {
+      return target;
+    }
+  }
+  return null;
+}
+
+/** 推薦を出した後に、比較したどちらかのプロファイルで動くモデルが変わったか。 */
+function isStaleRoutingRecommendation(
+  decision: Decision,
+  target: RoutingOverrideTarget,
+  projectId: string,
+  outcomes: readonly RoutingOutcome[],
+): boolean {
+  const metadata = parseRoutingRecommendationMetadata(decision) ?? {
+    slot: target.slot,
+    recommendedProfileId: target.profileId,
+  };
+  return !isRecommendationGenerationCurrent(outcomes, projectId, metadata);
+}
+
+function pendingRoutingRecommendations(state: OrchestratorState, projectId: string): Decision[] {
+  return Object.values(state.decisions).filter(
+    (decision) =>
+      decision.projectId === projectId &&
+      decision.status === "pending" &&
+      decision.reason === "routing_recommendation",
   );
 }
 
@@ -3105,6 +3144,13 @@ function applyEventsToState(
           engineSessionId: event.payload.engineSessionId,
           startCheckpointRef: event.payload.startCheckpointRef,
           preambleBlobSha256: event.payload.preambleBlobSha256,
+          ...(event.payload.executionEngine
+            ? {
+                executionEngine: event.payload.executionEngine,
+                executionModel: event.payload.executionModel ?? null,
+                executionEffort: event.payload.executionEffort ?? null,
+              }
+            : {}),
         };
         break;
       }
@@ -4428,6 +4474,17 @@ function resolveFailoverTrustLevel(
   );
 }
 
+/** スレッドの現在の設定で起動した場合の経路。 */
+function executionRouteOf(
+  thread: Pick<Thread, "preferredEngine" | "preferredModel" | "preferredEffort">,
+): TurnExecutionRoute {
+  return {
+    executionEngine: thread.preferredEngine,
+    executionModel: thread.preferredModel,
+    executionEffort: thread.preferredEffort,
+  };
+}
+
 function emitFailoverHandoverTurn(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -4450,6 +4507,12 @@ function emitFailoverHandoverTurn(
     ? `Auto-failover from ${options.failedEngine} (quota exceeded) to ${options.targetEngine}. Continue from the current worktree and latest checkpoint.`
     : `Failover accepted: switching from ${options.failedEngine} to ${options.targetEngine}. Continue from the current worktree and latest checkpoint.`;
   const ordinal = getNextOrdinal(state, options.threadId);
+  const thread = state.threads[options.threadId];
+  // 同じ決定の中で切り替える場合、モデルと effort は切り替え先の既定に戻る。
+  const handoverRoute =
+    thread?.preferredEngine === options.targetEngine
+      ? executionRouteOf(thread)
+      : { executionEngine: options.targetEngine, executionModel: null, executionEffort: null };
   const turn: Turn = {
     id: turnId,
     threadId: options.threadId,
@@ -4463,6 +4526,7 @@ function emitFailoverHandoverTurn(
     endCheckpointRef: null,
     errorKind: null,
     errorDetail: null,
+    ...handoverRoute,
     startedAt: ctx.now,
     endedAt: null,
   };
@@ -6114,6 +6178,7 @@ function spawnPlanNodeWorker(
     endCheckpointRef: null,
     errorKind: null,
     errorDetail: null,
+    ...executionRouteOf(workerThread),
     startedAt: ctx.now,
     endedAt: null,
   };
@@ -7404,6 +7469,7 @@ export function decide(
         endCheckpointRef: null,
         errorKind: null,
         errorDetail: null,
+        ...executionRouteOf(thread),
         startedAt: ctx.now,
         endedAt: null,
       };
@@ -8001,6 +8067,7 @@ export function decide(
         endCheckpointRef: null,
         errorKind: null,
         errorDetail: null,
+        ...executionRouteOf(thread),
         startedAt: ctx.now,
         endedAt: null,
       };
@@ -8124,6 +8191,16 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "dispatched");
+      const dispatchThread = state.threads[turn.threadId];
+      const route: TurnExecutionRoute = command.executionEngine
+        ? {
+            executionEngine: command.executionEngine,
+            executionModel: command.executionModel ?? null,
+            executionEffort: command.executionEffort ?? null,
+          }
+        : dispatchThread
+          ? executionRouteOf(dispatchThread)
+          : {};
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -8140,6 +8217,7 @@ export function decide(
           engineSessionId: command.engineSessionId,
           startCheckpointRef: command.startCheckpointRef ?? null,
           preambleBlobSha256: command.preambleBlobSha256 ?? null,
+          ...route,
         },
       });
       return finalizeDecision(state, events, outboxEffects);
@@ -11111,6 +11189,7 @@ export function decide(
             endCheckpointRef: null,
             errorKind: null,
             errorDetail: null,
+            ...executionRouteOf(workerThread),
             startedAt: ctx.now,
             endedAt: null,
           };
@@ -11810,6 +11889,7 @@ export function decide(
           endCheckpointRef: null,
           errorKind: null,
           errorDetail: null,
+          ...executionRouteOf(workerThread),
           startedAt: ctx.now,
           endedAt: null,
         };
@@ -12232,6 +12312,7 @@ export function decide(
             endCheckpointRef: null,
             errorKind: null,
             errorDetail: null,
+            ...executionRouteOf(workerThread),
             startedAt: ctx.now,
             endedAt: null,
           };
@@ -13458,18 +13539,9 @@ export function decide(
       });
       if (command.slotProfileOverrides !== undefined || command.slotRouteOverrides !== undefined) {
         // 固定前に作った推薦を残すと、後から承認したときにユーザーの固定を上書きしてしまう。
-        for (const pending of Object.values(state.decisions)) {
-          if (
-            pending.projectId === project.id &&
-            pending.status === "pending" &&
-            pending.reason === "routing_recommendation" &&
-            pending.options.some((option) => {
-              const target =
-                isApplyRoutingOption(option) &&
-                extractRoutingRecommendationOverride(pending, option);
-              return target && resolveSlotPin(target.slot, updatedProject)?.source === "user";
-            })
-          ) {
+        for (const pending of pendingRoutingRecommendations(state, project.id)) {
+          const target = findRoutingRecommendationTarget(pending);
+          if (target && resolveSlotPin(target.slot, updatedProject)?.source === "user") {
             emitInvalidateDecision(ctx, pending, "superseded", "superseded_by_user_pin", events);
           }
         }
@@ -15035,6 +15107,7 @@ export function decide(
               endCheckpointRef: null,
               errorKind: null,
               errorDetail: null,
+              ...executionRouteOf(targetThread),
               startedAt: ctx.now,
               endedAt: null,
             };
@@ -15350,6 +15423,21 @@ export function decide(
                 `Slot ${targetOverride.slot} is pinned by the user; dismiss this recommendation or change the pin in Project Settings.`,
               );
             }
+            // 世代が変わった時点で推薦を無効にする。それより前から残る推薦もここで止める。
+            if (
+              hostProject &&
+              isStaleRoutingRecommendation(
+                decision,
+                targetOverride,
+                hostProject.id,
+                Object.values(state.routingOutcomes),
+              )
+            ) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `The model behind this ${targetOverride.slot} recommendation has changed; dismiss it and wait for a new recommendation.`,
+              );
+            }
             if (hostProject) {
               const postDec = applyEventsToState(state, events);
               const subRes = decide(
@@ -15436,6 +15524,7 @@ export function decide(
                 endCheckpointRef: null,
                 errorKind: null,
                 errorDetail: null,
+                ...executionRouteOf(target),
                 startedAt: ctx.now,
                 endedAt: null,
               };
@@ -15898,6 +15987,7 @@ export function decide(
               endCheckpointRef: null,
               errorKind: null,
               errorDetail: null,
+              ...executionRouteOf(targetThread),
               startedAt: ctx.now,
               endedAt: null,
             };
@@ -16744,6 +16834,26 @@ export function decide(
           createdAt: endedAt,
           payload: { outcome: routingOutcome },
         });
+        // 旧世代の成績を根拠にした推薦は、承認される前に取り下げる。
+        const outcomes = Object.values({
+          ...state.routingOutcomes,
+          [routingOutcome.id]: routingOutcome,
+        });
+        for (const pending of pendingRoutingRecommendations(state, command.projectId)) {
+          const target = findRoutingRecommendationTarget(pending);
+          if (
+            target?.slot === routingOutcome.slot &&
+            isStaleRoutingRecommendation(pending, target, command.projectId, outcomes)
+          ) {
+            emitInvalidateDecision(
+              ctx,
+              pending,
+              "superseded",
+              "superseded_by_new_model_generation",
+              events,
+            );
+          }
+        }
       }
 
       // §3.1 Superseded verification result guard: history-only when stale or raced.
@@ -17379,6 +17489,7 @@ export function decide(
             endCheckpointRef: null,
             errorKind: null,
             errorDetail: null,
+            ...executionRouteOf(thread),
             startedAt: ctx.now,
             endedAt: null,
           };
@@ -18304,6 +18415,7 @@ export function decide(
         endCheckpointRef: null,
         errorKind: null,
         errorDetail: null,
+        ...executionRouteOf(worker),
         startedAt: ctx.now,
         endedAt: null,
       };
@@ -19779,6 +19891,16 @@ export function decide(
       }
       // 推薦の計算後にユーザーが固定した場合も、承認カードを出さない。
       if (resolveSlotPin(rec.slot, project)?.source === "user") {
+        return finalizeDecision(state, events, outboxEffects);
+      }
+      // 推薦の計算後に世代が変わった場合も同じ。次の計算で新しい世代の推薦を出す。
+      if (
+        !isRecommendationGenerationCurrent(
+          Object.values(state.routingOutcomes),
+          command.projectId,
+          rec,
+        )
+      ) {
         return finalizeDecision(state, events, outboxEffects);
       }
       if (

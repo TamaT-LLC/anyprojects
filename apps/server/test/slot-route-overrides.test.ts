@@ -17,6 +17,7 @@ import {
   type RoutingSlotPreview,
   type SlotOverrideSource,
   type SlotRouteOverrideInput,
+  type Turn,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
@@ -1140,13 +1141,8 @@ describe("実際に動いたモデルごとの実績", () => {
     return { h, worker };
   }
 
-  /** 返信とターンを完了させ、検証結果を記録する。 */
-  async function verify(
-    h: Harness,
-    worker: string,
-    models: readonly (string | null)[],
-    status: "passed" | "failed" = "passed",
-  ) {
+  /** 返信とターンを完了させ、始まった検証の ID を返す。 */
+  async function complete(h: Harness, worker: string, models: readonly (string | null)[]) {
     const scope = { projectId: "p", threadId: worker };
     let turn = Object.values(h.queue.getState().turns).find(
       ({ threadId, status: current }) => threadId === worker && current === "requested",
@@ -1175,11 +1171,21 @@ describe("実際に動いたモデルごとの実績", () => {
     });
     const queued = completed.events.find(({ eventType }) => eventType === "VerificationQueued");
     if (queued?.eventType !== "VerificationQueued") throw new Error("検証が始まっていない");
+    return queued.payload.run.id;
+  }
+
+  async function record(
+    h: Harness,
+    worker: string,
+    runId: string,
+    status: "passed" | "failed" = "passed",
+  ) {
     await h.run({
       type: "RecordVerificationResult",
-      ...scope,
+      projectId: "p",
+      threadId: worker,
       repoId: "r",
-      runId: queued.payload.run.id,
+      runId,
       status,
       baseRef: "refs/heads/main",
       baseSha: "base",
@@ -1187,8 +1193,15 @@ describe("実際に動いたモデルごとの実績", () => {
       mergedTreeHash: "tree",
       sandboxMode: "os_sandbox",
     });
-    return `ro:${queued.payload.run.id}`;
+    return `ro:${runId}`;
   }
+
+  const verify = async (
+    h: Harness,
+    worker: string,
+    models: readonly (string | null)[],
+    status: "passed" | "failed" = "passed",
+  ) => record(h, worker, await complete(h, worker, models), status);
 
   const review = (
     h: Harness,
@@ -1253,8 +1266,197 @@ describe("実際に動いたモデルごとの実績", () => {
     expect(outcome(h, resolved)).toMatchObject({ engine: "codex", actualModel: "gpt-6" });
   });
 
+  it.each(["codex", "antigravity"] as const)(
+    "検証中に %s へ切り替えても、実際に動いた Claude の実績として記録する",
+    async (engine) => {
+      const { h, worker } = await withWorker(opus);
+      const turnOf = (runId: string) => h.queue.getState().verificationRuns[runId]?.turnId ?? "";
+      const switchTo = (next: EngineId, model: string | null = null) =>
+        h.run({
+          type: "SwitchEngine",
+          projectId: "p",
+          threadId: worker,
+          engine: next,
+          model,
+          effort: "low",
+        });
+      const claude = { engine: "claude", family: "anthropic", actualEffort: "high" };
+
+      const replied = await complete(h, worker, ["claude-sonnet-4-5"]);
+      await switchTo(engine);
+      expect(outcome(h, await record(h, worker, replied))).toMatchObject({
+        ...claude,
+        actualModel: "claude-sonnet-4-5",
+      });
+      const route = { executionEngine: "claude", executionModel: "claude-opus-5-6" };
+      expect(h.queue.getState().turns[turnOf(replied)]).toMatchObject(route);
+
+      // 返信からモデルがわからない場合も、切り替え先ではなく起動時のモデルを使う。
+      await switchTo("claude", "claude-opus-5-6");
+      const unknown = await complete(h, worker, [null]);
+      await switchTo(engine, "next-model");
+      expect(outcome(h, await record(h, worker, unknown))).toMatchObject({
+        ...claude,
+        actualModel: "claude-opus-5-6",
+        actualEffort: "low",
+      });
+
+      // 切り替えた後のターンは、切り替え先の実績になる。
+      const next = await verify(h, worker, [null]);
+      expect(outcome(h, next)).toMatchObject({ engine, actualModel: "next-model" });
+    },
+  );
+
+  it("検証中に Antigravity から切り替えても、Antigravity で動いた他社モデルを記録する", async () => {
+    const { h, worker } = await withWorker({ engine: "antigravity", model: "gemini-3-pro" });
+    const runId = await complete(h, worker, ["claude-opus-5-6"]);
+    await h.run({ type: "SwitchEngine", projectId: "p", threadId: worker, engine: "codex" });
+    expect(outcome(h, await record(h, worker, runId))).toMatchObject({
+      engine: "antigravity",
+      family: "anthropic",
+      actualModel: "claude-opus-5-6",
+    });
+  });
+
+  it("ターンの経路は作成時に記録し、起動時の値で確定して DB にも残す", async () => {
+    const { h, worker } = await withWorker(opus);
+    const find = () => {
+      const live = Object.values(h.queue.getState().turns).find(
+        ({ threadId }) => threadId === worker,
+      );
+      if (!live) throw new Error("ターンがない");
+      expect(h.db.readOrchestratorState().turns[live.id]).toEqual(live);
+      return live;
+    };
+    expect(find()).toMatchObject({
+      status: "requested",
+      executionEngine: "claude",
+      executionModel: "claude-opus-5-6",
+      executionEffort: "high",
+    });
+    const scope = { projectId: "p", threadId: worker };
+    await h.run({ type: "SwitchEngine", ...scope, engine: "codex" });
+    expect(find().executionEngine).toBe("claude");
+    const dispatched = {
+      executionEngine: "antigravity",
+      executionModel: "gemini-3-pro",
+      executionEffort: null,
+    } as const;
+    await h.run({
+      type: "DispatchTurn",
+      ...scope,
+      turnId: find().id,
+      engineSessionId: null,
+      ...dispatched,
+    });
+    expect(find()).toMatchObject({ status: "dispatched", ...dispatched });
+
+    // 経路を指定しない起動では、起動時点の設定を記録する。
+    const other = await withWorker(opus);
+    const switched = { projectId: "p", threadId: other.worker, engine: "codex" } as const;
+    await other.h.run({ type: "SwitchEngine", ...switched, model: "gpt-6" });
+    const id = await verify(other.h, other.worker, [null]);
+    expect(outcome(other.h, id)).toMatchObject({ engine: "codex", actualModel: "gpt-6" });
+  });
+
+  describe("推薦の根拠にした世代の交代", () => {
+    const codexModel = "gpt-5";
+    const claudeModel = "claude-sonnet-4-5";
+
+    /** Claude への切り替えを勧める承認カードが出た状態を、実際の検証結果から作る。 */
+    async function withRecommendation() {
+      const { h } = await withWorker();
+      const spawn = async (profile: string) => String((await h.spawn({ profile })).thread?.id);
+      for (let index = 0; index < 3; index += 1) {
+        await verify(h, await spawn("impl-codex-high"), [codexModel], "failed");
+        await verify(h, await spawn("impl-claude-high"), [claudeModel]);
+      }
+      const compute = () =>
+        computeSlotRoutingRecommendations({
+          projectId: "p",
+          currentPolicy: buildPresetPolicy("balanced", "codex"),
+          outcomes: Object.values(h.queue.getState().routingOutcomes),
+          now: Date.now(),
+        });
+      const [recommendation] = compute();
+      if (!recommendation) throw new Error("推薦が出ていない");
+      expect(recommendation).toMatchObject({
+        currentProfileId: "impl-codex-high",
+        currentActualModel: codexModel,
+        recommendedProfileId: "impl-claude-high",
+        recommendedActualModel: claudeModel,
+      });
+      const send = (value: RoutingRecommendation) =>
+        h.run({
+          type: "RecordRoutingRecommendationDecision",
+          projectId: "p",
+          recommendation: value,
+        });
+      const id = String((await send(recommendation)).events[0]?.aggregateId);
+      const card = () => {
+        const live = h.queue.getState().decisions[id];
+        expect(h.db.readOrchestratorState().decisions[id]?.status).toBe(live?.status);
+        return live as Decision;
+      };
+      const resolve = (optionId: "apply" | "dismiss") =>
+        h.run({ type: "ResolveDecision", projectId: "p", decisionId: id, optionId });
+      expect(card().status).toBe("pending");
+      return { h, spawn, recommendation, send, card, resolve };
+    }
+
+    it.each([
+      ["候補", "impl-claude-high", "claude-opus-5-6"],
+      ["現行", "impl-codex-high", "gpt-6"],
+    ])(
+      "%sのプロファイルのモデルが変わると、旧世代の推薦を無効にする",
+      async (_, profile, model) => {
+        const { h, spawn, recommendation, send, card, resolve } = await withRecommendation();
+        const worker = await spawn(profile);
+        const runId = await complete(h, worker, [model]);
+        expect(card().status).toBe("pending");
+        await record(h, worker, runId);
+        expect(card().status).toBe("superseded");
+        await expect(resolve("apply")).rejects.toThrow();
+        expect(h.project().slotRouteOverrides).toBeUndefined();
+        // 世代が変わる前に計算した推薦は、後から届いてもカードにしない。
+        expect((await send({ ...recommendation, id: "late" })).events).toEqual([]);
+
+        // 無効化の仕組みが入る前から残るカードも適用できず、却下だけできる。
+        Object.assign(card(), { status: "pending", reason: "routing_recommendation" });
+        await expect(resolve("apply")).rejects.toMatchObject({ code: "INVALID_STATE" });
+        expect(h.project().slotRouteOverrides).toBeUndefined();
+        expect((await resolve("dismiss")).events.map(({ eventType }) => eventType)).toEqual([
+          "DecisionResolved",
+        ]);
+      },
+    );
+
+    it("同じ世代の実績や、別エンジンへ引き継いだ実績では推薦を残し、適用できる", async () => {
+      const { h, spawn, card, resolve } = await withRecommendation();
+      await verify(h, await spawn("impl-claude-high"), [claudeModel]);
+      const handedOver = await spawn("impl-claude-high");
+      await h.run({
+        type: "SwitchEngine",
+        projectId: "p",
+        threadId: handedOver,
+        engine: "antigravity",
+      });
+      const id = await verify(h, handedOver, ["claude-opus-5-6"]);
+      expect(outcome(h, id)).toMatchObject({
+        profileId: "impl-claude-high",
+        engine: "antigravity",
+      });
+      expect(card().status).toBe("pending");
+      await resolve("apply");
+      expect(h.project().slotRouteOverrides?.implement?.profileId).toBe("impl-claude-high");
+    });
+  });
+
   describe("buildRoutingOutcomeForRun", () => {
-    /** Claude に固定した Worker の実績を、返信と設定だけを変えて組み立てる。 */
+    /**
+     * Claude に固定した Worker の実績を、返信と設定だけを変えて組み立てる。
+     * ターンに経路の記録がない旧形式の状態を使う。
+     */
     async function builder() {
       const { h, worker } = await withWorker(opus);
       const id = (await verify(h, worker, [])).slice("ro:".length);
@@ -1285,7 +1487,11 @@ describe("実際に動いたモデルごとの実績", () => {
         turnId: string | null = run.turnId,
       ) =>
         buildRoutingOutcomeForRun(
-          { ...state, messages: Object.fromEntries(replies.map((item) => [item.id, item])) },
+          {
+            ...state,
+            turns: {},
+            messages: Object.fromEntries(replies.map((item) => [item.id, item])),
+          },
           { ...thread, ...threadPatch },
           { ...run, turnId },
           0,
@@ -1435,11 +1641,79 @@ describe("実際に動いたモデルごとの実績", () => {
     });
   });
 
-  it("v23 の DB に 3 列を追加し、既存の行と旧形式のイベントを既定値で読む", async () => {
+  it("経路のない旧形式の TurnRequested と TurnDispatched を、不明のまま読み込む", async () => {
+    const { h, worker } = await withWorker(opus);
+    const [live] = Object.values(h.queue.getState().turns).filter(
+      ({ threadId }) => threadId === worker,
+    );
+    if (!live) throw new Error("ターンがない");
+    const {
+      executionEngine: _engine,
+      executionModel: _model,
+      executionEffort: _effort,
+      ...legacy
+    } = live;
+    const base = {
+      projectId: "p",
+      repoId: "r",
+      aggregateKind: "turn",
+      eventVersion: 1,
+      commandId: "legacy",
+      createdAt: 1,
+    } as const;
+    const dispatched = (turnId: string) =>
+      ({
+        ...base,
+        eventId: `dispatched-${turnId}`,
+        aggregateId: turnId,
+        eventType: "TurnDispatched",
+        payload: {
+          turnId,
+          threadId: worker,
+          engineSessionId: null,
+          startCheckpointRef: null,
+          preambleBlobSha256: null,
+        },
+      }) as const;
+    new EventSink(h.db).commit({
+      commandId: "legacy",
+      commandType: "DispatchTurn",
+      projectId: "p",
+      events: [
+        {
+          ...base,
+          eventId: "requested",
+          aggregateId: "old-turn",
+          eventType: "TurnRequested",
+          payload: { turn: { ...legacy, id: "old-turn" } },
+        },
+        dispatched("old-turn"),
+        dispatched(live.id),
+      ],
+      outboxEffects: [],
+      now: 1,
+    });
+    const { turns } = h.db.readOrchestratorState();
+    expect(turns["old-turn"]).toEqual({ ...legacy, id: "old-turn", status: "dispatched" });
+    // 作成時の記録は、経路のない起動イベントで消さない。
+    expect(turns[live.id]).toEqual({ ...live, status: "dispatched" });
+  });
+
+  it("v23 の DB に実績とターンの列を追加し、既存の行と旧形式のイベントを既定値で読む", async () => {
     const { h, worker } = await withWorker();
     const id = await verify(h, worker, ["gpt-5"]);
     const recorded = outcome(h, id) as RoutingOutcome;
+    const turnId = h.queue.getState().verificationRuns[id.slice("ro:".length)]?.turnId ?? "";
+    const {
+      executionEngine: _engine,
+      executionModel: _executionModel,
+      executionEffort: _executionEffort,
+      ...legacyTurn
+    } = h.queue.getState().turns[turnId] as Turn;
     h.db.writer.exec(`
+      ALTER TABLE turns DROP COLUMN execution_engine;
+      ALTER TABLE turns DROP COLUMN execution_model;
+      ALTER TABLE turns DROP COLUMN execution_effort;
       ALTER TABLE routing_outcomes DROP COLUMN actual_model;
       ALTER TABLE routing_outcomes DROP COLUMN actual_effort;
       ALTER TABLE routing_outcomes DROP COLUMN review_reject_count;
@@ -1462,12 +1736,17 @@ describe("実際に動いたモデルごとの実績", () => {
         db.close();
       }
     };
-    open((db) => expect(db.listRoutingOutcomes("p")).toEqual([{ ...legacy, ...defaults }]));
+    open((db) => {
+      expect(db.listRoutingOutcomes("p")).toEqual([{ ...legacy, ...defaults }]);
+      expect(db.readOrchestratorState().turns[turnId]).toEqual(legacyTurn);
+    });
     // 途中まで追加された DB からでも、記録済みの値を残して移行を終える。
     open((db) =>
       db.writer.exec(`
         UPDATE routing_outcomes SET actual_model = 'gpt-5';
         ALTER TABLE routing_outcomes DROP COLUMN review_reject_count;
+        UPDATE turns SET execution_engine = 'codex' WHERE id = '${turnId}';
+        ALTER TABLE turns DROP COLUMN execution_effort;
         PRAGMA user_version = 23;
       `),
     );
@@ -1475,6 +1754,8 @@ describe("実際に動いたモデルごとの実績", () => {
       expect(db.listRoutingOutcomes("p")).toEqual([
         { ...legacy, ...defaults, actualModel: "gpt-5" },
       ]);
+      const partial = { executionEngine: "codex", executionModel: null, executionEffort: null };
+      expect(db.readOrchestratorState().turns[turnId]).toEqual({ ...legacyTurn, ...partial });
       const commit = (eventId: string, value: RoutingOutcome) =>
         new EventSink(db).commit({
           commandId: eventId,

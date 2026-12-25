@@ -295,7 +295,10 @@ CREATE TABLE turns (
   error_kind TEXT,
   error_detail TEXT,
   started_at INTEGER NOT NULL,
-  ended_at INTEGER
+  ended_at INTEGER,
+  execution_engine TEXT,
+  execution_model TEXT,
+  execution_effort TEXT
 );
 
 -- 4. Timeline Items & Permissions
@@ -600,13 +603,17 @@ CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availab
 
 DB v24 は `routing_outcomes` に `actual_model`、`actual_effort`（どちらも `TEXT`、不明なら `NULL`）と `review_reject_count`（`INTEGER NOT NULL DEFAULT 0`）を追加する。テーブルは再構築せず、既存の行と、これらの項目がない旧形式の `RoutingOutcomeRecorded` は「モデル不明、差し戻し 0 回」として読む。
 
-* `actual_model` には、検証対象のターン（不明ならスレッド全体）の最新の完了済み返信で使われたモデルを記録する。その返信で特定できない場合や、モデルの系統が実行エンジンと合わない場合は、Routing の指定モデル、スレッドの指定モデルの順に使う。Antigravity は複数の提供元のモデルを動かせるため、系統が違っても返信のモデルをそのまま記録する。
-* `family` は `actual_model` から求める。例えば Antigravity で `claude-opus-5-6` が動いた場合は `anthropic` になる。モデルが不明なら Routing の `family` を使い、Routing のエンジンが現在のエンジンと異なる場合はエンジンから求める。
-* `actual_effort` には、Routing の指定、スレッドの指定の順に使う。
-* `engine` はスレッドの現在のエンジン。Routing のエンジンと異なる場合、モデルと effort に Routing の指定は使わない。
+DB v24 は `turns` にも、ターンを動かした経路として `execution_engine`、`execution_model`、`execution_effort`（いずれも `TEXT`）を追加する。`TurnRequested` でスレッドの設定を記録し、`TurnDispatched` で実際のセッションの値に確定する。その後にエンジンを切り替えても変わらない。既存の行と、経路のない旧形式のイベントでは `NULL` のまま残す。
+
+* `actual_model` には、検証対象のターン（不明ならスレッド全体）の最新の完了済み返信で使われたモデルを記録する。その返信で特定できない場合や、モデルの系統が実行エンジンと合わない場合は、ターンの `execution_model` を使う。Antigravity は複数の提供元のモデルを動かせるため、系統が違っても返信のモデルをそのまま記録する。
+* `family` は `actual_model` から求める。例えば Antigravity で `claude-opus-5-6` が動いた場合は `anthropic` になる。モデルが不明なら `engine` から求める。
+* `engine` と `actual_effort` には、ターンの `execution_engine` と `execution_effort` を使う。検証中にエンジンを切り替えても、実際に動いたエンジンの実績になる。
+* ターンに経路の記録がない場合は、スレッドの現在のエンジンを `engine` とし、モデルと effort は Routing の指定、スレッドの指定の順に使う。Routing のエンジンが現在のエンジンと異なる場合、Routing の指定は使わない。
 * `review_reject_count` は、対象 Worker への `request_changes` の件数。検証結果の記録後に届いた `request_changes` は、同じ ID の `RoutingOutcomeRecorded` を再度発行し、その Worker の最新の行に反映する。
 
-実績スコアは差し戻し 1 回につき 0.08、最大 3 回分を減点する。同じプロファイルに複数のモデルが記録されている場合、推薦の計算には、そのプロファイルのエンジンで最後に動いたモデルの実績だけを使う。別エンジンへ引き継いだ実績は、モデルの種類にも最新モデルの判定にも数えない。同時刻の実績は ID の降順で並べる。使用中のプロファイルのモデルが切り替わった直後は、必要な標本数がたまるまで推薦を出さない。
+実績スコアは差し戻し 1 回につき 0.08、最大 3 回分を減点する。同じプロファイルに複数のモデルが記録されている場合、推薦の計算には、そのプロファイルのエンジンで最後に動いたモデルの実績だけを使う。別エンジンへ引き継いだ実績は、同じモデルが動いた場合も含めて、標本にも最新モデルの判定にも数えない。同時刻の実績は ID の降順で並べる。使用中のプロファイルのモデルが切り替わった直後は、必要な標本数がたまるまで推薦を出さない。
+
+推薦の Decision には、比較した 2 つのプロファイルの最新モデルを `currentActualModel` と `recommendedActualModel` として記録する（記録がなければ `null`）。新しい実績でどちらかの最新モデルが変わると、同じプロジェクトとスロットの保留中の推薦を `superseded` にする。モデルが一致しない推薦の適用は `INVALID_STATE` で拒否し、却下は許可する。この 2 項目がない旧形式の推薦は、モデル不明として比較する。
 
 軽作業用の `chore` は `slot` の値として記録し、`implement` と `implement_hard` の実績には含めない。
 

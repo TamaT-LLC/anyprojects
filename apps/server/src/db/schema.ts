@@ -72,7 +72,10 @@ export const TURNS_COLUMNS_SQL = `
   error_kind TEXT,
   error_detail TEXT,
   started_at INTEGER NOT NULL,
-  ended_at INTEGER`;
+  ended_at INTEGER,
+  execution_engine TEXT,
+  execution_model TEXT,
+  execution_effort TEXT`;
 
 export const DECISIONS_COLUMNS_SQL = `
   id TEXT PRIMARY KEY,
@@ -977,6 +980,8 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                   WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('routing_outcomes')
                   WHERE name IN ('actual_model', 'actual_effort', 'review_reject_count')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('turns')
+                  WHERE name IN ('execution_engine', 'execution_model', 'execution_effort')) +
                  (SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'table' AND name IN (
                     'device_push_subscriptions', 'push_token_claims', 'companion_settings',

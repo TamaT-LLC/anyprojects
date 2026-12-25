@@ -489,7 +489,14 @@ export interface PullRequestInfo {
   readonly createdAt: number;
 }
 
-export interface Turn {
+/** ターンを実際に動かす経路。作成時に記録し、起動時の値で確定する。旧形式の記録にはない。 */
+export interface TurnExecutionRoute {
+  readonly executionEngine?: EngineId | null;
+  readonly executionModel?: string | null;
+  readonly executionEffort?: string | null;
+}
+
+export interface Turn extends TurnExecutionRoute {
   readonly id: string;
   readonly threadId: string;
   readonly engineSessionId: string | null;
