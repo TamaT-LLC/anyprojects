@@ -150,7 +150,7 @@ rl.on("line", async (line) => {
       result: {
         sessionId,
         configOptions: [
-          { id: "model", category: "model", currentValue: spawnModel ?? "default", options: [{ value: "claude-sonnet-4-5", name: "Sonnet (test)" }] },
+          { id: "model", category: "model", currentValue: spawnModel ?? (args.includes("--opus-alias") ? "opus" : "default"), options: [{ value: "claude-sonnet-4-5", name: "Sonnet (test)" }] },
           { id: "reasoning_effort", category: "thought_level", currentValue: spawnEffort ?? "medium", options: [{ value: "high", name: "High" }] },
         ],
       },
@@ -236,6 +236,11 @@ rl.on("line", async (line) => {
       content: { type: "text", text: "Reply from " + engine + (spawnModel ? " (" + spawnModel + ")" : "") },
     });
     activePromptRpcId = null;
+ if(promptText.includes("SCENARIO:LATE_MODEL")){
+ sendUpdate(sessionId,{sessionUpdate:"tool_call",toolCallId:"late-tool",title:"Read",kind:"read",status:"completed"});
+ send({jsonrpc:"2.0",id:msg.id,result:{stopReason:"end_turn",_meta:{quota:{model_usage:[{model:args.includes("--opus-alias")?"claude-opus-5-6":"actual-late",input_tokens:10,output_tokens:5}]}}}});
+ return;
+ }
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
   }
 });
@@ -341,6 +346,7 @@ async function waitForTurnStatus(
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (activeServers.length > 0) {
     const srv = activeServers.pop();
     if (srv) {
@@ -669,10 +675,12 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
 
   it("respawns Grok on model/effort change (spawn-arg) with Rehydration, while reusing Claude session via runtime switch", async () => {
     const baseDir = makeTempDir("anyprojects-grok-respawn-");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", baseDir);
     const repoPath = createTempGitRepo(baseDir);
     const dataDir = join(baseDir, "data");
     const logPath = join(baseDir, "mock.log.jsonl");
     const mockScript = writeMultiEngineMockAcp(baseDir, logPath);
+    let useOpusAlias = false;
     const seenGrokSpecs: Array<{ options: EngineSpawnOptions; realArgs: readonly string[] }> = [];
 
     const server = await startAnyProjectsServer({
@@ -695,6 +703,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
             mockScript,
             "--engine",
             engine,
+            ...(useOpusAlias ? ["--opus-alias"] : []),
             ...(opts.model ? ["--model", opts.model] : []),
             ...(opts.effort ? ["--effort", opts.effort] : []),
           ],
@@ -807,10 +816,22 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
           threadId: "th-claude",
           turnId: "tc1",
           userMessageId: "uc1",
-          text: "Claude turn 1",
+          text: "Claude turn 1 SCENARIO:LATE_MODEL",
         },
       });
       await waitForTurnStatus(client, "tc1", "completed");
+      const late = server.mainDb
+        .listMessagesForThread("th-claude")
+        .find((m) => m.turnId === "tc1" && m.role === "assistant");
+      expect(late?.model).toBe("actual-late");
+      expect(
+        server.mainDb
+          .reconstructThreadHistoryUpToSeq("proj-m", "th-claude", Number.MAX_SAFE_INTEGER)
+          .messages.find((m) => m.id === late?.id),
+      ).toMatchObject({ model: "actual-late", status: "complete", text: late?.text });
+      expect(
+        client.frames.flatMap((frame) => (frame.t === "delta" ? frame.ops : [])),
+      ).toContainEqual({ op: "message.modelUpdated", id: late?.id, model: "actual-late" });
 
       client.send({
         t: "command",
@@ -840,6 +861,11 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       });
       await waitForTurnStatus(client, "tc2", "completed");
 
+      expect(
+        server.mainDb
+          .listMessagesForThread("th-claude")
+          .find((item) => item.turnId === "tc2" && item.role === "assistant")?.model,
+      ).toBe("claude-sonnet-4-5");
       const claudeSessions = server.mainDb.listEngineSessions("th-claude");
       expect(claudeSessions).toHaveLength(1);
       expect(claudeSessions[0]?.generation).toBe(1);
@@ -859,11 +885,13 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
         requestId: "catalog-1",
         catalog: {
           claude: {
+            defaultModel: null,
             models: [{ id: "claude-sonnet-4-5", label: "Sonnet (test)" }],
             efforts: ["high"],
           },
         },
       });
+      useOpusAlias = true;
       // 既定値へ戻した次の発話には前のモデルと推論強度を引き継がない。
       client.send({
         t: "command",
@@ -887,10 +915,28 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
           threadId: "th-claude",
           turnId: "tc3",
           userMessageId: "uc3",
-          text: "Claude default",
+          text: "Claude default SCENARIO:LATE_MODEL",
         },
       });
       await waitForTurnStatus(client, "tc3", "completed");
+      const reply = server.mainDb
+        .listMessagesForThread("th-claude")
+        .find((m) => m.turnId === "tc3" && m.role === "assistant");
+      expect(reply?.model).toBe("claude-opus-5-6");
+      const ops = client.frames.flatMap((frame) => (frame.t === "delta" ? frame.ops : []));
+      expect(ops).toContainEqual(
+        expect.objectContaining({ op: "message.completed", id: reply?.id, model: "opus" }),
+      );
+      expect(ops).toContainEqual({
+        op: "message.modelUpdated",
+        id: reply?.id,
+        model: "claude-opus-5-6",
+      });
+      expect(
+        server.mainDb
+          .reconstructThreadHistoryUpToSeq("proj-m", "th-claude", Number.MAX_SAFE_INTEGER)
+          .messages.find((m) => m.id === reply?.id)?.model,
+      ).toBe("claude-opus-5-6");
       expect(server.mainDb.listEngineSessions("th-claude")).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ generation: 1, status: "superseded" }),

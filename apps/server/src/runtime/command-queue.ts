@@ -1465,6 +1465,7 @@ export class CommandQueue {
         case "ThreadPermissionModeUpdated":
         case "ThreadEngineSwitched":
         case "MessageStarted":
+        case "MessageModelResolved":
         case "MessageCompleted":
         case "MessageInterrupted":
         case "HtmlArtifactPresented":

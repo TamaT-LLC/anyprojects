@@ -1117,7 +1117,11 @@ export interface WsGatewayOptions {
   readonly antigravityMcp?: import("../runtime/antigravity-mcp-profile.js").AntigravityMcpProfileService;
   readonly reviewGuides?: ReviewGuideService;
   readonly dataDir?: string;
-  readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
+  readonly getModelCatalog?: (
+    engine: EngineId,
+    threadId?: string,
+    forceRefresh?: boolean,
+  ) => Promise<ModelCatalog>;
   readonly getCommandCatalog?: (
     engine: EngineId,
     projectId: string,
@@ -1294,9 +1298,16 @@ function isClientFrame(value: unknown): value is ClientFrame {
   }
   if (obj.t === "attachment") return isValidMediaRequestId(obj.requestId);
   if (obj.t === "requestModelCatalog" || obj.t === "requestCommandCatalog") {
-    const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
+    const { threadId, engine, forceRefresh } = value as {
+      threadId?: unknown;
+      engine?: unknown;
+      forceRefresh?: unknown;
+    };
     return (
       VALID_ENGINE_IDS.has(engine) &&
+      (obj.t !== "requestModelCatalog" ||
+        forceRefresh === undefined ||
+        typeof forceRefresh === "boolean") &&
       typeof obj.requestId === "string" &&
       obj.requestId.length > 0 &&
       obj.requestId.length <= 128 &&
@@ -2815,6 +2826,7 @@ export class WsGateway {
           return result.state.threads[op.turn.threadId]?.projectId ?? defaultProjectId;
         case "message.started":
           return result.state.threads[op.item.threadId]?.projectId ?? defaultProjectId;
+        case "message.modelUpdated":
         case "message.completed":
         case "message.interrupted": {
           const msg = result.state.messages[op.id];
@@ -3758,7 +3770,10 @@ export class WsGateway {
         (this.commandQueue.getState().threads[threadId]?.projectId === project &&
           !this.hiddenThread(threadId)));
     if (!inScope()) return;
-    const catalog = (await this.getModelCatalog?.(frame.engine, threadId).catch(() => ({}))) ?? {};
+    const catalog =
+      (await this.getModelCatalog?.(frame.engine, threadId, frame.forceRefresh).catch(() => ({
+        [frame.engine]: { models: [], fetchFailed: true },
+      }))) ?? {};
     if (this.clients.has(client.ws) && inScope()) {
       this.sendFrame(client.ws, { t: "modelCatalog", requestId: frame.requestId, catalog });
     }

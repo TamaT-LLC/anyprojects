@@ -2272,9 +2272,14 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             threadId: "th-hist-src",
             turnId: "t-hist-1",
             messageId: "m-hist-ast-1",
+            model: "actual",
             text: "POST_FORK_SECRET_BODY",
           },
         });
+        expect(
+          h.db.listMessagesForThread("th-hist-src").find((item) => item.id === "m-hist-ast-1")
+            ?.model,
+        ).toBe("actual");
         const postForkBlob = h.db.putBlob("POST_FORK_TOOL_OUTPUT", "text/plain", h.getClock());
         await h.queue.enqueue({
           source: "runtime",

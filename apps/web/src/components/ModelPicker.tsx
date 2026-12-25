@@ -29,11 +29,13 @@ import {
 import { t as tr } from "../i18n/index.js";
 import {
   choicesFor,
+  defaultModelLabel,
   effortName,
   effortsFor,
   type ModelChoice,
   type ModelHistory,
   type ModelRow,
+  mergeModelCatalog,
   modelChoice,
   modelRows,
   modelVariant,
@@ -204,7 +206,8 @@ export function ModelPicker(props: PickerProps) {
     const labelText = selectedLabel();
     return embedded() ? labelText?.replace(EMBEDDED_EFFORT_LABEL_RE, "") : labelText;
   });
-  const label = () => `${ENGINE_META[current().engine].label} · ${name() ?? tr("Default")}`;
+  const label = () =>
+    `${ENGINE_META[current().engine].label} · ${name() ?? defaultModelLabel(catalog(), current().engine)}`;
   const rows = createMemo<readonly ModelRow[]>(() => {
     if (menu() !== "model") return EMPTY_MODEL_ROWS;
     const activeEngine = engine();
@@ -293,18 +296,43 @@ export function ModelPicker(props: PickerProps) {
     load(engine());
   }
 
-  function load(target: EngineId) {
-    if (!props.history.connected || requested.has(target)) return;
+  function load(target: EngineId, forceRefresh = false) {
+    if (!props.history.connected || (!forceRefresh && requested.has(target))) return;
     requested.add(target);
     const sequence = request;
     setPending((prev) => [...prev, target]);
-    void props.history.load(target, threadId()).then((result) => {
-      if (sequence !== request) return;
-      const group = result[target];
-      if (group) setCatalog((prev) => ({ ...prev, [target]: group }));
-      else requested.delete(target);
-      setPending((prev) => prev.filter((item) => item !== target));
-    });
+    void props.history
+      .load(target, threadId(), forceRefresh)
+      .catch((): ModelCatalog => ({ [target]: { models: [], fetchFailed: true } }))
+      .then((result) => {
+        if (sequence !== request) return;
+        setCatalog((prev) => mergeModelCatalog(prev, target, result));
+        setPending((prev) => prev.filter((item) => item !== target));
+      });
+  }
+  const unavailable = (target: EngineId) =>
+    catalog()[target]?.fetchFailed || !choicesFor(catalog(), target).length;
+  function catalogStatus(target: EngineId) {
+    return (
+      <Show when={pending().includes(target) || unavailable(target)}>
+        <div role="status" class="ap-model-note">
+          <Show when={hasQuery()}>{SHORT_NAMES[target]} · </Show>
+          <Show when={!pending().includes(target)} fallback={tr("Loading models…")}>
+            {catalog()[target]?.fetchFailed
+              ? tr("Could not load models.")
+              : tr("No list available. Use the default or enter a model ID.")}
+            <button
+              type="button"
+              class="ml-2 text-sky-300 underline"
+              disabled={!props.history.connected}
+              onClick={() => load(target, true)}
+            >
+              {tr("Retry")}
+            </button>
+          </Show>
+        </div>
+      </Show>
+    );
   }
   function choose(next: ModelChoice) {
     if (props.disabled) return;
@@ -537,106 +565,104 @@ export function ModelPicker(props: PickerProps) {
               aria-busy={loading()}
               id={id}
             >
+              <Show when={hasQuery()}>
+                <For each={ALL_ENGINE_IDS}>{catalogStatus}</For>
+              </Show>
               <For
                 each={rows()}
                 fallback={
-                  <p class="ap-model-note">
-                    {loading() ? tr("Loading models…") : tr("No matching models")}
-                  </p>
+                  <Show when={!loading()}>
+                    <p class="ap-model-note">{tr("No matching models")}</p>
+                  </Show>
                 }
               >
                 {(row, i) => (
-                  <button
-                    type="button"
-                    role="option"
-                    tabIndex={-1}
-                    id={`${id}-${i()}`}
-                    aria-selected={selected(row)}
-                    data-recent={row.recent && !hasQuery() ? "" : undefined}
-                    data-active={isHighlightedIndex(i())}
-                    data-engine={row.engine}
-                    data-model={row.id ?? ""}
-                    title={row.id ?? row.label}
-                    onPointerMove={(ev) => {
-                      if (ev.pointerType === "mouse") setHighlight(rowKey(row));
-                    }}
-                    onClick={() => select(row)}
-                    class="ap-model-row"
-                  >
-                    <Show when={row.recent || hasQuery()}>
-                      <ProviderIcon engine={row.engine} />
-                    </Show>
-                    <span class="truncate">{row.label}</span>
-                    {(() => {
-                      const rowQuota = createMemo(() => {
-                        const nowMs = props.usageNowMs ?? Date.now();
-                        const entry = props.engineUsage?.engines[row.engine];
-                        const circuit = props.engineCircuits?.[row.engine];
-                        const specific = findModelSpecificMeter(entry, row.id, row.label, nowMs);
-                        if (specific && !specific.expired && specific.meter.usedPercent !== null) {
-                          const tone =
-                            specific.remainingPercent <= 0
-                              ? "limited"
-                              : specific.meter.usedPercent >= 80
-                                ? "warning"
-                                : "neutral";
-                          return {
-                            text: formatPercentLeft(specific.meter.usedPercent),
-                            tone,
-                          };
-                        }
-                        if (hasQuery()) {
-                          const toneInfo = resolveEngineTone(entry, circuit, nowMs);
-                          if (toneInfo.shortReason) {
-                            return { text: toneInfo.shortReason, tone: toneInfo.tone };
-                          }
-                          const primary = findMostConstrainedMeter(entry, nowMs);
-                          if (primary && !primary.expired && primary.meter.usedPercent !== null) {
+                  <>
+                    <button
+                      type="button"
+                      role="option"
+                      tabIndex={-1}
+                      id={`${id}-${i()}`}
+                      aria-selected={selected(row)}
+                      data-recent={row.recent && !hasQuery() ? "" : undefined}
+                      data-active={isHighlightedIndex(i())}
+                      data-engine={row.engine}
+                      data-model={row.id ?? ""}
+                      title={row.id ?? row.label}
+                      onPointerMove={(ev) => {
+                        if (ev.pointerType === "mouse") setHighlight(rowKey(row));
+                      }}
+                      onClick={() => select(row)}
+                      class="ap-model-row"
+                    >
+                      <Show when={row.recent || hasQuery()}>
+                        <ProviderIcon engine={row.engine} />
+                      </Show>
+                      <span class="truncate">{row.label}</span>
+                      {(() => {
+                        const rowQuota = createMemo(() => {
+                          const nowMs = props.usageNowMs ?? Date.now();
+                          const entry = props.engineUsage?.engines[row.engine];
+                          const circuit = props.engineCircuits?.[row.engine];
+                          const specific = findModelSpecificMeter(entry, row.id, row.label, nowMs);
+                          if (
+                            specific &&
+                            !specific.expired &&
+                            specific.meter.usedPercent !== null
+                          ) {
+                            const tone =
+                              specific.remainingPercent <= 0
+                                ? "limited"
+                                : specific.meter.usedPercent >= 80
+                                  ? "warning"
+                                  : "neutral";
                             return {
-                              text: formatPercentLeft(primary.meter.usedPercent),
-                              tone: "neutral" as const,
+                              text: formatPercentLeft(specific.meter.usedPercent),
+                              tone,
                             };
                           }
-                        }
-                        return null;
-                      });
-                      return (
-                        <Show when={rowQuota()}>
-                          {(quota) => (
-                            <span class="ap-model-quota" data-tone={quota().tone}>
-                              {quota().text}
-                            </span>
-                          )}
-                        </Show>
-                      );
-                    })()}
-                    <Show when={row.recent || hasQuery()}>
-                      <small>
-                        <Show when={row.recent}>
-                          <Icon name={Clock3} size={13} aria-label={tr("Recent")} />
-                        </Show>
-                        {SHORT_NAMES[row.engine]}
-                      </small>
-                    </Show>
-                    <Show when={selected(row)}>
-                      <Icon name={Check} size={16} />
-                    </Show>
-                  </button>
+                          if (hasQuery()) {
+                            const toneInfo = resolveEngineTone(entry, circuit, nowMs);
+                            if (toneInfo.shortReason) {
+                              return { text: toneInfo.shortReason, tone: toneInfo.tone };
+                            }
+                            const primary = findMostConstrainedMeter(entry, nowMs);
+                            if (primary && !primary.expired && primary.meter.usedPercent !== null) {
+                              return {
+                                text: formatPercentLeft(primary.meter.usedPercent),
+                                tone: "neutral" as const,
+                              };
+                            }
+                          }
+                          return null;
+                        });
+                        return (
+                          <Show when={rowQuota()}>
+                            {(quota) => (
+                              <span class="ap-model-quota" data-tone={quota().tone}>
+                                {quota().text}
+                              </span>
+                            )}
+                          </Show>
+                        );
+                      })()}
+                      <Show when={row.recent || hasQuery()}>
+                        <small>
+                          <Show when={row.recent}>
+                            <Icon name={Clock3} size={13} aria-label={tr("Recent")} />
+                          </Show>
+                          {SHORT_NAMES[row.engine]}
+                        </small>
+                      </Show>
+                      <Show when={selected(row)}>
+                        <Icon name={Check} size={16} />
+                      </Show>
+                    </button>
+                    <Show when={!hasQuery() && row.id === null}>{catalogStatus(row.engine)}</Show>
+                  </>
                 )}
               </For>
             </div>
-            <Show
-              when={
-                rows().length &&
-                (loading() || (!hasQuery() && !choicesFor(catalog(), engine()).length))
-              }
-            >
-              <p role="status" class="ap-model-note">
-                {loading()
-                  ? tr("Loading models…")
-                  : tr("No list available. Use the default or enter a model ID.")}
-              </p>
-            </Show>
             <button
               type="button"
               class="ap-model-custom"

@@ -510,7 +510,7 @@ const prompt = {
   surfaceSubmission: { surfaceId: "plan", revision: 1, values: { name: "confirmed" } },
 } as const;
 
-it("v18 の HTML を保持し、実際の必須スキーマは 77、版の索引は部分一意", async () => {
+it("v18 の HTML を保持し、実際の必須スキーマは 79、版の索引は部分一意", async () => {
   const { dir, db, call } = await setup();
   await call();
   const [item] = db.listHtmlArtifactsForThread("chat");
@@ -520,7 +520,7 @@ it("v18 の HTML を保持し、実際の必須スキーマは 77、版の索引
   db.writer.pragma("user_version=18");
   db.close();
   const next = open(dir);
-  expect(next.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 78 });
+  expect(next.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 79 });
   expect(next.writer.pragma("user_version", { simple: true })).toBe(20);
   expect(next.listHtmlArtifactsForThread("chat")).toEqual([item]);
   expect(next.writer.pragma("index_list(html_artifacts)")).toContainEqual(

@@ -617,7 +617,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     get recent() {
       return recentModels();
     },
-    load: (engine, id) => wsClient?.loadModels(engine, id) ?? Promise.resolve({}),
+    load: (engine, id, forceRefresh) =>
+      wsClient?.loadModels(engine, id, forceRefresh) ?? Promise.resolve({}),
   };
   const commandCatalog: CommandCatalogSource = {
     get connected() {

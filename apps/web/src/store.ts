@@ -1456,7 +1456,14 @@ export function createWorkspaceStore(
     setState("threadSummaries", threadId, reconcile(nextSummary, { merge: true }));
   }
 
-  type MutableMessageField = "attachments" | "turnId" | "status" | "text" | "ordinal" | "createdAt";
+  type MutableMessageField =
+    | "model"
+    | "attachments"
+    | "turnId"
+    | "status"
+    | "text"
+    | "ordinal"
+    | "createdAt";
 
   function setMessageField<K extends MutableMessageField>(
     mid: string,
@@ -1817,6 +1824,12 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "message.modelUpdated": {
+        const existing = state.items[op.id];
+        if (existing?.kind === "message" && existing.model !== op.model)
+          setMessageField(op.id, "model", op.model);
+        break;
+      }
       case "message.completed": {
         confirmedMessageIds.add(op.id);
         const existing = state.items[op.id];
@@ -1825,6 +1838,8 @@ export function createWorkspaceStore(
           break;
         }
         const lengthMatches = existing.text.length === op.len;
+        if (op.model !== undefined && existing.model !== op.model)
+          setMessageField(op.id, "model", op.model);
         // Zero-flicker invariant: NEVER touch `text` when length matches; only flip `status`.
         if (existing.status !== "complete") {
           setMessageField(op.id, "status", "complete");

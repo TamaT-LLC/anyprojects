@@ -231,6 +231,7 @@ export type MessageStartedEvent = DomainEventBase<
 export type MessageCompletedEvent = DomainEventBase<
   "MessageCompleted",
   {
+    readonly model?: string | null;
     readonly messageId: string;
     readonly threadId: string;
     readonly turnId: string;
@@ -990,6 +991,15 @@ export type DomainEvent =
   | TurnInterruptedEvent
   | MessageStartedEvent
   | MessageCompletedEvent
+  | DomainEventBase<
+      "MessageModelResolved",
+      {
+        readonly messageId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly model: string;
+      }
+    >
   | MessageInterruptedEvent
   | HtmlArtifactPresentedEvent
   | ToolCallStartedEvent

@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   choicesFor,
+  defaultModelLabel,
   effortsFor,
   isModelCatalog,
+  mergeModelCatalog,
   modelChoice,
   modelRows,
   modelVariant,
@@ -15,6 +17,48 @@ import {
   saveDesktopModelPreferences,
 } from "../src/ui-session-storage.js";
 
+it("既定モデルを表示名・ID・日英の既定語で検索できる", () => {
+  const source = { codex: { models: [{ id: "a1", label: "Alpha" }], defaultModel: "a1" } };
+  expect(defaultModelLabel(source, "codex")).toBe("Default (Alpha)");
+  expect(defaultModelLabel(source, "grok")).toBe("Default (Auto-selected by CLI)");
+  for (const term of ["default", "既定", "codex", "Alpha", "a1"]) {
+    expect(
+      modelRows(source, "codex", term, { engine: "codex", model: null, effort: null }, []),
+    ).toContainEqual({ engine: "codex", id: null, label: "Default (Alpha)" });
+  }
+  expect(isModelCatalog({ codex: { models: [], fetchFailed: "true" } })).toBe(false);
+  expect(isModelCatalog({ codex: { models: [], defaultModel: 1 } })).toBe(false);
+});
+it("旧 Claude の空応答と明示的な失敗を区別する", () => {
+  const failed = mergeModelCatalog({}, "claude", { claude: { models: [], fetchFailed: true } });
+  expect(failed.claude?.fetchFailed).toBe(true);
+  const legacy = mergeModelCatalog(failed, "claude", {});
+  expect(legacy.claude?.fetchFailed).toBeUndefined();
+  expect(choicesFor(legacy, "claude").length).toBeGreaterThan(0);
+});
+it("再取得の失敗時も既存候補と既定を維持し成功時に警告を消す", () => {
+  const group = { models: [{ id: "m", label: "M" }], defaultModel: "m" };
+  const failed = mergeModelCatalog({ codex: group }, "codex", {
+    codex: { models: [], fetchFailed: true },
+  });
+  expect(failed.codex).toEqual({ ...group, fetchFailed: true });
+  expect(mergeModelCatalog(failed, "codex", { codex: group }).codex).toEqual(group);
+});
+it("取得失敗時も設定から得た既定モデルを優先し、既存候補を維持する", () => {
+  const response = { codex: { models: [], fetchFailed: true, defaultModel: "new" } };
+  const initial = mergeModelCatalog({}, "codex", response);
+  expect(initial.codex).toEqual(response.codex);
+  expect(defaultModelLabel(initial, "codex")).toBe("Default (new)");
+
+  const models = [{ id: "new", label: "New Model" }];
+  const refreshed = mergeModelCatalog(
+    { codex: { models, defaultModel: "old" } },
+    "codex",
+    response,
+  );
+  expect(refreshed.codex).toEqual({ ...response.codex, models });
+  expect(defaultModelLabel(refreshed, "codex")).toBe("Default (New Model)");
+});
 const catalog = {
   codex: { models: [{ id: "mini-1", label: "Mini 1", efforts: ["low", "high"] }] },
   grok: { models: [{ id: "mini-1", label: "Mini 1" }] },

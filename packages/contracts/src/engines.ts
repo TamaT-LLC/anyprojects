@@ -15,6 +15,8 @@ export interface ModelOption {
 }
 
 export interface EngineModels {
+  readonly fetchFailed?: boolean;
+  readonly defaultModel?: string | null;
   readonly models: readonly ModelOption[];
   readonly efforts?: readonly string[];
 }

@@ -6,11 +6,74 @@ import { describe, expect, it, vi } from "vitest";
 import {
   cliModels,
   codexModels,
+  configuredModel,
   createModelCatalog,
+  resolvedModel,
   withSessionModels,
 } from "../src/runtime/model-catalog.js";
 
 describe("モデル一覧の取得", () => {
+  it("同世代の強制更新を集約し、完了後は再取得する", async () => {
+    const runCli = vi.fn(async () => ({ stdout: "* grok-5 (default)" }));
+    const catalog = createModelCatalog(undefined, { runCli });
+    const refresh = () => catalog("grok", undefined, true);
+    const first = refresh();
+    expect(refresh()).toBe(first);
+    await first;
+    expect(runCli).toHaveBeenCalledTimes(1);
+    await refresh();
+    expect(runCli).toHaveBeenCalledTimes(2);
+  });
+  it("未選択のモデル名を除外する", () => {
+    for (const value of ["", "None", "NULL", "default", "Default", "auto"])
+      expect(resolvedModel(value)).toBeNull();
+  });
+  it("失敗と空を区別し、成功だけを再利用して再試行時に更新する", async () => {
+    const runCli = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce({ stdout: "" })
+      .mockResolvedValueOnce({ stdout: "Default model: grok-4.7\n* grok-4.7 (default)" })
+      .mockResolvedValueOnce({ stdout: "* grok-5 (default)" });
+    const catalog = createModelCatalog(undefined, { runCli });
+    expect((await catalog("grok")).grok).toEqual({ models: [], fetchFailed: true });
+    expect((await catalog("grok")).grok).toEqual({ models: [], defaultModel: null });
+    expect((await catalog("grok")).grok?.defaultModel).toBe("grok-4.7");
+    expect((await catalog("grok")).grok?.defaultModel).toBe("grok-4.7");
+    expect((await catalog("grok", undefined, true)).grok?.defaultModel).toBe("grok-5");
+    expect(runCli).toHaveBeenCalledTimes(4);
+  });
+  it("設定の最上位にある有効なモデル名のみを読む", () => {
+    expect(configuredModel("codex", 'model = "gpt-5" # comment\n[profile]')).toBe("gpt-5");
+    expect(configuredModel("codex", '[profile]\nmodel = "hidden"')).toBeNull();
+    expect(configuredModel("codex", 'prompt = """\nmodel = "hidden"\n"""')).toBeNull();
+    expect(configuredModel("claude", '{"model":"opus","token":"hidden"}')).toBe("opus");
+    expect(configuredModel("claude", '{"env":{"model":"hidden"}}')).toBeNull();
+    expect(configuredModel("claude", '{"model":"/private/settings"}')).toBeNull();
+  });
+  it("明示選択を既定に使わず、初期の CLI 選択だけを使う", () => {
+    expect(
+      withSessionModels(
+        {},
+        {
+          engine: "antigravity",
+          models: [],
+          efforts: [],
+          currentModel: "gemini-4-carbon-low",
+          sessionDefaultModel: "gemini-4-neon-high",
+        },
+      ).antigravity?.defaultModel,
+    ).toBe("gemini-4-neon-high");
+    for (const engine of ["claude", "antigravity"] as const) {
+      const currentModel = engine === "claude" ? "claude-sonnet" : "gemini-4-carbon-low";
+      expect(
+        withSessionModels(
+          { [engine]: { models: [], defaultModel: null } },
+          { engine, models: [{ value: currentModel }], efforts: [], currentModel },
+        )[engine]?.defaultModel,
+      ).toBeNull();
+    }
+  });
   it("Codex の表示対象と推論強度だけを抽出し、不正な候補や内部設定を渡さない", () => {
     const entry = {
       visibility: "list",
@@ -100,7 +163,7 @@ describe("モデル一覧の取得", () => {
   it("Claude の基本一覧を空に保ち、稼働中の別セッションが提示した Sonnet だけを返す", async () => {
     const catalog = createModelCatalog(undefined, { isEngineBusy: () => true });
     const base = await catalog("claude");
-    expect(base).toEqual({});
+    expect(base.claude?.models).toEqual([]);
     for (const efforts of [undefined, ["medium", "high"]]) {
       const live = withSessionModels(base, {
         engine: "claude",
@@ -109,7 +172,7 @@ describe("モデル一覧の取得", () => {
       });
       expect(live.claude?.models).toEqual([{ id: "sonnet", label: "Sonnet 5.5" }]);
     }
-    expect(await catalog("claude")).toEqual({});
+    expect((await catalog("claude")).claude?.models).toEqual([]);
   });
   it("Claude のライブ候補から既定値と重複を除き、全5段階の強度を返す", () => {
     const base = {};
@@ -131,7 +194,7 @@ describe("モデル一覧の取得", () => {
   it("同じCLIへの同時要求をまとめ、他のCLIは要求が来るまで実行しない", async () => {
     const load = vi.fn(async () => [{ id: "m", label: "M" }]);
     const catalog = createModelCatalog(load);
-    expect(await catalog("claude")).toEqual({});
+    expect((await catalog("claude")).claude?.models).toEqual([]);
     expect(load).not.toHaveBeenCalled();
     const a = catalog("grok");
     expect(catalog("grok")).toBe(a);
@@ -164,14 +227,20 @@ describe("モデル一覧の取得", () => {
 
     busy = false;
     expect(await catalog("antigravity")).toEqual({
-      antigravity: { models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }] },
+      antigravity: {
+        defaultModel: null,
+        models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }],
+      },
     });
     expect(runCli).toHaveBeenCalledTimes(1);
 
     // Once cached, expires -> busy again returns lastNonEmpty without spawning CLI
     busy = true;
     expect(await catalog("antigravity")).toEqual({
-      antigravity: { models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }] },
+      antigravity: {
+        defaultModel: null,
+        models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }],
+      },
     });
     expect(runCli).toHaveBeenCalledTimes(1);
 
@@ -194,11 +263,19 @@ describe("モデル一覧の取得", () => {
         }),
         "utf8",
       );
+      const runCli = vi.fn().mockRejectedValue(new Error("timeout"));
+      const partial = createModelCatalog(undefined, { runCli });
+      const cached = await partial("codex", undefined, true);
+      expect(cached.codex?.models[0]?.id).toBe("gpt-5.4");
+      expect(cached.codex?.fetchFailed).toBeUndefined();
+      expect(await partial("codex")).toBe(cached);
+      expect(runCli).toHaveBeenCalledTimes(1);
       const defaultCatalog = createModelCatalog(undefined, {
         isEngineBusy: () => true,
       });
       expect(await defaultCatalog("codex")).toEqual({
         codex: {
+          defaultModel: null,
           models: [{ id: "gpt-5.4", label: "GPT 5.4", efforts: ["medium", "high"] }],
         },
       });

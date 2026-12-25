@@ -593,6 +593,17 @@ function MessageCard(props: {
                 AnyProjects
               </span>
             </Show>
+            <Show when={props.item.role === "assistant" && props.item.model}>
+              {(model) => (
+                <span
+                  data-reply-model
+                  class="min-w-0 truncate font-mono text-[10px] leading-[19px] text-zinc-400"
+                  title={model()}
+                >
+                  {model()}
+                </span>
+              )}
+            </Show>
             <Show when={props.isPendingAck}>
               <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                 {tr("sending…")}

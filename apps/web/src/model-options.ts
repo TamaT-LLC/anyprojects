@@ -7,7 +7,11 @@ import {
 import { ENGINE_META } from "./components/EngineBadge.js";
 import { t as tr } from "./i18n/index.js";
 
-export type LoadModels = (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
+export type LoadModels = (
+  engine: EngineId,
+  threadId?: string,
+  forceRefresh?: boolean,
+) => Promise<ModelCatalog>;
 export interface ModelChoice {
   readonly engine: EngineId;
   readonly model: string | null;
@@ -110,8 +114,18 @@ export function isModelCatalog(value: unknown): value is ModelCatalog {
   for (const key in record) {
     if (!Object.hasOwn(record, key)) continue;
     if (!VALID_ENGINE_IDS.has(key)) return false;
-    const group = record[key] as { models?: unknown; efforts?: unknown } | null | undefined;
+    const group = record[key] as
+      | { models?: unknown; efforts?: unknown; defaultModel?: unknown; fetchFailed?: unknown }
+      | null
+      | undefined;
     if (!group || !Array.isArray(group.models) || group.models.length > 128) return false;
+    if (group.fetchFailed !== undefined && typeof group.fetchFailed !== "boolean") return false;
+    if (
+      group.defaultModel != null &&
+      (typeof group.defaultModel !== "string" ||
+        !/^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i.test(group.defaultModel))
+    )
+      return false;
     if (!validEfforts(group.efforts)) return false;
     const models = group.models as ModelOption[];
     for (let i = 0; i < models.length; i += 1) {
@@ -167,9 +181,43 @@ export function rememberModel(history: readonly ModelChoice[], choice: ModelChoi
   return next;
 }
 
+export function mergeModelCatalog(
+  previous: ModelCatalog,
+  engine: EngineId,
+  response: ModelCatalog,
+): ModelCatalog {
+  const group = response[engine];
+  // 旧サーバーの Claude は空の応答で組み込み候補を使う。
+  if (!group && engine === "claude") return { ...previous, claude: { models: [] } };
+  const prior = previous[engine];
+  if (
+    !group ||
+    (!group.models.length && (group.fetchFailed || (engine !== "claude" && prior?.models.length)))
+  ) {
+    return {
+      ...previous,
+      [engine]: {
+        ...(prior ?? { models: [] }),
+        ...(group?.defaultModel !== undefined ? { defaultModel: group.defaultModel } : {}),
+        fetchFailed: true,
+      },
+    };
+  }
+  return { ...previous, [engine]: group };
+}
+
 export function choicesFor(catalog: ModelCatalog, engine: EngineId) {
   const available = catalog[engine]?.models;
   return available?.length ? available : engine === "claude" ? claudeDefaultModels : [];
+}
+
+export function defaultModelLabel(catalog: ModelCatalog, engine: EngineId) {
+  const id = catalog[engine]?.defaultModel;
+  return id
+    ? tr("Default ({p0})", {
+        p0: choicesFor(catalog, engine).find((m) => m.id === id)?.label ?? id,
+      })
+    : tr("Default (Auto-selected by CLI)");
 }
 
 export function effortName(id: string | null) {
@@ -310,7 +358,9 @@ export function modelRows(
     const key = modelKey(row.engine, pickerId);
     if (keys.has(key)) return;
     if (hasTokens && tokens) {
-      const lowerId = row.id ? row.id.toLowerCase() : "";
+      const lowerId = row.id
+        ? row.id.toLowerCase()
+        : `default 既定 ${catalog[row.engine]?.defaultModel?.toLowerCase() ?? ""}`;
       const lowerLabel = row.label.toLowerCase();
       const text = `${pickerId === row.id ? lowerId : pickerId} ${lowerLabel} ${ENGINE_SEARCH_SUFFIX[row.engine]}`;
       let compact: string | undefined;
@@ -398,7 +448,7 @@ export function modelRows(
   for (let ei = 0; ei < engines.length; ei += 1) {
     const e = engines[ei];
     if (!e) continue;
-    addRaw({ engine: e, id: null, label: `${SHORT_NAMES[e]} default` });
+    addRaw({ engine: e, id: null, label: defaultModelLabel(catalog, e) });
     const selected = current.engine === e ? current.model : e === engine ? remembered : null;
     if (selected) addRaw({ engine: e, id: selected, label: known(e, selected) });
     const choices = choicesFor(catalog, e);

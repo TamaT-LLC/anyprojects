@@ -154,6 +154,7 @@ import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver
 import { engineLaunch } from "./engine-launch.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
+import { resolvedModel } from "./model-catalog.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
@@ -181,6 +182,7 @@ interface SessionHandle {
   readonly binary: BinaryLease | undefined;
   lastContextHygieneHintVersion: number | null;
   lastActiveAt: number;
+  readonly sessionDefaultModel: string | null;
   automaticModel: boolean;
   readonly threadId: string;
   readonly engine: EngineId;
@@ -353,6 +355,8 @@ interface ToolCallMetaEntry {
 }
 
 interface ActiveTurnContext {
+  usageModel?: string | null;
+  readonly completedReplies: { readonly id: string; readonly model: string | null }[];
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -1197,14 +1201,20 @@ export async function applyInitialSessionConfig(
   timeoutMs: number,
   previousModel: string | null = null,
 ) {
-  if (mode === "spawn-arg") return { model: desiredModel, effort };
+  if (mode === "spawn-arg") return { model: desiredModel, effort, automaticDefault: null };
   const model =
     mode === "runtime" ? (desiredModel ?? client.resolveFallbackModelIfUnselected()) : null;
-  if (mode !== "runtime" || (!model && !effort)) return { model: previousModel, effort: null };
+  if (mode !== "runtime" || (!model && !effort))
+    return { model: previousModel, effort: null, automaticDefault: null };
   const result = await client
     .setModelAndEffort({ model, effort, timeoutMs })
     .catch(() => ({ applied: false, requiresRespawn: false }));
-  return resolveAppliedRuntimeConfig(result, model, effort, previousModel, null);
+  const applied = resolveAppliedRuntimeConfig(result, model, effort, null, null);
+  return {
+    ...applied,
+    model: applied.model ?? previousModel,
+    automaticDefault: desiredModel === null ? resolvedModel(applied.model) : null,
+  };
 }
 
 export function resolveAppliedRuntimeConfig(
@@ -2072,6 +2082,7 @@ export class SessionManager {
       engine: session.engine,
       ...options,
       currentModel: session.model ?? options.currentModel,
+      sessionDefaultModel: session.sessionDefaultModel,
     };
   }
 
@@ -5120,6 +5131,7 @@ export class SessionManager {
       pendingSyncElicitationIds: new Set(),
       budgetTimer: null,
       eventChain: Promise.resolve(),
+      completedReplies: [],
       completionPromise: null,
     };
 
@@ -5603,6 +5615,26 @@ export class SessionManager {
 
       if (this.abortedForCrashTest) {
         return;
+      }
+
+      const usageModel = turnCtx.usageModel;
+      const messageIds = usageModel
+        ? turnCtx.completedReplies
+            .filter((reply) => reply.model !== usageModel)
+            .map((reply) => reply.id)
+        : [];
+      if (usageModel && messageIds.length) {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResolveReplyModels",
+            projectId,
+            threadId,
+            turnId,
+            messageIds,
+            model: usageModel,
+          },
+        });
       }
 
       // Coordinator Layer 2 post-turn defense: inspect & auto-revert any dirty edits in coordinator-ro only (never main checkout)
@@ -7110,7 +7142,15 @@ export class SessionManager {
             persistedDbRow = { ...latestDbSession, acpSessionId: loadRes.sessionId };
           }
 
-          const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+          const sessionDefaultModel =
+            desiredModel === null && !persistedDbRow.model
+              ? resolvedModel(client.getModelOptions().currentModel)
+              : null;
+          const {
+            model: appliedModel,
+            effort: appliedEffort,
+            automaticDefault,
+          } = await applyInitialSessionConfig(
             client,
             caps.modelSwitch,
             desiredModel,
@@ -7151,6 +7191,7 @@ export class SessionManager {
                   )));
           return this.registerSessionHandle({
             binary,
+            sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
             automaticModel:
               engine === "antigravity" && desiredModel === null && appliedModel !== null,
             threadId,
@@ -7226,7 +7267,15 @@ export class SessionManager {
                 `Fast fork requires agent to return a child sessionId distinct from ${parentSession.acpSessionId}`,
               );
             }
-            const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+            const sessionDefaultModel =
+              desiredModel === null && !parentSession.model
+                ? resolvedModel(client.getModelOptions().currentModel)
+                : null;
+            const {
+              model: appliedModel,
+              effort: appliedEffort,
+              automaticDefault,
+            } = await applyInitialSessionConfig(
               client,
               caps.modelSwitch,
               desiredModel,
@@ -7255,6 +7304,7 @@ export class SessionManager {
             });
             return this.registerSessionHandle({
               binary,
+              sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
               automaticModel:
                 engine === "antigravity" && desiredModel === null && appliedModel !== null,
               threadId,
@@ -7302,7 +7352,13 @@ export class SessionManager {
       if (engine !== "antigravity" || revision === this.antigravityMcp?.generation)
         this.engineAuth?.record(engine, "session_new");
 
-      const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+      const sessionDefaultModel =
+        desiredModel === null ? resolvedModel(client.getModelOptions().currentModel) : null;
+      const {
+        model: appliedModel,
+        effort: appliedEffort,
+        automaticDefault,
+      } = await applyInitialSessionConfig(
         client,
         caps.modelSwitch,
         desiredModel,
@@ -7359,6 +7415,7 @@ export class SessionManager {
 
       return this.registerSessionHandle({
         binary,
+        sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
         automaticModel: engine === "antigravity" && desiredModel === null && appliedModel !== null,
         threadId,
         engine,
@@ -7497,6 +7554,7 @@ export class SessionManager {
 
   private registerSessionHandle(params: {
     readonly binary: BinaryLease | undefined;
+    readonly sessionDefaultModel: string | null;
     readonly automaticModel: boolean;
     readonly threadId: string;
     readonly engine: EngineId;
@@ -7537,6 +7595,7 @@ export class SessionManager {
       lastContextHygieneHintVersion: null,
       lastActiveAt: this.now(),
       automaticModel: params.automaticModel,
+      sessionDefaultModel: params.sessionDefaultModel,
       threadId,
       engine,
       model,
@@ -7622,6 +7681,13 @@ export class SessionManager {
       return;
     }
     const prev = turnCtx.activeMessage;
+    const session = turnCtx.sessionHandle;
+    const model =
+      prev.role === "assistant"
+        ? (turnCtx.usageModel ??
+          resolvedModel(session?.client.getModelOptions().currentModel) ??
+          resolvedModel(session?.model))
+        : null;
     turnCtx.activeMessage = null;
     await this.commandQueue.enqueue({
       source: "runtime",
@@ -7632,8 +7698,10 @@ export class SessionManager {
         turnId: turnCtx.turnId,
         messageId: prev.messageId,
         text: getActiveMessageText(prev),
+        ...(model ? { model } : {}),
       },
     });
+    if (prev.role === "assistant") turnCtx.completedReplies.push({ id: prev.messageId, model });
     this.journalDb.deleteMessage(prev.messageId);
   }
 
@@ -8289,6 +8357,10 @@ export class SessionManager {
 
       case "TurnEnded": {
         if (event.turnUsage && event.turnUsage.length > 0 && turnCtx) {
+          const models = new Set(
+            event.turnUsage.map((row) => resolvedModel(row.model)).filter(Boolean),
+          );
+          turnCtx.usageModel = models.size === 1 ? ([...models][0] ?? null) : null;
           const session = this.sessions.get(threadId);
           const engine =
             session?.engine ?? this.commandQueue.getState().threads[threadId]?.preferredEngine;

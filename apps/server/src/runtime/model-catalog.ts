@@ -1,16 +1,53 @@
-import { open, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCliUsageCommand } from "@anyprojects/acp-adapters";
-import type { EngineId, ModelCatalog, ModelOption } from "@anyprojects/contracts";
+import type { EngineId, EngineModels, ModelCatalog, ModelOption } from "@anyprojects/contracts";
 import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
 
 const LIMIT = 128;
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i;
 const CONTROL_CHAR_RE = /\p{C}/u;
 const GROK_LINE_RE = /^\s*[-*]\s+(\S+)(?: \(default\))?\s*$/;
-const EMPTY_CATALOG: ModelCatalog = Object.freeze({});
-const EMPTY_CATALOG_PROMISE: Promise<ModelCatalog> = Promise.resolve(EMPTY_CATALOG);
+
+export function resolvedModel(value: unknown): string | null {
+  return typeof value === "string" &&
+    !/^(?:default|auto|none|null)$/i.test(value) &&
+    MODEL_ID_RE.test(value)
+    ? value
+    : null;
+}
+
+export function configuredModel(engine: "codex" | "claude", text: string): string | null {
+  if (engine === "claude") {
+    const settings: unknown = JSON.parse(text);
+    return record(settings) ? resolvedModel(settings["model"]) : null;
+  }
+  // テーブルや複数行文字列の中の model は採用しない。
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("[") || trimmed.includes('"""') || trimmed.includes("'".repeat(3)))
+      break;
+    const match = /^model\s*=\s*(["'])([^"']+)\1\s*(?:#.*)?$/.exec(trimmed);
+    if (match) return resolvedModel(match[2]);
+  }
+  return null;
+}
+
+async function readConfiguredModel(engine: "codex" | "claude") {
+  const path =
+    engine === "codex"
+      ? join(process.env["CODEX_HOME"] || join(homedir(), ".codex"), "config.toml")
+      : join(process.env["CLAUDE_CONFIG_DIR"] || join(homedir(), ".claude"), "settings.json");
+  try {
+    const info = await stat(path);
+    if (!info.isFile() || info.size > 1024 * 1024) return null;
+    return configuredModel(engine, await readFile(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
 
 let cachedCodexFile:
   | {
@@ -163,13 +200,20 @@ function acpEffortIds(raw: unknown): string[] {
 
 export function withSessionModels(
   base: ModelCatalog,
-  session?: { engine: EngineId; models: unknown; efforts: unknown; currentModel?: unknown },
+  session?: {
+    engine: EngineId;
+    models: unknown;
+    efforts: unknown;
+    currentModel?: unknown;
+    sessionDefaultModel?: string | null;
+  },
 ): ModelCatalog {
   if (!session) return base;
   const { engine } = session;
   const models = acpModelOptions(session.models);
   const efforts = acpEffortIds(session.efforts);
-  if (!models.length && !efforts.length) return base;
+  const defaultModel = base[engine]?.defaultModel ?? resolvedModel(session.sessionDefaultModel);
+  if (!models.length && !efforts.length && !defaultModel) return base;
 
   const baseModels = base[engine]?.models;
   const hasCodexCurrentEfforts =
@@ -217,6 +261,8 @@ export function withSessionModels(
     ...base,
     [engine]: {
       models: mergedModels,
+      ...(defaultModel || base[engine]?.defaultModel === null ? { defaultModel } : {}),
+      ...(!mergedModels.length && base[engine]?.fetchFailed ? { fetchFailed: true } : {}),
       ...(efforts.length ? { efforts } : {}),
     },
   };
@@ -289,7 +335,7 @@ async function readCliModels(
   binary?: BinaryLease,
 ) {
   try {
-    if (binary?.source === "unresolved") return [];
+    if (binary?.source === "unresolved") return { models: [], fetchFailed: true };
     binary?.assertCurrent?.();
     if (engine === "codex") {
       const { stdout } = await runCli(
@@ -303,7 +349,7 @@ async function readCliModels(
           sigkillGraceMs: 500,
         },
       );
-      return codexModels(JSON.parse(stdout));
+      return { models: codexModels(JSON.parse(stdout)) };
     }
     const { stdout } = await runCli(
       binary?.commandOverride ?? (engine === "antigravity" ? "agy" : "grok"),
@@ -317,10 +363,18 @@ async function readCliModels(
         sigkillGraceMs: 500,
       },
     );
-    return cliModels(engine, stdout);
+    const models = cliModels(engine, stdout);
+    const defaultModel =
+      engine === "grok"
+        ? resolvedModel(
+            /^\s*Default model:\s*([^\s]+)\s*$/m.exec(stdout)?.[1] ??
+              /^\s*[*-]\s+(\S+)\s+\(default\)\s*$/m.exec(stdout)?.[1],
+          )
+        : null;
+    return { models, defaultModel };
   } catch {
     // CLI がない場合や未ログインでも、他のエンジンの選択を妨げない。
-    return [];
+    return { models: [], fetchFailed: true };
   }
 }
 
@@ -341,63 +395,95 @@ export function createModelCatalog(
   const runCli = options?.runCli ?? execCliUsageCommand;
   const cache = new Map<
     EngineId,
-    { key: string | undefined; expires: number; pending: Promise<ModelCatalog> }
+    { key: string | undefined; expires: number; result: ModelCatalog }
   >();
-  const lastNonEmpty = new Map<EngineId, ModelCatalog>();
-  function lookup(engine: EngineId, binary?: BinaryLease): Promise<ModelCatalog> {
-    if (engine === "claude") return EMPTY_CATALOG_PROMISE;
+  const inflight = new Map<string, Promise<ModelCatalog>>();
+  const generation = new Map<EngineId, string | undefined>();
+  function lookup(
+    engine: EngineId,
+    binary?: BinaryLease,
+    forceRefresh = false,
+  ): Promise<ModelCatalog> {
+    if (engine === "claude")
+      return readConfiguredModel(engine).then((defaultModel) => ({
+        claude: { models: [], defaultModel },
+      }));
     const now = Date.now();
     const cached = cache.get(engine);
     const key = binary?.generationKey;
-    if (cached && cached.key === key && cached.expires > now) return cached.pending;
-    if (cached?.key !== key) lastNonEmpty.delete(engine);
+    const requestKey = JSON.stringify([engine, key]);
+    generation.set(engine, key);
+    const active = inflight.get(requestKey);
+    if (active) return active;
+    if (!forceRefresh && cached && cached.key === key && cached.expires > now)
+      return Promise.resolve(cached.result);
+    const previous = cached?.key === key ? cached?.result : undefined;
+    if (cached) cache.delete(engine);
+    let cacheable = true;
 
-    const pending = (async (): Promise<ModelOption[]> => {
+    const pending = (async (): Promise<EngineModels> => {
       if (load === undefined && engine === "codex") {
         const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
         const cachedModels = await readCodexCacheFile(join(home, "models_cache.json"));
         if (cachedModels.length > 0) {
-          if (!binary) return cachedModels;
+          if (!binary && !forceRefresh) return { models: cachedModels };
           if (isEngineBusy?.(engine)) {
-            if (cache.get(engine)?.key === key) cache.delete(engine);
-            return cachedModels;
+            cacheable = false;
+            return { models: cachedModels };
           }
           // ローカルキャッシュには旧版由来の候補やアカウント固有の候補が混在する。
           const fresh = await readCliModels(engine, runCli, binary);
-          const merged = new Map(fresh.map((model) => [model.id, model]));
+          const merged = new Map(fresh.models.map((model) => [model.id, model]));
           for (const model of cachedModels) if (!merged.has(model.id)) merged.set(model.id, model);
-          return [...merged.values()].slice(0, LIMIT);
+          return { models: [...merged.values()].slice(0, LIMIT) };
         }
       }
       if (isEngineBusy?.(engine)) {
         throw new BusyCliDeferredError();
       }
-      return load ? load(engine) : readCliModels(engine, runCli, binary);
-    })().then(
-      (models) => {
-        const result: ModelCatalog = { [engine]: { models } };
-        if (models.length > 0 && cache.get(engine)?.pending === pending) {
-          lastNonEmpty.set(engine, result);
-        }
-        return result;
-      },
-      (err) => {
-        if (cache.get(engine)?.pending === pending) {
-          cache.delete(engine);
-        }
-        if (err instanceof BusyCliDeferredError) {
-          return lastNonEmpty.get(engine) ?? { [engine]: { models: [] } };
-        }
-        throw err;
-      },
-    );
-    cache.set(engine, { key, expires: now + ttlMs, pending });
+      return load ? { models: await load(engine) } : readCliModels(engine, runCli, binary);
+    })()
+      .then(
+        async (group) => {
+          const result: ModelCatalog = {
+            [engine]:
+              engine === "codex"
+                ? { ...group, defaultModel: await readConfiguredModel(engine) }
+                : group,
+          };
+          if (
+            cacheable &&
+            generation.get(engine) === key &&
+            group.models.length &&
+            !group.fetchFailed
+          ) {
+            cache.set(engine, { key, expires: Date.now() + ttlMs, result });
+          }
+          return result;
+        },
+        async (err) => {
+          if (err instanceof BusyCliDeferredError) {
+            if (previous) {
+              if (generation.get(engine) === key)
+                cache.set(engine, { key, expires: 0, result: previous });
+              return previous;
+            }
+            if (engine === "codex")
+              return { codex: { models: [], defaultModel: await readConfiguredModel(engine) } };
+            return { [engine]: { models: [] } };
+          }
+          throw err;
+        },
+      )
+      .finally(() => inflight.delete(requestKey));
+    inflight.set(requestKey, pending);
     return pending;
   }
-  return (engine: EngineId, binary?: BinaryLease) => {
-    if (!options?.binaryResolver || binary || engine === "claude") return lookup(engine, binary);
+  return (engine: EngineId, binary?: BinaryLease, forceRefresh?: boolean) => {
+    if (!options?.binaryResolver || binary || engine === "claude")
+      return lookup(engine, binary, forceRefresh);
     return options.binaryResolver
       .resolveForSession(engine)
-      .then((lease) => lookup(engine, lease).finally(lease.release));
+      .then((lease) => lookup(engine, lease, forceRefresh).finally(lease.release));
   };
 }

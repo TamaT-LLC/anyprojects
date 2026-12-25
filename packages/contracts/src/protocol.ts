@@ -67,9 +67,15 @@ import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
 export type ProjectionOp =
+  | { readonly op: "message.modelUpdated"; readonly id: string; readonly model: string }
   | { readonly op: "privilegedCommand.upserted"; readonly command: PrivilegedCommandSummary }
   | { readonly op: "message.started"; readonly item: MessageItem }
-  | { readonly op: "message.completed"; readonly id: string; readonly len: number }
+  | {
+      readonly op: "message.completed";
+      readonly model?: string | null;
+      readonly id: string;
+      readonly len: number;
+    }
   | { readonly op: "message.interrupted"; readonly id: string; readonly text: string }
   | { readonly op: "btw.spawned"; readonly chip: BtwChipItem }
   | { readonly op: "btw.updated"; readonly chip: BtwChipItem }
@@ -565,6 +571,7 @@ export type ClientFrame =
     }
   | {
       readonly t: "requestModelCatalog";
+      readonly forceRefresh?: boolean;
       readonly engine: EngineId;
       readonly requestId: string;
       readonly threadId?: string;
