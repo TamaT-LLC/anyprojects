@@ -1919,7 +1919,7 @@ export function createWorkspaceStore(
           state.selectedThreadId === null &&
           (state.projectId === "" || op.thread.projectId === state.projectId)
         ) {
-          setState("selectedThreadId", op.thread.id);
+          setSelectedThread(op.thread.id);
         }
         if (op.thread.status !== "archived" && op.thread.library?.status !== "archived") {
           hydratedArchivedThreadOrder.delete(op.thread.id);
@@ -2671,6 +2671,7 @@ export function createWorkspaceStore(
         "composingChat",
         composing || (snap.projectId === CHAT_SCOPE && !nextSelectedThread),
       );
+      setState("mcpReadiness", reconcile({}));
       setState("selectedThreadId", nextSelectedThread);
       setState("selectedArenaId", nextSelectedArena);
 
@@ -3123,11 +3124,15 @@ export function createWorkspaceStore(
     batch(() => {
       setState("projectId", projectId);
       setState("composingChat", true);
-      setState("selectedThreadId", null);
+      setSelectedThread(null);
       setState("selectedArenaId", null);
     });
   }
 
+  function setSelectedThread(threadId: string | null) {
+    if (state.selectedThreadId !== threadId) setState("mcpReadiness", reconcile({}));
+    setState("selectedThreadId", threadId);
+  }
   function selectThread(threadId: string | null): void {
     selectionVersion++;
     pendingThreadSelection = null;
@@ -3142,7 +3147,7 @@ export function createWorkspaceStore(
     }
     batch(() => {
       setState("composingChat", false);
-      setState("selectedThreadId", threadId);
+      setSelectedThread(threadId);
       setState("selectedArenaId", null);
     });
   }
@@ -3181,7 +3186,7 @@ export function createWorkspaceStore(
       setState("composingChat", false);
       setState("projectId", projectId);
       const nextThread = pickDefaultThreadId(projectId, state.threads, remembered);
-      setState("selectedThreadId", nextThread);
+      setSelectedThread(nextThread);
       setState("selectedArenaId", null);
     });
   }
@@ -3361,6 +3366,7 @@ export function createWorkspaceStore(
         setState("mcpReadiness", reconcile({}));
         return;
       }
+      if (frame.threadId !== state.selectedThreadId) return;
       if (frame.phase === "ready" || frame.phase === "cleared") {
         if (state.mcpReadiness[frame.threadId]?.turnId === frame.turnId)
           setState("mcpReadiness", frame.threadId, undefined);

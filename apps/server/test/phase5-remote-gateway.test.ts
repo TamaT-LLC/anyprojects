@@ -574,6 +574,26 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       headers: { Authorization: `Bearer ${fullToken.token}`, "x-anyprojects-remote": "1" },
     });
     h.clients.push(supClient, fullClient);
+    for (const client of [supClient, fullClient]) {
+      client.send({ t: "subscribe", projectId, liveThreads: [coordThreadId] });
+      await client.waitFor((f) => f.t === "snapshot");
+      h.gateway.broadcastMcpReadiness(projectId, {
+        t: "mcpReadiness",
+        threadId: coordThreadId,
+        turnId: "pending",
+        phase: "timed_out",
+        servers: [],
+        startedAt: 1,
+        timeoutMs: 5000,
+        canContinue: true,
+        canRetry: true,
+      });
+      expect(await client.waitFor((f) => f.t === "mcpReadiness")).toMatchObject({
+        phase: "timed_out",
+        canContinue: false,
+        canRetry: false,
+      });
+    }
     supClient.send({
       t: "command",
       commandId: "sup-arena",

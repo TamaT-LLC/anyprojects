@@ -449,11 +449,22 @@ describe("ACP セッション回収", () => {
       frames.mockRestore();
     }
   });
-  it.each(["continue", "cancel", "preparing", "retry", "empty", "prePrompt", "worker"])(
+  it.each([
+    "continue",
+    "cancel",
+    "preparing",
+    "retry",
+    "empty",
+    "prePrompt",
+    "worker",
+    "inbox",
+    "switch",
+    "model",
+  ])(
     "MCP 初回送信 %s",
     async (scenario) => {
       const { server, queue, prompt } = await setup(
-        scenario === "worker" ? { mcpReadinessTimeoutMs: 50 } : {},
+        ["worker", "inbox"].includes(scenario) ? { mcpReadinessTimeoutMs: 50 } : {},
         "antigravity",
       );
       const client = await TestWsClient.connect(server.wsUrl);
@@ -469,7 +480,7 @@ describe("ACP セッション回収", () => {
       const fetch = vi
         .spyOn(globalThis, "fetch")
         .mockImplementation(async () => new Response(null, { status: 503 }));
-      if (scenario === "preparing" || scenario === "worker")
+      if (scenario === "preparing" || ["worker", "inbox"].includes(scenario))
         fetch.mockImplementation(() => new Promise(() => {}));
       const frames = vi.spyOn(server.wsGateway, "broadcastMcpReadiness");
       const prompts = vi.spyOn(AcpSessionClient.prototype, "prompt");
@@ -500,8 +511,23 @@ describe("ACP セッション回収", () => {
         await server.sessionManager.waitForTurnSettled("coord");
       };
       try {
-        if (scenario === "worker") {
-          await prompt("unattended");
+        if (["worker", "inbox"].includes(scenario)) {
+          if (scenario === "worker") await prompt("unattended");
+          else {
+            await queue.enqueue({
+              source: "runtime",
+              command: {
+                type: "SendPrompt",
+                projectId: "p",
+                threadId: "coord",
+                turnId: "first",
+                userMessageId: "m-first",
+                text: "test",
+                triggerKind: "inbox",
+              },
+            });
+            await complete("first");
+          }
           const timeout = frames.mock.calls.find(([, f]) => f.phase === "timed_out")?.[1];
           expect(timeout).toMatchObject({ timeoutMs: 50, canRetry: false, canContinue: false });
           expect(prompts).toHaveBeenCalledTimes(1);
@@ -532,7 +558,15 @@ describe("ACP セッション回収", () => {
         );
         expect(queue.getState().turns.first?.status).toBe("requested");
         expect(prompts).not.toHaveBeenCalled();
-        if (scenario === "cancel" || scenario === "preparing") await cancel();
+        if (scenario === "switch" || scenario === "model") {
+          await queue.enqueueClientCommand("switch", {
+            type: "SwitchEngine",
+            projectId: "p",
+            threadId: "coord",
+            engine: scenario === "switch" ? "claude" : "antigravity",
+            model: "new-model",
+          });
+        } else if (scenario === "cancel" || scenario === "preparing") await cancel();
         else {
           fetch.mockResolvedValue(new Response());
           client.send({
@@ -548,7 +582,7 @@ describe("ACP セッション回収", () => {
             action: scenario === "retry" ? "retry" : "continue",
           });
         }
-        if (["prePrompt", "cancel", "preparing"].includes(scenario)) {
+        if (["prePrompt", "cancel", "preparing", "switch", "model"].includes(scenario)) {
           await vi.waitFor(() => expect(queue.getState().turns.first?.status).toBe("interrupted"));
           await server.sessionManager.waitForTurnSettled("coord");
           expect(prompts).not.toHaveBeenCalled();

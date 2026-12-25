@@ -2449,8 +2449,9 @@ export class WsGateway {
       client.subscribed &&
       client.projectId === projectId &&
       client.liveThreads.has(frame.threadId) &&
-      this.isClientStillAuthorized(client) &&
-      isClientFrameAllowedForAuthContext(
+      this.isClientStillAuthorized(client)
+    ) {
+      const allowed = isClientFrameAllowedForAuthContext(
         {
           t: "resolveMcpReadiness",
           threadId: frame.threadId,
@@ -2459,9 +2460,12 @@ export class WsGateway {
         },
         client.authContext,
         client.deliveryTransport,
-      )
-    )
-      this.sendFrame(client.ws, frame);
+      );
+      this.sendFrame(
+        client.ws,
+        allowed ? frame : { ...frame, canContinue: false, canRetry: false },
+      );
+    }
   }
   broadcastMcpReadiness(
     projectId: string,

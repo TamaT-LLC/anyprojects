@@ -74,3 +74,35 @@ it.each(["retry", "continue", "cancel", "worker"])("時間切れ時の処理 %s"
   expect(frames.some((f) => f.phase === "ready")).toBe(action === "retry");
   expect(controller.signal.aborted).toBe(action === "cancel");
 });
+it.each([200, 302, 400, 401, 403, 404, 405, 406, 500, 503, "ECONNREFUSED"])(
+  "HEAD 応答 %s で到達性を判定する",
+  async (status) => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const fetch = vi.fn().mockImplementation(async () => {
+      if (typeof status === "string") throw Error(status);
+      return { status, body: { cancel } };
+    });
+    vi.stubGlobal("fetch", fetch);
+    const frames: McpReadiness[] = [];
+    await waitForMcp(
+      [http],
+      ".",
+      "thread",
+      "turn",
+      false,
+      new AbortController().signal,
+      (frame, choose) => {
+        frames.push(frame);
+        choose?.("continue");
+      },
+    );
+    expect(fetch).toHaveBeenCalledWith(
+      expect.any(URL),
+      expect.objectContaining({ method: "HEAD", redirect: "manual" }),
+    );
+    expect(frames.at(-2)?.servers[0]?.state).toBe(
+      typeof status === "number" && status < 500 ? "ready" : "startup_error",
+    );
+    if (typeof status === "number") expect(cancel).toHaveBeenCalledOnce();
+  },
+);

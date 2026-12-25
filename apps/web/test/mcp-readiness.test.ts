@@ -14,6 +14,7 @@ it("スレッド単位で保持し、古い Turn の終了通知で新しい待�
     canRetry: false,
     canContinue: false,
   } as const;
+  store.selectThread("a");
   store.updateMcpReadiness(frame);
   store.updateMcpReadiness({ ...frame, threadId: "b" });
   store.updateMcpReadiness({ ...frame, turnId: "2", phase: "timed_out" });
@@ -21,7 +22,13 @@ it("スレッド単位で保持し、古い Turn の終了通知で新しい待�
   expect(store.state.mcpReadiness.a?.phase).toBe("timed_out");
   store.updateMcpReadiness({ ...frame, turnId: "2", phase: "ready" });
   expect(store.state.mcpReadiness.a).toBeUndefined();
-  expect(store.state.mcpReadiness.b).toEqual({ ...frame, threadId: "b" });
+  expect(store.state.mcpReadiness.b).toBeUndefined();
+  store.updateMcpReadiness(frame);
+  store.selectThread("b");
+  expect(store.state.mcpReadiness.a).toBeUndefined();
+  store.updateMcpReadiness(frame);
+  expect(store.state.mcpReadiness).toEqual({});
+  store.updateMcpReadiness({ ...frame, threadId: "b" });
   store.updateMcpReadiness();
   expect(store.state.mcpReadiness).toEqual({});
 });

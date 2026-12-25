@@ -3506,6 +3506,8 @@ export class SessionManager {
             (existing.client.getModelSwitchMode() === "spawn-arg" ||
               resetsRuntimeOverrides(existing, model, effort));
 
+          if (engineChanged || configChanged)
+            this.activeTurns.get(threadId)?.readinessAbort?.abort();
           if (engineChanged || requiresRespawn) {
             this.sessions.delete(threadId);
             this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
@@ -5073,6 +5075,8 @@ export class SessionManager {
 
   private trackSessionDisposal(handle: SessionHandle): Promise<void> {
     const { threadId } = handle;
+    if (!this.sessions.has(threadId) || this.sessions.get(threadId) === handle)
+      this.activeTurns.get(threadId)?.readinessAbort?.abort();
     const previous = this.disposingSessionByThread.get(threadId);
     const disposal = Promise.allSettled([previous, this.disposeSessionHandle(handle)]).then(() => {
       if (this.disposingSessionByThread.get(threadId) === disposal) {
@@ -5489,7 +5493,8 @@ export class SessionManager {
             cwd,
             threadId,
             turnId,
-            thread.role === "worker",
+            currentTurnRecord?.triggerKind !== "user" ||
+              (thread.role !== "chat" && thread.role !== "coordinator"),
             controller.signal,
             (frame, choose) => this.wsGateway.broadcastMcpReadiness(projectId, frame, choose),
             this.mcpReadinessTimeoutMs,
@@ -5497,10 +5502,34 @@ export class SessionManager {
         } finally {
           delete turnCtx.readinessAbort;
         }
-        if (!controller.signal.aborted) {
-          this.checkedSessions.add(session);
-          this.startupTargets.delete(session.client);
-        } else if (!turnCtx.cancelled && !this.shuttingDown) throw new Error("ACP session closed");
+        if (
+          controller.signal.aborted ||
+          this.sessions.get(threadId) !== session ||
+          session.client.isClosed()
+        ) {
+          if (
+            !turnCtx.cancelled &&
+            !this.shuttingDown &&
+            this.commandQueue.getState().turns[turnId]?.status === "requested"
+          ) {
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "InterruptTurn",
+                projectId,
+                threadId,
+                turnId,
+                reason: "cancelled",
+                inflightMessages: [],
+              },
+            });
+          }
+          this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+          return;
+        }
+
+        this.checkedSessions.add(session);
+        this.startupTargets.delete(session.client);
       }
       turnCtx.sessionHandle = session;
       dispatchedEngine = session.engine;

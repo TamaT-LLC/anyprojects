@@ -1,4 +1,8 @@
-import type { McpReadiness } from "@anyprojects/contracts";
+import {
+  isClientFrameAllowedForAuthContext,
+  type McpReadiness,
+  type RemoteAuthContext,
+} from "@anyprojects/contracts";
 import { For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 
@@ -11,9 +15,23 @@ const labels = {
 } as const;
 export function McpReadinessBanner(props: {
   frame: McpReadiness;
+  auth: RemoteAuthContext | undefined;
+  e2ee: boolean;
   resolve: (action: "retry" | "continue") => void;
   cancel: () => void;
 }) {
+  const allowed = () =>
+    props.auth &&
+    isClientFrameAllowedForAuthContext(
+      {
+        t: "resolveMcpReadiness",
+        threadId: props.frame.threadId,
+        turnId: props.frame.turnId,
+        action: "retry",
+      },
+      props.auth,
+      props.auth.mode === "local" ? "local" : props.e2ee ? "e2ee" : "direct_remote",
+    );
   return (
     <section
       data-mcp-readiness={props.frame.phase}
@@ -47,7 +65,7 @@ export function McpReadinessBanner(props: {
           )}
         </For>
       </ul>
-      <Show when={props.frame.phase === "timed_out" && props.frame.canContinue}>
+      <Show when={props.frame.phase === "timed_out" && props.frame.canContinue && allowed()}>
         <div class="mt-2 flex flex-wrap gap-2">
           <button
             type="button"

@@ -3114,6 +3114,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
           >
             {(frame) => (
               <McpReadinessBanner
+                auth={props.authContext}
+                e2ee={effectiveDeliveryMode() === "e2ee_chunk"}
                 frame={frame()}
                 resolve={(action) =>
                   props.onResolveMcpReadiness?.(frame().threadId, frame().turnId, action)

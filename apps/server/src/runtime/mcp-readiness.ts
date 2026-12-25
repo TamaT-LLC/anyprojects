@@ -51,9 +51,10 @@ async function probe(
   if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password)
     return { ...result, state: "startup_error", detailCode: "invalid_endpoint" };
   try {
-    const response = await fetch(url, { method: "HEAD", redirect: "error", signal });
-    if (response.ok) return { ...result, state: "ready" };
-    if ([401, 403, 405].includes(response.status)) return { ...result, state: "unknown" };
+    const response = await fetch(url, { method: "HEAD", redirect: "manual", signal });
+    void response.body?.cancel().catch(() => undefined);
+    // HEAD の許可や認証成功は不要。リダイレクト先には接続しない。
+    if (response.status < 500) return { ...result, state: "ready" };
   } catch {
     /* 接続先や例外は公開しない */
   }
@@ -67,7 +68,7 @@ export async function waitForMcp(
   cwd: string,
   threadId: string,
   turnId: string,
-  worker: boolean,
+  unattended: boolean,
   cancel: AbortSignal,
   publish: Publish,
   timeoutMs = 5000,
@@ -124,8 +125,8 @@ export async function waitForMcp(
         send("ready");
         return;
       }
-      if (worker) {
-        console.warn("Worker: MCP startup incomplete, continuing with available tools");
+      if (unattended) {
+        console.warn("MCP startup incomplete, continuing with available tools");
         send("timed_out");
         return;
       }
