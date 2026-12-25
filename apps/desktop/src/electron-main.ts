@@ -21,6 +21,7 @@ import type { NativeNotificationSpec, NotificationHost } from "./notifications.j
 import { HTML_FRAME_GUARD_ARG, sandboxDisabledByEnv } from "./preload.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
 import { type ElectronNativeImageFactoryLike, loadTrayNativeImage } from "./tray-icon.js";
+import { createUpdateLogger } from "./update-logger.js";
 
 /**
  * Thin Electron runtime entry. `electron` is loaded dynamically so this workspace typechecks,
@@ -383,6 +384,8 @@ export async function main(): Promise<void> {
   const appPath = electron.app.getAppPath();
   const env = process.env;
   const root = bundleRoot(process.execPath);
+  const dataDir = defaultAppDataDir(homedir());
+  const updateLogger = createUpdateLogger(dataDir);
   let auto: AutoUpdater | undefined;
   if (
     root &&
@@ -394,12 +397,14 @@ export async function main(): Promise<void> {
     try {
       auto = new AutoUpdater({
         root,
-        dataDir: defaultAppDataDir(homedir()),
+        dataDir,
+        updateLogger,
         boot: await readBuild(root),
         repo: env["ANYPROJECTS_UPDATE_REPO"] ?? "TamaT-LLC/anyprojects",
         arch: process.arch,
       });
     } catch (error) {
+      updateLogger("initialization-failed", { root, error });
       consoleLogger.warn(String(error));
     }
   }
@@ -411,6 +416,8 @@ export async function main(): Promise<void> {
         : Number.parseInt(rawHiddenUnloadMs, 10)
       : undefined;
   const { shell } = createAnyProjectsDesktopShell({
+    dataDir,
+    updateLogger,
     host: {
       ...createElectronHost(electron),
       ...(process.platform === "linux" ? { trayAvailable: hasLinuxTray } : {}),

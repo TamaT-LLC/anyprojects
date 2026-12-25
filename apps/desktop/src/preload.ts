@@ -6,16 +6,12 @@ import type {
   DesktopHostMutationResult,
   DesktopHostsSnapshot,
   DesktopNavigateRequest,
-  UpdateDetails as SharedUpdateDetails,
-  DesktopUpdateStatus as SharedUpdateStatus,
+  DesktopUpdateStatus,
   UiLocalePreference,
   UpsertDesktopHostInput,
 } from "@anyprojects/contracts";
 
-// 手動更新の案内は Desktop のみで生成し、デーモンのプロトコルには載せない。
-export type ManualUpdate = "apt" | "readonly" | "signature";
-export type UpdateDetails = SharedUpdateDetails & { readonly manualUpdate?: ManualUpdate };
-export type DesktopUpdateStatus = SharedUpdateStatus & UpdateDetails;
+export type { DesktopUpdateStatus, ManualUpdate, UpdateDetails } from "@anyprojects/contracts";
 
 /**
  * Typed renderer bridge (Electron preload). This module must stay free of Node-only imports: it

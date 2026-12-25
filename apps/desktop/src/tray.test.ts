@@ -41,6 +41,19 @@ describe("buildTrayPresentation", () => {
       statusLabels(menu).some((label) => label.includes("v2.0.0") && label.includes("apt")),
     ).toBe(true);
   });
+  it.each(["ja", "en"] as const)("App Translocation は移動先だけを案内する (%s)", (locale) => {
+    const { menu } = buildTrayPresentation(
+      {
+        ...online(),
+        update: { kind: "available", version: "2.0.0", manualUpdate: "translocated" },
+      },
+      locale,
+    );
+    expect(action(menu, "drain_and_update")).toBeUndefined();
+    expect(statusLabels(menu).join(" ")).toContain(
+      locale === "ja" ? "/Applications に移動" : "Move AnyProjects.app to /Applications",
+    );
+  });
   it("offers local build actions and shows the idle preference", () => {
     const { menu } = buildTrayPresentation({
       ...online(),

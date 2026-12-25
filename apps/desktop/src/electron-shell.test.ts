@@ -368,6 +368,7 @@ function createHarness(
     shell,
     host,
     control,
+    updater,
     windows,
     dockBadges,
     trayRenders,
@@ -599,6 +600,91 @@ describe("AnyProjectsDesktopShell", () => {
     }
   });
 
+  function updateHarness() {
+    const auto = new AutoUpdater({
+      root: "/unused",
+      dataDir: "/unused",
+      platform: "darwin",
+      repo: "test/repo",
+      arch: "arm64",
+      boot: { version: "1.0.0", buildId: "old" },
+    });
+    vi.spyOn(auto, "initialize").mockResolvedValue(undefined);
+    return { ...createHarness({ auto }), auto };
+  }
+
+  it("検証中に手動更新に変わった場合は案内に戻し再実行を禁止する", async () => {
+    const h = updateHarness();
+    try {
+      await h.shell.start();
+      h.shell.setAvailableUpdate("2.0.0");
+      vi.spyOn(h.updater, "runUpdate").mockImplementation(async (version) => {
+        h.shell.handleUpdateProgress({ stage: "validating", version });
+        vi.spyOn(h.auto, "manualGuidance", "get").mockReturnValue("Move to /Applications");
+        vi.spyOn(h.auto, "details", "get").mockReturnValue({
+          ...h.auto.details,
+          manualUpdate: "translocated",
+        });
+        return {
+          outcome: "failed",
+          stage: "validating",
+          message: "Move to /Applications",
+          rolledBack: false,
+          daemonRecovered: true,
+        };
+      });
+      await h.shell.runUpdate();
+      expect(h.shell.statusPayload.update).toMatchObject({
+        kind: "available",
+        manualUpdate: "translocated",
+        error: null,
+      });
+      expect(await h.shell.runUpdate()).toBeNull();
+      expect(h.updater.runUpdate).toHaveBeenCalledOnce();
+    } finally {
+      await h.shell.dispose();
+    }
+  });
+
+  it.each([
+    "drain_timeout",
+    "user_cancelled",
+    "drain_cancelled_externally",
+    "no_longer_idle",
+  ] as const)("再試行時は前回のエラーを消し、時間切れだけを表示する (%s)", async (reason) => {
+    const h = updateHarness();
+    try {
+      await h.shell.start();
+      h.auto.failed("previous");
+      h.shell.setAvailableUpdate("2.0.0");
+      vi.spyOn(h.updater, "runUpdate").mockImplementation(async (version) => {
+        h.shell.handleUpdateProgress({ stage: "draining", version });
+        expect(h.shell.statusPayload.update.error).toBeNull();
+        return { outcome: "cancelled", reason, status: null };
+      });
+      await h.shell.runUpdate();
+      expect(h.shell.statusPayload.update.error).toEqual(
+        reason === "drain_timeout" ? expect.stringContaining("in time") : null,
+      );
+    } finally {
+      await h.shell.dispose();
+    }
+  });
+
+  it("更新中の起動とローカル再接続を見送る", async () => {
+    const h = createHarness();
+    try {
+      await h.shell.start();
+      h.daemonCalls.length = 0;
+      vi.spyOn(h.updater, "busy", "get").mockReturnValue(true);
+      expect(await h.shell.ensureDaemon()).toBe(false);
+      expect((await h.shell.reconnectHost("local")).ok).toBe(false);
+      expect(h.daemonCalls).toEqual([]);
+    } finally {
+      await h.shell.dispose();
+    }
+  });
+
   it("apt 更新の定期確認は案内だけを出し、インストール操作でもドレインしない", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "ap-deb-"));
     const dir = path.join(root, "resources/app");
@@ -690,6 +776,8 @@ describe("AnyProjectsDesktopShell", () => {
         root,
       ]);
       expect(h.host.app.relaunch).toHaveBeenCalledOnce();
+      if (process.platform === "darwin")
+        expect(h.host.app.relaunch).toHaveBeenCalledWith({ execPath: process.execPath, args: [] });
       expect(h.getQuitCount()).toBe(1);
     } finally {
       await h.shell.dispose();

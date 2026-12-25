@@ -7,6 +7,7 @@ import {
   AutoUpdater,
   bundleRoot,
   compareSemver,
+  isMacAppTranslocated,
   readBuild,
   systemIO,
   verifyReleaseSignature,
@@ -33,7 +34,11 @@ async function bundle(root: string, build = boot) {
 async function fixture(mode = "public") {
   const dataDir = await fs.mkdtemp(path.join(tmpdir(), "ap-update-"));
   dirs.push(dataDir);
-  const root = path.join(dataDir, "AnyProjects.app");
+  const root = path.join(
+    dataDir,
+    mode === "translocated" ? "AppTranslocation/ABCD-1234/d" : "",
+    "AnyProjects.app",
+  );
   await bundle(root);
   const zip = "AnyProjects-2.0.0-darwin-arm64.zip";
   const sums = "SHA256SUMS.txt";
@@ -75,7 +80,7 @@ async function fixture(mode = "public") {
     repo: "test/repo",
     arch: "arm64",
   };
-  const io = { ...systemIO, run, fetch };
+  const io = { ...systemIO, fs: { ...fs }, run, fetch };
   const auto = new AutoUpdater(opts, io);
   const check = (status = makeStatus({ buildId: boot.buildId })) =>
     auto.check(
@@ -88,6 +93,85 @@ async function fixture(mode = "public") {
 }
 type fetchGlobal = typeof globalThis.fetch;
 describe("desktop updates", () => {
+  it("App Translocation の実パスと似たディレクトリ名を区別する", () => {
+    const base = "/private/var/folders/xy/zzz/T/AppTranslocation/ABCD-1234";
+    expect(isMacAppTranslocated(`${base}/d/AnyProjects.app`)).toBe(true);
+    expect(isMacAppTranslocated(`${base}/downloads/AnyProjects.app`)).toBe(false);
+  });
+
+  it("App Translocation では書込確認や ZIP 取得の前に移動を案内する", async () => {
+    const { check, auto, fetch, io } = await fixture("translocated");
+    const access = vi.spyOn(io.fs, "access");
+    await check();
+    expect(auto.details.manualUpdate).toBe("translocated");
+    expect(auto.manualGuidance).toContain("/Applications");
+    expect(access).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["parent", "app"])(
+    "macOS の書込不可 (%s) は ZIP 取得前に手動更新にする",
+    async (target) => {
+      const { check, auto, io, root, fetch } = await fixture();
+      const denied = target === "parent" ? path.dirname(root) : root;
+      const access = vi.spyOn(io.fs, "access").mockImplementation(async (file) => {
+        if (file === denied) throw new Error("EROFS");
+      });
+      await check();
+      expect(auto.details.manualUpdate).toBe("readonly");
+      expect(auto.manualGuidance).not.toContain("apt");
+      expect(access).toHaveBeenLastCalledWith(denied, fs.constants.W_OK);
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("検証時に書込不可になったら古いステージを破棄し案内だけを残す", async () => {
+    const { check, auto, io, opts } = await fixture();
+    await check();
+    vi.spyOn(io.fs, "access").mockRejectedValueOnce(new Error("EROFS"));
+    await expect(auto.validate(next.version)).rejects.toThrow(/read-only/i);
+    auto.failed("EROFS");
+    expect(auto.details).toMatchObject({ manualUpdate: "readonly", error: null });
+    expect(auto.version).toBe(next.version);
+    expect(await fs.readdir(path.join(opts.dataDir, "updates", next.version))).toEqual([]);
+  });
+
+  it("アプリの rename 拒否は手動更新に切り替えない", async () => {
+    const { check, auto, io } = await fixture();
+    await check();
+    vi.spyOn(io.fs, "rename").mockRejectedValueOnce(
+      Object.assign(new Error("EPERM"), { code: "EPERM" }),
+    );
+    await expect(auto.apply(next.version)).rejects.toThrow("EPERM");
+    auto.failed("EPERM");
+    expect(auto.details).toMatchObject({ source: "github_release", error: "EPERM" });
+    expect(auto.manualGuidance).toBeNull();
+  });
+
+  it("復元失敗時は退避版とステージを保護して再インストールを案内する", async () => {
+    const { check, auto, io, root } = await fixture();
+    await check();
+    await auto.apply(next.version);
+    vi.spyOn(io.fs, "rename").mockRejectedValueOnce(new Error("restore failed"));
+    await expect(auto.rollback()).rejects.toThrow("restore failed");
+    auto.failed("restore failed");
+    await check();
+    expect(auto.details).toMatchObject({ source: "github_release", error: "restore failed" });
+    await expect(auto.validate(next.version)).rejects.toThrow(/rollback failed.*reinstall/i);
+    expect(auto.canRestartAfterFailure).toBe(false);
+    expect(await readBuild(`${root}.rollback`, systemIO, "darwin")).toEqual(boot);
+  });
+
+  it("ステージ削除に失敗しても完了済みの更新を復元中と扱わない", async () => {
+    const { check, auto, io, root } = await fixture();
+    await check();
+    await auto.apply(next.version);
+    vi.spyOn(io.fs, "rm").mockRejectedValueOnce(new Error("cleanup"));
+    await expect(auto.completed()).rejects.toThrow("cleanup");
+    expect(auto.canRestartAfterFailure).toBe(true);
+    expect(await readBuild(`${root}.rollback`, systemIO, "darwin")).toEqual(boot);
+  });
+
   it("orders SemVer including numeric prerelease identifiers", () => {
     for (const [a, b, expected] of [
       ["v1.10.0", "1.9.0", 1],
@@ -130,7 +214,7 @@ describe("desktop updates", () => {
     expect(auto.details).toMatchObject({ source: "local_bundle", buildId: "old" });
   });
   it.each(["public", "private"])("stages %s release without restarting", async (mode) => {
-    const { auto, check, root, run } = await fixture(mode);
+    const { auto, check, root, run, opts, io } = await fixture(mode);
     expect(await check()).toBe(false);
     expect(auto.details.source).toBe("github_release");
     expect(run.mock.calls.filter(([file]) => file === "gh")).toHaveLength(
@@ -141,6 +225,11 @@ describe("desktop updates", () => {
     expect(await readBuild(root, systemIO, "darwin")).toEqual(next);
     expect(await readBuild(`${root}.rollback`, systemIO, "darwin")).toEqual(boot);
     await auto.completed();
+    expect(auto.canRestartAfterFailure).toBe(true);
+    expect(await fs.readdir(path.join(opts.dataDir, "updates", next.version))).toEqual([]);
+    expect(await readBuild(`${root}.rollback`, systemIO, "darwin")).toEqual(boot);
+    const fresh = new AutoUpdater({ ...opts, boot: next }, io);
+    await fresh.initialize();
     await expect(fs.stat(`${root}.rollback`)).rejects.toThrow();
   });
   it.each([

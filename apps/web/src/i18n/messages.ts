@@ -73,8 +73,18 @@ export const en = {
   "Failed to disconnect.": "Failed to disconnect.",
   "AnyProjects v{p0} is available. Update with apt or install the new .deb.":
     "AnyProjects v{p0} is available. Update with apt or install the new .deb.",
-  "AnyProjects v{p0} is available. This installation is read-only. Update manually.":
-    "AnyProjects v{p0} is available. This installation is read-only. Update manually.",
+  "AnyProjects v{p0} is available. Move AnyProjects.app to /Applications and reopen it to update.":
+    "AnyProjects v{p0} is available. Move AnyProjects.app to /Applications and reopen it to update.",
+  "AnyProjects v{p0} is available. This location is read-only. Install the new version in a writable folder.":
+    "AnyProjects v{p0} is available. This location is read-only. Install the new version in a writable folder.",
+  "Last update error: {p0}": "Last update error: {p0}",
+  "Active turns did not finish in time. The update was cancelled.":
+    "Active turns did not finish in time. The update was cancelled.",
+  "Previous update rollback failed. Reinstall AnyProjects manually.":
+    "Previous update rollback failed. Reinstall AnyProjects manually.",
+  "Could not start the update.": "Could not start the update.",
+  "no update available": "no update available",
+  "a drain is already in progress": "a drain is already in progress",
   "AnyProjects v{p0} is available. The signature could not be verified. Download and verify the release manually.":
     "AnyProjects v{p0} is available. The signature could not be verified. Download and verify the release manually.",
   "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.":
@@ -2335,8 +2345,18 @@ export const ja = {
   "Failed to disconnect.": "切断できませんでした。",
   "AnyProjects v{p0} is available. Update with apt or install the new .deb.":
     "AnyProjects v{p0} を利用できます。apt で更新するか、新しい .deb をインストールしてください。",
-  "AnyProjects v{p0} is available. This installation is read-only. Update manually.":
-    "AnyProjects v{p0} を利用できます。インストール先が読み取り専用のため、手動で更新してください。",
+  "AnyProjects v{p0} is available. Move AnyProjects.app to /Applications and reopen it to update.":
+    "AnyProjects v{p0} を利用できます。AnyProjects.app を /Applications に移動して開き直してください。",
+  "AnyProjects v{p0} is available. This location is read-only. Install the new version in a writable folder.":
+    "AnyProjects v{p0} を利用できます。現在の場所は読み取り専用です。書き込み可能なフォルダに新版をインストールしてください。",
+  "Last update error: {p0}": "直近の更新エラー: {p0}",
+  "Active turns did not finish in time. The update was cancelled.":
+    "実行中のターンが時間内に完了しなかったため、更新を取り消しました。",
+  "Previous update rollback failed. Reinstall AnyProjects manually.":
+    "前回の更新で元のバージョンに戻せませんでした。AnyProjects を手動で再インストールしてください。",
+  "Could not start the update.": "更新を開始できませんでした。",
+  "no update available": "適用できる更新がありません。",
+  "a drain is already in progress": "すでに処理の完了を待っています。",
   "AnyProjects v{p0} is available. The signature could not be verified. Download and verify the release manually.":
     "AnyProjects v{p0} を利用できます。署名を検証できないため、手動でダウンロードして配布物を検証してください。",
   "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.":

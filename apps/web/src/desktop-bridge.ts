@@ -73,7 +73,7 @@ interface UpdateBridge {
   onStatus(handler: (value: { update: DesktopUpdateStatus }) => void): () => void;
   checkForUpdates(): Promise<unknown>;
   setAutoApplyLocalBuilds(enabled: boolean): Promise<unknown>;
-  drainAndInstallUpdate(): Promise<unknown>;
+  drainAndInstallUpdate(): Promise<{ readonly ok: boolean; readonly message?: string }>;
 }
 export function getUpdateBridge() {
   const api =

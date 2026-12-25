@@ -5,10 +5,11 @@ import type {
   ForceInterruptParams,
   ShutdownParams,
 } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ControlClientError, type NotificationSubscription } from "./control-client.js";
 import type { LaunchdServiceInfo } from "./launchd.js";
 import { makeStatus } from "./test-fixtures.js";
+import type { UpdateLogger } from "./update-logger.js";
 import {
   createLaunchdServiceController,
   type DaemonServiceController,
@@ -148,7 +149,8 @@ function createScenario(
 
 describe("DrainSafeUpdateCoordinator", () => {
   it("waits for in-flight turns to finish, then shuts down, swaps and restarts", async () => {
-    const { daemon, coordinator, applied, progress } = createScenario();
+    const updateLogger = vi.fn<UpdateLogger>();
+    const { daemon, coordinator, applied, progress } = createScenario({ updateLogger });
     let polls = 0;
     daemon.onStatusPoll = () => {
       polls += 1;
@@ -168,6 +170,18 @@ describe("DrainSafeUpdateCoordinator", () => {
       expect.arrayContaining(["draining", "shutting_down", "applying", "restarting", "verifying"]),
     );
     expect(progress.at(-1)?.stage).toBe("idle");
+    const logged = updateLogger.mock.calls.map(([, fields]) => fields);
+    expect(logged.flatMap((fields) => (fields?.stage ? [fields.stage] : []))).toEqual([
+      "draining",
+      "shutting_down",
+      "applying",
+      "restarting",
+      "verifying",
+      "idle",
+    ]);
+    expect(logged).toContainEqual(expect.objectContaining({ oldPid: 4242 }));
+    expect(logged).toContainEqual(expect.objectContaining({ newPid: 4242 }));
+    expect(logged.some((fields) => fields && "status" in fields)).toBe(false);
     expect(coordinator.busy).toBe(false);
   });
 
@@ -262,6 +276,29 @@ describe("DrainSafeUpdateCoordinator", () => {
     const result = await coordinator.runUpdate("2.0.0");
     expect(result).toMatchObject({ outcome: "cancelled", reason: "drain_cancelled_externally" });
     expect(daemon.calls).not.toContain("shutdown");
+  });
+
+  it.each(["apply", "restart"])("復元例外と %s の原因を両方残す", async (stage) => {
+    const { daemon, coordinator } = createScenario({
+      ...(stage === "apply"
+        ? {
+            applyUpdate: async () => {
+              throw new Error("rename refused");
+            },
+          }
+        : { requireVersionMatch: true, installedVersion: "1.0.0", healthTimeoutMs: 0 }),
+      rollbackUpdate: async () => {
+        throw new Error("restore refused");
+      },
+      canRestartAfterFailure: () => false,
+    });
+    daemon.activeTurnCount = 0;
+    expect(await coordinator.runUpdate("2.0.0")).toMatchObject({
+      outcome: "failed",
+      rolledBack: false,
+      daemonRecovered: false,
+      message: expect.stringMatching(/(rename refused|expected v2.0.0).*restore refused/),
+    });
   });
 
   it("rolls back and recovers the old daemon when applyUpdate fails", async () => {
@@ -516,6 +553,25 @@ describe("DrainSafeUpdateCoordinator", () => {
 });
 
 describe("createLaunchdServiceController", () => {
+  it("launchd が停止を示しても旧 pid が生存する間は待つ", async () => {
+    const info = { loaded: true, running: false, pid: 42, state: "exiting", lastExitCode: null };
+    const checked: number[] = [];
+    const controller = createLaunchdServiceController({
+      manager: { print: async () => info, reinstall: async () => info },
+      buildConfig: async () => {
+        throw new Error("unused");
+      },
+      isProcessAlive: (pid) => {
+        checked.push(pid);
+        return checked.length < 3;
+      },
+      pollIntervalMs: 1,
+    });
+    expect(await controller.waitForExit(0, 42)).toBe(false);
+    expect(await controller.waitForExit(500, 42)).toBe(true);
+    expect(await controller.waitForExit(0)).toBe(true);
+    expect(checked).toEqual([42, 42, 42]);
+  });
   it("polls launchctl print until the daemon exits and reinstalls on restart", async () => {
     const infos: LaunchdServiceInfo[] = [
       { loaded: true, running: true, pid: 1, state: "running", lastExitCode: null },

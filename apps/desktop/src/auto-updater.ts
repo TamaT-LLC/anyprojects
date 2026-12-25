@@ -8,6 +8,7 @@ import type { DaemonStatusSnapshot } from "@anyprojects/contracts";
 import { currentRuntime, restoreRuntime, runtimeShim, stageRuntime } from "./linux-runtime.js";
 import { resolveLoginShellPath } from "./login-shell.js";
 import type { DesktopActionResult, ManualUpdate, UpdateDetails } from "./preload.js";
+import type { UpdateLogger } from "./update-logger.js";
 import { compareSemver, semver } from "./version.js";
 import { restoreWindowsRuntime, stageWindowsRuntime } from "./windows-runtime.js";
 
@@ -151,6 +152,7 @@ async function extractWindows(io: IO, archive: string, dir: string) {
 const pinnedPublicKeys: Readonly<Record<string, string>> = {};
 const revokedKeyIds: ReadonlySet<string> = new Set();
 interface Options {
+  updateLogger?: UpdateLogger;
   installKind?: InstallKind;
   pinnedPublicKeys?: Readonly<Record<string, string>>;
   revokedKeyIds?: ReadonlySet<string>;
@@ -164,7 +166,8 @@ interface Options {
 }
 const guidance = {
   apt: "Managed by apt. Use apt or install the latest .deb manually.",
-  readonly: "Read-only installation. Update manually with apt or a downloaded package.",
+  translocated: "Move AnyProjects.app to /Applications and reopen it to update.",
+  readonly: "Read-only installation. Install the latest version manually in a writable location.",
   signature: "Release signature unavailable or invalid. Download and verify the release manually.",
 } satisfies Record<ManualUpdate, string>;
 class ReleaseSignatureError extends Error {
@@ -230,19 +233,25 @@ async function checksum(opts: Options, io: IO, dir: string, asset: string, versi
   if (!expected) throw new Error("SHA256 mismatch");
   return expected;
 }
+export function isMacAppTranslocated(root: string) {
+  return /\/AppTranslocation\/[^/]+\/d(?:\/|$)/.test(root);
+}
+
 async function manualUpdateReason(opts: Options, io: IO): Promise<ManualUpdate | undefined> {
   if (opts.platform === "win32")
     return Object.keys(opts.pinnedPublicKeys ?? pinnedPublicKeys).length ? undefined : "signature";
-  if (opts.platform !== "linux") return;
+  if (opts.platform === "darwin" && isMacAppTranslocated(opts.root)) return "translocated";
   if (opts.installKind === "deb") return "apt";
-  const target = opts.appImagePath ?? opts.root;
+  const target = opts.platform === "linux" ? (opts.appImagePath ?? opts.root) : opts.root;
   try {
     await io.fs.access(path.dirname(target), fs.constants.W_OK);
     await io.fs.access(target, fs.constants.W_OK);
-  } catch {
+  } catch (error) {
+    opts.updateLogger?.("access", { error, root: opts.root });
     return "readonly";
   }
-  if (!Object.keys(opts.pinnedPublicKeys ?? pinnedPublicKeys).length) return "signature";
+  if (opts.platform === "linux" && !Object.keys(opts.pinnedPublicKeys ?? pinnedPublicKeys).length)
+    return "signature";
 }
 const remove = { recursive: true, force: true };
 const authFailure = (status: number) => [401, 403, 404].includes(status);
@@ -528,9 +537,17 @@ export class AutoUpdater {
     if (!latest.isDirectory() || latest.ino !== stat.ino || latest.dev !== stat.dev)
       throw new Error("Rollback path changed");
     await this.io.fs.rm(backup, remove);
+    this.opts.updateLogger?.("rollback-cleaned", { buildId: boot.buildId });
   }
   windowsExecutable?: string;
   async initialize() {
+    const { root, boot, updateLogger } = this.opts;
+    updateLogger?.("initialize", {
+      root,
+      translocated: this.platform === "darwin" && isMacAppTranslocated(root),
+      fromVersion: boot.version,
+      fromBuildId: boot.buildId,
+    });
     if (this.platform === "win32") {
       const active = await stageWindowsRuntime(this.opts.dataDir, this.opts.root);
       if (active.buildId !== this.opts.boot.buildId)
@@ -539,6 +556,7 @@ export class AutoUpdater {
     try {
       await this.cleanStaleRollback();
     } catch (error) {
+      updateLogger?.("rollback-cleanup-failed", { error });
       this.error = String(error);
     }
     try {
@@ -547,6 +565,7 @@ export class AutoUpdater {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
         this.enabled = false;
+        updateLogger?.("settings-failed", { error: e });
         this.error = String(e);
       }
     }
@@ -594,13 +613,21 @@ export class AutoUpdater {
     manual: boolean,
     changed: () => void,
   ) {
-    if (this.checking) return false;
+    // 復元に失敗した世代をローカル更新と誤認して、復旧用ステージや原因を消さない。
+    if (this.checking || this.backup) return false;
     const capture = (): AutoUpdaterSnapshot => ({ version: this.version, details: this.details });
     let lastNotified = capture();
     const notifyIfChanged = (): void => {
       const current = capture();
       if (!isSameAutoUpdaterSnapshot(lastNotified, current)) {
         lastNotified = current;
+        if (!current.details.checking && current.version)
+          this.opts.updateLogger?.("candidate", {
+            version: current.version,
+            buildId: current.details.buildId,
+            source: this.candidate?.source,
+            outcome: current.details.manualUpdate,
+          });
         changed();
       }
     };
@@ -660,6 +687,7 @@ export class AutoUpdater {
       return false;
     } catch (e) {
       this.idleBuild = null;
+      this.opts.updateLogger?.("check-failed", { error: e });
       if (manual || this.platform !== "darwin") this.error = String(e);
       throw e;
     } finally {
@@ -680,7 +708,9 @@ export class AutoUpdater {
   async validate(version: string) {
     const c = this.candidate;
     const { root, boot } = this.opts;
-    if (!c || c.version !== version || this.backup) throw new Error("Update unavailable");
+    if (this.backup)
+      throw new Error("Previous update rollback failed. Reinstall AnyProjects manually.");
+    if (!c || c.version !== version) throw new Error("Update unavailable");
     const disk = await readBuild(root, this.io, this.platform);
     if (c.source === "manual") throw new Error(guidance[c.reason]);
     if (c.source === "local_bundle") {
@@ -690,7 +720,16 @@ export class AutoUpdater {
       return;
     }
     const reason = await manualUpdateReason(this.opts, this.io);
-    if (reason) throw new Error(guidance[reason]);
+    if (reason) {
+      if (!this.backup) {
+        this.candidate = { source: "manual", version, reason };
+        this.opts.updateLogger?.("manual", { version, source: "manual", outcome: reason });
+        await this.io.fs
+          .rm(c.dir, remove)
+          .catch((error) => this.opts.updateLogger?.("cleanup-failed", { error }));
+      }
+      throw new Error(guidance[reason]);
+    }
     if (disk.buildId !== boot.buildId) throw new Error("Installed build changed");
     await verifyApp(this.io, c.app, this.platform, root);
     if ((await readBuild(c.app, this.io, this.platform)).buildId !== c.buildId)
@@ -714,7 +753,7 @@ export class AutoUpdater {
         (await archiveDigest(this.io, c.archive)) !== c.expected
       )
         throw new Error("SHA256 mismatch");
-    } else await this.io.fs.access(path.dirname(root), fs.constants.W_OK);
+    }
     await this.cleanStaleRollback();
   }
   async apply(version: string) {
@@ -828,11 +867,14 @@ export class AutoUpdater {
   resetIdle() {
     this.idleBuild = null;
   }
+  clearError() {
+    this.error = null;
+  }
   failed(message?: string) {
     this.suppressed =
       this.candidate?.source === "manual" ? null : (this.candidate?.buildId ?? null);
     this.idleBuild = null;
-    this.error = message ?? null;
+    this.error = this.candidate?.source === "manual" ? null : (message ?? null);
   }
   async completed() {
     this.previousRuntime = null;
@@ -841,9 +883,8 @@ export class AutoUpdater {
     this.error = null;
     this.idleBuild = null;
     if (c?.source === "github_release") {
+      // macOS の退避版は次回起動したバンドルの buildId と署名を確認してから削除する。
       if (this.swapDir) await this.io.fs.rm(this.swapDir, remove);
-      else if (this.platform === "darwin")
-        await this.io.fs.rm(`${this.opts.root}.rollback`, remove);
       this.swapDir = null;
       this.backup = false;
       this.installed = false;

@@ -461,13 +461,17 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
   const restartable = running && status.activeTurnCount === 0;
   const manualLabel =
     update.kind === "available" && update.manualUpdate
-      ? update.manualUpdate === "apt"
+      ? update.manualUpdate === "translocated"
         ? locale === "ja"
-          ? `v${update.version} を apt または .deb で更新`
-          : `v${update.version} available via apt or .deb`
-        : locale === "ja"
-          ? `v${update.version} は手動で更新してください`
-          : `v${update.version} available for manual download`
+          ? "AnyProjects.app を /Applications に移動して更新"
+          : "Move AnyProjects.app to /Applications to update"
+        : update.manualUpdate === "apt"
+          ? locale === "ja"
+            ? `v${update.version} を apt または .deb で更新`
+            : `v${update.version} available via apt or .deb`
+          : locale === "ja"
+            ? `v${update.version} は手動で更新してください`
+            : `v${update.version} available for manual download`
       : null;
   const drainLabel =
     update.kind === "available"

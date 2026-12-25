@@ -61,6 +61,7 @@ import {
   type TrayHost,
   type TrayUpdateState,
 } from "./tray.js";
+import type { UpdateLogger } from "./update-logger.js";
 import {
   createLaunchdServiceController,
   type DaemonServiceController,
@@ -286,6 +287,7 @@ export interface AnyProjectsDesktopShellOptions {
   readonly control: DaemonControl & { close?(): Promise<void> };
   readonly daemon: DesktopDaemonService;
   readonly buildLaunchConfig: () => Promise<LaunchAgentConfig>;
+  readonly updateLogger?: UpdateLogger;
   readonly auto?: AutoUpdater;
   readonly disablePolling?: boolean;
   readonly updater: DrainSafeUpdateCoordinator;
@@ -616,7 +618,9 @@ export class AnyProjectsDesktopShell {
     { readonly ok: true } | { readonly ok: false; readonly error: string }
   > {
     try {
-      await this.options.daemon.ensureRunning(await this.options.buildLaunchConfig());
+      const config = await this.options.buildLaunchConfig();
+      if (this.options.updater.busy) return { ok: false, error: "Update in progress" };
+      await this.options.daemon.ensureRunning(config);
       return { ok: true };
     } catch (error) {
       const message = describeError(error);
@@ -627,7 +631,9 @@ export class AnyProjectsDesktopShell {
 
   /** 実行中のターンを中断せずにデーモンを起動する。 */
   async ensureDaemon(): Promise<boolean> {
+    if (this.options.updater.busy) return false;
     const result = await this.runEnsureDaemon();
+    if (this.options.updater.busy) return false;
     if (!result.ok) {
       this.tray?.setOffline(`daemon: ${result.error}`);
       return false;
@@ -828,14 +834,37 @@ export class AnyProjectsDesktopShell {
     ) {
       return null;
     }
+    const { auto, updateLogger } = this.options;
+    auto?.clearError();
+    const details = auto?.details;
+    updateLogger?.("start", {
+      version,
+      buildId: details?.buildId,
+      fromVersion: details?.bootVersion,
+      fromBuildId: details?.bootBuildId,
+      source: details?.source,
+    });
     const result = await this.options.updater.runUpdate(version, idleOnly);
+    updateLogger?.("result", {
+      version,
+      outcome: result.outcome === "cancelled" ? result.reason : result.outcome,
+      ...(result.outcome === "failed"
+        ? {
+            error: result.message,
+            rollback: result.rolledBack,
+            daemonRecovered: result.daemonRecovered,
+          }
+        : {}),
+    });
     if (result.outcome === "completed") {
-      const auto = this.options.auto;
       const relaunch =
         auto &&
         (auto.details.source === "github_release" ||
           auto.details.bootBuildId !== auto.details.buildId);
-      await auto?.completed().catch((error) => this.logger.warn(String(error)));
+      await auto?.completed().catch((error) => {
+        updateLogger?.("cleanup-failed", { error });
+        this.logger.warn(String(error));
+      });
       this.availableVersion = null;
       this.setUpdateState({ kind: "none" });
       this.logger.info(`updated daemon to v${version}`);
@@ -845,7 +874,9 @@ export class AnyProjectsDesktopShell {
             ? auto?.windowsExecutable
             : process.platform === "linux"
               ? process.env["APPIMAGE"]
-              : undefined;
+              : process.platform === "darwin"
+                ? process.execPath
+                : undefined;
         if (image) this.options.host.app.relaunch?.({ execPath: image, args: [] });
         else this.options.host.app.relaunch?.();
         await this.quitUi();
@@ -858,13 +889,22 @@ export class AnyProjectsDesktopShell {
         }
       }
     } else {
-      if (result.outcome === "cancelled" && result.reason === "no_longer_idle") {
-        this.options.auto?.resetIdle();
+      if (result.outcome === "failed") {
+        auto?.failed(result.message);
+      } else if (result.reason === "no_longer_idle") {
+        auto?.resetIdle();
       } else {
-        this.options.auto?.failed(result.outcome === "failed" ? result.message : undefined);
+        auto?.failed(
+          result.reason === "drain_timeout"
+            ? "Active turns did not finish in time. The update was cancelled."
+            : undefined,
+        );
       }
+      if (auto?.manualGuidance) this.availableVersion = null;
       this.setUpdateState({ kind: "available", version });
-      this.logger.warn(`update to v${version} ${result.outcome}: ${JSON.stringify(result)}`);
+      this.logger.warn(
+        `update to v${version} ${result.outcome}: ${result.outcome === "failed" ? result.message : result.reason}`,
+      );
     }
     this.wakeReconnect?.();
     return result;
@@ -1065,6 +1105,7 @@ export class AnyProjectsDesktopShell {
       return this.mutateHost((manager) => manager.reconnectHost(hostId));
     if (!this.isLocalControlActive() || this.stopped)
       return { ok: false, code: "invalid_host", message: "Local control is inactive." };
+    if (this.options.updater.busy) return { ok: false, message: "Update in progress" };
     await this.enqueueHostTransition(() => this.transitionLocalControl());
     return { ok: true, hostId, snapshot: this.getHostsSnapshot() };
   }
@@ -1300,9 +1341,9 @@ export class AnyProjectsDesktopShell {
   }
 
   private async transitionLocalControl(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.options.updater.busy) return;
     await this.ensureDaemon();
-    if (this.stopped) return;
+    if (this.stopped || this.options.updater.busy) return;
     this.wakeReconnect?.();
     this.startLocalConnectLoop();
     this.localGen++;
@@ -1676,6 +1717,7 @@ export interface CreateDesktopShellOptions {
   readonly preloadPath: string;
   /** Renderer entry (e.g. `file://…/web/index.html`); `?port=` is appended automatically. */
   readonly rendererBaseUrl: string;
+  readonly updateLogger?: UpdateLogger;
   readonly auto?: AutoUpdater;
   readonly disablePolling?: boolean;
   readonly applyUpdate: (version: string) => Promise<void>;
@@ -1742,6 +1784,7 @@ export function createAnyProjectsDesktopShell(
       if (value) daemonEnv[key] = value;
     }
   }
+  const logging = options.updateLogger ? { updateLogger: options.updateLogger } : {};
   const manager =
     process.platform === "linux"
       ? new LinuxDaemonManager(
@@ -1753,7 +1796,7 @@ export function createAnyProjectsDesktopShell(
         )
       : process.platform === "win32"
         ? new WindowsDaemonManager(control)
-        : new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath });
+        : new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath, ...logging });
   const buildLaunchConfig = async (): Promise<LaunchAgentConfig> => ({
     electronExecutablePath: options.electronExecutablePath,
     serverEntryPath: options.serverEntryPath,
@@ -1773,6 +1816,7 @@ export function createAnyProjectsDesktopShell(
         });
   let shell: AnyProjectsDesktopShell | null = null;
   const updater = new DrainSafeUpdateCoordinator({
+    ...logging,
     control,
     service,
     applyUpdate: options.applyUpdate,
@@ -1788,6 +1832,7 @@ export function createAnyProjectsDesktopShell(
     onProgress: (progress) => shell?.handleUpdateProgress(progress),
   });
   shell = new AnyProjectsDesktopShell({
+    ...logging,
     localeFile: path.join(dataDir, "desktop-locale"),
     host: options.host,
     control,
