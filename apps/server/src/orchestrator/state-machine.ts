@@ -3230,6 +3230,12 @@ function applyEventsToState(
         break;
       }
 
+      case "MessageModelResolved": {
+        const { messageId, model } = event.payload;
+        const existing = messages[messageId];
+        if (existing && !existing.model) mutMessages()[messageId] = { ...existing, model };
+        break;
+      }
       case "MessageCompleted": {
         const existing = messages[event.payload.messageId];
         if (!existing) {
@@ -8160,6 +8166,36 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "ResolveReplyModels": {
+      const { projectId, threadId, turnId, model } = command;
+      if (state.threads[threadId]?.projectId === projectId) {
+        for (const messageId of command.messageIds) {
+          const msg = state.messages[messageId];
+          if (
+            !msg ||
+            msg.threadId !== threadId ||
+            msg.turnId !== turnId ||
+            msg.role !== "assistant" ||
+            msg.status !== "complete" ||
+            msg.model
+          )
+            continue;
+          events.push({
+            eventId: ctx.nextId(),
+            projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: turnId,
+            eventType: "MessageModelResolved",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { threadId, turnId, messageId, model },
+          });
+        }
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
     case "CompleteMessage": {
       const msg = state.messages[command.messageId];
       if (!msg || msg.turnId !== command.turnId) {

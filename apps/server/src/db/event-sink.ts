@@ -1715,6 +1715,14 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "MessageModelResolved": {
+        const { messageId, model } = event.payload;
+        this.db.writer
+          .prepare("UPDATE messages SET model = ? WHERE id = ? AND model IS NULL")
+          .run(model, messageId);
+        ops.push({ op: "message.modelUpdated", id: messageId, model });
+        break;
+      }
       case "MessageCompleted": {
         this.stmtUpdateMessageComplete.run(
           event.payload.text,

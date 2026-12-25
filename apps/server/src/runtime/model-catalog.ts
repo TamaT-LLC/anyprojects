@@ -12,8 +12,7 @@ const GROK_LINE_RE = /^\s*[-*]\s+(\S+)(?: \(default\))?\s*$/;
 
 export function resolvedModel(value: unknown): string | null {
   return typeof value === "string" &&
-    value !== "default" &&
-    value !== "auto" &&
+    !/^(?:default|auto|none|null)$/i.test(value) &&
     MODEL_ID_RE.test(value)
     ? value
     : null;
@@ -396,9 +395,10 @@ export function createModelCatalog(
   const runCli = options?.runCli ?? execCliUsageCommand;
   const cache = new Map<
     EngineId,
-    { key: string | undefined; expires: number; pending: Promise<ModelCatalog> }
+    { key: string | undefined; expires: number; result: ModelCatalog }
   >();
-  const lastNonEmpty = new Map<EngineId, ModelCatalog>();
+  const inflight = new Map<string, Promise<ModelCatalog>>();
+  const generation = new Map<EngineId, string | undefined>();
   function lookup(
     engine: EngineId,
     binary?: BinaryLease,
@@ -411,9 +411,15 @@ export function createModelCatalog(
     const now = Date.now();
     const cached = cache.get(engine);
     const key = binary?.generationKey;
+    const requestKey = JSON.stringify([engine, key]);
+    generation.set(engine, key);
+    const active = inflight.get(requestKey);
+    if (active) return active;
     if (!forceRefresh && cached && cached.key === key && cached.expires > now)
-      return cached.pending;
-    if (cached?.key !== key) lastNonEmpty.delete(engine);
+      return Promise.resolve(cached.result);
+    const previous = cached?.key === key ? cached?.result : undefined;
+    if (cached) cache.delete(engine);
+    let cacheable = true;
 
     const pending = (async (): Promise<EngineModels> => {
       if (load === undefined && engine === "codex") {
@@ -422,7 +428,7 @@ export function createModelCatalog(
         if (cachedModels.length > 0) {
           if (!binary && !forceRefresh) return { models: cachedModels };
           if (isEngineBusy?.(engine)) {
-            if (cache.get(engine)?.key === key) cache.delete(engine);
+            cacheable = false;
             return { models: cachedModels };
           }
           // ローカルキャッシュには旧版由来の候補やアカウント固有の候補が混在する。
@@ -436,35 +442,41 @@ export function createModelCatalog(
         throw new BusyCliDeferredError();
       }
       return load ? { models: await load(engine) } : readCliModels(engine, runCli, binary);
-    })().then(
-      async (group) => {
-        const result: ModelCatalog = {
-          [engine]:
-            engine === "codex"
-              ? { ...group, defaultModel: await readConfiguredModel(engine) }
-              : group,
-        };
-        if (cache.get(engine)?.pending === pending) {
-          if (group.models.length && !group.fetchFailed) lastNonEmpty.set(engine, result);
-          else cache.delete(engine);
-        }
-        return result;
-      },
-      async (err) => {
-        if (cache.get(engine)?.pending === pending) {
-          cache.delete(engine);
-        }
-        if (err instanceof BusyCliDeferredError) {
-          const previous = lastNonEmpty.get(engine);
-          if (previous) return previous;
-          if (engine === "codex")
-            return { codex: { models: [], defaultModel: await readConfiguredModel(engine) } };
-          return { [engine]: { models: [] } };
-        }
-        throw err;
-      },
-    );
-    cache.set(engine, { key, expires: now + ttlMs, pending });
+    })()
+      .then(
+        async (group) => {
+          const result: ModelCatalog = {
+            [engine]:
+              engine === "codex"
+                ? { ...group, defaultModel: await readConfiguredModel(engine) }
+                : group,
+          };
+          if (
+            cacheable &&
+            generation.get(engine) === key &&
+            group.models.length &&
+            !group.fetchFailed
+          ) {
+            cache.set(engine, { key, expires: Date.now() + ttlMs, result });
+          }
+          return result;
+        },
+        async (err) => {
+          if (err instanceof BusyCliDeferredError) {
+            if (previous) {
+              if (generation.get(engine) === key)
+                cache.set(engine, { key, expires: 0, result: previous });
+              return previous;
+            }
+            if (engine === "codex")
+              return { codex: { models: [], defaultModel: await readConfiguredModel(engine) } };
+            return { [engine]: { models: [] } };
+          }
+          throw err;
+        },
+      )
+      .finally(() => inflight.delete(requestKey));
+    inflight.set(requestKey, pending);
     return pending;
   }
   return (engine: EngineId, binary?: BinaryLease, forceRefresh?: boolean) => {

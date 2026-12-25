@@ -1270,6 +1270,14 @@ export type Command =
   | StartMessageCommand
   | CompleteMessageCommand
   | {
+      readonly type: "ResolveReplyModels";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly messageIds: readonly string[];
+      readonly model: string;
+    }
+  | {
       readonly type: "RecordHtmlArtifact";
       readonly surfaceId?: string;
       readonly projectId: string;

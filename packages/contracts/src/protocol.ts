@@ -67,6 +67,7 @@ import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
 export type ProjectionOp =
+  | { readonly op: "message.modelUpdated"; readonly id: string; readonly model: string }
   | { readonly op: "privilegedCommand.upserted"; readonly command: PrivilegedCommandSummary }
   | { readonly op: "message.started"; readonly item: MessageItem }
   | {

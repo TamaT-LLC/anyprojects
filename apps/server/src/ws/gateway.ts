@@ -2807,6 +2807,7 @@ export class WsGateway {
           return result.state.threads[op.turn.threadId]?.projectId ?? defaultProjectId;
         case "message.started":
           return result.state.threads[op.item.threadId]?.projectId ?? defaultProjectId;
+        case "message.modelUpdated":
         case "message.completed":
         case "message.interrupted": {
           const msg = result.state.messages[op.id];

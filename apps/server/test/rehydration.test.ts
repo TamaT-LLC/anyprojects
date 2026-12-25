@@ -236,6 +236,11 @@ rl.on("line", async (line) => {
       content: { type: "text", text: "Reply from " + engine + (spawnModel ? " (" + spawnModel + ")" : "") },
     });
     activePromptRpcId = null;
+ if(promptText.includes("SCENARIO:LATE_MODEL")){
+ sendUpdate(sessionId,{sessionUpdate:"tool_call",toolCallId:"late-tool",title:"Read",kind:"read",status:"completed"});
+ send({jsonrpc:"2.0",id:msg.id,result:{stopReason:"end_turn",_meta:{quota:{model_usage:[{model:"actual-late",input_tokens:10,output_tokens:5}]}}}});
+ return;
+ }
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
   }
 });
@@ -809,10 +814,22 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
           threadId: "th-claude",
           turnId: "tc1",
           userMessageId: "uc1",
-          text: "Claude turn 1",
+          text: "Claude turn 1 SCENARIO:LATE_MODEL",
         },
       });
       await waitForTurnStatus(client, "tc1", "completed");
+      const late = server.mainDb
+        .listMessagesForThread("th-claude")
+        .find((m) => m.turnId === "tc1" && m.role === "assistant");
+      expect(late?.model).toBe("actual-late");
+      expect(
+        server.mainDb
+          .reconstructThreadHistoryUpToSeq("proj-m", "th-claude", Number.MAX_SAFE_INTEGER)
+          .messages.find((m) => m.id === late?.id),
+      ).toMatchObject({ model: "actual-late", status: "complete", text: late?.text });
+      expect(
+        client.frames.flatMap((frame) => (frame.t === "delta" ? frame.ops : [])),
+      ).toContainEqual({ op: "message.modelUpdated", id: late?.id, model: "actual-late" });
 
       client.send({
         t: "command",

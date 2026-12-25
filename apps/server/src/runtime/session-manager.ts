@@ -356,6 +356,7 @@ interface ToolCallMetaEntry {
 
 interface ActiveTurnContext {
   usageModel?: string | null;
+  readonly unresolvedReplyIds: string[];
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -1199,14 +1200,20 @@ export async function applyInitialSessionConfig(
   timeoutMs: number,
   previousModel: string | null = null,
 ) {
-  if (mode === "spawn-arg") return { model: desiredModel, effort };
+  if (mode === "spawn-arg") return { model: desiredModel, effort, automaticDefault: null };
   const model =
     mode === "runtime" ? (desiredModel ?? client.resolveFallbackModelIfUnselected()) : null;
-  if (mode !== "runtime" || (!model && !effort)) return { model: previousModel, effort: null };
+  if (mode !== "runtime" || (!model && !effort))
+    return { model: previousModel, effort: null, automaticDefault: null };
   const result = await client
     .setModelAndEffort({ model, effort, timeoutMs })
     .catch(() => ({ applied: false, requiresRespawn: false }));
-  return resolveAppliedRuntimeConfig(result, model, effort, previousModel, null);
+  const applied = resolveAppliedRuntimeConfig(result, model, effort, null, null);
+  return {
+    ...applied,
+    model: applied.model ?? previousModel,
+    automaticDefault: desiredModel === null ? resolvedModel(applied.model) : null,
+  };
 }
 
 export function resolveAppliedRuntimeConfig(
@@ -5111,6 +5118,7 @@ export class SessionManager {
       pendingSyncElicitationIds: new Set(),
       budgetTimer: null,
       eventChain: Promise.resolve(),
+      unresolvedReplyIds: [],
       completionPromise: null,
     };
 
@@ -5594,6 +5602,20 @@ export class SessionManager {
 
       if (this.abortedForCrashTest) {
         return;
+      }
+
+      if (turnCtx.usageModel && turnCtx.unresolvedReplyIds.length) {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResolveReplyModels",
+            projectId,
+            threadId,
+            turnId,
+            messageIds: turnCtx.unresolvedReplyIds,
+            model: turnCtx.usageModel,
+          },
+        });
       }
 
       // Coordinator Layer 2 post-turn defense: inspect & auto-revert any dirty edits in coordinator-ro only (never main checkout)
@@ -7090,7 +7112,11 @@ export class SessionManager {
             desiredModel === null && !persistedDbRow.model
               ? resolvedModel(client.getModelOptions().currentModel)
               : null;
-          const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+          const {
+            model: appliedModel,
+            effort: appliedEffort,
+            automaticDefault,
+          } = await applyInitialSessionConfig(
             client,
             caps.modelSwitch,
             desiredModel,
@@ -7131,7 +7157,7 @@ export class SessionManager {
                   )));
           return this.registerSessionHandle({
             binary,
-            sessionDefaultModel,
+            sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
             automaticModel:
               engine === "antigravity" && desiredModel === null && appliedModel !== null,
             threadId,
@@ -7211,7 +7237,11 @@ export class SessionManager {
               desiredModel === null && !parentSession.model
                 ? resolvedModel(client.getModelOptions().currentModel)
                 : null;
-            const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+            const {
+              model: appliedModel,
+              effort: appliedEffort,
+              automaticDefault,
+            } = await applyInitialSessionConfig(
               client,
               caps.modelSwitch,
               desiredModel,
@@ -7240,7 +7270,7 @@ export class SessionManager {
             });
             return this.registerSessionHandle({
               binary,
-              sessionDefaultModel,
+              sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
               automaticModel:
                 engine === "antigravity" && desiredModel === null && appliedModel !== null,
               threadId,
@@ -7289,7 +7319,11 @@ export class SessionManager {
 
       const sessionDefaultModel =
         desiredModel === null ? resolvedModel(client.getModelOptions().currentModel) : null;
-      const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
+      const {
+        model: appliedModel,
+        effort: appliedEffort,
+        automaticDefault,
+      } = await applyInitialSessionConfig(
         client,
         caps.modelSwitch,
         desiredModel,
@@ -7346,7 +7380,7 @@ export class SessionManager {
 
       return this.registerSessionHandle({
         binary,
-        sessionDefaultModel,
+        sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
         automaticModel: engine === "antigravity" && desiredModel === null && appliedModel !== null,
         threadId,
         engine,
@@ -7624,6 +7658,7 @@ export class SessionManager {
         ...(model ? { model } : {}),
       },
     });
+    if (prev.role === "assistant" && !model) turnCtx.unresolvedReplyIds.push(prev.messageId);
     this.journalDb.deleteMessage(prev.messageId);
   }
 

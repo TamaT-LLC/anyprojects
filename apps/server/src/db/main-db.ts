@@ -4056,6 +4056,7 @@ export class MainDb {
          AND event_type IN (
            'MessageStarted',
            'MessageCompleted',
+           'MessageModelResolved',
            'MessageInterrupted',
            'HtmlArtifactPresented','TurnRequested',
            'ToolCallStarted',
@@ -4085,6 +4086,19 @@ export class MainDb {
           const ordinal = typeof parsed["ordinal"] === "number" ? parsed["ordinal"] : 0;
           if (item && item.threadId === threadId) {
             messagesById.set(item.id, { ordinal, item });
+          }
+          break;
+        }
+        case "MessageModelResolved": {
+          const id = parsed["messageId"],
+            model = parsed["model"];
+          if (
+            parsed["threadId"] === threadId &&
+            typeof id === "string" &&
+            typeof model === "string"
+          ) {
+            const entry = messagesById.get(id);
+            if (entry && !entry.item.model) entry.item = { ...entry.item, model };
           }
           break;
         }

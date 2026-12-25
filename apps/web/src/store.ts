@@ -1823,6 +1823,12 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "message.modelUpdated": {
+        const existing = state.items[op.id];
+        if (existing?.kind === "message" && !existing.model)
+          setMessageField(op.id, "model", op.model);
+        break;
+      }
       case "message.completed": {
         confirmedMessageIds.add(op.id);
         const existing = state.items[op.id];

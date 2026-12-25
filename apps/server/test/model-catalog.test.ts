@@ -8,10 +8,26 @@ import {
   codexModels,
   configuredModel,
   createModelCatalog,
+  resolvedModel,
   withSessionModels,
 } from "../src/runtime/model-catalog.js";
 
 describe("モデル一覧の取得", () => {
+  it("同世代の強制更新を集約し、完了後は再取得する", async () => {
+    const runCli = vi.fn(async () => ({ stdout: "* grok-5 (default)" }));
+    const catalog = createModelCatalog(undefined, { runCli });
+    const refresh = () => catalog("grok", undefined, true);
+    const first = refresh();
+    expect(refresh()).toBe(first);
+    await first;
+    expect(runCli).toHaveBeenCalledTimes(1);
+    await refresh();
+    expect(runCli).toHaveBeenCalledTimes(2);
+  });
+  it("未選択のモデル名を除外する", () => {
+    for (const value of ["", "None", "NULL", "default", "Default", "auto"])
+      expect(resolvedModel(value)).toBeNull();
+  });
   it("失敗と空を区別し、成功だけを再利用して再試行時に更新する", async () => {
     const runCli = vi
       .fn()

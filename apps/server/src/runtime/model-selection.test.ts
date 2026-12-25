@@ -1,3 +1,4 @@
+import { AcpSessionClient } from "@anyprojects/acp-adapters";
 import { expect, it, vi } from "vitest";
 import { applyInitialSessionConfig } from "./session-manager.js";
 
@@ -14,6 +15,7 @@ it.each([
     };
     expect(await applyInitialSessionConfig(client, "runtime", desired, null, 500)).toEqual({
       model: expected,
+      automaticDefault: desired === null ? fallback : null,
       effort: null,
     });
     if (expected)
@@ -26,3 +28,23 @@ it.each([
     if (desired) expect(client.resolveFallbackModelIfUnselected).not.toHaveBeenCalled();
   },
 );
+
+it("Antigravity の None を自動選択で置き換えた場合に適用済みモデルを既定として返す", async () => {
+  const client = new AcpSessionClient({
+    engine: "antigravity",
+    cwd: process.cwd(),
+    onEvent: () => {},
+  });
+  const sendRequest = vi
+    .fn()
+    .mockResolvedValueOnce({
+      sessionId: "s",
+      configOptions: [{ id: "model", currentValue: "None", options: [{ value: "gemini" }] }],
+    })
+    .mockResolvedValue({});
+  Object.assign(client, { start: () => {}, sendRequest });
+  await client.newSession();
+  expect(client.getModelOptions().currentModel).toBe("None");
+  const applied = await applyInitialSessionConfig(client, "runtime", null, null, 500);
+  expect(applied.automaticDefault).toBe("gemini");
+});
