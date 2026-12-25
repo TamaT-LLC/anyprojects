@@ -56,6 +56,7 @@ import type { PrivilegedCommandSummary } from "./privileged-command.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
 import type { WorkerRoutingMetadata } from "./routing.js";
 import type { SubscriptionRecord, SubscriptionTriggerPayload } from "./subscriptions.js";
+import type { ToolFailureAttribution } from "./tool-diagnostics.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
 export interface DomainEventBase<TType extends string, TPayload> {
@@ -282,6 +283,7 @@ export type ToolCallCompletedEvent = DomainEventBase<
     readonly threadId: string;
     readonly turnId: string;
     readonly status: "completed" | "failed" | "cancelled";
+    readonly failureAttribution?: ToolFailureAttribution | null;
     readonly outputSummary?: string | null;
     readonly outputBlobSha256: string | null;
     readonly toolName?: string;

@@ -541,7 +541,7 @@ export class EventSink {
     this.stmtUpdateToolCallCompleted = w.prepare(
       `UPDATE tool_calls
        SET status = ?,
-           output_summary = ?,
+           failure_attribution_json = ?, output_summary = ?,
            output_blob_sha256 = ?,
            tool_name = COALESCE(?, tool_name),
            tool_kind = COALESCE(?, tool_kind),
@@ -1219,6 +1219,10 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       toolKind: String(row.tool_kind),
       status: row.status as ToolCallItem["status"],
       inputSummary: String(row.input_summary),
+      failureAttribution:
+        typeof row.failure_attribution_json === "string"
+          ? JSON.parse(row.failure_attribution_json)
+          : null,
       outputSummary: (row.output_summary as string | null) ?? null,
       outputBlobSha256: (row.output_blob_sha256 as string | null) ?? null,
       ordinal: Number(row.ordinal),
@@ -1815,6 +1819,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       case "ToolCallCompleted": {
         const updatedRow = this.stmtUpdateToolCallCompleted.get(
           event.payload.status,
+          event.payload.failureAttribution
+            ? JSON.stringify(event.payload.failureAttribution)
+            : null,
           event.payload.outputSummary ?? null,
           event.payload.outputBlobSha256,
           event.payload.toolName ?? null,

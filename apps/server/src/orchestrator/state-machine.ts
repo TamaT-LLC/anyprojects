@@ -92,6 +92,7 @@ import {
   type ThreadStatus,
   type ThreadWorktreeInfo,
   type ToolCallItem,
+  type ToolFailureAttribution,
   TRASH_RETENTION_MS,
   type TrustLevel,
   type Turn,
@@ -155,6 +156,7 @@ export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
+  readonly toolDenials?: ReadonlyMap<string, ToolFailureAttribution> | undefined;
   readonly surface?:
     | {
         readonly latestRevision: number;
@@ -1555,7 +1557,13 @@ function makeToolCallCompletedEvent(
   tc: ToolCallItem,
   result: Pick<
     RecordToolCallCompletedCommand,
-    "status" | "outputSummary" | "outputBlobSha256" | "toolName" | "toolKind" | "inputSummary"
+    | "status"
+    | "failureAttribution"
+    | "outputSummary"
+    | "outputBlobSha256"
+    | "toolName"
+    | "toolKind"
+    | "inputSummary"
   >,
 ): DomainEvent {
   return {
@@ -1573,6 +1581,7 @@ function makeToolCallCompletedEvent(
       threadId: tc.threadId,
       turnId: tc.turnId,
       status: result.status,
+      failureAttribution: result.failureAttribution ?? null,
       outputSummary: result.outputSummary ?? null,
       outputBlobSha256: result.outputBlobSha256 ?? null,
       ...(result.toolName !== undefined ? { toolName: result.toolName } : {}),
@@ -1598,6 +1607,7 @@ function closeRunningToolCallsForTurn(
       events.push(
         makeToolCallCompletedEvent(ctx, projectId, tc, {
           status,
+          failureAttribution: ctx.toolDenials?.get(tc.id) ?? null,
           outputBlobSha256: tc.outputBlobSha256,
         }),
       );
@@ -3300,6 +3310,7 @@ function applyEventsToState(
           }
           mutToolCalls()[item.id] = {
             ...item,
+            failureAttribution: item.failureAttribution ?? null,
             outputSummary: item.outputSummary ?? null,
             ordinal,
             createdAt: item.createdAt ?? event.createdAt,
@@ -3338,6 +3349,7 @@ function applyEventsToState(
           mutToolCalls()[existing.id] = {
             ...existing,
             status: event.payload.status,
+            failureAttribution: event.payload.failureAttribution ?? null,
             outputSummary: event.payload.outputSummary ?? null,
             outputBlobSha256: event.payload.outputBlobSha256,
             ...(event.payload.toolName !== undefined ? { toolName: event.payload.toolName } : {}),

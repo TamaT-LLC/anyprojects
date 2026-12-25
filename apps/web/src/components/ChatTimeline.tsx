@@ -25,6 +25,7 @@ import type {
 import {
   ALL_PERMISSION_MODES,
   CHAT_SCOPE,
+  formatSanitizedToolDiagnostic,
   isPermissionMode,
   isRestartInterruptReason,
   type PermissionMode,
@@ -101,6 +102,7 @@ import {
 } from "../slash-commands.js";
 import { type CommandErrorNotice, isPrivilegedTerminal } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
+import { toolFailureLabel } from "../tool-diagnostics.js";
 import {
   type AttachmentState,
   createAttachments,
@@ -801,6 +803,26 @@ function ToolCallCard(props: {
   defaultOpen?: boolean | undefined;
   settledByToolCallId?: ReadonlyMap<string, readonly Elicitation[]> | undefined;
 }) {
+  const [feedback, setFeedback] = createSignal<"Copied" | "Copy failed" | null>(null);
+  let reset: AbortSignal | undefined;
+  const clear = () => setFeedback(null);
+  onCleanup(() => reset?.removeEventListener("abort", clear));
+  const copy = async () => {
+    const item = props.item;
+    try {
+      await navigator.clipboard.writeText(
+        formatSanitizedToolDiagnostic({
+          attribution: item.failureAttribution ?? null,
+        }),
+      );
+      setFeedback("Copied");
+    } catch {
+      setFeedback("Copy failed");
+    }
+    reset?.removeEventListener("abort", clear);
+    reset = AbortSignal.timeout(2000);
+    reset.addEventListener("abort", clear, { once: true });
+  };
   const [isOpen, setIsOpen] = createSignal(untrack(() => Boolean(props.defaultOpen)));
   createEffect(
     on(
@@ -884,6 +906,22 @@ function ToolCallCard(props: {
           </ol>
         </Show>
       </details>
+      <Show when={toolFailureLabel(props.item)}>
+        {(label) => (
+          <div class="flex min-w-0 flex-wrap items-center justify-between gap-2 px-2 pb-2 text-xs">
+            <span class="break-words text-rose-200">{label()}</span>
+            <button
+              type="button"
+              data-copy-diagnostic=""
+              class="rounded border border-zinc-600 px-2 py-1 text-zinc-200 hover:bg-zinc-800"
+              aria-live="polite"
+              onClick={copy}
+            >
+              {tr(feedback() ?? "Copy diagnostic")}
+            </button>
+          </div>
+        )}
+      </Show>
       <Show when={linkedElicitations().length > 0}>
         <For each={linkedElicitations()}>
           {(elicit) => <SettledElicitationCard elicitation={elicit} />}

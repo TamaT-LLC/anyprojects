@@ -70,6 +70,7 @@ import type {
   WorkerRoutingMetadata,
 } from "./routing.js";
 import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscriptions.js";
+import type { ToolFailureAttribution } from "./tool-diagnostics.js";
 
 /** 最初のメッセージとチャットを同じトランザクションで確定する。 */
 export interface StartChatCommand {
@@ -266,6 +267,7 @@ export interface RecordToolCallCompletedCommand {
   readonly turnId: string;
   readonly toolCallId: string;
   readonly status: "completed" | "failed" | "cancelled";
+  readonly failureAttribution?: ToolFailureAttribution | null;
   readonly outputSummary?: string | null;
   readonly outputBlobSha256?: string | null;
   readonly toolName?: string;

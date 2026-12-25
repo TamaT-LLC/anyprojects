@@ -90,7 +90,50 @@ rl.on("line", (line) => {
       }, 20);
       return;
     }
+    if (text.includes("CANCEL_AFTER_DENIAL")) {
+      const toolCall = {toolCallId:"cancel-denied", name:"external", title:"external", kind:"other"};
+      sendUpdate("sess-ux-1", {sessionUpdate:"tool_call", ...toolCall, status:"pending"});
+      send({jsonrpc:"2.0", id:820, method:"session/request_permission", params:{
+        sessionId:"sess-ux-1", toolCall,
+        options:[{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}]
+      }});
+      sendUpdate("sess-ux-1", {sessionUpdate:"tool_call", toolCallId:"cancel-neutral", name:"read", kind:"read", status:"in_progress"});
+      return;
+    }
     if (text.includes("KIND_CHANGE")) {
+      const update = (toolCallId, status, fields = {}) => sendUpdate("sess-ux-1", {
+        sessionUpdate:"tool_call_update", toolCallId, status, ...fields
+      });
+      update("direct-progress", "in_progress");
+      update("direct-progress", "failed");
+      sendUpdate("sess-ux-1", {sessionUpdate:"tool_call", toolCallId:"conflict", name:"lookup",
+        kind:"other", status:"in_progress", _meta:{mcpServer:"alpha"}});
+      update("conflict", "failed", {_meta:{mcpServer:"beta"}});
+      for (const [id,toolCallId] of [[831,"fast-retry"],[833,"fast-cancel"]]) {
+        const tool = {toolCallId,name:"mcp__anyprojects__inspect_worker",kind:"read",title:"inspect"};
+        const options = [{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}];
+        const request = (id,rawInput,options) => send({jsonrpc:"2.0", id, method:"session/request_permission",
+          params:{sessionId:"sess-ux-1",toolCall:{...tool,rawInput},options}});
+        request(id,{path:${JSON.stringify(join(dir, "data", "secrets", "private"))}},options);
+        request(id+1,{path:"safe.txt"},toolCallId==="fast-retry"?options:[options[0],options[0]]);
+        update(toolCallId,"failed");
+      }
+      const unnamed = {title:"curl -H 'Authorization: Bearer secret' /Users/me/file",kind:"other"};
+      for (const toolCallId of ["forced-deny","forced-neutral","retry"]) {
+        sendUpdate("sess-ux-1", {sessionUpdate:"tool_call",toolCallId,...unnamed,status:"pending"});
+      }
+      for (const [id,toolCallId,kind] of [[810,"forced-deny","other"],[811,"retry","other"],[812,"retry","read"]]) {
+        send({jsonrpc:"2.0",id,method:"session/request_permission",params:{
+          sessionId:"sess-ux-1",toolCall:{...unnamed,toolCallId,kind},
+          options:[{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}]
+        }});
+      }
+      sendUpdate("sess-ux-1",{sessionUpdate:"tool_call_update",toolCallId:"retry",status:"failed"});
+      for(const [id,kind,path] of [[801,"other",null],[802,"read",${JSON.stringify(join(dir, "data", "secrets", "file"))}],[803,"read",${JSON.stringify(join(dir, "data", "attachments", "private"))}]]){
+        const toolCall={toolCallId:"deny-"+id,name:"external",title:"external",kind,rawInput:path?{path}:{}};
+        send({jsonrpc:"2.0",id,method:"session/request_permission",params:{sessionId:"sess-ux-1",toolCall,options:[{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}]}});
+        sendUpdate("sess-ux-1",{sessionUpdate:"tool_call",...toolCall,status:"cancelled"});
+      }
       sendUpdate("sess-ux-1", {
         sessionUpdate: "tool_call",
         toolCallId: "tc-kind",
@@ -660,7 +703,7 @@ describe("UX log-driven improvements (server)", () => {
     expect(state.turns.t1?.status).toBe("failed");
   });
 
-  function seedCompletedTool() {
+  function seedCompletedTool(failed = false) {
     const dir = makeTempDir("anyp-tc-upd-");
     const db = new MainDb(join(dir, "main.db"));
     const sink = new EventSink(db);
@@ -751,7 +794,8 @@ describe("UX log-driven improvements (server)", () => {
       threadId: "coord",
       turnId: "t1",
       toolCallId: "tc1",
-      status: "completed",
+      status: failed ? "failed" : "completed",
+      ...(failed ? { failureAttribution: { cause: "user_denied" as const } } : {}),
       outputSummary: "clean",
       outputBlobSha256: null,
     });
@@ -759,6 +803,25 @@ describe("UX log-driven improvements (server)", () => {
     return { db, state, ops, path: join(dir, "main.db") };
   }
 
+  it("拒否理由は差分、履歴、再起動後の行に残る", () => {
+    const { db, path, ops } = seedCompletedTool(true);
+    const expected = { failureAttribution: { cause: "user_denied" } };
+    expect(ops).toContainEqual({
+      op: "toolCall.upserted",
+      item: expect.objectContaining(expected),
+    });
+    db.close();
+    const reopened = new MainDb(path);
+    try {
+      expect(reopened.listToolCallsForThread("coord")[0]).toMatchObject(expected);
+      expect(
+        reopened.reconstructThreadHistoryUpToSeq("p1", "coord", reopened.readLatestSeq("p1"))
+          .toolCalls[0],
+      ).toMatchObject(expected);
+    } finally {
+      reopened.close();
+    }
+  });
   it("完了時の要約が状態、差分、スナップショット、分岐履歴で一致する", () => {
     const { db, state, ops } = seedCompletedTool();
     expect(state.toolCalls.tc1?.outputSummary).toBe("clean");
@@ -777,25 +840,63 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
   });
 
-  it("v13 の既存行と旧イベントは v21 で要約が null になり、再移行しても行を維持する", () => {
-    const { db, path } = seedCompletedTool();
+  it("v21 から v22 への移行は自律ターン上限と未配送の再評価対象を保持する", () => {
+    const { db, path } = seedCompletedTool(true);
     db.writer.exec(`
+      ALTER TABLE tool_calls DROP COLUMN failure_attribution_json;
+      UPDATE projects SET max_autonomous_turns = 6 WHERE id = 'p1';
+      INSERT INTO pending_v21_wakeups(project_id) VALUES ('p1');
+      PRAGMA user_version = 21;
+    `);
+    db.close();
+    for (let i = 0; i < 2; i++) {
+      const upgraded = new MainDb(path);
+      try {
+        expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(22);
+        expect(
+          upgraded.writer
+            .prepare("SELECT max_autonomous_turns FROM projects WHERE id = 'p1'")
+            .pluck()
+            .get(),
+        ).toBe(6);
+        expect(
+          upgraded.writer.prepare("SELECT project_id FROM pending_v21_wakeups").pluck().all(),
+        ).toEqual(["p1"]);
+        expect(upgraded.listToolCallsForThread("coord")[0]).toMatchObject({
+          status: "failed",
+          failureAttribution: null,
+        });
+      } finally {
+        upgraded.close();
+      }
+    }
+  });
+
+  it("v13 の既存行と旧イベントは v22 で要約が null になり、再移行しても行を維持する", () => {
+    const { db, path } = seedCompletedTool(true);
+    db.writer.exec(`
+      ALTER TABLE tool_calls DROP COLUMN failure_attribution_json;
       ALTER TABLE tool_calls DROP COLUMN output_summary;
-      UPDATE event_log SET payload_json = json_remove(payload_json, '$.outputSummary', '$.item.outputSummary')
+      UPDATE event_log SET payload_json = json_remove(payload_json, '$.failureAttribution', '$.outputSummary', '$.item.outputSummary')
         WHERE event_type IN ('ToolCallStarted', 'ToolCallCompleted');
       PRAGMA user_version = 13;
     `);
     db.close();
     const upgraded = new MainDb(path);
     try {
-      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(21);
+      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(22);
       expect(upgraded.listToolCallsForThread("coord")[0]).toMatchObject({
         id: "tc1",
+        failureAttribution: null,
         outputSummary: null,
       });
       expect(
         upgraded.reconstructThreadHistoryUpToSeq("p1", "coord", upgraded.readLatestSeq("p1"))
           .toolCalls[0]?.outputSummary,
+      ).toBeNull();
+      expect(
+        upgraded.reconstructThreadHistoryUpToSeq("p1", "coord", upgraded.readLatestSeq("p1"))
+          .toolCalls[0]?.failureAttribution,
       ).toBeNull();
       upgraded.writer.exec(
         "UPDATE tool_calls SET output_summary = 'new'; PRAGMA user_version = 13;",
@@ -1347,18 +1448,70 @@ describe("UX log-driven improvements (server)", () => {
       const completedCalls = Object.values(server.commandQueue.getState().toolCalls).filter(
         (tc) => tc.turnId === "turn-kind-1" && tc.status !== "running",
       );
-      expect(summarize).toHaveBeenCalledTimes(completedCalls.length);
+      expect(summarize).toHaveBeenCalledTimes(
+        completedCalls.filter((tc) => !tc.acpToolCallId.startsWith("forced-")).length,
+      );
     } finally {
       summarize.mockRestore();
     }
     const kindTool = Object.values(server.commandQueue.getState().toolCalls).find(
-      (tc) => tc.turnId === "turn-kind-1",
+      (tc) => tc.turnId === "turn-kind-1" && tc.acpToolCallId === "tc-kind",
     );
     expect(kindTool?.toolKind).toBe("execute");
     expect(kindTool?.inputSummary).toBe("echo hi");
     expect(kindTool?.outputSummary).toBe("hi");
     const calls = Object.values(server.commandQueue.getState().toolCalls);
     const failed = calls.find((tc) => tc.acpToolCallId === "tc-failed");
+    const persisted = server.mainDb.listToolCallsForThread("coord-e2e");
+    const attributionFor = (id: string) =>
+      persisted.find((tc) => tc.acpToolCallId === id)?.failureAttribution;
+    expect(attributionFor("fast-cancel")).toMatchObject({
+      cause: "auto_denied",
+      policyReason: "deny_secret",
+    });
+    expect(attributionFor("fast-retry")?.cause).toBe("execution_error");
+    expect(attributionFor("direct-progress")?.cause).toBe("execution_error");
+    const conflict = attributionFor("conflict");
+    expect(conflict?.cause).toBe("execution_error");
+    expect(conflict?.mcpServer).toBeUndefined();
+    expect(contracts.formatSanitizedToolDiagnostic({ attribution: conflict ?? null })).not.toMatch(
+      /mcpServer|alpha|beta/,
+    );
+    expect(persisted.find((tc) => tc.acpToolCallId === "forced-deny")).toMatchObject({
+      status: "cancelled",
+      failureAttribution: {
+        cause: "auto_denied",
+        policyReason: "deny_coordinator",
+        toolName: "unknown",
+      },
+    });
+    expect(persisted.find((tc) => tc.acpToolCallId === "forced-neutral")).toMatchObject({
+      status: "cancelled",
+      failureAttribution: null,
+    });
+    expect(persisted.find((tc) => tc.acpToolCallId === "retry")).toMatchObject({
+      status: "failed",
+      failureAttribution: { cause: "execution_error", toolName: "unknown" },
+    });
+    for (const [id, policyReason] of [
+      [801, "deny_coordinator"],
+      [802, "deny_secret"],
+      [803, "deny_attachment_boundary"],
+    ] as const) {
+      expect(
+        persisted.find((tc) => tc.acpToolCallId === `deny-${id}`)?.failureAttribution,
+      ).toMatchObject({
+        cause: "auto_denied",
+        role: "coordinator",
+        policyReason,
+        toolKind: id === 801 ? "other" : "read",
+      });
+    }
+    expect(calls.find((tc) => tc.acpToolCallId === "tc-progress")?.failureAttribution?.cause).toBe(
+      "execution_error",
+    );
+    expect(calls.find((tc) => tc.acpToolCallId === "tc-cancelled")?.failureAttribution).toBeNull();
+    expect(failed?.failureAttribution?.cause).toBe("unconfirmed");
     expect(failed?.outputSummary).toContain("denied token=[REDACTED]");
     expect(failed?.outputSummary).not.toContain("sensitive");
     expect(failed?.outputBlobSha256).toMatch(/^[a-f0-9]{64}$/);
@@ -1381,5 +1534,34 @@ describe("UX log-driven improvements (server)", () => {
       outputSummary: "no such file",
       outputBlobSha256: null,
     });
+
+    // 拒否後に ACP の完了通知を待たずに停止しても、拒否された呼び出しだけに理由が残る。
+    const target = { projectId: "p-e2e", threadId: "coord-e2e", turnId: "turn-cancel" };
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        ...target,
+        userMessageId: "u-cancel",
+        text: "CANCEL_AFTER_DENIAL",
+      },
+    });
+    const cancelledCalls = () =>
+      server.mainDb
+        .listToolCallsForThread(target.threadId)
+        .filter((tc) => tc.turnId === target.turnId);
+    await expect.poll(() => cancelledCalls().length, { timeout: 5000 }).toBe(2);
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: { type: "CancelTurn", ...target },
+    });
+    expect(cancelledCalls()).toMatchObject([
+      {
+        acpToolCallId: "cancel-denied",
+        status: "cancelled",
+        failureAttribution: { cause: "auto_denied", policyReason: "deny_coordinator" },
+      },
+      { acpToolCallId: "cancel-neutral", status: "cancelled", failureAttribution: null },
+    ]);
   });
 });

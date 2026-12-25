@@ -562,6 +562,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
   input_summary TEXT NOT NULL,
   output_summary TEXT,
+  failure_attribution_json TEXT,
   output_blob_sha256 TEXT REFERENCES blobs(sha256),
   ordinal INTEGER NOT NULL,
   created_at INTEGER NOT NULL
@@ -955,7 +956,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name = 'privileged') +
                  (SELECT COUNT(*) FROM pragma_table_info('html_artifacts')
                   WHERE name IN ('id','project_id','thread_id','turn_id','ordinal','title','byte_length','sha256','untrusted','created_at','kind','surface_id','revision','schema_json','submitted_revision')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name = 'output_summary') +
+                 (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name IN ('output_summary','failure_attribution_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
                   WHERE name IN ('repo_id', 'library_status', 'library_changed_at', 'library_version')) +
                  (SELECT COUNT(*) FROM pragma_table_info('device_tokens')

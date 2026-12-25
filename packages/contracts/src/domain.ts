@@ -2,6 +2,7 @@ import type { EngineErrorKind, EngineId } from "./engines.js";
 import type { HtmlArtifactSummary } from "./html-artifact.js";
 import type { LibraryState } from "./library.js";
 import type { ModelFamily, RoutingPreset, RoutingSlot, WorkerRoutingMetadata } from "./routing.js";
+import type { ToolFailureAttribution } from "./tool-diagnostics.js";
 
 /** 未所属チャットの購読・イベント用の名前。projects の行は持たない。 */
 export const CHAT_SCOPE = "@chats";
@@ -560,6 +561,7 @@ export interface ToolCallItem {
   readonly toolKind: string;
   readonly status: ToolCallStatus;
   readonly inputSummary: string;
+  readonly failureAttribution?: ToolFailureAttribution | null;
   readonly outputSummary?: string | null;
   readonly outputBlobSha256: string | null;
   readonly ordinal?: number;

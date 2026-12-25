@@ -331,6 +331,7 @@ CREATE TABLE tool_calls (
   status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
   input_summary TEXT NOT NULL,
   output_summary TEXT,
+  failure_attribution_json TEXT, -- v22 で追加。旧データは NULL のまま原因未確認として扱う。
   output_blob_sha256 TEXT REFERENCES blobs(sha256),
   ordinal INTEGER NOT NULL,
   created_at INTEGER NOT NULL
