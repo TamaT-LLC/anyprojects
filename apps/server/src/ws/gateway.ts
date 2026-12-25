@@ -38,6 +38,7 @@ import {
   isEngineAuthAction,
   isFilePreviewAction,
   isHidden,
+  isMcpProfileName,
   isMediaTicketTarget,
   isPermissionMode,
   isPrivilegedRequestFrame,
@@ -48,6 +49,7 @@ import {
   LOCAL_AUTH_CONTEXT,
   LOCAL_WS_TOKEN_QUERY_PARAM,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
+  MAX_INHERITED_MCP_SERVERS,
   MAX_INITIAL_REPOSITORIES,
   MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
   MEDIA_TICKET_TTL_MS,
@@ -1112,6 +1114,7 @@ export interface SnapshotExtras {
 export type SnapshotExtrasProvider = () => SnapshotExtras;
 
 export interface WsGatewayOptions {
+  readonly antigravityMcp?: import("../runtime/antigravity-mcp-profile.js").AntigravityMcpProfileService;
   readonly reviewGuides?: ReviewGuideService;
   readonly dataDir?: string;
   readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
@@ -1234,6 +1237,18 @@ function isClientFrame(value: unknown): value is ClientFrame {
       (f.threadId === undefined || isValidMediaRequestId(f.threadId)) &&
       (obj.t === "requestVerificationCatalog" ||
         (typeof f.path === "string" && f.path.length <= 1024))
+    );
+  }
+  if (obj.t === "requestAntigravityMcpStatus") return isValidMediaRequestId(obj.requestId);
+  if (obj.t === "updateAntigravityMcpInheritance") {
+    const f = value as Record<string, unknown>;
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      (f.mode === "default_user" || f.mode === "managed_profile") &&
+      (f.action === undefined || f.action === "save" || f.action === "unlink") &&
+      Array.isArray(f.inheritedServerNames) &&
+      f.inheritedServerNames.length <= MAX_INHERITED_MCP_SERVERS &&
+      f.inheritedServerNames.every(isMcpProfileName)
     );
   }
   if (obj.t === "privileged.request") return isPrivilegedRequestFrame(value);
@@ -1500,6 +1515,9 @@ export class WsGateway {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
+  private readonly antigravityMcp:
+    | import("../runtime/antigravity-mcp-profile.js").AntigravityMcpProfileService
+    | undefined;
   private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
   private readonly getCommandCatalog: WsGatewayOptions["getCommandCatalog"];
   private readonly getEngineUsageSnapshot: WsGatewayOptions["getEngineUsageSnapshot"];
@@ -1539,6 +1557,7 @@ export class WsGateway {
   private readonly dataDir: string | undefined;
   private readonly disallowedRoots: readonly string[];
   constructor(options: WsGatewayOptions) {
+    this.antigravityMcp = options.antigravityMcp;
     this.dataDir = options.dataDir;
     this.disallowedRoots = options.dataDir ? [options.dataDir] : [];
     if (options.dataDir) {
@@ -3375,6 +3394,38 @@ export class WsGateway {
             if (this.isClientStillAuthorized(client)) this.sendFrame(client.ws, reply);
           });
         break;
+      case "requestAntigravityMcpStatus":
+      case "updateAntigravityMcpInheritance": {
+        const service = this.antigravityMcp;
+        if (!service) return;
+        const { requestId } = parsed;
+        void service
+          .request(parsed.t === "updateAntigravityMcpInheritance" ? parsed : undefined)
+          .then(
+            (status) => {
+              if (this.isClientStillAuthorized(client))
+                this.sendFrame(client.ws, { t: "antigravityMcpStatus", requestId, status });
+            },
+            () => {
+              if (this.isClientStillAuthorized(client))
+                this.sendFrame(client.ws, {
+                  t: "antigravityMcpStatus",
+                  requestId,
+                  error: "PROFILE_UNAVAILABLE",
+                  status: {
+                    mode: "default_user",
+                    sourceState: "invalid",
+                    profileState: "invalid",
+                    customConfigProtected: true,
+                    canUnlink: false,
+                    inheritedServerNames: [],
+                    sourceServers: [],
+                  },
+                });
+            },
+          );
+        return;
+      }
       case "privileged.request":
         void this.handlePrivileged(client, parsed);
         return;

@@ -72,6 +72,7 @@ import { runGuide } from "./review-guide/runner.js";
 import { ReviewGuideService } from "./review-guide/service.js";
 import { ReviewGuideStore } from "./review-guide/store.js";
 import { AdapterBinaryUpdater, type UpdaterOptions } from "./runtime/adapter-binary-updater.js";
+import { AntigravityMcpProfileService } from "./runtime/antigravity-mcp-profile.js";
 import { CaffeinateService } from "./runtime/caffeinate.js";
 import { createCommandCatalog, withSessionCommands } from "./runtime/command-catalog.js";
 import { CommandQueue } from "./runtime/command-queue.js";
@@ -79,7 +80,7 @@ import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-s
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import { EngineAuthTracker, probeEngineAuth } from "./runtime/engine-auth.js";
 import { EngineBinaryResolver, type ResolverOptions } from "./runtime/engine-binary-resolver.js";
-import { probeResolvedQuota } from "./runtime/engine-launch.js";
+import { engineHome, probeResolvedQuota } from "./runtime/engine-launch.js";
 import { EngineLoginService } from "./runtime/engine-login.js";
 import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
@@ -629,8 +630,17 @@ export async function startAnyProjectsServer(
         const catalog = createModelCatalog(undefined, { isEngineBusy, ...resolverOptions });
         const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
+        const antigravityMcp = new AntigravityMcpProfileService(
+          dataDir,
+          engineHome(binaryResolver?.env ?? env),
+          (managed) => {
+            engineAuth.changeAntigravityProfile(managed);
+            engineUsageService.changeAntigravityProfile();
+          },
+        );
         const probeContext = binaryResolver
           ? {
+              antigravityMcp,
               resolver: binaryResolver,
               stagger: spawnStagger,
               shimPath: options.shimPath,
@@ -663,6 +673,7 @@ export async function startAnyProjectsServer(
               ? probeEngineAuth(engine, probeContext, signal)
               : Promise.resolve(undefined),
           () => publishUsage(engineUsageService.getSnapshot()),
+          antigravityMcp.managedForDisplay,
         );
         const engineUsageService = new EngineUsageService({
           mainDb,
@@ -694,7 +705,9 @@ export async function startAnyProjectsServer(
               job,
             ),
         });
+
         const wsGateway = new WsGateway({
+          antigravityMcp,
           reviewGuides,
           dataDir,
           getEngineUsageSnapshot: () => authSnapshot(engineUsageService.getSnapshot()),
@@ -1029,6 +1042,7 @@ export async function startAnyProjectsServer(
           wsGateway.setPrivilegedCommandService(privilegedCommands);
         }
         const sessionManager: SessionManager = new SessionManager({
+          antigravityMcp,
           ...resolverOptions,
           mainDb,
           journalDb,

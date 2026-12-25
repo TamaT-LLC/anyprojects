@@ -1531,6 +1531,14 @@ export class AcpSessionClient {
     return { caps, rawResult };
   }
 
+  // ログアウト専用の新規プロセスで、セッションを作らずに実行する。
+  public async initializeAndLogout(): Promise<void> {
+    const { rawResult } = await this.initialize();
+    const auth = asRecord(asRecord(rawResult.agentCapabilities).auth);
+    if (!isRecord(auth.logout)) throw new Error("ACP logout unavailable");
+    await this.sendRequest("logout", {}, { timeoutMs: this.defaultRequestTimeoutMs });
+  }
+
   public async newSession(params: NewSessionParams = {}): Promise<NewSessionResult> {
     this.start();
     const payload: Record<string, unknown> = {

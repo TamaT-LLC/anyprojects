@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
+import { AcpSessionClient } from "@anyprojects/acp-adapters";
 import {
   ENGINE_LOGIN,
   type EngineAuthAction,
@@ -19,6 +20,10 @@ import { engineAuthLaunch, missingCodexProfile, type ProbeContext } from "./engi
 import { SecretInputBroker } from "./secret-input-broker.js";
 
 interface LoginOptions extends ProbeContext {
+  readonly antigravityMcp?: Pick<
+    import("./antigravity-mcp-profile.js").AntigravityMcpProfileService,
+    "captureAuthTarget" | "probeDirectory"
+  >;
   hostId: string;
   hostName: string;
   processScope: string;
@@ -43,6 +48,7 @@ const deadlines = {
 type Phase = "starting" | "awaiting_input" | "awaiting_browser" | "submitting";
 type Outcome = Pick<EngineLoginView, "state" | "failure" | "verified">;
 interface Operation {
+  target: ReturnType<NonNullable<LoginOptions["antigravityMcp"]>["captureAuthTarget"]> | undefined;
   owner: string;
   login: boolean;
   spawned?: boolean;
@@ -113,7 +119,14 @@ export class EngineLoginService {
     const stopped = new Promise<Outcome>((resolve) => {
       resolveStop = resolve;
     });
+    let target: Operation["target"];
+    try {
+      if (engine === "antigravity") target = this.options.antigravityMcp?.captureAuthTarget();
+    } catch {
+      return failure("profile_dir_missing");
+    }
     const op: Operation = {
+      target,
       owner,
       login: action.kind === "start",
       stopped,
@@ -188,8 +201,6 @@ export class EngineLoginService {
       return;
     }
     try {
-      const launch = engineAuthLaunch(engine, resolver.env, lease, op.login);
-      if (!launch) return "binary_unresolved";
       await Promise.race([stagger.waitTurn(engine), op.stopped]);
       if (op.outcome) return;
       // Codex はログイン開始時点で既存認証を消すため、起動前から排他する。
@@ -202,6 +213,11 @@ export class EngineLoginService {
         await Promise.race([this.options.recycle(engine), op.stopped]);
         if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
       }
+      const dir = op.target?.geminiDir;
+      if (op.target && (await this.options.antigravityMcp?.probeDirectory()) !== dir)
+        return "profile_dir_missing";
+      const launch = engineAuthLaunch(engine, resolver.env, lease, op.login, dir);
+      if (!launch) return "binary_unresolved";
       if (op.outcome) return;
       if (this.closed || !this.options.running()) return "daemon_draining";
       if (!op.releaseChange && this.options.busy(engine)) return "engine_busy";
@@ -228,6 +244,22 @@ export class EngineLoginService {
         if (op.login) this.readPrompt(op, proc);
         else {
           this.arm(op, "submitting");
+          if (launch.acpLogout) {
+            const client = new AcpSessionClient({
+              engine,
+              cwd,
+              spec: { engine, command: launch.command, args: launch.args },
+              spawner: () => proc.child,
+              defaultRequestTimeoutMs: this.limits.logout,
+            });
+            try {
+              await Promise.race([client.initializeAndLogout(), op.stopped]);
+            } finally {
+              clearTimeout(op.timer);
+              await client.close({ timeoutMs: 300, escalateSigkill: false });
+            }
+            return;
+          }
           proc.child.stdout.resume();
           proc.child.stderr.resume();
         }
@@ -288,6 +320,7 @@ export class EngineLoginService {
     } catch {
       // 回収に失敗しても排他を解放し、認証状態を再確認する。
     } finally {
+      op.target?.release();
       op.releaseChange?.();
       this.active.delete(engine);
     }

@@ -56,6 +56,60 @@ class MockWebSocket implements WebSocketLike {
 }
 
 describe("WorkspaceWsClient", () => {
+  it("Antigravity の設定応答は最新の要求だけを反映しホスト離脱時に消去する", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost");
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: "p",
+      createSocket: () => socket,
+    });
+    try {
+      socket.simulateOpen();
+      const api = client.antigravityMcp;
+      expect(api.request()).toBe(true);
+      const frame = socket.sent.at(-1);
+      if (frame?.t !== "requestAntigravityMcpStatus") throw new Error("要求なし");
+      const reply = {
+        t: "antigravityMcpStatus",
+        status: {
+          mode: "default_user",
+          sourceState: "missing",
+          profileState: "missing",
+          sourceServers: [],
+          inheritedServerNames: [],
+          customConfigProtected: false,
+          canUnlink: false,
+        },
+      } as const;
+      socket.simulateMessage({ ...reply, requestId: "stale" });
+      expect(api.response()).toBeUndefined();
+      socket.simulateMessage({ ...reply, requestId: frame.requestId });
+      expect(api.response()?.status).toEqual(reply.status);
+      const count = socket.sent.length;
+      expect(
+        api.request({
+          mode: "managed_profile",
+          inheritedServerNames: Array.from({ length: 513 }, (_, i) => String(i)),
+        }),
+      ).toBe(false);
+      expect(api.error()).toBe("limit");
+      expect(socket.sent.length).toBe(count);
+      expect(api.response()?.status).toEqual(reply.status);
+      socket.readyState = 3;
+      expect(api.request()).toBe(false);
+      expect(api.error()).toBe("failed");
+      socket.readyState = 1;
+      client.clearEngineAuth();
+      expect(api.response()?.status).toEqual(reply.status);
+      client.setForeground(false);
+      expect(api.response()).toBeUndefined();
+      expect(api.request()).toBe(false);
+    } finally {
+      client.disconnect();
+    }
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });

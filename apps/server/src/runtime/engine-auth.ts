@@ -11,6 +11,7 @@ import {
   engineProfile,
   missingCodexProfile,
   type ProbeContext,
+  probeOptions,
 } from "./engine-launch.js";
 
 type Evidence = Exclude<EngineAuthStatus["reason"], "unchecked">;
@@ -65,7 +66,12 @@ export async function probeEngineAuth(
     try {
       signal?.throwIfAborted();
       if (lease.source === "unresolved") return "binary_unresolved";
-      const { acp, env } = engineLaunch(engine, resolver.env, lease);
+      const { acp, env } = engineLaunch(
+        engine,
+        resolver.env,
+        lease,
+        await probeOptions(engine, context),
+      );
       await stagger.waitTurn(engine);
       signal?.throwIfAborted();
       if (engine !== "antigravity") {
@@ -177,16 +183,20 @@ export class EngineAuthTracker {
   private readonly generations = new Map<EngineId, number>();
   private readonly lastAttempt = new Map<EngineId, number>();
   constructor(
-    env: NodeJS.ProcessEnv,
+    private readonly env: NodeJS.ProcessEnv,
     private readonly probe: (engine: EngineId, signal?: AbortSignal) => Promise<ProbeResult>,
     private readonly notify: () => void,
+    managed = false,
   ) {
     for (const engine of ALL_ENGINE_IDS) {
       this.entries[engine] = {
         state: "unknown",
         reason: "unchecked",
         nextAction: "refresh",
-        profilePath: engineProfile(engine, env).displayPath,
+        profilePath:
+          managed && engine === "antigravity"
+            ? "antigravity-profile/antigravity-cli"
+            : engineProfile(engine, env).displayPath,
         retention: "persist_profile_and_credential_store",
         importsOtherClients: false,
         checking: false,
@@ -194,6 +204,19 @@ export class EngineAuthTracker {
     }
   }
 
+  changeAntigravityProfile(managed: boolean) {
+    this.entries.antigravity = {
+      ...this.entries.antigravity,
+      state: "unknown",
+      reason: "unchecked",
+      nextAction: "refresh",
+      checking: false,
+      profilePath: managed
+        ? "antigravity-profile/antigravity-cli"
+        : engineProfile("antigravity", this.env).displayPath,
+    };
+    void this.recheck("antigravity");
+  }
   snapshot(usage: EngineUsageSnapshot): EngineUsageSnapshot {
     return { ...usage, auth: { ...this.entries } };
   }

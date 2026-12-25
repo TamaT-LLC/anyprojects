@@ -11,8 +11,12 @@ import {
 import type { EngineId } from "@anyprojects/contracts";
 import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
 
+export function engineHome(env: NodeJS.ProcessEnv) {
+  const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
+  return resolve(home?.trim() ? home : homedir());
+}
 export function engineProfile(engine: EngineId, env: NodeJS.ProcessEnv) {
-  const home = resolve((process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir());
+  const home = engineHome(env);
   const key =
     engine === "claude" ? "CLAUDE_CONFIG_DIR" : engine === "codex" ? "CODEX_HOME" : undefined;
   const explicit = key && env[key];
@@ -60,18 +64,46 @@ export function engineAuthLaunch(
   env: NodeJS.ProcessEnv,
   lease: BinaryLease,
   login: boolean,
+  geminiDir?: string,
 ) {
   const command = lease.commandOverride ?? lease.executablePath;
   if (!command || lease.source === "unresolved") return;
+  // agy logout はプロファイルを指定できない。管理時は ACP のみを使う。
+  if (engine === "antigravity" && !login && geminiDir !== undefined) {
+    if (!geminiDir.trim()) return;
+    const { acp, env: profileEnv } = engineLaunch(engine, env, lease, { geminiDir });
+    return {
+      command,
+      args: [...acp.args, "--include-default-customizations=false"],
+      env: profileEnv,
+      acpLogout: true,
+    };
+  }
   const args = login ? loginArgs[engine] : engine === "claude" ? ["auth", "logout"] : ["logout"];
   return {
     command,
-    args: [...(lease.commandArgs ?? []), ...args],
+    args: [
+      ...(lease.commandArgs ?? []),
+      ...args,
+      ...(login && engine === "antigravity" && geminiDir ? ["--gemini-dir", geminiDir] : []),
+    ],
     env: engineLaunch(engine, env, lease).env,
   };
 }
 
+export async function probeOptions(
+  engine: EngineId,
+  context: ProbeContext,
+): Promise<EngineSpawnOptions> {
+  const geminiDir =
+    engine === "antigravity" ? await context.antigravityMcp?.probeDirectory() : undefined;
+  return geminiDir ? { geminiDir } : {};
+}
 export interface ProbeContext {
+  readonly antigravityMcp?: Pick<
+    import("./antigravity-mcp-profile.js").AntigravityMcpProfileService,
+    "probeDirectory"
+  >;
   readonly resolver: EngineBinaryResolver;
   readonly stagger: EngineSpawnStagger;
   readonly cwd: string;
@@ -101,7 +133,12 @@ export async function probeResolvedQuota(
     const lease = await resolver.resolveForSession(engine, { cwd });
     try {
       if (lease.source === "unresolved") throw new Error();
-      const { acp, env } = engineLaunch(engine, resolver.env, lease);
+      const { acp, env } = engineLaunch(
+        engine,
+        resolver.env,
+        lease,
+        await probeOptions(engine, context),
+      );
       await stagger.waitTurn(engine);
       if (isBusy()) throw new Error();
       const result = await probeEngineQuota(engine, {

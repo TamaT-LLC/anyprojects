@@ -24,6 +24,7 @@ import {
   isValidPrivilegedInput,
   LOCAL_WS_TOKEN_HEADER,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
+  MAX_INHERITED_MCP_SERVERS,
   type MaxRepairAttempts,
   type MediaErrorCode,
   type MediaTicketTarget,
@@ -276,6 +277,15 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
+  if (t === "antigravityMcpStatus")
+    return (
+      typeof obj.requestId === "string" &&
+      "status" in value &&
+      !!value.status &&
+      typeof value.status === "object" &&
+      "sourceServers" in value.status &&
+      Array.isArray(value.status.sourceServers)
+    );
   if (t === "privileged.result") return isPrivilegedResultFrame(value);
   if (t === "privileged.session") return isPrivilegedSessionFrame(value);
   if (t === "engineAuth.result")
@@ -1283,8 +1293,74 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     },
   };
 
+  const [profileResponse, setProfileResponse] =
+    createSignal<import("@anyprojects/contracts").AntigravityMcpResponse>();
+  const [profileError, setProfileError] = createSignal<"limit" | "failed">();
+  let profileRequestId: string | undefined;
+  const antigravityMcp = {
+    response: profileResponse,
+    error: profileError,
+    allowed() {
+      const ctx = store.state.authContext;
+      return (
+        status() === "connected" &&
+        workspaceVerified() &&
+        isMobileWorkspaceCurrent() &&
+        privilegedForeground() &&
+        isClientFrameAllowedForAuthContext(
+          { t: "requestAntigravityMcpStatus", requestId: "check" },
+          ctx,
+          ctx.mode === "local"
+            ? "local"
+            : store.state.mediaDeliveryMode === "e2ee_chunk"
+              ? "e2ee"
+              : "direct_remote",
+        )
+      );
+    },
+    request(update?: import("@anyprojects/contracts").AntigravityMcpUpdate) {
+      if (update && update.inheritedServerNames.length > MAX_INHERITED_MCP_SERVERS) {
+        setProfileError("limit");
+        return false;
+      }
+      const requestId = ulid();
+      try {
+        if (
+          antigravityMcp.allowed() &&
+          sendFrame(
+            update
+              ? { t: "updateAntigravityMcpInheritance", requestId, ...update }
+              : { t: "requestAntigravityMcpStatus", requestId },
+          )
+        ) {
+          profileRequestId = requestId;
+          AbortSignal.timeout(15000).addEventListener(
+            "abort",
+            () => {
+              if (profileRequestId !== requestId) return;
+              profileRequestId = undefined;
+              setProfileError("failed");
+            },
+            { once: true },
+          );
+          setProfileError(undefined);
+          setProfileResponse(undefined);
+          return true;
+        }
+      } catch {
+        /* 切断中の送信失敗も画面に返す。 */
+      }
+      setProfileError("failed");
+      return false;
+    },
+  };
   const [engineAuth, setEngineAuth] = createSignal<EngineAuthResult>({ ok: true });
   const [authRequestId, setAuthRequestId] = createSignal<string>();
+  function clearMcpProfile() {
+    profileRequestId = undefined;
+    setProfileError(undefined);
+    setProfileResponse(undefined);
+  }
   function clearEngineAuth() {
     setAuthRequestId(undefined);
     setEngineAuth({ ok: true });
@@ -1909,6 +1985,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     failPendingPrivileged();
     for (const finish of draftRequests.values()) finish();
     for (const finish of submissions.values()) finish(false);
+    clearMcpProfile();
     clearEngineAuth();
     for (const finish of transfers.values()) finish();
     for (const finish of directoryRequests.values()) finish(null);
@@ -2217,6 +2294,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
       if (parsed.t === "privileged.session" || parsed.t === "privileged.result") {
         batch(() => handlePrivileged(parsed));
+        return;
+      }
+      if (parsed.t === "antigravityMcpStatus") {
+        if (profileRequestId && antigravityMcp.allowed() && parsed.requestId === profileRequestId) {
+          profileRequestId = undefined;
+          setProfileResponse(parsed);
+        }
         return;
       }
       if (!foreground && (parsed.t === "engineAuth.session" || parsed.t === "engineAuth.result"))
@@ -2718,6 +2802,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     if (value) flushSurfaceDrafts();
     if (!value) {
+      clearMcpProfile();
       clearEngineAuth();
       clearHtmlRequests();
     }
@@ -4008,6 +4093,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     loadModels,
     loadCommands,
     requestEngineUsage,
+    antigravityMcp,
     canSendEngineAuth,
     requestEngineAuth,
     privileged,
