@@ -917,6 +917,17 @@ function toolMetadataKey(sessionId: string, toolCallId: string): string {
   return JSON.stringify([sessionId, toolCallId]);
 }
 
+function argumentRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return isRecord(value) ? value : undefined;
+}
+
 // 入力を含まない差分通知や承認要求で、先行通知の入力を消さない。
 function effectiveToolInput(
   incoming: unknown,
@@ -939,8 +950,18 @@ function effectiveToolInput(
     isStructuredMcpTool(name)
   ) {
     const merged = { ...cached, ...incoming };
-    if (isRecord(cached["Arguments"]) && isRecord(incoming["Arguments"]))
-      merged["Arguments"] = { ...cached["Arguments"], ...incoming["Arguments"] };
+    for (const key of ["Arguments", "arguments"]) {
+      if (!Object.hasOwn(cached, key) || !Object.hasOwn(incoming, key)) continue;
+      const prior = argumentRecord(cached[key]);
+      const delta = argumentRecord(incoming[key]);
+      if (prior && delta) {
+        merged[key] = { ...prior, ...delta };
+      } else {
+        // 解釈不能な側を残し、後続の差分でもサーバーの不正引数チェックを維持する。
+        const invalid = prior ? incoming[key] : cached[key];
+        merged[key] = typeof invalid === "string" ? invalid : JSON.stringify(invalid);
+      }
+    }
     return merged;
   }
   return incoming;

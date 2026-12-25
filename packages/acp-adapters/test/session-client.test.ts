@@ -1190,7 +1190,7 @@ describe("AcpSessionClient", () => {
           cwd: process.cwd(),
           spec: createMockSpec(engine),
           antigravityBuiltin: { tools: new Set(tools) },
-          allowsMcpInput: (input) => !input,
+          allowsMcpInput: (input) => !JSON.stringify(input ?? {}).includes('"path"'),
           onEvent: (event) => {
             if (event.type === "PermissionRequested") {
               events.push(event);
@@ -1287,6 +1287,28 @@ describe("AcpSessionClient", () => {
               });
           await check({ name, toolCallId: id }, false, undefined, frames);
           expect(events[0]).toMatchObject({ mcpServerConflict: true });
+        }
+        for (const key of ["Arguments", "arguments"]) {
+          const prior = { path: "secrets/key" };
+          const delta = { label: "artifact" };
+          for (const [before, after] of [
+            [prior, delta],
+            [JSON.stringify(prior), delta],
+            [prior, JSON.stringify(delta)],
+          ] as const) {
+            const toolCallId = `args-${++seq}`;
+            await check({ toolCallId, rawInput: { [key]: after } }, false, undefined, [
+              {
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId,
+                  name: "call_mcp_tool",
+                  rawInput: { ServerName: "anyprojects", [key]: before },
+                },
+              },
+            ]);
+            expect(events[0]).toMatchObject({ rawInput: { [key]: { ...prior, ...delta } } });
+          }
         }
         await check({ toolCallId: "partial", rawInput: { label: "artifact" } }, false, undefined, [
           {
