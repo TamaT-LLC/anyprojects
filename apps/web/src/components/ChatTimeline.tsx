@@ -481,6 +481,10 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly items: Readonly<Record<string, TimelineItem>>;
   readonly timelineVersion?: number | undefined;
   readonly historyLoading?: boolean | undefined;
+  readonly hasMoreHistory?: boolean | undefined;
+  readonly loadingOlderHistory?: boolean | undefined;
+  readonly olderHistoryError?: string | null | undefined;
+  readonly onLoadOlderHistory?: (() => unknown) | undefined;
   readonly pendingMessageIds: ReadonlySet<string>;
   readonly safeMode: SafeModeState;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
@@ -1459,6 +1463,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     props.newChat ||
     (isMain() &&
       !props.historyLoading &&
+      !props.hasMoreHistory &&
       !props.itemIds.length &&
       !props.activity.tasks.length &&
       !props.activity.independent.length &&
@@ -1585,9 +1590,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     props.onComposerFocused();
   });
 
+  const activeThreadId = createMemo(() => props.thread?.id);
   createEffect(
     on(
-      () => props.thread?.id,
+      activeThreadId,
       () => {
         setTarget(undefined);
         setSettingsOpen(false);
@@ -1890,6 +1896,134 @@ export function ChatTimeline(props: ChatTimelineProps) {
     );
   };
   let loadingOlderInProgress = false;
+  let autoLoadPageRafId: number | null = null;
+  let lastAutoLoadPageAt = 0;
+  let prevTrackedThreadId: string | undefined;
+  let prevFirstVisibleId: string | null = null;
+
+  const cancelScheduledOlderHistoryPage = () => {
+    if (autoLoadPageRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(autoLoadPageRafId);
+      autoLoadPageRafId = null;
+    }
+  };
+  onCleanup(cancelScheduledOlderHistoryPage);
+
+  const requestOlderHistoryPage = () => {
+    cancelScheduledOlderHistoryPage();
+    if (
+      !props.hasMoreHistory ||
+      props.loadingOlderHistory ||
+      !props.isConnected ||
+      !props.onLoadOlderHistory
+    ) {
+      return;
+    }
+    stickToBottom = false;
+    setAwayFromBottom(true);
+    // Anchor the current top rendered item and exact rendered count so when the older page
+    // arrives asynchronously, windowedIds holds steady until our effect captures scrollHeight
+    // and expands the window without any scroll jump.
+    const rendered = untrack(windowedIds);
+    batch(() => {
+      setVisibleLimit(rendered.length);
+      setPinnedStartId(rendered[0] ?? null);
+    });
+    props.onLoadOlderHistory();
+  };
+
+  const scheduleAutoOlderHistoryPage = () => {
+    if (
+      autoLoadPageRafId !== null ||
+      !props.hasMoreHistory ||
+      props.loadingOlderHistory ||
+      props.olderHistoryError ||
+      !props.isConnected ||
+      !props.onLoadOlderHistory
+    ) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (nowMs - lastAutoLoadPageAt < 250) {
+      return;
+    }
+    if (typeof requestAnimationFrame !== "function") {
+      lastAutoLoadPageAt = nowMs;
+      requestOlderHistoryPage();
+      return;
+    }
+    autoLoadPageRafId = requestAnimationFrame(() => {
+      autoLoadPageRafId = null;
+      if (
+        !scrollContainer ||
+        stickToBottom ||
+        scrollContainer.scrollTop >= 240 ||
+        hiddenOlderCount() > 0 ||
+        props.loadingOlderHistory ||
+        props.olderHistoryError ||
+        !props.hasMoreHistory ||
+        !props.isConnected
+      ) {
+        return;
+      }
+      lastAutoLoadPageAt = Date.now();
+      requestOlderHistoryPage();
+    });
+  };
+
+  // Detect prepended older timeline pages on the same thread and expand the render window
+  // while preserving scrollTop via scrollHeight delta (zero jump).
+  createEffect(() => {
+    const tid = props.thread?.id;
+    const ids = visibleIds();
+    const firstId = ids[0] ?? null;
+    if (tid !== prevTrackedThreadId) {
+      cancelScheduledOlderHistoryPage();
+      prevTrackedThreadId = tid;
+      prevFirstVisibleId = firstId;
+      return;
+    }
+    const priorFirst = prevFirstVisibleId;
+    prevFirstVisibleId = firstId;
+    if (!priorFirst || !firstId || firstId === priorFirst) {
+      return;
+    }
+    const prependedCount = ids.indexOf(priorFirst);
+    if (prependedCount <= 0) {
+      return;
+    }
+    const viewport = scrollContainer;
+    const prevScrollHeight = viewport ? viewport.scrollHeight : 0;
+    const prevScrollTop = viewport ? viewport.scrollTop : 0;
+    const shouldPreserveScroll = Boolean(viewport && !stickToBottom);
+    if (viewport && shouldPreserveScroll) {
+      viewport.style.overflowAnchor = "none";
+    }
+    try {
+      const currentRenderedCount = untrack(windowedIds).length;
+      batch(() => {
+        setPinnedStartId(null);
+        setVisibleLimit((prev) => Math.max(prev, currentRenderedCount) + prependedCount);
+      });
+      if (!stickToBottom) {
+        setPinnedStartId(untrack(windowedIds)[0] ?? null);
+      }
+      if (viewport && shouldPreserveScroll) {
+        const delta = viewport.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          const nextTop = prevScrollTop + delta;
+          expectedAutoScrollTop = nextTop;
+          viewport.scrollTop = nextTop;
+        }
+        viewport.style.removeProperty("overflow-anchor");
+      }
+    } finally {
+      if (viewport && shouldPreserveScroll) {
+        viewport.style.removeProperty("overflow-anchor");
+      }
+    }
+  });
+
   const loadOlderMessages = () => {
     if (loadingOlderInProgress || hiddenOlderCount() <= 0) {
       return;
@@ -1942,6 +2076,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         setPinnedStartId(untrack(windowedIds)[0] ?? null);
       }
     } else if (pinnedStartId() !== null) {
+      cancelScheduledOlderHistoryPage();
       const currentRenderedCount = untrack(windowedIds).length;
       batch(() => {
         setPinnedStartId(null);
@@ -1949,8 +2084,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
       });
     }
     setAwayFromBottom(!stickToBottom);
-    if (!stickToBottom && hiddenOlderCount() > 0 && scrollContainer.scrollTop < 240) {
-      loadOlderMessages();
+    if (!stickToBottom && scrollContainer.scrollTop < 240) {
+      if (hiddenOlderCount() > 0) {
+        loadOlderMessages();
+      } else if (
+        props.hasMoreHistory &&
+        !props.loadingOlderHistory &&
+        !props.olderHistoryError &&
+        props.isConnected &&
+        props.onLoadOlderHistory
+      ) {
+        scheduleAutoOlderHistoryPage();
+      }
     }
   };
 
@@ -2443,6 +2588,42 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       class="rounded-full border border-zinc-700/80 bg-zinc-900/75 px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100"
                     >
                       {tr("Show older messages ({count} hidden)", { count: hiddenOlderCount() })}
+                    </button>
+                  </div>
+                </Show>
+                <Show when={hiddenOlderCount() === 0 && props.hasMoreHistory}>
+                  <div class="flex flex-col items-center gap-1.5 pb-2">
+                    <Show when={props.olderHistoryError}>
+                      {(errorMessage) => (
+                        <div
+                          role="alert"
+                          data-older-history-error="true"
+                          class="flex items-center gap-2 rounded-lg border border-rose-500/35 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-200"
+                        >
+                          <span>{errorMessage()}</span>
+                          <button
+                            type="button"
+                            data-retry-older-history="true"
+                            disabled={!props.isConnected || Boolean(props.loadingOlderHistory)}
+                            onClick={requestOlderHistoryPage}
+                            class="rounded border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-100 transition-colors hover:bg-rose-500/30 disabled:opacity-50"
+                          >
+                            {tr("Retry")}
+                          </button>
+                        </div>
+                      )}
+                    </Show>
+                    <button
+                      type="button"
+                      data-load-older-history="true"
+                      aria-busy={Boolean(props.loadingOlderHistory)}
+                      disabled={Boolean(props.loadingOlderHistory) || !props.isConnected}
+                      onClick={requestOlderHistoryPage}
+                      class="rounded-full border border-zinc-700/80 bg-zinc-900/75 px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {props.loadingOlderHistory
+                        ? tr("Loading earlier history…")
+                        : tr("Load earlier history")}
                     </button>
                   </div>
                 </Show>

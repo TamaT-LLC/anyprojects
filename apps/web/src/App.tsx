@@ -898,6 +898,30 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     return Boolean(store.state.omittedHistoryThreads[tid] || store.state.loadingThreadHistory[tid]);
   });
 
+  const activeTimelinePagination = createMemo(() => {
+    if (store.state.composingChat) {
+      return undefined;
+    }
+    const tid = store.state.selectedThreadId;
+    return tid ? store.state.timelinePagination[tid] : undefined;
+  });
+
+  const activeOlderHistoryLoading = createMemo(() => {
+    if (store.state.composingChat) {
+      return false;
+    }
+    const tid = store.state.selectedThreadId;
+    return tid ? Boolean(store.state.loadingTimelinePage[tid]) : false;
+  });
+
+  const activeOlderHistoryError = createMemo(() => {
+    if (store.state.composingChat) {
+      return null;
+    }
+    const tid = store.state.selectedThreadId;
+    return tid ? (store.state.timelinePageError[tid] ?? null) : null;
+  });
+
   const activeTurn = createMemo<Turn | undefined>(() => {
     const tid = store.state.selectedThreadId;
     if (!tid) {
@@ -2500,6 +2524,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       items={store.state.items}
                       timelineVersion={store.timelineVersion()}
                       historyLoading={activeHistoryLoading()}
+                      hasMoreHistory={Boolean(activeTimelinePagination()?.hasMore)}
+                      loadingOlderHistory={activeOlderHistoryLoading()}
+                      olderHistoryError={activeOlderHistoryError()}
+                      onLoadOlderHistory={() => {
+                        const tid = store.state.selectedThreadId;
+                        return tid ? Boolean(wsClient?.requestTimelinePage(tid)) : false;
+                      }}
                       pendingMessageIds={pendingMessageIds()}
                       safeMode={store.state.safeMode}
                       engineCircuits={store.state.engineCircuits}

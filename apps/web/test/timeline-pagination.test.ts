@@ -1,0 +1,640 @@
+import { resolve } from "node:path";
+import type {
+  ClientFrame,
+  MessageItem,
+  ServerFrame,
+  Thread,
+  TimelineItem,
+  Turn,
+  WorkspaceProjectionSnapshot,
+} from "@anyprojects/contracts";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createWorkspaceStore } from "../src/store.js";
+import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
+import {
+  collectNodes,
+  findOne,
+  getText,
+  type TestNode,
+  universalRendererSource,
+} from "./universal-renderer.js";
+
+class MockWebSocket implements WebSocketLike {
+  readyState = 0;
+  onopen: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  readonly sent: ClientFrame[] = [];
+
+  constructor(readonly url: string) {}
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as ClientFrame);
+  }
+
+  close(): void {
+    this.readyState = 3;
+    this.onclose?.({ code: 1000, reason: "" } as CloseEvent);
+  }
+
+  simulateOpen(): void {
+    this.readyState = 1;
+    this.onopen?.({} as Event);
+  }
+
+  simulateMessage(frame: ServerFrame): void {
+    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+  }
+}
+
+function makeThread(id: string, projectId = "proj-1"): Thread {
+  return {
+    id,
+    projectId,
+    role: "coordinator",
+    origin: "primary",
+    arenaGroupId: null,
+    parentThreadId: null,
+    forkFromSeq: null,
+    title: `Thread ${id}`,
+    preferredEngine: "claude",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function makeMessage(
+  id: string,
+  threadId: string,
+  turnId: string,
+  ordinal: number,
+  overrides?: Partial<MessageItem>,
+): MessageItem {
+  return {
+    kind: "message",
+    id,
+    threadId,
+    turnId,
+    role: "assistant",
+    status: "complete",
+    text: `text-${ordinal}`,
+    ordinal,
+    createdAt: 10_000 + ordinal,
+    ...overrides,
+  };
+}
+
+function makeTurn(id: string, threadId: string, startedAt: number): Turn {
+  return {
+    id,
+    threadId,
+    engineSessionId: null,
+    triggerKind: "user",
+    trustLevel: "trusted",
+    status: "completed",
+    preambleBlobSha256: null,
+    startCheckpointRef: null,
+    endCheckpointRef: null,
+    errorKind: null,
+    errorDetail: null,
+    startedAt,
+    endedAt: startedAt + 5,
+  };
+}
+
+function makeSnapshot(
+  overrides?: Partial<WorkspaceProjectionSnapshot>,
+): WorkspaceProjectionSnapshot {
+  const th = makeThread("th-1", overrides?.projectId ?? "proj-1");
+  return {
+    projectId: overrides?.projectId ?? "proj-1",
+    projects: {},
+    repositories: {},
+    threads: { [th.id]: th },
+    turns: { "turn-2": makeTurn("turn-2", th.id, 2000) },
+    permissions: {},
+    timeline: { [th.id]: ["m-2", "m-3"] },
+    items: {
+      "m-2": makeMessage("m-2", th.id, "turn-2", 2),
+      "m-3": makeMessage("m-3", th.id, "turn-2", 3),
+    },
+    timelinePagination: {
+      [th.id]: { hasMore: true, oldestOrdinal: 2 },
+    },
+    ...overrides,
+  };
+}
+
+describe("Web store & WS client bounded timeline pagination", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("prepends older pages without duplicates and preserves existing streaming items & turns (Zero-Flicker)", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const streamingMsg = makeMessage("m-stream", "th-1", "turn-stream", 0, {
+      status: "streaming",
+      text: "live-stream-ahead",
+    });
+    const snap = makeSnapshot({
+      turns: {
+        "turn-stream": {
+          ...makeTurn("turn-stream", "th-1", 1000),
+          status: "streaming",
+          endedAt: null,
+        },
+        "turn-2": makeTurn("turn-2", "th-1", 2000),
+      },
+      timeline: { "th-1": ["m-stream", "m-2", "m-3"] },
+      items: {
+        "m-stream": streamingMsg,
+        "m-2": makeMessage("m-2", "th-1", "turn-2", 2),
+        "m-3": makeMessage("m-3", "th-1", "turn-2", 3),
+      },
+      timelinePagination: { "th-1": { hasMore: true, oldestOrdinal: 2 } },
+    });
+
+    store.onSnapshot({ t: "snapshot", epoch: "ep-1", seq: 1, state: snap });
+    const existingM2Ref = store.state.items["m-2"];
+
+    // Prepend page covering ordinal 0..1 (including m-stream with shorter stale text)
+    store.prependTimelinePage({
+      t: "timelinePage",
+      requestId: "req-1",
+      threadId: "th-1",
+      itemIds: ["m-stream", "m-1"],
+      items: {
+        "m-stream": makeMessage("m-stream", "th-1", "turn-stream", 0, {
+          status: "streaming",
+          text: "shorter-stale",
+        }),
+        "m-1": makeMessage("m-1", "th-1", "turn-1", 1),
+      },
+      turns: {
+        "turn-stream": { ...makeTurn("turn-stream", "th-1", 1000), status: "completed" },
+        "turn-1": makeTurn("turn-1", "th-1", 1500),
+      },
+      hasMore: false,
+      oldestOrdinal: 0,
+    });
+
+    // Order is strictly monotonic with zero duplicates
+    expect(store.state.timeline["th-1"]).toEqual(["m-stream", "m-1", "m-2", "m-3"]);
+    // Existing streaming message text and existing item reference are NEVER overwritten
+    expect((store.state.items["m-stream"] as MessageItem).text).toBe("live-stream-ahead");
+    expect(store.state.items["m-2"]).toBe(existingM2Ref);
+    // Existing live turn is NOT overwritten; newly fetched older turn IS added
+    expect(store.state.turns["turn-stream"]?.status).toBe("streaming");
+    expect(store.state.turns["turn-1"]).toBeDefined();
+    expect(store.state.timelinePagination["th-1"]).toEqual({ hasMore: false, oldestOrdinal: 0 });
+    store.dispose();
+  });
+
+  it("deduplicates in-flight requests, enforces timeout retry, and discards stale responses on project/thread/endpoint/snapshot/epoch changes", () => {
+    vi.useFakeTimers();
+    const sockets: MockWebSocket[] = [];
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const client = createWorkspaceWsClient({
+      url: "ws://127.0.0.1:43120/ws",
+      store,
+      initialProjectId: "proj-1",
+      timelinePageTimeoutMs: 100,
+      createSocket: (url) => {
+        const s = new MockWebSocket(url);
+        sockets.push(s);
+        return s;
+      },
+    });
+    const sock1 = sockets[0];
+    if (!sock1) throw new Error("Expected first socket");
+    sock1.simulateOpen();
+
+    const snap1 = makeSnapshot({
+      threads: { "th-1": makeThread("th-1", "proj-1"), "th-2": makeThread("th-2", "proj-1") },
+    });
+    sock1.simulateMessage({ t: "snapshot", epoch: "ep-1", seq: 10, state: snap1 });
+
+    // 1. In-flight deduplication + timeout -> retry works; late response for timed-out req is ignored
+    expect(client.requestTimelinePage("th-1")).toBe(true);
+    expect(client.requestTimelinePage("th-1")).toBe(false);
+    expect(store.state.loadingTimelinePage["th-1"]).toBe(true);
+    const req1 = sock1.sent.find((f) => f.t === "requestTimelinePage");
+    if (req1?.t !== "requestTimelinePage") throw new Error("Expected requestTimelinePage");
+    expect(req1.beforeOrdinal).toBe(2);
+
+    vi.advanceTimersByTime(110);
+    expect(store.state.loadingTimelinePage["th-1"]).toBeUndefined();
+    expect(store.state.timelinePageError["th-1"]).toContain("Timed out");
+
+    // Stale late reply to req1 must be discarded
+    sock1.simulateMessage({
+      t: "timelinePage",
+      requestId: req1.requestId,
+      threadId: "th-1",
+      itemIds: ["m-0"],
+      items: { "m-0": makeMessage("m-0", "th-1", "turn-0", 0) },
+      turns: {},
+      hasMore: false,
+      oldestOrdinal: 0,
+    });
+    expect(store.state.timeline["th-1"]).toEqual(["m-2", "m-3"]);
+
+    // 2. Retry succeeds cleanly
+    expect(client.requestTimelinePage("th-1")).toBe(true);
+    const req2 = sock1.sent.filter((f) => f.t === "requestTimelinePage")[1];
+    if (req2?.t !== "requestTimelinePage") throw new Error("Expected retry frame");
+    sock1.simulateMessage({
+      t: "timelinePage",
+      requestId: req2.requestId,
+      threadId: "th-1",
+      itemIds: ["m-1"],
+      items: { "m-1": makeMessage("m-1", "th-1", "turn-1", 1) },
+      turns: { "turn-1": makeTurn("turn-1", "th-1", 1500) },
+      hasMore: true,
+      oldestOrdinal: 1,
+    });
+    expect(store.state.timeline["th-1"]).toEqual(["m-1", "m-2", "m-3"]);
+    expect(store.state.timelinePageError["th-1"]).toBeUndefined();
+
+    // 3. Stale response discarded on thread switch (setLiveThreads)
+    expect(client.requestTimelinePage("th-1")).toBe(true);
+    const reqThreadSwitch = sock1.sent.filter((f) => f.t === "requestTimelinePage")[2];
+    if (reqThreadSwitch?.t !== "requestTimelinePage") throw new Error("Expected frame");
+    client.setLiveThreads(["th-2"]);
+    expect(store.state.loadingTimelinePage["th-1"]).toBeUndefined();
+    sock1.simulateMessage({
+      t: "timelinePage",
+      requestId: reqThreadSwitch.requestId,
+      threadId: "th-1",
+      itemIds: ["m-0"],
+      items: { "m-0": makeMessage("m-0", "th-1", "turn-0", 0) },
+      turns: {},
+      hasMore: false,
+      oldestOrdinal: 0,
+    });
+    expect(store.state.timeline["th-1"]).toEqual(["m-1", "m-2", "m-3"]);
+
+    // 4. Stale response discarded on re-snapshot / epoch change
+    expect(client.requestTimelinePage("th-1")).toBe(true);
+    const reqEpoch = sock1.sent.filter((f) => f.t === "requestTimelinePage")[3];
+    if (reqEpoch?.t !== "requestTimelinePage") throw new Error("Expected frame");
+    sock1.simulateMessage({ t: "snapshot", epoch: "ep-2", seq: 11, state: snap1 });
+    sock1.simulateMessage({
+      t: "timelinePage",
+      requestId: reqEpoch.requestId,
+      threadId: "th-1",
+      itemIds: ["m-0"],
+      items: { "m-0": makeMessage("m-0", "th-1", "turn-0", 0) },
+      turns: {},
+      hasMore: false,
+      oldestOrdinal: 0,
+    });
+    expect(store.state.timeline["th-1"]).toEqual(["m-2", "m-3"]);
+
+    // 5. Stale response discarded on project switch
+    expect(client.requestTimelinePage("th-1")).toBe(true);
+    const reqProjSwitch = sock1.sent.filter((f) => f.t === "requestTimelinePage")[4];
+    if (reqProjSwitch?.t !== "requestTimelinePage") throw new Error("Expected frame");
+    client.setSubscription("proj-2", ["th-other"]);
+    sock1.simulateMessage({
+      t: "timelinePage",
+      requestId: reqProjSwitch.requestId,
+      threadId: "th-1",
+      itemIds: ["m-0"],
+      items: { "m-0": makeMessage("m-0", "th-1", "turn-0", 0) },
+      turns: {},
+      hasMore: false,
+      oldestOrdinal: 0,
+    });
+    expect(store.state.timeline["th-1"]).toEqual(["m-2", "m-3"]);
+
+    // 6. Stale response discarded on switchEndpoint (route handoff)
+    client.setSubscription("proj-1", ["th-1"]);
+    sock1.simulateMessage({ t: "snapshot", epoch: "ep-2", seq: 12, state: snap1 });
+    expect(client.requestTimelinePage("th-1")).toBe(true);
+    const reqHandoff = sock1.sent.filter((f) => f.t === "requestTimelinePage")[5];
+    if (reqHandoff?.t !== "requestTimelinePage") throw new Error("Expected frame");
+    client.switchEndpoint({ url: "ws://127.0.0.1:43121/ws" });
+    const sock2 = sockets[1];
+    if (!sock2) throw new Error("Expected second socket");
+    sock2.simulateOpen();
+    sock2.simulateMessage({
+      t: "timelinePage",
+      requestId: reqHandoff.requestId,
+      threadId: "th-1",
+      itemIds: ["m-0"],
+      items: { "m-0": makeMessage("m-0", "th-1", "turn-0", 0) },
+      turns: {},
+      hasMore: false,
+      oldestOrdinal: 0,
+    });
+    expect(store.state.timeline["th-1"]).toEqual(["m-2", "m-3"]);
+
+    client.dispose();
+    store.dispose();
+  });
+});
+
+describe("ChatTimeline pagination UI & scroll preservation", () => {
+  let mountChatTimeline: (props: Record<string, unknown>) => {
+    readonly root: TestNode;
+    readonly setProps: (patch: Record<string, unknown>) => void;
+    readonly dispose: () => void;
+  };
+  let cleanupMount: (() => void) | undefined;
+
+  afterEach(() => {
+    cleanupMount?.();
+    cleanupMount = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  beforeAll(async () => {
+    const entry = "virtual:chat-timeline-pagination-entry";
+    const renderer = "virtual:chat-timeline-pagination-renderer";
+    const iconStub = "\0pagination-icon-stub";
+    const modelPickerStub = "\0pagination-model-picker-stub";
+    const compareDialogStub = "\0pagination-compare-dialog-stub";
+    const shikiStub = "\0pagination-shiki-stub";
+    const built = await build({
+      root: resolve(import.meta.dirname, ".."),
+      configFile: false,
+      logLevel: "silent",
+      resolve: { conditions: ["browser"] },
+      plugins: [
+        {
+          name: "chat-timeline-pagination-test",
+          enforce: "pre",
+          resolveId(id) {
+            if (id.endsWith(entry)) return `\0${entry}`;
+            if (id === renderer) return `\0${renderer}`;
+            if (id.endsWith("/Icon.js") || id === "./Icon.js") return iconStub;
+            if (id.endsWith("/ModelPicker.js") || id === "./ModelPicker.js") return modelPickerStub;
+            if (id.endsWith("/CompareDialog.js") || id === "./CompareDialog.js")
+              return compareDialogStub;
+            if (id.endsWith("/shiki-client.js") || id === "../shiki-client.js") return shikiStub;
+            return null;
+          },
+          load(id) {
+            if (id === `\0${renderer}`) return universalRendererSource;
+            if (id === iconStub) return "export function Icon() { return []; }";
+            if (id === modelPickerStub) return "export function ModelPicker() { return []; }";
+            if (id === compareDialogStub) return "export function CompareDialog() { return []; }";
+            if (id === shikiStub) {
+              return `
+                export function releaseSharedShikiResources() {}
+                export function createPlainTokens(lines) { return lines.map((l) => [{ content: l }]); }
+                export function getSharedShikiHighlightClient() {
+                  return {
+                    highlight(_code, _lang, cb) { return () => {}; },
+                    dispose() {},
+                  };
+                }
+              `;
+            }
+            if (id === `\0${entry}`) {
+              return `
+                import { render, createElement } from "${renderer}";
+                import { createComponent, createSignal } from "solid-js";
+                import { ChatTimeline } from "/src/components/ChatTimeline.tsx";
+                import { setLocalePreference } from "/src/i18n/index.ts";
+                export function mountChatTimeline(initial) {
+                  setLocalePreference("en");
+                  const root = createElement("div");
+                  const [state, setState] = createSignal(initial);
+                  const proxy = new Proxy({}, {
+                    get(_, prop) { return state()[prop]; },
+                    ownKeys() { return Reflect.ownKeys(state()); },
+                    getOwnPropertyDescriptor(_, prop) {
+                      return { enumerable: true, configurable: true, value: state()[prop] };
+                    },
+                  });
+                  const dispose = render(() => createComponent(ChatTimeline, proxy), root);
+                  return {
+                    root,
+                    setProps(patch) { setState((prev) => ({ ...prev, ...patch })); },
+                    dispose,
+                  };
+                }
+              `;
+            }
+            return null;
+          },
+        },
+        solidPlugin({
+          solid: {
+            moduleName: renderer,
+            generate: "universal",
+          },
+        }),
+      ],
+      build: {
+        write: false,
+        lib: {
+          entry,
+          formats: ["es"],
+        },
+        rollupOptions: {
+          external: [/^node:/],
+        },
+      },
+    });
+    const output = Array.isArray(built) ? built[0] : built;
+    const chunk =
+      output && "output" in output
+        ? output.output.find((item) => item.type === "chunk")
+        : undefined;
+    if (chunk?.type !== "chunk") {
+      throw new Error("Failed to bundle ChatTimeline test harness");
+    }
+    const mod = (await import(
+      `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`
+    )) as {
+      readonly mountChatTimeline: typeof mountChatTimeline;
+    };
+    mountChatTimeline = mod.mountChatTimeline;
+  });
+
+  it("renders Load earlier history / loading / error retry controls and preserves scrollTop on prepend", () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const thread = makeThread("th-ui-1", "proj-1");
+    const items: Record<string, TimelineItem> = {
+      "m-10": makeMessage("m-10", thread.id, "turn-10", 10),
+      "m-11": makeMessage("m-11", thread.id, "turn-11", 11),
+    };
+    const onLoadOlderHistory = vi.fn(() => true);
+
+    const mounted = mountChatTimeline({
+      activity: {
+        tasks: [],
+        independent: [],
+        comparing: [],
+        ready: [],
+        permissions: [],
+        privilegedCommands: [],
+        pendingPrivileged: [],
+        attention: 0,
+        byId: new Map(),
+        arenaIds: new Set(),
+        manualWorkerCount: 0,
+      },
+      onOpenPanel: vi.fn(),
+      onSelectArena: vi.fn(),
+      onOpenDiff: vi.fn(),
+      onSelectThread: vi.fn(),
+      showApprovalNotice: false,
+      startingComparison: false,
+      onReconnect: vi.fn(),
+      canResolvePermissions: true,
+      onResolvePermission: vi.fn(),
+      onApproveAndEnableAutoWorktree: vi.fn(),
+      thread,
+      threads: { [thread.id]: thread },
+      activeTurn: undefined,
+      itemIds: ["m-10", "m-11"],
+      items,
+      timelineVersion: 1,
+      hasMoreHistory: true,
+      loadingOlderHistory: false,
+      olderHistoryError: null,
+      onLoadOlderHistory,
+      pendingMessageIds: new Set<string>(),
+      safeMode: { active: false },
+      engineCircuits: {},
+      autonomousPaused: false,
+      autonomousTurnsSinceUser: 0,
+      autonomousPauseReason: null,
+      lastError: null,
+      isConnected: true,
+      focusComposer: false,
+      onComposerFocused: vi.fn(),
+      hasProjectGoal: false,
+      loadingProject: false,
+      onOpenTour: vi.fn(),
+      repositories: [],
+      onSendPrompt: vi.fn(() => true),
+      onBtwRequested: vi.fn(),
+      onForkThread: vi.fn(),
+      onStartArena: vi.fn(),
+      onCancelTurn: vi.fn(),
+      modelHistory: {
+        recentModels: [],
+        catalog: {},
+        loading: {},
+        load: vi.fn(),
+      },
+      switchingModel: false,
+      onSwitchEngine: vi.fn(),
+      onResumeAutonomousLoop: vi.fn(),
+      onDismissError: vi.fn(),
+    });
+    cleanupMount = mounted.dispose;
+
+    // Button renders when hasMoreHistory is true
+    const loadBtn = findOne(mounted.root, (n) => n.props["data-load-older-history"] === "true");
+    expect(getText(loadBtn)).toContain("Load earlier history");
+    expect(loadBtn.props["disabled"]).toBeFalsy();
+
+    // Simulate viewport geometry for scroll preservation check
+    const scrollEl = findOne(
+      mounted.root,
+      (n) => typeof n.props["class"] === "string" && n.props["class"].includes("ap-history"),
+    ) as unknown as {
+      scrollHeight: number;
+      clientHeight: number;
+      scrollTop: number;
+      style: { overflowAnchor?: string; removeProperty: (name: string) => void };
+    };
+    const simulatedHeight = 800;
+    Object.defineProperty(scrollEl, "scrollHeight", {
+      get: () => simulatedHeight,
+      configurable: true,
+    });
+    scrollEl.clientHeight = 400;
+    scrollEl.scrollTop = 120;
+    scrollEl.style = { removeProperty: vi.fn() };
+
+    // Click Load earlier history -> calls handler
+    const onClick = loadBtn.props["onClick"] as () => void;
+    onClick();
+    expect(onLoadOlderHistory).toHaveBeenCalledTimes(1);
+
+    // Loading state disables button and sets aria-busy
+    mounted.setProps({ loadingOlderHistory: true });
+    const loadingBtn = findOne(mounted.root, (n) => n.props["data-load-older-history"] === "true");
+    expect(loadingBtn.props["disabled"]).toBe(true);
+    expect(loadingBtn.props["aria-busy"]).toBe(true);
+    expect(getText(loadingBtn)).toContain("Loading earlier history");
+
+    // Error state shows alert + retry button
+    mounted.setProps({
+      loadingOlderHistory: false,
+      olderHistoryError: "Failed to load earlier history.",
+    });
+    const errEl = findOne(mounted.root, (n) => n.props["data-older-history-error"] === "true");
+    expect(getText(errEl)).toContain("Failed to load earlier history.");
+    const retryBtn = findOne(mounted.root, (n) => n.props["data-retry-older-history"] === "true");
+    (retryBtn.props["onClick"] as () => void)();
+    expect(onLoadOlderHistory).toHaveBeenCalledTimes(2);
+
+    // Prepend older items -> scrollHeight grows by +500 -> scrollTop shifts from 120 to 620
+    const nextItems: Record<string, TimelineItem> = {
+      "m-8": makeMessage("m-8", thread.id, "turn-8", 8),
+      "m-9": makeMessage("m-9", thread.id, "turn-9", 9),
+      ...items,
+    };
+    // Simulate height growing once DOM expands when visibleLimit bumps
+    let heightReads = 0;
+    Object.defineProperty(scrollEl, "scrollHeight", {
+      get: () => {
+        heightReads += 1;
+        return heightReads <= 1 ? 800 : 1300;
+      },
+      configurable: true,
+    });
+    mounted.setProps({
+      items: nextItems,
+      itemIds: ["m-8", "m-9", "m-10", "m-11"],
+      timelineVersion: 2,
+      loadingOlderHistory: false,
+      olderHistoryError: null,
+      hasMoreHistory: false,
+    });
+
+    expect(scrollEl.scrollTop).toBe(620);
+    const renderedMsgs = collectNodes(
+      mounted.root,
+      (n) => typeof n.props["data-message-id"] === "string",
+    );
+    expect(renderedMsgs.map((n) => n.props["data-message-id"])).toEqual([
+      "m-8",
+      "m-9",
+      "m-10",
+      "m-11",
+    ]);
+    // Button disappears when hasMoreHistory becomes false
+    expect(
+      collectNodes(mounted.root, (n) => n.props["data-load-older-history"] === "true"),
+    ).toHaveLength(0);
+  });
+});

@@ -4,6 +4,7 @@ import {
   type ClientFrame,
   type CloudflaredMode,
   type CommandCatalog,
+  DEFAULT_TIMELINE_PAGE_LIMIT,
   type ElicitationAction,
   type ElicitationResponseContent,
   type EngineAuthAction,
@@ -25,6 +26,7 @@ import {
   LOCAL_WS_TOKEN_HEADER,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
   MAX_INHERITED_MCP_SERVERS,
+  MAX_TIMELINE_PAGE_LIMIT,
   type MaxRepairAttempts,
   type MediaErrorCode,
   type MediaTicketTarget,
@@ -230,6 +232,8 @@ export interface WorkspaceWsClientOptions {
    * `requestThreadHistory`. Defaults to `false`.
    */
   readonly excludeArchivedHistory?: boolean;
+  /** Timeout in milliseconds before an in-flight `requestTimelinePage` fails and allows retry. */
+  readonly timelinePageTimeoutMs?: number;
 }
 
 /**
@@ -445,6 +449,33 @@ function isServerFrame(value: unknown): value is ServerFrame {
       !Array.isArray(frame.items)
     );
   }
+  if (t === "timelinePage") {
+    const frame = value as {
+      threadId?: unknown;
+      itemIds?: unknown;
+      items?: unknown;
+      turns?: unknown;
+      hasMore?: unknown;
+      oldestOrdinal?: unknown;
+      error?: unknown;
+    };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.threadId === "string" &&
+      Array.isArray(frame.itemIds) &&
+      frame.itemIds.every((id) => typeof id === "string") &&
+      typeof frame.items === "object" &&
+      frame.items !== null &&
+      !Array.isArray(frame.items) &&
+      typeof frame.turns === "object" &&
+      frame.turns !== null &&
+      !Array.isArray(frame.turns) &&
+      typeof frame.hasMore === "boolean" &&
+      (frame.oldestOrdinal === null ||
+        (typeof frame.oldestOrdinal === "number" && Number.isSafeInteger(frame.oldestOrdinal))) &&
+      (frame.error === undefined || typeof frame.error === "string")
+    );
+  }
   if (t === "mobile.pairingTicketIssued") {
     const frame = value as { commandId?: unknown; qrPayload?: unknown };
     if (
@@ -600,7 +631,20 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const [mobileLastConfirmedAt, setMobileLastConfirmedAt] = createSignal<number | null>(null);
   const requireFreshMobileSnapshot = options.requireFreshMobileSnapshot === true;
   const excludeArchivedHistory = options.excludeArchivedHistory === true;
+  const timelinePageTimeoutMs = options.timelinePageTimeoutMs ?? 12_000;
   const inFlightThreadHistoryRequests = new Map<string, string>();
+  const inFlightTimelinePageRequests = new Map<
+    string,
+    {
+      readonly requestId: string;
+      readonly threadId: string;
+      readonly projectId: string;
+      readonly epoch: string | null;
+      readonly generation: number;
+      readonly timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  let timelinePageGeneration = 0;
   const isMobileWorkspaceCurrent = () =>
     !requireFreshMobileSnapshot ||
     (status() === "connected" &&
@@ -850,11 +894,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       flushSurfaceDrafts();
       clearHtmlRequests();
       clearResumeVerify();
+      invalidateTimelinePageRequests(true);
       forgetPreview(true);
       beginWorkspaceResync();
       if (requireFreshMobileSnapshot) setMobileLastConfirmedAt(null);
     } else if (forceFullSnapshot) {
       suspendPrivilegedSessions();
+      invalidateTimelinePageRequests(false);
+    } else if (liveThreads.length > 0 && inFlightTimelinePageRequests.size > 0) {
+      const nextLiveSet = new Set(liveThreads);
+      for (const [tid, req] of inFlightTimelinePageRequests) {
+        if (!nextLiveSet.has(tid)) {
+          clearTimeout(req.timer);
+          inFlightTimelinePageRequests.delete(tid);
+          store.markTimelinePageLoading(tid, false);
+        }
+      }
     }
     activeProjectId = projectId;
     activeLiveThreads = [...liveThreads];
@@ -882,6 +937,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       socket.readyState === WS_OPEN &&
       lastSentSubscriptionSocket === socket &&
       lastSentSubscriptionKey === nextKey;
+    if (liveThreads.length > 0 && inFlightTimelinePageRequests.size > 0) {
+      const nextLiveSet = new Set(liveThreads);
+      for (const [tid, req] of inFlightTimelinePageRequests) {
+        if (!nextLiveSet.has(tid)) {
+          clearTimeout(req.timer);
+          inFlightTimelinePageRequests.delete(tid);
+          store.markTimelinePageLoading(tid, false);
+        }
+      }
+    }
     activeLiveThreads = [...liveThreads];
     if (isRedundant) {
       return;
@@ -2009,6 +2074,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function markAttachmentHttpUnavailable(endpointUrl: string): void {
     unavailableAttachmentHttpEndpoints.add(endpointUrl);
   }
+  function invalidateTimelinePageRequests(clearErrors = false): void {
+    timelinePageGeneration += 1;
+    for (const req of inFlightTimelinePageRequests.values()) {
+      clearTimeout(req.timer);
+    }
+    inFlightTimelinePageRequests.clear();
+    store.clearTimelinePageLoading(clearErrors);
+  }
+
   function clearPendingQueries() {
     suspendPrivilegedSessions();
     failPendingPrivileged();
@@ -2029,6 +2103,71 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     clearHtmlRequests();
     for (const finish of filePreviewRequests.values()) finish(null);
     inFlightThreadHistoryRequests.clear();
+    invalidateTimelinePageRequests(false);
+  }
+
+  function requestTimelinePage(
+    threadId: string,
+    beforeOrdinal?: number,
+    limit = DEFAULT_TIMELINE_PAGE_LIMIT,
+  ): boolean {
+    if (disposed || !threadId || inFlightTimelinePageRequests.has(threadId)) {
+      return false;
+    }
+    const pagination = store.state.timelinePagination[threadId];
+    const cursor = beforeOrdinal ?? pagination?.oldestOrdinal;
+    if (cursor === null || cursor === undefined || !Number.isSafeInteger(cursor) || cursor < 0) {
+      return false;
+    }
+    if (beforeOrdinal === undefined && pagination && !pagination.hasMore) {
+      return false;
+    }
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(MAX_TIMELINE_PAGE_LIMIT, Math.floor(limit)))
+      : DEFAULT_TIMELINE_PAGE_LIMIT;
+    const requestId = ulid();
+    const frame: ClientFrame = {
+      t: "requestTimelinePage",
+      requestId,
+      threadId,
+      beforeOrdinal: cursor,
+      limit: safeLimit,
+    };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return false;
+    }
+    const projectId = store.state.projectId;
+    const epoch = store.state.epoch;
+    const generation = timelinePageGeneration;
+    store.markTimelinePageLoading(threadId, true);
+    const timer = setTimeout(() => {
+      const current = inFlightTimelinePageRequests.get(threadId);
+      if (!current || current.requestId !== requestId) {
+        return;
+      }
+      inFlightTimelinePageRequests.delete(threadId);
+      if (!disposed) {
+        store.markTimelinePageError(
+          threadId,
+          tr("Timed out while loading earlier history. Try again."),
+        );
+      }
+    }, timelinePageTimeoutMs);
+    inFlightTimelinePageRequests.set(threadId, {
+      requestId,
+      threadId,
+      projectId,
+      epoch,
+      generation,
+      timer,
+    });
+    if (!sendFrame(frame)) {
+      clearTimeout(timer);
+      inFlightTimelinePageRequests.delete(threadId);
+      store.markTimelinePageLoading(threadId, false);
+      return false;
+    }
+    return true;
   }
 
   function requestThreadHistory(threadId: string): boolean {
@@ -2416,6 +2555,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           activeLiveThreads = [];
           resetSentSubscriptionState();
         }
+        invalidateTimelinePageRequests(true);
       }
       if (parsed.t === "reviewGuide" || parsed.t === "reviewGuideFile") {
         if (parsed.requestId) guideRequests.get(parsed.requestId)?.(parsed);
@@ -2527,6 +2667,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         if (expectedReqId === parsed.requestId) {
           inFlightThreadHistoryRequests.delete(parsed.threadId);
         }
+      }
+      if (parsed.t === "timelinePage") {
+        const pending = inFlightTimelinePageRequests.get(parsed.threadId);
+        if (
+          !pending ||
+          pending.requestId !== parsed.requestId ||
+          pending.generation !== timelinePageGeneration ||
+          pending.projectId !== store.state.projectId ||
+          pending.epoch !== store.state.epoch
+        ) {
+          return;
+        }
+        clearTimeout(pending.timer);
+        inFlightTimelinePageRequests.delete(parsed.threadId);
+        store.prependTimelinePage(parsed);
+        return;
       }
       const previousIdentity = privilegedIdentity();
       const previousSeq = store.state.seq;
@@ -4121,6 +4277,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     resubscribe,
     requestBody,
     requestThreadHistory,
+    requestTimelinePage,
     reviewGuides,
     requestVerification,
     requestHtmlArtifact,

@@ -23,6 +23,7 @@ import {
   type CompanionTransportStatus,
   classifyMediaMimeType,
   type DaemonStatusSnapshot,
+  DEFAULT_TIMELINE_PAGE_LIMIT,
   type Decision,
   type DeliveryTransport,
   type EngineAuthResult,
@@ -1496,6 +1497,24 @@ function isClientFrame(value: unknown): value is ClientFrame {
       typeof threadId === "string" &&
       threadId.length > 0 &&
       threadId.length <= 256
+    );
+  }
+  if (obj.t === "requestTimelinePage") {
+    const { threadId, beforeOrdinal, limit } = value as {
+      readonly threadId?: unknown;
+      readonly beforeOrdinal?: unknown;
+      readonly limit?: unknown;
+    };
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      typeof threadId === "string" &&
+      threadId.length > 0 &&
+      threadId.length <= 256 &&
+      typeof beforeOrdinal === "number" &&
+      Number.isSafeInteger(beforeOrdinal) &&
+      beforeOrdinal >= 0 &&
+      (limit === undefined ||
+        (typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 1))
     );
   }
   return obj.t === "requestBody";
@@ -3612,6 +3631,9 @@ export class WsGateway {
       case "requestThreadHistory":
         this.handleRequestThreadHistory(client, parsed);
         break;
+      case "requestTimelinePage":
+        this.handleRequestTimelinePage(client, parsed);
+        break;
       case "requestVerificationCatalog":
       case "requestVerificationArtifact":
         void this.handleVerification(client, parsed);
@@ -4320,7 +4342,10 @@ export class WsGateway {
     if (history) {
       for (const item of Object.values(history.items)) {
         if (item.kind === "message" && item.status === "streaming") {
-          client.sentOff.set(item.id, item.text.length);
+          const prevOff = client.sentOff.get(item.id) ?? 0;
+          if (item.text.length > prevOff) {
+            client.sentOff.set(item.id, item.text.length);
+          }
         }
       }
     }
@@ -4330,6 +4355,85 @@ export class WsGateway {
       threadId: frame.threadId,
       timeline: history?.timeline ?? [],
       items: history?.items ?? {},
+      ...(history
+        ? {
+            turns: history.turns,
+            hasMore: history.hasMore,
+            oldestOrdinal: history.oldestOrdinal,
+          }
+        : {}),
+    });
+  }
+
+  private handleRequestTimelinePage(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "requestTimelinePage" }>,
+  ): void {
+    const reject = () => {
+      this.sendFrame(client.ws, {
+        t: "timelinePage",
+        requestId: frame.requestId,
+        threadId: frame.threadId,
+        itemIds: [],
+        items: {},
+        turns: {},
+        hasMore: false,
+        oldestOrdinal: null,
+        error: "NOT_FOUND",
+      });
+    };
+    if (
+      !client.subscribed ||
+      !this.clients.has(client.ws) ||
+      !this.isClientStillAuthorized(client) ||
+      !client.projectId ||
+      client.projectId === "@global"
+    ) {
+      reject();
+      return;
+    }
+    const state = this.commandQueue.getState();
+    if (client.projectId !== CHAT_SCOPE) {
+      const project = state.projects[client.projectId];
+      if (!project || isHidden(project)) {
+        reject();
+        return;
+      }
+    }
+    const thread = state.threads[frame.threadId];
+    if (!thread || thread.projectId !== client.projectId || this.hiddenThread(frame.threadId)) {
+      reject();
+      return;
+    }
+    const liveTextMap = this.getLiveTextMap();
+    const page = this.mainDb.readThreadTimelinePage(
+      client.projectId,
+      frame.threadId,
+      frame.beforeOrdinal,
+      frame.limit ?? DEFAULT_TIMELINE_PAGE_LIMIT,
+      liveTextMap,
+    );
+    if (!page) {
+      reject();
+      return;
+    }
+    for (const item of Object.values(page.items)) {
+      if (item.kind === "message" && item.status === "streaming") {
+        const prevOff = client.sentOff.get(item.id) ?? 0;
+        if (item.text.length > prevOff) {
+          client.sentOff.set(item.id, item.text.length);
+        }
+      }
+    }
+    this.sendFrame(client.ws, {
+      t: "timelinePage",
+      requestId: frame.requestId,
+      threadId: frame.threadId,
+      itemIds: page.itemIds,
+      items: page.items,
+      turns: page.turns,
+      hasMore: page.hasMore,
+      oldestOrdinal: page.oldestOrdinal,
     });
   }
 

@@ -54,6 +54,7 @@ import {
   type Thread,
   type ThreadConflictInfo,
   type ThreadDiffPayload,
+  type ThreadTimelinePagination,
   type ThreadWorktreeInfo,
   type TimelineItem,
   TRASH_RETENTION_MS,
@@ -171,6 +172,9 @@ export interface WorkspaceStoreState {
   elicitations: Record<string, Elicitation>;
   timeline: Record<string, string[]>;
   items: Record<string, TimelineItem>;
+  timelinePagination: Record<string, ThreadTimelinePagination>;
+  loadingTimelinePage: Record<string, boolean>;
+  timelinePageError: Record<string, string | null>;
   omittedHistoryThreads: Record<string, boolean>;
   loadingThreadHistory: Record<string, boolean>;
   staleBodyMessagesByThread: Record<string, string[]>;
@@ -912,6 +916,9 @@ function createInitialState(): WorkspaceStoreState {
     elicitations: {},
     timeline: {},
     items: {},
+    timelinePagination: {},
+    loadingTimelinePage: {},
+    timelinePageError: {},
     omittedHistoryThreads: {},
     loadingThreadHistory: {},
     staleBodyMessagesByThread: {},
@@ -1376,6 +1383,30 @@ export function createWorkspaceStore(
       produce((draft) => {
         for (const evictedTid of toEvict) {
           draft[evictedTid] = true;
+        }
+      }),
+    );
+    setState(
+      "timelinePagination",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          delete draft[evictedTid];
+        }
+      }),
+    );
+    setState(
+      "loadingTimelinePage",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          delete draft[evictedTid];
+        }
+      }),
+    );
+    setState(
+      "timelinePageError",
+      produce((draft) => {
+        for (const evictedTid of toEvict) {
+          delete draft[evictedTid];
         }
       }),
     );
@@ -2379,6 +2410,16 @@ export function createWorkspaceStore(
     const nextPermissions = cloneRecordValues(snap.permissions);
     const nextElicitations = cloneElicitationsRecord(snap.elicitations);
     const nextTimeline = cloneTimeline(snap.timeline);
+    const nextTimelinePagination: Record<string, ThreadTimelinePagination> = {};
+    if (snap.timelinePagination) {
+      for (const [tid, meta] of Object.entries(snap.timelinePagination)) {
+        nextTimelinePagination[tid] = {
+          hasMore: meta.hasMore,
+          oldestOrdinal: meta.oldestOrdinal,
+          ...(meta.totalItems !== undefined ? { totalItems: meta.totalItems } : {}),
+        };
+      }
+    }
     const nextOmittedHistoryThreads: Record<string, boolean> = {};
     if (snap.omittedHistoryThreadIds) {
       for (const tid of snap.omittedHistoryThreadIds) {
@@ -2616,6 +2657,9 @@ export function createWorkspaceStore(
         | "elicitations"
         | "timeline"
         | "items"
+        | "timelinePagination"
+        | "loadingTimelinePage"
+        | "timelinePageError"
         | "omittedHistoryThreads"
         | "loadingThreadHistory"
         | "staleBodyMessagesByThread"
@@ -2678,6 +2722,9 @@ export function createWorkspaceStore(
       applyRecord("elicitations", nextElicitations);
       applyRecord("timeline", nextTimeline);
       applyRecord("items", nextItems);
+      applyRecord("timelinePagination", nextTimelinePagination);
+      applyRecord("loadingTimelinePage", {});
+      applyRecord("timelinePageError", {});
       applyRecord("omittedHistoryThreads", nextOmittedHistoryThreads);
       applyRecord("loadingThreadHistory", {});
       applyRecord("staleBodyMessagesByThread", {});
@@ -2948,12 +2995,205 @@ export function createWorkspaceStore(
           delete draft[tid];
         }),
       );
+      if (frame.turns && Object.keys(frame.turns).length > 0) {
+        setState(
+          "turns",
+          produce((draft) => {
+            for (const [turnId, turn] of Object.entries(frame.turns ?? {})) {
+              if (!draft[turnId]) {
+                draft[turnId] = { ...turn };
+              }
+            }
+          }),
+        );
+      }
+      if (frame.hasMore !== undefined) {
+        setState("timelinePagination", tid, {
+          hasMore: frame.hasMore,
+          oldestOrdinal: frame.oldestOrdinal ?? null,
+        });
+      }
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      setState(
+        "timelinePageError",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
       clearStaleBodyMessagesForThread(tid, hydratedItemIds);
       if (wasOmitted || isArchivedThread) {
         touchHydratedArchivedThread(tid);
         pruneHydratedArchivedThreads(tid);
       }
       bumpTimelineVersion();
+    });
+  }
+
+  function prependTimelinePage(frame: Extract<ServerFrame, { t: "timelinePage" }>): void {
+    const tid = frame.threadId;
+    if (frame.error) {
+      batch(() => {
+        setState(
+          "loadingTimelinePage",
+          produce((draft) => {
+            delete draft[tid];
+          }),
+        );
+        setState("timelinePageError", tid, tr("Failed to load earlier history."));
+      });
+      return;
+    }
+    if (!state.threads[tid]) {
+      return;
+    }
+    batch(() => {
+      if (Object.keys(frame.turns).length > 0) {
+        setState(
+          "turns",
+          produce((draft) => {
+            for (const [turnId, turn] of Object.entries(frame.turns)) {
+              if (!draft[turnId]) {
+                draft[turnId] = { ...turn };
+              }
+            }
+          }),
+        );
+        if (!state.latestTurnIdByThread[tid]) {
+          let latest: Turn | undefined;
+          for (const turn of Object.values(frame.turns)) {
+            if (turn.threadId === tid && (!latest || turn.startedAt > latest.startedAt)) {
+              latest = turn;
+            }
+          }
+          if (latest) {
+            setState("latestTurnIdByThread", tid, latest.id);
+          }
+        }
+      }
+
+      setState(
+        "items",
+        produce((draft) => {
+          for (const [id, rawItem] of Object.entries(frame.items)) {
+            if (draft[id]) {
+              // Preserve existing item references and live streaming text (Zero-Flicker).
+              continue;
+            }
+            draft[id] =
+              rawItem.kind === "toolCall"
+                ? {
+                    ...rawItem,
+                    failureAttribution: rawItem.failureAttribution ?? null,
+                    outputSummary: rawItem.outputSummary ?? null,
+                  }
+                : { ...rawItem };
+            if (rawItem.kind === "message") {
+              confirmedMessageIds.add(id);
+            }
+          }
+        }),
+      );
+
+      const existingList = state.timeline[tid] ?? [];
+      const pageIds: string[] = [];
+      const pageIdSet = new Set<string>();
+      for (const id of frame.itemIds) {
+        if (!pageIdSet.has(id)) {
+          pageIdSet.add(id);
+          pageIds.push(id);
+        }
+      }
+      const minPageOrdinal = frame.oldestOrdinal;
+      const leadingOlderExisting: string[] = [];
+      const trailingExisting: string[] = [];
+      for (const id of existingList) {
+        if (pageIdSet.has(id)) {
+          continue;
+        }
+        const item = state.items[id];
+        const ord = item?.ordinal;
+        if (minPageOrdinal !== null && ord !== undefined && ord < minPageOrdinal) {
+          leadingOlderExisting.push(id);
+        } else {
+          trailingExisting.push(id);
+        }
+      }
+      const mergedList = [...leadingOlderExisting, ...pageIds, ...trailingExisting];
+      timelineSetsByThread.set(tid, new Set(mergedList));
+      setState("timeline", tid, mergedList);
+
+      const prevPagination = state.timelinePagination[tid];
+      setState("timelinePagination", tid, {
+        hasMore: frame.hasMore,
+        oldestOrdinal:
+          frame.oldestOrdinal !== null
+            ? frame.oldestOrdinal
+            : (prevPagination?.oldestOrdinal ?? null),
+      });
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      setState(
+        "timelinePageError",
+        produce((draft) => {
+          delete draft[tid];
+        }),
+      );
+      bumpTimelineVersion();
+    });
+  }
+
+  function markTimelinePageLoading(threadId: string, loading = true): void {
+    batch(() => {
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          if (loading) {
+            draft[threadId] = true;
+          } else {
+            delete draft[threadId];
+          }
+        }),
+      );
+      if (loading) {
+        setState(
+          "timelinePageError",
+          produce((draft) => {
+            delete draft[threadId];
+          }),
+        );
+      }
+    });
+  }
+
+  function markTimelinePageError(threadId: string, message: string): void {
+    batch(() => {
+      setState(
+        "loadingTimelinePage",
+        produce((draft) => {
+          delete draft[threadId];
+        }),
+      );
+      setState("timelinePageError", threadId, message);
+    });
+  }
+
+  function clearTimelinePageLoading(clearErrors = false): void {
+    batch(() => {
+      if (Object.keys(state.loadingTimelinePage).length > 0) {
+        setState("loadingTimelinePage", reconcile({}, { merge: false }));
+      }
+      if (clearErrors && Object.keys(state.timelinePageError).length > 0) {
+        setState("timelinePageError", reconcile({}, { merge: false }));
+      }
     });
   }
 
@@ -3105,6 +3345,9 @@ export function createWorkspaceStore(
         break;
       case "threadHistory":
         onThreadHistory(frame);
+        break;
+      case "timelinePage":
+        prependTimelinePage(frame);
         break;
       case "reviewGuide.changed":
         if (frame.projectId === state.projectId) {
@@ -3443,8 +3686,12 @@ export function createWorkspaceStore(
     onStreamReset,
     onBody,
     onThreadHistory,
+    prependTimelinePage,
     markThreadHistoryLoading,
     clearThreadHistoryLoading,
+    markTimelinePageLoading,
+    markTimelinePageError,
+    clearTimelinePageLoading,
     onDiff,
     markDiffLoading,
     markDiffError,

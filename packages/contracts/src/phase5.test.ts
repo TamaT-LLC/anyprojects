@@ -215,6 +215,29 @@ describe("remote scope gating", () => {
       ),
     ).toBe(true);
     expect(
+      isClientFrameAllowedForAuthContext(
+        {
+          t: "requestTimelinePage",
+          requestId: "req-p1",
+          threadId: "th-coord",
+          beforeOrdinal: 80,
+          limit: 40,
+        },
+        remote,
+      ),
+    ).toBe(true);
+    expect(
+      isClientFrameAllowedForAuthContext(
+        {
+          t: "requestTimelinePage",
+          requestId: "req-p2",
+          threadId: "th-coord",
+          beforeOrdinal: 80,
+        },
+        LOCAL_AUTH_CONTEXT,
+      ),
+    ).toBe(true);
+    expect(
       isClientFrameAllowedForAuthContext({ t: "clientPresence", foreground: true }, remote),
     ).toBe(true);
     expect(

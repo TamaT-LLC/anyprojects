@@ -55,7 +55,8 @@
 - `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は選択した Git リポジトリ1件で比較する。切断した Worker から別の接続先を指定した場合は、その接続先のブランチを起点にする。`fromSeq` を指定した比較には元の接続先が必要。
 
 * Server -> Client（`ServerFrame`）
-  * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。
+  * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。各アクティブスレッドのタイムラインは末尾 `DEFAULT_SNAPSHOT_TIMELINE_LIMIT`（既定 80 件）に有界化し、`timelinePagination[threadId] = { hasMore, oldestOrdinal }` を加算的に付与する（旧クライアントはそのまま無視可能）。進行中（`streaming`）メッセージ・実行中（`running`）ツール呼び出し・未解決（`pending`）承認/入力要求、およびそれらとウィンドウ内アイテムが参照するターン＋各スレッドの最新ターンは必ず含める。
+  * `{ t: "timelinePage", requestId, threadId, itemIds, items, turns, hasMore, oldestOrdinal, error? }`: `requestTimelinePage` に対する遡り履歴ページ応答。`ordinal` 昇順のアイテムと参照ターンを返し、購読外・非表示/アーカイブ/ゴミ箱・`@global` 等の不正要求には空配列と `error: "NOT_FOUND"` で拒否する。
   * `{ t: "delta", prevSeq, seq, ops }`: `event_log.seq` は全プロジェクト共通のグローバル連番であるため、単一 Project 購読時の欠落を正確に検知できるよう「この Project の直前 `seq`」である `prevSeq` を必ず含める。
   * `{ t: "stream", mid, off, text }`: クライアントが `liveThreads` で購読宣言している表示中スレッドの進行中メッセージにのみ配信する。非表示 Worker の稼働プレビューは 1Hz の軽量サマリ更新のみとする。
   * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
@@ -67,6 +68,7 @@
 * Client -> Server（`ClientFrame`）
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
+  * `{ t: "requestTimelinePage", requestId, threadId, beforeOrdinal, limit? }`: 現在購読中の `projectId`（`@chats` を含む、`@global` は拒否）に属するアクティブかつ非表示でないスレッドについて、`ordinal < beforeOrdinal` の過去履歴を最大 `MAX_TIMELINE_PAGE_LIMIT`（200 件）まで遡り取得する（リモートの `supervisor` スコープでも購読範囲内のみ許可）。
   * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` は一時的な要求。待ち受けポートを開くのはローカル接続だけ。遅れて届いた古い応答・解放要求は無視する。
   * `{ t: "media.issueTicket", requestId, target }`（`local` / `direct_remote` 専用、`e2ee` ではサーバー拒否）および `{ t: "media.open", requestId, artifactId, preferMp4? }` / `{ t: "media.readChunk", requestId, transferId, offset, length }` / `{ t: "media.close", transferId }`（`e2ee` チャンク転送用、リモートの `supervisor` スコープでも閲覧可）。
   * `{ t: "clientPresence", foreground }`: モバイルシェル等のフォアグラウンド／バックグラウンド状態をサーバーへ通知し、Push 配信抑止の判断に用いる。
@@ -111,7 +113,7 @@
 
 * Arena のプレビューは [接続中だけ有効な配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) を使う。URL はコンポーネント内だけに置き、Store や `sessionStorage` に保存しない。プレビュー応答は現在の要求と比較 ID が一致し、形式検査を通過したときだけ表示する。8秒で応答がなければ解放し、要約から作業を続けられる。
 * iframe は `sandbox="allow-scripts"` と `referrerpolicy="no-referrer"` を指定し、初めて表示されるときに読み込む。表示モードやペイン幅の切り替えでは同一の iframe を維持する。同期対象は管理下のページのみ。送信元ウィンドウと不透明な Origin を確認し、0〜1 の有限なスクロール率だけを相手へ渡す。ローカルで手動で添付できるのは `localhost`、`127.0.0.1`、`[::1]` のポート付き HTTP(S) URL に限る。認証情報・クエリ・フラグメント、UI・デーモンや他案と同じポートは拒否する。
-* 会話履歴のグループ化は ID、発話の境界とツール状態から計算する。メッセージ本文のコピーを作らず、ストリーム更新で表示グループを作り直さない。
+* 会話履歴のグループ化は ID、発話の境界とツール状態から計算する。メッセージ本文のコピーを作らず、ストリーム更新で表示グループを作り直さない。有界スナップショットの過去ページは `prependTimelinePage` で既存の `items[mid]`（特に `streaming` 中テキスト）や `turns` を上書きせず重複なしで先頭結合し、先頭追記時の `scrollHeight` 差分でスクロール位置を維持する。プロジェクト切替・スレッド切替・`switchEndpoint`・再スナップショット・`epoch` 変更・タイムアウト後の遅延 `timelinePage` 応答は破棄する。
 * 成果物メディアの再生と RAM-only ライフサイクル
   * Direct HTTP 経路で `<video>` 視聴中に短命チケットが期限切れ（`403`）になった場合は、`currentTime` と再生状態を保持したまま新チケットを再取得して再開する。
   * E2EE 経路およびモバイルシェルでは単一の `MediaSessionManager` が `(hostId, artifactId, sha256, byteOffset)` 単位で転送を管理し、経路ハンドオフ（`switchEndpoint`）時は取得済み `byteOffset` から再開して完了時に `sha256` を照合する。RAM 上の `Blob` キャッシュには LRU 上限（画像合計 32 MiB、動画は同時 1 件・最大 48 MiB）を設け、**ホスト切替・端末失効・バックグラウンド遷移時は即座に進行中転送を中断し、`<img / video src>` を外した上で全 `URL.revokeObjectURL` を実行**する。

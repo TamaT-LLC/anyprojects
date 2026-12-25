@@ -71,6 +71,7 @@ import type {
   Thread,
   ThreadConflictInfo,
   ThreadStatus,
+  ThreadTimelinePagination,
   ThreadWorktreeInfo,
   TimelineItem,
   ToolCallItem,
@@ -89,12 +90,15 @@ import {
   carryCompatibleSurfaceValues,
   DEFAULT_SHARED_CONTEXT_ARCH_CHAR_BUDGET,
   DEFAULT_SHARED_CONTEXT_DECISIONS_CHAR_BUDGET,
+  DEFAULT_SNAPSHOT_TIMELINE_LIMIT,
+  DEFAULT_TIMELINE_PAGE_LIMIT,
   type ElicitationFormSchema,
   isHidden,
   isPermissionMode,
   isSurfaceValues,
   isTrashExpired,
   MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
+  MAX_TIMELINE_PAGE_LIMIT,
   parseSlotRouteOverrides,
   type SurfaceDraft,
   type SurfaceDraftReply,
@@ -1356,6 +1360,7 @@ function mapBtwChipRow(row: RawBtwChipRow): BtwChipItem {
     ...(row.read_only !== 0 ? { readOnly: true } : { readOnly: false }),
     ...(row.engine !== null ? { engine: row.engine } : {}),
     ...(row.status !== null ? { status: row.status } : {}),
+    ordinal: row.ordinal,
   };
 }
 
@@ -1380,7 +1385,31 @@ function ensureColumns(
 export interface ReadWorkspaceSnapshotOptions {
   readonly excludeArchivedHistory?: boolean;
   readonly includeThreadIds?: ReadonlySet<string>;
+  /**
+   * Maximum number of trailing timeline items per thread included in the snapshot.
+   * Defaults to `DEFAULT_SNAPSHOT_TIMELINE_LIMIT`. Pass `null` to disable bounding.
+   */
+  readonly timelineLimitPerThread?: number | null;
 }
+
+export interface ThreadTimelinePageResult {
+  readonly itemIds: string[];
+  readonly items: Record<string, TimelineItem>;
+  readonly turns: Record<string, Turn>;
+  readonly hasMore: boolean;
+  readonly oldestOrdinal: number | null;
+}
+
+export interface ThreadHistoryResult {
+  readonly timeline: string[];
+  readonly items: Record<string, TimelineItem>;
+  readonly turns: Record<string, Turn>;
+  readonly hasMore: boolean;
+  readonly oldestOrdinal: number | null;
+}
+
+const MAX_SNAPSHOT_RESOLVED_PERMISSIONS = 50;
+const MAX_SNAPSHOT_SETTLED_ELICITATIONS = 50;
 
 export interface WalCheckpointResult {
   readonly busy: number;
@@ -1446,10 +1475,16 @@ export class MainDb {
     ) => { readonly seq: number; readonly state: WorkspaceProjectionSnapshot }
   >;
   private readonly txReadThreadHistory: Database.Transaction<
+    (threadId: string, liveInflightText?: ReadonlyMap<string, string>) => ThreadHistoryResult | null
+  >;
+  private readonly txReadThreadTimelinePage: Database.Transaction<
     (
+      projectId: string,
       threadId: string,
+      beforeOrdinal: number,
+      limit: number,
       liveInflightText?: ReadonlyMap<string, string>,
-    ) => { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } | null
+    ) => ThreadTimelinePageResult | null
   >;
   private readonly txReadAllThreadSummaries: Database.Transaction<
     () => Record<string, ProjectThreadSummary>
@@ -1666,6 +1701,28 @@ export class MainDb {
         this.writer.exec(MAIN_DB_INDEXES_SQL);
         this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
       })();
+    } else {
+      // Idempotently ensure lightweight partial indexes added for bounded snapshot queries
+      // on existing schema-version-24 databases without bumping user_version.
+      const existingPartialIndexes = Number(
+        (
+          this.writer
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM sqlite_master
+               WHERE type = 'index'
+                 AND name IN ('idx_messages_streaming_thread', 'idx_tool_calls_running_thread')`,
+            )
+            .get() as { cnt: number } | undefined
+        )?.cnt ?? 0,
+      );
+      if (existingPartialIndexes < 2) {
+        this.writer.exec(`
+          CREATE INDEX IF NOT EXISTS idx_messages_streaming_thread
+            ON messages(thread_id) WHERE status = 'streaming';
+          CREATE INDEX IF NOT EXISTS idx_tool_calls_running_thread
+            ON tool_calls(thread_id) WHERE status = 'running';
+        `);
+      }
     }
 
     if (dbPath !== ":memory:") {
@@ -1694,6 +1751,22 @@ export class MainDb {
     this.txReadThreadHistory = this.reader.transaction(
       (threadId: string, liveInflightText?: ReadonlyMap<string, string>) =>
         this.readThreadHistoryImpl(threadId, liveInflightText),
+    );
+    this.txReadThreadTimelinePage = this.reader.transaction(
+      (
+        projectId: string,
+        threadId: string,
+        beforeOrdinal: number,
+        limit: number,
+        liveInflightText?: ReadonlyMap<string, string>,
+      ) =>
+        this.readThreadTimelinePageImpl(
+          projectId,
+          threadId,
+          beforeOrdinal,
+          limit,
+          liveInflightText,
+        ),
     );
     this.txReadAllThreadSummaries = this.reader.transaction(() =>
       this.readAllThreadSummariesImpl(),
@@ -2706,79 +2779,344 @@ export class MainDb {
   }
 
   /**
-   * Reads timeline item IDs and item payloads for a single visible thread on demand
-   * (used to hydrate archived threads omitted from compact workspace snapshots).
+   * Reads bounded trailing timeline item IDs, item payloads, referenced turns, and pagination
+   * metadata for a single visible thread on demand (used to hydrate archived threads omitted
+   * from compact workspace snapshots).
    */
   readThreadHistory(
     threadId: string,
     liveInflightText?: ReadonlyMap<string, string>,
-  ): { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } | null {
+  ): ThreadHistoryResult | null {
     return this.txReadThreadHistory(threadId, liveInflightText);
   }
 
-  private readSingleThreadTimeline(
+  /**
+   * Reads a cursor-paginated slice of older timeline items (`ordinal < beforeOrdinal`) and their
+   * referenced turns for a single active, visible thread within `projectId`.
+   */
+  readThreadTimelinePage(
+    projectId: string,
     threadId: string,
+    beforeOrdinal: number,
+    limit = DEFAULT_TIMELINE_PAGE_LIMIT,
     liveInflightText?: ReadonlyMap<string, string>,
-  ): { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } {
-    const entries: Array<{ id: string; ordinal: number }> = [];
-    const items: Record<string, TimelineItem> = {};
-    let unsorted = false;
-    const pushEntry = (id: string, ordinal: number): void => {
-      const prev = entries[entries.length - 1];
-      if (prev !== undefined && ordinal < prev.ordinal) {
-        unsorted = true;
-      }
-      entries.push({ id, ordinal });
+  ): ThreadTimelinePageResult | null {
+    return this.txReadThreadTimelinePage(
+      projectId,
+      threadId,
+      beforeOrdinal,
+      limit,
+      liveInflightText,
+    );
+  }
+
+  private hasOlderTimelineItemBefore(
+    threadId: string,
+    ordinal: number,
+    includeBtwChips: boolean,
+  ): boolean {
+    if (
+      this.prepareRead(`SELECT 1 FROM messages WHERE thread_id = ? AND ordinal < ? LIMIT 1`).get(
+        threadId,
+        ordinal,
+      ) !== undefined
+    ) {
+      return true;
+    }
+    if (
+      this.prepareRead(`SELECT 1 FROM tool_calls WHERE thread_id = ? AND ordinal < ? LIMIT 1`).get(
+        threadId,
+        ordinal,
+      ) !== undefined
+    ) {
+      return true;
+    }
+    if (
+      this.prepareRead(
+        `SELECT 1 FROM html_artifacts WHERE thread_id = ? AND ordinal < ? LIMIT 1`,
+      ).get(threadId, ordinal) !== undefined
+    ) {
+      return true;
+    }
+    if (
+      includeBtwChips &&
+      this.prepareRead(`SELECT 1 FROM btw_chips WHERE thread_id = ? AND ordinal < ? LIMIT 1`).get(
+        threadId,
+        ordinal,
+      ) !== undefined
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private readThreadTimelineSlice(options: {
+    readonly threadId: string;
+    readonly limit: number | null;
+    readonly beforeOrdinal: number | null;
+    readonly liveInflightText?: ReadonlyMap<string, string> | undefined;
+    readonly includeBtwChips: boolean;
+    readonly includeInflightOutsideWindow: boolean;
+  }): {
+    readonly itemIds: string[];
+    readonly items: Record<string, TimelineItem>;
+    readonly referencedTurnIds: Set<string>;
+    readonly hasMore: boolean;
+    readonly oldestOrdinal: number | null;
+  } {
+    const {
+      threadId,
+      limit,
+      beforeOrdinal,
+      liveInflightText,
+      includeBtwChips,
+      includeInflightOutsideWindow,
+    } = options;
+
+    type CandidateEntry = {
+      readonly id: string;
+      readonly ordinal: number;
+      readonly item: TimelineItem;
+      readonly turnId: string | null;
     };
 
-    const msgRows = this.prepareRead(`SELECT * FROM messages WHERE thread_id = ?`).all(
-      threadId,
+    const fetchLimit = limit !== null ? limit + 1 : null;
+    const candidates: CandidateEntry[] = [];
+
+    const msgRows = (
+      beforeOrdinal !== null
+        ? fetchLimit !== null
+          ? this.prepareRead(
+              `SELECT * FROM messages WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?`,
+            ).all(threadId, beforeOrdinal, fetchLimit)
+          : this.prepareRead(
+              `SELECT * FROM messages WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal ASC`,
+            ).all(threadId, beforeOrdinal)
+        : fetchLimit !== null
+          ? this.prepareRead(
+              `SELECT * FROM messages WHERE thread_id = ? ORDER BY ordinal DESC LIMIT ?`,
+            ).all(threadId, fetchLimit)
+          : this.prepareRead(`SELECT * FROM messages WHERE thread_id = ? ORDER BY ordinal ASC`).all(
+              threadId,
+            )
     ) as RawMessageRow[];
     for (const row of msgRows) {
       const mapped = mapMessage(row);
       const liveText = mapped.status === "streaming" ? liveInflightText?.get(mapped.id) : undefined;
       const merged: MessageItem = liveText !== undefined ? { ...mapped, text: liveText } : mapped;
-      items[merged.id] = merged;
-      pushEntry(merged.id, row.ordinal);
+      candidates.push({
+        id: merged.id,
+        ordinal: row.ordinal,
+        item: merged,
+        turnId: merged.turnId,
+      });
     }
 
-    const toolCallRows = this.prepareRead(`SELECT * FROM tool_calls WHERE thread_id = ?`).all(
-      threadId,
+    const toolCallRows = (
+      beforeOrdinal !== null
+        ? fetchLimit !== null
+          ? this.prepareRead(
+              `SELECT * FROM tool_calls WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?`,
+            ).all(threadId, beforeOrdinal, fetchLimit)
+          : this.prepareRead(
+              `SELECT * FROM tool_calls WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal ASC`,
+            ).all(threadId, beforeOrdinal)
+        : fetchLimit !== null
+          ? this.prepareRead(
+              `SELECT * FROM tool_calls WHERE thread_id = ? ORDER BY ordinal DESC LIMIT ?`,
+            ).all(threadId, fetchLimit)
+          : this.prepareRead(
+              `SELECT * FROM tool_calls WHERE thread_id = ? ORDER BY ordinal ASC`,
+            ).all(threadId)
     ) as RawToolCallRow[];
     for (const row of toolCallRows) {
       const mapped = mapToolCall(row);
-      items[mapped.id] = mapped;
-      pushEntry(mapped.id, row.ordinal);
+      candidates.push({
+        id: mapped.id,
+        ordinal: row.ordinal,
+        item: mapped,
+        turnId: mapped.turnId,
+      });
     }
 
-    for (const item of this.listHtmlArtifactsForThread(threadId)) {
-      items[item.id] = item;
-      pushEntry(item.id, item.ordinal);
+    const artifactRows = (
+      beforeOrdinal !== null
+        ? fetchLimit !== null
+          ? this.prepareRead(
+              `SELECT * FROM html_artifacts WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?`,
+            ).all(threadId, beforeOrdinal, fetchLimit)
+          : this.prepareRead(
+              `SELECT * FROM html_artifacts WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal ASC`,
+            ).all(threadId, beforeOrdinal)
+        : fetchLimit !== null
+          ? this.prepareRead(
+              `SELECT * FROM html_artifacts WHERE thread_id = ? ORDER BY ordinal DESC LIMIT ?`,
+            ).all(threadId, fetchLimit)
+          : this.prepareRead(
+              `SELECT * FROM html_artifacts WHERE thread_id = ? ORDER BY ordinal ASC`,
+            ).all(threadId)
+    ) as RawHtmlArtifactRow[];
+    for (const row of artifactRows) {
+      const mapped = mapHtmlArtifact(row);
+      candidates.push({
+        id: mapped.id,
+        ordinal: row.ordinal,
+        item: mapped,
+        turnId: mapped.turnId,
+      });
     }
 
-    const btwRows = this.prepareRead(`SELECT * FROM btw_chips WHERE thread_id = ?`).all(
-      threadId,
-    ) as RawBtwChipRow[];
-    for (const row of btwRows) {
-      const mapped = mapBtwChipRow(row);
-      items[mapped.id] = mapped;
-      pushEntry(mapped.id, row.ordinal);
+    if (includeBtwChips) {
+      const btwRows = (
+        beforeOrdinal !== null
+          ? fetchLimit !== null
+            ? this.prepareRead(
+                `SELECT * FROM btw_chips WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?`,
+              ).all(threadId, beforeOrdinal, fetchLimit)
+            : this.prepareRead(
+                `SELECT * FROM btw_chips WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal ASC`,
+              ).all(threadId, beforeOrdinal)
+          : fetchLimit !== null
+            ? this.prepareRead(
+                `SELECT * FROM btw_chips WHERE thread_id = ? ORDER BY ordinal DESC LIMIT ?`,
+              ).all(threadId, fetchLimit)
+            : this.prepareRead(
+                `SELECT * FROM btw_chips WHERE thread_id = ? ORDER BY ordinal ASC`,
+              ).all(threadId)
+      ) as RawBtwChipRow[];
+      for (const row of btwRows) {
+        const mapped = mapBtwChipRow(row);
+        candidates.push({
+          id: mapped.id,
+          ordinal: row.ordinal,
+          item: mapped,
+          turnId: null,
+        });
+      }
     }
 
-    if (unsorted && entries.length > 1) {
-      entries.sort((a, b) => a.ordinal - b.ordinal);
+    if (candidates.length > 1) {
+      candidates.sort((a, b) => a.ordinal - b.ordinal || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     }
-    const timeline = new Array<string>(entries.length);
-    for (let i = 0; i < entries.length; i += 1) {
-      timeline[i] = (entries[i] as { id: string; ordinal: number }).id;
+
+    let windowEntries: CandidateEntry[];
+    let hasMore = false;
+    let oldestOrdinal: number | null = null;
+
+    if (candidates.length === 0) {
+      windowEntries = [];
+    } else if (limit === null || candidates.length <= limit) {
+      windowEntries = candidates;
+      oldestOrdinal = windowEntries[0]?.ordinal ?? null;
+      hasMore = false;
+    } else {
+      let cutIndex = candidates.length - limit;
+      while (cutIndex > 0) {
+        const prevEntry = candidates[cutIndex - 1];
+        const curEntry = candidates[cutIndex];
+        if (!prevEntry || !curEntry || prevEntry.ordinal !== curEntry.ordinal) {
+          break;
+        }
+        cutIndex -= 1;
+      }
+      windowEntries = candidates.slice(cutIndex);
+      oldestOrdinal = windowEntries[0]?.ordinal ?? null;
+      hasMore =
+        cutIndex > 0
+          ? true
+          : oldestOrdinal !== null &&
+            this.hasOlderTimelineItemBefore(threadId, oldestOrdinal, includeBtwChips);
     }
-    return { timeline, items };
+
+    let finalEntries = windowEntries;
+    if (includeInflightOutsideWindow && hasMore) {
+      const includedIds = new Set(windowEntries.map((entry) => entry.id));
+      const pinnedEntries: CandidateEntry[] = [];
+      const streamingRows = this.prepareRead(
+        `SELECT * FROM messages WHERE thread_id = ? AND status = 'streaming'`,
+      ).all(threadId) as RawMessageRow[];
+      for (const row of streamingRows) {
+        if (includedIds.has(row.id)) continue;
+        const mapped = mapMessage(row);
+        const liveText = liveInflightText?.get(mapped.id);
+        const merged: MessageItem = liveText !== undefined ? { ...mapped, text: liveText } : mapped;
+        includedIds.add(merged.id);
+        pinnedEntries.push({
+          id: merged.id,
+          ordinal: row.ordinal,
+          item: merged,
+          turnId: merged.turnId,
+        });
+      }
+      const runningToolRows = this.prepareRead(
+        `SELECT * FROM tool_calls WHERE thread_id = ? AND status = 'running'`,
+      ).all(threadId) as RawToolCallRow[];
+      for (const row of runningToolRows) {
+        if (includedIds.has(row.id)) continue;
+        const mapped = mapToolCall(row);
+        includedIds.add(mapped.id);
+        pinnedEntries.push({
+          id: mapped.id,
+          ordinal: row.ordinal,
+          item: mapped,
+          turnId: mapped.turnId,
+        });
+      }
+      if (pinnedEntries.length > 0) {
+        finalEntries = [...pinnedEntries, ...windowEntries].sort(
+          (a, b) => a.ordinal - b.ordinal || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+        );
+      }
+    }
+
+    const itemIds: string[] = [];
+    const items: Record<string, TimelineItem> = {};
+    const referencedTurnIds = new Set<string>();
+    for (const entry of finalEntries) {
+      itemIds.push(entry.id);
+      items[entry.id] = entry.item;
+      if (entry.turnId !== null) {
+        referencedTurnIds.add(entry.turnId);
+      }
+    }
+
+    return {
+      itemIds,
+      items,
+      referencedTurnIds,
+      hasMore,
+      oldestOrdinal,
+    };
+  }
+
+  private readTurnsByIds(turnIds: ReadonlySet<string>): Record<string, Turn> {
+    const out: Record<string, Turn> = {};
+    if (turnIds.size === 0) {
+      return out;
+    }
+    const ids = Array.from(turnIds);
+    const rows =
+      ids.length === 1
+        ? (() => {
+            const row = this.prepareRead(`SELECT * FROM turns WHERE id = ?`).get(ids[0]) as
+              | RawTurnRow
+              | undefined;
+            return row ? [row] : [];
+          })()
+        : (this.prepareRead(`SELECT * FROM turns WHERE id IN (SELECT value FROM json_each(?))`).all(
+            JSON.stringify(ids),
+          ) as RawTurnRow[]);
+    for (const row of rows) {
+      const turn = mapTurn(row);
+      out[turn.id] = turn;
+    }
+    return out;
   }
 
   private readThreadHistoryImpl(
     threadId: string,
     liveInflightText?: ReadonlyMap<string, string>,
-  ): { readonly timeline: string[]; readonly items: Record<string, TimelineItem> } | null {
+  ): ThreadHistoryResult | null {
     const visible = this.prepareRead(
       `SELECT th.id
        FROM threads th
@@ -2788,7 +3126,71 @@ export class MainDb {
     if (!visible) {
       return null;
     }
-    return this.readSingleThreadTimeline(threadId, liveInflightText);
+    const slice = this.readThreadTimelineSlice({
+      threadId,
+      limit: DEFAULT_SNAPSHOT_TIMELINE_LIMIT,
+      beforeOrdinal: null,
+      liveInflightText,
+      includeBtwChips: true,
+      includeInflightOutsideWindow: true,
+    });
+    const turns = this.readTurnsByIds(slice.referencedTurnIds);
+    return {
+      timeline: slice.itemIds,
+      items: slice.items,
+      turns,
+      hasMore: slice.hasMore,
+      oldestOrdinal: slice.oldestOrdinal,
+    };
+  }
+
+  private readThreadTimelinePageImpl(
+    projectId: string,
+    threadId: string,
+    beforeOrdinal: number,
+    limit: number,
+    liveInflightText?: ReadonlyMap<string, string>,
+  ): ThreadTimelinePageResult | null {
+    if (
+      !projectId ||
+      projectId === "@global" ||
+      !threadId ||
+      !Number.isSafeInteger(beforeOrdinal) ||
+      beforeOrdinal < 0
+    ) {
+      return null;
+    }
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(MAX_TIMELINE_PAGE_LIMIT, Math.floor(limit)))
+      : DEFAULT_TIMELINE_PAGE_LIMIT;
+    const threadProjectParam = projectId === CHAT_SCOPE ? null : projectId;
+    const visible = this.prepareRead(
+      `SELECT th.id
+       FROM threads th
+       ${VISIBLE_THREAD_JOIN}
+       WHERE th.id = ?
+         AND th.project_id IS ?
+         AND ${VISIBLE_THREAD_WHERE}`,
+    ).get(threadId, threadProjectParam) as { id: string } | undefined;
+    if (!visible) {
+      return null;
+    }
+    const slice = this.readThreadTimelineSlice({
+      threadId,
+      limit: safeLimit,
+      beforeOrdinal,
+      liveInflightText,
+      includeBtwChips: projectId !== CHAT_SCOPE,
+      includeInflightOutsideWindow: false,
+    });
+    const turns = this.readTurnsByIds(slice.referencedTurnIds);
+    return {
+      itemIds: slice.itemIds,
+      items: slice.items,
+      turns,
+      hasMore: slice.hasMore,
+      oldestOrdinal: slice.oldestOrdinal,
+    };
   }
 
   private readWorkspaceSnapshotImpl(
@@ -2845,38 +3247,34 @@ export class MainDb {
                ORDER BY th.created_at ASC`,
             ).all()
     ) as RawThreadRow[];
-    const timelineEntries: Record<string, Array<{ id: string; ordinal: number }>> = {};
-    const unsortedTimelineThreads = new Set<string>();
-    const pushTimelineEntry = (threadId: string, id: string, ordinal: number): void => {
-      const list = timelineEntries[threadId];
-      if (!list) {
-        return;
-      }
-      const prev = list[list.length - 1];
-      if (prev !== undefined && ordinal < prev.ordinal) {
-        unsortedTimelineThreads.add(threadId);
-      }
-      list.push({ id, ordinal });
-    };
+    const timeline: Record<string, string[]> = {};
+    const timelinePagination: Record<string, ThreadTimelinePagination> = {};
     const coordThreadIds = new Set<string>();
     const excludeArchived = options?.excludeArchivedHistory === true;
     const includeThreadIds = options?.includeThreadIds;
+    const rawTimelineLimit = options?.timelineLimitPerThread;
+    const timelineLimit =
+      rawTimelineLimit === null || rawTimelineLimit === Number.POSITIVE_INFINITY
+        ? null
+        : rawTimelineLimit !== undefined &&
+            Number.isFinite(rawTimelineLimit) &&
+            rawTimelineLimit >= 1
+          ? Math.floor(rawTimelineLimit)
+          : DEFAULT_SNAPSHOT_TIMELINE_LIMIT;
     const omittedHistoryThreadIds: string[] = [];
-    const includedArchivedThreadIds: string[] = [];
+    const hydratedThreadIds: string[] = [];
     let primaryCoord: Thread | undefined;
     let threadCount = 0;
 
     for (const row of threadRows) {
       const t = mapThread(row);
       threads[t.id] = t;
-      timelineEntries[t.id] = [];
+      timeline[t.id] = [];
       threadCount += 1;
-      if (excludeArchived && t.status === "archived") {
-        if (includeThreadIds?.has(t.id)) {
-          includedArchivedThreadIds.push(t.id);
-        } else {
-          omittedHistoryThreadIds.push(t.id);
-        }
+      if (excludeArchived && t.status === "archived" && !includeThreadIds?.has(t.id)) {
+        omittedHistoryThreadIds.push(t.id);
+      } else {
+        hydratedThreadIds.push(t.id);
       }
       if (t.role === "coordinator") {
         coordThreadIds.add(t.id);
@@ -2893,163 +3291,192 @@ export class MainDb {
     let worktrees: Record<string, ThreadWorktreeInfo> = {};
 
     if (threadCount > 0) {
-      const turnRows = (
-        projectId
-          ? this.prepareRead(
-              `SELECT tu.*
-               FROM turns tu
-               INNER JOIN threads th ON th.id = tu.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'`,
-            ).all(threadProjectParam)
-          : this.prepareRead(
-              `SELECT tu.*
-               FROM turns tu
-               INNER JOIN threads th ON th.id = tu.thread_id
-               ${VISIBLE_THREAD_JOIN}
-               WHERE ${VISIBLE_THREAD_WHERE}`,
-            ).all()
-      ) as RawTurnRow[];
-      for (const row of turnRows) {
-        const turn = mapTurn(row);
-        turns[turn.id] = turn;
+      const neededTurnIds = new Set<string>();
+      const windowTurnIds = new Set<string>();
+
+      for (const tid of hydratedThreadIds) {
+        const slice = this.readThreadTimelineSlice({
+          threadId: tid,
+          limit: timelineLimit,
+          beforeOrdinal: null,
+          liveInflightText,
+          includeBtwChips: !isUnregisteredScope,
+          includeInflightOutsideWindow: true,
+        });
+        timeline[tid] = slice.itemIds;
+        timelinePagination[tid] = {
+          hasMore: slice.hasMore,
+          oldestOrdinal: slice.oldestOrdinal,
+        };
+        for (const [itemId, item] of Object.entries(slice.items)) {
+          items[itemId] = item;
+        }
+        for (const turnId of slice.referencedTurnIds) {
+          neededTurnIds.add(turnId);
+          windowTurnIds.add(turnId);
+        }
       }
 
-      const permRows = (
+      // Permissions: ALWAYS include every pending permission, plus recent resolved permissions.
+      const pendingPermRows = (
         projectId
           ? this.prepareRead(
               `SELECT p.*
                FROM permissions p
                INNER JOIN threads th ON th.id = p.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'`,
+               WHERE th.project_id IS ? AND th.library_status = 'active' AND p.status = 'pending'`,
             ).all(threadProjectParam)
           : this.prepareRead(
               `SELECT perm.*
                FROM permissions perm
                INNER JOIN threads th ON th.id = perm.thread_id
                ${VISIBLE_THREAD_JOIN}
-               WHERE ${VISIBLE_THREAD_WHERE}`,
+               WHERE ${VISIBLE_THREAD_WHERE} AND perm.status = 'pending'`,
             ).all()
       ) as RawPermissionRow[];
+      const resolvedPermRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT p.*
+               FROM permissions p
+               INNER JOIN threads th ON th.id = p.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active' AND p.status <> 'pending'
+               ORDER BY COALESCE(p.resolved_at, p.created_at) DESC, p.created_at DESC
+               LIMIT ?`,
+            ).all(threadProjectParam, MAX_SNAPSHOT_RESOLVED_PERMISSIONS)
+          : this.prepareRead(
+              `SELECT perm.*
+               FROM permissions perm
+               INNER JOIN threads th ON th.id = perm.thread_id
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE} AND perm.status <> 'pending'
+               ORDER BY COALESCE(perm.resolved_at, perm.created_at) DESC, perm.created_at DESC
+               LIMIT ?`,
+            ).all(MAX_SNAPSHOT_RESOLVED_PERMISSIONS)
+      ) as RawPermissionRow[];
+      const permRows =
+        resolvedPermRows.length > 0 ? [...pendingPermRows, ...resolvedPermRows] : pendingPermRows;
       if (permRows.length > 1) {
         permRows.sort((a, b) => a.created_at - b.created_at);
       }
       for (const row of permRows) {
         const perm = mapPermission(row);
         permissions[perm.id] = perm;
+        neededTurnIds.add(perm.turnId);
       }
 
-      const elicitRows = (
+      // Elicitations: ALWAYS include every pending elicitation, plus settled ones for window turns
+      // and recent settled elicitations.
+      const pendingElicitRows = (
         projectId
           ? this.prepareRead(
               `SELECT e.*
                FROM elicitations e
                INNER JOIN threads th ON th.id = e.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'`,
+               WHERE th.project_id IS ? AND th.library_status = 'active' AND e.status = 'pending'`,
             ).all(threadProjectParam)
           : this.prepareRead(
               `SELECT e.*
                FROM elicitations e
                INNER JOIN threads th ON th.id = e.thread_id
                ${VISIBLE_THREAD_JOIN}
-               WHERE ${VISIBLE_THREAD_WHERE}`,
+               WHERE ${VISIBLE_THREAD_WHERE} AND e.status = 'pending'`,
             ).all()
       ) as RawElicitationRow[];
+      const settledElicitRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT e.*
+               FROM elicitations e
+               INNER JOIN threads th ON th.id = e.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active' AND e.status <> 'pending'
+               ORDER BY COALESCE(e.resolved_at, e.created_at) DESC, e.created_at DESC
+               LIMIT ?`,
+            ).all(threadProjectParam, MAX_SNAPSHOT_SETTLED_ELICITATIONS)
+          : this.prepareRead(
+              `SELECT e.*
+               FROM elicitations e
+               INNER JOIN threads th ON th.id = e.thread_id
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE} AND e.status <> 'pending'
+               ORDER BY COALESCE(e.resolved_at, e.created_at) DESC, e.created_at DESC
+               LIMIT ?`,
+            ).all(MAX_SNAPSHOT_SETTLED_ELICITATIONS)
+      ) as RawElicitationRow[];
+      const elicitById = new Map<string, RawElicitationRow>();
+      for (const row of pendingElicitRows) {
+        elicitById.set(row.id, row);
+      }
+      for (const row of settledElicitRows) {
+        elicitById.set(row.id, row);
+      }
+      if (windowTurnIds.size > 0) {
+        const windowElicitRows = this.prepareRead(
+          `SELECT * FROM elicitations
+           WHERE status <> 'pending' AND turn_id IN (SELECT value FROM json_each(?))`,
+        ).all(JSON.stringify(Array.from(windowTurnIds))) as RawElicitationRow[];
+        for (const row of windowElicitRows) {
+          if (Object.hasOwn(threads, row.thread_id)) {
+            elicitById.set(row.id, row);
+          }
+        }
+      }
+      const elicitRows = Array.from(elicitById.values());
       if (elicitRows.length > 1) {
         elicitRows.sort((a, b) => a.created_at - b.created_at);
       }
       for (const row of elicitRows) {
         const elicitation = mapElicitationRow(row);
         elicitations[elicitation.id] = elicitation;
+        neededTurnIds.add(elicitation.turnId);
       }
 
-      const archivedFilterSql = excludeArchived ? " AND th.status <> 'archived'" : "";
-      const msgRows = (
+      // Turns: include all inflight turns, latest turn of every active thread, and all turns
+      // referenced by included timeline items, permissions, and elicitations.
+      const inflightTurnRows = (
         projectId
           ? this.prepareRead(
-              `SELECT m.*
-               FROM messages m
-               INNER JOIN threads th ON th.id = m.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
+              `SELECT tu.*
+               FROM turns tu
+               INNER JOIN threads th ON th.id = tu.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'
+                 AND tu.status IN ('requested', 'dispatched', 'streaming')`,
             ).all(threadProjectParam)
           : this.prepareRead(
-              `SELECT m.*
-               FROM messages m
-               INNER JOIN threads th ON th.id = m.thread_id
+              `SELECT tu.*
+               FROM turns tu
+               INNER JOIN threads th ON th.id = tu.thread_id
                ${VISIBLE_THREAD_JOIN}
-               WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
+               WHERE ${VISIBLE_THREAD_WHERE}
+                 AND tu.status IN ('requested', 'dispatched', 'streaming')`,
             ).all()
-      ) as RawMessageRow[];
-      for (const row of msgRows) {
-        const mapped = mapMessage(row);
-        const liveText =
-          mapped.status === "streaming" ? liveInflightText?.get(mapped.id) : undefined;
-        const merged: MessageItem = liveText !== undefined ? { ...mapped, text: liveText } : mapped;
-        items[merged.id] = merged;
-        pushTimelineEntry(merged.threadId, merged.id, row.ordinal);
+      ) as RawTurnRow[];
+      for (const row of inflightTurnRows) {
+        const turn = mapTurn(row);
+        turns[turn.id] = turn;
+        neededTurnIds.delete(turn.id);
       }
 
-      const toolCallRows = (
-        projectId
-          ? this.prepareRead(
-              `SELECT tc.*
-               FROM tool_calls tc
-               INNER JOIN threads th ON th.id = tc.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
-            ).all(threadProjectParam)
-          : this.prepareRead(
-              `SELECT tc.*
-               FROM tool_calls tc
-               INNER JOIN threads th ON th.id = tc.thread_id
-               ${VISIBLE_THREAD_JOIN}
-               WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
-            ).all()
-      ) as RawToolCallRow[];
-      for (const row of toolCallRows) {
-        const mapped = mapToolCall(row);
-        items[mapped.id] = mapped;
-        pushTimelineEntry(mapped.threadId, mapped.id, row.ordinal);
+      const latestTurnStmt = this.prepareRead(
+        `SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`,
+      );
+      for (const tid in threads) {
+        const row = latestTurnStmt.get(tid) as RawTurnRow | undefined;
+        if (row) {
+          const turn = mapTurn(row);
+          turns[turn.id] = turn;
+          neededTurnIds.delete(turn.id);
+        }
       }
 
-      const artifactRows = (
-        projectId
-          ? this.prepareRead(
-              `SELECT a.* FROM html_artifacts a INNER JOIN threads th ON th.id = a.thread_id
-             WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
-            ).all(threadProjectParam)
-          : this.prepareRead(
-              `SELECT a.* FROM html_artifacts a INNER JOIN threads th ON th.id = a.thread_id
-             ${VISIBLE_THREAD_JOIN} WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
-            ).all()
-      ) as RawHtmlArtifactRow[];
-      for (const row of artifactRows) {
-        const item = mapHtmlArtifact(row);
-        items[item.id] = item;
-        pushTimelineEntry(item.threadId, item.id, item.ordinal);
+      if (neededTurnIds.size > 0) {
+        const referencedTurns = this.readTurnsByIds(neededTurnIds);
+        for (const [turnId, turn] of Object.entries(referencedTurns)) {
+          turns[turnId] = turn;
+        }
       }
 
       if (!isUnregisteredScope) {
-        const btwRows = (
-          projectId
-            ? this.prepareRead(
-                `SELECT b.*
-                 FROM btw_chips b
-                 INNER JOIN threads th ON th.id = b.thread_id
-                 WHERE th.project_id IS ? AND th.library_status = 'active'${archivedFilterSql}`,
-              ).all(threadProjectParam)
-            : this.prepareRead(
-                `SELECT b.*
-                 FROM btw_chips b
-                 INNER JOIN threads th ON th.id = b.thread_id
-                 ${VISIBLE_THREAD_JOIN}
-                 WHERE ${VISIBLE_THREAD_WHERE}${archivedFilterSql}`,
-              ).all()
-        ) as RawBtwChipRow[];
-        for (const row of btwRows) {
-          const mapped = mapBtwChipRow(row);
-          items[mapped.id] = mapped;
-          pushTimelineEntry(mapped.threadId, mapped.id, row.ordinal);
-        }
-
         const wtRows = (
           projectId
             ? this.prepareRead(
@@ -3070,27 +3497,6 @@ export class MainDb {
         ) as Array<RawWorktreeRow & { _is_primary: number }>;
         worktrees = selectPreferredWorktrees(wtRows);
       }
-
-      for (const tid of includedArchivedThreadIds) {
-        const hydrated = this.readSingleThreadTimeline(tid, liveInflightText);
-        for (const [itemId, item] of Object.entries(hydrated.items)) {
-          items[itemId] = item;
-        }
-        timelineEntries[tid] = hydrated.timeline.map((id, idx) => ({ id, ordinal: idx }));
-      }
-    }
-
-    const timeline: Record<string, string[]> = {};
-    for (const tid in timelineEntries) {
-      const entries = timelineEntries[tid] as Array<{ id: string; ordinal: number }>;
-      if (unsortedTimelineThreads.has(tid) && entries.length > 1) {
-        entries.sort((a, b) => a.ordinal - b.ordinal);
-      }
-      const ids = new Array<string>(entries.length);
-      for (let i = 0; i < entries.length; i += 1) {
-        ids[i] = (entries[i] as { id: string; ordinal: number }).id;
-      }
-      timeline[tid] = ids;
     }
 
     const conflicts = this.readConflictsMap(projectId || undefined);
@@ -3215,6 +3621,7 @@ export class MainDb {
       elicitations,
       timeline,
       items,
+      ...(Object.keys(timelinePagination).length > 0 ? { timelinePagination } : {}),
       ...(omittedHistoryThreadIds.length > 0 ? { omittedHistoryThreadIds } : {}),
       worktrees,
       conflicts,

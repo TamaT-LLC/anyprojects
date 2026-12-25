@@ -81,6 +81,7 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 - Bombadil の検査項目: `threePaneShellIntegrity`、`workerCountsMatchSidebar`、`noJavascriptLinks`、`noDuplicateMessageIds`、`noNaNOrUndefinedText`、`streamingTurnConverges`、`connectionConvergesToConnected`、`reachesConnectedWorkspaceShell`、`exercisesPromptAndStreaming`。
 - 先行表示と統合の不変条件: クライアントが `userMessageId`（ULID）を生成してカードを先に挿入する。サーバーから `message.started` が同じ `id` で届くと `store.ts` がその場で統合するため、`noDuplicateMessageIds` に違反しない。
 - 完了時のちらつき防止: `message.completed` は UTF-16 の長さ `len` を含む。`existing.text.length === op.len` なら `store.ts` は `status` だけを切り替えて `text` を書き換えない。長さが異なる場合は `requestBody` を送る。
+- 有界スナップショットと過去履歴の遡り読込: スナップショットはスレッドごとに末尾 80 件と `timelinePagination` を返す。サーバー側に古い履歴が残る場合は `button[data-load-older-history="true"]`（または上端付近へのスクロール）から `requestTimelinePage` で遡り取得し、`scrollHeight` 差分でスクロール位置を維持する。取得失敗時は `[data-older-history-error="true"]` と `button[data-retry-older-history="true"]` を表示する。
 - ファイル参照はファイル名と行範囲を示すチップ1個で表示する。プロジェクト内のローカル接続と E2EE の Full 端末は、タップすると同期完了後にコードと行番号を表示し、指定行を強調する。ダイアログでパスをコピーでき、解決済みの GitHub リンクも開ける。
 - 単体 Chat や閲覧専用の接続では、チップから GitHub を開くか、リンクがない場合はパスを表示してコピーする。ブラウザで `file:` に移動しない。
 - XSS 対策: `parseInlineMarkdown` は `https://`、`http://`、`mailto:` だけを許可する。`javascript:`、`vbscript:`、`data:text/html` のリンクはすべてプレーンテキストのまま表示する。

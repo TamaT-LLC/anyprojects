@@ -592,6 +592,7 @@ export interface BtwChipItem {
   readonly readOnly?: boolean;
   readonly engine?: EngineId;
   readonly status?: ThreadStatus;
+  readonly ordinal?: number;
 }
 
 export type TimelineItem = MessageItem | ToolCallItem | BtwChipItem | HtmlArtifactSummary;
