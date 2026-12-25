@@ -42,6 +42,9 @@ export function isMcpProfileName(name: unknown): name is string {
     typeof name === "string" &&
     /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,127}$/u.test(name) &&
     name.trim() === name &&
+    name !== "__proto__" &&
+    name !== "constructor" &&
+    name !== "prototype" &&
     !Object.hasOwn(Object.prototype, name)
   );
 }

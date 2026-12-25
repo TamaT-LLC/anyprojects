@@ -86,6 +86,8 @@ describe("WorkspaceWsClient", () => {
       expect(api.response()).toBeUndefined();
       socket.simulateMessage({ ...reply, requestId: frame.requestId });
       expect(api.response()?.status).toEqual(reply.status);
+      client.clearEngineAuth();
+      expect(api.response()?.status).toEqual(reply.status);
       client.setForeground(false);
       expect(api.response()).toBeUndefined();
       expect(api.request()).toBe(false);

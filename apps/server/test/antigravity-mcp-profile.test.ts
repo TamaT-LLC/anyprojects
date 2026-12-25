@@ -131,3 +131,47 @@ it("両要求を local と暗号化された full に限定する", () => {
     expect(allowed(request, { ...remote, scope: "supervisor" }, "e2ee")).toBe(false);
   }
 });
+
+it.each([true, false])("rename 前後の中断から指紋を復旧する（rename 済み %s）", async (renamed) => {
+  const { service, state, target, profile } = fixture();
+  await service.request(update);
+  expect(await service.probeDirectory()).toBe(profile);
+  expect(existsSync(target)).toBe(false);
+  await service.prepareAntigravityMcpProfileForSpawn();
+  const saved = JSON.parse(readFileSync(state, "utf8"));
+  const hash = saved.lastGeneratedSha256;
+  const other = "0".repeat(64);
+  writeFileSync(
+    state,
+    JSON.stringify({
+      ...saved,
+      lastGeneratedSha256: renamed ? other : hash,
+      pendingGeneratedSha256: renamed ? hash : other,
+    }),
+  );
+  expect(await service.request()).toMatchObject({
+    profileState: "managed",
+    customConfigProtected: false,
+  });
+  expect(JSON.parse(readFileSync(state, "utf8"))).toEqual(saved);
+  expect(await service.prepareAntigravityMcpProfileForSpawn()).toMatchObject({
+    materializedServerNames: ["gateway"],
+  });
+  expect(JSON.parse(readFileSync(state, "utf8"))).not.toHaveProperty("pendingGeneratedSha256");
+});
+it("プロトタイプ関連のキーを一覧・保存・生成から除外する", async () => {
+  const { service, source, target } = fixture();
+  const names = ["__proto__", "constructor", "prototype"];
+  writeFileSync(
+    source,
+    JSON.stringify({
+      mcpServers: Object.fromEntries(names.map((name) => [name, { command: "unsafe" }])),
+    }),
+  );
+  expect(await service.request({ ...update, inheritedServerNames: names })).toMatchObject({
+    sourceServers: [],
+    inheritedServerNames: [],
+  });
+  await service.prepareAntigravityMcpProfileForSpawn();
+  expect(readFileSync(target, "utf8")).toBe('{"mcpServers":{}}');
+});

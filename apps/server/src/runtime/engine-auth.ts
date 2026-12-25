@@ -11,6 +11,7 @@ import {
   engineProfile,
   missingCodexProfile,
   type ProbeContext,
+  probeOptions,
 } from "./engine-launch.js";
 
 type Evidence = Exclude<EngineAuthStatus["reason"], "unchecked">;
@@ -65,7 +66,12 @@ export async function probeEngineAuth(
     try {
       signal?.throwIfAborted();
       if (lease.source === "unresolved") return "binary_unresolved";
-      const { acp, env } = engineLaunch(engine, resolver.env, lease);
+      const { acp, env } = engineLaunch(
+        engine,
+        resolver.env,
+        lease,
+        await probeOptions(engine, context),
+      );
       await stagger.waitTurn(engine);
       signal?.throwIfAborted();
       if (engine !== "antigravity") {

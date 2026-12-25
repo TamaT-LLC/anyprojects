@@ -188,7 +188,11 @@ export class EngineLoginService {
       return;
     }
     try {
-      const launch = engineAuthLaunch(engine, resolver.env, lease, op.login);
+      const dir =
+        engine === "antigravity" && op.login
+          ? await this.options.antigravityMcp?.probeDirectory()
+          : undefined;
+      const launch = engineAuthLaunch(engine, resolver.env, lease, op.login, dir);
       if (!launch) return "binary_unresolved";
       await Promise.race([stagger.waitTurn(engine), op.stopped]);
       if (op.outcome) return;

@@ -1328,9 +1328,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   };
   const [engineAuth, setEngineAuth] = createSignal<EngineAuthResult>({ ok: true });
   const [authRequestId, setAuthRequestId] = createSignal<string>();
-  function clearEngineAuth() {
+  function clearMcpProfile() {
     profileRequestId = undefined;
     setProfileResponse(undefined);
+  }
+  function clearEngineAuth() {
     setAuthRequestId(undefined);
     setEngineAuth({ ok: true });
   }
@@ -1954,6 +1956,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     failPendingPrivileged();
     for (const finish of draftRequests.values()) finish();
     for (const finish of submissions.values()) finish(false);
+    clearMcpProfile();
     clearEngineAuth();
     for (const finish of transfers.values()) finish();
     for (const finish of directoryRequests.values()) finish(null);
@@ -2764,6 +2767,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     if (value) flushSurfaceDrafts();
     if (!value) {
+      clearMcpProfile();
       clearEngineAuth();
       clearHtmlRequests();
     }

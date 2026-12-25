@@ -60,18 +60,35 @@ export function engineAuthLaunch(
   env: NodeJS.ProcessEnv,
   lease: BinaryLease,
   login: boolean,
+  geminiDir?: string,
 ) {
   const command = lease.commandOverride ?? lease.executablePath;
   if (!command || lease.source === "unresolved") return;
   const args = login ? loginArgs[engine] : engine === "claude" ? ["auth", "logout"] : ["logout"];
   return {
     command,
-    args: [...(lease.commandArgs ?? []), ...args],
+    args: [
+      ...(lease.commandArgs ?? []),
+      ...args,
+      ...(login && engine === "antigravity" && geminiDir ? ["--gemini-dir", geminiDir] : []),
+    ],
     env: engineLaunch(engine, env, lease).env,
   };
 }
 
+export async function probeOptions(
+  engine: EngineId,
+  context: ProbeContext,
+): Promise<EngineSpawnOptions> {
+  const geminiDir =
+    engine === "antigravity" ? await context.antigravityMcp?.probeDirectory() : undefined;
+  return geminiDir ? { geminiDir } : {};
+}
 export interface ProbeContext {
+  readonly antigravityMcp?: Pick<
+    import("./antigravity-mcp-profile.js").AntigravityMcpProfileService,
+    "probeDirectory"
+  >;
   readonly resolver: EngineBinaryResolver;
   readonly stagger: EngineSpawnStagger;
   readonly cwd: string;
@@ -101,7 +118,12 @@ export async function probeResolvedQuota(
     const lease = await resolver.resolveForSession(engine, { cwd });
     try {
       if (lease.source === "unresolved") throw new Error();
-      const { acp, env } = engineLaunch(engine, resolver.env, lease);
+      const { acp, env } = engineLaunch(
+        engine,
+        resolver.env,
+        lease,
+        await probeOptions(engine, context),
+      );
       await stagger.waitTurn(engine);
       if (isBusy()) throw new Error();
       const result = await probeEngineQuota(engine, {

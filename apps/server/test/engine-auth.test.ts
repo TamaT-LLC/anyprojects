@@ -17,7 +17,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { EngineAuthTracker, probeEngineAuth } from "../src/runtime/engine-auth.js";
 import { EngineBinaryResolver } from "../src/runtime/engine-binary-resolver.js";
-import { type ProbeContext, probeResolvedQuota } from "../src/runtime/engine-launch.js";
+import {
+  engineAuthLaunch,
+  type ProbeContext,
+  probeResolvedQuota,
+} from "../src/runtime/engine-launch.js";
 import { startAnyProjectsServer } from "../src/server.js";
 
 let dir: string;
@@ -524,3 +528,56 @@ it("Claude の session/new 成功を無視し、初回 prompt 拒否・ローカ
     await server.shutdown();
   }
 }, 20000);
+
+it("管理プロファイルで Antigravity ログインと認証確認の保存先を揃える", async () => {
+  const { context } = fixture();
+  const profile = join(dir, "managed profile");
+  const lease = await context.resolver.resolveForSession("antigravity");
+  try {
+    expect(engineAuthLaunch("antigravity", env, lease, true, profile)?.args).toEqual([
+      script,
+      "acp",
+      "--login",
+      "--gemini-dir",
+      profile,
+    ]);
+  } finally {
+    lease.release();
+  }
+  env.MODE = "success";
+  expect(
+    await probeEngineAuth("antigravity", {
+      ...context,
+      antigravityMcp: { probeDirectory: async () => profile },
+    }),
+  ).toBe("session_new");
+  expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))[0]).toEqual([
+    "acp",
+    "--stdio",
+    "--process-per-session",
+    "--gemini-dir",
+    profile,
+    "--include-default-customizations=false",
+  ]);
+});
+
+it("管理モードの使用量確認では既定プロファイルの agy usage を起動しない", async () => {
+  const { context } = fixture();
+  const profile = join(dir, "managed profile");
+  env.MODE = "success";
+  await expect(
+    probeResolvedQuota(
+      "antigravity",
+      { ...context, antigravityMcp: { probeDirectory: async () => profile } },
+      () => false,
+    ),
+  ).resolves.toMatchObject({ ok: true, quotaSource: "unavailable" });
+  expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))[0]).toEqual([
+    "acp",
+    "--stdio",
+    "--process-per-session",
+    "--gemini-dir",
+    profile,
+    "--include-default-customizations=false",
+  ]);
+});

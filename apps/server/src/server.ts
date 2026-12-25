@@ -630,8 +630,10 @@ export async function startAnyProjectsServer(
         const catalog = createModelCatalog(undefined, { isEngineBusy, ...resolverOptions });
         const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
+        const antigravityMcp = new AntigravityMcpProfileService(dataDir);
         const probeContext = binaryResolver
           ? {
+              antigravityMcp,
               resolver: binaryResolver,
               stagger: spawnStagger,
               shimPath: options.shimPath,
@@ -695,7 +697,7 @@ export async function startAnyProjectsServer(
               job,
             ),
         });
-        const antigravityMcp = new AntigravityMcpProfileService(dataDir);
+
         const wsGateway = new WsGateway({
           antigravityMcp,
           reviewGuides,

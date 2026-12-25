@@ -1104,6 +1104,8 @@ export async function probeEngineQuota(
     );
   }
   if (engine === "antigravity") {
+    // agy usage は --gemini-dir 非対応。管理モードでは既定アカウントを参照しない。
+    if (options?.spec?.args.includes("--gemini-dir")) return probeAcpEngineQuota(engine, options);
     const cliResult = await probeAntigravityCliQuota(
       options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
       sigkillGraceMs,

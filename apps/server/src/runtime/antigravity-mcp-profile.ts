@@ -23,6 +23,7 @@ import { ensurePrivateDir } from "../security/private-dir.js";
 interface State extends Omit<AntigravityMcpUpdate, "action"> {
   readonly version: 1;
   readonly lastGeneratedSha256?: string;
+  readonly pendingGeneratedSha256?: string;
 }
 const initial: State = { version: 1, mode: "default_user", inheritedServerNames: [] };
 const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -121,6 +122,9 @@ export class AntigravityMcpProfileService {
       version: 1,
       mode: raw.mode,
       inheritedServerNames: raw.inheritedServerNames,
+      ...(typeof raw.pendingGeneratedSha256 === "string"
+        ? { pendingGeneratedSha256: raw.pendingGeneratedSha256 }
+        : {}),
       ...(typeof raw.lastGeneratedSha256 === "string"
         ? { lastGeneratedSha256: raw.lastGeneratedSha256 }
         : {}),
@@ -136,18 +140,40 @@ export class AntigravityMcpProfileService {
       throw new Error("MCP profile unavailable");
     });
   }
-  private async inspect(state: State) {
+  private async ensureProfile() {
+    for (const dir of [this.profile, join(this.profile, "config")]) {
+      if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error("Unsafe directory");
+      await ensurePrivateDir(dir);
+    }
+  }
+  // 認証・使用量確認ではホストの MCP 設定を読み込まず、生成もしない。
+  probeDirectory() {
+    return this.serial(async () => {
+      if (this.state().mode === "default_user") return;
+      await this.ensureProfile();
+      if (config(this.file, true).kind === "invalid") throw new Error("Unsafe profile");
+      return this.profile;
+    });
+  }
+  private async inspect(input: State) {
     let safe = true;
     try {
-      for (const dir of [this.profile, join(this.profile, "config")]) {
-        if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink())
-          throw new Error("Unsafe directory");
-        await ensurePrivateDir(dir);
-      }
+      await this.ensureProfile();
     } catch {
       safe = false;
     }
     const target = safe ? config(this.file, true) : { kind: "invalid" as const };
+    // rename 前なら旧指紋、rename 後なら新指紋を確定する。未知の内容は保護する。
+    let state = input;
+    if (safe && input.pendingGeneratedSha256) {
+      const { pendingGeneratedSha256, ...previous } = input;
+      state =
+        target.kind === "available" && target.hash === pendingGeneratedSha256
+          ? { ...previous, lastGeneratedSha256: pendingGeneratedSha256 }
+          : previous;
+      write(this.metadata, JSON.stringify(state));
+    }
     const source = config(this.source);
     const profileState =
       target.kind === "available"
@@ -164,7 +190,7 @@ export class AntigravityMcpProfileService {
       customConfigProtected: profileState === "custom" || profileState === "invalid",
       canUnlink: state.mode === "managed_profile",
     };
-    return { status, source, target, safe };
+    return { state, status, source, target, safe };
   }
   private checkTarget(state: State, allowWhitespace: boolean) {
     for (const dir of [this.profile, join(this.profile, "config")]) {
@@ -181,8 +207,7 @@ export class AntigravityMcpProfileService {
   }
   request(update?: AntigravityMcpUpdate) {
     return this.serial(async () => {
-      const state = this.state();
-      const { status, source, target } = await this.inspect(state);
+      const { state, status, source, target } = await this.inspect(this.state());
       if (!update) return status;
       let next = initial;
       if (update.action === "unlink" || update.mode === "default_user") {
@@ -210,9 +235,9 @@ export class AntigravityMcpProfileService {
   }
   prepareAntigravityMcpProfileForSpawn() {
     return this.serial(async () => {
-      const state = this.state();
-      if (state.mode === "default_user") return;
-      const { status, source, safe } = await this.inspect(state);
+      const input = this.state();
+      if (input.mode === "default_user") return;
+      const { state, status, source, safe } = await this.inspect(input);
       if (!safe || status.customConfigProtected) throw new Error("Protected profile");
       const entries = source.kind === "available" ? source.entries : new Map<string, unknown>();
       const names = state.inheritedServerNames.filter(
@@ -221,8 +246,10 @@ export class AntigravityMcpProfileService {
       const data = JSON.stringify({
         mcpServers: Object.fromEntries(names.map((name) => [name, entries.get(name)])),
       });
+      const hash = digest(data);
+      write(this.metadata, JSON.stringify({ ...state, pendingGeneratedSha256: hash }));
       write(this.file, data, () => this.checkTarget(state, true));
-      write(this.metadata, JSON.stringify({ ...state, lastGeneratedSha256: digest(data) }));
+      write(this.metadata, JSON.stringify({ ...state, lastGeneratedSha256: hash }));
       return { geminiDir: this.profile, materializedServerNames: names };
     });
   }
