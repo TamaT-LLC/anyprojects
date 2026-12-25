@@ -11,8 +11,12 @@ import {
 import type { EngineId } from "@anyprojects/contracts";
 import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
 
+export function engineHome(env: NodeJS.ProcessEnv) {
+  const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
+  return resolve(home?.trim() ? home : homedir());
+}
 export function engineProfile(engine: EngineId, env: NodeJS.ProcessEnv) {
-  const home = resolve((process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir());
+  const home = engineHome(env);
   const key =
     engine === "claude" ? "CLAUDE_CONFIG_DIR" : engine === "codex" ? "CODEX_HOME" : undefined;
   const explicit = key && env[key];

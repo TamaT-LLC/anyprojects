@@ -86,6 +86,20 @@ describe("WorkspaceWsClient", () => {
       expect(api.response()).toBeUndefined();
       socket.simulateMessage({ ...reply, requestId: frame.requestId });
       expect(api.response()?.status).toEqual(reply.status);
+      const count = socket.sent.length;
+      expect(
+        api.request({
+          mode: "managed_profile",
+          inheritedServerNames: Array.from({ length: 513 }, (_, i) => String(i)),
+        }),
+      ).toBe(false);
+      expect(api.error()).toBe("limit");
+      expect(socket.sent.length).toBe(count);
+      expect(api.response()?.status).toEqual(reply.status);
+      socket.readyState = 3;
+      expect(api.request()).toBe(false);
+      expect(api.error()).toBe("failed");
+      socket.readyState = 1;
       client.clearEngineAuth();
       expect(api.response()?.status).toEqual(reply.status);
       client.setForeground(false);

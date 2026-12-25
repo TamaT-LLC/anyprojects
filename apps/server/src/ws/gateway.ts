@@ -49,6 +49,7 @@ import {
   LOCAL_AUTH_CONTEXT,
   LOCAL_WS_TOKEN_QUERY_PARAM,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
+  MAX_INHERITED_MCP_SERVERS,
   MAX_INITIAL_REPOSITORIES,
   MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
   MEDIA_TICKET_TTL_MS,
@@ -1246,7 +1247,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
       (f.mode === "default_user" || f.mode === "managed_profile") &&
       (f.action === undefined || f.action === "save" || f.action === "unlink") &&
       Array.isArray(f.inheritedServerNames) &&
-      f.inheritedServerNames.length <= 512 &&
+      f.inheritedServerNames.length <= MAX_INHERITED_MCP_SERVERS &&
       f.inheritedServerNames.every(isMcpProfileName)
     );
   }

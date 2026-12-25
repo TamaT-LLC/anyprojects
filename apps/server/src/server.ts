@@ -80,7 +80,7 @@ import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-s
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import { EngineAuthTracker, probeEngineAuth } from "./runtime/engine-auth.js";
 import { EngineBinaryResolver, type ResolverOptions } from "./runtime/engine-binary-resolver.js";
-import { probeResolvedQuota } from "./runtime/engine-launch.js";
+import { engineHome, probeResolvedQuota } from "./runtime/engine-launch.js";
 import { EngineLoginService } from "./runtime/engine-login.js";
 import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
@@ -630,7 +630,14 @@ export async function startAnyProjectsServer(
         const catalog = createModelCatalog(undefined, { isEngineBusy, ...resolverOptions });
         const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
-        const antigravityMcp = new AntigravityMcpProfileService(dataDir);
+        const antigravityMcp = new AntigravityMcpProfileService(
+          dataDir,
+          engineHome(binaryResolver?.env ?? env),
+          (managed) => {
+            engineAuth.changeAntigravityProfile(managed);
+            engineUsageService.changeAntigravityProfile();
+          },
+        );
         const probeContext = binaryResolver
           ? {
               antigravityMcp,
@@ -666,6 +673,7 @@ export async function startAnyProjectsServer(
               ? probeEngineAuth(engine, probeContext, signal)
               : Promise.resolve(undefined),
           () => publishUsage(engineUsageService.getSnapshot()),
+          antigravityMcp.managedForDisplay,
         );
         const engineUsageService = new EngineUsageService({
           mainDb,

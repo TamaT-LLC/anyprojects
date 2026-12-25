@@ -24,6 +24,7 @@ import {
   isValidPrivilegedInput,
   LOCAL_WS_TOKEN_HEADER,
   MAX_E2EE_MEDIA_CHUNK_BYTES,
+  MAX_INHERITED_MCP_SERVERS,
   type MaxRepairAttempts,
   type MediaErrorCode,
   type MediaTicketTarget,
@@ -1293,9 +1294,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   const [profileResponse, setProfileResponse] =
     createSignal<import("@anyprojects/contracts").AntigravityMcpResponse>();
+  const [profileError, setProfileError] = createSignal<"limit" | "failed">();
   let profileRequestId: string | undefined;
   const antigravityMcp = {
     response: profileResponse,
+    error: profileError,
     allowed() {
       const ctx = store.state.authContext;
       return (
@@ -1315,21 +1318,46 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       );
     },
     request(update?: import("@anyprojects/contracts").AntigravityMcpUpdate) {
-      if (!antigravityMcp.allowed()) return false;
+      if (update && update.inheritedServerNames.length > MAX_INHERITED_MCP_SERVERS) {
+        setProfileError("limit");
+        return false;
+      }
       const requestId = ulid();
-      profileRequestId = requestId;
-      setProfileResponse(undefined);
-      return sendFrame(
-        update
-          ? { t: "updateAntigravityMcpInheritance", requestId, ...update }
-          : { t: "requestAntigravityMcpStatus", requestId },
-      );
+      try {
+        if (
+          antigravityMcp.allowed() &&
+          sendFrame(
+            update
+              ? { t: "updateAntigravityMcpInheritance", requestId, ...update }
+              : { t: "requestAntigravityMcpStatus", requestId },
+          )
+        ) {
+          profileRequestId = requestId;
+          AbortSignal.timeout(15000).addEventListener(
+            "abort",
+            () => {
+              if (profileRequestId !== requestId) return;
+              profileRequestId = undefined;
+              setProfileError("failed");
+            },
+            { once: true },
+          );
+          setProfileError(undefined);
+          setProfileResponse(undefined);
+          return true;
+        }
+      } catch {
+        /* 切断中の送信失敗も画面に返す。 */
+      }
+      setProfileError("failed");
+      return false;
     },
   };
   const [engineAuth, setEngineAuth] = createSignal<EngineAuthResult>({ ok: true });
   const [authRequestId, setAuthRequestId] = createSignal<string>();
   function clearMcpProfile() {
     profileRequestId = undefined;
+    setProfileError(undefined);
     setProfileResponse(undefined);
   }
   function clearEngineAuth() {
@@ -2264,8 +2292,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (parsed.t === "antigravityMcpStatus") {
-        if (antigravityMcp.allowed() && parsed.requestId === profileRequestId)
+        if (profileRequestId && antigravityMcp.allowed() && parsed.requestId === profileRequestId) {
+          profileRequestId = undefined;
           setProfileResponse(parsed);
+        }
         return;
       }
       if (!foreground && (parsed.t === "engineAuth.session" || parsed.t === "engineAuth.result"))

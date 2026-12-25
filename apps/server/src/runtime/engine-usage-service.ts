@@ -125,6 +125,15 @@ export class EngineUsageService {
     this.emitUpdated();
   }
 
+  changeAntigravityProfile() {
+    const engine = "antigravity";
+    this.inFlight.delete(engine);
+    this.lastProbeAttemptAt.delete(engine);
+    this.lastLiveOnlyAttemptAt.delete(engine);
+    this.entries.set(engine, createEmptyEngineUsageEntry(engine));
+    void this.refresh({ engine, force: true });
+  }
+
   async refresh(options?: RefreshEngineUsageOptions): Promise<EngineUsageSnapshot> {
     this.syncConsumption(true);
     const targets: readonly EngineId[] = options?.engine ? [options.engine] : ALL_ENGINE_IDS;
@@ -154,8 +163,12 @@ export class EngineUsageService {
           continue;
         }
       }
-      const task = Promise.resolve().then(() =>
-        this.refreshSingleEngine(engine, allowSubprocessProbe),
+      const task: Promise<void> = Promise.resolve().then(() =>
+        this.refreshSingleEngine(
+          engine,
+          allowSubprocessProbe,
+          () => this.inFlight.get(engine) === task,
+        ),
       );
       this.inFlight.set(engine, task);
       tasks.push(task);
@@ -172,11 +185,14 @@ export class EngineUsageService {
   private async refreshSingleEngine(
     engine: EngineId,
     allowSubprocessProbe: boolean,
+    current: () => boolean,
   ): Promise<void> {
+    if (!current()) return;
     try {
       // 1. Prefer live ACP session when available (zero subprocess spawn).
       if (this.requestLiveQuota) {
         const livePools = await this.requestLiveQuota(engine).catch(() => null);
+        if (!current()) return;
         if (livePools && livePools.length > 0) {
           const ts = this.now();
           this.lastProbeAttemptAt.set(engine, ts);
@@ -201,6 +217,7 @@ export class EngineUsageService {
       this.lastProbeAttemptAt.set(engine, this.now());
       // 2. Fallback to 0-token CLI/ACP probe when no live session answered and engine has no active turn.
       const probed = await this.probeQuota(engine);
+      if (!current()) return;
       const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
       const ts = probed.fetchedAt || this.now();
       if (probed.ok) {
@@ -226,15 +243,18 @@ export class EngineUsageService {
       }
       this.updatedAt = ts;
     } catch (err) {
+      if (!current()) return;
       const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
       this.entries.set(engine, {
         ...prev,
         quotaError: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      this.inFlight.delete(engine);
-      this.syncConsumption(true);
-      this.emitUpdated();
+      if (current()) {
+        this.inFlight.delete(engine);
+        this.syncConsumption(true);
+        this.emitUpdated();
+      }
     }
   }
 

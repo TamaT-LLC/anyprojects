@@ -18,6 +18,7 @@ import {
 } from "@anyprojects/contracts";
 import { afterEach, expect, it } from "vitest";
 import { AntigravityMcpProfileService } from "../src/runtime/antigravity-mcp-profile.js";
+import { engineHome } from "../src/runtime/engine-launch.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -174,4 +175,36 @@ it("プロトタイプ関連のキーを一覧・保存・生成から除外す�
   });
   await service.prepareAntigravityMcpProfileForSpawn();
   expect(readFileSync(target, "utf8")).toBe('{"mcpServers":{}}');
+});
+
+it("エンジンのホームから継承し、認証中は切替を拒否する", async () => {
+  const { profile, source } = fixture();
+  const home = join(source, "../../..");
+  const changes: boolean[] = [];
+  const service = new AntigravityMcpProfileService(
+    join(profile, ".."),
+    engineHome({ HOME: home, USERPROFILE: home }),
+    (managed) => changes.push(managed),
+  );
+  expect((await service.request(update)).inheritedServerNames).toEqual(["gateway"]);
+  const target = service.captureAuthTarget();
+  expect(target.geminiDir).toBe(profile);
+  await expect(service.request(unlink)).rejects.toThrow();
+  expect(service.generation).toBe(1);
+  target.release();
+  await service.request(unlink);
+  expect(changes).toEqual([true, false]);
+  expect(service.generation).toBe(2);
+});
+it.each(["", "{", null])("継承元の一時的な不備 %s で選択を失わない", async (content) => {
+  const { service, source, configure } = fixture();
+  await service.request(update);
+  if (content === null) rmSync(source);
+  else writeFileSync(source, content);
+  await expect(service.request(update)).rejects.toThrow();
+  expect((await service.request()).inheritedServerNames).toEqual(["gateway"]);
+  configure("restored");
+  expect((await service.prepareAntigravityMcpProfileForSpawn())?.materializedServerNames).toEqual([
+    "gateway",
+  ]);
 });

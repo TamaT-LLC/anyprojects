@@ -20,6 +20,10 @@ import { engineAuthLaunch, missingCodexProfile, type ProbeContext } from "./engi
 import { SecretInputBroker } from "./secret-input-broker.js";
 
 interface LoginOptions extends ProbeContext {
+  readonly antigravityMcp?: Pick<
+    import("./antigravity-mcp-profile.js").AntigravityMcpProfileService,
+    "captureAuthTarget" | "probeDirectory"
+  >;
   hostId: string;
   hostName: string;
   processScope: string;
@@ -44,6 +48,7 @@ const deadlines = {
 type Phase = "starting" | "awaiting_input" | "awaiting_browser" | "submitting";
 type Outcome = Pick<EngineLoginView, "state" | "failure" | "verified">;
 interface Operation {
+  target: ReturnType<NonNullable<LoginOptions["antigravityMcp"]>["captureAuthTarget"]> | undefined;
   owner: string;
   login: boolean;
   spawned?: boolean;
@@ -114,7 +119,14 @@ export class EngineLoginService {
     const stopped = new Promise<Outcome>((resolve) => {
       resolveStop = resolve;
     });
+    let target: Operation["target"];
+    try {
+      if (engine === "antigravity") target = this.options.antigravityMcp?.captureAuthTarget();
+    } catch {
+      return failure("profile_dir_missing");
+    }
     const op: Operation = {
+      target,
       owner,
       login: action.kind === "start",
       stopped,
@@ -201,8 +213,9 @@ export class EngineLoginService {
         await Promise.race([this.options.recycle(engine), op.stopped]);
         if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
       }
-      const dir =
-        engine === "antigravity" ? await this.options.antigravityMcp?.probeDirectory() : undefined;
+      const dir = op.target?.geminiDir;
+      if (op.target && (await this.options.antigravityMcp?.probeDirectory()) !== dir)
+        return "profile_dir_missing";
       const launch = engineAuthLaunch(engine, resolver.env, lease, op.login, dir);
       if (!launch) return "binary_unresolved";
       if (op.outcome) return;
@@ -307,6 +320,7 @@ export class EngineLoginService {
     } catch {
       // 回収に失敗しても排他を解放し、認証状態を再確認する。
     } finally {
+      op.target?.release();
       op.releaseChange?.();
       this.active.delete(engine);
     }

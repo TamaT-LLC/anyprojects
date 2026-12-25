@@ -1,3 +1,4 @@
+export const MAX_INHERITED_MCP_SERVERS = 512;
 export type AntigravityMcpProfileMode = "default_user" | "managed_profile";
 export type AntigravityMcpConfigState =
   | "missing"

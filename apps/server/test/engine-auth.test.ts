@@ -581,3 +581,32 @@ it("管理モードの使用量確認では既定プロファイルの agy usage
     "--include-default-customizations=false",
   ]);
 });
+
+it("プロファイル切替で認証を即時初期化し、旧プローブの成功を破棄する", async () => {
+  let finish = () => {};
+  const old = new Promise<"session_new">((resolve) => {
+    finish = () => resolve("session_new");
+  });
+  let calls = 0;
+  const tracker = new EngineAuthTracker(
+    env,
+    async () => (++calls === 1 ? old : "rpc_auth_required"),
+    vi.fn(),
+  );
+  const state = () => tracker.snapshot(createEmptyEngineUsageSnapshot()).auth?.antigravity;
+  tracker.record("antigravity", "session_new");
+  const pending = tracker.recheck("antigravity");
+  await Promise.resolve();
+  tracker.changeAntigravityProfile(true);
+  expect(state()).toMatchObject({
+    state: "unknown",
+    checking: true,
+    profilePath: "antigravity-profile/antigravity-cli",
+  });
+  await vi.waitFor(() => expect(state()?.state).toBe("login_required"));
+  finish();
+  await pending;
+  expect(state()?.state).toBe("login_required");
+  tracker.changeAntigravityProfile(false);
+  expect(state()?.profilePath).toBe(join("~", ".gemini", "antigravity-cli"));
+});

@@ -1,5 +1,6 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  "Select up to {p0} MCP servers.": "Select up to {p0} MCP servers.",
   Missing: "Missing",
   "Empty (0 bytes)": "Empty (0 bytes)",
   "Managed by AnyProjects": "Managed by AnyProjects",
@@ -2289,6 +2290,7 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  "Select up to {p0} MCP servers.": "MCP サーバーは最大 {p0} 件まで選択できます。",
   Missing: "ファイルなし",
   "Empty (0 bytes)": "空（0 バイト）",
   "Managed by AnyProjects": "AnyProjects が管理",

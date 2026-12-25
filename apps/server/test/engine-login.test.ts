@@ -242,12 +242,13 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
   const beginChange = vi.fn<() => (() => void) | undefined>(() => releaseChange);
   const recycle = vi.fn<(engine: EngineId) => Promise<void>>(async () => {});
   const recheck = vi.fn<EngineAuthTracker["recheck"]>().mockResolvedValue(undefined);
+  let profile = ["managed", "unsupported", "rpc-error"].includes(mode)
+    ? join(dir, "managed profile")
+    : undefined;
   const login = new EngineLoginService({
     antigravityMcp: {
-      probeDirectory: async () =>
-        ["managed", "unsupported", "rpc-error"].includes(mode)
-          ? join(dir, "managed profile")
-          : undefined,
+      captureAuthTarget: () => ({ geminiDir: profile, release: vi.fn() }),
+      probeDirectory: async () => profile,
     },
     resolver,
     cwd: dir,
@@ -287,6 +288,9 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
   }
   return {
     login,
+    unlink: () => {
+      profile = undefined;
+    },
     env,
     request,
     wait,
@@ -1099,3 +1103,15 @@ it.each(["managed", "unsupported", "rpc-error"])(
     f.clean();
   },
 );
+
+it("ログアウトの回収中に管理先が変わっても既定アカウントに切り替えない", async () => {
+  const f = fixture("managed");
+  f.recycle.mockImplementationOnce(async () => f.unlink());
+  expect(await f.request({ kind: "logout", engine: "antigravity" })).toMatchObject({
+    ok: false,
+    failure: "profile_dir_missing",
+  });
+  expect(existsSync(join(dir, "args"))).toBe(false);
+  expect(f.recheck).not.toHaveBeenCalled();
+  f.clean();
+});

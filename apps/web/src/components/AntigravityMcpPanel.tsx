@@ -1,3 +1,4 @@
+import { MAX_INHERITED_MCP_SERVERS } from "@anyprojects/contracts";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { type TranslationKey, t as tr } from "../i18n/index.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
@@ -26,7 +27,16 @@ export function AntigravityMcpPanel(props: { api: WorkspaceWsClient["antigravity
           {tr("Refresh")}
         </button>
       </div>
-      <Show keyed when={api.response()} fallback={<p>{tr("Loading…")}</p>}>
+      <Show when={api.error()}>
+        {(error) => (
+          <p role="alert">
+            {error() === "limit"
+              ? tr("Select up to {p0} MCP servers.", { p0: MAX_INHERITED_MCP_SERVERS })
+              : tr("Could not access MCP settings.")}
+          </p>
+        )}
+      </Show>
+      <Show keyed when={api.response()} fallback={!api.error() && <p>{tr("Loading…")}</p>}>
         {(response) => {
           const status = response.status;
           const [managed, setManaged] = createSignal(status.mode === "managed_profile");
@@ -66,13 +76,24 @@ export function AntigravityMcpPanel(props: { api: WorkspaceWsClient["antigravity
                   {tr("Protected configuration. AnyProjects will leave this file untouched.")}
                 </p>
               </Show>
+              <Show when={managed() && selected().length >= MAX_INHERITED_MCP_SERVERS}>
+                <p class="text-amber-300">
+                  {tr("Select up to {p0} MCP servers.", { p0: MAX_INHERITED_MCP_SERVERS })}
+                </p>
+              </Show>
               <div class="max-h-56 divide-y divide-zinc-800 overflow-auto">
                 <For each={status.sourceServers}>
                   {(server) => (
                     <label class="flex items-center gap-2 py-2">
                       <input
                         type="checkbox"
-                        disabled={!managed() || status.customConfigProtected || server.reserved}
+                        disabled={
+                          !managed() ||
+                          status.customConfigProtected ||
+                          server.reserved ||
+                          (selected().length >= MAX_INHERITED_MCP_SERVERS &&
+                            !selected().includes(server.name))
+                        }
                         checked={managed() && selected().includes(server.name)}
                         onChange={(e) =>
                           setSelected(
@@ -102,7 +123,9 @@ export function AntigravityMcpPanel(props: { api: WorkspaceWsClient["antigravity
                   class="rounded-md bg-zinc-100 px-3 py-1.5 font-medium text-zinc-950 disabled:opacity-40"
                   disabled={
                     managed()
-                      ? status.customConfigProtected || status.sourceState !== "available"
+                      ? selected().length > MAX_INHERITED_MCP_SERVERS ||
+                        status.customConfigProtected ||
+                        status.sourceState !== "available"
                       : !status.canUnlink
                   }
                   onClick={() =>

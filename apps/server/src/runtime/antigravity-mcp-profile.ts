@@ -100,7 +100,34 @@ export class AntigravityMcpProfileService {
   private readonly metadata: string;
   private readonly source: string;
   private queue = Promise.resolve();
-  constructor(dataDir: string, home = homedir()) {
+  private authOperations = 0;
+  private revision = 0;
+  get generation() {
+    return this.revision;
+  }
+  get managedForDisplay() {
+    // メタデータ破損でデーモン全体の起動を止めない。認証操作は必ず state() で再検証する。
+    try {
+      return this.state().mode === "managed_profile";
+    } catch {
+      return false;
+    }
+  }
+  captureAuthTarget() {
+    const geminiDir = this.state().mode === "managed_profile" ? this.profile : undefined;
+    this.authOperations++;
+    return {
+      geminiDir,
+      release: () => {
+        this.authOperations--;
+      },
+    };
+  }
+  constructor(
+    dataDir: string,
+    home = homedir(),
+    private readonly modeChanged?: (managed: boolean) => void,
+  ) {
     this.profile = resolve(dataDir, "antigravity-profile");
     this.file = join(this.profile, "config", "mcp_config.json");
     this.metadata = join(dataDir, "antigravity-mcp-state.json");
@@ -209,8 +236,11 @@ export class AntigravityMcpProfileService {
     return this.serial(async () => {
       const { state, status, source, target } = await this.inspect(this.state());
       if (!update) return status;
+      const unlink = update.action === "unlink" || update.mode === "default_user";
+      const changed = state.mode !== (unlink ? "default_user" : "managed_profile");
+      if (changed && this.authOperations > 0) throw new Error("Authentication in progress");
       let next = initial;
-      if (update.action === "unlink" || update.mode === "default_user") {
+      if (unlink) {
         if (
           status.profileState === "managed" ||
           (target.kind === "empty_zero_bytes" && target.size === 0)
@@ -219,17 +249,18 @@ export class AntigravityMcpProfileService {
           unlinkSync(this.file);
         }
       } else {
-        if (status.customConfigProtected) throw new Error("Protected profile");
+        if (status.customConfigProtected || source.kind !== "available")
+          throw new Error("Configuration unavailable");
         const names = [...new Set(update.inheritedServerNames)].filter(
-          (name) =>
-            isMcpProfileName(name) &&
-            !reserved(name) &&
-            source.kind === "available" &&
-            source.entries.has(name),
+          (name) => isMcpProfileName(name) && !reserved(name) && source.entries.has(name),
         );
         next = { ...state, mode: "managed_profile", inheritedServerNames: names };
       }
       write(this.metadata, JSON.stringify(next));
+      if (changed) {
+        this.revision++;
+        this.modeChanged?.(!unlink);
+      }
       return (await this.inspect(next)).status;
     });
   }

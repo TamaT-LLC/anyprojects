@@ -2042,9 +2042,17 @@ export class SessionManager {
     return false;
   }
 
+  private readonly profileGenerations = new WeakMap<AcpSessionClient, number>();
+  private currentProfile(handle: SessionHandle) {
+    return (
+      handle.engine !== "antigravity" ||
+      !this.antigravityMcp ||
+      this.profileGenerations.get(handle.client) === this.antigravityMcp.generation
+    );
+  }
   async requestLiveQuotaForEngine(engine: EngineId): Promise<readonly EngineQuotaPool[] | null> {
     for (const handle of this.sessions.values()) {
-      if (handle.engine !== engine || handle.client.isClosed()) {
+      if (handle.engine !== engine || !this.currentProfile(handle) || handle.client.isClosed()) {
         continue;
       }
       const pools = await handle.client.requestQuotaStatus().catch(() => null);
@@ -5758,7 +5766,7 @@ export class SessionManager {
       });
 
       // ローカル専用コマンドはモデル認証なしでも完了できる。
-      if (!composed.skipFinishNudge) {
+      if (!composed.skipFinishNudge && this.currentProfile(session)) {
         this.engineAuth?.record(session.engine, "turn_completed");
       }
 
@@ -6893,6 +6901,7 @@ export class SessionManager {
       existing.lastActiveAt = this.now();
       if (
         existing.engine === engine &&
+        this.currentProfile(existing) &&
         existing.cwd === cwd &&
         existing.binary?.generationKey === binary?.generationKey
       ) {
@@ -6969,10 +6978,13 @@ export class SessionManager {
       latestDbSession.engine === engine &&
       latestDbSession.acpSessionId !== null;
 
+    const revision = this.antigravityMcp?.generation;
     const profile =
       engine === "antigravity"
         ? await this.antigravityMcp?.prepareAntigravityMcpProfileForSpawn()
         : undefined;
+    if (engine === "antigravity" && revision !== this.antigravityMcp?.generation)
+      throw new Error("Antigravity profile changed");
     const spawnOptions: EngineSpawnOptions = {
       ...(profile ? { geminiDir: profile.geminiDir } : {}),
       ...(desiredModel ? { model: desiredModel } : {}),
@@ -7287,7 +7299,8 @@ export class SessionManager {
         timeoutMs: this.initTimeoutMs,
       });
       phase = undefined;
-      this.engineAuth?.record(engine, "session_new");
+      if (engine !== "antigravity" || revision === this.antigravityMcp?.generation)
+        this.engineAuth?.record(engine, "session_new");
 
       const { model: appliedModel, effort: appliedEffort } = await applyInitialSessionConfig(
         client,
@@ -7447,6 +7460,9 @@ export class SessionManager {
     )
       throw new Error("Engine CLI not installed");
     if (!specOverride && binary?.commandOverride) specOverride = launch.acp;
+    const generation = this.antigravityMcp?.generation;
+    const current = () =>
+      engine !== "antigravity" || generation === this.antigravityMcp?.generation;
     const client = new AcpSessionClient({
       engine,
       cwd,
@@ -7461,8 +7477,11 @@ export class SessionManager {
       autoAllowMcpServers: [ANYPROJECTS_MCP_SERVER_NAME],
       ...(specOverride !== undefined ? { spec: specOverride } : {}),
       env: roleEnv,
-      onRpcAuthRequired: () => this.engineAuth?.record(engine, "rpc_auth_required"),
+      onRpcAuthRequired: () => {
+        if (current()) this.engineAuth?.record(engine, "rpc_auth_required");
+      },
       onEvent: (event) => {
+        if (!current()) return;
         if (event.type === "QuotaStatusUpdated") {
           this.engineUsageService?.recordLiveQuotaPools(event.engine, event.pools, "acp_quota");
         } else if (event.type === "PlanTierDetected") {
@@ -7471,6 +7490,8 @@ export class SessionManager {
       },
     });
 
+    if (engine === "antigravity" && generation !== undefined)
+      this.profileGenerations.set(client, generation);
     return { client, getShimmed: () => shimmedRef };
   }
 

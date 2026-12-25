@@ -290,3 +290,41 @@ describe("EngineUsageService & MainDb consumption aggregation", () => {
     db.close();
   });
 });
+
+it("切替時に使用量を破棄して再取得し、古いプローブの完了を無視する", async () => {
+  const db = new MainDb(":memory:");
+  try {
+    let finish = () => {};
+    const wait = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let calls = 0;
+    const service = new EngineUsageService({
+      mainDb: db,
+      probeQuota: async (engine) => {
+        const stale = ++calls === 1;
+        if (stale) await wait;
+        return {
+          engine,
+          ok: true,
+          quotaSource: "tier_only",
+          planLabel: stale ? "old" : "new",
+          pools: [],
+          fetchedAt: Date.now(),
+        };
+      },
+    });
+    const entry = () => service.getSnapshot().engines.antigravity;
+    service.recordPlanLabel("antigravity", "original");
+    const first = service.refresh({ engine: "antigravity" });
+    await Promise.resolve();
+    service.changeAntigravityProfile();
+    expect(entry().planLabel).toBeNull();
+    await vi.waitFor(() => expect(entry().planLabel).toBe("new"));
+    finish();
+    await first;
+    expect(entry().planLabel).toBe("new");
+  } finally {
+    db.close();
+  }
+});
