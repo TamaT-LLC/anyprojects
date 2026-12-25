@@ -1347,6 +1347,39 @@ describe("実際に動いたモデルごとの実績", () => {
         expect(build([reply("a", model, 1)])?.actualModel).toBe("claude-opus-5-6");
       expect(build([reply("a", "custom-model", 1)])?.actualModel).toBe("custom-model");
     });
+
+    it("Antigravity では他社のモデルもそのまま記録し、family を実際のモデルに合わせる", async () => {
+      const { reply, build } = await builder();
+      const { h, worker } = await withWorker({
+        engine: "antigravity",
+        model: "gemini-3-pro",
+        effort: "high",
+      });
+      const thread = h.queue.getState().threads[worker];
+      if (!thread?.routing) throw new Error("Routing がない");
+      const { routing, preferredEngine, preferredModel, preferredEffort } = thread;
+      const antigravity = { routing, preferredEngine, preferredModel, preferredEffort };
+      expect(routing).toMatchObject({ engine: "antigravity", family: "google" });
+      for (const [model, family] of [
+        ["claude-opus-5-6", "anthropic"],
+        ["gpt-6", "openai"],
+        ["gemini-3-flash", "google"],
+      ] as const)
+        expect(build([reply("a", model, 1)], antigravity)).toMatchObject({
+          engine: "antigravity",
+          actualModel: model,
+          family,
+        });
+      // 返信からわからなければ、指定モデルとその系統を記録する。
+      expect(build([reply("a", null, 1)], antigravity)).toMatchObject({
+        actualModel: "gemini-3-pro",
+        family: "google",
+      });
+      // どこにもモデルがなければ、エンジンの系統を使う。
+      expect(
+        build([], { ...antigravity, routing: { ...routing, model: null }, preferredModel: null }),
+      ).toMatchObject({ actualModel: null, family: "google" });
+    });
   });
 
   it("検証前と検証後の request_changes を数え、最新の実績だけを更新する", async () => {

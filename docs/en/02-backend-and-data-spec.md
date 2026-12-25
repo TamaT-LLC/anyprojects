@@ -600,7 +600,8 @@ CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availab
 
 DB v24 adds `actual_model`, `actual_effort` (both `TEXT`, `NULL` when unknown) and `review_reject_count` (`INTEGER NOT NULL DEFAULT 0`) to `routing_outcomes`. The table is not rebuilt. Existing rows and older `RoutingOutcomeRecorded` events without these fields read as an unknown model with zero rejections.
 
-* `actual_model` records the model used in the latest completed reply of the verified turn, or of the whole thread when the turn is unknown. If that reply has no resolved model, or its model family does not match the engine, use the model set by routing, then the one set on the thread.
+* `actual_model` records the model used in the latest completed reply of the verified turn, or of the whole thread when the turn is unknown. If that reply has no resolved model, or its model family does not match the engine, use the model set by routing, then the one set on the thread. Antigravity can run models from several providers, so its reply model is recorded as is, whatever its family.
+* `family` is derived from `actual_model`. For example, `claude-opus-5-6` running on Antigravity is recorded as `anthropic`. When the model is unknown, use the routing `family`, or derive it from the engine if the routing engine differs from the current one.
 * `actual_effort` uses the effort set by routing, then the one set on the thread.
 * `engine` is the thread's current engine. When it differs from the routing engine, the routing model and effort are not used.
 * `review_reject_count` counts `request_changes` verdicts against the Worker. A `request_changes` verdict that arrives after the verification result emits `RoutingOutcomeRecorded` again with the same ID and updates the Worker's latest row.

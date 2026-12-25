@@ -799,6 +799,7 @@ function findLatestPreviousFailedRun(
  * 検証対象のターン（不明ならスレッド全体）の、最新の完了済み返信で実際に使われたモデル。
  * 最新の返信で特定できていなければ、エンジン切り替え前の古いモデルを拾わないよう、
  * それ以前の返信は見ない。`engine` と系統が合わないモデルも採用しない。
+ * Antigravity は複数の提供元のモデルを動かせるため、系統では除外しない。
  */
 function latestReplyModel(
   messages: Readonly<Record<string, MessageItem>>,
@@ -820,7 +821,12 @@ function latestReplyModel(
     }
   }
   const model = latest?.model;
-  return model && inferModelFamily(engine, model) === inferModelFamily(engine) ? model : null;
+  if (!model) {
+    return null;
+  }
+  return engine === "antigravity" || inferModelFamily(engine, model) === inferModelFamily(engine)
+    ? model
+    : null;
 }
 
 function isLaterMessage(a: MessageItem, b: MessageItem): boolean {
@@ -870,6 +876,11 @@ export function buildRoutingOutcomeForRun(
   // エンジンを切り替えた後の実体は preferredEngine。Routing が古いままなら、その指定は使わない。
   const engine = thread.preferredEngine;
   const routing = thread.routing.engine === engine ? thread.routing : null;
+  const actualModel =
+    latestReplyModel(state.messages, thread.id, run.turnId, engine) ??
+    routing?.model ??
+    thread.preferredModel ??
+    null;
   return {
     id: `ro:${run.id}`,
     projectId: thread.projectId,
@@ -878,18 +889,17 @@ export function buildRoutingOutcomeForRun(
     slot: thread.routing.slot,
     profileId: thread.routing.profileId,
     engine,
-    family: routing?.family ?? inferModelFamily(engine, thread.preferredModel),
+    family:
+      actualModel !== null
+        ? inferModelFamily(engine, actualModel)
+        : (routing?.family ?? inferModelFamily(engine, thread.preferredModel)),
     firstPassVerified: hadPriorTerminalRun ? null : run.status === "passed",
     repairAttempts,
     finalVerified: run.status === "passed",
     adopted: false,
     arenaGroupId: thread.arenaGroupId,
     recordedAt: now,
-    actualModel:
-      latestReplyModel(state.messages, thread.id, run.turnId, engine) ??
-      routing?.model ??
-      thread.preferredModel ??
-      null,
+    actualModel,
     actualEffort: routing?.effort ?? thread.preferredEffort ?? null,
     reviewRejectCount: countReviewRejects(state.reviewVerdicts, thread.id),
   };

@@ -600,7 +600,8 @@ CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availab
 
 DB v24 は `routing_outcomes` に `actual_model`、`actual_effort`（どちらも `TEXT`、不明なら `NULL`）と `review_reject_count`（`INTEGER NOT NULL DEFAULT 0`）を追加する。テーブルは再構築せず、既存の行と、これらの項目がない旧形式の `RoutingOutcomeRecorded` は「モデル不明、差し戻し 0 回」として読む。
 
-* `actual_model` には、検証対象のターン（不明ならスレッド全体）の最新の完了済み返信で使われたモデルを記録する。その返信で特定できない場合や、モデルの系統が実行エンジンと合わない場合は、Routing の指定モデル、スレッドの指定モデルの順に使う。
+* `actual_model` には、検証対象のターン（不明ならスレッド全体）の最新の完了済み返信で使われたモデルを記録する。その返信で特定できない場合や、モデルの系統が実行エンジンと合わない場合は、Routing の指定モデル、スレッドの指定モデルの順に使う。Antigravity は複数の提供元のモデルを動かせるため、系統が違っても返信のモデルをそのまま記録する。
+* `family` は `actual_model` から求める。例えば Antigravity で `claude-opus-5-6` が動いた場合は `anthropic` になる。モデルが不明なら Routing の `family` を使い、Routing のエンジンが現在のエンジンと異なる場合はエンジンから求める。
 * `actual_effort` には、Routing の指定、スレッドの指定の順に使う。
 * `engine` はスレッドの現在のエンジン。Routing のエンジンと異なる場合、モデルと effort に Routing の指定は使わない。
 * `review_reject_count` は、対象 Worker への `request_changes` の件数。検証結果の記録後に届いた `request_changes` は、同じ ID の `RoutingOutcomeRecorded` を再度発行し、その Worker の最新の行に反映する。
