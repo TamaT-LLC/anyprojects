@@ -1718,8 +1718,8 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       case "MessageModelResolved": {
         const { messageId, model } = event.payload;
         this.db.writer
-          .prepare("UPDATE messages SET model = ? WHERE id = ? AND model IS NULL")
-          .run(model, messageId);
+          .prepare("UPDATE messages SET model = ? WHERE id = ? AND model IS NOT ?")
+          .run(model, messageId, model);
         ops.push({ op: "message.modelUpdated", id: messageId, model });
         break;
       }

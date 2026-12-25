@@ -630,7 +630,7 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
       prevSeq: 3,
       seq: 4,
       ops: [
-        { op: "message.completed", id: "m-zf-1", len: "streamed hello".length },
+        { op: "message.completed", id: "m-zf-1", model: "opus", len: "streamed hello".length },
         { op: "message.modelUpdated", id: "m-zf-1", model: "actual" },
       ],
     });

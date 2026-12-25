@@ -1825,7 +1825,7 @@ export function createWorkspaceStore(
 
       case "message.modelUpdated": {
         const existing = state.items[op.id];
-        if (existing?.kind === "message" && !existing.model)
+        if (existing?.kind === "message" && existing.model !== op.model)
           setMessageField(op.id, "model", op.model);
         break;
       }

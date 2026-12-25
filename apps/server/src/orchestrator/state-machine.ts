@@ -3233,7 +3233,7 @@ function applyEventsToState(
       case "MessageModelResolved": {
         const { messageId, model } = event.payload;
         const existing = messages[messageId];
-        if (existing && !existing.model) mutMessages()[messageId] = { ...existing, model };
+        if (existing && existing.model !== model) mutMessages()[messageId] = { ...existing, model };
         break;
       }
       case "MessageCompleted": {
@@ -8177,7 +8177,7 @@ export function decide(
             msg.turnId !== turnId ||
             msg.role !== "assistant" ||
             msg.status !== "complete" ||
-            msg.model
+            msg.model === model
           )
             continue;
           events.push({

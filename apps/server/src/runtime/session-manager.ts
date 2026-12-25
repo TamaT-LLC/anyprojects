@@ -356,7 +356,7 @@ interface ToolCallMetaEntry {
 
 interface ActiveTurnContext {
   usageModel?: string | null;
-  readonly unresolvedReplyIds: string[];
+  readonly completedReplies: { readonly id: string; readonly model: string | null }[];
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -5118,7 +5118,7 @@ export class SessionManager {
       pendingSyncElicitationIds: new Set(),
       budgetTimer: null,
       eventChain: Promise.resolve(),
-      unresolvedReplyIds: [],
+      completedReplies: [],
       completionPromise: null,
     };
 
@@ -5604,7 +5604,13 @@ export class SessionManager {
         return;
       }
 
-      if (turnCtx.usageModel && turnCtx.unresolvedReplyIds.length) {
+      const usageModel = turnCtx.usageModel;
+      const messageIds = usageModel
+        ? turnCtx.completedReplies
+            .filter((reply) => reply.model !== usageModel)
+            .map((reply) => reply.id)
+        : [];
+      if (usageModel && messageIds.length) {
         await this.commandQueue.enqueue({
           source: "runtime",
           command: {
@@ -5612,8 +5618,8 @@ export class SessionManager {
             projectId,
             threadId,
             turnId,
-            messageIds: turnCtx.unresolvedReplyIds,
-            model: turnCtx.usageModel,
+            messageIds,
+            model: usageModel,
           },
         });
       }
@@ -7658,7 +7664,7 @@ export class SessionManager {
         ...(model ? { model } : {}),
       },
     });
-    if (prev.role === "assistant" && !model) turnCtx.unresolvedReplyIds.push(prev.messageId);
+    if (prev.role === "assistant") turnCtx.completedReplies.push({ id: prev.messageId, model });
     this.journalDb.deleteMessage(prev.messageId);
   }
 

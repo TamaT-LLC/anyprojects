@@ -4098,7 +4098,7 @@ export class MainDb {
             typeof model === "string"
           ) {
             const entry = messagesById.get(id);
-            if (entry && !entry.item.model) entry.item = { ...entry.item, model };
+            if (entry && entry.item.model !== model) entry.item = { ...entry.item, model };
           }
           break;
         }
