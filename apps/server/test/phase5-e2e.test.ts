@@ -18,6 +18,7 @@ import {
   type ClientCommandPayload,
   type ClientFrame,
   CONTROL_SOCKET_FILE_NAME,
+  CONTROL_SOCKET_PROTOCOL_VERSION,
   type ControlSocketPush,
   type ControlSocketResponse,
   type ControlSocketServerMessage,
@@ -30,6 +31,7 @@ import {
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   resolveDaemonSocketPath,
   type ServerFrame,
+  WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
@@ -867,7 +869,12 @@ describe("Phase 5 server end-to-end integration", () => {
     expect(snap.state.localProjectsPath).toBe(join(dataDir, "projects"));
     expect(snap.state.localChatsPath).toBe(join(dataDir, "chats"));
     expect(snap.state.tailscaleStatus?.dnsName).toBe("mac.tail.ts.net");
-    expect(snap.state.daemonStatus?.phase).toBe("running");
+    expect(snap.state.daemonStatus).toMatchObject({
+      phase: "running",
+      protocolVersion: CONTROL_SOCKET_PROTOCOL_VERSION,
+      wsProtocolVersion: WS_PROTOCOL_VERSION,
+      capabilities: process.platform === "darwin" ? ["privileged_commands"] : [],
+    });
 
     localWs.send({
       t: "command",

@@ -10,6 +10,7 @@ import {
   type ForceInterruptParams,
   isDaemonDrainReady,
   resolvePermissionNotificationKind,
+  WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { ReviewGuideService } from "../review-guide/service.js";
@@ -30,7 +31,7 @@ const NOTIFICATION_BODY_MAX_CHARS = 280;
 export interface DaemonLifecycleOptions {
   readonly privilegedCommands?: Pick<
     PrivilegedCommandService,
-    "beginDrain" | "cancelDrain" | "forceDrain" | "activeCount" | "onSettled"
+    "supported" | "beginDrain" | "cancelDrain" | "forceDrain" | "activeCount" | "onSettled"
   >;
   readonly reviewGuides?: Pick<ReviewGuideService, "activeCount" | "interrupt" | "onSettled">;
   readonly commandQueue: CommandQueue;
@@ -129,6 +130,8 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       version: this.options.version,
       ...(this.options.buildId ? { buildId: this.options.buildId } : {}),
       protocolVersion: CONTROL_SOCKET_PROTOCOL_VERSION,
+      wsProtocolVersion: WS_PROTOCOL_VERSION,
+      capabilities: this.options.privilegedCommands?.supported ? ["privileged_commands"] : [],
       startedAt: this.options.startedAt,
       wsPort: this.options.getWsPort(),
       safeMode: this.options.isSafeMode(),

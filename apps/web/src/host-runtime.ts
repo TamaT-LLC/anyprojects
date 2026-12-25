@@ -970,6 +970,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     initialProjectId: initialScope,
     autoConnect: shouldAutoConnectWs,
     requireFreshMobileSnapshot: mobileBridge !== null,
+    requireFreshDesktopSnapshot: desktopHostsBridge !== null,
     excludeArchivedHistory: true,
   });
 
