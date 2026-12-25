@@ -901,6 +901,7 @@ export class CommandQueue {
     switch (command.type) {
       case "CompleteTurn":
       case "FailTurn":
+      case "CancelTurn":
       case "InterruptTurn":
       case "RecordVerificationResult":
         return this.toolDenialsProvider?.();

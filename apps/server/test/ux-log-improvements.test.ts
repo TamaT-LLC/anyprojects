@@ -90,6 +90,16 @@ rl.on("line", (line) => {
       }, 20);
       return;
     }
+    if (text.includes("CANCEL_AFTER_DENIAL")) {
+      const toolCall = {toolCallId:"cancel-denied", name:"external", title:"external", kind:"other"};
+      sendUpdate("sess-ux-1", {sessionUpdate:"tool_call", ...toolCall, status:"pending"});
+      send({jsonrpc:"2.0", id:820, method:"session/request_permission", params:{
+        sessionId:"sess-ux-1", toolCall,
+        options:[{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}]
+      }});
+      sendUpdate("sess-ux-1", {sessionUpdate:"tool_call", toolCallId:"cancel-neutral", name:"read", kind:"read", status:"in_progress"});
+      return;
+    }
     if (text.includes("KIND_CHANGE")) {
       const unnamed = {title:"curl -H 'Authorization: Bearer secret' /Users/me/file",kind:"other"};
       for (const toolCallId of ["forced-deny","forced-neutral","retry"]) {
@@ -1493,5 +1503,34 @@ describe("UX log-driven improvements (server)", () => {
       outputSummary: "no such file",
       outputBlobSha256: null,
     });
+
+    // 拒否後に ACP の完了通知を待たずに停止しても、拒否された呼び出しだけに理由が残る。
+    const target = { projectId: "p-e2e", threadId: "coord-e2e", turnId: "turn-cancel" };
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        ...target,
+        userMessageId: "u-cancel",
+        text: "CANCEL_AFTER_DENIAL",
+      },
+    });
+    const cancelledCalls = () =>
+      server.mainDb
+        .listToolCallsForThread(target.threadId)
+        .filter((tc) => tc.turnId === target.turnId);
+    await expect.poll(() => cancelledCalls().length, { timeout: 5000 }).toBe(2);
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: { type: "CancelTurn", ...target },
+    });
+    expect(cancelledCalls()).toMatchObject([
+      {
+        acpToolCallId: "cancel-denied",
+        status: "cancelled",
+        failureAttribution: { cause: "auto_denied", policyReason: "deny_coordinator" },
+      },
+      { acpToolCallId: "cancel-neutral", status: "cancelled", failureAttribution: null },
+    ]);
   });
 });
