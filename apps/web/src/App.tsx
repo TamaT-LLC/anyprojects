@@ -172,7 +172,9 @@ export const DRAINING_COMPOSER_BLOCKED_REASON =
 export function resolveComposerBlockedReason(input: {
   readonly canSendPrompt: boolean;
   readonly daemonAcceptsTurns: boolean;
+  readonly awaitingSync?: boolean;
 }): string | null {
+  if (input.awaitingSync) return tr("Waiting for sync…");
   if (!input.canSendPrompt) {
     return tr(SUPERVISOR_COMPOSER_BLOCKED_REASON);
   }
@@ -1139,12 +1141,21 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   const isDraining = createMemo(() => store.state.daemonStatus?.phase === "draining");
   const daemonAcceptsTurns = createMemo(() => {
     const status = store.state.daemonStatus;
-    return !status || canDaemonAcceptNewTurns(status.phase);
+    return (
+      (!status || canDaemonAcceptNewTurns(status.phase)) &&
+      !Object.values(store.state.pendingCommands).some((entry) => entry.type === "BeginDaemonDrain")
+    );
   });
+  const turnPending = createMemo(() =>
+    Object.values(store.state.pendingCommands).some(
+      (entry) => entry.type === "SendPrompt" && entry.threadId === store.state.selectedThreadId,
+    ),
+  );
   const composerBlockedReason = createMemo(() =>
     resolveComposerBlockedReason({
       canSendPrompt: store.isCommandAllowed("SendPrompt"),
       daemonAcceptsTurns: daemonAcceptsTurns(),
+      awaitingSync: isWorkspaceCurrent() && store.state.loadedProjectId !== store.state.projectId,
     }),
   );
   const canControlThread = createMemo(() => store.isCommandAllowed("SwitchEngine"));
@@ -1690,7 +1701,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   const handleStartArena = (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => {
     const projectId = store.state.projectId;
     const sourceThreadId = store.state.selectedThreadId ?? coordinatorThread()?.id;
-    if (!projectId || !sourceThreadId || startingComparison()) {
+    if (
+      !isWorkspaceCurrent() ||
+      composerBlockedReason() ||
+      !projectId ||
+      !sourceThreadId ||
+      startingComparison()
+    ) {
       onSettled?.(false);
       return;
     }
@@ -2358,6 +2375,14 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                     : tr("Chat")
               }
               data-thread-id={selectedThread()?.id}
+              data-prompt-ready={
+                isWorkspaceCurrent() &&
+                !composerBlockedReason() &&
+                !startingChat() &&
+                !startingComparison() &&
+                !turnPending() &&
+                !isLiveTurn(activeTurn())
+              }
               data-arena-view={selectedArena()?.id}
               data-arena-status={selectedArena()?.status}
             >
@@ -2437,6 +2462,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       thread={composerThread()}
                       newChat={store.state.composingChat}
                       startingChat={startingChat()}
+                      turnPending={turnPending()}
                       projectName={activeProject()?.name}
                       threads={store.state.threads}
                       activeTurn={activeTurn()}

@@ -22,6 +22,7 @@ type PageSnapshot = {
   readonly isConnected: boolean;
   readonly hasActiveProject: boolean;
   readonly activeProjectId: string;
+  readonly activeThreadId: string;
   readonly hasActiveThread: boolean;
   readonly composingChat: boolean;
   readonly soloChat: boolean;
@@ -51,6 +52,7 @@ type PageSnapshot = {
   readonly hasRecentDecisions: boolean;
   readonly hasStopTurnButton: boolean;
   readonly safeModeBannerVisible: boolean;
+  readonly commandErrorText: string;
   readonly hasCommandError: boolean;
   readonly unsafeLinkCount: number;
   readonly safeLinkCount: number;
@@ -353,7 +355,18 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const hasStopTurnButton = mainButtons.some((btn) =>
     ["Stop Turn", "ターン停止"].includes((btn.textContent ?? "").trim()),
   );
-  const hasCommandError = Boolean(mainEl?.querySelector('[data-command-error="true"]'));
+  const errorBanner = mainEl?.querySelector('[data-command-error="true"]');
+  const hasCommandError = Boolean(errorBanner);
+  const commandErrorText = Array.from(
+    errorBanner?.querySelectorAll("span") ?? [],
+    (node) => node.textContent,
+  )
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .replace(/apd_[\w-]+/g, "[redacted]")
+    .replace(/(bearer\s+|(?:token|password|secret)=)[^\s&]+/gi, "$1[redacted]")
+    .trim()
+    .slice(0, 200);
 
   const safeModeBannerVisible = mainEl
     ? Array.from(mainEl.querySelectorAll("span")).some((span) =>
@@ -393,7 +406,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
 
   const textarea = mainEl?.querySelector("textarea") as HTMLTextAreaElement | null;
   const canSendPrompt = Boolean(
-    textarea && !textarea.disabled && !mainEl?.hasAttribute("inert") && isConnected,
+    textarea?.matches(":enabled") &&
+      mainEl?.matches('[data-prompt-ready="true"]:not([inert])') &&
+      isConnected,
   );
 
   const activeRightTab = rightAside?.getAttribute("data-panel") ?? "closed";
@@ -755,6 +770,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     isConnected,
     hasActiveProject,
     activeProjectId,
+    activeThreadId,
     hasActiveThread,
     composingChat,
     soloChat,
@@ -784,6 +800,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasRecentDecisions,
     hasStopTurnButton,
     safeModeBannerVisible,
+    commandErrorText,
     hasCommandError,
     unsafeLinkCount,
     safeLinkCount,
@@ -876,26 +893,36 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   };
 });
 
-const sendPrompt = registerCustomAction("sendPrompt", async (doc, _win, promptText: string) => {
-  const textarea = doc.querySelector("main textarea") as HTMLTextAreaElement | null;
-  if (!textarea || textarea.disabled) {
-    return;
-  }
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-  if (setter) {
-    setter.call(textarea, promptText);
-  } else {
-    textarea.value = promptText;
-  }
-  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+const sendPrompt = registerCustomAction(
+  "sendPrompt",
+  async (doc, _win, promptText: string, threadId: string) => {
+    // 選択後に ACK が届くと、新規 Chat の操作が既存スレッドへの送信に化ける。
+    const main = doc.querySelector('main[data-prompt-ready="true"]:not([inert])');
+    const textarea = main?.querySelector<HTMLTextAreaElement>("textarea:enabled");
+    if (
+      !textarea ||
+      (main?.getAttribute("data-thread-id") ?? "") !== threadId ||
+      (!threadId && !textarea.closest('[data-welcome="true"]')) ||
+      doc.querySelector('[data-daemon-draining="true"]')
+    ) {
+      return;
+    }
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    if (setter) {
+      setter.call(textarea, promptText);
+    } else {
+      textarea.value = promptText;
+    }
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
 
-  const sendBtn = Array.from(doc.querySelectorAll("main button")).find((btn) =>
-    ["Send", "送信"].includes((btn.textContent ?? "").trim()),
-  ) as HTMLButtonElement | undefined;
-  if (sendBtn && !sendBtn.disabled) {
-    sendBtn.click();
-  }
-});
+    const sendBtn = Array.from(doc.querySelectorAll("main button")).find((btn) =>
+      ["Send", "送信"].includes((btn.textContent ?? "").trim()),
+    ) as HTMLButtonElement | undefined;
+    if (sendBtn && !sendBtn.disabled) {
+      sendBtn.click();
+    }
+  },
+);
 
 const resolvePermission = registerCustomAction(
   "resolvePermission",
@@ -1606,9 +1633,10 @@ const fileChat = registerCustomAction("fileChat", async (doc) => {
   submit.click();
 });
 
-const startChatActions = actions(() => [sendPrompt("Draft a travel itinerary")]).when(
+const startChatActions = actions(() => [sendPrompt("Draft a travel itinerary", "")]).when(
   () =>
     pageSnapshot.current.composingChat &&
+    !pageSnapshot.current.drainBannerVisible &&
     pageSnapshot.current.canSendPrompt &&
     !pageSnapshot.current.hasProjectDialog,
 );
@@ -1628,23 +1656,39 @@ const coordinatorActions = actions(() => [selectThreadByIndex(0)]).when(
     !pageSnapshot.current.hasStopTurnButton,
 );
 const promptActions = actions(() => [
-  sendPrompt("Inspect workspace invariants and stream Markdown"),
-  sendPrompt("Verify permission approval flow for tool execution"),
-  sendPrompt("Check engine switch consistency across threads"),
+  sendPrompt(
+    "Inspect workspace invariants and stream Markdown",
+    pageSnapshot.current.activeThreadId,
+  ),
+  sendPrompt(
+    "Verify permission approval flow for tool execution",
+    pageSnapshot.current.activeThreadId,
+  ),
+  sendPrompt("Check engine switch consistency across threads", pageSnapshot.current.activeThreadId),
 ]).when(
   () =>
     pageSnapshot.current.hasActiveProject &&
+    pageSnapshot.current.hasActiveThread &&
+    !pageSnapshot.current.drainBannerVisible &&
     pageSnapshot.current.canSendPrompt &&
     !pageSnapshot.current.hasStopTurnButton &&
     pageSnapshot.current.streamingMessageCount === 0,
 );
 
 const btwSlashActions = actions(() => [
-  sendPrompt("/btw --engine codex --read-only Check Phase 4 chip rendering"),
-  sendPrompt("/ask --engine claude Summarize circuit breaker policy"),
+  sendPrompt(
+    "/btw --engine codex --read-only Check Phase 4 chip rendering",
+    pageSnapshot.current.activeThreadId,
+  ),
+  sendPrompt(
+    "/ask --engine claude Summarize circuit breaker policy",
+    pageSnapshot.current.activeThreadId,
+  ),
 ]).when(
   () =>
     pageSnapshot.current.hasActiveProject &&
+    pageSnapshot.current.hasActiveThread &&
+    !pageSnapshot.current.drainBannerVisible &&
     pageSnapshot.current.canSendPrompt &&
     !pageSnapshot.current.hasStopTurnButton &&
     !pageSnapshot.current.projectChat &&

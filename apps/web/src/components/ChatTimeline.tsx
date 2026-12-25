@@ -459,6 +459,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onUpdateThreadPermissionMode?: (threadId: string, mode: PermissionMode | null) => void;
   readonly newChat?: boolean;
   readonly startingChat?: boolean;
+  readonly turnPending?: boolean;
   readonly projectName?: string | undefined;
   readonly showApprovalNotice: boolean;
   readonly startingComparison: boolean;
@@ -2013,6 +2014,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     if (!props.newChat) attachments.clear();
     return true;
   };
+  // Coordinator は実行中も割り込み可能。Chat では応答待ちの間も下書きは編集できる。
+  const chatBusy = () =>
+    isChat() && (props.newChat ? props.startingChat : props.turnPending || isTurnActive());
+
   const submitPrompt = () => {
     const text = draft().trim();
     if (
@@ -2026,7 +2031,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       return;
     }
     if (isChat()) {
-      if (props.newChat && props.startingChat) return;
+      if (chatBusy()) return;
       if (!sendWithAttachments(text)) return;
       // 初回送信時は作成の応答を受け取るまで下書きを残す。
       if (!props.newChat) setDraft("");
@@ -3420,6 +3425,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     !props.isConnected ||
                     !!submissionBlockedReason() ||
                     !!props.startingChat ||
+                    !!chatBusy() ||
                     attachments.busy() ||
                     (!hasDraftText() && !attachments.items().length)
                   }

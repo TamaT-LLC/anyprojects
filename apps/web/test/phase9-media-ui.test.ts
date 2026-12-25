@@ -1652,6 +1652,30 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       }
     }
 
+    for (const busy of [
+      { newChat: true, startingChat: true },
+      { turnPending: true },
+      { activeTurn: { id: "busy", threadId: thread.id, status: "streaming" } },
+    ]) {
+      const send = vi.fn();
+      const chat = harness.mountChatTimeline({
+        ...baseTimelineProps,
+        ...busy,
+        thread: { ...thread, role: "chat" },
+        draft: "Draft a travel itinerary",
+        onSendPrompt: send,
+      });
+      try {
+        const button = collectNodes(chat.root, (n) => n.props["aria-label"] === "Send")[0];
+        if (!button) throw new Error("送信ボタンなし");
+        expect(button.props["disabled"]).toBe(true);
+        invokePropOrEvent(button, "onClick", {});
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        chat.dispose();
+      }
+    }
+
     const timeline = harness.mountChatTimeline(baseTimelineProps);
     await flushMicrotasks(6);
     const strips = collectNodes(

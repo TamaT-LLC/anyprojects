@@ -497,6 +497,13 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
     });
     expect(validCron.ok).toBe(true);
 
+    expect(
+      resolveComposerBlockedReason({
+        canSendPrompt: true,
+        daemonAcceptsTurns: true,
+        awaitingSync: true,
+      }),
+    ).toBe("Waiting for sync…");
     expect(resolveComposerBlockedReason({ canSendPrompt: false, daemonAcceptsTurns: true })).toBe(
       SUPERVISOR_COMPOSER_BLOCKED_REASON,
     );
