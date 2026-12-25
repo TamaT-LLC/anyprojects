@@ -7,6 +7,8 @@ import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { createEmptyOrchestratorState, decide } from "../src/orchestrator/state-machine.js";
 import {
+  allowsImmediateMcpInput,
+  allowsStagedAttachmentAccess,
   evaluatePermissionPolicy,
   privilegedInputSummary,
 } from "../src/runtime/session-manager.js";
@@ -777,4 +779,18 @@ describe("Antigravity の内蔵 MCP", () => {
       }),
     ).toBe("deny_secret");
   });
+});
+
+it("別スレッドの添付と秘密領域を MCP 即時許可から除外する", () => {
+  const cwd = fixture(),
+    root = join(cwd, "attachments"),
+    secrets = join(cwd, "secrets");
+  const other = join(root, "staged/other/file");
+  expect(allowsStagedAttachmentAccess([other], null)).toBe(false);
+  expect(allowsStagedAttachmentAccess([other], new Set([join(root, "staged/self/file")]))).toBe(
+    false,
+  );
+  for (const path of ["attachments/staged/other/file", other, "secrets/key"])
+    expect(allowsImmediateMcpInput({ path }, "other", cwd, secrets, root)).toBe(false);
+  expect(allowsImmediateMcpInput({ path: "report.txt" }, "other", cwd, secrets, root)).toBe(true);
 });

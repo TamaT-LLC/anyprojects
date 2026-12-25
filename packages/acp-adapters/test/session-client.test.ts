@@ -541,6 +541,10 @@ if (text === "STREAM_ALL") {
 
       if (text === "AUTO_ALLOW_MCP" || text.startsWith("EAGER:")) {
         activePromptId = msg.id;
+        const eager = text.startsWith("EAGER:") ? JSON.parse(text.slice(6)) : null;
+        for(const frame of eager?.frames ?? []) {
+          send({jsonrpc:"2.0",method:"session/update",params:{sessionId:sid,...frame}});
+        }
         waitingPermissionId = 501;
         permissionMode = "normal";
         send({
@@ -549,7 +553,7 @@ if (text === "STREAM_ALL") {
           method: "session/request_permission",
           params: {
             sessionId: sid,
-            ...(text.startsWith("EAGER:") ? JSON.parse(text.slice(6)) : {toolCall: {
+            ...(eager ? {toolCall:eager.toolCall,_meta:eager._meta} : {toolCall: {
               toolCallId: "tc-mcp-1",
               name: "mcp__anyprojects__spawn_worker",
               title: "Spawn worker",
@@ -1185,7 +1189,8 @@ describe("AcpSessionClient", () => {
           engine,
           cwd: process.cwd(),
           spec: createMockSpec(engine),
-          antigravityBuiltin: { tools: new Set(tools), allowsInput: (input) => !input },
+          antigravityBuiltin: { tools: new Set(tools) },
+          allowsMcpInput: (input) => !input,
           onEvent: (event) => {
             if (event.type === "PermissionRequested") {
               events.push(event);
@@ -1196,17 +1201,20 @@ describe("AcpSessionClient", () => {
       );
       await client.initialize();
       await client.newSession();
+      let seq = 0;
       const check = async (
         toolCall: Record<string, unknown>,
         allowed: boolean,
         meta?: Record<string, string>,
+        frames: unknown[] = [],
       ) => {
         events.length = 0;
         const result = await client.prompt({
           prompt:
             "EAGER:" +
             JSON.stringify({
-              toolCall: { toolCallId: "eager", kind: "other", ...toolCall },
+              frames,
+              toolCall: { toolCallId: String(++seq), kind: "other", ...toolCall },
               _meta: meta,
             }),
         });
@@ -1223,7 +1231,56 @@ describe("AcpSessionClient", () => {
       await check({ name, _meta: { mcpServer: "other" } }, false);
       if (engine === "antigravity") {
         await check({ name, _meta: { mcpServer: "anyprojects" } }, false, { serverName: "other" });
-        expect(events[0]).toMatchObject({ mcpServer: "other" });
+        expect(events[0]).toMatchObject({ mcpServerConflict: true });
+      }
+      if (engine === "antigravity") {
+        for (const [id, server] of [
+          ["mixed", "anyprojects"],
+          ["external", "other"],
+          ["delta", "anyprojects"],
+        ] as const) {
+          const frames: unknown[] = [
+            {
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: id,
+                name,
+                _meta: { mcpServer: server },
+              },
+              ...(id === "mixed" ? { _meta: { mcpServer: "other" } } : {}),
+            },
+          ];
+          if (id === "delta")
+            for (const serverName of ["other", "anyprojects"])
+              frames.push({
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: id,
+                  _meta: { serverName },
+                },
+              });
+          await check({ name, toolCallId: id }, false, undefined, frames);
+          expect(events[0]).toMatchObject({ mcpServerConflict: true });
+        }
+        await check({ toolCallId: "partial", rawInput: { label: "artifact" } }, false, undefined, [
+          {
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "partial",
+              name,
+              rawInput: { path: "attachments/staged/other/file" },
+            },
+          },
+        ]);
+        expect(events[0]).toMatchObject({
+          toolName: name,
+          rawInput: { path: "attachments/staged/other/file", label: "artifact" },
+        });
+        await check(
+          { name: "call_mcp_tool", rawInput: { ServerName: "anyprojects", server_name: "other" } },
+          false,
+        );
+        expect(events[0]).toMatchObject({ mcpServerConflict: true });
       }
       await check({ name, rawInput: { path: "secret" } }, false);
       await check({ name: "run_command", title: name, rawInput: { command: name } }, false);

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AcpEngineError,
@@ -849,6 +849,45 @@ function localFileUrlPath(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+function attachmentTargetPaths(
+  input: unknown,
+  kind: string,
+  cwd: string,
+  root: string | undefined,
+) {
+  if (!root) return null;
+  const paths = extractCandidatePathsFromRawInput(input).map((p) =>
+    canonicalizeForBoundaryCheck(resolve(cwd, p)),
+  );
+  const canonicalRoot = canonicalizeForBoundaryCheck(root);
+  const command = kind === "execute" ? JSON.stringify(input) : undefined;
+  return paths.some((p) => p === canonicalRoot || p.startsWith(canonicalRoot + sep)) ||
+    command?.includes(root) ||
+    command?.includes(canonicalRoot)
+    ? paths
+    : null;
+}
+
+export function allowsStagedAttachmentAccess(
+  paths: readonly string[],
+  stagedPaths: ReadonlySet<string> | null,
+) {
+  return stagedPaths !== null && paths.length > 0 && paths.every((path) => stagedPaths.has(path));
+}
+
+export function allowsImmediateMcpInput(
+  input: unknown,
+  kind: string,
+  cwd: string,
+  secretsDir: string,
+  attachmentRoot?: string,
+) {
+  return (
+    !targetsProtectedFolder(input, kind === "execute", cwd, [secretsDir], true) &&
+    attachmentTargetPaths(input, kind, cwd, attachmentRoot) === null
+  );
 }
 
 /** 明示されたファイル・コマンドのパスだけを調べ、編集本文や検索語には触れない。 */
@@ -7467,18 +7506,18 @@ export class SessionManager {
       spawnStagger: this.spawnStagger,
       defaultRequestTimeoutMs: this.initTimeoutMs,
       autoAllowMcpServers: [ANYPROJECTS_MCP_SERVER_NAME],
+      allowsMcpInput: (input, kind) =>
+        allowsImmediateMcpInput(
+          input,
+          kind,
+          cwd,
+          join(this.dataDir, "secrets"),
+          this.wsGateway.attachments?.root,
+        ),
       ...(engine === "antigravity"
         ? {
             antigravityBuiltin: {
               tools: new Set(getToolsForRole(catalogRole).map((tool) => tool.name)),
-              allowsInput: (input, kind) =>
-                !targetsProtectedFolder(
-                  input,
-                  kind === "execute",
-                  cwd,
-                  [join(this.dataDir, "secrets")],
-                  true,
-                ),
             },
           }
         : {}),
@@ -7958,14 +7997,17 @@ export class SessionManager {
         );
         let attachmentViolation = false;
         const store = this.wsGateway.attachments;
-        const paths = extractCandidatePathsFromRawInput(event.rawInput).map((p) =>
-          canonicalizeForBoundaryCheck(resolve(session.cwd, p)),
+        const paths = attachmentTargetPaths(
+          event.rawInput,
+          event.toolKind,
+          session.cwd,
+          store?.root,
         );
-        if (
-          store &&
-          (paths.some((p) => p === store.root || p.startsWith(`${store.root}/`)) ||
-            (event.toolKind === "execute" && JSON.stringify(event.rawInput)?.includes(store.root)))
-        ) {
+        if (event.mcpServerConflict) {
+          session.client.resolvePermission(event.requestId, { decision: "denied" });
+          break;
+        }
+        if (store && paths) {
           const stagedAttachmentPaths =
             event.toolKind === "read" &&
             thread?.projectId === projectId &&
@@ -7974,11 +8016,10 @@ export class SessionManager {
               ? new Set(
                   this.mainDb
                     .listMessageAttachmentsForThread(threadId)
-                    .map((a) => store.stagePath(a)),
+                    .map((a) => canonicalizeForBoundaryCheck(store.stagePath(a))),
                 )
               : null;
-          const allowed =
-            stagedAttachmentPaths !== null && paths.every((p) => stagedAttachmentPaths.has(p));
+          const allowed = allowsStagedAttachmentAccess(paths, stagedAttachmentPaths);
           attachmentViolation =
             (role === "coordinator" || thread?.readOnly === true) &&
             !COORDINATOR_ALLOWED_TOOL_KINDS.has(event.toolKind);
