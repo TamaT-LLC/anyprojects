@@ -1,7 +1,11 @@
 import { resolve } from "node:path";
 import type {
   ClientFrame,
+  CoordinatorViolation,
+  Elicitation,
+  MediaArtifact,
   MessageItem,
+  Permission,
   ServerFrame,
   Thread,
   TimelineItem,
@@ -200,6 +204,152 @@ describe("Web store & WS client bounded timeline pagination", () => {
     expect(store.state.turns["turn-stream"]?.status).toBe("streaming");
     expect(store.state.turns["turn-1"]).toBeDefined();
     expect(store.state.timelinePagination["th-1"]).toEqual({ hasMore: false, oldestOrdinal: 0 });
+    store.dispose();
+  });
+
+  it("merges older elicitations & permissions non-destructively and confirms prompts pushed past the 80-item window during disconnect", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const initialSnap = makeSnapshot({
+      timeline: { "th-1": ["m-1"] },
+      items: { "m-1": makeMessage("m-1", "th-1", "turn-1", 1) },
+      timelinePagination: { "th-1": { hasMore: false, oldestOrdinal: 1 } },
+    });
+    store.onSnapshot({ t: "snapshot", epoch: "ep-1", seq: 1, state: initialSnap });
+
+    // 1. User sends a prompt, then disconnects before ack; server processes >80 items while offline
+    store.addOptimisticUserMessage({
+      commandId: "cmd-prompt-1",
+      projectId: "proj-1",
+      threadId: "th-1",
+      turnId: "turn-delivered",
+      userMessageId: "msg-prompt-delivered",
+      text: "run big refactor",
+    });
+    expect(store.releaseDisconnectedCommands()).toBe(true);
+
+    // Reconnect snapshot is bounded to ordinals 85..164 (msg-prompt-delivered is at ordinal 2, listed in olderUserMessageIds)
+    const boundedReconnectSnap = makeSnapshot({
+      timeline: { "th-1": ["m-85", "m-86"] },
+      items: {
+        "m-85": makeMessage("m-85", "th-1", "turn-85", 85),
+        "m-86": makeMessage("m-86", "th-1", "turn-86", 86),
+      },
+      timelinePagination: {
+        "th-1": {
+          hasMore: true,
+          oldestOrdinal: 85,
+          olderUserMessageIds: ["msg-prompt-delivered"],
+        },
+      },
+    });
+    store.onSnapshot({ t: "snapshot", epoch: "ep-1", seq: 90, state: boundedReconnectSnap });
+    // Delivered prompt MUST NOT trigger false CONNECTION_LOST error
+    expect(store.state.lastError).toBeNull();
+
+    // 2. Genuine undelivered prompt on a bounded thread (not in items and not in exhaustive olderUserMessageIds)
+    store.addOptimisticUserMessage({
+      commandId: "cmd-prompt-lost",
+      projectId: "proj-1",
+      threadId: "th-1",
+      turnId: "turn-lost",
+      userMessageId: "msg-prompt-never-arrived",
+      text: "this never reached server",
+    });
+    expect(store.releaseDisconnectedCommands()).toBe(true);
+    store.onSnapshot({ t: "snapshot", epoch: "ep-1", seq: 91, state: boundedReconnectSnap });
+    expect(store.state.lastError?.code).toBe("CONNECTION_LOST");
+
+    // 3. Same-epoch snapshot with still-pending prompt already pushed past window settles cleanly without re-appending duplicate
+    store.clearError();
+    store.addOptimisticUserMessage({
+      commandId: "cmd-prompt-same-epoch",
+      projectId: "proj-1",
+      threadId: "th-1",
+      turnId: "turn-se",
+      userMessageId: "msg-prompt-delivered",
+      text: "run big refactor",
+    });
+    store.onSnapshot({ t: "snapshot", epoch: "ep-1", seq: 92, state: boundedReconnectSnap });
+    expect(store.state.pendingCommands["cmd-prompt-same-epoch"]).toBeUndefined();
+    expect(store.state.timeline["th-1"]).toEqual(["m-85", "m-86"]);
+
+    // 4. prependTimelinePage merges elicitations & permissions without overwriting existing live ones
+    const existingElicit: Elicitation = {
+      id: "elicit-keep",
+      threadId: "th-1",
+      turnId: "turn-85",
+      engineGeneration: 1,
+      acpRequestId: "acp-e1",
+      toolCallId: null,
+      sourceKind: "ask_user_question",
+      delivery: "sync",
+      trustLevel: "trusted",
+      message: "Live question",
+      requestedSchema: { type: "object", properties: {} },
+      hasSecretField: false,
+      hasFreeformField: false,
+      autoResolutionAt: null,
+      status: "pending",
+      deliveryStatus: "pending",
+      responseAction: null,
+      responseContent: null,
+      createdAt: 5000,
+      resolvedAt: null,
+    };
+    const olderElicit: Elicitation = {
+      ...existingElicit,
+      id: "elicit-old",
+      turnId: "turn-2",
+      message: "Old settled question",
+      status: "accepted",
+      deliveryStatus: "delivered",
+      responseAction: "accept",
+      responseContent: { choice: "A" },
+      createdAt: 1000,
+      resolvedAt: 1010,
+    };
+    const olderPerm: Permission = {
+      id: "perm-old",
+      threadId: "th-1",
+      turnId: "turn-2",
+      engineGeneration: 1,
+      acpRequestId: "acp-p1",
+      toolName: "bash",
+      toolKind: "execute",
+      inputSummary: "ls",
+      status: "approved",
+      createdAt: 1000,
+      resolvedAt: 1005,
+    };
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 93,
+      state: { ...boundedReconnectSnap, elicitations: { [existingElicit.id]: existingElicit } },
+    });
+    store.prependTimelinePage({
+      t: "timelinePage",
+      requestId: "req-merge-ep",
+      threadId: "th-1",
+      itemIds: ["msg-prompt-delivered"],
+      items: {
+        "msg-prompt-delivered": makeMessage("msg-prompt-delivered", "th-1", "turn-2", 2, {
+          role: "user",
+        }),
+      },
+      turns: { "turn-2": makeTurn("turn-2", "th-1", 1000) },
+      elicitations: {
+        [existingElicit.id]: { ...existingElicit, status: "declined" },
+        [olderElicit.id]: olderElicit,
+      },
+      permissions: { [olderPerm.id]: olderPerm },
+      hasMore: false,
+      oldestOrdinal: 2,
+    });
+    expect(store.state.elicitations[existingElicit.id]?.status).toBe("pending");
+    expect(store.state.elicitations[olderElicit.id]?.status).toBe("accepted");
+    expect(store.state.permissions[olderPerm.id]?.status).toBe("approved");
+
     store.dispose();
   });
 
@@ -468,7 +618,7 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     mountChatTimeline = mod.mountChatTimeline;
   });
 
-  it("renders Load earlier history / loading / error retry controls and preserves scrollTop on prepend", () => {
+  it("renders Load earlier history / loading / error retry controls and preserves scrollTop from real DOM child count at both scrollTop === 0 and scrollTop > 0", async () => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -547,6 +697,7 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
       onSwitchEngine: vi.fn(),
       onResumeAutonomousLoop: vi.fn(),
       onDismissError: vi.fn(),
+      onResolveElicitation: vi.fn(),
     });
     cleanupMount = mounted.dispose;
 
@@ -555,7 +706,8 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     expect(getText(loadBtn)).toContain("Load earlier history");
     expect(loadBtn.props["disabled"]).toBeFalsy();
 
-    // Simulate viewport geometry for scroll preservation check
+    // Real DOM-coupled scrollHeight: computed dynamically from actual rendered <For> message nodes!
+    // If scroll restoration runs BEFORE <For> inserts new nodes, delta will be 0 and this test will fail.
     const scrollEl = findOne(
       mounted.root,
       (n) => typeof n.props["class"] === "string" && n.props["class"].includes("ap-history"),
@@ -563,20 +715,24 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
       scrollHeight: number;
       clientHeight: number;
       scrollTop: number;
-      style: { overflowAnchor?: string; removeProperty: (name: string) => void };
+      style: { overflowAnchor?: string; removeProperty: ReturnType<typeof vi.fn> };
     };
-    const simulatedHeight = 800;
     Object.defineProperty(scrollEl, "scrollHeight", {
-      get: () => simulatedHeight,
+      get: () => {
+        const renderedCount = collectNodes(
+          mounted.root,
+          (n) => typeof n.props["data-message-id"] === "string",
+        ).length;
+        return 400 + renderedCount * 200; // 2 msgs = 800px, 4 msgs = 1200px, 6 msgs = 1600px
+      },
       configurable: true,
     });
     scrollEl.clientHeight = 400;
-    scrollEl.scrollTop = 120;
+    // Case 1: User at very top (scrollTop === 0) clicks Load earlier history
+    scrollEl.scrollTop = 0;
     scrollEl.style = { removeProperty: vi.fn() };
 
-    // Click Load earlier history -> calls handler
-    const onClick = loadBtn.props["onClick"] as () => void;
-    onClick();
+    (loadBtn.props["onClick"] as () => void)();
     expect(onLoadOlderHistory).toHaveBeenCalledTimes(1);
 
     // Loading state disables button and sets aria-busy
@@ -597,36 +753,51 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     (retryBtn.props["onClick"] as () => void)();
     expect(onLoadOlderHistory).toHaveBeenCalledTimes(2);
 
-    // Prepend older items -> scrollHeight grows by +500 -> scrollTop shifts from 120 to 620
-    const nextItems: Record<string, TimelineItem> = {
+    // Page 1 arrives (+2 messages -> DOM grows +400px -> scrollTop shifts 0 -> 400)
+    const page1Items: Record<string, TimelineItem> = {
       "m-8": makeMessage("m-8", thread.id, "turn-8", 8),
       "m-9": makeMessage("m-9", thread.id, "turn-9", 9),
       ...items,
     };
-    // Simulate height growing once DOM expands when visibleLimit bumps
-    let heightReads = 0;
-    Object.defineProperty(scrollEl, "scrollHeight", {
-      get: () => {
-        heightReads += 1;
-        return heightReads <= 1 ? 800 : 1300;
-      },
-      configurable: true,
-    });
     mounted.setProps({
-      items: nextItems,
+      items: page1Items,
       itemIds: ["m-8", "m-9", "m-10", "m-11"],
       timelineVersion: 2,
       loadingOlderHistory: false,
       olderHistoryError: null,
+      hasMoreHistory: true,
+    });
+    await Promise.resolve();
+    expect(scrollEl.scrollTop).toBe(400);
+    expect(scrollEl.style.removeProperty).toHaveBeenCalledWith("overflow-anchor");
+
+    // Case 2: User scrolls near top (scrollTop = 120 > 0) and loads Page 2 (+2 messages -> +400px -> scrollTop = 520)
+    scrollEl.scrollTop = 120;
+    const loadBtn2 = findOne(mounted.root, (n) => n.props["data-load-older-history"] === "true");
+    (loadBtn2.props["onClick"] as () => void)();
+    const page2Items: Record<string, TimelineItem> = {
+      "m-6": makeMessage("m-6", thread.id, "turn-6", 6),
+      "m-7": makeMessage("m-7", thread.id, "turn-7", 7),
+      ...page1Items,
+    };
+    mounted.setProps({
+      items: page2Items,
+      itemIds: ["m-6", "m-7", "m-8", "m-9", "m-10", "m-11"],
+      timelineVersion: 3,
+      loadingOlderHistory: false,
+      olderHistoryError: null,
       hasMoreHistory: false,
     });
+    await Promise.resolve();
+    expect(scrollEl.scrollTop).toBe(520);
 
-    expect(scrollEl.scrollTop).toBe(620);
     const renderedMsgs = collectNodes(
       mounted.root,
       (n) => typeof n.props["data-message-id"] === "string",
     );
     expect(renderedMsgs.map((n) => n.props["data-message-id"])).toEqual([
+      "m-6",
+      "m-7",
       "m-8",
       "m-9",
       "m-10",
@@ -636,5 +807,170 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     expect(
       collectNodes(mounted.root, (n) => n.props["data-load-older-history"] === "true"),
     ).toHaveLength(0);
+  });
+
+  it("suppresses unloaded-past-turn media, settled elicitations, and violations from bottom orphans while hasMoreHistory is true, preserves pending prompts, and restores inline after loading older page", () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const thread = makeThread("th-orphan-1", "proj-1");
+    const oldMedia: MediaArtifact = {
+      id: "art-old-turn",
+      projectId: "proj-1",
+      repoId: null,
+      threadId: thread.id,
+      source: { kind: "turn", turnId: "turn-old" },
+      kind: "image",
+      relativePath: "old.png",
+      mimeType: "image/png",
+      byteLength: 100,
+      sha256: "a".repeat(64),
+      trustLevel: "trusted",
+      availability: "available",
+      createdAt: 1000,
+    };
+    const oldSettledElicit: Elicitation = {
+      id: "elicit-old-settled",
+      threadId: thread.id,
+      turnId: "turn-old",
+      engineGeneration: 1,
+      acpRequestId: "acp-old",
+      toolCallId: null,
+      sourceKind: "ask_user_question",
+      delivery: "sync",
+      trustLevel: "trusted",
+      message: "Unloaded past question",
+      requestedSchema: { type: "object", properties: {} },
+      hasSecretField: false,
+      hasFreeformField: false,
+      autoResolutionAt: null,
+      status: "accepted",
+      deliveryStatus: "delivered",
+      responseAction: "accept",
+      responseContent: { ok: "yes" },
+      createdAt: 1000,
+      resolvedAt: 1010,
+    };
+    const pendingElicit: Elicitation = {
+      ...oldSettledElicit,
+      id: "elicit-live-pending",
+      turnId: "turn-recent",
+      message: "Live pending question",
+      status: "pending",
+      deliveryStatus: "pending",
+      responseAction: null,
+      responseContent: null,
+      createdAt: 9000,
+      resolvedAt: null,
+    };
+    const oldViolation: CoordinatorViolation = {
+      id: "viol-old-turn",
+      projectId: "proj-1",
+      threadId: thread.id,
+      turnId: "turn-old",
+      kind: "disallowed_tool",
+      detail: "blocked old tool",
+      createdAt: 1000,
+    };
+
+    const recentItems: Record<string, TimelineItem> = {
+      "m-recent": makeMessage("m-recent", thread.id, "turn-recent", 90),
+    };
+    const mounted = mountChatTimeline({
+      activity: {
+        tasks: [],
+        independent: [],
+        comparing: [],
+        ready: [],
+        permissions: [],
+        privilegedCommands: [],
+        pendingPrivileged: [],
+        attention: 0,
+        byId: new Map(),
+        arenaIds: new Set(),
+        manualWorkerCount: 0,
+      },
+      onOpenPanel: vi.fn(),
+      onSelectArena: vi.fn(),
+      onOpenDiff: vi.fn(),
+      onSelectThread: vi.fn(),
+      showApprovalNotice: false,
+      startingComparison: false,
+      onReconnect: vi.fn(),
+      canResolvePermissions: true,
+      onResolvePermission: vi.fn(),
+      onApproveAndEnableAutoWorktree: vi.fn(),
+      thread,
+      threads: { [thread.id]: thread },
+      activeTurn: makeTurn("turn-recent", thread.id, 9000),
+      itemIds: ["m-recent"],
+      items: recentItems,
+      timelineVersion: 1,
+      hasMoreHistory: true,
+      loadingOlderHistory: false,
+      olderHistoryError: null,
+      onLoadOlderHistory: vi.fn(() => true),
+      mediaArtifacts: { [oldMedia.id]: oldMedia },
+      elicitations: [oldSettledElicit, pendingElicit],
+      coordinatorViolations: [oldViolation],
+      pendingMessageIds: new Set<string>(),
+      safeMode: { active: false },
+      engineCircuits: {},
+      autonomousPaused: false,
+      autonomousTurnsSinceUser: 0,
+      autonomousPauseReason: null,
+      lastError: null,
+      isConnected: true,
+      focusComposer: false,
+      onComposerFocused: vi.fn(),
+      hasProjectGoal: false,
+      loadingProject: false,
+      onOpenTour: vi.fn(),
+      repositories: [],
+      onSendPrompt: vi.fn(() => true),
+      onBtwRequested: vi.fn(),
+      onForkThread: vi.fn(),
+      onStartArena: vi.fn(),
+      onCancelTurn: vi.fn(),
+      modelHistory: { recentModels: [], catalog: {}, loading: {}, load: vi.fn() },
+      switchingModel: false,
+      onSwitchEngine: vi.fn(),
+      onResumeAutonomousLoop: vi.fn(),
+      onDismissError: vi.fn(),
+      onResolveElicitation: vi.fn(),
+    });
+    cleanupMount = mounted.dispose;
+
+    // Unloaded turn-old media, settled elicitation, and violation MUST NOT appear as bottom orphans
+    expect(
+      collectNodes(mounted.root, (n) => n.props["data-turn-media-strip"] === "turn-old"),
+    ).toHaveLength(0);
+    const initialText = getText(mounted.root);
+    expect(initialText).not.toContain("Unloaded past question");
+    expect(initialText).not.toContain("blocked old tool");
+    // Pending elicitation MUST still be visible!
+    expect(initialText).toContain("Live pending question");
+
+    // Once older page containing turn-old is loaded, its media, settled elicitation, and violation render inline
+    mounted.setProps({
+      items: {
+        "m-old": makeMessage("m-old", thread.id, "turn-old", 5),
+        ...recentItems,
+      },
+      itemIds: ["m-old", "m-recent"],
+      timelineVersion: 2,
+      hasMoreHistory: false,
+    });
+    expect(
+      collectNodes(mounted.root, (n) => n.props["data-turn-media-strip"] === "turn-old"),
+    ).toHaveLength(1);
+    const loadedText = getText(mounted.root);
+    expect(loadedText).toContain("Unloaded past question");
+    expect(loadedText).toContain("blocked old tool");
   });
 });

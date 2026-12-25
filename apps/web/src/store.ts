@@ -2411,13 +2411,23 @@ export function createWorkspaceStore(
     const nextElicitations = cloneElicitationsRecord(snap.elicitations);
     const nextTimeline = cloneTimeline(snap.timeline);
     const nextTimelinePagination: Record<string, ThreadTimelinePagination> = {};
+    const olderUserMsgIdsByThread = new Map<string, ReadonlySet<string>>();
     if (snap.timelinePagination) {
       for (const [tid, meta] of Object.entries(snap.timelinePagination)) {
         nextTimelinePagination[tid] = {
           hasMore: meta.hasMore,
           oldestOrdinal: meta.oldestOrdinal,
           ...(meta.totalItems !== undefined ? { totalItems: meta.totalItems } : {}),
+          ...(meta.olderUserMessageIds !== undefined
+            ? { olderUserMessageIds: [...meta.olderUserMessageIds] }
+            : {}),
+          ...(meta.hasMoreUserMessages !== undefined
+            ? { hasMoreUserMessages: meta.hasMoreUserMessages }
+            : {}),
         };
+        if (meta.olderUserMessageIds && meta.olderUserMessageIds.length > 0) {
+          olderUserMsgIdsByThread.set(tid, new Set(meta.olderUserMessageIds));
+        }
       }
     }
     const nextOmittedHistoryThreads: Record<string, boolean> = {};
@@ -2526,6 +2536,25 @@ export function createWorkspaceStore(
         confirmedMessageIds.add(item.id);
       }
     }
+    for (const olderIds of olderUserMsgIdsByThread.values()) {
+      for (const id of olderIds) {
+        confirmedMessageIds.add(id);
+      }
+    }
+
+    const checkUserMessageInSnapshot = (
+      threadId: string,
+      userMessageId: string | undefined,
+    ): "confirmed" | "indeterminate" | "missing" => {
+      if (!userMessageId) return "confirmed";
+      if (nextItems[userMessageId]) return "confirmed";
+      if (olderUserMsgIdsByThread.get(threadId)?.has(userMessageId)) return "confirmed";
+      const pagination = nextTimelinePagination[threadId];
+      if (pagination?.hasMore && pagination.hasMoreUserMessages) {
+        return "indeterminate";
+      }
+      return "missing";
+    };
 
     let undeliveredPrompt: PendingCommandEntry | null = null;
     for (const prompt of disconnectedPrompts.values()) {
@@ -2536,7 +2565,9 @@ export function createWorkspaceStore(
         if (projectId) disconnectedPrompts.delete(prompt.commandId);
       } else if (!nextOmittedHistoryThreads[threadId]) {
         disconnectedPrompts.delete(prompt.commandId);
-        if (userMessageId && !nextItems[userMessageId]) undeliveredPrompt = prompt;
+        if (checkUserMessageInSnapshot(threadId, userMessageId) === "missing") {
+          undeliveredPrompt = prompt;
+        }
       }
     }
 
@@ -2544,9 +2575,14 @@ export function createWorkspaceStore(
     // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
     if (sameEpoch) {
       for (const pending of Object.values(state.pendingCommands)) {
+        const promptDelivery =
+          pending.type === "SendPrompt" && pending.threadId && pending.userMessageId
+            ? checkUserMessageInSnapshot(pending.threadId, pending.userMessageId)
+            : "missing";
         if (
           (pending.type === "SendPrompt" &&
-            ((pending.userMessageId && nextItems[pending.userMessageId]) ||
+            (promptDelivery === "confirmed" ||
+              promptDelivery === "indeterminate" ||
               (pending.threadId &&
                 !nextThreads[pending.threadId] &&
                 (!pending.projectId || pending.projectId === snap.projectId)))) ||
@@ -2560,7 +2596,7 @@ export function createWorkspaceStore(
           pending.userMessageId &&
           pending.threadId &&
           nextThreads[pending.threadId] &&
-          !nextItems[pending.userMessageId]
+          promptDelivery === "missing"
         ) {
           const existingItem = state.items[pending.userMessageId];
           if (existingItem && existingItem.kind === "message") {
@@ -3074,6 +3110,31 @@ export function createWorkspaceStore(
             setState("latestTurnIdByThread", tid, latest.id);
           }
         }
+      }
+
+      if (frame.elicitations && Object.keys(frame.elicitations).length > 0) {
+        setState(
+          "elicitations",
+          produce((draft) => {
+            for (const [id, elicit] of Object.entries(frame.elicitations ?? {})) {
+              if (!draft[id]) {
+                draft[id] = cloneElicitation(elicit);
+              }
+            }
+          }),
+        );
+      }
+      if (frame.permissions && Object.keys(frame.permissions).length > 0) {
+        setState(
+          "permissions",
+          produce((draft) => {
+            for (const [id, perm] of Object.entries(frame.permissions ?? {})) {
+              if (!draft[id]) {
+                draft[id] = { ...perm };
+              }
+            }
+          }),
+        );
       }
 
       setState(

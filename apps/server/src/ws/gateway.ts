@@ -4339,16 +4339,9 @@ export class WsGateway {
     }
     const liveTextMap = this.getLiveTextMap();
     const history = this.mainDb.readThreadHistory(frame.threadId, liveTextMap);
-    if (history) {
-      for (const item of Object.values(history.items)) {
-        if (item.kind === "message" && item.status === "streaming") {
-          const prevOff = client.sentOff.get(item.id) ?? 0;
-          if (item.text.length > prevOff) {
-            client.sentOff.set(item.id, item.text.length);
-          }
-        }
-      }
-    }
+    // Do not advance client.sentOff here: on-demand history frames can be discarded as stale
+    // or merged non-destructively on the client; authoritative live stream offsets are synced
+    // only by subscribe/snapshot/delta/flush (Invariant I2).
     this.sendFrame(client.ws, {
       t: "threadHistory",
       requestId: frame.requestId,
@@ -4417,14 +4410,9 @@ export class WsGateway {
       reject();
       return;
     }
-    for (const item of Object.values(page.items)) {
-      if (item.kind === "message" && item.status === "streaming") {
-        const prevOff = client.sentOff.get(item.id) ?? 0;
-        if (item.text.length > prevOff) {
-          client.sentOff.set(item.id, item.text.length);
-        }
-      }
-    }
+    // Never advance client.sentOff from a historical timelinePage response: if the client
+    // discards a stale page or preserves existing streaming items, advancing sentOff would
+    // skip live stream suffixes (Invariant I2).
     this.sendFrame(client.ws, {
       t: "timelinePage",
       requestId: frame.requestId,
@@ -4432,6 +4420,8 @@ export class WsGateway {
       itemIds: page.itemIds,
       items: page.items,
       turns: page.turns,
+      ...(Object.keys(page.elicitations).length > 0 ? { elicitations: page.elicitations } : {}),
+      ...(Object.keys(page.permissions).length > 0 ? { permissions: page.permissions } : {}),
       hasMore: page.hasMore,
       oldestOrdinal: page.oldestOrdinal,
     });

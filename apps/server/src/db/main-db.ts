@@ -1396,6 +1396,8 @@ export interface ThreadTimelinePageResult {
   readonly itemIds: string[];
   readonly items: Record<string, TimelineItem>;
   readonly turns: Record<string, Turn>;
+  readonly elicitations: Record<string, Elicitation>;
+  readonly permissions: Record<string, Permission>;
   readonly hasMore: boolean;
   readonly oldestOrdinal: number | null;
 }
@@ -1410,6 +1412,7 @@ export interface ThreadHistoryResult {
 
 const MAX_SNAPSHOT_RESOLVED_PERMISSIONS = 50;
 const MAX_SNAPSHOT_SETTLED_ELICITATIONS = 50;
+const MAX_SNAPSHOT_OLDER_USER_MESSAGE_IDS = 20;
 
 export interface WalCheckpointResult {
   readonly busy: number;
@@ -3144,6 +3147,80 @@ export class MainDb {
     };
   }
 
+  private readElicitationsByTurnIds(
+    threadId: string,
+    turnIds: ReadonlySet<string>,
+  ): Record<string, Elicitation> {
+    const out: Record<string, Elicitation> = {};
+    if (turnIds.size === 0) {
+      return out;
+    }
+    const ids = Array.from(turnIds);
+    const rows = (
+      ids.length === 1
+        ? this.prepareRead(
+            `SELECT * FROM elicitations WHERE thread_id = ? AND turn_id = ? ORDER BY created_at ASC`,
+          ).all(threadId, ids[0])
+        : this.prepareRead(
+            `SELECT * FROM elicitations
+             WHERE thread_id = ? AND turn_id IN (SELECT value FROM json_each(?))
+             ORDER BY created_at ASC`,
+          ).all(threadId, JSON.stringify(ids))
+    ) as RawElicitationRow[];
+    for (const row of rows) {
+      const elicitation = mapElicitationRow(row);
+      out[elicitation.id] = elicitation;
+    }
+    return out;
+  }
+
+  private readPermissionsByTurnIds(
+    threadId: string,
+    turnIds: ReadonlySet<string>,
+  ): Record<string, Permission> {
+    const out: Record<string, Permission> = {};
+    if (turnIds.size === 0) {
+      return out;
+    }
+    const ids = Array.from(turnIds);
+    const rows = (
+      ids.length === 1
+        ? this.prepareRead(
+            `SELECT * FROM permissions WHERE thread_id = ? AND turn_id = ? ORDER BY created_at ASC`,
+          ).all(threadId, ids[0])
+        : this.prepareRead(
+            `SELECT * FROM permissions
+             WHERE thread_id = ? AND turn_id IN (SELECT value FROM json_each(?))
+             ORDER BY created_at ASC`,
+          ).all(threadId, JSON.stringify(ids))
+    ) as RawPermissionRow[];
+    for (const row of rows) {
+      const permission = mapPermission(row);
+      out[permission.id] = permission;
+    }
+    return out;
+  }
+
+  private readOlderUserMessageHints(
+    threadId: string,
+    beforeOrdinal: number,
+  ): { readonly ids: string[]; readonly hasMore: boolean } {
+    const rows = this.prepareRead(
+      `SELECT id FROM messages
+       WHERE thread_id = ? AND role = 'user' AND ordinal < ?
+       ORDER BY ordinal DESC
+       LIMIT ?`,
+    ).all(threadId, beforeOrdinal, MAX_SNAPSHOT_OLDER_USER_MESSAGE_IDS + 1) as Array<{
+      id: string;
+    }>;
+    const hasMore = rows.length > MAX_SNAPSHOT_OLDER_USER_MESSAGE_IDS;
+    const sliced = hasMore ? rows.slice(0, MAX_SNAPSHOT_OLDER_USER_MESSAGE_IDS) : rows;
+    return {
+      ids: sliced.map((r) => r.id),
+      hasMore,
+    };
+  }
+
   private readThreadTimelinePageImpl(
     projectId: string,
     threadId: string,
@@ -3184,10 +3261,14 @@ export class MainDb {
       includeInflightOutsideWindow: false,
     });
     const turns = this.readTurnsByIds(slice.referencedTurnIds);
+    const elicitations = this.readElicitationsByTurnIds(threadId, slice.referencedTurnIds);
+    const permissions = this.readPermissionsByTurnIds(threadId, slice.referencedTurnIds);
     return {
       itemIds: slice.itemIds,
       items: slice.items,
       turns,
+      elicitations,
+      permissions,
       hasMore: slice.hasMore,
       oldestOrdinal: slice.oldestOrdinal,
     };
@@ -3290,9 +3371,68 @@ export class MainDb {
     const items: Record<string, TimelineItem> = {};
     let worktrees: Record<string, ThreadWorktreeInfo> = {};
 
+    const arenas: Record<string, ArenaGroup> = {};
+    const activeArenaWorkerIds = new Set<string>();
+    if (!isUnregisteredScope) {
+      for (const arena of this.listArenas(projectId || undefined)) {
+        if (isHidden(arena)) continue;
+        arenas[arena.id] = arena;
+        if (arena.status === "running" || arena.status === "ready") {
+          for (const wid of arena.workerThreadIds) {
+            activeArenaWorkerIds.add(wid);
+          }
+        }
+      }
+    }
+
+    const verificationSpecs: Record<string, RepositoryVerificationSpec> = {};
+    const verificationRuns: Record<string, VerificationRun> = {};
+    const reviewVerdicts: Record<string, ReviewVerdict> = {};
+    const executionPlans: Record<string, ExecutionPlan> = {};
+    const executionPlanNodes: Record<string, ExecutionPlanNode[]> = {};
+    const integrationTrains: Record<string, IntegrationTrain> = {};
+    const workspaceVerificationRuns: Record<string, WorkspaceVerificationRun> = {};
+    if (!isUnregisteredScope) {
+      for (const spec of this.listRepositoryVerificationSpecs(projectId || undefined)) {
+        verificationSpecs[spec.repoId] = spec;
+      }
+      for (const run of this.listVerificationRuns(projectId || undefined)) {
+        verificationRuns[run.id] = run;
+      }
+      for (const verdict of this.listReviewVerdicts(projectId || undefined)) {
+        reviewVerdicts[verdict.id] = verdict;
+      }
+      for (const plan of this.listExecutionPlans(projectId || undefined)) {
+        executionPlans[plan.id] = plan;
+        executionPlanNodes[plan.id] = [];
+      }
+      for (const node of this.listExecutionPlanNodes()) {
+        const list = executionPlanNodes[node.planId];
+        if (list) {
+          list.push(node);
+        }
+      }
+      for (const train of this.listIntegrationTrains(projectId || undefined)) {
+        integrationTrains[train.id] = train;
+      }
+      for (const wRun of this.listWorkspaceVerificationRuns(projectId || undefined)) {
+        workspaceVerificationRuns[wRun.id] = wRun;
+      }
+    }
+
     if (threadCount > 0) {
       const neededTurnIds = new Set<string>();
       const windowTurnIds = new Set<string>();
+      for (const run of Object.values(verificationRuns)) {
+        if (run.turnId && Object.hasOwn(threads, run.threadId)) {
+          neededTurnIds.add(run.turnId);
+        }
+      }
+      for (const wRun of Object.values(workspaceVerificationRuns)) {
+        if (wRun.turnId && Object.hasOwn(threads, wRun.threadId)) {
+          neededTurnIds.add(wRun.turnId);
+        }
+      }
 
       for (const tid of hydratedThreadIds) {
         const slice = this.readThreadTimelineSlice({
@@ -3304,9 +3444,17 @@ export class MainDb {
           includeInflightOutsideWindow: true,
         });
         timeline[tid] = slice.itemIds;
+        let olderUserHints: { readonly ids: string[]; readonly hasMore: boolean } | undefined;
+        if (slice.hasMore && slice.oldestOrdinal !== null) {
+          olderUserHints = this.readOlderUserMessageHints(tid, slice.oldestOrdinal);
+        }
         timelinePagination[tid] = {
           hasMore: slice.hasMore,
           oldestOrdinal: slice.oldestOrdinal,
+          ...(olderUserHints && olderUserHints.ids.length > 0
+            ? { olderUserMessageIds: olderUserHints.ids }
+            : {}),
+          ...(olderUserHints?.hasMore ? { hasMoreUserMessages: true } : {}),
         };
         for (const [itemId, item] of Object.entries(slice.items)) {
           items[itemId] = item;
@@ -3458,14 +3606,64 @@ export class MainDb {
       }
 
       const latestTurnStmt = this.prepareRead(
-        `SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`,
+        `SELECT * FROM turns WHERE thread_id = ? ORDER BY COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC LIMIT 1`,
       );
+      const latestTurnByThread = new Map<string, Turn>();
       for (const tid in threads) {
         const row = latestTurnStmt.get(tid) as RawTurnRow | undefined;
         if (row) {
           const turn = mapTurn(row);
           turns[turn.id] = turn;
+          latestTurnByThread.set(tid, turn);
           neededTurnIds.delete(turn.id);
+        }
+      }
+
+      // Preserve all turns and latest-turn tool calls for active Arena workers so Compare
+      // evidence, latest-turn checks (recordedChecks), and adoption gates remain complete.
+      if (activeArenaWorkerIds.size > 0) {
+        const arenaWorkerTurnsStmt = this.prepareRead(
+          `SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC`,
+        );
+        const arenaLatestTurnToolsStmt = this.prepareRead(
+          `SELECT * FROM tool_calls WHERE thread_id = ? AND turn_id = ? ORDER BY ordinal ASC`,
+        );
+        for (const wid of activeArenaWorkerIds) {
+          if (!Object.hasOwn(threads, wid)) continue;
+          const workerTurnRows = arenaWorkerTurnsStmt.all(wid) as RawTurnRow[];
+          for (const row of workerTurnRows) {
+            const turn = mapTurn(row);
+            turns[turn.id] = turn;
+            neededTurnIds.delete(turn.id);
+          }
+          const latestTurn = latestTurnByThread.get(wid);
+          const pagination = timelinePagination[wid];
+          if (latestTurn && pagination?.hasMore) {
+            const existingList = timeline[wid] ?? [];
+            const existingSet = new Set(existingList);
+            const extraToolEntries: Array<{ id: string; ordinal: number }> = [];
+            const toolRows = arenaLatestTurnToolsStmt.all(wid, latestTurn.id) as RawToolCallRow[];
+            for (const row of toolRows) {
+              if (existingSet.has(row.id)) continue;
+              const mapped = mapToolCall(row);
+              items[mapped.id] = mapped;
+              existingSet.add(mapped.id);
+              extraToolEntries.push({ id: mapped.id, ordinal: row.ordinal });
+            }
+            if (extraToolEntries.length > 0) {
+              const mergedEntries: Array<{ id: string; ordinal: number }> = existingList.map(
+                (id) => ({
+                  id,
+                  ordinal: items[id]?.ordinal ?? Number.MAX_SAFE_INTEGER,
+                }),
+              );
+              mergedEntries.push(...extraToolEntries);
+              mergedEntries.sort(
+                (a, b) => a.ordinal - b.ordinal || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+              );
+              timeline[wid] = mergedEntries.map((entry) => entry.id);
+            }
+          }
         }
       }
 
@@ -3531,55 +3729,12 @@ export class MainDb {
       autonomousTurnsSinceUser = autonomous.turnsByProject[projectId] ?? 0;
     }
 
-    const arenas: Record<string, ArenaGroup> = {};
-    if (!isUnregisteredScope) {
-      for (const arena of this.listArenas(projectId || undefined)) {
-        if (isHidden(arena)) continue;
-        arenas[arena.id] = arena;
-      }
-    }
-
     const engineCircuits = this.readEngineCircuits();
 
     const failoverSuggestions: Record<string, FailoverSuggestion> = {};
     if (!isUnregisteredScope) {
       for (const suggestion of this.listFailoverSuggestions(projectId || undefined)) {
         failoverSuggestions[suggestion.id] = suggestion;
-      }
-    }
-
-    const verificationSpecs: Record<string, RepositoryVerificationSpec> = {};
-    const verificationRuns: Record<string, VerificationRun> = {};
-    const reviewVerdicts: Record<string, ReviewVerdict> = {};
-    const executionPlans: Record<string, ExecutionPlan> = {};
-    const executionPlanNodes: Record<string, ExecutionPlanNode[]> = {};
-    const integrationTrains: Record<string, IntegrationTrain> = {};
-    const workspaceVerificationRuns: Record<string, WorkspaceVerificationRun> = {};
-    if (!isUnregisteredScope) {
-      for (const spec of this.listRepositoryVerificationSpecs(projectId || undefined)) {
-        verificationSpecs[spec.repoId] = spec;
-      }
-      for (const run of this.listVerificationRuns(projectId || undefined)) {
-        verificationRuns[run.id] = run;
-      }
-      for (const verdict of this.listReviewVerdicts(projectId || undefined)) {
-        reviewVerdicts[verdict.id] = verdict;
-      }
-      for (const plan of this.listExecutionPlans(projectId || undefined)) {
-        executionPlans[plan.id] = plan;
-        executionPlanNodes[plan.id] = [];
-      }
-      for (const node of this.listExecutionPlanNodes()) {
-        const list = executionPlanNodes[node.planId];
-        if (list) {
-          list.push(node);
-        }
-      }
-      for (const train of this.listIntegrationTrains(projectId || undefined)) {
-        integrationTrains[train.id] = train;
-      }
-      for (const wRun of this.listWorkspaceVerificationRuns(projectId || undefined)) {
-        workspaceVerificationRuns[wRun.id] = wRun;
       }
     }
 

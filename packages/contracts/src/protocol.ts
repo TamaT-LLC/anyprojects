@@ -217,6 +217,14 @@ export interface ThreadTimelinePagination {
   readonly hasMore: boolean;
   readonly oldestOrdinal: number | null;
   readonly totalItems?: number;
+  /**
+   * Recent user message IDs below `oldestOrdinal` (only included when `hasMore` is true)
+   * so reconnecting clients can confirm delivery of user prompts that scrolled out of the
+   * bounded snapshot window during disconnection.
+   */
+  readonly olderUserMessageIds?: readonly string[];
+  /** `true` when additional user messages exist older than `olderUserMessageIds`. */
+  readonly hasMoreUserMessages?: boolean;
 }
 
 export interface WorkspaceProjectionSnapshot {
@@ -477,6 +485,8 @@ export type ServerFrame =
       readonly itemIds: readonly string[];
       readonly items: Readonly<Record<string, TimelineItem>>;
       readonly turns: Readonly<Record<string, Turn>>;
+      readonly elicitations?: Readonly<Record<string, Elicitation>>;
+      readonly permissions?: Readonly<Record<string, Permission>>;
       readonly hasMore: boolean;
       readonly oldestOrdinal: number | null;
       readonly error?: string;

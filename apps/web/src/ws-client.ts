@@ -455,6 +455,8 @@ function isServerFrame(value: unknown): value is ServerFrame {
       itemIds?: unknown;
       items?: unknown;
       turns?: unknown;
+      elicitations?: unknown;
+      permissions?: unknown;
       hasMore?: unknown;
       oldestOrdinal?: unknown;
       error?: unknown;
@@ -470,6 +472,14 @@ function isServerFrame(value: unknown): value is ServerFrame {
       typeof frame.turns === "object" &&
       frame.turns !== null &&
       !Array.isArray(frame.turns) &&
+      (frame.elicitations === undefined ||
+        (typeof frame.elicitations === "object" &&
+          frame.elicitations !== null &&
+          !Array.isArray(frame.elicitations))) &&
+      (frame.permissions === undefined ||
+        (typeof frame.permissions === "object" &&
+          frame.permissions !== null &&
+          !Array.isArray(frame.permissions))) &&
       typeof frame.hasMore === "boolean" &&
       (frame.oldestOrdinal === null ||
         (typeof frame.oldestOrdinal === "number" && Number.isSafeInteger(frame.oldestOrdinal))) &&

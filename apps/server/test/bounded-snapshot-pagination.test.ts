@@ -269,6 +269,8 @@ describe("Bounded workspace snapshots and cursor timeline pagination", () => {
       itemIds: [],
       items: {},
       turns: {},
+      elicitations: {},
+      permissions: {},
       hasMore: false,
       oldestOrdinal: null,
     });
@@ -368,10 +370,21 @@ describe("Bounded workspace snapshots and cursor timeline pagination", () => {
     expect(snap.timeline[coordId]).toEqual(
       expectedIds.slice(totalItems - DEFAULT_SNAPSHOT_TIMELINE_LIMIT),
     );
-    expect(snap.timelinePagination?.[coordId]).toEqual({
+    expect(snap.timelinePagination?.[coordId]).toMatchObject({
       hasMore: true,
       oldestOrdinal: totalItems - DEFAULT_SNAPSHOT_TIMELINE_LIMIT,
     });
+    expect(snap.timelinePagination?.[coordId]?.olderUserMessageIds).toEqual([
+      "msg-32",
+      "msg-28",
+      "msg-24",
+      "msg-20",
+      "msg-16",
+      "msg-12",
+      "msg-8",
+      "msg-4",
+      "msg-0",
+    ]);
 
     // Walk backward in pages of 15 until exhausted
     let accumulated = [...(snap.timeline[coordId] ?? [])];
@@ -862,5 +875,253 @@ describe("Bounded workspace snapshots and cursor timeline pagination", () => {
         error: "NOT_FOUND",
       });
     }
+  });
+
+  it("does not advance client.sentOff on requestTimelinePage, returns page elicitations/permissions, includes olderUserMessageIds, and preserves active Arena evidence/turns/checks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ap-bounded-review-fixes-"));
+    dirs.push(dir);
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db);
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink });
+    const gateway = new WsGateway({
+      dataDir: dir,
+      epoch: "ep-review-fixes",
+      mainDb: db,
+      commandQueue: queue,
+      port: 0,
+      localWsToken: "apl_test_review_fixes_01",
+    });
+    cleanups.push(async () => {
+      await gateway.close();
+      db.close();
+    });
+
+    await queue.enqueueClientCommand("cmd-proj", {
+      type: "CreateProject",
+      name: "Review Fixes Project",
+      rootPath: dir,
+    });
+    const projId = Object.keys(queue.getState().projects)[0];
+    const repoId = Object.keys(queue.getState().repositories)[0];
+    if (!projId || !repoId) throw new Error("Expected project and repo");
+    const coordId = Object.values(queue.getState().threads).find(
+      (t) => t.role === "coordinator",
+    )?.id;
+    if (!coordId) throw new Error("Expected coordinator");
+
+    // 1. Seed 100 items on coordinator:
+    // - ordinal 2: user message 'msg-user-delivered' (below 80-item window)
+    // - ordinal 5: streaming message 'msg-stream-older' (to verify requestTimelinePage never advances sentOff)
+    // - ordinal 8: older turn with settled elicitation & resolved permission (beyond 50-item cap)
+    for (let ord = 0; ord < 100; ord += 1) {
+      const turnId = `turn-c-${ord}`;
+      if (ord === 2) {
+        seedTurnAndMessage(db, {
+          threadId: coordId,
+          turnId,
+          msgId: "msg-user-delivered",
+          ordinal: ord,
+          role: "user",
+          text: "prompt sent right before disconnect",
+        });
+      } else if (ord === 5) {
+        seedTurnAndMessage(db, {
+          threadId: coordId,
+          turnId,
+          msgId: "msg-stream-older",
+          ordinal: ord,
+          status: "streaming",
+          turnStatus: "streaming",
+          text: "hello",
+        });
+      } else {
+        seedTurnAndMessage(db, {
+          threadId: coordId,
+          turnId,
+          msgId: `msg-c-${ord}`,
+          ordinal: ord,
+        });
+      }
+    }
+
+    // Add 60 newer settled elicitations & permissions so turn-c-8's settled elicitation & permission fall outside the 50-item cap
+    for (let i = 0; i < 60; i += 1) {
+      const turnId = `turn-c-${30 + i}`;
+      db.writer
+        .prepare(
+          `INSERT INTO elicitations (
+             id, thread_id, turn_id, engine_generation, acp_request_id, tool_call_id,
+             source_kind, delivery, trust_level, subscription_id, message, requested_schema_json,
+             has_secret_field, has_freeform_field, auto_resolution_at, status, delivery_status,
+             response_action, response_content_json, created_at, resolved_at
+           ) VALUES (?, ?, ?, 1, ?, NULL, 'ask_user_question', 'sync', 'trusted', NULL, 'Q?', '{"type":"object","properties":{}}', 0, 0, NULL, 'accepted', 'delivered', 'accept', '{}', ?, ?)`,
+        )
+        .run(`elicit-new-${i}`, coordId, turnId, `req-en-${i}`, 50_000 + i, 51_000 + i);
+      db.writer
+        .prepare(
+          `INSERT INTO permissions (
+             id, thread_id, turn_id, engine_generation, acp_request_id, tool_name,
+             tool_kind, input_summary, privileged, status, created_at, resolved_at
+           ) VALUES (?, ?, ?, 1, ?, 'bash', 'execute', 'cmd', 0, 'approved', ?, ?)`,
+        )
+        .run(`perm-new-${i}`, coordId, turnId, `req-pn-${i}`, 50_000 + i, 51_000 + i);
+    }
+    db.writer
+      .prepare(
+        `INSERT INTO elicitations (
+           id, thread_id, turn_id, engine_generation, acp_request_id, tool_call_id,
+           source_kind, delivery, trust_level, subscription_id, message, requested_schema_json,
+           has_secret_field, has_freeform_field, auto_resolution_at, status, delivery_status,
+           response_action, response_content_json, created_at, resolved_at
+         ) VALUES ('elicit-old-turn-8', ?, 'turn-c-8', 1, 'req-eo-8', NULL, 'ask_user_question', 'sync', 'trusted', NULL, 'Old Q?', '{"type":"object","properties":{}}', 0, 0, NULL, 'accepted', 'delivered', 'accept', '{"ans":"yes"}', 1000, 1005)`,
+      )
+      .run(coordId);
+    db.writer
+      .prepare(
+        `INSERT INTO permissions (
+           id, thread_id, turn_id, engine_generation, acp_request_id, tool_name,
+           tool_kind, input_summary, privileged, status, created_at, resolved_at
+         ) VALUES ('perm-old-turn-8', ?, 'turn-c-8', 1, 'req-po-8', 'bash', 'execute', 'old cmd', 0, 'approved', 1000, 1005)`,
+      )
+      .run(coordId);
+
+    // 2. Create an active Arena worker with >80 items in its latest turn where a check tool_call
+    //    is at ordinal 1 (outside 80-item window), plus an older turn referenced by a verification_run
+    //    and review_verdict.
+    const arenaWorkerId = (
+      await queue.enqueueClientCommand("cmd-arena-w", {
+        type: "CreateThread",
+        projectId: projId,
+        role: "worker",
+        title: "Arena Candidate 1",
+      })
+    ).events.find((e) => e.eventType === "ThreadCreated")?.aggregateId;
+    if (!arenaWorkerId) throw new Error("Expected arena worker");
+    db.writer
+      .prepare(
+        `INSERT INTO arenas (
+           id, project_id, repo_id, title, prompt, base_commit, context_version,
+           source_thread_id, source_seq, engines_json, worker_thread_ids_json,
+           status, winner_thread_id, created_at, updated_at
+         ) VALUES ('arena-active-1', ?, ?, 'Compare 1', 'Implement X', 'abc123', 1, ?, 1, '["claude"]', ?, 'ready', NULL, 1000, 2000)`,
+      )
+      .run(projId, repoId, coordId, JSON.stringify([arenaWorkerId]));
+
+    // Older turn on arena worker referenced by verification_run
+    seedTurnAndMessage(db, {
+      threadId: arenaWorkerId,
+      turnId: "turn-aw-old",
+      msgId: "msg-aw-old",
+      ordinal: 0,
+      startedAt: 1000,
+    });
+    // Latest turn on arena worker with check tool call at ordinal 1 followed by 90 messages
+    seedTurnAndMessage(db, {
+      threadId: arenaWorkerId,
+      turnId: "turn-aw-latest",
+      msgId: "msg-aw-latest-start",
+      ordinal: 2,
+      startedAt: 5000,
+    });
+    db.writer
+      .prepare(
+        `INSERT INTO tool_calls (
+           id, thread_id, turn_id, acp_tool_call_id, tool_name, tool_kind,
+           status, input_summary, output_summary, output_blob_sha256, ordinal, created_at
+         ) VALUES ('tc-aw-check', ?, 'turn-aw-latest', 'acp-aw-check', 'bash', 'execute', 'completed', 'pnpm test', 'ok', NULL, 1, 5001)`,
+      )
+      .run(arenaWorkerId);
+    for (let i = 3; i < 95; i += 1) {
+      db.writer
+        .prepare(
+          `INSERT INTO messages (id, thread_id, turn_id, role, status, text, ordinal, created_at)
+           VALUES (?, ?, 'turn-aw-latest', 'assistant', 'complete', ?, ?, ?)`,
+        )
+        .run(`msg-aw-${i}`, arenaWorkerId, `step-${i}`, i, 5000 + i);
+    }
+    db.writer
+      .prepare(
+        `INSERT INTO verification_runs (
+           id, project_id, repo_id, thread_id, turn_id, checkpoint_ref, base_sha, head_tree_hash,
+           merged_tree_hash, spec_hash, requested_scope, adoptable, status, started_at, ended_at
+         ) VALUES ('vrun-aw-1', ?, ?, ?, 'turn-aw-old', 'refs/anyprojects/cp/1', 'base1', 'head1', 'merged1', 'spec1', 'full_adoptable', 1, 'passed', 2000, 2100)`,
+      )
+      .run(projId, repoId, arenaWorkerId);
+    db.writer
+      .prepare(
+        `INSERT INTO review_verdicts (
+           id, project_id, repo_id, reviewer_thread_id, target_thread_id, target_tree_hash,
+           verdict, independence, reviewer_family, summary, findings_json, created_at
+         ) VALUES ('verdict-aw-1', ?, ?, ?, ?, 'head1', 'approve', 'independent', 'openai', 'LGTM', '[]', 2200)`,
+      )
+      .run(projId, repoId, coordId, arenaWorkerId);
+
+    const snap = db.readWorkspaceSnapshot(projId).state;
+
+    // Error 3: olderUserMessageIds includes msg-user-delivered even though it is outside the 80-item window
+    expect(snap.items["msg-user-delivered"]).toBeUndefined();
+    expect(snap.timelinePagination?.[coordId]?.olderUserMessageIds).toContain("msg-user-delivered");
+    expect(snap.timelinePagination?.[coordId]?.hasMoreUserMessages).toBeUndefined();
+
+    // Warning 2: turn-c-8 settled elicitation/permission were capped out of snapshot,
+    // and are returned when paginating beforeOrdinal: 20
+    expect(snap.elicitations?.["elicit-old-turn-8"]).toBeUndefined();
+    expect(snap.permissions["perm-old-turn-8"]).toBeUndefined();
+
+    // Warning 4: active Arena worker retains verification_runs, review_verdicts, older/latest turns,
+    // and out-of-window latest-turn check tool_call
+    expect(snap.verificationRuns?.["vrun-aw-1"]).toBeDefined();
+    expect(snap.reviewVerdicts?.["verdict-aw-1"]).toBeDefined();
+    expect(snap.turns["turn-aw-old"]).toBeDefined();
+    expect(snap.turns["turn-aw-latest"]).toBeDefined();
+    expect(snap.items["tc-aw-check"]).toMatchObject({
+      kind: "toolCall",
+      toolName: "bash",
+      inputSummary: "pnpm test",
+    });
+
+    // Warning 1 & 2 over WS: requestTimelinePage returns elicitations & permissions AND never advances client.sentOff
+    gateway.registerLiveMessage("msg-stream-older", projId, coordId, "turn-c-5");
+    gateway.appendStreamDelta("msg-stream-older", projId, coordId, "hello");
+    const { port } = await gateway.start();
+    const client = await TestWsClient.connect(`ws://127.0.0.1:${port}/ws`, {
+      headers: { [LOCAL_WS_TOKEN_HEADER]: "apl_test_review_fixes_01" },
+    });
+    cleanups.push(() => client.close());
+
+    client.send({ t: "subscribe", projectId: projId, liveThreads: [coordId] });
+    await client.waitFor((f) => f.t === "snapshot");
+
+    // Append new stream text AFTER snapshot without flushing yet, then request a historical page
+    // that includes msg-stream-older. Because handleRequestTimelinePage must NOT advance sentOff,
+    // the subsequent stream flush must still deliver " world" starting at off=5!
+    gateway.appendStreamDelta("msg-stream-older", projId, coordId, " world");
+    client.send({
+      t: "requestTimelinePage",
+      requestId: "req-page-elicit",
+      threadId: coordId,
+      beforeOrdinal: 20,
+      limit: 20,
+    });
+    const pageFrame = await client.waitFor(
+      (f) => f.t === "timelinePage" && f.requestId === "req-page-elicit",
+    );
+    if (pageFrame.t !== "timelinePage") throw new Error("Expected timelinePage");
+    expect(pageFrame.elicitations?.["elicit-old-turn-8"]).toMatchObject({
+      id: "elicit-old-turn-8",
+      status: "accepted",
+    });
+    expect(pageFrame.permissions?.["perm-old-turn-8"]).toMatchObject({
+      id: "perm-old-turn-8",
+      status: "approved",
+    });
+
+    gateway.flushAllStreams(true);
+    const streamFrame = await client.waitFor(
+      (f) => f.t === "stream" && f.mid === "msg-stream-older",
+    );
+    if (streamFrame.t !== "stream") throw new Error("Expected stream frame");
+    expect(streamFrame.off).toBe(5);
+    expect(streamFrame.text).toBe(" world");
   });
 });
