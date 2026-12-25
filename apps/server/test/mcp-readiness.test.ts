@@ -1,0 +1,76 @@
+import type { McpReadiness } from "@anyprojects/contracts";
+import { afterEach, expect, it, vi } from "vitest";
+import { waitForMcp } from "../src/runtime/mcp-readiness.js";
+
+const http = {
+  server: { name: "remote", transport: "http" },
+  address: "https://example.org/?secret=hidden",
+} as const;
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+it("実行ファイルと HTTP を確認しフレームには認証情報やパスを含めない", async () => {
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(new Response())
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", fetch);
+  const frames: McpReadiness[] = [];
+  await waitForMcp(
+    [
+      http,
+      { ...http, server: { name: "fail", transport: "sse" } },
+      { ...http, address: "invalid" },
+      { server: { name: "cli", transport: "stdio" }, address: process.execPath },
+      { server: { name: "missing", transport: "stdio" }, address: "/hidden/missing" },
+      { ...http, server: { ...http.server, disabled: true } },
+    ],
+    process.cwd(),
+    "a",
+    "b",
+    false,
+    new AbortController().signal,
+    (frame, choose) => {
+      frames.push(frame);
+      choose?.("continue");
+    },
+  );
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(frames.at(-2)?.servers.map((s) => s.state)).toEqual([
+    "ready",
+    "startup_error",
+    "startup_error",
+    "unknown",
+    "startup_error",
+    "admin_disabled",
+  ]);
+  expect(JSON.stringify(frames)).not.toContain("hidden");
+  expect(JSON.stringify(frames)).not.toContain(process.execPath);
+});
+it.each(["retry", "continue", "cancel", "worker"])("時間切れ時の処理 %s", async (action) => {
+  const fetch = vi
+    .fn()
+    .mockImplementationOnce(() => new Promise(() => {}))
+    .mockResolvedValue(new Response());
+  vi.stubGlobal("fetch", fetch);
+  const controller = new AbortController();
+  const frames: McpReadiness[] = [];
+  await waitForMcp(
+    [http],
+    ".",
+    "a",
+    "b",
+    action === "worker",
+    controller.signal,
+    (frame, choose) => {
+      frames.push(frame);
+      if (action === "cancel" && choose) controller.abort();
+      else choose?.(action === "retry" ? "retry" : "continue");
+    },
+    25,
+  );
+  expect(frames.find((f) => f.phase === "timed_out")?.servers[0]?.detailCode).toBe("timeout");
+  expect(frames.at(-1)?.phase).toBe("cleared");
+  expect(frames.some((f) => f.phase === "ready")).toBe(action === "retry");
+  expect(controller.signal.aborted).toBe(action === "cancel");
+});

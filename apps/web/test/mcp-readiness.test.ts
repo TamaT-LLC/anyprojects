@@ -1,0 +1,27 @@
+import { expect, it, vi } from "vitest";
+import { createWorkspaceStore } from "../src/store.js";
+
+it("スレッド単位で保持し、古い Turn の終了通知で新しい待機を消さない", () => {
+  const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+  const frame = {
+    t: "mcpReadiness",
+    threadId: "a",
+    turnId: "1",
+    startedAt: 1,
+    timeoutMs: 5000,
+    servers: [],
+    phase: "preparing",
+    canRetry: false,
+    canContinue: false,
+  } as const;
+  store.updateMcpReadiness(frame);
+  store.updateMcpReadiness({ ...frame, threadId: "b" });
+  store.updateMcpReadiness({ ...frame, turnId: "2", phase: "timed_out" });
+  store.updateMcpReadiness({ ...frame, phase: "cleared" });
+  expect(store.state.mcpReadiness.a?.phase).toBe("timed_out");
+  store.updateMcpReadiness({ ...frame, turnId: "2", phase: "ready" });
+  expect(store.state.mcpReadiness.a).toBeUndefined();
+  expect(store.state.mcpReadiness.b).toEqual({ ...frame, threadId: "b" });
+  store.updateMcpReadiness();
+  expect(store.state.mcpReadiness).toEqual({});
+});

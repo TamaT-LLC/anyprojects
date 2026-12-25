@@ -271,6 +271,7 @@ export function isClientFrameAllowedForAuthContext(
   transport?: import("./media.js").DeliveryTransport,
 ): boolean {
   switch (frame.t) {
+    case "resolveMcpReadiness":
     case "requestAntigravityMcpStatus":
     case "updateAntigravityMcpInheritance":
     case "privileged.request":

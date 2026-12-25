@@ -154,6 +154,7 @@ import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver
 import { engineLaunch } from "./engine-launch.js";
 import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
+import { type Target, waitForMcp } from "./mcp-readiness.js";
 import { resolvedModel } from "./model-catalog.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
@@ -355,6 +356,7 @@ interface ToolCallMetaEntry {
 }
 
 interface ActiveTurnContext {
+  readinessAbort?: AbortController;
   usageModel?: string | null;
   readonly completedReplies: { readonly id: string; readonly model: string | null }[];
   readonly projectId: string;
@@ -476,6 +478,7 @@ export interface SessionManagerOptions {
   /** Extra environment variables injected into spawned ACP processes. */
   readonly env?: NodeJS.ProcessEnv;
   readonly promptTimeoutMs?: number;
+  readonly mcpReadinessTimeoutMs?: number;
   readonly initTimeoutMs?: number;
   /** Coordinator Layer 4 turn wall-clock budget in ms (default: 90,000ms). */
   readonly coordinatorTurnBudgetMs?: number;
@@ -1303,6 +1306,8 @@ export function binaryStartupFailure(error: unknown, initializing: boolean, stde
 }
 
 export class SessionManager {
+  private readonly startupTargets = new WeakMap<AcpSessionClient, readonly Target[]>();
+  private readonly checkedSessions = new WeakSet<SessionHandle>();
   private readonly binaryResolver: EngineBinaryResolver | undefined;
   private readonly mainDb: MainDb;
   private readonly journalDb: JournalDb;
@@ -1333,6 +1338,7 @@ export class SessionManager {
     | ((threadId: string, engine: EngineId) => AcpProcessSpawner)
     | undefined;
   private readonly extraEnv: NodeJS.ProcessEnv | undefined;
+  private readonly mcpReadinessTimeoutMs: number | undefined;
   private readonly promptTimeoutMs: number | undefined;
   private readonly initTimeoutMs: number;
   private readonly coordinatorTurnBudgetMs: number;
@@ -1466,6 +1472,9 @@ export class SessionManager {
     this.createSpawnerOverride = options.createSpawner;
     this.extraEnv = options.env;
     this.promptTimeoutMs = options.promptTimeoutMs;
+    const cap = options.mcpReadinessTimeoutMs;
+    this.mcpReadinessTimeoutMs =
+      cap !== undefined && Number.isSafeInteger(cap) && cap > 0 ? Math.min(cap, 60_000) : undefined;
     this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
     this.coordinatorTurnBudgetMs =
       options.coordinatorTurnBudgetMs ?? DEFAULT_COORDINATOR_TURN_BUDGET_MS;
@@ -3063,6 +3072,7 @@ export class SessionManager {
 
     for (const turnCtx of [...this.activeTurns.values()]) {
       turnCtx.cancelled = true;
+      turnCtx.readinessAbort?.abort();
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
       const inflight = journalByTurn.get(turnCtx.turnId) ?? [];
@@ -3187,6 +3197,7 @@ export class SessionManager {
     this.commandQueue.setBeforeCommitValidator(undefined);
     for (const turnCtx of this.activeTurns.values()) {
       turnCtx.cancelled = true;
+      turnCtx.readinessAbort?.abort();
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
     }
@@ -3548,6 +3559,7 @@ export class SessionManager {
         const session = this.sessions.get(tid);
         if (active) {
           active.cancelled = true;
+          active.readinessAbort?.abort();
           this.clearPendingPermissionsForTurn(active.turnId, true);
           void (active.sessionHandle ?? session)?.client.cancel().catch(() => undefined);
         }
@@ -3564,6 +3576,7 @@ export class SessionManager {
         const turnCtx = this.activeTurns.get(event.payload.threadId);
         if (turnCtx && turnCtx.turnId === event.payload.turnId) {
           turnCtx.cancelled = true;
+          turnCtx.readinessAbort?.abort();
           turnCtx.budgetTimer?.dispose();
           turnCtx.budgetTimer = null;
           this.safeDeleteJournalByTurn(turnCtx.turnId);
@@ -4588,6 +4601,7 @@ export class SessionManager {
         const activeTurn = this.activeTurns.get(threadId);
         if (activeTurn) {
           activeTurn.cancelled = true;
+          activeTurn.readinessAbort?.abort();
           this.clearPendingPermissionsForTurn(activeTurn.turnId, true);
           const activeSess = activeTurn.sessionHandle ?? this.sessions.get(threadId);
           if (activeSess) {
@@ -5459,6 +5473,35 @@ export class SessionManager {
 
       this.sessionUsers.set(turnId, thread.preferredEngine);
       const session = await this.ensureSession(thread, cwd, turnId);
+      const targets =
+        session.engine === "antigravity" ? this.startupTargets.get(session.client) : undefined;
+      if (
+        targets?.length &&
+        !this.checkedSessions.has(session) &&
+        !turnCtx.cancelled &&
+        !this.shuttingDown
+      ) {
+        const controller = new AbortController();
+        turnCtx.readinessAbort = controller;
+        try {
+          await waitForMcp(
+            targets,
+            cwd,
+            threadId,
+            turnId,
+            thread.role === "worker",
+            controller.signal,
+            (frame, choose) => this.wsGateway.broadcastMcpReadiness(projectId, frame, choose),
+            this.mcpReadinessTimeoutMs,
+          );
+        } finally {
+          delete turnCtx.readinessAbort;
+        }
+        if (!controller.signal.aborted) {
+          this.checkedSessions.add(session);
+          this.startupTargets.delete(session.client);
+        } else if (!turnCtx.cancelled && !this.shuttingDown) throw new Error("ACP session closed");
+      }
       turnCtx.sessionHandle = session;
       dispatchedEngine = session.engine;
       if (session.capabilityToken) {
@@ -5506,6 +5549,10 @@ export class SessionManager {
         ).sha256;
       }
 
+      if (turnCtx.cancelled || this.shuttingDown) {
+        this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+        return;
+      }
       // Transition Turn: requested -> dispatched
       await this.commandQueue.enqueue({
         source: "runtime",
@@ -5593,6 +5640,10 @@ export class SessionManager {
           ? this.wsGateway.attachments?.blocks(items, session.caps?.promptCapabilities)
           : [];
         if (!extra) throw new Error("添付を配信できません");
+        if (turnCtx.cancelled || this.shuttingDown) {
+          this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_prompt");
+          return;
+        }
         promptRes = await session.client.prompt({
           prompt: extra.length
             ? [
@@ -7011,9 +7062,12 @@ export class SessionManager {
       latestDbSession.acpSessionId !== null;
 
     const revision = this.antigravityMcp?.generation;
+    let targets: readonly Target[] = [];
     const profile =
       engine === "antigravity"
-        ? await this.antigravityMcp?.prepareAntigravityMcpProfileForSpawn()
+        ? await this.antigravityMcp?.prepareAntigravityMcpProfileForSpawn((value) => {
+            targets = value;
+          })
         : undefined;
     if (engine === "antigravity" && revision !== this.antigravityMcp?.generation)
       throw new Error("Antigravity profile changed");
@@ -7032,6 +7086,7 @@ export class SessionManager {
       binary,
       thread.readOnly === true,
     );
+    if (targets.length) this.startupTargets.set(client, targets);
     // 未所属 Chat にもブリッジを注入し、UDS 側で専用の許可リストを照合する。
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
@@ -7654,6 +7709,8 @@ export class SessionManager {
     });
 
     handle.unsubscribeExit = client.onExit(() => {
+      if (this.sessions.get(threadId) === handle)
+        this.activeTurns.get(threadId)?.readinessAbort?.abort();
       if (shimmed) void shimmed.exited.then(() => handle.binary?.release());
       else handle.binary?.release();
       if (handle.capabilityToken) {

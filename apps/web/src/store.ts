@@ -225,6 +225,7 @@ export interface WorkspaceStoreState {
   mediaDeliveryMode: MediaDeliveryMode;
   tailscaleStatus: TailscaleStatus | null;
   companionStatus: CompanionTransportStatus | null;
+  mcpReadiness: Record<string, import("@anyprojects/contracts").McpReadiness | undefined>;
   daemonStatus: DaemonStatusSnapshot | null;
   /** How THIS connection is authenticated (omitted in snapshot = local). */
   authContext: RemoteAuthContext;
@@ -925,6 +926,7 @@ function createInitialState(): WorkspaceStoreState {
     mediaDeliveryMode: "direct_http",
     tailscaleStatus: null,
     companionStatus: null,
+    mcpReadiness: {},
     daemonStatus: null,
     authContext: { ...LOCAL_AUTH_CONTEXT },
     issuedDeviceToken: null,
@@ -3354,6 +3356,16 @@ export function createWorkspaceStore(
     onMobilePairingTicketIssued,
     dismissPairingTicket,
     resetForHostSwitch,
+    updateMcpReadiness(frame?: import("@anyprojects/contracts").McpReadiness) {
+      if (!frame) {
+        setState("mcpReadiness", reconcile({}));
+        return;
+      }
+      if (frame.phase === "ready" || frame.phase === "cleared") {
+        if (state.mcpReadiness[frame.threadId]?.turnId === frame.turnId)
+          setState("mcpReadiness", frame.threadId, undefined);
+      } else setState("mcpReadiness", frame.threadId, { ...frame });
+    },
     clearDaemonStatus: () => setState("daemonStatus", null),
     isCommandAllowed,
     clearError,

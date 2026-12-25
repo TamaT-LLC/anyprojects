@@ -263,6 +263,7 @@ export interface StartServerOptions {
   readonly bufferedAmountHighWaterMark?: number;
   readonly maxStreamChunkChars?: number;
   readonly promptTimeoutMs?: number;
+  readonly mcpReadinessTimeoutMs?: number;
   readonly initTimeoutMs?: number;
   /** Coordinator Durable Inbox debounce window in ms (default 500ms). */
   readonly inboxDebounceMs?: number;
@@ -1075,6 +1076,9 @@ export async function startAnyProjectsServer(
             : {}),
           ...(options.createSpawner !== undefined ? { createSpawner: options.createSpawner } : {}),
           env: { ...options.env, [PROCESS_SCOPE_ENV]: processScope },
+          ...(options.mcpReadinessTimeoutMs !== undefined
+            ? { mcpReadinessTimeoutMs: options.mcpReadinessTimeoutMs }
+            : {}),
           ...(options.promptTimeoutMs !== undefined
             ? { promptTimeoutMs: options.promptTimeoutMs }
             : {}),

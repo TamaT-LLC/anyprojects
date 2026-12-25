@@ -49,3 +49,27 @@ export function isMcpProfileName(name: unknown): name is string {
     !Object.hasOwn(Object.prototype, name)
   );
 }
+
+export interface McpServerReadiness {
+  readonly name: string;
+  readonly transport: AntigravityMcpSourceServer["transport"];
+  readonly state: "preparing" | "ready" | "startup_error" | "admin_disabled" | "unknown";
+  readonly detailCode?: "invalid_endpoint" | "unreachable" | "executable_unavailable" | "timeout";
+}
+export interface McpReadiness {
+  readonly t: "mcpReadiness";
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly phase: "preparing" | "timed_out" | "ready" | "cleared";
+  readonly servers: readonly McpServerReadiness[];
+  readonly startedAt: number;
+  readonly timeoutMs: number;
+  readonly canContinue: boolean;
+  readonly canRetry: boolean;
+}
+export interface ResolveMcpReadiness {
+  readonly t: "resolveMcpReadiness";
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly action: "retry" | "continue";
+}

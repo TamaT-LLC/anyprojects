@@ -124,6 +124,7 @@ import {
 } from "./inspector-helpers.js";
 import { LazyPanelBoundary } from "./LazyBoundary.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { McpReadinessBanner } from "./McpReadinessBanner.js";
 import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 import { MobileSyncNotice, type MobileSyncNoticeState } from "./MobileSyncNotice.js";
 import { ModelPicker } from "./ModelPicker.js";
@@ -510,6 +511,12 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
   readonly onStartArena: (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => void;
+  readonly mcpReadiness?: import("@anyprojects/contracts").McpReadiness | undefined;
+  readonly onResolveMcpReadiness?: (
+    threadId: string,
+    turnId: string,
+    action: "retry" | "continue",
+  ) => void;
   readonly onCancelTurn: (turnId: string) => void;
   readonly modelHistory: ModelHistory;
   readonly commandCatalog?: CommandCatalogSource | undefined;
@@ -3096,6 +3103,24 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 }}
               />
             </div>
+          </Show>
+          <Show
+            when={
+              props.mcpReadiness &&
+              props.mcpReadiness.threadId === props.thread?.id &&
+              props.mcpReadiness.turnId === props.activeTurn?.id &&
+              props.mcpReadiness
+            }
+          >
+            {(frame) => (
+              <McpReadinessBanner
+                frame={frame()}
+                resolve={(action) =>
+                  props.onResolveMcpReadiness?.(frame().threadId, frame().turnId, action)
+                }
+                cancel={() => props.onCancelTurn(frame().turnId)}
+              />
+            )}
           </Show>
           <div class="ap-composer" hidden={!canControlThread()}>
             <Show when={hostLabel()}>

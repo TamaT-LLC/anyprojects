@@ -277,6 +277,21 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
+  if (t === "mcpReadiness") {
+    const frame = value as Partial<import("@anyprojects/contracts").McpReadiness>;
+    return (
+      typeof frame.threadId === "string" &&
+      typeof frame.turnId === "string" &&
+      typeof frame.phase === "string" &&
+      ["preparing", "ready", "cleared", "timed_out"].includes(frame.phase) &&
+      Array.isArray(frame.servers) &&
+      frame.servers.every(
+        (s) =>
+          typeof s?.name === "string" &&
+          ["preparing", "ready", "startup_error", "admin_disabled", "unknown"].includes(s.state),
+      )
+    );
+  }
   if (t === "antigravityMcpStatus")
     return (
       typeof obj.requestId === "string" &&
@@ -1363,6 +1378,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const [engineAuth, setEngineAuth] = createSignal<EngineAuthResult>({ ok: true });
   const [authRequestId, setAuthRequestId] = createSignal<string>();
   function clearMcpProfile() {
+    store.updateMcpReadiness();
     profileRequestId = undefined;
     setProfileError(undefined);
     setProfileResponse(undefined);
@@ -2305,6 +2321,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
       if (parsed.t === "privileged.session" || parsed.t === "privileged.result") {
         batch(() => handlePrivileged(parsed));
+        return;
+      }
+      if (parsed.t === "mcpReadiness") {
+        store.updateMcpReadiness(parsed);
         return;
       }
       if (parsed.t === "antigravityMcpStatus") {
@@ -4104,6 +4124,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     loadModels,
     loadCommands,
     requestEngineUsage,
+    resolveMcpReadiness(threadId: string, turnId: string, action: "retry" | "continue") {
+      if (antigravityMcp.allowed())
+        sendFrame({ t: "resolveMcpReadiness", threadId, turnId, action });
+    },
     antigravityMcp,
     canSendEngineAuth,
     requestEngineAuth,
