@@ -113,7 +113,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     defaultWorkerEngine: "codex",
     autoFailoverEnabled: false,
     maxConcurrentWorkers: 4,
-    maxAutonomousTurns: 6,
+    maxAutonomousTurns: 0,
     worktreeSetupScript: null,
     routingPreset: "balanced",
     requireIndependentReview: true,
@@ -1192,6 +1192,9 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     };
     const locked = harness.mountSettingsFields({ ...settingsProps, canEditProjectSettings: false });
     try {
+      expect(
+        findOne(locked.root, (n) => hasProp(n, "id", "project-turn-limit")).props["disabled"],
+      ).toBe(true);
       const mode = findOne(locked.root, (n) =>
         hasProp(n, "aria-label", "Default tool execution permissions"),
       );
@@ -1205,6 +1208,23 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     }
     const settingsMount = harness.mountSettingsFields(settingsProps);
     try {
+      const control = (id: string) =>
+        findOne(settingsMount.root, (n) => hasProp(n, "id", id)).props;
+      const select = control("project-turn-limit");
+      expect(select["value"]).toBe("0");
+      (select["onChange"] as (e: unknown) => void)({ currentTarget: { value: "custom" } });
+      const count = control("project-turn-count");
+      expect(count["value"]).toBe("20");
+      const input = count["onInput"] as (e: unknown) => void;
+      input({ currentTarget: { value: "101" } });
+      expect(control("save-turn-limit")["disabled"]).toBe(true);
+      input({ currentTarget: { value: "2" } });
+      (control("save-turn-limit")["onClick"] as () => void)();
+      expect(onUpdateProjectSettings).toHaveBeenCalledWith({
+        targetProjectId: settingsProps.project.id,
+        maxAutonomousTurns: 2,
+      });
+      onUpdateProjectSettings.mockClear();
       const guide = findOne(settingsMount.root, (n) => hasProp(n, "data-settings-open-verify", ""));
       (guide.props["onClick"] as () => void)();
       expect(settingsProps.onOpenFormalVerification).toHaveBeenCalledOnce();

@@ -1810,6 +1810,9 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       return;
     }
     const res = wsClient?.updateProjectSettings({
+      ...(input.maxAutonomousTurns !== undefined
+        ? { maxAutonomousTurns: input.maxAutonomousTurns }
+        : {}),
       ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
       projectId,
       ...(input.autoFailoverEnabled !== undefined

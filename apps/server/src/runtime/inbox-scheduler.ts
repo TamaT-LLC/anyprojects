@@ -4,7 +4,11 @@ import type {
   InboxNotificationPointer,
   TrustLevel,
 } from "@anyprojects/contracts";
-import { isHidden } from "@anyprojects/contracts";
+import {
+  DEFAULT_MAX_AUTONOMOUS_TURNS,
+  isAutonomousTurnLimitEnabled,
+  isHidden,
+} from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
@@ -549,14 +553,14 @@ export class InboxScheduler {
 
     // Autonomous guard: do not auto-wake when consecutive non-user turns >= max_autonomous_turns
     const project = state.projects[projectId];
-    const maxTurns = project?.maxAutonomousTurns ?? 6;
+    const maxTurns = project?.maxAutonomousTurns ?? DEFAULT_MAX_AUTONOMOUS_TURNS;
     const consecutive = state.autonomousTurnsSinceUserByProject[projectId] ?? 0;
     const alreadyPaused = state.autonomousPausedByProject[projectId] ?? false;
 
-    if (alreadyPaused) {
+    if (isAutonomousTurnLimitEnabled(maxTurns) && alreadyPaused) {
       return;
     }
-    if (consecutive >= maxTurns) {
+    if (isAutonomousTurnLimitEnabled(maxTurns) && consecutive >= maxTurns) {
       void this.commandQueue
         .enqueue({
           source: "runtime",
@@ -647,14 +651,14 @@ export class InboxScheduler {
       }
 
       const project = state.projects[projectId];
-      const maxTurns = project?.maxAutonomousTurns ?? 6;
+      const maxTurns = project?.maxAutonomousTurns ?? DEFAULT_MAX_AUTONOMOUS_TURNS;
       const consecutive = state.autonomousTurnsSinceUserByProject[projectId] ?? 0;
       const paused = state.autonomousPausedByProject[projectId] ?? false;
 
-      if (paused) {
+      if (isAutonomousTurnLimitEnabled(maxTurns) && paused) {
         return null;
       }
-      if (consecutive >= maxTurns) {
+      if (isAutonomousTurnLimitEnabled(maxTurns) && consecutive >= maxTurns) {
         await this.commandQueue.enqueue({
           source: "runtime",
           command: {

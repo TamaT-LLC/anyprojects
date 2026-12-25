@@ -6,6 +6,7 @@ import {
   ALL_ROUTING_SLOTS,
   BUILTIN_EXECUTION_PROFILES,
   type CircuitBreakerState,
+  DEFAULT_MAX_AUTONOMOUS_TURNS,
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
   DEFAULT_VERIFICATION_NETWORK_MODE,
@@ -13,9 +14,13 @@ import {
   type EngineCircuitStatus,
   type EngineId,
   type EngineUsageSnapshot,
+  isAutonomousTurnLimitEnabled,
   isPermissionMode,
+  isValidAutonomousTurnLimit,
+  MAX_AUTONOMOUS_TURNS_LIMIT,
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
   type MaxRepairAttempts,
+  MIN_FINITE_MAX_AUTONOMOUS_TURNS,
   type Project,
   type ProjectRepository,
   previewProjectRoutingSlots,
@@ -562,6 +567,20 @@ export function ProjectSettingsExtraFields(props: {
   readonly onSetupScriptInput: (value: string) => void;
   readonly onSaveProjectSettings: (ev: SubmitEvent) => void;
 }) {
+  const savedLimit = () => props.project.maxAutonomousTurns;
+  const [custom, setCustom] = createSignal(isAutonomousTurnLimitEnabled(savedLimit()));
+  const [draft, setDraft] = createSignal(String(savedLimit() || 20));
+  createEffect(
+    on([() => props.project.id, savedLimit], () => {
+      setCustom(isAutonomousTurnLimitEnabled(savedLimit()));
+      setDraft(String(savedLimit() || 20));
+    }),
+  );
+  const nextLimit = () => (custom() ? Number(draft()) : DEFAULT_MAX_AUTONOMOUS_TURNS);
+  const valid = () =>
+    !custom() ||
+    (isAutonomousTurnLimitEnabled(nextLimit()) && isValidAutonomousTurnLimit(nextLimit()));
+  const canSave = () => props.canEditProjectSettings && valid() && nextLimit() !== savedLimit();
   const permissionMode = () => resolveProjectPermissionMode(props.project);
   const repairSettings = () => resolveProjectRepairSettings(props.project);
   const [routingPreviewOpen, setRoutingPreviewOpen] = createSignal(false);
@@ -593,6 +612,63 @@ export function ProjectSettingsExtraFields(props: {
 
   return (
     <>
+      <div class="space-y-1.5 border-t border-zinc-800/80 pt-2 text-[11px] text-zinc-300">
+        <label for="project-turn-limit" class="block font-medium">
+          {tr("Autonomous turn limit")}
+        </label>
+        <div class="flex flex-wrap items-center gap-2">
+          <select
+            id="project-turn-limit"
+            class="min-w-0 max-w-full flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 disabled:opacity-50"
+            disabled={!props.canEditProjectSettings}
+            value={custom() ? "custom" : "0"}
+            onChange={(ev) => setCustom(ev.currentTarget.value === "custom")}
+          >
+            <option value="0">{tr("Unlimited (Default)")}</option>
+            <option value="custom">{tr("Custom limit")}</option>
+          </select>
+          <button
+            type="button"
+            id="save-turn-limit"
+            class="rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700 disabled:opacity-50"
+            disabled={!canSave()}
+            onClick={() => {
+              if (canSave())
+                props.onUpdateProjectSettings({
+                  targetProjectId: props.project.id,
+                  maxAutonomousTurns: nextLimit(),
+                });
+            }}
+          >
+            {tr("Save")}
+          </button>
+        </div>
+        <Show when={custom()}>
+          <div class="flex items-center gap-2">
+            <input
+              id="project-turn-count"
+              type="number"
+              min={MIN_FINITE_MAX_AUTONOMOUS_TURNS}
+              max={MAX_AUTONOMOUS_TURNS_LIMIT}
+              step="1"
+              aria-label={tr("Autonomous turn limit")}
+              aria-invalid={!valid()}
+              aria-describedby="turn-count-help"
+              class="w-16 shrink-0 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono aria-invalid:border-amber-400 disabled:opacity-50"
+              disabled={!props.canEditProjectSettings}
+              value={draft()}
+              onInput={(ev) => setDraft(ev.currentTarget.value)}
+            />
+            <span
+              id="turn-count-help"
+              aria-live="polite"
+              class={valid() ? "text-zinc-400" : "text-amber-300"}
+            >
+              {valid() ? tr("1–100 turns") : tr("Enter a whole number from 1 to 100.")}
+            </span>
+          </div>
+        </Show>
+      </div>
       <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
         <label
           for="project-permission-mode"
@@ -919,6 +995,7 @@ export function SettingsTelemetrySections(props: {
   readonly epoch: string | null;
   readonly seq: number;
   readonly inboxPendingCount: number;
+  readonly maxAutonomousTurns?: number | undefined;
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
   readonly worktree: ThreadWorktreeInfo | undefined;
@@ -1071,7 +1148,9 @@ export function SettingsTelemetrySections(props: {
               <span class={props.autonomousPaused ? "text-amber-300" : "text-zinc-300"}>
                 {props.autonomousPaused
                   ? tr("paused ({count})", { count: props.autonomousTurnsSinceUser })
-                  : tr("{count} turns", { count: props.autonomousTurnsSinceUser })}
+                  : props.maxAutonomousTurns === DEFAULT_MAX_AUTONOMOUS_TURNS
+                    ? tr("unlimited")
+                    : tr("{count} turns", { count: props.autonomousTurnsSinceUser })}
               </span>
             </div>
             <Show when={props.worktree}>

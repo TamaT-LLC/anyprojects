@@ -323,6 +323,7 @@ export const permissionModeDescriptions: Record<PermissionMode, string> = {
 };
 
 export interface ProjectSettingsUpdateInput {
+  readonly maxAutonomousTurns?: number;
   readonly permissionMode?: PermissionMode;
   readonly autoFailoverEnabled?: boolean;
   readonly worktreeSetupScript?: string | null;

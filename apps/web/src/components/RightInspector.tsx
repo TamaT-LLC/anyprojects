@@ -1334,6 +1334,7 @@ export function RightInspector(props: RightInspectorProps) {
                     epoch={props.epoch}
                     seq={props.seq}
                     inboxPendingCount={props.inboxPendingCount}
+                    maxAutonomousTurns={props.activeProject?.maxAutonomousTurns}
                     autonomousPaused={props.autonomousPaused}
                     autonomousTurnsSinceUser={props.autonomousTurnsSinceUser}
                     worktree={props.worktree}

@@ -160,7 +160,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 20;
+const MAIN_DB_SCHEMA_VERSION = 21;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1457,7 +1457,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 79;
+      ) === 80;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1484,6 +1484,7 @@ export class MainDb {
           ["model", "TEXT"],
         ]);
         ensureColumns(this.writer, "projects", [
+          ["max_autonomous_turns", "INTEGER NOT NULL DEFAULT 0"],
           ...libraryEntries,
           ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],
           ["require_independent_review", "INTEGER NOT NULL DEFAULT 1"],
@@ -1587,6 +1588,11 @@ export class MainDb {
           ["public_key_fingerprint", "TEXT"],
           ["route_hint_key_hex", "TEXT"],
         ]);
+        if (currentSchemaVersion < 21) {
+          this.writer.exec(
+            "UPDATE projects SET max_autonomous_turns = 0 WHERE max_autonomous_turns = 6",
+          );
+        }
         this.writer.exec(MAIN_DB_INDEXES_SQL);
         this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
       })();
@@ -5223,6 +5229,17 @@ export class MainDb {
       }
     }
 
+    // 移行前の停止イベントは履歴に残る。移行後に大きい上限を設定しても再停止させない。
+    for (const [id, paused] of Object.entries(pausedByProject)) {
+      if (
+        paused &&
+        this.prepareRead(
+          "SELECT 1 FROM projects WHERE id = ? AND (max_autonomous_turns = 0 OR max_autonomous_turns > ?)",
+        ).get(id, turnsByProject[id] ?? 0)
+      ) {
+        pausedByProject[id] = false;
+      }
+    }
     return { turnsByProject, pausedByProject };
   }
 

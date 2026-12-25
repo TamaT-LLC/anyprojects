@@ -421,7 +421,7 @@ CREATE TABLE IF NOT EXISTS projects (
   default_worker_engine TEXT NOT NULL,
   auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
-  max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
+  max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
   worktree_setup_script TEXT,
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
@@ -943,7 +943,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('shared_context_entries') WHERE name IN ('status','retired_reason','absorbed_into','retired_at_version')) +
                  (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('attachments_json','model') AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
-                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts', 'max_autonomous_turns')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')

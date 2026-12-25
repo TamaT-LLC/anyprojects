@@ -6,6 +6,22 @@ import type { ModelFamily, RoutingPreset, RoutingSlot, WorkerRoutingMetadata } f
 /** 未所属チャットの購読・イベント用の名前。projects の行は持たない。 */
 export const CHAT_SCOPE = "@chats";
 
+export const DEFAULT_MAX_AUTONOMOUS_TURNS = 0;
+export const MIN_FINITE_MAX_AUTONOMOUS_TURNS = 1;
+export const MAX_AUTONOMOUS_TURNS_LIMIT = 100;
+
+export function isAutonomousTurnLimitEnabled(limit: number): boolean {
+  return limit > 0;
+}
+
+export function isValidAutonomousTurnLimit(limit: number): boolean {
+  return (
+    Number.isInteger(limit) &&
+    (limit === DEFAULT_MAX_AUTONOMOUS_TURNS ||
+      (limit >= MIN_FINITE_MAX_AUTONOMOUS_TURNS && limit <= MAX_AUTONOMOUS_TURNS_LIMIT))
+  );
+}
+
 export type ThreadRole = "coordinator" | "worker" | "chat";
 
 function isJsWhitespace(code: number): boolean {
