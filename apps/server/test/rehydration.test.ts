@@ -456,6 +456,8 @@ describe("ACP セッション回収", () => {
     "retry",
     "empty",
     "prePrompt",
+    "crash",
+    "inboxSwitch",
     "worker",
     "inbox",
     "switch",
@@ -463,7 +465,7 @@ describe("ACP セッション回収", () => {
   ])(
     "MCP 初回送信 %s",
     async (scenario) => {
-      const { server, queue, prompt } = await setup(
+      const { server, queue, prompt, log } = await setup(
         ["worker", "inbox"].includes(scenario) ? { mcpReadinessTimeoutMs: 50 } : {},
         "antigravity",
       );
@@ -480,7 +482,7 @@ describe("ACP セッション回収", () => {
       const fetch = vi
         .spyOn(globalThis, "fetch")
         .mockImplementation(async () => new Response(null, { status: 503 }));
-      if (scenario === "preparing" || ["worker", "inbox"].includes(scenario))
+      if (["preparing", "worker", "inbox", "crash", "inboxSwitch"].includes(scenario))
         fetch.mockImplementation(() => new Promise(() => {}));
       const frames = vi.spyOn(server.wsGateway, "broadcastMcpReadiness");
       const prompts = vi.spyOn(AcpSessionClient.prototype, "prompt");
@@ -511,6 +513,104 @@ describe("ACP セッション回収", () => {
         await server.sessionManager.waitForTurnSettled("coord");
       };
       try {
+        if (scenario === "crash" || scenario === "inboxSwitch") {
+          const threadId = scenario === "crash" ? "worker" : "coord";
+          if (scenario === "crash") {
+            await queue.enqueueClientCommand("create-worker", {
+              type: "CreateThread",
+              threadId,
+              projectId: "p",
+              role: "worker",
+              origin: "spawned",
+              title: "worker",
+              preferredEngine: "antigravity",
+              createWorktree: false,
+            });
+          } else {
+            await queue.enqueue({
+              source: "runtime",
+              command: {
+                type: "EnqueueInboxItem",
+                projectId: "p",
+                threadId,
+                itemId: "notice",
+                kind: "worker_finished",
+                refId: "worker",
+                refRev: 1,
+                wakes: false,
+                trustLevel: "trusted",
+                summary: "完了",
+              },
+            });
+          }
+          await queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "SendPrompt",
+              projectId: "p",
+              threadId,
+              turnId: "first",
+              userMessageId: "m-first",
+              text: "test",
+              triggerKind: scenario === "crash" ? "user" : "inbox",
+            },
+          });
+          await vi.waitFor(
+            () => expect(frames.mock.calls.some(([, f]) => f.phase === "preparing")).toBe(true),
+            5000,
+          );
+          if (scenario === "crash") {
+            const pid = readJsonlLog(log).find((e) => e.event === "initialize")?.pid;
+            if (typeof pid !== "number" || pid <= 1) throw Error("mock ACP pid");
+            const notifications = vi.spyOn(server.notificationHub, "publish");
+            process.kill(pid, "SIGTERM");
+            await vi.waitFor(
+              () => expect(queue.getState().turns.first?.status).toBe("failed"),
+              5000,
+            );
+            expect(queue.getState().threads.worker?.status).toBe("failed");
+            expect(notifications).toHaveBeenCalledWith(
+              expect.objectContaining({ kind: "worker_failed", threadId }),
+            );
+            notifications.mockRestore();
+            expect(
+              dispatch.mock.calls.some(
+                ([{ command }]) =>
+                  command.type === "FailTurn" && command.errorKind === "ProcessCrashedError",
+              ),
+            ).toBe(true);
+          } else {
+            await queue.enqueue({
+              source: "runtime",
+              command: {
+                type: "DeliverInboxBatch",
+                projectId: "p",
+                threadId,
+                turnId: "first",
+                itemIds: ["notice"],
+                triggerKind: "inbox",
+              },
+            });
+            expect(queue.getState().inboxItems.notice?.status).toBe("delivered");
+            await queue.enqueueClientCommand("switch", {
+              type: "SwitchEngine",
+              projectId: "p",
+              threadId,
+              engine: "claude",
+            });
+            await vi.waitFor(() =>
+              expect(queue.getState().turns.first?.status).toBe("interrupted"),
+            );
+            expect(queue.getState().inboxItems.notice?.status).toBe("pending");
+          }
+          expect(
+            dispatch.mock.calls.some(
+              ([{ command }]) => command.type === "DispatchTurn" && command.turnId === "first",
+            ),
+          ).toBe(false);
+          expect(prompts).not.toHaveBeenCalled();
+          return;
+        }
         if (["worker", "inbox"].includes(scenario)) {
           if (scenario === "worker") await prompt("unattended");
           else {
