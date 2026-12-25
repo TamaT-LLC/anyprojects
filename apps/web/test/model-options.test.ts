@@ -44,6 +44,21 @@ it("再取得の失敗時も既存候補と既定を維持し成功時に警告�
   expect(failed.codex).toEqual({ ...group, fetchFailed: true });
   expect(mergeModelCatalog(failed, "codex", { codex: group }).codex).toEqual(group);
 });
+it("取得失敗時も設定から得た既定モデルを優先し、既存候補を維持する", () => {
+  const response = { codex: { models: [], fetchFailed: true, defaultModel: "new" } };
+  const initial = mergeModelCatalog({}, "codex", response);
+  expect(initial.codex).toEqual(response.codex);
+  expect(defaultModelLabel(initial, "codex")).toBe("Default (new)");
+
+  const models = [{ id: "new", label: "New Model" }];
+  const refreshed = mergeModelCatalog(
+    { codex: { models, defaultModel: "old" } },
+    "codex",
+    response,
+  );
+  expect(refreshed.codex).toEqual({ ...response.codex, models });
+  expect(defaultModelLabel(refreshed, "codex")).toBe("Default (New Model)");
+});
 const catalog = {
   codex: { models: [{ id: "mini-1", label: "Mini 1", efforts: ["low", "high"] }] },
   grok: { models: [{ id: "mini-1", label: "Mini 1" }] },

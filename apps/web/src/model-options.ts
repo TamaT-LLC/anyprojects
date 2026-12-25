@@ -194,7 +194,14 @@ export function mergeModelCatalog(
     !group ||
     (!group.models.length && (group.fetchFailed || (engine !== "claude" && prior?.models.length)))
   ) {
-    return { ...previous, [engine]: { ...(prior ?? { models: [] }), fetchFailed: true } };
+    return {
+      ...previous,
+      [engine]: {
+        ...(prior ?? { models: [] }),
+        ...(group?.defaultModel !== undefined ? { defaultModel: group.defaultModel } : {}),
+        fetchFailed: true,
+      },
+    };
   }
   return { ...previous, [engine]: group };
 }
