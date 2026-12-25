@@ -162,6 +162,7 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "ToolCallStarted";
+      readonly implicitStatus?: true;
       readonly hasExplicitToolName: boolean;
       readonly mcpServer?: string;
       readonly sessionId: string;
@@ -204,6 +205,7 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "PermissionRequested";
+      readonly syntheticToolCallId?: true;
       readonly mcpServerConflict?: true;
       readonly invalidWrapperArguments?: true;
       readonly requestId: string;
@@ -3043,6 +3045,7 @@ export class AcpSessionClient {
 
     this.emitEvent({
       type: "PermissionRequested",
+      ...(!explicitId ? { syntheticToolCallId: true } : {}),
       ...(evidence.invalidWrapperArguments ? { invalidWrapperArguments: true } : {}),
       ...(conflict ? { mcpServerConflict: true } : {}),
       requestId,
@@ -3338,6 +3341,7 @@ export class AcpSessionClient {
 
         this.emitEvent({
           type: "ToolCallStarted",
+          ...(typeof update["status"] !== "string" ? { implicitStatus: true } : {}),
           hasExplicitToolName: hasExplicitName,
           ...(mcpServer !== undefined ? { mcpServer } : {}),
           sessionId,

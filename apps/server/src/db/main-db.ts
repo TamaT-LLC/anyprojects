@@ -160,7 +160,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 21;
+const MAIN_DB_SCHEMA_VERSION = 22;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -611,6 +611,7 @@ interface RawToolCallRow {
   tool_kind: string;
   status: ToolCallItem["status"];
   input_summary: string;
+  failure_attribution_json: string | null;
   output_summary: string | null;
   output_blob_sha256: string | null;
   ordinal: number;
@@ -1089,6 +1090,9 @@ function mapToolCall(row: RawToolCallRow): ToolCallItem {
     toolKind: row.tool_kind,
     status: row.status,
     inputSummary: row.input_summary,
+    failureAttribution: row.failure_attribution_json
+      ? JSON.parse(row.failure_attribution_json)
+      : null,
     outputSummary: row.output_summary,
     outputBlobSha256: row.output_blob_sha256,
     ordinal: row.ordinal,
@@ -1457,7 +1461,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 80 &&
+      ) === 81 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1466,6 +1470,7 @@ export class MainDb {
       migratePhase7Schema(this.writer);
       const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
       this.writer.transaction(() => {
+        ensureColumns(this.writer, "tool_calls", [["failure_attribution_json", "TEXT"]]);
         ensureColumns(this.writer, "shared_context_entries", [
           ["status", "TEXT NOT NULL DEFAULT 'active'"],
           ["retired_reason", "TEXT"],
@@ -4173,7 +4178,11 @@ export class MainDb {
           if (item && item.threadId === threadId) {
             toolCallsById.set(item.id, {
               ordinal,
-              item: { ...item, outputSummary: item.outputSummary ?? null },
+              item: {
+                ...item,
+                failureAttribution: item.failureAttribution ?? null,
+                outputSummary: item.outputSummary ?? null,
+              },
             });
           }
           break;
@@ -4208,6 +4217,8 @@ export class MainDb {
                 st === "completed" || st === "failed" || st === "cancelled"
                   ? st
                   : entry.item.status,
+              failureAttribution:
+                (parsed["failureAttribution"] as ToolCallItem["failureAttribution"]) ?? null,
               outputSummary:
                 typeof parsed["outputSummary"] === "string" ? parsed["outputSummary"] : null,
               outputBlobSha256:

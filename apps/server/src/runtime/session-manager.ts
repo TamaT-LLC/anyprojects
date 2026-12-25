@@ -69,8 +69,11 @@ import {
   resolveEffectivePermissionMode,
   resolveProjectRepairSettings,
   responseContainsFreeformInput,
+  sanitizeToolAttribution,
   shouldAdvertiseFormElicitation,
   summarizeToolOutput,
+  type ToolAutoDenyReason,
+  type ToolFailureAttribution,
   tokenizeSingleShellFreeCommand,
   validateElicitationResponse,
 } from "@anyprojects/contracts";
@@ -345,6 +348,12 @@ class PausableBudgetTimer {
 }
 
 interface ToolCallMetaEntry {
+  display?: ToolCallDisplay;
+  denial?: ToolFailureAttribution;
+  ran?: boolean;
+}
+
+interface ToolCallDisplay {
   // 更新・完了イベントが接続先を省略しても、外部ツールを内蔵の表示に短縮しない。
   displayServer?: string | undefined;
   toolName: string;
@@ -380,6 +389,7 @@ interface ActiveTurnContext {
 }
 
 interface PendingPermissionRoute {
+  readonly recordDecision: (decision: "approved" | "denied") => void;
   readonly permissionId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -3776,6 +3786,7 @@ export class SessionManager {
         if (route) {
           this.pendingPermissions.delete(event.payload.permissionId);
           route.sessionHandle.lastActiveAt = this.now();
+          route.recordDecision(event.payload.decision);
           route.sessionHandle.client.resolvePermission(route.acpRequestId, {
             decision: event.payload.decision,
           });
@@ -7961,7 +7972,9 @@ export class SessionManager {
           rawInput: event.rawInput,
           worktreePath: wtPath,
         });
-        turnCtx.toolCallMetaMap.set(event.toolCallId, {
+        const meta: ToolCallMetaEntry = turnCtx.toolCallMetaMap.get(event.toolCallId) ?? {};
+        if (event.status === "in_progress" && !event.implicitStatus) meta.ran = true;
+        meta.display = {
           displayServer: event.mcpServer,
           toolName: event.toolName,
           toolKind: event.toolKind,
@@ -7971,7 +7984,8 @@ export class SessionManager {
           normalizedToolName: normalized.toolName,
           normalizedSummary: normalized.inputSummary,
           updatedCount: 0,
-        });
+        };
+        turnCtx.toolCallMetaMap.set(event.toolCallId, meta);
         await this.commandQueue.enqueue({
           source: "runtime",
           command: {
@@ -7992,7 +8006,9 @@ export class SessionManager {
       case "ToolCallUpdated": {
         turnCtx.budgetTimer?.recordActivity();
         const toolCallId = turnCtx.toolCallIdMap.get(event.toolCallId);
-        const prevMeta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        const meta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        const prevMeta = meta?.display;
+        if (meta && event.status === "in_progress") meta.ran = true;
         if (!toolCallId || !prevMeta) {
           break;
         }
@@ -8054,7 +8070,9 @@ export class SessionManager {
         turnCtx.budgetTimer?.recordActivity();
         const wtPath = this.commandQueue.getState().worktrees[threadId]?.worktreePath ?? null;
         let toolCallId = turnCtx.toolCallIdMap.get(event.toolCallId);
-        let prevMeta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        const role = this.commandQueue.getState().threads[threadId]?.role;
+        const meta = turnCtx.toolCallMetaMap.get(event.toolCallId);
+        let prevMeta = meta?.display;
         turnCtx.toolCallMetaMap.delete(event.toolCallId);
         if (!toolCallId) {
           toolCallId = this.nextId();
@@ -8158,6 +8176,19 @@ export class SessionManager {
             turnId,
             toolCallId,
             status: event.status,
+            failureAttribution:
+              event.status === "completed"
+                ? null
+                : (meta?.denial ??
+                  (event.status === "failed"
+                    ? sanitizeToolAttribution({
+                        cause: meta?.ran ? "execution_error" : "unconfirmed",
+                        engine: session.engine,
+                        ...(role ? { role } : {}),
+                        toolKind: event.toolKind ?? prevMeta?.toolKind ?? "other",
+                        mcpServer: event.mcpServer ?? prevMeta?.displayServer ?? "",
+                      })
+                    : null)),
             outputSummary,
             outputBlobSha256,
             ...metadataUpdates,
@@ -8196,6 +8227,28 @@ export class SessionManager {
           event.rawInput,
           event.toolKind === "execute" ? event.title : undefined,
         );
+        // 権限要求が開始通知に先行することがある。表示用の RPC ID では照合しない。
+        const meta: ToolCallMetaEntry = event.syntheticToolCallId
+          ? {}
+          : (turnCtx.toolCallMetaMap.get(event.toolCallId) ?? {});
+        if (!event.syntheticToolCallId) turnCtx.toolCallMetaMap.set(event.toolCallId, meta);
+        const recordDecision = (
+          decision: "approved" | "denied",
+          policyReason?: ToolAutoDenyReason,
+        ) => {
+          if (decision === "approved") {
+            meta.ran = true;
+            return;
+          }
+          meta.denial = sanitizeToolAttribution({
+            cause: policyReason ? "auto_denied" : "user_denied",
+            ...(policyReason ? { policyReason } : {}),
+            engine: session.engine,
+            role,
+            toolKind: event.toolKind,
+            mcpServer: resolvedMcpServer ?? "",
+          });
+        };
         let attachmentViolation = false;
         const store = this.wsGateway.attachments;
         const target = boundaryInput(
@@ -8236,9 +8289,9 @@ export class SessionManager {
             (role === "coordinator" || thread?.readOnly === true) &&
             !COORDINATOR_ALLOWED_TOOL_KINDS.has(event.toolKind);
           if (!attachmentViolation) {
-            session.client.resolvePermission(event.requestId, {
-              decision: allowed && !privileged ? "approved" : "denied",
-            });
+            const decision = allowed && !privileged ? "approved" : "denied";
+            recordDecision(decision, allowed ? "policy_denied" : "deny_attachment_boundary");
+            session.client.resolvePermission(event.requestId, { decision });
             break;
           }
         }
@@ -8313,6 +8366,7 @@ export class SessionManager {
             });
 
         if (policy === "auto_allow") {
+          recordDecision("approved");
           session.client.resolvePermission(event.requestId, { decision: "approved" });
           break;
         }
@@ -8325,6 +8379,14 @@ export class SessionManager {
         });
         const recordedToolName = html?.toolName ?? event.toolName;
         if (policy === "deny_coordinator" || policy === "deny_secret") {
+          recordDecision(
+            "denied",
+            attachmentViolation
+              ? "deny_attachment_boundary"
+              : policy === "deny_coordinator" && thread?.readOnly
+                ? "read_only"
+                : policy,
+          );
           session.client.resolvePermission(event.requestId, { decision: "denied" });
           const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
           await this.commandQueue.enqueue({
@@ -8356,6 +8418,7 @@ export class SessionManager {
                 !event.options.some((option) => option.kind === "allow_once"))))
         ) {
           session.client.resolvePermission(event.requestId, { decision: "denied" });
+          recordDecision("denied", "policy_denied");
           console.warn(
             "特権コマンドを拒否しました",
             inputSummary === null
@@ -8366,6 +8429,7 @@ export class SessionManager {
         }
         const permissionId = this.nextId();
         this.pendingPermissions.set(permissionId, {
+          recordDecision,
           permissionId,
           threadId,
           turnId,

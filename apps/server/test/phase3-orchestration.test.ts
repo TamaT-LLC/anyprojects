@@ -372,6 +372,7 @@ rl.on("line", async (line) => {
         rawInput: { path: join(process.cwd(), "inside.txt") },
       });
       const optionId = permRes?.outcome?.optionId ?? "cancelled";
+      sendUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: "tc-" + (nextServerReqId-1), name:"write_file",kind:"edit",status:"failed" });
       await callAnyProjectsMcpTool("finish", {
         status: "done",
         summary: "Inside edit perm=" + optionId,
@@ -393,6 +394,7 @@ rl.on("line", async (line) => {
         rawInput: { path: "/tmp/outside-worktree-file.txt" },
       });
       const optionId = permRes?.outcome?.optionId ?? "cancelled";
+      sendUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: "tc-" + (nextServerReqId-1), name:"write_file",kind:"edit",status:"cancelled" });
       await callAnyProjectsMcpTool("finish", {
         status: "done",
         summary: "Outside edit perm=" + optionId,
@@ -1759,6 +1761,13 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
               op.turn.status === "completed",
           ),
       );
+      const calls = server.mainDb.listToolCallsForThread("th-worker-1");
+      expect(calls.find((tc) => tc.turnId === "tw-in")?.failureAttribution?.cause).toBe(
+        "execution_error",
+      );
+      expect(calls.find((tc) => tc.turnId === "tw-out")?.failureAttribution?.cause).toBe(
+        "user_denied",
+      );
       expect(server.commandQueue.getState().threads["th-worker-1"]?.finishSummary).toContain(
         "reject_once",
       );
@@ -1984,7 +1993,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     // ロック取得前に DB 移行だけが確定し、リスナー起動前に終了した場合。
     const aborted = new MainDb(join(dir, "data", "main.db"));
     try {
-      expect(aborted.writer.pragma("user_version", { simple: true })).toBe(21);
+      expect(aborted.writer.pragma("user_version", { simple: true })).toBe(22);
       expect(aborted.listPendingV21Wakeups()).toEqual([projectId]);
     } finally {
       aborted.close();

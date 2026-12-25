@@ -1946,7 +1946,11 @@ export function createWorkspaceStore(
       }
 
       case "toolCall.upserted": {
-        setState("items", op.item.id, { ...op.item, outputSummary: op.item.outputSummary ?? null });
+        setState("items", op.item.id, {
+          ...op.item,
+          failureAttribution: op.item.failureAttribution ?? null,
+          outputSummary: op.item.outputSummary ?? null,
+        });
         ensureTimelineContains(op.item.threadId, op.item.id);
         bumpTimelineVersion();
         break;
@@ -2350,7 +2354,11 @@ export function createWorkspaceStore(
     for (const [id, item] of Object.entries(snap.items)) {
       nextItems[id] =
         item.kind === "toolCall"
-          ? { ...item, outputSummary: item.outputSummary ?? null }
+          ? {
+              ...item,
+              failureAttribution: item.failureAttribution ?? null,
+              outputSummary: item.outputSummary ?? null,
+            }
           : { ...item };
     }
     const nextWorktrees = snap.worktrees ? cloneRecordValues(snap.worktrees) : {};
@@ -2827,7 +2835,11 @@ export function createWorkspaceStore(
             }
             draft[id] =
               rawItem.kind === "toolCall"
-                ? { ...rawItem, outputSummary: rawItem.outputSummary ?? null }
+                ? {
+                    ...rawItem,
+                    failureAttribution: rawItem.failureAttribution ?? null,
+                    outputSummary: rawItem.outputSummary ?? null,
+                  }
                 : { ...rawItem };
             if (rawItem.kind === "message") {
               confirmedMessageIds.add(id);

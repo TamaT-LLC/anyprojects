@@ -197,7 +197,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
         timeline: { "thread-coord": ["msg", "tc"] },
       }),
     });
-    expect(store.state.items.tc).toMatchObject({ outputSummary: null });
+    expect(store.state.items.tc).toMatchObject({ failureAttribution: null, outputSummary: null });
     const before = store.state.items.msg;
     store.onDelta({
       t: "delta",
@@ -206,19 +206,25 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       ops: [
         {
           op: "toolCall.upserted",
-          item: { ...item, status: "failed", outputSummary: "fatal: denied" },
+          item: {
+            ...item,
+            status: "failed",
+            failureAttribution: { cause: "user_denied" },
+            outputSummary: "fatal: denied",
+          },
         },
       ],
     });
     expect(store.state.items.tc).toMatchObject({
       status: "failed",
+      failureAttribution: { cause: "user_denied" },
       outputSummary: "fatal: denied",
     });
     expect(store.state.timeline["thread-coord"]).toEqual(["msg", "tc"]);
     expect(store.state.items.msg).toBe(before);
     expect(store.state.items.msg).toMatchObject({ text: "本文" });
     store.onDelta({ t: "delta", prevSeq: 2, seq: 3, ops: [{ op: "toolCall.upserted", item }] });
-    expect(store.state.items.tc).toMatchObject({ outputSummary: null });
+    expect(store.state.items.tc).toMatchObject({ failureAttribution: null, outputSummary: null });
   });
 
   it("detects prevSeq gaps and triggers resubscribe without applying out-of-order ops, and drops duplicate seqs", () => {
