@@ -1035,7 +1035,7 @@ async function probeAcpEngineQuota(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "anyprojects-quota-probe", version: "0.3.1" },
+        clientInfo: { name: "anyprojects-quota-probe", version: "0.3.2" },
       },
     });
   });
