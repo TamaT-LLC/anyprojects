@@ -1187,5 +1187,227 @@ describe("Bounded workspace snapshots and cursor timeline pagination", () => {
       id: "perm-arch-w1",
       status: "approved",
     });
+
+    // Critical #1 regression: unsubscribed client MUST NOT receive threadHistory or extra fields
+    const unsubClient = await TestWsClient.connect(`ws://127.0.0.1:${port}/ws`, {
+      headers: { [LOCAL_WS_TOKEN_HEADER]: "apl_test_review_fixes_01" },
+    });
+    cleanups.push(() => unsubClient.close());
+    unsubClient.send({
+      t: "requestThreadHistory",
+      requestId: "req-unsub-hist",
+      threadId: archivedWorkerId,
+    });
+    const unsubFrame = await unsubClient.waitFor(
+      (f) => f.t === "threadHistory" && f.requestId === "req-unsub-hist",
+    );
+    if (unsubFrame.t !== "threadHistory") throw new Error("Expected threadHistory");
+    expect(unsubFrame).toEqual({
+      t: "threadHistory",
+      requestId: "req-unsub-hist",
+      threadId: archivedWorkerId,
+      timeline: [],
+      items: {},
+    });
+    expect("turns" in unsubFrame).toBe(false);
+    expect("elicitations" in unsubFrame).toBe(false);
+    expect("permissions" in unsubFrame).toBe(false);
+
+    // @global subscribed client MUST NOT receive threadHistory or extra fields
+    unsubClient.send({ t: "subscribe", projectId: "@global", liveThreads: [] });
+    await unsubClient.waitFor((f) => f.t === "snapshot");
+    unsubClient.send({
+      t: "requestThreadHistory",
+      requestId: "req-global-hist",
+      threadId: archivedWorkerId,
+    });
+    const globalHistFrame = await unsubClient.waitFor(
+      (f) => f.t === "threadHistory" && f.requestId === "req-global-hist",
+    );
+    if (globalHistFrame.t !== "threadHistory") throw new Error("Expected threadHistory");
+    expect(globalHistFrame).toEqual({
+      t: "threadHistory",
+      requestId: "req-global-hist",
+      threadId: archivedWorkerId,
+      timeline: [],
+      items: {},
+    });
+
+    // Cross-project subscribed client MUST NOT receive threadHistory or extra fields
+    const dirOther = mkdtempSync(join(tmpdir(), "ap-bounded-other-proj-"));
+    dirs.push(dirOther);
+    await queue.enqueueClientCommand("cmd-create-proj-other", {
+      type: "CreateProject",
+      name: "Other Project",
+      rootPath: dirOther,
+    });
+    const otherProjId = Object.values(queue.getState().projects).find(
+      (p) => p.name === "Other Project",
+    )?.id;
+    if (!otherProjId) throw new Error("Expected other project");
+    unsubClient.send({ t: "subscribe", projectId: otherProjId, liveThreads: [] });
+    await unsubClient.waitFor((f) => f.t === "snapshot");
+    unsubClient.send({
+      t: "requestThreadHistory",
+      requestId: "req-cross-proj-hist",
+      threadId: archivedWorkerId,
+    });
+    const crossHistFrame = await unsubClient.waitFor(
+      (f) => f.t === "threadHistory" && f.requestId === "req-cross-proj-hist",
+    );
+    if (crossHistFrame.t !== "threadHistory") throw new Error("Expected threadHistory");
+    expect(crossHistFrame).toEqual({
+      t: "threadHistory",
+      requestId: "req-cross-proj-hist",
+      threadId: archivedWorkerId,
+      timeline: [],
+      items: {},
+    });
+  });
+
+  it("uses expression/partial indexes for latest turn and older user message hints on both fresh and migrated v24 databases", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ap-bounded-indexes-"));
+    dirs.push(dir);
+    const dbPath = join(dir, "main.db");
+    const db = new MainDb(dbPath);
+    const sink = new EventSink(db);
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink });
+
+    await queue.enqueueClientCommand("cmd-idx-proj", {
+      type: "CreateProject",
+      name: "Index Query Plan Project",
+      rootPath: dir,
+    });
+    const projId = Object.keys(queue.getState().projects)[0];
+    if (!projId) throw new Error("Expected project");
+    const coordId = Object.values(queue.getState().threads).find(
+      (t) => t.role === "coordinator",
+    )?.id;
+    if (!coordId) throw new Error("Expected coordinator");
+
+    // Seed 1 user message at ordinal 0 followed by 200 assistant/thought messages & turns
+    // including two turns with identical (ordinal, started_at) to verify rowid DESC tie-breaking.
+    seedTurnAndMessage(db, {
+      threadId: coordId,
+      turnId: "turn-idx-0",
+      msgId: "msg-only-user",
+      ordinal: 0,
+      role: "user",
+      text: "only user prompt",
+      startedAt: 1000,
+    });
+    for (let i = 1; i <= 200; i += 1) {
+      seedTurnAndMessage(db, {
+        threadId: coordId,
+        turnId: `turn-idx-${i}`,
+        msgId: `msg-asst-${i}`,
+        ordinal: i,
+        role: i % 2 === 0 ? "assistant" : "thought",
+        text: `autonomous step ${i}`,
+        startedAt: 1000 + i,
+      });
+    }
+    // Insert two tied latest turns with same ordinal (201) and started_at (5000)
+    db.writer
+      .prepare(
+        `INSERT INTO turns (
+           id, thread_id, engine_session_id, trigger_kind, trust_level, status,
+           preamble_blob_sha256, start_checkpoint_ref, end_checkpoint_ref,
+           error_kind, error_detail, ordinal, started_at, ended_at
+         ) VALUES ('turn-tie-first', ?, NULL, 'user', 'trusted', 'completed', NULL, NULL, NULL, NULL, NULL, 201, 5000, 5001)`,
+      )
+      .run(coordId);
+    db.writer
+      .prepare(
+        `INSERT INTO turns (
+           id, thread_id, engine_session_id, trigger_kind, trust_level, status,
+           preamble_blob_sha256, start_checkpoint_ref, end_checkpoint_ref,
+           error_kind, error_detail, ordinal, started_at, ended_at
+         ) VALUES ('turn-tie-second', ?, NULL, 'user', 'trusted', 'completed', NULL, NULL, NULL, NULL, NULL, 201, 5000, 5002)`,
+      )
+      .run(coordId);
+
+    // Seed an archived worker whose history is omitted on excludeArchivedHistory: true
+    const archivedWorkerId = (
+      await queue.enqueueClientCommand("cmd-idx-arch-worker", {
+        type: "CreateThread",
+        projectId: projId,
+        role: "worker",
+        title: "Plain Archived Worker",
+      })
+    ).events.find((e) => e.eventType === "ThreadCreated")?.aggregateId;
+    if (!archivedWorkerId) throw new Error("Expected archived worker");
+    seedTurnAndMessage(db, {
+      threadId: archivedWorkerId,
+      turnId: "turn-plain-arch",
+      msgId: "msg-plain-arch",
+      ordinal: 0,
+    });
+    db.writer.prepare(`UPDATE threads SET status = 'archived' WHERE id = ?`).run(archivedWorkerId);
+
+    const assertQueryPlans = (targetDb: MainDb) => {
+      const latestTurnPlan = (
+        targetDb.reader
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT * FROM turns
+             WHERE thread_id = ?
+             ORDER BY COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .all(coordId) as Array<{ detail: string }>
+      )
+        .map((r) => r.detail)
+        .join(" | ");
+      expect(latestTurnPlan).toContain("USING INDEX idx_turns_thread_latest");
+      expect(latestTurnPlan).not.toContain("TEMP B-TREE");
+
+      const olderUserPlan = (
+        targetDb.reader
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT id FROM messages
+             WHERE thread_id = ? AND role = 'user' AND ordinal < ?
+             ORDER BY ordinal DESC
+             LIMIT 21`,
+          )
+          .all(coordId, 121) as Array<{ detail: string }>
+      )
+        .map((r) => r.detail)
+        .join(" | ");
+      expect(olderUserPlan).toContain("USING COVERING INDEX idx_messages_user_thread_ord");
+      expect(olderUserPlan).not.toContain("TEMP B-TREE");
+    };
+
+    // 1. Fresh DB query plans & snapshot behavior
+    assertQueryPlans(db);
+    const compactSnap = db.readWorkspaceSnapshot(projId, undefined, undefined, {
+      excludeArchivedHistory: true,
+    }).state;
+    // Tie-breaker picks the higher rowid ('turn-tie-second')
+    expect(compactSnap.turns["turn-tie-second"]).toBeDefined();
+    // Unreferenced omitted archived worker turn is NOT queried/included
+    expect(compactSnap.turns["turn-plain-arch"]).toBeUndefined();
+    // Single older user message is found via covering partial index without hasMoreUserMessages
+    expect(compactSnap.timelinePagination?.[coordId]?.olderUserMessageIds).toEqual([
+      "msg-only-user",
+    ]);
+    expect(compactSnap.timelinePagination?.[coordId]?.hasMoreUserMessages).toBeUndefined();
+
+    // 2. Existing v24 DB migration: drop both new indexes, reopen MainDb, verify idempotent creation & query plans
+    db.writer.exec(`
+      DROP INDEX IF EXISTS idx_turns_thread_latest;
+      DROP INDEX IF EXISTS idx_messages_user_thread_ord;
+    `);
+    db.close();
+
+    const reopened = new MainDb(dbPath);
+    cleanups.push(() => reopened.close());
+    assertQueryPlans(reopened);
+    const snapAfterReopen = reopened.readWorkspaceSnapshot(projId).state;
+    expect(snapAfterReopen.turns["turn-tie-second"]).toBeDefined();
+    expect(snapAfterReopen.timelinePagination?.[coordId]?.olderUserMessageIds).toEqual([
+      "msg-only-user",
+    ]);
   });
 });

@@ -4307,27 +4307,39 @@ export class WsGateway {
       this.sendFrame(client.ws, { t: "htmlArtifact", requestId, ok: false, code: "NOT_FOUND" });
   }
 
+  private authorizeThreadHistoryRead(
+    client: ClientSubscriptionState,
+    threadId: string,
+  ): { readonly projectId: string } | null {
+    if (
+      !client.subscribed ||
+      !this.clients.has(client.ws) ||
+      !this.isClientStillAuthorized(client) ||
+      !client.projectId ||
+      client.projectId === "@global"
+    ) {
+      return null;
+    }
+    const state = this.commandQueue.getState();
+    if (client.projectId !== CHAT_SCOPE) {
+      const project = state.projects[client.projectId];
+      if (!project || isHidden(project)) {
+        return null;
+      }
+    }
+    const thread = state.threads[threadId];
+    if (!thread || thread.projectId !== client.projectId || this.hiddenThread(threadId)) {
+      return null;
+    }
+    return { projectId: client.projectId };
+  }
+
   private handleRequestThreadHistory(
     client: ClientSubscriptionState,
     frame: Extract<ClientFrame, { t: "requestThreadHistory" }>,
   ): void {
-    if (this.hiddenThread(frame.threadId)) {
-      this.sendFrame(client.ws, {
-        t: "threadHistory",
-        requestId: frame.requestId,
-        threadId: frame.threadId,
-        timeline: [],
-        items: {},
-      });
-      return;
-    }
-    const thread = this.commandQueue.getState().threads[frame.threadId];
-    if (
-      client.subscribed &&
-      client.projectId !== "" &&
-      thread &&
-      thread.projectId !== client.projectId
-    ) {
+    const auth = this.authorizeThreadHistoryRead(client, frame.threadId);
+    if (!auth) {
       this.sendFrame(client.ws, {
         t: "threadHistory",
         requestId: frame.requestId,
@@ -4381,32 +4393,14 @@ export class WsGateway {
         error: "NOT_FOUND",
       });
     };
-    if (
-      !client.subscribed ||
-      !this.clients.has(client.ws) ||
-      !this.isClientStillAuthorized(client) ||
-      !client.projectId ||
-      client.projectId === "@global"
-    ) {
-      reject();
-      return;
-    }
-    const state = this.commandQueue.getState();
-    if (client.projectId !== CHAT_SCOPE) {
-      const project = state.projects[client.projectId];
-      if (!project || isHidden(project)) {
-        reject();
-        return;
-      }
-    }
-    const thread = state.threads[frame.threadId];
-    if (!thread || thread.projectId !== client.projectId || this.hiddenThread(frame.threadId)) {
+    const auth = this.authorizeThreadHistoryRead(client, frame.threadId);
+    if (!auth) {
       reject();
       return;
     }
     const liveTextMap = this.getLiveTextMap();
     const page = this.mainDb.readThreadTimelinePage(
-      client.projectId,
+      auth.projectId,
       frame.threadId,
       frame.beforeOrdinal,
       frame.limit ?? DEFAULT_TIMELINE_PAGE_LIMIT,

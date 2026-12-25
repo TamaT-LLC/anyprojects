@@ -1707,25 +1707,34 @@ export class MainDb {
         this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
       })();
     } else {
-      // Idempotently ensure lightweight partial indexes added for bounded snapshot queries
-      // on existing schema-version-24 databases without bumping user_version.
-      const existingPartialIndexes = Number(
+      // Idempotently ensure lightweight partial/expression indexes added for bounded snapshot
+      // queries on existing schema-version-24 databases without bumping user_version.
+      const existingBoundedIndexes = Number(
         (
           this.writer
             .prepare(
               `SELECT COUNT(*) AS cnt FROM sqlite_master
                WHERE type = 'index'
-                 AND name IN ('idx_messages_streaming_thread', 'idx_tool_calls_running_thread')`,
+                 AND name IN (
+                   'idx_messages_streaming_thread',
+                   'idx_messages_user_thread_ord',
+                   'idx_tool_calls_running_thread',
+                   'idx_turns_thread_latest'
+                 )`,
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
       );
-      if (existingPartialIndexes < 2) {
+      if (existingBoundedIndexes < 4) {
         this.writer.exec(`
           CREATE INDEX IF NOT EXISTS idx_messages_streaming_thread
             ON messages(thread_id) WHERE status = 'streaming';
+          CREATE INDEX IF NOT EXISTS idx_messages_user_thread_ord
+            ON messages(thread_id, ordinal, id) WHERE role = 'user';
           CREATE INDEX IF NOT EXISTS idx_tool_calls_running_thread
             ON tool_calls(thread_id) WHERE status = 'running';
+          CREATE INDEX IF NOT EXISTS idx_turns_thread_latest
+            ON turns(thread_id, COALESCE(ordinal, -1), started_at);
         `);
       }
     }
@@ -3379,6 +3388,7 @@ export class MainDb {
 
     const arenas: Record<string, ArenaGroup> = {};
     const activeArenaWorkerIds = new Set<string>();
+    const referencedOmittedTurnThreadIds = new Set<string>();
     if (!isUnregisteredScope) {
       for (const arena of this.listArenas(projectId || undefined)) {
         if (isHidden(arena)) continue;
@@ -3387,6 +3397,18 @@ export class MainDb {
           for (const wid of arena.workerThreadIds) {
             activeArenaWorkerIds.add(wid);
           }
+        } else if (arena.status === "adopted" && arena.winnerThreadId) {
+          referencedOmittedTurnThreadIds.add(arena.winnerThreadId);
+        }
+      }
+    }
+
+    const tasks: Record<string, TaskItem> = {};
+    if (!isUnregisteredScope) {
+      for (const task of this.listTasks(projectId || undefined)) {
+        tasks[task.id] = task;
+        if (task.status === "merged" && task.assignedThreadId) {
+          referencedOmittedTurnThreadIds.add(task.assignedThreadId);
         }
       }
     }
@@ -3614,8 +3636,19 @@ export class MainDb {
       const latestTurnStmt = this.prepareRead(
         `SELECT * FROM turns WHERE thread_id = ? ORDER BY COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC LIMIT 1`,
       );
+      const latestTurnThreadIds = new Set<string>(hydratedThreadIds);
+      for (const wid of activeArenaWorkerIds) {
+        if (Object.hasOwn(threads, wid)) {
+          latestTurnThreadIds.add(wid);
+        }
+      }
+      for (const tid of referencedOmittedTurnThreadIds) {
+        if (Object.hasOwn(threads, tid)) {
+          latestTurnThreadIds.add(tid);
+        }
+      }
       const latestTurnByThread = new Map<string, Turn>();
-      for (const tid in threads) {
+      for (const tid of latestTurnThreadIds) {
         const row = latestTurnStmt.get(tid) as RawTurnRow | undefined;
         if (row) {
           const turn = mapTurn(row);
@@ -3712,13 +3745,6 @@ export class MainDb {
     }
 
     const prs = this.readPullRequestsMap(projectId || undefined);
-
-    const tasks: Record<string, TaskItem> = {};
-    if (!isUnregisteredScope) {
-      for (const task of this.listTasks(projectId || undefined)) {
-        tasks[task.id] = task;
-      }
-    }
 
     const sharedContext =
       projectId && !isUnregisteredScope

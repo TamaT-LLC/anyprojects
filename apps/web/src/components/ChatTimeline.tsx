@@ -585,6 +585,7 @@ function MessageCard(props: {
         when={!isThought()}
         fallback={
           <div
+            data-timeline-item-id={props.item.id}
             data-message-id={props.item.id}
             data-message-role={props.item.role}
             data-message-status={props.item.status}
@@ -603,6 +604,7 @@ function MessageCard(props: {
         }
       >
         <div
+          data-timeline-item-id={props.item.id}
           data-message-id={props.item.id}
           data-message-role={props.item.role}
           data-message-status={props.item.status}
@@ -866,7 +868,12 @@ function ToolCallCard(props: {
   });
   return (
     <>
-      <details class="ap-tool" open={isOpen()} onToggle={(ev) => setIsOpen(ev.currentTarget.open)}>
+      <details
+        class="ap-tool"
+        data-timeline-item-id={props.item.id}
+        open={isOpen()}
+        onToggle={(ev) => setIsOpen(ev.currentTarget.open)}
+      >
         <summary>
           <Icon name={Terminal} size={15} />
           <Show
@@ -974,6 +981,7 @@ function BtwChipCard(props: {
   return (
     <button
       type="button"
+      data-timeline-item-id={props.chip.id}
       data-btw-chip-id={props.chip.id}
       data-btw-worker-id={props.chip.workerThreadId}
       data-btw-readonly={readOnly() ? "true" : "false"}
@@ -1924,6 +1932,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     readonly threadId: string | undefined;
     readonly prevScrollHeight: number;
     readonly prevScrollTop: number;
+    readonly leadingItemShifted: boolean;
+    readonly primaryAnchor: { readonly id: string; readonly beforeTop: number } | null;
+    readonly fallbackAnchor: { readonly id: string; readonly beforeTop: number } | null;
+    readonly mergedLeaderId: string | null;
   } | null = null;
   let prependAnchorGeneration = 0;
 
@@ -2071,11 +2083,63 @@ export function ChatTimeline(props: ChatTimelineProps) {
     if (viewport && !stickToBottom) {
       prependAnchorGeneration += 1;
       viewport.style.overflowAnchor = "none";
+
+      // Capture the first visible timeline item's viewport-relative position BEFORE <For>
+      // mutates DOM so insertions below the currently read item (e.g. a pinned streaming
+      // item at index 0) produce delta === 0 and never jump the reader out of view.
+      let primaryAnchor: { readonly id: string; readonly beforeTop: number } | null = null;
+      let fallbackAnchor: { readonly id: string; readonly beforeTop: number } | null = null;
+      let mergedLeaderId: string | null = null;
+      if (
+        typeof viewport.querySelectorAll === "function" &&
+        typeof viewport.getBoundingClientRect === "function"
+      ) {
+        const viewportTop = viewport.getBoundingClientRect().top;
+        const itemEls = viewport.querySelectorAll<HTMLElement>("[data-timeline-item-id]");
+        let lastMeasured: { readonly id: string; readonly beforeTop: number } | null = null;
+        for (const el of itemEls) {
+          if (typeof el.getBoundingClientRect !== "function") continue;
+          const itemId = el.getAttribute("data-timeline-item-id");
+          if (!itemId) continue;
+          const rect = el.getBoundingClientRect();
+          const relTop = rect.top - viewportTop;
+          const relBottom = rect.bottom - viewportTop;
+          lastMeasured = { id: itemId, beforeTop: relTop };
+          if (!primaryAnchor) {
+            if (relBottom > 0) {
+              primaryAnchor = lastMeasured;
+            }
+          } else if (!fallbackAnchor && nextIndexById.has(itemId)) {
+            fallbackAnchor = lastMeasured;
+            break;
+          }
+        }
+        if (!primaryAnchor && lastMeasured) {
+          primaryAnchor = lastMeasured;
+        }
+        if (primaryAnchor && !nextIndexById.has(primaryAnchor.id)) {
+          const groups = untrack(() => timeline().groups);
+          for (const [leaderId, group] of groups.entries()) {
+            if (group.some((entry) => entry.id === primaryAnchor?.id)) {
+              mergedLeaderId = leaderId;
+              break;
+            }
+          }
+        }
+      }
+      const prevFirstNextIdx = prevFirst !== undefined ? nextIndexById.get(prevFirst) : undefined;
+      const leadingItemShifted =
+        topLeaderMerged || (prevFirstNextIdx !== undefined && prevFirstNextIdx > 0);
+
       const anchor = {
         generation: prependAnchorGeneration,
         threadId: tid,
         prevScrollHeight: viewport.scrollHeight,
         prevScrollTop: viewport.scrollTop,
+        leadingItemShifted,
+        primaryAnchor,
+        fallbackAnchor,
+        mergedLeaderId,
       };
       pendingPrependAnchor = anchor;
       // Phase 2: microtask runs strictly AFTER Solid finishes all nested <For>/<Show>
@@ -2091,11 +2155,69 @@ export function ChatTimeline(props: ChatTimelineProps) {
         }
         try {
           if (anchor.threadId === untrack(() => props.thread?.id) && !stickToBottom) {
-            const delta = el.scrollHeight - anchor.prevScrollHeight;
-            if (delta > 0) {
-              const nextTop = anchor.prevScrollTop + delta;
-              expectedAutoScrollTop = nextTop;
-              el.scrollTop = nextTop;
+            let appliedDomAnchor = false;
+            if (
+              anchor.primaryAnchor &&
+              typeof el.querySelectorAll === "function" &&
+              typeof el.getBoundingClientRect === "function"
+            ) {
+              const targetPrimaryId = anchor.primaryAnchor.id;
+              const targetFallbackId = anchor.fallbackAnchor?.id ?? null;
+              const targetMergedId = anchor.mergedLeaderId;
+              let primaryEl: HTMLElement | null = null;
+              let fallbackEl: HTMLElement | null = null;
+              let mergedEl: HTMLElement | null = null;
+              for (const node of el.querySelectorAll<HTMLElement>("[data-timeline-item-id]")) {
+                const nodeId = node.getAttribute("data-timeline-item-id");
+                if (nodeId === targetPrimaryId) {
+                  primaryEl = node;
+                  break;
+                }
+                if (targetFallbackId && nodeId === targetFallbackId) {
+                  fallbackEl = node;
+                }
+                if (targetMergedId && nodeId === targetMergedId) {
+                  mergedEl = node;
+                }
+              }
+              const viewportTop = el.getBoundingClientRect().top;
+              let delta: number | null = null;
+              if (primaryEl && typeof primaryEl.getBoundingClientRect === "function") {
+                delta =
+                  primaryEl.getBoundingClientRect().top -
+                  viewportTop -
+                  anchor.primaryAnchor.beforeTop;
+              } else if (
+                fallbackEl &&
+                anchor.fallbackAnchor &&
+                typeof fallbackEl.getBoundingClientRect === "function"
+              ) {
+                delta =
+                  fallbackEl.getBoundingClientRect().top -
+                  viewportTop -
+                  anchor.fallbackAnchor.beforeTop;
+              } else if (mergedEl && typeof mergedEl.getBoundingClientRect === "function") {
+                delta =
+                  mergedEl.getBoundingClientRect().top -
+                  viewportTop -
+                  anchor.primaryAnchor.beforeTop;
+              }
+              if (delta !== null) {
+                appliedDomAnchor = true;
+                if (Math.abs(delta) >= 0.5) {
+                  const nextTop = Math.max(0, el.scrollTop + delta);
+                  expectedAutoScrollTop = nextTop;
+                  el.scrollTop = nextTop;
+                }
+              }
+            }
+            if (!appliedDomAnchor && anchor.leadingItemShifted) {
+              const delta = el.scrollHeight - anchor.prevScrollHeight;
+              if (delta > 0) {
+                const nextTop = anchor.prevScrollTop + delta;
+                expectedAutoScrollTop = nextTop;
+                el.scrollTop = nextTop;
+              }
             }
           }
         } finally {
@@ -2749,7 +2871,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       if (kind === "interactive") {
                         const item = () => resolved() as HtmlArtifactSummary;
                         return (
-                          <div class="ap-html-slot">
+                          <div class="ap-html-slot" data-timeline-item-id={itemId}>
                             <div class="ap-html-card" data-interactive={itemId}>
                               <header>
                                 <strong>{item().title}</strong>

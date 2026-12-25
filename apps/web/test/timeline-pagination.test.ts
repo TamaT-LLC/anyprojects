@@ -1377,29 +1377,62 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
       clientHeight: number;
       scrollTop: number;
       style: { overflowAnchor?: string; removeProperty: ReturnType<typeof vi.fn> };
+      getBoundingClientRect: () => { top: number; bottom: number };
+      querySelectorAll: (selector: string) => Array<{
+        getAttribute: (name: string) => string | null;
+        getBoundingClientRect: () => { top: number; bottom: number };
+      }>;
     };
-    const countRenderedTimelineNodes = () =>
-      collectNodes(
-        mounted.root,
-        (n) =>
-          typeof n.props["data-message-id"] === "string" ||
-          (typeof n.props["class"] === "string" && n.props["class"].includes("ap-tool")),
-      ).length;
+    const itemHeights = new Map<string, number>();
+    const heightOf = (id: string) => itemHeights.get(id) ?? 200;
+    const collectTimelineItemNodes = () =>
+      collectNodes(mounted.root, (n) => typeof n.props["data-timeline-item-id"] === "string");
+    const attachDomGeometry = () => {
+      const viewportTop = 100;
+      scrollEl.getBoundingClientRect = () => ({
+        top: viewportTop,
+        bottom: viewportTop + scrollEl.clientHeight,
+      });
+      scrollEl.querySelectorAll = (selector: string) => {
+        if (selector !== "[data-timeline-item-id]") return [];
+        const nodes = collectTimelineItemNodes();
+        let cursorY = 0;
+        return nodes.map((node) => {
+          const id = String(node.props["data-timeline-item-id"]);
+          const topY = cursorY;
+          const h = heightOf(id);
+          cursorY += h;
+          return {
+            getAttribute: (name: string) => (name === "data-timeline-item-id" ? id : null),
+            getBoundingClientRect: () => ({
+              top: viewportTop + topY - scrollEl.scrollTop,
+              bottom: viewportTop + topY + h - scrollEl.scrollTop,
+            }),
+          };
+        });
+      };
+    };
     Object.defineProperty(scrollEl, "scrollHeight", {
-      get: () => 400 + countRenderedTimelineNodes() * 200,
+      get: () =>
+        collectTimelineItemNodes().reduce(
+          (sum, node) => sum + heightOf(String(node.props["data-timeline-item-id"])),
+          0,
+        ),
       configurable: true,
     });
-    scrollEl.clientHeight = 400;
+    scrollEl.clientHeight = 200;
     scrollEl.scrollTop = 0;
     scrollEl.style = { removeProperty: vi.fn() };
+    attachDomGeometry();
     // Simulate user scrolled away from bottom (at top) so stickToBottom becomes false
     const onScroll = (scrollEl as unknown as { props?: { onScroll?: () => void } }).props?.onScroll;
     onScroll?.();
 
     // Case 1: Tool-group boundary merge — prepend m-0 + tc-1 (same turn-1 as tc-2).
     // groupCompletedSteps absorbs tc-2 into tc-1's group, so visibleIds changes from
-    // ["tc-2", "m-3"] (2 nodes) -> ["m-0", "tc-1", "m-3"] (3 nodes, +200px).
-    // Even though priorFirst ("tc-2") disappears from visibleIds, scrollTop MUST shift 0 -> 200!
+    // ["tc-2", "m-3"] (2 nodes) -> ["m-0", "tc-1", "m-3"] (3 nodes, +200px above m-3).
+    // Even though primary anchor ("tc-2") disappears into tc-1's group, fallback anchor ("m-3")
+    // shifts +200px -> scrollTop MUST shift 0 -> 200!
     const tc1 = makeToolCall("tc-1", thread.id, "turn-1", 1);
     const m0 = makeMessage("m-0", thread.id, "turn-0", 0);
     mounted.setProps({
@@ -1409,35 +1442,36 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
       hasMoreHistory: true,
     });
     await Promise.resolve();
-    expect(countRenderedTimelineNodes()).toBe(3);
+    expect(collectTimelineItemNodes()).toHaveLength(3);
     expect(scrollEl.scrollTop).toBe(200);
     expect(scrollEl.style.removeProperty).toHaveBeenCalledWith("overflow-anchor");
 
-    // Case 2: Pinned out-of-window streaming item remains at index 0 while older items insert AFTER it.
-    const threadPinned = makeThread("th-pinned-1", "proj-1");
-    const streamMsg = makeMessage("m-stream-5", threadPinned.id, "turn-5", 5, {
+    // Case 2a: Pinned out-of-window streaming item at index 0 — user is reading INSIDE the pinned item
+    // (both scrollTop === 0 and scrolled partway down inside a 600px tall streaming message).
+    // Inserting older page items BELOW m-stream-5 MUST NOT move scrollTop!
+    const threadPinnedInside = makeThread("th-pinned-inside", "proj-1");
+    const streamMsg = makeMessage("m-stream-5", threadPinnedInside.id, "turn-5", 5, {
       status: "streaming",
       text: "still streaming",
     });
-    const m80 = makeMessage("m-80", threadPinned.id, "turn-80", 80);
-    const m81 = makeMessage("m-81", threadPinned.id, "turn-81", 81);
+    const m80 = makeMessage("m-80", threadPinnedInside.id, "turn-80", 80);
+    const m81 = makeMessage("m-81", threadPinnedInside.id, "turn-81", 81);
+    itemHeights.set("m-stream-5", 600);
     mounted.setProps({
-      thread: threadPinned,
-      threads: { [threadPinned.id]: threadPinned },
+      thread: threadPinnedInside,
+      threads: { [threadPinnedInside.id]: threadPinnedInside },
       items: { "m-stream-5": streamMsg, "m-80": m80, "m-81": m81 },
       itemIds: ["m-stream-5", "m-80", "m-81"],
       timelineVersion: 3,
       hasMoreHistory: true,
     });
     await Promise.resolve();
-    scrollEl.scrollTop = 100;
+    scrollEl.scrollTop = 0;
     onScroll?.();
     scrollEl.style.removeProperty.mockClear();
 
-    // Older page m-30, m-31 inserts between m-stream-5 (ordinal 5) and m-80 (ordinal 80).
-    // Index 0 stays "m-stream-5", yet 2 nodes (+400px) are inserted above m-80 -> scrollTop shifts 100 -> 500!
-    const m30 = makeMessage("m-30", threadPinned.id, "turn-30", 30);
-    const m31 = makeMessage("m-31", threadPinned.id, "turn-31", 31);
+    const m30 = makeMessage("m-30", threadPinnedInside.id, "turn-30", 30);
+    const m31 = makeMessage("m-31", threadPinnedInside.id, "turn-31", 31);
     mounted.setProps({
       items: {
         "m-stream-5": streamMsg,
@@ -1448,11 +1482,78 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
       },
       itemIds: ["m-stream-5", "m-30", "m-31", "m-80", "m-81"],
       timelineVersion: 4,
+      hasMoreHistory: true,
+    });
+    await Promise.resolve();
+    expect(collectTimelineItemNodes()).toHaveLength(5);
+    // m-stream-5 did not move -> scrollTop stays 0 (does NOT jump to 400!)
+    expect(scrollEl.scrollTop).toBe(0);
+    expect(scrollEl.style.removeProperty).toHaveBeenCalledWith("overflow-anchor");
+
+    // Also verify reading partway down inside tall m-stream-5 (scrollTop = 250, relBottom = +350 > 0)
+    scrollEl.scrollTop = 250;
+    onScroll?.();
+    scrollEl.style.removeProperty.mockClear();
+    const m20 = makeMessage("m-20", threadPinnedInside.id, "turn-20", 20);
+    mounted.setProps({
+      items: {
+        "m-stream-5": streamMsg,
+        "m-20": m20,
+        "m-30": m30,
+        "m-31": m31,
+        "m-80": m80,
+        "m-81": m81,
+      },
+      itemIds: ["m-stream-5", "m-20", "m-30", "m-31", "m-80", "m-81"],
+      timelineVersion: 5,
       hasMoreHistory: false,
     });
     await Promise.resolve();
-    expect(countRenderedTimelineNodes()).toBe(5);
-    expect(scrollEl.scrollTop).toBe(500);
+    expect(scrollEl.scrollTop).toBe(250);
+    expect(scrollEl.style.removeProperty).toHaveBeenCalledWith("overflow-anchor");
+
+    // Case 2b: Pinned out-of-window streaming item at index 0 — user is reading BELOW the pinned item
+    // inside the contiguous window (scrollTop = 650, so 600px m-stream-5 is completely above viewport
+    // with relBottom = -50 <= 0, and m-80 is the first visible anchor at relTop = -50).
+    // Inserting older page m-30, m-31 (+400px) ABOVE m-80 MUST shift scrollTop 650 -> 1050!
+    const threadPinnedBelow = makeThread("th-pinned-below", "proj-1");
+    const streamMsgB = makeMessage("m-stream-b", threadPinnedBelow.id, "turn-5", 5, {
+      status: "streaming",
+      text: "still streaming",
+    });
+    const m80B = makeMessage("m-80-b", threadPinnedBelow.id, "turn-80", 80);
+    const m81B = makeMessage("m-81-b", threadPinnedBelow.id, "turn-81", 81);
+    itemHeights.set("m-stream-b", 600);
+    mounted.setProps({
+      thread: threadPinnedBelow,
+      threads: { [threadPinnedBelow.id]: threadPinnedBelow },
+      items: { "m-stream-b": streamMsgB, "m-80-b": m80B, "m-81-b": m81B },
+      itemIds: ["m-stream-b", "m-80-b", "m-81-b"],
+      timelineVersion: 6,
+      hasMoreHistory: true,
+    });
+    await Promise.resolve();
+    scrollEl.scrollTop = 650;
+    onScroll?.();
+    scrollEl.style.removeProperty.mockClear();
+
+    const m30B = makeMessage("m-30-b", threadPinnedBelow.id, "turn-30", 30);
+    const m31B = makeMessage("m-31-b", threadPinnedBelow.id, "turn-31", 31);
+    mounted.setProps({
+      items: {
+        "m-stream-b": streamMsgB,
+        "m-30-b": m30B,
+        "m-31-b": m31B,
+        "m-80-b": m80B,
+        "m-81-b": m81B,
+      },
+      itemIds: ["m-stream-b", "m-30-b", "m-31-b", "m-80-b", "m-81-b"],
+      timelineVersion: 7,
+      hasMoreHistory: false,
+    });
+    await Promise.resolve();
+    expect(collectTimelineItemNodes()).toHaveLength(5);
+    expect(scrollEl.scrollTop).toBe(1050);
     expect(scrollEl.style.removeProperty).toHaveBeenCalledWith("overflow-anchor");
   });
 });
