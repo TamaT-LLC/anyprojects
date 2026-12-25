@@ -292,11 +292,11 @@ afterEach(async () => {
 });
 
 describe("MCP tool catalog", () => {
-  it("defines Coordinator and Worker tools with structured arrays only for curation", () => {
+  it("defines Coordinator and Worker tools with structured arrays only for batch proposals", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(23);
+    expect(coordTools).toHaveLength(25);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "present_html",
       "present_interactive",
@@ -321,6 +321,8 @@ describe("MCP tool catalog", () => {
       "propose_plan_patch",
       "escalate_decision",
       "run_integration_train",
+      "get_routing_config",
+      "propose_routing_update",
     ]);
 
     expect(workerTools).toHaveLength(10);
@@ -345,7 +347,9 @@ describe("MCP tool catalog", () => {
         expect(["string", "number", "integer", "boolean", "array"]).toContain(prop.type);
         if (prop.type === "array") {
           expect(prop.items?.type).toBe(
-            tool.name === "curate_shared_context" ? "object" : "string",
+            ["curate_shared_context", "propose_routing_update"].includes(tool.name)
+              ? "object"
+              : "string",
           );
         }
       }
@@ -394,6 +398,24 @@ describe("MCP tool catalog", () => {
           layer: { enum: ["boundaries", "tla", "lean", "ui"] },
         },
       });
+    }
+    for (const name of ["get_routing_config", "propose_routing_update"]) {
+      expect(isToolAllowedForRole("coordinator", name)).toBe(true);
+      expect(getServerInstructionsForRole("coordinator")).toContain(name);
+      for (const role of [
+        "worker",
+        "implement",
+        "review",
+        "explore",
+        "chat",
+        "unfiled_chat",
+      ] as const) {
+        expect(isToolAllowedForRole(role, name)).toBe(false);
+        expect(getToolsForRole(role).map((tool) => tool.name)).not.toContain(name);
+        expect(getServerInstructionsForRole(role)).not.toContain(name);
+      }
+      for (const intent of ["implement", "review", "explore"] as const)
+        expect(isToolAllowedForRole("worker", name, intent)).toBe(false);
     }
     expect(isToolAllowedForRole("coordinator", "spawn_worker")).toBe(true);
     expect(isToolAllowedForRole("worker", "spawn_worker")).toBe(false);

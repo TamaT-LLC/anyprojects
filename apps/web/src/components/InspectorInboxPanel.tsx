@@ -18,6 +18,7 @@ import {
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
+  ROUTING_UPDATE_PROPOSAL_DECISION_REASON,
   type SubscriptionRecord,
   type Thread,
   type ThreadConflictInfo,
@@ -50,6 +51,7 @@ import { formatReminderTime } from "./LeftSidebar.js";
 import { PermissionCard, PrivilegedReview } from "./PermissionCard.js";
 import { PrivilegedCommandCard } from "./PrivilegedCommandCard.js";
 import { ResumeButton } from "./ProjectActivity.js";
+import { RoutingPatchTable } from "./RoutingPatchTable.js";
 import { UntrustedBadge } from "./subscription-meta.js";
 
 export interface ResolveDecisionFormInput {
@@ -655,6 +657,42 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
             <For each={pendingDecisions()}>
               {(decision) => {
                 const privileged = () => decision.reason === "privileged_command";
+                const routingPatch = () =>
+                  decision.reason === ROUTING_UPDATE_PROPOSAL_DECISION_REASON
+                    ? decision.evidence?.routingPatch
+                    : undefined;
+                const optionText = (option: DecisionOption) => {
+                  if (privileged()) {
+                    const label = option.id === "approve" ? tr("Approve once") : tr("Deny");
+                    return { label, detail: undefined };
+                  }
+                  if (routingPatch()) {
+                    return option.id === "apply"
+                      ? {
+                          label: tr("Apply routing changes"),
+                          detail: tr("New Workers use the new routes."),
+                        }
+                      : {
+                          label: tr("Keep current routing"),
+                          detail: tr("Close this proposal without changing any slot."),
+                        };
+                  }
+                  return {
+                    label: option.label,
+                    detail: option.consequenceSummary ?? option.description,
+                  };
+                };
+                const questionText = () => {
+                  if (privileged()) return tr("Run this command?");
+                  const count = routingPatch()?.updates.length;
+                  if (count === undefined) return decision.question;
+                  return tr(
+                    count === 1
+                      ? "Change Worker routing for {count} slot?"
+                      : "Change Worker routing for {count} slots?",
+                    { count },
+                  );
+                };
                 const sandboxMode = () =>
                   resolveDecisionSandboxMode(decision, props.verificationRuns ?? {});
                 const isCriticalUnsandboxed = () =>
@@ -776,7 +814,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     </div>
 
                     <p class="text-[13px] font-semibold leading-snug text-zinc-100">
-                      {privileged() ? tr("Run this command?") : decision.question}
+                      {questionText()}
                     </p>
 
                     <Show when={privileged()}>
@@ -784,6 +822,16 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                         summary={decision.evidence?.summary ?? ""}
                         supervisor={isSupervisor()}
                       />
+                    </Show>
+                    <Show when={routingPatch()}>
+                      {(patch) => (
+                        <RoutingPatchTable
+                          patch={patch()}
+                          project={
+                            props.project?.id === decision.projectId ? props.project : undefined
+                          }
+                        />
+                      )}
                     </Show>
                     <Show when={isCriticalUnsandboxed()}>
                       <div
@@ -857,6 +905,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     <Show
                       when={
                         decision.reason !== "elicitation" &&
+                        !routingPatch() &&
                         (decision.kind === "question" || hasSteerOption()) &&
                         !isSupervisor()
                       }
@@ -988,28 +1037,17 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             >
                               <div class="min-w-0">
                                 <div class="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold">
-                                  <span>
-                                    {privileged()
-                                      ? option.id === "approve"
-                                        ? tr("Approve once")
-                                        : tr("Deny")
-                                      : option.label}
-                                  </span>
+                                  <span>{optionText(option).label}</span>
                                   <Show when={isRecommended()}>
                                     <span class="rounded bg-emerald-500/25 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-emerald-200">
                                       {tr("Recommended")}
                                     </span>
                                   </Show>
                                 </div>
-                                <Show
-                                  when={
-                                    !privileged() &&
-                                    (option.consequenceSummary || option.description)
-                                  }
-                                >
-                                  <div class="text-[10.5px] text-zinc-400">
-                                    {option.consequenceSummary ?? option.description}
-                                  </div>
+                                <Show when={optionText(option).detail}>
+                                  {(detail) => (
+                                    <div class="text-[10.5px] text-zinc-400">{detail()}</div>
+                                  )}
                                 </Show>
                               </div>
                               <span

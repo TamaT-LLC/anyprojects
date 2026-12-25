@@ -67,6 +67,7 @@ import type {
   RoutingPreset,
   RoutingRecommendation,
   RoutingSlot,
+  RoutingUpdatePatch,
   SlotRouteOverridesPatch,
   WorkerRoutingMetadata,
 } from "./routing.js";
@@ -1144,6 +1145,17 @@ export interface RecordRoutingRecommendationDecisionCommand {
   readonly dismissCooldownMs?: number;
 }
 
+/** Coordinator の `propose_routing_update`。設定は変えず、承認用の Decision だけを作る。 */
+export interface ProposeRoutingUpdateFromMcpCommand {
+  readonly type: "ProposeRoutingUpdateFromMcp";
+  readonly projectId: string;
+  readonly decisionId: string;
+  readonly coordinatorThreadId: string;
+  readonly callerRole: ThreadRole;
+  readonly trustLevel: TrustLevel;
+  readonly patch: RoutingUpdatePatch;
+}
+
 export interface FinalizeIntegrationTrainAdoptionCommand {
   readonly type: "FinalizeIntegrationTrainAdoption";
   readonly projectId: string;
@@ -1377,6 +1389,7 @@ export type Command =
   | RecordWorkspaceVerificationResultCommand
   | RequestWorkspaceVerificationApprovalCommand
   | RecordRoutingRecommendationDecisionCommand
+  | ProposeRoutingUpdateFromMcpCommand
   | RecordMediaArtifactsCommand
   | EvictMediaArtifactsCommand;
 

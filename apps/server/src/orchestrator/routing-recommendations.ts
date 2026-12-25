@@ -6,10 +6,12 @@ import {
   type EngineId,
   type ExecutionProfile,
   type ModelFamily,
+  ROUTING_UPDATE_PROPOSAL_DECISION_REASON,
   type RoutingOutcome,
   type RoutingPolicy,
   type RoutingRecommendation,
   type RoutingSlot,
+  type RoutingUpdatePatch,
   resolveSlotPin,
   type SlotRouteOverrides,
 } from "@anyprojects/contracts";
@@ -255,9 +257,13 @@ export function computeSlotRoutingRecommendations(
       continue;
     }
 
+    const pin = resolveSlotPin(slot, input);
+    // ユーザーが明示した固定は、実績による推薦で置き換えを促さない。
+    if (pin?.source === "user") {
+      continue;
+    }
     // 独自モデルの固定中は `custom:` の ID になり、組み込み同士の比較対象から外れる。
-    const currentProfileId =
-      resolveSlotPin(slot, input)?.profile.id ?? input.currentPolicy.slots[slot]?.[0];
+    const currentProfileId = pin?.profile.id ?? input.currentPolicy.slots[slot]?.[0];
     if (!currentProfileId || !getOwnProfile(input.currentPolicy.profiles, currentProfileId)) {
       continue;
     }
@@ -520,5 +526,97 @@ export function parseRoutingRecommendationMetadata(
       ? { advantageScore }
       : {}),
     ...(typeof sampleSize === "number" && Number.isFinite(sampleSize) ? { sampleSize } : {}),
+  };
+}
+
+export const RECENT_ROUTING_OUTCOMES_PER_SLOT = 50;
+
+export interface SlotRoutingOutcomeSummary {
+  readonly slot: RoutingSlot;
+  readonly sampleSize: number;
+  /** 検証結果が確定した件数。 */
+  readonly verdictCount: number;
+  readonly verifiedCount: number;
+  /** 確定した結果がなければ `null`。 */
+  readonly passRate: number | null;
+}
+
+/** スロットごとに直近の実績だけを数え、合格率を返す。 */
+export function summarizeRecentRoutingOutcomes(
+  outcomes: readonly RoutingOutcome[],
+  projectId: string,
+): readonly SlotRoutingOutcomeSummary[] {
+  const bySlot = new Map<string, RoutingOutcome[]>();
+  for (const outcome of outcomes) {
+    if (outcome.projectId !== projectId) continue;
+    const list = bySlot.get(outcome.slot);
+    if (list) list.push(outcome);
+    else bySlot.set(outcome.slot, [outcome]);
+  }
+  return ALL_ROUTING_SLOTS.map((slot) => {
+    const recent = (bySlot.get(slot) ?? [])
+      .sort((a, b) => b.recordedAt - a.recordedAt)
+      .slice(0, RECENT_ROUTING_OUTCOMES_PER_SLOT);
+    const verdictCount = recent.filter(({ finalVerified }) => finalVerified !== null).length;
+    const verifiedCount = recent.filter(({ finalVerified }) => finalVerified === true).length;
+    return {
+      slot,
+      sampleSize: recent.length,
+      verdictCount,
+      verifiedCount,
+      passRate: verdictCount > 0 ? verifiedCount / verdictCount : null,
+    };
+  });
+}
+
+/** 検証済みの変更案から、全スロットをまとめて承認する Decision を作る。 */
+export function buildRoutingUpdateProposalDecision(
+  state: Pick<EvidenceStateView, "threads">,
+  now: number,
+  input: {
+    readonly decisionId: string;
+    readonly projectId: string;
+    readonly coordinatorThreadId: string;
+    readonly patch: RoutingUpdatePatch;
+  },
+): Decision {
+  const { patch, projectId } = input;
+  const slots = patch.updates.map(({ slot }) => slot).join(", ");
+  const count = patch.updates.length;
+  return {
+    id: input.decisionId,
+    projectId,
+    threadId: null,
+    kind: "question",
+    status: "pending",
+    trustLevel: "trusted",
+    sourceRefId: input.coordinatorThreadId,
+    riskLevel: "medium",
+    reason: ROUTING_UPDATE_PROPOSAL_DECISION_REASON,
+    question: `Change Worker routing for ${count} ${count === 1 ? "slot" : "slots"}?`,
+    options: [
+      {
+        id: "apply",
+        label: "Apply routing changes",
+        consequenceSummary: `Update ${slots}. New Workers use the new routes.`,
+        riskLevel: "medium",
+        action: "apply",
+      },
+      {
+        id: "dismiss",
+        label: "Keep current routing",
+        consequenceSummary: "Close this proposal without changing any slot.",
+        riskLevel: "low",
+        action: "dismiss",
+      },
+    ],
+    recommendedOptionId: "apply",
+    evidence: { summary: patch.summary, routingPatch: patch },
+    blockingScope: buildBlockingScope(state, projectId, []),
+    defaultOnIdle: "hold_blocked_continue_others",
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: now,
+    resolvedAt: null,
   };
 }

@@ -37,6 +37,7 @@ import {
   isElicitationAllowedForTurn,
   isHidden,
   isPermissionMode,
+  isRoutingUpdateNoop,
   isSurfaceSubmission,
   isTrashExpired,
   isValidAutonomousTurnLimit,
@@ -62,6 +63,7 @@ import {
   type ProjectRepository,
   type ProofMode,
   type PullRequestInfo,
+  parseRoutingUpdatePatch,
   parseSlotRouteOverrideInput,
   projectContextCuration,
   projectRootConflict,
@@ -69,16 +71,19 @@ import {
   type RepositoryVerificationSpec,
   type ReviewIndependence,
   type ReviewVerdict,
+  ROUTING_UPDATE_PROPOSAL_DECISION_REASON,
   type RoutingAvailability,
   type RoutingOutcome,
   type RoutingPreset,
   type RoutingSlot,
   resolveProjectRepairSettings,
+  resolveSlotPin,
   resolveSubscriptionConfigTrustLevel,
   resolveSubscriptionTrustLevel,
   resolveThreadEvidenceFields,
   resolveWorkerRoute,
   responseContainsFreeformInput,
+  routingUpdateToOverridesPatch,
   type SharedContextCurationProposal,
   type SharedContextCurationRecord,
   type SharedContextDoc,
@@ -150,6 +155,7 @@ import {
 } from "./execution-plan.js";
 import {
   buildRoutingRecommendationDecision,
+  buildRoutingUpdateProposalDecision,
   isRecommendationSuppressedByDecisions,
 } from "./routing-recommendations.js";
 
@@ -15316,6 +15322,30 @@ export function decide(
               return { events, outboxEffects, nextState: subRes.nextState };
             }
           }
+          if (decision.reason === ROUTING_UPDATE_PROPOSAL_DECISION_REASON) {
+            if (isDismiss) return finalizeDecision(state, events, outboxEffects);
+            const parsed = parseRoutingUpdatePatch(decision.evidence?.routingPatch);
+            if (!parsed.ok || decision.projectId === null) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Decision ${decision.id} has no valid routing patch${parsed.ok ? "" : `: ${parsed.error}`}`,
+              );
+            }
+            const applied = decide(
+              applyEventsToState(state, events),
+              {
+                type: "UpdateProjectSettings",
+                projectId: decision.projectId,
+                slotRouteOverrides: routingUpdateToOverridesPatch(parsed.value),
+              },
+              ctx,
+            );
+            return {
+              events: [...events, ...applied.events],
+              outboxEffects: [...outboxEffects, ...applied.outboxEffects],
+              nextState: applied.nextState,
+            };
+          }
           if (!isDismiss) {
             const resolutionText = buildDecisionAnswerPromptText({
               decision,
@@ -19604,8 +19634,76 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "ProposeRoutingUpdateFromMcp": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const caller = state.threads[command.coordinatorThreadId];
+      if (
+        command.callerRole !== "coordinator" ||
+        caller?.role !== "coordinator" ||
+        caller.projectId !== project.id
+      ) {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Only the project coordinator can propose routing updates",
+        );
+      }
+      if (
+        command.trustLevel !== "trusted" ||
+        findActiveTurnForThread(state, caller.id)?.trustLevel === "untrusted"
+      ) {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Routing updates cannot be proposed on untrusted turns",
+        );
+      }
+      const parsed = parseRoutingUpdatePatch(command.patch);
+      if (!parsed.ok) {
+        throw new OrchestratorError("INVALID_STATE", `Invalid routing update: ${parsed.error}`);
+      }
+      const patch = parsed.value;
+      if (isRoutingUpdateNoop(patch, project)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Every proposed route already matches the current configuration",
+        );
+      }
+      if (state.decisions[command.decisionId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Decision ${command.decisionId} already exists`,
+        );
+      }
+      // 同じスロットの古い提案を残すと、後から承認した側が新しい設定を戻してしまう。
+      const slots = new Set(patch.updates.map(({ slot }) => slot));
+      for (const pending of Object.values(state.decisions)) {
+        if (
+          pending.projectId === project.id &&
+          pending.status === "pending" &&
+          pending.reason === ROUTING_UPDATE_PROPOSAL_DECISION_REASON &&
+          pending.evidence?.routingPatch?.updates.some(({ slot }) => slots.has(slot))
+        ) {
+          emitInvalidateDecision(ctx, pending, "superseded", "superseded_by_new_proposal", events);
+        }
+      }
+      emitUpsertDecisionEvent(
+        ctx,
+        buildRoutingUpdateProposalDecision(state, ctx.now, {
+          decisionId: command.decisionId,
+          projectId: project.id,
+          coordinatorThreadId: caller.id,
+          patch,
+        }),
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
     case "RecordRoutingRecommendationDecision": {
-      if (!state.projects[command.projectId]) {
+      const project = state.projects[command.projectId];
+      if (!project) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
       const rec = command.recommendation;
@@ -19614,6 +19712,10 @@ export function decide(
           "INVALID_STATE",
           `Recommendation projectId ${rec.projectId} does not match ${command.projectId}`,
         );
+      }
+      // 推薦の計算後にユーザーが固定した場合も、承認カードを出さない。
+      if (resolveSlotPin(rec.slot, project)?.source === "user") {
+        return finalizeDecision(state, events, outboxEffects);
       }
       if (
         isRecommendationSuppressedByDecisions({

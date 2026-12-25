@@ -1302,6 +1302,50 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
           t: "command.error",
           code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
         });
+
+        // Coordinator の提案も監督者は適用・却下できず、local の承認で全スロットへ反映する
+        const slots = ["implement_hard", "visual", "explore"] as const;
+        const target = { engine: "claude", model: "claude-opus-5-6", effort: "high" };
+        const proposed = await callUdsMcpTool(mcpSockPath, coordToken, "propose_routing_update", {
+          source: "user_request",
+          summary: "Use Opus for hard, visual and exploration work",
+          updates: slots.map((slot) => ({ slot, target })),
+        });
+        expect(proposed).toMatchObject({ isError: false, payload: { updatesCount: 3 } });
+        const proposalId = String(proposed.payload["decisionId"]);
+        for (const optionId of ["apply", "dismiss"]) {
+          expect(
+            await supClient.sendCommand(`cmd-sup-proposal-${optionId}`, {
+              type: "ResolveDecision",
+              projectId: "proj-803",
+              decisionId: proposalId,
+              optionId,
+            }),
+          ).toMatchObject({ t: "command.error", code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE });
+        }
+        const project = () => server.commandQueue.getState().projects["proj-803"];
+        expect(project()?.slotRouteOverrides).toBeUndefined();
+        expect(
+          await client.sendCommand("cmd-apply-proposal", {
+            type: "ResolveDecision",
+            projectId: "proj-803",
+            decisionId: proposalId,
+            optionId: "apply",
+          }),
+        ).toMatchObject({ t: "command.ack" });
+        for (const slot of slots)
+          expect(project()?.slotRouteOverrides?.[slot]).toMatchObject({
+            ...target,
+            source: "user",
+          });
+        const spawned = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+          taskTitle: "Explore with the approved route",
+          prompt: "Look around",
+          role: "explore",
+        });
+        expect(
+          server.commandQueue.getState().threads[String(spawned.payload["workerThreadId"])],
+        ).toMatchObject({ preferredEngine: "claude", preferredModel: "claude-opus-5-6" });
       } finally {
         await supClient.close();
       }

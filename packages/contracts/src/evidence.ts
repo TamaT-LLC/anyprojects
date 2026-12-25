@@ -1,6 +1,11 @@
 import type { TrustLevel } from "./domain.js";
 import type { EngineId } from "./engines.js";
-import type { ModelFamily, ReviewIndependence, RoutingSlot } from "./routing.js";
+import type {
+  ModelFamily,
+  ReviewIndependence,
+  RoutingSlot,
+  RoutingUpdatePatch,
+} from "./routing.js";
 
 /**
  * Phase 7 / 7.5 Evidence Plane, Unified Decision Queue, and Static Execution Plan contracts
@@ -258,6 +263,8 @@ export interface DecisionEvidenceRef {
   readonly deletions?: number | null;
   readonly summary?: string | null;
   readonly planPatch?: ExecutionPlanPendingPatch | null;
+  /** `reason: "routing_update_proposal"` の Decision が適用する変更案。 */
+  readonly routingPatch?: RoutingUpdatePatch | null;
   readonly adoptedCommitsByRepoId?: Readonly<Record<string, string>> | null;
 }
 

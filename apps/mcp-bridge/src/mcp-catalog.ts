@@ -7,7 +7,7 @@ export const ANYPROJECTS_MCP_SERVER_VERSION = "0.3.1" as const;
 export type McpFlatScalarType = "string" | "number" | "integer" | "boolean";
 
 export interface McpToolPropertySchema {
-  readonly type: McpFlatScalarType | "array";
+  readonly type: McpFlatScalarType | "array" | "object";
   readonly description: string;
   readonly enum?: readonly (string | number)[];
   readonly items?:
@@ -18,6 +18,10 @@ export interface McpToolPropertySchema {
       };
   readonly minimum?: number;
   readonly maximum?: number;
+  /** `type: "object"` のときだけ指定する。 */
+  readonly properties?: Readonly<Record<string, McpToolPropertySchema>>;
+  readonly required?: readonly string[];
+  readonly additionalProperties?: false;
 }
 
 export interface McpToolInputSchema {
@@ -756,6 +760,85 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "get_routing_config",
+    description:
+      "Read this project's Worker routing without changing it: preset, pinned slots, the profile each slot currently resolves to, installed engines, cached model lists and recent outcomes per slot. Call this before propose_routing_update.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "propose_routing_update",
+    description:
+      "Propose pinning or unpinning Worker routing slots. Creates one approval card covering every update and changes nothing until a person applies it. A newer proposal replaces a pending one that touches the same slot. Rejected on untrusted turns, for engines that are not installed and for models missing from an authoritative list.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: {
+          type: "string",
+          enum: ["user_request", "research"],
+          description:
+            "user_request when the user asked for this change, research when you are recommending it from your own findings.",
+        },
+        summary: {
+          type: "string",
+          description: "Single-line reason shown on the approval card (at most 500 characters).",
+        },
+        updates: {
+          type: "array",
+          description: "One entry per slot, without duplicates. Put all slots in a single call.",
+          items: {
+            type: "object",
+            properties: {
+              slot: {
+                type: "string",
+                enum: ["implement", "implement_hard", "visual", "review", "explore"],
+                description: "Routing slot to change.",
+              },
+              target: {
+                type: "object",
+                description:
+                  "Route to pin. Omit it or pass null to remove the pin and return to the preset.",
+                properties: {
+                  engine: { type: "string", enum: ENGINE_ENUM, description: "Worker engine." },
+                  model: {
+                    type: "string",
+                    description:
+                      "Exact model ID from get_routing_config. Omit for the engine default.",
+                  },
+                  effort: {
+                    type: "string",
+                    description: "Reasoning effort. Omit for the engine default.",
+                  },
+                  onUnavailable: {
+                    type: "string",
+                    enum: ["fallback", "strict"],
+                    description:
+                      "fallback (default) uses the preset when the route is unavailable, strict stops the spawn.",
+                  },
+                  note: {
+                    type: "string",
+                    description:
+                      "Optional short note stored with the pin (at most 200 characters).",
+                  },
+                },
+                required: ["engine"],
+                additionalProperties: false,
+              },
+            },
+            required: ["slot"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["source", "summary", "updates"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export const ATTACH_ARTIFACT_TOOL: McpToolDefinition = {
@@ -973,6 +1056,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
   "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
   "8. Use get_verification_playbook to assess verification layers and guide implementation after user confirmation.",
+  "9. To change which engine or model handles a slot, read get_routing_config and call propose_routing_update once with every slot. It only creates an approval card, so do not report the change as applied until get_routing_config shows it.",
 ].join("\n");
 
 const BASE_WORKER_INSTRUCTIONS = [

@@ -62,6 +62,25 @@ export type SlotRouteOverridesPatch = Readonly<
   Partial<Record<RoutingSlot, SlotRouteOverrideInput | null>>
 >;
 
+/** Coordinator が Routing の変更を起票した Decision の `reason`。 */
+export const ROUTING_UPDATE_PROPOSAL_DECISION_REASON = "routing_update_proposal";
+
+/** 提案のきっかけ。`user_request` はユーザーの指示、`research` は Coordinator の調査。 */
+export type RoutingUpdateProposalSource = "user_request" | "research";
+
+export interface RoutingUpdatePatchEntry {
+  readonly slot: RoutingSlot;
+  /** `null` は固定を外してプリセットへ戻す。 */
+  readonly target: SlotRouteOverrideInput | null;
+}
+
+/** 人間が 1 回の承認でまとめて適用する、複数スロットの変更案。 */
+export interface RoutingUpdatePatch {
+  readonly source: RoutingUpdateProposalSource;
+  readonly summary: string;
+  readonly updates: readonly RoutingUpdatePatchEntry[];
+}
+
 /** エンジンが提示したモデル ID。未取得・取得失敗のエンジンは含めない。 */
 export type AdvertisedModels = Readonly<Partial<Record<EngineId, readonly string[]>>>;
 
@@ -223,6 +242,12 @@ export const ALL_SLOT_OVERRIDE_UNAVAILABLE_POLICIES: readonly SlotOverrideUnavai
 export const MAX_SLOT_OVERRIDE_MODEL_LENGTH = 128;
 export const MAX_SLOT_OVERRIDE_EFFORT_LENGTH = 32;
 export const MAX_SLOT_OVERRIDE_NOTE_LENGTH = 200;
+
+export const ALL_ROUTING_UPDATE_PROPOSAL_SOURCES: readonly RoutingUpdateProposalSource[] = [
+  "user_request",
+  "research",
+] as const;
+export const MAX_ROUTING_UPDATE_SUMMARY_LENGTH = 500;
 
 export const DEFAULT_HIGH_RISK_GLOBS: readonly string[] = Object.freeze([
   "**/migrations/**",
@@ -618,6 +643,130 @@ export function resolveSlotPin(
   const profileId = profiles && Object.hasOwn(profiles, slot) ? profiles[slot] : undefined;
   const profile = profileId ? getOwnProfile(BUILTIN_EXECUTION_PROFILES, profileId) : undefined;
   return profile ? { profile, source: "recommendation", onUnavailable: "fallback" } : null;
+}
+
+export type RoutingUpdatePatchParseResult =
+  | { readonly ok: true; readonly value: RoutingUpdatePatch }
+  | { readonly ok: false; readonly error: string };
+
+const ROUTING_UPDATE_PATCH_FIELDS = ["source", "summary", "updates"];
+const ROUTING_UPDATE_ENTRY_FIELDS = ["slot", "target"];
+const SLOT_ROUTE_OVERRIDE_FIELDS = [
+  "profileId",
+  "engine",
+  "model",
+  "effort",
+  "source",
+  "onUnavailable",
+  "note",
+  "updatedAt",
+];
+
+function findUnexpectedKey(
+  record: Readonly<Record<string, unknown>>,
+  allowed: readonly string[],
+): string | undefined {
+  return Object.getOwnPropertyNames(record).find((key) => !allowed.includes(key));
+}
+
+/**
+ * Routing の変更案を検証する。1 件でも不正なら全体を拒否し、一部だけの適用を防ぐ。
+ * 各 `target` の `source` と `updatedAt` は適用時に決まるため、提案者の値は残さない。
+ */
+export function parseRoutingUpdatePatch(raw: unknown): RoutingUpdatePatchParseResult {
+  const fail = (error: string): RoutingUpdatePatchParseResult => ({ ok: false, error });
+  if (!isPlainRecord(raw)) return fail("expected a plain object");
+  const unexpected = findUnexpectedKey(raw, ROUTING_UPDATE_PATCH_FIELDS);
+  if (unexpected !== undefined) return fail(`unexpected field "${unexpected}"`);
+
+  const source = ALL_ROUTING_UPDATE_PROPOSAL_SOURCES.find((value) => value === raw["source"]);
+  if (!source) return fail('source must be "user_request" or "research"');
+
+  const rawSummary = raw["summary"];
+  if (typeof rawSummary !== "string" || rawSummary.trim().length === 0) {
+    return fail("summary must be a non-empty string");
+  }
+  if (rawSummary.length > MAX_ROUTING_UPDATE_SUMMARY_LENGTH) {
+    return fail(`summary must be at most ${MAX_ROUTING_UPDATE_SUMMARY_LENGTH} characters`);
+  }
+  if (hasControlCharacter(rawSummary)) {
+    return fail("summary must be a single line without control characters");
+  }
+
+  const rawUpdates = raw["updates"];
+  if (
+    !Array.isArray(rawUpdates) ||
+    rawUpdates.length === 0 ||
+    rawUpdates.length > ALL_ROUTING_SLOTS.length
+  ) {
+    return fail(`updates must contain 1 to ${ALL_ROUTING_SLOTS.length} entries`);
+  }
+  const updates: RoutingUpdatePatchEntry[] = [];
+  for (const [index, entry] of (rawUpdates as readonly unknown[]).entries()) {
+    const at = `updates[${index}]`;
+    if (!isPlainRecord(entry)) return fail(`${at}: expected a plain object`);
+    const extra = findUnexpectedKey(entry, ROUTING_UPDATE_ENTRY_FIELDS);
+    if (extra !== undefined) return fail(`${at}: unexpected field "${extra}"`);
+    const slot = ALL_ROUTING_SLOTS.find((value) => value === entry["slot"]);
+    if (!slot) return fail(`${at}: invalid slot`);
+    if (updates.some((update) => update.slot === slot)) {
+      return fail(`${at}: duplicate slot "${slot}"`);
+    }
+    const target = entry["target"];
+    if (target === null) {
+      updates.push({ slot, target: null });
+      continue;
+    }
+    const parsed = parseSlotRouteOverrideInput(target);
+    if (!parsed.ok) return fail(`${at} (${slot}): ${parsed.error}`);
+    const unknownField = findUnexpectedKey(
+      target as Readonly<Record<string, unknown>>,
+      SLOT_ROUTE_OVERRIDE_FIELDS,
+    );
+    if (unknownField !== undefined) {
+      return fail(`${at} (${slot}): unexpected field "${unknownField}"`);
+    }
+    const { source: _source, updatedAt: _updatedAt, ...route } = parsed.value;
+    updates.push({ slot, target: route });
+  }
+  return { ok: true, value: { source, summary: rawSummary.trim(), updates } };
+}
+
+/** 承認された変更案が残す固定の由来。 */
+export function routingUpdateOverrideSource(
+  source: RoutingUpdateProposalSource,
+): Extract<SlotOverrideSource, "user" | "research"> {
+  return source === "research" ? "research" : "user";
+}
+
+/** 変更案を `UpdateProjectSettings` と同じ形式へ変換する。 */
+export function routingUpdateToOverridesPatch(patch: RoutingUpdatePatch): SlotRouteOverridesPatch {
+  const source = routingUpdateOverrideSource(patch.source);
+  return Object.fromEntries(
+    patch.updates.map(({ slot, target }) => [slot, target && { ...target, source }]),
+  );
+}
+
+/** すべての更新が現在の固定と同じで、承認しても何も変わらないか。 */
+export function isRoutingUpdateNoop(
+  patch: RoutingUpdatePatch,
+  current: SlotOverrideInputs,
+): boolean {
+  const source = routingUpdateOverrideSource(patch.source);
+  return patch.updates.every(({ slot, target }) => {
+    const pin = resolveSlotPin(slot, current);
+    if (!target || !pin) return !target && !pin;
+    const routes = current.slotRouteOverrides;
+    const note = routes && Object.hasOwn(routes, slot) ? routes[slot]?.note : null;
+    return (
+      pin.profile.engine === target.engine &&
+      pin.profile.model === (target.model ?? null) &&
+      pin.profile.effort === (target.effort ?? null) &&
+      pin.onUnavailable === (target.onUnavailable ?? "fallback") &&
+      pin.source === source &&
+      (note ?? null) === (target.note ?? null)
+    );
+  });
 }
 
 function stablePrioritizeEngine(
@@ -1083,8 +1232,8 @@ export function advertisedModelsFromCatalog(catalog: ModelCatalog): AdvertisedMo
 }
 
 /** 一覧が未取得または空なら判定せず通す。起動直後の誤ったブロックを避けるため。 */
-function isModelAdvertised(
-  profile: ExecutionProfile,
+export function isModelAdvertised(
+  profile: Pick<ExecutionProfile, "engine" | "model">,
   advertisedModels: AdvertisedModels | undefined,
 ): boolean {
   if (profile.model === null) return true;
