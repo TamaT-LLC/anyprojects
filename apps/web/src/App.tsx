@@ -2626,6 +2626,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               visible={panels.right()}
               onClose={panels.close}
               onOpenUsage={openUsagePopover}
+              antigravityMcp={wsClient.antigravityMcp}
               engineAuth={store.state.engineUsage?.auth}
               activity={activity()}
               onSelectArena={handleSelectArena}

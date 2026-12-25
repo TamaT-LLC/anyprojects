@@ -72,6 +72,7 @@ import { runGuide } from "./review-guide/runner.js";
 import { ReviewGuideService } from "./review-guide/service.js";
 import { ReviewGuideStore } from "./review-guide/store.js";
 import { AdapterBinaryUpdater, type UpdaterOptions } from "./runtime/adapter-binary-updater.js";
+import { AntigravityMcpProfileService } from "./runtime/antigravity-mcp-profile.js";
 import { CaffeinateService } from "./runtime/caffeinate.js";
 import { createCommandCatalog, withSessionCommands } from "./runtime/command-catalog.js";
 import { CommandQueue } from "./runtime/command-queue.js";
@@ -694,7 +695,9 @@ export async function startAnyProjectsServer(
               job,
             ),
         });
+        const antigravityMcp = new AntigravityMcpProfileService(dataDir);
         const wsGateway = new WsGateway({
+          antigravityMcp,
           reviewGuides,
           dataDir,
           getEngineUsageSnapshot: () => authSnapshot(engineUsageService.getSnapshot()),
@@ -1029,6 +1032,7 @@ export async function startAnyProjectsServer(
           wsGateway.setPrivilegedCommandService(privilegedCommands);
         }
         const sessionManager: SessionManager = new SessionManager({
+          antigravityMcp,
           ...resolverOptions,
           mainDb,
           journalDb,

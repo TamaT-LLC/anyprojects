@@ -1,0 +1,229 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  type AntigravityMcpProfileStatus,
+  type AntigravityMcpSourceServer,
+  type AntigravityMcpUpdate,
+  isMcpProfileName,
+} from "@anyprojects/contracts";
+import { ensurePrivateDir } from "../security/private-dir.js";
+
+interface State extends Omit<AntigravityMcpUpdate, "action"> {
+  readonly version: 1;
+  readonly lastGeneratedSha256?: string;
+}
+const initial: State = { version: 1, mode: "default_user", inheritedServerNames: [] };
+const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+const reserved = (name: string) => name.toLowerCase() === "anyprojects";
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function read(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4 * 1024 * 1024)
+    throw new Error("Unsafe MCP file");
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const current = fstatSync(fd);
+    if (current.ino !== stat.ino || current.dev !== stat.dev) throw new Error("Changed MCP file");
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+function write(path: string, data: string, validate?: () => void) {
+  const tmp = `${path}.${randomUUID()}`;
+  writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
+  try {
+    validate?.();
+    renameSync(tmp, path);
+  } catch (error) {
+    unlinkSync(tmp);
+    throw error;
+  }
+}
+function config(path: string, profile = false) {
+  try {
+    const bytes = read(path);
+    if (!bytes) return { kind: "missing" } as const;
+    if (!bytes.toString().trim()) return { kind: "empty_zero_bytes", size: bytes.length } as const;
+    const json: unknown = JSON.parse(bytes.toString());
+    if (profile)
+      return {
+        kind: "available" as const,
+        hash: digest(bytes),
+        entries: new Map<string, Record<string, unknown>>(),
+        servers: [],
+      };
+    if (!record(json) || !record(json.mcpServers)) return { kind: "invalid" } as const;
+    const entries = new Map<string, Record<string, unknown>>();
+    const servers: AntigravityMcpSourceServer[] = [];
+    for (const [name, item] of Object.entries(json.mcpServers)) {
+      if (!isMcpProfileName(name) || !record(item)) continue;
+      entries.set(name, item);
+      servers.push({
+        name,
+        transport:
+          typeof item.command === "string"
+            ? "stdio"
+            : typeof item.httpUrl === "string" || typeof item.serverUrl === "string"
+              ? "http"
+              : typeof item.url === "string"
+                ? "sse"
+                : "unknown",
+        ...(reserved(name) ? { reserved: true } : {}),
+        ...(item.disabled === true ? { disabled: true } : {}),
+      });
+    }
+    return { kind: "available", hash: digest(bytes), entries, servers } as const;
+  } catch {
+    return { kind: "invalid" } as const;
+  }
+}
+export class AntigravityMcpProfileService {
+  private readonly profile: string;
+  private readonly file: string;
+  private readonly metadata: string;
+  private readonly source: string;
+  private queue = Promise.resolve();
+  constructor(dataDir: string, home = homedir()) {
+    this.profile = resolve(dataDir, "antigravity-profile");
+    this.file = join(this.profile, "config", "mcp_config.json");
+    this.metadata = join(dataDir, "antigravity-mcp-state.json");
+    this.source = join(home, ".gemini", "config", "mcp_config.json");
+  }
+  private state(): State {
+    const bytes = read(this.metadata);
+    if (!bytes) return initial;
+    const raw: unknown = JSON.parse(bytes.toString());
+    if (
+      !record(raw) ||
+      raw.version !== 1 ||
+      (raw.mode !== "managed_profile" && raw.mode !== "default_user") ||
+      !Array.isArray(raw.inheritedServerNames) ||
+      !raw.inheritedServerNames.every((n) => isMcpProfileName(n) && !reserved(n))
+    )
+      throw new Error("Invalid MCP state");
+    return {
+      version: 1,
+      mode: raw.mode,
+      inheritedServerNames: raw.inheritedServerNames,
+      ...(typeof raw.lastGeneratedSha256 === "string"
+        ? { lastGeneratedSha256: raw.lastGeneratedSha256 }
+        : {}),
+    };
+  }
+  private serial<T>(fn: () => Promise<T>) {
+    const result = this.queue.then(fn);
+    this.queue = result.then(
+      () => {},
+      () => {},
+    );
+    return result.catch(() => {
+      throw new Error("MCP profile unavailable");
+    });
+  }
+  private async inspect(state: State) {
+    let safe = true;
+    try {
+      for (const dir of [this.profile, join(this.profile, "config")]) {
+        if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink())
+          throw new Error("Unsafe directory");
+        await ensurePrivateDir(dir);
+      }
+    } catch {
+      safe = false;
+    }
+    const target = safe ? config(this.file, true) : { kind: "invalid" as const };
+    const source = config(this.source);
+    const profileState =
+      target.kind === "available"
+        ? target.hash === state.lastGeneratedSha256
+          ? "managed"
+          : "custom"
+        : target.kind;
+    const status: AntigravityMcpProfileStatus = {
+      mode: state.mode,
+      inheritedServerNames: state.inheritedServerNames,
+      profileState,
+      sourceState: source.kind,
+      sourceServers: source.kind === "available" ? source.servers : [],
+      customConfigProtected: profileState === "custom" || profileState === "invalid",
+      canUnlink: state.mode === "managed_profile",
+    };
+    return { status, source, target, safe };
+  }
+  private checkTarget(state: State, allowWhitespace: boolean) {
+    for (const dir of [this.profile, join(this.profile, "config")]) {
+      if (!lstatSync(dir).isDirectory()) throw new Error("Unsafe directory");
+    }
+    const current = config(this.file, true);
+    if (
+      current.kind === "missing" ||
+      (current.kind === "empty_zero_bytes" && (allowWhitespace || current.size === 0)) ||
+      (current.kind === "available" && current.hash === state.lastGeneratedSha256)
+    )
+      return;
+    throw new Error("Changed profile");
+  }
+  request(update?: AntigravityMcpUpdate) {
+    return this.serial(async () => {
+      const state = this.state();
+      const { status, source, target } = await this.inspect(state);
+      if (!update) return status;
+      let next = initial;
+      if (update.action === "unlink" || update.mode === "default_user") {
+        if (
+          status.profileState === "managed" ||
+          (target.kind === "empty_zero_bytes" && target.size === 0)
+        ) {
+          this.checkTarget(state, false);
+          unlinkSync(this.file);
+        }
+      } else {
+        if (status.customConfigProtected) throw new Error("Protected profile");
+        const names = [...new Set(update.inheritedServerNames)].filter(
+          (name) =>
+            isMcpProfileName(name) &&
+            !reserved(name) &&
+            source.kind === "available" &&
+            source.entries.has(name),
+        );
+        next = { ...state, mode: "managed_profile", inheritedServerNames: names };
+      }
+      write(this.metadata, JSON.stringify(next));
+      return (await this.inspect(next)).status;
+    });
+  }
+  prepareAntigravityMcpProfileForSpawn() {
+    return this.serial(async () => {
+      const state = this.state();
+      if (state.mode === "default_user") return;
+      const { status, source, safe } = await this.inspect(state);
+      if (!safe || status.customConfigProtected) throw new Error("Protected profile");
+      const entries = source.kind === "available" ? source.entries : new Map<string, unknown>();
+      const names = state.inheritedServerNames.filter(
+        (name) => !reserved(name) && entries.has(name),
+      );
+      const data = JSON.stringify({
+        mcpServers: Object.fromEntries(names.map((name) => [name, entries.get(name)])),
+      });
+      write(this.file, data, () => this.checkTarget(state, true));
+      write(this.metadata, JSON.stringify({ ...state, lastGeneratedSha256: digest(data) }));
+      return { geminiDir: this.profile, materializedServerNames: names };
+    });
+  }
+}

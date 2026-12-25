@@ -1,5 +1,22 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  Missing: "Missing",
+  "Empty (0 bytes)": "Empty (0 bytes)",
+  "Managed by AnyProjects": "Managed by AnyProjects",
+  "Custom (protected)": "Custom (protected)",
+  Invalid: "Invalid",
+  "Could not access MCP settings.": "Could not access MCP settings.",
+  "Reads the connected host’s own configuration.": "Reads the connected host’s own configuration.",
+  "Antigravity profile": "Antigravity profile",
+  "Default user profile": "Default user profile",
+  "AnyProjects managed Antigravity profile": "AnyProjects managed Antigravity profile",
+  "Profile configuration": "Profile configuration",
+  "Protected configuration. AnyProjects will leave this file untouched.":
+    "Protected configuration. AnyProjects will leave this file untouched.",
+  "Reserved · Managed per session": "Reserved · Managed per session",
+  "Changes apply to new Antigravity sessions.": "Changes apply to new Antigravity sessions.",
+  "Save & Apply": "Save & Apply",
+  "Unlink / Revert": "Unlink / Revert",
   "Not started": "Not started",
   "Unknown outcome": "Unknown outcome",
   "This operation is not permitted.": "This operation is not permitted.",
@@ -2272,6 +2289,24 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  Missing: "ファイルなし",
+  "Empty (0 bytes)": "空（0 バイト）",
+  "Managed by AnyProjects": "AnyProjects が管理",
+  "Custom (protected)": "カスタム（保護中）",
+  Invalid: "無効",
+  "Could not access MCP settings.": "MCP 設定にアクセスできませんでした。",
+  "Reads the connected host’s own configuration.": "接続先ホスト自身の設定を読み込みます。",
+  "Antigravity profile": "Antigravity プロファイル",
+  "Default user profile": "既定のユーザープロファイル",
+  "AnyProjects managed Antigravity profile": "AnyProjects 管理の Antigravity プロファイル",
+  "Profile configuration": "プロファイル設定",
+  "Protected configuration. AnyProjects will leave this file untouched.":
+    "保護中のため、このファイルは変更も削除もしません。",
+  "Reserved · Managed per session": "予約済み・セッションごとに管理",
+  "Changes apply to new Antigravity sessions.":
+    "変更は新しい Antigravity セッションから適用されます。",
+  "Save & Apply": "保存して適用",
+  "Unlink / Revert": "連携を解除して戻す",
   "Not started": "未実行",
   "Unknown outcome": "不明",
   "This operation is not permitted.": "この操作は許可されていません。",

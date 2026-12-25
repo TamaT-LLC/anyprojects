@@ -35,6 +35,7 @@ import { getUpdateBridge } from "../desktop-bridge.js";
 import { manualUpdateGuidance, updateErrorText } from "../desktop-update.js";
 import { t as tr } from "../i18n/index.js";
 import type { ConnectionStatus } from "../ws-client.js";
+import { AntigravityMcpPanel } from "./AntigravityMcpPanel.js";
 import { EngineAuthBadge } from "./EngineAuth.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
@@ -925,6 +926,9 @@ export function SettingsTelemetrySections(props: {
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly circuitNowMs?: number | undefined;
   readonly onReconnect: () => void;
+  readonly antigravityMcp?:
+    | import("../ws-client.js").WorkspaceWsClient["antigravityMcp"]
+    | undefined;
   readonly engineAuth?: EngineUsageSnapshot["auth"];
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
 }) {
@@ -950,6 +954,9 @@ export function SettingsTelemetrySections(props: {
 
   return (
     <>
+      <Show keyed when={props.antigravityMcp?.allowed() && props.antigravityMcp}>
+        {(api) => <AntigravityMcpPanel api={api} />}
+      </Show>
       <Show when={!!props.desktopUpdate?.bootVersion && props.desktopUpdate}>
         {(update) => (
           <section

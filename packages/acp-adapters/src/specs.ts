@@ -8,6 +8,7 @@ import { resolveWindowsCommand } from "./windows-command.js";
 export { resolveWindowsCommand };
 
 export interface EngineSpawnOptions {
+  readonly geminiDir?: string;
   readonly model?: string;
   readonly effort?: string;
   readonly additionalDirs?: readonly string[];
@@ -68,7 +69,8 @@ export function buildUnresolvedEngineSpawnSpec(
         args: EMPTY_ARGS,
       };
     case "antigravity": {
-      if (!options?.additionalDirs || options.additionalDirs.length === 0) {
+      const profile = options?.geminiDir;
+      if (!profile?.trim() && !options?.additionalDirs?.length) {
         return {
           engine: "antigravity",
           command: "agy",
@@ -76,7 +78,8 @@ export function buildUnresolvedEngineSpawnSpec(
         };
       }
       const args: string[] = ["acp", "--stdio", "--process-per-session"];
-      for (const rawDir of options.additionalDirs) {
+      if (profile?.trim()) args.push("--gemini-dir", profile);
+      for (const rawDir of options?.additionalDirs ?? []) {
         const dir = normalizeNonEmpty(rawDir);
         if (dir) {
           args.push("--add-dir", dir);

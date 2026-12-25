@@ -441,6 +441,7 @@ export const DEFAULT_MAX_IDLE_SESSIONS = 2;
 export const DEFAULT_DB_MAINTENANCE_INTERVAL_MS = 15 * 60_000;
 
 export interface SessionManagerOptions {
+  readonly antigravityMcp?: import("./antigravity-mcp-profile.js").AntigravityMcpProfileService;
   readonly binaryResolver?: EngineBinaryResolver;
   readonly mainDb: MainDb;
   readonly journalDb: JournalDb;
@@ -1311,6 +1312,9 @@ export class SessionManager {
   private readonly contractReinjectInterval: number;
   private readonly maxDigestChars: number | undefined;
   private readonly shimPath: string | undefined;
+  private readonly antigravityMcp:
+    | import("./antigravity-mcp-profile.js").AntigravityMcpProfileService
+    | undefined;
   private readonly engineSpecs: Partial<Record<EngineId, EngineSpawnSpec>>;
   private readonly engineSpecFactory:
     | ((engine: EngineId, spawnOptions: EngineSpawnOptions) => EngineSpawnSpec | undefined)
@@ -1397,6 +1401,7 @@ export class SessionManager {
   private abortedForCrashTest = false;
 
   constructor(options: SessionManagerOptions) {
+    this.antigravityMcp = options.antigravityMcp;
     this.workerIdleSessionTtlMs =
       options.workerIdleSessionTtlMs ?? DEFAULT_WORKER_IDLE_SESSION_TTL_MS;
     this.interactiveIdleSessionTtlMs =
@@ -6964,7 +6969,12 @@ export class SessionManager {
       latestDbSession.engine === engine &&
       latestDbSession.acpSessionId !== null;
 
+    const profile =
+      engine === "antigravity"
+        ? await this.antigravityMcp?.prepareAntigravityMcpProfileForSpawn()
+        : undefined;
     const spawnOptions: EngineSpawnOptions = {
+      ...(profile ? { geminiDir: profile.geminiDir } : {}),
       ...(desiredModel ? { model: desiredModel } : {}),
       ...(desiredEffort ? { effort: desiredEffort } : {}),
     };
@@ -7021,6 +7031,12 @@ export class SessionManager {
         ];
       }
 
+      if (profile)
+        mcpServers = mcpServers?.filter(
+          (server) =>
+            server.name === ANYPROJECTS_MCP_SERVER_NAME ||
+            !profile.materializedServerNames.includes(server.name),
+        );
       const clientCapabilities = shouldAdvertiseFormElicitation(thread)
         ? { elicitation: { form: {} } }
         : {};

@@ -356,6 +356,7 @@ export type VerificationReply =
       readonly error?: string;
     };
 export type ServerFrame =
+  | import("./antigravity-mcp.js").AntigravityMcpResponse
   | PrivilegedResultFrame
   | PrivilegedSessionFrame
   | import("./surface.js").SurfaceDraftReply
@@ -527,6 +528,7 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | import("./antigravity-mcp.js").AntigravityMcpRequest
   | PrivilegedRequestFrame
   | import("./surface.js").SurfaceDraftRequest
   | import("./review-guide.js").ReviewGuideRequest
