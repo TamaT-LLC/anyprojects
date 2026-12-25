@@ -111,7 +111,7 @@ async function startMockUdsServer(
             capabilities: { tools: {} },
             serverInfo: {
               name: ANYPROJECTS_MCP_SERVER_NAME,
-              version: "0.3.1",
+              version: "0.3.2",
             },
             instructions: getServerInstructionsForRole(principal.role),
           },
