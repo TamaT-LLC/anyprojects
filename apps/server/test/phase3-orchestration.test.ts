@@ -510,13 +510,27 @@ afterEach(async () => {
 });
 
 describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
-  it("runs unlimited inbox turns and resumes paused projects when limits relax", () => {
+  it("runs unlimited inbox turns and resumes paused projects when limits relax", ({
+    onTestFinished,
+  }) => {
+    const db = new MainDb(":memory:");
+    onTestFinished(() => db.close());
+    const sink = new EventSink(db);
     let state = createEmptyOrchestratorState();
     let seq = 0;
     const run = (cmd: Parameters<typeof decide>[1]) => {
-      const result = decide(state, cmd, makeCtx(String(++seq), seq));
+      const ctx = makeCtx(String(++seq), seq);
+      const result = decide(state, cmd, ctx);
+      const { ops } = sink.commit({
+        commandId: ctx.commandId,
+        commandType: cmd.type,
+        projectId: cmd.projectId,
+        events: result.events,
+        outboxEffects: result.outboxEffects,
+        now: seq,
+      });
       state = result.nextState;
-      return result.events.map((e) => e.eventType);
+      return { ops, types: result.events.map((e) => e.eventType) };
     };
     const projectId = "p1";
     run({
@@ -546,16 +560,29 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
       });
       run({ ...ids, type: "DispatchTurn", engineSessionId: null });
       run({ ...ids, type: "StartTurnStreaming" });
-      return run({ ...ids, type: "CompleteTurn" });
+      return run({ ...ids, type: "CompleteTurn" }).types;
     };
     for (let i = 0; i < 8; i++) expect(turn()).not.toContain("AutonomousLoopPaused");
     expect(state.autonomousTurnsSinceUserByProject[projectId]).toBe(8);
+    const tightened = setLimit(3);
+    expect(tightened.types).toContain("AutonomousLoopPaused");
+    expect(tightened.ops).toContainEqual(
+      expect.objectContaining({
+        op: "autonomous.changed",
+        paused: true,
+        consecutiveTurns: 8,
+        maxAutonomousTurns: 3,
+      }),
+    );
+    expect(state.autonomousPausedByProject[projectId]).toBe(true);
+    expect(db.readWorkspaceSnapshot(projectId).state.autonomousPaused).toBe(true);
+    expect(db.readOrchestratorState().autonomousPausedByProject[projectId]).toBe(true);
     for (const limit of [0, 3]) {
       run({ type: "ResumeAutonomousLoop", projectId });
       setLimit(2);
       turn();
       expect(turn()).toContain("AutonomousLoopPaused");
-      expect(setLimit(limit)).toContain("AutonomousLoopResumed");
+      expect(setLimit(limit).types).toContain("AutonomousLoopResumed");
       expect(state.autonomousPausedByProject[projectId]).toBe(false);
       expect(state.autonomousTurnsSinceUserByProject[projectId]).toBe(0);
       turn();
@@ -1023,7 +1050,33 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
       expect(state.projects["p1"]?.maxAutonomousTurns).toBe(0);
       expect(state.projects["p2"]?.maxAutonomousTurns).toBe(12);
       expect(state.autonomousPausedByProject["p1"]).toBe(false);
-      upgraded.writer.exec("UPDATE projects SET max_autonomous_turns=20 WHERE id='p1'");
+      const sink = new EventSink(upgraded);
+      let live = state;
+      for (const limit of [6, 20]) {
+        const commandId = `reset-${limit}`;
+        const cmd = {
+          type: "UpdateProjectSettings",
+          projectId: "p1",
+          maxAutonomousTurns: limit,
+        } as const;
+        const result = decide(live, cmd, makeCtx(commandId, 300 + limit));
+        sink.commit({
+          commandId,
+          commandType: cmd.type,
+          projectId: "p1",
+          events: result.events,
+          outboxEffects: result.outboxEffects,
+          now: 300 + limit,
+        });
+        live = result.nextState;
+        expect(live.autonomousPausedByProject["p1"]).toBe(limit === 6);
+        const restored = upgraded.readOrchestratorState();
+        expect(restored.autonomousPausedByProject["p1"]).toBe(live.autonomousPausedByProject["p1"]);
+        expect(restored.autonomousTurnsSinceUserByProject["p1"]).toBe(
+          live.autonomousTurnsSinceUserByProject["p1"],
+        );
+        expect(upgraded.readWorkspaceSnapshot("p1").state.autonomousPaused).toBe(limit === 6);
+      }
       upgraded.writer.exec("UPDATE projects SET max_autonomous_turns=6 WHERE id='p2'");
     } finally {
       upgraded.close();
@@ -1928,6 +1981,14 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     old.mainDb.writer.pragma("user_version = 20");
     await old.shutdown();
     activeServers.pop();
+    // ロック取得前に DB 移行だけが確定し、リスナー起動前に終了した場合。
+    const aborted = new MainDb(join(dir, "data", "main.db"));
+    try {
+      expect(aborted.writer.pragma("user_version", { simple: true })).toBe(21);
+      expect(aborted.listPendingV21Wakeups()).toEqual([projectId]);
+    } finally {
+      aborted.close();
+    }
     const upgraded = await start();
     expect(upgraded.commandQueue.getState().projects[projectId]?.maxAutonomousTurns).toBe(0);
     await vi.waitFor(
@@ -1941,6 +2002,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     );
     expect(upgraded.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(false);
     expect(upgraded.mainDb.listTurnsForThread(threadId)).toHaveLength(7);
+    expect(upgraded.mainDb.listPendingV21Wakeups()).toEqual([]);
     // 通常の再起動では未配信の自律通知を起動しない。
     upgraded.inboxScheduler.close();
     await upgraded.commandQueue.enqueue({

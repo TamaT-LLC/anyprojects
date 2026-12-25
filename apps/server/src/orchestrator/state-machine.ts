@@ -13360,28 +13360,41 @@ export function decide(
         createdAt: ctx.now,
         payload: { project: updatedProject },
       });
-      if (
-        updatedProject.maxAutonomousTurns !== project.maxAutonomousTurns &&
-        state.autonomousPausedByProject[project.id] &&
-        (!isAutonomousTurnLimitEnabled(updatedProject.maxAutonomousTurns) ||
-          updatedProject.maxAutonomousTurns >
-            (state.autonomousTurnsSinceUserByProject[project.id] ?? 0))
-      ) {
-        events.push({
+      const limit = updatedProject.maxAutonomousTurns;
+      const consecutive = state.autonomousTurnsSinceUserByProject[project.id] ?? 0;
+      const paused = state.autonomousPausedByProject[project.id] ?? false;
+      const shouldPause = isAutonomousTurnLimitEnabled(limit) && consecutive >= limit;
+      if (limit !== project.maxAutonomousTurns && shouldPause !== paused) {
+        const transition = {
           eventId: ctx.nextId(),
-          projectId: command.projectId,
+          projectId: project.id,
           repoId: null,
           aggregateKind: "project",
-          aggregateId: command.projectId,
-          eventType: "AutonomousLoopResumed",
+          aggregateId: project.id,
           eventVersion: 1,
           commandId: ctx.commandId,
           createdAt: ctx.now,
-          payload: {
-            threadId: null,
-            consecutiveTurns: 0,
-          },
-        });
+        } as const;
+        if (shouldPause) {
+          const coord = findPrimaryCoordinatorThread(state, project.id);
+          if (!coord) throw new OrchestratorError("INVALID_STATE", "Coordinator not found");
+          events.push({
+            ...transition,
+            eventType: "AutonomousLoopPaused",
+            payload: {
+              threadId: coord.id,
+              consecutiveTurns: consecutive,
+              maxAutonomousTurns: limit,
+              reason: `Reached max autonomous turns limit (${consecutive}/${limit})`,
+            },
+          });
+        } else {
+          events.push({
+            ...transition,
+            eventType: "AutonomousLoopResumed",
+            payload: { threadId: null, consecutiveTurns: 0 },
+          });
+        }
       }
       let settingsState = applyEventsToState(state, events);
       if (updatedProject.maxConcurrentWorkers > project.maxConcurrentWorkers) {

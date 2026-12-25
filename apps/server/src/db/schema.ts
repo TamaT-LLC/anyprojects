@@ -434,6 +434,10 @@ CREATE TABLE IF NOT EXISTS projects (
   ${LIBRARY_COLUMNS_SQL}
 );
 
+CREATE TABLE IF NOT EXISTS pending_v21_wakeups (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS project_repositories (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),

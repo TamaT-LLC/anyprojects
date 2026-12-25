@@ -1358,7 +1358,6 @@ const DEVICE_TOKEN_ACTIVE_CACHE_TTL_MS = 5_000;
 const MAX_DEVICE_TOKEN_ACTIVE_CACHE_ENTRIES = 256;
 
 export class MainDb {
-  readonly projectsUnpausedByV21: readonly string[];
   readonly writer: Database.Database;
   readonly reader: Database.Database;
   readonly hasDedicatedReader: boolean;
@@ -1452,14 +1451,16 @@ export class MainDb {
     this.writer.pragma("temp_store = MEMORY");
     this.writer.pragma("cache_size = -8000");
 
-    let unpaused: string[] = [];
     const currentSchemaVersion = Number(this.writer.pragma("user_version", { simple: true }) ?? 0);
     const hasRequiredSchema =
       currentSchemaVersion >= MAIN_DB_SCHEMA_VERSION &&
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 80;
+      ) === 80 &&
+      this.writer
+        .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
+        .get() !== undefined;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1591,16 +1592,15 @@ export class MainDb {
           ["route_hint_key_hex", "TEXT"],
         ]);
         if (currentSchemaVersion < 21) {
-          // 上限の移行対象のうち、最後の停止後に再開していないものだけを今回の起動に渡す。
-          unpaused = this.writer
-            .prepare(`
+          // 起動ロック取得前に移行が確定しても、未配送の再評価対象を次回に引き継ぐ。
+          this.writer.exec(`
+            INSERT INTO pending_v21_wakeups(project_id)
             SELECT p.id FROM projects p WHERE p.max_autonomous_turns = 6
             AND (SELECT event_type FROM event_log
                  WHERE project_id = p.id AND event_type IN ('AutonomousLoopPaused','AutonomousLoopResumed')
                  ORDER BY seq DESC LIMIT 1) = 'AutonomousLoopPaused'
-          `)
-            .pluck()
-            .all() as string[];
+            ON CONFLICT(project_id) DO NOTHING
+          `);
           this.writer.exec(
             "UPDATE projects SET max_autonomous_turns = 0 WHERE max_autonomous_turns = 6",
           );
@@ -1610,7 +1610,6 @@ export class MainDb {
       })();
     }
 
-    this.projectsUnpausedByV21 = unpaused;
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
       this.reader.pragma("busy_timeout = 5000");
@@ -5024,6 +5023,18 @@ export class MainDb {
     return rows.map((row) => `- [${row.kind}] ref=${row.ref_id} (rev=${row.ref_rev})`);
   }
 
+  listPendingV21Wakeups(): string[] {
+    return this.prepareRead("SELECT project_id FROM pending_v21_wakeups").pluck().all() as string[];
+  }
+
+  // タイマー予約だけでは消費しない。配送と同じトランザクションで最後の起動通知を確認する。
+  clearV21WakeupIfDrained(projectId: string): void {
+    this.prepareWrite(`DELETE FROM pending_v21_wakeups WHERE project_id = ?
+      AND NOT EXISTS (SELECT 1 FROM threads t JOIN coordinator_inbox i ON i.thread_id = t.id
+        WHERE t.project_id = pending_v21_wakeups.project_id AND t.role = 'coordinator'
+          AND i.status = 'pending' AND i.wakes = 1)`).run(projectId);
+  }
+
   readAutonomousStateMap(projectId?: string): {
     readonly turnsByProject: Record<string, number>;
     readonly pausedByProject: Record<string, boolean>;
@@ -5215,6 +5226,14 @@ export class MainDb {
         }
         const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
         if (turn?.threadId && activeCoordThreads.has(turn.threadId)) {
+          // 移行前の停止後に新しい発話・自律実行が始まった場合、古い停止を復元しない。
+          if (
+            turn.triggerKind === "user" ||
+            turn.triggerKind === "inbox" ||
+            turn.triggerKind === "subscription"
+          ) {
+            pausedByProject[row.project_id] = false;
+          }
           if (turn.triggerKind === "user") {
             turnsByProject[row.project_id] = 0;
           } else if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {

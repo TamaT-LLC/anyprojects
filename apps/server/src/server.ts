@@ -1296,7 +1296,11 @@ export async function startAnyProjectsServer(
         }
 
         // 移行で停止が解除された場合も、新しい通知を待たずに未配信分を再評価する。
-        if (!safeMode.active) inboxScheduler.resumeMigratedInboxes(mainDb.projectsUnpausedByV21);
+        if (!safeMode.active) {
+          const pending = mainDb.listPendingV21Wakeups();
+          inboxScheduler.resumeMigratedInboxes(pending);
+          eventSink.trackEvaluatedV21Wakeups(pending);
+        }
 
         // Start wall-clock reminder evaluation and subscription runner immediately on boot
         reminderScheduler.start();
