@@ -102,7 +102,7 @@ Coordinator prompts and `list_workers` expose IDs, paths, primary flags and base
 
 | Tool | Main arguments | Behavior and result |
 | :--- | :--- | :--- |
-| `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch?, repoId?, workspace? }` | Deduplicate by request including target, launch or enqueue and return `workerThreadId`, `taskId`, `repoId` and `status`. Await human approval for `untrusted`. |
+| `spawn_worker` | `{ taskTitle, prompt, role?, workClass?, workClassReason?, targetPaths?, profile?, reviewOf?, retryOf?, baseBranch?, repoId?, workspace? }` | Deduplicate by request including target, launch or enqueue and return `workerThreadId`, `taskId`, `repoId` and `status`. Await human approval for `untrusted`. |
 | `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId? }` | Compare from one base in one selected repository. Await human approval for `untrusted`. |
 | `list_workers` | `{ statusFilter? }` | Return connections and each Worker's target, status, `revision`, latest progress summary and conflict flag. |
 | `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | Return Worker target and results including registered `MediaArtifact` metadata summaries without binaries. Fetch diffs only when the repository is connected. |

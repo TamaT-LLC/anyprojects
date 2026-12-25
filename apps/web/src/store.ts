@@ -636,11 +636,18 @@ function cloneDecisionsRecord(
 }
 
 function cloneProject(project: Project): Project {
-  const { slotProfileOverrides, ...rest } = project;
+  const { slotProfileOverrides, slotRouteOverrides, ...rest } = project;
   return {
     ...rest,
     ...(slotProfileOverrides !== undefined
       ? { slotProfileOverrides: { ...slotProfileOverrides } }
+      : {}),
+    ...(slotRouteOverrides !== undefined
+      ? {
+          slotRouteOverrides: Object.fromEntries(
+            Object.entries(slotRouteOverrides).map(([slot, route]) => [slot, { ...route }]),
+          ),
+        }
       : {}),
   };
 }

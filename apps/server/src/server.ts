@@ -1016,6 +1016,14 @@ export async function startAnyProjectsServer(
           getState: () => commandQueue.getState(),
         });
 
+        const installedEngines =
+          options.installedEngines ?? createCachedInstalledEnginesDetector(options, binaryResolver);
+        const advertisedModels = () => catalog.getCachedAdvertisedModels();
+        commandQueue.setRoutingAvailabilityProvider(() => ({
+          installedEngines: installedEngines(),
+          advertisedModels: advertisedModels(),
+        }));
+
         let udsMcpServer: UdsMcpServer | null = null;
         if (mcpSockPath !== null) {
           udsMcpServer = new UdsMcpServer({
@@ -1025,9 +1033,8 @@ export async function startAnyProjectsServer(
             gitWorktree,
             mediaCasStore,
             canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
-            installedEngines:
-              options.installedEngines ??
-              createCachedInstalledEnginesDetector(options, binaryResolver),
+            installedEngines,
+            advertisedModels,
             getHealth: () => ({
               ok: true,
               epoch,

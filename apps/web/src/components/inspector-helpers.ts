@@ -12,9 +12,13 @@ import {
   type PermissionMode,
   type Project,
   type RemoteAuthContext,
+  type RouteSkipReason,
   type RoutingPreset,
   type RoutingSlot,
+  type RoutingSlotPreview,
   resolveEffectivePermissionMode,
+  type SkippedRouteCandidate,
+  type SlotRouteOverridesPatch,
   type Thread,
   type VerificationCommandSpec,
 } from "@anyprojects/contracts";
@@ -322,6 +326,54 @@ export const permissionModeDescriptions: Record<PermissionMode, string> = {
   },
 };
 
+export function formatRouteSkipReason(reason: RouteSkipReason): string {
+  switch (reason) {
+    case "not_installed":
+      return tr("not_installed");
+    case "unauthenticated":
+      return tr("unauthenticated");
+    case "breaker_open":
+      return tr("breaker_open");
+    case "model_not_advertised":
+      return tr("model_not_advertised");
+    case "separation_conflict":
+      return tr("separation_conflict");
+  }
+}
+
+/** contracts が返す英語の選択理由を、表示中の言語へ置き換える。 */
+export function formatRoutingSelectionReason(
+  preview: Pick<RoutingSlotPreview, "selectionReason" | "skipped">,
+): string {
+  switch (preview.selectionReason) {
+    case "No eligible candidate available":
+      return tr("No eligible candidate available");
+    case "Pinned slot route":
+      return tr("Pinned slot route");
+    case "Approved slot override":
+      return tr("Approved slot override");
+    case "Default worker preference":
+      return tr("Default worker preference");
+    case "Preset default":
+      return tr("Preset default");
+    case "Preset default · independent family enforced at spawn":
+      return tr("Preset default · independent family enforced at spawn");
+    case "Preset default · independent review optional":
+      return tr("Preset default · independent review optional");
+  }
+  const first = preview.skipped[0];
+  return first && preview.selectionReason.startsWith("Fallback (")
+    ? tr("Fallback ({p0}: {p1})", { p0: first.engine, p1: formatRouteSkipReason(first.reason) })
+    : preview.selectionReason;
+}
+
+export function formatSkippedRouteCandidate(
+  skipped: Pick<SkippedRouteCandidate, "engine" | "model" | "reason">,
+): string {
+  const name = skipped.model ? `${skipped.engine} · ${skipped.model}` : skipped.engine;
+  return `${name} (${formatRouteSkipReason(skipped.reason)})`;
+}
+
 export interface ProjectSettingsUpdateInput {
   readonly maxAutonomousTurns?: number;
   readonly permissionMode?: PermissionMode;
@@ -330,6 +382,7 @@ export interface ProjectSettingsUpdateInput {
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
   readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
+  readonly slotRouteOverrides?: SlotRouteOverridesPatch;
   readonly autoRepairEnabled?: boolean;
   readonly maxRepairAttempts?: MaxRepairAttempts;
   readonly targetProjectId?: string | undefined;

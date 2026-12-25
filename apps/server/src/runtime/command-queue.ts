@@ -11,6 +11,7 @@ import type {
   PrivilegedCommandSummary,
   ProjectionOp,
   ProjectRepository,
+  RoutingAvailability,
   TaskItem,
   Thread,
   ToolFailureAttribution,
@@ -699,6 +700,9 @@ export function normalizeClientCommand(
         ...(payload.slotProfileOverrides !== undefined
           ? { slotProfileOverrides: payload.slotProfileOverrides }
           : {}),
+        ...(payload.slotRouteOverrides !== undefined
+          ? { slotRouteOverrides: payload.slotRouteOverrides }
+          : {}),
         ...(payload.autoRepairEnabled !== undefined
           ? { autoRepairEnabled: payload.autoRepairEnabled }
           : {}),
@@ -908,6 +912,21 @@ export class CommandQueue {
       default:
         return undefined;
     }
+  }
+
+  private routingAvailabilityProvider: (() => RoutingAvailability) | undefined;
+  /** 計画ノードはさまざまなコマンドから起動されるため、計画を持つ Project だけに渡す。 */
+  private routingAvailabilityFor(command: Command): RoutingAvailability | undefined {
+    if (!this.routingAvailabilityProvider) return undefined;
+    const projectId = "projectId" in command ? command.projectId : undefined;
+    for (const plan of Object.values(this.state.executionPlans)) {
+      if (!projectId || plan.projectId === projectId) return this.routingAvailabilityProvider();
+    }
+    return undefined;
+  }
+
+  setRoutingAvailabilityProvider(provider: (() => RoutingAvailability) | undefined): void {
+    this.routingAvailabilityProvider = provider;
   }
 
   setToolDenialsProvider(provider: ToolDenialsProvider | undefined): void {
@@ -2153,6 +2172,7 @@ export class CommandQueue {
           nextId: this.nextId,
           surface: this.surfaceFor(decisionCommand),
           toolDenials: this.toolDenialsFor(decisionCommand),
+          routingAvailability: this.routingAvailabilityFor(decisionCommand),
         });
         const commitRes = this.commitDecisionWithHooks(
           commandId,
@@ -2344,6 +2364,7 @@ export class CommandQueue {
       const decision = decide(this.state, this.validatePrompt(decisionCommand), {
         surface: this.surfaceFor(decisionCommand),
         toolDenials: this.toolDenialsFor(decisionCommand),
+        routingAvailability: this.routingAvailabilityFor(decisionCommand),
         now: ts,
         commandId,
         nextId: this.nextId,

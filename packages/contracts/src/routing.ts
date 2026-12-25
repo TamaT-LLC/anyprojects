@@ -1,5 +1,5 @@
 import type { CircuitBreakerState, EngineCircuitStatus } from "./domain.js";
-import type { EngineId } from "./engines.js";
+import { ALL_ENGINE_IDS, type EngineId, type ModelCatalog } from "./engines.js";
 
 export type ModelFamily = "anthropic" | "openai" | "google" | "xai";
 
@@ -28,6 +28,49 @@ export interface ExecutionProfile {
   readonly family: ModelFamily;
 }
 
+/** スロット固定の由来。`user` は手動設定、残りは人間が承認した提案。 */
+export type SlotOverrideSource = "user" | "recommendation" | "research";
+
+/** 固定したモデルを使えないとき、プリセットへ切り替えるか（`fallback`）、起動を止めるか（`strict`）。 */
+export type SlotOverrideUnavailablePolicy = "fallback" | "strict";
+
+export interface SlotRouteOverride {
+  /** 組み込みプロファイルと `(engine, model, effort)` が一致するときだけ保持する。 */
+  readonly profileId?: string | null;
+  readonly engine: EngineId;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly source: SlotOverrideSource;
+  /** 省略時は `"fallback"`。 */
+  readonly onUnavailable?: SlotOverrideUnavailablePolicy;
+  readonly note?: string | null;
+  readonly updatedAt: number;
+}
+
+export interface SlotRouteOverrideInput
+  extends Omit<SlotRouteOverride, "source" | "updatedAt" | "model" | "effort"> {
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  /** 省略時は `"user"`。 */
+  readonly source?: SlotOverrideSource;
+  readonly updatedAt?: number;
+}
+
+export type SlotRouteOverrides = Readonly<Partial<Record<RoutingSlot, SlotRouteOverride>>>;
+export type SlotProfileOverrides = Readonly<Partial<Record<RoutingSlot, string>>>;
+export type SlotRouteOverridesPatch = Readonly<
+  Partial<Record<RoutingSlot, SlotRouteOverrideInput | null>>
+>;
+
+/** エンジンが提示したモデル ID。未取得・取得失敗のエンジンは含めない。 */
+export type AdvertisedModels = Readonly<Partial<Record<EngineId, readonly string[]>>>;
+
+/** 純粋関数へ渡す、実行環境の時点情報。 */
+export interface RoutingAvailability {
+  readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
+  readonly advertisedModels?: AdvertisedModels;
+}
+
 export interface RoutingPolicy {
   readonly version: 1;
   readonly preset: RoutingPreset;
@@ -42,6 +85,7 @@ export interface SkippedRouteCandidate {
   readonly profileId: string;
   readonly engine: EngineId;
   readonly family: ModelFamily;
+  readonly model?: string;
   readonly reason: RouteSkipReason;
   readonly retryAt?: number | null;
 }
@@ -73,6 +117,14 @@ export interface RoutingSlotPreview {
   readonly selectionReason: string;
   readonly prioritizedDefaultWorker: boolean;
   readonly skipped: readonly SkippedRouteCandidate[];
+  /** このスロットに有効な固定設定。プリセット任せのときは `null`。 */
+  readonly pinned: RoutingSlotPin | null;
+}
+
+export interface RoutingSlotPin {
+  readonly profile: ExecutionProfile;
+  readonly source: SlotOverrideSource;
+  readonly onUnavailable: SlotOverrideUnavailablePolicy;
 }
 
 export interface RetryLineageInfo {
@@ -93,7 +145,10 @@ export interface ResolveWorkerRouteInput {
   readonly preset?: RoutingPreset;
   readonly defaultWorkerEngine: EngineId;
   readonly requireIndependentReview?: boolean;
-  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
+  /** 旧形式。同じスロットの `slotRouteOverrides` があればそちらを優先する。 */
+  readonly slotProfileOverrides?: SlotProfileOverrides;
+  readonly slotRouteOverrides?: SlotRouteOverrides;
+  readonly advertisedModels?: AdvertisedModels;
   readonly highRiskGlobs?: readonly string[];
   readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
@@ -153,6 +208,21 @@ export const ALL_ROUTING_SLOTS: readonly RoutingSlot[] = [
   "review",
   "explore",
 ] as const;
+
+export const ALL_SLOT_OVERRIDE_SOURCES: readonly SlotOverrideSource[] = [
+  "user",
+  "recommendation",
+  "research",
+] as const;
+
+export const ALL_SLOT_OVERRIDE_UNAVAILABLE_POLICIES: readonly SlotOverrideUnavailablePolicy[] = [
+  "fallback",
+  "strict",
+] as const;
+
+export const MAX_SLOT_OVERRIDE_MODEL_LENGTH = 128;
+export const MAX_SLOT_OVERRIDE_EFFORT_LENGTH = 32;
+export const MAX_SLOT_OVERRIDE_NOTE_LENGTH = 200;
 
 export const DEFAULT_HIGH_RISK_GLOBS: readonly string[] = Object.freeze([
   "**/migrations/**",
@@ -346,6 +416,210 @@ function getOwnProfile(
   return Object.hasOwn(profiles, profileId) ? profiles[profileId] : undefined;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const PROTOTYPE_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
+
+function findPrototypeKey(record: Readonly<Record<string, unknown>>): string | undefined {
+  return PROTOTYPE_KEYS.find((key) => Object.hasOwn(record, key));
+}
+
+function hasControlCharacter(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type SlotRouteOverrideParseResult =
+  | { readonly ok: true; readonly value: SlotRouteOverrideInput }
+  | { readonly ok: false; readonly error: string };
+
+/** 外部入力を検証し、既知のフィールドだけを前後の空白を除いて返す。 */
+export function parseSlotRouteOverrideInput(raw: unknown): SlotRouteOverrideParseResult {
+  if (!isPlainRecord(raw)) return { ok: false, error: "expected a plain object" };
+  const forbidden = findPrototypeKey(raw);
+  if (forbidden) return { ok: false, error: `forbidden key "${forbidden}"` };
+
+  const engine = raw["engine"];
+  if (typeof engine !== "string" || !(ALL_ENGINE_IDS as readonly string[]).includes(engine)) {
+    return { ok: false, error: "invalid engine" };
+  }
+  const texts: Partial<Record<"model" | "effort" | "note" | "profileId", string | null>> = {};
+  for (const [field, max] of [
+    ["model", MAX_SLOT_OVERRIDE_MODEL_LENGTH],
+    ["effort", MAX_SLOT_OVERRIDE_EFFORT_LENGTH],
+    ["note", MAX_SLOT_OVERRIDE_NOTE_LENGTH],
+    ["profileId", MAX_SLOT_OVERRIDE_MODEL_LENGTH],
+  ] as const) {
+    const value = raw[field];
+    if (value === undefined || value === null) {
+      texts[field] = null;
+      continue;
+    }
+    if (typeof value !== "string" || value.length > max || hasControlCharacter(value)) {
+      return { ok: false, error: `invalid ${field}` };
+    }
+    const trimmed = value.trim();
+    if (trimmed.length === 0 && field !== "note") return { ok: false, error: `invalid ${field}` };
+    texts[field] = trimmed || null;
+  }
+  // CLI 引数へ渡る値がオプションとして解釈されないようにする。
+  if (texts.model?.startsWith("-") || texts.effort?.startsWith("-")) {
+    return { ok: false, error: "model and effort must not start with a hyphen" };
+  }
+  if (texts.profileId && !getOwnProfile(BUILTIN_EXECUTION_PROFILES, texts.profileId)) {
+    return { ok: false, error: "unknown profileId" };
+  }
+  const source = raw["source"];
+  if (source !== undefined && !(ALL_SLOT_OVERRIDE_SOURCES as readonly unknown[]).includes(source)) {
+    return { ok: false, error: "invalid source" };
+  }
+  const onUnavailable = raw["onUnavailable"];
+  if (
+    onUnavailable !== undefined &&
+    !(ALL_SLOT_OVERRIDE_UNAVAILABLE_POLICIES as readonly unknown[]).includes(onUnavailable)
+  ) {
+    return { ok: false, error: "invalid onUnavailable" };
+  }
+  const updatedAt = raw["updatedAt"];
+  if (
+    updatedAt !== undefined &&
+    (typeof updatedAt !== "number" || !Number.isSafeInteger(updatedAt) || updatedAt < 0)
+  ) {
+    return { ok: false, error: "invalid updatedAt" };
+  }
+  return {
+    ok: true,
+    value: {
+      ...(texts.profileId ? { profileId: texts.profileId } : {}),
+      engine: engine as EngineId,
+      model: texts.model ?? null,
+      effort: texts.effort ?? null,
+      ...(source !== undefined ? { source: source as SlotOverrideSource } : {}),
+      ...(onUnavailable !== undefined
+        ? { onUnavailable: onUnavailable as SlotOverrideUnavailablePolicy }
+        : {}),
+      ...(texts.note ? { note: texts.note } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+    },
+  };
+}
+
+function matchingBuiltinProfile(
+  override: Pick<SlotRouteOverrideInput, "profileId" | "engine" | "model" | "effort">,
+): ExecutionProfile | undefined {
+  if (!override.profileId) return undefined;
+  const profile = getOwnProfile(BUILTIN_EXECUTION_PROFILES, override.profileId);
+  return profile &&
+    profile.engine === override.engine &&
+    profile.model === (override.model ?? null) &&
+    profile.effort === (override.effort ?? null)
+    ? profile
+    : undefined;
+}
+
+/** 検証済みの入力を保存形へ揃える。内容と合わない `profileId` は残さない。 */
+export function toSlotRouteOverride(input: SlotRouteOverrideInput, now: number): SlotRouteOverride {
+  return {
+    ...(matchingBuiltinProfile(input) ? { profileId: input.profileId ?? null } : {}),
+    engine: input.engine,
+    model: input.model ?? null,
+    effort: input.effort ?? null,
+    source: input.source ?? "user",
+    onUnavailable: input.onUnavailable ?? "fallback",
+    ...(input.note ? { note: input.note } : {}),
+    updatedAt: input.updatedAt ?? now,
+  };
+}
+
+/** 保存済みデータを読む。不正なスロットや項目は捨て、残りを使う。 */
+export function parseSlotRouteOverrides(raw: unknown): SlotRouteOverrides | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: Partial<Record<RoutingSlot, SlotRouteOverride>> = {};
+  for (const slot of ALL_ROUTING_SLOTS) {
+    if (!Object.hasOwn(raw, slot)) continue;
+    const parsed = parseSlotRouteOverrideInput(raw[slot]);
+    if (parsed.ok) out[slot] = toSlotRouteOverride(parsed.value, 0);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** 旧形式の `profileId` 指定を新形式へ変換する。未知のプロファイルは対象外。 */
+export function slotRouteOverridesFromProfiles(
+  overrides: Readonly<Partial<Record<RoutingSlot, string>>> | null | undefined,
+  source: SlotOverrideSource,
+  updatedAt: number,
+): SlotRouteOverrides | undefined {
+  if (!overrides) return undefined;
+  const out: Partial<Record<RoutingSlot, SlotRouteOverride>> = {};
+  for (const slot of ALL_ROUTING_SLOTS) {
+    const profileId = Object.hasOwn(overrides, slot) ? overrides[slot] : undefined;
+    const profile = profileId ? getOwnProfile(BUILTIN_EXECUTION_PROFILES, profileId) : undefined;
+    if (!profile) continue;
+    out[slot] = {
+      profileId: profile.id,
+      engine: profile.engine,
+      model: profile.model,
+      effort: profile.effort,
+      source,
+      onUnavailable: "fallback",
+      updatedAt,
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** 旧クライアント向けの `slotProfileOverrides`。組み込みと一致する固定だけを写す。 */
+export function mirroredSlotProfileId(override: SlotRouteOverride): string | null {
+  return matchingBuiltinProfile(override)?.id ?? null;
+}
+
+/** 固定設定から実行プロファイルを作る。family は入力を信用せず必ず導出する。 */
+export function slotOverrideProfile(override: SlotRouteOverride): ExecutionProfile {
+  return (
+    matchingBuiltinProfile(override) ?? {
+      id: `custom:${override.engine}:${override.model ?? "default"}:${override.effort ?? "default"}`,
+      engine: override.engine,
+      model: override.model,
+      effort: override.effort,
+      family: inferModelFamily(override.engine, override.model),
+    }
+  );
+}
+
+interface SlotOverrideInputs {
+  readonly slotRouteOverrides?: SlotRouteOverrides | undefined;
+  readonly slotProfileOverrides?: SlotProfileOverrides | undefined;
+}
+
+/** スロットに有効な固定を返す。新形式を優先し、なければ旧形式を使う。 */
+export function resolveSlotPin(
+  slot: RoutingSlot,
+  overrides: SlotOverrideInputs,
+): RoutingSlotPin | null {
+  const routes = overrides.slotRouteOverrides;
+  const route = routes && Object.hasOwn(routes, slot) ? routes[slot] : undefined;
+  if (route && ALL_ENGINE_IDS.includes(route.engine)) {
+    return {
+      profile: slotOverrideProfile(route),
+      source: route.source,
+      onUnavailable: route.onUnavailable ?? "fallback",
+    };
+  }
+  const profiles = overrides.slotProfileOverrides;
+  const profileId = profiles && Object.hasOwn(profiles, slot) ? profiles[slot] : undefined;
+  const profile = profileId ? getOwnProfile(BUILTIN_EXECUTION_PROFILES, profileId) : undefined;
+  return profile ? { profile, source: "recommendation", onUnavailable: "fallback" } : null;
+}
+
 function stablePrioritizeEngine(
   profileIds: readonly string[],
   preferredEngine: EngineId,
@@ -498,8 +772,33 @@ function dualFnv1a32Hex(input: string, seedA: number, seedB: number): string {
   return `${hashA.toString(16).padStart(8, "0")}${hashB.toString(16).padStart(8, "0")}`;
 }
 
-export function computeRoutingPolicyHash(policy: RoutingPolicy): string {
-  if (INTERNAL_FROZEN_POLICIES.has(policy)) {
+/**
+ * 上書きがなければ従来と同じ値を返す。上書きは経路に効く項目だけを対象にし、
+ * メモや更新時刻だけの違いでは値を変えない。
+ */
+export function computeRoutingPolicyHash(
+  policy: RoutingPolicy,
+  overrides?: SlotOverrideInputs,
+): string {
+  const pins = overrides
+    ? [...ALL_ROUTING_SLOTS].sort().flatMap((slot) => {
+        const pin = resolveSlotPin(slot, overrides);
+        return pin
+          ? [
+              [
+                slot,
+                pin.profile.id,
+                pin.profile.engine,
+                pin.profile.model,
+                pin.profile.effort,
+                pin.onUnavailable,
+              ],
+            ]
+          : [];
+      })
+    : [];
+  const cacheable = pins.length === 0 && INTERNAL_FROZEN_POLICIES.has(policy);
+  if (cacheable) {
     const cached = POLICY_HASH_CACHE.get(policy);
     if (cached !== undefined) {
       return cached;
@@ -512,9 +811,10 @@ export function computeRoutingPolicyHash(policy: RoutingPolicy): string {
     slots: policy.slots,
     requireIndependentReview: policy.requireIndependentReview,
     highRiskGlobs: policy.highRiskGlobs,
+    ...(pins.length > 0 ? { slotOverrides: pins } : {}),
   });
   const hash = dualFnv1a32Hex(canonical, 0x811c9dc5, 0x9e3779b9);
-  if (INTERNAL_FROZEN_POLICIES.has(policy)) {
+  if (cacheable) {
     POLICY_HASH_CACHE.set(policy, hash);
   }
   return hash;
@@ -771,9 +1071,32 @@ function determineSlot(
   return { ok: true, slot, slotReason };
 }
 
+/** 経路判定に使うモデル一覧を取り出す。サーバーの判定と画面のプレビューで共用する。 */
+export function advertisedModelsFromCatalog(catalog: ModelCatalog): AdvertisedModels {
+  const out: Partial<Record<EngineId, readonly string[]>> = {};
+  for (const engine of ALL_ENGINE_IDS) {
+    const group = catalog[engine];
+    if (group?.routingAuthoritative === true && !group.fetchFailed && group.models.length > 0)
+      out[engine] = group.models.map(({ id }) => id);
+  }
+  return out;
+}
+
+/** 一覧が未取得または空なら判定せず通す。起動直後の誤ったブロックを避けるため。 */
+function isModelAdvertised(
+  profile: ExecutionProfile,
+  advertisedModels: AdvertisedModels | undefined,
+): boolean {
+  if (profile.model === null) return true;
+  const models = advertisedModels?.[profile.engine];
+  if (!models || models.length === 0) return true;
+  const wanted = profile.model.toLowerCase();
+  return models.some((id) => id.toLowerCase() === wanted);
+}
+
 function filterCandidates(params: {
-  readonly candidateIds: readonly string[];
-  readonly policy: RoutingPolicy;
+  readonly candidates: readonly ExecutionProfile[];
+  readonly advertisedModels: AdvertisedModels | undefined;
   readonly installedEngines: Readonly<Partial<Record<EngineId, boolean>>>;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly enforceSeparation: boolean;
@@ -790,18 +1113,15 @@ function filterCandidates(params: {
   const skipped: SkippedRouteCandidate[] = [];
   let hadSeparationConflict = false;
 
-  for (const profileId of params.candidateIds) {
-    const profile = getOwnProfile(params.policy.profiles, profileId);
-    if (!profile) {
-      continue;
-    }
+  for (const profile of params.candidates) {
+    const identity = {
+      profileId: profile.id,
+      engine: profile.engine,
+      family: profile.family,
+      ...(profile.model !== null ? { model: profile.model } : {}),
+    };
     if (params.installedEngines[profile.engine] === false) {
-      skipped.push({
-        profileId: profile.id,
-        engine: profile.engine,
-        family: profile.family,
-        reason: "not_installed",
-      });
+      skipped.push({ ...identity, reason: "not_installed" });
       continue;
     }
 
@@ -809,23 +1129,21 @@ function filterCandidates(params: {
     const effectiveCircuit = resolveEffectiveCircuit(circuit, params.nowMs);
     if (effectiveCircuit === "open") {
       skipped.push({
-        profileId: profile.id,
-        engine: profile.engine,
-        family: profile.family,
+        ...identity,
         reason: "breaker_open",
         retryAt: circuit?.cooldownUntil ?? null,
       });
       continue;
     }
 
+    if (!isModelAdvertised(profile, params.advertisedModels)) {
+      skipped.push({ ...identity, reason: "model_not_advertised" });
+      continue;
+    }
+
     if (params.enforceSeparation && params.authorFamilies.has(profile.family)) {
       hadSeparationConflict = true;
-      skipped.push({
-        profileId: profile.id,
-        engine: profile.engine,
-        family: profile.family,
-        reason: "separation_conflict",
-      });
+      skipped.push({ ...identity, reason: "separation_conflict" });
       continue;
     }
 
@@ -839,18 +1157,14 @@ function filterCandidates(params: {
   return { closed, halfOpen, skipped, hadSeparationConflict };
 }
 
-function promoteSlotOverrideCandidate(
-  candidateIds: readonly string[],
-  overrideProfileId: string | undefined,
-  profiles: Readonly<Record<string, ExecutionProfile>>,
-): readonly string[] {
-  if (!overrideProfileId || !getOwnProfile(profiles, overrideProfileId)) {
-    return candidateIds;
-  }
-  if (candidateIds[0] === overrideProfileId) {
-    return candidateIds;
-  }
-  return [overrideProfileId, ...candidateIds.filter((id) => id !== overrideProfileId)];
+function slotCandidates(
+  policy: RoutingPolicy,
+  slot: RoutingSlot,
+  pin: RoutingSlotPin | null,
+): readonly ExecutionProfile[] {
+  if (pin?.onUnavailable === "strict") return [pin.profile];
+  const preset = policy.slots[slot].flatMap((id) => getOwnProfile(policy.profiles, id) ?? []);
+  return pin ? [pin.profile, ...preset.filter(({ id }) => id !== pin.profile.id)] : preset;
 }
 
 export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorkerRouteResult {
@@ -863,7 +1177,7 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
     requireIndependentReview,
     highRiskGlobs,
   );
-  const policyHash = computeRoutingPolicyHash(policy);
+  const policyHash = computeRoutingPolicyHash(policy, input);
   const readOnly = input.role === "review" || input.role === "explore";
   const installedEngines = input.installedEngines ?? {};
   const engineCircuits = input.engineCircuits ?? {};
@@ -880,9 +1194,10 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
     };
   }
 
-  let candidateIds: readonly string[];
+  let candidates: readonly ExecutionProfile[];
   if (input.profileId) {
-    if (!getOwnProfile(policy.profiles, input.profileId)) {
+    const explicitProfile = getOwnProfile(policy.profiles, input.profileId);
+    if (!explicitProfile) {
       return {
         ok: false,
         code: "INVALID_PROFILE",
@@ -891,19 +1206,15 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
         validProfiles: Object.keys(policy.profiles),
       };
     }
-    candidateIds = [input.profileId];
+    candidates = [explicitProfile];
   } else {
-    candidateIds = promoteSlotOverrideCandidate(
-      policy.slots[slotResult.slot],
-      input.slotProfileOverrides?.[slotResult.slot],
-      policy.profiles,
-    );
+    candidates = slotCandidates(policy, slotResult.slot, resolveSlotPin(slotResult.slot, input));
   }
 
   const enforceSeparation = input.role === "review" && authorFamilies.size > 0;
   const filtered = filterCandidates({
-    candidateIds,
-    policy,
+    candidates,
+    advertisedModels: input.advertisedModels,
     installedEngines,
     engineCircuits,
     enforceSeparation,
@@ -918,8 +1229,8 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
 
   if (!chosen && enforceSeparation && !requireIndependentReview) {
     const degradedFiltered = filterCandidates({
-      candidateIds,
-      policy,
+      candidates,
+      advertisedModels: input.advertisedModels,
       installedEngines,
       engineCircuits,
       enforceSeparation: false,
@@ -1008,7 +1319,9 @@ export function previewProjectRoutingSlots(params: {
   readonly preset: RoutingPreset;
   readonly defaultWorkerEngine: EngineId;
   readonly requireIndependentReview: boolean;
-  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
+  readonly slotProfileOverrides?: SlotProfileOverrides;
+  readonly slotRouteOverrides?: SlotRouteOverrides;
+  readonly advertisedModels?: AdvertisedModels;
   readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
   readonly nowMs?: number;
@@ -1024,15 +1337,11 @@ export function previewProjectRoutingSlots(params: {
   const baseFirstEngines = PRESET_BASE_FIRST_ENGINE[params.preset];
 
   return ALL_ROUTING_SLOTS.map((slot) => {
-    const overrideProfileId = params.slotProfileOverrides?.[slot];
-    const slotCandidates = promoteSlotOverrideCandidate(
-      policy.slots[slot],
-      overrideProfileId,
-      policy.profiles,
-    );
+    const pinned = resolveSlotPin(slot, params);
+    const candidates = slotCandidates(policy, slot, pinned);
     const filtered = filterCandidates({
-      candidateIds: slotCandidates,
-      policy,
+      candidates,
+      advertisedModels: params.advertisedModels,
       installedEngines,
       engineCircuits,
       enforceSeparation: false,
@@ -1047,14 +1356,15 @@ export function previewProjectRoutingSlots(params: {
       resolved !== null &&
       resolved.engine === params.defaultWorkerEngine &&
       baseFirstEngines[slot] !== resolved.engine &&
-      overrideProfileId !== resolved.id;
+      pinned?.profile.id !== resolved.id;
 
-    const resolvedIdx = resolved ? slotCandidates.indexOf(resolved.id) : -1;
+    const candidateIds = candidates.map(({ id }) => id);
+    const resolvedIdx = resolved ? candidateIds.indexOf(resolved.id) : -1;
     const priorSkipped =
       resolved === null
         ? filtered.skipped
         : filtered.skipped.filter((item) => {
-            const skippedIdx = slotCandidates.indexOf(item.profileId);
+            const skippedIdx = candidateIds.indexOf(item.profileId);
             return skippedIdx >= 0 && skippedIdx < resolvedIdx;
           });
 
@@ -1066,8 +1376,8 @@ export function previewProjectRoutingSlots(params: {
       selectionReason = firstSkipped
         ? `Fallback (${firstSkipped.engine}: ${firstSkipped.reason})`
         : "Fallback candidate";
-    } else if (overrideProfileId && resolved.id === overrideProfileId) {
-      selectionReason = "Approved slot override";
+    } else if (pinned && resolved.id === pinned.profile.id) {
+      selectionReason = pinned.source === "user" ? "Pinned slot route" : "Approved slot override";
     } else if (prioritizedDefaultWorker) {
       selectionReason = "Default worker preference";
     } else if (slot === "review") {
@@ -1085,6 +1395,7 @@ export function previewProjectRoutingSlots(params: {
       selectionReason,
       prioritizedDefaultWorker,
       skipped: filtered.skipped,
+      pinned,
     };
   });
 }

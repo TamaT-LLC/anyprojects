@@ -16,6 +16,11 @@ export interface ModelOption {
 
 export interface EngineModels {
   readonly fetchFailed?: boolean;
+  /**
+   * サーバーが Worker の経路判定に使っている一覧なら `true`。省略時は選択肢の表示だけに使う。
+   * 途中で切れた一覧や、稼働中の会話から補った一覧には付けない。
+   */
+  readonly routingAuthoritative?: boolean;
   readonly defaultModel?: string | null;
   readonly models: readonly ModelOption[];
   readonly efforts?: readonly string[];

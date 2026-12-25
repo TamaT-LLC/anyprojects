@@ -65,6 +65,7 @@ import {
   type PrivilegedSessionView,
   type Project,
   type ProjectionOp,
+  parseSlotRouteOverrideInput,
   projectRootConflict,
   REMOTE_COMMAND_ACCESS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
@@ -748,6 +749,31 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
             throw new CommandQueueError(
               "INVALID_COMMAND",
               `Invalid profileId for slot "${slot}" in slotProfileOverrides`,
+            );
+          }
+        }
+      }
+      if (payload.slotRouteOverrides !== undefined) {
+        const overrides: unknown = payload.slotRouteOverrides;
+        if (typeof overrides !== "object" || overrides === null || Array.isArray(overrides)) {
+          throw new CommandQueueError(
+            "INVALID_COMMAND",
+            "UpdateProjectSettings slotRouteOverrides must be a plain object",
+          );
+        }
+        for (const [slot, override] of Object.entries(overrides)) {
+          if (!VALID_ROUTING_SLOTS.has(slot)) {
+            throw new CommandQueueError(
+              "INVALID_COMMAND",
+              `Invalid routing slot "${slot}" in slotRouteOverrides`,
+            );
+          }
+          if (override === null) continue;
+          const parsed = parseSlotRouteOverrideInput(override);
+          if (!parsed.ok) {
+            throw new CommandQueueError(
+              "INVALID_COMMAND",
+              `Invalid slotRouteOverrides for slot "${slot}": ${parsed.error}`,
             );
           }
         }

@@ -10,6 +10,8 @@ import {
   type RoutingPolicy,
   type RoutingRecommendation,
   type RoutingSlot,
+  resolveSlotPin,
+  type SlotRouteOverrides,
 } from "@anyprojects/contracts";
 import {
   buildBlockingScope,
@@ -33,6 +35,7 @@ export interface ComputeSlotRoutingRecommendationsInput {
   readonly repoId?: string | null;
   readonly currentPolicy: RoutingPolicy;
   readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
+  readonly slotRouteOverrides?: SlotRouteOverrides;
   readonly outcomes: readonly RoutingOutcome[];
   readonly existingDecisions?: readonly Decision[];
   readonly minSlotSamples?: number;
@@ -252,11 +255,9 @@ export function computeSlotRoutingRecommendations(
       continue;
     }
 
-    const overrideProfileId = input.slotProfileOverrides?.[slot];
+    // 独自モデルの固定中は `custom:` の ID になり、組み込み同士の比較対象から外れる。
     const currentProfileId =
-      overrideProfileId && getOwnProfile(input.currentPolicy.profiles, overrideProfileId)
-        ? overrideProfileId
-        : input.currentPolicy.slots[slot]?.[0];
+      resolveSlotPin(slot, input)?.profile.id ?? input.currentPolicy.slots[slot]?.[0];
     if (!currentProfileId || !getOwnProfile(input.currentPolicy.profiles, currentProfileId)) {
       continue;
     }

@@ -1,7 +1,15 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isClientFrameAllowedForAuthContext } from "@anyprojects/contracts";
+import {
+  advertisedModelsFromCatalog,
+  type EngineId,
+  isClientFrameAllowedForAuthContext,
+  type ModelCatalog,
+  previewProjectRoutingSlots,
+  resolveWorkerRoute,
+  type SlotRouteOverride,
+} from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
   cliModels,
@@ -11,6 +19,216 @@ import {
   resolvedModel,
   withSessionModels,
 } from "../src/runtime/model-catalog.js";
+
+const pin = (engine: EngineId, model: string): SlotRouteOverride => ({
+  engine,
+  model,
+  effort: null,
+  source: "user",
+  onUnavailable: "strict",
+  updatedAt: 1,
+});
+
+describe("経路判定に使うモデル一覧", () => {
+  function deferred() {
+    let resolve: (value: { stdout: string }) => void = () => {};
+    let reject: (error: Error) => void = () => {};
+    const promise = new Promise<{ stdout: string }>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    return { promise, resolve, reject };
+  }
+  const listing = (id: string) => ({ stdout: `* ${id} (default)` });
+  const lease = (generationKey: string) => ({
+    source: "local_cli" as const,
+    executablePath: "/bin/grok",
+    envOverrides: {},
+    generationKey,
+    release() {},
+  });
+  type Catalog = ReturnType<typeof createModelCatalog>;
+  const routeWith = (catalog: Catalog, model: string) =>
+    resolveWorkerRoute({
+      role: "implement",
+      defaultWorkerEngine: "codex",
+      slotRouteOverrides: { implement: pin("grok", model) },
+      advertisedModels: catalog.getCachedAdvertisedModels(),
+    });
+  const blocked = {
+    ok: false,
+    code: "NO_ROUTE",
+    skipped: [{ model: "grok-next", reason: "model_not_advertised" }],
+  };
+
+  async function pendingRefresh(trigger: "force" | "ttl") {
+    const refresh = deferred();
+    const runCli = vi
+      .fn()
+      .mockResolvedValueOnce(listing("grok-5"))
+      .mockReturnValueOnce(refresh.promise);
+    const catalog = createModelCatalog(undefined, {
+      runCli,
+      ...(trigger === "ttl" ? { ttlMs: 0 } : {}),
+    });
+    await catalog("grok", lease("one"));
+    expect(routeWith(catalog, "grok-next")).toMatchObject(blocked);
+    const pending = catalog("grok", lease("one"), trigger === "force");
+    expect(runCli).toHaveBeenCalledTimes(2);
+    return { catalog, refresh, pending };
+  }
+
+  it.each(["force", "ttl"] as const)(
+    "再取得中（%s）も直近の一覧で strict を判定し、完了後に置き換える",
+    async (trigger) => {
+      const { catalog, refresh, pending } = await pendingRefresh(trigger);
+      expect(catalog.getCachedAdvertisedModels()).toEqual({ grok: ["grok-5"] });
+      expect(routeWith(catalog, "grok-next")).toMatchObject(blocked);
+      expect(routeWith(catalog, "grok-5")).toMatchObject({ ok: true });
+      refresh.resolve(listing("grok-next"));
+      await pending;
+      expect(catalog.getCachedAdvertisedModels()).toEqual({ grok: ["grok-next"] });
+      expect(routeWith(catalog, "grok-next")).toMatchObject({ ok: true });
+      expect(routeWith(catalog, "grok-5")).toMatchObject({ ok: false, code: "NO_ROUTE" });
+    },
+  );
+
+  it("再取得の失敗や空の結果では無効にする", async () => {
+    const failed = await pendingRefresh("force");
+    failed.refresh.reject(new Error("timeout"));
+    expect((await failed.pending).grok?.fetchFailed).toBe(true);
+    expect(failed.catalog.getCachedAdvertisedModels()).toEqual({});
+
+    const empty = await pendingRefresh("force");
+    empty.refresh.resolve({ stdout: "" });
+    await empty.pending;
+    expect(empty.catalog.getCachedAdvertisedModels()).toEqual({});
+
+    const load = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: "a", label: "A" }])
+      .mockRejectedValueOnce(new Error("offline"));
+    const throwing = createModelCatalog(load);
+    await throwing("grok");
+    await expect(throwing("grok", undefined, true)).rejects.toThrow("offline");
+    expect(throwing.getCachedAdvertisedModels()).toEqual({});
+  });
+
+  it("CLI の世代が変わったら直ちに無効にし、旧世代の結果で上書きしない", async () => {
+    const { catalog, refresh, pending } = await pendingRefresh("force");
+    const next = deferred();
+    const runCli = vi
+      .fn()
+      .mockResolvedValueOnce(listing("grok-5"))
+      .mockReturnValueOnce(next.promise);
+    const upgraded = createModelCatalog(undefined, { runCli });
+    await upgraded("grok", lease("one"));
+    const upgrading = upgraded("grok", lease("two"));
+    expect(upgraded.getCachedAdvertisedModels()).toEqual({});
+    next.resolve(listing("grok-6"));
+    await upgrading;
+    expect(upgraded.getCachedAdvertisedModels()).toEqual({ grok: ["grok-6"] });
+
+    // 旧世代の取得が残っていても、新しい世代へ移った後の結果は使わない。
+    void catalog("grok", { ...lease("two"), source: "unresolved", executablePath: null });
+    refresh.resolve(listing("grok-old"));
+    expect((await pending).grok?.routingAuthoritative).toBeUndefined();
+    expect(catalog.getCachedAdvertisedModels()).toEqual({});
+  });
+
+  it("使用中の Codex では、ローカルの候補で確定済みの一覧を置き換えない", async () => {
+    const codexHome = mkdtempSync(join(tmpdir(), "anyprojects-codex-routing-"));
+    vi.stubEnv("CODEX_HOME", codexHome);
+    try {
+      writeFileSync(
+        join(codexHome, "models_cache.json"),
+        JSON.stringify({ models: [{ visibility: "list", slug: "gpt-local" }] }),
+      );
+      let busy = false;
+      const runCli = vi
+        .fn()
+        .mockResolvedValueOnce({
+          stdout: JSON.stringify({ models: [{ visibility: "list", slug: "gpt-5" }] }),
+        })
+        .mockRejectedValueOnce(new Error("timeout"));
+      const catalog = createModelCatalog(undefined, { runCli, isEngineBusy: () => busy });
+      const confirmed = await catalog("codex", undefined, true);
+      const expected = { codex: ["gpt-5", "gpt-local"] };
+      expect(catalog.getCachedAdvertisedModels()).toEqual(expected);
+      busy = true;
+      expect(await catalog("codex", undefined, true)).toBe(confirmed);
+      expect(catalog.getCachedAdvertisedModels()).toEqual(expected);
+      // CLI の取得に失敗してローカルの候補だけになった一覧は、表示にだけ使う。
+      busy = false;
+      const partial = await catalog("codex", undefined, true);
+      expect(partial.codex?.models.map(({ id }) => id)).toEqual(["gpt-local"]);
+      expect(partial.codex?.routingAuthoritative).toBeUndefined();
+      expect(catalog.getCachedAdvertisedModels()).toEqual({});
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
+  const preview = (
+    engine: EngineId,
+    advertisedModels: ReturnType<typeof advertisedModelsFromCatalog>,
+  ) =>
+    previewProjectRoutingSlots({
+      preset: "balanced",
+      defaultWorkerEngine: "codex",
+      requireIndependentReview: true,
+      slotRouteOverrides: { implement: pin(engine, "not-listed") },
+      advertisedModels,
+    }).find(({ slot }) => slot === "implement");
+  /** 画面が応答から求める判定と、サーバーが起動時に使う判定を比べる。 */
+  const expectSameJudgement = (
+    catalog: Catalog,
+    response: ModelCatalog,
+    engine: EngineId,
+    authoritative: boolean,
+  ) => {
+    const server = catalog.getCachedAdvertisedModels();
+    expect(response[engine]?.routingAuthoritative === true).toBe(authoritative);
+    expect(Object.hasOwn(server, engine)).toBe(authoritative);
+    expect(advertisedModelsFromCatalog(response)).toEqual(server);
+    expect(preview(engine, advertisedModelsFromCatalog(response))).toEqual(preview(engine, server));
+    expect(preview(engine, server)?.resolved === null).toBe(authoritative);
+  };
+
+  it.each([
+    [127, true],
+    [128, false],
+  ])("候補が %i 件のとき、応答の印とサーバーの判定が一致する", async (length, authoritative) => {
+    const models = Array.from({ length }, (_, i) => ({ id: `m${i}`, label: `M${i}` }));
+    const catalog = createModelCatalog(async () => models);
+    const response = await catalog("grok");
+    expect(response.grok?.models).toHaveLength(length);
+    expectSameJudgement(catalog, response, "grok", authoritative);
+  });
+
+  it("使用中のエンジンを会話の候補で補った応答には印を付けない", async () => {
+    const catalog = createModelCatalog(undefined, { isEngineBusy: () => true });
+    const response = withSessionModels(await catalog("grok"), {
+      engine: "grok",
+      models: [{ modelId: "grok-live", name: "Grok Live" }],
+      efforts: undefined,
+      currentModel: null,
+    });
+    expect(response.grok?.models).toHaveLength(1);
+    expectSameJudgement(catalog, response, "grok", false);
+  });
+
+  it("会話の候補で一覧を差し替えたら印を外し、強度だけの追加では残す", async () => {
+    const catalog = createModelCatalog(async () => [{ id: "a", label: "A" }]);
+    const base = await catalog("grok");
+    const session = { engine: "grok" as const, efforts: ["high"] };
+    const replaced = withSessionModels(base, { ...session, models: [{ modelId: "b", name: "B" }] });
+    expect(replaced.grok?.routingAuthoritative).toBeUndefined();
+    const extended = withSessionModels(base, { ...session, models: null });
+    expectSameJudgement(catalog, extended, "grok", true);
+  });
+});
 
 describe("モデル一覧の取得", () => {
   it("同世代の強制更新を集約し、完了後は再取得する", async () => {
@@ -23,6 +241,28 @@ describe("モデル一覧の取得", () => {
     expect(runCli).toHaveBeenCalledTimes(1);
     await refresh();
     expect(runCli).toHaveBeenCalledTimes(2);
+  });
+  it("取得済みの一覧だけを同期的に返し、取得を始めない", async () => {
+    const runCli = vi
+      .fn()
+      .mockResolvedValueOnce({ stdout: "* grok-5 (default)" })
+      .mockRejectedValueOnce(new Error("timeout"));
+    const catalog = createModelCatalog(undefined, { runCli, ttlMs: 0 });
+    expect(catalog.getCachedAdvertisedModels()).toEqual({});
+    expect(runCli).not.toHaveBeenCalled();
+    await catalog("grok");
+    expect(catalog.getCachedAdvertisedModels()).toEqual({ grok: ["grok-5"] });
+    await catalog("claude");
+    expect(catalog.getCachedAdvertisedModels()).toEqual({ grok: ["grok-5"] });
+    // 再取得に失敗したら未取得として扱う。
+    await catalog("grok", undefined, true);
+    expect(catalog.getCachedAdvertisedModels()).toEqual({});
+  });
+  it("上限で切れた可能性がある一覧は判定に使わない", async () => {
+    const models = Array.from({ length: 128 }, (_, i) => ({ id: `m${i}`, label: `m${i}` }));
+    const catalog = createModelCatalog(async () => models);
+    await catalog("grok");
+    expect(catalog.getCachedAdvertisedModels()).toEqual({});
   });
   it("未選択のモデル名を除外する", () => {
     for (const value of ["", "None", "NULL", "default", "Default", "auto"])
@@ -198,7 +438,9 @@ describe("モデル一覧の取得", () => {
     expect(load).not.toHaveBeenCalled();
     const a = catalog("grok");
     expect(catalog("grok")).toBe(a);
-    expect(await a).toEqual({ grok: { models: [{ id: "m", label: "M" }] } });
+    expect(await a).toEqual({
+      grok: { models: [{ id: "m", label: "M" }], routingAuthoritative: true },
+    });
     expect(load).toHaveBeenCalledTimes(1);
     expect(await catalog("codex")).toHaveProperty("codex");
     expect(load).toHaveBeenCalledTimes(2);
@@ -230,6 +472,7 @@ describe("モデル一覧の取得", () => {
       antigravity: {
         defaultModel: null,
         models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }],
+        routingAuthoritative: true,
       },
     });
     expect(runCli).toHaveBeenCalledTimes(1);
@@ -240,6 +483,7 @@ describe("モデル一覧の取得", () => {
       antigravity: {
         defaultModel: null,
         models: [{ id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" }],
+        routingAuthoritative: true,
       },
     });
     expect(runCli).toHaveBeenCalledTimes(1);

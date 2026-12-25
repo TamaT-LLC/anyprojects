@@ -1872,6 +1872,9 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       ...(input.slotProfileOverrides !== undefined
         ? { slotProfileOverrides: input.slotProfileOverrides }
         : {}),
+      ...(input.slotRouteOverrides !== undefined
+        ? { slotRouteOverrides: input.slotRouteOverrides }
+        : {}),
       ...(input.autoRepairEnabled !== undefined
         ? { autoRepairEnabled: input.autoRepairEnabled }
         : {}),
@@ -2687,6 +2690,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               onClose={panels.close}
               onOpenUsage={openUsagePopover}
               antigravityMcp={wsClient.antigravityMcp}
+              modelHistory={modelHistory}
               engineAuth={store.state.engineUsage?.auth}
               activity={activity()}
               onSelectArena={handleSelectArena}

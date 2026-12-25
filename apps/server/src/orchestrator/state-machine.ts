@@ -50,6 +50,7 @@ import {
   type MediaArtifact,
   type MessageItem,
   type ModelFamily,
+  mirroredSlotProfileId,
   newConversation,
   type OutboxEffect,
   type Permission,
@@ -61,12 +62,14 @@ import {
   type ProjectRepository,
   type ProofMode,
   type PullRequestInfo,
+  parseSlotRouteOverrideInput,
   projectContextCuration,
   projectRootConflict,
   type RecordToolCallCompletedCommand,
   type RepositoryVerificationSpec,
   type ReviewIndependence,
   type ReviewVerdict,
+  type RoutingAvailability,
   type RoutingOutcome,
   type RoutingPreset,
   type RoutingSlot,
@@ -84,8 +87,10 @@ import {
   type SharedContextProposal,
   type SharedContextSection,
   type SharedContextState,
+  type SlotRouteOverride,
   type SubscriptionConfig,
   type SubscriptionRecord,
+  slotRouteOverridesFromProfiles,
   type TaskItem,
   type Thread,
   type ThreadConflictInfo,
@@ -97,6 +102,7 @@ import {
   type TrustLevel,
   type Turn,
   type TurnStatus,
+  toSlotRouteOverride,
   type VerificationRequestedScope,
   type VerificationRun,
   validateElicitationResponse,
@@ -156,6 +162,8 @@ export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
+  /** 計画ノードの経路選択に使う、呼び出し側が取得済みの時点情報。 */
+  readonly routingAvailability?: RoutingAvailability | undefined;
   readonly toolDenials?: ReadonlyMap<string, ToolFailureAttribution> | undefined;
   readonly surface?:
     | {
@@ -5852,6 +5860,8 @@ function spawnPlanNodeWorker(
     defaultWorkerEngine: project.defaultWorkerEngine,
     requireIndependentReview: project.requireIndependentReview ?? true,
     ...(project.slotProfileOverrides ? { slotProfileOverrides: project.slotProfileOverrides } : {}),
+    ...(project.slotRouteOverrides ? { slotRouteOverrides: project.slotRouteOverrides } : {}),
+    ...ctx.routingAvailability,
     engineCircuits: workingState.engineCircuits,
     nowMs: ctx.now,
   });
@@ -13293,17 +13303,27 @@ export function decide(
       }
 
       let nextSlotProfileOverrides = project.slotProfileOverrides;
-      if (command.slotProfileOverrides !== undefined) {
+      let nextSlotRouteOverrides = project.slotRouteOverrides;
+      if (command.slotProfileOverrides !== undefined || command.slotRouteOverrides !== undefined) {
         const mergedOverrides: Partial<Record<RoutingSlot, string>> = {
           ...(project.slotProfileOverrides ?? {}),
         };
-        for (const [slotKey, profileId] of Object.entries(command.slotProfileOverrides)) {
+        const mergedRoutes: Partial<Record<RoutingSlot, SlotRouteOverride>> = {
+          ...slotRouteOverridesFromProfiles(
+            project.slotProfileOverrides,
+            "recommendation",
+            project.updatedAt,
+          ),
+          ...(project.slotRouteOverrides ?? {}),
+        };
+        for (const [slotKey, profileId] of Object.entries(command.slotProfileOverrides ?? {})) {
           if (!ALL_ROUTING_SLOTS.includes(slotKey as RoutingSlot)) {
             throw new OrchestratorError("INVALID_STATE", `Invalid routing slot: ${slotKey}`);
           }
           const slot = slotKey as RoutingSlot;
           if (profileId === null) {
             delete mergedOverrides[slot];
+            delete mergedRoutes[slot];
           } else if (typeof profileId === "string") {
             if (!Object.hasOwn(BUILTIN_EXECUTION_PROFILES, profileId)) {
               throw new OrchestratorError(
@@ -13312,14 +13332,45 @@ export function decide(
               );
             }
             mergedOverrides[slot] = profileId;
+            Object.assign(
+              mergedRoutes,
+              slotRouteOverridesFromProfiles({ [slot]: profileId }, "user", ctx.now),
+            );
           }
+        }
+        for (const [slotKey, input] of Object.entries(command.slotRouteOverrides ?? {})) {
+          if (!ALL_ROUTING_SLOTS.includes(slotKey as RoutingSlot)) {
+            throw new OrchestratorError("INVALID_STATE", `Invalid routing slot: ${slotKey}`);
+          }
+          const slot = slotKey as RoutingSlot;
+          delete mergedOverrides[slot];
+          if (input === null) {
+            delete mergedRoutes[slot];
+            continue;
+          }
+          const parsed = parseSlotRouteOverrideInput(input);
+          if (!parsed.ok) {
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              `Invalid slotRouteOverrides for ${slot}: ${parsed.error}`,
+            );
+          }
+          const route = toSlotRouteOverride({ ...parsed.value, updatedAt: ctx.now }, ctx.now);
+          mergedRoutes[slot] = route;
+          const mirrored = mirroredSlotProfileId(route);
+          if (mirrored) mergedOverrides[slot] = mirrored;
         }
         nextSlotProfileOverrides =
           Object.keys(mergedOverrides).length > 0 ? mergedOverrides : undefined;
+        nextSlotRouteOverrides = Object.keys(mergedRoutes).length > 0 ? mergedRoutes : undefined;
       }
 
       const prevRepair = resolveProjectRepairSettings(project);
-      const { slotProfileOverrides: _prevOverrides, ...projectBase } = project;
+      const {
+        slotProfileOverrides: _prevOverrides,
+        slotRouteOverrides: _prevRoutes,
+        ...projectBase
+      } = project;
       const updatedProject: Project = {
         ...projectBase,
         ...(command.permissionMode !== undefined ? { permissionMode: command.permissionMode } : {}),
@@ -13349,6 +13400,9 @@ export function decide(
             : (project.requireIndependentReview ?? true),
         ...(nextSlotProfileOverrides !== undefined
           ? { slotProfileOverrides: nextSlotProfileOverrides }
+          : {}),
+        ...(nextSlotRouteOverrides !== undefined
+          ? { slotRouteOverrides: nextSlotRouteOverrides }
           : {}),
         autoRepairEnabled:
           command.autoRepairEnabled !== undefined
@@ -15237,7 +15291,7 @@ export function decide(
             if (!targetOverride) {
               throw new OrchestratorError(
                 "INVALID_STATE",
-                `Unable to extract routing slotProfileOverrides target from routing_recommendation decision ${decision.id}.`,
+                `Unable to extract routing override target from routing_recommendation decision ${decision.id}.`,
               );
             }
             const hostProject = state.projects[decision.projectId];
@@ -15248,9 +15302,12 @@ export function decide(
                 {
                   type: "UpdateProjectSettings",
                   projectId: hostProject.id,
-                  slotProfileOverrides: {
-                    [targetOverride.slot]: targetOverride.profileId,
-                  },
+                  slotRouteOverrides:
+                    slotRouteOverridesFromProfiles(
+                      { [targetOverride.slot]: targetOverride.profileId },
+                      "recommendation",
+                      ctx.now,
+                    ) ?? {},
                 },
                 ctx,
               );

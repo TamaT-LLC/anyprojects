@@ -44,6 +44,25 @@ it("再取得の失敗時も既存候補と既定を維持し成功時に警告�
   expect(failed.codex).toEqual({ ...group, fetchFailed: true });
   expect(mergeModelCatalog(failed, "codex", { codex: group }).codex).toEqual(group);
 });
+it("経路判定に使う一覧の印を検証し、失敗後に残した候補からは外す", () => {
+  const models = [{ id: "m", label: "M" }];
+  const confirmed = { models, routingAuthoritative: true };
+  expect(isModelCatalog({ codex: confirmed })).toBe(true);
+  expect(isModelCatalog({ codex: { models, routingAuthoritative: "true" } })).toBe(false);
+  const first = mergeModelCatalog({}, "codex", { codex: confirmed });
+  expect(first.codex?.routingAuthoritative).toBe(true);
+  expect(mergeModelCatalog(first, "grok", { grok: { models } }).codex).toEqual(confirmed);
+  for (const response of [
+    { codex: { models: [], fetchFailed: true } },
+    { codex: { models: [] } },
+  ]) {
+    const failed = mergeModelCatalog(first, "codex", response);
+    expect(failed.codex).toEqual({ models, fetchFailed: true });
+    expect(mergeModelCatalog(failed, "codex", { codex: confirmed }).codex).toEqual(confirmed);
+  }
+  // 会話から補った一覧や、印を送らない旧サーバーの一覧へ置き換わったら外れる。
+  expect(mergeModelCatalog(first, "codex", { codex: { models } }).codex).toEqual({ models });
+});
 it("取得失敗時も設定から得た既定モデルを優先し、既存候補を維持する", () => {
   const response = { codex: { models: [], fetchFailed: true, defaultModel: "new" } };
   const initial = mergeModelCatalog({}, "codex", response);

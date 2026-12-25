@@ -9651,6 +9651,7 @@ export class SessionManager {
         ...(project.slotProfileOverrides
           ? { slotProfileOverrides: project.slotProfileOverrides }
           : {}),
+        ...(project.slotRouteOverrides ? { slotRouteOverrides: project.slotRouteOverrides } : {}),
         outcomes,
         existingDecisions,
         dismissCooldownMs: 24 * 60 * 60 * 1000,

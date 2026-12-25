@@ -840,7 +840,7 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
   });
 
-  it("v21 から v22 への移行は自律ターン上限と未配送の再評価対象を保持する", () => {
+  it("v21 から v23 への移行は自律ターン上限と未配送の再評価対象を保持する", () => {
     const { db, path } = seedCompletedTool(true);
     db.writer.exec(`
       ALTER TABLE tool_calls DROP COLUMN failure_attribution_json;
@@ -852,7 +852,7 @@ describe("UX log-driven improvements (server)", () => {
     for (let i = 0; i < 2; i++) {
       const upgraded = new MainDb(path);
       try {
-        expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(22);
+        expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(23);
         expect(
           upgraded.writer
             .prepare("SELECT max_autonomous_turns FROM projects WHERE id = 'p1'")
@@ -872,7 +872,7 @@ describe("UX log-driven improvements (server)", () => {
     }
   });
 
-  it("v13 の既存行と旧イベントは v22 で要約が null になり、再移行しても行を維持する", () => {
+  it("v13 の既存行と旧イベントは v23 で要約が null になり、再移行しても行を維持する", () => {
     const { db, path } = seedCompletedTool(true);
     db.writer.exec(`
       ALTER TABLE tool_calls DROP COLUMN failure_attribution_json;
@@ -884,7 +884,7 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
     const upgraded = new MainDb(path);
     try {
-      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(22);
+      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(23);
       expect(upgraded.listToolCallsForThread("coord")[0]).toMatchObject({
         id: "tc1",
         failureAttribution: null,

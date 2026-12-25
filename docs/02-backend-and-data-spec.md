@@ -194,6 +194,8 @@ CREATE TABLE projects (
   worktree_setup_script TEXT,
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
+  slot_profile_overrides_json TEXT, -- 旧クライアント向けの写し（組み込みプロファイルの ID のみ）
+  slot_route_overrides_json TEXT,   -- 正本。スロットごとの { engine, model, effort, source, onUnavailable, note?, profileId?, updatedAt }
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   library_status TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed')),

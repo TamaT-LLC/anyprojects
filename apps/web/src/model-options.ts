@@ -115,11 +115,19 @@ export function isModelCatalog(value: unknown): value is ModelCatalog {
     if (!Object.hasOwn(record, key)) continue;
     if (!VALID_ENGINE_IDS.has(key)) return false;
     const group = record[key] as
-      | { models?: unknown; efforts?: unknown; defaultModel?: unknown; fetchFailed?: unknown }
+      | {
+          models?: unknown;
+          efforts?: unknown;
+          defaultModel?: unknown;
+          fetchFailed?: unknown;
+          routingAuthoritative?: unknown;
+        }
       | null
       | undefined;
     if (!group || !Array.isArray(group.models) || group.models.length > 128) return false;
     if (group.fetchFailed !== undefined && typeof group.fetchFailed !== "boolean") return false;
+    if (group.routingAuthoritative !== undefined && typeof group.routingAuthoritative !== "boolean")
+      return false;
     if (
       group.defaultModel != null &&
       (typeof group.defaultModel !== "string" ||
@@ -194,10 +202,12 @@ export function mergeModelCatalog(
     !group ||
     (!group.models.length && (group.fetchFailed || (engine !== "claude" && prior?.models.length)))
   ) {
+    // 失敗後に残す候補は表示用。サーバーも経路判定に使わないため、印は引き継がない。
+    const { routingAuthoritative: _, ...retained } = prior ?? { models: [] };
     return {
       ...previous,
       [engine]: {
-        ...(prior ?? { models: [] }),
+        ...retained,
         ...(group?.defaultModel !== undefined ? { defaultModel: group.defaultModel } : {}),
         fetchFailed: true,
       },

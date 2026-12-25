@@ -1596,7 +1596,7 @@ describe("PR #16-#18 runtime optimizations: model-catalog, ensureWorkspace, and 
     });
     await expect(catalog("grok")).rejects.toThrow("transient probe error");
     await expect(catalog("grok")).resolves.toEqual({
-      grok: { models: [{ id: "ok-model", label: "OK" }] },
+      grok: { models: [{ id: "ok-model", label: "OK" }], routingAuthoritative: true },
     });
     expect(attempts).toBe(2);
 
