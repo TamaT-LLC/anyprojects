@@ -67,6 +67,7 @@ import type {
   RoutingPreset,
   RoutingRecommendation,
   RoutingSlot,
+  SlotRouteOverridesPatch,
   WorkerRoutingMetadata,
 } from "./routing.js";
 import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscriptions.js";
@@ -834,6 +835,7 @@ export interface UpdateProjectSettingsCommand {
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
   readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
+  readonly slotRouteOverrides?: SlotRouteOverridesPatch;
   readonly autoRepairEnabled?: boolean;
   readonly maxRepairAttempts?: MaxRepairAttempts;
 }
@@ -1588,6 +1590,7 @@ export type ClientCommandPayload =
       readonly routingPreset?: RoutingPreset;
       readonly requireIndependentReview?: boolean;
       readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
+      readonly slotRouteOverrides?: SlotRouteOverridesPatch;
       readonly autoRepairEnabled?: boolean;
       readonly maxRepairAttempts?: MaxRepairAttempts;
     }

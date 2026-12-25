@@ -2,7 +2,13 @@ import { open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCliUsageCommand } from "@anyprojects/acp-adapters";
-import type { EngineId, EngineModels, ModelCatalog, ModelOption } from "@anyprojects/contracts";
+import type {
+  AdvertisedModels,
+  EngineId,
+  EngineModels,
+  ModelCatalog,
+  ModelOption,
+} from "@anyprojects/contracts";
 import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
 
 const LIMIT = 128;
@@ -479,11 +485,25 @@ export function createModelCatalog(
     inflight.set(requestKey, pending);
     return pending;
   }
-  return (engine: EngineId, binary?: BinaryLease, forceRefresh?: boolean) => {
+  const loadCatalog = (engine: EngineId, binary?: BinaryLease, forceRefresh?: boolean) => {
     if (!options?.binaryResolver || binary || engine === "claude")
       return lookup(engine, binary, forceRefresh);
     return options.binaryResolver
       .resolveForSession(engine)
       .then((lease) => lookup(engine, lease, forceRefresh).finally(lease.release));
   };
+  return Object.assign(loadCatalog, {
+    /**
+     * 最後に取得できた一覧を同期的に返す。取得は始めず、期限切れでも直近の結果を使う。
+     * 上限まで埋まった一覧は途中で切れている可能性があるため含めない。
+     */
+    getCachedAdvertisedModels(): AdvertisedModels {
+      const out: Partial<Record<EngineId, readonly string[]>> = {};
+      for (const [engine, { result }] of cache) {
+        const models = result[engine]?.models ?? [];
+        if (models.length > 0 && models.length < LIMIT) out[engine] = models.map(({ id }) => id);
+      }
+      return out;
+    },
+  });
 }

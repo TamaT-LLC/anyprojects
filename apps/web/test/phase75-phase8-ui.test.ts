@@ -11,12 +11,14 @@ import {
   type IntegrationTrain,
   LOCAL_AUTH_CONTEXT,
   type MessageItem,
+  type ModelCatalog,
   type Permission,
   type Project,
   type ProjectRepository,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RepositoryVerificationSpec,
   type ServerFrame,
+  type SlotRouteOverride,
   type Thread,
   type VerificationRun,
   type WorkspaceProjectionSnapshot,
@@ -122,6 +124,15 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     ...overrides,
   };
 }
+
+const opusPin: SlotRouteOverride = {
+  engine: "claude",
+  model: "claude-opus-5-6",
+  effort: "high",
+  source: "user",
+  onUnavailable: "fallback",
+  updatedAt: 1000,
+};
 
 function makeRepo(id = "repo-1", overrides: Partial<ProjectRepository> = {}): ProjectRepository {
   return {
@@ -500,7 +511,7 @@ async function buildUiHarness() {
               export const ENGINE_META = {
                 claude: { label: "Claude" },
                 codex: { label: "Codex" },
-                gemini: { label: "Gemini" },
+                antigravity: { label: "Antigravity" },
                 grok: { label: "Grok" },
               };
               export function collectConflictFiles() { return []; }
@@ -598,7 +609,10 @@ describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", ()
     const snap1: WorkspaceProjectionSnapshot = {
       projectId: "proj-1",
       projects: {
-        "proj-1": makeProject({ slotProfileOverrides: { implement: "impl-claude-max" } }),
+        "proj-1": makeProject({
+          slotProfileOverrides: { implement: "impl-claude-max" },
+          slotRouteOverrides: { visual: opusPin },
+        }),
       },
       repositories: { "repo-1": makeRepo() },
       threads: { "t-worker-1": makeThread() },
@@ -619,6 +633,9 @@ describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", ()
     expect(store.state.projects["proj-1"]?.slotProfileOverrides).toEqual({
       implement: "impl-claude-max",
     });
+    expect(store.state.projects["proj-1"]?.slotRouteOverrides).toEqual({ visual: opusPin });
+    // 受信したオブジェクトを store と共有しない。
+    expect(store.state.projects["proj-1"]?.slotRouteOverrides?.visual).not.toBe(opusPin);
 
     const train1Passed = makeIntegrationTrain("train-1", { status: "passed", adoptable: true });
     const wsRun2 = makeWorkspaceRun("ws-run-2", {
@@ -642,6 +659,7 @@ describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", ()
     expect(store.state.integrationTrains["train-1"]?.adoptable).toBe(true);
     expect(store.state.workspaceVerificationRuns["ws-run-2"]?.exitCode).toBe(1);
     expect(store.state.projects["proj-1"]?.slotProfileOverrides).toBeUndefined();
+    expect(store.state.projects["proj-1"]?.slotRouteOverrides).toBeUndefined();
     expect((store.state.items["m-1"] as MessageItem).status).toBe("complete");
     expect((store.state.items["m-1"] as MessageItem).text).toBe("Zero flicker text");
 
@@ -701,6 +719,7 @@ describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", ()
       client.updateProjectSettings({
         projectId: "proj-1",
         slotProfileOverrides: { implement: null },
+        slotRouteOverrides: { visual: opusPin, review: null },
         permissionMode: "auto_trusted",
       });
       client.updateThreadPermissionMode({
@@ -726,6 +745,7 @@ describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", ()
         permissionMode: "auto_trusted",
         projectId: "proj-1",
         slotProfileOverrides: { implement: null },
+        slotRouteOverrides: { visual: opusPin, review: null },
       });
     } finally {
       client.dispose();
@@ -1254,6 +1274,196 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     } finally {
       settingsMount.dispose();
     }
+  });
+
+  describe("スロット別のエンジンとモデルの設定", () => {
+    let harness: Awaited<ReturnType<typeof buildUiHarness>>;
+    beforeAll(async () => {
+      harness = await buildUiHarness();
+    });
+    const catalogs: Record<string, ModelCatalog> = {
+      claude: { claude: { models: [] } },
+      codex: { codex: { models: [{ id: "gpt-5", label: "GPT-5" }] } },
+      antigravity: {
+        antigravity: { models: [{ id: "gemini-3-pro-high", label: "Gemini 3 Pro" }] },
+      },
+    };
+    function mount(overrides: Partial<Project> = {}, canEdit = true) {
+      const onUpdate = vi.fn();
+      const load = vi.fn(async (engine: string) => catalogs[engine] ?? {});
+      const mounted = harness.mountSettingsFields({
+        project: makeProject(overrides),
+        engineCircuits: {},
+        canEditProjectSettings: canEdit,
+        modelHistory: { connected: true, recent: [], load },
+        effectiveSetupScriptDraft: "",
+        serverSetupScript: "",
+        hasUnsavedSetupScript: false,
+        onUpdateProjectSettings: onUpdate,
+        onSetupScriptInput: vi.fn(),
+        onSaveProjectSettings: vi.fn(),
+      });
+      const find = (attribute: string, value: string) =>
+        findOne(mounted.root, (n) => hasProp(n, attribute, value));
+      const click = (attribute: string, slot: string) =>
+        (find(attribute, slot).props["onClick"] as () => void)();
+      const choose = (field: string, slot: string, value: string) =>
+        (find(`data-slot-route-${field}`, slot).props["onChange"] as (e: unknown) => void)({
+          currentTarget: { value },
+        });
+      return { ...mounted, onUpdate, load, find, click, choose };
+    }
+
+    it("visual を Claude Opus 5.6 / high に固定して保存する", async () => {
+      const ui = mount();
+      try {
+        const row = ui.find("data-slot-route-row", "visual");
+        expect(getText(row)).toContain("Preset · antigravity · high");
+        expect(collectNodes(row, (n) => hasProp(n, "data-reset-slot-route"))).toHaveLength(0);
+        ui.click("data-edit-slot-route", "visual");
+        await vi.waitFor(() =>
+          expect(ui.load).toHaveBeenCalledWith("antigravity", undefined, false),
+        );
+        ui.choose("engine", "visual", "claude");
+        expect(ui.load).toHaveBeenCalledWith("claude", undefined, false);
+        ui.choose("model", "visual", "claude-opus-5-6");
+        ui.choose("effort", "visual", "high");
+        ui.choose("unavailable", "visual", "strict");
+        ui.click("data-save-slot-route", "visual");
+        expect(ui.onUpdate).toHaveBeenCalledExactlyOnceWith({
+          targetProjectId: "proj-1",
+          slotRouteOverrides: {
+            visual: {
+              engine: "claude",
+              model: "claude-opus-5-6",
+              effort: "high",
+              source: "user",
+              onUnavailable: "strict",
+            },
+          },
+        });
+        expect(collectNodes(ui.root, (n) => hasProp(n, "data-slot-route-form"))).toHaveLength(0);
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it("固定した内容を表示し、既定に戻せる", () => {
+      const ui = mount({
+        slotRouteOverrides: { visual: { ...opusPin, onUnavailable: "strict" } },
+      });
+      try {
+        const row = ui.find("data-slot-route-row", "visual");
+        expect(getText(row)).toContain("claude · claude-opus-5-6 · high");
+        expect(getText(row)).toContain("Stops if unavailable");
+        const approved = ui.find("data-slot-override-row", "visual");
+        expect(getText(approved)).toContain("claude · claude-opus-5-6 · high");
+        ui.click("data-reset-slot-route", "visual");
+        expect(ui.onUpdate).toHaveBeenLastCalledWith({
+          targetProjectId: "proj-1",
+          slotRouteOverrides: { visual: null },
+        });
+        ui.click("data-clear-slot-override", "visual");
+        expect(ui.onUpdate).toHaveBeenLastCalledWith({ slotRouteOverrides: { visual: null } });
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it("一覧にない保存済みモデルを選択肢に残し、変更がなければ保存できない", async () => {
+      const ui = mount({
+        slotRouteOverrides: { implement: { ...opusPin, engine: "codex", model: "gpt-old" } },
+      });
+      try {
+        ui.click("data-edit-slot-route", "implement");
+        const model = ui.find("data-slot-route-model", "implement");
+        await vi.waitFor(() => expect(getText(model)).toContain("GPT-5"));
+        expect(getText(model)).toContain("gpt-old (not in the current list)");
+        expect(ui.find("data-save-slot-route", "implement").props["disabled"]).toBe(true);
+        ui.choose("model", "implement", "gpt-5");
+        expect(ui.find("data-save-slot-route", "implement").props["disabled"]).toBe(false);
+        expect(getText(model)).toContain("gpt-old");
+        ui.choose("model", "implement", "-custom");
+        const custom = ui.find("data-slot-route-custom-model", "implement");
+        expect(ui.find("data-save-slot-route", "implement").props["disabled"]).toBe(true);
+        (custom.props["onInput"] as (e: unknown) => void)({ currentTarget: { value: " gpt-6 " } });
+        ui.click("data-save-slot-route", "implement");
+        expect(ui.onUpdate).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            slotRouteOverrides: {
+              implement: expect.objectContaining({ engine: "codex", model: "gpt-6" }),
+            },
+          }),
+        );
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it("モデル ID に強度が含まれるときは effort を送らない", async () => {
+      const ui = mount();
+      try {
+        ui.click("data-edit-slot-route", "visual");
+        await vi.waitFor(() =>
+          expect(getText(ui.find("data-slot-route-model", "visual"))).toContain("Gemini 3 Pro"),
+        );
+        ui.choose("model", "visual", "gemini-3-pro-high");
+        expect(ui.find("data-slot-route-effort", "visual").props["disabled"]).toBe(true);
+        ui.click("data-save-slot-route", "visual");
+        expect(ui.onUpdate.mock.lastCall?.[0]).toMatchObject({
+          slotRouteOverrides: { visual: { model: "gemini-3-pro-high", effort: null } },
+        });
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it("プリセットの内容をそのまま固定すると組み込みの profileId を保つ", () => {
+      const ui = mount();
+      try {
+        ui.click("data-edit-slot-route", "implement");
+        ui.click("data-save-slot-route", "implement");
+        expect(ui.onUpdate.mock.lastCall?.[0]).toMatchObject({
+          slotRouteOverrides: { implement: { profileId: "impl-codex-high", model: null } },
+        });
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it("編集権限がなければ、編集・既定への復帰・解除を無効にする", () => {
+      const ui = mount({ slotRouteOverrides: { visual: opusPin } }, false);
+      try {
+        for (const attribute of [
+          "data-edit-slot-route",
+          "data-reset-slot-route",
+          "data-clear-slot-override",
+        ])
+          expect(ui.find(attribute, "visual").props["disabled"]).toBe(true);
+        ui.click("data-reset-slot-route", "visual");
+        expect(ui.onUpdate).not.toHaveBeenCalled();
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it("経路のプレビューに、一覧にないモデルのスキップ理由を表示する", async () => {
+      const ui = mount({
+        slotRouteOverrides: { implement: { ...opusPin, engine: "codex", model: "gpt-old" } },
+      });
+      try {
+        const preview = ui.find("data-routing-preview", "true");
+        (preview.props["onToggle"] as (e: unknown) => void)({ currentTarget: { open: true } });
+        expect(getText(preview)).toContain("codex · gpt-old · high");
+        expect(getText(preview)).toContain("Pinned slot route");
+        await vi.waitFor(() =>
+          expect(getText(preview)).toContain("codex · gpt-old (model_not_advertised)"),
+        );
+        expect(getText(preview)).toContain("Fallback (codex: model_not_advertised)");
+      } finally {
+        ui.dispose();
+      }
+    });
   });
 
   it("threads liveManifestSha256ByThread from snapshots and LiveWorkspaceManifestUpdated system events into RightInspector", () => {

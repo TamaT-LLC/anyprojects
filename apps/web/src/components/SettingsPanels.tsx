@@ -25,9 +25,9 @@ import {
   type ProjectRepository,
   previewProjectRoutingSlots,
   type RepositoryVerificationSpec,
-  type RoutingSlot,
   resolveProjectPermissionMode,
   resolveProjectRepairSettings,
+  resolveSlotPin,
   type ThreadWorktreeInfo,
   type Turn,
   type VerificationCommandSpec,
@@ -35,10 +35,11 @@ import {
   type VerificationNetworkMode,
 } from "@anyprojects/contracts";
 import { Shield } from "lucide";
-import { createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, Show, untrack } from "solid-js";
 import { getUpdateBridge } from "../desktop-bridge.js";
 import { manualUpdateGuidance, updateErrorText } from "../desktop-update.js";
 import { t as tr } from "../i18n/index.js";
+import type { ModelHistory } from "../model-options.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { AntigravityMcpPanel } from "./AntigravityMcpPanel.js";
 import { EngineAuthBadge } from "./EngineAuth.js";
@@ -48,6 +49,8 @@ import {
   circuitPillClass,
   formatCircuitStateLabel,
   formatRoutingCandidateLabel,
+  formatRoutingSelectionReason,
+  formatSkippedRouteCandidate,
   handleRoutingPresetSelectChange,
   type ProjectSettingsUpdateInput,
   permissionModeDescriptions,
@@ -57,6 +60,7 @@ import {
 } from "./inspector-helpers.js";
 import { type ChangeRepository, repositoryName } from "./RepositoryControls.js";
 import { RepositorySettings } from "./RepositorySettings.js";
+import { createSlotModelCatalog, formatSlotRoute, SlotRouteEditor } from "./SlotRouteEditor.js";
 
 export { RepositorySettings };
 
@@ -557,6 +561,7 @@ export function ProjectSettingsExtraFields(props: {
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly circuitNowMs?: number | undefined;
   readonly canEditProjectSettings: boolean;
+  readonly modelHistory?: ModelHistory | undefined;
   readonly canEditVerificationSpec?: boolean | undefined;
   readonly effectiveSetupScriptDraft: string;
   readonly serverSetupScript: string;
@@ -584,17 +589,38 @@ export function ProjectSettingsExtraFields(props: {
   const permissionMode = () => resolveProjectPermissionMode(props.project);
   const repairSettings = () => resolveProjectRepairSettings(props.project);
   const [routingPreviewOpen, setRoutingPreviewOpen] = createSignal(false);
-  const approvedSlotOverrides = createMemo(() => {
-    const overrides = props.project.slotProfileOverrides;
-    if (!overrides) return [];
-    const entries: { readonly slot: RoutingSlot; readonly profileId: string }[] = [];
+  const slotModels = createSlotModelCatalog(() => props.modelHistory);
+  const modelsConnected = () => props.modelHistory?.connected === true;
+  const approvedSlotOverrides = createMemo(() =>
+    ALL_ROUTING_SLOTS.flatMap((slot) => {
+      const route = props.project.slotRouteOverrides?.[slot];
+      const profileId = route ? route.profileId : props.project.slotProfileOverrides?.[slot];
+      const profile = route ?? (profileId ? BUILTIN_EXECUTION_PROFILES[profileId] : undefined);
+      const detail = profile ? formatSlotRoute(profile) : null;
+      const label = profileId ?? detail;
+      return label
+        ? [
+            {
+              slot,
+              label,
+              detail: profileId ? detail : null,
+              strict: route?.onUnavailable === "strict",
+              clear: route
+                ? { slotRouteOverrides: { [slot]: null } }
+                : { slotProfileOverrides: { [slot]: null } },
+            },
+          ]
+        : [];
+    }),
+  );
+  // 固定したモデルが現在の一覧にあるかをプレビューへ反映する。
+  createEffect(() => {
+    if (!routingPreviewOpen() || !modelsConnected()) return;
     for (const slot of ALL_ROUTING_SLOTS) {
-      const profileId = overrides[slot];
-      if (profileId) {
-        entries.push({ slot, profileId });
-      }
+      const pin = resolveSlotPin(slot, props.project);
+      if (pin?.profile.model && !untrack(slotModels.catalog)[pin.profile.engine])
+        untrack(() => slotModels.load(pin.profile.engine));
     }
-    return entries;
   });
   const routingSlotsPreview = createMemo(() => {
     if (!routingPreviewOpen()) return [];
@@ -605,6 +631,10 @@ export function ProjectSettingsExtraFields(props: {
       ...(props.project.slotProfileOverrides !== undefined
         ? { slotProfileOverrides: props.project.slotProfileOverrides }
         : {}),
+      ...(props.project.slotRouteOverrides !== undefined
+        ? { slotRouteOverrides: props.project.slotRouteOverrides }
+        : {}),
+      advertisedModels: slotModels.advertised(),
       engineCircuits: props.engineCircuits,
       ...(props.circuitNowMs !== undefined ? { nowMs: props.circuitNowMs } : {}),
     });
@@ -761,6 +791,18 @@ export function ProjectSettingsExtraFields(props: {
           {tr("Assign reviews to a different model family from the one that wrote the code.")}
         </p>
       </div>
+      <SlotRouteEditor
+        project={props.project}
+        editable={props.canEditProjectSettings}
+        connected={modelsConnected()}
+        models={slotModels}
+        onUpdate={(slot, input) =>
+          props.onUpdateProjectSettings({
+            targetProjectId: props.project.id,
+            slotRouteOverrides: { [slot]: input },
+          })
+        }
+      />
       <Show when={approvedSlotOverrides().length > 0}>
         <section
           aria-label={tr("Approved Slot Profile Overrides")}
@@ -778,7 +820,6 @@ export function ProjectSettingsExtraFields(props: {
           <div class="space-y-1">
             <For each={approvedSlotOverrides()}>
               {(entry) => {
-                const profile = () => BUILTIN_EXECUTION_PROFILES[entry.profileId];
                 return (
                   <div
                     data-slot-override-row={entry.slot}
@@ -787,14 +828,16 @@ export function ProjectSettingsExtraFields(props: {
                     <div class="min-w-0">
                       <span class="font-mono font-semibold text-zinc-200">{entry.slot}</span>
                       <span class="mx-1.5 text-zinc-500">→</span>
-                      <span class="font-mono text-sky-300">{entry.profileId}</span>
-                      <Show when={profile()}>
-                        {(p) => (
-                          <span class="ml-1.5 font-mono text-[10px] text-zinc-400">
-                            ({p().engine}
-                            {p().model ? ` · ${p().model}` : ""})
-                          </span>
-                        )}
+                      <span class="font-mono text-sky-300">{entry.label}</span>
+                      <Show when={entry.detail}>
+                        <span class="ml-1.5 font-mono text-[10px] text-zinc-400">
+                          ({entry.detail})
+                        </span>
+                      </Show>
+                      <Show when={entry.strict}>
+                        <span class="ml-1.5 text-[10px] text-amber-300">
+                          {tr("Stops if unavailable")}
+                        </span>
                       </Show>
                     </div>
                     <button
@@ -802,11 +845,7 @@ export function ProjectSettingsExtraFields(props: {
                       data-clear-slot-override={entry.slot}
                       aria-label={tr("Clear {p0} override", { p0: entry.slot })}
                       disabled={!props.canEditProjectSettings}
-                      onClick={() =>
-                        props.onUpdateProjectSettings({
-                          slotProfileOverrides: { [entry.slot]: null },
-                        })
-                      }
+                      onClick={() => props.onUpdateProjectSettings(entry.clear)}
                       class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-50"
                     >
                       {tr("Clear")}
@@ -847,13 +886,14 @@ export function ProjectSettingsExtraFields(props: {
                     >
                       {(resolved) => (
                         <span class="font-mono font-medium text-zinc-100">
-                          {resolved().engine}
-                          {resolved().effort ? ` · ${resolved().effort}` : ""}
+                          {formatSlotRoute(resolved())}
                         </span>
                       )}
                     </Show>
                   </div>
-                  <div class="text-[10.5px] text-zinc-300">{entry.selectionReason}</div>
+                  <div class="text-[10.5px] text-zinc-300">
+                    {formatRoutingSelectionReason(entry)}
+                  </div>
                   <Show when={entry.fallbacks.length > 0}>
                     <div class="font-mono text-[10.5px] text-zinc-400">
                       {tr("next:")}{" "}
@@ -862,8 +902,7 @@ export function ProjectSettingsExtraFields(props: {
                   </Show>
                   <Show when={entry.skipped.length > 0}>
                     <div class="font-mono text-[10.5px] text-amber-300/90">
-                      {tr("skipped:")}{" "}
-                      {entry.skipped.map((s) => `${s.engine} (${s.reason})`).join(", ")}
+                      {tr("skipped:")} {entry.skipped.map(formatSkippedRouteCandidate).join(", ")}
                     </div>
                   </Show>
                 </div>

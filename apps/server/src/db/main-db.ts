@@ -64,6 +64,7 @@ import type {
   SharedContextProposalTargetDoc,
   SharedContextSection,
   SharedContextState,
+  SlotRouteOverrides,
   SubscriptionRecord,
   TaskItem,
   TaskStatus,
@@ -94,10 +95,12 @@ import {
   isSurfaceValues,
   isTrashExpired,
   MAX_SNAPSHOT_MEDIA_ARTIFACTS_PER_SCOPE,
+  parseSlotRouteOverrides,
   type SurfaceDraft,
   type SurfaceDraftReply,
   type SurfaceDraftRequest,
   type SurfaceTarget,
+  slotRouteOverridesFromProfiles,
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
@@ -160,7 +163,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 22;
+const MAIN_DB_SCHEMA_VERSION = 23;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -502,6 +505,7 @@ interface RawProjectRow extends LibraryRow {
   routing_preset?: string | null;
   require_independent_review?: number | null;
   slot_profile_overrides_json?: string | null;
+  slot_route_overrides_json?: string | null;
   auto_repair_enabled?: number | null;
   permission_mode?: string;
   max_repair_attempts?: number | null;
@@ -874,8 +878,44 @@ function parseSlotProfileOverrides(
   }
 }
 
+function parseStoredSlotRouteOverrides(
+  raw: string | null | undefined,
+): SlotRouteOverrides | undefined {
+  if (!raw) return undefined;
+  try {
+    return parseSlotRouteOverrides(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+/** v23: 承認済みの `profileId` 指定を `slotRouteOverrides` へ写す。変換済みの行は変更しない。 */
+function backfillSlotRouteOverrides(db: Database.Database): void {
+  const rows = db
+    .prepare(
+      `SELECT * FROM projects
+       WHERE slot_route_overrides_json IS NULL AND slot_profile_overrides_json IS NOT NULL`,
+    )
+    .all() as {
+    id: string;
+    slot_profile_overrides_json: string;
+    created_at: number;
+    updated_at?: number;
+  }[];
+  const update = db.prepare("UPDATE projects SET slot_route_overrides_json = ? WHERE id = ?");
+  for (const row of rows) {
+    const routes = slotRouteOverridesFromProfiles(
+      parseSlotProfileOverrides(row.slot_profile_overrides_json),
+      "recommendation",
+      row.updated_at ?? row.created_at,
+    );
+    if (routes) update.run(JSON.stringify(routes), row.id);
+  }
+}
+
 function mapProject(row: RawProjectRow): Project {
   const slotProfileOverrides = parseSlotProfileOverrides(row.slot_profile_overrides_json);
+  const slotRouteOverrides = parseStoredSlotRouteOverrides(row.slot_route_overrides_json);
   return {
     ...libraryFields(row),
     id: row.id,
@@ -892,6 +932,7 @@ function mapProject(row: RawProjectRow): Project {
         ? row.require_independent_review !== 0
         : true,
     ...(slotProfileOverrides !== undefined ? { slotProfileOverrides } : {}),
+    ...(slotRouteOverrides !== undefined ? { slotRouteOverrides } : {}),
     autoRepairEnabled:
       row.auto_repair_enabled !== undefined && row.auto_repair_enabled !== null
         ? row.auto_repair_enabled !== 0
@@ -1461,7 +1502,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 81 &&
+      ) === 82 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1497,6 +1538,7 @@ export class MainDb {
           ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],
           ["require_independent_review", "INTEGER NOT NULL DEFAULT 1"],
           ["slot_profile_overrides_json", "TEXT"],
+          ["slot_route_overrides_json", "TEXT"],
           ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
           [
             "max_repair_attempts",
@@ -1596,6 +1638,7 @@ export class MainDb {
           ["public_key_fingerprint", "TEXT"],
           ["route_hint_key_hex", "TEXT"],
         ]);
+        if (currentSchemaVersion < 23) backfillSlotRouteOverrides(this.writer);
         if (currentSchemaVersion < 21) {
           // 起動ロック取得前に移行が確定しても、未配送の再評価対象を次回に引き継ぐ。
           this.writer.exec(`

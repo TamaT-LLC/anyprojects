@@ -152,6 +152,7 @@ export function migratePhase7Schema(db: Database.Database): void {
     ensureColumnsIdempotent(db, "projects", [
       ["permission_mode", PROJECT_PERMISSION_SQL],
       ["slot_profile_overrides_json", "TEXT"],
+      ["slot_route_overrides_json", "TEXT"],
       ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
       [
         "max_repair_attempts",

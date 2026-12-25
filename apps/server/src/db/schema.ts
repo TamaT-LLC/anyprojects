@@ -426,6 +426,7 @@ CREATE TABLE IF NOT EXISTS projects (
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   slot_profile_overrides_json TEXT,
+  slot_route_overrides_json TEXT,
   auto_repair_enabled INTEGER NOT NULL DEFAULT 0,
   permission_mode ${PROJECT_PERMISSION_SQL},
   max_repair_attempts INTEGER NOT NULL DEFAULT 2 CHECK (max_repair_attempts BETWEEN 1 AND 3),
@@ -948,7 +949,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('shared_context_entries') WHERE name IN ('status','retired_reason','absorbed_into','retired_at_version')) +
                  (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('attachments_json','model') AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
-                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts', 'max_autonomous_turns')) +
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'slot_route_overrides_json', 'auto_repair_enabled', 'max_repair_attempts', 'max_autonomous_turns')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')

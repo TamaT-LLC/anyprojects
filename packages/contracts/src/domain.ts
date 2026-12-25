@@ -1,7 +1,13 @@
 import type { EngineErrorKind, EngineId } from "./engines.js";
 import type { HtmlArtifactSummary } from "./html-artifact.js";
 import type { LibraryState } from "./library.js";
-import type { ModelFamily, RoutingPreset, RoutingSlot, WorkerRoutingMetadata } from "./routing.js";
+import type {
+  ModelFamily,
+  RoutingPreset,
+  RoutingSlot,
+  SlotRouteOverrides,
+  WorkerRoutingMetadata,
+} from "./routing.js";
 import type { ToolFailureAttribution } from "./tool-diagnostics.js";
 
 /** 未所属チャットの購読・イベント用の名前。projects の行は持たない。 */
@@ -232,7 +238,9 @@ export interface Project {
   readonly worktreeSetupScript: string | null;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  /** 旧クライアント向けの写し。正本は `slotRouteOverrides`。 */
   readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
+  readonly slotRouteOverrides?: SlotRouteOverrides;
   readonly autoRepairEnabled?: boolean;
   readonly maxRepairAttempts?: MaxRepairAttempts;
   readonly createdAt: number;

@@ -24,6 +24,28 @@ describe("モデル一覧の取得", () => {
     await refresh();
     expect(runCli).toHaveBeenCalledTimes(2);
   });
+  it("取得済みの一覧だけを同期的に返し、取得を始めない", async () => {
+    const runCli = vi
+      .fn()
+      .mockResolvedValueOnce({ stdout: "* grok-5 (default)" })
+      .mockRejectedValueOnce(new Error("timeout"));
+    const catalog = createModelCatalog(undefined, { runCli, ttlMs: 0 });
+    expect(catalog.getCachedAdvertisedModels()).toEqual({});
+    expect(runCli).not.toHaveBeenCalled();
+    await catalog("grok");
+    expect(catalog.getCachedAdvertisedModels()).toEqual({ grok: ["grok-5"] });
+    await catalog("claude");
+    expect(catalog.getCachedAdvertisedModels()).toEqual({ grok: ["grok-5"] });
+    // 再取得に失敗したら未取得として扱う。
+    await catalog("grok", undefined, true);
+    expect(catalog.getCachedAdvertisedModels()).toEqual({});
+  });
+  it("上限で切れた可能性がある一覧は判定に使わない", async () => {
+    const models = Array.from({ length: 128 }, (_, i) => ({ id: `m${i}`, label: `m${i}` }));
+    const catalog = createModelCatalog(async () => models);
+    await catalog("grok");
+    expect(catalog.getCachedAdvertisedModels()).toEqual({});
+  });
   it("未選択のモデル名を除外する", () => {
     for (const value of ["", "None", "NULL", "default", "Default", "auto"])
       expect(resolvedModel(value)).toBeNull();

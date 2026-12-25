@@ -4,6 +4,7 @@ import { chmod, lstat, realpath, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import {
+  type AdvertisedModels,
   ALL_ROUTING_SLOTS,
   CHAT_SCOPE,
   type DecisionOption,
@@ -164,6 +165,8 @@ export interface UdsMcpServerOptions {
   readonly installedEngines?:
     | Partial<Record<EngineId, boolean>>
     | (() => Partial<Record<EngineId, boolean>>);
+  /** 取得済みのモデル ID。未取得のエンジンは含めない。 */
+  readonly advertisedModels?: () => AdvertisedModels;
   readonly mediaCasStore?: MediaCasStore;
   readonly dataDir?: string;
   readonly resolveWorkspaceDir?: (threadId: string) => string | undefined;
@@ -631,6 +634,7 @@ export class UdsMcpServer {
     | undefined;
   private onWorkerPendingLaunch: ((request: PendingWorkerLaunchRequest) => void) | undefined;
   private readonly installedEnginesProvider: (() => Partial<Record<EngineId, boolean>>) | undefined;
+  private readonly advertisedModelsProvider: (() => AdvertisedModels) | undefined;
   private mediaCasStore: MediaCasStore | undefined;
   private readonly dataDir: string | undefined;
   private onToolActivity: ((threadId: string) => void) | undefined;
@@ -664,6 +668,7 @@ export class UdsMcpServer {
     this.canSpawnWorker = options.canSpawnWorker;
     this.onWorkerFinishCalled = options.onWorkerFinishCalled;
     this.onWorkerPendingLaunch = options.onWorkerPendingLaunch;
+    this.advertisedModelsProvider = options.advertisedModels;
     const optInstalled = options.installedEngines;
     this.installedEnginesProvider =
       typeof optInstalled === "function"
@@ -1605,6 +1610,15 @@ export class UdsMcpServer {
         preset: currentProject.routingPreset ?? "balanced",
         defaultWorkerEngine: currentProject.defaultWorkerEngine,
         requireIndependentReview: currentProject.requireIndependentReview ?? true,
+        ...(currentProject.slotProfileOverrides
+          ? { slotProfileOverrides: currentProject.slotProfileOverrides }
+          : {}),
+        ...(currentProject.slotRouteOverrides
+          ? { slotRouteOverrides: currentProject.slotRouteOverrides }
+          : {}),
+        ...(this.advertisedModelsProvider
+          ? { advertisedModels: this.advertisedModelsProvider() }
+          : {}),
         engineCircuits: currentSnapshot.engineCircuits,
         ...(this.installedEnginesProvider
           ? { installedEngines: this.installedEnginesProvider() }

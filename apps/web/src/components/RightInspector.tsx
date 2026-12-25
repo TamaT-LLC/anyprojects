@@ -65,6 +65,7 @@ import {
   type ThreadEvidenceState,
 } from "../evidence.js";
 import { localePreference, setLocalePreference, t as tr } from "../i18n/index.js";
+import type { ModelHistory } from "../model-options.js";
 import { animateNavigation } from "../motion.js";
 import type { ProjectActivity } from "../project-activity.js";
 import type { StartVerificationOnboarding } from "../verification-onboarding.js";
@@ -368,6 +369,7 @@ export interface RightInspectorProps {
     | import("../ws-client.js").WorkspaceWsClient["antigravityMcp"]
     | undefined;
   readonly engineAuth?: EngineUsageSnapshot["auth"];
+  readonly modelHistory?: ModelHistory | undefined;
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
   readonly onRequestDiff: () => void;
   readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
@@ -1307,6 +1309,7 @@ export function RightInspector(props: RightInspectorProps) {
                           engineCircuits={props.engineCircuits}
                           circuitNowMs={props.circuitNowMs}
                           canEditProjectSettings={canEditProjectSettings()}
+                          modelHistory={props.modelHistory}
                           canEditVerificationSpec={
                             props.isConnected && isAllowed("UpdateRepositoryVerificationSpec")
                           }

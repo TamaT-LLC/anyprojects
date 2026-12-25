@@ -49,6 +49,7 @@ import {
   type ServerFrame,
   type SharedContextEntryDocName,
   type SharedContextSection,
+  type SlotRouteOverridesPatch,
   type SubscriptionConfig,
   type SurfaceDraft,
   type SurfaceDraftReply,
@@ -3674,6 +3675,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly routingPreset?: RoutingPreset;
     readonly requireIndependentReview?: boolean;
     readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
+    readonly slotRouteOverrides?: SlotRouteOverridesPatch;
     readonly autoRepairEnabled?: boolean;
     readonly maxRepairAttempts?: MaxRepairAttempts;
   }) {
@@ -3705,6 +3707,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           : {}),
         ...(input.slotProfileOverrides !== undefined
           ? { slotProfileOverrides: input.slotProfileOverrides }
+          : {}),
+        ...(input.slotRouteOverrides !== undefined
+          ? { slotRouteOverrides: input.slotRouteOverrides }
           : {}),
         ...(input.autoRepairEnabled !== undefined
           ? { autoRepairEnabled: input.autoRepairEnabled }

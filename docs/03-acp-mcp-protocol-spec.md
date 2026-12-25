@@ -102,7 +102,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 
 | ツール名 | 主な引数 | 動作・戻り値 |
 | :--- | :--- | :--- |
-| `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch?, repoId?, workspace? }` | 対象を含む依頼内容で重複を判定し、Worker を起動またはキュー投入する。`workerThreadId`、`taskId`、`repoId`、`status` を返す。`untrusted` では人間の承認を待つ |
+| `spawn_worker` | `{ taskTitle, prompt, role?, workClass?, workClassReason?, targetPaths?, profile?, reviewOf?, retryOf?, baseBranch?, repoId?, workspace? }` | 対象を含む依頼内容で重複を判定し、Worker を起動またはキュー投入する。`workerThreadId`、`taskId`、`repoId`、`status` を返す。`untrusted` では人間の承認を待つ |
 | `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId? }` | 選択した1件のリポジトリで同じ起点から比較する。`untrusted` では人間の承認を待つ |
 | `list_workers` | `{ statusFilter? }` | 接続一覧と、各 Worker の対象、状態、`revision`、最新の進捗要約、競合有無を返す |
 | `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の対象と結果（登録済み `MediaArtifact` のメタデータ要約を含む。バイナリ本体は含まない）を返す。差分は該当リポジトリに接続している場合だけ取得する |

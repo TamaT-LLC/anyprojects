@@ -1293,9 +1293,50 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
         if (supErr.t === "command.error") {
           expect(supErr.code).toBe(REMOTE_SCOPE_FORBIDDEN_ERROR_CODE);
         }
+        const supPin = await supClient.sendCommand("cmd-sup-pin-803", {
+          type: "UpdateProjectSettings",
+          projectId: "proj-803",
+          slotRouteOverrides: { visual: { engine: "claude", model: "claude-opus-5-6" } },
+        });
+        expect(supPin).toMatchObject({
+          t: "command.error",
+          code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+        });
       } finally {
         await supClient.close();
       }
+
+      // The gateway rejects malformed slotRouteOverrides before they reach the orchestrator
+      const invalidOverrides: unknown[] = [
+        [],
+        JSON.parse('{"__proto__":{"engine":"claude"}}'),
+        { deploy: { engine: "claude" } },
+        { visual: "visual-claude-high" },
+        { visual: { engine: "gemini" } },
+        { visual: { engine: "claude", model: "m".repeat(129) } },
+        { visual: { engine: "claude", effort: "e".repeat(33) } },
+        { visual: { engine: "claude", note: "n".repeat(201) } },
+        { visual: { engine: "claude", model: "opus\u001b[0m" } },
+        { visual: { engine: "claude", source: "admin" } },
+        { visual: { engine: "claude", onUnavailable: "retry" } },
+      ];
+      for (const [index, slotRouteOverrides] of invalidOverrides.entries()) {
+        expect(
+          await client.sendCommand(`cmd-invalid-pin-${index}`, {
+            type: "UpdateProjectSettings",
+            projectId: "proj-803",
+            slotRouteOverrides: slotRouteOverrides as never,
+          }),
+        ).toMatchObject({ t: "command.error", code: "INVALID_COMMAND" });
+      }
+      const pinAck = await client.sendCommand("cmd-pin-803", {
+        type: "UpdateProjectSettings",
+        projectId: "proj-803",
+        slotRouteOverrides: {
+          visual: { engine: "claude", model: "claude-opus-5-6", effort: "high" },
+        },
+      });
+      expect(pinAck.t).toBe("command.ack");
 
       // Local operator applies recommendation -> project.slotProfileOverrides.implement = "impl-claude-high"
       const applyAck = await client.sendCommand("cmd-apply-803", {
@@ -1308,6 +1349,12 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
       expect(
         server.commandQueue.getState().projects["proj-803"]?.slotProfileOverrides?.implement,
       ).toBe("impl-claude-high");
+      expect(server.commandQueue.getState().projects["proj-803"]?.slotRouteOverrides).toMatchObject(
+        {
+          implement: { profileId: "impl-claude-high", source: "recommendation" },
+          visual: { model: "claude-opus-5-6", source: "user", onUnavailable: "fallback" },
+        },
+      );
     } finally {
       stopAutoApprove();
       await client.close();
