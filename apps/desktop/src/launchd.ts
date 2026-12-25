@@ -2,7 +2,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CONTROL_SOCKET_FILE_NAME, resolveDaemonSocketPath } from "@anyprojects/contracts";
-import { type CommandRunner, runCommand } from "./command-runner.js";
+import { type CommandResult, type CommandRunner, runCommand } from "./command-runner.js";
 import { DEFAULT_APP_DATA_DIR_NAME, MACOS_LAUNCHD_LABEL } from "./constants.js";
 import type { UpdateLogger } from "./update-logger.js";
 
@@ -478,12 +478,16 @@ export class LaunchdAgentManager {
 
   // 通常起動と違い、旧定義が残っていることを成功とみなしてはならない。
   private async reload(): Promise<void> {
-    await this.bootout();
-    await this.waitForReloadStep(["print", this.serviceTarget]);
+    // bootout が非ゼロでも登録解除が進んでいることがあるため、期限までは print で確認する。
+    const bootout = await this.launchctl(["bootout", this.serviceTarget]);
+    await this.waitForReloadStep(["print", this.serviceTarget], bootout);
     await this.waitForReloadStep(["bootstrap", this.domainTarget, this.plistPath]);
   }
 
-  private async waitForReloadStep(args: readonly ["print" | "bootstrap", ...string[]]) {
+  private async waitForReloadStep(
+    args: readonly ["print" | "bootstrap", ...string[]],
+    bootout?: CommandResult,
+  ) {
     const deadline = this.now() + this.timeoutMs;
     for (;;) {
       const result = await this.launchctl(args, Math.max(1, deadline - this.now()));
@@ -498,11 +502,15 @@ export class LaunchdAgentManager {
       if (remaining > 0) await this.sleep(Math.min(100, remaining));
       if (this.now() >= deadline) {
         const action = args[0] === "print" ? "unload" : "bootstrap";
-        throw new LaunchctlError(
-          args,
-          exitCode,
-          `Timed out waiting for service to ${action}. ${stderr}`.trim(),
-        );
+        const timeout = `Timed out waiting for service to ${action}.`;
+        if (bootout && bootout.exitCode !== 0 && !NOT_LOADED_PATTERN.test(bootout.stderr)) {
+          throw new LaunchctlError(
+            ["bootout", this.serviceTarget],
+            bootout.exitCode,
+            `${timeout} ${bootout.stderr}`.trim(),
+          );
+        }
+        throw new LaunchctlError(args, exitCode, `${timeout} ${stderr}`.trim());
       }
     }
   }

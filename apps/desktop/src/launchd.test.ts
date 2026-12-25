@@ -465,6 +465,61 @@ describe("LaunchdAgentManager", () => {
     await expect(h.manager.print()).resolves.toMatchObject({ loaded: false, running: false });
   });
 
+  it.each(["reinstall", "ensureRunning"] as const)(
+    "%s は bootout が非ゼロでも未登録を確認してから再登録する",
+    async (method) => {
+      const prints = [
+        ok(STOPPED_PRINT),
+        fail(113, 'Bad request.\nCould not find service "test" in domain for user gui: 501'),
+        ok(RUNNING_PRINT),
+      ];
+      if (method === "ensureRunning") prints.unshift(ok(STOPPED_PRINT));
+      const h = createHarness(([verb]) => {
+        if (verb === "bootout") return fail(5, "Boot-out failed: 5: Input/output error");
+        if (verb === "print") return prints.shift() ?? ok(RUNNING_PRINT);
+        return ok();
+      });
+      expect((await h.manager[method](baseConfig)).running).toBe(true);
+      expect(h.calls.map((c) => c[1])).toEqual([
+        ...(method === "ensureRunning" ? ["print"] : []),
+        "bootout",
+        "print",
+        "print",
+        "bootstrap",
+        "print",
+      ]);
+    },
+  );
+
+  it("未登録にならないまま期限を過ぎたら bootout の終了コードと原因を残す", async () => {
+    const h = createHarness(([verb]) =>
+      verb === "bootout" ? fail(36, "Operation now in progress") : ok(STOPPED_PRINT),
+    );
+    await expect(h.manager.reinstall(baseConfig)).rejects.toMatchObject({
+      name: "LaunchctlError",
+      args: ["bootout", h.manager.serviceTarget],
+      exitCode: 36,
+      stderr: expect.stringContaining("Operation now in progress"),
+      message: expect.stringContaining("Timed out waiting for service to unload"),
+    });
+    expect(h.calls.map((c) => c[1])).toEqual([
+      "bootout",
+      "print",
+      "print",
+      "print",
+      "print",
+      "print",
+    ]);
+  });
+
+  it("単独の bootout はエラー後も登録済みなら直ちに失敗する", async () => {
+    const h = createHarness(([verb]) =>
+      verb === "bootout" ? fail(5, "Input/output error") : ok(STOPPED_PRINT),
+    );
+    await expect(h.manager.bootout()).rejects.toBeInstanceOf(LaunchctlError);
+    expect(h.calls.map((c) => c[1])).toEqual(["bootout", "print"]);
+  });
+
   it("未登録が確認できるまで待ち、bootstrap の重複や一時エラーを再試行する", async () => {
     const prints = [
       ok(STOPPED_PRINT),

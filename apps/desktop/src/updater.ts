@@ -92,6 +92,7 @@ export interface DrainSafeUpdaterOptions {
   /** Listen to `status` pushes on top of polling (default `true` when supported). */
   readonly useStatusSubscription?: boolean;
   readonly validateUpdate?: (version: string) => Promise<void>;
+  readonly canRollback?: () => boolean;
   readonly canRestartAfterFailure?: () => boolean;
   readonly matchesBuild?: (status: DaemonStatusSnapshot) => boolean;
   /** Require the restarted daemon to report the new version (default `false`). */
@@ -499,7 +500,8 @@ export class DrainSafeUpdateCoordinator {
   }
 
   private async tryRollback(version: string, message: string) {
-    if (!this.options.rollbackUpdate) return { rolledBack: false, message };
+    if (!this.options.rollbackUpdate || this.options.canRollback?.() === false)
+      return { rolledBack: false, message };
     this.setStage("rolling_back");
     try {
       await this.options.rollbackUpdate(version);

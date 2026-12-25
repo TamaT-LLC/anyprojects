@@ -1823,6 +1823,7 @@ export function createAnyProjectsDesktopShell(
     ...(options.auto
       ? {
           validateUpdate: options.auto.validate.bind(options.auto),
+          canRollback: () => options.auto?.canRollback ?? false,
           canRestartAfterFailure: () => options.auto?.canRestartAfterFailure ?? false,
         }
       : {}),

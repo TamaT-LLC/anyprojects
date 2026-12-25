@@ -701,6 +701,9 @@ export class AutoUpdater {
       !!c && c.source !== "manual" && (c.fingerprintOnly === true || status.buildId === c.buildId)
     );
   }
+  get canRollback(): boolean {
+    return this.backup && this.candidate?.source === "github_release";
+  }
   get canRestartAfterFailure() {
     // ローカル更新には退避版がないため、停止後の失敗時も現行パスから復帰する。
     return !this.backup;

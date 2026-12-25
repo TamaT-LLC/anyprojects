@@ -14,6 +14,7 @@ import {
 } from "./auto-updater.js";
 import { currentRuntime, stageRuntime } from "./linux-runtime.js";
 import { makeStatus } from "./test-fixtures.js";
+import type { UpdateLogger } from "./update-logger.js";
 import { DrainSafeUpdateCoordinator } from "./updater.js";
 import { windowsCurrent } from "./windows-runtime.js";
 
@@ -426,10 +427,11 @@ describe("desktop updates", () => {
       }
     },
   );
-  it("restores the old app after failed restart", async () => {
-    const { auto, root, check } = await fixture();
-    await check();
-    const restart = vi.fn(async () => {}).mockRejectedValueOnce(new Error("boot failure"));
+  function rollbackScenario(auto: AutoUpdater) {
+    const restart = vi.fn(async () => {});
+    const rollbackUpdate = vi.fn(() => auto.rollback());
+    const updateLogger = vi.fn<UpdateLogger>();
+    const stages: string[] = [];
     const coordinator = new DrainSafeUpdateCoordinator({
       control: {
         getStatus: async () => makeStatus(),
@@ -440,8 +442,64 @@ describe("desktop updates", () => {
       },
       service: { waitForExit: async () => true, restart },
       applyUpdate: (version) => auto.apply(version),
-      rollbackUpdate: () => auto.rollback(),
+      canRollback: () => auto.canRollback,
+      canRestartAfterFailure: () => auto.canRestartAfterFailure,
+      rollbackUpdate,
+      updateLogger,
+      onProgress: ({ stage }) => stages.push(stage),
     });
+    return { coordinator, restart, rollbackUpdate, updateLogger, stages };
+  }
+
+  it.each(["rename", "local_bundle"])("退避版がない %s の失敗では復元を試みない", async (mode) => {
+    const { auto, root, check, io } = await fixture();
+    if (mode === "local_bundle") await bundle(root, next);
+    await check();
+    const { coordinator, restart, rollbackUpdate, updateLogger, stages } = rollbackScenario(auto);
+    if (mode === "rename") {
+      vi.spyOn(io.fs, "rename").mockRejectedValueOnce(
+        Object.assign(new Error("EPERM"), { code: "EPERM" }),
+      );
+    } else {
+      restart.mockRejectedValueOnce(new Error("boot failure"));
+    }
+    expect(await coordinator.runUpdate(next.version)).toMatchObject({
+      outcome: "failed",
+      message: mode === "rename" ? "applyUpdate failed: EPERM" : "restart failed: boot failure",
+      rolledBack: false,
+      daemonRecovered: mode === "rename",
+    });
+    expect(auto.canRollback).toBe(false);
+    expect(rollbackUpdate).not.toHaveBeenCalled();
+    expect(stages).not.toContain("rolling_back");
+    expect(updateLogger.mock.calls.map(([event]) => event)).not.toContain("rollback");
+  });
+
+  it("退避後の復元失敗は適用エラーと復元エラーを両方記録する", async () => {
+    const { auto, check, io } = await fixture();
+    await check();
+    const failure = new Error("restore refused");
+    vi.spyOn(io.fs, "rename")
+      .mockImplementationOnce(fs.rename)
+      .mockRejectedValueOnce(new Error("install refused"))
+      .mockRejectedValueOnce(failure);
+    const { coordinator, updateLogger, stages } = rollbackScenario(auto);
+    expect(await coordinator.runUpdate(next.version)).toMatchObject({
+      outcome: "failed",
+      message: "applyUpdate failed: install refused. Rollback failed: restore refused",
+      rolledBack: false,
+      daemonRecovered: false,
+    });
+    expect(auto.canRollback).toBe(true);
+    expect(stages).toContain("rolling_back");
+    expect(updateLogger).toHaveBeenCalledWith("rollback", { rollback: false, error: failure });
+  });
+
+  it("restores the old app after failed restart", async () => {
+    const { auto, root, check } = await fixture();
+    await check();
+    const { coordinator, restart } = rollbackScenario(auto);
+    restart.mockRejectedValueOnce(new Error("boot failure"));
     expect(await coordinator.runUpdate(next.version)).toMatchObject({
       outcome: "failed",
       rolledBack: true,
