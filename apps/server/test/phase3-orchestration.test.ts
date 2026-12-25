@@ -387,6 +387,8 @@ rl.on("line", async (line) => {
     }
 
     if (promptText.includes("SCENARIO:WORKER_OUTSIDE_EDIT")) {
+      // 拒否後に終了通知を省略する ACP。
+      sendUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: "tc-" + nextServerReqId, name: "write_file", kind: "edit", status: "pending" });
       const permRes = await requestPermission(sessionId, {
         name: "write_file",
         title: "Write outside worktree",
@@ -394,7 +396,7 @@ rl.on("line", async (line) => {
         rawInput: { path: "/tmp/outside-worktree-file.txt" },
       });
       const optionId = permRes?.outcome?.optionId ?? "cancelled";
-      sendUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: "tc-" + (nextServerReqId-1), name:"write_file",kind:"edit",status:"cancelled" });
+
       await callAnyProjectsMcpTool("finish", {
         status: "done",
         summary: "Outside edit perm=" + optionId,
@@ -1765,9 +1767,10 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       expect(calls.find((tc) => tc.turnId === "tw-in")?.failureAttribution?.cause).toBe(
         "execution_error",
       );
-      expect(calls.find((tc) => tc.turnId === "tw-out")?.failureAttribution?.cause).toBe(
-        "user_denied",
-      );
+      expect(calls.find((tc) => tc.turnId === "tw-out")).toMatchObject({
+        status: "cancelled",
+        failureAttribution: { cause: "user_denied" },
+      });
       expect(server.commandQueue.getState().threads["th-worker-1"]?.finishSummary).toContain(
         "reject_once",
       );

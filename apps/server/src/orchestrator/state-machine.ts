@@ -92,6 +92,7 @@ import {
   type ThreadStatus,
   type ThreadWorktreeInfo,
   type ToolCallItem,
+  type ToolFailureAttribution,
   TRASH_RETENTION_MS,
   type TrustLevel,
   type Turn,
@@ -155,6 +156,7 @@ export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
+  readonly toolDenials?: ReadonlyMap<string, ToolFailureAttribution> | undefined;
   readonly surface?:
     | {
         readonly latestRevision: number;
@@ -1605,6 +1607,7 @@ function closeRunningToolCallsForTurn(
       events.push(
         makeToolCallCompletedEvent(ctx, projectId, tc, {
           status,
+          failureAttribution: ctx.toolDenials?.get(tc.id) ?? null,
           outputBlobSha256: tc.outputBlobSha256,
         }),
       );

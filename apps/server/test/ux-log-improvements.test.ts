@@ -91,6 +91,17 @@ rl.on("line", (line) => {
       return;
     }
     if (text.includes("KIND_CHANGE")) {
+      const unnamed = {title:"curl -H 'Authorization: Bearer secret' /Users/me/file",kind:"other"};
+      for (const toolCallId of ["forced-deny","forced-neutral","retry"]) {
+        sendUpdate("sess-ux-1", {sessionUpdate:"tool_call",toolCallId,...unnamed,status:"pending"});
+      }
+      for (const [id,toolCallId,kind] of [[810,"forced-deny","other"],[811,"retry","other"],[812,"retry","read"]]) {
+        send({jsonrpc:"2.0",id,method:"session/request_permission",params:{
+          sessionId:"sess-ux-1",toolCall:{...unnamed,toolCallId,kind},
+          options:[{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}]
+        }});
+      }
+      sendUpdate("sess-ux-1",{sessionUpdate:"tool_call_update",toolCallId:"retry",status:"failed"});
       for(const [id,kind,path] of [[801,"other",null],[802,"read",${JSON.stringify(join(dir, "data", "secrets", "file"))}],[803,"read",${JSON.stringify(join(dir, "data", "attachments", "private"))}]]){
         const toolCall={toolCallId:"deny-"+id,name:"external",title:"external",kind,rawInput:path?{path}:{}};
         send({jsonrpc:"2.0",id,method:"session/request_permission",params:{sessionId:"sess-ux-1",toolCall,options:[{optionId:"allow",kind:"allow_once",name:"Allow"},{optionId:"deny",kind:"reject_once",name:"Deny"}]}});
@@ -1410,7 +1421,9 @@ describe("UX log-driven improvements (server)", () => {
       const completedCalls = Object.values(server.commandQueue.getState().toolCalls).filter(
         (tc) => tc.turnId === "turn-kind-1" && tc.status !== "running",
       );
-      expect(summarize).toHaveBeenCalledTimes(completedCalls.length);
+      expect(summarize).toHaveBeenCalledTimes(
+        completedCalls.filter((tc) => !tc.acpToolCallId.startsWith("forced-")).length,
+      );
     } finally {
       summarize.mockRestore();
     }
@@ -1423,6 +1436,22 @@ describe("UX log-driven improvements (server)", () => {
     const calls = Object.values(server.commandQueue.getState().toolCalls);
     const failed = calls.find((tc) => tc.acpToolCallId === "tc-failed");
     const persisted = server.mainDb.listToolCallsForThread("coord-e2e");
+    expect(persisted.find((tc) => tc.acpToolCallId === "forced-deny")).toMatchObject({
+      status: "cancelled",
+      failureAttribution: {
+        cause: "auto_denied",
+        policyReason: "deny_coordinator",
+        toolName: "unknown",
+      },
+    });
+    expect(persisted.find((tc) => tc.acpToolCallId === "forced-neutral")).toMatchObject({
+      status: "cancelled",
+      failureAttribution: null,
+    });
+    expect(persisted.find((tc) => tc.acpToolCallId === "retry")).toMatchObject({
+      status: "failed",
+      failureAttribution: { cause: "execution_error", toolName: "unknown" },
+    });
     for (const [id, policyReason] of [
       [801, "deny_coordinator"],
       [802, "deny_secret"],

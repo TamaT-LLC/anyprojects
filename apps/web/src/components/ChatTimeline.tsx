@@ -804,7 +804,6 @@ function ToolCallCard(props: {
     try {
       await navigator.clipboard.writeText(
         formatSanitizedToolDiagnostic({
-          toolName: item.toolName,
           attribution: item.failureAttribution ?? null,
         }),
       );

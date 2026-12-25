@@ -1705,6 +1705,18 @@ export class SessionManager {
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
     });
+    // 強制終了も通常の完了と同じ拒否理由を使う。ACP ID はターン内でのみ一意。
+    this.commandQueue.setToolDenialsProvider(() => {
+      const denials = new Map<string, ToolFailureAttribution>();
+      for (const turn of this.activeTurns.values()) {
+        for (const [acpId, meta] of turn.toolCallMetaMap) {
+          if (!meta.denial) continue;
+          const id = turn.toolCallIdMap.get(acpId);
+          if (id) denials.set(id, meta.denial);
+        }
+      }
+      return denials;
+    });
     this.commandQueue.setBeforeCommitValidator((events) =>
       this.claimPermissionsBeforeCommit(events),
     );
@@ -3264,6 +3276,7 @@ export class SessionManager {
     this.activeTurns.clear();
     this.pendingPermissions.clear();
     this.clearAllPendingElicitationsAndVault();
+    this.commandQueue.setToolDenialsProvider(undefined);
     this.commandQueue.setBeforeCommitValidator(undefined);
     for (const controller of this.activeVerificationControllers.values()) {
       controller.abort();
@@ -3343,6 +3356,7 @@ export class SessionManager {
     this.btwLaunchMetaByThread.clear();
     this.workerFinishCalledThreads.clear();
     this.workerFinishCalledTurns.clear();
+    this.commandQueue.setToolDenialsProvider(undefined);
     this.commandQueue.setBeforeCommitValidator(undefined);
     for (const turnCtx of this.activeTurns.values()) {
       turnCtx.cancelled = true;
@@ -8073,7 +8087,6 @@ export class SessionManager {
         const role = this.commandQueue.getState().threads[threadId]?.role;
         const meta = turnCtx.toolCallMetaMap.get(event.toolCallId);
         let prevMeta = meta?.display;
-        turnCtx.toolCallMetaMap.delete(event.toolCallId);
         if (!toolCallId) {
           toolCallId = this.nextId();
           turnCtx.toolCallIdMap.set(event.toolCallId, toolCallId);
@@ -8183,6 +8196,9 @@ export class SessionManager {
                   (event.status === "failed"
                     ? sanitizeToolAttribution({
                         cause: meta?.ran ? "execution_error" : "unconfirmed",
+                        toolName: event.hasExplicitToolName
+                          ? (event.toolName ?? "unknown")
+                          : "unknown",
                         engine: session.engine,
                         ...(role ? { role } : {}),
                         toolKind: event.toolKind ?? prevMeta?.toolKind ?? "other",
@@ -8194,6 +8210,7 @@ export class SessionManager {
             ...metadataUpdates,
           },
         });
+        turnCtx.toolCallMetaMap.delete(event.toolCallId);
         break;
       }
 
@@ -8237,11 +8254,13 @@ export class SessionManager {
           policyReason?: ToolAutoDenyReason,
         ) => {
           if (decision === "approved") {
+            delete meta.denial;
             meta.ran = true;
             return;
           }
           meta.denial = sanitizeToolAttribution({
             cause: policyReason ? "auto_denied" : "user_denied",
+            toolName: event.hasExplicitToolName === true ? event.toolName : "unknown",
             ...(policyReason ? { policyReason } : {}),
             engine: session.engine,
             role,

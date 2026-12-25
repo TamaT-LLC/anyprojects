@@ -13,6 +13,7 @@ import type {
   ProjectRepository,
   TaskItem,
   Thread,
+  ToolFailureAttribution,
   Turn,
 } from "@anyprojects/contracts";
 import { CHAT_SCOPE, isHidden, isPermissionMode } from "@anyprojects/contracts";
@@ -75,6 +76,7 @@ export class CommandQueueError extends Error {
   }
 }
 
+type ToolDenialsProvider = () => ReadonlyMap<string, ToolFailureAttribution>;
 export type InflightMessagesProvider = (
   turnId: string,
 ) => readonly { readonly messageId: string; readonly text: string }[];
@@ -891,6 +893,24 @@ export class CommandQueue {
     migrateChatThreads(this.mainDb.writer, this.eventSink);
     this.state = this.mainDb.readOrchestratorState();
     this.rebuildIndexes();
+  }
+
+  private toolDenialsProvider: ToolDenialsProvider | undefined;
+  private toolDenialsFor(command: Command) {
+    // 検証結果による監査ターンの差し替えも実行中ツールを閉じる。
+    switch (command.type) {
+      case "CompleteTurn":
+      case "FailTurn":
+      case "InterruptTurn":
+      case "RecordVerificationResult":
+        return this.toolDenialsProvider?.();
+      default:
+        return undefined;
+    }
+  }
+
+  setToolDenialsProvider(provider: ToolDenialsProvider | undefined): void {
+    this.toolDenialsProvider = provider;
   }
 
   setInflightMessagesProvider(provider: InflightMessagesProvider): void {
@@ -2131,6 +2151,7 @@ export class CommandQueue {
           commandId,
           nextId: this.nextId,
           surface: this.surfaceFor(decisionCommand),
+          toolDenials: this.toolDenialsFor(decisionCommand),
         });
         const commitRes = this.commitDecisionWithHooks(
           commandId,
@@ -2321,6 +2342,7 @@ export class CommandQueue {
 
       const decision = decide(this.state, this.validatePrompt(decisionCommand), {
         surface: this.surfaceFor(decisionCommand),
+        toolDenials: this.toolDenialsFor(decisionCommand),
         now: ts,
         commandId,
         nextId: this.nextId,

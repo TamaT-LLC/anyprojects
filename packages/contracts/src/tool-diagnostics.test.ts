@@ -5,6 +5,7 @@ it("許可された診断項目だけをコピーする", () => {
   const input = {
     toolName: "mcp_anyprojects_finish",
     attribution: {
+      toolName: "mcp_anyprojects_finish",
       cause: "auto_denied",
       policyReason: "deny_coordinator",
       role: "coordinator",
@@ -39,6 +40,7 @@ it.each([
   "x;env",
 ])("不正な識別子 %s を全項目から除外する", (value) => {
   const attribution = {
+    toolName: value,
     cause: value,
     policyReason: value,
     engine: value,
@@ -46,7 +48,17 @@ it.each([
     toolKind: value,
     mcpServer: value,
   } as ToolFailureAttribution;
-  expect(formatSanitizedToolDiagnostic({ toolName: value, attribution })).toBe(
-    "cause: unconfirmed",
+  expect(formatSanitizedToolDiagnostic({ attribution })).toBe(
+    "cause: unconfirmed\ntoolName: unknown",
   );
+});
+
+it("明示名がない場合はタイトルも先頭語もコピーしない", () => {
+  const unnamed = {
+    hasExplicitToolName: false,
+    title: "curl -H 'Authorization: Bearer secret' /Users/me/file",
+    toolName: "curl",
+    attribution: { cause: "unconfirmed" as const },
+  };
+  expect(formatSanitizedToolDiagnostic(unnamed)).toBe("cause: unconfirmed\ntoolName: unknown");
 });

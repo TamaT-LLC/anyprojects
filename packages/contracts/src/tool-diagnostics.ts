@@ -34,6 +34,8 @@ export interface ToolFailureAttribution {
   readonly policyReason?: ToolAutoDenyReason;
   readonly engine?: EngineId;
   readonly role?: ThreadRole;
+  /** ACP の明示名のみ。表示タイトルからの補完は禁止。 */
+  readonly toolName?: string;
   readonly toolKind?: string;
   readonly mcpServer?: string;
 }
@@ -52,6 +54,7 @@ function identifier(value: unknown): value is string {
 
 export function sanitizeToolAttribution(a: ToolFailureAttribution): ToolFailureAttribution {
   return {
+    toolName: identifier(a.toolName) ? a.toolName : "unknown",
     cause: causes.includes(a.cause) ? a.cause : "unconfirmed",
     ...(a.cause === "auto_denied" && a.policyReason && reasons.includes(a.policyReason)
       ? { policyReason: a.policyReason }
@@ -64,7 +67,6 @@ export function sanitizeToolAttribution(a: ToolFailureAttribution): ToolFailureA
 }
 
 export function formatSanitizedToolDiagnostic(input: {
-  readonly toolName: string;
   readonly attribution?: ToolFailureAttribution | null;
 }): string {
   const a = sanitizeToolAttribution(input.attribution ?? { cause: "unconfirmed" });
@@ -73,7 +75,7 @@ export function formatSanitizedToolDiagnostic(input: {
     a.policyReason && `reason: ${a.policyReason}`,
     a.engine && `engine: ${a.engine}`,
     a.role && `role: ${a.role}`,
-    identifier(input.toolName) && `toolName: ${input.toolName}`,
+    `toolName: ${a.toolName ?? "unknown"}`,
     a.toolKind && `classification: ${a.toolKind}`,
     a.mcpServer && `mcpServer: ${a.mcpServer}`,
   ]
