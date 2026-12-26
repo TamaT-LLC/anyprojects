@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CHAT_SCOPE,
+  GLOBAL_SCOPE,
   isClientFrameAllowedForAuthContext,
+  type Project,
   type RoutingOutcome,
   type ServerFrame,
 } from "@anyprojects/contracts";
@@ -98,13 +100,24 @@ it("Routing の実績は購読中の表示可能なプロジェクトだけに�
     const summary = await request("p");
     expect(summary).toEqual(summarizeRecentRoutingOutcomes([outcome("a", "p")], "p"));
     expect(summary?.slots[0]).toMatchObject({ slot: "implement", sampleSize: 1 });
-    for (const projectId of ["other", "@global", CHAT_SCOPE, "missing", "__proto__"])
+    for (const projectId of ["other", GLOBAL_SCOPE, CHAT_SCOPE, "missing", "__proto__"])
       expect(await request(projectId)).toBeNull();
     expect(JSON.stringify(frames.filter(({ t }) => t === "snapshot"))).not.toContain("gpt-6");
 
     send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] });
     expect(await request(CHAT_SCOPE)).toBeNull();
     expect(await request("p")).toBeNull();
+
+    // 横断表示用の名前と同じ ID のプロジェクトがあり、購読できても返さない。
+    const projects = queue.getState().projects as Record<string, Project>;
+    for (const scope of [GLOBAL_SCOPE, CHAT_SCOPE]) {
+      projects[scope] = { ...(projects["p"] as Project), id: scope };
+      outcomes[scope] = outcome(scope, scope);
+      send({ t: "subscribe", projectId: scope, liveThreads: [] });
+      expect(await request(scope)).toBeNull();
+      delete projects[scope];
+      delete outcomes[scope];
+    }
 
     // 形式が不正な要求には応答しない。
     const before = frames.filter(({ t }) => t === "routingOutcomes").length;

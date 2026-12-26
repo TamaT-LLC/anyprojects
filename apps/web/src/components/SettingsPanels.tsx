@@ -564,6 +564,7 @@ export function ProjectSettingsExtraFields(props: {
   readonly canEditProjectSettings: boolean;
   readonly modelHistory?: ModelHistory | undefined;
   readonly connected?: boolean | undefined;
+  readonly visible?: boolean | undefined;
   readonly requestRoutingOutcomes?: WorkspaceWsClient["requestRoutingOutcomes"] | undefined;
   readonly canEditVerificationSpec?: boolean | undefined;
   readonly effectiveSetupScriptDraft: string;
@@ -865,6 +866,7 @@ export function ProjectSettingsExtraFields(props: {
           <RoutingScoreboard
             projectId={props.project.id}
             connected={props.connected === true}
+            visible={props.visible === true}
             request={request()}
           />
         )}

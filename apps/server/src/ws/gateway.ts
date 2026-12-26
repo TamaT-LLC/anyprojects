@@ -32,6 +32,7 @@ import {
   type EngineUsageSnapshot,
   type ExecutionPlan,
   type FilePreviewResult,
+  GLOBAL_SCOPE,
   type IntegrationTrain,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
@@ -3955,6 +3956,7 @@ export class WsGateway {
       client.subscribed &&
       client.projectId === projectId &&
       projectId !== CHAT_SCOPE &&
+      projectId !== GLOBAL_SCOPE &&
       project !== undefined &&
       !isHidden(project);
     this.sendFrame(client.ws, {

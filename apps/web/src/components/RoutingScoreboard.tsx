@@ -100,10 +100,12 @@ function GenerationRow(props: { readonly entry: RoutingGenerationSummary }) {
   );
 }
 
-/** 実際に動いたモデルごとの Worker の実績。表示したときと再接続したときに取得する。 */
+/** 実際に動いたモデルごとの Worker の実績。表示するたびと、表示中に再接続したときに取得する。 */
 export function RoutingScoreboard(props: {
   readonly projectId: string;
   readonly connected: boolean;
+  /** パネルは閉じても破棄されないため、表示の切り替えを受け取る。 */
+  readonly visible: boolean;
   readonly request: WorkspaceWsClient["requestRoutingOutcomes"];
 }) {
   const [summary, setSummary] = createSignal<RecentRoutingOutcomesSummary | null>(null);
@@ -129,13 +131,14 @@ export function RoutingScoreboard(props: {
   };
   const projectId = createMemo(() => props.projectId);
   const connected = createMemo(() => props.connected);
+  const visible = createMemo(() => props.visible);
   createEffect(
-    on([projectId, connected], ([id, online], previous) => {
+    on([projectId, connected, visible], ([id, online, shown], previous) => {
       if (previous && previous[0] !== id) setSummary(null);
       latest += 1;
       setLoading(false);
       setFailed(false);
-      if (online) load();
+      if (online && shown) load();
     }),
   );
   const slots = createMemo(() => summary()?.slots.filter(({ sampleSize }) => sampleSize > 0) ?? []);

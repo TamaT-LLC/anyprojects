@@ -1397,6 +1397,7 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
         onSaveProjectSettings: vi.fn(),
         requestRoutingOutcomes: request,
         connected: false,
+        visible: true,
       };
       const ui = harness.mountSettingsFields(base);
       const all = (attribute: string) =>
@@ -1445,6 +1446,32 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
           "Final verify—",
           "No review rejections—",
         ]);
+
+        // 閉じている間は取得せず、同じプロジェクトで開き直すと新しい実績に置き換える。
+        ui.setState({ ...base, connected: true, visible: false });
+        ui.setState({ ...base, connected: false, visible: false });
+        ui.setState({ ...base, connected: true, visible: false });
+        expect(request).toHaveBeenCalledOnce();
+        ui.setState({ ...base, connected: true });
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request).toHaveBeenLastCalledWith("proj-1");
+        expect(all("data-routing-generation")).toHaveLength(2);
+        await settle({
+          maxSamplesPerSlot: 50,
+          slots: [{ ...metrics, slot: "chore", generations: [generation], omittedGenerations: 0 }],
+        });
+        expect(all("data-routing-slot").map((n) => n.props["data-routing-slot"])).toEqual([
+          "chore",
+        ]);
+
+        // 応答を待つ間に閉じたら、遅れて届いた応答は使わず、開き直して取得する。
+        refresh();
+        ui.setState({ ...base, connected: true, visible: false });
+        await settle({ maxSamplesPerSlot: 50, slots: [empty] });
+        expect(all("data-routing-generation")).toHaveLength(1);
+        ui.setState({ ...base, connected: true });
+        await settle(recorded);
+        expect(all("data-routing-generation")).toHaveLength(2);
 
         // 更新に失敗しても、取得済みの実績は残す。
         refresh();

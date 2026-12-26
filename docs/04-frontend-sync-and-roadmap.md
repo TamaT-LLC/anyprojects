@@ -70,7 +70,7 @@
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
   * `{ t: "requestTimelinePage", requestId, threadId, beforeOrdinal, limit? }`: 現在購読中の `projectId`（`@chats` を含む、`@global` は拒否）に属するアクティブかつ非表示でないスレッドについて、`ordinal < beforeOrdinal` の過去履歴を最大 `MAX_TIMELINE_PAGE_LIMIT`（200 件）まで遡り取得する（リモートの `supervisor` スコープでも購読範囲内のみ許可）。
-  * `{ t: "requestRoutingOutcomes", requestId, projectId }`: 購読中のプロジェクトの Routing 実績を取得する。Project Settings を開いたとき、再接続したとき、更新ボタンを押したときに送る（リモートの `supervisor` スコープでも許可）。
+  * `{ t: "requestRoutingOutcomes", requestId, projectId }`: 購読中のプロジェクトの Routing 実績を取得する。Project Settings を開くたび（閉じて開き直した場合も含む）、表示中に再接続したとき、更新ボタンを押したときに送る（リモートの `supervisor` スコープでも許可）。
   * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` は一時的な要求。待ち受けポートを開くのはローカル接続だけ。遅れて届いた古い応答・解放要求は無視する。
   * `{ t: "media.issueTicket", requestId, target }`（`local` / `direct_remote` 専用、`e2ee` ではサーバー拒否）および `{ t: "media.open", requestId, artifactId, preferMp4? }` / `{ t: "media.readChunk", requestId, transferId, offset, length }` / `{ t: "media.close", transferId }`（`e2ee` チャンク転送用、リモートの `supervisor` スコープでも閲覧可）。
   * `{ t: "clientPresence", foreground }`: モバイルシェル等のフォアグラウンド／バックグラウンド状態をサーバーへ通知し、Push 配信抑止の判断に用いる。

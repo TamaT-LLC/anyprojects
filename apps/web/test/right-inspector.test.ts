@@ -183,7 +183,11 @@ async function mountRightInspectorInSolid(
         if (name === "SettingsPanels") {
           return {
             RepositorySettings,
-            ProjectSettingsExtraFields: () => createElement("div"),
+            ProjectSettingsExtraFields: (props) => {
+              const el = createElement("div");
+              insert(el, () => "settings-visible:" + String(props.visible));
+              return el;
+            },
             SettingsTelemetrySections: () => createElement("div"),
           };
         }
@@ -762,6 +766,21 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
       harness.setVisible(true);
       expect(harness.getLoadCount("InspectorInboxPanel")).toBe(1);
       expect(getText(harness.root)).toContain("loaded:InspectorInboxPanel");
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("閉じても残る Project Settings に、パネルの表示状態を渡す", async () => {
+    const harness = await mountRightInspectorInSolid();
+    try {
+      harness.setActiveTab("settings");
+      harness.resolveModule("SettingsPanels");
+      await vi.waitFor(() => expect(getText(harness.root)).toContain("settings-visible:true"));
+      harness.setVisible(false);
+      expect(getText(harness.root)).toContain("settings-visible:false");
+      harness.setVisible(true);
+      expect(getText(harness.root)).toContain("settings-visible:true");
     } finally {
       harness.dispose();
     }

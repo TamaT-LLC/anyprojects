@@ -1312,6 +1312,7 @@ export function RightInspector(props: RightInspectorProps) {
                           canEditProjectSettings={canEditProjectSettings()}
                           modelHistory={props.modelHistory}
                           connected={props.isConnected}
+                          visible={props.visible}
                           requestRoutingOutcomes={props.requestRoutingOutcomes}
                           canEditVerificationSpec={
                             props.isConnected && isAllowed("UpdateRepositoryVerificationSpec")
