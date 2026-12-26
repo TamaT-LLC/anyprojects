@@ -145,37 +145,80 @@ describe("Permission Mode", () => {
     );
   });
 
-  it("初回承認でフォルダを確保し、競合・確定失敗時は既存ロックのみを維持する", () => {
+  it("承認時は空きフォルダだけを確保し、確定失敗時は既存ロックを維持する", async () => {
     const locks = new FolderTurnLocks();
     locks.tryAcquire("chat", "a");
     locks.tryAcquire("worker", "c");
-    expect(() => locks.claimForApproval("chat", ["a", "b", "c"])).toThrow(/Another turn/);
-    expect(locks.tryAcquire("worker", "b")).toBe(true);
-    locks.release("worker");
-    const undo = locks.claimForApproval("chat", ["a", "b"]);
-    expect(locks.tryAcquire("worker", "b")).toBe(false);
+    const keys = ["c", "b", "a", "b"];
+    const undo = locks.claimForApproval("chat", keys);
+    expect(locks.ownsAll("chat", ["a", "b"])).toBe(true);
+    expect(locks.ownsAll("chat", keys)).toBe(false);
     undo();
-    expect(locks.tryAcquire("worker", "a")).toBe(false);
+    expect(locks.ownsAll("chat", ["a"])).toBe(true);
+    expect(locks.ownsAll("worker", ["c"])).toBe(true);
     expect(locks.tryAcquire("worker", "b")).toBe(true);
+    locks.claimForApproval("chat", keys);
+    const waiting = locks.acquire("chat", keys);
+    expect(locks.ownsAll("chat", keys)).toBe(false);
     locks.release("worker");
-    locks.claimForApproval("chat", ["b"]);
-    expect(locks.tryAcquire("worker", "b")).toBe(false);
-    locks.release("chat");
+    await waiting;
+    expect(locks.ownsAll("chat", keys)).toBe(true);
+  });
+  it("一括取得は競合時に一部だけ確保せず、指定した自分のキーだけを解放する", () => {
+    const locks = new FolderTurnLocks();
+    locks.tryAcquire("chat", "a");
+    locks.tryAcquire("worker", "c");
+    expect(locks.tryAcquireAll("chat", ["a", "b", "c"])).toBe(false);
     expect(locks.tryAcquire("worker", "b")).toBe(true);
+    locks.releaseKeys("worker", ["a", "b"]);
+    expect(locks.tryAcquireAll("chat", ["b", "a", "b"])).toBe(true);
+    expect(locks.ownsAll("chat", ["a", "b"])).toBe(true);
+    expect(locks.ownsAll("worker", ["c"])).toBe(true);
   });
   it("待機中の中断で先に取得したロックを解放し、後から取得しない", async () => {
     const locks = new FolderTurnLocks();
     const controller = new AbortController();
+    await locks.acquire("waiting", ["existing"]);
     await locks.acquire("owner", ["b"]);
     const pending = locks.acquire("waiting", ["b", "a"], controller.signal);
     expect(locks.tryAcquire("other", "a")).toBe(false);
     controller.abort();
     await pending;
+    expect(locks.ownsAll("waiting", ["existing"])).toBe(true);
     expect(locks.tryAcquire("other", "a")).toBe(true);
     locks.release("owner");
     await Promise.resolve();
     expect(locks.tryAcquire("other", "b")).toBe(true);
     locks.release("other");
+  });
+  it("相互に書き込みを要求した場合、循環を閉じる要求だけを中止し、既存ロックを守る", async () => {
+    const locks = new FolderTurnLocks();
+    await locks.acquire("first", ["a"]);
+    await locks.acquire("second", ["b"]);
+    locks.claimForApproval("first", ["b"]);
+    const first = locks.acquire("first", ["b"]);
+    locks.claimForApproval("second", ["a"]);
+    expect(await locks.acquire("second", ["a"])).toBe(false);
+    expect(locks.ownsAll("first", ["a"])).toBe(true);
+    expect(locks.ownsAll("second", ["b"])).toBe(true);
+    locks.release("second");
+    expect(await first).toBe(true);
+    expect(locks.ownsAll("first", ["a", "b"])).toBe(true);
+  });
+  it("起動前の部分取得が循環を作る場合、先行の書き込みを通して全キーを取り直す", async () => {
+    const locks = new FolderTurnLocks();
+    await locks.acquire("other", ["b"]);
+    await locks.acquire("running", ["c"]);
+    const keys = ["c", "b", "a"];
+    const start = locks.acquire("starting", keys, undefined, "start");
+    expect(locks.ownsAll("starting", ["a"])).toBe(true);
+    const write = locks.acquire("running", ["a"]);
+    locks.release("other");
+    expect(await write).toBe(true);
+    expect(locks.ownsAll("running", ["a", "c"])).toBe(true);
+    locks.release("running");
+    expect(await start).toBe(true);
+    expect(locks.ownsAll("starting", keys)).toBe(true);
   });
   it("逆順の重複フォルダを直列化し、独立したターンは並行できる", async () => {
     const locks = new FolderTurnLocks();
@@ -933,7 +976,7 @@ describe("承認を求めた理由", () => {
       }),
     ).toEqual({ code: "outside_worktree" });
   });
-  it("実在する対象だけを承認理由とロックに使い、他ターンとの競合を拒否する", () => {
+  it("実在する対象だけを承認理由とロックに使い、競合中の所有者を維持する", () => {
     const cwd = realpathSync(fixture());
     const docs = {
       id: "docs",
@@ -964,7 +1007,8 @@ describe("承認を求めた理由", () => {
         targets.matchedFolders.map((f) => f.rootPath),
       );
     locks.tryAcquire("worker", docs.rootPath);
-    expect(approve).toThrow(expect.objectContaining({ code: "THREAD_BUSY" }));
+    approve();
+    expect(locks.ownsAll("worker", [docs.rootPath])).toBe(true);
     locks.release("worker");
     approve();
     expect(locks.tryAcquire("worker", docs.rootPath)).toBe(false);

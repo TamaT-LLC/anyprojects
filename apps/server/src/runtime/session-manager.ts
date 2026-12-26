@@ -392,6 +392,7 @@ interface ActiveTurnContext {
   readonly toolCallMetaMap: Map<string, ToolCallMetaEntry>;
   readonly pendingPermissionIds: Set<string>;
   readonly pendingSyncElicitationIds: Set<string>;
+  waitingFolderLockCount: number;
   budgetTimer: PausableBudgetTimer | null;
   eventChain: Promise<void>;
   completionPromise: Promise<void> | null;
@@ -399,7 +400,7 @@ interface ActiveTurnContext {
 
 interface PendingPermissionRoute {
   readonly folders: readonly ProjectRepository[];
-  readonly recordDecision: (decision: "approved" | "denied") => void;
+  readonly recordDecision: (decision: "approved" | "denied", reason?: ToolAutoDenyReason) => void;
   readonly permissionId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -783,9 +784,34 @@ export function describeWriteScope(thread: Thread, repos: readonly ProjectReposi
 export class FolderTurnLocks {
   private readonly owners = new Map<
     string,
-    { turnId: string; done: Promise<void>; release: () => void }
+    { turnId: string; done: Promise<void>; release: () => void; inUse: boolean }
   >();
-  // ターン途中に追加された対象は待ち合わせず、競合時は自動許可しない。
+  private readonly waits = new Set<{ turnId: string; key: string; done: Promise<void> }>();
+
+  // ターン途中の追加要求では、ソート済みでも互いに取得済みのキーを待ち得る。
+  private waitsFor(turnId: string, target: string, seen = new Set<string>()): boolean {
+    if (turnId === target) return true;
+    if (seen.has(turnId)) return false;
+    seen.add(turnId);
+    for (const wait of this.waits) {
+      if (wait.turnId !== turnId) continue;
+      const owner = this.owners.get(wait.key);
+      if (owner?.done === wait.done && this.waitsFor(owner.turnId, target, seen)) return true;
+    }
+    return false;
+  }
+
+  ownsAll(turnId: string, keys: readonly string[]): boolean {
+    return keys.every((key) => this.owners.get(key)?.turnId === turnId);
+  }
+  tryAcquireAll(turnId: string, keys: readonly string[]): boolean {
+    for (const key of keys) {
+      const owner = this.owners.get(key);
+      if (owner && owner.turnId !== turnId) return false;
+    }
+    for (const key of keys) this.tryAcquire(turnId, key);
+    return true;
+  }
   tryAcquire(turnId: string, key: string) {
     const owner = this.owners.get(key);
     if (owner) return owner.turnId === turnId;
@@ -793,41 +819,83 @@ export class FolderTurnLocks {
     const promise = new Promise<void>((resolve) => {
       release = resolve;
     });
-    this.owners.set(key, { turnId, done: promise, release });
+    this.owners.set(key, { turnId, done: promise, release, inUse: false });
     return true;
   }
-  async acquire(turnId: string, keys: readonly string[], signal?: AbortSignal) {
+  // 同じターンの複数の要求が同じキーを待つことがある。許可を渡した後は
+  // 別の要求が再判定で失効しても、実行中の操作のロックをターン終了まで残す。
+  markInUse(turnId: string, keys: readonly string[]) {
+    for (const key of keys) {
+      const owner = this.owners.get(key);
+      if (owner?.turnId === turnId) owner.inUse = true;
+    }
+  }
+  releaseUnusedKeys(turnId: string, keys: readonly string[]) {
+    this.releaseKeys(
+      turnId,
+      keys.filter((key) => !this.owners.get(key)?.inUse),
+    );
+  }
+  async acquire(
+    turnId: string,
+    keys: readonly string[],
+    signal?: AbortSignal,
+    phase: "permission" | "start" = "permission",
+  ): Promise<boolean> {
+    const ordered = [...new Set(keys)].sort();
+    const acquired: string[] = [];
     let abort!: () => void;
     const cancelled = new Promise<void>((resolve) => {
       abort = resolve;
     });
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      for (const key of [...new Set(keys)].sort()) {
-        while (!signal?.aborted && !this.tryAcquire(turnId, key)) {
-          await Promise.race([this.owners.get(key)?.done, cancelled]);
+      let index = 0;
+      while (!signal?.aborted) {
+        const key = ordered[index];
+        if (key === undefined) return true;
+        const owner = this.owners.get(key);
+        if (!owner || owner.turnId === turnId) {
+          if (!owner) {
+            this.tryAcquire(turnId, key);
+            acquired.push(key);
+          }
+          index += 1;
+          continue;
         }
-        if (signal?.aborted) return;
+        if (this.waitsFor(owner.turnId, turnId)) {
+          this.releaseUnusedKeys(turnId, acquired);
+          // 実行中のターンでは循環を閉じるツール要求だけを取り消す。
+          if (phase === "permission") return false;
+          // 起動前なら全キーを手放せるため、先行ターンの終了後に先頭から取り直す。
+          acquired.length = 0;
+          index = 0;
+          await Promise.race([owner.done, cancelled]);
+          continue;
+        }
+        const wait = { turnId, key, done: owner.done };
+        this.waits.add(wait);
+        try {
+          await Promise.race([owner.done, cancelled]);
+        } finally {
+          this.waits.delete(wait);
+        }
       }
+      return false;
     } finally {
       signal?.removeEventListener("abort", abort);
-      if (signal?.aborted) this.release(turnId);
+      // ターン途中の待機を中断しても、進行中の書き込みのロックは終了まで維持する。
+      if (signal?.aborted) this.releaseUnusedKeys(turnId, acquired);
     }
   }
-  // 承認の確定前に全対象を確認し、競合時には待機も部分取得もしない。
+  // DB トランザクション内では空きだけを確保する。競合分は確定後に待つ。
   claimForApproval(turnId: string, keys: readonly string[]) {
-    const pending = [...new Set(keys)]
-      .sort()
-      .filter((key) => this.owners.get(key)?.turnId !== turnId);
-    if (pending.some((key) => this.owners.has(key)))
-      throw new OrchestratorError(
-        "THREAD_BUSY",
-        "Another turn is writing to this folder. Retry approval after it finishes.",
-      );
-    for (const key of pending) this.tryAcquire(turnId, key);
-    return () => {
-      for (const key of pending) this.releaseKey(turnId, key);
-    };
+    const available = [...new Set(keys)].sort().filter((key) => !this.owners.has(key));
+    for (const key of available) this.tryAcquire(turnId, key);
+    return () => this.releaseKeys(turnId, available);
+  }
+  releaseKeys(turnId: string, keys: readonly string[]): void {
+    for (const key of keys) this.releaseKey(turnId, key);
   }
   private releaseKey(turnId: string, key: string) {
     const owner = this.owners.get(key);
@@ -4031,11 +4099,7 @@ export class SessionManager {
         const route = this.pendingPermissions.get(event.payload.permissionId);
         if (route) {
           this.pendingPermissions.delete(event.payload.permissionId);
-          route.sessionHandle.lastActiveAt = this.now();
-          route.recordDecision(event.payload.decision);
-          route.sessionHandle.client.resolvePermission(route.acpRequestId, {
-            decision: event.payload.decision,
-          });
+          void this.deliverPermission(route, event.payload.decision);
         }
         const targetThreadId = perm?.threadId ?? route?.threadId;
         const targetTurnId = perm?.turnId ?? route?.turnId;
@@ -5199,7 +5263,11 @@ export class SessionManager {
     if (!turnCtx.budgetTimer) {
       return;
     }
-    if (turnCtx.pendingPermissionIds.size > 0 || turnCtx.pendingSyncElicitationIds.size > 0) {
+    if (
+      turnCtx.pendingPermissionIds.size > 0 ||
+      turnCtx.pendingSyncElicitationIds.size > 0 ||
+      turnCtx.waitingFolderLockCount > 0
+    ) {
       turnCtx.budgetTimer.pause();
     } else {
       turnCtx.budgetTimer.resume();
@@ -5251,6 +5319,78 @@ export class SessionManager {
     this.elicitationVault.clear();
   }
 
+  private foldersStillConnected(folders: readonly ProjectRepository[]): boolean {
+    const { repositories } = this.commandQueue.getState();
+    return folders.every((folder) => {
+      const current = repositories[folder.id];
+      return (
+        current?.kind === "folder" &&
+        current.rootPath === folder.rootPath &&
+        current.projectId === folder.projectId &&
+        current.checkoutIdentity === folder.checkoutIdentity &&
+        isCurrentLocalFolder(folder)
+      );
+    });
+  }
+
+  private async waitForFolderLocks(turnCtx: ActiveTurnContext, keys: readonly string[]) {
+    turnCtx.waitingFolderLockCount += 1;
+    this.syncTurnBudgetTimer(turnCtx);
+    try {
+      return await this.folderWriters.acquire(turnCtx.turnId, keys, turnCtx.folderWait.signal);
+    } finally {
+      turnCtx.waitingFolderLockCount -= 1;
+      this.syncTurnBudgetTimer(turnCtx);
+    }
+  }
+
+  private folderWaitCancelled(turnCtx: ActiveTurnContext, session: SessionHandle): boolean {
+    return (
+      this.shuttingDown ||
+      turnCtx.cancelled ||
+      turnCtx.finished ||
+      turnCtx.folderWait.signal.aborted ||
+      session.client.isClosed()
+    );
+  }
+
+  private async deliverPermission(route: PendingPermissionRoute, decision: "approved" | "denied") {
+    const { sessionHandle, turnId, acpRequestId, folders } = route;
+    const keys = folders.map((folder) => folder.rootPath);
+    if (decision === "approved" && !this.folderWriters.ownsAll(turnId, keys)) {
+      const turnCtx = this.activeTurns.get(route.threadId);
+      if (
+        !turnCtx ||
+        turnCtx.turnId !== turnId ||
+        this.folderWaitCancelled(turnCtx, sessionHandle)
+      ) {
+        sessionHandle.client.resolvePermission(acpRequestId, { outcome: "cancelled" });
+        return;
+      }
+      const newlyNeededKeys = keys.filter((key) => !this.folderWriters.ownsAll(turnId, [key]));
+      do {
+        const acquired = await this.waitForFolderLocks(turnCtx, keys);
+        if (!acquired || this.folderWaitCancelled(turnCtx, sessionHandle)) {
+          if (turnCtx.finished) this.folderWriters.release(turnId);
+          else this.folderWriters.releaseUnusedKeys(turnId, newlyNeededKeys);
+          sessionHandle.client.resolvePermission(acpRequestId, { outcome: "cancelled" });
+          return;
+        }
+        // 再開までに同じターンの別要求が仮取得を撤回した場合は取り直す。
+      } while (!this.folderWriters.tryAcquireAll(turnId, keys));
+      if (!this.foldersStillConnected(folders)) {
+        this.folderWriters.releaseUnusedKeys(turnId, newlyNeededKeys);
+        route.recordDecision("denied", "policy_denied");
+        sessionHandle.client.resolvePermission(acpRequestId, { decision: "denied" });
+        return;
+      }
+    }
+    sessionHandle.lastActiveAt = this.now();
+    if (decision === "approved") this.folderWriters.markInUse(turnId, keys);
+    route.recordDecision(decision);
+    sessionHandle.client.resolvePermission(acpRequestId, { decision });
+  }
+
   private claimPermissionsBeforeCommit(events: readonly DomainEvent[]): (() => void) | undefined {
     const rollbacks: (() => void)[] = [];
     const rollback = () => {
@@ -5262,22 +5402,12 @@ export class SessionManager {
         const route = this.pendingPermissions.get(event.payload.permissionId);
         if (!route) continue;
         if (event.payload.decision === "approved" && route.folders.length) {
-          const { repositories } = this.commandQueue.getState();
-          const keys = route.folders.map((folder) => {
-            const current = repositories[folder.id];
-            if (
-              current?.kind !== "folder" ||
-              current.rootPath !== folder.rootPath ||
-              current.projectId !== folder.projectId ||
-              current.checkoutIdentity !== folder.checkoutIdentity ||
-              !isCurrentLocalFolder(folder)
-            )
-              throw new OrchestratorError(
-                "INVALID_STATE",
-                "Local folder is disconnected or has been replaced",
-              );
-            return folder.rootPath;
-          });
+          if (!this.foldersStillConnected(route.folders))
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              "Local folder is disconnected or has been replaced",
+            );
+          const keys = route.folders.map((folder) => folder.rootPath);
           rollbacks.push(this.folderWriters.claimForApproval(route.turnId, keys));
         }
         const client = route.sessionHandle.client;
@@ -5501,6 +5631,7 @@ export class SessionManager {
    */
   private discardTurnSession(turnCtx: ActiveTurnContext, session: SessionHandle): Promise<void> {
     const { threadId, turnId } = turnCtx;
+    turnCtx.folderWait.abort();
     void session.client.cancel().catch(() => undefined);
     if (this.sessions.get(threadId) === session) {
       this.sessions.delete(threadId);
@@ -5586,6 +5717,7 @@ export class SessionManager {
       toolCallMetaMap: new Map(),
       pendingPermissionIds: new Set(),
       pendingSyncElicitationIds: new Set(),
+      waitingFolderLockCount: 0,
       budgetTimer: null,
       eventChain: Promise.resolve(),
       completedReplies: [],
@@ -5609,9 +5741,10 @@ export class SessionManager {
     const run = () => this.runTurn(turnCtx, text, userMessageId);
     turnCtx.completionPromise = (
       roots.length
-        ? this.folderWriters.acquire(turnId, roots, turnCtx.folderWait.signal).then(run)
+        ? this.folderWriters.acquire(turnId, roots, turnCtx.folderWait.signal, "start").then(run)
         : run()
     ).finally(() => {
+      turnCtx.folderWait.abort();
       this.sessionUsers.delete(turnId);
       this.folderWriters.release(turnId);
       turnCtx.finished = true;
@@ -6160,6 +6293,8 @@ export class SessionManager {
             resolveDefaultPromptTimeoutMs(session.effort ?? thread.preferredEffort),
         });
       } finally {
+        // prompt 終了後は eventChain 自身がロック待ちでも終了処理に進めるようにする。
+        turnCtx.folderWait.abort();
         turnCtx.budgetTimer?.dispose();
         turnCtx.budgetTimer = null;
       }
@@ -8637,7 +8772,6 @@ export class SessionManager {
         const state = this.commandQueue.getState();
         const thread = state.threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
-        const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId);
         const turn = state.turns[turnId];
         const activeTurnTrust =
           thread?.projectId === projectId &&
@@ -8645,11 +8779,6 @@ export class SessionManager {
           turn.trustLevel === "trusted"
             ? resolveThreadTrustLevel(state, threadId, turnId)
             : "untrusted";
-        const activePlan = thread?.planId ? state.executionPlans[thread.planId] : undefined;
-        const extraAllowedCommands =
-          activePlan && activePlan.status === "running" && activeTurnTrust !== "untrusted"
-            ? activePlan.permissionEnvelope.extraAllowedCommands
-            : undefined;
         const hasExplicitToolName = event.hasExplicitToolName !== false;
         const resolvedMcpServer = event.mcpServerConflict
           ? undefined
@@ -8733,89 +8862,153 @@ export class SessionManager {
             break;
           }
         }
-        const localFolders =
-          thread &&
-          thread.projectId !== CHAT_SCOPE &&
-          (thread.role === "worker" || thread.role === "chat")
-            ? this.commandQueue
-                .getRepositoriesForProject(thread.projectId)
-                .filter((r) => r.kind === "folder")
-            : [];
-        const additionalReadableRoots: string[] =
-          activeTurnTrust === "trusted" &&
-          (event.toolKind === "read" || event.toolKind === "search")
-            ? localFolders.filter(isCurrentLocalFolder).map((folder) => folder.rootPath)
-            : [];
-        if (
-          activeTurnTrust === "trusted" &&
-          thread?.role === "worker" &&
-          thread.projectId !== CHAT_SCOPE &&
-          (event.toolKind === "read" || event.toolKind === "search")
-        ) {
-          // メインチェックアウトの未追跡ファイルを自動許可の対象に含めない。
-          for (const [tid, candidate] of Object.entries(state.worktrees)) {
-            const owner = state.threads[tid];
-            if (tid !== threadId && owner?.projectId === projectId && owner.status !== "archived") {
-              additionalReadableRoots.push(candidate.worktreePath);
+        // 書き込みの許可範囲はロックの空き状況から独立させ、待機した場合は再評価する。
+        const evaluate = () => {
+          const state = this.commandQueue.getState();
+          const thread = state.threads[threadId];
+          const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId);
+          const activePlan = thread?.planId ? state.executionPlans[thread.planId] : undefined;
+          const extraAllowedCommands =
+            activePlan && activePlan.status === "running" && activeTurnTrust !== "untrusted"
+              ? activePlan.permissionEnvelope.extraAllowedCommands
+              : undefined;
+          const localFolders =
+            thread &&
+            thread.projectId !== CHAT_SCOPE &&
+            (thread.role === "worker" || thread.role === "chat")
+              ? this.commandQueue
+                  .getRepositoriesForProject(thread.projectId)
+                  .filter((r) => r.kind === "folder")
+              : [];
+          const additionalReadableRoots: string[] =
+            activeTurnTrust === "trusted" &&
+            (event.toolKind === "read" || event.toolKind === "search")
+              ? localFolders.filter(isCurrentLocalFolder).map((folder) => folder.rootPath)
+              : [];
+          if (
+            activeTurnTrust === "trusted" &&
+            thread?.role === "worker" &&
+            thread.projectId !== CHAT_SCOPE &&
+            (event.toolKind === "read" || event.toolKind === "search")
+          ) {
+            // メインチェックアウトの未追跡ファイルを自動許可の対象に含めない。
+            for (const [tid, candidate] of Object.entries(state.worktrees)) {
+              const owner = state.threads[tid];
+              if (
+                tid !== threadId &&
+                owner?.projectId === projectId &&
+                owner.status !== "archived"
+              ) {
+                additionalReadableRoots.push(candidate.worktreePath);
+              }
             }
           }
+          const assignedFolder =
+            thread?.role === "worker"
+              ? localFolders.find(
+                  (folder) =>
+                    folder.id === thread.repoId &&
+                    folder.rootPath === session.cwd &&
+                    isCurrentLocalFolder(folder),
+                )
+              : undefined;
+          const assignedWritable = thread ? writableFolders(thread, localFolders) : [];
+          const unassignedFolders = localFolders.filter(
+            (folder) => !assignedWritable.includes(folder),
+          );
+          const assignedTargets = resolveFolderTargets(
+            event.rawInput,
+            event.toolKind,
+            session.cwd,
+            assignedWritable,
+          );
+          const unassignedTargets = resolveFolderTargets(
+            event.rawInput,
+            event.toolKind,
+            session.cwd,
+            unassignedFolders,
+          );
+          const policyResult: PermissionPolicyResult = attachmentViolation
+            ? DENY_COORDINATOR
+            : evaluatePermissionPolicyDetailed({
+                engine: session.engine,
+                catalogRole: session.catalogRole,
+                mcpServerConflict: event.mcpServerConflict === true,
+                invalidWrapperArguments: event.invalidWrapperArguments === true,
+                privileged,
+                secretsDir: join(this.dataDir, "secrets"),
+                toolCwd: session.cwd,
+                permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
+                role,
+                toolName: event.toolName,
+                toolKind: event.toolKind,
+                rawInput: event.rawInput,
+                ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
+                ...(event.hasExplicitToolName !== undefined
+                  ? { hasExplicitToolName: event.hasExplicitToolName }
+                  : {}),
+                additionalReadableRoots,
+                additionalWritableRoots: assignedWritable.map((folder) => folder.rootPath),
+                ...unassignedTargets,
+                worktreePath:
+                  role === "chat"
+                    ? session.cwd
+                    : (worktree?.worktreePath ??
+                      assignedFolder?.rootPath ??
+                      (thread?.repoId === null ? session.cwd : null)),
+                ...(thread?.readOnly === true ? { readOnly: true } : {}),
+                trustLevel: activeTurnTrust,
+                ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
+              });
+
+          const needed = new Set(assignedTargets.matchedFolders);
+          if (
+            assignedFolder &&
+            (WORKER_FILE_WRITE_TOOL_KINDS.has(event.toolKind) || event.toolKind === "execute")
+          )
+            needed.add(assignedFolder);
+          return {
+            policyResult,
+            neededFolders: [...needed],
+            folders: [
+              ...new Set([...assignedTargets.matchedFolders, ...unassignedTargets.matchedFolders]),
+            ],
+          };
+        };
+
+        let { policyResult, folders, neededFolders } = evaluate();
+        if (policyResult.outcome === "auto_allow" && neededFolders.length) {
+          const keys = neededFolders.map((folder) => folder.rootPath);
+          const missingKeys = keys.filter((key) => !this.folderWriters.ownsAll(turnId, [key]));
+          if (missingKeys.length && !this.folderWriters.tryAcquireAll(turnId, missingKeys)) {
+            let waitKeys = missingKeys;
+            do {
+              const acquired = await this.waitForFolderLocks(turnCtx, waitKeys);
+              if (!acquired || this.folderWaitCancelled(turnCtx, session)) {
+                this.folderWriters.releaseUnusedKeys(turnId, missingKeys);
+                session.client.resolvePermission(event.requestId, { outcome: "cancelled" });
+                return;
+              }
+              waitKeys = keys;
+            } while (!this.folderWriters.tryAcquireAll(turnId, keys));
+            const latest = evaluate();
+            policyResult = latest.policyResult;
+            folders = latest.folders;
+            if (
+              policyResult.outcome !== "auto_allow" ||
+              !this.foldersStillConnected(neededFolders) ||
+              neededFolders.length !== latest.neededFolders.length ||
+              !neededFolders.every((folder) => latest.neededFolders.some((f) => f.id === folder.id))
+            ) {
+              this.folderWriters.releaseUnusedKeys(turnId, missingKeys);
+              // 切断後は保護対象の一覧からも消える。auto_trusted でも既存の許可は引き継がない。
+              if (policyResult.outcome === "auto_allow")
+                policyResult = escalate("outside_worktree");
+            }
+          }
+          if (policyResult.outcome === "auto_allow") this.folderWriters.markInUse(turnId, keys);
         }
-        const assignedFolder =
-          thread?.role === "worker"
-            ? localFolders.find(
-                (folder) =>
-                  folder.id === thread.repoId &&
-                  folder.rootPath === session.cwd &&
-                  isCurrentLocalFolder(folder),
-              )
-            : undefined;
-        const writable = thread
-          ? writableFolders(thread, localFolders).filter((folder) =>
-              this.folderWriters.tryAcquire(turnCtx.turnId, folder.rootPath),
-            )
-          : [];
-        const unassignedFolders = localFolders.filter((folder) => !writable.includes(folder));
-        const targets = resolveFolderTargets(
-          event.rawInput,
-          event.toolKind,
-          session.cwd,
-          unassignedFolders,
-        );
-        const policyResult: PermissionPolicyResult = attachmentViolation
-          ? DENY_COORDINATOR
-          : evaluatePermissionPolicyDetailed({
-              engine: session.engine,
-              catalogRole: session.catalogRole,
-              mcpServerConflict: event.mcpServerConflict === true,
-              invalidWrapperArguments: event.invalidWrapperArguments === true,
-              privileged,
-              secretsDir: join(this.dataDir, "secrets"),
-              toolCwd: session.cwd,
-              permissionMode: resolveEffectivePermissionMode(state.projects[projectId], thread),
-              role,
-              toolName: event.toolName,
-              toolKind: event.toolKind,
-              rawInput: event.rawInput,
-              ...(resolvedMcpServer !== undefined ? { mcpServer: resolvedMcpServer } : {}),
-              ...(event.hasExplicitToolName !== undefined
-                ? { hasExplicitToolName: event.hasExplicitToolName }
-                : {}),
-              additionalReadableRoots,
-              additionalWritableRoots: writable.map((folder) => folder.rootPath),
-              ...targets,
-              worktreePath:
-                role === "chat"
-                  ? session.cwd
-                  : (worktree?.worktreePath ??
-                    assignedFolder?.rootPath ??
-                    (thread?.repoId === null ? session.cwd : null)),
-              ...(thread?.readOnly === true ? { readOnly: true } : {}),
-              trustLevel: activeTurnTrust,
-              ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
-            });
-
         const policy = policyResult.outcome;
-
         if (policy === "auto_allow") {
           recordDecision("approved");
           session.client.resolvePermission(event.requestId, { decision: "approved" });
@@ -8880,7 +9073,7 @@ export class SessionManager {
         }
         const permissionId = this.nextId();
         this.pendingPermissions.set(permissionId, {
-          folders: targets.matchedFolders,
+          folders,
           recordDecision,
           permissionId,
           threadId,
