@@ -727,7 +727,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                 <Button
                   type="button"
                   onClick={() => patchDraft({ mode: "ssh" })}
-                  class="block h-auto min-w-0 py-3 text-left wrap-anywhere"
+                  class="block h-auto min-w-0 py-3 text-left whitespace-normal wrap-anywhere"
                   variant={draft().mode === "ssh" ? "primary" : "secondary"}
                 >
                   <div class="flex items-center gap-1.5">
@@ -741,7 +741,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                 <Button
                   type="button"
                   onClick={() => patchDraft({ mode: "ws" })}
-                  class="block h-auto min-w-0 py-3 text-left wrap-anywhere"
+                  class="block h-auto min-w-0 py-3 text-left whitespace-normal wrap-anywhere"
                   variant={draft().mode === "ws" ? "primary" : "secondary"}
                 >
                   <div class="flex items-center gap-1.5">

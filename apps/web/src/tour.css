@@ -206,7 +206,7 @@
     transform: scaleX(0);
   }
 }
-@container workspace (width <= 400px) {
+@media (width < 640px) {
   .ap-ui-dialog .tour-story p {
     font-size: 13px;
   }
