@@ -483,6 +483,15 @@ const wait=async (ok,reason)=>{
 };
 const changes=[], calls=[];
 let selected="",fallback="",renders=0,deletes=0;
+let resizeCanvas;
+const NativeObserver=window.ResizeObserver;
+window.ResizeObserver=class extends NativeObserver {
+  constructor(callback){super(callback);this.notify=callback}
+  observe(el,options){
+    if(el.matches("[data-space-floor] canvas"))resizeCanvas=this.notify;
+    super.observe(el,options);
+  }
+};
 const api=WebGL2RenderingContext.prototype;
 for (const key of ["drawElements","deleteBuffer"]) {
   const original=api[key];
@@ -498,6 +507,49 @@ const dispose=render(()=><>
     authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
     onStateChange={s=>{changes.push(s);setSaved(s)}}/>
 </>,get("#root"));
+function checkCamera(canvas){
+  const frame=window.requestAnimationFrame;
+  let next,now=0;
+  // 仮想時刻の Chrome でも同じ順序でリサイズとカメラの減衰を進める。
+  window.requestAnimationFrame=fn=>{next=fn;return 1};
+  const settle=()=>{
+    for(let i=0;i<3 && next;i++){
+      const tick=next;
+      next=undefined;
+      tick(now+=3000);
+    }
+    assert(!next,"camera did not settle");
+  };
+  const key=key=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key}));
+  const position=()=>{
+    const label=get('[data-space-thread-id="lead"]').getBoundingClientRect();
+    const rect=canvas.getBoundingClientRect();
+    return [label.x+label.width/2-rect.x-rect.width/2,label.y+label.height/2-rect.y-rect.height/2];
+  };
+  const same=(a,b)=>a.every((v,i)=>Math.abs(v-b[i])<1);
+  try {
+    const home=position();
+    for(const command of ["ArrowRight","+"]){
+      key(command);
+      settle();
+      const manual=position(),width=canvas.width;
+      assert(!same(home,manual),"camera did not move "+command);
+      canvas.style.width="80%";
+      resizeCanvas();
+      settle();
+      assert(canvas.width<width && same(manual,position()),"resize reset camera "+command);
+      key("Home");
+      settle();
+      assert(!same(manual,position()),"Home did not recenter");
+      canvas.style.removeProperty("width");
+      resizeCanvas();
+      settle();
+      assert(same(home,position()),"resize after Home must fit the room");
+    }
+  } finally {
+    window.requestAnimationFrame=frame;
+  }
+}
 function checkProjection(){
   const room=get('[data-space-project-id="p"]'),agent=get('[data-space-thread-id="lead"]');
   const studio=get('[data-space-zone="studio"]'),lock=get("[data-space-folder-locked]");
@@ -578,6 +630,7 @@ async function run(){
   get('[data-space-project-id="p"]').click();
   assert(selected==="p","room");
   if(location.hash==="#stage")return;
+  checkCamera(canvas);
   checkProjection();
   await checkFallback();
   if(location.hash==="#fallback")return;

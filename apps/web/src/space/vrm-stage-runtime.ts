@@ -757,6 +757,7 @@ export function createSpaceStage(
   let running = false;
   let transition = 0;
   let initialized = false;
+  let manualCamera = false;
   let furnitureKey = "";
   let labelsDirty = true;
   const moving = () => view.distanceToSquared(goal) > 0.000001;
@@ -773,6 +774,7 @@ export function createSpaceStage(
   );
 
   function focus() {
+    manualCamera = false;
     const selected = office.rooms.find((r) => r.id === input?.focusedProjectId);
     const rooms = selected ? [selected] : office.rooms;
     const bounds = new THREE.Box2();
@@ -798,7 +800,10 @@ export function createSpaceStage(
     camera.top = height / 2;
     camera.bottom = -height / 2;
     labelsDirty = true;
-    if (input) focus();
+    if (!input) return;
+    // パネル開閉で表示領域が変わっても、手動操作後は中心と倍率を維持する。
+    if (manualCamera) loop.refresh();
+    else focus();
   }
   // 画面上で重なる札を間引く。全席には常設の選択欄からも移動できる。
   function projectLabels() {
@@ -1014,10 +1019,12 @@ export function createSpaceStage(
   }
 
   function zoom(factor: number) {
+    manualCamera = true;
     goal.z = THREE.MathUtils.clamp(goal.z * factor, 1, 220);
     loop.refresh();
   }
   function pan(dx: number, dy: number) {
+    manualCamera = true;
     goal.x -= (dx + dy * Math.sqrt(3)) / (Math.SQRT2 * goal.z);
     goal.y += (dx - dy * Math.sqrt(3)) / (Math.SQRT2 * goal.z);
     loop.refresh();
