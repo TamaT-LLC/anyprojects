@@ -3835,6 +3835,29 @@ export class MainDb {
         ).all() as { thread_id: string }[]
       ).map((row) => row.thread_id),
     );
+    const surfaces = new Map<string, HtmlArtifactSummary[]>();
+    const pendingRows = this.prepareRead(`
+      SELECT id, project_id, thread_id, turn_id, title, byte_length, sha256, untrusted,
+             ordinal, created_at, kind, surface_id, revision, submitted_revision
+      FROM (
+        SELECT id, project_id, thread_id, turn_id, title, byte_length, sha256, untrusted,
+               ordinal, created_at, kind, surface_id, revision, submitted_revision,
+               row_number() OVER (PARTITION BY thread_id, surface_id ORDER BY revision DESC) AS rank
+        FROM html_artifacts WHERE kind='interactive' AND surface_id IS NOT NULL
+          AND thread_id IN (SELECT value FROM json_each(?))
+      ) WHERE rank=1 AND coalesce(submitted_revision,0)<revision
+    `).all(
+      JSON.stringify(
+        rows
+          .filter((row) => row.status !== "archived" && !isHidden(libraryFields(row)))
+          .map((row) => row.id),
+      ),
+    ) as RawHtmlArtifactRow[];
+    for (const row of pendingRows) {
+      const list = surfaces.get(row.thread_id) ?? [];
+      list.push(mapHtmlArtifact(row));
+      surfaces.set(row.thread_id, list);
+    }
     const out: ProjectThreadSummary[] = [];
     for (const row of rows) {
       const branch = worktreeBranches.get(row.id) ?? null;
@@ -3852,6 +3875,8 @@ export class MainDb {
         worktreeBranch: branch,
         pendingPrivilegedCount: pendingPrivileged.has(row.id) ? 1 : 0,
         pendingPermissionCount: pendingCounts.get(row.id) ?? 0,
+        pendingInteractiveCount: surfaces.get(row.id)?.length ?? 0,
+        ...(surfaces.has(row.id) ? { pendingInteractive: surfaces.get(row.id) ?? [] } : {}),
         pendingElicitationCount: pendingElicitationCounts.get(row.id) ?? 0,
         conflictCount: countConflictIds(row.conflict_thread_ids_json),
         ...(row.interrupted_by_restart === 1 ? { interruptedByRestart: true } : {}),

@@ -1862,3 +1862,12 @@ it("旧版や不正な診断値を含む snapshot でも接続を維持し表示
   expect(pool.daemonStatus("a")?.buildId).toBeUndefined();
   expect(runtime("a").isConnected()).toBe(true);
 });
+
+it("未読込の操作画面もホストの入力待ちに数える", () => {
+  const thread = { ...summary, pendingInteractiveCount: 2 };
+  expect(diffHostAttention(null, { epoch: "e", threads: [thread] })).toMatchObject({
+    pendingQuestions: 2,
+    pendingApprovals: 0,
+  });
+  expect(attentionItems([thread], new Set())).toMatchObject([{ kind: "question" }]);
+});

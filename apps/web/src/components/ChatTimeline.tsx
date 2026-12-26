@@ -507,6 +507,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
   readonly mobileSyncNotice?: MobileSyncNoticeState | undefined;
+  readonly surfaceTarget?: { threadId: string; id: string } | undefined;
+  readonly onSurfaceLocationEnd?: () => void;
   readonly focusComposer: boolean;
   readonly onComposerFocused: () => void;
   readonly hasProjectGoal: boolean;
@@ -1895,6 +1897,29 @@ export function ChatTimeline(props: ChatTimelineProps) {
     (id, pending) => pending.has(id),
   );
 
+  createEffect(() => {
+    const target = props.surfaceTarget;
+    if (!target || target.threadId !== props.thread?.id || props.historyLoading) return;
+    if (!visibleIds().includes(target.id)) {
+      if (props.loadingOlderHistory) return;
+      if (!props.hasMoreHistory || props.olderHistoryError || !props.onLoadOlderHistory?.())
+        props.onSurfaceLocationEnd?.();
+      return;
+    }
+    stickToBottom = false;
+    setPinnedStartId(target.id);
+    queueMicrotask(() => {
+      if (props.surfaceTarget !== target) return;
+      const card = Array.from(
+        scrollContainer?.querySelectorAll<HTMLElement>("[data-html-artifact-id]") ?? [],
+      ).find((el) => el.dataset.htmlArtifactId === target.id);
+      if (card) {
+        card.focus({ preventScroll: true });
+        card.scrollIntoView({ block: "center" });
+      }
+      props.onSurfaceLocationEnd?.();
+    });
+  });
   const toggleProgress = (details: HTMLDetailsElement) => {
     const viewport = scrollContainer;
     if (!viewport) return;
@@ -2892,7 +2917,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         const item = () => resolved() as HtmlArtifactSummary;
                         return (
                           <div class="ap-html-slot" data-timeline-item-id={itemId}>
-                            <div class="ap-html-card" data-interactive={itemId}>
+                            <div
+                              class="ap-html-card"
+                              data-interactive={itemId}
+                              data-html-artifact-id={itemId}
+                              tabIndex={-1}
+                            >
                               <header>
                                 <strong>{item().title}</strong>
                                 <span>{tr("Revision {p0}", { p0: String(item().revision) })}</span>

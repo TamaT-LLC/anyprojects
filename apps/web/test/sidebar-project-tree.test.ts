@@ -120,6 +120,7 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
         status: "awaiting_permission",
         remindAt: null,
         pendingPermissionCount: 2,
+        pendingInteractiveCount: 1,
         conflictCount: 0,
         updatedAt: 300,
       },
@@ -174,7 +175,7 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
     expect(p2Stats).toEqual({
       workerCount: 1,
       runningCount: 1,
-      pendingPermissionCount: 2,
+      pendingPermissionCount: 3,
       conflictCount: 1,
     });
 
@@ -419,6 +420,7 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
         preferredEngine: "codex",
         status: "reminded",
         remindAt: 999999,
+        pendingInteractiveCount: 1,
         pendingPermissionCount: 0,
         conflictCount: 0,
         updatedAt: 200,

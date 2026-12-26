@@ -2609,6 +2609,8 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       lastError={store.state.lastError}
                       isConnected={isWorkspaceCurrent()}
                       mobileSyncNotice={mobileSyncNotice()}
+                      surfaceTarget={store.surfaceTarget()}
+                      onSurfaceLocationEnd={store.clearSurfaceTarget}
                       focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
                       onComposerFocused={() => setFocusThreadId(undefined)}
                       hasProjectGoal={!!projectContext().docs.goal?.sections.length}
@@ -2774,6 +2776,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               </Show>
             </main>
             <RightInspector
+              onLocateSurface={(threadId, id) => {
+                const projectId =
+                  store.state.threadSummaries[threadId]?.projectId ?? store.state.projectId;
+                if (projectId !== store.state.projectId) panels.close();
+                else panels.closeOverlay();
+                store.selectSurface(projectId, threadId, id);
+              }}
               desktopUpdate={desktopUpdate()}
               reviewGuides={wsClient.reviewGuides}
               requestVerification={wsClient.requestVerification}

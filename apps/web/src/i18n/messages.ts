@@ -982,6 +982,14 @@ export const en = {
   "Weekday Morning Digest": "Weekday Morning Digest",
   "Investigate CI failures": "Investigate CI failures",
   "Every hour at :{p0}": "Every hour at :{p0}",
+  "Interactive Surfaces": "Interactive Surfaces",
+  "Open in conversation": "Open in conversation",
+  "Operations cockpit checkup": "Operations cockpit checkup",
+  "Use list_workers to review active and blocked Workers and check Tasks. Read decisions with read_shared_context and propose curate_shared_context only if they need consolidation. Summarize next actions or show a triage board with present_interactive.":
+    "Use list_workers to review active and blocked Workers and check Tasks. Read decisions with read_shared_context and propose curate_shared_context only if they need consolidation. Summarize next actions or show a triage board with present_interactive.",
+  "Routing and model generation checkup": "Routing and model generation checkup",
+  "Use get_routing_config to inspect first-pass, final pass and clean-review rates by slot and model generation, and identify new generations. Call propose_routing_update only when concrete results or a new generation justify a change.":
+    "Use get_routing_config to inspect first-pass, final pass and clean-review rates by slot and model generation, and identify new generations. Call propose_routing_update only when concrete results or a new generation justify a change.",
   "Weekday morning check-in": "Weekday morning check-in",
   "Cron prompt is required.": "Cron prompt is required.",
   "PR Event: {p0}": "PR Event: {p0}",
@@ -3471,6 +3479,14 @@ export const ja = {
   "Weekday Morning Digest": "平日朝のまとめ",
   "Investigate CI failures": "CI の失敗を調査",
   "Every hour at :{p0}": "毎時 {p0} 分",
+  "Interactive Surfaces": "操作待ちの画面",
+  "Open in conversation": "会話で開く",
+  "Operations cockpit checkup": "定常オペレーション整理",
+  "Use list_workers to review active and blocked Workers and check Tasks. Read decisions with read_shared_context and propose curate_shared_context only if they need consolidation. Summarize next actions or show a triage board with present_interactive.":
+    "list_workers で稼働中・停滞中の Worker を調べ、Tasks を確認してください。read_shared_context で decisions を読み、整理が必要な場合だけ curate_shared_context を提案してください。次の対応を要約するか、present_interactive で優先順位を選べる画面を提示してください。",
+  "Routing and model generation checkup": "ルーティング・モデル世代検診",
+  "Use get_routing_config to inspect first-pass, final pass and clean-review rates by slot and model generation, and identify new generations. Call propose_routing_update only when concrete results or a new generation justify a change.":
+    "get_routing_config でスロット・モデル世代ごとの一発検証合格率、最終合格率、レビュー差戻しなし率と新しい世代を確認してください。具体的な実績または新世代を根拠に変更が妥当な場合だけ propose_routing_update を呼んでください。",
   "Weekday morning check-in": "平日朝の確認",
   "Cron prompt is required.": "Cron のプロンプトを入力してください。",
   "PR Event: {p0}": "PR イベント：{p0}",

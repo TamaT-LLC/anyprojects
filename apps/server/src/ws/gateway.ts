@@ -3224,6 +3224,8 @@ export class WsGateway {
           result.state.threads[op.permission.threadId]?.projectId ?? defaultProjectId,
           op.permission.threadId,
         );
+      } else if (op.op === "htmlArtifact.presented" && op.item.kind === "interactive") {
+        addSummaryThread(op.item.projectId, op.item.threadId);
       } else if (op.op === "elicitation.upserted") {
         addSummaryThread(
           result.state.threads[op.elicitation.threadId]?.projectId ?? defaultProjectId,

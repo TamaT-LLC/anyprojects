@@ -83,6 +83,8 @@ Compare actual outputs and results from different approaches or engines under id
 ### 2.7 Subscriptions for external triggers
 Review a starter recipe before creating a subscription. Cron offers presets and immediate execution (`Run now`). Local Cron is trusted by default.
 
+Operations cockpit checkup (weekdays at 09:00) and Routing and model generation checkup (Mondays at 10:00) fill in a Cron draft. A local or full user can edit the name, schedule and prompt. Nothing runs until the user saves it.
+
 * **Sources**
   1. `github_pr` polls a selected repository with `gh` for new PRs and review comments. The Coordinator can also watch a single PR once with `watch_github_pr`. It wakes once when checks finish, reviews or comments increase, the PR is merged or closed, or the watch expires, and the watch ends at the same time. Waiting consumes no LLM tokens.
   2. `github_ci` detects CI failures on PRs or a target branch.
@@ -206,6 +208,8 @@ Verified macOS Desktop warns that WebRTC and similar channels may transmit data.
 #### Interactive surfaces in chat (#124)
 
 Choose **Open surface** on a `present_interactive` card to open it beside the conversation or full screen on narrow displays. The HTML preview device gate applies. In `source-only` mode you can inspect the source. On supported devices, inspect each surface before choosing **Run surface**. Never enter passwords or other secrets.
+
+Interactive Surfaces in the Inbox lists only the latest unsubmitted revision of each surface per thread. Open in conversation focuses the original card. Submission clears the entry until a newer revision arrives. Archived and trashed threads are excluded.
 
 Resume a draft in the same conversation. Choose **Review submission**, check all fields and press **Submit** to post a user message to that conversation. **Cancel** returns to editing. For a submitted revision, **Resubmit** opens a new review. Untrusted content, old revisions and supervisor access are read only.
 

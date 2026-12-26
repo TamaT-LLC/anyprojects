@@ -7,6 +7,8 @@
 - 削除、権限の取り消し、一時停止では確認ダイアログ（`button[data-confirm-action]`）が開く。キャンセルまたは Escape では対象に変更を加えない。
 
 - `subscriptions-panel` はプロジェクトの自動トリガー（`github_pr`、`github_ci`、`slack`、`cron`）を `LeftSidebar`（`Subscriptions (enabled/total)`）と右ペインの `"Subscriptions"`（`Subs`）タブ（`SubscriptionsPanel`）の両方に表示する。作成、有効・無効の切り替え、`"Check now"`、削除、5項目の Cron 式のリアルタイム検証に対応する。
+
+- 定常オペレーション整理（平日 9 時）とルーティング・モデル世代検診（月曜 10 時）は Cron の下書きを作る。local / full の利用者が名前・時刻・指示を編集して保存するまで実行されない。
 - `one-shot-pr-watch` は Coordinator のツール `watch_github_pr` で作成した PR 監視。`SubscriptionsPanel` に `単発監視 PR #N` のバッジと状態（`[data-pr-watch-status="watching|completed|expired|stopped"]`）を表示する。`trusted` なので `UNTRUSTED` バッジは付かない。スイッチで監視を止められる。期限を過ぎた監視のスイッチは操作できない。
 - `untrusted-approval-gate` は外部の自動トリガーによる承認要求（`trustLevel === "untrusted"`、`mcp_spawn_worker`／`mcp_fork_arena` を含む）を `"Permission Approval Tray"` の先頭に分け、`[data-untrusted-approval-gate]` の警告を目立たせる。`"Approve All Trusted (N)"` の一括承認からは除外し、必ず人が1件ずつ明示的に承認する。
 - `remote-access-pairing` の「リモート接続」設定タブ（`RemoteAccessPanel`）は接続モード（`Local`／`Remote: Supervisor`／`Remote: Full`）、Tailscale Serve の状態と切り替え（ローカル限定）、`"Pair New Device"` のトークン発行機能を表示する。`Issued Pairing Token` は1度だけ表示され、`"Dismiss Token"` で閉じる。`"Paired Devices"` の一覧では `"Revoke"` が使える。

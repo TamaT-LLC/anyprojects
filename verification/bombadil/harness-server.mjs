@@ -18,6 +18,7 @@ import {
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   EMPTY_TEST_DELTA_SUMMARY,
 } from "../../packages/contracts/src/evidence.ts";
+import { pendingInteractiveSurfaces } from "../../packages/contracts/src/html-artifact.ts";
 import {
   isHidden,
   isTrashExpired,
@@ -2480,6 +2481,12 @@ export async function startHarnessServer(options = {}) {
     safeSend(ws, reply);
   }
   function threadSummary(thread) {
+    const pendingInteractive =
+      thread.status === "archived" || isHidden(thread)
+        ? []
+        : pendingInteractiveSurfaces(
+            Object.values(state.items).filter((item) => item.threadId === thread.id),
+          );
     return {
       library: thread.library,
       id: thread.id,
@@ -2498,6 +2505,8 @@ export async function startHarnessServer(options = {}) {
       pendingPermissionCount: Object.values(state.permissions).filter(
         (p) => p.threadId === thread.id && p.status === "pending",
       ).length,
+      pendingInteractive,
+      pendingInteractiveCount: pendingInteractive.length,
       pendingElicitationCount: Object.values(state.elicitations ?? {}).filter(
         (e) => e.threadId === thread.id && e.status === "pending",
       ).length,
