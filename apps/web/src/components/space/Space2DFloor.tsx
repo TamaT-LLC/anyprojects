@@ -37,6 +37,13 @@ const touch = {
   "flex-wrap": "wrap",
   height: "auto",
 } as const;
+function selectionStyle(selected: boolean) {
+  return {
+    ...touch,
+    background: "var(--bg-raised)",
+    border: selected ? "2px solid var(--accent-fg)" : "2px solid var(--border-strong)",
+  };
+}
 const row = "flex flex-wrap items-center gap-2 min-w-0";
 export function Space2DFloor(p: Space2DFloorProps) {
   const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
@@ -45,12 +52,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
       p.floor.rooms.flatMap((r) => r.folderStudios.map((s) => [s.repoId, s.lock] as const)),
     ),
   );
-  const positions = createMemo(() => {
-    const rooms = new Map(p.floor.rooms.map((room) => [room.index, room]));
-    return Array.from({ length: Math.max(-1, ...rooms.keys()) + 1 }, (_, index) =>
-      rooms.get(index),
-    );
-  });
+  const rooms = createMemo(() => [...p.floor.rooms].sort((a, b) => a.index - b.index));
   function project(room: Room) {
     const id = room.projectId;
     const agents = createMemo(() => {
@@ -79,13 +81,13 @@ export function Space2DFloor(p: Space2DFloorProps) {
             return (
               <Button
                 class="min-h-11 min-w-0 gap-2"
-                style={touch}
+                style={selectionStyle(p.selectedThreadId === a.threadId)}
                 data-space-thread-id={a.threadId}
                 data-space-model-family={summary().modelFamily ?? a.slot}
                 data-space-state={state().state}
                 data-space-lod={a.lod}
                 aria-pressed={p.selectedThreadId === a.threadId}
-                variant={p.selectedThreadId === a.threadId ? "primary" : "secondary"}
+                variant="secondary"
                 onClick={() => p.onSelectAgent(id, a.threadId)}
               >
                 <span aria-hidden="true">{a.lod === "orb" ? "●" : "◆"}</span>
@@ -140,7 +142,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
             <header class={row}>
               <Button
                 class="min-h-11"
-                style={touch}
+                style={selectionStyle(p.focusedProjectId === id)}
                 aria-pressed={p.focusedProjectId === id}
                 onClick={() => p.onSelectRoom(id)}
               >
@@ -172,12 +174,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
             <div data-space-zone="worktree-desks" class="grid min-w-0 gap-2">
               <For each={[...room.worktreeDesks].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))}>
                 {(desk) => (
-                  <Card
-                    padding="sm"
-                    tone="inset"
-                    style={{ "grid-row": String((desk.index ?? 0) + 1) }}
-                    data-space-desk-slot={desk.index}
-                  >
+                  <Card padding="sm" tone="inset" data-space-desk-slot={desk.index}>
                     <small>
                       Worktree · {(desk.repoId && p.repoNamesById?.[desk.repoId]) ?? desk.index}
                     </small>
@@ -249,7 +246,10 @@ export function Space2DFloor(p: Space2DFloorProps) {
                   data-space-zone="compare-booth"
                   data-space-arena-id={b.id}
                   data-space-desk-slot={b.index}
-                  style={{ background: "var(--accent-bg)" }}
+                  style={{
+                    background: "var(--accent-surface)",
+                    "border-color": "var(--accent-border)",
+                  }}
                 >
                   <strong>
                     {tr("Compare Booth", "Compare ブース")} · {p.arenaTitlesById?.[b.id] ?? b.id}
@@ -280,7 +280,14 @@ export function Space2DFloor(p: Space2DFloorProps) {
           "repeating-linear-gradient(30deg,var(--bg-canvas) 0 23px,var(--border-subtle) 23px 24px)",
       }}
     >
-      <For each={positions()}>{(room) => (room ? project(room) : <div aria-hidden="true" />)}</For>
+      <For
+        each={rooms()}
+        fallback={
+          <Card>{tr("No active projects.", "アクティブなプロジェクトはありません。")}</Card>
+        }
+      >
+        {project}
+      </For>
     </div>
   );
 }

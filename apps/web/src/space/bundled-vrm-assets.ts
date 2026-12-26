@@ -233,7 +233,7 @@ export function getBundledVrmBinary(slot: Slot) {
       name: "AnyProjects " + slot,
       version: "1.0",
       authors: ["AnyProjects"],
-      licenseUrl: "https://spdx.org/licenses/MIT.html",
+      licenseUrl: "https://vrm.dev/licenses/1.0/",
       avatarPermission: "everyone",
       commercialUsage: "corporation",
     },

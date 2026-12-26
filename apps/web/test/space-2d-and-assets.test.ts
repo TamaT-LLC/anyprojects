@@ -34,6 +34,7 @@ it("5枠の自作モデルを検証し再利用する", () => {
     expect(bytes.length).toBeLessThanOrEqual(32768);
     expect(validateVrmGlbBinary(bytes)).toBe(true);
     const { json } = parse(bytes);
+    expect(json.extensions.VRMC_vrm.meta.licenseUrl).toBe("https://vrm.dev/licenses/1.0/");
     expect(json.extensions.VRMC_vrm.specVersion).toBe("1.0");
     expect(json.skins[0].joints).toHaveLength(17);
     return Buffer.from(bytes).toString("base64");
@@ -111,7 +112,8 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
     const { Space2DFloor } = await server.ssrLoadModule("/src/components/space/Space2DFloor.tsx");
     const threadSummaries = [
       worker("lead", { role: "coordinator" }),
-      worker("code", { pendingPermissionCount: 1 }),
+      worker("extra", { pendingPermissionCount: 1 }),
+      worker("code"),
       worker("review", { reviewOfThreadId: "code", modelFamily: "anthropic" }),
       worker("writer", { repoId: "folder" }),
       worker("queue", { repoId: "folder" }),
@@ -131,11 +133,15 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
       focusedProjectId: "p",
       selectedThreadId: "code",
       folderLocksByRepoId: locks,
+      previousSlots: {
+        rooms: { p: 0, q: 3 },
+        desks: { p: { "thread:extra": 2, "thread:code": 0 } },
+      },
     });
     for (const locale of ["en", "ja"]) {
       const html = renderToString(() =>
         Space2DFloor({
-          floor,
+          floor: { ...floor, rooms: [...floor.rooms].reverse() },
           locale,
           summariesById: Object.fromEntries(threadSummaries.map((t) => [t.id, t])),
           focusedProjectId: "p",
@@ -155,6 +161,28 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
         locale === "ja" ? "ロック中" : "LOCKED (1 writer)",
       ])
         expect(html).toContain(token);
+      const empty = renderToString(() =>
+        Space2DFloor({
+          locale,
+          floor: { ...floor, rooms: [], you: null },
+          summariesById: {},
+          selectedThreadId: null,
+          focusedProjectId: null,
+        }),
+      );
+      expect(empty).toContain(
+        locale === "ja" ? "アクティブなプロジェクトはありません。" : "No active projects.",
+      );
+      expect(html).not.toContain("grid-row");
+      expect(html).not.toContain('<div aria-hidden="true"');
+      expect(html).toMatch(/desk-slot="0".*desk-slot="2"/s);
+      const pressed = html.match(/<button[^>]*aria-pressed="true"[^>]*>.*?<\/button>/gs) ?? [];
+      expect(pressed).toHaveLength(2);
+      expect(pressed[0]).toContain("Alpha");
+      expect(pressed[1]).toContain('data-space-thread-id="code"');
+      expect(pressed[1]).toContain('data-variant="secondary"');
+      expect(pressed[1]).toContain("YOU");
+      expect(pressed[1]).toContain(locale === "ja" ? "実行中" : "Running");
       const [first, second] = html.split("</section>");
       expect(first).toMatch(
         /Alpha.*YOU.*thread-id="writer".*waiting-sofa="true".*thread-id="queue"/s,
