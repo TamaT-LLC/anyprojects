@@ -384,6 +384,20 @@ export function selectGitRepository(
   return repo;
 }
 
+export function selectArenaRepository(
+  state: OrchestratorState,
+  projectId: string,
+  requested: string | null | undefined,
+  source?: string | null,
+) {
+  if (requested !== undefined) return selectGitRepository(state, projectId, requested);
+  const preferred = selectRepository(state, projectId, source ?? undefined);
+  if (preferred && preferred.kind !== "folder") return preferred;
+  return Object.values(state.repositories).find(
+    (r) => r.projectId === projectId && r.kind !== "folder",
+  );
+}
+
 export function threadRepository(state: OrchestratorState, thread: Thread) {
   return selectRepository(state, thread.projectId, thread.repoId);
 }
@@ -4030,7 +4044,7 @@ function applyEventsToState(
           prevArena?.repoId ??
           findCurrentPrimaryRepoId(arena.projectId) ??
           undefined;
-        const nextArena = !arena.repoId && repoId ? { ...arena, repoId } : arena;
+        const nextArena = arena.repoId === undefined && repoId ? { ...arena, repoId } : arena;
         mutArenas()[arena.id] = nextArena;
         if (idx) {
           if (
@@ -12177,15 +12191,25 @@ export function decide(
         }
       }
 
-      const repo =
-        command.repoId === undefined
-          ? selectGitRepository(state, command.projectId, sourceThread.repoId)
-          : selectGitRepository(state, command.projectId, command.repoId);
-      if (!repo)
-        throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
+      const repo = selectArenaRepository(
+        state,
+        command.projectId,
+        command.repoId,
+        sourceThread.repoId,
+      );
+      if (repo && !command.baseCommit.trim() && !command.baseBranch?.trim())
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Git Compare requires a base commit or branch",
+        );
+      if (!repo && (command.baseCommit !== "" || command.baseRemoteRef || command.baseBranch))
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Workspace Compare cannot use a Git checkpoint",
+        );
       const arena: ArenaGroup = {
         id: command.arenaGroupId,
-        repoId: repo.id,
+        repoId: repo?.id ?? null,
         projectId: command.projectId,
         title: command.title,
         prompt: command.prompt,
@@ -12241,8 +12265,8 @@ export function decide(
 
         const workerThread: Thread = {
           id: workerThreadId,
-          repoId: repo.id,
-          requiresWorktree: true,
+          repoId: repo?.id ?? null,
+          requiresWorktree: !!repo,
           projectId: command.projectId,
           role: "worker",
           origin: "arena",
@@ -12416,7 +12440,7 @@ export function decide(
           acpRequestId: `mcp:fork_arena:${arena.id}`,
           toolName: "fork_arena",
           toolKind: "mcp_fork_arena",
-          inputSummary: `Approve untrusted Arena "${command.title}" (${command.engines.join(", ")}, ${repo.rootPath}): ${arenaPromptExcerpt}`,
+          inputSummary: `Approve untrusted Arena "${command.title}" (${command.engines.join(", ")}, ${repo?.rootPath ?? "isolated workspace"}): ${arenaPromptExcerpt}`,
           status: "pending",
           createdAt: ctx.now,
           resolvedAt: null,
@@ -12428,7 +12452,7 @@ export function decide(
         events.push({
           eventId: ctx.nextId(),
           projectId: command.projectId,
-          repoId: repo.id,
+          repoId: repo?.id ?? null,
           aggregateKind: "turn",
           aggregateId: sourceTurnId,
           eventType: "PermissionRequested",
@@ -12490,6 +12514,26 @@ export function decide(
         );
       }
 
+      if (
+        arena.repoId === null &&
+        (arena.baseCommit !== "" ||
+          winnerThread?.repoId !== null ||
+          winnerThread.status !== "completed" ||
+          winnerThread.origin !== "arena" ||
+          winnerThread.projectId !== arena.projectId ||
+          winnerThread.arenaGroupId !== arena.id ||
+          winnerThread.requiresWorktree ||
+          state.worktrees[winnerThread.id] ||
+          command.strategy === "pr" ||
+          (command.type === "FinalizeArenaAdoption" &&
+            (command.adoptedCommit !== undefined ||
+              command.mergedIntoBranch !== undefined ||
+              command.prUrl !== undefined)))
+      )
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Select a completed isolated workspace result",
+        );
       const loserThreadIds = arena.workerThreadIds.filter((tid) => tid !== command.winnerThreadId);
       const updatedArena: ArenaGroup = {
         ...arena,
@@ -12516,7 +12560,7 @@ export function decide(
           arena: updatedArena,
           winnerThreadId: command.winnerThreadId,
           loserThreadIds,
-          strategy,
+          strategy: arena.repoId === null ? "workspace" : strategy,
           ...(command.type === "FinalizeArenaAdoption" && command.adoptedCommit !== undefined
             ? { adoptedCommit: command.adoptedCommit }
             : {}),

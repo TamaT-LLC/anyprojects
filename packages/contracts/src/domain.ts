@@ -829,7 +829,7 @@ export type ArenaStatus = "running" | "ready" | "adopted" | "discarded";
 
 export interface ArenaGroup {
   readonly library?: LibraryState;
-  readonly repoId?: string;
+  readonly repoId?: string | null;
   readonly id: string;
   readonly projectId: string;
   readonly title: string;

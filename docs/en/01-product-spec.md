@@ -44,7 +44,7 @@ Compare actual outputs and results from different approaches or engines under id
 
 * A **single `/fork`** inherits the conversation target. With Git, branch a Worker Thread and Worktree at the selected turn's Git Checkpoint Ref and conversation position (`fork_from_seq`). Workspace inherits conversation without copying files. Use ACP `session/fork` as the fast path on the same engine with `caps.fork === true`. Otherwise use deterministic Rehydration, including across engines and on engines without `fork` support such as Grok.
 * **Arena (`fork_arena`)**
-  * Select one connection per Arena. Never mix checkpoints from different repositories. Comparison and adoption require a Git connection.
+  * Without Git, Compare defaults to isolated workspaces. With Git, choose this option explicitly (`workspace: true` in `fork_arena`). Each Worker starts in a separate empty directory. Git comparisons use one repository for all candidates.
   * Run 2–4 engines (e.g. `["claude", "codex"]`) concurrently with **the same `baseCommit` (Checkpoint Ref), task prompt and `SharedContext` version** for fairness.
   * **Worktree setup hook** — Worktrees do not inherit `.env` or `node_modules`. Configure `worktreeSetupScript` per Project to run immediately after creation, for example to symlink `.env` or run `pnpm install --offline`.
   * **Start** from **Compare** in the conversation with a request and 2–4 engines. A web preview request adds identical conditions to every prompt. Edit or cancel before sending. Explicit `/arena` prompts pass through unchanged.
@@ -178,6 +178,8 @@ Collapse consecutive completed tools in one turn into an expandable row showing 
 On same-tab reload restore the selected project, thread and drafts for conversation, shared information and PRs. Never save pairing tokens.
 
 ### 3.5 Comparing Arena outputs
+
+In isolated workspaces, review responses, finish summaries, HTML and attached media side by side. **Select this result** keeps a completed Worker and its outputs and archives the others. You can also discard all candidates. Diffs, merges and pull requests apply only to Git comparisons.
 
 1. Open from **Comparisons**, progress, Tasks or **Inbox**. Expand the request to inspect the common starting commit and shared version.
 2. **Preview** displays actual static outputs. Show two side by side or select left and right headers for three or four. Below 756px switch one at a time with A–D. Fit the pane or fix desktop (1280px) or mobile (390px) width. Managed interactive pages can synchronize vertical document scroll ratios. Clicks, input and independent scrolling regions remain separate.

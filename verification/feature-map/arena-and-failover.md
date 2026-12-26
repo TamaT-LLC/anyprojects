@@ -11,6 +11,8 @@ English | [日本語](./ja/arena-and-failover.md)
 
 ## Compare results
 
+Choose **Isolated Workspace (Non-Git)** and compare answers, HTML and attachments. On a completed candidate, use `[data-arena-adopt]` and confirm **Select this result**. No Git strategy appears.
+
 1. The harness seeds `arena-seed-01`, **Conference schedule**, with two complete workers. The markup and diffs come from the same [standalone example pages](../bombadil/fixtures/arena). The harness uses the production preview server. No agent CLI or development server is started for a candidate.
 2. Inspect `article[data-arena-worker-id]` under `.ap-arena[data-mode="preview"]`. Each active page has its own `iframe[sandbox="allow-scripts"][referrerpolicy="no-referrer"]`. Save a talk in A and check that B has its own state. Toggle **Sync scroll**, scroll a page, and compare relative positions. Try **Mobile · 390 px**, **Desktop · 1280 px** and **Fit to pane**. Changing modes keeps the current interaction state. Identify each candidate with `[data-arena-worker-id]`.
 3. At a workspace width below 756px, switch versions in `fieldset[aria-label="Switch version"]`. Wider workspaces support expansion and, with three or four candidates, the **Left version** and **Right version** selectors. Picking the other side's version swaps sides.

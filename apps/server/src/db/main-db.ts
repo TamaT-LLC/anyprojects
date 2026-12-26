@@ -1295,7 +1295,7 @@ function parseStringArray(json: string): string[] {
 function mapArenaRow(row: RawArenaRow): ArenaGroup {
   return {
     ...libraryFields(row),
-    ...(row.repo_id ? { repoId: row.repo_id } : {}),
+    ...(row.repo_id !== null || row.base_commit === "" ? { repoId: row.repo_id } : {}),
     id: row.id,
     projectId: row.project_id,
     title: row.title,

@@ -2736,6 +2736,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       }}
                       repositories={repositories()}
                       arena={arena()}
+                      requestHtmlArtifact={wsClient.requestHtmlArtifact}
                       threads={store.state.threads}
                       turns={store.state.turns}
                       diffs={store.state.diffs}
